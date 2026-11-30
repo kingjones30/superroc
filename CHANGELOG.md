@@ -6,6 +6,47 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-11-30
+
+### Added
+
+- Inkling 2 Mini (`inkling2_loop`): the looped 26.4B-A3.4B mixture-of-experts
+  model with its vision tower (`--mmproj`), DSpark drafting for greedy requests
+  (`--speculative dspark`) and the template's reasoning-strength setting. Model
+  card: [docs/models/inkling-2-mini](docs/models/inkling-2-mini/README.md).
+- Ling-3.2-air (`bailingmoe3` with the 3.2 tensors): Q4_0, Q4_1, Q5_0, Q8_0 and
+  Q6_K weights on the integer WMMA prompt GEMMs and Q8_1-integer decode dots,
+  the 3.2 vision projector, NFC tokenizer normalization and MTP drafting.
+- Ling-3 MTP, all opt-in: `SUPERROC_LING3_VERIFY_MULTIROW=1` checks a draft
+  with every weight read once (each row byte-equal to its single-row kernel);
+  `SUPERROC_LING3_MTP_CACHE=1` keeps prompt-cache reuse on with MTP (the MTP
+  state is saved and restored with the cache); `SUPERROC_LING3_MTP_SAMPLED=1`
+  drafts for sampled requests with lossless rejection sampling
+  (`SUPERROC_MTP_SAMPLED_TOPK` sets the draft width).
+- Raon-1-mini engine (`raon1`, preview): delta-rule and gated MLA layers,
+  four-stream hyper-connections and a 128-expert MoE, with a batched prompt pass
+  and loading of its DFlash drafter. It is not yet served by `superroc serve`.
+- `qwen35moe` prompt passes can take the F16 route: `SUPERROC_MOE_F16_MIXERS=1`
+  for the attention and linear-attention projections, `SUPERROC_MOE_F16_EXPERTS=1`
+  for routed experts in chunks of 128 rows or more.
+- Inkling 2 Mini decode and prompt switches, all opt-in and measured with
+  identical greedy texts: `SUPERROC_INK_DECODE_KFAST=1` (same-order rewrites of
+  six latency-bound decode kernels), `SUPERROC_INK_PREFILL_CHUNK=4096` (4,096-row
+  prompt passes) and `SUPERROC_DSPARK_PRIME_BATCH=1|2` (the drafter is primed in
+  batches at prefill).
+- Flint decode fusions, all opt-in and byte-identical:
+  `SUPERROC_FLINT_FUSE_QKROPE=1`, `SUPERROC_FLINT_FUSE_ROUTER=1`,
+  `SUPERROC_FLINT_FUSE_QUANT=1` and `SUPERROC_FLINT_FUSE_RESADD=1` (1,057 to 828
+  launches per token; decode 69.1 to 72.6 tok/s after a 1.5K-token prompt with all four).
+
+### Changed
+
+- A sampled request on a greedy-only drafter runs the plain decode step from
+  the start and skips the drafter prime at prefill.
+- The DSpark drafter never drafts over zeroed or stale drafter rows (skipped
+  upkeep, forced tokens, cache-hit restarts) and resets its session after a
+  failed inject.
+
 ## [0.20.4] - 2026-11-27
 
 ### Added
