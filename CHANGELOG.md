@@ -6,6 +6,43 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-11-30
+
+### Fixed
+
+- `superroc serve -j 2` (or more) no longer routes Inkling 2 Mini, LFM2,
+  Flint, Llama or attention-only Glimmer models into the Qwen batched decode
+  path, which they do not have and which page-faulted the GPU. These families
+  now run their sessions one at a time.
+- Flint's opt-in int8 KV cache: its quantize kernel computed the cache half
+  with the wrong stride, so restoring a long context wrote past the int8 cache
+  (a GPU page fault at 32K positions), and the prompt pass left the values
+  unquantized.
+
+### Added
+
+All of these are opt-in; unset keeps the 0.21.0 behaviour.
+
+- Qwen3.8 Flash-Next: `SUPERROC_FN_COPY_VERIFY_ROWS=16|32|64|96|128` lets a
+  single session's prompt lookup check up to that many copied tokens in one
+  pass (8 by default). Copy-heavy edits went from 122 to 393 tok/s at 128,
+  with output identical to plain decoding and general chat unchanged.
+- Inkling 2 Mini: `SUPERROC_INK_DSPARK_RESUME=1` keeps DSpark drafting on
+  follow-up turns after a prompt-cache restore (turn-2 decode 44.9 to
+  51.7 tok/s); `SUPERROC_INK_MOE_F16_TR=128` runs the prompt-pass MoE GEMMs on
+  128-token tiles (+2.3 % at 2K, outputs byte-identical);
+  `SUPERROC_INK_DSPARK_SAMPLED=1` drafts for sampled requests (a measurement
+  option: slower than plain decoding at temperature 1.0).
+- Flint: `SUPERROC_FLINT_ATTN_SWAWIN=1`, a split-K attention partial
+  specialised for the 513-token sliding window (outputs byte-identical; decode
+  72.9 to 74.1 tok/s after a 1.5K-token prompt).
+- Ling-3: `SUPERROC_LING3_HEAD_LAST=1` runs the LM head only for the prompt's
+  last chunk and `SUPERROC_LING3_CHUNK_MAX=<n>` lifts the 512-token prompt
+  chunk limit (texts and perplexity unchanged).
+- DFlash: `SUPERROC_DFLASH_P_MIN=<p>` for drafters without a confidence head
+  stops each draft at the first token whose top-1 probability is below `p`,
+  and runs a plain step when nothing is left.
+
 ## [0.21.0] - 2026-11-30
 
 ### Added
