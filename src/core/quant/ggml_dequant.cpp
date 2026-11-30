@@ -499,6 +499,83 @@ void DequantizeQ4_0(const void* src, float* dst, std::size_t k) {
   }
 }
 
+// ggml-quants.c dequantize_row_q4_1: x0 = qs[j] & 0xf, x1 = qs[j] >> 4,
+// y = x0 * d + m, in that association.
+void DequantizeQ4_1(const void* src, float* dst, std::size_t k) {
+  const auto* blocks = static_cast<const block_q4_1*>(src);
+  const std::size_t nb = k / 32;
+
+  for (std::size_t b = 0; b < nb; ++b) {
+    const float d = Fp16ToFloat(blocks[b].d);
+    const float m = Fp16ToFloat(blocks[b].m);
+    for (std::size_t j = 0; j < 16; ++j) {
+      const int low = static_cast<int>(blocks[b].qs[j] & 0x0FU);
+      const int high = static_cast<int>(blocks[b].qs[j] >> 4U);
+      dst[(b * 32) + j] = static_cast<float>(low) * d + m;
+      dst[(b * 32) + j + 16] = static_cast<float>(high) * d + m;
+    }
+  }
+}
+
+// ggml-quants.c dequantize_row_q5_0, bit for bit: element j's 5th bit is qh
+// bit j, element 16 + j's is qh bit 16 + j (the `(qh >> (j + 12)) & 0x10` form
+// ggml writes it in; see block_q5_0).
+void DequantizeQ5_0(const void* src, float* dst, std::size_t k) {
+  const auto* blocks = static_cast<const block_q5_0*>(src);
+  const std::size_t nb = k / 32;
+
+  for (std::size_t b = 0; b < nb; ++b) {
+    const float d = Fp16ToFloat(blocks[b].d);
+    std::uint32_t qh = 0;
+    std::memcpy(&qh, blocks[b].qh, sizeof(qh));
+    for (std::size_t j = 0; j < 16; ++j) {
+      const std::uint8_t xh0 =
+          static_cast<std::uint8_t>(((qh >> j) << 4U) & 0x10U);
+      const std::uint8_t xh1 =
+          static_cast<std::uint8_t>((qh >> (j + 12U)) & 0x10U);
+      const int low = static_cast<int>(
+          static_cast<std::int8_t>(((blocks[b].qs[j] & 0x0FU) | xh0) - 16));
+      const int high = static_cast<int>(
+          static_cast<std::int8_t>(((blocks[b].qs[j] >> 4U) | xh1) - 16));
+      dst[(b * 32) + j] = static_cast<float>(low) * d;
+      dst[(b * 32) + j + 16] = static_cast<float>(high) * d;
+    }
+  }
+}
+
+namespace {
+
+float DotDecoded(const float* w, const float* v, std::size_t k) {
+  float sum = 0.0F;
+  for (std::size_t i = 0; i < k; ++i) {
+    sum += w[i] * v[i];
+  }
+  return sum;
+}
+
+}  // namespace
+
+float DotProductQ4_0(const void* row_data, std::span<const float> vec,
+                     std::size_t k) {
+  std::vector<float> w(k);
+  DequantizeQ4_0(row_data, w.data(), k);
+  return DotDecoded(w.data(), vec.data(), k);
+}
+
+float DotProductQ4_1(const void* row_data, std::span<const float> vec,
+                     std::size_t k) {
+  std::vector<float> w(k);
+  DequantizeQ4_1(row_data, w.data(), k);
+  return DotDecoded(w.data(), vec.data(), k);
+}
+
+float DotProductQ5_0(const void* row_data, std::span<const float> vec,
+                     std::size_t k) {
+  std::vector<float> w(k);
+  DequantizeQ5_0(row_data, w.data(), k);
+  return DotDecoded(w.data(), vec.data(), k);
+}
+
 float DotProductQ8_0(const void* row_data, std::span<const float> vec,
                      std::size_t k) {
   const auto* blocks = static_cast<const block_q8_0*>(row_data);

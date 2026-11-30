@@ -104,6 +104,10 @@ public:
   [[nodiscard]] bool UsesLlama4PreTokenizer() const noexcept {
     return pre_tokenizer_ == PreTokenizer::kLlama4;
   }
+  /// Inkling 2: the same GPT-4o splitter under the "inkling2" pre name.
+  [[nodiscard]] bool UsesInkling2PreTokenizer() const noexcept {
+    return pre_tokenizer_ == PreTokenizer::kInkling2;
+  }
   [[nodiscard]] bool AddBosToken() const noexcept { return add_bos_token_; }
   /// The BOS id a RAW prompt (no chat template) has to start with, or nullopt
   /// when this tokenizer does not ask for one: the GGUF
@@ -134,6 +138,12 @@ private:
     kLlama4,  // GLIMMER
     kLlama3,
     kFlint,  // numbers 1-3, CJK/kana isolated, then GPT-4o / kLlama4
+    // Inkling 2: the same GPT-4o split as kLlama4 (tokenizer.ggml.pre
+    // "inkling2"), but no BOS and no space cleaning.
+    kInkling2,
+    // Raon-1 mini (tokenizer.ggml.pre "raon"): NFC, CJK runs apart, letter runs
+    // that may span one space, digits in groups of three from the right.
+    kRaon,
   };
 
   struct PairHash {

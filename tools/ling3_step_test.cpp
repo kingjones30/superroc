@@ -42,8 +42,16 @@ float Fp16ToFloat(std::uint16_t h) noexcept {
   else v = static_cast<float>(1 + m / 1024.0) * std::pow(2.0F, e - 15);
   return s ? -v : v;
 }
+void DequantizeQ4_0(const void*, float*, std::size_t) {}
+void DequantizeQ4_1(const void*, float*, std::size_t) {}
+void DequantizeQ5_0(const void*, float*, std::size_t) {}
+void DequantizeQ5_K(const void*, float*, std::size_t) {}
 void DequantizeQ6_K(const void*, float*, std::size_t) {}
 void DequantizeQ8_0(const void*, float*, std::size_t) {}
+float DotProductQ4_0(const void*, std::span<const float>, std::size_t) { return 0; }
+float DotProductQ4_1(const void*, std::span<const float>, std::size_t) { return 0; }
+float DotProductQ5_0(const void*, std::span<const float>, std::size_t) { return 0; }
+float DotProductQ5_K(const void*, std::span<const float>, std::size_t) { return 0; }
 float DotProductQ6_K(const void*, std::span<const float>, std::size_t) { return 0; }
 float DotProductQ8_0(const void*, std::span<const float>, std::size_t) { return 0; }
 }  // namespace superroc::quant

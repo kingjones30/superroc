@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
@@ -18,6 +20,19 @@
 #include "src/core/hip_launch_check.hpp"
 
 namespace superroc::hip {
+namespace {
+
+// SUPERROC_QK_SWIGLU_FUSED=0 declines the fused sub16 SwiGLU kernel below;
+// unset and every other value take it.
+bool QkSwigluFusedEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_QK_SWIGLU_FUSED");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+  }();
+  return enabled;
+}
+
+}  // namespace
 
 template<std::uint32_t WavesPerBlock>
 __launch_bounds__(WavesPerBlock * 32, 4) __global__
@@ -485,6 +500,101 @@ __launch_bounds__(WavesPerBlock * 32, 4) __global__
   }
 }
 
+// Fused sub16 SwiGLU: the same four row dots as
+// Wave32FusedQuantSwiGLUGEMVKernel_2Rows for gate_type == up_type in the
+// DecodeQuantSub16 set (Q4_K/Q5_K/Q6_K/...), but sharing ONE loop over the
+// rows' 16-element sub-blocks: each x sub-block is loaded once and the four
+// decodes interleave, so the warp keeps several independent weight loads in
+// flight instead of running four short dots separated by reductions. Each
+// accumulator adds its contributions in exactly QuantWarpBlockDot's order
+// (sub-blocks lane, lane+32, ...; per sub-block scale*dot - offset*xsum; xor
+// tree at the end), so the outputs stay bitwise identical.
+template<std::uint32_t WavesPerBlock,
+         core::GgmlType StaticType = core::GgmlType::kF32>
+__launch_bounds__(WavesPerBlock * 32, 4) __global__
+    void Wave32FusedQuantSwiGLUGEMVKernel_2RowsFused(
+        const void* __restrict__ gate_w, core::GgmlType type,
+        const void* __restrict__ up_w, const float* __restrict__ x,
+        float* __restrict__ out, std::size_t M, std::size_t K) {
+  if constexpr (StaticType != core::GgmlType::kF32) {
+    type = StaticType;
+  }
+  const std::size_t lane_id = threadIdx.x & 31u;
+  const std::size_t warp_id = threadIdx.x >> 5u;
+  const std::size_t pair_idx = (blockIdx.x * WavesPerBlock) + warp_id;
+  const std::size_t m0 = pair_idx * 2;
+  const std::size_t m1 = m0 + 1;
+  if (m0 >= M) {
+    return;
+  }
+  const bool have_m1 = m1 < M;
+  const std::size_t row_bytes = QuantRowBytes(type, K);
+  const char* g0_row = static_cast<const char*>(gate_w) + (m0 * row_bytes);
+  const char* u0_row = static_cast<const char*>(up_w) + (m0 * row_bytes);
+  const char* g1_row = static_cast<const char*>(gate_w) + (m1 * row_bytes);
+  const char* u1_row = static_cast<const char*>(up_w) + (m1 * row_bytes);
+  const std::size_t n_sub = K / 16;
+  float sum_g0 = 0.0F, sum_u0 = 0.0F, sum_g1 = 0.0F, sum_u1 = 0.0F;
+  QuantSub16 sub;
+  for (std::size_t sb = lane_id; sb < n_sub; sb += 32) {
+    const float* xb = x + (sb * 16);
+    float xv[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      xv[j] = xb[j];
+    }
+    float xsum = 0.0F;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      xsum += xv[j];
+    }
+    DecodeQuantSub16(type, g0_row, sb, sub);
+    float dot_g0 = 0.0F;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      dot_g0 += static_cast<float>(sub.q[j]) * xv[j];
+    }
+    sum_g0 += (sub.scale * dot_g0) - (sub.offset * xsum);
+    DecodeQuantSub16(type, u0_row, sb, sub);
+    float dot_u0 = 0.0F;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      dot_u0 += static_cast<float>(sub.q[j]) * xv[j];
+    }
+    sum_u0 += (sub.scale * dot_u0) - (sub.offset * xsum);
+    if (have_m1) {
+      DecodeQuantSub16(type, g1_row, sb, sub);
+      float dot_g1 = 0.0F;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        dot_g1 += static_cast<float>(sub.q[j]) * xv[j];
+      }
+      sum_g1 += (sub.scale * dot_g1) - (sub.offset * xsum);
+      DecodeQuantSub16(type, u1_row, sb, sub);
+      float dot_u1 = 0.0F;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        dot_u1 += static_cast<float>(sub.q[j]) * xv[j];
+      }
+      sum_u1 += (sub.scale * dot_u1) - (sub.offset * xsum);
+    }
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    sum_g0 += __shfl_xor(sum_g0, off);
+    sum_u0 += __shfl_xor(sum_u0, off);
+    sum_g1 += __shfl_xor(sum_g1, off);
+    sum_u1 += __shfl_xor(sum_u1, off);
+  }
+  if (lane_id == 0) {
+    const float sig_g0 = 1.0F / (1.0F + expf(-sum_g0));
+    out[m0] = (sum_g0 * sig_g0) * sum_u0;
+    if (m1 < M) {
+      const float sig_g1 = 1.0F / (1.0F + expf(-sum_g1));
+      out[m1] = (sum_g1 * sig_g1) * sum_u1;
+    }
+  }
+}
+
 void LaunchFusedSwiGLUGEMV(const void* gate_w, core::GgmlType gate_type,
                            const void* up_w, core::GgmlType up_type,
                            const float* x, float* out,
@@ -555,6 +665,41 @@ void LaunchFusedSwiGLUGEMV(const void* gate_w, core::GgmlType gate_type,
       const std::size_t num_pairs = intermediate_size / 2;
       const std::size_t grid =
           (num_pairs + kWavesPerBlock - 1) / kWavesPerBlock;
+      // Same-type sub16 formats take the fused kernel: one sub-block loop
+      // for all four dots, bitwise-identical sums.
+      if (gate_type == up_type && QkSwigluFusedEnabled()) {
+        const auto launch_fused = [&]<core::GgmlType StaticType>() {
+          Wave32FusedQuantSwiGLUGEMVKernel_2RowsFused<kWavesPerBlock,
+                                                      StaticType>
+              <<<grid, kBlockThreads, 0, stream>>>(
+                  gate_w, gate_type, up_w, x, out, intermediate_size,
+                  hidden_size);
+          SUPERROC_CHECK_LAUNCH(
+              "Wave32FusedQuantSwiGLUGEMVKernel_2RowsFused<kWavesPerBlock, "
+              "StaticType>");
+        };
+        switch (gate_type) {
+          case core::GgmlType::kQ4_K:
+            launch_fused.template operator()<core::GgmlType::kQ4_K>();
+            return;
+          case core::GgmlType::kQ5_K:
+            launch_fused.template operator()<core::GgmlType::kQ5_K>();
+            return;
+          case core::GgmlType::kQ6_K:
+            launch_fused.template operator()<core::GgmlType::kQ6_K>();
+            return;
+          case core::GgmlType::kIQ4_XS:
+            launch_fused.template operator()<core::GgmlType::kIQ4_XS>();
+            return;
+          case core::GgmlType::kQ3_K:
+          case core::GgmlType::kIQ4_NL:
+          case core::GgmlType::kIQ3_S:
+            launch_fused.template operator()<core::GgmlType::kF32>();
+            return;
+          default:
+            break;
+        }
+      }
       const auto launch =
           [&]<core::GgmlType StaticType,
               core::GgmlType StaticUpType = StaticType>() {

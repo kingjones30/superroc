@@ -405,6 +405,31 @@ int Session::SpecDraftLength() const noexcept {
   return mtp::SpecDraftLength(spec_);
 }
 
+bool Session::MtpStateCoherent() const noexcept {
+  if (spec_ == nullptr || !mtp::SpeculativeEnabled() || !mtp::Ready()) {
+    return false;
+  }
+  // The head's cache must be anchored at the sequence start, so its rows up to
+  // the frontier are the rows of THIS token history. A head that was never
+  // primed (or that re-based its window part-way through) has no saved state
+  // for the prefix and must not be drafted on.
+  if (!mtp::HeadAnchored(mtp::SpecHead(spec_))) {
+    return false;
+  }
+  // pending_h_ must be the hidden of the last committed row: it is the draft's
+  // `h_prev`, so a stale/missing one would draft from the wrong position.
+  if (model_ == nullptr) {
+    return false;
+  }
+  const std::size_t hidden = model_->config().hidden_size;
+  if (!pending_h_valid_ || hidden == 0 || pending_h_.size() != hidden) {
+    return false;
+  }
+  // The recorded position is the commit the reuse path will validate: every
+  // consumed token is appended to tokens_, so the two must agree.
+  return position_ == tokens_.size();
+}
+
 bool Session::CheckCancel(std::string* error_msg) const {
   if (cancel_ && cancel_()) {
     if (error_msg != nullptr) {
@@ -442,9 +467,12 @@ void Session::Reset() {
 
 bool Session::EvaluateSpeculative(std::int32_t base,
                                   std::vector<std::int32_t>* consumed,
-                                  std::string* error_msg) {
+                                  std::string* error_msg,
+                                  mtp::SampledVerify* sampled) {
   if (consumed != nullptr)
     consumed->clear();
+  if (sampled != nullptr)
+    sampled->verified = false;
   if (position_ >= max_context_) {
     if (error_msg != nullptr) {
       *error_msg = "context length exceeded";
@@ -484,10 +512,12 @@ bool Session::EvaluateSpeculative(std::int32_t base,
   };
   if (!mtp::SpecStep(state_, spec_, base, pending_h_, pending_h_valid_, &block,
                      &next_logits, &pending_h_, &spec_stats_, is_stop,
-                     &spec_error)) {
+                     &spec_error, sampled)) {
     pending_h_valid_ = false;
     // Fail soft. SpecStep leaves the trunk untouched when it cannot run, so a
-    // plain decode of `base` is still exactly the right thing to do.
+    // plain decode of `base` is still exactly the right thing to do. The
+    // sampled verify's tentative draws belong to the block that did not
+    // commit: `verified` stays false and the caller discards them.
     if (error_msg != nullptr && std::getenv("LING3_MTP_VERBOSE") != nullptr) {
       *error_msg = "spec step fell back to a plain decode: " + spec_error;
     }

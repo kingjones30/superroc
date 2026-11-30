@@ -452,6 +452,12 @@ public:
       return std::nullopt;
     return prompt->tokens.size();
   }
+  /// Installs this request's fixed sampling policy before its prompt runs.
+  /// Runners with request-local speculative state use it to skip drafter
+  /// upkeep a request can never consume. Called at the start of every prefill
+  /// step; the default runner has no such state.
+  virtual void SetPrefillSampling(TextRunnerState&,
+                                  const sampling::SamplingConfig&) const {}
   /// Called before cache restoration, prefill or selection, including
   /// a complete prefix hit. Must replace, never inherit, the previous request.
   virtual void SetPromptContext(
@@ -469,6 +475,9 @@ public:
   [[nodiscard]] virtual bool MuseChannelParse() const { return false; }
   /// LFM2: LFM2.5 pythonic tool-call parse, not <tool_call> XML.
   [[nodiscard]] virtual bool Lfm2PythonicTools() const { return false; }
+  /// Inkling 2: <|message_model|> block-stream parse, not <tool_call> XML.
+  /// No runner overrides this yet: inkling2_loop still refuses to load.
+  [[nodiscard]] virtual bool InklingBlockParse() const { return false; }
   /// Ling3: tools render in the model's own template and are parsed after
   /// generation, with no grammar (the runner has no constraint vocabulary).
   [[nodiscard]] virtual bool UnconstrainedNativeTools() const { return false; }
@@ -479,6 +488,16 @@ public:
       const = 0;
 
   [[nodiscard]] virtual bool UsesComponentCache() const { return false; }
+  /// Inkling 2: skip the intermediate grid checkpoints a cold prefill plans
+  ///. Each is a full prompt snapshot at an interior position, and an
+  /// inkling snapshot carries a full-window F16 ring plus logits, so a long
+  /// cold prompt retains several hundred megabytes of interior states the
+  /// warm path never writes. The final prompt snapshot still publishes, so
+  /// turn-2 and prefix reuse keep working; only the interior reuse points
+  /// are gone. Default false: every other family keeps its checkpoints.
+  [[nodiscard]] virtual bool SkipsIntermediatePromptCheckpoints() const {
+    return false;
+  }
   [[nodiscard]] virtual std::unique_ptr<ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger&, std::size_t) const;
   [[nodiscard]] virtual std::unique_ptr<TextRunnerState> BindComponentState(
@@ -841,7 +860,7 @@ private:
     sampling::SamplingConfig* sampling,
     std::optional<sampling::JsonConstraint::ToolFormat>* tool_format = nullptr);
 
-/// LLAMA (F13): render a llama chat prompt by concatenating message content
+/// LLAMA: render a llama chat prompt by concatenating message content
 /// and framing_suffix (which carries structured-output instructions, as the
 /// Qwen template does). Llama has no tool template, so a request carrying
 /// tools is refused (nullopt) instead of silently dropped while the Qwen
@@ -857,7 +876,13 @@ private:
 /// environment.
 [[nodiscard]] bool SuperrocCanonicalCache();
 
-/// LLAMA (F14): llama pieces from TokenText join with a leading space that
+/// SUPERROC_CANONICAL_CACHE=1: a finished or cancelled request leaves only
+/// the state its prompt pass produced, so the next request reads the reply's
+/// tokens as prompt (see TextRunnerPool::Request::Commit). Read once from the
+/// environment.
+[[nodiscard]] bool SuperrocCanonicalCache();
+
+/// LLAMA: llama pieces from TokenText join with a leading space that
 /// Decode() strips, so streamed/final text built from pieces is not the
 /// Decode() the incremental_text_is_exact flag claims. Report false for
 /// llama so the scheduler recomputes Decode().

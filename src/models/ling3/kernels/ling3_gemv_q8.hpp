@@ -74,7 +74,14 @@ int ling3_gemv_fp4_q8(int qtype, const void* W, int slot, float* y, int k,
 int ling3_gemv_fp4_q8_zp(int qtype, const void* W, int slot, float* y, int k,
                          int n, hipStream_t stream = nullptr);
 
-/// Matvec that quantises the activation itself.
+/// Matvec that quantises the activation itself. Carries every Q8_1-activation
+/// type: ROCmFP4 (100/101) and the Ling-3.2-air quants Q4_0 (2) / Q4_1 (3) /
+/// Q5_0 (6), each through its own block-dot in kernels/ling3_gemv_q8.hip.
+/// Any other type returns LING3_ERR_TYPE.
+int ling3_gemv_q8act(int qtype, const void* W, const float* x, float* y, int k,
+                     int n, hipStream_t stream = nullptr);
+
+/// The historical name of ling3_gemv_q8act.
 int ling3_gemv_fp4(int qtype, const void* W, const float* x, float* y, int k,
                    int n, hipStream_t stream = nullptr);
 
@@ -83,14 +90,22 @@ int ling3_gemv_fp4(int qtype, const void* W, const float* x, float* y, int k,
 /// host loop, and no sync), runs gate+up+SwiGLU in one launch, quantises that
 /// for the down projection in a second, and does down plus the weighted expert
 /// sum in a third, accumulating the n_used experts in a fixed slot order.
-/// WRITES y (it does not accumulate into it). ROCmFP4 (100/101) and a single
-/// token only; anything else returns LING3_ERR_ARG so the caller can fall back
-/// to ling3_expert_ffn.
+/// WRITES y (it does not accumulate into it). Any Q8_1-activation type (see
+/// ling3_gemv_q8act) and a single token only; anything else returns
+/// LING3_ERR_ARG so the caller can fall back to ling3_expert_ffn.
+/// ling3_expert_ffn_dev2 lets `down` carry its own type (Ling-3.2-air: Q4_0
+/// gate/up with a Q4_1 down in blocks 2-6); ling3_expert_ffn_dev is the
+/// same-type case.
 int ling3_expert_ffn_dev(int qtype, const void* gate, const void* up,
                          const void* down, const float* x, const int* ids_d,
                          const float* weights_d, int n_used, int n_expert,
                          int k, int n_ff, float limit, float* y,
                          hipStream_t stream = nullptr);
+int ling3_expert_ffn_dev2(int qtype, int dqtype, const void* gate,
+                          const void* up, const void* down, const float* x,
+                          const int* ids_d, const float* weights_d, int n_used,
+                          int n_expert, int k, int n_ff, float limit, float* y,
+                          hipStream_t stream = nullptr);
 
 /// Register the router's device status word so ling3_moe_dev_check() can read
 /// it. Called once by ling3_route, when it allocates the word it owns.
@@ -129,9 +144,19 @@ int ling3_quant_m(const float* x, int n_tokens, int k, hipStream_t stream,
 /// Matvec of n rows against m activation columns (m = 1..4), reading each
 /// weight row ONCE for all columns -- llama.cpp's `mul_mat_vec_q` with
 /// ncols_dst <= 8. The activation is quantised to Q8_1 first; y is [m][n]
-/// token-major, y[t * n + row]. ROCmFP4 only.
+/// token-major, y[t * n + row]. Every decode type of the Ling-3.2-air file has
+/// a form (ling3_multi_qtype_ok): ROCmFP4, Q4_0 / Q4_1 / Q5_0 / Q8_0, and Q6_K
+/// (k % 256 == 0). Row r of an m-row call equals the m = 1 call on row r bit
+/// for bit.
 int ling3_gemv_m(int qtype, const void* W, const float* x, float* y, int k,
                  int n, int m, hipStream_t stream = nullptr);
+
+/// The F32 matvec in m-column form (`ling3_gemv`'s k_gemv_wide is the m = 1
+/// kernel; the activation stays float, no Q8_1). For Ling-3.2-air's ssm_beta
+/// [hidden x 32]. Row r of an m-row call is the m = 1 call on row r bit for
+/// bit. y is [m][n] token-major. n <= 8192 (the k_gemv_wide range).
+int ling3_gemv_f32_m(const float* W, const float* x, float* y, int k, int n,
+                     int m, hipStream_t stream = nullptr);
 
 /// As ling3_gemv_m, but against an activation the caller already holds as Q8_1
 /// (xq[k*m], xd[(k/32)*m]), so a caller running many matrices against one
@@ -160,6 +185,33 @@ int ling3_expert_ffn_shared_m(int qtype, const void* gate, const void* up,
                               int n_tokens, int n_used, int n_expert, int k,
                               int n_ff, float limit, float* y,
                               hipStream_t stream = nullptr);
+
+/// True for every type the small-m path carries: the ROCmFP4 pair, the plain
+/// quants Q4_0 / Q4_1 / Q5_0 / Q8_0 (ling3_row_bytes still decides whether a
+/// row length is readable) and Q6_K. Host and device. This is what
+/// rocm_backend's per-tensor verify gate consults when
+/// SUPERROC_LING3_VERIFY_MULTIROW=1.
+int ling3_multi_qtype_ok(int qtype);
+
+/// ling3_expert_ffn_m with a separate type for the down projection. Ling-3.2-
+/// air's routed (and dense) experts are Q4_0 gate/up with a Q4_1 down in
+/// blocks 2-6, so one type for all three would decode the down rows as the
+/// wrong format. Same-token-batch contract, same status word. A qtype/dqtype
+/// pair that crosses the FP4/plain split returns LING3_ERR_ARG.
+int ling3_expert_ffn_m2(int qtype, int dqtype, const void* gate, const void* up,
+                        const void* down, const float* x, const int* ids_d,
+                        const float* weights_d, int n_tokens, int n_used,
+                        int n_expert, int k, int n_ff, float limit, float* y,
+                        hipStream_t stream = nullptr);
+
+/// ling3_expert_ffn_shared_m with a separate down type: the shared expert
+/// (n_used == 1) or a dense FFN, gate/up under `qtype`, down under `dqtype`.
+int ling3_expert_ffn_shared_m2(int qtype, int dqtype, const void* gate,
+                               const void* up, const void* down, const float* x,
+                               const int* ids_d, const float* weights_d,
+                               int n_tokens, int n_used, int n_expert, int k,
+                               int n_ff, float limit, float* y,
+                               hipStream_t stream = nullptr);
 
 /// Read and clear the small-m path's status word. Blocking; once per verify
 /// batch.

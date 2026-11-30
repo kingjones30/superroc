@@ -1044,6 +1044,9 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
       output->chat.add_vision_id = vision_id->as_bool();
     }
   }
+  output->chat.reasoning.request_think_or_effort =
+      output->chat.reasoning.enabled.has_value() ||
+      output->chat.reasoning.effort.has_value();
   const ReasoningOptions defaults = backend.reasoning_defaults();
   if (!output->chat.reasoning.enabled.has_value()) {
     output->chat.reasoning.enabled = defaults.enabled;
@@ -1056,6 +1059,8 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
   }
   if (!output->chat.reasoning.reasoning_strength.has_value()) {
     output->chat.reasoning.reasoning_strength = defaults.reasoning_strength;
+    output->chat.reasoning.strength_from_serve_default =
+        defaults.reasoning_strength.has_value();
   }
   if (!output->chat.reasoning.budget_tokens.has_value()) {
     output->chat.reasoning.budget_tokens = defaults.budget_tokens;
@@ -2079,6 +2084,13 @@ ParsedGeneration ParseLfm2Generation(
     ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
     bool partial);
 
+// Inkling 2: defined after ParseGeneration; forward-declared for the flag
+// branch. The block tags need no markers, closers or quote tracking.
+ParsedGeneration ParseInklingGeneration(
+    std::string_view raw, std::span<const tokenization::ChatTool> tools,
+    ChatRequest::ToolChoice choice, bool enforce_required,
+    bool partial = false);
+
 ParsedGeneration ParseGeneration(
     std::string_view raw,
     TextGenerationBackend::InitialOutputState initial_output_state,
@@ -2086,7 +2098,7 @@ ParsedGeneration ParseGeneration(
     ChatRequest::ToolChoice choice, bool enforce_required,
     ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
     bool partial = false, bool muse_channels = false,
-    bool lfm2_pythonic = false) {
+    bool lfm2_pythonic = false, bool inkling = false) {
   if (muse_channels) {
     return ParseMuseGeneration(raw, initial_output_state, tools, choice,
                                enforce_required, markers, closers, quotes,
@@ -2096,6 +2108,10 @@ ParsedGeneration ParseGeneration(
     return ParseLfm2Generation(raw, initial_output_state, tools, choice,
                                enforce_required, markers, closers, quotes,
                                partial);
+  }
+  if (inkling) {
+    return ParseInklingGeneration(raw, tools, choice, enforce_required,
+                                  partial);
   }
   quotes.Reset(raw);
   ParsedGeneration parsed;
@@ -2333,6 +2349,18 @@ constexpr std::string_view kMuseEot = "<|eot|>";
 constexpr std::string_view kMuseTo = " to=";
 constexpr std::string_view kAtemMarker = "<atem:function_calls>";
 
+// Inkling 2 assistant block stream (llama.cpp's
+// common/parsers/inkling.cpp): every block opens with <|message_model|> and
+// closes with <|end_message|>. Thinking and text blocks carry their channel
+// tag; a tool block carries the bare tool name and the invoke tag with the
+// {"name":...,"args":{...}} payload. Tool blocks are the last blocks of the
+// turn, exactly as in llama.cpp's grammar.
+constexpr std::string_view kInklingHeader = "<|message_model|>";
+constexpr std::string_view kInklingThinking = "<|content_thinking|>";
+constexpr std::string_view kInklingText = "<|content_text|>";
+constexpr std::string_view kInklingInvoke = "<|content_invoke_tool_json|>";
+constexpr std::string_view kInklingEnd = "<|end_message|>";
+
 struct MuseHeader {
   bool need_more{false};
   bool not_header{false};
@@ -2407,6 +2435,30 @@ std::size_t HeldLiteralPrefix(std::string_view text, std::string_view literal) {
     }
   }
   return 0;
+}
+
+// Every <|...|> tag the Inkling template parser knows. At the end of a
+// generation that stops for length, a trailing fragment of any of these is a
+// cut-off tag, never client prose: the end-of-generation flush drops it,
+// never emitting it as content or as tool-call text (streaming and
+// non-streaming alike).
+constexpr std::string_view kInklingTags[] = {kInklingHeader, kInklingThinking,
+                                             kInklingText, kInklingInvoke,
+                                             kInklingEnd};
+
+// Length of the longest suffix of `text` that is a proper prefix of an
+// Inkling tag: bytes still held as a possible partial special tag.
+std::size_t InklingPartialTagHeld(std::string_view text) {
+  std::size_t held = 0;
+  for (const std::string_view tag : kInklingTags) {
+    held = std::max(held, HeldLiteralPrefix(text, tag));
+  }
+  return held;
+}
+
+// Drops a trailing partial Inkling tag, if any.
+std::string_view StripInklingPartialTag(std::string_view text) {
+  return text.substr(0, text.size() - InklingPartialTagHeld(text));
 }
 
 // To=self -> reasoning_content when reasoning is on, else content.
@@ -2543,6 +2595,175 @@ ParsedGeneration ParseLfm2Generation(
     rest.remove_prefix(after);
   }
   parsed.text = std::move(content);
+  std::erase_if(parsed.tool_calls, [&](const auto& call) {
+    return std::ranges::none_of(
+        tools, [&](const auto& tool) { return tool.name == call.name; });
+  });
+  if (!parsed.tool_calls.empty()) {
+    parsed.hide_tool_markup = true;
+  }
+  if (enforce_required && choice == ChatRequest::ToolChoice::kRequired &&
+      parsed.tool_calls.empty()) {
+    throw TextGenerationError(TextGenerationErrorCode::kToolChoiceUnsatisfied,
+                              "model did not produce a declared tool call");
+  }
+  return parsed;
+}
+
+// Validates one Inkling 2 tool block body (the bytes between <|message_model|>
+// and <|end_message|>). Returns true for NAME<|content_invoke_tool_json|> with
+// a {"name":string,"args":object} payload and a non-empty name, filling in
+// the call name (the header name, as the template renders it) and arguments
+// with string/non-string values split the way ArgumentsJson re-serializes
+// them. Shared by the buffered parse and the streaming filter so both
+// transports accept exactly the same blocks.
+bool ParseInklingToolBlock(
+    std::string_view body, std::string* call_name,
+    std::vector<tokenization::ChatMessage::ToolArgument>* arguments) {
+  const std::size_t invoke = body.find(kInklingInvoke);
+  if (invoke == std::string_view::npos) {
+    return false;
+  }
+  const std::string name(Trim(body.substr(0, invoke)));
+  if (name.empty()) {
+    return false;
+  }
+  const auto json = TryParseJson(body.substr(invoke + kInklingInvoke.size()));
+  const auto* obj_name = json ? json->find("name") : nullptr;
+  const auto* args = json ? json->find("args") : nullptr;
+  if (!json || !json->is_object() || !obj_name || !obj_name->is_string() ||
+      obj_name->str().empty() || !args || !args->is_object()) {
+    return false;
+  }
+  *call_name = name;
+  arguments->clear();
+  for (const auto& [key, value] : args->members()) {
+    if (value.is_string()) {
+      arguments->push_back(
+          {.name = key, .value = value.get_str(), .is_string = true});
+    } else {
+      arguments->push_back(
+          {.name = key, .value = value.dump(), .is_string = false});
+    }
+  }
+  return true;
+}
+
+// Inkling 2 assistant block stream (reference: llama.cpp
+// common/parsers/inkling.cpp). Each block opens with <|message_model|> and
+// closes with <|end_message|>:
+//   <|message_model|><|content_thinking|>...<|end_message|>
+//   <|message_model|><|content_text|>...<|end_message|>
+//   <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
+// Thinking blocks accumulate to reasoning_content, text blocks to content,
+// tool blocks to tool_calls (ids like the other families). Several blocks per
+// turn are the norm. Tool blocks are the last blocks of the turn: once one is
+// accepted, a later thinking/text block ends the turn and the remainder is
+// dropped, exactly where llama.cpp's `blocks + optional(tool_calls)` grammar
+// stops. Anything else fail-closes to content unchanged (never a partial
+// call): prose outside blocks, unknown block kinds, and tool blocks whose
+// payload is not {"name":string,"args":object}. A required call with no valid
+// call is the same kToolChoiceUnsatisfied error the other families report.
+// In partial mode only complete (END-closed) blocks are consumed; the held
+// tail is re-parsed when the next piece arrives, so chunk boundaries inside
+// tags or JSON never emit a partial block.
+ParsedGeneration ParseInklingGeneration(
+    std::string_view raw, std::span<const tokenization::ChatTool> tools,
+    ChatRequest::ToolChoice choice, bool enforce_required, bool partial) {
+  ParsedGeneration parsed;
+  const bool tools_offered =
+      choice != ChatRequest::ToolChoice::kNone && !tools.empty();
+  bool tool_seen = false;
+  std::size_t pos = 0;
+  while (pos < raw.size()) {
+    const std::size_t header = raw.find(kInklingHeader, pos);
+    if (header == std::string_view::npos) {
+      break;
+    }
+    // Prose outside blocks is content, as in the stock parser. In partial
+    // mode it is still emitted by the streaming filter from its own buffer;
+    // this function's text is authoritative only on the final parse.
+    parsed.text.append(raw.substr(pos, header - pos));
+    const std::size_t body_begin = header + kInklingHeader.size();
+    // A block with no END is a length cut (partial mode holds it instead).
+    const bool truncated =
+        raw.find(kInklingEnd, body_begin) == std::string_view::npos;
+    std::size_t end;
+    // True only when the unterminated block runs to the end of the
+    // generation: cut-off framing and tool-call text are dropped there,
+    // never emitted as content or as a call.
+    bool block_to_end = false;
+    if (!truncated) {
+      end = raw.find(kInklingEnd, body_begin);
+    } else if (partial) {
+      // Unterminated block: hold everything from its header for the next
+      // piece. The prose above stays, matching the final re-parse.
+      break;
+    } else if (const std::size_t next = raw.find(kInklingHeader, body_begin);
+               next != std::string_view::npos) {
+      // Length-cut inside a block, but a later header starts a new block:
+      // don't swallow it into this body. Not the end of the generation, so
+      // the block fail-closes to content exactly as a closed one does.
+      end = next;
+    } else {
+      // Length-cut at the end of the generation: the rest is the final body.
+      end = raw.size();
+      block_to_end = true;
+    }
+    std::string_view body = raw.substr(body_begin, end - body_begin);
+    if (truncated) {
+      // A trailing partial special tag is cut-off framing, never prose.
+      body = StripInklingPartialTag(body);
+    }
+    const std::size_t block_end = truncated ? end : end + kInklingEnd.size();
+    const std::string_view block = raw.substr(header, block_end - header);
+    if (body.starts_with(kInklingThinking)) {
+      if (tool_seen) {
+        break;  // The turn ended where llama.cpp's grammar stops.
+      }
+      parsed.reasoning_content.append(body.substr(kInklingThinking.size()));
+    } else if (body.starts_with(kInklingText)) {
+      if (tool_seen) {
+        break;  // The turn ended where llama.cpp's grammar stops.
+      }
+      parsed.text.append(body.substr(kInklingText.size()));
+    } else if (tools_offered &&
+               body.find(kInklingInvoke) != std::string_view::npos) {
+      std::string call_name;
+      std::vector<tokenization::ChatMessage::ToolArgument> arguments;
+      if (!ParseInklingToolBlock(body, &call_name, &arguments)) {
+        if (block_to_end) {
+          // Length-cut inside the tool-call JSON: the payload is incomplete
+          // so no call is emitted, and the framing is tool-call text, never
+          // client prose, so nothing lands in content either.
+        } else {
+          // Malformed tool JSON fail-closes to content, never a partial call.
+          parsed.text.append(block);
+        }
+      } else {
+        ParsedToolCall call;
+        call.id = RandomId("call_");
+        call.name = std::move(call_name);
+        call.arguments = std::move(arguments);
+        parsed.tool_calls.push_back(std::move(call));
+        tool_seen = true;
+      }
+    } else {
+      // Unknown block kind (or tool syntax with no tools offered): content.
+      // A trailing partial tag of a length cut is still cut-off framing.
+      parsed.text.append(truncated ? StripInklingPartialTag(block) : block);
+    }
+    pos = block_end;
+  }
+  if (pos < raw.size() && !partial) {
+    // Trailing text after the last block: prose is content, but a '<'-led
+    // scrap is truncated framing from a length cut, never client prose. A
+    // trailing partial special tag is cut-off framing either way.
+    const std::string_view tail = StripInklingPartialTag(raw.substr(pos));
+    if (!tail.empty() && tail.front() != '<') {
+      parsed.text.append(tail);
+    }
+  }
   std::erase_if(parsed.tool_calls, [&](const auto& call) {
     return std::ranges::none_of(
         tools, [&](const auto& tool) { return tool.name == call.name; });
@@ -2918,12 +3139,14 @@ public:
       EmitCallback emit_piece, bool structured, bool tool_only,
       bool recognize_tools, ToolMarkerSet markers, ToolCloserSet closers,
       std::span<const tokenization::ChatTool> tools, bool muse_channels = false,
-      std::optional<sampling::JsonConstraint::ToolFormat> format = {})
+      std::optional<sampling::JsonConstraint::ToolFormat> format = {},
+      bool inkling = false)
       : emit_piece_(std::move(emit_piece)),
         raw_content_(structured || tool_only),
         tool_only_(tool_only),
         recognize_tools_(recognize_tools),
         markers_(markers),
+        inkling_(inkling),
         closers_(closers),
         tools_(tools),
         muse_channels_(muse_channels),
@@ -2931,7 +3154,11 @@ public:
         extract_reasoning_(
             initial_output_state ==
             TextGenerationBackend::InitialOutputState::kReasoning) {
-    if (muse_channels_) {
+    if (inkling_) {
+      // The block tags decide the channel; the prompt's output state is
+      // irrelevant, exactly as for the Muse channels.
+      state_ = State::kInklingHeader;
+    } else if (muse_channels_) {
       state_ = State::kMuseHeader;
     } else if (initial_output_state ==
                TextGenerationBackend::InitialOutputState::kReasoning) {
@@ -2956,6 +3183,9 @@ public:
     pending_.NotePiece(piece.size(), std::move(meta));
     if (muse_channels_) {
       return PushMuse(final);
+    }
+    if (inkling_) {
+      return PushInkling(final);
     }
     if (reasoning_start_) {
       // A prompt-opened reasoning phase may still emit its opening tag.
@@ -3110,6 +3340,15 @@ public:
 
   bool Finish(bool hide_tool_markup, std::string_view content = {},
               std::string_view reasoning = {}) {
+    if (inkling_) {
+      // PushInkling(true) classifies everything incrementally: channel
+      // bodies were already emitted, complete tool blocks dropped or
+      // fail-closed exactly as the final parse did. Nothing remains to
+      // flush; the final tool parse drives the call deltas, as for Muse.
+      pending_.clear();
+      inkling_block_start_ = std::string_view::npos;
+      return true;
+    }
     if (tool_mode_ && state_ == State::kThinking) {
       const auto tail = reasoning.substr(
           std::min(emitted_reasoning_bytes_, reasoning.size()));
@@ -3321,6 +3560,248 @@ private:
     }
   }
 
+  // Inkling 2 block stream (see ParseInklingGeneration): strip the framing,
+  // route thinking bodies to reasoning and text bodies to content, and hide
+  // tool blocks. Only END-closed blocks are consumed, so chunk boundaries
+  // inside tags or JSON never emit a partial block; the per-piece tool parse
+  // re-reads raw_ and the final parse stays authoritative. Every emission
+  // matches the buffered parse byte for byte: valid tool blocks are dropped,
+  // everything else fail-closes to content.
+  bool PushInkling(bool final) {
+    while (true) {
+      if (state_ == State::kInklingHeader) {
+        const std::string_view view = std::string_view(pending_);
+        const std::size_t header = view.find(kInklingHeader);
+        if (header == std::string_view::npos) {
+          if (!final) {
+            // Prose is content, but a tail that could still grow into a
+            // special tag is held back, so a split tag is never leaked
+            // before the next piece disambiguates it.
+            const std::size_t held = InklingPartialTagHeld(view);
+            const std::size_t ready = view.size() - held;
+            pending_.NoteEmitted(ready);
+            if (ready > 0 && !Emit(view.substr(0, ready), false)) {
+              return false;
+            }
+            pending_.erase(0, ready);
+            return true;
+          }
+          // No header at the end of the turn: prose is content, as in the
+          // buffered parse; a '<'-led scrap is truncated framing, and a
+          // trailing partial tag is cut-off framing either way.
+          const std::string_view stripped = StripInklingPartialTag(view);
+          if (!stripped.empty() && stripped.front() != '<' &&
+              !Emit(stripped, false)) {
+            return false;
+          }
+          pending_.clear();
+          return true;
+        }
+        pending_.NoteEmitted(header);
+        if (header > 0 && !Emit(view.substr(0, header), false)) {
+          return false;
+        }
+        inkling_block_start_ = raw_.size() - view.size() + header;
+        pending_.erase(0, header + kInklingHeader.size());
+        state_ = State::kInklingBody;
+        continue;
+      }
+      if (state_ == State::kInklingBody) {
+        const std::string_view view = std::string_view(pending_);
+        if (view.starts_with(kInklingThinking)) {
+          pending_.erase(0, kInklingThinking.size());
+          state_ =
+              inkling_tool_seen_ ? State::kInklingDrop : State::kInklingThink;
+          continue;
+        }
+        if (view.starts_with(kInklingText)) {
+          pending_.erase(0, kInklingText.size());
+          state_ =
+              inkling_tool_seen_ ? State::kInklingDrop : State::kInklingText;
+          continue;
+        }
+        const std::size_t invoke = view.find(kInklingInvoke);
+        const std::size_t end = view.find(kInklingEnd);
+        const bool tool_block = recognize_tools_ &&
+                                invoke != std::string_view::npos &&
+                                (end == std::string_view::npos || invoke < end);
+        if (!tool_block) {
+          // Unknown block kind (or no tools offered): the raw block is
+          // content once it closes; the consumed header is re-emitted
+          // verbatim. A tool name still arriving cannot be told apart from
+          // a partial tag, so an open block is always held, never guessed.
+          if (end == std::string_view::npos) {
+            if (!final) {
+              return true;
+            }
+            const std::size_t next = view.find(kInklingHeader);
+            std::string raw_block = std::string(kInklingHeader) +
+                                    std::string(next == std::string_view::npos
+                                                    ? view
+                                                    : view.substr(0, next));
+            // Length-cut: a trailing partial tag is cut-off framing, as in
+            // the buffered parse.
+            raw_block.erase(raw_block.size() -
+                            InklingPartialTagHeld(raw_block));
+            if (!Emit(raw_block, false)) {
+              return false;
+            }
+            if (next == std::string_view::npos) {
+              pending_.clear();
+              state_ = State::kInklingHeader;
+              return true;
+            }
+            // The first block ends where the next header starts, exactly as
+            // in the buffered parse; consume that header and classify on.
+            pending_.NoteEmitted(next);
+            pending_.erase(0, next + kInklingHeader.size());
+            continue;
+          }
+          const std::string raw_block = std::string(kInklingHeader) +
+                                        std::string(view.substr(0, end)) +
+                                        std::string(kInklingEnd);
+          pending_.NoteEmitted(end);
+          if (!Emit(raw_block, false)) {
+            return false;
+          }
+          pending_.erase(0, end + kInklingEnd.size());
+          state_ = State::kInklingHeader;
+          continue;
+        }
+        pending_.erase(0, invoke + kInklingInvoke.size());
+        state_ = State::kInklingTool;
+        continue;
+      }
+      if (state_ == State::kInklingThink || state_ == State::kInklingText) {
+        const bool reasoning = state_ == State::kInklingThink;
+        const std::string_view view = std::string_view(pending_);
+        const std::size_t end = view.find(kInklingEnd);
+        if (end != std::string_view::npos) {
+          pending_.NoteEmitted(end);
+          if (end > 0 && !Emit(view.substr(0, end), reasoning)) {
+            return false;
+          }
+          pending_.erase(0, end + kInklingEnd.size());
+          state_ = State::kInklingHeader;
+          continue;
+        }
+        if (final) {
+          // Length-cut inside a thinking/text block: the prose stands, but
+          // a trailing partial tag is cut-off framing, as in the buffered
+          // parse.
+          const std::string_view stripped = StripInklingPartialTag(view);
+          pending_.NoteEmitted(stripped.size());
+          if (!stripped.empty() && !Emit(stripped, reasoning)) {
+            return false;
+          }
+          pending_.clear();
+          state_ = State::kInklingHeader;
+          return true;
+        }
+        // A tail that could still grow into a special tag is held back, so
+        // a split tag is never emitted before the next piece (or the final
+        // flush, which drops it) disambiguates it.
+        const std::size_t held = InklingPartialTagHeld(view);
+        const std::size_t ready = view.size() - held;
+        pending_.NoteEmitted(ready);
+        if (ready > 0 && !Emit(view.substr(0, ready), reasoning)) {
+          return false;
+        }
+        pending_.erase(0, ready);
+        return true;
+      }
+      if (state_ == State::kInklingDrop) {
+        // Past the first tool block a thinking/text block ends the turn:
+        // consume through its END and emit nothing.
+        const std::string_view view = std::string_view(pending_);
+        const std::size_t end = view.find(kInklingEnd);
+        if (end != std::string_view::npos) {
+          pending_.erase(0, end + kInklingEnd.size());
+          state_ = State::kInklingHeader;
+          continue;
+        }
+        if (final) {
+          pending_.clear();
+          state_ = State::kInklingHeader;
+          return true;
+        }
+        const std::size_t held = HeldLiteralPrefix(view, kInklingEnd);
+        if (pending_.size() > held) {
+          pending_.erase(0, pending_.size() - held);
+        }
+        return true;
+      }
+      // State::kInklingTool: wait for the block END. Validating only at END
+      // is exact: the JSON is complete exactly when END has arrived, so an
+      // incomplete payload can never be mistaken for a malformed one.
+      const std::size_t pending_off = raw_.size() - pending_.size();
+      const std::string_view view = std::string_view(pending_);
+      const std::size_t end = view.find(kInklingEnd);
+      if (end == std::string_view::npos && !final) {
+        return true;
+      }
+      std::size_t body_end =
+          end == std::string_view::npos ? raw_.size() : pending_off + end;
+      bool advance_to_header = false;
+      if (end == std::string_view::npos) {
+        // Length-cut: a later header starts a new block, exactly as in the
+        // buffered parse.
+        const std::string after_header_tail =
+            raw_.substr(inkling_block_start_ + kInklingHeader.size());
+        if (const std::size_t next = after_header_tail.find(kInklingHeader);
+            next != std::string_view::npos) {
+          body_end = inkling_block_start_ + kInklingHeader.size() + next;
+          advance_to_header = true;
+        }
+      }
+      // A copy, not a view: raw_.substr on the std::string member returns a
+      // temporary, and the validator reads it after this full-expression.
+      std::string after_header = raw_.substr(
+          inkling_block_start_ + kInklingHeader.size(),
+          body_end - (inkling_block_start_ + kInklingHeader.size()));
+      if (end == std::string_view::npos) {
+        // Length-cut: a trailing partial tag is cut-off framing, dropped
+        // before validation exactly as in the buffered parse.
+        after_header.erase(after_header.size() -
+                           InklingPartialTagHeld(after_header));
+      }
+      std::string call_name;
+      std::vector<tokenization::ChatMessage::ToolArgument> arguments;
+      const bool valid =
+          ParseInklingToolBlock(after_header, &call_name, &arguments);
+      if (!valid) {
+        if (end == std::string_view::npos && !advance_to_header) {
+          // Length-cut at the end of the generation: the payload is
+          // incomplete so no call is emitted, and the framing is tool-call
+          // text, never client prose, so nothing lands in content either
+          // (the buffered parse drops it too).
+        } else {
+          // Fail-closed to content, byte-exact with the buffered parse.
+          pending_.NoteEmitted(body_end - pending_off);
+          if (!Emit(raw_.substr(inkling_block_start_,
+                                body_end - inkling_block_start_),
+                    false)) {
+            return false;
+          }
+        }
+      }
+      if (valid) {
+        inkling_tool_seen_ = true;
+      }
+      pending_.erase(
+          0, body_end - pending_off +
+                 (end == std::string_view::npos ? 0 : kInklingEnd.size()));
+      inkling_block_start_ = std::string_view::npos;
+      state_ = State::kInklingHeader;
+      if (advance_to_header) {
+        continue;
+      }
+      if (end == std::string_view::npos) {
+        return true;
+      }
+    }
+  }
+
   enum class State : std::uint8_t {
     kInitial,
     kThinking,
@@ -3330,6 +3811,12 @@ private:
     kMuseContent,
     kMuseTool,
     kMuseDone,
+    kInklingHeader,
+    kInklingBody,
+    kInklingThink,
+    kInklingText,
+    kInklingTool,
+    kInklingDrop,
   };
 
   EmitCallback emit_piece_;
@@ -3349,6 +3836,13 @@ private:
   ToolCloserSet closers_;
   std::span<const tokenization::ChatTool> tools_;
   bool muse_channels_{false};
+  bool inkling_{false};
+  // Offset of the current tool block's header in raw_, for exact re-emission
+  // when the final parse fail-closes it to content. npos outside a tool block.
+  std::size_t inkling_block_start_{std::string_view::npos};
+  // A thinking/text block after the first accepted tool block ends the turn:
+  // later channel blocks are dropped, exactly as the buffered parse does.
+  bool inkling_tool_seen_{false};
   std::optional<sampling::JsonConstraint::ToolFormat> format_;
   bool extract_reasoning_{false};
   std::size_t emitted_content_bytes_{0};
@@ -3434,8 +3928,14 @@ ParsedGeneration StreamingGeneration(
     TextGenerationBackend::InitialOutputState initial, ToolMarkerSet markers,
     ToolCloserSet closers, QuoteTracker& quotes, bool enforce_required,
     bool partial = false, bool muse_channels = false,
-    bool lfm2_pythonic = false,
+    bool lfm2_pythonic = false, bool inkling = false,
     std::optional<sampling::JsonConstraint::ToolFormat> format = {}) {
+  // Inkling 2 parses complete blocks only, whatever the marker set is; the
+  // clamp below is for the marker-driven stock path.
+  if (inkling) {
+    return ParseInklingGeneration(filter.raw(), chat.tools, chat.tool_choice,
+                                  enforce_required, partial);
+  }
   // Native grammars establish argument framing before the value completes.
   // Recovery from unconstrained/JSON fallback text still requires a full call.
   partial = partial && markers.size() <= 2;
@@ -3733,6 +4233,7 @@ HttpResponse NonStreamingResponse(
   core::Utf8Decoder decoder;
   const auto decoded = NormalizeToolTags(decoder.Push(result.text, true));
   const bool muse = backend.muse_channel_parse();
+  const bool inkling = backend.inkling_block_parse();
   QuoteTracker quotes;
   const ParsedGeneration generated =
       request.chat.response_format || request.chat.constrained_tools
@@ -3747,7 +4248,8 @@ HttpResponse NonStreamingResponse(
                             request.chat.tool_choice,
                             result.finish_reason ==
                                 TextGenerationBackend::FinishReason::kStop,
-                            markers, closers, quotes, false, muse, lfm2);
+                            markers, closers, quotes, false, muse, lfm2,
+                            inkling);
 
   json::Value response = json::Value::object();
   response["id"] = RandomId("chatcmpl-");
@@ -3834,7 +4336,8 @@ HttpResponse StreamingResponse(
       .streaming_body =
           [request, generation = std::move(generation), id, created, model,
            initial_output_state, muse = backend.muse_channel_parse(),
-           lfm2 = backend.lfm2_pythonic_tools(), markers, closers, format,
+           lfm2 = backend.lfm2_pythonic_tools(),
+           inkling = backend.inkling_block_parse(), markers, closers, format,
            stream_log](const HttpResponse::BodyWriter& writer) {
             bool connected = true;
             bool started = false;
@@ -3882,7 +4385,7 @@ HttpResponse StreamingResponse(
                 request.chat.constrained_tools && !request.chat.response_format,
                 !request.chat.tools.empty() &&
                     request.chat.tool_choice != ChatRequest::ToolChoice::kNone,
-                markers, closers, request.chat.tools, muse, format);
+                markers, closers, request.chat.tools, muse, format, inkling);
             StreamingToolCalls tools([&](const ToolDelta& call) {
               // Completion without additional arguments needs no Chat delta.
               if (call.id.empty() && call.arguments.empty())
@@ -3937,7 +4440,7 @@ HttpResponse StreamingResponse(
                                             filter, request.chat,
                                             initial_output_state, markers,
                                             closers, quotes, false, true, false,
-                                            lfm2, format)
+                                            lfm2, inkling, format)
                                             .tool_calls);
                   },
                   on_progress, begin);
@@ -3956,7 +4459,7 @@ HttpResponse StreamingResponse(
                   TextGenerationBackend::FinishReason::kStop;
               const auto generated = StreamingGeneration(
                   filter, request.chat, initial_output_state, markers, closers,
-                  quotes, !interrupted, false, muse, lfm2, format);
+                  quotes, !interrupted, false, muse, lfm2, inkling, format);
               if (!tools.Finish(generated.tool_calls, interrupted))
                 return;
               if (!filter.Finish(generated.hide_tool_markup, generated.text,
@@ -4651,6 +5154,10 @@ HttpResponse CreateCompatibilityResponse(
   if (backend.unconstrained_native_tools())
     chat_local.constrained_tools =
         false;  // Ling3: no grammar; ParseGeneration's GLM-style branch parses
+  if (backend.inkling_block_parse())
+    chat_local.constrained_tools =
+        false;  // Inkling 2: no grammar for the block stream; the inkling
+                // path parses the calls after generation
                 // the calls
   const auto initial = backend.initial_output_state(chat_local);
   auto generation = backend.start_chat(chat_local, max_tokens, sampling,
@@ -4675,6 +5182,7 @@ HttpResponse CreateCompatibilityResponse(
                     structured = chat_local.response_format != nullptr,
                     muse = backend.muse_channel_parse(),
                     lfm2 = backend.lfm2_pythonic_tools(),
+                    inkling = backend.inkling_block_parse(),
                     model = backend.model_id(), format, stream_log,
                     timing](const HttpResponse::BodyWriter& writer) {
     Output output(model, writer, chat_local);
@@ -4702,7 +5210,7 @@ HttpResponse CreateCompatibilityResponse(
         structured, chat_local.constrained_tools && !chat_local.response_format,
         !chat_local.tools.empty() &&
             chat_local.tool_choice != ChatRequest::ToolChoice::kNone,
-        markers, closers, chat_local.tools, muse, format);
+        markers, closers, chat_local.tools, muse, format, inkling);
     StreamingToolCalls tools([&](const ToolDelta& call) {
       if (output.Tool(call))
         return true;
@@ -4718,20 +5226,20 @@ HttpResponse CreateCompatibilityResponse(
             };
       }
       const auto result =
-          writer
-              ? generation->Wait(
-                    [&](std::string_view piece) {
-                      if (!begin() || !filter.Push(piece))
-                        return false;
-                      return !filter.in_tools() || markers.size() > 2 ||
-                             tools.Update(StreamingGeneration(
-                                              filter, chat_local, initial,
-                                              markers, closers, quotes, false,
-                                              true, false, lfm2, format)
-                                              .tool_calls);
-                    },
-                    on_progress, begin)
-              : generation->Wait();
+          writer ? generation->Wait(
+                       [&](std::string_view piece) {
+                         if (!begin() || !filter.Push(piece))
+                           return false;
+                         return !filter.in_tools() || markers.size() > 2 ||
+                                tools.Update(StreamingGeneration(
+                                                 filter, chat_local, initial,
+                                                 markers, closers, quotes,
+                                                 false, true, false, lfm2,
+                                                 inkling, format)
+                                                 .tool_calls);
+                       },
+                       on_progress, begin)
+                 : generation->Wait();
       stream_log->details = GenerationLogDetails(result);
       RecordServerMetrics(result);
       if (!writer) {
@@ -4754,9 +5262,9 @@ HttpResponse CreateCompatibilityResponse(
       }
       const bool interrupted =
           result.finish_reason != TextGenerationBackend::FinishReason::kStop;
-      const auto generated =
-          StreamingGeneration(filter, chat_local, initial, markers, closers,
-                              quotes, !interrupted, false, muse, lfm2, format);
+      const auto generated = StreamingGeneration(
+          filter, chat_local, initial, markers, closers, quotes, !interrupted,
+          false, muse, lfm2, inkling, format);
       if (!tools.Finish(generated.tool_calls, interrupted)) {
         generation->Cancel();
         return json::Value();
@@ -4878,6 +5386,10 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
     parsed.chat.constrained_tools =
         false;  // Ling3: no grammar; ParseGeneration's GLM-style branch parses
                 // the calls
+  if (backend.inkling_block_parse())
+    parsed.chat.constrained_tools =
+        false;  // Inkling 2: no grammar for the block stream; the inkling
+                // path parses the calls after generation
   try {
     const auto initial_output_state = backend.initial_output_state(parsed.chat);
     auto generation =

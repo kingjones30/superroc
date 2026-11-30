@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/sampling.hpp"
 #include "src/core/speculative/draft_backend.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
 
@@ -70,9 +71,11 @@ public:
 
   void RestoreState() override {}
 
-  void SetPromptHiddenCapture(
-      bool enabled, std::span<const std::uint32_t> target_layer_ids) override {
+  void SetPromptHiddenCapture(bool enabled,
+                              std::span<const std::uint32_t> target_layer_ids,
+                              std::uint32_t first_row) override {
     (void)target_layer_ids;
+    (void)first_row;
     capture_enabled_ = enabled;
     capture_states_.push_back(enabled);
   }
@@ -123,8 +126,10 @@ struct ReceivedContext {
 /// appended prompt context.
 class WindowedRecordingBackend final : public IDraftBackend {
 public:
-  explicit WindowedRecordingBackend(std::uint32_t history_capacity)
-      : history_capacity_(history_capacity) {}
+  explicit WindowedRecordingBackend(std::uint32_t history_capacity,
+                                    bool supports_sampled = false)
+      : history_capacity_(history_capacity),
+        supports_sampled_(supports_sampled) {}
 
   std::string_view Name() const noexcept override {
     return "WindowedRecordingBackend";
@@ -140,6 +145,12 @@ public:
   }
 
   bool RequiresTargetHiddenStates() const noexcept override { return true; }
+
+  bool SupportsSampledProposals() const noexcept override {
+    return supports_sampled_;
+  }
+
+  void Reset() noexcept override { ++reset_calls_; }
 
   std::uint32_t TargetHistoryCapacity() const noexcept override {
     return history_capacity_;
@@ -164,6 +175,8 @@ public:
     return appended_;
   }
 
+  std::size_t ResetCalls() const noexcept { return reset_calls_; }
+
 private:
   static ReceivedContext Record(const DraftTargetContext& context,
                                 std::uint32_t position) {
@@ -177,6 +190,8 @@ private:
   }
 
   std::uint32_t history_capacity_{0};
+  bool supports_sampled_{false};
+  std::size_t reset_calls_{0};
   std::vector<ReceivedContext> primed_;
   std::vector<ReceivedContext> appended_;
 };
@@ -325,6 +340,93 @@ void TestExtendPromptSkipsPerChunkBoundary() {
          "a chunk with live rows still captures features");
 }
 
+superroc::sampling::SamplingConfig SampledConfig() {
+  superroc::sampling::SamplingConfig config;
+  config.temperature = 1.0F;
+  config.seed = 1;
+  return config;
+}
+
+superroc::sampling::SamplingConfig GreedyConfig() {
+  return superroc::sampling::SamplingConfig{};
+}
+
+void TestSampledRequestSkipsDrafterPrime() {
+  PromptCaptureTarget target;
+  auto backend = std::make_unique<WindowedRecordingBackend>(0U);
+  auto* backend_view = backend.get();
+  SpeculativeVerifier verifier(target, std::move(backend));
+
+  verifier.SetRequestSampling(SampledConfig());
+  Expect(!verifier.PrefillDraftUpkeepAllowed(),
+         "a sampled request on a greedy-only drafter can receive no drafts");
+
+  const auto prompt = MakeTokens(20U, 1U);
+  (void)verifier.Prime(prompt, true, 20U);
+  Expect(backend_view->Primed().empty(),
+         "a sampled request primes no drafter over its prompt");
+  Expect(backend_view->ResetCalls() >= 1,
+         "the drafter context is marked not primed for the next greedy one");
+  Expect(!target.CaptureEnabled(),
+         "a sampled request skips the target's prompt hidden capture");
+}
+
+void TestSampledRequestSkipsDrafterAppend() {
+  PromptCaptureTarget target;
+  auto backend = std::make_unique<WindowedRecordingBackend>(0U);
+  auto* backend_view = backend.get();
+  SpeculativeVerifier verifier(target, std::move(backend));
+
+  verifier.SetRequestSampling(SampledConfig());
+  const auto first = MakeTokens(20U, 1U);
+  (void)verifier.Prime(first, false, 40U);
+  const auto second = MakeTokens(20U, 21U);
+  (void)verifier.ExtendPrompt(second, 20U, false, 40U);
+  Expect(backend_view->Primed().empty() && backend_view->Appended().empty(),
+         "a sampled request appends nothing to the drafter at prefill");
+}
+
+void TestGreedyRequestPrimesAfterSampled() {
+  PromptCaptureTarget target;
+  auto backend = std::make_unique<WindowedRecordingBackend>(0U);
+  auto* backend_view = backend.get();
+  SpeculativeVerifier verifier(target, std::move(backend));
+
+  verifier.SetRequestSampling(SampledConfig());
+  const auto prompt = MakeTokens(20U, 1U);
+  (void)verifier.Prime(prompt, false, 20U);
+  Expect(backend_view->Primed().empty(),
+         "the sampled request left the drafter cold");
+  const auto cold_resets = backend_view->ResetCalls();
+
+  verifier.SetRequestSampling(GreedyConfig());
+  Expect(verifier.PrefillDraftUpkeepAllowed(),
+         "a greedy request may receive drafts again");
+  (void)verifier.Prime(prompt, false, 20U);
+  Expect(backend_view->Primed().size() == 1,
+         "the next greedy request primes from scratch");
+  Expect(backend_view->ResetCalls() > cold_resets,
+         "the greedy prime resets the cold drafter first");
+  Expect(target.CaptureStates().back(),
+         "the greedy request captures prompt hidden states again");
+}
+
+void TestSampledCapableDrafterStillPrimes() {
+  PromptCaptureTarget target;
+  auto backend =
+      std::make_unique<WindowedRecordingBackend>(0U, /*supports_sampled=*/true);
+  auto* backend_view = backend.get();
+  SpeculativeVerifier verifier(target, std::move(backend));
+
+  verifier.SetRequestSampling(SampledConfig());
+  Expect(verifier.PrefillDraftUpkeepAllowed(),
+         "a drafter with lossless sampled proposals keeps priming");
+  const auto prompt = MakeTokens(20U, 1U);
+  (void)verifier.Prime(prompt, false, 20U);
+  Expect(backend_view->Primed().size() == 1,
+         "the sampled-capable drafter still receives the prompt");
+}
+
 }  // namespace
 
 int main() {
@@ -335,6 +437,10 @@ int main() {
   TestUnboundedWindowSkipsNothing();
   TestShortPromptSkipsNothing();
   TestExtendPromptSkipsPerChunkBoundary();
+  TestSampledRequestSkipsDrafterPrime();
+  TestSampledRequestSkipsDrafterAppend();
+  TestGreedyRequestPrimesAfterSampled();
+  TestSampledCapableDrafterStillPrimes();
   std::cout << "All speculative prompt-skip tests passed.\n";
   return 0;
 }

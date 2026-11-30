@@ -130,6 +130,17 @@ int superroc_fp4_wmma_gemm_grp64_dev(
     const int* hdr_dev, int max_tiles, const void* q8_x, float* y,
     const float* y_scale, int k, int n, const int* grp_zb);
 
+/// 16-token grouped GEMM indexed by a dense grp_zb prefix (bn = 16) instead
+/// of by grp_zp. Same kernel body as superroc_fp4_wmma_gemm_grp_bk_dev(..., 4):
+/// template <64, 16, 4, 4, 1, 64>. grp_zp stays the activation-tile base.
+/// Used when a subset of groups is launched on its own list, so grp_zp is no
+/// longer a dense grid prefix. Bit-identical per group to the grp_zp search.
+int superroc_fp4_wmma_gemm_grp16_zb_dev(
+    int qtype, const void* W, size_t expert_stride, const int* grp_expert,
+    const int* grp_off, const int* grp_cnt, const int* grp_zp,
+    const int* hdr_dev, int max_tiles, const void* q8_x, float* y,
+    const float* y_scale, int k, int n, const int* grp_zb);
+
 int superroc_fp4_wmma_gemm_dense(int qtype, const void* W, const void* q8_x,
                                  float* y, int k, int n, int m);
 

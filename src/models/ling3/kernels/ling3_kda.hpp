@@ -116,6 +116,12 @@ struct KdaScalars {
   float rms_eps = 1e-6f;  // bailingmoe3.attention.layer_norm_rms_epsilon
   float l2_eps = 1e-6f;   // same key in the fork (ggml_l2_norm / l2_norm_f32)
   float qk_scale = 0.0f;  // 0 => 1/sqrt(head_dim), the delta-net scale
+  // Raon-1 mini's gate sign: the bailingmoe3 gate multiplies (f + dt_bias) *
+  // a_exp BEFORE the sigmoid; Raon-1 mini's ssm_a already carries -exp(A_log)
+  // and its reference engine writes sigmoid(-((f + dt_bias) * ssm_a)). 1
+  // selects that sign, 0 is the bailingmoe3 expression unchanged -- every
+  // Ling-3.0 call site keeps the default and its arithmetic is bit-identical.
+  int gate_negate = 0;
 };
 
 // ---------------------------------------------------------------------------

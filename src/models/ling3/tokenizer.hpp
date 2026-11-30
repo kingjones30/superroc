@@ -27,6 +27,12 @@ namespace superroc::models::ling3 {
 /// served by the fork's ASCII fallback (`A-Za-z` and `0-9`). This
 /// implementation uses the same substitution so token ids agree; on non-ASCII
 /// input a full-Unicode engine would diverge from the fork, and so would this.
+///
+/// `tokenizer.ggml.normalizer.nfc` (absent in the 3.0 files, `true` in the
+/// 3.2 file) turns on NFC normalization of the input text before
+/// pre-tokenization, as the HF tokenizer's `NFC` normalizer does: applied to
+/// each run between special tokens, so a special marker's own bytes are never
+/// rewritten. Absent or false leaves Encode exactly as it was.
 class LingTokenizer {
 public:
   /// GGUF `tokenizer.ggml.token_type` values (include/llama.h).
@@ -64,6 +70,13 @@ public:
   /// against the input, so client text overlapping one of them is encoded
   /// with special parsing off and cannot become a control token.
   [[nodiscard]] std::vector<std::string> SpecialSpellings() const;
+
+  /// Whether this file asks for NFC normalization
+  /// (tokenizer.ggml.normalizer.nfc).
+  [[nodiscard]] bool nfc() const noexcept { return nfc_; }
+  /// Unicode NFC through ICU; the identity on pure ASCII, and the input
+  /// unchanged if ICU refuses. Public so a test can probe the fixed points.
+  [[nodiscard]] static std::string NfcNormalize(std::string_view text);
 
   [[nodiscard]] std::int32_t Bos() const noexcept { return bos_; }
   [[nodiscard]] std::int32_t Eos() const noexcept { return eos_; }
@@ -123,6 +136,7 @@ private:
   std::int32_t bos_{0};
   std::int32_t eos_{-1};
   std::int32_t pad_{-1};
+  bool nfc_{false};
 };
 
 }  // namespace superroc::models::ling3

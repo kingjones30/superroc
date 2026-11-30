@@ -140,7 +140,8 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_moe_group.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_route.hip  # KAT:
     ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_ffn.hip  # KAT:
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_prefill.hip)  # KAT:
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_prefill.hip  # KAT:
+    ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_moe_prefill_situ.hip)  # INKFP4:
   set_source_files_properties(
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemv_q8.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemm.hip
@@ -148,8 +149,15 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_route.hip  # KAT:
     ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_ffn.hip  # KAT:
     ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_prefill.hip  # KAT:
+    ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_moe_prefill_situ.hip  # INKFP4:
     TARGET_DIRECTORY superroc_core
     PROPERTIES LANGUAGE HIP)
+  # MOEX: qwen_moe_prefill.hip's routed F16 expert launcher calls the F16
+  # matrix kernels, which live in the Flash-Next static library.
+  target_link_libraries(superroc_core PRIVATE superroc_qwen38_flash_next)
+  # qwen_moe_prefill.hip's routed F16 expert launcher calls the F16
+  # matrix kernels, which live in the Flash-Next static library.
+  target_link_libraries(superroc_core PRIVATE superroc_qwen38_flash_next)
   set_source_files_properties(
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_wmma.hip
     TARGET_DIRECTORY superroc_core

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "src/core/quant/ggml_dequant.hpp"
@@ -268,8 +269,27 @@ void DequantizeRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
     case GgmlType::kQ6_K:
       quant::DequantizeQ6_K(src, out, k);
       break;
-    default:
+    case GgmlType::kQ4_0:
+      quant::DequantizeQ4_0(src, out, k);
       break;
+    case GgmlType::kQ4_1:
+      quant::DequantizeQ4_1(src, out, k);
+      break;
+    case GgmlType::kQ5_0:
+      quant::DequantizeQ5_0(src, out, k);
+      break;
+    default:
+      // Fail CLOSED. The 3.2 artifact binds types this oracle did not know
+      // (Q4_0 / Q4_1 / Q5_0), and an unhandled one used to leave the row
+      // untouched -- silently stale floats that read as a model bug. The
+      // bind gate only lets IsSupportedType through, so reaching this is a
+      // programming error in this file, and it is reported as one.
+      std::fprintf(stderr,
+                   "ling3 cpu: DequantizeRow has no decoder for type %d "
+                   "(%s); refusing\n",
+                   static_cast<int>(t.type),
+                   std::string(core::ToString(t.type)).c_str());
+      std::abort();
   }
 }
 
@@ -350,8 +370,22 @@ float DotRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
       return quant::DotProductQ5_K(src, x, k);
     case GgmlType::kQ6_K:
       return quant::DotProductQ6_K(src, x, k);
+    case GgmlType::kQ4_0:
+      return quant::DotProductQ4_0(src, x, k);
+    case GgmlType::kQ4_1:
+      return quant::DotProductQ4_1(src, x, k);
+    case GgmlType::kQ5_0:
+      return quant::DotProductQ5_0(src, x, k);
     default:
-      return 0.0F;
+      // Fail CLOSED, like DequantizeRow: this used to return 0.0F, which is
+      // a well-formed number and would have poisoned every downstream tensor
+      // without a trace.
+      std::fprintf(stderr,
+                   "ling3 cpu: DotRow has no decoder for type %d (%s); "
+                   "refusing\n",
+                   static_cast<int>(t.type),
+                   std::string(core::ToString(t.type)).c_str());
+      std::abort();
   }
 }
 

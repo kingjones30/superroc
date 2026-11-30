@@ -78,7 +78,7 @@ void DevZero(void* p, std::size_t bytes) {
     p = static_cast<std::uint8_t*>(p) + chunk;
     // No "src += chunk" -- the source is the same 4 MiB zero
     // block every time. Advancing it walked off the end of kZeros as soon as a
-    // buffer was larger than 4 MiB (H1's F7 made DevZero clear real sizes):
+    // buffer was larger than 4 MiB (DevZero clears the real size):
     // SIGSEGV in hipMemcpy at load.
     left -= chunk;
   }
@@ -251,13 +251,19 @@ struct Layer {
   const void* host_up_exps{nullptr};
   const void* host_down_exps{nullptr};
   std::size_t rb_k{0}, rb_ff{0};  // expert row bytes at k and at n_ff
+  // The routed experts' own storage types. gate/up share ex_type; down may
+  // differ (Ling-3.2-air: Q4_0 gate/up, Q4_1 down in blocks 2-6). Taken from
+  // the routed tensors, never from the shared expert's: in 3.2 the shared
+  // expert is Q8_0 / Q5_0 while the routed stacks are Q4_0.
   int ex_type{0};
+  int ex_down_type{0};
   float clamp_exp{0.0F}, clamp_shexp{0.0F};
 };
 
 struct Device {
   const void* token_embd{nullptr};
-  int token_embd_type{0};  // ggml type of token_embd (Q6_K text, Q5_K VL)
+  int token_embd_type{
+      0};  // ggml type of token_embd (Q6_K text, Q5_K VL, Q4_0 3.2)
   const void* output{nullptr};
   int output_type{0}, output_rows{0}, output_cols{0};
   const float* output_norm{nullptr};
@@ -274,6 +280,7 @@ struct Device {
     const void* up{nullptr};
     const void* down{nullptr};
     int type{0};
+    int down_type{0};          // may differ from type (3.2 blocks 2-6: Q4_1)
     std::size_t rows{0};       // expert_ff, gate/up
     std::size_t cols{0};       // hidden
     std::size_t down_rows{0};  // hidden
@@ -587,15 +594,22 @@ bool Init(const ModelWeights& weights, const core::GgufReader& reader,
           !up(l.moe.down_shexp, &d.ffn_down)) {
         return fail("MoE upload at layer " + std::to_string(i));
       }
-      d.ex_type = d.ffn_gate.type;
+      // The routed stacks' own types, not the shared expert's (3.2 mixes them).
+      d.ex_type = static_cast<int>(l.moe.gate_exps.type);
+      d.ex_down_type = static_cast<int>(l.moe.down_exps.type);
       d.rb_k = ling3_row_bytes(d.ex_type, g.hidden);
-      d.rb_ff = ling3_row_bytes(d.ex_type, g.expert_ff);
+      d.rb_ff = ling3_row_bytes(d.ex_down_type, g.expert_ff);
+      if (d.rb_k == 0 || d.rb_ff == 0) {
+        return fail("routed expert type at layer " + std::to_string(i) +
+                    " is not a ling3 kernel type");
+      }
       d.host_gate_exps = l.moe.gate_exps.data;
       d.host_up_exps = l.moe.up_exps.data;
       d.host_down_exps = l.moe.down_exps.data;
       if (!placement.stream) {
         Device::ResidentExperts re;
         re.type = d.ex_type;
+        re.down_type = d.ex_down_type;
         re.rows = static_cast<std::size_t>(l.moe.gate_exps.rows);
         re.cols = static_cast<std::size_t>(l.moe.gate_exps.cols);
         re.down_rows = static_cast<std::size_t>(l.moe.down_exps.rows);
@@ -622,12 +636,13 @@ bool Init(const ModelWeights& weights, const core::GgufReader& reader,
   // Per-expert staging: the routed experts cannot be resident (512 of them is
   // ~64 GiB), so the 8 selected per token are copied in one at a time.
   {
+    // The widest row of any MoE layer: 3.2's routed down is Q4_1 in blocks 2-6
+    // and Q4_0 elsewhere, so one layer's stride does not size every layer's.
     std::size_t rb_k = 0, rb_ff = 0;
     for (const Layer& l : g_dev.layers) {
       if (!l.dense && l.ex_type != 0) {
-        rb_k = l.rb_k;
-        rb_ff = l.rb_ff;
-        break;
+        rb_k = std::max(rb_k, l.rb_k);
+        rb_ff = std::max(rb_ff, l.rb_ff);
       }
     }
     if (rb_k == 0) {
@@ -978,8 +993,8 @@ int MlaSplitkHeads() {
     // 2 = register-fused partial (one workgroup per slice, all heads,
     // fused score+latent, no LDS). Unit-gated like the others and the curve
     // winner (31.95/31.36/30.28 tok/s at 13.8K/27.7K/56K vs the LDS-tile
-    // kernel's 24.24/17.98/11.88), so it is the default. 1 = the P5
-    // LDS-tile kernel, 0 = the P4 per-head kernel.
+    // kernel's 24.24/17.98/11.88), so it is the default. 1 = the
+    // LDS-tile kernel, 0 = the per-head kernel.
     return e != nullptr ? std::atoi(e) : 2;
   }();
   return on;
@@ -1057,13 +1072,97 @@ bool BatchProfile() {
 /// LING3_PREFILL_W8A8=0 opts the MoE prefill back onto the phase-2 float
 /// tiled GEMM (still on the compacted grid). Default ON: the W8A8 path is
 /// the deliverable; the knob is the escape hatch, like LING3_PREFILL_BATCH.
-/// Types other than ROCmFP4 fall back regardless (checked at the call site).
+/// Types the WMMA kernel does not decode fall back regardless (W8A8Weight).
 bool PrefillW8A8() {
   static const bool on = [] {
     const char* e = std::getenv("LING3_PREFILL_W8A8");
     return e == nullptr || e[0] == '\0' || e[0] != '0';
   }();
   return on;
+}
+
+/// Weight types the W8A8 prefill decodes (kernels/ling3_wmma.hip, one
+/// 16-element loader per type), with the k that loader needs: a multiple of
+/// 32, of 256 for Q6_K. Q4_1 rides it too: its additive minimum is applied
+/// as m * the activation tile's per-16 Q8_1 sum. Anything else keeps the
+/// float GEMM.
+bool W8A8Weight(int type, int k) {
+  switch (type) {
+    case LING3_Q4_0_ROCMFP4:
+    case LING3_Q4_0_ROCMFP4_FAST:
+    case LING3_Q4_0:
+    case LING3_Q8_0:
+    case LING3_Q5_0:
+    case LING3_Q4_1:
+      return (k % 32) == 0;
+    case LING3_Q6_K:
+      return (k % 256) == 0;
+    default:
+      return false;
+  }
+}
+
+/// LING3_MOE_DUMP_GROUPS=<file>: append the device grouping of every MoE
+/// layer of every batched chunk -- the four arrays the grouped expert GEMM
+/// consumes (grp_e / grp_off / grp_cnt / grp_zp) -- to <file>, one record per
+/// (layer, chunk):
+///   GROUPS layer=<li> off=<pos0> n=<n> n_groups=<G> max_cnt=<mc> tiles=<T>
+///          k=<hidden> n=<expert_ff> type=<gate/up type> down_type=<down type>
+///   e=<G ids> / off=<G offsets> / cnt=<G counts> / zp=<G+1 tile prefix>
+/// so a microbench can replay a real routing (tools/ling3_moe_wmma_bench.cpp).
+/// Four blocking D2H copies per record: strictly opt-in, nothing when unset.
+const char* MoeDumpGroups() {
+  static const char* path = [] {
+    const char* e = std::getenv("LING3_MOE_DUMP_GROUPS");
+    return (e != nullptr && e[0] != '\0') ? e : nullptr;
+  }();
+  return path;
+}
+
+static void DumpMoeGroups(const char* path, std::size_t layer, int pos0, int n,
+                          const int* grp_e, const int* grp_off,
+                          const int* grp_cnt, const int* grp_zp, int n_groups,
+                          int max_cnt, int tiles, int k, int n_out, int type,
+                          int down_type) {
+  std::vector<int> e(static_cast<std::size_t>(n_groups));
+  std::vector<int> off(e.size());
+  std::vector<int> cnt(e.size());
+  std::vector<int> zp(static_cast<std::size_t>(n_groups) + 1);
+  // The grouping kernel launched on the default stream, like the GEMMs after
+  // it; the device sync is the same belt-and-braces GpuTrace uses.
+  if (hipDeviceSynchronize() != hipSuccess ||
+      hipMemcpy(e.data(), grp_e, e.size() * sizeof(int),
+                hipMemcpyDeviceToHost) != hipSuccess ||
+      hipMemcpy(off.data(), grp_off, off.size() * sizeof(int),
+                hipMemcpyDeviceToHost) != hipSuccess ||
+      hipMemcpy(cnt.data(), grp_cnt, cnt.size() * sizeof(int),
+                hipMemcpyDeviceToHost) != hipSuccess ||
+      hipMemcpy(zp.data(), grp_zp, zp.size() * sizeof(int),
+                hipMemcpyDeviceToHost) != hipSuccess) {
+    std::fprintf(stderr, "LING3_MOE_DUMP_GROUPS: copy failed at layer %zu\n",
+                 layer);
+    return;
+  }
+  std::FILE* f = std::fopen(path, "a");
+  if (f == nullptr) {
+    std::fprintf(stderr, "LING3_MOE_DUMP_GROUPS: cannot open %s\n", path);
+    return;
+  }
+  std::fprintf(f,
+               "GROUPS layer=%zu off=%d n=%d n_groups=%d max_cnt=%d tiles=%d "
+               "k=%d n=%d type=%d down_type=%d\n",
+               layer, pos0, n, n_groups, max_cnt, tiles, k, n_out, type,
+               down_type);
+  const std::vector<int>* rows[4] = {&e, &off, &cnt, &zp};
+  const char* names[4] = {"e", "off", "cnt", "zp"};
+  for (int r = 0; r < 4; ++r) {
+    std::fprintf(f, "%s=", names[r]);
+    for (std::size_t i = 0; i < rows[r]->size(); ++i) {
+      std::fprintf(f, "%s%d", i != 0 ? "," : "", (*rows[r])[i]);
+    }
+    std::fputc('\n', f);
+  }
+  std::fclose(f);
 }
 
 /// LING3_MLA_TILE=1 routes batched-prefill MLA attention through
@@ -1152,7 +1251,7 @@ enum BatchSection {
 /// score scratch: kMlaTokBatchCap * heads * max_ctx floats).
 constexpr int kMlaTokBatchCap = 64;
 
-/// Max tokens per routed-expert sub-group (host-side split, P2-A).
+/// Max tokens per routed-expert sub-group (host-side split).
 constexpr int kMoeGroupCap = 64;
 const char* const kSecNames[kSecMax] = {
     "embed",    "attn_norm", "kda_proj", "kda",    "mla_proj", "mla",  "attn_o",
@@ -1196,7 +1295,7 @@ struct BatchBufs {
   // n_ff_max
   float *eg{nullptr}, *eu{nullptr}, *eh{nullptr};
   float *sg{nullptr}, *su{nullptr}, *sh{nullptr};
-  // P2-C: slot-major routed partials [cap*8 x hidden] + token->slot map; the
+  // Slot-major routed partials [cap*8 x hidden] + token->slot map; the
   // down-projection plain-stores here and one gather-sum folds the 8 slots
   // per token (no atomicAdd, deterministic slot order).
   float* y2{nullptr};
@@ -1218,7 +1317,7 @@ struct BatchBufs {
   // gate/up input (B->t rows, slot order, k = hidden), q8_h the down input
   // (B->eh rows, k = expert_ff). Both sized for the worst-case tile count.
   void *q8_t{nullptr}, *q8_h{nullptr};
-  // P3 step 3: dense-path activation tiles. q8_hidden serves the attn
+  // Dense-path activation tiles. q8_hidden serves the attn
   // projections (B->normed) and, later in the same layer, the FFN gate/up
   // input (B->t) — the two uses never overlap. q8_odim serves the two
   // attention output projections (B->mlaout / B->kdaout, both inner dims),
@@ -1323,7 +1422,7 @@ BatchBufs* NewBatchBufs(std::uint32_t max_ctx) {
       af(&b->sg, NFF * CAP) && af(&b->su, NFF * CAP) && af(&b->sh, NFF * CAP) &&
       ai(&b->slot_tok, SLOTS) && ai(&b->ident, SLOTS) &&
       af(&b->slot_w, SLOTS) &&
-      // +split sub-groups for fat experts (P2-A), with headroom.
+      // +split sub-groups for fat experts, with headroom.
       ((b->grp_e_cap = E + SLOTS / 8 + 2), ai(&b->grp_e, b->grp_e_cap) &&
                                                ai(&b->grp_off, b->grp_e_cap) &&
                                                ai(&b->grp_cnt, b->grp_e_cap)) &&
@@ -1331,12 +1430,15 @@ BatchBufs* NewBatchBufs(std::uint32_t max_ctx) {
       // buffers take the worst-case group-local tile count (every group pads
       // to <1 tile beyond its slots: SLOTS/16 + one per group).
       ai(&b->grp_zp, E + SLOTS / 8 + 3) && ai(&b->slot_dest, SLOTS) &&
-      ab(&b->q8_t, kQ8Tiles * (H / 32) * 576) &&
-      ab(&b->q8_h, kQ8Tiles * (NFF / 32) * 576) &&
-      // P3 step 3 dense tiles: ceil(cap/16) identity tiles per k.
-      ab(&b->q8_hidden, ((CAP + 15) / 16) * (H / 32) * 576) &&
-      ab(&b->q8_odim, ((CAP + 15) / 16) * ((OD > I ? OD : I) / 32) * 576) &&
-      ab(&b->q8_ffn, ((CAP + 15) / 16) * (NFF / 32) * 576) &&
+      ab(&b->q8_t, kQ8Tiles * (H / 32) * LING3_WMMA_ACT_TILE_BYTES) &&
+      ab(&b->q8_h, kQ8Tiles * (NFF / 32) * LING3_WMMA_ACT_TILE_BYTES) &&
+      // Dense tiles: ceil(cap/16) identity tiles per k.
+      ab(&b->q8_hidden,
+         ((CAP + 15) / 16) * (H / 32) * LING3_WMMA_ACT_TILE_BYTES) &&
+      ab(&b->q8_odim, ((CAP + 15) / 16) * ((OD > I ? OD : I) / 32) *
+                          LING3_WMMA_ACT_TILE_BYTES) &&
+      ab(&b->q8_ffn,
+         ((CAP + 15) / 16) * (NFF / 32) * LING3_WMMA_ACT_TILE_BYTES) &&
       ai(&b->tok, CAP) && ai(&b->pos, CAP) && ai(&b->ids, SLOTS) &&
       ai(&b->rc, CAP) && af(&b->wts, SLOTS) &&
       af(&b->logits_spec, static_cast<std::size_t>(kSpeculativeRows) *
@@ -1519,15 +1621,40 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
   // SAME st->normed, and st->normed is re-quantised by every one of them.
   // Quantise it once into a named slot and route them through that. The
   // fallback is deliberate: the MTP block is Q8_0, not ROCmFP4, and for a
-  // non-FP4 type ling3_gemv uses the float kernel and quantises nothing -- so
-  // the FP4-only shortcut must not be taken blindly.
+  // type outside the Q8_1 set ling3_gemv uses the float kernel and quantises
+  // nothing -- so the slot shortcut must not be taken blindly. Ling-3.2-air's
+  // Q4_0 / Q4_1 / Q5_0 projections take the slot like the FP4 ones do (their
+  // block-dots read the same Q8_1 pair).
   const int k_attn_slot = LING3_Q8_SLOT_ATTN_NORM;
   auto gemv_pre = [](int qtype, const void* W, const float* xsrc, int slot,
                      float* y, int k, int n) {
-    if (qtype == LING3_Q4_0_ROCMFP4 || qtype == LING3_Q4_0_ROCMFP4_FAST) {
+    if (qtype == LING3_Q4_0_ROCMFP4 || qtype == LING3_Q4_0_ROCMFP4_FAST ||
+        qtype == LING3_Q4_0 || qtype == LING3_Q4_1 || qtype == LING3_Q5_0) {
       return ling3_gemv_fp4_q8(qtype, W, slot, y, k, n);
     }
     return ling3_gemv(qtype, W, xsrc, y, k, n);
+  };
+  // The n_used == 1, w == 1.0 FFN (a dense layer, the shared expert) through
+  // the fused form. When that refuses the type BEFORE launching anything -- the
+  // 3.2 shared expert is Q8_0 in 20 layers, outside the Q8_1-activation set --
+  // it runs as the unfused pair the fused form is bit-identical to. Only
+  // LING3_ERR_ARG falls back; a HIP error is reported, not retried.
+  auto ffn_w1 = [&](const Layer& L, int n_ff, float limit, float* y,
+                    int xq_ready) {
+    const int rc = ling3_dense_ffn_w1_2(
+        L.ffn_gate.type, L.ffn_down.type, L.ffn_gate.d, L.ffn_up.d,
+        L.ffn_down.d, st->t, 1, g.hidden, n_ff, limit, y, xq_ready, stream);
+    if (rc == LING3_OK) {
+      return true;
+    }
+    if (rc != LING3_ERR_ARG) {
+      return false;
+    }
+    const int id0 = 0;
+    const float w0 = 1.0F;
+    return ling3_expert_ffn2(L.ffn_gate.type, L.ffn_down.type, L.ffn_gate.d,
+                             L.ffn_up.d, L.ffn_down.d, st->t, &id0, &w0, 1, 1,
+                             1, g.hidden, n_ff, limit, y, stream) == LING3_OK;
   };
 
   // rather than the block number.
@@ -1757,9 +1884,7 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
       // This is an n_used == 1, w == 1.0 expert whose output
       // IS st->y. xq_ready = 0: there is no grouped call in front of it, so its
       // FFN_X quant is NOT a duplicate and has to run.
-      if (ling3_dense_ffn_w1(L.ffn_gate.type, L.ffn_gate.d, L.ffn_up.d,
-                             L.ffn_down.d, st->t, 1, g.hidden, g.ffn_len,
-                             L.clamp_shexp, st->y, 0, stream) != LING3_OK) {
+      if (!ffn_w1(L, g.ffn_len, L.clamp_shexp, st->y, 0)) {
         if (error_msg)
           *error_msg = "ling3 ROCm: dense FFN (w1)";
         return false;
@@ -1787,10 +1912,10 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
         // launches, 0 syncs, and no status readback -- ling3_moe_dev_check()
         // below does that once for the whole token.
         const Device::ResidentExperts& re = g_dev.experts[expert_slot];
-        if (ling3_expert_ffn_dev(re.type, re.gate, re.up, re.down, st->t,
-                                 g_dev.d_ids, g_dev.d_weights, g.n_used,
-                                 g.n_expert, g.hidden, g.expert_ff, L.clamp_exp,
-                                 st->y, stream) != LING3_OK) {
+        if (ling3_expert_ffn_dev2(re.type, re.down_type, re.gate, re.up,
+                                  re.down, st->t, g_dev.d_ids, g_dev.d_weights,
+                                  g.n_used, g.n_expert, g.hidden, g.expert_ff,
+                                  L.clamp_exp, st->y, stream) != LING3_OK) {
           if (error_msg)
             *error_msg = "ling3 ROCm: grouped expert FFN";
           return false;
@@ -1811,23 +1936,32 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
           if (e < 0 || e >= g.n_expert)
             continue;
           // Stage this expert's three matrices; all 512 are not resident.
+          // The copy is THIS LAYER's slice, not the global staging size: the
+          // staging buffers are sized for the widest row of any layer (3.2's
+          // routed down is Q4_1 in blocks 2-6 and Q4_0 elsewhere), and copying
+          // the wider size out of a narrower layer's tensor would read past
+          // its end.
+          const std::size_t layer_gate_bytes =
+              static_cast<std::size_t>(g.expert_ff) * L.rb_k;
+          const std::size_t layer_down_bytes =
+              static_cast<std::size_t>(g.hidden) * L.rb_ff;
           DevCopy(g_dev.s_gate,
                   static_cast<const std::uint8_t*>(L.host_gate_exps) +
-                      static_cast<std::size_t>(e) * g.expert_ff * L.rb_k,
-                  g_dev.sb_gate);
+                      static_cast<std::size_t>(e) * layer_gate_bytes,
+                  layer_gate_bytes);
           DevCopy(g_dev.s_up,
                   static_cast<const std::uint8_t*>(L.host_up_exps) +
-                      static_cast<std::size_t>(e) * g.expert_ff * L.rb_k,
-                  g_dev.sb_up);
+                      static_cast<std::size_t>(e) * layer_gate_bytes,
+                  layer_gate_bytes);
           DevCopy(g_dev.s_down,
                   static_cast<const std::uint8_t*>(L.host_down_exps) +
-                      static_cast<std::size_t>(e) * g.hidden * L.rb_ff,
-                  g_dev.sb_down);
+                      static_cast<std::size_t>(e) * layer_down_bytes,
+                  layer_down_bytes);
           const int id0 = 0;  // the staged expert sits at offset 0
           const float w0 = wts[j];
-          ling3_expert_ffn(L.ex_type, g_dev.s_gate, g_dev.s_up, g_dev.s_down,
-                           st->t, &id0, &w0, 1, 1, 1, g.hidden, g.expert_ff,
-                           L.clamp_exp, st->y, stream);
+          ling3_expert_ffn2(L.ex_type, L.ex_down_type, g_dev.s_gate, g_dev.s_up,
+                            g_dev.s_down, st->t, &id0, &w0, 1, 1, 1, g.hidden,
+                            g.expert_ff, L.clamp_exp, st->y, stream);
         }
       }
       ++expert_slot;
@@ -1840,7 +1974,7 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
       // FFN), then add.
       //
       // Verified against the code, not taken on trust:
-      //   F2 -- ling3_expert_ffn_dev above quantised THIS SAME st->t, of this
+      //   -- ling3_expert_ffn_dev above quantised THIS SAME st->t, of this
       //   same
       //        length, into THIS SAME LING3_Q8_SLOT_FFN_X
       //        (ling3_gemv_q8.hip:812), and everything it ran after that only
@@ -1848,14 +1982,12 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
       //        (LS1_SLOT_MOE_H). So the quant ling3_dense_ffn used to do here
       //        rewrote identical bytes over themselves -> xq_ready = 1, one
       //        launch gone per MoE layer.
-      //   F3 -- the memset + axpy of the n_used == 1 path are dropped; the down
+      //   -- the memset + axpy of the n_used == 1 path are dropped; the down
       //        projection writes st->f itself as f[i] = 0.0f + acc, bitwise
       //        what memset(f,0) + k_axpy(1.0f, p, f) produced. k_add below is
       //        untouched (regrouping (a+b)+c would NOT be bit-identical --
       //        §5).
-      if (ling3_dense_ffn_w1(L.ffn_gate.type, L.ffn_gate.d, L.ffn_up.d,
-                             L.ffn_down.d, st->t, 1, g.hidden, g.expert_ff,
-                             L.clamp_shexp, st->f, 1, stream) != LING3_OK) {
+      if (!ffn_w1(L, g.expert_ff, L.clamp_shexp, st->f, 1)) {
         if (error_msg)
           *error_msg = "ling3 ROCm: shared expert FFN (w1)";
         return false;
@@ -2057,7 +2189,7 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
   };
 
   // Token ids and positions: chunk-sized device buffers (the 1-int Step
-  // buffers must never be handed n tokens -- see the H1 fault note above).
+  // buffers must never be handed n tokens -- see the fault note above).
   std::vector<int> htok(static_cast<std::size_t>(n));
   std::vector<int> hpos(static_cast<std::size_t>(n));
   for (int i = 0; i < n; ++i) {
@@ -2152,54 +2284,57 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
   std::vector<int> hgrp_zp, hslot_dest;
   int moe_max_cnt = 0, moe_big = 0, moe_groups = 0, moe_tiles = 0;
 
-  // P3 step 3: dense W8A8 WMMA GEMM with its own quantisation of x into the
+  // Dense W8A8 WMMA GEMM with its own quantisation of x into the
   // given tile scratch. Falls back to the phase-2 float kernel when the
-  // knob is off, the tensor is not ROCmFP4, or the row count is below the
-  // WMMA block height (128) — the float path is already fine at that size.
+  // knob is off, the tensor's type is not one the WMMA path decodes
+  // (W8A8Weight), or the row count is below the WMMA block height (128) —
+  // the float path is already fine at that size.
   const auto gemm_dense_batch = [&](int type, const void* w, const float* x,
                                     float* y, int k, int n_rows,
                                     void* q8) -> bool {
-    if (PrefillW8A8() && n_rows >= 128 && (k % 32) == 0 &&
-        (type == LING3_Q4_0_ROCMFP4 || type == LING3_Q4_0_ROCMFP4_FAST) &&
+    if (PrefillW8A8() && n_rows >= 128 && W8A8Weight(type, k) &&
         ling3_wmma_quant(x, nullptr, nullptr, q8, n, k) == LING3_OK) {
       return ling3_wmma_gemm_dense(type, w, q8, y, k, n_rows, n) == LING3_OK;
     }
     return ling3_gemm_fast(type, w, x, y, k, n_rows, n) == LING3_OK;
   };
 
-  // Dense SwiGLU FFN: t [n x hidden] -> y [n x hidden]. On the WMMA path the
-  // gate/up quantisation of B->t is shared by passing the pre-quantised
-  // tiles in via the q8_hidden scratch the caller filled for projections
-  // (the projection reads are done by then), so only the down input
-  // quantises here.
-  const auto dense_ffn_batch = [&](int gt, const void* wg, const void* wu,
-                                   const void* wd, int n_ff, float limit,
-                                   float* y) {
-    const bool t_w8 =
-        PrefillW8A8() && n_ff >= 128 && (n_ff % 32) == 0 &&
-        (gt == LING3_Q4_0_ROCMFP4 || gt == LING3_Q4_0_ROCMFP4_FAST) &&
+  // Dense SwiGLU FFN: t [n x hidden] -> y [n x hidden]. Each of the three
+  // GEMMs takes the W8A8 path when its own weight type is decoded by it
+  // (W8A8Weight; 3.2: Q4_0 gate/up and a Q4_1 down all on WMMA). On the
+  // WMMA path the gate/up quantisation of
+  // B->t is shared by passing the pre-quantised tiles in via the q8_hidden
+  // scratch the caller filled for projections (the projection reads are done
+  // by then), so only a WMMA down quantises its input here.
+  const auto dense_ffn_batch = [&](int gt, int dt, const void* wg,
+                                   const void* wu, const void* wd, int n_ff,
+                                   float limit, float* y) {
+    const bool gu_w8 =
+        PrefillW8A8() && n_ff >= 128 && W8A8Weight(gt, g.hidden) &&
         ling3_wmma_quant(B->t, nullptr, nullptr, B->q8_hidden, n, g.hidden) ==
             LING3_OK;
+    const bool down_w8 =
+        PrefillW8A8() && g.hidden >= 128 && W8A8Weight(dt, n_ff);
     const bool gu_ok =
-        t_w8 ? (ling3_wmma_gemm_dense(gt, wg, B->q8_hidden, B->sg, g.hidden,
-                                      n_ff, n) == LING3_OK &&
-                ling3_wmma_gemm_dense(gt, wu, B->q8_hidden, B->su, g.hidden,
-                                      n_ff, n) == LING3_OK)
-             : (ling3_gemm_fast(gt, wg, B->t, B->sg, g.hidden, n_ff, n) ==
-                    LING3_OK &&
-                ling3_gemm_fast(gt, wu, B->t, B->su, g.hidden, n_ff, n) ==
-                    LING3_OK);
+        gu_w8 ? (ling3_wmma_gemm_dense(gt, wg, B->q8_hidden, B->sg, g.hidden,
+                                       n_ff, n) == LING3_OK &&
+                 ling3_wmma_gemm_dense(gt, wu, B->q8_hidden, B->su, g.hidden,
+                                       n_ff, n) == LING3_OK)
+              : (ling3_gemm_fast(gt, wg, B->t, B->sg, g.hidden, n_ff, n) ==
+                     LING3_OK &&
+                 ling3_gemm_fast(gt, wu, B->t, B->su, g.hidden, n_ff, n) ==
+                     LING3_OK);
     return gu_ok &&
            ling3_swiglu(B->sg, B->su, B->sh,
                         static_cast<int>(static_cast<std::size_t>(n) *
                                          static_cast<std::size_t>(n_ff)),
                         limit) == LING3_OK &&
-           (t_w8 ? (ling3_wmma_quant(B->sh, nullptr, nullptr, B->q8_ffn, n,
-                                     n_ff) == LING3_OK &&
-                    ling3_wmma_gemm_dense(gt, wd, B->q8_ffn, y, n_ff, g.hidden,
-                                          n) == LING3_OK)
-                 : ling3_gemm_fast(gt, wd, B->sh, y, n_ff, g.hidden, n) ==
-                       LING3_OK);
+           (down_w8 ? (ling3_wmma_quant(B->sh, nullptr, nullptr, B->q8_ffn, n,
+                                        n_ff) == LING3_OK &&
+                       ling3_wmma_gemm_dense(dt, wd, B->q8_ffn, y, n_ff,
+                                             g.hidden, n) == LING3_OK)
+                    : ling3_gemm_fast(dt, wd, B->sh, y, n_ff, g.hidden, n) ==
+                          LING3_OK);
   };
 
   std::size_t expert_slot = 0;
@@ -2212,18 +2347,17 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
     eend();
     TR(static_cast<std::uint32_t>(li), "attn_norm", B->normed + tr * H, H);
 
-    // P3 step 3: one quantisation of B->normed serves every attention
-    // projection of this layer (up to nine GEMMs). Tensors that are not
-    // ROCmFP4 or rows below the WMMA block height stay on the float path,
-    // which reads the F32 rows directly.
+    // One quantisation of B->normed serves every attention
+    // projection of this layer (up to nine GEMMs). Tensors whose type the
+    // WMMA path does not decode, or rows below the WMMA block height, stay
+    // on the float path, which reads the F32 rows directly.
     const bool normed_w8 =
         PrefillW8A8() && (g.hidden % 32) == 0 &&
         ling3_wmma_quant(B->normed, nullptr, nullptr, B->q8_hidden, n,
                          g.hidden) == LING3_OK;
     const auto proj_gemm = [&](int type, const void* w, float* y,
                                int n_rows) -> bool {
-      if (normed_w8 && n_rows >= 128 &&
-          (type == LING3_Q4_0_ROCMFP4 || type == LING3_Q4_0_ROCMFP4_FAST)) {
+      if (normed_w8 && n_rows >= 128 && W8A8Weight(type, g.hidden)) {
         return ling3_wmma_gemm_dense(type, w, B->q8_hidden, y, g.hidden, n_rows,
                                      n) == LING3_OK;
       }
@@ -2434,9 +2568,9 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
     // ---- feed forward ----
     if (L.dense) {
       sec(kSecShared);
-      const bool dense_ok =
-          dense_ffn_batch(L.ffn_gate.type, L.ffn_gate.d, L.ffn_up.d,
-                          L.ffn_down.d, g.ffn_len, L.clamp_shexp, B->y);
+      const bool dense_ok = dense_ffn_batch(
+          L.ffn_gate.type, L.ffn_down.type, L.ffn_gate.d, L.ffn_up.d,
+          L.ffn_down.d, g.ffn_len, L.clamp_shexp, B->y);
       eend();
       if (!dense_ok) {
         return fail("dense FFN gemm at layer " + std::to_string(li));
@@ -2498,18 +2632,27 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
           static_cast<std::size_t>(g.expert_ff) * L.rb_k;
       const std::size_t stride_ff =
           static_cast<std::size_t>(g.hidden) * L.rb_ff;
+      if (const char* dump = MoeDumpGroups(); dump != nullptr) {
+        DumpMoeGroups(dump, li, pos0, n, B->grp_e, B->grp_off, B->grp_cnt,
+                      B->grp_zp, n_groups, max_cnt, tile_acc, g.hidden,
+                      g.expert_ff, re.type, re.down_type);
+      }
       sec(kSecMoeGemm);
       // The W8A8 int8-WMMA path (superroc's kernel skeleton, fork numerics:
-      // Q8_1 activations, FP4->int8 weights, per-half block scales in the
-      // epilogue). LING3_PREFILL_W8A8=0 keeps the phase-2 float tiled GEMM
-      // -- now on the compacted per-group grid (same arithmetic, so both
-      // paths share the determinism property; the unit gate pins them
-      // bit-identical to the legacy grid).
-      const bool w8a8 = PrefillW8A8() && (re.type == LING3_Q4_0_ROCMFP4 ||
-                                          re.type == LING3_Q4_0_ROCMFP4_FAST);
+      // Q8_1 activations, weights -> int8 by the type's loader, per-half
+      // block scales in the epilogue). Each of gate/up (the routed type) and
+      // down (its own type: 3.2 has Q4_1 in blocks 2-6) takes it when that
+      // type is decoded (W8A8Weight), else the phase-2 float tiled GEMM --
+      // on the compacted per-group grid (same arithmetic, so both paths
+      // share the determinism property; the unit gate pins them
+      // bit-identical to the legacy grid). LING3_PREFILL_W8A8=0 forces the
+      // float GEMM everywhere.
+      const bool w8a8 = PrefillW8A8() && W8A8Weight(re.type, g.hidden);
+      const bool w8a8_down =
+          PrefillW8A8() && W8A8Weight(re.down_type, g.expert_ff);
       // gate / up write each slot's row at its global slot index (identity),
       // swiglu is flat over all slots, and down plain-stores its scaled
-      // partials at the slot rows (P2-C); one gather-sum then folds each
+      // partials at the slot rows; one gather-sum then folds each
       // token's 8 slots in slot order -- no atomics, deterministic, the same
       // sum order as the CPU reference.
       bool moe_ok;
@@ -2525,20 +2668,7 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
             ling3_wmma_gemm_grp(re.type, re.up, stride_k, B->grp_e, B->grp_off,
                                 B->grp_cnt, B->grp_zp, n_groups, tile_acc,
                                 B->q8_t, B->eu, nullptr, g.hidden,
-                                g.expert_ff) == LING3_OK &&
-            ling3_swiglu(
-                B->eg, B->eu, B->eh,
-                static_cast<int>(slots * static_cast<std::size_t>(g.expert_ff)),
-                L.clamp_exp) == LING3_OK &&
-            ling3_wmma_quant(B->eh, nullptr, B->slot_dest, B->q8_h,
-                             static_cast<int>(slots),
-                             g.expert_ff) == LING3_OK &&
-            ling3_wmma_gemm_grp(re.type, re.down, stride_ff, B->grp_e,
-                                B->grp_off, B->grp_cnt, B->grp_zp, n_groups,
-                                tile_acc, B->q8_h, B->y2, B->slot_w,
-                                g.expert_ff, g.hidden) == LING3_OK &&
-            ling3_slot_gather_sum(B->y2, B->token_slots, B->y, kMaxExperts,
-                                  g.hidden, n) == LING3_OK;
+                                g.expert_ff) == LING3_OK;
       } else {
         moe_ok =
             ling3_gemm_grp(re.type, re.gate, stride_k, B->grp_e, B->grp_off,
@@ -2548,18 +2678,34 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
             ling3_gemm_grp(re.type, re.up, stride_k, B->grp_e, B->grp_off,
                            B->grp_cnt, n_groups, B->t, B->slot_tok, B->eu,
                            B->ident, nullptr, 0, g.hidden, g.expert_ff, max_cnt,
-                           B->grp_zp, tile_acc) == LING3_OK &&
-            ling3_swiglu(
-                B->eg, B->eu, B->eh,
-                static_cast<int>(slots * static_cast<std::size_t>(g.expert_ff)),
-                L.clamp_exp) == LING3_OK &&
-            ling3_gemm_grp(re.type, re.down, stride_ff, B->grp_e, B->grp_off,
-                           B->grp_cnt, n_groups, B->eh, B->ident, B->y2,
-                           B->ident, B->slot_w, 0, g.expert_ff, g.hidden,
-                           max_cnt, B->grp_zp, tile_acc) == LING3_OK &&
-            ling3_slot_gather_sum(B->y2, B->token_slots, B->y, kMaxExperts,
-                                  g.hidden, n) == LING3_OK;
+                           B->grp_zp, tile_acc) == LING3_OK;
       }
+      moe_ok =
+          moe_ok &&
+          ling3_swiglu(
+              B->eg, B->eu, B->eh,
+              static_cast<int>(slots * static_cast<std::size_t>(g.expert_ff)),
+              L.clamp_exp) == LING3_OK;
+      if (moe_ok) {
+        if (w8a8_down) {
+          moe_ok = ling3_wmma_quant(B->eh, nullptr, B->slot_dest, B->q8_h,
+                                    static_cast<int>(slots),
+                                    g.expert_ff) == LING3_OK &&
+                   ling3_wmma_gemm_grp(
+                       re.down_type, re.down, stride_ff, B->grp_e, B->grp_off,
+                       B->grp_cnt, B->grp_zp, n_groups, tile_acc, B->q8_h,
+                       B->y2, B->slot_w, g.expert_ff, g.hidden) == LING3_OK;
+        } else {
+          moe_ok = ling3_gemm_grp(re.down_type, re.down, stride_ff, B->grp_e,
+                                  B->grp_off, B->grp_cnt, n_groups, B->eh,
+                                  B->ident, B->y2, B->ident, B->slot_w, 0,
+                                  g.expert_ff, g.hidden, max_cnt, B->grp_zp,
+                                  tile_acc) == LING3_OK;
+        }
+      }
+      moe_ok =
+          moe_ok && ling3_slot_gather_sum(B->y2, B->token_slots, B->y,
+                                          kMaxExperts, g.hidden, n) == LING3_OK;
       eend();
       if (!moe_ok) {
         return fail("routed expert gemm at layer " + std::to_string(li));
@@ -2568,8 +2714,9 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
       // The shared expert is never routed and never scaled (same as Step).
       sec(kSecShared);
       const bool shared_ok =
-          dense_ffn_batch(L.ffn_gate.type, L.ffn_gate.d, L.ffn_up.d,
-                          L.ffn_down.d, g.expert_ff, L.clamp_shexp, B->fsh) &&
+          dense_ffn_batch(L.ffn_gate.type, L.ffn_down.type, L.ffn_gate.d,
+                          L.ffn_up.d, L.ffn_down.d, g.expert_ff, L.clamp_shexp,
+                          B->fsh) &&
           ling3_vec_add(B->y, B->fsh, B->y,
                         static_cast<int>(H * static_cast<std::size_t>(n))) ==
               LING3_OK;
@@ -2873,9 +3020,10 @@ bool StepMulti(const std::int32_t* tokens, int m, State* st,
 // makes with rows = 1. The small-m kernels sit behind
 // LING3_HAVE_MULTI_ROW_KERNELS (detected in CMakeLists); without them this
 // function does not compile and StepMultiDispatch keeps StepMulti. Anything
-// this path cannot cover -- streamed experts, a non-ROCmFP4 weight, m above
-// LS1_MAX_M -- falls back to StepMulti, which is byte-identical too: a slower
-// verify, never a wrong one.
+// this path cannot cover -- streamed experts, a weight type outside
+// ling3_multi_qtype_ok (and, with SUPERROC_LING3_VERIFY_MULTIROW unset, every
+// non-ROCmFP4 one), m above LS1_MAX_M -- falls back to StepMulti, which is
+// byte-identical too: a slower verify, never a wrong one.
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -3058,47 +3206,116 @@ bool MultiAlloc(std::string* error_msg) {
   return true;
 }
 
-// Every weight this path hands the small-m kernels must be ROCmFP4 (100/101):
-// ling3_gemv_m and ling3_expert_ffn_m refuse anything else. Ling-3.0-flash
-// decodes nothing else -- 383 ROCmFP4 tensors were counted and no other quant
-// type in the decode path -- but a different model would otherwise fail the
-// verify at runtime instead of falling back, so check once and cache it.
+// Every weight this path hands the small-m kernels must have an m-row form.
+// Unset SUPERROC_LING3_VERIFY_MULTIROW that is the original ROCmFP4-only check
+// (Ling-3.0-flash decodes nothing else -- 383 ROCmFP4 tensors were counted and
+// no other quant type in the decode path), so StepMultiMultiRow's reach is
+// exactly what it was. With SUPERROC_LING3_VERIFY_MULTIROW=1 it accepts every
+// type ling3_multi_qtype_ok carries -- the Ling-3.2-air quants Q4_0 / Q4_1 /
+// Q5_0 / Q8_0 / Q6_K as well -- one tensor at a time, and also refuses a
+// gate/up/down set whose members cross the FP4/plain split (the two-type FFN
+// has no mixed form). Checked once and cached.
 bool MultiWeightsSupported() {
   static const bool ok = [] {
+    const char* mv = std::getenv("SUPERROC_LING3_VERIFY_MULTIROW");
+    const bool plain_ok =
+        mv != nullptr && mv[0] != '\0' && std::string(mv) != "0";
     const auto fp4 = [](int t) {
       return t == LING3_Q4_0_ROCMFP4 || t == LING3_Q4_0_ROCMFP4_FAST;
     };
-    if (!fp4(g_dev.output_type)) {
+    const auto ok_type = [&](int t) {
+      return plain_ok ? (::ling3_multi_qtype_ok(t) != 0) : fp4(t);
+    };
+    // row_bytes refuses a k that is not a whole number of the type's blocks
+    // (Q6_K needs k % 256; every 32-value type k % 32).
+    const auto readable = [](int t, int k) {
+      return ling3_row_bytes(t, k) != 0;
+    };
+    const ::ling3::MlaShape mla = MakeMlaShape();
+    const int o_dim = mla.o_dim();
+    if (!ok_type(g_dev.output_type) || !readable(g_dev.output_type, g.hidden)) {
       return false;
     }
     std::size_t slot = 0;
     for (std::size_t li = 0; li < g_dev.layers.size(); ++li) {
       const Layer& L = g_dev.layers[li];
-      if (!fp4(L.ffn_gate.type) || !fp4(L.ffn_up.type) ||
-          !fp4(L.ffn_down.type)) {
+      if (!ok_type(L.ffn_gate.type) || !ok_type(L.ffn_up.type) ||
+          !ok_type(L.ffn_down.type)) {
+        return false;
+      }
+      // The shared/dense gate and up are read with ONE type; the two-type FFN
+      // cannot carry a down that crosses the FP4/plain split, and it has no
+      // mixed FP4-pair form (the plain quants do: ling3_expert_ffn_shared_m2
+      // takes qtype and dqtype separately, but the FP4 delegation is the
+      // same-type ling3_expert_ffn_shared_m).
+      if (plain_ok &&
+          (L.ffn_gate.type != L.ffn_up.type ||
+           fp4(L.ffn_gate.type) != fp4(L.ffn_down.type) ||
+           (fp4(L.ffn_gate.type) && L.ffn_gate.type != L.ffn_down.type))) {
+        return false;
+      }
+      const int ff = L.dense ? g.ffn_len : g.expert_ff;
+      if (!readable(L.ffn_gate.type, g.hidden) ||
+          !readable(L.ffn_up.type, g.hidden) ||
+          !readable(L.ffn_down.type, ff)) {
         return false;
       }
       if (li >= g.is_mla.size()) {
         return false;
       }
       if (g.is_mla[li]) {
-        if (!fp4(L.mq.type) || !fp4(L.m_kv_a_mqa.type) || !fp4(L.m_gate.type) ||
-            !fp4(L.m_wo.type)) {
+        if (!ok_type(L.mq.type) || !ok_type(L.m_kv_a_mqa.type) ||
+            !ok_type(L.m_gate.type) || !ok_type(L.m_wo.type)) {
+          return false;
+        }
+        if (!readable(L.mq.type, g.hidden) ||
+            !readable(L.m_kv_a_mqa.type, g.hidden) ||
+            !readable(L.m_gate.type, g.hidden) ||
+            !readable(L.m_wo.type, o_dim)) {
           return false;
         }
       } else {
         for (int tt : {L.wq.type, L.wk.type, L.wv.type, L.wf.type, L.wg.type,
-                       L.wbeta.type, L.wo.type}) {
-          if (!fp4(tt)) {
+                       L.wo.type}) {
+          if (!ok_type(tt)) {
             return false;
           }
+        }
+        // ssm_beta is the one GEMV weight the Ling-3.2-air file keeps in F32
+        // (the 3.0 file has it as ROCmFP4): it takes the float m-row kernel
+        // (ling3_gemv_f32_m) and is the only F32 this path reads through a
+        // GEMV.
+        if (!ok_type(L.wbeta.type) &&
+            !(plain_ok && L.wbeta.type == LING3_F32)) {
+          return false;
+        }
+        for (int tt : {L.wq.type, L.wk.type, L.wv.type, L.wf.type, L.wg.type,
+                       L.wbeta.type}) {
+          if (!readable(tt, g.hidden)) {
+            return false;
+          }
+        }
+        if (!readable(L.wo.type, g.inner)) {
+          return false;
         }
       }
       if (!L.dense) {
         if (g_dev.stream_experts) {
           return false;
         }
-        if (slot >= g_dev.experts.size() || !fp4(g_dev.experts[slot].type)) {
+        if (slot >= g_dev.experts.size()) {
+          return false;
+        }
+        const auto& re = g_dev.experts[slot];
+        if (!ok_type(re.type) || !ok_type(re.down_type)) {
+          return false;
+        }
+        if (!readable(re.type, g.hidden) ||
+            !readable(re.down_type, g.expert_ff)) {
+          return false;
+        }
+        if (fp4(re.type) != fp4(re.down_type) ||
+            (fp4(re.type) && re.type != re.down_type)) {
           return false;
         }
         ++slot;
@@ -3106,10 +3323,25 @@ bool MultiWeightsSupported() {
     }
     return true;
   }();
+  // One line per process, the first time a verify asks: which way it goes.
+  static const bool logged = [] {
+    std::fprintf(
+        stderr, "LING3_VERIFY_MULTIROW gate=%s\n",
+        ok ? "multirow" : "fallback (a weight has no m-row kernel: StepMulti)");
+    return true;
+  }();
+  (void)logged;
   return ok;
 }
 
 }  // namespace
+
+// Test seam for the multi-row bit-identity gate: the same cached per-tensor
+// check StepMultiMultiRow's guard reads. False means the verify would fall back
+// to StepMulti, so a comparison against sequential Steps would be vacuous.
+bool MultiRowWeightsSupported() {
+  return MultiWeightsSupported();
+}
 
 bool StepMultiMultiRow(const std::int32_t* tokens, int m, State* st,
                        std::span<float> out_logits, std::string* error_msg,
@@ -3329,6 +3561,9 @@ bool StepMultiMultiRow(const std::int32_t* tokens, int m, State* st,
       if (ling3_quant_m(S.normed, mm, g.hidden, stream, &nq, &nd) != LING3_OK) {
         return fail("normed quantise");
       }
+      // ssm_beta in F32 (the Ling-3.2-air file) reads the float rows, not the
+      // Q8_1 pair, exactly as Step's gemv_pre -> ling3_gemv does.
+      const bool beta_f32 = L.wbeta.type == LING3_F32;
       if (ling3_gemv_q8_m(L.wq.type, L.wq.d, nq, nd, S.q, g.hidden,
                           static_cast<int>(I), mm) != LING3_OK ||
           ling3_gemv_q8_m(L.wk.type, L.wk.d, nq, nd, S.k, g.hidden,
@@ -3339,8 +3574,12 @@ bool StepMultiMultiRow(const std::int32_t* tokens, int m, State* st,
                           static_cast<int>(I), mm) != LING3_OK ||
           ling3_gemv_q8_m(L.wg.type, L.wg.d, nq, nd, S.g2, g.hidden,
                           static_cast<int>(I), mm) != LING3_OK ||
-          ling3_gemv_q8_m(L.wbeta.type, L.wbeta.d, nq, nd, S.beta, g.hidden,
-                          static_cast<int>(G), mm) != LING3_OK) {
+          (beta_f32 ? ling3_gemv_f32_m(static_cast<const float*>(L.wbeta.d),
+                                       S.normed, S.beta, g.hidden,
+                                       static_cast<int>(G), mm)
+                    : ling3_gemv_q8_m(L.wbeta.type, L.wbeta.d, nq, nd, S.beta,
+                                      g.hidden, static_cast<int>(G), mm)) !=
+              LING3_OK) {
         return fail("kda projections");
       }
       // KDA's conv + SSM state is sequential: one forward per row, in token
@@ -3421,10 +3660,10 @@ bool StepMultiMultiRow(const std::int32_t* tokens, int m, State* st,
       // ling3_dense_ffn is ling3_expert_ffn with n_used = 1, n_expert = 1,
       // id 0, weight 1 -- exactly what this call sees. y is WRITTEN, not
       // accumulated, which is what the m = 1 grouped kernel does too.
-      if (ling3_expert_ffn_shared_m(L.ffn_gate.type, L.ffn_gate.d, L.ffn_up.d,
-                                    L.ffn_down.d, S.t, S.zero_ids, S.one_wts,
-                                    mm, 1, 1, g.hidden, g.ffn_len,
-                                    L.clamp_shexp, S.y) != LING3_OK) {
+      if (ling3_expert_ffn_shared_m2(
+              L.ffn_gate.type, L.ffn_down.type, L.ffn_gate.d, L.ffn_up.d,
+              L.ffn_down.d, S.t, S.zero_ids, S.one_wts, mm, 1, 1, g.hidden,
+              g.ffn_len, L.clamp_shexp, S.y) != LING3_OK) {
         return fail("dense expert FFN");
       }
     } else {
@@ -3445,9 +3684,10 @@ bool StepMultiMultiRow(const std::int32_t* tokens, int m, State* st,
       // grouped call covers every selected expert of every row: 3 launches for
       // the whole layer instead of 3 per row.
       const Device::ResidentExperts& re = g_dev.experts[expert_slot];
-      if (ling3_expert_ffn_m(re.type, re.gate, re.up, re.down, S.t, S.ids,
-                             S.wts, mm, g.n_used, g.n_expert, g.hidden,
-                             g.expert_ff, L.clamp_exp, S.y) != LING3_OK) {
+      if (ling3_expert_ffn_m2(re.type, re.down_type, re.gate, re.up, re.down,
+                              S.t, S.ids, S.wts, mm, g.n_used, g.n_expert,
+                              g.hidden, g.expert_ff, L.clamp_exp,
+                              S.y) != LING3_OK) {
         return fail("grouped expert FFN");
       }
       ++expert_slot;
@@ -3455,10 +3695,10 @@ bool StepMultiMultiRow(const std::int32_t* tokens, int m, State* st,
       // call at n_used = 1, id 0, weight 1, then add it in. (Step writes it to
       // st->f because ling3_expert_ffn overwrites y; here the two live in
       // separate buffers and the add is explicit either way.)
-      if (ling3_expert_ffn_shared_m(L.ffn_gate.type, L.ffn_gate.d, L.ffn_up.d,
-                                    L.ffn_down.d, S.t, S.zero_ids, S.one_wts,
-                                    mm, 1, 1, g.hidden, g.expert_ff,
-                                    L.clamp_shexp, S.sh) != LING3_OK) {
+      if (ling3_expert_ffn_shared_m2(
+              L.ffn_gate.type, L.ffn_down.type, L.ffn_gate.d, L.ffn_up.d,
+              L.ffn_down.d, S.t, S.zero_ids, S.one_wts, mm, 1, 1, g.hidden,
+              g.expert_ff, L.clamp_shexp, S.sh) != LING3_OK) {
         return fail("shared expert FFN");
       }
       ling3_vec_add(S.y, S.sh, S.y, g.hidden * mm);

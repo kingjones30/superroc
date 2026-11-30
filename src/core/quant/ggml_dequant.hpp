@@ -76,6 +76,25 @@ struct block_q4_0 {
   std::uint8_t qs[16];
 };
 
+// Q4_1: fp16 scale + fp16 minimum + 32 unsigned 4-bit codes packed as 16 bytes
+// (QK=32). Value = d * code + m; nibble order as Q4_0. ggml block_q4_1, 20
+// bytes.
+struct block_q4_1 {
+  std::uint16_t d;
+  std::uint16_t m;
+  std::uint8_t qs[16];
+};
+
+// Q5_0: fp16 scale + 32 high bits (4 bytes) + 16 bytes of low nibbles (QK=32).
+// Element i = nibble_i | (qh bit i << 4), value = d * (code - 16): element j
+// (< 16) takes qh bit j, element 16 + j takes qh bit 16 + j -- the layout
+// ggml's quantize_row_q5_0_ref writes and dequantize_row_q5_0 reads.
+struct block_q5_0 {
+  std::uint16_t d;
+  std::uint8_t qh[4];
+  std::uint8_t qs[16];
+};
+
 // IQ4_NL: fp16 scale + 32 non-linear 4-bit codebook indices (QK=32). The
 // codebook is kValuesIq4Nl; the index nibble order matches Q4_0 (low nibbles
 // give the first 16 elements, high nibbles the second 16).
@@ -115,6 +134,8 @@ static_assert(sizeof(block_q8_0) == 34, "block_q8_0 must be 34 bytes");
 static_assert(sizeof(block_q8_0_rocmfpx) == 33,
               "block_q8_0_rocmfpx must be 33 bytes");
 static_assert(sizeof(block_q4_0) == 18, "block_q4_0 must be 18 bytes");
+static_assert(sizeof(block_q4_1) == 20, "block_q4_1 must be 20 bytes");
+static_assert(sizeof(block_q5_0) == 22, "block_q5_0 must be 22 bytes");
 static_assert(sizeof(block_iq4_nl) == 18, "block_iq4_nl must be 18 bytes");
 static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs must be 136 bytes");
 static_assert(sizeof(block_iq3_s) == 110, "block_iq3_s must be 110 bytes");
@@ -220,6 +241,21 @@ void RepackQ8_0_ROCMFPXToQ8_0(const void* src, void* dst,
 
 // Dequantize row of Q4_0 to float
 void DequantizeQ4_0(const void* src, float* dst, std::size_t k);
+
+// Dequantize row of Q4_1 (d * code + m) to float
+void DequantizeQ4_1(const void* src, float* dst, std::size_t k);
+
+// Dequantize row of Q5_0 (d * (5-bit code - 16), ggml's qh mapping) to float
+void DequantizeQ5_0(const void* src, float* dst, std::size_t k);
+
+// Exact decoded value times the float vector, one accumulation per element,
+// in the form DotProductQ8_0 uses. For the CPU oracle only.
+float DotProductQ4_0(const void* row_data, std::span<const float> vec,
+                     std::size_t k);
+float DotProductQ4_1(const void* row_data, std::span<const float> vec,
+                     std::size_t k);
+float DotProductQ5_0(const void* row_data, std::span<const float> vec,
+                     std::size_t k);
 
 // Dequantize row of IQ4_NL to float
 void DequantizeIQ4_NL(const void* src, float* dst, std::size_t k);

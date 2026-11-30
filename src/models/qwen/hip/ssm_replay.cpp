@@ -103,6 +103,13 @@ void QwenGpuArena::RestoreState() {
   glimmer_kv_f16_valid_rows_ = glimmer_kv_f16_valid_rows_ < saved_context_
                                    ? glimmer_kv_f16_valid_rows_
                                    : saved_context_;
+  // A rejected speculation rewinds to saved_context_; rows above it
+  // may have been rewritten (or were draft-only) since the int8 shadow was
+  // filled, so the next V6 launch re-quantizes from the saved prefix. No-op
+  // when the switch is off (all counters 0).
+  for (std::uint32_t& rows : inkling_kv8_rows) {
+    rows = rows < saved_context_ ? rows : saved_context_;
+  }
   // LFM2: the next ForwardToken diverts into the other buffer
   // (BeginRecurrentWrite), whose in-place short-conv state is the
   // rejected tentative state. Re-seed it from the saved buffer so the

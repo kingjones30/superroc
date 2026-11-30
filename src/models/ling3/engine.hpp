@@ -116,9 +116,15 @@ public:
   /// `consumed` receives every token this step fed to the trunk -- `base` plus
   /// whichever drafts were accepted -- so the caller can emit their text. It is
   /// the same vector that was appended to Tokens().
+  ///
+  /// `sampled`, when non-null, verifies the drafts by lossless rejection
+  /// sampling against that sampler instead of the greedy argmax
+  /// (mtp::SampledVerify); null is the temperature-0 contract above. A plain
+  /// fall-back leaves it untouched (its `verified` stays false).
   [[nodiscard]] bool EvaluateSpeculative(std::int32_t base,
                                          std::vector<std::int32_t>* consumed,
-                                         std::string* error_msg = nullptr);
+                                         std::string* error_msg = nullptr,
+                                         mtp::SampledVerify* sampled = nullptr);
 
   /// The process-wide counters and the per-session draft length, for the
   /// runner's end-of-request report.
@@ -127,6 +133,21 @@ public:
   }
   [[nodiscard]] int SpecDraftLength() const noexcept;
   [[nodiscard]] mtp::SpecPolicy SpecPolicy() const { return spec_policy_; }
+
+  /// True when the MTP head state is coherent with the trunk's committed token
+  /// history, i.e. it is safe to continue drafting from this exact position:
+  /// the head exists and its latent cache is anchored at the sequence start
+  /// (rows line up with absolute positions up to the frontier), the pending
+  /// hidden is the last committed row, and the recorded position equals the
+  /// appended history.
+  ///
+  /// The serve prefix-reuse path consults this after leasing a cached prefix:
+  /// a prefix whose head state was not carried along must fall back to not
+  /// drafting until the head is coherent again. Ling's reuse is a LIVE
+  /// continuation of one Session, so in the normal case the head cache, its
+  /// window flags and pending_h_ are already at the same position as the trunk;
+  /// this is the check that says so, not a restore.
+  [[nodiscard]] bool MtpStateCoherent() const noexcept;
 
   /// Prefill `tokens` in one batched pass (ForwardBatch on the ROCm
   /// backend; the CPU reference deliberately loops single-token steps because

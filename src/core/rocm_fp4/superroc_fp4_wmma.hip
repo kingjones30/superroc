@@ -98,6 +98,21 @@ __device__ __forceinline__ void fp4_sub16(int fast, const uint8_t * __restrict__
     scale = superroc_fp4_ue4m3_half(blk[16 + ((half != 0 && !fast) ? 1 : 0)]);
 }
 
+// Q8_0 int8 decode of one 16-element sub-block: the weights are already
+// int8 (bytes 2..33 of the 34-byte block), both halves sharing the f16
+// scale d (value = d*q). W8A8 like the FP4 path: the WMMA accumulator
+// multiplies dw0/dw1 by the activation scale, i.e. d * dx * (c0 + c1),
+// one d * x_scale multiply per 32. Only reached when fast == 2, so the
+// FP4 path above is verbatim for 100/101.
+__device__ __forceinline__ void q8_sub16(const uint8_t * __restrict__ row,
+                                         int sub16, int32x4_t & q, float & scale) {
+    const int b = sub16 >> 1;
+    const int half = sub16 & 1;
+    const uint8_t * blk = row + (size_t) b * 34;
+    __builtin_memcpy(&q, blk + 2 + (size_t) half * 16, 16);
+    scale = superroc_fp4_fp16_to_fp32(superroc_fp4_ld16(blk));
+}
+
 __device__ __forceinline__ int32x4_t wmma_w64(int32x4_t a, int32x4_t b, int32x4_t c) {
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64(true, a, true, b, c, true);
 }
@@ -157,6 +172,7 @@ __global__ __launch_bounds__(256) void superroc_fp4_k_q8_quant(
 // ---------------------------------------------------------------------------
 template <int BM, int BN, int BK, int WM, int WN, int WaveSize>
 __global__ __launch_bounds__(WM * WN * WaveSize, 1) void superroc_fp4_k_wmma_grp(
+        // weight format: 0 = type 100, 1 = FAST, 2 = Q8_0 (q8_sub16 path)
         int fast, const uint8_t * __restrict__ W, size_t row_bytes,
         size_t expert_stride, const int * __restrict__ grp_expert,
         const int * __restrict__ grp_off, const int * __restrict__ grp_cnt,
@@ -333,8 +349,15 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void superroc_fp4_k_wmma_grp
             const int kb = kb0 + (idx_c % BK);
             const int kb_c = (kb < num_kb) ? kb : (num_kb - 1);
             const float live = (kb < num_kb) ? row_live[p] : 0.0f;
-            fp4_sub16(fast, w_row[p], kb_c * 2, r_q0[p], r_dw0[p]);
-            fp4_sub16(fast, w_row[p], kb_c * 2 + 1, r_q1[p], r_dw1[p]);
+            // fast is 0 (type 100), 1 (FAST) or 2 (Q8_0); uniform per
+            // launch. 0/1 take the verbatim FP4 path, 2 the Q8_0 int8 path.
+            if (fast == 2) {
+                q8_sub16(w_row[p], kb_c * 2, r_q0[p], r_dw0[p]);
+                q8_sub16(w_row[p], kb_c * 2 + 1, r_q1[p], r_dw1[p]);
+            } else {
+                fp4_sub16(fast, w_row[p], kb_c * 2, r_q0[p], r_dw0[p]);
+                fp4_sub16(fast, w_row[p], kb_c * 2 + 1, r_q1[p], r_dw1[p]);
+            }
             r_dw0[p] *= live;
             r_dw1[p] *= live;
         }
@@ -540,7 +563,8 @@ static int ls3w_chk(const char * what) {
 }
 
 static int ls3w_args(int qtype, int k, int n, int m) {
-    if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) {
+    if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
+        qtype != SUPERROC_FP4_Q8_0) {
         return SUPERROC_FP4_ERR_TYPE;
     }
     if (k <= 0 || (k % 32) != 0 || n <= 0 || m <= 0) {
@@ -621,7 +645,7 @@ static int LaunchGemmGrp(int qtype, const void * W, size_t expert_stride,
     // BM = 64: grid.x covers n rows; grid.y is exactly the per-group tiles.
     const int row_tiles = (n + 63) / 64;
     const dim3 grid((unsigned) row_tiles, (unsigned) total_tiles);
-    const int fast = qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ? 1 : 0;
+    const int fast = qtype == SUPERROC_FP4_Q8_0 ? 2 : (qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ? 1 : 0);
     if (bk == 4) {
         ls3w::superroc_fp4_k_wmma_grp<64, 16, 4, 4, 1, 64><<<grid, 256>>>(
             fast, (const uint8_t *) W, rb,
@@ -697,7 +721,7 @@ extern "C" int superroc_fp4_wmma_gemm_grp64(int qtype, const void * W, size_t ex
     }
     const int row_tiles = (n + 63) / 64;
     const dim3 grid((unsigned) row_tiles, (unsigned) total_tiles);
-    const int fast = qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ? 1 : 0;
+    const int fast = qtype == SUPERROC_FP4_Q8_0 ? 2 : (qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ? 1 : 0);
     ls3w::superroc_fp4_k_wmma_grp<64, 64, 4, 4, 1, 64><<<grid, 256>>>(
         fast, (const uint8_t *) W, rb,
         expert_stride, grp_expert, grp_off, grp_cnt, grp_zp, grp_zb, n_groups,
@@ -739,7 +763,7 @@ extern "C" int superroc_fp4_wmma_gemm_grp_bk_dev(int qtype, const void * W, size
     }
     const int row_tiles = (n + 63) / 64;
     const dim3 grid((unsigned) row_tiles, (unsigned) max_tiles);
-    const int fast = qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ? 1 : 0;
+    const int fast = qtype == SUPERROC_FP4_Q8_0 ? 2 : (qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ? 1 : 0);
     if (bk == 4) {
         ls3w::superroc_fp4_k_wmma_grp<64, 16, 4, 4, 1, 64><<<grid, 256>>>(
             fast, (const uint8_t *) W, rb,
@@ -778,12 +802,43 @@ extern "C" int superroc_fp4_wmma_gemm_grp64_dev(int qtype, const void * W, size_
     }
     const int row_tiles = (n + 63) / 64;
     const dim3 grid((unsigned) row_tiles, (unsigned) max_tiles);
-    const int fast = qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ? 1 : 0;
+    const int fast = qtype == SUPERROC_FP4_Q8_0 ? 2 : (qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ? 1 : 0);
     ls3w::superroc_fp4_k_wmma_grp<64, 64, 4, 4, 1, 64><<<grid, 256>>>(
         fast, (const uint8_t *) W, rb,
         expert_stride, grp_expert, grp_off, grp_cnt, grp_zp, grp_zb,
         /*n_groups=*/0, hdr_dev, /*m=*/0, (const int8_t *) q8_x, y, y_scale, k, n);
     return ls3w_chk("gemm_grp64_dev");
+}
+
+// 16-token blocks (BN = 16, BK = 4, the same instantiation as
+// gemm_grp_bk_dev with bk = 4) but indexed through grp_zb the way grp64 is.
+// A subset list keeps the grouper's absolute grp_zp as the activation-tile
+// base and uses grp_zb only as the dense grid prefix.
+extern "C" int superroc_fp4_wmma_gemm_grp16_zb_dev(int qtype, const void * W, size_t expert_stride,
+        const int * grp_expert, const int * grp_off, const int * grp_cnt, const int * grp_zp,
+        const int * hdr_dev, int max_tiles, const void * q8_x, float * y,
+        const float * y_scale, int k, int n, const int * grp_zb) {
+    int rc = ls3w_args(qtype, k, n, /*m=*/1);
+    if (rc != SUPERROC_FP4_OK) {
+        return rc;
+    }
+    if (W == nullptr || grp_expert == nullptr || grp_off == nullptr || grp_cnt == nullptr ||
+        grp_zp == nullptr || hdr_dev == nullptr || q8_x == nullptr || y == nullptr ||
+        grp_zb == nullptr || max_tiles <= 0) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    const size_t rb = superroc_fp4_row_bytes(qtype, k);
+    if (rb == 0) {
+        return SUPERROC_FP4_ERR_TYPE;
+    }
+    const int row_tiles = (n + 63) / 64;
+    const dim3 grid((unsigned) row_tiles, (unsigned) max_tiles);
+    const int fast = qtype == SUPERROC_FP4_Q8_0 ? 2 : (qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ? 1 : 0);
+    ls3w::superroc_fp4_k_wmma_grp<64, 16, 4, 4, 1, 64><<<grid, 256>>>(
+        fast, (const uint8_t *) W, rb,
+        expert_stride, grp_expert, grp_off, grp_cnt, grp_zp, grp_zb,
+        /*n_groups=*/0, hdr_dev, /*m=*/0, (const int8_t *) q8_x, y, y_scale, k, n);
+    return ls3w_chk("gemm_grp16_zb_dev");
 }
 
 extern "C" int superroc_fp4_wmma_gemm_dense(int qtype, const void * W, const void * q8_x,
@@ -804,7 +859,7 @@ extern "C" int superroc_fp4_wmma_gemm_dense(int qtype, const void * W, const voi
     // transpose dim3 so the inner-loop grid dim carries the row tile.
     const dim3 grid((unsigned) row_tiles, (unsigned) tok_tiles);
     ls3w::superroc_fp4_k_wmma_grp<128, 64, 2, 4, 1, 64><<<grid, 256>>>(
-        qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ? 1 : 0, (const uint8_t *) W, rb,
+        qtype == SUPERROC_FP4_Q8_0 ? 2 : (qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ? 1 : 0), (const uint8_t *) W, rb,
         /*expert_stride=*/0, /*grp_expert=*/nullptr, /*grp_off=*/nullptr,
         /*grp_cnt=*/nullptr, /*grp_zp=*/nullptr, /*grp_zb=*/nullptr, /*n_groups=*/0, /*hdr_dev=*/nullptr, m,
         (const int8_t *) q8_x, y, /*y_scale=*/nullptr, k, n);

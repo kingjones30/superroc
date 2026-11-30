@@ -1362,11 +1362,56 @@ bool LaunchFp4DenseF16(const void* w, const __half* x, float* out,
   return true;
 }
 
+namespace {
+// Inkling's wide dense shapes on the (2,8,1) FP4 tile. Read once;
+// SUPERROC_FP4_DENSE_INKTILE=0 restores today's choice.
+bool InkTileEnabledOnce() {
+  static const bool kEnabled = [] {
+    const char* e = std::getenv("SUPERROC_FP4_DENSE_INKTILE");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+  }();
+  return kEnabled;
+}
+}  // namespace
+
+bool Fp4DenseF16GemmTile(int tile, const void* w, const __half* x, float* out,
+                         std::size_t batch, std::size_t m, std::size_t k,
+                         bool fast, hipStream_t stream) {
+  if (m == 0 || k == 0 || batch == 0 || k % 32 != 0) {
+    return false;
+  }
+  switch (tile) {
+    case 0:
+      return LaunchFp4DenseF16<256, 128, 2, 8, 1>(w, x, out, batch, m, k, fast,
+                                                  stream);
+    case 1:
+      return LaunchFp4DenseF16<256, 128, 1, 4, 2>(w, x, out, batch, m, k, fast,
+                                                  stream);
+    case 2:
+      return LaunchFp4DenseF16<64, 128, 2, 2, 4>(w, x, out, batch, m, k, fast,
+                                                 stream);
+    case 3:
+      return LaunchFp4DenseF16<128, 64, 4, 4, 2>(w, x, out, batch, m, k, fast,
+                                                 stream);
+    default:
+      return false;
+  }
+}
+
 bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
                      std::size_t batch, std::size_t m, std::size_t k, bool fast,
                      hipStream_t stream) {
   if (m == 0 || k == 0 || batch == 0 || k % 32 != 0) {
     return false;
+  }
+  // Inkling's wide dense shapes (q/gate m 3072 k 2304, output m 2304
+  // k 3072) on the (2,8,1) FP4 tile. Narrow (m,k) conditions so no other
+  // model's shape changes route. SUPERROC_FP4_DENSE_INKTILE=0 falls through
+  // to today's choice below.
+  if (InkTileEnabledOnce() && batch >= 96 &&
+      ((m == 3072 && k == 2304) || (m == 2304 && k == 3072))) {
+    return LaunchFp4DenseF16<256, 128, 2, 8, 1>(w, x, out, batch, m, k, fast,
+                                                stream);
   }
   // The (8, 1) variant hides the
   // heavier FP4 decode best on every wide shape (6144x2560 1.45x on (4, 2)

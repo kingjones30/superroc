@@ -177,5 +177,71 @@ void LaunchBatchedPerHeadRMSNorm(const float* x, const float* weight,
       x, weight, out, batch_size, num_heads, head_dim, eps);
   SUPERROC_CHECK_LAUNCH("BatchedPerHeadRMSNormKernel");
 }
+
+// One warp per (token, head), head_dim == 128: each lane owns one float4,
+// so the head is loaded once, reduced with shuffles, and written once.
+// The block kernel above spends 256 threads and 8 shared-memory rounds on
+// the same 128 elements (measured 849us per 2048-token launch on flint).
+__global__ void BatchedPerHeadRMSNormWarpKernel(const float* __restrict__ x,
+                                                const float* __restrict__ weight,
+                                                float* __restrict__ out,
+                                                std::size_t total_heads,
+                                                float eps) {
+  const std::size_t lane = threadIdx.x & 31U;
+  const std::size_t warp =
+      (static_cast<std::size_t>(blockIdx.x) * (blockDim.x >> 5U)) +
+      (threadIdx.x >> 5U);
+  if (warp >= total_heads) {
+    return;
+  }
+  const std::size_t base = warp * 128U + lane * 4U;
+  const float4 v = *reinterpret_cast<const float4*>(x + base);
+  float sum_sq = __fmaf_rn(v.x, v.x, 0.0F);
+  sum_sq = __fmaf_rn(v.y, v.y, sum_sq);
+  sum_sq = __fmaf_rn(v.z, v.z, sum_sq);
+  sum_sq = __fmaf_rn(v.w, v.w, sum_sq);
+#pragma unroll
+  for (unsigned offset = 16; offset > 0; offset >>= 1) {
+    sum_sq += __shfl_xor(sum_sq, offset);
+  }
+  const float inv_rms = rsqrtf(sum_sq * (1.0F / 128.0F) + eps);
+  // Scalar weight loads: the norm-weight tensor pointer carries no 16-byte
+  // alignment guarantee, and all warps broadcast the same 512 bytes.
+  const std::size_t wbase = lane * 4U;
+  float4 r;
+  if (weight != nullptr) {
+    r.x = (v.x * inv_rms) * weight[wbase];
+    r.y = (v.y * inv_rms) * weight[wbase + 1];
+    r.z = (v.z * inv_rms) * weight[wbase + 2];
+    r.w = (v.w * inv_rms) * weight[wbase + 3];
+  } else {
+    r.x = v.x * inv_rms;
+    r.y = v.y * inv_rms;
+    r.z = v.z * inv_rms;
+    r.w = v.w * inv_rms;
+  }
+  *reinterpret_cast<float4*>(out + base) = r;
+}
+
+void LaunchBatchedPerHeadRMSNormWarp(const float* x, const float* weight,
+                                     float* out, std::size_t batch_size,
+                                     std::uint32_t num_heads,
+                                     std::uint32_t head_dim, float eps,
+                                     hipStream_t stream) {
+  if (head_dim != 128U || batch_size == 0 || num_heads == 0) {
+    LaunchBatchedPerHeadRMSNorm(x, weight, out, batch_size, num_heads,
+                                 head_dim, eps, stream);
+    return;
+  }
+  const std::size_t total_heads = batch_size * num_heads;
+  constexpr std::size_t kThreads = 256;
+  const std::size_t warps_per_block = kThreads / 32;
+  const std::size_t grid =
+      (total_heads + warps_per_block - 1) / warps_per_block;
+  BatchedPerHeadRMSNormWarpKernel<<<static_cast<unsigned int>(grid), kThreads,
+                                     0, stream>>>(
+      x, weight, out, total_heads, eps);
+  SUPERROC_CHECK_LAUNCH("BatchedPerHeadRMSNormWarpKernel");
+}
 }  // namespace superroc::hip
 #endif  // defined(ENGINE_ENABLE_HIP)

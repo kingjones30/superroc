@@ -19,6 +19,14 @@ struct QwenDFlashConfig {
   /// extracted.
   std::vector<std::uint32_t> target_layer_ids;
 
+  /// Width of one extracted target layer's state, i.e. the second dimension
+  /// of fc.weight before the draft hidden size. Qwen drafters read a target
+  /// of the same width as the draft, so the GGUF omits the key; a target
+  /// whose per-position state is wider (Raon-1-mini: 4 hyper-connection
+  /// streams x 2560 = 10240) declares it as `dflash.target_hidden_size`.
+  /// LoadFromGguf always fills it (the draft hidden size when absent).
+  std::uint32_t target_hidden_size{0};
+
   /// Total diffusion block size, including the committed anchor token.
   std::uint32_t block_size{0};
 
@@ -46,6 +54,17 @@ struct QwenDFlashConfig {
   bool has_confidence_head{false};
   bool sample_from_anchor{false};
   std::uint32_t markov_rank{0};
+
+  /// Width of one encoder input row: one target-layer state per tap. Equal to
+  /// `target_layer_ids.size() * hidden_size` for every Qwen drafter (their
+  /// target state is as wide as the draft hidden size) and to
+  /// `target_layer_ids.size() * target_hidden_size` when the key is present.
+  [[nodiscard]] std::size_t EncoderInputWidth(
+      std::size_t hidden_size) const noexcept {
+    const std::size_t per_tap =
+        target_hidden_size == 0 ? hidden_size : target_hidden_size;
+    return target_layer_ids.size() * per_tap;
+  }
 
   [[nodiscard]] std::size_t DynamicCoefficientCount(
       std::size_t hidden_size) const noexcept {
@@ -77,7 +96,7 @@ struct QwenDFlashWeights {
 
   // Feature fusion encoder: compresses multi-layer target hidden states
   models::QwenTensorRef
-      fc_projection;  // [n_target_layers * hidden_size, draft_hidden_size]
+      fc_projection;  // [n_target_layers * target_hidden_size, hidden_size]
   models::QwenTensorRef fc_norm;  // [draft_hidden_size] RMSNorm
 
   // Shared / tied target embeddings and LM head
@@ -103,6 +122,15 @@ struct QwenDFlashWeights {
 
   [[nodiscard]] static std::optional<QwenDFlashWeights> LoadFromGguf(
       const core::GgufReader& reader, std::string* error_msg = nullptr);
+
+  /// Binds the target's tied token embedding and LM head from the target GGUF.
+  /// DFlash drafters carry no embedding or head of their own; every Qwen
+  /// drafter reuses a resident Qwen target model, but a target of another
+  /// architecture (Raon-1-mini) is only available as a GGUF. The caller
+  /// uploads both matrices afterwards. Sizes are validated against this
+  /// drafter's own hidden size and vocabulary.
+  [[nodiscard]] bool BindSharedTargetTensors(const core::GgufReader& target,
+                                             std::string* error_msg = nullptr);
 };
 
 }  // namespace superroc::speculative

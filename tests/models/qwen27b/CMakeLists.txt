@@ -17,6 +17,8 @@ add_qwen27b_test(qwen_mtp_reference_test mtp_reference_test.cpp
   "cpu;mtp;external-model")
 add_qwen27b_test(dspark_loader_test dspark_loader_test.cpp
   "cpu;dflash;dspark;external-model")
+add_qwen27b_test(qwen_dflash_loader_test dflash_loader_test.cpp
+  "cpu;dflash;dflash2;external-model")
 if (ENGINE_ENABLE_HIP)
   add_qwen27b_test(qwen_sampling_hip_test sampling_test.hip
     "hip;gpu;sampling;correctness")
@@ -56,6 +58,10 @@ if (ENGINE_ENABLE_HIP)
     ENVIRONMENT "SUPERROC_MTP_DRAFT_Q4=0")
   add_qwen27b_test(qwen_dflash_gpu_test dflash_test.cpp
     "gpu;hip;dflash;dflash2;external-model")
+  # Raon-1-mini drafter on the fork's round-1 features: the target is a GGUF
+  # (tied embedding and head), so this exercises CreateWithSharedTarget.
+  add_qwen27b_test(raon1_dflash_round1_test dflash_raon_round1_test.cpp
+    "gpu;hip;dflash;dflash2;raon1;external-model")
   add_qwen27b_test(qwen_dflash_noncausal_attention_ops_test attention_test.cpp
     "gpu;hip;dflash;dflash2;kernels")
   target_link_libraries(qwen_dflash_noncausal_attention_ops_test PRIVATE hip::host)

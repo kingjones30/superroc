@@ -164,9 +164,10 @@ public:
 
   void RestoreState() override { executor_.RestoreState(); }
 
-  void SetPromptHiddenCapture(
-      bool enabled, std::span<const std::uint32_t> target_layer_ids) override {
-    executor_.SetPromptHiddenCapture(enabled, target_layer_ids);
+  void SetPromptHiddenCapture(bool enabled,
+                              std::span<const std::uint32_t> target_layer_ids,
+                              std::uint32_t first_row) override {
+    executor_.SetPromptHiddenCapture(enabled, target_layer_ids, first_row);
   }
 
   std::span<const float> GetPromptHiddenStates() const noexcept override {
@@ -218,6 +219,10 @@ public:
                                capture_hidden, capture_logits);
   }
 
+  std::uint32_t MaxVerificationRows() const noexcept override {
+    return executor_.MaxVerificationRows();
+  }
+
   TargetVerificationBatch ForwardVerificationBatch(
       std::span<const TargetVerificationItem> items) override {
     if (items.size() < 2)
@@ -230,8 +235,10 @@ public:
     for (const auto& item : items) {
       auto* target = dynamic_cast<QwenGpuSpeculativeTarget*>(item.executor);
       // the static batched verifier runs the Qwen layer stack;
-      // llama targets verify per session through their own prefill path.
-      if (target == nullptr || target->executor_.GetConfig().llama)
+      // llama and inkling2 targets verify per session through their own
+      // prefill paths.
+      if (target == nullptr || target->executor_.GetConfig().llama ||
+          target->executor_.GetConfig().inkling2)
         return ISpeculativeTargetExecutor::ForwardVerificationBatch(items);
       targets.push_back(target);
       gpu_items.push_back({&target->executor_, item.tokens, item.position,
@@ -401,7 +408,28 @@ void SpeculativeVerifier::BeginRequest() noexcept {
     draft_backend_->BeginRequest();
 }
 
+void SpeculativeVerifier::SetRequestSampling(
+    const sampling::SamplingConfig& sampling) noexcept {
+  // The same predicate PrepareStep uses to refuse drafts: sampled draws,
+  // penalties, a grammar or a reasoning budget need lossless sampled
+  // proposals, and a greedy-only drafter (DSpark) supplies none.
+  const bool otherwise_sampled =
+      sampling.uses_random_sampling() || sampling.penalties_enabled() ||
+      sampling.constraint != nullptr || sampling.reasoning_budget != nullptr;
+  prefill_draft_upkeep_allowed_ = draft_backend_ == nullptr ||
+                                  !otherwise_sampled ||
+                                  draft_backend_->SupportsSampledProposals();
+  if (!prefill_draft_upkeep_allowed_) {
+    // Mark the drafter context "not primed" before the prompt pass: the next
+    // greedy request rebuilds it through the existing cold path (Prime's
+    // Reset + PrimeTargetContext, or a cold AppendTargetContext re-prime).
+    draft_backend_->Reset();
+  }
+}
+
 void SpeculativeVerifier::ConfigureAdaptiveDraftPolicy() {
+  if (draft_backend_ != nullptr)
+    draft_backend_->SetTargetRowLimit(target_executor_->MaxVerificationRows());
   options_.max_draft_tokens = std::max(options_.max_draft_tokens, 1U);
   options_.min_draft_tokens =
       std::clamp(options_.min_draft_tokens, 1U, options_.max_draft_tokens);
@@ -442,9 +470,10 @@ void SpeculativeVerifier::UpdateAdaptiveDraftLength(std::size_t accepted,
 }
 
 tokenization::TokenId SpeculativeVerifier::AdvanceCommittedToken(
-    tokenization::TokenId token, std::uint32_t position) {
+    tokenization::TokenId token, std::uint32_t position,
+    bool skip_draft_upkeep) {
   const auto next = target_executor_->ForwardToken(token, position);
-  if (draft_backend_ != nullptr &&
+  if (!skip_draft_upkeep && draft_backend_ != nullptr &&
       draft_backend_->RequiresTargetHiddenStates()) {
     const auto hidden = target_executor_->CopyLastHidden();
     if (hidden.empty() || !draft_backend_->AppendTargetContext(
@@ -641,12 +670,20 @@ SpeculativeVerifier::PreparedStep SpeculativeVerifier::PrepareStep(
 void SpeculativeVerifier::PrepareTargetOnlyStep(PreparedStep& prepared,
                                                 const StepRequest& request,
                                                 bool defer_target_only) {
+  // A sampled request with no draft tokens (greedy-only drafter) runs the
+  // plain target step: skip every drafter-side update (context projection /
+  // rolling cache / injection). Greedy budget-1 steps keep today's upkeep
+  // (pinned by TestConcurrentTargetOnlySteps). The drafter state for the next
+  // greedy request is rebuilt the way a new request already rebuilds it
+  // (Prime Reset + PrimeTargetContext, or a cold AppendTargetContext re-prime).
+  const bool skip_draft_upkeep =
+      prepared.sampled && prepared.max_draft_tokens == 0;
   auto& working_sampler =
       prepared.sampled ? *prepared.working_sampler : request.sampler;
   if (defer_target_only) {
     prepared.target_only = true;
     prepared.inputs = {request.current_token};
-    prepared.capture_hidden = draft_backend_ != nullptr &&
+    prepared.capture_hidden = !skip_draft_upkeep && draft_backend_ != nullptr &&
                               draft_backend_->RequiresTargetHiddenStates();
     prepared.capture_logits =
         (prepared.sampled || options_.retain_frontier_logits ||
@@ -657,7 +694,8 @@ void SpeculativeVerifier::PrepareTargetOnlyStep(PreparedStep& prepared,
   tokenization::TokenId next = 0;
   {
     CostTimer cost_ar(g_cost.ar_ms);
-    next = AdvanceCommittedToken(request.current_token, request.position);
+    next = AdvanceCommittedToken(request.current_token, request.position,
+                                 skip_draft_upkeep);
     if (prepared.sampled && !working_sampler.CanSelectArgmax(next))
       next = target_executor_->SampleLastLogits(working_sampler);
     // Without sampling the device argmax publishes as-is; a banned one diverts
@@ -889,7 +927,11 @@ SpeculativeVerifier::ProcessVerificationChunk(
   if (prepared.target_only) {
     target_executor_->FinishVerification();
     const auto prediction = verification.predictions.front();
+    // A sampled request with no draft tokens skips the drafter append (same
+    // rule as PrepareTargetOnlyStep): a governor-paused greedy step still
+    // appends, as does a greedy budget-1 tail step.
     if (capture_target_hidden &&
+        !(prepared.sampled && prepared.max_draft_tokens == 0) &&
         !draft_backend_->AppendTargetContext(
             {.prompt_tokens = verification_inputs,
              .prompt_hidden_states = verification.hidden_states,
@@ -1278,6 +1320,8 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
   if (draft_backend_ == nullptr || max_draft_tokens == 0) {
     tokenization::TokenId next = 0;
     {
+      // Sequential verification only runs for untouched greedy requests, so a
+      // budget-1 tail keeps today's upkeep (same rule as the batch path).
       CostTimer cost_ar(g_cost.ar_ms);
       next = AdvanceCommittedToken(current_token, cur_pos);
     }
@@ -1318,7 +1362,10 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
   }
   const auto proposal = std::move(*proposal_holder);
   if (proposal.tokens.empty()) {
-    const auto next = AdvanceCommittedToken(current_token, cur_pos);
+    // A governor pause or cold start keeps the drafter warm for the next
+    // round: this empty proposal still carries draft tokens in max_draft.
+    const auto next = AdvanceCommittedToken(current_token, cur_pos,
+                                            /*skip_draft_upkeep=*/false);
     std::vector<float> next_logits;
     if (options_.retain_frontier_logits) {
       const auto logits = target_executor_->CopyLastLogits();
@@ -1843,8 +1890,11 @@ tokenization::TokenId SpeculativeVerifier::ExtendPrompt(
     throw std::invalid_argument(
         "prompt extension needs a nonempty retained prefix");
   }
-  const bool capture =
-      draft_backend_ != nullptr && draft_backend_->RequiresTargetHiddenStates();
+  // Sampled requests on a greedy-only drafter skip the drafter prompt append
+  // and its hidden capture, exactly as Prime does; nothing enters the drafter.
+  const bool capture = prefill_draft_upkeep_allowed_ &&
+                       draft_backend_ != nullptr &&
+                       draft_backend_->RequiresTargetHiddenStates();
   const auto target_layer_ids = capture ? draft_backend_->TargetHiddenLayerIds()
                                         : std::span<const std::uint32_t>{};
   const std::uint32_t prompt_skip =
@@ -1912,8 +1962,12 @@ tokenization::TokenId SpeculativeVerifier::PromptThrough(
     Reset();
     target_executor_->Reset();
   }
-  const bool capture =
-      draft_backend_ != nullptr && draft_backend_->RequiresTargetHiddenStates();
+  // Sampled requests on a greedy-only drafter feed no prompt features to the
+  // drafter (Prime / ExtendPrompt rule), so the boundary snapshot holds a
+  // cold drafter like the dspark snapshot already does.
+  const bool capture = prefill_draft_upkeep_allowed_ &&
+                       draft_backend_ != nullptr &&
+                       draft_backend_->RequiresTargetHiddenStates();
   const auto target_layer_ids = capture ? draft_backend_->TargetHiddenLayerIds()
                                         : std::span<const std::uint32_t>{};
   const auto head = tokens.first(boundary - position);
@@ -1998,8 +2052,12 @@ tokenization::TokenId SpeculativeVerifier::Prime(
     g_cost.prime_ms = 0.0;
   }
 
-  const bool capture_hidden =
-      draft_backend_ != nullptr && draft_backend_->RequiresTargetHiddenStates();
+  // A request that can receive no draft tokens (sampled on a greedy-only
+  // drafter) never feeds the drafter at prefill: skip both the append and
+  // the target's device-to-host hidden capture for this pass.
+  const bool capture_hidden = prefill_draft_upkeep_allowed_ &&
+                              draft_backend_ != nullptr &&
+                              draft_backend_->RequiresTargetHiddenStates();
   const auto target_layer_ids = capture_hidden
                                     ? draft_backend_->TargetHiddenLayerIds()
                                     : std::span<const std::uint32_t>{};
@@ -2012,7 +2070,10 @@ tokenization::TokenId SpeculativeVerifier::Prime(
   // A chunk whose every row falls below the drafter's window boundary needs
   // no features; skip the target's device-to-host hidden capture for it.
   const bool capture = capture_hidden && prompt_skip < prompt_tokens.size();
-  target_executor_->SetPromptHiddenCapture(capture, target_layer_ids);
+  // The prime only consumes rows at/after the drafter window boundary; pass
+  // it down so the target copies just those rows to the host.
+  target_executor_->SetPromptHiddenCapture(capture, target_layer_ids,
+                                           prompt_skip);
   const tokenization::TokenId first_token =
       target_executor_->ForwardPromptSuffix(prompt_tokens, 0, compute_logits);
   if (compute_logits && target_logits_hook_) {

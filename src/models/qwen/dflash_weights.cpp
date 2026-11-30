@@ -502,7 +502,22 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
     }
   }
 
-  const std::size_t encoder_input = df_cfg.target_layer_ids.size() * hidden;
+  // The encoder's per-token input is the concatenation of one target-layer
+  // state per tap. A target whose state is wider than the draft's hidden
+  // size declares that width as dflash.target_hidden_size (Raon-1-mini:
+  // 10240 = 4 hyper-connection streams x 2560); Qwen drafters omit the key
+  // and keep the draft hidden size.
+  const auto target_hidden_size =
+      reader.GetMetadataUint32(prefix + "target_hidden_size");
+  if (target_hidden_size.has_value() && *target_hidden_size == 0) {
+    SetError(error_msg,
+             "DFlash-2 metadata 'dflash.target_hidden_size' must be positive");
+    return std::nullopt;
+  }
+  df_cfg.target_hidden_size = target_hidden_size.value_or(config.hidden_size);
+
+  const std::size_t encoder_input =
+      df_cfg.target_layer_ids.size() * df_cfg.target_hidden_size;
   if (!BindRequiredTensor(reader, "fc.weight", hidden * encoder_input, true,
                           weights.fc_projection, error_msg) ||
       !BindRequiredTensor(reader, "enc.output_norm.weight", hidden, false,
@@ -599,6 +614,53 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
   }
 
   return weights;
+}
+
+bool QwenDFlashWeights::BindSharedTargetTensors(const core::GgufReader& target,
+                                                std::string* error_msg) {
+  const std::size_t hidden = config.hidden_size;
+  const std::size_t vocab = config.vocab_size;
+  if (hidden == 0 || vocab == 0) {
+    SetError(error_msg,
+             "DFlash-2 shared target tensors require a loaded draft config");
+    return false;
+  }
+  const std::size_t expected = hidden * vocab;
+  const auto bind = [&](std::string_view name,
+                        models::QwenTensorRef& destination) {
+    destination = TensorRef(target, name);
+    if (destination.empty()) {
+      SetError(error_msg, "Target GGUF is missing required tensor '" +
+                              std::string(name) + "'");
+      return false;
+    }
+    if (destination.num_elements != expected) {
+      SetError(error_msg, "Target tensor '" + std::string(name) + "' has " +
+                              std::to_string(destination.num_elements) +
+                              " elements; expected " +
+                              std::to_string(expected));
+      return false;
+    }
+    if (!IsSupportedMatrixType(destination.type)) {
+      SetError(error_msg, "Target tensor '" + std::string(name) +
+                              "' has unsupported type " +
+                              std::string(core::ToString(destination.type)));
+      return false;
+    }
+    if (!destination.FitsAvailableStorage()) {
+      SetError(error_msg, "Target tensor '" + std::string(name) +
+                              "' exceeds its mapped GGUF storage");
+      return false;
+    }
+    return true;
+  };
+  if (!bind("token_embd.weight", token_embedding) ||
+      !bind("output.weight", output)) {
+    token_embedding = {};
+    output = {};
+    return false;
+  }
+  return true;
 }
 
 }  // namespace superroc::speculative

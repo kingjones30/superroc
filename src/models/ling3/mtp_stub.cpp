@@ -13,7 +13,27 @@ bool SpeculativeEnabled() noexcept {
   return {};
 }
 
+bool MtpCacheEnabled() noexcept {
+  return {};
+}
+
+bool MtpSampledEnabled() noexcept {
+  return {};
+}
+
+std::size_t MtpSampledTopK() noexcept {
+  return 16;
+}
+
+bool MtpSampledDebug() noexcept {
+  return {};
+}
+
 State* SpecHead([[maybe_unused]] SpecState* spec) noexcept {
+  return {};
+}
+
+bool HeadAnchored([[maybe_unused]] const State* state) noexcept {
   return {};
 }
 
@@ -42,7 +62,7 @@ bool SpecStep([[maybe_unused]] void* trunk, [[maybe_unused]] SpecState* spec,
               [[maybe_unused]] std::vector<float>* h_prev_out,
               [[maybe_unused]] SpecStats* stats,
               [[maybe_unused]] const std::function<bool(std::int32_t)>& is_stop,
-              std::string* error_msg) {
+              std::string* error_msg, [[maybe_unused]] SampledVerify* sampled) {
   if (error_msg)
     *error_msg = "ling3 MTP draft head needs the HIP build";
   return {};

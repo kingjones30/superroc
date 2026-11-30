@@ -417,6 +417,17 @@ bool QwenFp4PortedOn() {
   return on;
 }
 
+// SUPERROC_MOE_F16_MIXERS=1 lets a model with MoE layers take the F16
+// prefill route for its mixers (attention and linear-attention projections).
+// Unset or anything else keeps today's routes for those models.
+bool MoeF16MixersOn() {
+  static const bool on = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_MOE_F16_MIXERS");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
 bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
                            std::size_t batch) {
   const auto& config = weights.config;
@@ -442,10 +453,16 @@ bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
   // kind). Files with no FP4 tensor keep today's logic verbatim below, so
   // stock files are bit-identical with the switch on or off. MoE layers
   // keep the grouped expert path (KAT is already 4.9x the fork there).
+  // The expert FFN of a MoE layer keeps its own path, so its FFN tensors
+  // are outside the checked set below.
+  bool any_moe = false;
+  bool any_dense_ffn = false;
   for (const auto& layer : weights.layers) {
-    if (layer.is_moe)
-      return false;
+    any_moe |= layer.is_moe;
+    any_dense_ffn |= !layer.is_moe;
   }
+  if (any_moe && !MoeF16MixersOn())
+    return false;
   // The route gate is pure (host-tested in
   // tests/models/qwen/fp4_f16_gate_test.cpp) and shared with the test.
   const int fp4_mode = QwenFp4F16PrefillMode();
@@ -454,9 +471,11 @@ bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
   for (const auto& layer : weights.layers) {
     models::qwen::QwenFp4F16LayerTypes mix;
     mix.is_full_attention = layer.is_full_attention;
-    mix.ffn_gate = layer.ffn_gate.type;
-    mix.ffn_up = layer.ffn_up.type;
-    mix.ffn_down = layer.ffn_down.type;
+    if (!layer.is_moe) {
+      mix.ffn_gate = layer.ffn_gate.type;
+      mix.ffn_up = layer.ffn_up.type;
+      mix.ffn_down = layer.ffn_down.type;
+    }
     mix.attn_q = layer.attn_q.type;
     mix.attn_k = layer.attn_k.type;
     mix.attn_v = layer.attn_v.type;
@@ -515,8 +534,10 @@ bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
   // non-zero and a multiple of 32 (the ported kernels' contract; any batch
   // and m), and K % 256 == 0 holds wherever a tensor needs DirectGemm's
   // contract (all 27B/MiMo K dims qualify, so FP4 always takes F16).
-  const std::size_t kdims[] = {config.hidden_size, config.intermediate_size,
-                               config.AttentionSize(), config.ssm_inner_size};
+  const std::size_t kdims[] = {
+      config.hidden_size,
+      any_dense_ffn ? config.intermediate_size : config.hidden_size,
+      config.AttentionSize(), config.ssm_inner_size};
   for (std::size_t k : kdims) {
     if (k == 0 || k % 32 != 0)
       return false;
@@ -530,6 +551,8 @@ bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
     const models::QwenTensorRef* ffn[] = {&layer.ffn_gate, &layer.ffn_up,
                                           &layer.ffn_down};
     for (const auto* t : ffn) {
+      if (layer.is_moe)
+        break;
       if (IsQwenFp4(t->type))
         continue;
       if (!supported(*t) || !non_fp4_ok)
@@ -610,6 +633,11 @@ void QwenGpuExecutor::PrepareInt4Route() {
 
 bool QwenGpuExecutor::CanCheckpointPromptInPass() const noexcept {
   const auto& config = weights_.config;
+  // INKLING2: the prompt walk is a single-token loop with no SSM row splits;
+  // the armed position is captured per token in ForwardInkling2PromptChunk.
+  if (config.inkling2) {
+    return vision_input_.layout().images.empty();
+  }
   return !config.attention_only && !config.lfm2 && !config.flint &&
          !config.llama && vision_input_.layout().images.empty() &&
          detail::ShouldUseSsmRowSplitRecurrence(
@@ -652,6 +680,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   }
   if (config.flint) {
     return ForwardFlintPromptChunk(prompt_tokens, start_pos, compute_logits);
+  }
+  if (config.inkling2) {
+    return ForwardInkling2PromptChunk(prompt_tokens, start_pos, compute_logits);
   }
   if (config.llama) {
     return ForwardLlamaPromptChunk(prompt_tokens, start_pos, compute_logits);
@@ -1186,9 +1217,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
       // (each call re-reads up to 32 experts). The grouped path sorts the
       // chunk on device and reads each expert once per 16 of its tokens.
       kat_prof.Arm();
-      LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_attn_out,
-                               arena_.d_hidden, batch_size, hidden_size,
-                               arena_.stream);
+      // On the F16 route the mixer's output projection has already added its
+      // result to the hidden state.
+      if (!half_prefill) {
+        LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_attn_out,
+                                 arena_.d_hidden, batch_size, hidden_size,
+                                 arena_.stream);
+      }
       LaunchBatchedRMSNorm(arena_.d_hidden,
                            static_cast<const float*>(layer.ffn_norm.data),
                            arena_.d_normed, arena_.d_scratch_bf16, batch_size,
@@ -1387,7 +1422,28 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
         }
       } else if (KatMoeGrouped(moe_expert, moe_used)) {
         kat_prof.Arm();
-        if (LaunchKatMoeRoutedGrouped(
+        // F16 routed experts behind SUPERROC_MOE_F16_EXPERTS=1, taken only
+        // when all three expert tensors share one type. A "not taken" return
+        // (1) falls through to the grouped path; any other non-OK value is an
+        // error. The shared-expert call below is unchanged.
+        bool expert_y_written = false;
+        if (MoeF16ExpertsOn() &&
+            layer.ffn_gate_exps.type == layer.ffn_up_exps.type &&
+            layer.ffn_gate_exps.type == layer.ffn_down_exps.type) {
+          const int f16_rc = LaunchQwenMoeRoutedF16(
+              static_cast<int>(layer.ffn_gate_exps.type),
+              layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+              layer.ffn_down_exps.data, arena_.d_normed, arena_.d_moe_ids,
+              arena_.d_moe_weights, moe_tokens, moe_used, moe_expert,
+              moe_hidden, moe_ff, arena_.d_moe_y, arena_.stream);
+          if (f16_rc == SUPERROC_FP4_OK) {
+            expert_y_written = true;
+          } else if (f16_rc != 1) {
+            throw std::runtime_error("qwen35moe F16 routed experts failed");
+          }
+        }
+        if (!expert_y_written &&
+            LaunchKatMoeRoutedGrouped(
                 static_cast<int>(layer.ffn_gate_exps.type),
                 layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
                 layer.ffn_down_exps.data, arena_.d_normed, arena_.d_moe_ids,
@@ -1437,7 +1493,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
         }
         // Stream-ordered per-set check. The bare aggregate
         // read could precede these kernels and miss a bad-router-id error
-        // (the R6 stale class); it also cleared every other session's word.
+        // (the stale class); it also cleared every other session's word.
         // A refusal fails loudly, as on the decode sites.
         const int slot_set = superroc_fp4_slot_stream_attach_at(
             arena_.stream, __func__, static_cast<long>(moe_hidden));
@@ -1747,6 +1803,12 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardVerificationChunk(
     return ForwardLlamaVerificationChunk(candidate_tokens, start_pos,
                                          capture_logits);
   }
+  // Rows through the prompt pass with per-row conv snapshots.
+  // More than 64 rows fall through to the token-by-token decode loop below.
+  if (weights_.config.inkling2 && candidate_tokens.size() <= 64) {
+    return ForwardInkling2VerificationRows(candidate_tokens, start_pos,
+                                           capture_logits);
+  }
   if (!weights_.config.lfm2 && !weights_.config.flint) {
     return ForwardDecodeEquivalentVerificationChunk(candidate_tokens, start_pos,
                                                     capture_logits);
@@ -1804,6 +1866,7 @@ void QwenGpuExecutor::CommitVerificationChunk(
     std::uint32_t start_pos) {
   if (committed_tokens.empty()) {
     lfm2_rows_verified_ = false;
+    inkling_rows_verified_ = false;
     return;
   }
   // llama and Flint have no recurrent state to rebuild, and their
@@ -1843,6 +1906,23 @@ void QwenGpuExecutor::CommitVerificationChunk(
       ReplaySsmState(start_pos, static_cast<std::uint32_t>(replayed));
   }
   replaying_ssm_state_ = false;
+  // The verified rows already wrote the KV entries of every
+  // position (positional planes: full rows at pos, local rings at pos % ring
+  // rows), so accepting a prefix only has to restore the loop conv state
+  // saved after its last row -- the accepted rows never run again.
+  if (weights_.config.inkling2 && inkling_rows_verified_) {
+    inkling_rows_verified_ = false;
+    arena_.DisableSsmReplayCapture();
+    const std::size_t conv_floats =
+        static_cast<std::size_t>(weights_.config.LoopSlotCount()) *
+        models::inkling2::ConvStateFloats(weights_.config);
+    HIP_CHECK(hipMemcpyAsync(
+        arena_.d_inkling_conv,
+        d_inkling_row_conv_ + (committed_tokens.size() - 1) * conv_floats,
+        conv_floats * sizeof(float), hipMemcpyDeviceToDevice, arena_.stream));
+    HIP_CHECK(hipStreamSynchronize(arena_.stream));
+    return;
+  }
   // LFM2: the verified rows already wrote the KV entries of every position
   // (append-only, see QwenGpuArena::SaveState), so accepting a prefix only
   // has to restore the short-conv state saved after its last row -- the

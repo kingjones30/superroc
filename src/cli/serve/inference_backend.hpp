@@ -37,6 +37,10 @@ namespace superroc::models::ling3::vision {
 class VisionTower;
 }
 
+namespace superroc::models::inkling2::vision {
+class Encoder;
+}
+
 namespace superroc::tokenization {
 class QwenTokenizer;
 }
@@ -103,13 +107,15 @@ public:
 
 #if defined(ENGINE_ENABLE_HIP)
   /// Installs a previously loaded model without duplicating mapped weights.
-  bool load(std::shared_ptr<const hip::QwenGpuModel> model, std::string* error,
-            std::uint32_t max_context = 0, std::size_t session_count = 1,
-            TextPrefillPolicy prefill_policy = {},
-            TextSchedulerPolicy scheduler_policy = {},
-            TextSpeculativeConfig speculative_config = {},
-            TextDiskCacheConfig disk_cache_config = {},
-            TextRunnerRamCacheOptions ram_cache_config = {});
+  bool load(
+      std::shared_ptr<const hip::QwenGpuModel> model, std::string* error,
+      std::uint32_t max_context = 0, std::size_t session_count = 1,
+      TextPrefillPolicy prefill_policy = {},
+      TextSchedulerPolicy scheduler_policy = {},
+      TextSpeculativeConfig speculative_config = {},
+      TextDiskCacheConfig disk_cache_config = {},
+      TextRunnerRamCacheOptions ram_cache_config = {},
+      std::shared_ptr<models::inkling2::vision::Encoder> inkling_vision = {});
 
   /// Installs a previously loaded DeepSeek model with request-owned sessions.
   bool load(std::shared_ptr<models::deepseek_v4_flash::Model> model,
@@ -162,6 +168,7 @@ public:
   [[nodiscard]] bool muse_channel_parse() const override;
   [[nodiscard]] bool lfm2_pythonic_tools() const override;
   [[nodiscard]] bool unconstrained_native_tools() const override;  // Ling3
+  [[nodiscard]] bool inkling_block_parse() const override;         // Inkling 2
   [[nodiscard]] std::string speculative_status() const override;
   /// The draft length the loaded drafter uses when it chose it itself (a
   /// model file's own MTP block, or no --draft-tokens); zero otherwise.

@@ -192,6 +192,14 @@ if(ENGINE_ENABLE_HIP)
   add_executable(lvv_describe EXCLUDE_FROM_ALL vision_describe.cpp)
   target_link_libraries(lvv_describe PRIVATE superroc_ling3 superroc_ling3_reference)
 
+  # Parity dump: decode -> dynamic resize -> tower for one image. With
+  # SUPERROC_LING3_VISION_DUMP set to a prefix the tower also writes the
+  # resized RGB, the normalized CHW tensor and the output rows, so each
+  # stage can be compared with llama.cpp's mtmd dump of the same image.
+  add_executable(ling3_vision_dump EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/ling3_vision_dump.cpp)
+  target_link_libraries(ling3_vision_dump PRIVATE superroc_core superroc_ling3)
+
 
   # The token-parallel KDA conv against a VERBATIM copy of
   # build28g's serial conv_silu_kernel that lives inside the test -- the "old" side is not
@@ -214,11 +222,21 @@ if(ENGINE_ENABLE_HIP)
   # small shapes. EXCLUDE_FROM_ALL: built by name, run on an otherwise idle GPU.
   add_executable(superroc_ling3_gemm_test EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/ling3_gemm_test.cpp
-    ${LING3_KERNEL_DIR}/ling3_gemm.hip)
-  set_source_files_properties(${LING3_KERNEL_DIR}/ling3_gemm.hip PROPERTIES LANGUAGE HIP)
+    ${LING3_KERNEL_DIR}/ling3_gemm.hip
+    # ling3_gemm.hip's ling3_route_batch calls the two router-logits kernels
+    # defined in ling3_moe_group.hip; the target was only ever linked against
+    # hip::host, so it could never resolve them.
+    ${LING3_KERNEL_DIR}/ling3_moe_group.hip)
+  set_source_files_properties(${LING3_KERNEL_DIR}/ling3_gemm.hip
+    ${LING3_KERNEL_DIR}/ling3_moe_group.hip PROPERTIES LANGUAGE HIP)
   set_target_properties(superroc_ling3_gemm_test PROPERTIES HIP_STANDARD 17
     HIP_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
   target_include_directories(superroc_ling3_gemm_test PRIVATE ${LING3_KERNEL_DIR})
+  # ling3_gemm.hip calls ::superroc::hip_check::LaunchFailed(), which
+  # src/core/hip_launch_check.hpp only declares under ENGINE_ENABLE_HIP. The
+  # library gets the define from superroc_core (PUBLIC); this target links only
+  # hip::host, so it has to carry it too or the kernel object does not compile.
+  target_compile_definitions(superroc_ling3_gemm_test PRIVATE ENGINE_ENABLE_HIP=1)
   target_compile_options(superroc_ling3_gemm_test PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O2>
     $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
@@ -261,10 +279,48 @@ if(ENGINE_ENABLE_HIP)
   set_target_properties(superroc_ling3_wmma_test PROPERTIES HIP_STANDARD 17
     HIP_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
   target_include_directories(superroc_ling3_wmma_test PRIVATE ${LING3_KERNEL_DIR})
+  # ling3_wmma.hip calls ::superroc::hip_check::LaunchFailed(), which
+  # src/core/hip_launch_check.hpp only declares under ENGINE_ENABLE_HIP (the
+  # define superroc_ling3 inherits from superroc_core); this target links only
+  # hip::host, so it carries it too, exactly like superroc_ling3_gemm_test.
+  target_compile_definitions(superroc_ling3_wmma_test PRIVATE ENGINE_ENABLE_HIP=1)
   target_compile_options(superroc_ling3_wmma_test PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O2>
     $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
   target_link_libraries(superroc_ling3_wmma_test PRIVATE hip::host)
+
+  # Unit gate for the ggml Q4_0 / Q8_0 / Q5_0 / Q6_K weight types on the
+  # W8A8 int8-WMMA path: integer-recipe oracle (gate 1e-5) + F32 oracle, dense
+  # m = 1/16/37/512 and grouped over 3 uneven experts, plus the "not handled" code.
+  add_executable(superroc_ling3_wmma_types_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/ling3_wmma_types_test.cpp
+    ${LING3_KERNEL_DIR}/ling3_wmma.hip)
+  set_target_properties(superroc_ling3_wmma_types_test PROPERTIES HIP_STANDARD 17
+    HIP_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(superroc_ling3_wmma_types_test PRIVATE ${LING3_KERNEL_DIR})
+  target_compile_definitions(superroc_ling3_wmma_types_test PRIVATE ENGINE_ENABLE_HIP=1)
+  target_compile_options(superroc_ling3_wmma_types_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O2>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
+  target_link_libraries(superroc_ling3_wmma_types_test PRIVATE hip::host)
+
+  # Microbench of the grouped expert W8A8 GEMM on a dumped routing
+  # (LING3_MOE_DUMP_GROUPS, rocm_backend.cpp): Q4_0 vs FP4 on the production
+  # tile, the BK / BN / BM tile sweep and the runtime-occupancy numbers.
+  # Compiles ling3_wmma.hip itself (like the two tests above) with the
+  # bench-only tile-sweep entry enabled; no other target defines it.
+  add_executable(superroc_ling3_moe_wmma_bench EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/ling3_moe_wmma_bench.cpp
+    ${LING3_KERNEL_DIR}/ling3_wmma.hip)
+  set_target_properties(superroc_ling3_moe_wmma_bench PROPERTIES HIP_STANDARD 17
+    HIP_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(superroc_ling3_moe_wmma_bench PRIVATE ${LING3_KERNEL_DIR})
+  target_compile_definitions(superroc_ling3_moe_wmma_bench PRIVATE ENGINE_ENABLE_HIP=1
+    LING3_WMMA_TILE_SWEEP=1)
+  target_compile_options(superroc_ling3_moe_wmma_bench PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O2>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
+  target_link_libraries(superroc_ling3_moe_wmma_bench PRIVATE hip::host)
 
   # Unit gate for mla_attn_tok (tiled, warp pairs) vs the proven
   # serial mla_attn, on synthetic tensors at the real shapes. No model load.
@@ -323,6 +379,26 @@ if(ENGINE_ENABLE_HIP)
   add_executable(superroc_ling3_trace_decode EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/ling3_trace_decode.cpp)
   target_link_libraries(superroc_ling3_trace_decode PRIVATE superroc_ling3
+    superroc_ling3_reference)
+
+  # A load-and-decode driver: the server's load path (ROCm, experts
+  # resident, batched prefill) with a decode-only tg timing and a greedy decode
+  # of a prompt. The `bench` / `prompt` subcommands route bailingmoe3 to the
+  # Qwen loader, which refuses it, so this goes straight to models/ling3::Model.
+  add_executable(superroc_ling3_l2_decode EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/ling3_l2_decode.cpp)
+  # engine.cpp instantiates ReferenceModel even for a ROCm-only load, so the
+  # oracle (reference.cpp) has to be on the link line, exactly as trace_decode.
+  target_link_libraries(superroc_ling3_l2_decode PRIVATE superroc_ling3
+    superroc_ling3_reference)
+
+  # A kernel-profile driver: the server's prompt pass (chunks of
+  # PrefillBatchChunk tokens, "-p N -n 0") and a decode-only run ("-p 0 -n N")
+  # in one process, with CLOCK_MONOTONIC phase bounds and 2 s trace gaps, for
+  # rocprofv3 --kernel-trace. Same link line as l2_decode.
+  add_executable(superroc_ling3_l4_profile EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/ling3_l4_profile.cpp)
+  target_link_libraries(superroc_ling3_l4_profile PRIVATE superroc_ling3
     superroc_ling3_reference)
 
   # Split-K decode-attention gate vs the serial mla_attn.
@@ -386,6 +462,24 @@ if(ENGINE_ENABLE_HIP)
 add_executable(superroc_ling3_gemv_q8_test EXCLUDE_FROM_ALL
   ${PROJECT_SOURCE_DIR}/tools/ling3_gemv_q8_test.cpp)
 target_link_libraries(superroc_ling3_gemv_q8_test PRIVATE superroc_ling3 ${CMAKE_DL_LIBS})
+
+# The Ling-3.2-air quants (Q4_0 / Q4_1 / Q5_0) on the decode path: ling3_gemv
+# against a CPU transcription of the same integer arithmetic, ling3_gemm_fast /
+# dequant / embedding against the CPU dequant, and the grouped expert FFN with a
+# Q4_1 down against the per-expert host loop. Needs the GPU; smallest shapes first.
+add_executable(superroc_ling3_gemv_q4q5_test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/tools/ling3_gemv_q4q5_test.cpp)
+target_link_libraries(superroc_ling3_gemv_q4q5_test PRIVATE superroc_ling3 ${CMAKE_DL_LIBS})
+
+# The small-m verify gate on the real weights: StepMultiDispatch with
+# LING3_MTP_MULTI=1 and SUPERROC_LING3_VERIFY_MULTIROW=1 against m sequential
+# Steps, logits memcmp'd per row for m = 2, 3, 4 on 3 prompts. Refuses to run
+# when MultiRowWeightsSupported() is false (the fallback IS StepMulti, so the
+# comparison would be vacuous). Loads the full resident plan (~64 GiB): run it
+# on an otherwise idle GPU.
+add_executable(superroc_ling3_multiverify_test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/tools/ling3_multiverify_test.cpp)
+target_link_libraries(superroc_ling3_multiverify_test PRIVATE superroc_ling3 ${CMAKE_DL_LIBS})
 
 # The two-phase argmax, byte-for-byte vs the CPU reference on
 # random rows, crafted ties, all -INF, NaNs, slice-boundary n, and stride rows.
@@ -475,7 +569,18 @@ add_executable(superroc_ling3_tokenize EXCLUDE_FROM_ALL
   ${PROJECT_SOURCE_DIR}/src/core/gguf_reader.cpp
   ${PROJECT_SOURCE_DIR}/src/core/quant/ggml_dequant.cpp)
 target_include_directories(superroc_ling3_tokenize PRIVATE ${PROJECT_SOURCE_DIR})
-target_link_libraries(superroc_ling3_tokenize PRIVATE ICU::uc)
+target_link_libraries(superroc_ling3_tokenize PRIVATE ICU::uc ICU::i18n)
+
+# tokenizer.ggml.normalizer.nfc on the Ling tokenizer: NFD / NFC spellings encode
+# to the same ids when the key is set (the 3.2 file), ASCII is untouched either
+# way. CPU only, same self-contained sources as the parity probe above.
+add_executable(superroc_ling3_tokenizer_nfc_test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/tools/ling3_tokenizer_nfc_test.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/tokenizer.cpp
+  ${PROJECT_SOURCE_DIR}/src/core/gguf_reader.cpp
+  ${PROJECT_SOURCE_DIR}/src/core/quant/ggml_dequant.cpp)
+target_include_directories(superroc_ling3_tokenizer_nfc_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(superroc_ling3_tokenizer_nfc_test PRIVATE ICU::uc ICU::i18n)
 
 # Host test for the Ling MTP depth rule (depth_rule.hpp). CPU only.
 add_executable(depth_rule_test EXCLUDE_FROM_ALL depth_rule_test.cpp)

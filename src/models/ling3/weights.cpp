@@ -16,11 +16,21 @@ using core::GgmlType;
 /// file carries a ROCmFP4 LM head and a Q6_K token_embd, while the VL file
 /// carries a Q6_K LM head and a Q5_K token_embd, so both K-quants are bound
 /// here and the exact type travels with the tensor.
+///
+/// Ling-3.2-air (bartowski Q4_0) is plain ggml quants end to end: Q4_0 for
+/// the embedding, the routed experts and most projections, Q4_1 for the two
+/// dense-down tensors and five routed-down stacks, Q5_0 for half the shared
+/// experts, plus Q6_K / Q8_0 / F32 as before. Repacking at load is not an
+/// option (Q4_1 is not exact in Q8_0), so the three legacy types are bound
+/// as they are and decoded by the kernels that carry them.
 bool IsSupportedType(GgmlType type) {
   switch (type) {
     case GgmlType::kF32:
     case GgmlType::kF16:
     case GgmlType::kBF16:
+    case GgmlType::kQ4_0:
+    case GgmlType::kQ4_1:
+    case GgmlType::kQ5_0:
     case GgmlType::kQ8_0:
     case GgmlType::kQ5_K:
     case GgmlType::kQ6_K:
@@ -89,6 +99,20 @@ struct Binder {
     VectorRef v;
     v.tensor = Get(name, {n});
     return v;
+  }
+
+  /// Binds the first of two spellings the file actually carries. The 3.2
+  /// converter writes the KDA fine-gate projections as `ssm_f_a` / `ssm_g_a`;
+  /// the 3.0 files write `ssm_f` / `ssm_g`. Both are the same [hidden, inner]
+  /// matrix, so the artifact's spelling is bound and the other is never
+  /// required. Neither present fails on `first`, like any missing tensor.
+  TensorRef GetEither(std::string_view first, std::string_view second,
+                      std::initializer_list<std::uint64_t> ne) {
+    if (gguf.FindTensor(first) == nullptr &&
+        gguf.FindTensor(second) != nullptr) {
+      return Get(second, ne);
+    }
+    return Get(first, ne);
   }
 
   /// Re-views a validated [kc, 1, inner] conv weight as the 2-D [kc, inner]
@@ -189,8 +213,9 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& gguf,
       k.conv_q = conv("ssm_conv1d_q.weight");
       k.conv_k = conv("ssm_conv1d_k.weight");
       k.conv_v = conv("ssm_conv1d_v.weight");
-      k.w_f = b.Get(p + "ssm_f.weight", {H, inner});
-      k.w_g = b.Get(p + "ssm_g.weight", {H, inner});
+      // 3.2 names these ssm_f_a / ssm_g_a; 3.0 names them ssm_f / ssm_g.
+      k.w_f = b.GetEither(p + "ssm_f.weight", p + "ssm_f_a.weight", {H, inner});
+      k.w_g = b.GetEither(p + "ssm_g.weight", p + "ssm_g_a.weight", {H, inner});
       k.w_beta = b.Get(p + "ssm_beta.weight", {H, heads});
       // ssm_a is stored [1, n_head]; flatten it so one row reads all heads.
       {

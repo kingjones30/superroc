@@ -3,6 +3,7 @@
 #include <array>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -12,7 +13,9 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/snapshot_transfer.hpp"
+#include "src/models/flint/hip/flint_attention.hpp"  // K2 int8 switch
 #include "src/models/glimmer/hip/glimmer_attention.hpp"
+#include "src/models/inkling2/hip/inkling2_kernels.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
@@ -34,6 +37,23 @@ std::size_t CheckedMultiply(std::size_t left, std::size_t right) {
   return left * right;
 }
 
+// Off-by-default per-buffer accounting for the inkling snapshot
+// writer. SUPERROC_INK_SNAP_DEBUG=1 prints every device buffer the inkling
+// branch of SaveSnapshot copies, with its bytes and the capture position.
+bool InklingSnapDebugEnabled() {
+  static const bool enabled = std::getenv("SUPERROC_INK_SNAP_DEBUG") != nullptr;
+  return enabled;
+}
+
+void InklingSnapCopy(const char* buffer, std::size_t bytes,
+                     std::uint32_t valid_context) {
+  if (!InklingSnapDebugEnabled()) {
+    return;
+  }
+  std::fprintf(stderr, "inkling-snapshot valid=%u buffer=%s bytes=%zu\n",
+               valid_context, buffer, bytes);
+}
+
 std::size_t CheckedSum(std::size_t left, std::size_t right) {
   if (right > std::numeric_limits<std::size_t>::max() - left) {
     throw std::overflow_error("Qwen GPU allocation total overflows");
@@ -43,6 +63,45 @@ std::size_t CheckedSum(std::size_t left, std::size_t right) {
 
 void CheckedAdd(std::size_t value, std::size_t* total) {
   *total = CheckedSum(*total, value);
+}
+
+/// INKLING2 device-snapshot bytes at `valid_context`: the full slots' rows
+/// [0, valid) as K then V blocks (F16 halves, matching the loop's planes),
+/// the local slots' last min(valid, window) ring rows per slot in position
+/// order as K then V blocks (F16), and the per-slot conv state (F32).
+/// A local slot's ring holds position p
+/// at row p % window and attention never reads older than `window` rows, so
+/// rows before valid - saved are dead. Must stay identical to what the
+/// inkling branch of SaveSnapshot stores (the cache path refuses a snapshot
+/// whose PayloadBytes differs from its reservation).
+std::size_t InklingSnapshotBytes(const core::ModelConfig& config,
+                                 const models::inkling2::KvGeometry& geometry,
+                                 std::uint32_t valid_context,
+                                 std::uint32_t window) {
+  const std::size_t row_halves =
+      CheckedMultiply(config.num_key_value_heads, config.head_dim);
+  const std::uint32_t saved_rows =
+      std::min(valid_context, std::max(window, 1U));
+  std::size_t total = 0;
+  const std::size_t full_halves = CheckedMultiply(
+      CheckedMultiply(static_cast<std::size_t>(geometry.full_slots),
+                      row_halves),
+      valid_context);
+  CheckedAdd(CheckedMultiply(full_halves, 2 * sizeof(std::uint16_t)), &total);
+  CheckedAdd(
+      CheckedMultiply(CheckedMultiply(CheckedMultiply(static_cast<std::size_t>(
+                                                          geometry.local_slots),
+                                                      row_halves),
+                                      saved_rows),
+                      2 * sizeof(std::uint16_t)),
+      &total);
+  CheckedAdd(
+      CheckedMultiply(
+          CheckedMultiply(static_cast<std::size_t>(config.LoopSlotCount()),
+                          models::inkling2::ConvStateFloats(config)),
+          sizeof(float)),
+      &total);
+  return total;
 }
 
 void AddAllocation(std::size_t elements, std::size_t element_bytes,
@@ -55,6 +114,27 @@ void ThrowOnHipError(hipError_t error, std::string_view operation) {
     throw std::runtime_error(std::string(operation) + ": " +
                              hipGetErrorString(error));
   }
+}
+
+// Opt-in window-compact device snapshots (read once; "1" enables,
+// anything else keeps today's full copy).
+bool SnapshotSwaCompactEnabled() {
+  static const bool enabled = [] {
+    const char* flag = std::getenv("SUPERROC_SNAPSHOT_SWA_COMPACT");
+    return flag != nullptr && std::strcmp(flag, "1") == 0;
+  }();
+  return enabled;
+}
+
+// Positions of attention row block `layer` kept in a compact snapshot:
+// the trailing window for SWA layers, everything for full layers.
+std::uint32_t SwaCompactKept(const core::ModelConfig& config,
+                             std::uint32_t layer, std::uint32_t valid) {
+  const std::uint32_t window = config.LayerSwaWindow(layer);
+  if (window == 0 || valid <= window) {
+    return valid;
+  }
+  return window;
 }
 
 template<typename T>
@@ -217,6 +297,15 @@ models::qwen::vision::RopeLayout QwenGpuSnapshot::ReadRopeLayout(
 }
 
 QwenGpuSnapshot::~QwenGpuSnapshot() {
+  if (d_inkling_full_ != nullptr) {
+    (void)hipFree(d_inkling_full_);
+  }
+  if (d_inkling_ring_ != nullptr) {
+    (void)hipFree(d_inkling_ring_);
+  }
+  if (d_inkling_conv_ != nullptr) {
+    (void)hipFree(d_inkling_conv_);
+  }
   if (d_kv_f32_ != nullptr) {
     (void)hipFree(d_kv_f32_);
   }
@@ -232,6 +321,24 @@ QwenGpuSnapshot::~QwenGpuSnapshot() {
 }
 
 std::size_t QwenGpuSnapshot::CompactPayloadBytes() const {
+  if (is_inkling_) {
+    throw std::logic_error("inkling2 compact snapshots are not supported");
+  }
+  // When the device snapshot is window-compacted, the host compact
+  // layout still describes the FULL layout, so report that full size: the
+  // disk store prices (and capacity-skips) the snapshot instead of trusting a
+  // compact size SerializeCompact cannot produce (it throws below).
+  // compact_swa_ intentionally changes nothing here; the guard documents it.
+  if (compact_swa_) {
+    const std::size_t recurrent_layers = num_layers_ - attention_layers_;
+    return MakeCompactSnapshotLayout(
+               attention_layers_, kv_width_, max_context_, valid_context_,
+               kv_storage_, recurrent_state_storage_,
+               CheckedMultiply(recurrent_layers, conv_elements_per_layer_),
+               CheckedMultiply(recurrent_layers, deltanet_elements_per_layer_),
+               vision_layout_.images.size())
+        .total_bytes;
+  }
   const std::size_t recurrent_layers = num_layers_ - attention_layers_;
   return MakeCompactSnapshotLayout(
              attention_layers_, kv_width_, max_context_, valid_context_,
@@ -244,6 +351,17 @@ std::size_t QwenGpuSnapshot::CompactPayloadBytes() const {
 
 std::size_t QwenGpuSnapshot::SerializeCompact(
     std::span<std::uint8_t> destination) const {
+  if (is_inkling_) {
+    throw std::logic_error("inkling2 compact snapshots are not supported");
+  }
+  // The persistent path was never taught the window-compacted
+  // device layout; copying full-layout rows out of compact buffers reads past
+  // the end. Refuse loudly: every disk-write caller catches this and skips
+  // the write (continuation_disk_store.cpp PublishImage / Impl::Save,
+  // text_model_runner.cpp request-commit), so the request never fails.
+  if (compact_swa_) {
+    throw std::runtime_error("window-compacted snapshot cannot be serialized");
+  }
   if (full_attention_interval_ == 0 || attention_layers_ > num_layers_ ||
       conv_elements_ != CheckedMultiply(num_layers_ - attention_layers_,
                                         conv_elements_per_layer_) ||
@@ -444,6 +562,10 @@ std::size_t QwenGpuArena::SnapshotPayloadBytes(
     std::uint32_t valid_context) const {
   if (valid_context > max_context_)
     throw std::length_error("Qwen snapshot exceeds the context length");
+  if (config_.inkling2) {
+    return InklingSnapshotBytes(config_, inkling_kv_, valid_context,
+                                inkling_window_);
+  }
   const auto unused = CheckedMultiply(
       CheckedMultiply(
           CheckedMultiply(config_.FullAttentionLayerCount(),
@@ -451,7 +573,30 @@ std::size_t QwenGpuArena::SnapshotPayloadBytes(
           CheckedMultiply(config_.num_key_value_heads, config_.head_dim)),
       policy_.UsesFp16AttentionKv() ? 2 * sizeof(std::uint16_t)
                                     : 2 * sizeof(float));
-  const std::size_t state_bytes = GetMemoryUsage().request_state_bytes - unused;
+  std::size_t state_bytes = GetMemoryUsage().request_state_bytes - unused;
+  // A compact snapshot drops every SWA layer's positions before
+  // [valid - window); the estimate drops the same bytes the payload drops.
+  if (SnapshotSwaCompactEnabled() && !policy_.UsesFp16AttentionKv()) {
+    const std::size_t kv_width =
+        CheckedMultiply(config_.num_key_value_heads, config_.head_dim);
+    std::size_t kept_elements = 0;
+    for (std::uint32_t layer = 0; layer < config_.FullAttentionLayerCount();
+         ++layer) {
+      kept_elements = CheckedSum(
+          kept_elements,
+          CheckedMultiply(SwaCompactKept(config_, layer, valid_context),
+                          kv_width));
+    }
+    const std::size_t full_elements = CheckedMultiply(
+        CheckedMultiply(config_.FullAttentionLayerCount(), valid_context),
+        kv_width);
+    const std::size_t dropped_bytes =
+        CheckedMultiply(full_elements - kept_elements, 2 * sizeof(float));
+    if (dropped_bytes > state_bytes) {
+      throw std::length_error("Qwen snapshot state smaller than the payload");
+    }
+    state_bytes -= dropped_bytes;
+  }
   // AddAllocation above charges the additive token-major
   // fp16 plane to request_state_bytes, but SaveSnapshot's payload is KV +
   // conv + deltanet only -- RestoreSnapshot rebuilds the fp16 plane by casting
@@ -482,6 +627,181 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
   }
 
   auto snapshot = std::unique_ptr<QwenGpuSnapshot>(new QwenGpuSnapshot());
+  if (config_.inkling2) {
+    // INKLING2: the chassis KV/SSM planes are null (all loop state lives in
+    // d_inkling_kv/d_inkling_conv), so the chassis copies below would throw.
+    // Full-slot rows [0, valid) are positional and read straight from the live
+    // cache; the rings and conv state are only exact at the frontier, so a
+    // boundary capture passes its checkpoint buffers as the sources.
+    snapshot->num_layers_ = config_.num_layers;
+    snapshot->kv_width_ = config_.num_key_value_heads * config_.head_dim;
+    snapshot->max_context_ = max_context_;
+    snapshot->valid_context_ = valid_context;
+    snapshot->is_inkling_ = true;
+    snapshot->inkling_full_slots_ = inkling_kv_.full_slots;
+    snapshot->inkling_local_slots_ = inkling_kv_.local_slots;
+    snapshot->inkling_window_ = inkling_window_;
+    snapshot->inkling_conv_floats_per_slot_ =
+        models::inkling2::ConvStateFloats(config_);
+    snapshot->inkling_ring_rows_ =
+        std::min(valid_context, std::max(inkling_window_, 1U));
+    snapshot->payload_bytes_ = InklingSnapshotBytes(
+        config_, inkling_kv_, valid_context, inkling_window_);
+    const std::size_t row_halves =
+        CheckedMultiply(config_.num_key_value_heads, config_.head_dim);
+    const std::size_t full_halves = CheckedMultiply(
+        CheckedMultiply(static_cast<std::size_t>(inkling_kv_.full_slots),
+                        row_halves),
+        valid_context);
+    // Compact ring: the last min(valid, window) rows per local slot, K block
+    // then V block, each block slot-ordinal-major and head-major within the
+    // slot (rows of one (slot, head) in ascending position order).
+    const std::size_t ring_halves = CheckedMultiply(
+        CheckedMultiply(
+            CheckedMultiply(static_cast<std::size_t>(inkling_kv_.local_slots),
+                            row_halves),
+            snapshot->inkling_ring_rows_),
+        2);
+    const std::size_t conv_floats =
+        CheckedMultiply(static_cast<std::size_t>(config_.LoopSlotCount()),
+                        snapshot->inkling_conv_floats_per_slot_);
+    if (full_halves != 0) {
+      ThrowOnHipError(
+          hipMalloc(&snapshot->d_inkling_full_,
+                    CheckedMultiply(full_halves, 2 * sizeof(std::uint16_t))),
+          "failed to allocate inkling2 snapshot full KV");
+    }
+    if (ring_halves != 0) {
+      ThrowOnHipError(
+          hipMalloc(&snapshot->d_inkling_ring_,
+                    CheckedMultiply(ring_halves, sizeof(std::uint16_t))),
+          "failed to allocate inkling2 snapshot ring");
+    }
+    if (conv_floats != 0) {
+      ThrowOnHipError(hipMalloc(&snapshot->d_inkling_conv_,
+                                CheckedMultiply(conv_floats, sizeof(float))),
+                      "failed to allocate inkling2 snapshot conv state");
+    }
+    ThrowOnHipError(hipStreamSynchronize(stream),
+                    "failed to synchronize inkling2 snapshot capture");
+    SnapshotTransfer transfer;
+    if (full_halves != 0) {
+      // One plane per kind: rows are the slots' head rows, pitched by the
+      // live (source) and snapshot (target) row widths. The loop's planes
+      // are F16, so every pitch and offset below is in halves.
+      const std::size_t rows =
+          CheckedMultiply(static_cast<std::size_t>(inkling_kv_.full_slots),
+                          config_.num_key_value_heads);
+      const std::size_t source_pitch =
+          CheckedMultiply(CheckedMultiply(max_context_, config_.head_dim),
+                          sizeof(std::uint16_t));
+      const std::size_t target_pitch =
+          CheckedMultiply(CheckedMultiply(valid_context, config_.head_dim),
+                          sizeof(std::uint16_t));
+      const std::size_t width = target_pitch;
+      const auto* k_full = static_cast<const std::uint8_t*>(
+          static_cast<const void*>(d_inkling_kv));
+      const auto* v_full =
+          k_full + inkling_kv_.full_plane_elements * sizeof(std::uint16_t);
+      auto* dst_full = static_cast<std::uint8_t*>(snapshot->d_inkling_full_);
+      const std::size_t plane_bytes =
+          CheckedMultiply(full_halves, sizeof(std::uint16_t));
+      transfer.Copy2D(dst_full, target_pitch, k_full, source_pitch, width, rows,
+                      hipMemcpyDeviceToDevice);
+      InklingSnapCopy("full-K", plane_bytes, valid_context);
+      transfer.Copy2D(dst_full + plane_bytes, target_pitch, v_full,
+                      source_pitch, width, rows, hipMemcpyDeviceToDevice);
+      InklingSnapCopy("full-V", plane_bytes, valid_context);
+    }
+    if (ring_halves != 0) {
+      const void* ring_source =
+          conv_source != nullptr
+              ? conv_source
+              : static_cast<const void*>(
+                    static_cast<const std::uint8_t*>(
+                        static_cast<const void*>(d_inkling_kv)) +
+                    2 * inkling_kv_.full_plane_elements *
+                        sizeof(std::uint16_t));
+      if (ring_source == nullptr) {
+        throw std::logic_error("inkling2 snapshot has no ring source");
+      }
+      // Gather the saved span [valid - saved, valid) out of the live
+      // full-ring layout (K block then V block; each local slot a head-major
+      // plane of `inkling_window_` rows with position p at row p % window;
+      // the checkpoint source aliases the same layout). The span wraps the
+      // ring at most once, so it is at most two contiguous runs; every
+      // (slot, head) row shares one pitch, so one Copy2D moves all slots and
+      // heads per run per plane.
+      const std::uint32_t saved_rows = snapshot->inkling_ring_rows_;
+      const std::uint32_t start = valid_context - saved_rows;
+      // The live local planes hold KvLocalPlaneRows(window) = window + one
+      // prompt chunk (2048, or 4096 via SUPERROC_INK_PREFILL_CHUNK)
+      // rows (the batched prompt pass writes a whole chunk before attending);
+      // position p sits at row p % ring_rows. Only the last `window`
+      // positions are saved.
+      const std::uint32_t ring_rows =
+          models::inkling2::KvLocalPlaneRows(inkling_window_);
+      const std::uint32_t start_mod = start % ring_rows;
+      const std::uint32_t first_rows =
+          std::min(saved_rows, ring_rows - start_mod);
+      const std::uint32_t second_rows = saved_rows - first_rows;
+      const std::size_t row_bytes =
+          CheckedMultiply(config_.head_dim, sizeof(std::uint16_t));
+      const std::size_t live_pitch = CheckedMultiply(ring_rows, row_bytes);
+      const std::size_t compact_pitch = CheckedMultiply(saved_rows, row_bytes);
+      const std::size_t slot_head_rows =
+          CheckedMultiply(static_cast<std::size_t>(inkling_kv_.local_slots),
+                          config_.num_key_value_heads);
+      const auto* ring_source_bytes =
+          static_cast<const std::uint8_t*>(ring_source);
+      auto* ring_dest_bytes =
+          static_cast<std::uint8_t*>(snapshot->d_inkling_ring_);
+      const std::size_t compact_plane_bytes = CheckedMultiply(
+          CheckedMultiply(slot_head_rows, saved_rows), row_bytes);
+      const std::size_t live_plane_bytes = CheckedMultiply(
+          inkling_kv_.local_plane_elements, sizeof(std::uint16_t));
+      for (std::size_t plane = 0; plane < 2; ++plane) {
+        const char* plane_name = plane == 0 ? "ring-K" : "ring-V";
+        const std::uint8_t* plane_source =
+            ring_source_bytes + plane * live_plane_bytes;
+        std::uint8_t* plane_dest =
+            ring_dest_bytes + plane * compact_plane_bytes;
+        const std::size_t first_width = CheckedMultiply(first_rows, row_bytes);
+        transfer.Copy2D(plane_dest, compact_pitch,
+                        plane_source + start_mod * row_bytes, live_pitch,
+                        first_width, slot_head_rows, hipMemcpyDeviceToDevice);
+        char run_name[16];
+        std::snprintf(run_name, sizeof(run_name), "%s-run0", plane_name);
+        InklingSnapCopy(run_name, CheckedMultiply(first_width, slot_head_rows),
+                        valid_context);
+        if (second_rows != 0) {
+          const std::size_t second_width =
+              CheckedMultiply(second_rows, row_bytes);
+          transfer.Copy2D(plane_dest + first_rows * row_bytes, compact_pitch,
+                          plane_source, live_pitch, second_width,
+                          slot_head_rows, hipMemcpyDeviceToDevice);
+          std::snprintf(run_name, sizeof(run_name), "%s-run1", plane_name);
+          InklingSnapCopy(run_name,
+                          CheckedMultiply(second_width, slot_head_rows),
+                          valid_context);
+        }
+      }
+    }
+    if (conv_floats != 0) {
+      const void* state_source = recurrent_source != nullptr
+                                     ? recurrent_source
+                                     : static_cast<const void*>(d_inkling_conv);
+      if (state_source == nullptr) {
+        throw std::logic_error("inkling2 snapshot has no conv source");
+      }
+      const std::size_t conv_bytes =
+          CheckedMultiply(conv_floats, sizeof(float));
+      transfer.Copy(snapshot->d_inkling_conv_, state_source, conv_bytes,
+                    hipMemcpyDeviceToDevice);
+      InklingSnapCopy("conv", conv_bytes, valid_context);
+    }
+    return snapshot;
+  }
   snapshot->num_layers_ = config_.num_layers;
   snapshot->attention_layers_ = config_.FullAttentionLayerCount();
   snapshot->full_attention_interval_ = config_.full_attention_interval;
@@ -505,8 +825,36 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
       CheckedMultiply(config_.num_layers - snapshot->attention_layers_,
                       snapshot->deltanet_elements_per_layer_);
 
-  const std::size_t kv_f32_bytes = CheckedMultiply(
-      CheckedMultiply(snapshot->kv_elements_per_plane_, 2), sizeof(float));
+  // With the compact flag on an FP32 snapshot keeps per SWA layer only
+  // the trailing window; kv_elements_per_plane_ keeps full-layout semantics
+  // for the unchanged host compact path.
+  const bool swa_compact =
+      SnapshotSwaCompactEnabled() && !policy_.UsesFp16AttentionKv();
+  if (swa_compact) {
+    snapshot->compact_swa_ = true;
+    snapshot->swa_windows_.reserve(snapshot->attention_layers_);
+    snapshot->swa_plane_offsets_.reserve(snapshot->attention_layers_);
+    std::size_t plane_bytes = 0;
+    for (std::uint32_t layer = 0; layer < snapshot->attention_layers_;
+         ++layer) {
+      snapshot->swa_windows_.push_back(config_.LayerSwaWindow(layer));
+      snapshot->swa_plane_offsets_.push_back(
+          static_cast<std::uint64_t>(plane_bytes));
+      plane_bytes = CheckedSum(
+          plane_bytes,
+          CheckedMultiply(
+              CheckedMultiply(SwaCompactKept(config_, layer, valid_context),
+                              CheckedMultiply(config_.num_key_value_heads,
+                                              config_.head_dim)),
+              sizeof(float)));
+    }
+    snapshot->swa_plane_bytes_ = plane_bytes;
+  }
+  const std::size_t kv_f32_bytes =
+      swa_compact ? CheckedMultiply(snapshot->swa_plane_bytes_, 2)
+                  : CheckedMultiply(
+                        CheckedMultiply(snapshot->kv_elements_per_plane_, 2),
+                        sizeof(float));
   const std::size_t kv_f16_bytes =
       CheckedMultiply(CheckedMultiply(snapshot->kv_elements_per_plane_, 2),
                       sizeof(std::uint16_t));
@@ -562,10 +910,36 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
     auto* destination = static_cast<std::uint8_t*>(policy_.UsesFp16AttentionKv()
                                                        ? snapshot->d_kv_f16_
                                                        : snapshot->d_kv_f32_);
-    for (std::size_t plane = 0; plane < 2; ++plane)
-      transfer.Copy2D(destination + plane * target_plane, target_pitch,
-                      source + plane * source_plane, source_pitch, target_pitch,
-                      rows, hipMemcpyDeviceToDevice);
+    if (swa_compact) {
+      // Per layer, copy only positions [valid - kept, valid) into the
+      // layer's compact block (full layers keep everything, as today).
+      const std::size_t kv_heads = config_.num_key_value_heads;
+      const std::size_t row_bytes =
+          CheckedMultiply(config_.head_dim, sizeof(float));
+      for (std::size_t plane = 0; plane < 2; ++plane) {
+        for (std::uint32_t layer = 0; layer < snapshot->attention_layers_;
+             ++layer) {
+          const std::uint32_t kept =
+              SwaCompactKept(config_, layer, valid_context);
+          if (kept == 0) {
+            continue;
+          }
+          const std::size_t copy_bytes = CheckedMultiply(kept, row_bytes);
+          transfer.Copy2D(
+              destination + plane * snapshot->swa_plane_bytes_ +
+                  static_cast<std::size_t>(snapshot->swa_plane_offsets_[layer]),
+              copy_bytes,
+              source + plane * source_plane + layer * kv_heads * source_pitch +
+                  (valid_context - kept) * row_bytes,
+              source_pitch, copy_bytes, kv_heads, hipMemcpyDeviceToDevice);
+        }
+      }
+    } else {
+      for (std::size_t plane = 0; plane < 2; ++plane)
+        transfer.Copy2D(destination + plane * target_plane, target_pitch,
+                        source + plane * source_plane, source_pitch,
+                        target_pitch, rows, hipMemcpyDeviceToDevice);
+    }
   }
   transfer.Copy(snapshot->d_ssm_conv_,
                 conv_source != nullptr ? conv_source : d_ssm_conv_state,
@@ -578,6 +952,146 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
 }
 
 void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
+  if (config_.inkling2 != snapshot.is_inkling_) {
+    throw std::invalid_argument("Qwen snapshot does not belong to this arena");
+  }
+  if (config_.inkling2) {
+    // INKLING2: full-slot rows go back to their positions, the rings and conv
+    // state are restored whole. Decode positions need no extra counters: the
+    // ring index and every position-dependent read derive from the token
+    // position the session resumes at (set by the caller).
+    if (snapshot.valid_context_ > max_context_ ||
+        snapshot.max_context_ != max_context_ ||
+        snapshot.inkling_full_slots_ != inkling_kv_.full_slots ||
+        snapshot.inkling_local_slots_ != inkling_kv_.local_slots ||
+        snapshot.inkling_window_ != inkling_window_ ||
+        snapshot.inkling_ring_rows_ !=
+            std::min(snapshot.valid_context_,
+                     std::max(snapshot.inkling_window_, 1U)) ||
+        snapshot.inkling_conv_floats_per_slot_ !=
+            models::inkling2::ConvStateFloats(config_) ||
+        snapshot.kv_width_ != config_.num_key_value_heads * config_.head_dim) {
+      throw std::invalid_argument(
+          "inkling2 snapshot is incompatible with the arena");
+    }
+    Reset();
+    const std::size_t row_halves =
+        CheckedMultiply(config_.num_key_value_heads, config_.head_dim);
+    const std::size_t full_halves = CheckedMultiply(
+        CheckedMultiply(static_cast<std::size_t>(inkling_kv_.full_slots),
+                        row_halves),
+        snapshot.valid_context_);
+    const std::size_t ring_halves = CheckedMultiply(
+        CheckedMultiply(
+            CheckedMultiply(static_cast<std::size_t>(inkling_kv_.local_slots),
+                            row_halves),
+            snapshot.inkling_ring_rows_),
+        2);
+    const std::size_t conv_floats =
+        CheckedMultiply(static_cast<std::size_t>(config_.LoopSlotCount()),
+                        snapshot.inkling_conv_floats_per_slot_);
+    if (full_halves != 0) {
+      if (snapshot.d_inkling_full_ == nullptr) {
+        throw std::invalid_argument("inkling2 snapshot has no full KV");
+      }
+      const std::size_t rows =
+          CheckedMultiply(static_cast<std::size_t>(inkling_kv_.full_slots),
+                          config_.num_key_value_heads);
+      const std::size_t source_pitch = CheckedMultiply(
+          CheckedMultiply(snapshot.valid_context_, config_.head_dim),
+          sizeof(std::uint16_t));
+      const std::size_t target_pitch =
+          CheckedMultiply(CheckedMultiply(max_context_, config_.head_dim),
+                          sizeof(std::uint16_t));
+      auto* k_full =
+          static_cast<std::uint8_t*>(static_cast<void*>(d_inkling_kv));
+      auto* v_full =
+          k_full + inkling_kv_.full_plane_elements * sizeof(std::uint16_t);
+      const auto* src_full =
+          static_cast<const std::uint8_t*>(snapshot.d_inkling_full_);
+      const std::size_t plane_bytes =
+          CheckedMultiply(full_halves, sizeof(std::uint16_t));
+      ThrowOnHipError(
+          hipMemcpy2DAsync(k_full, target_pitch, src_full, source_pitch,
+                           source_pitch, rows, hipMemcpyDeviceToDevice, stream),
+          "failed to restore inkling2 full K snapshot");
+      ThrowOnHipError(
+          hipMemcpy2DAsync(v_full, target_pitch, src_full + plane_bytes,
+                           source_pitch, source_pitch, rows,
+                           hipMemcpyDeviceToDevice, stream),
+          "failed to restore inkling2 full V snapshot");
+    }
+    if (ring_halves != 0) {
+      if (snapshot.d_inkling_ring_ == nullptr) {
+        throw std::invalid_argument("inkling2 snapshot has no ring");
+      }
+      // Scatter the compact span back onto the same ring rows it was
+      // gathered from: position p returns to row p % window, so the resumed
+      // walk reads bit-identical history. Rows outside the saved span are
+      // never read before their positions are overwritten.
+      const std::uint32_t saved_rows = snapshot.inkling_ring_rows_;
+      const std::uint32_t start = snapshot.valid_context_ - saved_rows;
+      // The live local planes hold KvLocalPlaneRows(window) = window + one
+      // prompt chunk (2048, or 4096 via SUPERROC_INK_PREFILL_CHUNK)
+      // rows (the batched prompt pass writes a whole chunk before attending);
+      // position p sits at row p % ring_rows. Only the last `window`
+      // positions are saved.
+      const std::uint32_t ring_rows =
+          models::inkling2::KvLocalPlaneRows(inkling_window_);
+      const std::uint32_t start_mod = start % ring_rows;
+      const std::uint32_t first_rows =
+          std::min(saved_rows, ring_rows - start_mod);
+      const std::uint32_t second_rows = saved_rows - first_rows;
+      const std::size_t row_bytes =
+          CheckedMultiply(config_.head_dim, sizeof(std::uint16_t));
+      const std::size_t live_pitch = CheckedMultiply(ring_rows, row_bytes);
+      const std::size_t compact_pitch = CheckedMultiply(saved_rows, row_bytes);
+      const std::size_t slot_head_rows =
+          CheckedMultiply(static_cast<std::size_t>(inkling_kv_.local_slots),
+                          config_.num_key_value_heads);
+      auto* ring_dest_base =
+          static_cast<std::uint8_t*>(static_cast<void*>(d_inkling_kv)) +
+          2 * inkling_kv_.full_plane_elements * sizeof(std::uint16_t);
+      const auto* ring_source_base =
+          static_cast<const std::uint8_t*>(snapshot.d_inkling_ring_);
+      const std::size_t compact_plane_bytes = CheckedMultiply(
+          CheckedMultiply(slot_head_rows, saved_rows), row_bytes);
+      const std::size_t live_plane_bytes = CheckedMultiply(
+          inkling_kv_.local_plane_elements, sizeof(std::uint16_t));
+      for (std::size_t plane = 0; plane < 2; ++plane) {
+        std::uint8_t* plane_dest = ring_dest_base + plane * live_plane_bytes;
+        const std::uint8_t* plane_source =
+            ring_source_base + plane * compact_plane_bytes;
+        ThrowOnHipError(
+            hipMemcpy2DAsync(plane_dest + start_mod * row_bytes, live_pitch,
+                             plane_source, compact_pitch,
+                             CheckedMultiply(first_rows, row_bytes),
+                             slot_head_rows, hipMemcpyDeviceToDevice, stream),
+            "failed to restore inkling2 ring snapshot");
+        if (second_rows != 0) {
+          ThrowOnHipError(
+              hipMemcpy2DAsync(
+                  plane_dest, live_pitch, plane_source + first_rows * row_bytes,
+                  compact_pitch, CheckedMultiply(second_rows, row_bytes),
+                  slot_head_rows, hipMemcpyDeviceToDevice, stream),
+              "failed to restore inkling2 ring snapshot");
+        }
+      }
+    }
+    if (conv_floats != 0) {
+      if (snapshot.d_inkling_conv_ == nullptr) {
+        throw std::invalid_argument("inkling2 snapshot has no conv state");
+      }
+      ThrowOnHipError(
+          hipMemcpyAsync(d_inkling_conv, snapshot.d_inkling_conv_,
+                         CheckedMultiply(conv_floats, sizeof(float)),
+                         hipMemcpyDeviceToDevice, stream),
+          "failed to restore inkling2 conv snapshot");
+    }
+    ThrowOnHipError(hipStreamSynchronize(stream),
+                    "failed to synchronize inkling2 snapshot restore");
+    return;
+  }
   const std::uint32_t attention_layers = config_.FullAttentionLayerCount();
   const std::uint32_t kv_width = config_.num_key_value_heads * config_.head_dim;
   const std::size_t conv_elements =
@@ -597,6 +1111,27 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
       snapshot.conv_elements_ != conv_elements ||
       snapshot.deltanet_elements_ != deltanet_elements) {
     throw std::invalid_argument("Qwen snapshot is incompatible with the arena");
+  }
+  // A compact snapshot is refused when the flag is off or its window
+  // list does not match the arena.
+  const bool swa_compact =
+      SnapshotSwaCompactEnabled() && !policy_.UsesFp16AttentionKv();
+  if (snapshot.compact_swa_ != swa_compact) {
+    throw std::invalid_argument(
+        "Qwen snapshot compact flag does not match the arena");
+  }
+  if (swa_compact) {
+    if (snapshot.swa_windows_.size() != attention_layers ||
+        snapshot.swa_plane_offsets_.size() != attention_layers) {
+      throw std::invalid_argument(
+          "Qwen compact snapshot window list is invalid");
+    }
+    for (std::uint32_t layer = 0; layer < attention_layers; ++layer) {
+      if (snapshot.swa_windows_[layer] != config_.LayerSwaWindow(layer)) {
+        throw std::invalid_argument(
+            "Qwen snapshot SWA window list does not match the arena");
+      }
+    }
   }
 
   Reset();
@@ -622,12 +1157,50 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
     auto* destination = static_cast<std::uint8_t*>(
         policy_.UsesFp16AttentionKv() ? d_attention_kv_f16
                                       : static_cast<void*>(d_kv_cache));
-    for (std::size_t plane = 0; plane < 2; ++plane)
-      ThrowOnHipError(
-          hipMemcpy2DAsync(destination + plane * target_plane, target_pitch,
-                           source + plane * source_plane, source_pitch,
-                           source_pitch, rows, hipMemcpyDeviceToDevice, stream),
-          "failed to restore Qwen KV snapshot");
+    if (swa_compact) {
+      // Copy each kept window back to its original positions and
+      // zero-fill the never-read-again prefix [0, valid - kept). Positions
+      // from a future p >= valid read only keys > p - window >= valid - kept.
+      const std::size_t kv_heads = config_.num_key_value_heads;
+      const std::size_t row_bytes =
+          CheckedMultiply(config_.head_dim, sizeof(float));
+      for (std::size_t plane = 0; plane < 2; ++plane) {
+        for (std::uint32_t layer = 0; layer < attention_layers; ++layer) {
+          const std::uint32_t kept =
+              SwaCompactKept(config_, layer, snapshot.valid_context_);
+          if (kept == 0) {
+            continue;
+          }
+          const std::size_t copy_bytes = CheckedMultiply(kept, row_bytes);
+          auto* layer_base = destination + plane * target_plane +
+                             layer * kv_heads * target_pitch;
+          const auto* block_source =
+              source + plane * snapshot.swa_plane_bytes_ +
+              static_cast<std::size_t>(snapshot.swa_plane_offsets_[layer]);
+          ThrowOnHipError(
+              hipMemcpy2DAsync(
+                  layer_base + (snapshot.valid_context_ - kept) * row_bytes,
+                  target_pitch, block_source, copy_bytes, copy_bytes, kv_heads,
+                  hipMemcpyDeviceToDevice, stream),
+              "failed to restore Qwen compact KV snapshot");
+          if (kept < snapshot.valid_context_) {
+            ThrowOnHipError(
+                hipMemset2DAsync(layer_base, target_pitch, 0,
+                                 (snapshot.valid_context_ - kept) * row_bytes,
+                                 kv_heads),
+                "failed to clear Qwen compact KV prefix");
+          }
+        }
+      }
+    } else {
+      for (std::size_t plane = 0; plane < 2; ++plane)
+        ThrowOnHipError(
+            hipMemcpy2DAsync(destination + plane * target_plane, target_pitch,
+                             source + plane * source_plane, source_pitch,
+                             source_pitch, rows, hipMemcpyDeviceToDevice,
+                             stream),
+            "failed to restore Qwen KV snapshot");
+    }
   }
   // Snapshot restored the fp32 reference. Rebuild the fp16 plane's
   // valid rows from it (remaps head-major to token-major).
@@ -641,6 +1214,19 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
           cast.error != nullptr ? cast.error : "glimmer fp16 kv cast failed");
     }
     glimmer_kv_f16_valid_rows_ = snapshot.valid_context_;
+  }
+  // K2 int8: snapshot restored the fp32 reference. Requantize the valid rows
+  // from it (remaps head-major to token-major).
+  if (d_flint_kv8_values != nullptr && d_flint_kv8_scales != nullptr &&
+      d_kv_cache != nullptr) {
+    const auto q8 = LaunchFlintKv8QuantRange(
+        d_kv_cache, d_flint_kv8_values, d_flint_kv8_scales, attention_layers,
+        max_context_, config_.num_key_value_heads, config_.head_dim, 0,
+        snapshot.valid_context_, stream);
+    if (!q8.ok) {
+      throw std::runtime_error(
+          q8.error != nullptr ? q8.error : "flint int8 kv quant range failed");
+    }
   }
   ThrowOnHipError(hipMemcpyAsync(d_ssm_conv_state, snapshot.d_ssm_conv_,
                                  snapshot.conv_elements_ * sizeof(float),
@@ -659,6 +1245,10 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
 void QwenGpuArena::RestoreCompactSnapshot(
     std::span<const std::uint8_t> payload,
     std::uint32_t expected_valid_context) {
+  if (config_.inkling2) {
+    throw std::invalid_argument(
+        "inkling2 compact snapshot restore is not supported");
+  }
   const auto layout = ParseCompactSnapshotLayout(payload);
   const std::uint32_t attention_layers = config_.FullAttentionLayerCount();
   const std::uint32_t kv_width = config_.num_key_value_heads * config_.head_dim;
@@ -727,6 +1317,19 @@ void QwenGpuArena::RestoreCompactSnapshot(
     }
     glimmer_kv_f16_valid_rows_ = layout.valid_context;
   }
+  // K2 int8: snapshot restored the fp32 reference. Requantize the valid rows
+  // from it (remaps head-major to token-major).
+  if (d_flint_kv8_values != nullptr && d_flint_kv8_scales != nullptr &&
+      d_kv_cache != nullptr) {
+    const auto q8 = LaunchFlintKv8QuantRange(
+        d_kv_cache, d_flint_kv8_values, d_flint_kv8_scales, attention_layers,
+        max_context_, config_.num_key_value_heads, config_.head_dim, 0,
+        layout.valid_context, stream);
+    if (!q8.ok) {
+      throw std::runtime_error(
+          q8.error != nullptr ? q8.error : "flint int8 kv quant range failed");
+    }
+  }
   if (layout.conv_bytes != 0)
     ThrowOnHipError(
         hipMemcpyAsync(d_ssm_conv_state, payload.data() + layout.conv_offset,
@@ -754,6 +1357,55 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     HIPBLAS_CHECK(hipblasCreate(&hipblas_handle));
     HIPBLAS_CHECK(hipblasSetStream(hipblas_handle, stream));
     hipblaslt_gemm = std::make_unique<HipblasLtGemm>();
+
+    // INKLING2: the loop keeps its own caches, so the chassis KV planes below
+    // are skipped. The conv state starts at zero: a fresh sequence has no
+    // convolution history.
+    if (config_.inkling2) {
+      inkling_window_ = config_.swa_window != 0 ? config_.swa_window : 1;
+      inkling_kv_ = models::inkling2::KvGeometryFor(config_, max_context_,
+                                                    inkling_window_);
+      const std::size_t kv_elements = models::inkling2::KvElements(inkling_kv_);
+      // I5A.2: the loop's K/V planes are F16 (element counts unchanged, see
+      // inkling2::KvGeometry); decode reads them through the F16 kernels.
+      HIP_CHECK(hipMalloc(&d_inkling_kv, kv_elements * sizeof(std::uint16_t)));
+      // Opt-in int8 shadow of the full slots only. Same element
+      // count as the F16 full plane (one byte per half), K block then V block,
+      // plus one float scale per (slot, head, row) per kind.
+      if (models::inkling2::Inkling2Kv8FullEnabled()) {
+        const std::size_t full_bytes = inkling_kv_.full_plane_elements;
+        if (full_bytes != 0) {
+          HIP_CHECK(hipMalloc(&d_inkling_kv8,
+                              CheckedMultiply(full_bytes, std::size_t{2})));
+          HIP_CHECK(hipMemsetAsync(d_inkling_kv8, 0,
+                                   CheckedMultiply(full_bytes, std::size_t{2}),
+                                   stream));
+          const std::size_t slot_scales = CheckedMultiply(
+              CheckedMultiply(static_cast<std::size_t>(inkling_kv_.full_slots),
+                              config_.num_key_value_heads),
+              max_context_);
+          HIP_CHECK(hipMalloc(
+              &d_inkling_kv8_scales,
+              CheckedMultiply(CheckedMultiply(slot_scales, std::size_t{2}),
+                              sizeof(float))));
+          std::fprintf(stderr,
+                       "INK_KV8 full-slot int8 shadow: on (full_slots=%u "
+                       "slot_bytes=%zu scale_bytes=%zu)\n",
+                       inkling_kv_.full_slots, full_bytes,
+                       slot_scales * 2 * sizeof(float));
+        }
+      }
+      const std::size_t conv_elements =
+          static_cast<std::size_t>(config_.LoopSlotCount()) *
+          models::inkling2::ConvStateFloats(config_);
+      HIP_CHECK(hipMalloc(&d_inkling_conv, conv_elements * sizeof(float)));
+      HIP_CHECK(hipMemsetAsync(d_inkling_conv, 0, conv_elements * sizeof(float),
+                               stream));
+      d_inkling_scratch_elements =
+          models::inkling2::ScratchElements(config_, max_context_);
+      HIP_CHECK(hipMalloc(&d_inkling_scratch,
+                          d_inkling_scratch_elements * sizeof(float)));
+    }
 
     const std::size_t hidden_size = config_.hidden_size;
     const std::size_t intermediate_size = config_.intermediate_size;
@@ -846,16 +1498,20 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
       HIP_CHECK(hipMalloc(&d_moe_y, batch * hidden_size * sizeof(float)));
       HIP_CHECK(hipMalloc(&d_moe_shexp_y, batch * hidden_size * sizeof(float)));
     }
-    // LFM2 / Flint: split-K decode-attention scratch (n_splits max 64).
+    // LFM2 / Flint: split-K decode-attention scratch (n_splits max 128;
+    // K3 sweeps SUPERROC_FLINT_SPLITS_FULL up to 128 on the F16 reader).
     if (config_.lfm2 || config_.flint || config_.llama) {
       HIP_CHECK(
           hipMalloc(&d_lfm2_attn_partial,
-                    static_cast<std::size_t>(config_.num_attention_heads) * 64 *
-                        (head_dim + 2) * sizeof(float)));
+                    static_cast<std::size_t>(config_.num_attention_heads) *
+                        128 * (head_dim + 2) * sizeof(float)));
     }
 
     const std::size_t total_kv = GetAttentionKvPlaneElements();
-    if (policy_.UsesFp16AttentionKv()) {
+    if (config_.inkling2) {
+      // The loop's caches live in d_inkling_kv; the chassis plane count is
+      // meaningless here (48 slots, 40 of them ringed).
+    } else if (policy_.UsesFp16AttentionKv()) {
       HIP_CHECK(
           hipMalloc(&d_attention_kv_f16, total_kv * sizeof(std::uint16_t) * 2));
     } else {
@@ -864,6 +1520,15 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
       if (policy_.glimmer_fp16_kv) {
         HIP_CHECK(
             hipMalloc(&d_glimmer_kv_f16, total_kv * sizeof(std::uint16_t) * 2));
+      }
+      // K2 int8: token-major int8 values (2 halves) + float scales, only
+      // when the switch is on. Snapshots stay fp32-only; restore requantizes.
+      if (config_.flint && FlintKv8DecodeEnabled()) {
+        HIP_CHECK(hipMalloc(&d_flint_kv8_values, total_kv * 2));
+        const std::size_t scales = CheckedMultiply(
+            CheckedMultiply(config_.FullAttentionLayerCount(), max_context_),
+            config_.num_key_value_heads);
+        HIP_CHECK(hipMalloc(&d_flint_kv8_scales, scales * 2 * sizeof(float)));
       }
     }
 
@@ -976,7 +1641,12 @@ void QwenGpuArena::SetTargetLayerCapture(
     throw std::invalid_argument("too many target hidden-layer taps");
   }
   for (const std::uint32_t layer : target_layer_ids) {
-    if (layer >= config_.num_layers) {
+    // Inkling 2: tap ids are walk visits of the re-entered core, so
+    // they range over the loop slots; LoopSlotCount() itself names the
+    // final-norm row. Other families keep physical layer ids.
+    const bool in_range = config_.inkling2 ? layer <= config_.LoopSlotCount()
+                                           : layer < config_.num_layers;
+    if (!in_range) {
       throw std::invalid_argument("target hidden-layer tap is out of range");
     }
   }
@@ -998,6 +1668,8 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
       max_context_(other.max_context_),
       max_batch_(other.max_batch_),
       policy_(other.policy_),
+      inkling_kv_(other.inkling_kv_),
+      inkling_window_(other.inkling_window_),
       target_layer_ids_(std::move(other.target_layer_ids_)) {
   d_hidden = other.d_hidden;
   d_normed = other.d_normed;
@@ -1021,6 +1693,8 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   d_attention_kv_f16 = other.d_attention_kv_f16;
   d_kv_cache = other.d_kv_cache;
   d_glimmer_kv_f16 = other.d_glimmer_kv_f16;
+  d_flint_kv8_values = other.d_flint_kv8_values;  // K2 int8
+  d_flint_kv8_scales = other.d_flint_kv8_scales;  // K2 int8
   d_ssm_conv_state = other.d_ssm_conv_state;
   d_ssm_deltanet_state = other.d_ssm_deltanet_state;
   d_prompt_tokens = other.d_prompt_tokens;
@@ -1034,6 +1708,7 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   d_weights_bf16 = other.d_weights_bf16;
   d_moe_logits = other.d_moe_logits;
   d_lfm2_attn_partial = other.d_lfm2_attn_partial;
+  d_flint_router_f16 = other.d_flint_router_f16;
   d_moe_ids = other.d_moe_ids;
   d_moe_weights = other.d_moe_weights;
   d_moe_sig = other.d_moe_sig;
@@ -1046,6 +1721,13 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   d_moe_shexp_h = other.d_moe_shexp_h;
   d_moe_shexp_gate = other.d_moe_shexp_gate;
   d_moe_shexp_act = other.d_moe_shexp_act;
+  d_inkling_kv = other.d_inkling_kv;
+  d_inkling_conv = other.d_inkling_conv;
+  d_inkling_scratch = other.d_inkling_scratch;
+  d_inkling_scratch_elements = other.d_inkling_scratch_elements;
+  d_inkling_kv8 = other.d_inkling_kv8;
+  d_inkling_kv8_scales = other.d_inkling_kv8_scales;
+  inkling_kv8_rows = other.inkling_kv8_rows;
   d_ssm_conv_buffers_ = other.d_ssm_conv_buffers_;
   d_ssm_deltanet_buffers_ = other.d_ssm_deltanet_buffers_;
   live_recurrent_ = other.live_recurrent_;
@@ -1084,6 +1766,8 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   other.d_attention_kv_f16 = nullptr;
   other.d_kv_cache = nullptr;
   other.d_glimmer_kv_f16 = nullptr;
+  other.d_flint_kv8_values = nullptr;  // K2 int8
+  other.d_flint_kv8_scales = nullptr;  // K2 int8
   other.d_ssm_conv_state = nullptr;
   other.d_ssm_deltanet_state = nullptr;
   other.d_prompt_tokens = nullptr;
@@ -1096,6 +1780,7 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   other.d_weights_bf16 = nullptr;
   other.d_moe_logits = nullptr;
   other.d_lfm2_attn_partial = nullptr;
+  other.d_flint_router_f16 = nullptr;
   other.d_moe_ids = nullptr;
   other.d_moe_weights = nullptr;
   other.d_moe_sig = nullptr;
@@ -1108,6 +1793,13 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   other.d_moe_shexp_h = nullptr;
   other.d_moe_shexp_gate = nullptr;
   other.d_moe_shexp_act = nullptr;
+  other.d_inkling_kv = nullptr;
+  other.d_inkling_conv = nullptr;
+  other.d_inkling_scratch = nullptr;
+  other.d_inkling_scratch_elements = 0;
+  other.d_inkling_kv8 = nullptr;
+  other.d_inkling_kv8_scales = nullptr;
+  other.inkling_kv8_rows.fill(0);
   other.d_ssm_conv_buffers_ = {};
   other.d_ssm_deltanet_buffers_ = {};
   other.live_recurrent_ = 0;
@@ -1132,6 +1824,8 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     max_context_ = other.max_context_;
     max_batch_ = other.max_batch_;
     policy_ = other.policy_;
+    inkling_kv_ = other.inkling_kv_;
+    inkling_window_ = other.inkling_window_;
     target_layer_ids_ = std::move(other.target_layer_ids_);
     d_hidden = other.d_hidden;
     d_normed = other.d_normed;
@@ -1155,6 +1849,8 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     d_attention_kv_f16 = other.d_attention_kv_f16;
     d_kv_cache = other.d_kv_cache;
     d_glimmer_kv_f16 = other.d_glimmer_kv_f16;
+    d_flint_kv8_values = other.d_flint_kv8_values;  // K2 int8
+    d_flint_kv8_scales = other.d_flint_kv8_scales;  // K2 int8
     d_ssm_conv_state = other.d_ssm_conv_state;
     d_ssm_deltanet_state = other.d_ssm_deltanet_state;
     d_prompt_tokens = other.d_prompt_tokens;
@@ -1168,6 +1864,7 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     d_weights_bf16 = other.d_weights_bf16;
     d_moe_logits = other.d_moe_logits;
     d_lfm2_attn_partial = other.d_lfm2_attn_partial;
+    d_flint_router_f16 = other.d_flint_router_f16;
     d_moe_ids = other.d_moe_ids;
     d_moe_weights = other.d_moe_weights;
     d_moe_sig = other.d_moe_sig;
@@ -1180,6 +1877,13 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     d_moe_shexp_h = other.d_moe_shexp_h;
     d_moe_shexp_gate = other.d_moe_shexp_gate;
     d_moe_shexp_act = other.d_moe_shexp_act;
+    d_inkling_kv = other.d_inkling_kv;
+    d_inkling_conv = other.d_inkling_conv;
+    d_inkling_scratch = other.d_inkling_scratch;
+    d_inkling_scratch_elements = other.d_inkling_scratch_elements;
+    d_inkling_kv8 = other.d_inkling_kv8;
+    d_inkling_kv8_scales = other.d_inkling_kv8_scales;
+    inkling_kv8_rows = other.inkling_kv8_rows;
     d_ssm_conv_buffers_ = other.d_ssm_conv_buffers_;
     d_ssm_deltanet_buffers_ = other.d_ssm_deltanet_buffers_;
     live_recurrent_ = other.live_recurrent_;
@@ -1218,6 +1922,8 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     other.d_attention_kv_f16 = nullptr;
     other.d_kv_cache = nullptr;
     other.d_glimmer_kv_f16 = nullptr;
+    other.d_flint_kv8_values = nullptr;  // K2 int8
+    other.d_flint_kv8_scales = nullptr;  // K2 int8
     other.d_ssm_conv_state = nullptr;
     other.d_ssm_deltanet_state = nullptr;
     other.d_prompt_tokens = nullptr;
@@ -1230,6 +1936,7 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     other.d_weights_bf16 = nullptr;
     other.d_moe_logits = nullptr;
     other.d_lfm2_attn_partial = nullptr;
+    other.d_flint_router_f16 = nullptr;
     other.d_moe_ids = nullptr;
     other.d_moe_weights = nullptr;
     other.d_moe_sig = nullptr;
@@ -1242,6 +1949,13 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     other.d_moe_shexp_h = nullptr;
     other.d_moe_shexp_gate = nullptr;
     other.d_moe_shexp_act = nullptr;
+    other.d_inkling_kv = nullptr;
+    other.d_inkling_conv = nullptr;
+    other.d_inkling_scratch = nullptr;
+    other.d_inkling_scratch_elements = 0;
+    other.d_inkling_kv8 = nullptr;
+    other.d_inkling_kv8_scales = nullptr;
+    other.inkling_kv8_rows.fill(0);
     other.d_ssm_conv_buffers_ = {};
     other.d_ssm_deltanet_buffers_ = {};
     other.live_recurrent_ = 0;
@@ -1283,6 +1997,14 @@ void QwenGpuArena::Reset() {
     HIP_CHECK(hipMemsetAsync(d_ssm_conv_state, 0, total_conv * sizeof(float),
                              stream));
   }
+  if (d_inkling_conv != nullptr) {
+    // A fresh sequence has no convolution history in any of its slots.
+    HIP_CHECK(hipMemsetAsync(d_inkling_conv, 0,
+                             static_cast<std::size_t>(config_.LoopSlotCount()) *
+                                 models::inkling2::ConvStateFloats(config_) *
+                                 sizeof(float),
+                             stream));
+  }
   if (d_ssm_deltanet_state != nullptr) {
     HIP_CHECK(hipMemsetAsync(
         d_ssm_deltanet_state, 0,
@@ -1296,6 +2018,10 @@ void QwenGpuArena::Reset() {
   replay_last_position_ = 0;
   replay_captured_positions_ = 0;
   has_saved_state_ = false;
+  // A fresh sequence (new request, snapshot restore, compact
+  // restore all funnel through Reset) invalidates the int8 shadow; the lazy
+  // catch-up re-quantizes the rows a later V6 launch reads.
+  inkling_kv8_rows.fill(0);
 }
 
 void QwenGpuArena::FreeAll() noexcept {
@@ -1345,9 +2071,24 @@ void QwenGpuArena::FreeAll() noexcept {
   }
   if (d_kv_cache != nullptr)
     LogCleanupError(hipFree(d_kv_cache));
+  if (d_inkling_kv != nullptr)
+    LogCleanupError(hipFree(d_inkling_kv));
+  if (d_inkling_conv != nullptr)
+    LogCleanupError(hipFree(d_inkling_conv));
+  if (d_inkling_scratch != nullptr)
+    LogCleanupError(hipFree(d_inkling_scratch));
+  if (d_inkling_kv8 != nullptr)
+    LogCleanupError(hipFree(d_inkling_kv8));
+  if (d_inkling_kv8_scales != nullptr)
+    LogCleanupError(hipFree(d_inkling_kv8_scales));
   // Free the additive fp16 plane.
   if (d_glimmer_kv_f16 != nullptr)
     LogCleanupError(hipFree(d_glimmer_kv_f16));
+  // K2 int8: free the additive int8 plane.
+  if (d_flint_kv8_values != nullptr)
+    LogCleanupError(hipFree(d_flint_kv8_values));
+  if (d_flint_kv8_scales != nullptr)
+    LogCleanupError(hipFree(d_flint_kv8_scales));
   for (float* buffer : d_ssm_conv_buffers_)
     if (buffer != nullptr)
       LogCleanupError(hipFree(buffer));
@@ -1366,6 +2107,7 @@ void QwenGpuArena::FreeAll() noexcept {
     LogCleanupError(hipFree(d_weights_bf16));
   LogCleanupError(hipFree(d_moe_logits));
   LogCleanupError(hipFree(d_lfm2_attn_partial));
+  LogCleanupError(hipFree(d_flint_router_f16));
   LogCleanupError(hipFree(d_moe_ids));
   LogCleanupError(hipFree(d_moe_weights));
   LogCleanupError(hipFree(d_moe_sig));
@@ -1414,6 +2156,12 @@ void QwenGpuArena::FreeAll() noexcept {
   d_attention_kv_f16 = nullptr;
   d_kv_cache = nullptr;
   d_glimmer_kv_f16 = nullptr;
+  d_inkling_kv = nullptr;
+  d_inkling_conv = nullptr;
+  d_inkling_scratch = nullptr;
+  d_inkling_scratch_elements = 0;
+  d_flint_kv8_values = nullptr;  // K2 int8
+  d_flint_kv8_scales = nullptr;  // K2 int8
   d_ssm_conv_state = nullptr;
   d_ssm_deltanet_state = nullptr;
   d_prompt_tokens = nullptr;

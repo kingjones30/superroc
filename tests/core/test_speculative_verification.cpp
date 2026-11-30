@@ -93,9 +93,11 @@ public:
     ++restore_count_;
   }
 
-  void SetPromptHiddenCapture(
-      bool enabled, std::span<const std::uint32_t> target_layer_ids) override {
+  void SetPromptHiddenCapture(bool enabled,
+                              std::span<const std::uint32_t> target_layer_ids,
+                              std::uint32_t first_row) override {
     (void)target_layer_ids;
+    (void)first_row;
     hidden_capture_enabled_ = enabled;
   }
 
@@ -153,6 +155,7 @@ public:
 
   [[nodiscard]] bool PrimeTargetContext(
       const superroc::speculative::DraftTargetContext& context) override {
+    ++prime_calls_;
     primed_prompt_.assign(context.prompt_tokens.begin(),
                           context.prompt_tokens.end());
     primed_hidden_.assign(context.prompt_hidden_states.begin(),
@@ -168,6 +171,7 @@ public:
       std::span<const TokenId> prompt_tokens, std::uint32_t current_pos,
       std::uint32_t max_tokens) override {
     (void)prompt_tokens;
+    ++propose_calls_;
     superroc::speculative::DraftProposal proposal;
     proposal.start_pos = current_pos;
     if (max_tokens > 0) {
@@ -184,6 +188,22 @@ public:
 
   void UpdateTargetHidden(std::span<const float> hidden) override {
     updated_hidden_.assign(hidden.begin(), hidden.end());
+  }
+
+  [[nodiscard]] bool AppendTargetContext(
+      const superroc::speculative::DraftTargetContext& context,
+      std::uint32_t position) override {
+    ++append_calls_;
+    return superroc::speculative::IDraftBackend::AppendTargetContext(context,
+                                                                     position);
+  }
+
+  [[nodiscard]] std::size_t PrimeCalls() const noexcept { return prime_calls_; }
+  [[nodiscard]] std::size_t AppendCalls() const noexcept {
+    return append_calls_;
+  }
+  [[nodiscard]] std::size_t ProposeCalls() const noexcept {
+    return propose_calls_;
   }
 
   [[nodiscard]] const std::vector<TokenId>& PrimedPrompt() const noexcept {
@@ -212,6 +232,9 @@ private:
   std::vector<TokenId> accepted_;
   TokenId correction_token_{0};
   std::vector<float> updated_hidden_;
+  std::size_t prime_calls_{0};
+  std::size_t append_calls_{0};
+  std::size_t propose_calls_{0};
 };
 
 class SampledTargetExecutor
@@ -300,6 +323,53 @@ private:
   std::vector<float> last_logits_;
   std::vector<TokenId> state_;
   std::vector<TokenId> saved_state_;
+};
+
+// A sampled target that also serves 2-wide hidden states, so a hidden-aware
+// greedy-only drafter (DSpark-shaped: needs target hidden states, no sampled
+// proposals) can prime on it and its decode upkeep is observable.
+class SampledHiddenTargetExecutor final : public SampledTargetExecutor {
+public:
+  using SampledTargetExecutor::SampledTargetExecutor;
+
+  void Reset() noexcept override {
+    SampledTargetExecutor::Reset();
+    prompt_hidden_.clear();
+    last_hidden_.clear();
+  }
+
+  TokenId ForwardPromptBatch(std::span<const TokenId> prompt_tokens) override {
+    const TokenId first =
+        SampledTargetExecutor::ForwardPromptBatch(prompt_tokens);
+    prompt_hidden_.clear();
+    for (const auto token : prompt_tokens) {
+      prompt_hidden_.push_back(static_cast<float>(token));
+      prompt_hidden_.push_back(-static_cast<float>(token));
+    }
+    if (!prompt_tokens.empty()) {
+      last_hidden_ = {static_cast<float>(prompt_tokens.back()),
+                      -static_cast<float>(prompt_tokens.back())};
+    }
+    return first;
+  }
+
+  TokenId ForwardToken(TokenId token_id, std::uint32_t pos,
+                       bool compute_logits) override {
+    const TokenId next =
+        SampledTargetExecutor::ForwardToken(token_id, pos, compute_logits);
+    last_hidden_ = {static_cast<float>(token_id), static_cast<float>(pos)};
+    return next;
+  }
+
+  std::span<const float> GetPromptHiddenStates() const noexcept override {
+    return prompt_hidden_;
+  }
+
+  std::span<const float> CopyLastHidden() override { return last_hidden_; }
+
+private:
+  std::vector<float> prompt_hidden_;
+  std::vector<float> last_hidden_;
 };
 
 class BinarySampledDraftBackend final
@@ -1699,6 +1769,71 @@ void TestSnapshotPayloadBytesAtNamesVerifierOverhead() {
   }
 }
 
+void TestSampledRequestSkipsGreedyOnlyDrafterUpkeep() {
+  // A sampled request on a greedy-only hidden-aware drafter (DSpark-shaped:
+  // needs target hidden states, no sampled proposals) must run the plain
+  // decode step: zero drafter calls after prefill, and exactly the token the
+  // backend-free verifier emits. Prefill still primes the drafter once, so
+  // the next greedy request rebuilds from the normal prime path.
+  using namespace superroc::speculative;
+  using namespace superroc::sampling;
+  const std::vector<float> logits{-INFINITY, std::log(0.25F), std::log(0.75F)};
+  struct RunResult {
+    std::vector<TokenId> tokens;
+    std::size_t prime_calls = 0;
+    std::size_t append_calls = 0;
+    std::size_t propose_calls = 0;
+  };
+  for (const bool batched : {false, true}) {
+    const auto run = [&](bool with_draft) {
+      SampledHiddenTargetExecutor target(logits);
+      const HiddenAwareDraftBackend* view = nullptr;
+      std::unique_ptr<IDraftBackend> draft;
+      if (with_draft) {
+        auto backend = std::make_unique<HiddenAwareDraftBackend>();
+        view = backend.get();
+        draft = std::move(backend);
+      }
+      SpeculativeOptions options;
+      options.use_batched_verification = batched;
+      SpeculativeVerifier verifier(target, std::move(draft), options);
+      const std::vector<TokenId> prompt = {0};
+      const TokenId current = verifier.Prime(prompt);
+      std::vector<TokenId> sequence{prompt.front(), current};
+      SamplingConfig config;
+      config.temperature = 1.0F;
+      config.seed = 1234;
+      SamplerState sampler(config, sequence);
+      SpeculativeVerifier::StepResult step;
+      if (batched) {
+        const std::vector<SpeculativeVerifier::StepRequest> requests = {
+            {verifier, sequence, 1, current, 99, 4, sampler}};
+        const auto results = SpeculativeVerifier::VerifyBatch(requests);
+        step = results.front();
+      } else {
+        step = verifier.VerifyStep(sequence, 1, current, 99, 4, sampler);
+      }
+      RunResult result{step.emitted_tokens};
+      if (view != nullptr) {
+        result.prime_calls = view->PrimeCalls();
+        result.append_calls = view->AppendCalls();
+        result.propose_calls = view->ProposeCalls();
+      }
+      return result;
+    };
+    const auto plain = run(false);
+    const auto drafted = run(true);
+    Expect(drafted.tokens == plain.tokens,
+           "sampled request with a greedy-only drafter emits plain tokens");
+    Expect(drafted.propose_calls == 0,
+           "sampled request proposes no draft tokens");
+    Expect(drafted.append_calls == 0,
+           "sampled request skips drafter injection upkeep");
+    Expect(drafted.prime_calls == 1,
+           "sampled request prefill still primes the drafter");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1726,6 +1861,7 @@ int main() {
   TestConcurrentVerificationChunks();
   TestPersistentVerifierSnapshotRoundTrip();
   TestSnapshotPayloadBytesAtNamesVerifierOverhead();
+  TestSampledRequestSkipsGreedyOnlyDrafterUpkeep();
   std::cout << "All speculative verification tests passed.\n";
   return 0;
 }

@@ -29,6 +29,11 @@ struct ReasoningOptions {
   std::optional<std::string> reasoning_strength;
   /// Reasoning tokens before the end of thinking is forced (#266).
   std::optional<std::size_t> budget_tokens;
+  /// Set at the serve merge: the request itself set enabled and/or effort.
+  bool request_think_or_effort = false;
+  /// Set at the serve merge: the live reasoning_strength came from the serve
+  /// default rather than the request.
+  bool strength_from_serve_default = false;
 };
 
 }  // namespace superroc

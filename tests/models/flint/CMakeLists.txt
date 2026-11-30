@@ -40,4 +40,8 @@ if (ENGINE_ENABLE_HIP)
   add_flint_hip_test(flint_wmma_prefill_test
     tests/models/flint/hip/flint_wmma_prefill_test.cpp
     "hip;gpu;kernels;flint")
+
+  add_flint_hip_test(flint_kv8_attention_test
+    tests/models/flint/hip/flint_kv8_attention_test.cpp
+    "hip;gpu;kernels;flint")
 endif()

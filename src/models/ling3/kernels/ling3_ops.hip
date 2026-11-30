@@ -152,10 +152,11 @@ static __global__ void embedding_row_kernel(const void * __restrict__ table,
     const int local0 = base % bsz;
     #pragma unroll
     for (int j = 0; j < LING3_EMB_PER_THREAD; ++j) {
-        // Q5_K decodes as (d*sc)*q - (dmin*m), which ling3_term cannot express.
-        orow[base + j] = (qtype == LING3_Q5_K)
-                             ? ling3_q5k_value(blk, local0 + j)
-                             : ling3_term_f32(ling3_term_block(qtype, blk, local0 + j));
+        // Q5_K decodes as (d*sc)*q - (dmin*m) and Q4_1 as d*q + m, which
+        // ling3_term cannot express.
+        orow[base + j] = (qtype == LING3_Q5_K)   ? ling3_q5k_value(blk, local0 + j)
+                         : (qtype == LING3_Q4_1) ? ling3_q4_1_value(blk, local0 + j)
+                                                 : ling3_term_f32(ling3_term_block(qtype, blk, local0 + j));
     }
 }
 

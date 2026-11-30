@@ -96,6 +96,22 @@ int superroc_fp4_moe_group_batch32k(const int* ids, const float* wts,
 int superroc_fp4_moe_group_blocks_dev(const int* grp_cnt, const int* hdr_dev,
                                       int bn, int* grp_zb, hipStream_t stream);
 
+/// Split the 32k grouper's groups into two compact lists. A group with
+/// cnt <= T is copied into the small list and gets a dense 16-token block
+/// prefix (szb); the rest go to the large list with a dense 64-token block
+/// prefix (lzb). grp_zp is copied unchanged: it is the activation-tile base
+/// the quantizer already baked into slot_dest, not a grid index. Each list
+/// gets its own 4-word header (NGROUPS, MAXCNT, TILES, STATUS). TILES is the
+/// block count of that list (16-token blocks, or 64-token blocks). T must be
+/// 16, 32, or 48. A non-OK source STATUS is copied and both TILES are 0.
+int superroc_fp4_moe_group_split_dev(const int* grp_e, const int* grp_off,
+                                     const int* grp_cnt, const int* grp_zp,
+                                     const int* hdr_dev, int T, int* se,
+                                     int* soff, int* scnt, int* szp, int* szb,
+                                     int* hdr_s, int* le, int* loff, int* lcnt,
+                                     int* lzp, int* lzb, int* hdr_l,
+                                     hipStream_t stream);
+
 /// BN-block prefix over the group counts for the 64-token grouped GEMM.
 /// One block, one thread on `stream`: grp_zb[g] is group g's first BN-block
 /// and grp_zb[n_groups] is the total block count. bn must be 16, 32, or 64.

@@ -93,6 +93,68 @@ struct ModelConfig {
   /// Llama: plain dense transformer (GQA + SwiGLU in every layer, full causal
   /// attention, adjacent-pair RoPE, untied output).
   bool llama{false};
+  /// Inkling 2 (inkling2_loop): relative-bias attention without RoPE, short
+  /// causal convs, sigmoid-routed MoE in every layer and a re-entered core
+  /// whose cache slots share the physical layers' weights.
+  bool inkling2{false};
+  /// Inkling 2: the real vocabulary size. `vocab_size` is the padded width of
+  /// token_embd/output; the tokenizer carries `vocab_size_unpadded` entries and
+  /// sampling must never index past it.
+  std::uint32_t vocab_size_unpadded{0};
+  /// Inkling 2: relative-bias dims per head (attention.relative_length) and
+  /// table extent (attention.relative_extent). The table column at the extent
+  /// index is the zero padding column.
+  std::uint32_t relative_dims{0};
+  std::uint32_t relative_extent{0};
+  /// Inkling 2: distances clip into [0, relative_clip] before the table lookup.
+  float relative_clip{0.0F};
+  /// Inkling 2: QK L2 clip applied to every query/key pair.
+  float qk_clip{0.0F};
+  /// Inkling 2: full-attention layers scale q and r by
+  /// tau = 1 + log_scale_alpha * log(max(1, (pos + 1) / log_scale_floor)).
+  float log_scale_alpha{0.0F};
+  float log_scale_floor{0.0F};
+  /// Inkling 2: short-conv width (shortconv.l_cache). The per-slot conv state
+  /// keeps width - 1 columns.
+  std::uint32_t conv_width{0};
+  /// Inkling 2: the sigmoid router's normalized top-k weights scale by this.
+  float expert_weights_scale{0.0F};
+  /// Inkling 2: SITU activation beta*tanh(g/beta)*sigmoid(g) * lb*tanh(u/lb).
+  float situ_beta{0.0F};
+  float situ_linear_beta{0.0F};
+  /// Inkling 2: block starts (every mix_block_size slots) mix their outputs.
+  std::uint32_t mix_block_size{0};
+  /// Inkling 2: the re-entered core. Physical layers [loop_start, loop_end)
+  /// run loop_count times, each pass its own KV and conv state, controlled by
+  /// `loop_gate_rank` cross-pass gates. `loop_varying` would let the passes
+  /// differ; the target files carry false and are refused while true.
+  std::uint32_t loop_start{0};
+  std::uint32_t loop_end{0};
+  std::uint32_t loop_count{0};
+  std::uint32_t loop_gate_rank{0};
+  bool loop_varying{false};
+
+  /// Inkling 2: cache slots the sequence walks: the physical layers plus
+  /// loop_count - 1 further passes over the re-entered core.
+  [[nodiscard]] constexpr std::uint32_t LoopSlotCount() const noexcept {
+    if (!inkling2 || loop_count < 2) {
+      return num_layers;
+    }
+    return num_layers + (loop_count - 1) * (loop_end - loop_start);
+  }
+  /// Inkling 2: the physical layer a cache slot runs (weights are shared).
+  [[nodiscard]] constexpr std::uint32_t LoopPhysicalLayer(
+      std::uint32_t slot) const noexcept {
+    return slot < num_layers
+               ? slot
+               : loop_start + (slot - num_layers) % (loop_end - loop_start);
+  }
+  /// Inkling 2: true for a sliding-window (local) slot. `use_rope` carries the
+  /// sliding_window_pattern; RoPE itself is never applied (rotary_dim is 0).
+  [[nodiscard]] constexpr bool LayerIsInklingSwa(
+      std::uint32_t layer) const noexcept {
+    return inkling2 && layer < use_rope.size() && use_rope[layer] != 0;
+  }
 
   [[nodiscard]] constexpr std::uint32_t AttentionSize() const noexcept {
     const std::uint64_t n =
@@ -203,6 +265,38 @@ struct ModelConfig {
              rope_variant == RopeVariant::kNeox && swa_window > 0 &&
              attn_sinks && norm_eps_pre > 0.0F && rope_theta > 0.0F &&
              context_length > 0 && is_text_only;
+    }
+    // Inkling 2: own structural rule. No RoPE (rotary_dim 0), relative-bias
+    // attention, short convs, MoE in every physical layer, and a re-entered
+    // core whose slot count stays inside the fixed arrays.
+    if (inkling2) {
+      const bool loop_ok = !loop_varying && loop_gate_rank > 0 &&
+                           loop_start > 0 && loop_start < loop_end &&
+                           loop_end <= num_layers && mix_block_size > 0 &&
+                           (loop_start % mix_block_size) == 0 &&
+                           (loop_end % mix_block_size) == 0 &&
+                           LoopSlotCount() <= use_rope.size();
+      // Route score tables are 256 wide (kInkling2RouterMaxExperts). A wider
+      // count would read off the end of that table.
+      const bool ffn_ok =
+          is_moe && expert_count > 0 && expert_count <= 256 &&
+          expert_used_count > 0 && expert_used_count <= expert_count &&
+          expert_feed_forward_length > 0 &&
+          expert_shared_feed_forward_length == 0 && moe_sigmoid_bias &&
+          attn_sinks && expert_weights_scale > 0.0F && situ_beta > 0.0F &&
+          situ_linear_beta > 0.0F;
+      return num_layers > 0 && num_layers <= use_rope.size() &&
+             hidden_size > 0 && head_dim > 0 && intermediate_size > 0 &&
+             num_attention_heads > 0 && num_key_value_heads > 0 &&
+             num_key_value_heads <= num_attention_heads &&
+             (num_attention_heads % num_key_value_heads) == 0 &&
+             AttentionSize() > 0 && vocab_size > 0 && vocab_size_unpadded > 0 &&
+             vocab_size_unpadded <= vocab_size && ffn_ok && loop_ok &&
+             rotary_dim == 0 && swa_window > 0 && relative_dims > 0 &&
+             relative_extent > 0 && relative_clip > 0.0F && qk_clip > 0.0F &&
+             log_scale_alpha >= 0.0F && log_scale_floor > 0.0F &&
+             conv_width >= 2 && mix_block_size > 0 && norm_eps_pre > 0.0F &&
+             context_length > 0 && final_softcap > 0.0F && is_text_only;
     }
     // LFM2: own structural rule; the interval-4 / DeltaNet rule below does not
     // apply.

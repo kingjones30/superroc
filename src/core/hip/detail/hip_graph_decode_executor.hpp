@@ -39,6 +39,9 @@ public:
   }
 
   [[nodiscard]] bool IsEnabled() const noexcept { return is_enabled_; }
+  // Permanently stop capture attempts (after a capture-time failure the
+  // caller falls back to eager for the rest of this executor's life).
+  void Disable() noexcept { is_enabled_ = false; }
   [[nodiscard]] bool IsCaptured() const noexcept { return is_captured_; }
   [[nodiscard]] bool IsCapturedFor(HipGraphCaptureKey key) const noexcept {
     return is_captured_ && capture_key_.has_value() && *capture_key_ == key;

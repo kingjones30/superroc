@@ -101,9 +101,11 @@ public:
   /// Closes the replay log once all chunks of a proposal have been processed.
   virtual void FinishVerification() {}
   virtual void SetPromptHiddenCapture(
-      bool enabled, std::span<const std::uint32_t> target_layer_ids = {}) {
+      bool enabled, std::span<const std::uint32_t> target_layer_ids = {},
+      std::uint32_t first_row = 0) {
     (void)enabled;
     (void)target_layer_ids;
+    (void)first_row;
   }
   [[nodiscard]] virtual std::span<const float> GetPromptHiddenStates()
       const noexcept {
@@ -226,6 +228,11 @@ public:
       (void)ForwardToken(token, pos++, false);
     }
   }
+  /// Rows the target verifies in one chunk (anchor + drafts). The verifier
+  /// sends this to the draft backend so wide-capable targets get wide drafts.
+  [[nodiscard]] virtual std::uint32_t MaxVerificationRows() const noexcept {
+    return 8;
+  }
   [[nodiscard]] virtual tokenization::TokenId GetEosTokenId()
       const noexcept = 0;
   [[nodiscard]] virtual bool IsStopToken(
@@ -292,6 +299,23 @@ public:
     target_logits_hook_ = std::move(hook);
   }
 
+  /// Installs this request's fixed sampling policy before its prompt runs.
+  /// A request that can never receive a draft token (a greedy-only drafter
+  /// and sampled, penalized, constrained or reasoning-budget decoding -- the
+  /// same predicate that sets max_draft_tokens to zero during verification)
+  /// skips every drafter-side prompt update, leaving the drafter context
+  /// "not primed". The next greedy request then rebuilds it from scratch
+  /// through the existing cold path. Call before Prime / ExtendPrompt /
+  /// PromptThrough; the default (never called) keeps drafting.
+  void SetRequestSampling(const sampling::SamplingConfig& sampling) noexcept;
+
+  /// True when the installed request may receive draft tokens, so prefill
+  /// feeds the drafter. Only meaningful between SetRequestSampling and the
+  /// prompt pass; a fresh verifier reports true.
+  [[nodiscard]] bool PrefillDraftUpkeepAllowed() const noexcept {
+    return prefill_draft_upkeep_allowed_;
+  }
+
   [[nodiscard]] tokenization::TokenId Prime(
       std::span<const tokenization::TokenId> prompt_tokens,
       bool compute_logits = true, std::uint32_t total_prompt_tokens = 0U);
@@ -315,8 +339,12 @@ public:
 
   /// Commits one externally supplied continuation token through the target
   /// model and updates draft-provider state with the matching target features.
+  /// skip_draft_upkeep runs exactly the plain target step (for sampled
+  /// requests with no draft tokens); the next greedy request rebuilds drafter
+  /// state through the normal prime path.
   [[nodiscard]] tokenization::TokenId AdvanceCommittedToken(
-      tokenization::TokenId token, std::uint32_t position);
+      tokenization::TokenId token, std::uint32_t position,
+      bool skip_draft_upkeep = false);
 
   /// Performs a single speculative verification step
   struct StepResult {
@@ -426,6 +454,9 @@ private:
   std::uint32_t current_draft_length_{3};
   std::deque<float> rolling_acceptance_;
   bool use_batched_verification_{false};
+  /// Set from SetRequestSampling; false skips drafter prompt upkeep and keeps
+  /// the drafter context cold (Reset) for the next greedy request.
+  bool prefill_draft_upkeep_allowed_{true};
 };
 
 #endif  // defined(ENGINE_ENABLE_HIP)

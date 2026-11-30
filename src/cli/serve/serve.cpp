@@ -779,7 +779,8 @@ void PrintServeHelp(std::string_view program_name,
         "DFlash2 block length: fixed or adaptive (default: adaptive)",
         "Speculative", &draft_policy);
     parser.AddOption("", "--dspark-model", "PATH",
-                     "Path to DeepSeek V4 Flash DSpark support GGUF file",
+                     "Path to DSpark GGUF file (DeepSeek V4 Flash support "
+                     "model, or the Inkling 2 DSpark sidecar)",
                      "Speculative", &dspark_model_path);
     parser.AddOption("", "--mtp-model", "PATH",
                      "Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the "
@@ -1414,7 +1415,8 @@ int RunServe(std::span<const char* const> args) {
         "DFlash2 block length: fixed or adaptive (default: adaptive)",
         "Speculative", &draft_policy);
     llm_parser.AddOption("", "--dspark-model", "PATH",
-                         "Path to DeepSeek V4 Flash DSpark support GGUF file",
+                         "Path to DSpark GGUF file (DeepSeek V4 Flash "
+                         "support model, or the Inkling 2 DSpark sidecar)",
                          "Speculative", &dspark_model_path);
     llm_parser.AddOption(
         "", "--mtp-model", "PATH",

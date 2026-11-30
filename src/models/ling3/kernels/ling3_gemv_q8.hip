@@ -29,6 +29,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int ls1_chk(const char * what) {
@@ -38,6 +39,28 @@ static int ls1_chk(const char * what) {
         return LING3_ERR_HIP;
     }
     return LING3_OK;
+}
+
+// SUPERROC_LING3_MROW_DBG=1 makes the small-m FFN entries report each launch and wait
+// for it. A launch that returns does not prove the kernel finished, so a hang
+// inside a batch of four launches cannot be attributed to one of them without
+// this: the gate run that first hit it (2026-11-30T08:33:55Z) stopped after
+// "MRF begin Q8_0/Q8_0 k=2560 n_ff=768 m=2" with the process spinning in a HIP
+// wait. Off by default, one cached branch per launch when unset.
+static int ls1_dbg(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char * e = getenv("SUPERROC_LING3_MROW_DBG");
+        on = (e != NULL && e[0] == '1') ? 1 : 0;
+    }
+    return on;
+}
+
+static void ls1_dbg_sync(const char * what) {
+    if (!ls1_dbg()) return;
+    fprintf(stderr, "  l10dbg %s launched, syncing\n", what);
+    const hipError_t e = hipDeviceSynchronize();
+    fprintf(stderr, "  l10dbg %s synced rc=%d\n", what, (int) e);
 }
 
 // ---------------------------------------------------------------------------
@@ -193,6 +216,226 @@ __device__ __forceinline__ float ls1_dot_fp4_blk32_q8(int qtype, const uint8_t *
 }
 
 // ---------------------------------------------------------------------------
+// The plain ggml quants of the Ling-3.2-air artifact, on the SAME integer path.
+//
+// One block-dot per type, each modeled on ls1_dot_fp4_blk32_q8 above: one
+// 32-value weight block against its Q8_1 activation block, the same four
+// 32-bit reads of the nibble bytes (ls1_ld32, so no alignment assumption),
+// the same sudot4 lanes (.x against elements 0..15, the other four against
+// 16..31), the same scale-once-per-block. They plug into every kernel that
+// calls ls1_dot_blk32_q8, so the block / thread mapping (k_gemv_wide_q8_cta64,
+// its warp-per-row and grid-strided forms, the grouped MoE kernels) and the
+// activation quantisation (k_q8_1_quant: signed max / 127, roundf(x * id)) are
+// literally the ones the FP4 matvec uses. That is also ggml's numerics for these
+// types: its mul_mat_vec_q quantises the activation to Q8_1 and runs
+// vec_dot_q4_{0,1}_q8_1 / vec_dot_q5_0_q8_1, which is what these reproduce.
+//
+// The nibbles are unsigned codes, so no codebook is needed: the bias (8 for
+// Q4_0, 16 for Q5_0) and the additive minimum (m for Q4_1) are folded through
+// the activation block's code sum, exactly the "second part" of ggml's
+// vec_dot_*_q8_1_impl (sumi * d - bias * sumy, and d * sumi + m * sumy).
+// The integer dot of a whole block is exact in int32 (32 * 127 * 31).
+//
+// Q8_0 rides the same path (Ling-3.2-air: the KDA k/v projections, 35 layers,
+// and the shared expert of 20). Its weights are already signed int8, so its
+// block is the bare sudot4 sum with no code sum at all; the 34-byte block is
+// the only one here that is not a nibble format, and the row strides take it
+// from ling3_type_size like every other type.
+// ---------------------------------------------------------------------------
+
+// sum of the 32 signed codes of one activation block, four dwords at a time.
+__device__ __forceinline__ int ls1_sum_codes(const int * q8) {
+    int suma = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        suma = (int) __builtin_amdgcn_sudot4(true, 0x01010101, true, q8[l + 0], suma, false);
+        suma = (int) __builtin_amdgcn_sudot4(true, 0x01010101, true, q8[l + 4], suma, false);
+    }
+    return suma;
+}
+
+// Integer dot of the eight packed unsigned-nibble dwords against the block.
+__device__ __forceinline__ int ls1_dot_nibbles(const int * v, const int * q8) {
+    int sumq = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        sumq = (int) __builtin_amdgcn_sudot4(true, v[2 * l + 0], true, q8[l + 0], sumq, false);
+        sumq = (int) __builtin_amdgcn_sudot4(true, v[2 * l + 1], true, q8[l + 4], sumq, false);
+    }
+    return sumq;
+}
+
+// ggml block_q4_0: d fp16 | qs[16]. value = d * (nibble - 8).
+__device__ __forceinline__ float ls1_dot_q4_0_blk32_q8(const uint8_t * blk,
+                                                       const int8_t * xq32, float xd) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int * q8 = (const int *) xq32;
+    int v[8];
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int w = ls1_ld32(blk + 2 + 4 * l);
+        v[2 * l + 0] = w & 0x0f0f0f0f;
+        v[2 * l + 1] = (w >> 4) & 0x0f0f0f0f;
+    }
+    const int sumq = ls1_dot_nibbles(v, q8);
+    const int suma = ls1_sum_codes(q8);
+    const float d = ling3_fp16_to_fp32(ling3_ld16(blk));
+    return (d * xd) * (float) (sumq - 8 * suma);
+}
+
+// ggml block_q4_1: d fp16 | m fp16 | qs[16]. value = d * nibble + m. The
+// minimum rides the activation block's code sum: (d * xd) * sum(q a) +
+// (m * xd) * sum(a) -- ggml's vec_dot_q4_1_q8_1 "d * sumi + m * sumy" term.
+__device__ __forceinline__ float ls1_dot_q4_1_blk32_q8(const uint8_t * blk,
+                                                       const int8_t * xq32, float xd) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int * q8 = (const int *) xq32;
+    int v[8];
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int w = ls1_ld32(blk + 4 + 4 * l);
+        v[2 * l + 0] = w & 0x0f0f0f0f;
+        v[2 * l + 1] = (w >> 4) & 0x0f0f0f0f;
+    }
+    const int sumq = ls1_dot_nibbles(v, q8);
+    const int suma = ls1_sum_codes(q8);
+    const float d4d8 = ling3_fp16_to_fp32(ling3_ld16(blk)) * xd;
+    const float m4s8 = ling3_fp16_to_fp32(ling3_ld16(blk + 2)) * xd;
+    return d4d8 * (float) sumq + m4s8 * (float) suma;
+}
+
+// ggml block_q5_0: d fp16 | qh[4] | qs[16]. value = d * (code - 16), code =
+// nibble | (qh bit << 4), element i taking qh bit i -- the layout
+// quantize_row_q5_0_ref writes and dequantize_row_q5_0 reads. The bit
+// spreading follows ggml's vec_dot_q5_0_q8_1_impl shape (vh = qh >> 4 * l)
+// with one correction: lane 0 of the high half reads vh bit 16 (element
+// 16 + 4l), where ggml's CUDA code has `>> 12` under a comment that says
+// "16 -> 4". That slip in the deprecated type's GPU path is not reproduced;
+// the file's bytes are decoded as its quantizer wrote them, and the same way
+// on the CPU (ling3_term_block, core DequantizeQ5_0), so the prompt pass and
+// the decode agree. uint32 so the left shifts stay defined.
+__device__ __forceinline__ float ls1_dot_q5_0_blk32_q8(const uint8_t * blk,
+                                                       const int8_t * xq32, float xd) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int * q8 = (const int *) xq32;
+    const uint32_t qh = (uint32_t) ls1_ld32(blk + 2);
+    int v[8];
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t w = (uint32_t) ls1_ld32(blk + 6 + 4 * l);
+        const uint32_t vh = qh >> (4 * l);
+        uint32_t lo = w & 0x0f0f0f0fu;               // elements 4l .. 4l+3
+        uint32_t hi = (w >> 4) & 0x0f0f0f0fu;        // elements 16+4l .. 16+4l+3
+        lo |= (vh << 4)  & 0x00000010u;              // qh bit 4l+0 -> lane 0
+        lo |= (vh << 11) & 0x00001000u;              // qh bit 4l+1 -> lane 1
+        lo |= (vh << 18) & 0x00100000u;              // qh bit 4l+2 -> lane 2
+        lo |= (vh << 25) & 0x10000000u;              // qh bit 4l+3 -> lane 3
+        hi |= (vh >> 12) & 0x00000010u;              // qh bit 4l+16 -> lane 0
+        hi |= (vh >> 5)  & 0x00001000u;              // qh bit 4l+17 -> lane 1
+        hi |= (vh << 2)  & 0x00100000u;              // qh bit 4l+18 -> lane 2
+        hi |= (vh << 9)  & 0x10000000u;              // qh bit 4l+19 -> lane 3
+        v[2 * l + 0] = (int) lo;
+        v[2 * l + 1] = (int) hi;
+    }
+    const int sum5 = ls1_dot_nibbles(v, q8);
+    const int suma = ls1_sum_codes(q8);
+    const float d = ling3_fp16_to_fp32(ling3_ld16(blk));
+    return (d * xd) * (float) (sum5 - 16 * suma);
+}
+
+// ggml block_q8_0: d fp16 | qs[32] int8. value = d * q. Nothing to fold: no
+// bias, no minimum, so the integer dot of the 32 signed weights against the 32
+// signed activation codes IS the block -- eight sudot4 over the eight packed
+// dwords, then d_w * d_x * sum, ggml's vec_dot_q8_0_q8_1 (its HIP branch is the
+// same sudot4(true, v, true, u, 0, false) call). The block is 34 B, so a row's
+// blocks sit at 34-byte strides and the int8 region (offset 2) is 4-aligned for
+// one block in two at best: ls1_ld32's four byte loads, never a typed load.
+__device__ __forceinline__ float ls1_dot_q8_0_blk32_q8(const uint8_t * blk,
+                                                       const int8_t * xq32, float xd) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int * q8 = (const int *) xq32;
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        sumi = (int) __builtin_amdgcn_sudot4(true, ls1_ld32(blk + 2 + 4 * l), true, q8[l], sumi, false);
+    }
+    const float d = ling3_fp16_to_fp32(ling3_ld16(blk));
+    return (d * xd) * (float) sumi;
+}
+
+// True for every type the Q8_1-activation matvec carries: the ROCmFP4 pair and
+// the Ling-3.2-air plain quants Q4_0 / Q4_1 / Q5_0 / Q8_0. Host and device.
+static inline int ls1_q8act_type(int qtype) {
+    return qtype == LING3_Q4_0_ROCMFP4 || qtype == LING3_Q4_0_ROCMFP4_FAST ||
+           qtype == LING3_Q4_0 || qtype == LING3_Q4_1 || qtype == LING3_Q5_0 ||
+           qtype == LING3_Q8_0;
+}
+
+// True only for the original ROCmFP4 pair. A kernel whose type can be either the
+// pair or one of the 3.2 plain quants is templated on this: the FP4 instantiation
+// emits exactly the pre-existing expression (a direct ls1_dot_fp4_blk32_q8 call
+// inside the loop, no per-block type branch), which is what the bit-identity
+// gates compare, while the other instantiation takes the type dispatcher.
+static inline int ls1_is_fp4(int qtype) {
+    return qtype == LING3_Q4_0_ROCMFP4 || qtype == LING3_Q4_0_ROCMFP4_FAST;
+}
+
+// One 32-value weight block of any Q8_1-activation type against its block.
+__device__ __forceinline__ float ls1_dot_blk32_q8(int qtype, const uint8_t * blk,
+                                                  const int8_t * xq32, float xd) {
+    if (qtype == LING3_Q4_0_ROCMFP4 || qtype == LING3_Q4_0_ROCMFP4_FAST) {
+        return ls1_dot_fp4_blk32_q8(qtype, blk, xq32, xd);
+    }
+    if (qtype == LING3_Q4_0) return ls1_dot_q4_0_blk32_q8(blk, xq32, xd);
+    if (qtype == LING3_Q4_1) return ls1_dot_q4_1_blk32_q8(blk, xq32, xd);
+    if (qtype == LING3_Q5_0) return ls1_dot_q5_0_blk32_q8(blk, xq32, xd);
+    if (qtype == LING3_Q8_0) return ls1_dot_q8_0_blk32_q8(blk, xq32, xd);
+    // Unreachable: every entry point refuses a type outside ls1_q8act_type
+    // before launching. A zero block keeps the row finite rather than garbage.
+    return 0.f;
+}
+
+// Compile-time choice between the two above, for the kernels that serve both the
+// FP4 pair and the plain quants.
+template <bool kFp4Pair>
+__device__ __forceinline__ float ls1_dot_blk32_q8t(int qtype, const uint8_t * blk,
+                                                   const int8_t * xq32, float xd) {
+    if constexpr (kFp4Pair) {
+        return ls1_dot_fp4_blk32_q8(qtype, blk, xq32, xd);
+    } else {
+        return ls1_dot_blk32_q8(qtype, blk, xq32, xd);
+    }
+}
+
+// How the m-column kernels below stay bit-identical to their m = 1 kernels.
+//
+// The per-column dot is NOT re-expressed in those kernels: each one calls the
+// same inlined block-dot that the m = 1 kernel's loop body calls
+// (ls1_dot_blk32_q8t for k_gemv_wide_q8_cta64's shape), with the same 32-value
+// weight block and the same Q8_1 activation block. That is deliberate. This file
+// is compiled with -ffast-math, so the backend is free to reassociate a
+// source-level product chain -- on this target (d * xd) * s is emitted as
+// (d * s) * xd -- and a hand-written m-column spelling of an expression cannot
+// be trusted to round like the m = 1 spelling of it. Sharing the inlined
+// function makes the column arithmetic literally the m = 1 arithmetic, whatever
+// the backend does to it.
+//
+// The hoisted-decode form this replaced (one decoded block per weight block, m
+// columns dotted from it) is the same arithmetic spelled differently, and under
+// -ffast-math that is not guaranteed to round the same way: the ISA of the m = 1
+// kernel (k_gemv_wide_q8_cta64<false>) shows the factored form, so a second
+// spelling would have to be argued identical, and could not be proven identical
+// by reading it. Sharing the inlined block-dot leaves nothing to argue about.
+
+// ---------------------------------------------------------------------------
 // Q8_1 activation buffers, one pair per slot.
 //
 //   qs[0 .. k)     int8, element i at qs[i]
@@ -327,6 +570,13 @@ extern "C" int ling3_q8_slot_device(int slot, int k, int8_t ** qs, float ** ds) 
 // its stride partners walk the row's 32-value blocks. Kept separate from the kernel so the
 // grouped expert FFN can use the same dot with a different thread mapping -- and, in phase 3,
 // so that mapping's reduction goes through the same ls1_block_sum rather than a 32-lane one.
+// kFp4Pair is a compile-time constant at every call site: the small-m grouped
+// kernels (k_moe_gu_m / k_moe_down_m) are refused for anything but the FP4 pair
+// at entry, so they bind ls1_dot_fp4_blk32_q8 directly and keep the exact
+// per-block expression they had before the plain quants existed -- their
+// bit-identity gate compares kernels built from it. The dev kernels, which can
+// see the 3.2 types, bind the type dispatcher instead.
+template <bool kFp4Pair>
 __device__ __forceinline__ float ls1_dot_row_q8(int qtype, const uint8_t * w,
                                                 const int8_t * xq, const float * xd,
                                                 int k) {
@@ -334,8 +584,9 @@ __device__ __forceinline__ float ls1_dot_row_q8(int qtype, const uint8_t * w,
     const int nblk = k / 32;
     float s = 0.f;
     for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
-        s += ls1_dot_fp4_blk32_q8(qtype, w + (size_t) qb * (size_t) tsz,
-                                  xq + (size_t) qb * 32, xd[qb]);
+        const uint8_t * blk = w + (size_t) qb * (size_t) tsz;
+        const int8_t * xq32 = xq + (size_t) qb * 32;
+        s += ls1_dot_blk32_q8t<kFp4Pair>(qtype, blk, xq32, xd[qb]);
     }
     return s;
 }
@@ -393,6 +644,7 @@ __device__ __forceinline__ float ls1_block_sum(float s, float * red) {
 
 // The phase-1 kernel, kept because it is what the unit test compares the warp-per-row
 // one against: k_gemv_wide_q8_rows must be BIT-IDENTICAL to this.
+template <bool kFp4Pair>
 __global__ void k_gemv_wide_q8_cta64(int qtype, const uint8_t * W, size_t row_bytes,
                                const int8_t * xq, const float * xd,
                                float * y, int k, int n) {
@@ -410,7 +662,7 @@ __global__ void k_gemv_wide_q8_cta64(int qtype, const uint8_t * W, size_t row_by
 
     float s = 0.f;
     for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
-        s += ls1_dot_fp4_blk32_q8(qtype, w + (size_t) qb * (size_t) tsz,
+        s += ls1_dot_blk32_q8t<kFp4Pair>(qtype, w + (size_t) qb * (size_t) tsz,
                                   xq + (size_t) qb * 32, xd[qb]);
     }
     s = ls1_block_sum(s, red);
@@ -426,6 +678,7 @@ __global__ void k_gemv_wide_q8_cta64(int qtype, const uint8_t * W, size_t row_by
 // the memset+axpy pair produced. A raw `y[row] = s` would store -0.0f and change
 // the bytes. Nothing else differs -- same accumulation order, same
 // #pragma clang fp contract(off), same ls1_block_sum reduction.
+template <bool kFp4Pair>
 __global__ void k_gemv_wide_q8_cta64_zp(int qtype, const uint8_t * W, size_t row_bytes,
                                const int8_t * xq, const float * xd,
                                float * y, int k, int n) {
@@ -443,7 +696,7 @@ __global__ void k_gemv_wide_q8_cta64_zp(int qtype, const uint8_t * W, size_t row
 
     float s = 0.f;
     for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
-        s += ls1_dot_fp4_blk32_q8(qtype, w + (size_t) qb * (size_t) tsz,
+        s += ls1_dot_blk32_q8t<kFp4Pair>(qtype, w + (size_t) qb * (size_t) tsz,
                                   xq + (size_t) qb * 32, xd[qb]);
     }
     s = ls1_block_sum(s, red);
@@ -474,6 +727,7 @@ __global__ void k_gemv_wide_q8_cta64_zp(int qtype, const uint8_t * W, size_t row
 // than to n. No CTA-wide barrier exists here, which is also why `row >= n` may
 // return per warp without any risk of a hang -- the old CTA-per-row kernels had
 // to keep that check uniform for the sake of their __syncthreads.
+template <bool kFp4Pair>
 __global__ void k_gemv_wide_q8_rows(int qtype, const uint8_t * W, size_t row_bytes,
                                     const int8_t * xq, const float * xd,
                                     float * y, int k, int n, int grid_rows) {
@@ -487,7 +741,7 @@ __global__ void k_gemv_wide_q8_rows(int qtype, const uint8_t * W, size_t row_byt
         const uint8_t * w = W + (size_t) row * row_bytes;
         float s = 0.f;
         for (int qb = lane; qb < nblk; qb += 32) {
-            s += ls1_dot_fp4_blk32_q8(qtype, w + (size_t) qb * (size_t) tsz,
+            s += ls1_dot_blk32_q8t<kFp4Pair>(qtype, w + (size_t) qb * (size_t) tsz,
                                       xq + (size_t) qb * 32, xd[qb]);
         }
         s = ls1_warp_sum(s);
@@ -500,6 +754,7 @@ __global__ void k_gemv_wide_q8_rows(int qtype, const uint8_t * W, size_t row_byt
 // k_gemv_wide_q8_rows with the same 0.0f + store as
 // k_gemv_wide_q8_cta64_zp above. Only reached when LING3_GEMV_GEMV / LING3_GEMV_VARIANT
 // selects the warp-per-row matvec; it must carry the same bit-identity.
+template <bool kFp4Pair>
 __global__ void k_gemv_wide_q8_rows_zp(int qtype, const uint8_t * W, size_t row_bytes,
                                     const int8_t * xq, const float * xd,
                                     float * y, int k, int n, int grid_rows) {
@@ -513,7 +768,7 @@ __global__ void k_gemv_wide_q8_rows_zp(int qtype, const uint8_t * W, size_t row_
         const uint8_t * w = W + (size_t) row * row_bytes;
         float s = 0.f;
         for (int qb = lane; qb < nblk; qb += 32) {
-            s += ls1_dot_fp4_blk32_q8(qtype, w + (size_t) qb * (size_t) tsz,
+            s += ls1_dot_blk32_q8t<kFp4Pair>(qtype, w + (size_t) qb * (size_t) tsz,
                                       xq + (size_t) qb * 32, xd[qb]);
         }
         s = ls1_warp_sum(s);
@@ -524,85 +779,98 @@ __global__ void k_gemv_wide_q8_rows_zp(int qtype, const uint8_t * W, size_t row_
 }
 
 // ---------------------------------------------------------------------------
-// The Q6_K LM head of the Ling-3.0-flash-VL artifact.
+// The Q6_K matvecs of the Ling artifacts (the VL LM head [157184 x 2560] and
+// the 3.2 attention q projection [4096 x 2560]) on the Q8_1-integer form.
 //
-// The generic float matvec (ling3_moe.hip's k_gemv_wide_gs) gave one thread a
-// whole row and decoded every element through ling3_elem. Two things cost: the
-// 32 lanes of a warp then walked 32 rows 2100 bytes apart, so each weight load
-// was its own cache line, and every element re-derived its block indices from a
-// runtime k. Measured on one machine with rocprofv3 over 128 decode steps it was
-// 1967 ms = 15.4 ms per token, 40.9 % of all GPU time on the test machine.
+// The float form of this kernel was bandwidth-bound at ~107 GB/s on the LM
+// head: per 256-element block it read the 210-byte weights AND 1024 bytes of
+// fp32 activations, and every element paid its own scale and its own float
+// multiply. ggml's vec_dot_q6_K_q8_1 recipe instead treats q6 - 32 as int8,
+// dots it against the int8 Q8_1 activation in int32, and applies the 16 int8
+// sub-scales and the fp16 block scale once:
 //
-// Shape here: one warp per output row, and inside a row one lane per 32-element
-// piece of every 256-element block -- lane `l` owns local index p*32 + l for
-// p = 0..7. That is how ggml lays Q6_K out: element (half, piece, l) sits at
-// ql[half*64 + (piece&1)*32 + l], qh[half*32 + l] and scales[half*8 + (l>>4) +
-// piece*2], with half = p>>2 and piece = p&3. Every index in the decode is then a
-// function of (p, l) alone, so the block loop carries no division and the lanes
-// of a warp read consecutive bytes of ql / qh / scales.
+//   contribution = d_w * d_x * sum_g( sc[g] * sum_{i in g}( q_i * x_i ) )
 //
-// Arithmetic is ling3_term_block's Q6_K form element for element and in the same
-// association -- (d * sc) * q, then times x, one fp32 `+=` per element with fp
-// contraction off. The only difference from ling3_dot_row, which this replaces
-// for this one tensor, is the order the per-lane partial sums combine in.
+// with g = 0..15 sixteen-element groups, two groups per Q8_1 block. The int8
+// products are exact in int32 (16 * 63 * 128), so only the final scaling is
+// fp32, and the activation is read as 256 int8 bytes instead of 1024.
+//
+// Shape: one 64-thread CTA per output row (the k_gemv_wide_q8_cta64 grid), a
+// thread per 32-value piece (k/32 units, the same stride the Q8_0 form walks),
+// the same CTA-wide reduction. A piece is one Q8_1 block: two 16-value groups
+// sharing one activation scale. Element g*16+i maps to the
+// ggml Q6_K layout through half = g>>3, piece = (g>>1)&3 and the 16-lane half:
+// ql[half*64 + (piece&1)*32 + l], qh[half*32 + l] bits piece*2..piece*2+1,
+// scales[half*8 + (g&1) + piece*2]. Four consecutive elements are packed and
+// dot-producted with sudot4; the -32 of every q is folded in by a second
+// sudot4 against 0xE0E0E0E0, exactly ggml's vec_dot_q6_K_q8_1 second dp4a.
 // ---------------------------------------------------------------------------
 #define LVL_Q6K_TSZ 210         // bytes per 256-element Q6_K block
-// One CTA per 8 rows, no grid-stride: 19648 CTAs at n = 157184. The MoE kernel
-// beside this one runs 262144 CTAs and reaches ~129 GB/s where a 4096-CTA
-// grid-strided form of this kernel reached ~60, so the loop is not free.
-#define LVL_Q6K_MAX_BLOCKS 65536
 
-__global__ __launch_bounds__(256) void lvl_gemv_q6k_rows(
-        const uint8_t * __restrict__ W, const float * __restrict__ x,
-        float * __restrict__ y, int k, int n, int grid_rows) {
+__global__ __launch_bounds__(64) void lvl_gemv_q6k_cta64_q8(
+        const uint8_t * __restrict__ W, const int8_t * __restrict__ xq,
+        const float * __restrict__ xd, float * __restrict__ y, int k, int n) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-    const int lane = threadIdx.x & 31;
-    const int sub = (int) (threadIdx.x >> 5);
-    const int nwarps = (int) (blockDim.x >> 5);
-    const int nb = k >> 8;                          // 256-element blocks per row
-    const size_t rbytes = (size_t) nb * (size_t) LVL_Q6K_TSZ;
-    const int stride = grid_rows * nwarps;
-    for (int row = blockIdx.x * nwarps + sub; row < n; row += stride) {
-        const uint8_t * w = W + (size_t) row * rbytes;
-        float s = 0.0f;
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t * blk = w + (size_t) b * (size_t) LVL_Q6K_TSZ;
-            const float d = ling3_fp16_to_fp32(ling3_ld16(blk + 208));
-            const float * xb = x + (size_t) b * 256u;
-            // Per 256-element block this thread needs FOUR
-            // distinct ql bytes ((piece&1) and half) and TWO distinct qh bytes
-            // (half). Read them once here, as plain loads so clang can batch
-            // and pipeline them, instead of re-reading the same address through
-            // the volatile ling3_ld8 eight times. `sc` is NOT hoisted: its
-            // index depends on piece. Arithmetic and the p = 0..7 accumulation
-            // order are unchanged, so the result is bit-identical.
+    const int row = (int) blockIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const int nb32 = k >> 5;                       // 32-value pieces per row
+    const uint8_t * w =
+        W + (size_t) row * (size_t) (nb32 >> 3) * (size_t) LVL_Q6K_TSZ;
+    __shared__ float red[32];
+
+    float s = 0.f;
+    for (int qb = (int) threadIdx.x; qb < nb32; qb += (int) blockDim.x) {
+        const int b = qb >> 3;                      // 256-element block
+        const int p = qb & 7;                       // 32-value piece in it
+        const int half = p >> 2;
+        const int piece = p & 3;
+        const uint8_t * blk = w + (size_t) b * (size_t) LVL_Q6K_TSZ;
+        const float d = ling3_fp16_to_fp32(ling3_ld16(blk + 208));
+        const uint8_t * qlp =
+            blk + (size_t) half * 64u + (size_t) (piece & 1) * 32u;
+        const uint8_t * qhp = blk + 128u + (size_t) half * 32u;
+        // Two 16-value groups per piece: scales[half*8 + (g&1) + piece*2].
+        const int sc0 = (int) (int8_t) ling3_ld8(
+            blk + 192u + (size_t) half * 8u + (size_t) (piece * 2));
+        const int sc1 = (int) (int8_t) ling3_ld8(
+            blk + 193u + (size_t) half * 8u + (size_t) (piece * 2));
+        const int8_t * xg = xq + (size_t) qb * 32u;
+        int s0 = 0;
+        int s1 = 0;
 #pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const uint8_t * qlp = blk + (size_t) half * 64u + (size_t) lane;
-                const uint8_t ql_lo = qlp[0];      // piece & 1 == 0
-                const uint8_t ql_hi = qlp[32];     // piece & 1 == 1
-                const int qhb =
-                    (int) (blk + 128u + (size_t) half * 32u)[(size_t) lane];
-                const float * xh = xb + half * 128;
-#pragma unroll
-                for (int piece = 0; piece < 4; ++piece) {
-                    const uint8_t qb = (piece & 1) ? ql_hi : ql_lo;
-                    const int nib =
-                        (piece >= 2) ? (int) (qb >> 4) : (int) (qb & 0x0f);
-                    const int q = (nib | (((qhb >> (piece * 2)) & 3) << 4)) - 32;
-                    const int sc = (int) (int8_t) ling3_ld8(
-                        blk + 192u + (size_t) half * 8u + (size_t) (lane >> 4) +
-                        (size_t) (piece * 2));
-                    s += ((d * (float) sc) * (float) q) * xh[piece * 32 + lane];
-                }
-            }
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t qh4 = ls1_ld32(qhp + 4 * j);
+            const uint32_t ql4 = ls1_ld32(qlp + 4 * j);
+            const uint32_t nib0 = (piece >= 2) ? ((ql4 >> 4) & 0x0f0f0f0fu)
+                                               : (ql4 & 0x0f0f0f0fu);
+            const uint32_t hb0 = (qh4 >> (piece * 2)) & 0x03030303u;
+            const int q0 = (int) (nib0 | (hb0 << 4));
+            const int x0 = (int) ls1_ld32((const uint8_t *) (xg + 4 * j));
+            s0 = (int) __builtin_amdgcn_sudot4(true, q0, true, x0, s0, false);
+            s0 = (int) __builtin_amdgcn_sudot4(true, (int) 0xE0E0E0E0u, true, x0,
+                                               s0, false);
+            const uint32_t qh4b = ls1_ld32(qhp + 16 + 4 * j);
+            const uint32_t ql4b = ls1_ld32(qlp + 16 + 4 * j);
+            const uint32_t nib1 = (piece >= 2) ? ((ql4b >> 4) & 0x0f0f0f0fu)
+                                               : (ql4b & 0x0f0f0f0fu);
+            const uint32_t hb1 = (qh4b >> (piece * 2)) & 0x03030303u;
+            const int q1 = (int) (nib1 | (hb1 << 4));
+            const int x1 = (int) ls1_ld32((const uint8_t *) (xg + 16 + 4 * j));
+            s1 = (int) __builtin_amdgcn_sudot4(true, q1, true, x1, s1, false);
+            s1 = (int) __builtin_amdgcn_sudot4(true, (int) 0xE0E0E0E0u, true, x1,
+                                               s1, false);
         }
-        s = ls1_warp_sum(s);
-        if (lane == 0) {
-            y[row] = 0.0f + s;
-        }
+        const float dd = d * xd[(size_t) qb];
+        s += ((dd * (float) sc0) * (float) s0) +
+             ((dd * (float) sc1) * (float) s1);
+    }
+    const float tot = ls1_block_sum(s, red);
+    if (threadIdx.x == 0) {
+        y[row] = 0.0f + tot;
     }
 }
 
@@ -614,20 +882,21 @@ extern "C" int ling3_gemv_q6k(int qtype, const void * W, const float * x, float 
     if (W == nullptr || x == nullptr || y == nullptr || n <= 0 || (k & 255) != 0) {
         return LING3_ERR_ARG;
     }
-    const int block = 256;
-    const int nwarps = block >> 5;
-    int blocks = (n + nwarps - 1) / nwarps;   // ls1_gemv_blocks is defined below
-    if (blocks > LVL_Q6K_MAX_BLOCKS) {
-        blocks = LVL_Q6K_MAX_BLOCKS;
+    // The integer dot needs the activation as Q8_1. One tiny quantiser launch
+    // per call; the LM head is one call per token and attn_q one per layer.
+    const int rc = ling3_quant_q8(x, k, LS1_SLOT_GENERIC, stream);
+    if (rc != LING3_OK) {
+        return rc;
     }
-    lvl_gemv_q6k_rows<<<blocks, block, 0, stream>>>(
-        (const uint8_t *) W, x, y, k, n, blocks);
+    lvl_gemv_q6k_cta64_q8<<<n, 64, 0, stream>>>(
+        (const uint8_t *) W, g_qs[LS1_SLOT_GENERIC], g_ds[LS1_SLOT_GENERIC], y, k, n);
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
-    return ls1_chk("gemv q6k");
+    return ls1_chk("gemv q6k q8");
 }
 
 // The same shape for the down projection: one warp per output row, the n_used
 // slots looped in slot order with a warp reduction and no CTA barrier.
+template <bool kFp4Pair>
 __global__ void k_moe_down_weighted_rows(int qtype, const uint8_t * down, size_t rb_ff,
                                          const int * ids, const float * weights,
                                          const int8_t * hq, const float * hd,
@@ -650,7 +919,7 @@ __global__ void k_moe_down_weighted_rows(int qtype, const uint8_t * down, size_t
             const uint8_t * drow = down + base;
             float part = 0.f;
             for (int qb = lane; qb < nb; qb += 32) {
-                part += ls1_dot_fp4_blk32_q8(qtype, drow + (size_t) qb * (size_t) ling3_type_size(qtype),
+                part += ls1_dot_blk32_q8t<kFp4Pair>(qtype, drow + (size_t) qb * (size_t) ling3_type_size(qtype),
                                             hq + (size_t) s * (size_t) n_ff + (size_t) qb * 32,
                                             hd[(size_t) s * (size_t) nb + (size_t) qb]);
             }
@@ -668,6 +937,7 @@ __global__ void k_moe_down_weighted_rows(int qtype, const uint8_t * down, size_t
 // The LM head: n = 157184, so one CTA per row would be 157k CTAs of 64 threads
 // for a 1360-byte job each and the scheduling cost would dominate. A fixed grid
 // loops over rows, the way k_gemv_wide_gs does.
+template <bool kFp4Pair>
 __global__ void k_gemv_wide_q8_gs(int qtype, const uint8_t * W, size_t row_bytes,
                                   const int8_t * xq, const float * xd,
                                   float * y, int k, int n) {
@@ -682,7 +952,7 @@ __global__ void k_gemv_wide_q8_gs(int qtype, const uint8_t * W, size_t row_bytes
         const uint8_t * w = W + (size_t) row * row_bytes;
         float s = 0.f;
         for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
-            s += ls1_dot_fp4_blk32_q8(qtype, w + (size_t) qb * (size_t) tsz,
+            s += ls1_dot_blk32_q8t<kFp4Pair>(qtype, w + (size_t) qb * (size_t) tsz,
                                       xq + (size_t) qb * 32, xd[qb]);
         }
         // ls1_block_sum's own barriers handle red's reuse between rows.
@@ -762,8 +1032,13 @@ extern "C" int ling3_gemv_fp4_q8_rows(int qtype, const void * W, int slot, float
     if (!W || !y || rb == 0 || n <= 0 || (k % 32) != 0 || block < 32) return LING3_ERR_ARG;
     if (slot < 0 || slot >= LS1_NSLOT || g_qs[slot] == nullptr || g_cap[slot] < k) return LING3_ERR_ARG;
     const int nwarps = block >> 5;
-    k_gemv_wide_q8_rows<<<ls1_gemv_blocks(n, nwarps), block, 0, stream>>>(
-        qtype, (const uint8_t *) W, rb, g_qs[slot], g_ds[slot], y, k, n, 1 << 20);
+    if (ls1_is_fp4(qtype)) {
+        k_gemv_wide_q8_rows<true><<<ls1_gemv_blocks(n, nwarps), block, 0, stream>>>(
+            qtype, (const uint8_t *) W, rb, g_qs[slot], g_ds[slot], y, k, n, 1 << 20);
+    } else {
+        k_gemv_wide_q8_rows<false><<<ls1_gemv_blocks(n, nwarps), block, 0, stream>>>(
+            qtype, (const uint8_t *) W, rb, g_qs[slot], g_ds[slot], y, k, n, 1 << 20);
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     return ls1_chk("gemv rows");
 }
@@ -784,18 +1059,32 @@ extern "C" int ling3_gemv_fp4_q8(int qtype, const void * W, int slot,
     }
     const int8_t * qs = g_qs[slot];
     const float * ds = g_ds[slot];
+    const bool fp4 = ls1_is_fp4(qtype) != 0;
     if (ls1_variant_gemv() && n <= LS1_GEMV_WIDE_MAX) {
-        k_gemv_wide_q8_rows<<<ls1_gemv_blocks(n, 8), 256, 0, stream>>>(
-            qtype, (const uint8_t *) W, rb, qs, ds, y, k, n, 1 << 20);
+        if (fp4) {
+            k_gemv_wide_q8_rows<true><<<ls1_gemv_blocks(n, 8), 256, 0, stream>>>(
+                qtype, (const uint8_t *) W, rb, qs, ds, y, k, n, 1 << 20);
+        } else {
+            k_gemv_wide_q8_rows<false><<<ls1_gemv_blocks(n, 8), 256, 0, stream>>>(
+                qtype, (const uint8_t *) W, rb, qs, ds, y, k, n, 1 << 20);
+        }
         if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
         return ls1_chk("gemv rows sel");
     }
     if (n <= LS1_GEMV_WIDE_MAX) {
-        k_gemv_wide_q8_cta64<<<n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+        if (fp4) {
+            k_gemv_wide_q8_cta64<true><<<n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+        } else {
+            k_gemv_wide_q8_cta64<false><<<n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+        }
         if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     } else {
         const int blocks = n < LS1_GEMV_GS_BLOCKS ? n : LS1_GEMV_GS_BLOCKS;
-        k_gemv_wide_q8_gs<<<blocks, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+        if (fp4) {
+            k_gemv_wide_q8_gs<true><<<blocks, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+        } else {
+            k_gemv_wide_q8_gs<false><<<blocks, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+        }
         if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     }
     return ls1_chk("gemv q8");
@@ -817,29 +1106,51 @@ extern "C" int ling3_gemv_fp4_q8_zp(int qtype, const void * W, int slot,
     }
     const int8_t * qs = g_qs[slot];
     const float * ds = g_ds[slot];
+    const bool fp4 = ls1_is_fp4(qtype) != 0;
     if (ls1_variant_gemv() && n <= LS1_GEMV_WIDE_MAX) {
-        k_gemv_wide_q8_rows_zp<<<ls1_gemv_blocks(n, 8), 256, 0, stream>>>(
-            qtype, (const uint8_t *) W, rb, qs, ds, y, k, n, 1 << 20);
+        if (fp4) {
+            k_gemv_wide_q8_rows_zp<true><<<ls1_gemv_blocks(n, 8), 256, 0, stream>>>(
+                qtype, (const uint8_t *) W, rb, qs, ds, y, k, n, 1 << 20);
+        } else {
+            k_gemv_wide_q8_rows_zp<false><<<ls1_gemv_blocks(n, 8), 256, 0, stream>>>(
+                qtype, (const uint8_t *) W, rb, qs, ds, y, k, n, 1 << 20);
+        }
         if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
         return ls1_chk("gemv rows zp");
     }
     if (n > LS1_GEMV_WIDE_MAX) {
         return LING3_ERR_ARG;
     }
-    k_gemv_wide_q8_cta64_zp<<<n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+    if (fp4) {
+        k_gemv_wide_q8_cta64_zp<true><<<n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+    } else {
+        k_gemv_wide_q8_cta64_zp<false><<<n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     return ls1_chk("gemv q8 zp");
 }
 
 // Matvec that quantises the activation itself. One extra tiny kernel per call;
 // the caller gets the right answer with no cooperation.
-extern "C" int ling3_gemv_fp4(int qtype, const void * W, const float * x,
-                              float * y, int k, int n, hipStream_t stream) {
+//
+// The name predates the plain quants: it carries every ls1_q8act_type (the
+// ROCmFP4 pair and Q4_0 / Q4_1 / Q5_0 / Q8_0), and ling3_gemv_q8act below is the
+// type-neutral spelling. ling3_row_bytes refuses anything else, so an unknown
+// type still returns LING3_ERR_ARG before any launch.
+extern "C" int ling3_gemv_q8act(int qtype, const void * W, const float * x,
+                                float * y, int k, int n, hipStream_t stream) {
+    if (!ls1_q8act_type(qtype)) return LING3_ERR_TYPE;
     const int rc = ling3_quant_q8(x, k, LS1_SLOT_GENERIC, stream);
     if (rc != LING3_OK) {
         return rc;
     }
     return ling3_gemv_fp4_q8(qtype, W, LS1_SLOT_GENERIC, y, k, n, stream);
+}
+
+// The historical name, same function.
+extern "C" int ling3_gemv_fp4(int qtype, const void * W, const float * x,
+                              float * y, int k, int n, hipStream_t stream) {
+    return ling3_gemv_q8act(qtype, W, x, y, k, n, stream);
 }
 
 // Copy a slot's quantised activation back to the host. Test-only: it exists so
@@ -925,6 +1236,7 @@ extern "C" int ling3_gemv_q8_codebook_check(void) {
 // unchanged: 8 experts x (2 x 768 x 2560 + 2560 x 768) values per layer, the same 25 MB,
 // now in three launches instead of ~56.
 // ---------------------------------------------------------------------------
+template <bool kFp4Pair>
 __global__ void k_moe_gate_up_swiglu(int qtype, const uint8_t * gate, const uint8_t * up,
                                      size_t rb_k, const int * ids,
                                      const int8_t * xq, const float * xd,
@@ -948,13 +1260,14 @@ __global__ void k_moe_gate_up_swiglu(int qtype, const uint8_t * gate, const uint
     }
     const size_t base = ok ? (((size_t) id * (size_t) n_ff + (size_t) j) * rb_k) : 0;
 
-    const float g = ls1_block_sum(ls1_dot_row_q8(qtype, gate + base, xq, xd, k), red);
-    const float u = ls1_block_sum(ls1_dot_row_q8(qtype, up + base, xq, xd, k), red);
+    const float g = ls1_block_sum(ls1_dot_row_q8<kFp4Pair>(qtype, gate + base, xq, xd, k), red);
+    const float u = ls1_block_sum(ls1_dot_row_q8<kFp4Pair>(qtype, up + base, xq, xd, k), red);
     if (threadIdx.x == 0) {
         hs[(size_t) s * (size_t) n_ff + (size_t) j] = ling3_swiglu_elem(g, u, limit);
     }
 }
 
+template <bool kFp4Pair>
 __global__ void k_moe_down_weighted(int qtype, const uint8_t * down, size_t rb_ff,
                                     const int * ids, const float * weights,
                                     const int8_t * hq, const float * hd,
@@ -973,7 +1286,7 @@ __global__ void k_moe_down_weighted(int qtype, const uint8_t * down, size_t rb_f
             *rc = LING3_ERR_ARG;
         }
         const size_t base = ok ? (((size_t) id * (size_t) k + (size_t) j) * rb_ff) : 0;
-        const float part = ls1_block_sum(ls1_dot_row_q8(qtype, down + base,
+        const float part = ls1_block_sum(ls1_dot_row_q8<kFp4Pair>(qtype, down + base,
                                                          hq + (size_t) s * (size_t) n_ff,
                                                          hd + (size_t) s * (size_t) (n_ff / 32),
                                                          n_ff),
@@ -1000,17 +1313,22 @@ static int * ls1_route_rc_d = nullptr;
 // (what ling3_route wrote); nothing is read back to the host and NOTHING SYNCS. The status
 // word is left on the device for ling3_moe_dev_check() to read once per token -- reading it
 // here would put back exactly the per-layer drain this path exists to remove.
-// ROCmFP4 (100/101) and a single token; anything else returns LING3_ERR_ARG so the caller
-// can fall back to ling3_expert_ffn.
-extern "C" int ling3_expert_ffn_dev(
-        int qtype, const void * gate, const void * up, const void * down,
+// Any ls1_q8act_type (ROCmFP4 100/101, and the 3.2 artifact's Q4_0 / Q4_1 / Q5_0 / Q8_0) and a
+// single token; anything else returns LING3_ERR_ARG so the caller can fall back to
+// ling3_expert_ffn.
+//
+// The two-type form: gate and up share `qtype`, `down` may be stored differently --
+// Ling-3.2-air's routed stacks are Q4_0 gate/up with a Q4_1 down in blocks 2-6, so one
+// type cannot stride all three tensors. ling3_expert_ffn_dev is the same-type case.
+extern "C" int ling3_expert_ffn_dev2(
+        int qtype, int dqtype, const void * gate, const void * up, const void * down,
         const float * x, const int * ids_d, const float * weights_d,
         int n_used, int n_expert, int k, int n_ff, float limit, float * y,
         hipStream_t stream) {
     const size_t rb_k = ling3_row_bytes(qtype, k);
-    const size_t rb_ff = ling3_row_bytes(qtype, n_ff);
+    const size_t rb_ff = ling3_row_bytes(dqtype, n_ff);
     if (!gate || !up || !down || !x || !ids_d || !weights_d || !y) return LING3_ERR_ARG;
-    if (qtype != LING3_Q4_0_ROCMFP4 && qtype != LING3_Q4_0_ROCMFP4_FAST) return LING3_ERR_ARG;
+    if (!ls1_q8act_type(qtype) || !ls1_q8act_type(dqtype)) return LING3_ERR_ARG;
     if (rb_k == 0 || rb_ff == 0 || n_used <= 0 || n_expert <= 0 || k <= 0 || n_ff <= 0) {
         return LING3_ERR_ARG;
     }
@@ -1038,9 +1356,15 @@ extern "C" int ling3_expert_ffn_dev(
 
     // One CTA per (slot, row): the kernel takes its slot from blockIdx / n_ff, so the
     // grid is exactly n_ff * n_used (n_ff need not be a multiple of 64).
-    k_moe_gate_up_swiglu<<<(unsigned) n_ff * (unsigned) n_used, 64, 0, stream>>>(
-        qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
-        ids_d, xq, xd, ls1_moe_hs, limit, n_ff, n_expert, k, ls1_moe_rc);
+    if (ls1_is_fp4(qtype)) {
+        k_moe_gate_up_swiglu<true><<<(unsigned) n_ff * (unsigned) n_used, 64, 0, stream>>>(
+            qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
+            ids_d, xq, xd, ls1_moe_hs, limit, n_ff, n_expert, k, ls1_moe_rc);
+    } else {
+        k_moe_gate_up_swiglu<false><<<(unsigned) n_ff * (unsigned) n_used, 64, 0, stream>>>(
+            qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
+            ids_d, xq, xd, ls1_moe_hs, limit, n_ff, n_expert, k, ls1_moe_rc);
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     if ((rc = ls1_chk("moe gate/up")) != LING3_OK) return rc;
 
@@ -1055,19 +1379,42 @@ extern "C" int ling3_expert_ffn_dev(
     // plain-GEMV half.)
     if (ls1_variant_down()) {
         const int nwarps = 8;
-        k_moe_down_weighted_rows<<<ls1_gemv_blocks(k, nwarps), nwarps * 32, 0, stream>>>(
-            qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
-            g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H], y, n_used, n_expert, k, n_ff,
-            1 << 20, ls1_moe_rc);
+        if (ls1_is_fp4(dqtype)) {
+            k_moe_down_weighted_rows<true><<<ls1_gemv_blocks(k, nwarps), nwarps * 32, 0, stream>>>(
+                dqtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
+                g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H], y, n_used, n_expert, k, n_ff,
+                1 << 20, ls1_moe_rc);
+        } else {
+            k_moe_down_weighted_rows<false><<<ls1_gemv_blocks(k, nwarps), nwarps * 32, 0, stream>>>(
+                dqtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
+                g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H], y, n_used, n_expert, k, n_ff,
+                1 << 20, ls1_moe_rc);
+        }
         if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
         return ls1_chk("moe down rows");
     }
-    k_moe_down_weighted<<<(unsigned) k, 64, 0, stream>>>(qtype, (const uint8_t *) down, rb_ff,
+    if (ls1_is_fp4(dqtype)) {
+        k_moe_down_weighted<true><<<(unsigned) k, 64, 0, stream>>>(dqtype, (const uint8_t *) down, rb_ff,
                                               ids_d, weights_d,
                                               g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H],
                                               y, n_used, n_expert, k, n_ff, ls1_moe_rc);
+    } else {
+        k_moe_down_weighted<false><<<(unsigned) k, 64, 0, stream>>>(dqtype, (const uint8_t *) down, rb_ff,
+                                              ids_d, weights_d,
+                                              g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H],
+                                              y, n_used, n_expert, k, n_ff, ls1_moe_rc);
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     return ls1_chk("moe down");
+}
+
+extern "C" int ling3_expert_ffn_dev(
+        int qtype, const void * gate, const void * up, const void * down,
+        const float * x, const int * ids_d, const float * weights_d,
+        int n_used, int n_expert, int k, int n_ff, float limit, float * y,
+        hipStream_t stream) {
+    return ling3_expert_ffn_dev2(qtype, qtype, gate, up, down, x, ids_d, weights_d,
+                                 n_used, n_expert, k, n_ff, limit, y, stream);
 }
 
 // Called by ling3_route once, when it allocates its status word, so that the per-token
@@ -1190,8 +1537,8 @@ __global__ void k_moe_gu_m(int qtype, const uint8_t * gate, const uint8_t * up, 
     const int8_t * xqt = xq + (size_t) t * (size_t) k;
     const float * xdt = xd + (size_t) t * (size_t) (k / 32);
 
-    const float g = ls1_block_sum(ls1_dot_row_q8(qtype, gate + base, xqt, xdt, k), red);
-    const float u = ls1_block_sum(ls1_dot_row_q8(qtype, up + base, xqt, xdt, k), red);
+    const float g = ls1_block_sum(ls1_dot_row_q8<true>(qtype, gate + base, xqt, xdt, k), red);
+    const float u = ls1_block_sum(ls1_dot_row_q8<true>(qtype, up + base, xqt, xdt, k), red);
     if (threadIdx.x == 0) {
         hs[(size_t) s * (size_t) n_ff + (size_t) j] = ling3_swiglu_elem(g, u, limit);
     }
@@ -1225,7 +1572,7 @@ __global__ void k_moe_down_m(int qtype, const uint8_t * down, size_t rb_ff,
         }
         const size_t base = ok ? (((size_t) id * (size_t) k + (size_t) j) * rb_ff) : 0;
         const float part = ls1_block_sum(
-            ls1_dot_row_q8(qtype, down + base, hq + (size_t) s * (size_t) n_ff,
+            ls1_dot_row_q8<true>(qtype, down + base, hq + (size_t) s * (size_t) n_ff,
                            hd + (size_t) s * (size_t) (n_ff / 32), n_ff), red);
         if (threadIdx.x == 0) {
             acc[t] += weights_d[s] * part;
@@ -1338,6 +1685,352 @@ static int8_t * g_qs_m = nullptr;
 static float * g_ds_m = nullptr;
 static int g_cap_m = 0;
 
+// ---------------------------------------------------------------------------
+// The same small-m form for the Ling-3.2-air plain quants
+// (Q4_0 / Q4_1 / Q5_0 / Q8_0) and Q6_K.
+//
+// Each is its m = 1 kernel with one extra column loop, and each column's dot
+// goes through the m = 1 block-dot function itself -- the first four call
+// ls1_dot_blk32_q8t<false> (k_gemv_wide_q8_cta64<false>'s loop body); the Q6_K
+// m kernel hoists the eight q words of the piece and dots them with the same
+// expression. The per-column arithmetic, the block order and the reduction are
+// the m = 1 kernel's, so row r of an m-row call is the m = 1 call on row r --
+// which is what the verify's bit-identity gate compares, and the only reason a
+// speculative verify may replace Step.
+// ---------------------------------------------------------------------------
+
+// k_gemv_wide_q8_cta64<false>'s m-column form: n CTAs, one per output row, the
+// same 64 threads and the same qb stride.
+__global__ void k_gemv_wide_q8_m_plain(int qtype, const uint8_t * W, size_t row_bytes,
+                                       const int8_t * xq, const float * xd,
+                                       float * y, int k, int n, int m) {
+#if defined(__clang__)
+#pragma clang fp contract(off)   // same fp mode as k_gemv_wide_q8_cta64
+#endif
+    const int row = (int) blockIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const uint8_t * w = W + (size_t) row * row_bytes;
+    const int tsz = ling3_type_size(qtype);
+    const int nblk = k / 32;
+    __shared__ float red[LS1_MAX_M * 32];
+
+    float s[LS1_MAX_M];
+    for (int t = 0; t < LS1_MAX_M; ++t) {
+        s[t] = 0.f;
+    }
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        // One weight block, m columns: the block is fetched once and the other
+        // m - 1 columns read the same line out of cache. The dot is the m = 1
+        // block-dot, so the column arithmetic is the m = 1 arithmetic.
+        const uint8_t * blk = w + (size_t) qb * (size_t) tsz;
+        for (int t = 0; t < m; ++t) {
+            s[t] += ls1_dot_blk32_q8t<false>(
+                qtype, blk, xq + (size_t) t * (size_t) k + (size_t) qb * 32,
+                xd[(size_t) t * (size_t) nblk + (size_t) qb]);
+        }
+    }
+    for (int t = 0; t < m; ++t) {
+        const float r = ls1_block_sum(s[t], red + t * 32);
+        if (threadIdx.x == 0) {
+            y[(size_t) t * (size_t) n + (size_t) row] = r;
+        }
+    }
+}
+
+// k_gemv_wide's float path (ling3_moe.hip) in m-column form. The one GEMV
+// weight the Ling-3.2-air file keeps in F32 is ssm_beta [hidden x 32] of its 35
+// KDA layers (the 3.0 file has it as ROCmFP4); Step sends it to k_gemv_wide
+// with the float activation, never Q8_1. The m = 1 kernel strides the row by
+// blockDim, accumulates `s += w[i] * x[i]` from 0.f per thread and tree-reduces
+// the 64 partials in place; this is that body with the per-column offset, so a
+// column's partial sequence and reduction are the m = 1 kernel's. The
+// activation is the float row itself, y is [m][n] token-major.
+__global__ void k_gemv_f32_m(const float * W, const float * x, float * y, int k, int n, int m) {
+#if defined(__clang__)
+#pragma clang fp contract(off)   // same fp mode as k_gemv_wide
+#endif
+    const int row = (int) blockIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const float * w = W + (size_t) row * (size_t) k;
+    __shared__ float red[64 * LS1_MAX_M];
+
+    float s[LS1_MAX_M];
+    for (int t = 0; t < LS1_MAX_M; ++t) {
+        s[t] = 0.f;
+    }
+    for (int i = (int) threadIdx.x; i < k; i += (int) blockDim.x) {
+        const float wv = w[i];
+        for (int t = 0; t < m; ++t) {
+            s[t] += wv * x[(size_t) t * (size_t) k + (size_t) i];
+        }
+    }
+    for (int t = 0; t < m; ++t) {
+        float * r = red + t * 64;
+        r[threadIdx.x] = s[t];
+        __syncthreads();
+        for (int off = 32; off > 0; off >>= 1) {
+            if ((int) threadIdx.x < off) {
+                r[threadIdx.x] += r[threadIdx.x + off];
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            y[(size_t) t * (size_t) n + (size_t) row] = r[0];
+        }
+    }
+}
+
+// lvl_gemv_q6k_cta64_q8's m-column form. The piece's eight q words and its two
+// sub-scales are decoded once per 32-value piece, then dotted with each
+// column's Q8_1 piece exactly as the m = 1 kernel does.
+__global__ __launch_bounds__(64) void lvl_gemv_q6k_cta64_q8_m(
+        const uint8_t * __restrict__ W, const int8_t * __restrict__ xq,
+        const float * __restrict__ xd, float * __restrict__ y, int k, int n,
+        int m) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int row = (int) blockIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const int nb32 = k >> 5;
+    const uint8_t * w =
+        W + (size_t) row * (size_t) (nb32 >> 3) * (size_t) LVL_Q6K_TSZ;
+    __shared__ float red[LS1_MAX_M * 32];
+
+    float s[LS1_MAX_M];
+    for (int t = 0; t < LS1_MAX_M; ++t) {
+        s[t] = 0.f;
+    }
+    for (int qb = (int) threadIdx.x; qb < nb32; qb += (int) blockDim.x) {
+        const int b = qb >> 3;
+        const int p = qb & 7;
+        const int half = p >> 2;
+        const int piece = p & 3;
+        const uint8_t * blk = w + (size_t) b * (size_t) LVL_Q6K_TSZ;
+        const float d = ling3_fp16_to_fp32(ling3_ld16(blk + 208));
+        const uint8_t * qlp =
+            blk + (size_t) half * 64u + (size_t) (piece & 1) * 32u;
+        const uint8_t * qhp = blk + 128u + (size_t) half * 32u;
+        const int sc0 = (int) (int8_t) ling3_ld8(
+            blk + 192u + (size_t) half * 8u + (size_t) (piece * 2));
+        const int sc1 = (int) (int8_t) ling3_ld8(
+            blk + 193u + (size_t) half * 8u + (size_t) (piece * 2));
+        // The piece's weight words, decoded ONCE and reused by every column.
+        int q0[4], q1[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t qh4 = ls1_ld32(qhp + 4 * j);
+            const uint32_t ql4 = ls1_ld32(qlp + 4 * j);
+            const uint32_t nib0 = (piece >= 2) ? ((ql4 >> 4) & 0x0f0f0f0fu)
+                                               : (ql4 & 0x0f0f0f0fu);
+            const uint32_t hb0 = (qh4 >> (piece * 2)) & 0x03030303u;
+            q0[j] = (int) (nib0 | (hb0 << 4));
+            const uint32_t qh4b = ls1_ld32(qhp + 16 + 4 * j);
+            const uint32_t ql4b = ls1_ld32(qlp + 16 + 4 * j);
+            const uint32_t nib1 = (piece >= 2) ? ((ql4b >> 4) & 0x0f0f0f0fu)
+                                               : (ql4b & 0x0f0f0f0fu);
+            const uint32_t hb1 = (qh4b >> (piece * 2)) & 0x03030303u;
+            q1[j] = (int) (nib1 | (hb1 << 4));
+        }
+        for (int t = 0; t < m; ++t) {
+            const int8_t * xg =
+                xq + (size_t) t * (size_t) k + (size_t) qb * 32u;
+            int s0 = 0;
+            int s1 = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int x0 = (int) ls1_ld32((const uint8_t *) (xg + 4 * j));
+                s0 = (int) __builtin_amdgcn_sudot4(true, q0[j], true, x0, s0, false);
+                s0 = (int) __builtin_amdgcn_sudot4(true, (int) 0xE0E0E0E0u, true, x0,
+                                                   s0, false);
+                const int x1 = (int) ls1_ld32((const uint8_t *) (xg + 16 + 4 * j));
+                s1 = (int) __builtin_amdgcn_sudot4(true, q1[j], true, x1, s1, false);
+                s1 = (int) __builtin_amdgcn_sudot4(true, (int) 0xE0E0E0E0u, true, x1,
+                                                   s1, false);
+            }
+            const float dd = d * xd[(size_t) t * (size_t) nb32 + (size_t) qb];
+            s[t] += ((dd * (float) sc0) * (float) s0) +
+                    ((dd * (float) sc1) * (float) s1);
+        }
+    }
+    for (int t = 0; t < m; ++t) {
+        const float tot = ls1_block_sum(s[t], red + t * 32);
+        if (threadIdx.x == 0) {
+            y[(size_t) t * (size_t) n + (size_t) row] = 0.0f + tot;
+        }
+    }
+}
+
+// k_moe_gate_up_swiglu<false>'s per-(token, slot) body with the plain block
+// dispatcher. One CTA per (slot, row); no sharing is possible here (every pair
+// has its own expert), so this is the m = 1 arithmetic under the m-row entry
+// point's id/weights contract.
+__global__ void k_moe_gu_m_plain(int qtype, const uint8_t * gate, const uint8_t * up,
+                                 size_t rb_k, const int8_t * xq, const float * xd,
+                                 const int * ids_d, float * hs, float limit,
+                                 int n_used, int n_expert, int k, int n_ff,
+                                 int n_slots, int * rc) {
+    const int r = (int) blockIdx.x;
+    const int s = r / n_ff;                  // flat (token, slot)
+    const int j = r - s * n_ff;              // output row inside that expert
+    const int t = s / n_used;                // which token
+    __shared__ float red[LS1_MAX_M * 32];
+
+    const int id = ids_d[s];
+    const bool ok = (id >= 0 && id < n_expert);
+    if (!ok && threadIdx.x == 0) {
+        *rc = LING3_ERR_ARG;
+    }
+    const size_t base = ok ? (((size_t) id * (size_t) n_ff + (size_t) j) * rb_k) : 0;
+    const int8_t * xqt = xq + (size_t) t * (size_t) k;
+    const float * xdt = xd + (size_t) t * (size_t) (k / 32);
+
+    const float g = ls1_block_sum(ls1_dot_row_q8<false>(qtype, gate + base, xqt, xdt, k), red);
+    const float u = ls1_block_sum(ls1_dot_row_q8<false>(qtype, up + base, xqt, xdt, k), red);
+    if (threadIdx.x == 0) {
+        hs[(size_t) s * (size_t) n_ff + (size_t) j] = ling3_swiglu_elem(g, u, limit);
+    }
+}
+
+// k_moe_down_weighted<false>'s body over the flat slot order, m accumulators.
+__global__ void k_moe_down_m_plain(int dqtype, const uint8_t * down, size_t rb_ff,
+                                   const int * ids_d, const float * weights_d,
+                                   const int8_t * hq, const float * hd,
+                                   float * y, int n_used, int n_expert, int k,
+                                   int n_ff, int n_slots, int m, int * rc) {
+    const int j = (int) blockIdx.x;          // output row of the down projection
+    __shared__ float red[LS1_MAX_M * 32];
+    float acc[LS1_MAX_M];
+    for (int t = 0; t < LS1_MAX_M; ++t) {
+        acc[t] = 0.f;
+    }
+    for (int s = 0; s < n_slots; ++s) {
+        const int t = s / n_used;
+        const int id = ids_d[s];
+        const bool ok = (id >= 0 && id < n_expert);
+        if (!ok && threadIdx.x == 0) {
+            *rc = LING3_ERR_ARG;
+        }
+        const size_t base = ok ? (((size_t) id * (size_t) k + (size_t) j) * rb_ff) : 0;
+        const float part = ls1_block_sum(
+            ls1_dot_row_q8<false>(dqtype, down + base, hq + (size_t) s * (size_t) n_ff,
+                            hd + (size_t) s * (size_t) (n_ff / 32), n_ff), red);
+        if (threadIdx.x == 0) {
+            acc[t] += weights_d[s] * part;
+        }
+    }
+    for (int t = 0; t < m; ++t) {
+        if (threadIdx.x == 0) {
+            y[(size_t) t * (size_t) k + (size_t) j] = acc[t];
+        }
+    }
+}
+
+// One expert (the shared expert / a dense FFN), m rows, plain quants. Each
+// column's dot is k_gemv_wide_q8_cta64<false>'s block-dot called on the same
+// weight block, so the per-column arithmetic is the m = 1 arithmetic; the block
+// is fetched once and the remaining columns read it out of cache. Same
+// per-thread block order, same ls1_block_sum, same SwiGLU and same
+// `acc += weight * part` as the m = 1 shared-expert kernels.
+__global__ void k_moe_gu_one_m_plain(int qtype, const uint8_t * gate,
+                                     const uint8_t * up, size_t rb_k,
+                                     const int8_t * xq, const float * xd,
+                                     const int * ids_d, float * hs, float limit,
+                                     int n_expert, int k, int n_ff, int m,
+                                     int * rc) {
+    const int j = (int) blockIdx.x;
+    __shared__ float red[32];
+    const int id = ids_d[0];
+    bool ok = (id >= 0 && id < n_expert);
+    for (int t = 1; t < m; ++t) {
+        if (ids_d[t] != id) ok = false;
+    }
+    if (!ok && threadIdx.x == 0) {
+        *rc = LING3_ERR_ARG;
+    }
+    const size_t base = ok ? (((size_t) id * (size_t) n_ff + (size_t) j) * rb_k) : 0;
+    const int tsz = ling3_type_size(qtype);
+    const int nblk = k / 32;
+    const uint8_t * grow = gate + base;
+    const uint8_t * urow = up + base;
+    float sg[LS1_MAX_M], su[LS1_MAX_M];
+    for (int t = 0; t < LS1_MAX_M; ++t) {
+        sg[t] = 0.f;
+        su[t] = 0.f;
+    }
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        const uint8_t * gb = grow + (size_t) qb * (size_t) tsz;
+        const uint8_t * ub = urow + (size_t) qb * (size_t) tsz;
+        for (int t = 0; t < m; ++t) {
+            const int8_t * xqt = xq + (size_t) t * (size_t) k + (size_t) qb * 32;
+            const float xdt = xd[(size_t) t * (size_t) nblk + (size_t) qb];
+            sg[t] += ls1_dot_blk32_q8t<false>(qtype, gb, xqt, xdt);
+            su[t] += ls1_dot_blk32_q8t<false>(qtype, ub, xqt, xdt);
+        }
+    }
+    for (int t = 0; t < m; ++t) {
+        const float g = ls1_block_sum(sg[t], red);
+        const float u = ls1_block_sum(su[t], red);
+        if (threadIdx.x == 0) {
+            hs[(size_t) t * (size_t) n_ff + (size_t) j] = ling3_swiglu_elem(g, u, limit);
+        }
+    }
+}
+
+// The down half of it, `down` carrying its own type (3.2: Q4_1 while gate/up
+// are Q4_0).
+__global__ void k_moe_down_one_m_plain(int dqtype, const uint8_t * down,
+                                       size_t rb_ff, const int * ids_d,
+                                       const float * weights_d, const int8_t * hq,
+                                       const float * hd, float * y, int n_expert,
+                                       int k, int n_ff, int m, int * rc) {
+    const int j = (int) blockIdx.x;
+    __shared__ float red[32];
+    const int id = ids_d[0];
+    bool ok = (id >= 0 && id < n_expert);
+    for (int t = 1; t < m; ++t) {
+        if (ids_d[t] != id) ok = false;
+    }
+    if (!ok && threadIdx.x == 0) {
+        *rc = LING3_ERR_ARG;
+    }
+    const size_t base = ok ? (((size_t) id * (size_t) k + (size_t) j) * rb_ff) : 0;
+    const int tsz = ling3_type_size(dqtype);
+    const int nblk = n_ff / 32;
+    const uint8_t * drow = down + base;
+    float part[LS1_MAX_M];
+    float acc[LS1_MAX_M];
+    for (int t = 0; t < LS1_MAX_M; ++t) {
+        part[t] = 0.f;
+        acc[t] = 0.f;
+    }
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        const uint8_t * db = drow + (size_t) qb * (size_t) tsz;
+        for (int t = 0; t < m; ++t) {
+            part[t] += ls1_dot_blk32_q8t<false>(
+                dqtype, db, hq + (size_t) t * (size_t) n_ff + (size_t) qb * 32,
+                hd[(size_t) t * (size_t) nblk + (size_t) qb]);
+        }
+    }
+    for (int t = 0; t < m; ++t) {
+        const float p = ls1_block_sum(part[t], red);
+        if (threadIdx.x == 0) {
+            acc[t] += weights_d[t] * p;
+        }
+    }
+    if (threadIdx.x == 0) {
+        for (int t = 0; t < m; ++t) {
+            y[(size_t) t * (size_t) k + (size_t) j] = acc[t];
+        }
+    }
+}
+
 // Quantise n_tokens * k floats (token-major) into the small-m path's own Q8_1 pair.
 static int ls1_quant_m(const float * x, int total, hipStream_t stream) {
     if (x == nullptr || total <= 0 || (total % 32) != 0) return LING3_ERR_ARG;
@@ -1353,6 +2046,7 @@ static int ls1_quant_m(const float * x, int total, hipStream_t stream) {
     }
     const int nb = total / 32;
     const int threads = 256;
+    if (ls1_dbg()) fprintf(stderr, "  l10dbg quant_m total=%d nb=%d\n", total, nb);
     k_q8_1_quant<<<(nb + 7) / 8, threads, 0, stream>>>(x, g_qs_m, g_ds_m, nb);
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     return ls1_chk("q8 quant m");
@@ -1360,15 +2054,50 @@ static int ls1_quant_m(const float * x, int total, hipStream_t stream) {
 
 // Matvec of n rows against m activation columns, activations already in Q8_1.
 // y is [m][n] token-major: y[t * n + row].
+//
+// Every decode type of the Ling-3.2-air file has an m-row form: the ROCmFP4
+// pair through the codebook kernel, Q4_0 / Q4_1 / Q5_0 / Q8_0 through the plain
+// block form, Q6_K through the 256-value block form. Row r of an m-row call is
+// the m = 1 call on row r bit for bit.
 extern "C" int ling3_gemv_q8_m(int qtype, const void * W, const int8_t * xq, const float * xd,
                                float * y, int k, int n, int m, hipStream_t stream) {
     size_t rb = ling3_row_bytes(qtype, k);
     if (!W || !xq || !xd || !y || rb == 0 || n <= 0) return LING3_ERR_ARG;
     if (m < 1 || m > LS1_MAX_M || (k % 32) != 0) return LING3_ERR_ARG;
-    if (qtype != LING3_Q4_0_ROCMFP4 && qtype != LING3_Q4_0_ROCMFP4_FAST) return LING3_ERR_ARG;
-    k_gemv_wide_q8_m<<<(unsigned) n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, xq, xd, y, k, n, m);
+    if (ls1_is_fp4(qtype)) {
+        k_gemv_wide_q8_m<<<(unsigned) n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, xq, xd, y, k, n, m);
+    } else if (ls1_q8act_type(qtype)) {
+        k_gemv_wide_q8_m_plain<<<(unsigned) n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, xq, xd, y, k, n, m);
+    } else if (qtype == LING3_Q6_K && (k % 256) == 0) {
+        lvl_gemv_q6k_cta64_q8_m<<<(unsigned) n, 64, 0, stream>>>(
+            (const uint8_t *) W, xq, xd, y, k, n, m);
+    } else {
+        return LING3_ERR_ARG;
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     return ls1_chk("gemv q8 m");
+}
+
+// F32 rows against m float activation columns, y[t * n + row]. The m = 1 form
+// is ling3_gemv's k_gemv_wide for n <= LING3_GEMV_WIDE_MAX (the ssm_beta shape,
+// n = 32); a longer n takes k_gemv_wide_gs there, whose per-row loop this does
+// not restate, so it is refused rather than run in a different order.
+extern "C" int ling3_gemv_f32_m(const float * W, const float * x, float * y, int k, int n,
+                                int m, hipStream_t stream) {
+    if (!W || !x || !y || k <= 0 || n <= 0) return LING3_ERR_ARG;
+    if (m < 1 || m > LS1_MAX_M) return LING3_ERR_ARG;
+    if (n > 8192) return LING3_ERR_ARG;
+    k_gemv_f32_m<<<(unsigned) n, 64, 0, stream>>>(W, x, y, k, n, m);
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    return LING3_OK;
+}
+
+// True for every type ling3_gemv_q8_m / ling3_expert_ffn_m2 carry. Host and
+// device: the verify's per-tensor gate (rocm_backend.cpp MultiWeightsSupported)
+// reads it, and ling3_row_bytes still decides whether a given row length is
+// readable (Q6_K needs k % 256).
+extern "C" int ling3_multi_qtype_ok(int qtype) {
+    return (ls1_q8act_type(qtype) || qtype == LING3_Q6_K) ? 1 : 0;
 }
 
 // Quantise-only entry. See the header for the sharing rule.
@@ -1502,7 +2231,141 @@ extern "C" int ling3_expert_ffn_shared_m(int qtype, const void * gate, const voi
     return ls1_chk("shared m down");
 }
 
-// Read the small-m path's status word and clear it. Blocking; one call per verify batch.
+// Grow the small-m path's hs scratch for nn floats. Same rule as the two
+// entry points above: keep the larger buffer, and zero the status word on
+// (re)allocation.
+static int ls1_moe_m_scratch(size_t nn) {
+    if ((int) nn <= ls1_moe_hs_m_cap && ls1_moe_hs_m != nullptr && ls1_moe_rc_m != nullptr) {
+        return LING3_OK;
+    }
+    if (ls1_moe_hs_m) { hipFree(ls1_moe_hs_m); ls1_moe_hs_m = nullptr; }
+    if (ls1_moe_rc_m) { hipFree(ls1_moe_rc_m); ls1_moe_rc_m = nullptr; }
+    ls1_moe_hs_m_cap = 0;
+    if (hipMalloc(&ls1_moe_hs_m, nn * sizeof(float) + LING3_TAIL_PAD) != hipSuccess) {
+        return LING3_ERR_HIP;
+    }
+    if (hipMalloc(&ls1_moe_rc_m, sizeof(int)) != hipSuccess) {
+        hipFree(ls1_moe_hs_m); ls1_moe_hs_m = nullptr; return LING3_ERR_HIP;
+    }
+    ls1_moe_hs_m_cap = (int) nn;
+    hipMemset(ls1_moe_rc_m, 0, sizeof(int));
+    return LING3_OK;
+}
+
+// The two-type form of ling3_expert_ffn_m. Ling-3.2-air's routed experts are
+// Q4_0 gate/up with a Q4_1 down in blocks 2-6, so an m-row FFN that read every
+// weight with the gate's type would decode the down rows as the wrong format.
+// `qtype` drives gate and up, `dqtype` the down projection.
+//
+// Same type and ROCmFP4 stays on ling3_expert_ffn_m unchanged -- that is the
+// Ling-3.0-flash path. Same-type plain is the plain grouped kernels; a mixed
+// FP4/plain pair is refused (ling3_multi_qtype_ok's callers check for it).
+extern "C" int ling3_expert_ffn_m2(int qtype, int dqtype, const void * gate,
+                                   const void * up, const void * down,
+                                   const float * x, const int * ids_d,
+                                   const float * weights_d, int n_tokens,
+                                   int n_used, int n_expert, int k, int n_ff,
+                                   float limit, float * y, hipStream_t stream) {
+    if (qtype == dqtype && ls1_is_fp4(qtype)) {
+        return ling3_expert_ffn_m(qtype, gate, up, down, x, ids_d, weights_d,
+                                  n_tokens, n_used, n_expert, k, n_ff, limit, y, stream);
+    }
+    const size_t rb_k = ling3_row_bytes(qtype, k);
+    const size_t rb_ff = ling3_row_bytes(dqtype, n_ff);
+    if (!gate || !up || !down || !x || !ids_d || !weights_d || !y) return LING3_ERR_ARG;
+    if (!ls1_q8act_type(qtype) || !ls1_q8act_type(dqtype)) return LING3_ERR_ARG;
+    if (ls1_is_fp4(qtype) || ls1_is_fp4(dqtype)) return LING3_ERR_ARG;
+    if (rb_k == 0 || rb_ff == 0) return LING3_ERR_ARG;
+    if (n_tokens < 1 || n_tokens > LS1_MAX_M || n_used <= 0 || n_expert <= 0) return LING3_ERR_ARG;
+    if (k <= 0 || n_ff <= 0 || (k % 32) != 0 || (n_ff % 32) != 0) return LING3_ERR_ARG;
+
+    const int n_slots = n_tokens * n_used;
+    const size_t nn = (size_t) n_slots * (size_t) n_ff;
+    int rc = ls1_moe_m_scratch(nn);
+    if (rc != LING3_OK) return rc;
+
+    rc = ls1_quant_m(x, n_tokens * k, stream);
+    if (rc != LING3_OK) return rc;
+    ls1_dbg_sync("m2 quant x");
+
+    if (ls1_dbg()) {
+        fprintf(stderr, "  l10dbg m2 q=%d dq=%d k=%d n_ff=%d slots=%d\n", qtype, dqtype, k, n_ff,
+                n_slots);
+    }
+    k_moe_gu_m_plain<<<(unsigned) (n_ff * n_slots), 64, 0, stream>>>(
+        qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k, g_qs_m, g_ds_m,
+        ids_d, ls1_moe_hs_m, limit, n_used, n_expert, k, n_ff, n_slots,
+        ls1_moe_rc_m);
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    ls1_dbg_sync("m2 gate/up");
+    if ((rc = ls1_chk("moe m2 gate/up")) != LING3_OK) return rc;
+
+    rc = ls1_quant_m(ls1_moe_hs_m, (int) nn, stream);
+    if (rc != LING3_OK) return rc;
+    ls1_dbg_sync("m2 quant hs");
+
+    k_moe_down_m_plain<<<(unsigned) k, 64, 0, stream>>>(
+        dqtype, (const uint8_t *) down, rb_ff, ids_d, weights_d, g_qs_m, g_ds_m, y,
+        n_used, n_expert, k, n_ff, n_slots, n_tokens, ls1_moe_rc_m);
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    ls1_dbg_sync("m2 down");
+    return ls1_chk("moe m2 down");
+}
+
+// The two-type form of ling3_expert_ffn_shared_m: the shared expert (n_used =
+// 1) or a dense FFN, gate/up under `qtype` and the down projection under
+// `dqtype`.
+extern "C" int ling3_expert_ffn_shared_m2(int qtype, int dqtype, const void * gate,
+                                          const void * up, const void * down,
+                                          const float * x, const int * ids_d,
+                                          const float * weights_d, int n_tokens,
+                                          int n_used, int n_expert, int k, int n_ff,
+                                          float limit, float * y, hipStream_t stream) {
+    if (qtype == dqtype && ls1_is_fp4(qtype)) {
+        return ling3_expert_ffn_shared_m(qtype, gate, up, down, x, ids_d, weights_d,
+                                         n_tokens, n_used, n_expert, k, n_ff, limit,
+                                         y, stream);
+    }
+    if (n_used != 1 || n_tokens <= 1) {
+        return ling3_expert_ffn_m2(qtype, dqtype, gate, up, down, x, ids_d, weights_d,
+                                   n_tokens, n_used, n_expert, k, n_ff, limit, y, stream);
+    }
+    const size_t rb_k = ling3_row_bytes(qtype, k);
+    const size_t rb_ff = ling3_row_bytes(dqtype, n_ff);
+    if (!gate || !up || !down || !x || !ids_d || !weights_d || !y) return LING3_ERR_ARG;
+    if (!ls1_q8act_type(qtype) || !ls1_q8act_type(dqtype)) return LING3_ERR_ARG;
+    if (ls1_is_fp4(qtype) || ls1_is_fp4(dqtype)) return LING3_ERR_ARG;
+    if (rb_k == 0 || rb_ff == 0) return LING3_ERR_ARG;
+    if (n_tokens > LS1_MAX_M || n_expert <= 0) return LING3_ERR_ARG;
+    if (k <= 0 || n_ff <= 0 || (k % 32) != 0 || (n_ff % 32) != 0) return LING3_ERR_ARG;
+
+    const size_t nn = (size_t) n_tokens * (size_t) n_ff;
+    int rc = ls1_moe_m_scratch(nn);
+    if (rc != LING3_OK) return rc;
+
+    rc = ls1_quant_m(x, n_tokens * k, stream);
+    if (rc != LING3_OK) return rc;
+    ls1_dbg_sync("shared quant x");
+
+    k_moe_gu_one_m_plain<<<(unsigned) n_ff, 64, 0, stream>>>(
+        qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k, g_qs_m, g_ds_m,
+        ids_d, ls1_moe_hs_m, limit, n_expert, k, n_ff, n_tokens, ls1_moe_rc_m);
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    ls1_dbg_sync("shared gate/up");
+    if ((rc = ls1_chk("shared m2 gate/up")) != LING3_OK) return rc;
+
+    rc = ls1_quant_m(ls1_moe_hs_m, (int) nn, stream);
+    if (rc != LING3_OK) return rc;
+    ls1_dbg_sync("shared quant hs");
+
+    k_moe_down_one_m_plain<<<(unsigned) k, 64, 0, stream>>>(
+        dqtype, (const uint8_t *) down, rb_ff, ids_d, weights_d, g_qs_m, g_ds_m, y,
+        n_expert, k, n_ff, n_tokens, ls1_moe_rc_m);
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    ls1_dbg_sync("shared down");
+    return ls1_chk("shared m2 down");
+}
+
 // Variant 1 of the grouped down projection. hs is already quantised into the MoE slot.
 // The FULL grouped expert FFN with the warp-per-row down kernel, so the A/B in
 // the test compares like with like: the previous version of that benchmark timed
@@ -1517,7 +2380,7 @@ extern "C" int ling3_expert_ffn_dev_tuned(int qtype, const void * gate, const vo
     const size_t rb_k = ling3_row_bytes(qtype, k);
     const size_t rb_ff = ling3_row_bytes(qtype, n_ff);
     if (!gate || !up || !down || !x || !ids_d || !weights_d || !y) return LING3_ERR_ARG;
-    if (qtype != LING3_Q4_0_ROCMFP4 && qtype != LING3_Q4_0_ROCMFP4_FAST) return LING3_ERR_ARG;
+    if (!ls1_q8act_type(qtype)) return LING3_ERR_ARG;
     if (rb_k == 0 || rb_ff == 0) return LING3_ERR_ARG;
     if (n_used <= 0 || n_expert <= 0 || k <= 0 || n_ff <= 0) return LING3_ERR_ARG;
     if ((k % 32) != 0 || (n_ff % 32) != 0 || block < 32) return LING3_ERR_ARG;
@@ -1541,18 +2404,31 @@ extern "C" int ling3_expert_ffn_dev_tuned(int qtype, const void * gate, const vo
 
     // One CTA per (slot, row): the kernel takes its slot from blockIdx / n_ff, so the
     // grid is exactly n_ff * n_used (n_ff need not be a multiple of 64).
-    k_moe_gate_up_swiglu<<<(unsigned) n_ff * (unsigned) n_used, 64, 0, stream>>>(
-        qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
-        ids_d, xq, xd, ls1_moe_hs, limit, n_ff, n_expert, k, ls1_moe_rc);
+    if (ls1_is_fp4(qtype)) {
+        k_moe_gate_up_swiglu<true><<<(unsigned) n_ff * (unsigned) n_used, 64, 0, stream>>>(
+            qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
+            ids_d, xq, xd, ls1_moe_hs, limit, n_ff, n_expert, k, ls1_moe_rc);
+    } else {
+        k_moe_gate_up_swiglu<false><<<(unsigned) n_ff * (unsigned) n_used, 64, 0, stream>>>(
+            qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
+            ids_d, xq, xd, ls1_moe_hs, limit, n_ff, n_expert, k, ls1_moe_rc);
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     if ((rc = ls1_chk("moe gate/up")) != LING3_OK) return rc;
     rc = ling3_quant_q8(ls1_moe_hs, (int) nn, LS1_SLOT_MOE_H, stream);
     if (rc != LING3_OK) return rc;
     const int nwarps = block >> 5;
-    k_moe_down_weighted_rows<<<ls1_gemv_blocks(k, nwarps), block, 0, stream>>>(
-        qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
-        g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H], y, n_used, n_expert, k, n_ff,
-        1 << 20, ls1_moe_rc);
+    if (ls1_is_fp4(qtype)) {
+        k_moe_down_weighted_rows<true><<<ls1_gemv_blocks(k, nwarps), block, 0, stream>>>(
+            qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
+            g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H], y, n_used, n_expert, k, n_ff,
+            1 << 20, ls1_moe_rc);
+    } else {
+        k_moe_down_weighted_rows<false><<<ls1_gemv_blocks(k, nwarps), block, 0, stream>>>(
+            qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
+            g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H], y, n_used, n_expert, k, n_ff,
+            1 << 20, ls1_moe_rc);
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     return ls1_chk("moe down rows tuned");
 }
@@ -1564,14 +2440,22 @@ extern "C" int ling3_expert_ffn_dev_rows(int qtype, const void * down,
     const size_t rb_ff = ling3_row_bytes(qtype, n_ff);
     if (!down || !ids_d || !weights_d || !y || rb_ff == 0 || block < 32) return LING3_ERR_ARG;
     const int nwarps = block >> 5;
-    k_moe_down_weighted_rows<<<ls1_gemv_blocks(k, nwarps), block, 0, stream>>>(
-        qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
-        g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H], y, n_used, n_expert, k, n_ff,
-        1 << 20, ls1_moe_rc);
+    if (ls1_is_fp4(qtype)) {
+        k_moe_down_weighted_rows<true><<<ls1_gemv_blocks(k, nwarps), block, 0, stream>>>(
+            qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
+            g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H], y, n_used, n_expert, k, n_ff,
+            1 << 20, ls1_moe_rc);
+    } else {
+        k_moe_down_weighted_rows<false><<<ls1_gemv_blocks(k, nwarps), block, 0, stream>>>(
+            qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
+            g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H], y, n_used, n_expert, k, n_ff,
+            1 << 20, ls1_moe_rc);
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     return ls1_chk("moe down rows");
 }
 
+// Read the small-m path's status word and clear it. Blocking; one call per verify batch.
 extern "C" int ling3_expert_ffn_m_check(void) {
     if (ls1_moe_rc_m == nullptr) return LING3_OK;
     int rc = LING3_OK;

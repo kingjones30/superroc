@@ -2158,14 +2158,54 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
       Require(LaunchGlimmerWriteKv(k, v, arena_.d_kv_cache, v_cache, l, pos,
                                    max_ctx, kv_heads, head_dim, kv, plane,
                                    arena_.stream));
+      const bool kv16 =
+          FlintKv16DecodeEnabled() && arena_.d_glimmer_kv_f16 != nullptr;
+      // K2 int8 takes precedence over KV16 for the reader; writes keep the
+      // F16 plane fresh too so prefill WMMA (which reads it) stays valid.
+      const bool kv8 = FlintKv8DecodeEnabled() &&
+                       arena_.d_flint_kv8_values != nullptr &&
+                       arena_.d_flint_kv8_scales != nullptr;
+      if (kv16 || kv8) {
+        Require(LaunchFlintWriteKvF16(k, v, arena_.d_glimmer_kv_f16, l, pos,
+                                      max_ctx, kv_heads, head_dim, plane,
+                                      arena_.stream));
+      }
+      if (kv8) {
+        Require(LaunchFlintWriteKvI8(k, v, arena_.d_flint_kv8_values,
+                                     arena_.d_flint_kv8_scales, l, pos, max_ctx,
+                                     kv_heads, head_dim, plane,
+                                     plane / head_dim, arena_.stream));
+      }
       if (FlintSplitKEnabled()) {
-        const std::uint32_t n_splits =
-            config.LayerSwaWindow(l) == 0U ? 32U : 16U;
-        Require(LaunchFlintDecodeAttention(
-            q, arena_.d_kv_cache, v_cache, scratch.ssm.out.data() + r * attn, l,
-            row_pos, config.LayerSwaWindow(l), max_ctx, heads, kv_heads,
-            head_dim, n_splits, arena_.d_lfm2_attn_partial, sinks,
-            arena_.stream));
+        // Split counts settable (unset = 32 / 16). AUTO picks the
+        // full-layer count from the host row pos (window keeps 16).
+        const std::uint32_t n_splits = config.LayerSwaWindow(l) == 0U
+                                           ? FlintSplitsFullForPos(pos)
+                                           : FlintSplitsSwaForPos(pos);
+        if (kv8) {
+          const void* k_i8 = arena_.d_flint_kv8_values;
+          const void* v_i8 = static_cast<const std::int8_t*>(k_i8) + plane;
+          const float* k_sc = arena_.d_flint_kv8_scales;
+          const float* v_sc = k_sc + plane / head_dim;
+          Require(LaunchFlintDecodeAttentionI8(
+              q, k_i8, k_sc, v_i8, v_sc, scratch.ssm.out.data() + r * attn, l,
+              row_pos, config.LayerSwaWindow(l), max_ctx, heads, kv_heads,
+              head_dim, n_splits, arena_.d_lfm2_attn_partial, sinks,
+              arena_.stream));
+        } else if (kv16) {
+          const void* k_f16 = arena_.d_glimmer_kv_f16;
+          const void* v_f16 = static_cast<const std::uint16_t*>(k_f16) + plane;
+          Require(LaunchFlintDecodeAttentionF16(
+              q, k_f16, v_f16, scratch.ssm.out.data() + r * attn, l, row_pos,
+              config.LayerSwaWindow(l), max_ctx, heads, kv_heads, head_dim,
+              n_splits, arena_.d_lfm2_attn_partial, sinks, arena_.stream));
+        } else {
+          Require(LaunchFlintDecodeAttention(
+              q, arena_.d_kv_cache, v_cache, scratch.ssm.out.data() + r * attn,
+              l, row_pos, config.LayerSwaWindow(l), max_ctx, heads, kv_heads,
+              head_dim, n_splits, arena_.d_lfm2_attn_partial, sinks,
+              arena_.stream));
+        }
       } else {
         Require(LaunchGlimmerWindowAttention(
             q, nullptr, arena_.d_kv_cache, v_cache,

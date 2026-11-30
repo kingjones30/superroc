@@ -23,6 +23,8 @@
 // expert FFN can reuse one quantisation across several matvecs it owns itself.
 
 #include "superroc_fp4_quant.hpp"
+#include "superroc_fp4_gemv_q8.hpp"
+#include "superroc_fp4_q8_row.hpp"
 
 #include <hip/hip_runtime.h>
 #include <limits.h>
@@ -48,6 +50,32 @@ static int ls1_chk(const char * what) {
         return SUPERROC_FP4_ERR_HIP;
     }
     return SUPERROC_FP4_OK;
+}
+
+// Opt-in, exactly "1": the SITU gate/up wave kernel writes the
+// MOE_H Q8_1 slot itself (one CTA owns 32 consecutive rows = one q8_1 block), so
+// the standalone superroc_fp4_quant_q8 launch after it is skipped. Read once.
+static bool ls1_qfold_moe() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = ::superroc::core::GetEnv("SUPERROC_INK_QFOLD_MOE");
+        v = (e != nullptr && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+    }
+    return v != 0;
+}
+
+// Debug check (SUPERROC_INK_QFOLD_MOE_CHECK=1). Opt-in, exactly "1": for each
+// folded MoE call, compare (a) the fold kernel's hs floats with the R=1 wave
+// kernel's (the R=4 geometry must not move the GEMV output bits) and (b) the
+// MOE_H slot bytes the fold wrote with a standalone quant of the same hs. Read
+// once.
+static bool ls1_qfold_moe_check() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = ::superroc::core::GetEnv("SUPERROC_INK_QFOLD_MOE_CHECK");
+        v = (e != nullptr && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+    }
+    return v != 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -180,6 +208,21 @@ __device__ __forceinline__ float ls1_dot_fp4_blk32_q8(int qtype, const uint8_t *
 #pragma clang fp contract(off)
 #endif
     const int * q8 = (const int *) xq32;
+    if (qtype == SUPERROC_FP4_Q8_0) {
+        // block_q8_0: f16 d + 32 int8, value = d*q. W8A8 against the Q8_1
+        // activation block: d * xd * sum(qw * xq), one scale multiply per 32.
+        // ls1_ld32 reassembles the four weight bytes explicitly (same
+        // alignment reason as the FP4 path above); sudot4 is the same signed
+        // bilinear form the FP4 path uses. The FP4 path below is untouched.
+        const float dw = superroc_fp4_fp16_to_fp32(superroc_fp4_ld16(blk));
+        int sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            sumi = (int) __builtin_amdgcn_sudot4(true, ls1_ld32(blk + 2 + 4 * l),
+                                                 true, q8[l], sumi, false);
+        }
+        return xd * (dw * (float) sumi);
+    }
     int sumi0 = 0;
     int sumi1 = 0;
 #pragma unroll
@@ -613,6 +656,28 @@ extern "C" int superroc_fp4_quant_q8(const float * x, int k, int slot, hipStream
     return ls1_chk("q8 quant");
 }
 
+// Reserve the FFN_X slot and return its device pointers. Does not quantise.
+// The producer of the expert input writes the same Q8_1 layout as
+// superroc_fp4_k_q8_1_quant, then the situ_xq entry skips the quant launch.
+extern "C" int superroc_fp4_ffn_x_map(int k, hipStream_t stream, int8_t ** qs, float ** ds) {
+    if (qs == nullptr || ds == nullptr || k <= 0 || (k % 32) != 0) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    const int set = superroc_fp4_slots_for_stream_at(stream, __func__, (long) k, false);
+    if (set < 0) return set;
+    return superroc_fp4_slots_grow_q8(set, SUPERROC_FP4_LS1_SLOT_FFN_X, k, stream, qs, ds);
+}
+
+extern "C" int superroc_fp4_slot_map(int slot, int k, hipStream_t stream, int8_t ** qs, float ** ds) {
+    if (qs == nullptr || ds == nullptr || k <= 0 || (k % 32) != 0 ||
+        slot < 0 || slot >= SUPERROC_FP4_LS1_NSLOT) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    const int set = superroc_fp4_slots_for_stream_at(stream, __func__, (long) k, false);
+    if (set < 0) return set;
+    return superroc_fp4_slots_grow_q8(set, slot, k, stream, qs, ds);
+}
+
 // One row of the integer matvec, before the cross-lane reduction: thread `threadIdx.x` and
 // its stride partners walk the row's 32-value blocks. Kept separate from the kernel so the
 // grouped expert FFN can use the same dot with a different thread mapping -- and, in phase 3,
@@ -776,6 +841,62 @@ __global__ void superroc_fp4_k_gemv_wide_q8_cta64(int qtype, const uint8_t * W, 
     }
 }
 
+// One launch, up to 4 matrices. Block b belongs to the matrix whose block
+// range contains b; that block's local index is the row index cta64 would
+// have used (or the grid-stride index the gs kernel would have used). The
+// dot, the 64-thread block sum, and the lane-0 store are the cta64 body.
+struct Ls1ListDev {
+    const uint8_t * W;
+    float * y;
+    const int8_t * xq;
+    const float * xd;
+    unsigned long long row_bytes;
+    int n;
+    int blocks;
+    int qtype;
+    int tsz;
+};
+
+__global__ void superroc_fp4_k_gemv_q8_list(Ls1ListDev i0, Ls1ListDev i1, Ls1ListDev i2,
+                                            Ls1ListDev i3, int count, int k) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    int local = (int) blockIdx.x;
+    Ls1ListDev it = i0;
+    if (count > 1 && local >= i0.blocks) {
+        local -= i0.blocks;
+        it = i1;
+        if (count > 2 && local >= i1.blocks) {
+            local -= i1.blocks;
+            it = i2;
+            if (count > 3 && local >= i2.blocks) {
+                local -= i2.blocks;
+                it = i3;
+            }
+        }
+    }
+    if (it.blocks <= 0 || local < 0 || local >= it.blocks) {
+        return;
+    }
+    const int nblk = k / 32;
+    __shared__ float red[32];
+    // blocks == n is one row per CTA (cta64). blocks < n strides the way
+    // superroc_fp4_k_gemv_wide_q8_gs does, with this matrix's own grid size.
+    for (int row = local; row < it.n; row += it.blocks) {
+        const uint8_t * w = it.W + (size_t) row * (size_t) it.row_bytes;
+        float s = 0.f;
+        for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+            s += ls1_dot_fp4_blk32_q8(it.qtype, w + (size_t) qb * (size_t) it.tsz,
+                                      it.xq + (size_t) qb * 32, it.xd[qb]);
+        }
+        s = ls1_block_sum(s, red);
+        if (threadIdx.x == 0) {
+            it.y[row] = s;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // One WARP per row, several consecutive rows per CTA.
 //
@@ -860,6 +981,253 @@ __global__ void superroc_fp4_k_moe_down_weighted_rows(int qtype, const uint8_t *
     }
 }
 
+// Half-warp row pairs for nb == 16 (n_ff == 512): lanes 0-15 dot row j,
+// lanes 16-31 dot row j+1, one 32-value block per lane. The warp-per-row
+// kernel above leaves lanes 16-31 idle at this shape (16 blocks over 32
+// lanes), halving the bytes per load instruction. Numerics: in the old
+// layout lanes 16-31 hold 0, so ls1_warp_sum's offset-16 step adds 0 and
+// its remaining 8/4/2/1 tree over lanes 0-15 is exactly the half-warp tree
+// here (lane 16 gets the same tree over its half) -- bit-identical results
+// (modulo signed zero), same slot order, weighted sums on lanes 0 and 16.
+// The launcher guarantees n_ff == 512 and even k.
+__global__ void fp4_k_moe_down_weighted_pairs16(int qtype, const uint8_t * down, size_t rb_ff,
+                                         const int * ids, const float * weights,
+                                         const int8_t * hq, const float * hd,
+                                         float * y, int n_used, int n_expert,
+                                         int k, int n_ff, int grid_rows, int * rc) {
+    const int lane = threadIdx.x & 31;
+    const int sub = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) blockDim.x >> 5;
+    const int nb = 16;  // n_ff / 32 == 16, guaranteed by the launcher
+    const int qb = lane & 15;
+    const int half = lane >> 4;
+    const int stride = grid_rows * nwarps;
+    const int tsz = superroc_fp4_type_size(qtype);
+    for (int pair = blockIdx.x * nwarps + sub; pair * 2 < k; pair += stride) {
+        const int j = pair * 2 + half;
+        float acc = 0.f;
+        for (int s = 0; s < n_used; ++s) {
+            const int id = ids[s];
+            const bool ok = (id >= 0 && id < n_expert);
+            if (!ok && lane == 0) {
+                *rc = SUPERROC_FP4_ERR_ARG;
+            }
+            const size_t base = ok ? (((size_t) id * (size_t) k + (size_t) j) * rb_ff) : 0;
+            const uint8_t * drow = down + base;
+            float part = ls1_dot_fp4_blk32_q8(qtype, drow + (size_t) qb * (size_t) tsz,
+                                            hq + (size_t) s * (size_t) n_ff + (size_t) qb * 32,
+                                            hd[(size_t) s * (size_t) nb + (size_t) qb]);
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                part += __shfl_down(part, off);
+            }
+            if (qb == 0) {
+                acc += weights[s] * part;
+            }
+        }
+        if (qb == 0) {
+            y[j] = acc;
+        }
+    }
+}
+
+// Rows-per-wave down variant. One wave owns R consecutive k rows; at each
+// (slot, qb) step it issues all R rows' block dots before moving on, so the R
+// rows' loads overlap. Each row keeps EXACTLY today's lane->block assignment
+// (qb = lane, lane+32, ...), the same ascending-qb accumulation, the same
+// ls1_warp_sum, and the same slot-order weighted add, so every output float
+// is bit-identical to superroc_fp4_k_moe_down_weighted_rows. Types 100/101
+// only (the situ decode dispatch below selects it); Q8 never reaches it.
+template <int R>
+__global__ void superroc_fp4_k_moe_down_weighted_rows_r(int qtype, const uint8_t * down, size_t rb_ff,
+                                         const int * ids, const float * weights,
+                                         const int8_t * hq, const float * hd,
+                                         float * y, int n_used, int n_expert,
+                                         int k, int n_ff, int * rc) {
+    // NOTE: no fp-contract pragma here, matching the original
+    // superroc_fp4_k_moe_down_weighted_rows (which has none): the
+    // acc += weights*part contraction must be identical.
+    const int lane = threadIdx.x & 31;
+    const int sub = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) blockDim.x >> 5;
+    const int nb = n_ff / 32;
+    const int nwaves = (k + R - 1) / R;
+    const int stride = (int) gridDim.x * nwarps;
+    const int tsz = superroc_fp4_type_size(qtype);
+    for (int w = (int) blockIdx.x * nwarps + sub; w < nwaves; w += stride) {
+        float acc[R];
+#pragma unroll
+        for (int t = 0; t < R; ++t) acc[t] = 0.f;
+        for (int s = 0; s < n_used; ++s) {
+            const int id = ids[s];
+            const bool ok = (id >= 0 && id < n_expert);
+            if (!ok && lane == 0) {
+                *rc = SUPERROC_FP4_ERR_ARG;
+            }
+            const uint8_t * drow[R];
+#pragma unroll
+            for (int t = 0; t < R; ++t) {
+                const int j = w * R + t;
+                const int jj = (j < k) ? j : 0;
+                const size_t base = ok ? (((size_t) id * (size_t) k + (size_t) jj) * rb_ff) : 0;
+                drow[t] = down + base;
+            }
+            float part[R];
+#pragma unroll
+            for (int t = 0; t < R; ++t) part[t] = 0.f;
+            for (int qb = lane; qb < nb; qb += 32) {
+#pragma unroll
+                for (int t = 0; t < R; ++t) {
+                    part[t] += ls1_dot_fp4_blk32_q8(qtype, drow[t] + (size_t) qb * (size_t) tsz,
+                                            hq + (size_t) s * (size_t) n_ff + (size_t) qb * 32,
+                                            hd[(size_t) s * (size_t) nb + (size_t) qb]);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < R; ++t) {
+                const float p = ls1_warp_sum(part[t]);
+                if (lane == 0) {
+                    acc[t] += weights[s] * p;
+                }
+            }
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int t = 0; t < R; ++t) {
+                const int j = w * R + t;
+                if (j < k) y[j] = acc[t];
+            }
+        }
+    }
+}
+
+// Down rows per wave (default 1 = today's kernel) and down width (default
+// 8 = today's 256 threads), read once. Anything outside {2, 4} / {4, 8, 16}
+// falls back to the default, so an unset or mistyped env is today's path.
+// Default: R=2 with 16 warps, bit-identical
+// (bitdiff 0/2304, types 100/101, layers 0+19); A4H8X down 73.6 -> 66.5 us per launch.
+// SUPERROC_FP4_DOWN_ROWS_R=1 = the original kernel (8 warps unless _NW says otherwise).
+static int ls1_situ_down_rows_per_wave() {
+    static int v = -1;
+    if (v < 0) {
+        v = 2;
+        const char * e = ::superroc::core::GetEnv("SUPERROC_FP4_DOWN_ROWS_R");
+        if (e != nullptr && e[0] != '\0') {
+            const int r = atoi(e);
+            if (r == 1 || r == 2 || r == 4) v = r;
+        }
+    }
+    return v;
+}
+static int ls1_situ_down_nwarps() {
+    static int v = -1;
+    if (v < 0) {
+        v = ls1_situ_down_rows_per_wave() == 1 ? 8 : 16;
+        const char * e = ::superroc::core::GetEnv("SUPERROC_FP4_DOWN_ROWS_NW");
+        if (e != nullptr && e[0] != '\0') {
+            const int n = atoi(e);
+            if (n == 4 || n == 8 || n == 16) v = n;
+        }
+    }
+    return v;
+}
+
+// Same partials, same warp-sum, same slot-order weighted add as
+// superroc_fp4_k_moe_down_weighted_rows. For n_used <= 8 each lane adds its
+// qb blocks in ascending order (qb = lane, lane+32, ...), then reduces, but
+// every selected expert is loaded at one qb before the next qb starts, so the
+// eight weight rows are in flight together. n_used > 8 keeps the original
+// slot loop. One warp per output row; a warp may return early, there is no
+// CTA barrier.
+__global__ void superroc_fp4_k_moe_down_rows_mlp(int qtype, const uint8_t * down, size_t rb_ff,
+                                         const int * ids, const float * weights,
+                                         const int8_t * hq, const float * hd,
+                                         float * y, int n_used, int n_expert,
+                                         int k, int n_ff, int grid_rows, int * rc) {
+    const int lane = threadIdx.x & 31;
+    const int sub = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) blockDim.x >> 5;
+    const int nb = n_ff / 32;
+    const int stride = grid_rows * nwarps;
+    const int tsz = superroc_fp4_type_size(qtype);
+    for (int j = (int) blockIdx.x * nwarps + sub; j < k; j += stride) {
+        if (n_used > 8) {
+            float acc = 0.f;
+            for (int s = 0; s < n_used; ++s) {
+                const int id = ids[s];
+                const bool ok = (id >= 0 && id < n_expert);
+                if (!ok && lane == 0) {
+                    *rc = SUPERROC_FP4_ERR_ARG;
+                }
+                const size_t base = ok ? (((size_t) id * (size_t) k + (size_t) j) * rb_ff) : 0;
+                const uint8_t * drow = down + base;
+                float part = 0.f;
+                for (int qb = lane; qb < nb; qb += 32) {
+                    part += ls1_dot_fp4_blk32_q8(qtype, drow + (size_t) qb * (size_t) tsz,
+                                                hq + (size_t) s * (size_t) n_ff + (size_t) qb * 32,
+                                                hd[(size_t) s * (size_t) nb + (size_t) qb]);
+                }
+                part = ls1_warp_sum(part);
+                if (lane == 0) {
+                    acc += weights[s] * part;
+                }
+            }
+            if (lane == 0) {
+                y[j] = acc;
+            }
+            continue;
+        }
+        const uint8_t * drow_l[8];
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            if (s < n_used) {
+                const int id = ids[s];
+                const bool ok = (id >= 0 && id < n_expert);
+                if (!ok && lane == 0) {
+                    *rc = SUPERROC_FP4_ERR_ARG;
+                }
+                const size_t base = ok ? (((size_t) id * (size_t) k + (size_t) j) * rb_ff) : 0;
+                drow_l[s] = down + base;
+            } else {
+                drow_l[s] = down;
+            }
+        }
+        float part[8];
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            part[s] = 0.f;
+        }
+        const int nstep = (nb + 31) >> 5;
+        for (int it = 0; it < nstep; ++it) {
+            const int qb = lane + (it << 5);
+            if (qb < nb) {
+#pragma unroll
+                for (int s = 0; s < 8; ++s) {
+                    if (s < n_used) {
+                        part[s] += ls1_dot_fp4_blk32_q8(
+                            qtype, drow_l[s] + (size_t) qb * (size_t) tsz,
+                            hq + (size_t) s * (size_t) n_ff + (size_t) qb * 32,
+                            hd[(size_t) s * (size_t) nb + (size_t) qb]);
+                    }
+                }
+            }
+        }
+        float acc = 0.f;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            if (s < n_used) {
+                const float p = ls1_warp_sum(part[s]);
+                if (lane == 0) {
+                    acc += weights[s] * p;
+                }
+            }
+        }
+        if (lane == 0) {
+            y[j] = acc;
+        }
+    }
+}
+
 // The LM head: n = 157184, so one CTA per row would be 157k CTAs of 64 threads
 // for a 1360-byte job each and the scheduling cost would dominate. A fixed grid
 // loops over rows, the way k_gemv_wide_gs does.
@@ -931,6 +1299,52 @@ static int ls1_variant_down() {
         }
     }
     return v;
+}
+// SUPERROC_FP4_DOWN_PAIRS=0 declines the half-warp pairs down kernel
+// (fp4_k_moe_down_weighted_pairs16); default on where the shape fits.
+static int ls1_down_pairs16() {
+    static int v = -1;
+    if (v < 0) {
+        v = ls1_env_on("SUPERROC_FP4_DOWN_PAIRS", 1);
+    }
+    return v;
+}
+// 0: the 64-thread situ gate and the weighted-rows down (the 6db87c9 pair).
+// 1: warp situ gate for types 100/101 (Q8 stays on the interleaved 64-thread
+//    gate) and the multi-expert down loop.
+// 2: interleaved 64-thread situ gate for every type, plus that down loop.
+// 3: mode 1's type 100/101 wave gate with mode 0's weighted-rows down.
+//    Q8 experts stay on the mode 0 gate, because the wave kernel is the FP4
+//    codebook walk.
+// SUPERROC_FP4_MOE_WAVE set to 0, 1, 2, or 3 overrides every tensor type.
+// Unset: type 100 uses mode 3, type 101 and Q8 use mode 0. The override is
+// cached on the first call. superroc_fp4_moe_wave_mode() returns it, or -1
+// when the choice is per type.
+static int ls1_moe_wave_override() {
+    static int v = -2;
+    if (v == -2) {
+        const char * e = ::superroc::core::GetEnv("SUPERROC_FP4_MOE_WAVE");
+        if (e == nullptr || e[0] == '\0') {
+            v = -1;
+        } else if (e[0] == '1') {
+            v = 1;
+        } else if (e[0] == '2') {
+            v = 2;
+        } else if (e[0] == '3') {
+            v = 3;
+        } else {
+            v = 0;
+        }
+    }
+    return v;
+}
+static int ls1_moe_wave_for(int qtype) {
+    const int over = ls1_moe_wave_override();
+    if (over >= 0) return over;
+    return qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ? 3 : 0;
+}
+extern "C" int superroc_fp4_moe_wave_mode(void) {
+    return ls1_moe_wave_override();
 }
 static int ls1_variant_gemv() {
     static int v = -1;
@@ -1007,6 +1421,244 @@ extern "C" int superroc_fp4_gemv_fp4(int qtype, const void * W, const float * x,
         return rc;
     }
     return superroc_fp4_gemv_fp4_q8(qtype, W, SUPERROC_FP4_LS1_SLOT_GENERIC, y, k, n, stream);
+}
+
+// One launch for up to 4 matrices that already have their activations in slots.
+// Refuses, with nothing queued, when the single-matrix entry would take the
+// warp-per-row kernel: that kernel's add order is not this one's.
+extern "C" int superroc_fp4_gemv_fp4_q8_list(int count, const struct superroc_fp4_gemv_list_item * items,
+                                             int k, hipStream_t stream) {
+    if (items == nullptr || count < 1 || count > 4 || k <= 0 || (k % 32) != 0) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    if (ls1_variant_gemv()) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    const int set = superroc_fp4_slots_for_stream_at(stream, __func__, (long) k, false);
+    if (set < 0) return set;
+    Ls1ListDev dev[4];
+    memset(dev, 0, sizeof(dev));
+    int grid = 0;
+    for (int i = 0; i < count; ++i) {
+        const struct superroc_fp4_gemv_list_item it = items[i];
+        if (it.w == nullptr || it.y == nullptr || it.n <= 0 ||
+            it.slot < 0 || it.slot >= SUPERROC_FP4_LS1_NSLOT ||
+            (it.qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && it.qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST)) {
+            return SUPERROC_FP4_ERR_ARG;
+        }
+        const size_t rb = superroc_fp4_row_bytes(it.qtype, k);
+        if (rb == 0) return SUPERROC_FP4_ERR_ARG;
+        int8_t * qs = nullptr;
+        float * ds = nullptr;
+        if (superroc_fp4_slots_get_q8(set, it.slot, k, &qs, &ds) != SUPERROC_FP4_OK) {
+            return SUPERROC_FP4_ERR_ARG;
+        }
+        int blocks = it.n;
+        if (it.n > SUPERROC_FP4_LS1_GEMV_WIDE_MAX) {
+            blocks = it.n < SUPERROC_FP4_LS1_GEMV_GS_BLOCKS ? it.n : SUPERROC_FP4_LS1_GEMV_GS_BLOCKS;
+        }
+        if (grid > INT_MAX - blocks) return SUPERROC_FP4_ERR_ARG;
+        dev[i].W = (const uint8_t *) it.w;
+        dev[i].y = it.y;
+        dev[i].xq = qs;
+        dev[i].xd = ds;
+        dev[i].row_bytes = (unsigned long long) rb;
+        dev[i].n = it.n;
+        dev[i].blocks = blocks;
+        dev[i].qtype = it.qtype;
+        dev[i].tsz = superroc_fp4_type_size(it.qtype);
+        grid += blocks;
+    }
+    superroc_fp4_k_gemv_q8_list<<<grid, 64, 0, stream>>>(dev[0], dev[1], dev[2], dev[3], count, k);
+    return ls1_chk("gemv q8 list");
+}
+
+namespace {
+
+struct Ls1ListCaseMat {
+    int qtype;
+    int n;
+    int slot;
+    int x_id;
+};
+
+static int ls1_list_fail(const char * name, const char * why, int extra) {
+    fprintf(stdout, "INKPROJ_L1 FAIL case=%s %s extra=%d\n", name, why, extra);
+    fflush(stdout);
+    return 1;
+}
+
+static int ls1_list_run_case(const char * name, int k, int nmat, const Ls1ListCaseMat * mats,
+                             int nx, int * compared) {
+    if (nmat < 1 || nmat > 4 || nx < 1 || nx > 2 || k <= 0 || (k % 32) != 0) {
+        return ls1_list_fail(name, "arg", 0);
+    }
+    float * hx[2] = {nullptr, nullptr};
+    uint8_t * hw[4] = {nullptr, nullptr, nullptr, nullptr};
+    float * href[4] = {nullptr, nullptr, nullptr, nullptr};
+    float * hgot[4] = {nullptr, nullptr, nullptr, nullptr};
+    float * dx[2] = {nullptr, nullptr};
+    uint8_t * dw[4] = {nullptr, nullptr, nullptr, nullptr};
+    float * yref[4] = {nullptr, nullptr, nullptr, nullptr};
+    float * ygot[4] = {nullptr, nullptr, nullptr, nullptr};
+    int rc = 1;
+    unsigned seed = 20261122u + (unsigned) k * 16u + (unsigned) nmat;
+    auto next = [&seed]() {
+        seed = seed * 1664525u + 1013904223u;
+        return seed;
+    };
+    for (int x = 0; x < nx; ++x) {
+        hx[x] = (float *) malloc((size_t) k * sizeof(float));
+        if (hx[x] == nullptr || hipMalloc(&dx[x], (size_t) k * sizeof(float)) != hipSuccess) {
+            rc = ls1_list_fail(name, "alloc x", x);
+            goto done;
+        }
+        for (int i = 0; i < k; ++i) {
+            const int mag = (int) (next() % 2001u) - 1000;
+            hx[x][i] = (float) mag / 64.f;
+        }
+        if (hipMemcpy(dx[x], hx[x], (size_t) k * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) {
+            rc = ls1_list_fail(name, "copy x", x);
+            goto done;
+        }
+    }
+    for (int m = 0; m < nmat; ++m) {
+        const size_t rb = superroc_fp4_row_bytes(mats[m].qtype, k);
+        const size_t bytes = rb * (size_t) mats[m].n;
+        if (rb == 0 || mats[m].n <= 0) {
+            rc = ls1_list_fail(name, "shape", m);
+            goto done;
+        }
+        hw[m] = (uint8_t *) malloc(bytes);
+        href[m] = (float *) malloc((size_t) mats[m].n * sizeof(float));
+        hgot[m] = (float *) malloc((size_t) mats[m].n * sizeof(float));
+        if (hw[m] == nullptr || href[m] == nullptr || hgot[m] == nullptr ||
+            hipMalloc(&dw[m], bytes) != hipSuccess ||
+            hipMalloc(&yref[m], (size_t) mats[m].n * sizeof(float)) != hipSuccess ||
+            hipMalloc(&ygot[m], (size_t) mats[m].n * sizeof(float)) != hipSuccess) {
+            rc = ls1_list_fail(name, "alloc w", m);
+            goto done;
+        }
+        for (size_t b = 0; b < bytes; ++b) {
+            hw[m][b] = (uint8_t) (next() & 0xffu);
+        }
+        if (hipMemcpy(dw[m], hw[m], bytes, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemset(yref[m], 0, (size_t) mats[m].n * sizeof(float)) != hipSuccess ||
+            hipMemset(ygot[m], 0, (size_t) mats[m].n * sizeof(float)) != hipSuccess) {
+            rc = ls1_list_fail(name, "copy w", m);
+            goto done;
+        }
+    }
+    {
+        int seen_slot[5];
+        for (int s = 0; s < 5; ++s) seen_slot[s] = 0;
+        for (int m = 0; m < nmat; ++m) {
+            const int slot = mats[m].slot;
+            if (slot < 0 || slot >= 5 || mats[m].x_id < 0 || mats[m].x_id >= nx) {
+                rc = ls1_list_fail(name, "slot", m);
+                goto done;
+            }
+            if (seen_slot[slot]) continue;
+            seen_slot[slot] = 1;
+            const int qrc = superroc_fp4_quant_q8(dx[mats[m].x_id], k, slot, nullptr);
+            if (qrc != SUPERROC_FP4_OK) {
+                rc = ls1_list_fail(name, "quant", qrc);
+                goto done;
+            }
+        }
+        for (int m = 0; m < nmat; ++m) {
+            const int grc = superroc_fp4_gemv_fp4_q8(mats[m].qtype, dw[m], mats[m].slot, yref[m], k,
+                                                     mats[m].n, nullptr);
+            if (grc != SUPERROC_FP4_OK) {
+                rc = ls1_list_fail(name, "single", grc);
+                goto done;
+            }
+        }
+        struct superroc_fp4_gemv_list_item items[4];
+        memset(items, 0, sizeof(items));
+        for (int m = 0; m < nmat; ++m) {
+            items[m].qtype = mats[m].qtype;
+            items[m].w = dw[m];
+            items[m].slot = mats[m].slot;
+            items[m].y = ygot[m];
+            items[m].n = mats[m].n;
+        }
+        const int lrc = superroc_fp4_gemv_fp4_q8_list(nmat, items, k, nullptr);
+        if (lrc != SUPERROC_FP4_OK) {
+            rc = ls1_list_fail(name, "list", lrc);
+            goto done;
+        }
+        if (hipDeviceSynchronize() != hipSuccess) {
+            rc = ls1_list_fail(name, "sync", 0);
+            goto done;
+        }
+        for (int m = 0; m < nmat; ++m) {
+            const size_t nbytes = (size_t) mats[m].n * sizeof(float);
+            if (hipMemcpy(href[m], yref[m], nbytes, hipMemcpyDeviceToHost) != hipSuccess ||
+                hipMemcpy(hgot[m], ygot[m], nbytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                rc = ls1_list_fail(name, "d2h", m);
+                goto done;
+            }
+            if (memcmp(href[m], hgot[m], nbytes) != 0) {
+                int first = -1;
+                for (int r = 0; r < mats[m].n; ++r) {
+                    if (memcmp(&href[m][r], &hgot[m][r], sizeof(float)) != 0) {
+                        first = r;
+                        break;
+                    }
+                }
+                unsigned uref = 0;
+                unsigned ugot = 0;
+                if (first >= 0) {
+                    memcpy(&uref, &href[m][first], sizeof(uref));
+                    memcpy(&ugot, &hgot[m][first], sizeof(ugot));
+                }
+                fprintf(stdout,
+                        "INKPROJ_L1 FAIL case=%s memcmp mat=%d n=%d first=%d ref_bits=%08x got_bits=%08x\n",
+                        name, m, mats[m].n, first, uref, ugot);
+                fflush(stdout);
+                rc = 1;
+                goto done;
+            }
+            *compared += mats[m].n;
+        }
+    }
+    rc = 0;
+done:
+    for (int x = 0; x < 2; ++x) {
+        free(hx[x]);
+        if (dx[x] != nullptr) hipFree(dx[x]);
+    }
+    for (int m = 0; m < 4; ++m) {
+        free(hw[m]);
+        free(href[m]);
+        free(hgot[m]);
+        if (dw[m] != nullptr) hipFree(dw[m]);
+        if (yref[m] != nullptr) hipFree(yref[m]);
+        if (ygot[m] != nullptr) hipFree(ygot[m]);
+    }
+    return rc;
+}
+
+}  // namespace
+
+extern "C" int superroc_fp4_gemv_fp4_q8_list_check(void) {
+    int compared = 0;
+    const int q100 = SUPERROC_FP4_Q4_0_ROCMFP4;
+    const int q101 = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
+    const Ls1ListCaseMat c1[] = {{q100, 3, 4, 0}, {q100, 5, 4, 0}};
+    const Ls1ListCaseMat c2[] = {{q100, 4, 4, 0}, {q100, 7, 4, 0}, {q101, 4, 4, 0}};
+    const Ls1ListCaseMat c3[] = {{q100, 8, 1, 0}, {q100, 8, 2, 1}};
+    const Ls1ListCaseMat c4[] = {{q100, 8193, 4, 0}, {q100, 64, 4, 0}};
+    const Ls1ListCaseMat c5[] = {{q101, 1, 4, 0}, {q101, 2, 4, 0}, {q101, 3, 4, 0}, {q101, 9, 4, 0}};
+    if (ls1_list_run_case("cta2", 128, 2, c1, 1, &compared) != 0) return 1;
+    if (ls1_list_run_case("mix3", 256, 3, c2, 1, &compared) != 0) return 1;
+    if (ls1_list_run_case("slots2", 128, 2, c3, 2, &compared) != 0) return 1;
+    if (ls1_list_run_case("gs", 32, 2, c4, 1, &compared) != 0) return 1;
+    if (ls1_list_run_case("four", 64, 4, c5, 1, &compared) != 0) return 1;
+    fprintf(stdout, "INKPROJ_L1 cases=5 memcmp_fail=0 floats=%d\n", compared);
+    fflush(stdout);
+    return 0;
 }
 
 // Copy a slot's quantised activation back to the host. Test-only: it exists so
@@ -1135,6 +1787,47 @@ __global__ void superroc_fp4_k_moe_gate_up_swiglu(int qtype, const uint8_t * gat
     }
 }
 
+// SITU element (Inkling MoE): beta*tanh(g/beta)*sigmoid(g) * (lb > 0 ? lb*tanh(u/lb) : u).
+// Kept here (not in superroc_fp4_quant.hpp) because only this TU's merged
+// gate_up kernels use it; nothing else in the tree may change numerics.
+__device__ __forceinline__ float superroc_fp4_situ_elem(float g, float u, float beta, float lb) {
+    const float s = 1.0f / (1.0f + expf(-g));
+    const float a = beta * tanhf(g / beta);
+    const float v = (lb > 0.0f) ? lb * tanhf(u / lb) : u;
+    return a * s * v;
+}
+
+// Merged gate_up + SITU for ONE token: the swiglu kernel with one pointer.
+// gate base ((id*expert_rows + j)*rb_k), up base ((id*expert_rows + n_ff + j)*rb_k),
+// expert_rows = 2*n_ff. Same dot order and reductions as the swiglu kernel.
+__global__ void superroc_fp4_k_moe_gate_up_situ(int qtype, const uint8_t * gate_up, size_t rb_k,
+                                    const int * ids,
+                                    const int8_t * xq, const float * xd,
+                                    float * hs, float beta, float lb,
+                                    int n_ff, int expert_rows, int n_expert, int k, int * rc) {
+    const int r = (int) blockIdx.x;
+    const int s = r / n_ff;                  // which selected expert
+    const int j = r - s * n_ff;              // output row inside that expert
+    __shared__ float red[32];
+
+    // Same barrier contract as the swiglu kernel: every thread reaches both
+    // barriers inside ls1_block_sum, so a bad id dots a real row and the
+    // status is reported through *rc instead of returning.
+    const int id = ids[s];
+    const bool ok = (id >= 0 && id < n_expert);
+    if (!ok && threadIdx.x == 0) {
+        *rc = SUPERROC_FP4_ERR_ARG;
+    }
+    const size_t gbase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) j) * rb_k) : 0;
+    const size_t ubase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) n_ff + (size_t) j) * rb_k) : 0;
+
+    const float g = ls1_block_sum(ls1_dot_row_q8(qtype, gate_up + gbase, xq, xd, k), red);
+    const float u = ls1_block_sum(ls1_dot_row_q8(qtype, gate_up + ubase, xq, xd, k), red);
+    if (threadIdx.x == 0) {
+        hs[(size_t) s * (size_t) n_ff + (size_t) j] = superroc_fp4_situ_elem(g, u, beta, lb);
+    }
+}
+
 __global__ void superroc_fp4_k_moe_down_weighted(int qtype, const uint8_t * down, size_t rb_ff,
                                     const int * ids, const float * weights,
                                     const int8_t * hq, const float * hd,
@@ -1192,6 +1885,35 @@ __global__ void superroc_fp4_k_moe_gate_up_swiglu_batch(int qtype, const uint8_t
     const float u = ls1_block_sum(ls1_dot_row_q8(qtype, up + base, xq_t, xd_t, k), red);
     if (threadIdx.x == 0) {
         hs[(size_t) t * (size_t) per_row + (size_t) r] = superroc_fp4_swiglu_elem(g, u, limit);
+    }
+}
+
+// moebatch: superroc_fp4_k_moe_gate_up_situ with the row folded into the flat grid. Same dots,
+// same reduction, so every output is bit-identical to the one-row kernel.
+__global__ void superroc_fp4_k_moe_gate_up_situ_batch(int qtype, const uint8_t * gate_up, size_t rb_k,
+                                     const int * ids,
+                                     const int8_t * xq, const float * xd,
+                                     float * hs, float beta, float lb,
+                                     int n_ff, int expert_rows, int n_used, int n_expert, int k, int * rc) {
+    const int per_row = n_used * n_ff;
+    const int t = (int) blockIdx.x / per_row;       // which row
+    const int r = (int) blockIdx.x - t * per_row;
+    const int s = r / n_ff;                         // which selected expert
+    const int j = r - s * n_ff;                     // output row inside that expert
+    __shared__ float red[32];
+    const int id = ids[t * n_used + s];
+    const bool ok = (id >= 0 && id < n_expert);
+    if (!ok && threadIdx.x == 0) {
+        *rc = SUPERROC_FP4_ERR_ARG;
+    }
+    const size_t gbase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) j) * rb_k) : 0;
+    const size_t ubase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) n_ff + (size_t) j) * rb_k) : 0;
+    const int8_t * xq_t = xq + (size_t) t * (size_t) k;
+    const float * xd_t = xd + (size_t) t * (size_t) (k / 32);
+    const float g = ls1_block_sum(ls1_dot_row_q8(qtype, gate_up + gbase, xq_t, xd_t, k), red);
+    const float u = ls1_block_sum(ls1_dot_row_q8(qtype, gate_up + ubase, xq_t, xd_t, k), red);
+    if (threadIdx.x == 0) {
+        hs[(size_t) t * (size_t) per_row + (size_t) r] = superroc_fp4_situ_elem(g, u, beta, lb);
     }
 }
 
@@ -1471,22 +2193,140 @@ static int * ls1_route_rc_d = nullptr;
 // (what superroc_fp4_route wrote); nothing is read back to the host and NOTHING SYNCS. The status
 // word is left on the device for superroc_fp4_moe_dev_check() to read once per token -- reading it
 // here would put back exactly the per-layer drain this path exists to remove.
-// ROCmFP4 (100/101) and a single token; anything else returns SUPERROC_FP4_ERR_ARG so the caller
+// ROCmFP4 (100/101), plus Q8_0 (8) for the merged-gate_up SITU entries, and a
+// single token; anything else returns SUPERROC_FP4_ERR_ARG so the caller
 // can fall back to superroc_fp4_expert_ffn.
+// Activation shared by the swiglu and merged-gate_up-SITU single-token impls below.
+// kSitu reads gate and up from ONE merged pointer: gate row j of expert id is
+// matrix row id*expert_rows + j, up row j is id*expert_rows + n_ff + j.
+enum class MoeAct : int { kSwiglu = 0, kSitu = 1 };
+
+// Interleaved gate and up. Each thread still adds qb = threadIdx, threadIdx+64, ...
+// and both dots still go through ls1_block_sum, so the floats match
+// superroc_fp4_k_moe_gate_up_situ. The two rows are loaded in one K walk.
+__global__ void superroc_fp4_k_moe_gate_up_situ_ilp(int qtype, const uint8_t * gate_up, size_t rb_k,
+                                    const int * ids,
+                                    const int8_t * xq, const float * xd,
+                                    float * hs, float beta, float lb,
+                                    int n_ff, int expert_rows, int n_expert, int k, int * rc) {
+    const int r = (int) blockIdx.x;
+    const int s = r / n_ff;
+    const int j = r - s * n_ff;
+    __shared__ float red[32];
+    const int id = ids[s];
+    const bool ok = (id >= 0 && id < n_expert);
+    if (!ok && threadIdx.x == 0) {
+        *rc = SUPERROC_FP4_ERR_ARG;
+    }
+    const size_t gbase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) j) * rb_k) : 0;
+    const size_t ubase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) n_ff + (size_t) j) * rb_k) : 0;
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k / 32;
+    float sg = 0.f;
+    float su = 0.f;
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        sg += ls1_dot_fp4_blk32_q8(qtype, gate_up + gbase + (size_t) qb * (size_t) tsz,
+                                  xq + (size_t) qb * 32, xd[qb]);
+        su += ls1_dot_fp4_blk32_q8(qtype, gate_up + ubase + (size_t) qb * (size_t) tsz,
+                                  xq + (size_t) qb * 32, xd[qb]);
+    }
+    const float g = ls1_block_sum(sg, red);
+    const float u = ls1_block_sum(su, red);
+    if (threadIdx.x == 0) {
+        hs[(size_t) s * (size_t) n_ff + (size_t) j] = superroc_fp4_situ_elem(g, u, beta, lb);
+    }
+}
+
+// SUPERROC_INK_EXPERT_SPLIT=1 records one hipEvent between the four single-token
+// expert kernels, and only while armed (the profiled decode step). The pool is
+// created on the first expert call of the process so the profiled step does not
+// pay for hipEventCreate. 48 slots * 5 marks = 240; 512 leaves headroom.
+static int moe_split_wanted() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = ::superroc::core::GetEnv("SUPERROC_INK_EXPERT_SPLIT");
+        v = (e != nullptr && e[0] == '1') ? 1 : 0;
+    }
+    return v;
+}
+struct MoeSplitAcc {
+    hipEvent_t pool[512] = {};
+    int used = 0;
+    int arm = 0;
+    int inited = 0;
+    int trunc = 0;
+};
+static MoeSplitAcc g_moe_split;
+static void moe_split_ensure() {
+    if (!moe_split_wanted() || g_moe_split.inited) return;
+    for (int i = 0; i < 512; ++i) {
+        if (hipEventCreate(&g_moe_split.pool[i]) != hipSuccess) {
+            g_moe_split.pool[i] = nullptr;
+            break;
+        }
+    }
+    g_moe_split.inited = 1;
+}
+static void moe_split_mark(hipStream_t stream) {
+    moe_split_ensure();
+    if (!g_moe_split.arm || !g_moe_split.inited) return;
+    if (g_moe_split.used >= 512 || g_moe_split.pool[g_moe_split.used] == nullptr) {
+        g_moe_split.trunc = 1;
+        return;
+    }
+    if (hipEventRecord(g_moe_split.pool[g_moe_split.used], stream) != hipSuccess) {
+        g_moe_split.trunc = 1;
+        return;
+    }
+    g_moe_split.used += 1;
+}
+static int ls1_launch_situ_gate(int qtype, const uint8_t * gate_up, size_t rb_k, const int * ids,
+                                const int8_t * xq, const float * xd, float * hs, float beta, float lb,
+                                int n_ff, int expert_rows, int n_used, int n_expert, int k, int * rc,
+                                int8_t * fold_qs, float * fold_ds, int * folded, hipStream_t stream);
+
+// Debug check (defined below the wave kernel it compares against).
+static void ls1_qfold_moe_verify(int qtype, const uint8_t * gate_up, size_t rb_k,
+                                 const int * ids, const int8_t * xq, const float * xd,
+                                 float * hs, float beta, float lb,
+                                 int n_ff, int expert_rows, int n_used, int n_expert, int k,
+                                 int * rc, int8_t * fold_qs, float * fold_ds, size_t nn,
+                                 hipStream_t stream);
+
+// QFOLD_MOE rows folds (defined below the wave helpers they reuse).
+__global__ void superroc_fp4_k_moe_gate_up_situ_batch_fold(int qtype, const uint8_t * gate_up, size_t rb_k,
+                                    const int * ids,
+                                    const int8_t * xq, const float * xd,
+                                    float * hs, float beta, float lb,
+                                    int n_ff, int expert_rows, int n_used, int n_expert, int k, int * rc,
+                                    int8_t * fold_hq, float * fold_hd);
+__global__ void superroc_fp4_k_moe_gate_up_situ_union_fold(int qtype, const uint8_t * gate_up, size_t rb_k,
+                                    const int * ids,
+                                    const int8_t * xq, const float * xd,
+                                    float * hs, float beta, float lb,
+                                    int n_ff, int expert_rows, int n_used, int n_expert, int k, int npairs, int * rc,
+                                    int8_t * fold_hq, float * fold_hd);
+
 // quantize_x == false reuses the FFN_X slot's Q8 copy of x (see the _xq entry point).
-static int expert_ffn_dev_impl(
+static int expert_ffn_dev_impl2(
         int qtype, const void * gate, const void * up, const void * down,
         const float * x, const int * ids_d, const float * weights_d,
         int n_used, int n_expert, int k, int n_ff, float limit, float * y,
-        hipStream_t stream, bool quantize_x) {
+        hipStream_t stream, bool quantize_x,
+        MoeAct act, int expert_rows, float beta, float lb) {
     const size_t rb_k = superroc_fp4_row_bytes(qtype, k);
     const size_t rb_ff = superroc_fp4_row_bytes(qtype, n_ff);
     if (!gate || !up || !down || !x || !ids_d || !weights_d || !y) return SUPERROC_FP4_ERR_ARG;
-    if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) return SUPERROC_FP4_ERR_ARG;
+    if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
+        qtype != SUPERROC_FP4_Q8_0) return SUPERROC_FP4_ERR_ARG;
+    if (act == MoeAct::kSwiglu && qtype == SUPERROC_FP4_Q8_0) return SUPERROC_FP4_ERR_ARG;
     if (rb_k == 0 || rb_ff == 0 || n_used <= 0 || n_expert <= 0 || k <= 0 || n_ff <= 0) {
         return SUPERROC_FP4_ERR_ARG;
     }
     if ((k % 32) != 0 || (n_ff % 32) != 0) return SUPERROC_FP4_ERR_ARG;
+    if (act == MoeAct::kSitu) {
+        if (expert_rows != 2 * n_ff) return SUPERROC_FP4_ERR_ARG;
+    }
 
     const int set = superroc_fp4_slots_for_stream_at(stream, __func__, (long) k, false);
     if (set < 0) return set;  // Refused: the caller declines, never waits.
@@ -1496,10 +2336,15 @@ static int expert_ffn_dev_impl(
     int rc = superroc_fp4_slots_grow_hs(set, nn, stream, &moe_hs, &moe_rc);
     if (rc != SUPERROC_FP4_OK) return rc;
 
+    // Marks stay on when x was quantised by its producer, so the quant_x
+    // span is the empty gap and the other three spans still line up.
+    const bool split = act == MoeAct::kSitu && g_moe_split.arm != 0;
+    if (split) moe_split_mark(stream);
     if (quantize_x) {
         rc = superroc_fp4_quant_q8(x, k, SUPERROC_FP4_LS1_SLOT_FFN_X, stream);
         if (rc != SUPERROC_FP4_OK) return rc;
     }
+    if (split) moe_split_mark(stream);
     int8_t * xq = nullptr;
     float * xd = nullptr;
     if (superroc_fp4_slots_get_q8(set, SUPERROC_FP4_LS1_SLOT_FFN_X, k, &xq, &xd) != SUPERROC_FP4_OK) {
@@ -1508,13 +2353,43 @@ static int expert_ffn_dev_impl(
 
     // One CTA per (slot, row): the kernel takes its slot from blockIdx / n_ff, so the
     // grid is exactly n_ff * n_used (n_ff need not be a multiple of 64).
-    superroc_fp4_k_moe_gate_up_swiglu<<<(unsigned) n_ff * (unsigned) n_used, 64, 0, stream>>>(
-        qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
-        ids_d, xq, xd, moe_hs, limit, n_ff, n_expert, k, moe_rc);
-    if ((rc = ls1_chk("moe gate/up")) != SUPERROC_FP4_OK) return rc;
+    // With SUPERROC_INK_QFOLD_MOE=1 the wave gate folds the MOE_H q8_1
+    // quant in and `folded` says so; the standalone quant below is then skipped.
+    const bool fold_moe = act == MoeAct::kSitu && ls1_qfold_moe();
+    int8_t * fold_qs = nullptr;
+    float * fold_ds = nullptr;
+    if (fold_moe) {
+        // Grow-or-get (the quant entry's accessor): on the first call the slot
+        // does not exist yet, so the non-growing getter would refuse.
+        if (superroc_fp4_slots_grow_q8(set, SUPERROC_FP4_LS1_SLOT_MOE_H, (int) nn, stream,
+                                       &fold_qs, &fold_ds) != SUPERROC_FP4_OK) {
+            return SUPERROC_FP4_ERR_HIP;
+        }
+    }
+    int folded = 0;
+    if (act == MoeAct::kSitu) {
+        rc = ls1_launch_situ_gate(qtype, (const uint8_t *) gate, rb_k, ids_d, xq, xd, moe_hs,
+                                  beta, lb, n_ff, expert_rows, n_used, n_expert, k, moe_rc,
+                                  fold_qs, fold_ds, &folded, stream);
+        if (rc != SUPERROC_FP4_OK) return rc;
+    } else {
+        superroc_fp4_k_moe_gate_up_swiglu<<<(unsigned) n_ff * (unsigned) n_used, 64, 0, stream>>>(
+            qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
+            ids_d, xq, xd, moe_hs, limit, n_ff, n_expert, k, moe_rc);
+        if ((rc = ls1_chk("moe gate/up")) != SUPERROC_FP4_OK) return rc;
+    }
+    if (split) moe_split_mark(stream);
 
-    rc = superroc_fp4_quant_q8(moe_hs, (int) nn, SUPERROC_FP4_LS1_SLOT_MOE_H, stream);
-    if (rc != SUPERROC_FP4_OK) return rc;
+    if (folded != 0 && ls1_qfold_moe_check()) {
+        ls1_qfold_moe_verify(qtype, (const uint8_t *) gate, rb_k, ids_d, xq, xd, moe_hs,
+                             beta, lb, n_ff, expert_rows, n_used, n_expert, k, moe_rc,
+                             fold_qs, fold_ds, nn, stream);
+    }
+    if (folded == 0) {
+        rc = superroc_fp4_quant_q8(moe_hs, (int) nn, SUPERROC_FP4_LS1_SLOT_MOE_H, stream);
+        if (rc != SUPERROC_FP4_OK) return rc;
+    }
+    if (split) moe_split_mark(stream);
     int8_t * hq = nullptr;
     float * hd = nullptr;
     if (superroc_fp4_slots_get_q8(set, SUPERROC_FP4_LS1_SLOT_MOE_H, (int) nn, &hq, &hd) != SUPERROC_FP4_OK) {
@@ -1529,17 +2404,74 @@ static int expert_ffn_dev_impl(
     // plain-GEMV half.)
     if (ls1_variant_down()) {
         const int nwarps = 8;
-        superroc_fp4_k_moe_down_weighted_rows<<<ls1_gemv_blocks(k, nwarps), nwarps * 32, 0, stream>>>(
-            qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
-            hq, hd, y, n_used, n_expert, k, n_ff,
-            1 << 20, moe_rc);
+        if (n_ff == 512 && (k % 2) == 0 && ls1_down_pairs16()) {
+            fp4_k_moe_down_weighted_pairs16<<<ls1_gemv_blocks(k / 2, nwarps), nwarps * 32, 0, stream>>>(
+                qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
+                hq, hd, y, n_used, n_expert, k, n_ff,
+                1 << 20, moe_rc);
+            return ls1_chk("moe down pairs16");
+        }
+        // Modes 1 and 2 use the overlapped down. Mode 0 and mode 3 keep the
+        // weighted-rows down (mode 0's kernel). Unset is mode 3 only for
+        // type 100, so type 101 takes this weighted-rows kernel as mode 0.
+        const int wave = ls1_moe_wave_for(qtype);
+        if (act == MoeAct::kSitu && (wave == 1 || wave == 2)) {
+            superroc_fp4_k_moe_down_rows_mlp<<<ls1_gemv_blocks(k, nwarps), nwarps * 32, 0, stream>>>(
+                qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
+                hq, hd, y, n_used, n_expert, k, n_ff,
+                1 << 20, moe_rc);
+        } else if (act == MoeAct::kSitu &&
+                   (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 || qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST) &&
+                   (ls1_situ_down_rows_per_wave() == 2 || ls1_situ_down_rows_per_wave() == 4)) {
+            // R rows of k per wave (types 100/101 only), nwarps from env.
+            // R=1 keeps the kernel below; the R variant is bit-identical.
+            const int dr = ls1_situ_down_rows_per_wave();
+            const int dnw = ls1_situ_down_nwarps();
+            const int nwaves = (k + dr - 1) / dr;
+            if (dr == 2) {
+                superroc_fp4_k_moe_down_weighted_rows_r<2><<<(unsigned) ls1_gemv_blocks(nwaves, dnw), (unsigned) dnw * 32, 0, stream>>>(
+                    qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
+                    hq, hd, y, n_used, n_expert, k, n_ff, moe_rc);
+            } else {
+                superroc_fp4_k_moe_down_weighted_rows_r<4><<<(unsigned) ls1_gemv_blocks(nwaves, dnw), (unsigned) dnw * 32, 0, stream>>>(
+                    qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
+                    hq, hd, y, n_used, n_expert, k, n_ff, moe_rc);
+            }
+            if (split) moe_split_mark(stream);
+            return ls1_chk("moe down rows r");
+        } else {
+            // R=1 keeps today's kernel; the width still follows the env
+            // (default 8 = today) on the situ 100/101 path.
+            int dnw0 = nwarps;
+            if (act == MoeAct::kSitu &&
+                (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 || qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST)) {
+                dnw0 = ls1_situ_down_nwarps();
+            }
+            superroc_fp4_k_moe_down_weighted_rows<<<(unsigned) ls1_gemv_blocks(k, dnw0), (unsigned) dnw0 * 32, 0, stream>>>(
+                qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
+                hq, hd, y, n_used, n_expert, k, n_ff,
+                1 << 20, moe_rc);
+        }
+        if (split) moe_split_mark(stream);
         return ls1_chk("moe down rows");
     }
     superroc_fp4_k_moe_down_weighted<<<(unsigned) k, 64, 0, stream>>>(qtype, (const uint8_t *) down, rb_ff,
                                               ids_d, weights_d,
                                               hq, hd,
                                               y, n_used, n_expert, k, n_ff, moe_rc);
+    if (split) moe_split_mark(stream);
     return ls1_chk("moe down");
+}
+
+// The pre-SITU single-token impl: identical to before, via the shared body.
+static int expert_ffn_dev_impl(
+        int qtype, const void * gate, const void * up, const void * down,
+        const float * x, const int * ids_d, const float * weights_d,
+        int n_used, int n_expert, int k, int n_ff, float limit, float * y,
+        hipStream_t stream, bool quantize_x) {
+    return expert_ffn_dev_impl2(qtype, gate, up, down, x, ids_d, weights_d, n_used, n_expert,
+                                k, n_ff, limit, y, stream, quantize_x,
+                                MoeAct::kSwiglu, 0, 0.0f, 0.0f);
 }
 
 extern "C" int superroc_fp4_expert_ffn_dev(
@@ -1560,6 +2492,33 @@ extern "C" int superroc_fp4_expert_ffn_dev_xq(
                                k, n_ff, limit, y, stream, false);
 }
 
+// Merged gate_up + SITU expert FFN for ONE token. `gate_up` holds 2*n_ff rows per
+// expert (gate rows 0..n_ff-1, up rows n_ff..2*n_ff-1 of each expert). Same slots,
+// quantisation and down path as the swiglu entry; nothing accumulates into y.
+extern "C" int superroc_fp4_expert_ffn_dev_situ(
+        int qtype, const void * gate_up, const void * down,
+        const float * x, const int * ids_d, const float * weights_d,
+        int n_used, int n_expert, int k, int n_ff, float beta, float lb, float * y,
+        hipStream_t stream) {
+    if (!gate_up) return SUPERROC_FP4_ERR_ARG;
+    return expert_ffn_dev_impl2(qtype, gate_up, gate_up, down, x, ids_d, weights_d, n_used, n_expert,
+                                k, n_ff, 0.0f, y, stream, true,
+                                MoeAct::kSitu, 2 * n_ff, beta, lb);
+}
+
+// situ that reuses the FFN_X slot. The caller has already written Q8_1 there
+// with the same arithmetic as superroc_fp4_quant_q8, on this stream.
+extern "C" int superroc_fp4_expert_ffn_dev_situ_xq(
+        int qtype, const void * gate_up, const void * down,
+        const float * x, const int * ids_d, const float * weights_d,
+        int n_used, int n_expert, int k, int n_ff, float beta, float lb, float * y,
+        hipStream_t stream) {
+    if (!gate_up) return SUPERROC_FP4_ERR_ARG;
+    return expert_ffn_dev_impl2(qtype, gate_up, gate_up, down, x, ids_d, weights_d, n_used, n_expert,
+                                k, n_ff, 0.0f, y, stream, false,
+                                MoeAct::kSitu, 2 * n_ff, beta, lb);
+}
+
 // moebatch: buffers for superroc_fp4_expert_ffn_dev_batch only, one group per slot set. Separate from the Q8 slots on purpose: a captured decode graph holds
 // those slots' pointers, and growing one would free memory the graph still reads. Kept for the life of the process.
 struct MoeBatchBuffers {
@@ -1567,6 +2526,8 @@ struct MoeBatchBuffers {
     int8_t * hq = nullptr; float * hd = nullptr; int h_cap = 0;
     float * hs = nullptr; size_t hs_cap = 0;
     unsigned long long * rec = nullptr;
+    int * uplan = nullptr; size_t uplan_cap = 0;
+    float * upart = nullptr; size_t upart_cap = 0;
 };
 static std::mutex g_moe_batch_mu;
 static std::map<int, MoeBatchBuffers> g_moe_batch;
@@ -1584,20 +2545,29 @@ static int moe_batch_grow_q8(int8_t ** q, float ** d, int * cap, int total, hipS
 }
 
 // moebatch: every row of one MoE layer in one launch per stage. Bit-identical to
-// expert_ffn_dev_impl called once per row: same dots, same 64-thread reduction, same slot
-// order. Refused with SUPERROC_FP4_ERR_ARG (so the caller falls back to its per-row loop) when
-// the geometry is not one this kernel covers, or the set has no moe_rc to report a bad id into.
-extern "C" int superroc_fp4_expert_ffn_dev_batch(
+// Shared batch body behind superroc_fp4_expert_ffn_dev_batch (kSwiglu, separate gate/up)
+// and superroc_fp4_expert_ffn_dev_batch_situ (kSitu, one merged pointer). min_rows keeps
+// the swiglu contract (rows >= 2, the caller falls back to its per-row loop) while the
+// situ test compares rows >= 1 against the per-row entry.
+static int expert_ffn_dev_batch_impl2(
         int qtype, const void * gate, const void * up, const void * down,
         const float * x, const int * ids_d, const float * weights_d,
         int rows, int n_used, int n_expert, int k, int n_ff, float limit, float * y,
-        hipStream_t stream, int quantize_x) {
+        hipStream_t stream, int quantize_x,
+        MoeAct act, int expert_rows, float beta, float lb, int min_rows,
+        const int8_t *xq_ext = nullptr, const float *xd_ext = nullptr) {
     const size_t rb_k = superroc_fp4_row_bytes(qtype, k);
     const size_t rb_ff = superroc_fp4_row_bytes(qtype, n_ff);
-    if (!gate || !up || !down || !x || !ids_d || !weights_d || !y) return SUPERROC_FP4_ERR_ARG;
-    if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) return SUPERROC_FP4_ERR_ARG;
-    if (rb_k == 0 || rb_ff == 0 || rows < 2 || n_used <= 0 || n_expert <= 0 || k <= 0 || n_ff <= 0) return SUPERROC_FP4_ERR_ARG;
+    const bool has_xq = (xq_ext != nullptr && xd_ext != nullptr);
+    if (!gate || !up || !down || (!x && !has_xq) || !ids_d || !weights_d || !y) return SUPERROC_FP4_ERR_ARG;
+    if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
+        qtype != SUPERROC_FP4_Q8_0) return SUPERROC_FP4_ERR_ARG;
+    if (act == MoeAct::kSwiglu && qtype == SUPERROC_FP4_Q8_0) return SUPERROC_FP4_ERR_ARG;
+    if (rb_k == 0 || rb_ff == 0 || rows < min_rows || n_used <= 0 || n_expert <= 0 || k <= 0 || n_ff <= 0) return SUPERROC_FP4_ERR_ARG;
     if ((k % 32) != 0 || (n_ff % 64) != 0 || !ls1_variant_down()) return SUPERROC_FP4_ERR_ARG;
+    if (act == MoeAct::kSitu) {
+        if (expert_rows != 2 * n_ff) return SUPERROC_FP4_ERR_ARG;
+    }
     const int set = superroc_fp4_slots_for_stream_at(stream, __func__, (long) k, false);
     if (set < 0) return set;
     int * moe_rc = nullptr;
@@ -1613,7 +2583,9 @@ extern "C" int superroc_fp4_expert_ffn_dev_batch(
     {
         std::lock_guard<std::mutex> lk(g_moe_batch_mu);
         MoeBatchBuffers & B = g_moe_batch[set];
-        if (quantize_x) {
+        if (xq_ext != nullptr && xd_ext != nullptr) {
+            // rows fold: no B.xq growth; the caller holds the quant.
+        } else if (quantize_x) {
             int rc = moe_batch_grow_q8(&B.xq, &B.xd, &B.x_cap, total_k, stream);
             if (rc != SUPERROC_FP4_OK) return rc;
         } else if (B.xq == nullptr || B.x_cap < total_k) {
@@ -1628,29 +2600,610 @@ extern "C" int superroc_fp4_expert_ffn_dev_batch(
             if (hipMalloc((void **) &B.hs, nn * sizeof(float)) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
             B.hs_cap = nn;
         }
-        xq = B.xq; xd = B.xd; hq = B.hq; hd = B.hd; hs = B.hs;
+        if (xq_ext != nullptr && xd_ext != nullptr) {
+            // rows fold: the caller holds the rows input Q8_1 already.
+            xq = const_cast<int8_t *>(xq_ext);
+            xd = const_cast<float *>(xd_ext);
+        } else {
+            xq = B.xq; xd = B.xd;
+        }
+        hq = B.hq; hd = B.hd; hs = B.hs;
     }
     const int threads = 256;
-    if (quantize_x) {
+    if (xq_ext != nullptr && xd_ext != nullptr) {
+        // rows fold: no x-quant launch.
+    } else if (quantize_x) {
         const int nb = total_k / 32;
         superroc_fp4_k_q8_1_quant<<<(nb + threads - 1) / threads, threads, 0, stream>>>(x, xq, xd, nb);
         const int qrc = ls1_chk("moe batch quant x");
         if (qrc != SUPERROC_FP4_OK) return qrc;
     }
-    superroc_fp4_k_moe_gate_up_swiglu_batch<<<(unsigned) nn, 64, 0, stream>>>(
-        qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
-        ids_d, xq, xd, hs, limit, n_ff, n_used, n_expert, k, moe_rc);
-    int rc = ls1_chk("moe gate/up batch");
-    if (rc != SUPERROC_FP4_OK) return rc;
-    const int nbh = (int) (nn / 32);
-    superroc_fp4_k_q8_1_quant<<<(nbh + threads - 1) / threads, threads, 0, stream>>>(hs, hq, hd, nbh);
-    rc = ls1_chk("moe batch quant h");
-    if (rc != SUPERROC_FP4_OK) return rc;
+    // QFOLD_MOE: with the switch on and 32-aligned geometry the fold gate
+    // computes the situ hs with the R=1 wave body (bit-identical) and writes
+    // the MOE_H Q8_1 itself, so the standalone h-quant below is skipped.
+    const bool fp4 = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 || qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
+    bool folded_h = false;
+    int rc = SUPERROC_FP4_OK;
+    if (act == MoeAct::kSitu) {
+        if (fp4 && ls1_qfold_moe() && (nn % 32) == 0 && (n_ff % 32) == 0) {
+            const int grid_f = (int) (nn / 32);
+            superroc_fp4_k_moe_gate_up_situ_batch_fold<<<(unsigned) grid_f, 256, 0, stream>>>(
+                qtype, (const uint8_t *) gate, rb_k, ids_d, xq, xd, hs, beta, lb,
+                n_ff, expert_rows, n_used, n_expert, k, moe_rc, hq, hd);
+            folded_h = true;
+            rc = ls1_chk("moe gate/up batch fold");
+            if (rc != SUPERROC_FP4_OK) return rc;
+        } else {
+            superroc_fp4_k_moe_gate_up_situ_batch<<<(unsigned) nn, 64, 0, stream>>>(
+                qtype, (const uint8_t *) gate, rb_k,
+                ids_d, xq, xd, hs, beta, lb, n_ff, expert_rows, n_used, n_expert, k, moe_rc);
+            int rc2 = ls1_chk("moe gate/up batch");
+            if (rc2 != SUPERROC_FP4_OK) return rc2;
+        }
+    } else {
+        superroc_fp4_k_moe_gate_up_swiglu_batch<<<(unsigned) nn, 64, 0, stream>>>(
+            qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
+            ids_d, xq, xd, hs, limit, n_ff, n_used, n_expert, k, moe_rc);
+        int rc2 = ls1_chk("moe gate/up batch");
+        if (rc2 != SUPERROC_FP4_OK) return rc2;
+    }
+    if (!folded_h) {
+        const int nbh = (int) (nn / 32);
+        superroc_fp4_k_q8_1_quant<<<(nbh + threads - 1) / threads, threads, 0, stream>>>(hs, hq, hd, nbh);
+        rc = ls1_chk("moe batch quant h");
+        if (rc != SUPERROC_FP4_OK) return rc;
+    }
     const int nwarps = 8;
     superroc_fp4_k_moe_down_weighted_rows_batch<<<ls1_gemv_blocks(total_k, nwarps), nwarps * 32, 0, stream>>>(
         qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
         hq, hd, y, rows, n_used, n_expert, k, n_ff, moe_rc);
     return ls1_chk("moe down rows batch");
+}
+
+// expert_ffn_dev_impl called once per row: same dots, same 64-thread reduction, same slot
+// order. Refused with SUPERROC_FP4_ERR_ARG (so the caller falls back to its per-row loop) when
+// the geometry is not one this kernel covers, or the set has no moe_rc to report a bad id into.
+extern "C" int superroc_fp4_expert_ffn_dev_batch(
+        int qtype, const void * gate, const void * up, const void * down,
+        const float * x, const int * ids_d, const float * weights_d,
+        int rows, int n_used, int n_expert, int k, int n_ff, float limit, float * y,
+        hipStream_t stream, int quantize_x) {
+    return expert_ffn_dev_batch_impl2(qtype, gate, up, down, x, ids_d, weights_d, rows, n_used, n_expert,
+                                      k, n_ff, limit, y, stream, quantize_x,
+                                      MoeAct::kSwiglu, 0, 0.0f, 0.0f, 2);
+}
+
+// Merged gate_up + SITU over `rows` rows of one layer in one launch per stage.
+// Bit-identical to calling superroc_fp4_expert_ffn_dev_situ once per row.
+extern "C" int superroc_fp4_expert_ffn_dev_batch_situ(
+        int qtype, const void * gate_up, const void * down,
+        const float * x, const int * ids_d, const float * weights_d,
+        int rows, int n_used, int n_expert, int k, int n_ff, float beta, float lb, float * y,
+        hipStream_t stream, int quantize_x) {
+    if (!gate_up) return SUPERROC_FP4_ERR_ARG;
+    return expert_ffn_dev_batch_impl2(qtype, gate_up, gate_up, down, x, ids_d, weights_d, rows, n_used, n_expert,
+                                      k, n_ff, 0.0f, y, stream, quantize_x,
+                                      MoeAct::kSitu, 2 * n_ff, beta, lb, 1);
+}
+
+extern "C" int superroc_fp4_expert_ffn_dev_batch_situ_xq(
+        int qtype, const void * gate_up, const void * down,
+        const int8_t *xq, const float *xd, const int *ids_d, const float *weights_d,
+        int rows, int n_used, int n_expert, int k, int n_ff, float beta, float lb, float *y,
+        hipStream_t stream) {
+    if (!gate_up || xq == nullptr || xd == nullptr) return SUPERROC_FP4_ERR_ARG;
+    return expert_ffn_dev_batch_impl2(qtype, gate_up, gate_up, down, nullptr, ids_d, weights_d, rows, n_used,
+                                      n_expert, k, n_ff, 0.0f, y, stream, 0,
+                                      MoeAct::kSitu, 2 * n_ff, beta, lb, 1, xq, xd);
+}
+
+// ---- union_situ: distinct-expert MoE for R = 1..8 rows.
+//
+// Same inputs and output as superroc_fp4_expert_ffn_dev_batch_situ,
+// bit-identical y. Each distinct expert's gate_up/down rows are read ONCE per
+// step: a plan kernel lists the distinct experts and their (row, slot) pairs,
+// the gate/up kernel replays the wave kernel's per-lane even/odd accumulation
+// and ls1_row_sum per pair with the pair loop inside the walk step (one
+// weight-block load serves every pair of the chunk), the down kernel
+// materialises unweighted per-(pair, c) partials the same way, and a combine
+// kernel folds the slots in the down kernel's ascending slot order with its
+// weight multiply. The fold is exact because the down kernel multiplies the
+// weights only after the complete per-slot K reduction (NOTES-v1.md 1b).
+enum { kUnionPlanHead = 129, kUnionPlanStride = 64,
+       kUnionPlanInts = 129 + 64 * 64, kUnionChunk = 8 };
+
+// One block builds the step plan: plan[0] = D, plan[1+d] = expert id,
+// plan[65+d] = pair count, plan[129+d*64+i] = packed f = row*n_used+slot in
+// ascending (row, slot) order (f ascending because the scan is over f).
+// rows*n_used <= 64, so one block's shared word per pair suffices. A bad id
+// sets *rc and is clamped to expert 0, the same row the batch kernels would
+// have dotted.
+__global__ void superroc_fp4_k_moe_union_plan(const int *ids, int rows, int n_used,
+                                              int n_expert, int *plan, int *rc) {
+    __shared__ int s_ids[64];
+    const int tid = (int)threadIdx.x;
+    const int npairs = rows * n_used;
+    if (tid < npairs) {
+        s_ids[tid] = ids[tid];
+    }
+    __syncthreads();
+    if (tid != 0) {
+        return;
+    }
+    int D = 0;
+    for (int f = 0; f < npairs; ++f) {
+        int id = s_ids[f];
+        if (id < 0 || id >= n_expert) {
+            *rc = SUPERROC_FP4_ERR_ARG;
+            id = 0;
+        }
+        int d = -1;
+        for (int i = 0; i < D; ++i) {
+            if (plan[1 + i] == id) {
+                d = i;
+                break;
+            }
+        }
+        if (d < 0) {
+            d = D++;
+            plan[1 + d] = id;
+            plan[65 + d] = 0;
+        }
+        const int c = plan[65 + d];
+        plan[kUnionPlanHead + d * kUnionPlanStride + c] = f;
+        plan[65 + d] = c + 1;
+    }
+    plan[0] = D;
+}
+
+// Gate/up over the plan. Wave (d, j) owns output row j of distinct expert d
+// and replays superroc_fp4_k_moe_gate_up_situ_wave per pair: per-lane
+// even/odd accumulators in ascending qb order, ls1_row_sum, situ_elem, and
+// the batch hs layout hs[(row*n_used+slot)*n_ff+j]. The pair loop sits INSIDE
+// the walk step, so each gate/up block is loaded once per chunk of up to
+// kUnionChunk pairs (chunking bounds the register file when one expert
+// serves many pairs). FP4 hoists ls1_load_blk32 out of the pair loop, which
+// is what ls1_verify_dot2<1> does per call; Q8 dots per pair with the same
+// products in the same ascending-qb order as the batch gate.
+__global__ void superroc_fp4_k_moe_gate_up_situ_union(
+        int qtype, const uint8_t *gate_up, size_t rb_k,
+        const int8_t *xq, const float *xd, float *hs, float beta, float lb,
+        int n_ff, int expert_rows, int n_used, int k, int npairs,
+        const int *plan) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int lane = (int)threadIdx.x & 31;
+    const int sub = (int)(threadIdx.x >> 5);
+    const int nwarps = (int)blockDim.x >> 5;
+    const int D = plan[0];
+    const int maxwaves = npairs * n_ff;
+    const int stride = (int)gridDim.x * nwarps;
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k >> 5;
+    const int nsteps = nblk >> 5;
+    const int tail = nblk & 31;
+    const bool fp4 = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ||
+                      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
+    for (int w = (int)blockIdx.x * nwarps + sub; w < maxwaves; w += stride) {
+        const int d = w / n_ff;
+        const int j = w - d * n_ff;
+        if (d >= D) {
+            continue;
+        }
+        const int e = plan[1 + d];
+        const int P = plan[65 + d];
+        const size_t gbase = ((size_t)e * (size_t)expert_rows + (size_t)j) * rb_k;
+        const size_t ubase = ((size_t)e * (size_t)expert_rows + (size_t)n_ff + (size_t)j) * rb_k;
+        for (int c0 = 0; c0 < P; c0 += kUnionChunk) {
+            const int C = (P - c0 < kUnionChunk) ? (P - c0) : kUnionChunk;
+            int prow[kUnionChunk];
+            int pslot[kUnionChunk];
+            float eg[kUnionChunk];
+            float eu[kUnionChunk];
+            float og[kUnionChunk];
+            float ou[kUnionChunk];
+            for (int i = 0; i < C; ++i) {
+                const int f = plan[kUnionPlanHead + d * kUnionPlanStride + c0 + i];
+                prow[i] = f / n_used;
+                pslot[i] = f - prow[i] * n_used;
+                eg[i] = 0.f;
+                eu[i] = 0.f;
+                og[i] = 0.f;
+                ou[i] = 0.f;
+            }
+            int c = 0;
+            for (; c + 1 < nsteps; c += 2) {
+                {
+                    const int qb = lane + (c << 5);
+                    if (fp4) {
+                        const ls1_blk32 cg = ls1_load_blk32(qtype, gate_up + gbase + (size_t)qb * (size_t)tsz);
+                        const ls1_blk32 cu = ls1_load_blk32(qtype, gate_up + ubase + (size_t)qb * (size_t)tsz);
+                        for (int i = 0; i < C; ++i) {
+                            const int8_t *xqp = xq + (size_t)prow[i] * (size_t)k + (size_t)qb * 32;
+                            const float xdp = xd[(size_t)prow[i] * (size_t)nblk + (size_t)qb];
+                            eg[i] += ls1_dot_blk32(cg, xqp, xdp);
+                            eu[i] += ls1_dot_blk32(cu, xqp, xdp);
+                        }
+                    } else {
+                        for (int i = 0; i < C; ++i) {
+                            const int8_t *xqp = xq + (size_t)prow[i] * (size_t)k + (size_t)qb * 32;
+                            const float xdp = xd[(size_t)prow[i] * (size_t)nblk + (size_t)qb];
+                            eg[i] += ls1_dot_fp4_blk32_q8(qtype, gate_up + gbase + (size_t)qb * (size_t)tsz,
+                                                         xqp, xdp);
+                            eu[i] += ls1_dot_fp4_blk32_q8(qtype, gate_up + ubase + (size_t)qb * (size_t)tsz,
+                                                         xqp, xdp);
+                        }
+                    }
+                }
+                {
+                    const int qb = lane + ((c + 1) << 5);
+                    if (fp4) {
+                        const ls1_blk32 cg = ls1_load_blk32(qtype, gate_up + gbase + (size_t)qb * (size_t)tsz);
+                        const ls1_blk32 cu = ls1_load_blk32(qtype, gate_up + ubase + (size_t)qb * (size_t)tsz);
+                        for (int i = 0; i < C; ++i) {
+                            const int8_t *xqp = xq + (size_t)prow[i] * (size_t)k + (size_t)qb * 32;
+                            const float xdp = xd[(size_t)prow[i] * (size_t)nblk + (size_t)qb];
+                            og[i] += ls1_dot_blk32(cg, xqp, xdp);
+                            ou[i] += ls1_dot_blk32(cu, xqp, xdp);
+                        }
+                    } else {
+                        for (int i = 0; i < C; ++i) {
+                            const int8_t *xqp = xq + (size_t)prow[i] * (size_t)k + (size_t)qb * 32;
+                            const float xdp = xd[(size_t)prow[i] * (size_t)nblk + (size_t)qb];
+                            og[i] += ls1_dot_fp4_blk32_q8(qtype, gate_up + gbase + (size_t)qb * (size_t)tsz,
+                                                         xqp, xdp);
+                            ou[i] += ls1_dot_fp4_blk32_q8(qtype, gate_up + ubase + (size_t)qb * (size_t)tsz,
+                                                         xqp, xdp);
+                        }
+                    }
+                }
+            }
+            if (c < nsteps) {
+                const int qb = lane + (c << 5);
+                if (fp4) {
+                    const ls1_blk32 cg = ls1_load_blk32(qtype, gate_up + gbase + (size_t)qb * (size_t)tsz);
+                    const ls1_blk32 cu = ls1_load_blk32(qtype, gate_up + ubase + (size_t)qb * (size_t)tsz);
+                    for (int i = 0; i < C; ++i) {
+                        const int8_t *xqp = xq + (size_t)prow[i] * (size_t)k + (size_t)qb * 32;
+                        const float xdp = xd[(size_t)prow[i] * (size_t)nblk + (size_t)qb];
+                        eg[i] += ls1_dot_blk32(cg, xqp, xdp);
+                        eu[i] += ls1_dot_blk32(cu, xqp, xdp);
+                    }
+                } else {
+                    for (int i = 0; i < C; ++i) {
+                        const int8_t *xqp = xq + (size_t)prow[i] * (size_t)k + (size_t)qb * 32;
+                        const float xdp = xd[(size_t)prow[i] * (size_t)nblk + (size_t)qb];
+                        eg[i] += ls1_dot_fp4_blk32_q8(qtype, gate_up + gbase + (size_t)qb * (size_t)tsz,
+                                                     xqp, xdp);
+                        eu[i] += ls1_dot_fp4_blk32_q8(qtype, gate_up + ubase + (size_t)qb * (size_t)tsz,
+                                                     xqp, xdp);
+                    }
+                }
+                ++c;
+            }
+            if (tail != 0 && lane < tail) {
+                const int qb = lane + (c << 5);
+                if ((c & 1) == 0) {
+                    if (fp4) {
+                        const ls1_blk32 cg = ls1_load_blk32(qtype, gate_up + gbase + (size_t)qb * (size_t)tsz);
+                        const ls1_blk32 cu = ls1_load_blk32(qtype, gate_up + ubase + (size_t)qb * (size_t)tsz);
+                        for (int i = 0; i < C; ++i) {
+                            const int8_t *xqp = xq + (size_t)prow[i] * (size_t)k + (size_t)qb * 32;
+                            const float xdp = xd[(size_t)prow[i] * (size_t)nblk + (size_t)qb];
+                            eg[i] += ls1_dot_blk32(cg, xqp, xdp);
+                            eu[i] += ls1_dot_blk32(cu, xqp, xdp);
+                        }
+                    } else {
+                        for (int i = 0; i < C; ++i) {
+                            const int8_t *xqp = xq + (size_t)prow[i] * (size_t)k + (size_t)qb * 32;
+                            const float xdp = xd[(size_t)prow[i] * (size_t)nblk + (size_t)qb];
+                            eg[i] += ls1_dot_fp4_blk32_q8(qtype, gate_up + gbase + (size_t)qb * (size_t)tsz,
+                                                         xqp, xdp);
+                            eu[i] += ls1_dot_fp4_blk32_q8(qtype, gate_up + ubase + (size_t)qb * (size_t)tsz,
+                                                         xqp, xdp);
+                        }
+                    }
+                } else {
+                    if (fp4) {
+                        const ls1_blk32 cg = ls1_load_blk32(qtype, gate_up + gbase + (size_t)qb * (size_t)tsz);
+                        const ls1_blk32 cu = ls1_load_blk32(qtype, gate_up + ubase + (size_t)qb * (size_t)tsz);
+                        for (int i = 0; i < C; ++i) {
+                            const int8_t *xqp = xq + (size_t)prow[i] * (size_t)k + (size_t)qb * 32;
+                            const float xdp = xd[(size_t)prow[i] * (size_t)nblk + (size_t)qb];
+                            og[i] += ls1_dot_blk32(cg, xqp, xdp);
+                            ou[i] += ls1_dot_blk32(cu, xqp, xdp);
+                        }
+                    } else {
+                        for (int i = 0; i < C; ++i) {
+                            const int8_t *xqp = xq + (size_t)prow[i] * (size_t)k + (size_t)qb * 32;
+                            const float xdp = xd[(size_t)prow[i] * (size_t)nblk + (size_t)qb];
+                            og[i] += ls1_dot_fp4_blk32_q8(qtype, gate_up + gbase + (size_t)qb * (size_t)tsz,
+                                                         xqp, xdp);
+                            ou[i] += ls1_dot_fp4_blk32_q8(qtype, gate_up + ubase + (size_t)qb * (size_t)tsz,
+                                                         xqp, xdp);
+                        }
+                    }
+                }
+            }
+            // Reduce on all lanes (the wavefront reduction needs every lane
+            // active), store on lane 0 -- the R=1 order.
+            for (int i = 0; i < C; ++i) {
+                const float g = ls1_row_sum(eg[i], og[i], nblk);
+                const float u = ls1_row_sum(eu[i], ou[i], nblk);
+                if (lane == 0) {
+                    hs[((size_t)prow[i] * (size_t)n_used + (size_t)pslot[i]) * (size_t)n_ff + (size_t)j] =
+                        superroc_fp4_situ_elem(g, u, beta, lb);
+                }
+            }
+        }
+    }
+}
+
+// Down over the plan: wave (d, c) loads down row c of distinct expert d ONCE
+// per chunk and dots it against every pair's Q8 hs with the down kernel's
+// per-slot arithmetic (ascending qb, ls1_warp_sum), writing UNWEIGHTED
+// per-(pair, c) partials. NOTE: no fp-contract pragma, matching the down
+// kernels, so the combine below contracts identically.
+__global__ void superroc_fp4_k_moe_down_union_rows(
+        int qtype, const uint8_t *down, size_t rb_ff,
+        const int8_t *hq, const float *hd, float *partial,
+        int n_ff, int k, int npairs, const int *plan) {
+    const int lane = (int)threadIdx.x & 31;
+    const int sub = (int)(threadIdx.x >> 5);
+    const int nwarps = (int)blockDim.x >> 5;
+    const int D = plan[0];
+    const int maxwaves = npairs * k;
+    const int stride = (int)gridDim.x * nwarps;
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nb = n_ff >> 5;
+    const bool fp4 = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ||
+                      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
+    for (int w = (int)blockIdx.x * nwarps + sub; w < maxwaves; w += stride) {
+        const int d = w / k;
+        const int c = w - d * k;
+        if (d >= D) {
+            continue;
+        }
+        const int e = plan[1 + d];
+        const int P = plan[65 + d];
+        const size_t base = ((size_t)e * (size_t)k + (size_t)c) * rb_ff;
+        for (int c0 = 0; c0 < P; c0 += kUnionChunk) {
+            const int C = (P - c0 < kUnionChunk) ? (P - c0) : kUnionChunk;
+            int pf[kUnionChunk];
+            float part[kUnionChunk];
+            for (int i = 0; i < C; ++i) {
+                pf[i] = plan[kUnionPlanHead + d * kUnionPlanStride + c0 + i];
+                part[i] = 0.f;
+            }
+            for (int qb = lane; qb < nb; qb += 32) {
+                if (fp4) {
+                    const ls1_blk32 cb = ls1_load_blk32(qtype, down + base + (size_t)qb * (size_t)tsz);
+                    for (int i = 0; i < C; ++i) {
+                        const size_t hss = (size_t)pf[i];
+                        part[i] += ls1_dot_blk32(cb, hq + hss * (size_t)n_ff + (size_t)qb * 32,
+                                                hd[hss * (size_t)nb + (size_t)qb]);
+                    }
+                } else {
+                    for (int i = 0; i < C; ++i) {
+                        const size_t hss = (size_t)pf[i];
+                        part[i] += ls1_dot_fp4_blk32_q8(qtype, down + base + (size_t)qb * (size_t)tsz,
+                                                       hq + hss * (size_t)n_ff + (size_t)qb * 32,
+                                                       hd[hss * (size_t)nb + (size_t)qb]);
+                    }
+                }
+            }
+            for (int i = 0; i < C; ++i) {
+                const float p = ls1_warp_sum(part[i]);
+                if (lane == 0) {
+                    partial[(size_t)pf[i] * (size_t)k + (size_t)c] = p;
+                }
+            }
+        }
+    }
+}
+
+// Slot fold in exactly the down kernel's order and with its weight multiply:
+// acc = 0, ascending s, acc += weights_t[s] * partial. Same (absent)
+// fp-contract pragma as the down kernels. NOTE: no fp-contract pragma here
+// either, matching superroc_fp4_k_moe_down_weighted_rows_r.
+__global__ void superroc_fp4_k_moe_down_union_combine(
+        const float *partial, const float *weights, float *y,
+        int rows, int n_used, int k) {
+    const int jt = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (jt >= rows * k) {
+        return;
+    }
+    const int t = jt / k;
+    const int c = jt - t * k;
+    float acc = 0.f;
+    for (int s = 0; s < n_used; ++s) {
+        acc += weights[(size_t)t * (size_t)n_used + (size_t)s] *
+               partial[((size_t)t * (size_t)n_used + (size_t)s) * (size_t)k + (size_t)c];
+    }
+    y[jt] = acc;
+}
+
+static int moe_union_grow_bytes(void **p, size_t *cap, size_t need, hipStream_t stream) {
+    if (need <= *cap && *p != nullptr) return SUPERROC_FP4_OK;
+    if (hipStreamSynchronize(stream) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+    if (*p != nullptr && hipFree(*p) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+    *p = nullptr;
+    *cap = 0;
+    if (hipMalloc(p, need) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+    *cap = need;
+    return SUPERROC_FP4_OK;
+}
+
+// Union over the step's distinct experts: bit-identical to
+// superroc_fp4_expert_ffn_dev_batch_situ with the same arguments, reading
+// each distinct expert's gate_up/down rows once. Refused with
+// SUPERROC_FP4_ERR_ARG (the caller falls back to its per-row loop) when the
+// geometry is not covered; a refusal has queued nothing that is read.
+static int union_situ_impl2(
+        int qtype, const void *gate_up, const void *down,
+        const float *x, const int *ids_d, const float *weights_d,
+        int rows, int n_used, int n_expert, int k, int n_ff,
+        float beta, float lb, float *y,
+        hipStream_t stream, int quantize_x,
+        const int8_t *xq_ext, const float *xd_ext) {
+    const size_t rb_k = superroc_fp4_row_bytes(qtype, k);
+    const size_t rb_ff = superroc_fp4_row_bytes(qtype, n_ff);
+    const bool has_xq = (xq_ext != nullptr && xd_ext != nullptr);
+    if (!gate_up || !down || (!x && !has_xq) || !ids_d || !weights_d || !y) return SUPERROC_FP4_ERR_ARG;
+    if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
+        qtype != SUPERROC_FP4_Q8_0) return SUPERROC_FP4_ERR_ARG;
+    if (rb_k == 0 || rb_ff == 0 || rows < 1 || rows > 8 || n_used <= 0 ||
+        n_expert <= 0 || k <= 0 || n_ff <= 0) return SUPERROC_FP4_ERR_ARG;
+    if ((k % 32) != 0 || (n_ff % 32) != 0 || !ls1_variant_down()) return SUPERROC_FP4_ERR_ARG;
+    const int npairs = rows * n_used;
+    if (npairs > 64) return SUPERROC_FP4_ERR_ARG;
+    const int set = superroc_fp4_slots_for_stream_at(stream, __func__, (long)k, false);
+    if (set < 0) return set;
+    int *moe_rc = nullptr;
+    {
+        SuperROCFp4SlotMgr & mgr = superroc_fp4_slots_mgr();
+        std::lock_guard<std::mutex> lk(mgr.mu);
+        moe_rc = mgr.sets[(size_t)set].moe_rc;
+    }
+    if (moe_rc == nullptr) return SUPERROC_FP4_ERR_ARG;
+    const size_t nn = (size_t)npairs * (size_t)n_ff;
+    const int total_k = rows * k;
+    const int expert_rows = 2 * n_ff;
+    int8_t *xq = nullptr;
+    float *xd = nullptr;
+    int8_t *hq = nullptr;
+    float *hd = nullptr;
+    float *hs = nullptr;
+    int *uplan = nullptr;
+    float *upart = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_moe_batch_mu);
+        MoeBatchBuffers & B = g_moe_batch[set];
+        if (xq_ext != nullptr && xd_ext != nullptr) {
+            // rows fold: no B.xq growth; the caller holds the quant.
+        } else if (quantize_x) {
+            int rc = moe_batch_grow_q8(&B.xq, &B.xd, &B.x_cap, total_k, stream);
+            if (rc != SUPERROC_FP4_OK) return rc;
+        } else if (B.xq == nullptr || B.x_cap < total_k) {
+            return SUPERROC_FP4_ERR_ARG;
+        }
+        int rc = moe_batch_grow_q8(&B.hq, &B.hd, &B.h_cap, (int)nn, stream);
+        if (rc != SUPERROC_FP4_OK) return rc;
+        if (nn > B.hs_cap || B.hs == nullptr) {
+            if (hipStreamSynchronize(stream) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+            if (B.hs != nullptr && hipFree(B.hs) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+            B.hs = nullptr;
+            B.hs_cap = 0;
+            if (hipMalloc((void **)&B.hs, nn * sizeof(float)) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+            B.hs_cap = nn;
+        }
+        rc = moe_union_grow_bytes((void **)&B.uplan, &B.uplan_cap,
+                                  (size_t)kUnionPlanInts * sizeof(int) + SUPERROC_FP4_TAIL_PAD,
+                                  stream);
+        if (rc != SUPERROC_FP4_OK) return rc;
+        rc = moe_union_grow_bytes((void **)&B.upart, &B.upart_cap,
+                                  (size_t)npairs * (size_t)k * sizeof(float) + SUPERROC_FP4_TAIL_PAD,
+                                  stream);
+        if (rc != SUPERROC_FP4_OK) return rc;
+        if (xq_ext != nullptr && xd_ext != nullptr) {
+            // rows fold: the caller holds the rows input Q8_1 already.
+            xq = const_cast<int8_t *>(xq_ext);
+            xd = const_cast<float *>(xd_ext);
+        } else {
+            xq = B.xq;
+            xd = B.xd;
+        }
+        hq = B.hq;
+        hd = B.hd;
+        hs = B.hs;
+        uplan = B.uplan;
+        upart = B.upart;
+    }
+    const int threads = 256;
+    if (xq_ext != nullptr && xd_ext != nullptr) {
+        // rows fold: the caller holds the rows input Q8_1 already.
+    } else if (quantize_x) {
+        const int nb = total_k / 32;
+        superroc_fp4_k_q8_1_quant<<<(nb + threads - 1) / threads, threads, 0, stream>>>(x, xq, xd, nb);
+        int rc = ls1_chk("moe union quant x");
+        if (rc != SUPERROC_FP4_OK) return rc;
+    }
+    superroc_fp4_k_moe_union_plan<<<1, 64, 0, stream>>>(ids_d, rows, n_used, n_expert, uplan, moe_rc);
+    {
+        int rc = ls1_chk("moe union plan");
+        if (rc != SUPERROC_FP4_OK) return rc;
+    }
+    // QFOLD_MOE: with the switch on and 32-aligned geometry the fold gate
+    // computes the union hs with the R=1 wave body (bit-identical) and writes
+    // the MOE_H Q8_1 itself, so the standalone h-quant below is skipped.
+    const bool fp4 = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 || qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
+    bool folded_h = false;
+    {
+        if (fp4 && ls1_qfold_moe() && (nn % 32) == 0 && (n_ff % 32) == 0) {
+            const int grid_f = (int) (nn / 32);
+            superroc_fp4_k_moe_gate_up_situ_union_fold<<<(unsigned) grid_f, 256, 0, stream>>>(
+                qtype, (const uint8_t *)gate_up, rb_k, ids_d, xq, xd, hs, beta, lb,
+                n_ff, expert_rows, n_used, n_expert, k, npairs, moe_rc, hq, hd);
+            folded_h = true;
+            int rc = ls1_chk("moe union gate/up fold");
+            if (rc != SUPERROC_FP4_OK) return rc;
+        } else {
+            const int nwarps = 8;
+            superroc_fp4_k_moe_gate_up_situ_union<<<(unsigned)ls1_gemv_blocks(npairs * n_ff, nwarps),
+                                                  (unsigned)nwarps * 32, 0, stream>>>(
+                qtype, (const uint8_t *)gate_up, rb_k, xq, xd, hs, beta, lb,
+                n_ff, expert_rows, n_used, k, npairs, uplan);
+            int rc = ls1_chk("moe union gate/up");
+            if (rc != SUPERROC_FP4_OK) return rc;
+        }
+    }
+    if (!folded_h) {
+        const int nbh = (int)(nn / 32);
+        superroc_fp4_k_q8_1_quant<<<(nbh + threads - 1) / threads, threads, 0, stream>>>(hs, hq, hd, nbh);
+        int rc = ls1_chk("moe union quant h");
+        if (rc != SUPERROC_FP4_OK) return rc;
+    }
+    {
+        const int nwarps = 16;
+        superroc_fp4_k_moe_down_union_rows<<<(unsigned)ls1_gemv_blocks(npairs * k, nwarps),
+                                             (unsigned)nwarps * 32, 0, stream>>>(
+            qtype, (const uint8_t *)down, rb_ff, hq, hd, upart, n_ff, k, npairs, uplan);
+        int rc = ls1_chk("moe union down rows");
+        if (rc != SUPERROC_FP4_OK) return rc;
+    }
+    {
+        const int total = rows * k;
+        superroc_fp4_k_moe_down_union_combine<<<(unsigned)((total + threads - 1) / threads),
+                                                (unsigned)threads, 0, stream>>>(
+            upart, weights_d, y, rows, n_used, k);
+        int rc = ls1_chk("moe union combine");
+        if (rc != SUPERROC_FP4_OK) return rc;
+    }
+    return SUPERROC_FP4_OK;
+}
+
+extern "C" int superroc_fp4_expert_ffn_dev_union_situ(
+        int qtype, const void *gate_up, const void *down,
+        const float *x, const int *ids_d, const float *weights_d,
+        int rows, int n_used, int n_expert, int k, int n_ff,
+        float beta, float lb, float *y,
+        hipStream_t stream, int quantize_x) {
+    return union_situ_impl2(qtype, gate_up, down, x, ids_d, weights_d, rows,
+                            n_used, n_expert, k, n_ff, beta, lb, y, stream,
+                            quantize_x, nullptr, nullptr);
+}
+
+extern "C" int superroc_fp4_expert_ffn_dev_union_situ_xq(
+        int qtype, const void *gate_up, const void *down, const int8_t *xq,
+        const float *xd, const int *ids_d, const float *weights_d, int rows,
+        int n_used, int n_expert, int k, int n_ff, float beta, float lb, float *y,
+        hipStream_t stream) {
+    // xq/xd layout is the union input's: rows rows of k codes/scales.
+    if (xq == nullptr || xd == nullptr) return SUPERROC_FP4_ERR_ARG;
+    return union_situ_impl2(qtype, gate_up, down, nullptr, ids_d, weights_d, rows,
+                            n_used, n_expert, k, n_ff, beta, lb, y, stream,
+                            0, xq, xd);
 }
 
 // the routed experts and the shared expert of a verify round in one launch per stage, and the
@@ -1872,6 +3425,702 @@ __device__ __forceinline__ void ls1_wave_walk2(int qtype, const uint8_t * w0, co
             ls1_verify_dot2<M>(qtype, w0, w1, has1, xq, xd, k, nblk, tsz, lane + (c << 5), odd0, odd1);
         }
     }
+}
+
+// Warp situ gate. One wave owns one (slot, row). ls1_wave_walk2 + ls1_row_sum
+// is the same per-lane block order and the same two-wave add as the 64-thread
+// kernel's ls1_dot_row_q8 + ls1_block_sum: for nblk = 72, lanes 0..31 hold
+// blocks lane and (lane < 8 ? lane+64 : none), the odd tree holds blocks 32..63,
+// and the sum is (0 + low) + high. No CTA barrier. Types 100/101 only; Q8 stays
+// on the interleaved 64-thread kernel, which uses the Q8 dot.
+__global__ void superroc_fp4_k_moe_gate_up_situ_wave(int qtype, const uint8_t * gate_up, size_t rb_k,
+                                    const int * ids,
+                                    const int8_t * xq, const float * xd,
+                                    float * hs, float beta, float lb,
+                                    int n_ff, int expert_rows, int n_used, int n_expert, int k, int * rc) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int lane = (int) threadIdx.x & 31;
+    const int sub = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) blockDim.x >> 5;
+    const int nrows = n_used * n_ff;
+    const int r = (int) blockIdx.x * nwarps + sub;
+    if (r >= nrows) {
+        return;
+    }
+    const int s = r / n_ff;
+    const int j = r - s * n_ff;
+    const int id = ids[s];
+    const bool ok = (id >= 0 && id < n_expert);
+    if (!ok && lane == 0) {
+        *rc = SUPERROC_FP4_ERR_ARG;
+    }
+    const size_t gbase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) j) * rb_k) : 0;
+    const size_t ubase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) n_ff + (size_t) j) * rb_k) : 0;
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k >> 5;
+    float eg[1] = {0.f};
+    float eu[1] = {0.f};
+    float og[1] = {0.f};
+    float ou[1] = {0.f};
+    ls1_wave_walk2<1>(qtype, gate_up + gbase, gate_up + ubase, true, xq, xd, k, nblk, tsz, lane,
+                      eg, eu, og, ou);
+    const float g = ls1_row_sum(eg[0], og[0], nblk);
+    const float u = ls1_row_sum(eu[0], ou[0], nblk);
+    if (lane == 0) {
+        hs[(size_t) s * (size_t) n_ff + (size_t) j] = superroc_fp4_situ_elem(g, u, beta, lb);
+    }
+}
+
+// Q2 fold (SUPERROC_INK_QFOLD_MOE=1): this CTA (8 waves) owns 32 consecutive
+// rows, four rows per wave run ONE AFTER THE OTHER with exactly the R=1 row
+// body above (same qb order, same ls1_row_sum, same registers: the loop is not
+// unrolled, so the per-row arithmetic and the occupancy match
+// superroc_fp4_k_moe_gate_up_situ_wave). Wave 0 then quantises the block from
+// shared memory into the MOE_H slot, and the standalone quant launch is skipped.
+__global__ void superroc_fp4_k_moe_gate_up_situ_wave_fold(int qtype, const uint8_t * gate_up, size_t rb_k,
+                                    const int * ids,
+                                    const int8_t * xq, const float * xd,
+                                    float * hs, float beta, float lb,
+                                    int n_ff, int expert_rows, int n_used, int n_expert, int k, int * rc,
+                                    int8_t * fold_qs, float * fold_ds) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int lane = (int) threadIdx.x & 31;
+    const int sub = (int) (threadIdx.x >> 5);
+    const int nrows = n_used * n_ff;
+    __shared__ float fold_hs[32];
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k >> 5;
+#pragma unroll 1
+    for (int t = 0; t < 4; ++t) {
+        const int r = (int) blockIdx.x * 32 + sub * 4 + t;
+        if (r >= nrows) {
+            continue;
+        }
+        const int s = r / n_ff;
+        const int j = r - s * n_ff;
+        const int id = ids[s];
+        const bool ok = (id >= 0 && id < n_expert);
+        if (!ok && lane == 0) {
+            *rc = SUPERROC_FP4_ERR_ARG;
+        }
+        const size_t gbase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) j) * rb_k) : 0;
+        const size_t ubase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) n_ff + (size_t) j) * rb_k) : 0;
+        float eg[1] = {0.f};
+        float eu[1] = {0.f};
+        float og[1] = {0.f};
+        float ou[1] = {0.f};
+        ls1_wave_walk2<1>(qtype, gate_up + gbase, gate_up + ubase, true, xq, xd, k, nblk, tsz, lane,
+                          eg, eu, og, ou);
+        const float g = ls1_row_sum(eg[0], og[0], nblk);
+        const float u = ls1_row_sum(eu[0], ou[0], nblk);
+        if (lane == 0) {
+            const float v = superroc_fp4_situ_elem(g, u, beta, lb);
+            hs[(size_t) s * (size_t) n_ff + (size_t) j] = v;
+            fold_hs[sub * 4 + t] = v;
+        }
+    }
+    // Every wave of the CTA passes through the loop and the barrier; rows
+    // beyond nrows are skipped by the guard above, never by an early return.
+    __syncthreads();
+    if (sub == 0) {
+        // Wave 0 quantises the block, one element per lane: lane j holds
+        // x[b*32+j]. The max is v at the LOWEST lane attaining the maximum |v|
+        // (the serial scan's strict ">" keeps the first maximum); a block whose
+        // maximum |v| is zero (all zeros, or NaNs, which the scan never
+        // selects) uses max = +0.0f exactly as the scan does.
+        const int b = (int) blockIdx.x;
+        const unsigned long long mask = ~0ull;
+        const float v = fold_hs[lane];
+        float m = fabsf(v);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(mask, m, off));
+        }
+        float maxv = 0.f;
+        if (m > 0.f) {
+            const unsigned long long bits = __ballot_sync(mask, fabsf(v) == m);
+            const int jmin = __ffsll((long long) bits) - 1;
+            maxv = __shfl_sync(mask, v, jmin);
+        }
+        const float d = maxv / 127.f;
+        const float id = d != 0.f ? 1.0f / d : 0.f;
+        if (lane == 0) {
+            fold_ds[b] = d;
+        }
+        fold_qs[(size_t) b * 32 + (size_t) lane] = (int8_t) roundf(v * id);
+    }
+}
+
+// QFOLD_MOE batch fold: the batch gate outputs over rows of tokens with
+// the R=1 wave body (ls1_wave_walk2 + ls1_row_sum, the same qb order and
+// reduction the batch kernel's dots reproduce, hence bit-identical hs), one
+// CTA (8 waves of 32 lanes) owning 32 consecutive flat outputs, four rows per
+// wave run one after the other. Wave 0 then quantises the block from shared
+// memory with the serial-block rules, and the standalone h-quant launch is
+// skipped. Requires nn % 32 == 0 and n_ff % 32 == 0 (checked by the caller).
+__global__ void superroc_fp4_k_moe_gate_up_situ_batch_fold(int qtype, const uint8_t * gate_up, size_t rb_k,
+                                    const int * ids,
+                                    const int8_t * xq, const float * xd,
+                                    float * hs, float beta, float lb,
+                                    int n_ff, int expert_rows, int n_used, int n_expert, int k, int * rc,
+                                    int8_t * fold_hq, float * fold_hd) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int lane = (int) threadIdx.x & 31;
+    const int sub = (int) (threadIdx.x >> 5);
+    const int per_row = n_used * n_ff;
+    __shared__ float fold_hs[32];
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k >> 5;
+#pragma unroll 1
+    for (int t = 0; t < 4; ++t) {
+        const int f = (int) blockIdx.x * 32 + sub * 4 + t;
+        const int tt = f / per_row;
+        const int rr = f - tt * per_row;
+        const int s = rr / n_ff;
+        const int j = rr - s * n_ff;
+        const int id = ids[(size_t) tt * (size_t) n_used + (size_t) s];
+        const bool ok = (id >= 0 && id < n_expert);
+        if (!ok && lane == 0) {
+            *rc = SUPERROC_FP4_ERR_ARG;
+        }
+        const size_t gbase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) j) * rb_k) : 0;
+        const size_t ubase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) n_ff + (size_t) j) * rb_k) : 0;
+        const int8_t * xq_t = xq + (size_t) tt * (size_t) k;
+        const float * xd_t = xd + (size_t) tt * (size_t) (k >> 5);
+        float eg[1] = {0.f};
+        float eu[1] = {0.f};
+        float og[1] = {0.f};
+        float ou[1] = {0.f};
+        ls1_wave_walk2<1>(qtype, gate_up + gbase, gate_up + ubase, true, xq_t, xd_t, k, nblk, tsz, lane,
+                          eg, eu, og, ou);
+        const float g = ls1_row_sum(eg[0], og[0], nblk);
+        const float u = ls1_row_sum(eu[0], ou[0], nblk);
+        if (lane == 0) {
+            const float v = superroc_fp4_situ_elem(g, u, beta, lb);
+            hs[(size_t) tt * (size_t) per_row + (size_t) rr] = v;
+            fold_hs[sub * 4 + t] = v;
+        }
+    }
+    // Every wave of the CTA passes through the loop and the barrier; the
+    // caller guarantees nn % 32 == 0 so every CTA is full.
+    __syncthreads();
+    if (sub == 0) {
+        // Wave 0 quantises the block, one element per lane: lane j holds
+        // x[b*32+j]. The max is v at the LOWEST lane attaining the maximum |v|
+        // (the serial scan's strict ">" keeps the first maximum); a block whose
+        // maximum |v| is zero (all zeros, or NaNs, which the scan never
+        // selects) uses max = +0.0f exactly as the scan does.
+        const int b = (int) blockIdx.x;
+        const unsigned long long mask = ~0ull;
+        const float v = fold_hs[lane];
+        float m = fabsf(v);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(mask, m, off));
+        }
+        float maxv = 0.f;
+        if (m > 0.f) {
+            const unsigned long long bits = __ballot_sync(mask, fabsf(v) == m);
+            const int jmin = __ffsll((long long) bits) - 1;
+            maxv = __shfl_sync(mask, v, jmin);
+        }
+        const float d = maxv / 127.f;
+        const float id = d != 0.f ? 1.0f / d : 0.f;
+        if (lane == 0) {
+            fold_hd[b] = d;
+        }
+        fold_hq[(size_t) b * 32 + (size_t) lane] = (int8_t) roundf(v * id);
+    }
+}
+
+// QFOLD_MOE union fold: the union gate outputs with the same wave body and
+// CTA ownership as the batch fold above. The flat output f = pair * n_ff + j
+// (pair = row * n_used + slot) reads pair's expert from the device ids and
+// pair's row x; hs lands at the union flat index, bit-identical to the union
+// gate kernel's (which replays the same per-lane accumulation and row sum).
+// Requires npairs * n_ff % 32 == 0 (checked by the caller).
+__global__ void superroc_fp4_k_moe_gate_up_situ_union_fold(int qtype, const uint8_t * gate_up, size_t rb_k,
+                                    const int * ids,
+                                    const int8_t * xq, const float * xd,
+                                    float * hs, float beta, float lb,
+                                    int n_ff, int expert_rows, int n_used, int n_expert, int k, int npairs, int * rc,
+                                    int8_t * fold_hq, float * fold_hd) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int lane = (int) threadIdx.x & 31;
+    const int sub = (int) (threadIdx.x >> 5);
+    __shared__ float fold_hs[32];
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k >> 5;
+#pragma unroll 1
+    for (int t = 0; t < 4; ++t) {
+        const int f = (int) blockIdx.x * 32 + sub * 4 + t;
+        const int pair = f / n_ff;
+        const int j = f - pair * n_ff;
+        const int prow = pair / n_used;
+        const int id = ids[pair];
+        const bool ok = (id >= 0 && id < n_expert);
+        if (!ok && lane == 0) {
+            *rc = SUPERROC_FP4_ERR_ARG;
+        }
+        const size_t gbase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) j) * rb_k) : 0;
+        const size_t ubase = ok ? (((size_t) id * (size_t) expert_rows + (size_t) n_ff + (size_t) j) * rb_k) : 0;
+        const int8_t * xq_t = xq + (size_t) prow * (size_t) k;
+        const float * xd_t = xd + (size_t) prow * (size_t) (k >> 5);
+        float eg[1] = {0.f};
+        float eu[1] = {0.f};
+        float og[1] = {0.f};
+        float ou[1] = {0.f};
+        ls1_wave_walk2<1>(qtype, gate_up + gbase, gate_up + ubase, true, xq_t, xd_t, k, nblk, tsz, lane,
+                          eg, eu, og, ou);
+        const float g = ls1_row_sum(eg[0], og[0], nblk);
+        const float u = ls1_row_sum(eu[0], ou[0], nblk);
+        if (lane == 0) {
+            const float v = superroc_fp4_situ_elem(g, u, beta, lb);
+            hs[(size_t) f] = v;
+            fold_hs[sub * 4 + t] = v;
+        }
+    }
+    __syncthreads();
+    if (sub == 0) {
+        const int b = (int) blockIdx.x;
+        const unsigned long long mask = ~0ull;
+        const float v = fold_hs[lane];
+        float m = fabsf(v);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(mask, m, off));
+        }
+        float maxv = 0.f;
+        if (m > 0.f) {
+            const unsigned long long bits = __ballot_sync(mask, fabsf(v) == m);
+            const int jmin = __ffsll((long long) bits) - 1;
+            maxv = __shfl_sync(mask, v, jmin);
+        }
+        const float d = maxv / 127.f;
+        const float id = d != 0.f ? 1.0f / d : 0.f;
+        if (lane == 0) {
+            fold_hd[b] = d;
+        }
+        fold_hq[(size_t) b * 32 + (size_t) lane] = (int8_t) roundf(v * id);
+    }
+}
+
+// Rows-per-wave gate variant. One wave owns R consecutive rows of one slot
+// and issues all R rows' block loads of a walk step before the next step, so
+// the R rows' loads overlap. Each row keeps EXACTLY the R=1 lane->block
+// assignment and ls1_row_sum order, so every output float is bit-identical to
+// superroc_fp4_k_moe_gate_up_situ_wave. n_ff is a multiple of 2 and 4 here,
+// so an R-aligned group never straddles two slots; the per-row s/j decode
+// keeps it correct anyway. Types 100/101 only (the only callers of the wave
+// gate); Q8 never reaches this kernel.
+template <int R>
+__global__ void superroc_fp4_k_moe_gate_up_situ_wave_r(int qtype, const uint8_t * gate_up, size_t rb_k,
+                                    const int * ids,
+                                    const int8_t * xq, const float * xd,
+                                    float * hs, float beta, float lb,
+                                    int n_ff, int expert_rows, int n_used, int n_expert, int k, int * rc) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int lane = (int) threadIdx.x & 31;
+    const int sub = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) blockDim.x >> 5;
+    const int nrows = n_used * n_ff;
+    const int nwaves = (nrows + R - 1) / R;
+    const int stride = (int) gridDim.x * nwarps;
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k >> 5;
+    for (int w = (int) blockIdx.x * nwarps + sub; w < nwaves; w += stride) {
+        size_t gbase[R];
+        size_t ubase[R];
+        float eg[R];
+        float eu[R];
+        float og[R];
+        float ou[R];
+        float g_red[R];
+        float u_red[R];
+#pragma unroll
+        for (int t = 0; t < R; ++t) {
+            const int r = w * R + t;
+            const int rr = (r < nrows) ? r : 0;
+            const int s = rr / n_ff;
+            const int j = rr - s * n_ff;
+            const int id = ids[s];
+            const bool ok = (r < nrows) && (id >= 0 && id < n_expert);
+            if (!ok && lane == 0) {
+                *rc = SUPERROC_FP4_ERR_ARG;
+            }
+            gbase[t] = ok ? (((size_t) id * (size_t) expert_rows + (size_t) j) * rb_k) : 0;
+            ubase[t] = ok ? (((size_t) id * (size_t) expert_rows + (size_t) n_ff + (size_t) j) * rb_k) : 0;
+            eg[t] = 0.f;
+            eu[t] = 0.f;
+            og[t] = 0.f;
+            ou[t] = 0.f;
+        }
+        // The R=1 walk below, with the step loop outermost: row t sees step c
+        // at qb = lane + 32c into its own even/odd accumulators, the same
+        // order ls1_wave_walk2<1> uses, so the per-row sums match exactly.
+        const int nsteps = nblk >> 5;
+        const int tail = nblk & 31;
+        int c = 0;
+        for (; c + 1 < nsteps; c += 2) {
+#pragma unroll
+            for (int t = 0; t < R; ++t) {
+                ls1_verify_dot2<1>(qtype, gate_up + gbase[t], gate_up + ubase[t], true, xq, xd, k,
+                                   nblk, tsz, lane + (c << 5), &eg[t], &eu[t]);
+            }
+#pragma unroll
+            for (int t = 0; t < R; ++t) {
+                ls1_verify_dot2<1>(qtype, gate_up + gbase[t], gate_up + ubase[t], true, xq, xd, k,
+                                   nblk, tsz, lane + ((c + 1) << 5), &og[t], &ou[t]);
+            }
+        }
+        if (c < nsteps) {
+#pragma unroll
+            for (int t = 0; t < R; ++t) {
+                ls1_verify_dot2<1>(qtype, gate_up + gbase[t], gate_up + ubase[t], true, xq, xd, k,
+                                   nblk, tsz, lane + (c << 5), &eg[t], &eu[t]);
+            }
+            ++c;
+        }
+        if (tail != 0 && lane < tail) {
+            if ((c & 1) == 0) {
+#pragma unroll
+                for (int t = 0; t < R; ++t) {
+                    ls1_verify_dot2<1>(qtype, gate_up + gbase[t], gate_up + ubase[t], true, xq, xd, k,
+                                       nblk, tsz, lane + (c << 5), &eg[t], &eu[t]);
+                }
+            } else {
+#pragma unroll
+                for (int t = 0; t < R; ++t) {
+                    ls1_verify_dot2<1>(qtype, gate_up + gbase[t], gate_up + ubase[t], true, xq, xd, k,
+                                       nblk, tsz, lane + (c << 5), &og[t], &ou[t]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < R; ++t) {
+            // The reductions need every lane of the wave active, exactly as
+            // in the R=1 kernel: reduce on all lanes, store on lane 0.
+            g_red[t] = ls1_row_sum(eg[t], og[t], nblk);
+            u_red[t] = ls1_row_sum(eu[t], ou[t], nblk);
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int t = 0; t < R; ++t) {
+                const int r = w * R + t;
+                if (r < nrows) {
+                    const int s = r / n_ff;
+                    const int j = r - s * n_ff;
+                    hs[(size_t) s * (size_t) n_ff + (size_t) j] =
+                        superroc_fp4_situ_elem(g_red[t], u_red[t], beta, lb);
+                }
+            }
+        }
+    }
+}
+
+// Debug check (SUPERROC_INK_QFOLD_MOE_CHECK=1). Launches the R=1 wave kernel into
+// a scratch buffer and (a) compares its hs floats with the fold kernel's bit
+// for bit, then (b) runs a standalone quant of the fold kernel's hs over the
+// MOE_H slot and compares qs/ds with the bytes the fold wrote. One stderr line
+// per call; the static counters sum the run.
+static void ls1_qfold_moe_verify(int qtype, const uint8_t * gate_up, size_t rb_k,
+                                 const int * ids, const int8_t * xq, const float * xd,
+                                 float * hs, float beta, float lb,
+                                 int n_ff, int expert_rows, int n_used, int n_expert, int k,
+                                 int * rc, int8_t * fold_qs, float * fold_ds, size_t nn,
+                                 hipStream_t stream) {
+    static float * hs_ref = nullptr;
+    static size_t hs_ref_cap = 0;
+    if (nn > hs_ref_cap) {
+        if (hs_ref != nullptr) {
+            (void) hipStreamSynchronize(stream);
+            (void) hipFree(hs_ref);
+            hs_ref = nullptr;
+        }
+        if (hipMalloc(&hs_ref, nn * sizeof(float)) != hipSuccess) {
+            hs_ref = nullptr;
+            fprintf(stderr, "INKQFOLD_MOE check n=%zu hs-malloc-failed\n", nn);
+            return;
+        }
+        hs_ref_cap = nn;
+    }
+    const int nwarps = 8;
+    const int nrows = n_used * n_ff;
+    superroc_fp4_k_moe_gate_up_situ_wave<<<ls1_gemv_blocks(nrows, nwarps), nwarps * 32, 0, stream>>>(
+        qtype, gate_up, rb_k, ids, xq, xd, hs_ref, beta, lb, n_ff, expert_rows, n_used, n_expert, k, rc);
+    if (ls1_chk("qfold moe verify r1") != SUPERROC_FP4_OK) {
+        return;
+    }
+    std::vector<float> a(nn);
+    std::vector<float> b(nn);
+    std::vector<int8_t> fold_q(nn);
+    std::vector<float> fold_d(nn / 32);
+    if (hipMemcpyAsync(a.data(), hs, nn * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipMemcpyAsync(b.data(), hs_ref, nn * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipMemcpyAsync(fold_q.data(), fold_qs, nn, hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipMemcpyAsync(fold_d.data(), fold_ds, (nn / 32) * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        fprintf(stderr, "INKQFOLD_MOE check n=%zu copy-failed\n", nn);
+        return;
+    }
+    size_t hs_bad = 0;
+    for (size_t i = 0; i < nn; ++i) {
+        if (memcmp(&a[i], &b[i], sizeof(float)) != 0) ++hs_bad;
+    }
+    if (superroc_fp4_quant_q8(hs, (int) nn, SUPERROC_FP4_LS1_SLOT_MOE_H, stream) != SUPERROC_FP4_OK) {
+        fprintf(stderr, "INKQFOLD_MOE check n=%zu quant-failed\n", nn);
+        return;
+    }
+    std::vector<int8_t> ref_q(nn);
+    std::vector<float> ref_d(nn / 32);
+    if (hipMemcpyAsync(ref_q.data(), fold_qs, nn, hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipMemcpyAsync(ref_d.data(), fold_ds, (nn / 32) * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        fprintf(stderr, "INKQFOLD_MOE check n=%zu copy2-failed\n", nn);
+        return;
+    }
+    const int q_eq = memcmp(fold_q.data(), ref_q.data(), nn) == 0 ? 1 : 0;
+    const int d_eq = memcmp(fold_d.data(), ref_d.data(), (nn / 32) * sizeof(float)) == 0 ? 1 : 0;
+    static size_t calls = 0;
+    static size_t bad_calls = 0;
+    ++calls;
+    if (hs_bad != 0 || !q_eq || !d_eq) ++bad_calls;
+    fprintf(stderr, "INKQFOLD_MOE check n=%zu hs_eq=%d hs_bad=%zu qs_eq=%d ds_eq=%d calls=%zu bad_calls=%zu\n",
+            nn, hs_bad == 0 ? 1 : 0, hs_bad, q_eq, d_eq, calls, bad_calls);
+}
+
+// Experiment: R=2 with explicit scalars (no arrays, no t-loop, no unroll
+// pragma). One wave owns rows 2w and 2w+1 of one slot; each step issues row
+// a's dots then row b's before the next step. Per-row qb order and
+// ls1_row_sum order match the R=1 kernel exactly.
+__global__ void superroc_fp4_k_moe_gate_up_situ_wave_r2s(int qtype, const uint8_t * gate_up, size_t rb_k,
+                                    const int * ids,
+                                    const int8_t * xq, const float * xd,
+                                    float * hs, float beta, float lb,
+                                    int n_ff, int expert_rows, int n_used, int n_expert, int k, int * rc) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int lane = (int) threadIdx.x & 31;
+    const int sub = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) blockDim.x >> 5;
+    const int nrows = n_used * n_ff;
+    const int nwaves = (nrows + 1) / 2;
+    const int stride = (int) gridDim.x * nwarps;
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k >> 5;
+    for (int w = (int) blockIdx.x * nwarps + sub; w < nwaves; w += stride) {
+        const int ra = w * 2;
+        const int rb = ra + 1;
+        const int rra = (ra < nrows) ? ra : 0;
+        const int rrb = (rb < nrows) ? rb : 0;
+        const int sa = rra / n_ff;
+        const int ja = rra - sa * n_ff;
+        const int sb = rrb / n_ff;
+        const int jb = rrb - sb * n_ff;
+        const int ida = ids[sa];
+        const int idb = ids[sb];
+        const bool oka = (ra < nrows) && (ida >= 0 && ida < n_expert);
+        const bool okb = (rb < nrows) && (idb >= 0 && idb < n_expert);
+        if ((!oka || !okb) && lane == 0) {
+            *rc = SUPERROC_FP4_ERR_ARG;
+        }
+        const size_t gbasea = oka ? (((size_t) ida * (size_t) expert_rows + (size_t) ja) * rb_k) : 0;
+        const size_t ubasea = oka ? (((size_t) ida * (size_t) expert_rows + (size_t) n_ff + (size_t) ja) * rb_k) : 0;
+        const size_t gbaseb = okb ? (((size_t) idb * (size_t) expert_rows + (size_t) jb) * rb_k) : 0;
+        const size_t ubaseb = okb ? (((size_t) idb * (size_t) expert_rows + (size_t) n_ff + (size_t) jb) * rb_k) : 0;
+        float ega = 0.f;
+        float eua = 0.f;
+        float oga = 0.f;
+        float oua = 0.f;
+        float egb = 0.f;
+        float eub = 0.f;
+        float ogb = 0.f;
+        float oub = 0.f;
+        const int nsteps = nblk >> 5;
+        const int tail = nblk & 31;
+        int c = 0;
+        for (; c + 1 < nsteps; c += 2) {
+            ls1_verify_dot2<1>(qtype, gate_up + gbasea, gate_up + ubasea, true, xq, xd, k,
+                               nblk, tsz, lane + (c << 5), &ega, &eua);
+            ls1_verify_dot2<1>(qtype, gate_up + gbaseb, gate_up + ubaseb, true, xq, xd, k,
+                               nblk, tsz, lane + (c << 5), &egb, &eub);
+            ls1_verify_dot2<1>(qtype, gate_up + gbasea, gate_up + ubasea, true, xq, xd, k,
+                               nblk, tsz, lane + ((c + 1) << 5), &oga, &oua);
+            ls1_verify_dot2<1>(qtype, gate_up + gbaseb, gate_up + ubaseb, true, xq, xd, k,
+                               nblk, tsz, lane + ((c + 1) << 5), &ogb, &oub);
+        }
+        if (c < nsteps) {
+            ls1_verify_dot2<1>(qtype, gate_up + gbasea, gate_up + ubasea, true, xq, xd, k,
+                               nblk, tsz, lane + (c << 5), &ega, &eua);
+            ls1_verify_dot2<1>(qtype, gate_up + gbaseb, gate_up + ubaseb, true, xq, xd, k,
+                               nblk, tsz, lane + (c << 5), &egb, &eub);
+            ++c;
+        }
+        if (tail != 0 && lane < tail) {
+            if ((c & 1) == 0) {
+                ls1_verify_dot2<1>(qtype, gate_up + gbasea, gate_up + ubasea, true, xq, xd, k,
+                                   nblk, tsz, lane + (c << 5), &ega, &eua);
+                ls1_verify_dot2<1>(qtype, gate_up + gbaseb, gate_up + ubaseb, true, xq, xd, k,
+                                   nblk, tsz, lane + (c << 5), &egb, &eub);
+            } else {
+                ls1_verify_dot2<1>(qtype, gate_up + gbasea, gate_up + ubasea, true, xq, xd, k,
+                                   nblk, tsz, lane + (c << 5), &oga, &oua);
+                ls1_verify_dot2<1>(qtype, gate_up + gbaseb, gate_up + ubaseb, true, xq, xd, k,
+                                   nblk, tsz, lane + (c << 5), &ogb, &oub);
+            }
+        }
+        // Reduce on all lanes (the wavefront reduction needs every lane
+        // active), store on lane 0 — the R=1 order.
+        const float ga = ls1_row_sum(ega, oga, nblk);
+        const float ua = ls1_row_sum(eua, oua, nblk);
+        const float gb = ls1_row_sum(egb, ogb, nblk);
+        const float ub = ls1_row_sum(eub, oub, nblk);
+        if (lane == 0) {
+            if (ra < nrows) {
+                hs[(size_t) sa * (size_t) n_ff + (size_t) ja] = superroc_fp4_situ_elem(ga, ua, beta, lb);
+            }
+            if (rb < nrows) {
+                hs[(size_t) sb * (size_t) n_ff + (size_t) jb] = superroc_fp4_situ_elem(gb, ub, beta, lb);
+            }
+        }
+    }
+}
+
+// Rows per wave (default 1 = today's kernel) and wave width (default 8 =
+// today's 256 threads), read once. Anything outside {2, 4} / {4, 8, 16} falls
+// back to the default, so an unset or mistyped env is today's path exactly.
+static int ls1_situ_wave_rows_per_wave() {
+    static int v = -1;
+    if (v < 0) {
+        v = 1;
+        const char * e = ::superroc::core::GetEnv("SUPERROC_FP4_SITU_WAVE_R");
+        if (e != nullptr && e[0] != '\0') {
+            const int r = atoi(e);
+            if (r == 2 || r == 4) v = r;
+        }
+    }
+    return v;
+}
+static int ls1_situ_wave_nwarps() {
+    static int v = -1;
+    if (v < 0) {
+        v = 8;
+        const char * e = ::superroc::core::GetEnv("SUPERROC_FP4_SITU_WAVE_NW");
+        if (e != nullptr && e[0] != '\0') {
+            const int n = atoi(e);
+            if (n == 4 || n == 8 || n == 16) v = n;
+        }
+    }
+    return v;
+}
+
+static int ls1_launch_situ_gate(int qtype, const uint8_t * gate_up, size_t rb_k, const int * ids,
+                                const int8_t * xq, const float * xd, float * hs, float beta, float lb,
+                                int n_ff, int expert_rows, int n_used, int n_expert, int k, int * rc,
+                                int8_t * fold_qs, float * fold_ds, int * folded, hipStream_t stream) {
+    const int mode = ls1_moe_wave_for(qtype);
+    const bool fp4 = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 || qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
+    // Mode 3 takes this wave gate on types 100/101 and leaves Q8 on the
+    // 64-thread gate below. Mode 1 still sends Q8 through the ilp gate.
+    // Unset selects mode 3 only when qtype is 100.
+    if ((mode == 1 || mode == 3) && fp4) {
+        // Fold the MOE_H q8_1 quant into the wave gate. The fold needs one
+        // CTA to own 32 consecutive rows. MEASURED alternatives are worse in
+        // this decode: R=4 x 8 waves 39.98 tok/s and 16 waves x R=2 41.99 vs
+        // R=1 43.49 (-n 32 -d 2048), because both run 4x fewer waves. The fold
+        // kernel keeps 8-wave CTAs and gives each wave four rows one after the
+        // other (the R=1 body, not unrolled), so occupancy and per-row
+        // arithmetic match the fast kernel; grid = nrows/32. Only then is the
+        // fold launched and *folded set to 1; otherwise fall back exactly.
+        if (fold_qs != nullptr && fold_ds != nullptr) {
+            const int nrows_f = n_used * n_ff;
+            const int rows_per_cta = 32;
+            const int grid_f = ls1_gemv_blocks(nrows_f, rows_per_cta);
+            if ((nrows_f % rows_per_cta) == 0 && (n_ff % 32) == 0 &&
+                (long) grid_f * rows_per_cta == (long) nrows_f) {
+                if (folded != nullptr) *folded = 1;
+                superroc_fp4_k_moe_gate_up_situ_wave_fold<<<(unsigned) grid_f, 256, 0, stream>>>(
+                    qtype, gate_up, rb_k, ids, xq, xd, hs, beta, lb, n_ff, expert_rows, n_used, n_expert, k, rc,
+                    fold_qs, fold_ds);
+                return ls1_chk("moe gate/up wave fold");
+            }
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                fprintf(stderr, "INKQFOLD_MOE fallback nrows=%d n_ff=%d grid=%d: quant stays separate\n",
+                        nrows_f, n_ff, grid_f);
+            }
+        }
+        // R rows per wave (default 1) and nwarps (default 8). R=1 keeps
+        // today's kernel; R=2/4 use the interleaved variant (bit-identical).
+        const int vr = ls1_situ_wave_rows_per_wave();
+        const int nwarps = ls1_situ_wave_nwarps();
+        const int nrows = n_used * n_ff;
+        if (vr == 2) {
+            const int nwaves = (nrows + 1) / 2;
+            superroc_fp4_k_moe_gate_up_situ_wave_r2s<<<(unsigned) ls1_gemv_blocks(nwaves, nwarps), nwarps * 32, 0, stream>>>(
+                qtype, gate_up, rb_k, ids, xq, xd, hs, beta, lb, n_ff, expert_rows, n_used, n_expert, k, rc);
+            return ls1_chk("moe gate/up wave r2s");
+        }
+        if (vr == 4) {
+            const int nwaves = (nrows + 3) / 4;
+            superroc_fp4_k_moe_gate_up_situ_wave_r<4><<<(unsigned) ls1_gemv_blocks(nwaves, nwarps), nwarps * 32, 0, stream>>>(
+                qtype, gate_up, rb_k, ids, xq, xd, hs, beta, lb, n_ff, expert_rows, n_used, n_expert, k, rc);
+            return ls1_chk("moe gate/up wave r4");
+        }
+        superroc_fp4_k_moe_gate_up_situ_wave<<<(unsigned) ls1_gemv_blocks(nrows, nwarps), nwarps * 32, 0, stream>>>(
+            qtype, gate_up, rb_k, ids, xq, xd, hs, beta, lb, n_ff, expert_rows, n_used, n_expert, k, rc);
+        return ls1_chk("moe gate/up wave");
+    }
+    if (mode == 1 || mode == 2) {
+        superroc_fp4_k_moe_gate_up_situ_ilp<<<(unsigned) n_ff * (unsigned) n_used, 64, 0, stream>>>(
+            qtype, gate_up, rb_k, ids, xq, xd, hs, beta, lb, n_ff, expert_rows, n_expert, k, rc);
+        return ls1_chk("moe gate/up ilp");
+    }
+    superroc_fp4_k_moe_gate_up_situ<<<(unsigned) n_ff * (unsigned) n_used, 64, 0, stream>>>(
+        qtype, gate_up, rb_k, ids, xq, xd, hs, beta, lb, n_ff, expert_rows, n_expert, k, rc);
+    return ls1_chk("moe gate/up");
+}
+
+extern "C" void superroc_fp4_expert_split_arm(int on) {
+    g_moe_split.arm = on ? 1 : 0;
+    if (on) moe_split_ensure();
+}
+
+extern "C" void superroc_fp4_expert_split_flush(void) {
+    const int used = g_moe_split.used;
+    const int trunc = g_moe_split.trunc;
+    const int mode = ls1_moe_wave_override();
+    g_moe_split.used = 0;
+    g_moe_split.trunc = 0;
+    g_moe_split.arm = 0;
+    if (!moe_split_wanted() || used < 5) return;
+    const int groups = used / 5;
+    double us[4] = {0.0, 0.0, 0.0, 0.0};
+    for (int g = 0; g < groups; ++g) {
+        for (int k = 0; k < 4; ++k) {
+            float ms = 0.f;
+            hipEvent_t a = g_moe_split.pool[g * 5 + k];
+            hipEvent_t b = g_moe_split.pool[g * 5 + k + 1];
+            if (a == nullptr || b == nullptr) continue;
+            if (hipEventElapsedTime(&ms, a, b) != hipSuccess) continue;
+            us[k] += (double) ms * 1000.0;
+        }
+    }
+    fprintf(stderr,
+            "INK_EXPERT_SPLIT mode=%d quant_x n=%d us=%.1f gate n=%d us=%.1f quant_h n=%d us=%.1f down n=%d us=%.1f trunc=%d\n",
+            mode, groups, us[0], groups, us[1], groups, us[2], groups, us[3], trunc);
 }
 
 // ---------------------------------------------------------------------------
@@ -3075,6 +5324,29 @@ extern "C" int superroc_fp4_gemv_verify_m(int qtype, const void * W, const float
 extern "C" int superroc_fp4_gemv_verify_m_xq(int qtype, const void * W, const float * x, float * y,
                                          int k, int n, int m, hipStream_t stream) {
     return gemv_verify_m_impl(qtype, W, x, y, k, n, m, stream, false);
+}
+
+// rows fold: the verify_m GEMV against a caller-held Q8_1 copy. Same
+// ls1 rows kernels verify_m runs, so bit-identical to verify_m of the same
+// floats; no quantisation launch and no slot/vq state.
+extern "C" int superroc_fp4_gemv_verify_m_q(int qtype, const void * W, const int8_t * xq,
+                                            const float * xd, float * y,
+                                            int k, int n, int m, hipStream_t stream) {
+    static const int force_refuse = [] {
+        const char * e = ::superroc::core::GetEnv("SUPERROC_FP4_FORCE_REFUSE");
+        return (e != nullptr && e[0] == '1') ? 1 : 0;
+    }();
+    if (force_refuse) return SUPERROC_FP4_ERR_ARG;
+    if (W == nullptr || xq == nullptr || xd == nullptr || y == nullptr || n <= 0 || k <= 0 ||
+        (k % 32) != 0 || m < 2 || m > 8) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) return SUPERROC_FP4_ERR_ARG;
+    const size_t rb = superroc_fp4_row_bytes(qtype, k);
+    if (rb == 0) return SUPERROC_FP4_ERR_ARG;
+    const int launched = ls1_launch_rows_q8(qtype, (const uint8_t *) W, rb, xq, xd, y, k, n, m, stream);
+    if (launched != SUPERROC_FP4_OK) return launched;
+    return ls1_chk("verify gemv q");
 }
 
 // ---------------------------------------------------------------------------

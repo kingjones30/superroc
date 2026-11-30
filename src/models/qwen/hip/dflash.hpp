@@ -96,6 +96,15 @@ public:
       std::shared_ptr<const QwenGpuModel> target_model,
       std::string* error_msg = nullptr);
 
+  /// Creates a drafter whose target exists only as a GGUF. The tied token
+  /// embedding and LM head are read from the target file instead of a resident
+  /// Qwen target model; the draft topology (target layer taps, 10240-wide
+  /// Raon-1 target states) comes from the drafter's own keys.
+  [[nodiscard]] static std::shared_ptr<const QwenDFlashGpuModel>
+  CreateWithSharedTarget(std::shared_ptr<const core::GgufReader> dflash_reader,
+                         std::shared_ptr<const core::GgufReader> target_reader,
+                         std::string* error_msg = nullptr);
+
   [[nodiscard]] const speculative::QwenDFlashWeights& GetWeights()
       const noexcept {
     return weights_;
@@ -110,18 +119,26 @@ public:
   [[nodiscard]] std::size_t GetPackedWeightBytes() const noexcept {
     return packed_weight_bytes_;
   }
+  /// Resident Qwen target, present only for drafters created through Create.
+  /// A shared-target drafter (CreateWithSharedTarget) has none; callers that
+  /// need the target configuration must check HasTargetModel() first.
+  [[nodiscard]] bool HasTargetModel() const noexcept {
+    return target_model_ != nullptr;
+  }
   [[nodiscard]] const QwenGpuModel& GetTargetModel() const noexcept {
     return *target_model_;
   }
 
 private:
   QwenDFlashGpuModel(std::shared_ptr<const core::GgufReader> dflash_reader,
+                     std::shared_ptr<const core::GgufReader> target_reader,
                      std::shared_ptr<const QwenGpuModel> target_model,
                      speculative::QwenDFlashWeights weights,
                      std::vector<void*> allocations,
                      std::size_t packed_weight_bytes);
 
   std::shared_ptr<const core::GgufReader> dflash_reader_;
+  std::shared_ptr<const core::GgufReader> target_reader_;
   std::shared_ptr<const QwenGpuModel> target_model_;
   speculative::QwenDFlashWeights weights_;
   std::vector<void*> allocations_;
@@ -200,7 +217,7 @@ public:
     return model_->GetConfig().hidden_size;
   }
   [[nodiscard]] std::size_t GetTargetFeaturesSize() const noexcept {
-    return model_->GetDFlashConfig().target_layer_ids.size() * GetHiddenSize();
+    return model_->GetDFlashConfig().EncoderInputWidth(GetHiddenSize());
   }
   [[nodiscard]] std::uint32_t GetInjectedContextLength() const noexcept {
     return injected_context_len_;

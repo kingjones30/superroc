@@ -4,17 +4,22 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "src/core/model_config.hpp"
+#include "src/models/inkling2/hip/inkling2_decode.hpp"
+#include "src/models/inkling2/inkling2_state.hpp"
 #include "src/models/qwen/forward.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/state.hpp"
@@ -22,6 +27,7 @@
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 
@@ -41,6 +47,102 @@ namespace superroc::hip {
 
 class HipblasLtGemm;
 class QwenGpuExecutor;
+
+/// Page-locked host buffer for the prompt hidden captures. Grows by doubling,
+/// never shrinks, and releases its pages with its owner, so a long-lived
+/// server reuses one pinned region instead of faulting a fresh pageable
+/// vector (and paying the pageable copy's host stall) on every request. Only
+/// the growing sequence operations the capture paths use are provided.
+class PinnedHostBuffer {
+public:
+  PinnedHostBuffer() = default;
+  PinnedHostBuffer(const PinnedHostBuffer&) = delete;
+  PinnedHostBuffer& operator=(const PinnedHostBuffer&) = delete;
+  PinnedHostBuffer(PinnedHostBuffer&& other) noexcept { Swap(other); }
+  PinnedHostBuffer& operator=(PinnedHostBuffer&& other) noexcept {
+    if (this != &other) {
+      Release();
+      Swap(other);
+    }
+    return *this;
+  }
+  ~PinnedHostBuffer() { Release(); }
+
+  [[nodiscard]] float* data() noexcept { return data_; }
+  [[nodiscard]] const float* data() const noexcept { return data_; }
+  [[nodiscard]] std::size_t size() const noexcept { return size_; }
+  [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+  [[nodiscard]] float* begin() noexcept { return data_; }
+  [[nodiscard]] const float* begin() const noexcept { return data_; }
+  [[nodiscard]] float* end() noexcept {
+    return data_ == nullptr ? nullptr : data_ + size_;
+  }
+  [[nodiscard]] const float* end() const noexcept {
+    return data_ == nullptr ? nullptr : data_ + size_;
+  }
+
+  void clear() noexcept { size_ = 0; }
+  void reserve(std::size_t count) {
+    if (count > capacity_) {
+      Grow(count);
+    }
+  }
+  void resize(std::size_t count) {
+    if (count > capacity_) {
+      Grow(count);
+    }
+    size_ = count;
+  }
+
+  /// Appends `[first, last)`; the capture paths only ever insert at end().
+  template<typename InputIt>
+  void insert(float* position, InputIt first, InputIt last) {
+    (void)position;
+    for (; first != last; ++first) {
+      if (size_ == capacity_) {
+        Grow(size_ + 1);
+      }
+      data_[size_++] = *first;
+    }
+  }
+
+private:
+  void Swap(PinnedHostBuffer& other) noexcept {
+    std::swap(data_, other.data_);
+    std::swap(size_, other.size_);
+    std::swap(capacity_, other.capacity_);
+  }
+  void Release() noexcept {
+    if (data_ != nullptr) {
+      (void)hipHostFree(data_);
+    }
+    data_ = nullptr;
+    size_ = 0;
+    capacity_ = 0;
+  }
+  void Grow(std::size_t count) {
+    std::size_t capacity = capacity_ == 0 ? 1 : capacity_;
+    while (capacity < count) {
+      capacity *= 2;
+    }
+    void* fresh = nullptr;
+    if (hipHostMalloc(&fresh, capacity * sizeof(float), 0) != hipSuccess) {
+      throw std::bad_alloc();
+    }
+    if (data_ != nullptr && size_ != 0) {
+      std::memcpy(fresh, data_, size_ * sizeof(float));
+    }
+    if (data_ != nullptr) {
+      (void)hipHostFree(data_);
+    }
+    data_ = static_cast<float*>(fresh);
+    capacity_ = capacity;
+  }
+
+  float* data_{nullptr};
+  std::size_t size_{0};
+  std::size_t capacity_{0};
+};
 
 /// Most tokens one draft may carry into a verification: a verification item
 /// holds the anchor token and the drafted ones, eight in all.
@@ -85,7 +187,7 @@ struct QwenGpuMemoryUsage {
   }
 };
 
-/// LLAMA (F4): llama decodes/prefills require the fp32 KV cache. Central
+/// LLAMA: llama decodes/prefills require the fp32 KV cache. Central
 /// override applied by QwenGpuExecutor::Create, factored out so CPU tests can
 /// verify the policy without a loaded GPU model.
 inline void ApplyLlamaExecutionPolicy(QwenExecutionPolicy& policy) {
@@ -123,7 +225,7 @@ public:
   [[nodiscard]] const models::QwenModelWeights& GetWeights() const noexcept {
     return weights_;
   }
-  // LLAMA (F3): llama models carry no Qwen tokenizer; fail loudly instead
+  // LLAMA: llama models carry no Qwen tokenizer; fail loudly instead
   // of dereferencing null.
   [[nodiscard]] const tokenization::QwenTokenizer& GetTokenizer() const {
     if (tokenizer_ == nullptr) {
@@ -200,11 +302,34 @@ private:
   void* d_kv_f16_{nullptr};
   void* d_ssm_conv_{nullptr};
   void* d_ssm_deltanet_{nullptr};
+  // INKLING2 snapshot stores: the full slots' rows [0, valid) as a K block
+  // then a V block (F16 halves, matching the loop's planes); the local
+  // slots' last min(valid, window) ring rows per slot in position order as
+  // a K block then a V block (F16, restored onto the same ring rows); the
+  // per-slot conv state (F32). The chassis fields above stay null.
+  void* d_inkling_full_{nullptr};
+  void* d_inkling_ring_{nullptr};
+  void* d_inkling_conv_{nullptr};
+  bool is_inkling_{false};
+  std::uint32_t inkling_full_slots_{0};
+  std::uint32_t inkling_local_slots_{0};
+  std::uint32_t inkling_window_{0};
+  std::uint32_t inkling_ring_rows_{0};
+  std::size_t inkling_conv_floats_per_slot_{0};
   std::size_t kv_elements_per_plane_{0};
   std::size_t conv_elements_{0};
   std::size_t deltanet_elements_{0};
   std::size_t conv_elements_per_layer_{0};
   std::size_t deltanet_elements_per_layer_{0};
+  // Window-compact device snapshot. When true, d_kv_f32_ holds per layer
+  // only the kept window (swa_windows_[l] recent positions, 0 = full layer)
+  // at swa_plane_offsets_[l] bytes into each plane; swa_plane_bytes_ is one
+  // plane's size. kv_elements_per_plane_ keeps full-layout semantics for the
+  // unchanged host compact path.
+  bool compact_swa_{false};
+  std::vector<std::uint32_t> swa_windows_;
+  std::vector<std::uint64_t> swa_plane_offsets_;
+  std::size_t swa_plane_bytes_{0};
   std::uint32_t num_layers_{0};
   std::uint32_t attention_layers_{0};
   std::uint32_t full_attention_interval_{0};
@@ -360,6 +485,11 @@ public:
   // Token-major fp16 K then V, same element count as d_kv_cache. Null
   // unless policy.glimmer_fp16_kv. Ling leaves this null.
   void* d_glimmer_kv_f16{nullptr};
+  // K2 int8: token-major int8 K then V (2 halves of plane int8 elements) plus
+  // one float scale per (half, layer, pos, kv head). Null unless the
+  // SUPERROC_FLINT_KV8_DECODE switch is on (Flint only).
+  void* d_flint_kv8_values{nullptr};
+  float* d_flint_kv8_scales{nullptr};
   // Mirrors of the live recurrent buffers (see BeginRecurrentWrite); reassigned
   // whenever the live buffer changes, so snapshots and resets read and write
   // the current state without knowing about the rollback pair.
@@ -378,6 +508,11 @@ public:
   // KAT S3/S4: qwen35moe MoE scratch (allocated only when config_.is_moe).
   float* d_moe_logits{nullptr};
   float* d_lfm2_attn_partial{nullptr};
+  // Flint: load-time F16 copy of every layer's MoE router matrix,
+  // [num_layers][expert_count][hidden_size] halves (layer l at byte offset
+  // l * expert_count * hidden_size * 2). Filled once by
+  // PrepareFlintRouterF16 before any step; null unless the copy is live.
+  void* d_flint_router_f16{nullptr};
   int* d_moe_ids{nullptr};
   float* d_moe_weights{nullptr};
   float* d_moe_sig{nullptr};
@@ -394,9 +529,36 @@ public:
   // batched prefill shared expert gate/act [max_batch][moe_ffs].
   float* d_moe_shexp_gate{nullptr};
   float* d_moe_shexp_act{nullptr};
+  // INKLING2: the loop's own caches. d_inkling_kv holds the full slots'
+  // linear K planes, then their V planes, then the local slots' ring K planes
+  // and V planes (head-major, see inkling2::KvGeometry). The planes store
+  // F16 halves (see inkling2_decode.hip I5A.2); the float* type is legacy,
+  // so snapshot/checkpoint code must size and offset in halves, never in
+  // floats. d_inkling_conv holds slot_count * conv-state floats.
+  // d_inkling_scratch is one decode step's transient workspaces.
+  float* d_inkling_kv{nullptr};
+  float* d_inkling_conv{nullptr};
+  float* d_inkling_scratch{nullptr};
+  std::size_t d_inkling_scratch_elements{0};
+  // SUPERROC_INK_KV8_FULL=1: an int8 shadow of only the 8
+  // full-attention slots' K/V planes, same [head][row][head_dim] layout, K
+  // block then V block (one byte per F16 half). d_inkling_kv8_scales holds the
+  // per-(slot, kind, head, row) float scales (absmax/127), K block then V
+  // block. Both null unless the switch was on at allocation. The F16 planes
+  // stay the only source of truth; every F16 writer and reader is unchanged.
+  // inkling_kv8_rows[slot] is the host catch-up counter q_s: rows [0, q_s) of
+  // that full slot are quantized. Reset on a new request/snapshot restore
+  // (QwenGpuArena::Reset) and clamped back on a speculative rollback
+  // (QwenGpuArena::RestoreState).
+  std::int8_t* d_inkling_kv8{nullptr};
+  float* d_inkling_kv8_scales{nullptr};
+  std::array<std::uint32_t, 128> inkling_kv8_rows{};
 
   [[nodiscard]] std::uint32_t GetMaxBatch() const noexcept {
     return max_batch_;
+  }
+  [[nodiscard]] const core::ModelConfig& Config() const noexcept {
+    return config_;
   }
   [[nodiscard]] std::uint32_t GetMaxContext() const noexcept {
     return max_context_;
@@ -405,6 +567,25 @@ public:
     // Qwen27B reaches 2^32 elements per plane at context 262144.
     return static_cast<std::size_t>(config_.FullAttentionLayerCount()) *
            config_.num_key_value_heads * max_context_ * config_.head_dim;
+  }
+  /// INKLING2: the loop's cache geometry, the local slots' ring width, the
+  /// per-slot conv state and the transient scratch of one decode step.
+  [[nodiscard]] const models::inkling2::KvGeometry& GetInkling2KvGeometry()
+      const noexcept {
+    return inkling_kv_;
+  }
+  [[nodiscard]] std::uint32_t GetInkling2Window() const noexcept {
+    return inkling_window_;
+  }
+  [[nodiscard]] float* GetInkling2ConvState(std::uint32_t slot) const noexcept {
+    return d_inkling_conv != nullptr
+               ? d_inkling_conv + static_cast<std::size_t>(slot) *
+                                      models::inkling2::ConvStateFloats(config_)
+               : nullptr;
+  }
+  [[nodiscard]] models::inkling2::Scratch GetInkling2Scratch() const noexcept {
+    return models::inkling2::ScratchAt(config_, max_context_,
+                                       d_inkling_scratch);
   }
   [[nodiscard]] QwenRecurrentStateStorage GetRecurrentStateStorage()
       const noexcept {
@@ -417,7 +598,10 @@ public:
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       std::uint32_t valid_context) const;
 
-  /// Null sources read the live recurrent state.
+  /// Null sources read the live recurrent state. For inkling2 the sources are
+  /// the armed prompt-checkpoint buffers (ring, then conv); null reads the
+  /// live ring and conv state. Ring rows and conv state are only exact at the
+  /// frontier, so a boundary capture must pass its checkpoint buffers.
   [[nodiscard]] std::unique_ptr<QwenGpuSnapshot> SaveSnapshot(
       std::uint32_t valid_context, const void* conv_source = nullptr,
       const void* recurrent_source = nullptr);
@@ -455,6 +639,8 @@ private:
   std::uint32_t max_context_;
   std::uint32_t max_batch_;
   QwenExecutionPolicy policy_;
+  models::inkling2::KvGeometry inkling_kv_{};
+  std::uint32_t inkling_window_{0};
   std::vector<std::uint32_t> target_layer_ids_;
   // Buffer 0 comes from the constructor; buffer 1 is allocated by the first
   // SaveState. `live_recurrent_` holds the current state, `saved_recurrent_`
@@ -531,7 +717,7 @@ public:
     return weights_.config;
   }
 
-  // LLAMA (F3): llama executors carry no Qwen tokenizer; fail loudly
+  // LLAMA: llama executors carry no Qwen tokenizer; fail loudly
   // instead of dereferencing null.
   [[nodiscard]] const tokenization::QwenTokenizer& GetTokenizer() const {
     if (tokenizer_ == nullptr) {
@@ -577,6 +763,11 @@ public:
   [[nodiscard]] std::vector<tokenization::TokenId> ForwardVerificationChunk(
       std::span<const tokenization::TokenId> candidate_tokens,
       std::uint32_t start_pos, bool capture_logits = false);
+  /// Rows the target verifies in one chunk: 64 for inkling2 (its verify
+  /// rows path takes up to 64), 8 for everything else (today's paths).
+  [[nodiscard]] std::uint32_t MaxVerificationRows() const noexcept {
+    return GetConfig().inkling2 ? 64U : 8U;
+  }
   /// Shares exact projections across independent speculative chunks. Each
   /// sequence retains its own causal attention, recurrence and replay state.
   [[nodiscard]] static std::vector<std::vector<tokenization::TokenId>>
@@ -595,6 +786,44 @@ public:
 
   /// Copies the logits produced by the most recent forward pass to host memory.
   [[nodiscard]] std::span<const float> CopyLastLogits();
+  // INKLING2: the SUPERROC_INK_DUMP sums of the last prompt (three per slot:
+  // attention output, FFN output, layer output; then result_norm and
+  // result_output). Empty unless dumping is enabled.
+  [[nodiscard]] std::vector<float> CopyInkling2Dump() const;
+  // INKLING2: the unpadded logits of the last forward pass, for the greedy
+  // gate's per-step top-5 comparison against the reference pack.
+  [[nodiscard]] std::vector<float> CopyInkling2Logits() const;
+  // One prompt chunk (n <= 2048) through Inkling2PromptPass with
+  // want_all_logits; returns n x vocab host logits. Test/support path for
+  // the prompt-pass PPL; leaves the cache as the prompt pass leaves it.
+  [[nodiscard]] std::vector<float> ForwardInkling2PromptAllLogits(
+      std::span<const tokenization::TokenId> prompt_tokens,
+      std::uint32_t start_pos = 0);
+  // Per-slot hidden trace of one prompt: the prompt-pass last
+  // row per slot, or the token-by-token decode final token per slot.
+  // Returns slots*hidden host floats. Test/support path; leaves the cache
+  // as the traced pass leaves it.
+  [[nodiscard]] std::vector<float> CaptureInkling2SlotTracePrompt(
+      std::span<const tokenization::TokenId> prompt_tokens,
+      std::uint32_t start_pos = 0);
+  [[nodiscard]] std::vector<float> CaptureInkling2SlotTraceDecode(
+      std::span<const tokenization::TokenId> prompt_tokens);
+  // Per-op dump of one walk slot (see inkling2_decode.hpp for
+  // the stage layout): prompt-pass last row vs token-by-token decode final
+  // token. Returns stages*stage_dim host floats; stage_dim_out receives the
+  // stage pitch. Test/support path; leaves the cache as the pass leaves it.
+  [[nodiscard]] std::vector<float> CaptureInkling2OpDumpPrompt(
+      std::span<const tokenization::TokenId> prompt_tokens,
+      std::uint32_t start_pos, std::uint32_t slot,
+      std::uint32_t* stage_dim_out);
+  [[nodiscard]] std::vector<float> CaptureInkling2OpDumpDecode(
+      std::span<const tokenization::TokenId> prompt_tokens, std::uint32_t slot,
+      std::uint32_t* stage_dim_out);
+  // hipEvent time per op group of one Inkling2PromptPass.
+  // Test/support path; leaves the cache as the pass leaves it.
+  [[nodiscard]] Inkling2PromptProfile ProfileInkling2PromptPass(
+      std::span<const tokenization::TokenId> prompt_tokens,
+      std::uint32_t start_pos = 0);
 
   /// Final-norm logits for one row still resident from the last
   /// muse-glimmer prefill chunk. Does not change the KV cache.
@@ -628,13 +857,20 @@ public:
 
   /// Enables host capture of every final-layer prompt hidden state. Disabled
   /// by default so ordinary prefill does not incur device-to-host copies.
+  /// `first_row` lets a caller that only consumes a tail of the prompt (the
+  /// drafter prime) skip the leading rows' device-to-host copies; the rows
+  /// that are copied keep their absolute offsets.
   void SetPromptHiddenCapture(
-      bool enabled, std::span<const std::uint32_t> target_layer_ids = {});
+      bool enabled, std::span<const std::uint32_t> target_layer_ids = {},
+      std::uint32_t first_row = 0);
 
   /// Returns the flattened [prompt_tokens, hidden_size] capture from the most
   /// recent ForwardPromptBatch call.
   [[nodiscard]] std::span<const float> GetPromptHiddenStates() const noexcept {
-    return h_prompt_hidden_;
+    return h_prompt_hidden_.empty()
+               ? std::span<const float>{}
+               : std::span<const float>(h_prompt_hidden_.data(),
+                                        h_prompt_hidden_.size());
   }
 
   /// Copies the final-layer hidden state from the most recent forward pass.
@@ -670,6 +906,29 @@ public:
   void ConfigureVision(
       std::shared_ptr<const models::qwen::vision::Prompt> prompt,
       std::shared_ptr<models::qwen::vision::Encoder> encoder);
+  /// Device row of `hidden` floats for the next Inkling 2 step. Null is the
+  /// token lookup. The step that consumes it clears the pointer.
+  void SetInklingStepRow(const float* device_row) noexcept {
+    inkling_step_row_ = device_row;
+  }
+  /// Device rows `[count][hidden]` (F32) for the next Inkling prefill.
+  /// `positions` are absolute prompt positions, ascending, one per row. That
+  /// prefill consumes the pair and clears it. A position outside the call's
+  /// `[start_pos, start_pos + n)` throws. Empty `positions` clears a previous
+  /// set. Do not combine with SetInklingStepRow on the same call.
+  void SetInklingPromptRows(const float* device_rows,
+                            std::vector<std::uint32_t> positions) {
+    if (positions.empty() || device_rows == nullptr) {
+      inkling_prompt_rows_ = nullptr;
+      inkling_prompt_positions_.clear();
+      if (!positions.empty()) {
+        throw std::runtime_error("inkling2 prompt rows need a device pointer");
+      }
+      return;
+    }
+    inkling_prompt_rows_ = device_rows;
+    inkling_prompt_positions_ = std::move(positions);
+  }
   [[nodiscard]] models::qwen::vision::DeviceInput& VisionInput() noexcept {
     return vision_input_;
   }
@@ -739,6 +998,11 @@ private:
   [[nodiscard]] tokenization::TokenId ForwardFlintPromptChunk(
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t start_pos, bool compute_logits);
+  // INKLING2: single-token loop over ExecuteInkling2DecodeStep, one forward
+  // per token; each of the 48 slots keeps its own KV and conv state.
+  [[nodiscard]] tokenization::TokenId ForwardInkling2PromptChunk(
+      std::span<const tokenization::TokenId> prompt_tokens,
+      std::uint32_t start_pos, bool compute_logits);
   [[nodiscard]] tokenization::TokenId ForwardLlamaPromptChunk(
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t start_pos, bool compute_logits);
@@ -770,6 +1034,14 @@ private:
   [[nodiscard]] std::vector<tokenization::TokenId> ForwardFlintVerificationRows(
       std::span<const tokenization::TokenId> tokens, std::uint32_t start_pos,
       bool capture_logits);
+  // Rows 2..64 through Inkling2PromptPass (want_all_logits into
+  // the verification logits, per-row conv histories into d_inkling_row_conv_);
+  // CommitVerificationChunk restores the accepted prefix's conv state from
+  // the per-row snapshots. Predictions are the per-row argmaxes, the same
+  // rule ForwardDecodeEquivalentVerificationChunk applies.
+  [[nodiscard]] std::vector<tokenization::TokenId>
+  ForwardInkling2VerificationRows(std::span<const tokenization::TokenId> tokens,
+                                  std::uint32_t start_pos, bool capture_logits);
 
   std::shared_ptr<const QwenGpuModel> model_;
   const models::QwenModelWeights& weights_;
@@ -777,10 +1049,22 @@ private:
   const QwenExecutionPolicy policy_;
   QwenGpuArena arena_;
   const detail::HipGraphCaptureKey graph_key_;
-  detail::HipGraphDecodeExecutor graph_executor_;
+  // Four decode-graph executors (full-layer splits 16/32/64/128,
+  // index = log2(splits) - 4). Non-AUTO paths use [0] exactly as the old
+  // single executor; Flint+split-K+AUTO with SUPERROC_FLINT_GRAPH_AUTO=1
+  // uses one per split class.
+  std::array<detail::HipGraphDecodeExecutor, 4> graph_executors_;
   models::qwen::vision::DeviceInput vision_input_;
+  // Inkling 2: one optional image row for the next decode step. Null keeps
+  // the token lookup. Cleared when that step starts.
+  const float* inkling_step_row_{nullptr};
+  // Inkling 2: optional image rows for the next prefill. Device pointer is
+  // [count][hidden] F32; positions are absolute and ascending. Cleared when
+  // that prefill starts.
+  const float* inkling_prompt_rows_{nullptr};
+  std::vector<std::uint32_t> inkling_prompt_positions_;
   std::vector<float> h_logits_;
-  std::vector<float> h_prompt_hidden_;
+  PinnedHostBuffer h_prompt_hidden_;
   std::uint32_t prompt_checkpoint_position_{0};
   tokenization::TokenId prompt_checkpoint_frontier_{0};
   std::vector<float> h_prompt_checkpoint_logits_;
@@ -789,6 +1073,14 @@ private:
   };
   std::unique_ptr<void, HipFreeDeleter> d_prompt_checkpoint_conv_;
   std::unique_ptr<void, HipFreeDeleter> d_prompt_checkpoint_recurrent_;
+  // INKLING2 prompt checkpoint (armed position): the local slots' full rings
+  // (K block then V block) and the per-slot conv state. Captured mid-pass by
+  // ForwardInkling2PromptChunk when the walk reaches the armed position;
+  // consumed by SavePromptCheckpoint. Full-slot rows are positional and are
+  // read straight from the live cache.
+  std::unique_ptr<void, HipFreeDeleter> d_prompt_checkpoint_inkling_ring_;
+  std::unique_ptr<void, HipFreeDeleter> d_prompt_checkpoint_inkling_conv_;
+  bool prompt_checkpoint_inkling_captured_{false};
   std::vector<float> h_verification_hidden_;
   std::vector<float> h_verification_logits_;
   std::vector<float> h_last_hidden_;
@@ -798,6 +1090,20 @@ private:
   // its rows; lfm2_rows_verified_ says the snapshots are current.
   float* d_lfm2_row_conv_{nullptr};
   bool lfm2_rows_verified_{false};
+  // One saved conv state per verification row
+  // (LoopSlotCount * ConvStateFloats floats each, 64 rows), so
+  // CommitVerificationChunk can accept a prefix without re-running its rows;
+  // inkling_rows_verified_ says the snapshots are current.
+  // d_inkling_verify_logits_ is the compact prompt-pass output
+  // (64 x unpadded-vocab floats); the verification logits keep the padded
+  // vocab_size stride the verifier indexes, so rows are expanded there.
+  float* d_inkling_row_conv_{nullptr};
+  float* d_inkling_verify_logits_{nullptr};
+  bool inkling_rows_verified_{false};
+  // SaveState's copy of the loop conv state; RestoreState puts
+  // it back because the verify rows advance the live state in place.
+  std::unique_ptr<void, HipFreeDeleter> d_inkling_saved_conv_;
+  std::size_t inkling_saved_conv_floats_{0};
   std::size_t verification_logits_capacity_{0};
   std::size_t last_verification_rows_{0};
   std::size_t last_hidden_offset_{0};
@@ -805,6 +1111,9 @@ private:
   GpuSamplingWorkspace sampling_workspace_;
   std::optional<tokenization::TokenId> next_token_;
   bool capture_prompt_hidden_{false};
+  // First prompt row a capture request wants on the host; the drafter prime
+  // only reads its window tail. Leading rows are left uncopied.
+  std::uint32_t prompt_hidden_first_row_{0};
   bool replaying_ssm_state_{false};
 };
 

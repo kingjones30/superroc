@@ -1,4 +1,5 @@
-// ling3_wmma.hip — W8A8 int8-WMMA GEMM for the ROCmFP4 prefill.
+// ling3_wmma.hip — W8A8 int8-WMMA GEMM for the ROCmFP4 and the ggml
+// Q4_0 / Q8_0 / Q5_0 / Q6_K prefills.
 // See ling3_wmma.hpp for the design and the contracts.
 //
 // Structure follows superroc's WKQuantA8BlockedWmmaGEMMKernel
@@ -9,14 +10,24 @@
 //     silently no-op WMMA on gfx1151 under ROCm 7.2 (CK #3724).
 //   * PerHalfScale = true, HasOffset = false: ROCmFP4's dual e[0]/e[1]
 //     16-element scales are exactly the kernel's per-half-scale machinery;
-//     for the FAST type the second half reuses e[0].
-//   * weights decoded FP4 -> int8 in registers by the fork's Codebook10 perm
+//     for the FAST type the second half reuses e[0]. The ggml types share it:
+//     every one of them stores one scale per 16-element sub-block.
+//   * weights decoded -> int8 in registers by a per-type loader with
+//     fp4_sub16's contract (16 codes + one float scale per 16-element
+//     sub-block), selected by k_wmma_grp's weight-type template parameter:
+//     the fork's Codebook10 perm for ROCmFP4
 //     (rocmfp4_get_low_int_from_codebook_16, rocmfp4_hip_codebook.cuh; the
-//     perm's selector order was verified exhaustively on this box); nothing
-//     is repacked at load — the GGUF stays packed for the decode path.
-//   * activations pre-quantised to the 576-byte tiled Q8_1 layout by
-//     ling3_wmma_quant (superroc's QuantizeActivationToQ8_1Kernel, no sidecar:
-//     ROCmFP4 has no offset term).
+//     perm's selector order was verified exhaustively on this box), and the
+//     plain ggml block layouts for Q4_0 / Q8_0 / Q5_0 / Q6_K / Q4_1
+//     (Ling-3.2-air:
+//     routed experts, KDA q/k/v, f_a/g_a, attn_output, shared/dense down, MLA
+//     q, LM head). Nothing is repacked at load — the GGUF stays packed for
+//     the decode path.
+//   * activations pre-quantised to the 704-byte tiled Q8_1 layout by
+//     ling3_wmma_quant (superroc's QuantizeActivationToQ8_1Kernel plus the
+//     Q8_1 sum sidecar: 16 token scales, then 32 per-16 sums. Q4_1's
+//     additive minimum is the one type that reads the sums; the shared
+//     stride keeps one tile layout for every type).
 //   * out-of-range rows / k-blocks are clamped and their scale zeroed by a
 //     multiply (superroc opt-c179): bit-identical to zero-filling the operands,
 //     and every load stays inside a real block of a real row.
@@ -26,8 +37,10 @@
 //     sub_lane) — the same ownership superroc's scratch dance implements — so
 //     no LDS round trip and no wave barrier are needed.
 //
-// Instantiations:
-//   * grouped MoE: <64, 16, 2, 4, 1, 64> — 64 weight rows x 16 slots x k.
+// Instantiations (tile <BM, BN, BK, WM, WN, WaveSize>, weight type Wt*):
+//   * grouped MoE: <64, 16, 2|4|8, 4, 1, 64> — 64 weight rows x 16 slots x k
+//     (Q4_0: <128, 16, 2|4|8, 4, 1, 64>, the 128-row tile for both expert
+//     shapes; see GrpTile<WtQ4_0>).
 //     Real routing (512 experts, 8 used) gives ~13 slots per used expert, so
 //     a 16-wide token tile is the "2x the mean bucket" rule; the launch grid
 //     is exactly the tiles the per-group counts imply (RW3 step 1's MoE-aware
@@ -48,8 +61,16 @@ namespace ls3w {
 using int32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
 
 constexpr int kActTileTokens = 16;
-constexpr int kActTileBytes = 576;
+// One activation tile: 16 tokens x 32 int8 codes (512 B), 16 fp32 token
+// scales (64 B), then the Q8_1 sum sidecar: 32 fp32, [token * 2 + half] =
+// dx * sum16(qx) of that 16-element half (128 B). Q4_1's additive minimum
+// needs the sidecar (its K-loop term is m(row, sub) * s16(token, sub)); the
+// other types never read it, but the stride is shared.
+constexpr int kActTileBytes = LING3_WMMA_ACT_TILE_BYTES;
 constexpr int kActScaleOffset = 512;
+constexpr int kActSumOffset = 576;
+static_assert(kActTileBytes == kActSumOffset + 32 * 4,
+              "tile = codes + scales + the 32 per-16 sums");
 
 // ---------------------------------------------------------------------------
 // FP4 -> int8 decode of one 16-element sub-block (the fork's Codebook10).
@@ -96,14 +117,274 @@ __device__ __forceinline__ void fp4_sub16(int fast, const uint8_t * __restrict__
     scale = ling3_ue4m3_half(blk[16 + ((half != 0 && !fast) ? 1 : 0)]);
 }
 
+// ---------------------------------------------------------------------------
+// One aligned 16-bit load for the ggml block headers. Every ggml block these
+// loaders decode has an even byte size (Q4_0 18, Q4_1 20, Q5_0 22, Q8_0 34,
+// Q6_K 210) and ling3_row_bytes is a whole number of blocks, so with rows
+// starting at row_bytes multiples a block's fp16 scale (offset 0; 208 for
+// Q6_K) and Q4_1's m (offset 2) are 2-byte aligned. ling3_ld16 reads its two
+// bytes through volatile pointers, so neither can be merged or widened; that
+// measured as the whole Q4_0-vs-FP4 gap (132 vs 171 GB/s at the same
+// bytes, 3862 vs 2984 us/call). The ggml loaders below use this instead; the
+// FP4 block (17 B) keeps its byte loads.
+// ---------------------------------------------------------------------------
+static_assert(18 % 2 == 0 && 20 % 2 == 0 && 22 % 2 == 0 && 34 % 2 == 0 &&
+                  210 % 2 == 0,
+              "ggml block sizes are even: their fp16 headers are 2-byte aligned");
+__device__ __forceinline__ uint16_t ld16_even(const uint8_t * __restrict__ p) {
+    uint16_t h;
+    __builtin_memcpy(&h, p, 2);
+    return h;
+}
+
+// ---------------------------------------------------------------------------
+// ggml Q4_0 / Q8_0 / Q5_0 / Q6_K -> int8 decode of one 16-element sub-block,
+// with fp4_sub16's contract: `sub16` indexes 16-element sub-blocks of the ROW
+// (sub16 >> 1 is the 32-element block for Q4_0/Q8_0/Q5_0, sub16 >> 4 the
+// 256-element block for Q6_K); the 16 codes land in q's bytes in element
+// order (signed int8) and the ONE scale they share in dw. Layouts and values
+// are ggml-quants.c dequantize_row_{q4_0,q8_0,q5_0,q6_K}, i.e. the same
+// decoded values ling3_elem produces for these types.
+// ---------------------------------------------------------------------------
+// block_q4_0: fp16 d | qs[16] (18 B). Element i < 16 is the low nibble of
+// qs[i], element 16 + i the high nibble; int8 = nibble - 8; scale d.
+__device__ __forceinline__ void q4_0_sub16(const uint8_t * __restrict__ row,
+                                           int sub16, int32x4_t & q, float & dw) {
+    const uint8_t * blk = row + (size_t) (sub16 >> 1) * 18u;
+    const int half = sub16 & 1;
+
+    uint32_t packed[4];
+    __builtin_memcpy(packed, blk + 2, 16);
+
+    // The same two-level byte table as fp4_sub16, holding nibble - 8:
+    // nibble & 7 selects the entry, nibble & 8 the table half.
+    constexpr uint32_t values0 = 0xfbfaf9f8u;   // -8, -7, -6, -5
+    constexpr uint32_t values1 = 0xfffefdfcu;   // -4, -3, -2, -1
+    constexpr uint32_t values2 = 0x03020100u;   //  0,  1,  2,  3
+    constexpr uint32_t values3 = 0x07060504u;   //  4,  5,  6,  7
+
+    uint32_t w[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t nib = half ? (packed[i] >> 4) : packed[i];
+        const uint32_t v_low = __builtin_amdgcn_perm(values1, values0,
+                                                     nib & 0x07070707u);
+        const uint32_t v_high = __builtin_amdgcn_perm(values3, values2,
+                                                      nib & 0x07070707u);
+        const uint32_t mask = 0x03020100u | ((nib & 0x08080808u) >> 1);
+        w[i] = __builtin_amdgcn_perm(v_high, v_low, mask);
+    }
+    __builtin_memcpy(&q, w, 16);
+    dw = ling3_fp16_to_fp32(ld16_even(blk));
+}
+
+// block_q8_0: fp16 d | qs[32] int8 (34 B). The codes are the bytes themselves.
+__device__ __forceinline__ void q8_0_sub16(const uint8_t * __restrict__ row,
+                                           int sub16, int32x4_t & q, float & dw) {
+    const uint8_t * blk = row + (size_t) (sub16 >> 1) * 34u;
+    __builtin_memcpy(&q, blk + 2 + (sub16 & 1) * 16, 16);
+    dw = ling3_fp16_to_fp32(ld16_even(blk));
+}
+
+// block_q5_0: fp16 d | qh[4] | qs[16] (22 B). Element i takes nibble i of qs
+// (low for i < 16, high for i >= 16) and its 5th bit from qh bit i; int8 =
+// (nibble | bit << 4) - 16, i.e. the 5-bit value with bit 4 as its sign bit.
+// Byte-wise: the fifth bits sit at every 4th position of one 16-bit word,
+// which no per-byte perm or multiply spreads in fewer ops than this.
+__device__ __forceinline__ void q5_0_sub16(const uint8_t * __restrict__ row,
+                                           int sub16, int32x4_t & q, float & dw) {
+    const uint8_t * blk = row + (size_t) (sub16 >> 1) * 22u;
+    const int half = sub16 & 1;
+
+    uint8_t qs[16];
+    __builtin_memcpy(qs, blk + 6, 16);
+    // the 16 fifth-bits of this sub-block, bit j <-> element j
+    const uint32_t qh = ling3_ld16(blk + 2 + half * 2);
+
+    uint32_t w[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t v = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int e = i * 4 + j;
+            const int nib = half ? (qs[e] >> 4) : (qs[e] & 0xf);
+            const int bit = (int) ((qh >> e) & 1u);
+            v |= ((uint32_t) ((nib | (bit << 4)) - 16) & 0xffu) << (8 * j);
+        }
+        w[i] = v;
+    }
+    __builtin_memcpy(&q, w, 16);
+    dw = ling3_fp16_to_fp32(ld16_even(blk));
+}
+
+// block_q6_K: ql[128] | qh[64] | int8 scales[16] | fp16 d (210 B), 256
+// elements in two 128-element halves. Within a half, element 32*p + l
+// (p = piece 0..3, l = 0..31) is (low nibble of ql[l + 32*(p&1)] for p < 2,
+// high nibble for p >= 2) | (qh[l] >> 2p & 3) << 4, minus 32, with scale
+// d * scales[8*half + 2p + l/16]. So the 16-element sub-block sb of a block
+// (0..15) is (half = sb >> 3, p = (sb >> 1) & 3, l/16 = sb & 1).
+__device__ __forceinline__ void q6_k_sub16(const uint8_t * __restrict__ row,
+                                           int sub16, int32x4_t & q, float & dw) {
+    const uint8_t * blk = row + (size_t) (sub16 >> 4) * 210u;
+    const int sb = sub16 & 15;
+    const int half = sb >> 3;
+    const int piece = (sb >> 1) & 3;
+    const int is = sb & 1;
+
+    uint8_t lo[16];
+    uint8_t hi[16];
+    __builtin_memcpy(lo, blk + half * 64 + is * 16 + ((piece & 1) ? 32 : 0), 16);
+    __builtin_memcpy(hi, blk + 128 + half * 32 + is * 16, 16);
+
+    uint32_t w[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t v = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int e = i * 4 + j;
+            const int nib = (piece >= 2) ? (lo[e] >> 4) : (lo[e] & 0xf);
+            const int hbits = (hi[e] >> (piece * 2)) & 3;
+            v |= ((uint32_t) ((nib | (hbits << 4)) - 32) & 0xffu) << (8 * j);
+        }
+        w[i] = v;
+    }
+    __builtin_memcpy(&q, w, 16);
+    dw = ling3_fp16_to_fp32(ld16_even(blk + 208)) *
+         (float) (int8_t) blk[192 + half * 8 + piece * 2 + is];
+}
+
+// block_q4_1: fp16 d | fp16 m | qs[16] (20 B). Element i < 16 is the low
+// nibble of qs[i], element 16 + i the high nibble; value = nibble * d + m
+// (ggml dequantize_row_q4_1, the same decoded value ling3_q4_1_value gives).
+// The loader yields the UNSIGNED nibble 0..15 as the int8 code and d as dw;
+// the additive m is a second per-16 value the tag hands out separately
+// (q4_1_m16) because the K loop applies it as m * sum(activation), not as a
+// per-code product.
+__device__ __forceinline__ void q4_1_sub16(const uint8_t * __restrict__ row,
+                                           int sub16, int32x4_t & q, float & dw) {
+    const uint8_t * blk = row + (size_t) (sub16 >> 1) * 20u;
+    const int half = sub16 & 1;
+
+    uint32_t packed[4];
+    __builtin_memcpy(packed, blk + 4, 16);
+
+    // q4_0_sub16's two-level table with the bias removed: the low table holds
+    // 0..7 and the high table 8..15, so the same bit-3 select yields the
+    // plain nibble.
+    constexpr uint32_t values0 = 0x03020100u;   //  0,  1,  2,  3
+    constexpr uint32_t values1 = 0x07060504u;   //  4,  5,  6,  7
+    constexpr uint32_t values2 = 0x0b0a0908u;   //  8,  9, 10, 11
+    constexpr uint32_t values3 = 0x0f0e0d0cu;   // 12, 13, 14, 15
+
+    uint32_t w[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t nib = half ? (packed[i] >> 4) : packed[i];
+        const uint32_t v_low = __builtin_amdgcn_perm(values1, values0,
+                                                     nib & 0x07070707u);
+        const uint32_t v_high = __builtin_amdgcn_perm(values3, values2,
+                                                      nib & 0x07070707u);
+        const uint32_t mask = 0x03020100u | ((nib & 0x08080808u) >> 1);
+        w[i] = __builtin_amdgcn_perm(v_high, v_low, mask);
+    }
+    __builtin_memcpy(&q, w, 16);
+    dw = ling3_fp16_to_fp32(ld16_even(blk));
+}
+
+// Q4_1's additive per-16 minimum (block offset 2), the value the K loop
+// multiplies by the activation's per-16 sum.
+__device__ __forceinline__ void q4_1_m16(const uint8_t * __restrict__ row,
+                                         int sub16, float & m) {
+    const uint8_t * blk = row + (size_t) (sub16 >> 1) * 20u;
+    m = ling3_fp16_to_fp32(ld16_even(blk + 2));
+}
+
+// ---------------------------------------------------------------------------
+// Weight types of k_wmma_grp (its last template parameter): each binds the
+// row loader the fetch stage calls. `fast` is ROCmFP4's dual/FAST switch and
+// stays a run-time kernel argument, so the FP4 instantiation is unchanged
+// (both ROCmFP4 types share it); every other loader ignores it.
+// ---------------------------------------------------------------------------
+struct WtFp4 {
+    static constexpr bool kHasOffset = false;
+    __device__ __forceinline__ static void sub16(const uint8_t * __restrict__ row,
+                                                 int sub16, int32x4_t & q,
+                                                 float & dw, int fast) {
+        fp4_sub16(fast, row, sub16, q, dw);
+    }
+};
+struct WtQ4_0 {
+    static constexpr bool kHasOffset = false;
+    __device__ __forceinline__ static void sub16(const uint8_t * __restrict__ row,
+                                                 int sub16, int32x4_t & q,
+                                                 float & dw, int) {
+        q4_0_sub16(row, sub16, q, dw);
+    }
+};
+struct WtQ8_0 {
+    static constexpr bool kHasOffset = false;
+    __device__ __forceinline__ static void sub16(const uint8_t * __restrict__ row,
+                                                 int sub16, int32x4_t & q,
+                                                 float & dw, int) {
+        q8_0_sub16(row, sub16, q, dw);
+    }
+};
+struct WtQ5_0 {
+    static constexpr bool kHasOffset = false;
+    __device__ __forceinline__ static void sub16(const uint8_t * __restrict__ row,
+                                                 int sub16, int32x4_t & q,
+                                                 float & dw, int) {
+        q5_0_sub16(row, sub16, q, dw);
+    }
+};
+struct WtQ6_K {
+    static constexpr bool kHasOffset = false;
+    __device__ __forceinline__ static void sub16(const uint8_t * __restrict__ row,
+                                                 int sub16, int32x4_t & q,
+                                                 float & dw, int) {
+        q6_k_sub16(row, sub16, q, dw);
+    }
+};
+struct WtQ4_1 {
+    static constexpr bool kHasOffset = true;
+    __device__ __forceinline__ static void sub16(const uint8_t * __restrict__ row,
+                                                 int sub16, int32x4_t & q,
+                                                 float & dw, int) {
+        q4_1_sub16(row, sub16, q, dw);
+    }
+    __device__ __forceinline__ static void m16(const uint8_t * __restrict__ row,
+                                               int sub16, float & m) {
+        q4_1_m16(row, sub16, m);
+    }
+};
+
+// Grouped-launch row tile per weight type. Q4_0 takes the 128-row tile; every
+// other type keeps BM 64. BK stays the LING3_MOE_V2 choice for every type:
+// BK changes the -ffast-math accumulator reassociation (see MoeV2), so the
+// tile must not force it if the production arithmetic is to stay identical.
+// BN stays 16 (the grouping's token tile is unchanged), so only grid.x's row
+// tiling differs.
+constexpr int kQ4_0GroupedBM = 128;
+template <typename Wt>
+struct GrpTile {
+    static constexpr int BM = 64;
+};
+template <>
+struct GrpTile<WtQ4_0> {
+    static constexpr int BM = kQ4_0GroupedBM;
+};
+
 __device__ __forceinline__ int32x4_t wmma_w64(int32x4_t a, int32x4_t b, int32x4_t c) {
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64(true, a, true, b, c, true);
 }
 
 // ---------------------------------------------------------------------------
 // activation quantiser: one warp per (row, 32-block), superroc's
-// QuantizeActivationToQ8_1Kernel (max-abs/127, roundf) into the 576-byte
-// tile layout, at the (possibly group-remapped) destination tile.
+// QuantizeActivationToQ8_1Kernel (max-abs/127, roundf) into the 704-byte
+// tile layout (codes | token scales | the 32 per-16 sums), at the (possibly
+// group-remapped) destination tile.
 // ---------------------------------------------------------------------------
 __global__ __launch_bounds__(256) void k_q8_quant(
         const float * __restrict__ x, const int * __restrict__ x_rows,
@@ -134,12 +415,28 @@ __global__ __launch_bounds__(256) void k_q8_quant(
     const int8_t q = (int8_t) roundf(val * id);
 
     // tile[(k-half * 256) + (token * 16) + element-within-16], scale at
-    // tile+512 + token*4 — superroc's StoreQ8ActLane without the sum sidecar.
+    // tile+512 + token*4 — superroc's StoreQ8ActLane.
     int8_t * tile =
         q8 + ((size_t) ((dp >> 4) * num_blocks + blk) * (size_t) kActTileBytes);
     tile[((lane >> 4) * 256) + ((dp & 15) * 16) + (lane & 15)] = q;
     if (lane == 0) {
         reinterpret_cast<float *>(tile + kActScaleOffset)[dp & 15] = d;
+    }
+    // Q8_1 "s" sidecar: this 16-element half's sum of int8 codes, times the
+    // 32-block scale. Lanes 0..15 hold elements 0..15 and lanes 16..31 hold
+    // 16..31, so the 16 lanes of a half reduce among themselves (shfl width
+    // 16 -- a width-32 reduce would mix the halves). Lane (lane & 15) == 0
+    // of each half stores it at [token * 2 + half] -- the s16 that Q4_1's
+    // K loop multiplies by the weight block's m.
+    int qsum = (int) q;
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        qsum += __shfl_xor(qsum, off, 16);
+    }
+    if ((lane & 15) == 0) {
+        reinterpret_cast<float *>(tile + kActSumOffset)[(dp & 15) * 2 +
+                                                        (lane >> 4)] =
+            d * (float) qsum;
     }
 }
 // NOTE (measured, see the unit gate): this file compiles with -ffast-math,
@@ -153,7 +450,7 @@ __global__ __launch_bounds__(256) void k_q8_quant(
 // ---------------------------------------------------------------------------
 // the GEMM kernel
 // ---------------------------------------------------------------------------
-template <int BM, int BN, int BK, int WM, int WN, int WaveSize>
+template <int BM, int BN, int BK, int WM, int WN, int WaveSize, typename Wt>
 __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
         int fast, const uint8_t * __restrict__ W, size_t row_bytes,
         size_t expert_stride, const int * __restrict__ grp_expert,
@@ -165,6 +462,11 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
     static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
     constexpr int kThreads = WM * WN * WaveSize;
     constexpr int kAcc = 256 / WaveSize;
+    // Q4_1 (Wt::kHasOffset): the tag also loads a per-16 additive minimum m
+    // that the K loop applies as m * s16. The shared arrays only grow for
+    // that instantiation, so every other type keeps its LDS footprint (and
+    // every resource number) exactly.
+    constexpr bool kOffW = Wt::kHasOffset;
     constexpr int kRowTiles = BM / 16;
     constexpr int kTokTiles = BN / 16;
     constexpr int kWaveRowTiles = kRowTiles / WM;
@@ -241,9 +543,9 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
     }
 
     __shared__ int32x4_t s_a[BK][kRowTiles][32];
-    __shared__ float s_dw[BK][2][kRowTiles][16];
+    __shared__ float s_dw[BK][2][kRowTiles][16 + (kOffW ? 16 : 0)];
     __shared__ int32x4_t s_b[BK][kTokTiles][32];
-    __shared__ float s_dx[BK][kTokTiles][16];
+    __shared__ float s_dx[BK][kTokTiles][16 + (kOffW ? 32 : 0)];
 
     // ---- persistent weight-row pointers (clamped, opt-c179) ----
     const uint8_t * w_row[kPrefetch];
@@ -279,6 +581,11 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
     float r_dw1[kPrefetch];
     int32x4_t r_b[kStageTiles][BK];
     float r_dx[kStageTiles][BK];
+    // Q4_1 only (never touched by the other tags): the additive per-16 m of
+    // both k halves, and the two s16 values of each staged activation k-block.
+    [[maybe_unused]] float r_dm0[kOffW ? kPrefetch : 1];
+    [[maybe_unused]] float r_dm1[kOffW ? kPrefetch : 1];
+    [[maybe_unused]] float r_s16[kOffW ? kStageTiles : 1][BK][2];
 
     const auto fetch_stage = [&](int kb0) {
 #pragma unroll
@@ -288,10 +595,17 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
             const int kb = kb0 + (idx_c % BK);
             const int kb_c = (kb < num_kb) ? kb : (num_kb - 1);
             const float live = (kb < num_kb) ? row_live[p] : 0.0f;
-            fp4_sub16(fast, w_row[p], kb_c * 2, r_q0[p], r_dw0[p]);
-            fp4_sub16(fast, w_row[p], kb_c * 2 + 1, r_q1[p], r_dw1[p]);
+            Wt::sub16(w_row[p], kb_c * 2, r_q0[p], r_dw0[p], fast);
+            Wt::sub16(w_row[p], kb_c * 2 + 1, r_q1[p], r_dw1[p], fast);
             r_dw0[p] *= live;
             r_dw1[p] *= live;
+            if constexpr (kOffW) {
+                // same clamp + zero-out discipline as the block scales
+                Wt::m16(w_row[p], kb_c * 2, r_dm0[p]);
+                Wt::m16(w_row[p], kb_c * 2 + 1, r_dm1[p]);
+                r_dm0[p] *= live;
+                r_dm1[p] *= live;
+            }
         }
 #pragma unroll
         for (int t = 0; t < kStageTiles; ++t) {
@@ -305,11 +619,19 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
                 const int8_t * tile =
                     b_base[t] + (size_t) kb_c * (size_t) kActTileBytes;
                 // 16 bytes per lane: lanes 0..15 read the k-half-0 tokens,
-                // 16..31 the k-half-1 tokens (the 576-byte tile layout).
+                // 16..31 the k-half-1 tokens (the tile's code area).
                 r_b[t][i] = reinterpret_cast<const int32x4_t *>(tile)[stage_lane];
-                r_dx[t][i] = ((kb < num_kb) ? 1.0f : 0.0f) *
+                const float live_k = (kb < num_kb) ? 1.0f : 0.0f;
+                r_dx[t][i] = live_k *
                              reinterpret_cast<const float *>(
                                  tile + kActScaleOffset)[lane_id & 15];
+                if constexpr (kOffW) {
+                    // the tile's Q8_1 sums, [token * 2 + half]
+                    const float * sums =
+                        reinterpret_cast<const float *>(tile + kActSumOffset);
+                    r_s16[t][i][0] = live_k * sums[(lane_id & 15) * 2 + 0];
+                    r_s16[t][i][1] = live_k * sums[(lane_id & 15) * 2 + 1];
+                }
             }
         }
     };
@@ -333,6 +655,13 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
             s_a[kk][rs][16 + rl] = r_q1[p];
             s_dw[kk][0][rs][slot] = r_dw0[p];
             s_dw[kk][1][rs][slot] = r_dw1[p];
+            if constexpr (kOffW) {
+                // m rides the same D-fragment slot as the block scale: the
+                // K loop reads row (4*l + half_id) of the tile at index
+                // slot = (rl % 4) * 4 + rl / 4.
+                s_dw[kk][0][rs][16 + slot] = r_dm0[p];
+                s_dw[kk][1][rs][16 + slot] = r_dm1[p];
+            }
         }
 #pragma unroll
         for (int t = 0; t < kStageTiles; ++t) {
@@ -344,6 +673,10 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
                 s_b[i][b_tile[t]][stage_lane] = r_b[t][i];
                 if (stage_lane < 16) {
                     s_dx[i][b_tile[t]][stage_lane] = r_dx[t][i];
+                    if constexpr (kOffW) {
+                        s_dx[i][b_tile[t]][16 + stage_lane] = r_s16[t][i][0];
+                        s_dx[i][b_tile[t]][32 + stage_lane] = r_s16[t][i][1];
+                    }
                 }
             }
         }
@@ -392,6 +725,20 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
                         //   db * (e0 * sumi0 + e1 * sumi1)
                         acc[i][j][l] += (dw0[i][l] * dx) * (float) c0[l] +
                                         (dw1[i][l] * dx) * (float) c1[l];
+                    }
+                    if constexpr (kOffW) {
+                        // Q4_1 only: value = q * d + m, so the 16-element
+                        // half contributes sum(q) * m * d = m * s16 with s16
+                        // the tile's per-half sum. Same per-32-block +=.
+                        const int rsl = (wave_row * kWaveRowTiles) + i;
+                        const float s0 = s_dx[kb][ts][16 + sub_lane];
+                        const float s1 = s_dx[kb][ts][32 + sub_lane];
+#pragma unroll
+                        for (int l = 0; l < kAcc; ++l) {
+                            const int o = half_id * kAcc + l;
+                            acc[i][j][l] += s_dw[kb][0][rsl][16 + o] * s0 +
+                                            s_dw[kb][1][rsl][16 + o] * s1;
+                        }
                     }
                 }
             }
@@ -476,6 +823,112 @@ __global__ void k_codebook_check(int * bad) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// on-device check of the ggml loaders against ling3_term_block, the scalar
+// decode the GEMV and float GEMM paths use: every thread builds one random
+// block per type from its seed (finite, non-zero fp16 d; Q6_K with any int8
+// scales, 0 included) and compares, for every 16-element sub-block, the 16
+// codes and the scale (dw * code against the decoded value). Returns the
+// number of mismatches; 0 = every loader is exactly the scalar decode.
+// ---------------------------------------------------------------------------
+__global__ void k_loader_check(int * bad, int * shown) {
+    const int nthreads = (int) (blockDim.x * gridDim.x);
+    const int tid = (int) threadIdx.x + (int) blockIdx.x * (int) blockDim.x;
+    for (int s = tid; s < 4096; s += nthreads) {
+        uint32_t rng = 0x9e3779b9u * (uint32_t) (s + 1) + 12345u;
+        const int types[5] = {LING3_Q4_0, LING3_Q8_0, LING3_Q5_0, LING3_Q6_K,
+                              LING3_Q4_1};
+        for (int t = 0; t < 5; ++t) {
+            const int qtype = types[t];
+            const int bsz = ling3_blck_size(qtype);
+            const int tsz = ling3_type_size(qtype);
+            uint8_t blk[224];
+            for (int i = 0; i < tsz; ++i) {
+                rng = rng * 1664525u + 1013904223u;
+                blk[i] = (uint8_t) (rng >> 24);
+            }
+            const int doff = (qtype == LING3_Q6_K) ? 208 : 0;
+            rng = rng * 1664525u + 1013904223u;
+            const uint16_t dh = (uint16_t) (0x3000u | ((rng >> 20) & 0x0fffu));
+            blk[doff] = (uint8_t) dh;
+            blk[doff + 1] = (uint8_t) (dh >> 8);
+            if (qtype == LING3_Q4_1) {
+                // m (bytes 2..3) is a loader output the check compares
+                // exactly, so it must be a finite fp16 of either sign -- the
+                // raw random bytes could be NaN, and NaN != NaN would count a
+                // correct decode as a mismatch.
+                rng = rng * 1664525u + 1013904223u;
+                const uint16_t mh = (uint16_t) (0x3000u |
+                                                ((rng >> 20) & 0x0fffu) |
+                                                (rng & 0x8000u));
+                blk[2] = (uint8_t) mh;
+                blk[3] = (uint8_t) (mh >> 8);
+            }
+            for (int sb = 0; sb < bsz / 16; ++sb) {
+                int32x4_t q{};
+                float dw = 0.f;
+                switch (qtype) {
+                    case LING3_Q4_0:
+                        q4_0_sub16(blk, sb, q, dw);
+                        break;
+                    case LING3_Q8_0:
+                        q8_0_sub16(blk, sb, q, dw);
+                        break;
+                    case LING3_Q5_0:
+                        q5_0_sub16(blk, sb, q, dw);
+                        break;
+                    case LING3_Q4_1:
+                        q4_1_sub16(blk, sb, q, dw);
+                        break;
+                    default:
+                        q6_k_sub16(blk, sb, q, dw);
+                        break;
+                }
+                int8_t codes[16];
+                __builtin_memcpy(codes, &q, 16);
+                if (qtype == LING3_Q4_1) {
+                    // Q4_1's decode is d * nibble + m, so the loader is exact
+                    // iff the three loaded fields are: codes = the unsigned
+                    // nibbles, dw = d, m16 = m (ling3_q4_1_value's inputs).
+                    float m = 0.f;
+                    q4_1_m16(blk, sb, m);
+                    const float d = ling3_fp16_to_fp32(ling3_ld16(blk));
+                    const float ms = ling3_fp16_to_fp32(ling3_ld16(blk + 2));
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t byte = blk[4 + j];
+                        const int nib = (sb & 1) ? (int) (byte >> 4)
+                                                 : (int) (byte & 0x0f);
+                        if (codes[j] != (int8_t) nib || dw != d || m != ms) {
+                            atomicAdd(&bad[t], 1);
+                            if (atomicAdd(shown, 1) < 16) {
+                                printf("loader Q4_1 sb=%d j=%d code got=%d want=%d "
+                                       "dw=%.6g d=%.6g m=%.6g ms=%.6g\n",
+                                       sb, j, (int) codes[j], nib, dw, d, m, ms);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for (int j = 0; j < 16; ++j) {
+                    const struct ling3_term tm =
+                        ling3_term_block(qtype, blk, sb * 16 + j);
+                    const float scale = (tm.c1 == 1) ? tm.f : tm.f * (float) tm.c1;
+                    if (codes[j] != (int8_t) tm.c0 || dw != scale ||
+                        dw * (float) codes[j] != ling3_term_f32(tm)) {
+                        atomicAdd(&bad[t], 1);
+                        if (atomicAdd(shown, 1) < 16) {
+                            printf("loader type=%d sb=%d j=%d code got=%d want=%d "
+                                   "dw=%.6g scale=%.6g term=%.6g\n",
+                                   qtype, sb, j, (int) codes[j], tm.c0, dw, scale,
+                                   ling3_term_f32(tm));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace ls3w
 
 // ---------------------------------------------------------------------------
@@ -490,14 +943,55 @@ static int ls3w_chk(const char * what) {
     return LING3_OK;
 }
 
+// LING3_ERR_TYPE is the "not handled" code: the caller keeps its float GEMM.
+// The WMMA path decodes ROCmFP4 (both types), Q4_0, Q8_0, Q5_0, Q6_K and
+// Q4_1; Q6_K only when k is a whole number of its 256-element blocks (the
+// kernel's k-block unit is 32 elements, the loader maps 8 of them onto one
+// block), and Q4_1 by its d * q + m decode with the tile's sum sidecar.
 static int ls3w_args(int qtype, int k, int n, int m) {
-    if (qtype != LING3_Q4_0_ROCMFP4 && qtype != LING3_Q4_0_ROCMFP4_FAST) {
-        return LING3_ERR_TYPE;
+    switch (qtype) {
+        case LING3_Q4_0_ROCMFP4:
+        case LING3_Q4_0_ROCMFP4_FAST:
+        case LING3_Q4_0:
+        case LING3_Q8_0:
+        case LING3_Q5_0:
+        case LING3_Q4_1:
+            break;
+        case LING3_Q6_K:
+            if ((k % 256) != 0) {
+                return LING3_ERR_TYPE;
+            }
+            break;
+        default:
+            return LING3_ERR_TYPE;
     }
     if (k <= 0 || (k % 32) != 0 || n <= 0 || m <= 0) {
         return LING3_ERR_ARG;
     }
     return LING3_OK;
+}
+
+// Weight type -> instantiation: runs f.operator()<Wt>() with the type's tag.
+// Every other type is "not handled" (LING3_ERR_TYPE).
+template <typename F>
+static int ls3w_with_wt(int qtype, const F & f) {
+    switch (qtype) {
+        case LING3_Q4_0_ROCMFP4:
+        case LING3_Q4_0_ROCMFP4_FAST:
+            return f.template operator()<ls3w::WtFp4>();
+        case LING3_Q4_0:
+            return f.template operator()<ls3w::WtQ4_0>();
+        case LING3_Q8_0:
+            return f.template operator()<ls3w::WtQ8_0>();
+        case LING3_Q5_0:
+            return f.template operator()<ls3w::WtQ5_0>();
+        case LING3_Q6_K:
+            return f.template operator()<ls3w::WtQ6_K>();
+        case LING3_Q4_1:
+            return f.template operator()<ls3w::WtQ4_1>();
+        default:
+            return LING3_ERR_TYPE;
+    }
 }
 
 extern "C" int ling3_wmma_quant(const float * x, const int * x_rows, const int * dest,
@@ -532,7 +1026,8 @@ extern "C" int ling3_wmma_quant(const float * x, const int * x_rows, const int *
 // gate (wmma_test --dump) shows all cases PASS at err/rms ~1e-6 vs the
 // exact fork-semantics oracle, and the numerics gates decide.
 static int MoeV2(void) {
-    // 0 = BK=2 (int27), 1 = BK=8, 4 = BK=4.
+    // 0 = BK=2 (int27), 1 = BK=8, 4 = BK=4, for every grouped weight type
+    // (Q4_0 keeps this BK and takes BM 128 from GrpTile<WtQ4_0>).
     static const int v = [] {
         const char * e = std::getenv("LING3_MOE_V2");
         if (e == nullptr || e[0] == 0 || e[0] == 48) return 0;
@@ -541,6 +1036,69 @@ static int MoeV2(void) {
     }();
     return v;
 }
+
+// the grouped tile <BM, 16, BK, 4, 1, 64> for one weight type (BM = 64 for
+// every type but Q4_0, whose 128-row tile is GrpTile<WtQ4_0>)
+template <int BM, int BK, typename Wt>
+static void ls3w_launch_grp(int fast, const uint8_t * W, size_t rb,
+                            size_t expert_stride, const int * grp_expert,
+                            const int * grp_off, const int * grp_cnt,
+                            const int * grp_zp, int n_groups, const int8_t * q8_x,
+                            float * y, const float * y_scale, int k, int n,
+                            const dim3 & grid) {
+    ls3w::k_wmma_grp<BM, 16, BK, 4, 1, 64, Wt><<<grid, 256>>>(
+        fast, W, rb, expert_stride, grp_expert, grp_off, grp_cnt, grp_zp,
+        n_groups, /*m=*/0, q8_x, y, y_scale, k, n);
+}
+
+// The two launch bodies ls3w_with_wt instantiates per weight type (file
+// scope: a member template cannot be declared inside an extern "C" function).
+struct Ls3wGrpLaunch {
+    int fast, v2;
+    const uint8_t * w;
+    size_t rb, expert_stride;
+    const int * grp_expert, * grp_off, * grp_cnt, * grp_zp;
+    int n_groups;
+    const int8_t * x;
+    float * y;
+    const float * y_scale;
+    int k, n;
+    dim3 grid;
+    template <typename Wt> int operator()() const {
+        constexpr int BM = ls3w::GrpTile<Wt>::BM;
+        if (v2 == 4) {
+            ls3w_launch_grp<BM, 4, Wt>(fast, w, rb, expert_stride, grp_expert,
+                                       grp_off, grp_cnt, grp_zp, n_groups, x, y,
+                                       y_scale, k, n, grid);
+        } else if (v2 == 1) {
+            ls3w_launch_grp<BM, 8, Wt>(fast, w, rb, expert_stride, grp_expert,
+                                       grp_off, grp_cnt, grp_zp, n_groups, x, y,
+                                       y_scale, k, n, grid);
+        } else {
+            ls3w_launch_grp<BM, 2, Wt>(fast, w, rb, expert_stride, grp_expert,
+                                       grp_off, grp_cnt, grp_zp, n_groups, x, y,
+                                       y_scale, k, n, grid);
+        }
+        return ::superroc::hip_check::LaunchFailed() ? LING3_ERR_HIP : LING3_OK;
+    }
+};
+
+struct Ls3wDenseLaunch {
+    int fast;
+    const uint8_t * w;
+    size_t rb;
+    const int8_t * x;
+    float * y;
+    int k, n, m;
+    dim3 grid;
+    template <typename Wt> int operator()() const {
+        ls3w::k_wmma_grp<128, 64, 2, 4, 1, 64, Wt><<<grid, 256>>>(
+            fast, w, rb, /*expert_stride=*/0, /*grp_expert=*/nullptr,
+            /*grp_off=*/nullptr, /*grp_cnt=*/nullptr, /*grp_zp=*/nullptr,
+            /*n_groups=*/0, m, x, y, /*y_scale=*/nullptr, k, n);
+        return ::superroc::hip_check::LaunchFailed() ? LING3_ERR_HIP : LING3_OK;
+    }
+};
 
 extern "C" int ling3_wmma_gemm_grp(int qtype, const void * W, size_t expert_stride,
                                    const int * grp_expert, const int * grp_off,
@@ -562,27 +1120,19 @@ extern "C" int ling3_wmma_gemm_grp(int qtype, const void * W, size_t expert_stri
         return LING3_ERR_TYPE;
     }
     // transpose grid so consecutive blocks share one expert y-slice.
-    // BM = 64: grid.x covers n rows; grid.y is exactly the per-group tiles.
-    const int row_tiles = (n + 63) / 64;
+    // grid.x covers n rows: Q4_0's tile is BM 128 (GrpTile<WtQ4_0>), the
+    // other types' BM 64; grid.y is exactly the per-group BN-16 tiles.
+    const int row_bm = (qtype == LING3_Q4_0) ? ls3w::kQ4_0GroupedBM : 64;
+    const int row_tiles = (n + row_bm - 1) / row_bm;
     const dim3 grid((unsigned) row_tiles, (unsigned) total_tiles);
-    if (MoeV2() == 4) {
-        ls3w::k_wmma_grp<64, 16, 4, 4, 1, 64><<<grid, 256>>>(
-            qtype == LING3_Q4_0_ROCMFP4_FAST ? 1 : 0, (const uint8_t *) W, rb,
-            expert_stride, grp_expert, grp_off, grp_cnt, grp_zp, n_groups,
-            /*m=*/0, (const int8_t *) q8_x, y, y_scale, k, n);
-        if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
-    } else if (MoeV2() == 1) {
-        ls3w::k_wmma_grp<64, 16, 8, 4, 1, 64><<<grid, 256>>>(
-            qtype == LING3_Q4_0_ROCMFP4_FAST ? 1 : 0, (const uint8_t *) W, rb,
-            expert_stride, grp_expert, grp_off, grp_cnt, grp_zp, n_groups,
-            /*m=*/0, (const int8_t *) q8_x, y, y_scale, k, n);
-        if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
-    } else {
-        ls3w::k_wmma_grp<64, 16, 2, 4, 1, 64><<<grid, 256>>>(
-            qtype == LING3_Q4_0_ROCMFP4_FAST ? 1 : 0, (const uint8_t *) W, rb,
-            expert_stride, grp_expert, grp_off, grp_cnt, grp_zp, n_groups,
-            /*m=*/0, (const int8_t *) q8_x, y, y_scale, k, n);
-        if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    rc = ls3w_with_wt(qtype, Ls3wGrpLaunch{qtype == LING3_Q4_0_ROCMFP4_FAST ? 1 : 0,
+                                           MoeV2(), (const uint8_t *) W, rb,
+                                           expert_stride, grp_expert, grp_off,
+                                           grp_cnt, grp_zp, n_groups,
+                                           (const int8_t *) q8_x, y, y_scale, k, n,
+                                           grid});
+    if (rc != LING3_OK) {
+        return rc;
     }
     return ls3w_chk("gemm_grp");
 }
@@ -604,14 +1154,253 @@ extern "C" int ling3_wmma_gemm_dense(int qtype, const void * W, const void * q8_
     const int row_tiles = (n + 127) / 128; // BM = 128
     // transpose dim3 so the inner-loop grid dim carries the row tile.
     const dim3 grid((unsigned) row_tiles, (unsigned) tok_tiles);
-    ls3w::k_wmma_grp<128, 64, 2, 4, 1, 64><<<grid, 256>>>(
-        qtype == LING3_Q4_0_ROCMFP4_FAST ? 1 : 0, (const uint8_t *) W, rb,
-        /*expert_stride=*/0, /*grp_expert=*/nullptr, /*grp_off=*/nullptr,
-        /*grp_cnt=*/nullptr, /*grp_zp=*/nullptr, /*n_groups=*/0, m,
-        (const int8_t *) q8_x, y, /*y_scale=*/nullptr, k, n);
-    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    rc = ls3w_with_wt(qtype, Ls3wDenseLaunch{qtype == LING3_Q4_0_ROCMFP4_FAST ? 1 : 0,
+                                             (const uint8_t *) W, rb,
+                                             (const int8_t *) q8_x, y, k, n, m,
+                                             grid});
+    if (rc != LING3_OK) {
+        return rc;
+    }
     return ls3w_chk("gemm_dense");
 }
+
+#ifdef LING3_WMMA_TILE_SWEEP
+// ---------------------------------------------------------------------------
+// tile sweep, for the microbench only (tools/ling3_moe_wmma_bench.cpp compiles
+// this file with -DLING3_WMMA_TILE_SWEEP; the library never does, so none of
+// this reaches a shipped binary): the grouped tile with an explicit
+// <BM, BN, BK>. BN 16 is the production tile (WN = 1, WM = 4); BN 32 / 64 take
+// WN = 2 / 4 and WM = 2 / 1, the other wave splits the template allows
+// (WM * WN == 4, BN % (16 * WN) == 0, BM % (16 * WM) == 0). Same grouping
+// contract as ling3_wmma_gemm_grp, with one reading the kernel's grouped
+// mapping (act_tile0 = zp[g] + z * kTokTiles, t_local = z * BN) already has:
+// for BN > 16 grp_zp is the prefix of BN-token tiles and the activation
+// layout pads every group to whole BN tiles (16-token tile zp[g] + z * BN/16 +
+// t for BN-tile z, sub-tile t). The bench builds both; at BN 16 they are the
+// dumped arrays verbatim.
+// ---------------------------------------------------------------------------
+// Bench-only weight code: Q4_0 with its fp16 d read as ONE 16-bit load
+// (__builtin_memcpy) where q4_0_sub16 reads it as ling3_ld16's two byte loads.
+// Same bytes, same code path otherwise; the experiment that attributes the
+// Q4_0-vs-FP4 time gap to the scale load's instruction count (fp4_sub16 reads
+// its one scale byte with a single load per sub-block, q4_0_sub16 issues two).
+constexpr int LS3W_BENCH_Q4_0_L16 = 1002;
+
+namespace ls3w {
+
+__device__ __forceinline__ void q4_0_sub16_l16(const uint8_t * __restrict__ row,
+                                               int sub16, int32x4_t & q,
+                                               float & dw) {
+    const uint8_t * blk = row + (size_t) (sub16 >> 1) * 18u;
+    const int half = sub16 & 1;
+
+    uint32_t packed[4];
+    __builtin_memcpy(packed, blk + 2, 16);
+
+    constexpr uint32_t values0 = 0xfbfaf9f8u;
+    constexpr uint32_t values1 = 0xfffefdfcu;
+    constexpr uint32_t values2 = 0x03020100u;
+    constexpr uint32_t values3 = 0x07060504u;
+
+    uint32_t w[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t nib = half ? (packed[i] >> 4) : packed[i];
+        const uint32_t v_low = __builtin_amdgcn_perm(values1, values0,
+                                                     nib & 0x07070707u);
+        const uint32_t v_high = __builtin_amdgcn_perm(values3, values2,
+                                                      nib & 0x07070707u);
+        const uint32_t mask = 0x03020100u | ((nib & 0x08080808u) >> 1);
+        w[i] = __builtin_amdgcn_perm(v_high, v_low, mask);
+    }
+    __builtin_memcpy(&q, w, 16);
+    uint16_t h;
+    __builtin_memcpy(&h, blk, 2);
+    dw = ling3_fp16_to_fp32(h);
+}
+
+struct WtQ4_0L16 {
+    static constexpr bool kHasOffset = false;
+    __device__ __forceinline__ static void sub16(const uint8_t * __restrict__ row,
+                                                 int sub16, int32x4_t & q,
+                                                 float & dw, int) {
+        q4_0_sub16_l16(row, sub16, q, dw);
+    }
+};
+
+}  // namespace ls3w
+
+namespace {
+
+template <int BM, int BN, int BK, typename Wt>
+static int ls3w_tile_launch(const Ls3wGrpLaunch & a, int total_tiles) {
+    constexpr int WN = BN / 16;
+    constexpr int WM = 4 / WN;
+    static_assert(WM * WN == 4 && BM % (16 * WM) == 0 && BN % (16 * WN) == 0,
+                  "sweep tile: WM * WN == 4 and the 16-row/column granularity");
+    const int row_tiles = (a.n + BM - 1) / BM;
+    const dim3 grid((unsigned) row_tiles, (unsigned) total_tiles);
+    ls3w::k_wmma_grp<BM, BN, BK, WM, WN, 64, Wt><<<grid, 256>>>(
+        a.fast, a.w, a.rb, a.expert_stride, a.grp_expert, a.grp_off, a.grp_cnt,
+        a.grp_zp, a.n_groups, /*m=*/0, a.x, a.y, a.y_scale, a.k, a.n);
+    return ::superroc::hip_check::LaunchFailed() ? LING3_ERR_HIP : LING3_OK;
+}
+
+template <int BM, int BN, typename Wt>
+static int ls3w_tile_bk(int bk, const Ls3wGrpLaunch & a, int total_tiles) {
+    if (bk == 2) return ls3w_tile_launch<BM, BN, 2, Wt>(a, total_tiles);
+    if (bk == 4) return ls3w_tile_launch<BM, BN, 4, Wt>(a, total_tiles);
+    if (bk == 8) return ls3w_tile_launch<BM, BN, 8, Wt>(a, total_tiles);
+    return LING3_ERR_ARG;
+}
+
+template <int BM, typename Wt>
+static int ls3w_tile_bn(int bn, int bk, const Ls3wGrpLaunch & a,
+                        int total_tiles) {
+    // BN 16 is WN 1 / WM 4, which needs BM % 64 == 0: not instantiated for
+    // BM 32 (a plain refusal, so the template's static_assert never fires).
+    if constexpr (BM % 64 == 0) {
+        if (bn == 16) return ls3w_tile_bk<BM, 16, Wt>(bk, a, total_tiles);
+    }
+    if (bn == 32) return ls3w_tile_bk<BM, 32, Wt>(bk, a, total_tiles);
+    if (bn == 64) return ls3w_tile_bk<BM, 64, Wt>(bk, a, total_tiles);
+    return LING3_ERR_ARG;
+}
+
+// Runtime-occupancy numbers of one instantiation, the way the HIP runtime
+// sees it: blocks per CU at the kernel's 256 threads (occupancy API), LDS
+// and spill bytes per block, VGPRs, the launch bounds' max threads.
+template <int BM, int BN, int BK, typename Wt>
+static int ls3w_tile_probe(int * out) {
+    constexpr int WN = BN / 16;
+    constexpr int WM = 4 / WN;
+    auto kfn = ls3w::k_wmma_grp<BM, BN, BK, WM, WN, 64, Wt>;
+    int blocks = 0;
+    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kfn, 256, 0) !=
+        hipSuccess) {
+        return LING3_ERR_HIP;
+    }
+    hipFuncAttributes fa{};
+    if (hipFuncGetAttributes(&fa, reinterpret_cast<const void *>(kfn)) != hipSuccess) {
+        return LING3_ERR_HIP;
+    }
+    out[0] = blocks;
+    out[1] = static_cast<int>(fa.sharedSizeBytes);
+    out[2] = static_cast<int>(fa.numRegs);
+    out[3] = static_cast<int>(fa.localSizeBytes);
+    out[4] = static_cast<int>(fa.maxThreadsPerBlock);
+    return LING3_OK;
+}
+
+template <int BM, int BN, typename Wt>
+static int ls3w_tile_probe_bk(int bk, int * out) {
+    if (bk == 2) return ls3w_tile_probe<BM, BN, 2, Wt>(out);
+    if (bk == 4) return ls3w_tile_probe<BM, BN, 4, Wt>(out);
+    if (bk == 8) return ls3w_tile_probe<BM, BN, 8, Wt>(out);
+    return LING3_ERR_ARG;
+}
+
+template <int BM, typename Wt>
+static int ls3w_tile_probe_bn(int bn, int bk, int * out) {
+    if constexpr (BM % 64 == 0) {
+        if (bn == 16) return ls3w_tile_probe_bk<BM, 16, Wt>(bk, out);
+    }
+    if (bn == 32) return ls3w_tile_probe_bk<BM, 32, Wt>(bk, out);
+    if (bn == 64) return ls3w_tile_probe_bk<BM, 64, Wt>(bk, out);
+    return LING3_ERR_ARG;
+}
+
+struct Ls3wTileLaunch {
+    int bm, bn, bk;
+    Ls3wGrpLaunch a;
+    int total_tiles;
+    template <typename Wt> int operator()() const {
+        if (bm == 32) return ls3w_tile_bn<32, Wt>(bn, bk, a, total_tiles);
+        if (bm == 64) return ls3w_tile_bn<64, Wt>(bn, bk, a, total_tiles);
+        if (bm == 128) return ls3w_tile_bn<128, Wt>(bn, bk, a, total_tiles);
+        return LING3_ERR_ARG;
+    }
+};
+
+struct Ls3wTileProbe {
+    int bm, bn, bk;
+    int * out;
+    template <typename Wt> int operator()() const {
+        if (bm == 32) return ls3w_tile_probe_bn<32, Wt>(bn, bk, out);
+        if (bm == 64) return ls3w_tile_probe_bn<64, Wt>(bn, bk, out);
+        if (bm == 128) return ls3w_tile_probe_bn<128, Wt>(bn, bk, out);
+        return LING3_ERR_ARG;
+    }
+};
+
+// The sweep decodes Q4_0 (the type under study) and FP4 (the reference);
+// instantiating the other tags at every tile would add 100+ kernels for
+// nothing, and the largest tile does not even fit them (<128, 64, 8, WtQ4_1>
+// spills past the 64 KB local-memory limit).
+template <typename F>
+static int ls3w_sweep_with_wt(int qtype, const F & f) {
+    switch (qtype) {
+        case LING3_Q4_0:
+            return f.template operator()<ls3w::WtQ4_0>();
+        case LS3W_BENCH_Q4_0_L16:
+            return f.template operator()<ls3w::WtQ4_0L16>();
+        case LING3_Q4_0_ROCMFP4:
+            return f.template operator()<ls3w::WtFp4>();
+        default:
+            return LING3_ERR_TYPE;
+    }
+}
+
+}  // namespace
+
+// The sweep launch: bm in {32, 64, 128}, bn in {16, 32, 64} (16 only with
+// bm 64 / 128), bk in {2, 4, 8}; every other value is LING3_ERR_ARG.
+// total_tiles is the block count of the grid's y dim (= grp_zp[n_groups],
+// the prefix in BN-token tiles).
+extern "C" int ling3_wmma_gemm_grp_tile(int bm, int bn, int bk, int qtype,
+                                        const void * W, size_t expert_stride,
+                                        const int * grp_expert,
+                                        const int * grp_off,
+                                        const int * grp_cnt,
+                                        const int * grp_zp, int n_groups,
+                                        int total_tiles, const void * q8_x,
+                                        float * y, const float * y_scale,
+                                        int k, int n) {
+    // the bench code has Q4_0's layout and k rule
+    const int vtype = (qtype == LS3W_BENCH_Q4_0_L16) ? LING3_Q4_0 : qtype;
+    int rc = ls3w_args(vtype, k, n, /*m=*/1);
+    if (rc != LING3_OK) {
+        return rc;
+    }
+    if (W == nullptr || grp_expert == nullptr || grp_off == nullptr ||
+        grp_cnt == nullptr || grp_zp == nullptr || q8_x == nullptr ||
+        y == nullptr || n_groups <= 0 || total_tiles <= 0) {
+        return LING3_ERR_ARG;
+    }
+    const size_t rb = ling3_row_bytes(vtype, k);
+    if (rb == 0) {
+        return LING3_ERR_TYPE;
+    }
+    rc = ls3w_sweep_with_wt(qtype, Ls3wTileLaunch{
+        bm, bn, bk,
+        Ls3wGrpLaunch{qtype == LING3_Q4_0_ROCMFP4_FAST ? 1 : 0, /*v2=*/0,
+                      (const uint8_t *) W, rb, expert_stride, grp_expert,
+                      grp_off, grp_cnt, grp_zp, n_groups, (const int8_t *) q8_x,
+                      y, y_scale, k, n, dim3()},
+        total_tiles});
+    if (rc != LING3_OK) {
+        return rc;
+    }
+    return ls3w_chk("gemm_grp_tile");
+}
+
+// out[0] blocks/CU, out[1] LDS bytes per block, out[2] VGPRs, out[3] spill
+// (local) bytes per thread, out[4] max threads per block (launch bounds).
+extern "C" int ling3_wmma_grp_probe(int bm, int bn, int bk, int qtype,
+                                    int * out) {
+    return ls3w_sweep_with_wt(qtype, Ls3wTileProbe{bm, bn, bk, out});
+}
+#endif  // LING3_WMMA_TILE_SWEEP
 
 extern "C" int ling3_wmma_codebook_check(void) {
     static const int kZero = 0;
@@ -634,6 +1423,36 @@ extern "C" int ling3_wmma_codebook_check(void) {
         return LING3_ERR_HIP;
     }
     return bad == 0 ? LING3_OK : LING3_ERR_TYPE;
+}
+
+// Number of loader mismatches against ling3_term_block (0 = exact), -1 on a
+// HIP error. The launch and the copy back follow ling3_wmma_codebook_check.
+extern "C" int ling3_wmma_loader_check(void) {
+    static const int kZero[6] = {0, 0, 0, 0, 0, 0};  // bad[5] per type, shown[1]
+    int * d_bad = nullptr;
+    if (hipMalloc(&d_bad, sizeof(kZero)) != hipSuccess) {
+        return -1;
+    }
+    if (hipMemcpy(d_bad, kZero, sizeof(kZero), hipMemcpyHostToDevice) != hipSuccess) {
+        (void) hipFree(d_bad);
+        return -1;
+    }
+    ls3w::k_loader_check<<<64, 256>>>(d_bad, d_bad + 5);
+    if (::superroc::hip_check::LaunchFailed()) {
+        (void) hipFree(d_bad);
+        return -1;
+    }
+    int bad[6] = {-1, -1, -1, -1, -1, -1};
+    const hipError_t e = hipMemcpy(bad, d_bad, sizeof(bad), hipMemcpyDeviceToHost);
+    (void) hipFree(d_bad);
+    if (e != hipSuccess) {
+        return -1;
+    }
+    fprintf(stderr,
+            "ling3_wmma loader check: Q4_0 %d, Q8_0 %d, Q5_0 %d, Q6_K %d, Q4_1 %d "
+            "mismatches\n",
+            bad[0], bad[1], bad[2], bad[3], bad[4]);
+    return bad[0] + bad[1] + bad[2] + bad[3] + bad[4];
 }
 
 const char * ling3_wmma_version(void) {

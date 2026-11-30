@@ -344,6 +344,11 @@ static __global__ void conv_silu_state_kernel(const float * __restrict__ xq,
 // (2a) decay gate  g1 = gate_lower_bound * sigmoid((f + dt_bias) * a_exp[h])
 //      a_exp holds exp(A_log); the fork multiplies BEFORE the sigmoid
 // ---------------------------------------------------------------------------
+// kNegate is Raon-1 mini's gate sign (see KdaScalars::gate_negate): false is the
+// bailingmoe3 expression, true computes sigmoid(-((f + dt_bias) * a_exp)).
+// The Ling-3.0 call sites always launch kNegate = false, so their arithmetic
+// is unchanged.
+template <bool kNegate>
 static __global__ void gate_kernel(const float * __restrict__ f,
                                    float * __restrict__ g1,
                                    const float * __restrict__ a_exp,
@@ -365,7 +370,16 @@ static __global__ void gate_kernel(const float * __restrict__ f,
         const int t = idx % n_tokens;
         const int s = idx / n_tokens;
         const float fv = f[c + (int64_t) t * f_tok + (int64_t) s * f_seq] + dt_bias[c];
-        g1[c + (int64_t) t * g_tok + (int64_t) s * g_seq] = lower_bound * sigmoid_f(fv * a);
+        // Raon-1 mini's gate sign (sigmoid(-((f + dt_bias) * a_exp))) is a compile-time
+        // branch, so the Ling-3.0 instantiation (false) keeps the exact same
+        // multiply and sigmoid_f call it always had.
+        float gs;
+        if constexpr (kNegate) {
+            gs = -(fv * a);
+        } else {
+            gs = fv * a;
+        }
+        g1[c + (int64_t) t * g_tok + (int64_t) s * g_seq] = lower_bound * sigmoid_f(gs);
     }
 }
 
@@ -833,10 +847,17 @@ void kda_gate_beta(const KdaShape & sh, const KdaScalars & sc, const KdaWeights 
                    const View & g1_out, const View & beta_out,
                    int n_tokens, int n_seqs, hipStream_t stream) {
     const int gbs = 256;
-    hipLaunchKernelGGL(gate_kernel, dim3((sh.d_inner() + gbs - 1) / gbs), gbs, 0, stream,
-                       f.p, g1_out.p, w.a_exp, w.dt_bias, sc.gate_lower_bound,
-                       sh.head_dim, n_tokens, n_seqs, sh.d_inner(),
-                       f.s_tok, f.s_seq, g1_out.s_tok, g1_out.s_seq);
+    if (sc.gate_negate != 0) {
+        hipLaunchKernelGGL(gate_kernel<true>, dim3((sh.d_inner() + gbs - 1) / gbs), gbs, 0, stream,
+                           f.p, g1_out.p, w.a_exp, w.dt_bias, sc.gate_lower_bound,
+                           sh.head_dim, n_tokens, n_seqs, sh.d_inner(),
+                           f.s_tok, f.s_seq, g1_out.s_tok, g1_out.s_seq);
+    } else {
+        hipLaunchKernelGGL(gate_kernel<false>, dim3((sh.d_inner() + gbs - 1) / gbs), gbs, 0, stream,
+                           f.p, g1_out.p, w.a_exp, w.dt_bias, sc.gate_lower_bound,
+                           sh.head_dim, n_tokens, n_seqs, sh.d_inner(),
+                           f.s_tok, f.s_seq, g1_out.s_tok, g1_out.s_seq);
+    }
     LING3_HIP_CHECK(hipGetLastError());
 
     hipLaunchKernelGGL(beta_kernel, dim3(grid_1d(sh.n_head)), 128, 0, stream,
@@ -1673,7 +1694,7 @@ static __global__ void kda_conv_gbl2(const float * __restrict__ xq,
                                      const float * __restrict__ wv,
                                      const float * __restrict__ a_exp,
                                      const float * __restrict__ dt_bias,
-                                     float lower_bound, float l2_eps,
+                                     float lower_bound, float l2_eps, int gate_negate,
                                      int d_conv, int d_inner, int head_dim, int n_head,
                                      int64_t q_tok, int64_t k_tok, int64_t v_tok, int64_t q_seq,
                                      int64_t yq_tok, int64_t yk_tok, int64_t yv_tok, int64_t y_seq,
@@ -1719,7 +1740,8 @@ static __global__ void kda_conv_gbl2(const float * __restrict__ xq,
     } else {
         const float a = a_exp[c / head_dim];
         const float fv = f[c + (int64_t) t * f_tok + (int64_t) s * f_seq] + dt_bias[c];
-        g1[c + (int64_t) t * g_tok + (int64_t) s * g_seq] = lower_bound * sigmoid_f(fv * a);
+        const float fs = gate_negate != 0 ? -(fv * a) : (fv * a);
+        g1[c + (int64_t) t * g_tok + (int64_t) s * g_seq] = lower_bound * sigmoid_f(fs);
         if (blockIdx.x == 0 && (int) threadIdx.x < n_head) {
             const int h = (int) threadIdx.x;
             beta_out[h + (int64_t) t * bo_tok + (int64_t) s * bo_seq] =
@@ -1993,7 +2015,7 @@ static void launch_k1(const KdaShape & sh, const KdaScalars & sc, const KdaWeigh
                        qv.p, kv.p, vv.p, gv.p, bv.p,
                        st.conv_state,
                        w.conv_wq, w.conv_wk, w.conv_wv, w.a_exp, w.dt_bias,
-                       sc.gate_lower_bound, sc.l2_eps,
+                       sc.gate_lower_bound, sc.l2_eps, sc.gate_negate,
                        sh.d_conv, d_inner, sh.head_dim, sh.n_head,
                        in.q.s_tok, in.k.s_tok, in.v.s_tok, in.q.s_seq,
                        qv.s_tok, kv.s_tok, vv.s_tok, qv.s_seq,

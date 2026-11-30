@@ -1326,6 +1326,98 @@ int superroc_fp4_moe_group_blocks_dev(const int * grp_cnt, const int * hdr_dev, 
     return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK : SUPERROC_FP4_ERR_HIP;
 }
 
+// Partition the grouper output. cnt <= T -> small list (16-token zb);
+// the rest -> large list (64-token zb). grp_zp is copied, not rebuilt.
+__global__ void superroc_fp4_k_moe_group_split(
+        const int * __restrict__ grp_e, const int * __restrict__ grp_off,
+        const int * __restrict__ grp_cnt, const int * __restrict__ grp_zp,
+        const int * __restrict__ hdr_dev, int T,
+        int * __restrict__ se, int * __restrict__ soff, int * __restrict__ scnt,
+        int * __restrict__ szp, int * __restrict__ szb, int * __restrict__ hdr_s,
+        int * __restrict__ le, int * __restrict__ loff, int * __restrict__ lcnt,
+        int * __restrict__ lzp, int * __restrict__ lzb, int * __restrict__ hdr_l) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+    if (hdr_dev[SUPERROC_FP4_LS1_HDR_STATUS] != SUPERROC_FP4_OK) {
+        hdr_s[SUPERROC_FP4_LS1_HDR_STATUS] = hdr_dev[SUPERROC_FP4_LS1_HDR_STATUS];
+        hdr_l[SUPERROC_FP4_LS1_HDR_STATUS] = hdr_dev[SUPERROC_FP4_LS1_HDR_STATUS];
+        hdr_s[SUPERROC_FP4_LS1_HDR_NGROUPS] = 0;
+        hdr_l[SUPERROC_FP4_LS1_HDR_NGROUPS] = 0;
+        hdr_s[SUPERROC_FP4_LS1_HDR_TILES] = 0;
+        hdr_l[SUPERROC_FP4_LS1_HDR_TILES] = 0;
+        return;
+    }
+    const int ng = hdr_dev[SUPERROC_FP4_LS1_HDR_NGROUPS];
+    int ns = 0;
+    int nl = 0;
+    int ts = 0;
+    int tl = 0;
+    int maxs = 0;
+    int maxl = 0;
+    for (int g = 0; g < ng; ++g) {
+        const int c = grp_cnt[g];
+        if (c <= T) {
+            se[ns] = grp_e[g];
+            soff[ns] = grp_off[g];
+            scnt[ns] = c;
+            szp[ns] = grp_zp[g];
+            szb[ns] = ts;
+            ts += (c + 15) >> 4;
+            if (c > maxs) {
+                maxs = c;
+            }
+            ++ns;
+        } else {
+            le[nl] = grp_e[g];
+            loff[nl] = grp_off[g];
+            lcnt[nl] = c;
+            lzp[nl] = grp_zp[g];
+            lzb[nl] = tl;
+            tl += (c + 63) >> 6;
+            if (c > maxl) {
+                maxl = c;
+            }
+            ++nl;
+        }
+    }
+    szb[ns] = ts;
+    lzb[nl] = tl;
+    hdr_s[SUPERROC_FP4_LS1_HDR_NGROUPS] = ns;
+    hdr_s[SUPERROC_FP4_LS1_HDR_MAXCNT] = maxs;
+    hdr_s[SUPERROC_FP4_LS1_HDR_TILES] = ts;
+    hdr_s[SUPERROC_FP4_LS1_HDR_STATUS] = SUPERROC_FP4_OK;
+    hdr_l[SUPERROC_FP4_LS1_HDR_NGROUPS] = nl;
+    hdr_l[SUPERROC_FP4_LS1_HDR_MAXCNT] = maxl;
+    hdr_l[SUPERROC_FP4_LS1_HDR_TILES] = tl;
+    hdr_l[SUPERROC_FP4_LS1_HDR_STATUS] = SUPERROC_FP4_OK;
+}
+
+int superroc_fp4_moe_group_split_dev(
+        const int * grp_e, const int * grp_off, const int * grp_cnt, const int * grp_zp,
+        const int * hdr_dev, int T, int * se, int * soff, int * scnt, int * szp,
+        int * szb, int * hdr_s, int * le, int * loff, int * lcnt, int * lzp, int * lzb,
+        int * hdr_l, hipStream_t stream) {
+    if (grp_e == nullptr || grp_off == nullptr || grp_cnt == nullptr ||
+        grp_zp == nullptr || hdr_dev == nullptr || se == nullptr || soff == nullptr ||
+        scnt == nullptr || szp == nullptr || szb == nullptr || hdr_s == nullptr ||
+        le == nullptr || loff == nullptr || lcnt == nullptr || lzp == nullptr ||
+        lzb == nullptr || hdr_l == nullptr ||
+        (T != 16 && T != 32 && T != 48)) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    if (hipMemsetAsync(hdr_s, 0, SUPERROC_FP4_LS1_HDR_WORDS * sizeof(int), stream) !=
+            hipSuccess ||
+        hipMemsetAsync(hdr_l, 0, SUPERROC_FP4_LS1_HDR_WORDS * sizeof(int), stream) !=
+            hipSuccess) {
+        return SUPERROC_FP4_ERR_HIP;
+    }
+    superroc_fp4_k_moe_group_split<<<1, 1, 0, stream>>>(
+        grp_e, grp_off, grp_cnt, grp_zp, hdr_dev, T, se, soff, scnt, szp, szb,
+        hdr_s, le, loff, lcnt, lzp, lzb, hdr_l);
+    return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK : SUPERROC_FP4_ERR_HIP;
+}
+
 
 // BN-block prefix over the group counts for the 64-token grouped GEMM.
 // One block, one thread: grp_zb[g] is group g's first BN-block, and

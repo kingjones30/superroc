@@ -317,26 +317,97 @@ bool RoutedMappedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                               const std::int32_t* rows_in,
                               const std::int32_t* rows_out, __half* out,
                               std::size_t m, std::size_t k, hipStream_t stream,
-                              int row_group = 1);
+                              int row_group = 1, int pair_shift = 0);
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const std::int32_t* tiles, std::uint32_t n_tiles,
                    std::uint32_t tile_rows, const std::int32_t* pad_bounds,
                    const std::int32_t* rows_in, const std::int32_t* rows_out,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream,
-                   int row_group = 1);
+                   int row_group = 1, int bm = 128, bool reg_weights = false);
 
 /// Paired Q4_K/Q5_K gate/up GEMM with SwiGLU and F16 output. FP4 needs
 /// k % 64 == 0. Uses the same
 /// routing layout as RoutedF16Gemm, with 128 token rows per tile. The two
 /// projections share one launch and never materialize the gate output.
+/// Epilogue selector for the paired (gate/up) routed GEMM path. SwiGLU is
+/// Flash-Next's activation; InkSitu is the Inkling expert SITU (softcapped
+/// SwiGLU variant) with the exact SituMergedKernel spelling, used by the
+/// SUPERROC_INK_MOE_SITU_FUSED path.
+enum class RoutedF16Epilogue { SwiGLU, InkSitu };
 bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const __half* x, const std::int32_t* tiles,
                         std::uint32_t n_tiles, const std::int32_t* pad_bounds,
                         const std::int32_t* rows_in,
                         const std::int32_t* rows_out, __half* out,
                         std::size_t m, std::size_t k, hipStream_t stream,
-                        int row_group = 1);
+                        int row_group = 1, int bn = 128, bool ink_situ = false,
+                        float situ_beta = 0.0f, float situ_lb = 0.0f,
+                        std::size_t w_expert_rows = 0);
+
+/// exact gate/up+SITU fusion: the non-paired routed GEMM over the merged
+/// gate/up stack (gate rows 0..m-1 then up rows m..w_expert_rows-1 per expert)
+/// with the gate/up row remap, folding SituMergedKernel + NarrowActivations
+/// into the epilogue. Writes F16 out_half[position][m] directly; every gate
+/// and up accumulator is bit-identical to the F32 gu_pos value, so the h16
+/// output matches the old three steps byte for byte. FP4 only, m % 64 == 0,
+/// tile_rows in {16, 48, 64, 128}; returns false (no launch) otherwise.
+bool RoutedF16SituRemapGemm(const void* w, WeightType type, const __half* x,
+                            const std::int32_t* tiles, std::uint32_t n_tiles,
+                            std::uint32_t tile_rows,
+                            const std::int32_t* pad_bounds,
+                            const std::int32_t* rows_in,
+                            const std::int32_t* rows_out, __half* out_half,
+                            std::size_t m, std::size_t k, hipStream_t stream,
+                            int row_group, float situ_beta, float situ_lb,
+                            std::size_t w_expert_rows);
+
+/// Whether the packed-layout routed FP4 path is enabled
+/// (SUPERROC_ROUTED_F16_V2=1, read once). The default keeps today's
+/// row-major launches.
+bool RoutedF16V2On();
+
+/// Packed FP4 expert weights: per expert, a scale plane of (k/32) * rows
+/// F16 half2 bit pairs followed by a code plane of the same number of
+/// 16-byte code chunks, indexed ((kb / 2) * rows + row) * 2 + kb % 2, so
+/// the GEMM fetch is one aligned 16-byte load per lane and K block.
+/// RoutedF16PackFp4 repacks rows [row_begin, row_begin + rows) of every
+/// expert of a row-major FP4 tensor (types 100/101, any power-of-two
+/// row_group) into a fresh hipMalloc the caller owns; the stored scale
+/// pair is the finished half2 the K loop computes from the scale byte(s),
+/// so the packed GEMMs below are bit-identical to the row-major ones.
+/// Returns nullptr (allocating nothing) for unsupported arguments.
+std::size_t RoutedF16PackedFp4Bytes(std::uint32_t n_experts, std::size_t rows,
+                                    std::size_t k);
+void* RoutedF16PackFp4(const void* w, WeightType type, std::uint32_t n_experts,
+                       std::size_t src_expert_rows, std::size_t row_begin,
+                       std::size_t rows, std::size_t k, int row_group,
+                       hipStream_t stream);
+
+/// RoutedF16Gemm over packed weights (`m` = the packed row count per
+/// expert). Register-resident weights; tile_rows 64 or 128, bm 128 or 256
+/// (256 needs tile_rows 128). FP4 types only, k % 64 == 0.
+bool RoutedF16GemmPacked(const void* packed, WeightType type, const __half* x,
+                         const std::int32_t* tiles, std::uint32_t n_tiles,
+                         std::uint32_t tile_rows,
+                         const std::int32_t* pad_bounds,
+                         const std::int32_t* rows_in,
+                         const std::int32_t* rows_out, const float* swiglu_gate,
+                         float* out, __half* out_half, std::size_t m,
+                         std::size_t k, hipStream_t stream, int bm = 128);
+
+/// RoutedGatedF16Gemm over separately packed gate and up tensors (each
+/// packed with rows = m), at 64- or 128-token tiles. `bm` is the kernel's
+/// row tile: 128 (64 output rows per block) or 256 (128 output rows).
+bool RoutedGatedF16GemmPacked(const void* packed_gate, const void* packed_up,
+                              WeightType type, const __half* x,
+                              const std::int32_t* tiles, std::uint32_t n_tiles,
+                              const std::int32_t* pad_bounds,
+                              const std::int32_t* rows_in,
+                              const std::int32_t* rows_out, __half* out,
+                              std::size_t m, std::size_t k, hipStream_t stream,
+                              int bn, bool ink_situ, float situ_beta,
+                              float situ_lb, int bm = 128);
 
 /// F32/BF16/F16 projection in groups of up to eight token rows. Each token
 /// keeps the same accumulation order at every batch width.

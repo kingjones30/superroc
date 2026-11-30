@@ -74,7 +74,7 @@ __device__ __forceinline__ float h1_dot_fp4_blk32(int qtype, const uint8_t * blk
     return a;
 }
 
-// H1 2026-10-01 (profile: k_gemv was 89.5% of GPU time, 1.34 ms per call, 2210 calls/token).
+// 2026-10-01 (profile: k_gemv was 89.5% of GPU time, 1.34 ms per call, 2210 calls/token).
 // The old shape was ONE THREAD PER OUTPUT ROW: n=768 gave 12 blocks of 64 = 12 wavefronts on a
 // 20-CU GPU, so there was no latency hiding whatsoever and every byte fetch was fully exposed.
 // Here one 64-thread block owns a row and strides k, then tree-reduces. That is 64x the
@@ -577,9 +577,29 @@ extern "C" int ling3_gemv(int qtype, const void * W, const float * x, float * y,
     }
     // ROCmFP4 (100/101) goes through the integer path. Every weight
     // matrix Ling-3.0-flash decodes is one of those two; the float kernels below stay
-    // for F32 / Q8_0 / Q6_K, which only the norms and the router's F32 gate use.
+    // for F32, which the norms and the router's F32 gate use.
     if (qtype == LING3_Q4_0_ROCMFP4 || qtype == LING3_Q4_0_ROCMFP4_FAST) {
         return ling3_gemv_fp4(qtype, W, x, y, k, n, stream);
+    }
+    // The Ling-3.2-air quants take the same integer path, each through its own
+    // block-dot (kernels/ling3_gemv_q8.hip): the activation is quantised to Q8_1
+    // exactly as the FP4 matvec does, so the attention projections, the routed
+    // experts and the dense FFN of that artifact all run ggml's arithmetic for
+    // these types. The per-element float kernels below still decode them
+    // correctly (ling3_term_block / ling3_q4_1_value) for the batched GEMM.
+    if (qtype == LING3_Q4_0 || qtype == LING3_Q4_1 || qtype == LING3_Q5_0) {
+        return ling3_gemv_q8act(qtype, W, x, y, k, n, stream);
+    }
+    // Q8_0 joins them (Ling-3.2-air: the KDA attn_k / attn_v [4096 x 2560] of
+    // 35 layers, the shared expert of 20, the MLA kv_a). On the per-element
+    // float kernel those KDA projections ran at 35 GB/s -- 299 us a call, 38 %
+    // of the decode step -- because ling3_term_block re-read the fp16 scale and
+    // re-ran ling3_fp16_to_fp32 for every one of the 32 elements; the integer
+    // dot reads the 34-byte block once and multiplies the scale once (decode
+    // profile). k must be whole blocks: ling3_row_bytes has already
+    // refused every other k above, the test is spelled out for the reader.
+    if (qtype == LING3_Q8_0 && (k % 32) == 0) {
+        return ling3_gemv_q8act(qtype, W, x, y, k, n, stream);
     }
     // The VL artifact's LM head is Q6_K, and the float path below cost
     // 15.4 ms per token on it (41 % of the decode step on one machine). Its own warp-per-row
@@ -677,8 +697,11 @@ extern "C" int ling3_route_ref(
     return ling3_chk("route");
 }
 
-extern "C" int ling3_expert_ffn(
-        int qtype,
+// The per-expert host loop, with the down tensor's type given separately
+// (Ling-3.2-air: Q4_0 gate/up, Q4_1 down in blocks 2-6). ling3_expert_ffn is
+// the same-type case.
+extern "C" int ling3_expert_ffn2(
+        int qtype, int dqtype,
         const void * gate, const void * up, const void * down,
         const float * x,
         const int * ids, const float * weights,
@@ -686,7 +709,7 @@ extern "C" int ling3_expert_ffn(
         int k, int n_ff, float limit,
         float * y, hipStream_t stream) {
     size_t rb_k = ling3_row_bytes(qtype, k);
-    size_t rb_ff = ling3_row_bytes(qtype, n_ff);
+    size_t rb_ff = ling3_row_bytes(dqtype, n_ff);
     if (!gate || !up || !down || !x || !ids || !weights || !y) {
         return LING3_ERR_ARG;
     }
@@ -724,7 +747,18 @@ extern "C" int ling3_expert_ffn(
     // That is 1 + n_used quantisations per token where the naive path would do 3 *
     // n_used. Both slots are private to this call, so nothing can go stale between the
     // quantise and the matvecs that read it.
-    const int fp4 = (qtype == LING3_Q4_0_ROCMFP4 || qtype == LING3_Q4_0_ROCMFP4_FAST);
+    // Every Q8_1-activation type takes it: the FP4 pair, and the 3.2 artifact's
+    // Q4_0 / Q4_1 / Q5_0 / Q8_0 through ling3_gemv_fp4_q8's per-type block-dots.
+    // Q8_0 is the shared expert of 20 3.2 layers: ling3_dense_ffn_w1_2 refuses
+    // it, so this pair is the path it runs (rocm_backend.cpp ffn_w1's fallback),
+    // and quantising its input once for gate and up is the same saving it is
+    // for the other types.
+    const int fp4 = (qtype == LING3_Q4_0_ROCMFP4 || qtype == LING3_Q4_0_ROCMFP4_FAST ||
+                     qtype == LING3_Q4_0 || qtype == LING3_Q4_1 || qtype == LING3_Q5_0 ||
+                     qtype == LING3_Q8_0) &&
+                    (dqtype == LING3_Q4_0_ROCMFP4 || dqtype == LING3_Q4_0_ROCMFP4_FAST ||
+                     dqtype == LING3_Q4_0 || dqtype == LING3_Q4_1 || dqtype == LING3_Q5_0 ||
+                     dqtype == LING3_Q8_0);
     for (int t = 0; t < n_tokens && rc == LING3_OK; ++t) {
         const float * xt = x + (size_t) t * (size_t) k;
         float * yt = y + (size_t) t * (size_t) k;
@@ -760,9 +794,9 @@ extern "C" int ling3_expert_ffn(
                 }
                 if (rc == LING3_OK) {
                     if (fp4) {
-                        rc = ling3_gemv_fp4_q8(qtype, db, LING3_Q8_SLOT_FFN_H, p, n_ff, k, stream);
+                        rc = ling3_gemv_fp4_q8(dqtype, db, LING3_Q8_SLOT_FFN_H, p, n_ff, k, stream);
                     } else {
-                        rc = ling3_gemv(qtype, db, h, p, n_ff, k, stream);
+                        rc = ling3_gemv(dqtype, db, h, p, n_ff, k, stream);
                     }
                 }
             }
@@ -774,6 +808,18 @@ extern "C" int ling3_expert_ffn(
         }
     }
     return rc;
+}
+
+extern "C" int ling3_expert_ffn(
+        int qtype,
+        const void * gate, const void * up, const void * down,
+        const float * x,
+        const int * ids, const float * weights,
+        int n_tokens, int n_used, int n_expert,
+        int k, int n_ff, float limit,
+        float * y, hipStream_t stream) {
+    return ling3_expert_ffn2(qtype, qtype, gate, up, down, x, ids, weights, n_tokens,
+                             n_used, n_expert, k, n_ff, limit, y, stream);
 }
 
 extern "C" int ling3_dense_ffn(
@@ -809,37 +855,44 @@ extern "C" int ling3_dense_ffn(
 // Everything the streaming branch and the MTP verify use is untouched: they keep
 // ling3_expert_ffn / ling3_dense_ffn exactly as they were.
 //
-// F2 -- `xq_ready` says the caller has ALREADY quantised `x` into LING3_Q8_SLOT_FFN_X.
+// -- `xq_ready` says the caller has ALREADY quantised `x` into LING3_Q8_SLOT_FFN_X.
 //   On a MoE layer the resident grouped call (ling3_expert_ffn_dev) did exactly
 //   that to the same st->t, with the same kernel and the same slot, and NOTHING
 //   between the two calls writes that slot (it only reads it), so re-quantising
 //   rewrote identical bytes over themselves. Pass 0 where no grouped call ran
 //   first -- the dense layers, which must quantise for themselves.
 //
-// F3 -- the down projection writes `y` directly through ling3_gemv_fp4_q8_zp,
+// -- the down projection writes `y` directly through ling3_gemv_fp4_q8_zp,
 //   whose store is y[i] = 0.0f + acc. That is bitwise what the unfused
 //   hipMemset(y, 0, ...) ; k_axpy(1.0f, p, y) produced (0.0f + turns a -0.0
 //   accumulator into +0.0 exactly as the zeroed y + 1.0f * p did). A raw copy
 //   would not. Two launches and one k-sized scratch buffer per call go away.
 //
 // Returns LING3_ERR_ARG before launching anything if the fused form does not
-// apply (n_tokens != 1, or a non-ROCmFP4 qtype) -- the caller then falls back to
+// apply (n_tokens != 1, or a type outside the Q8_1-activation set: the FP4 pair
+// and the 3.2 artifact's Q4_0 / Q4_1 / Q5_0) -- the caller then falls back to
 // ling3_dense_ffn. On this path neither can happen: Step's resident MoE branch
-// already refused anything but ROCmFP4.
+// already refused anything else.
+//
+// ling3_dense_ffn_w1_2 gives `down` its own type (the 3.2 dense layers are Q4_0
+// gate/up with a Q4_1 down); ling3_dense_ffn_w1 is the same-type case.
 // ---------------------------------------------------------------------------
 static float * w1_g = nullptr, * w1_u = nullptr, * w1_h = nullptr;
 static int w1_ff_cap = 0, w1_k_cap = 0;
 
-extern "C" int ling3_dense_ffn_w1(
-        int qtype,
+extern "C" int ling3_dense_ffn_w1_2(
+        int qtype, int dqtype,
         const void * gate, const void * up, const void * down,
         const float * x,
         int n_tokens, int k, int n_ff, float limit,
         float * y, int xq_ready, hipStream_t stream) {
     if (n_tokens != 1) return LING3_ERR_ARG;
-    if (qtype != LING3_Q4_0_ROCMFP4 && qtype != LING3_Q4_0_ROCMFP4_FAST) return LING3_ERR_ARG;
+    if (qtype != LING3_Q4_0_ROCMFP4 && qtype != LING3_Q4_0_ROCMFP4_FAST &&
+        qtype != LING3_Q4_0 && qtype != LING3_Q4_1 && qtype != LING3_Q5_0) return LING3_ERR_ARG;
+    if (dqtype != LING3_Q4_0_ROCMFP4 && dqtype != LING3_Q4_0_ROCMFP4_FAST &&
+        dqtype != LING3_Q4_0 && dqtype != LING3_Q4_1 && dqtype != LING3_Q5_0) return LING3_ERR_ARG;
     const size_t rb_k = ling3_row_bytes(qtype, k);
-    const size_t rb_ff = ling3_row_bytes(qtype, n_ff);
+    const size_t rb_ff = ling3_row_bytes(dqtype, n_ff);
     if (!gate || !up || !down || !x || !y) return LING3_ERR_ARG;
     if (rb_k == 0 || rb_ff == 0 || k <= 0 || n_ff <= 0 || (k % 32) != 0) return LING3_ERR_ARG;
 
@@ -869,8 +922,18 @@ extern "C" int ling3_dense_ffn_w1(
     if (rc == LING3_OK) rc = ling3_swiglu(w1_g, w1_u, w1_h, n_ff, limit, stream);
     if (rc == LING3_OK) rc = ling3_quant_q8(w1_h, n_ff, LING3_Q8_SLOT_FFN_H, stream);
     // Down writes y directly -- y[i] = 0.0f + acc, not memset + axpy.
-    if (rc == LING3_OK) rc = ling3_gemv_fp4_q8_zp(qtype, down, LING3_Q8_SLOT_FFN_H, y, n_ff, k, stream);
+    if (rc == LING3_OK) rc = ling3_gemv_fp4_q8_zp(dqtype, down, LING3_Q8_SLOT_FFN_H, y, n_ff, k, stream);
     return rc;
+}
+
+extern "C" int ling3_dense_ffn_w1(
+        int qtype,
+        const void * gate, const void * up, const void * down,
+        const float * x,
+        int n_tokens, int k, int n_ff, float limit,
+        float * y, int xq_ready, hipStream_t stream) {
+    return ling3_dense_ffn_w1_2(qtype, qtype, gate, up, down, x, n_tokens, k, n_ff, limit, y,
+                                xq_ready, stream);
 }
 
 // ---------------------------------------------------------------------------

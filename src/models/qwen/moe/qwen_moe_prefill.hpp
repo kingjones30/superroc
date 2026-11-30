@@ -34,4 +34,25 @@ int LaunchKatMoeSharedDense(int qtype, const void* gate, const void* up,
                             int n_tokens, int hidden, int n_ff, float* y,
                             hipStream_t stream);
 
+// MOEX: routed-expert prefill on the F16 matrix kernels.
+//
+// LaunchQwenMoeRoutedF16 routes a whole chunk, narrows the token rows to F16
+// once, then runs the paired gate/up GEMM with SwiGLU (F16 out) and the down
+// GEMM over those rows, all on F16 weights for the ROCmFP4 type 101 tensor
+// encoding (the weights are decoded to F16 inside the kernel). A final kernel
+// sums the token's `n_used` down rows weighted by the router weights, in
+// float, slot ascending -- the same reduction LaunchKatMoeRoutedGrouped
+// produces, so the caller's shared-expert add and combine are unchanged.
+//
+// Returns SUPERROC_FP4_OK when the launch completed, 1 when the call is not
+// taken (nothing launched: the caller then runs the grouped path), and any
+// other value is an error.
+bool MoeF16ExpertsOn();
+
+int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
+                           const void* down, const float* x, const int* ids,
+                           const float* weights, int n_tokens, int n_used,
+                           int n_expert, int hidden, int n_ff, float* y,
+                           hipStream_t stream);
+
 #endif

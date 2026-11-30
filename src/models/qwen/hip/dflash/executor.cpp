@@ -480,7 +480,7 @@ void QwenDFlashGpuExecutor::Allocate() {
   const std::size_t q_dim = cfg.AttentionSize();
   const std::size_t block_size = df_cfg.block_size;
   const std::size_t num_layers = df_cfg.num_layers;
-  const std::size_t enc_in_dim = df_cfg.target_layer_ids.size() * hidden_size;
+  const std::size_t enc_in_dim = df_cfg.EncoderInputWidth(hidden_size);
   const std::size_t dynamic_size =
       std::max<std::size_t>(1, df_cfg.DynamicCoefficientCount(hidden_size));
 
@@ -889,7 +889,7 @@ QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
       config.intermediate_size,
       kernels::DFlashSelectorScratchElements(config.vocab_size));
   const std::size_t scratch_elements =
-      injection * draft.target_layer_ids.size() * hidden +
+      injection * draft.EncoderInputWidth(hidden) +
       shared * (2U * hidden + 2U * kv) +
       block * (3U * hidden + dynamic + 2U * config.AttentionSize() +
                2U * ffn_scratch_width + config.vocab_size +
@@ -912,7 +912,7 @@ QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
   // FFN activations, batched context injection converts whole prompt-sized
   // feature blocks.
   usage.temporary_scratch_bytes +=
-      std::max<std::size_t>(injection * draft.target_layer_ids.size() * hidden,
+      std::max<std::size_t>(injection * draft.EncoderInputWidth(hidden),
                             block * config.intermediate_size) *
       sizeof(hip_bfloat16);
   if (max_batch_width > 1 && config.head_dim <= 256)

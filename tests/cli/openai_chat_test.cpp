@@ -247,6 +247,8 @@ public:
     return native_tools;
   }
   bool native_tools{false};  // Ling3
+  [[nodiscard]] bool inkling_block_parse() const override { return inkling; }
+  bool inkling{false};  // Inkling 2 block stream
 
   bool WaitForFirstPiece() {
     std::unique_lock<std::mutex> lock(mutex);
@@ -1108,6 +1110,322 @@ void TestLing3NativeToolCallsParseWithoutGrammar() {
       Expect(response.status == 200 && calls.empty() && finish == "stop" &&
                  content == "Hello! How can I help you today?",
              "Ling3 prose answers an auto tool choice");
+    }
+  }
+}
+
+void TestInklingBlockStreamServing() {
+  // Inkling 2 (Super ROC): the <|message_model|> block stream (thinking ->
+  // reasoning_content, text -> content, NAME<|content_invoke_tool_json|> ->
+  // tool_calls) parses after generation with no grammar and no vocabulary, on
+  // both transports. The three real greedy outputs below are the exact
+  // "text" fields of the reference greedy-cli.jsonl (chars
+  // 216/245/150); the cli-g1/2/3.out generations next to it agree
+  // with them modulo the trailing newline plus the CLI's terminal noise, and
+  // carry no block tags in either file because llama-cli strips special
+  // tokens on display (the prompt echo keeps its tags, the generation does
+  // not). The closed-block case re-attaches the stripped thinking framing to
+  // the same bytes; that is the input both parsers agree on exactly.
+  const std::string kRealG1 =
+      "[Start thinking]\n\nThe user wants a Python function that returns the "
+      "n-th Fibonacci number iteratively, with a docstring. Need answer likely "
+      "just code. Need consider indexing convention. Common Fibonacci: "
+      "F(0)=0, F(1\n";
+  const std::string kRealG2 =
+      "[Start thinking]\n\nThe user asks: \"Explain how a hash map handles "
+      "collisions in three sentences.\" Need answer exactly three sentences "
+      "likely. Need craft concise explanation. Need ensure three sentences. "
+      "Content: hash map maps keys to buckets via\n";
+  const std::string kRealG3 =
+      "[Start thinking]\n\nThe user wants a brief calculation. Train leaves "
+      "at 9:15, travels 210 km at 84 km/h. Time = distance/speed = 210/84 = "
+      "2.5 hours = 2\n";
+  const std::string kThinkOpen = "<|message_model|><|content_thinking|>";
+  const std::string kTextOpen = "<|message_model|><|content_text|>";
+  const std::string kEnd = "<|end_message|>";
+  const std::string kTurn =
+      "<|message_model|><|content_thinking|>Let me check both.<|end_message|>"
+      "<|message_model|><|content_text|>On it.<|end_message|>"
+      "<|message_model|>get_weather<|content_invoke_tool_json|>"
+      "{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\",\"units\":"
+      "\"metric\","
+      "\"days\":3}}<|end_message|>"
+      "<|message_model|>search_web<|content_invoke_tool_json|>"
+      "{\"name\":\"search_web\",\"args\":{\"query\":\"fjords\",\"max_results\":"
+      "5}}"
+      "<|end_message|>";
+  // Chunk boundaries inside tags, the tool name, JSON and the end tag.
+  const std::vector<std::string> kHostilePieces = {
+      "<|message_mo",
+      "del|><|content_th",
+      "inking|>Let me check",
+      " both.<|end_mes",
+      "sage|><|message_model|><|content_text|>On",
+      " it.<|end_message|><|message_model|>get_wea",
+      "ther<|content_",
+      "invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Os",
+      "lo\",\"units\":\"metric\",\"days\":3}}<|end_me",
+      "ssage|>",
+      "<|message_model|>search_web<|content_invoke_tool_json|>{\"name\":",
+      "\"search_web\",\"args\":{\"query\":\"fjords\",\"max_results\":5}}",
+      "<|end_message|>"};
+  const std::string kMalformedCall =
+      "<|message_model|>get_weather<|content_invoke_tool_json|>"
+      "{\"name\":\"get_weather\",\"args\":{\"city\":}}<|end_message|>";
+  const auto tool_body = [](const char* choice, bool stream) {
+    auto request = superroc::json::parse(R"({
+        "model":"test-model",
+        "messages":[{"role":"user","content":"Weather in Oslo, and fjords?"}],
+        "tools":[
+          {"type":"function","function":{"name":"get_weather",
+            "description":"Current weather for a city",
+            "parameters":{"type":"object","properties":{
+              "city":{"type":"string"},"units":{"type":"string"},
+              "days":{"type":"integer"}},
+              "required":["city"]}}},
+          {"type":"function","function":{"name":"search_web",
+            "description":"Search the web",
+            "parameters":{"type":"object","properties":{
+              "query":{"type":"string"},"max_results":{"type":"integer"}},
+              "required":["query"]}}}]
+      })");
+    request["tool_choice"] = choice;
+    request["stream"] = stream;
+    return request.dump();
+  };
+  const auto plain_body = [](bool stream) {
+    auto request = superroc::json::parse(R"({
+        "model":"test-model",
+        "messages":[{"role":"user","content":"Say hi."}],
+        "tool_choice":"auto"
+      })");
+    request["stream"] = stream;
+    return request.dump();
+  };
+  struct Parsed {
+    std::string finish;
+    std::string content;
+    std::string reasoning;
+    std::vector<superroc::json::Value> calls;
+  };
+  const auto collect = [](const superroc::server::HttpResponse& response,
+                          bool stream) {
+    Parsed parsed;
+    if (!stream) {
+      const auto output = superroc::json::parse(response.body);
+      const auto& choice = output.find("choices")->items()[0];
+      parsed.finish = choice.member_str("finish_reason");
+      const auto& message = *choice.find("message");
+      parsed.content = message.member_str("content");
+      parsed.reasoning = message.member_str("reasoning_content");
+      if (const auto* found = message.find("tool_calls"))
+        parsed.calls.assign(found->items().begin(), found->items().end());
+      return parsed;
+    }
+    std::string output;
+    response.streaming_body([&](std::string_view part) {
+      output += part;
+      return true;
+    });
+    std::size_t cursor = 0;
+    while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+      const auto begin = cursor + 6;
+      cursor = output.find('\n', begin);
+      const auto payload = output.substr(begin, cursor - begin);
+      if (payload == "[DONE]")
+        break;
+      const auto event = superroc::json::parse(payload);
+      const auto* choices = event.find("choices");
+      if (!choices || choices->empty())
+        continue;
+      const auto& choice = choices->items()[0];
+      if (!choice.member_str("finish_reason").empty())
+        parsed.finish = choice.member_str("finish_reason");
+      const auto* delta = choice.find("delta");
+      if (!delta)
+        continue;
+      parsed.content += delta->member_str("content");
+      parsed.reasoning += delta->member_str("reasoning_content");
+      if (const auto* found = delta->find("tool_calls"))
+        AppendToolDeltas(parsed.calls, *found, stream);
+    }
+    return parsed;
+  };
+  const auto check_calls = [](const Parsed& parsed) {
+    Expect(parsed.finish == "tool_calls", "Inkling calls finish as tool_calls");
+    Expect(parsed.calls.size() == 2, "both Inkling calls are parsed");
+    if (parsed.calls.size() != 2)
+      return;
+    const auto& weather = *parsed.calls[0].find("function");
+    const auto& search = *parsed.calls[1].find("function");
+    const auto weather_args =
+        superroc::json::parse(weather.member_str("arguments"));
+    const auto search_args =
+        superroc::json::parse(search.member_str("arguments"));
+    Expect(weather.member_str("name") == "get_weather" &&
+               weather_args.member_str("city") == "Oslo" &&
+               weather_args.member_str("units") == "metric" &&
+               weather_args.find("days") &&
+               weather_args.find("days")->is_number() &&
+               weather_args.find("days")->as_double(0) == 3.0,
+           "Inkling string arguments stay strings, integers stay typed");
+    Expect(search.member_str("name") == "search_web" &&
+               search_args.member_str("query") == "fjords" &&
+               search_args.find("max_results") &&
+               search_args.find("max_results")->is_number() &&
+               search_args.find("max_results")->as_double(0) == 5.0,
+           "the second Inkling call keeps its name and typed arguments");
+    const std::string id0 = parsed.calls[0].member_str("id");
+    const std::string id1 = parsed.calls[1].member_str("id");
+    Expect(
+        id0.rfind("call_", 0) == 0 && id1.rfind("call_", 0) == 0 && id0 != id1,
+        "Inkling call ids look like the other families and differ");
+  };
+  // The tag-stripped real outputs fail close to content: no blocks for either
+  // parser to split, so no reasoning and no calls on either transport.
+  for (const std::string* real : {&kRealG1, &kRealG2, &kRealG3}) {
+    for (const bool stream : {false, true}) {
+      FakeBackend backend;
+      backend.inkling = true;
+      backend.pieces = {*real};
+      const auto response = superroc::server::HandleOpenAiChat(
+          Request(plain_body(stream)), backend);
+      Expect(response.status == 200, "Inkling real output is accepted");
+      Expect(!backend.last_request.constrained_tools,
+             "Inkling blocks parse without the grammar path");
+      const auto parsed = collect(response, stream);
+      Expect(parsed.finish == "stop" && parsed.calls.empty() &&
+                 parsed.reasoning.empty() && parsed.content == *real,
+             "tag-stripped real output fail-closes to content, no calls");
+    }
+  }
+  // The same bytes inside the stripped thinking framing split exactly like
+  // llama.cpp's grammar: reasoning takes the block, content stays empty.
+  for (const std::string* real : {&kRealG1, &kRealG2, &kRealG3}) {
+    for (const bool stream : {false, true}) {
+      FakeBackend backend;
+      backend.inkling = true;
+      backend.pieces = {kThinkOpen + *real + kEnd};
+      const auto response = superroc::server::HandleOpenAiChat(
+          Request(plain_body(stream)), backend);
+      Expect(response.status == 200, "Inkling thinking block is accepted");
+      const auto parsed = collect(response, stream);
+      Expect(parsed.finish == "stop" && parsed.calls.empty() &&
+                 parsed.content.empty() && parsed.reasoning == *real,
+             "closed thinking block parses to reasoning_content");
+    }
+  }
+  // A synthetic multi-block turn with two tool calls, buffered and streamed
+  // (the streamed run splits every tag, name and JSON body across pieces).
+  for (const auto* choice : {"auto", "required"}) {
+    for (const bool stream : {false, true}) {
+      FakeBackend backend;
+      backend.inkling = true;
+      backend.pieces =
+          stream ? kHostilePieces : std::vector<std::string>{kTurn};
+      const auto response = superroc::server::HandleOpenAiChat(
+          Request(tool_body(choice, stream)), backend);
+      Expect(response.status == 200, "Inkling tool turn is accepted");
+      Expect(!backend.last_request.constrained_tools,
+             "Inkling tool calls parse without the grammar path");
+      const auto parsed = collect(response, stream);
+      Expect(parsed.reasoning == "Let me check both." &&
+                 parsed.content == "On it." &&
+                 parsed.content.find("<|") == std::string::npos &&
+                 parsed.reasoning.find("<|") == std::string::npos,
+             "Inkling framing never leaks; chunk splits change nothing");
+      check_calls(parsed);
+    }
+  }
+  // Malformed JSON args fail the way the other families report it: a required
+  // call cannot be satisfied (502), an auto call keeps the markup as content.
+  {
+    FakeBackend backend;
+    backend.inkling = true;
+    backend.pieces = {kMalformedCall};
+    const auto response = superroc::server::HandleOpenAiChat(
+        Request(tool_body("required", false)), backend);
+    Expect(
+        response.status == 502 &&
+            response.body.find("tool_choice_unsatisfied") != std::string::npos,
+        "Inkling malformed args cannot satisfy a required tool choice");
+  }
+  {
+    FakeBackend backend;
+    backend.inkling = true;
+    backend.pieces = {kMalformedCall};
+    const auto response = superroc::server::HandleOpenAiChat(
+        Request(tool_body("auto", false)), backend);
+    Expect(response.status == 200, "Inkling auto survives malformed args");
+    const auto parsed = collect(response, false);
+    Expect(parsed.calls.empty() && parsed.finish == "stop" &&
+               parsed.content.find("<|content_invoke_tool_json|>") !=
+                   std::string::npos,
+           "Inkling malformed args fail close to content, never a call");
+  }
+  // Length cutoff inside a tool-call JSON (the exact bytes of a recorded
+  // request: content plus reasoning_content): the
+  // generation ends mid-JSON with no <|end_message|>. The truncated tool
+  // block is dropped whole — no call (the JSON is incomplete) and no framing
+  // in content — on both transports, including splits inside the tail.
+  const std::string kLengthCutReasoning =
+      "The user asks: What is the weather in Oslo? Need use get_weather tool. "
+      "Need call get_weather with city Oslo. Then answer based on result. "
+      "Let's call.";
+  const std::string kLengthCutRaw =
+      kThinkOpen + kLengthCutReasoning + kEnd +
+      "<|message_model|>get_weather<|content_invoke_tool_json|>"
+      "{\"name\":\"get_weather\",\"args\":{\"city\":\"";
+  const std::vector<std::string> kLengthCutPieces = {
+      "<|message_model|><|content_thinking|>The user asks: What is the "
+      "weather in Oslo? Need use get_wea",
+      "ther tool. Need call get_weather with city Oslo. Then answer based on "
+      "result. Let's call.<|end_message|><|message_model|>get_wea",
+      "ther<|content_invoke_tool_js", "on|>{\"name\":\"get_weather\",",
+      "\"args\":{\"city\":\""};
+  for (const bool stream : {false, true}) {
+    FakeBackend backend;
+    backend.inkling = true;
+    backend.pieces =
+        stream ? kLengthCutPieces : std::vector<std::string>{kLengthCutRaw};
+    const auto response = superroc::server::HandleOpenAiChat(
+        Request(tool_body("auto", stream)), backend);
+    Expect(response.status == 200, "Inkling length-cut tool turn is accepted");
+    const auto parsed = collect(response, stream);
+    Expect(parsed.calls.empty() && parsed.content.empty() &&
+               parsed.content.find("<|") == std::string::npos &&
+               parsed.reasoning == kLengthCutReasoning,
+           "length-cut tool block drops whole: no call, no framing leak");
+  }
+  // The same truncation cannot satisfy a required tool choice either.
+  {
+    FakeBackend backend;
+    backend.inkling = true;
+    backend.pieces = {kLengthCutRaw};
+    const auto response = superroc::server::HandleOpenAiChat(
+        Request(tool_body("required", false)), backend);
+    Expect(
+        response.status == 502 &&
+            response.body.find("tool_choice_unsatisfied") != std::string::npos,
+        "Inkling length-cut args cannot satisfy a required tool choice");
+  }
+  // Trailing partial tags are cut-off framing on both transports: after a
+  // closed block, and inside a thinking block cut mid-END.
+  for (const std::string raw :
+       {kThinkOpen + std::string("Hi") + kEnd + "<|end_mes",
+        kThinkOpen + std::string("Hi<|end_mes")}) {
+    for (const bool stream : {false, true}) {
+      FakeBackend backend;
+      backend.inkling = true;
+      backend.pieces = {raw};
+      const auto response = superroc::server::HandleOpenAiChat(
+          Request(plain_body(stream)), backend);
+      Expect(response.status == 200, "Inkling partial-tag tail is accepted");
+      const auto parsed = collect(response, stream);
+      Expect(parsed.calls.empty() && parsed.content.empty() &&
+                 parsed.content.find("<|") == std::string::npos &&
+                 parsed.reasoning == "Hi",
+             "trailing partial tag drops, prose stands");
     }
   }
 }
@@ -6981,6 +7299,7 @@ void TestParallelCallSeparatorIsNotContent() {
 int main() {
   TestToolCallRenderParseRoundTrip();
   TestLing3NativeToolCallsParseWithoutGrammar();
+  TestInklingBlockStreamServing();
   TestGlmCallRenamesTheOneUnknownKeyToTheMissingRequiredField();
   TestToolTagBoundaries();
   TestStreamingQuotedAndMalformedTools();

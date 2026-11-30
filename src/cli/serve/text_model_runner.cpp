@@ -63,6 +63,13 @@ std::optional<ChatRequest> ConstrainChatRequest(
             tools, request.parallel_tool_calls));
     return request;
   }
+  if (runner.InklingBlockParse() && !request.response_format) {
+    // Inkling 2 (Super ROC): the <|message_model|> block stream has no
+    // constraint vocabulary. Its calls are parsed after generation; a
+    // required call is checked by that parse (tool_choice_unsatisfied).
+    // response_format still needs a vocabulary and is refused below.
+    return std::nullopt;
+  }
   if (!request.response_format &&
       (request.tools.empty() ||
        request.tool_choice == ChatRequest::ToolChoice::kNone))
@@ -880,6 +887,30 @@ void TextModelRunner::ReconcileComponentState(TextRunnerState&,
   throw std::logic_error("text runner has no component position binding");
 }
 
+namespace {
+// Opt-in grid checkpoint count (read once; integer 0..4;
+// unset or invalid = 4, the previous default).
+std::size_t CacheGridCheckpoints() {
+  static const std::size_t n = [] {
+    const char* e = std::getenv("SUPERROC_CACHE_GRID_CHECKPOINTS");
+    if (e == nullptr)
+      return std::size_t{4};
+    if (std::strcmp(e, "0") == 0)
+      return std::size_t{0};
+    if (std::strcmp(e, "1") == 0)
+      return std::size_t{1};
+    if (std::strcmp(e, "2") == 0)
+      return std::size_t{2};
+    if (std::strcmp(e, "3") == 0)
+      return std::size_t{3};
+    if (std::strcmp(e, "4") == 0)
+      return std::size_t{4};
+    return std::size_t{4};
+  }();
+  return n;
+}
+}  // namespace
+
 struct TextRunnerPool::Impl {
   static constexpr std::size_t kIntermediateCheckpoints = 4;
   Impl(std::shared_ptr<TextModelRunner> model_runner, std::size_t state_count,
@@ -1410,9 +1441,14 @@ struct TextRunnerPool::Request::Impl {
     const auto capabilities = runner->Descriptor().capabilities;
     // Component adapters supply their own pass boundaries below. Building the
     // generic plan first only repeats prefix lookups before discarding it.
+    // inkling2 keeps the intermediate grid
+    // checkpoints like every other family (each is a full prompt snapshot
+    // at an interior position); a later request sharing only a prefix
+    // reuses them. The SkipsIntermediatePromptCheckpoints hook stays
+    // default-false for all families.
     if (!lease.component() && capabilities.incremental_prefill &&
         capabilities.prefix_reuse && capabilities.snapshot &&
-        capabilities.fork) {
+        capabilities.fork && !runner->SkipsIntermediatePromptCheckpoints()) {
       // A reused frontier already bounds the work lost on an edit. Do not
       // split a short continuation just to copy a nearby grid checkpoint.
       // Cold long prompts still retain the last grid point for late edits.
@@ -1421,8 +1457,7 @@ struct TextRunnerPool::Request::Impl {
       constexpr std::size_t interval = 2048;
       constexpr std::size_t tail = 128;
       const auto grid_points = (prompt.size() - 1) / interval;
-      const auto count =
-          std::min(grid_points, TextRunnerPool::Impl::kIntermediateCheckpoints);
+      const auto count = std::min(grid_points, CacheGridCheckpoints());
       for (std::size_t point = 1; point <= count; ++point) {
         const auto position = grid_points * point / count * interval;
         if (position > prefill_offset &&
@@ -1694,7 +1729,23 @@ struct TextRunnerPool::Request::Impl {
     CheckedSnapshot checked;
     try {
       checked = snapshot_future.get();
+    } catch (const std::exception& e) {
+      // Surface the capture throw as one warn per request (the empty
+      // catch used to turn it into a silent capture_failure skip).
+      try {
+        Logger::Warn("cache",
+                     std::string("event=snapshot_capture_error tokens=") +
+                         std::to_string(snapshot_tokens.size()) +
+                         " what=" + e.what());
+      } catch (...) {
+      }
     } catch (...) {
+      try {
+        Logger::Warn("cache", "event=snapshot_capture_error tokens=" +
+                                  std::to_string(snapshot_tokens.size()) +
+                                  " what=unknown");
+      } catch (...) {
+      }
     }
     snapshot_metrics.snapshot_ms +=
         std::chrono::duration<double, std::milli>(
@@ -2179,6 +2230,9 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
          impl_->checkpoints.front() <= impl_->prefill_offset)
     impl_->checkpoints.erase(impl_->checkpoints.begin());
   auto& state = dynamic_cast<TextRunnerState&>(impl_->lease.state());
+  // This request's sampler is fixed for its lifetime; tell the runner before
+  // any prompt pass so a drafter this request can never use stays untouched.
+  impl_->runner->SetPrefillSampling(state, impl_->sampler.config());
   // Dual in-pass capture: after `snapshot_position`,
   // compute P = SuperrocTailPoint(prompt, SUPERROC_TAIL_CAPTURE, offset, S).
   // A claimed pair removes the P split point before the truncation below so
@@ -3026,7 +3080,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
   // A live frontier can contain generated tokens beyond the prompt snapshot.
   // Freeze it before the first branch mutates it, so peers restore the same
   // decode history instead of feeding generated output through prefill.
-  // C1 captures any required fallback immediately before prefill instead.
+  // Captures any required fallback immediately before prefill instead.
   if (impl_->cache->capacity() > 1 && lease.cache_hit() &&
       impl_->validated.descriptor.capabilities.snapshot &&
       impl_->validated.descriptor.capabilities.fork &&

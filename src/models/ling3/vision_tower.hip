@@ -498,12 +498,14 @@ void BuildPositions(int pw, int ph, std::vector<int>* y, std::vector<int>* x) {
   }
 }
 
-// Antialiased bilinear, ggml layout src (side, side, C) with x fastest in the
-// first index of a host array shaped [x][y][c] stored as c + y*C + x*C*side? 
-// We pass src as (side, side, C) with index ((x * side) + y) * C + c, i.e. x major.
+// Bilinear with GGML_SCALE_FLAG_ALIGN_CORNERS, as the reference's
+// resize_position_embeddings() runs it (tools/mtmd/models/ling3vl.cpp:41,
+// tools/mtmd/mtmd-graph.cpp:82, ggml-cpu/ops.cpp bilinear branch): corners map
+// onto corners (pixel_offset 0, sf = (dst-1)/(src-1)), the two neighbours are
+// floor/clamp taps, and the mix is float a*(1-dx)*(1-dy) + ...
+// Layout: pos is [C, side*side] with pos_index = x + y*side.
 std::vector<float> InterpPos(const Tensor& pos, int pw, int ph) {
   const int side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(pos.n1()))));
-  // ggml [C, side*side], pos_index = x + y*side, data[c + pos*C]
   auto at = [&](int x, int y, int c) -> float {
     return pos.data[static_cast<size_t>(c + (x + y * side) * kEmb)];
   };
@@ -515,41 +517,29 @@ std::vector<float> InterpPos(const Tensor& pos, int pw, int ph) {
           raster[(static_cast<size_t>(y * pw + x) * kEmb) + c] = at(x, y, c);
     return raster;
   }
-  const float sf0 = static_cast<float>(pw) / static_cast<float>(side);
-  const float sf1 = static_cast<float>(ph) / static_cast<float>(side);
-  const float pixel_offset = 0.5f;
-  const float support0 = std::max(1.f, 1.f / sf0);
-  const float support1 = std::max(1.f, 1.f / sf1);
-  const float inv0 = 1.f / support0;
-  const float inv1 = 1.f / support1;
-  auto tri = [](float v) { return std::max(1.f - std::fabs(v), 0.f); };
-  auto trunc_i = [](float v) { return static_cast<int>(v); };
+  float sf0 = static_cast<float>(pw) / static_cast<float>(side);
+  float sf1 = static_cast<float>(ph) / static_cast<float>(side);
+  if (pw > 1 && side > 1) sf0 = static_cast<float>(pw - 1) / static_cast<float>(side - 1);
+  if (ph > 1 && side > 1) sf1 = static_cast<float>(ph - 1) / static_cast<float>(side - 1);
+  auto clamp_tap = [side](int v) { return std::max(0, std::min(v, side - 1)); };
   for (int i1 = 0; i1 < ph; ++i1) {
-    const float y = (static_cast<float>(i1) + pixel_offset) / sf1;
-    const int y_min = std::max(trunc_i(y - support1 + pixel_offset), 0);
-    const int y_max = std::min(trunc_i(y + support1 + pixel_offset), side);
+    const float y = static_cast<float>(i1) / sf1;
+    const int y0 = clamp_tap(static_cast<int>(std::floor(y)));
+    const int y1 = clamp_tap(static_cast<int>(std::floor(y)) + 1);
+    const float dy = std::max(0.f, std::min(y - static_cast<float>(y0), 1.f));
     for (int i0 = 0; i0 < pw; ++i0) {
-      const float x = (static_cast<float>(i0) + pixel_offset) / sf0;
-      const int x_min = std::max(trunc_i(x - support0 + pixel_offset), 0);
-      const int x_max = std::min(trunc_i(x + support0 + pixel_offset), side);
-      std::vector<double> acc(kEmb, 0.0);
-      double total = 0.0;
-      for (int sy = y_min; sy < y_max; ++sy) {
-        const float wy = tri((static_cast<float>(sy) - y + pixel_offset) * inv1);
-        if (wy <= 0.f) continue;
-        for (int sx = x_min; sx < x_max; ++sx) {
-          const float wx = tri((static_cast<float>(sx) - x + pixel_offset) * inv0);
-          const float weight = wx * wy;
-          if (weight <= 0.f) continue;
-          for (int c = 0; c < kEmb; ++c)
-            acc[c] += static_cast<double>(at(sx, sy, c)) * weight;
-          total += weight;
-        }
-      }
+      const float x = static_cast<float>(i0) / sf0;
+      const int x0 = clamp_tap(static_cast<int>(std::floor(x)));
+      const int x1 = clamp_tap(static_cast<int>(std::floor(x)) + 1);
+      const float dx = std::max(0.f, std::min(x - static_cast<float>(x0), 1.f));
       float* dst = raster.data() + (static_cast<size_t>(i1 * pw + i0) * kEmb);
-      if (total > 0.0) {
-        for (int c = 0; c < kEmb; ++c)
-          dst[c] = static_cast<float>(acc[c] / total);
+      for (int c = 0; c < kEmb; ++c) {
+        const float a = at(x0, y0, c);
+        const float b = at(x1, y0, c);
+        const float cc = at(x0, y1, c);
+        const float d = at(x1, y1, c);
+        dst[c] = a * (1.f - dx) * (1.f - dy) + b * dx * (1.f - dy) +
+                 cc * (1.f - dx) * dy + d * dx * dy;
       }
     }
   }
@@ -583,6 +573,24 @@ std::vector<float> RunEncode(const Weights& weights, const unsigned char* rgb,
               (p / 255.f - kMean[c]) / kStd[c];
         }
       }
+    }
+
+    // Parity dump of the encoder's exact input and output rows. Inactive unless
+    // SUPERROC_LING3_VISION_DUMP names a file prefix.
+    const char* dump_env = std::getenv("SUPERROC_LING3_VISION_DUMP");
+    const std::string dump_prefix =
+        (dump_env != nullptr) ? std::string(dump_env) : std::string();
+    if (!dump_prefix.empty()) {
+      std::ofstream rgb_out(dump_prefix + ".rgb.u8", std::ios::binary);
+      rgb_out.write(reinterpret_cast<const char*>(rgb),
+                    static_cast<std::streamsize>(3) * height * width);
+      std::ofstream chw_out(dump_prefix + ".pixels_chw.f32", std::ios::binary);
+      chw_out.write(reinterpret_cast<const char*>(chw.data()),
+                    static_cast<std::streamsize>(chw.size() * sizeof(float)));
+      std::ofstream meta(dump_prefix + ".meta.txt");
+      meta << "width " << width << "\nheight " << height << "\npatch_grid_x "
+           << pw << "\npatch_grid_y " << ph << "\nn_pos " << n_pos
+           << "\nn_out " << n_out << "\n";
     }
 
     const Tensor& pe0 = Need(weights, "v.patch_embd.weight");
@@ -727,8 +735,16 @@ std::vector<float> RunEncode(const Weights& weights, const unsigned char* rgb,
       }
     }
 
-    GpuBuf post_w = upload_w("v.post_ln.weight");
-    GpuBuf post_b = upload_w("v.post_ln.bias");
+    // The pre-merger LayerNorm. The 3.0-flash-VL mmproj stores it as
+    // v.post_ln.*; Ling-3.2-air stores the same normalisation as
+    // mm.input_norm.*. Bind whichever the sidecar carries, so both files use
+    // the loader's post-tower LN position.
+    auto upload_norm = [&](const std::string& primary,
+                           const std::string& fallback) {
+      return upload_w(weights.count(primary) != 0 ? primary : fallback);
+    };
+    GpuBuf post_w = upload_norm("v.post_ln.weight", "mm.input_norm.weight");
+    GpuBuf post_b = upload_norm("v.post_ln.bias", "mm.input_norm.bias");
     LaunchLn(d_tok.p, post_w.p, post_b.p, d_n1.p, n_pos, kEmb);
     GpuBuf d_pack(static_cast<size_t>(n_out) * kEmb * 4);
     // n1 is [n_pos, kEmb] and groups of 4 consecutive tokens are the merger rows.
@@ -753,6 +769,11 @@ std::vector<float> RunEncode(const Weights& weights, const unsigned char* rgb,
     std::vector<float> emb(static_cast<size_t>(n_out) * kProj);
     d_emb.Download(emb.data(), emb.size());
     Stat("embeddings", emb);
+    if (!dump_prefix.empty()) {
+      std::ofstream emb_out(dump_prefix + ".embd.f32", std::ios::binary);
+      emb_out.write(reinterpret_cast<const char*>(emb.data()),
+                    static_cast<std::streamsize>(emb.size() * sizeof(float)));
+    }
     (void)hipFree(d_y);
     (void)hipFree(d_x);
     hipblasDestroy(blas);

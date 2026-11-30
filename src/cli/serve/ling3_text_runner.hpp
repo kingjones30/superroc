@@ -30,6 +30,18 @@ public:
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
   void set_position(std::uint32_t p) noexcept { position_ = p; }
 
+  /// Set when a reused prefix arrived WITHOUT coherent MTP head state (the
+  /// head was never primed for it, or the state does not line up with the
+  /// prefix). While set, DecodeStep takes the plain one-token path -- an
+  /// incoherent head is never drafted on. Cleared by a fresh prefill from
+  /// offset 0 and by the next reuse that is coherent.
+  [[nodiscard]] bool mtp_draft_latched() const noexcept {
+    return mtp_draft_latched_;
+  }
+  void set_mtp_draft_latched(bool value) noexcept {
+    mtp_draft_latched_ = value;
+  }
+
   void SetVision(
       std::shared_ptr<const models::ling3::vision::PreparedPrompt> prompt) {
     vision_ = std::move(prompt);
@@ -50,6 +62,7 @@ public:
 private:
   std::shared_ptr<models::ling3::Session> session_;
   std::uint32_t position_{0};
+  bool mtp_draft_latched_{false};
   std::shared_ptr<const models::ling3::vision::PreparedPrompt> vision_;
 };
 
@@ -118,6 +131,15 @@ public:
   [[nodiscard]] TextDecodeStep DecodeStep(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override;
+
+  /// With SUPERROC_LING3_MTP_CACHE=1 the reuse path hands back a live
+  /// continuation of this Session, and the MTP head's latent cache, window
+  /// flags and pending hidden are already at the prefix's position. Verify
+  /// that here; if the head state did not travel with the prefix, latch
+  /// drafting off for this request instead of drafting on stale rows.
+  void PreparePrefixReuse(
+      TextRunnerState& state,
+      std::span<const TextRunnerToken> prefix) const override;
 
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override;

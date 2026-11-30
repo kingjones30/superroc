@@ -1,6 +1,7 @@
 #pragma once
 // Dropped-stream fixes -- see superroc_fp4_moe.hpp.
 #include <hip/hip_runtime.h>
+#include <stdint.h>
 
 // Slot-set ownership. Defined when this header declares the ownership
 // API below (configure/attach/warm/check_set/peek_set); tests use it to
@@ -65,9 +66,47 @@ int superroc_fp4_act_prepare(const float* x, int k, int slot,
 int superroc_fp4_quant_q8(const float* x, int k, int slot,
                           hipStream_t stream = nullptr);
 
+/// Grow the FFN_X slot to k and return its qs/ds device pointers. No quant
+/// kernel. k % 32 == 0. The caller writes Q8_1 with the same loop as
+/// superroc_fp4_quant_q8, then calls superroc_fp4_expert_ffn_dev_situ_xq.
+int superroc_fp4_ffn_x_map(int k, hipStream_t stream, int8_t** qs, float** ds);
+
+/// Grow `slot` to k and return its qs/ds. No quant kernel. The caller writes
+/// Q8_1 with the same loop as superroc_fp4_quant_q8. k % 32 == 0.
+int superroc_fp4_slot_map(int slot, int k, hipStream_t stream, int8_t** qs,
+                          float** ds);
+
+/// Override from SUPERROC_FP4_MOE_WAVE: 0, 1, 2, or 3, for every tensor type.
+/// Unset returns -1. The launch then uses mode 3 for type 100 and mode 0 for
+/// type 101 and Q8.
+int superroc_fp4_moe_wave_mode(void);
+
 /// Matvec against the activation already quantised into `slot`.
 int superroc_fp4_gemv_fp4_q8(int qtype, const void* W, int slot, float* y,
                              int k, int n, hipStream_t stream = nullptr);
+
+/// One matrix in a superroc_fp4_gemv_fp4_q8_list launch. `slot` already holds
+/// that matrix's Q8 activation. `n` is the row count. `k` is the list call's k.
+struct superroc_fp4_gemv_list_item {
+  int qtype;
+  const void* w;
+  int slot;
+  float* y;
+  int n;
+};
+
+/// y_i = W_i * act(slot_i) for 1..4 ROCmFP4 matrices, one launch. Grid is the
+/// sum of each matrix's block count. Each row's math and order match
+/// superroc_fp4_gemv_fp4_q8's CTA-64 / grid-stride kernel. Returns
+/// SUPERROC_FP4_ERR_ARG (nothing queued) when the warp-per-row variant is on,
+/// so the caller can launch the matrices one by one.
+int superroc_fp4_gemv_fp4_q8_list(
+    int count, const struct superroc_fp4_gemv_list_item* items, int k,
+    hipStream_t stream = nullptr);
+
+/// Memcmp the list launch against one superroc_fp4_gemv_fp4_q8 per matrix.
+/// Prints one INKPROJ_L1 line. Returns 0 when every compared float matches.
+int superroc_fp4_gemv_fp4_q8_list_check(void);
 
 /// Matvec that quantises the activation itself.
 int superroc_fp4_gemv_fp4(int qtype, const void* W, const float* x, float* y,
@@ -123,6 +162,73 @@ int superroc_fp4_expert_ffn_dev_batch_all(
     const int* ids_d, const float* weights_d, const float* sig_d, int rows,
     int n_used, int n_expert, int k, int n_ff, int n_ff_s, float limit,
     float* out, hipStream_t stream = nullptr);
+
+/// Merged gate_up + SITU expert FFN for ONE token (Inkling MoE): `gate_up`
+/// holds 2*n_ff rows per expert (gate rows 0..n_ff-1, up rows n_ff..2*n_ff-1 of
+/// each expert), h = beta*tanh(g/beta)*sigmoid(g) * (lb > 0 ? lb*tanh(u/lb) :
+/// u), y = sum over the n_used slots of weights_s * down_e(h_s). Same slots,
+/// quantisation and down path as superroc_fp4_expert_ffn_dev; WRITES y.
+/// Types 100/101 and Q8_0 (type 8); the swiglu entries stay 100/101 only.
+int superroc_fp4_expert_ffn_dev_situ(int qtype, const void* gate_up,
+                                     const void* down, const float* x,
+                                     const int* ids_d, const float* weights_d,
+                                     int n_used, int n_expert, int k, int n_ff,
+                                     float beta, float lb, float* y,
+                                     hipStream_t stream = nullptr);
+
+/// situ that does not quantise x. FFN_X on this stream must already hold the
+/// Q8_1 of x (see superroc_fp4_ffn_x_map). Same kernels after that point.
+int superroc_fp4_expert_ffn_dev_situ_xq(
+    int qtype, const void* gate_up, const void* down, const float* x,
+    const int* ids_d, const float* weights_d, int n_used, int n_expert, int k,
+    int n_ff, float beta, float lb, float* y, hipStream_t stream = nullptr);
+
+// Arm per-kernel hipEvents around the single-token expert FFN. Flush prints
+// INK_EXPERT_SPLIT after the profiled step's stream has been synchronized.
+// No-ops unless SUPERROC_INK_EXPERT_SPLIT=1.
+void superroc_fp4_expert_split_arm(int on);
+void superroc_fp4_expert_split_flush(void);
+
+/// moebatch SITU: the same FFN over `rows` rows in one launch per stage.
+/// Bit-identical to calling superroc_fp4_expert_ffn_dev_situ once per row.
+int superroc_fp4_expert_ffn_dev_batch_situ(
+    int qtype, const void* gate_up, const void* down, const float* x,
+    const int* ids_d, const float* weights_d, int rows, int n_used,
+    int n_expert, int k, int n_ff, float beta, float lb, float* y,
+    hipStream_t stream = nullptr, int quantize_x = 1);
+
+/// Union SITU: the same FFN over `rows` (1..8) rows, reading each
+/// distinct expert's weights once per step. Bit-identical to calling
+/// superroc_fp4_expert_ffn_dev_situ once per row (and to
+/// superroc_fp4_expert_ffn_dev_batch_situ with the same arguments).
+/// Refused with SUPERROC_FP4_ERR_ARG when rows*n_used > 64 or the geometry
+/// is otherwise not covered, so the caller can fall back to a per-row loop;
+/// a refusal has queued nothing that is read.
+int superroc_fp4_expert_ffn_dev_union_situ(
+    int qtype, const void* gate_up, const void* down, const float* x,
+    const int* ids_d, const float* weights_d, int rows, int n_used,
+    int n_expert, int k, int n_ff, float beta, float lb, float* y,
+    hipStream_t stream = nullptr, int quantize_x = 1);
+
+/// rows fold: batch SITU against a caller-held Q8_1 copy of the rows input
+/// (xq rows*k codes, xd rows*k/32 scales, token-major like the batch input).
+/// Skips the batch x-quant launch; the gate/down stages are unchanged, so y
+/// is bit-identical to superroc_fp4_expert_ffn_dev_batch_situ of the same
+/// floats. The QFOLD_MOE gate fold still applies inside (same switch).
+int superroc_fp4_expert_ffn_dev_batch_situ_xq(
+    int qtype, const void* gate_up, const void* down, const int8_t* xq,
+    const float* xd, const int* ids_d, const float* weights_d, int rows,
+    int n_used, int n_expert, int k, int n_ff, float beta, float lb, float* y,
+    hipStream_t stream = nullptr);
+
+/// rows fold: union SITU against a caller-held Q8_1 copy of the rows input.
+/// Same contract as the batch _xq entry; bit-identical to
+/// superroc_fp4_expert_ffn_dev_union_situ of the same floats.
+int superroc_fp4_expert_ffn_dev_union_situ_xq(
+    int qtype, const void* gate_up, const void* down, const int8_t* xq,
+    const float* xd, const int* ids_d, const float* weights_d, int rows,
+    int n_used, int n_expert, int k, int n_ff, float beta, float lb, float* y,
+    hipStream_t stream = nullptr);
 
 /// Register the router's device status word so superroc_fp4_moe_dev_check() can
 /// read it. Called once by superroc_fp4_route, when it allocates the word it
@@ -273,6 +379,15 @@ int superroc_fp4_gemv_verify_m_xq(int qtype, const void* W, const float* x,
                                   float* y, int k, int n, int m,
                                   hipStream_t stream = nullptr);
 
+/// rows fold: superroc_fp4_gemv_verify_m against a caller-held Q8_1 copy
+/// (xq/k rows of k int8 codes, xd/k rows of k/32 scales, both token-major
+/// [m][k] like the verify_m input). The GEMV is the same ls1 rows kernel
+/// verify_m runs, so y is bit-identical to superroc_fp4_gemv_verify_m of the
+/// same floats; no quantisation launch, no slot state, no vq tracking.
+int superroc_fp4_gemv_verify_m_q(int qtype, const void* W, const int8_t* xq,
+                                 const float* xd, float* y, int k, int n, int m,
+                                 hipStream_t stream = nullptr);
+
 /// Exhaustively check the FP4 nibble -> int8 perm codebook against
 /// 2 * superroc_fp4_rocmfp4_code. Returns the number of disagreeing byte lanes
 /// (0 = good), or -1 on a HIP failure.
@@ -394,7 +509,7 @@ int superroc_fp4_moe_dev_check_set_on_stream(int set, hipStream_t stream);
 /// Read and clear one set's small-m status word; the bare check aggregates.
 int superroc_fp4_expert_ffn_m_check_set(int set);
 
-/// Stream-ordered small-m check, mirroring the R6 decode
+/// Stream-ordered small-m check, mirroring the decode
 /// wrapper: the prefill MoE kernels run on the non-blocking arena stream,
 /// so the bare aggregate read can precede them and miss a bad-router-id
 /// error (same stale class as R6). Prefill names its own set, which also

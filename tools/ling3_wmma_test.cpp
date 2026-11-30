@@ -1,6 +1,6 @@
 // ling3_wmma_test.cpp — unit gate for kernels/ling3_wmma.hip.
 // Run on an otherwise idle GPU BEFORE the first full-model run (the rule after
-// H1's GPU reset): every kernel here is small-shape, synthetic-tensor, and
+// GPU reset): every kernel here is small-shape, synthetic-tensor, and
 // checked against CPU transcriptions of the SAME algorithms.
 //
 //   1. ling3_wmma_codebook_check: the FP4->int8 perm codebook + ue4m3 half
@@ -150,7 +150,7 @@ void TestQuant(int qtype, int n_rows, int k) {
     std::vector<float> x((size_t) n_rows * k * 2);
     for (auto &v : x) v = Frnd(-2.f, 2.f);
     const int tiles = (n_rows + 15) / 16;
-    std::vector<uint8_t> host_q8((size_t) tiles * nblk * 576, 0xAB);
+    std::vector<uint8_t> host_q8((size_t) tiles * nblk * LING3_WMMA_ACT_TILE_BYTES, 0xAB);
 
     // remapped destination: reverse the tile order, rotate lanes.
     std::vector<int> dest(n_rows);
@@ -196,7 +196,7 @@ void TestQuant(int qtype, int n_rows, int k) {
                 const float drec = mx * (1.0f / 127.0f);
                 const float scales[2] = {ddiv, drec};
                 const uint8_t *t = host_q8.data() +
-                                   ((size_t) (tile * nblk + blk)) * 576;
+                                   ((size_t) (tile * nblk + blk)) * LING3_WMMA_ACT_TILE_BYTES;
                 const float dgpu = *reinterpret_cast<const float *>(t + 512 + tl * 4);
                 const uint32_t ug = *(const uint32_t *) &dgpu;
                 if (ug != *(const uint32_t *) &ddiv && ug != *(const uint32_t *) &drec) {
@@ -306,7 +306,7 @@ void RunGrouped(int qtype, int k, int n, int n_expert, int n_tokens,
     void *dgo = DevAlloc(grp_off.size() * sizeof(int));
     void *dgc = DevAlloc(grp_cnt.size() * sizeof(int));
     void *dzp = DevAlloc(zp.size() * sizeof(int));
-    void *dq8 = DevAlloc((size_t) tacc * (k / 32) * 576);
+    void *dq8 = DevAlloc((size_t) tacc * (k / 32) * LING3_WMMA_ACT_TILE_BYTES);
     void *dy = DevAlloc(ydev.size() * sizeof(float));
     HIPCK(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice));
     HIPCK(hipMemcpy(dx, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));
@@ -396,7 +396,7 @@ void TestDense(int qtype, int k, int n, int m) {
     }
     void *dw = DevAlloc(w.size());
     void *dx = DevAlloc(x.size() * sizeof(float));
-    void *dq8 = DevAlloc((size_t) ((m + 15) / 16) * (k / 32) * 576);
+    void *dq8 = DevAlloc((size_t) ((m + 15) / 16) * (k / 32) * LING3_WMMA_ACT_TILE_BYTES);
     void *dy = DevAlloc(ydev.size() * sizeof(float));
     HIPCK(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice));
     HIPCK(hipMemcpy(dx, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));
@@ -468,7 +468,7 @@ void TestRealRows(const char *path, int k) {
         yf32.assign(srow.begin(), srow.end());
         void *dw = DevAlloc(w.size());
         void *dx = DevAlloc(x.size() * sizeof(float));
-        void *dq8 = DevAlloc((size_t) ((m + 15) / 16) * (k / 32) * 576);
+        void *dq8 = DevAlloc((size_t) ((m + 15) / 16) * (k / 32) * LING3_WMMA_ACT_TILE_BYTES);
         void *dy = DevAlloc(ydev.size() * sizeof(float));
         HIPCK(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice));
         HIPCK(hipMemcpy(dx, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));

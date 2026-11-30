@@ -1,0 +1,4964 @@
+// Inkling 2 Loop split-K decode attention (V2): one block per (position
+// split, KV head); each block serves its KV head's whole query group from a
+// single read of its K/V rows, then a one-block combine folds the splits.
+// Numerics copy LaunchInkling2DecodeAttentionF16 exactly (host
+// 1/sqrt(head_dim), table holds <bias, r> - sink, zero-logit sink in the
+// denominator); only the summation order changes.
+#if defined(ENGINE_ENABLE_HIP)
+#include "src/models/inkling2/hip/inkling2_decode_attention.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <stdexcept>
+
+#include "src/core/hip/hip_utils.hpp"
+#include "src/models/inkling2/hip/inkling2_kfast.hpp"
+
+namespace superroc::hip {
+namespace {
+
+constexpr std::uint32_t kV2Threads = 256;
+// Fixed 512-cell slices: splits grow with depth so one block is one
+// (split, kv head) over at most 512 cells; 32768 cells -> 64 splits
+// (512 blocks), 65536 -> 128 splits (1024 blocks). K AND V rows
+// stream through shared 16-cell tiles with one float4 (16-byte) load per
+// thread; the V tile is reused across the group's heads, so V is read
+// once, not 3x. Shared is ~17.6KB, so 3 blocks stay resident per CU.
+constexpr std::uint32_t kV2CellsPerSplit = 512;
+constexpr std::uint32_t kV2TileCells = 16;
+constexpr std::uint32_t kV2MaxHeadDim = 128;
+constexpr std::uint32_t kV2MaxGroup = 8;
+constexpr float kV2NegInf = -3.402823466e+38F;
+
+void V2CheckLaunch(const char* name) {
+  HIP_CHECK(hipGetLastError());
+  (void)name;
+}
+
+// QFOLD_ATTN: write the Q8_1 block a wave owns, from the wave's own 32
+// final out values. `out_index` is this lane's element index in the float
+// buffer (blocks are out_index/32); every lane of the wave holds one
+// consecutive, 32-aligned element, so lane j == element j of the block.
+// The reduction reproduces superroc_fp4_k_q8_1_quant / the shared
+// superroc_fp4_q8_1_quant_block byte for byte: amax starts at 0 and only
+// updates on a strict |v| > amax, so zeros and NaN never compete (the (a > 0)
+// guard is that rule); |v| ties resolve to the lowest lane = the serial
+// first-wins order; d = signed_max / 127; codes = roundf(v * 1/d); no sum.
+// Caller guarantees the whole wave is active (the launch sites keep
+// block/warp strides 32-aligned and the pair count a multiple of 32).
+__device__ __forceinline__ void Inkling2QFoldAttnWave(
+    float v, std::uint32_t out_index, std::int8_t* qs, float* ds) {
+  const float a = fabsf(v);
+  const float ai = (a > 0.0F) ? a : 0.0F;  // serial amax's competitor
+  float m = ai;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffULL, m, off));
+  }
+  const unsigned ballot =
+      static_cast<unsigned>(__ballot_sync(0xffffffffULL, ai == m));
+  const int winner = __ffs(ballot) - 1;
+  const float vmax = __shfl_sync(0xffffffffULL, v, winner);
+  const float mx = (m > 0.0F) ? vmax : 0.0F;  // all-zero block: max stays +0
+  const float d = mx / 127.0F;
+  const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
+  const std::uint32_t b = out_index >> 5;
+  const std::uint32_t lane = out_index & 31U;
+  if (lane == 0U) {
+    ds[b] = d;
+  }
+  qs[static_cast<std::size_t>(b) * 32U + lane] =
+      static_cast<std::int8_t>(roundf(v * id));
+}
+
+// Split-K two-phase split kernel (occupancy rewrite). One block serves
+// kv_head's whole query group over its slice [c0, c1) (<= 512 cells).
+// K AND V rows stream through shared in 16-cell tiles (the V tile is
+// reused across the group's heads: one global V read per row) with one
+// float4 (16-byte) load per thread (rows are 256-byte pitched, hence
+// 16-byte aligned for any jt; halves unpack from registers with scalar
+// stores; scalar fallback when head_dim % 8 != 0). Dots stay serial over d
+// in V1's order, so the global scores are bit-identical to the V1 oracle;
+// only the max/sum/out summation order changes (F32 accumulation, inside
+// the 1e-5 test gate). Shared is Q 4KB + K stage 4KB + V tile 4KB + O 4KB
+// + weights/aux ~1.6KB = ~17.6KB, so 3 blocks stay resident per CU.
+// Barriers: Q-init (cross-thread s_q), K-tile load + tile-end and V-tile
+// load + tile-end (other threads' s_stage/s_v/s_w), the max/sum per-h
+// pairs (next iteration overwrites s_aux while the leader still reads it),
+// and the pre-partials fence.
+__global__ void Inkling2DecodeAttentionV2SplitKernel(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride,
+    float* partials, std::uint32_t heads, std::uint32_t group,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    std::uint32_t n_splits, float inv_scale) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::uint32_t c0 = (split * n_cells) / n_splits;
+  const std::uint32_t c1 = ((split + 1) * n_cells) / n_splits;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+
+  __shared__ float s_q[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ __half s_stage[kV2TileCells][kV2MaxHeadDim];
+  __shared__ __half s_v[kV2TileCells][kV2MaxHeadDim];
+  __shared__ float s_o[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ float s_w[kV2MaxGroup][kV2TileCells];
+  __shared__ float s_aux[kV2Threads];
+  __shared__ float s_m[kV2MaxGroup];
+  __shared__ float s_l[kV2MaxGroup];
+
+  const std::uint32_t nc = c1 - c0;
+
+  // Q group rows once; O accumulators start at zero.
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV2Threads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    s_q[g][d] =
+        q[(static_cast<std::size_t>(kv_head * group + g)) * head_dim + d];
+    s_o[g][d] = 0.0F;
+  }
+  __syncthreads();
+
+  auto cache_row = [&](std::uint32_t cell) -> std::uint32_t {
+    const std::uint32_t cell_pos = pos - cell;
+    return ring != 0 ? cell_pos % plane_rows : cell_pos;
+  };
+
+  // Owned pairs p = tid + 256*k over [0, group*nc): at most
+  // ceil(8*512/256) = 16 each. Scores stay in registers between phases.
+  const std::size_t total_pairs = static_cast<std::size_t>(group) * nc;
+  const std::uint32_t npairs =
+      tid < total_pairs
+          ? 1U + static_cast<std::uint32_t>((total_pairs - 1U - tid) /
+                                            kV2Threads)
+          : 0U;
+  float s_sco[16];
+  float lmax[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lmax[h] = kV2NegInf;
+  }
+
+  // Phase A: K tiles -> serial dots (V1 order) -> global scores + local max.
+  const bool k_vec = (head_dim % 8U) == 0;
+  const std::uint32_t k_vec_row = head_dim / 8U;
+  for (std::uint32_t t0 = 0; t0 < nc; t0 += kV2TileCells) {
+    const std::uint32_t jt =
+        t0 + kV2TileCells < nc ? kV2TileCells : nc - t0;
+    if (k_vec) {
+      for (std::uint32_t i = tid; i < jt * k_vec_row; i += kV2Threads) {
+        const std::uint32_t j = i / k_vec_row;
+        const std::uint32_t v = i % k_vec_row;
+        const __half* kr =
+            k_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+        const float4 k4 = reinterpret_cast<const float4*>(kr)[v];
+        const __half* kh = reinterpret_cast<const __half*>(&k4);
+        for (std::uint32_t u = 0; u < 8U; ++u) {
+          s_stage[j][8U * v + u] = kh[u];
+        }
+      }
+    } else {
+      for (std::uint32_t i = tid; i < jt * head_dim; i += kV2Threads) {
+        const std::uint32_t j = i / head_dim;
+        const std::uint32_t d = i % head_dim;
+        const std::uint32_t cell = c0 + t0 + j;
+        s_stage[j][d] =
+            (k_base + (kv_head_base + cache_row(cell)) * head_dim)[d];
+      }
+    }
+    __syncthreads();
+    for (std::uint32_t k = 0; k < npairs; ++k) {
+      const std::size_t p = static_cast<std::size_t>(tid) +
+                            static_cast<std::size_t>(kV2Threads) * k;
+      const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+      const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+      if (j < t0 || j >= t0 + jt) {
+        continue;
+      }
+      float acc = 0.0F;
+      for (std::uint32_t d = 0; d < head_dim; ++d) {
+        acc += s_q[h][d] * __half2float(s_stage[j - t0][d]);
+      }
+      const std::uint32_t head = kv_head * group + h;
+      const std::uint32_t cell = c0 + j;
+      const std::uint32_t bucket = cell < extent ? cell : extent;
+      const float score = acc * inv_scale +
+                          table[static_cast<std::size_t>(bucket) * heads + head];
+      scores[static_cast<std::size_t>(head) * scores_stride + cell] = score;
+      s_sco[k] = score;
+      if (score > lmax[h]) {
+        lmax[h] = score;
+      }
+    }
+    __syncthreads();
+  }
+
+  // Per-head slice max (max is order-independent, so this is exact).
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lmax[h];
+    __syncthreads();
+    if (tid == h) {
+      float m = kV2NegInf;
+      for (std::uint32_t t = 0; t < kV2Threads; ++t) {
+        m = fmaxf(m, s_aux[t]);
+      }
+      s_m[h] = m;
+    }
+    __syncthreads();
+  }
+
+  // Phase B: weights from register scores, then O rows from the V tile
+  // (k_vec declared before Phase A covers both tiles).
+  float lsum[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lsum[h] = 0.0F;
+  }
+  for (std::uint32_t t0 = 0; t0 < nc; t0 += kV2TileCells) {
+    const std::uint32_t jt =
+        t0 + kV2TileCells < nc ? kV2TileCells : nc - t0;
+    for (std::uint32_t k = 0; k < npairs; ++k) {
+      const std::size_t p = static_cast<std::size_t>(tid) +
+                            static_cast<std::size_t>(kV2Threads) * k;
+      const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+      const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+      if (j < t0 || j >= t0 + jt) {
+        continue;
+      }
+      const float w = expf(s_sco[k] - s_m[h]);
+      s_w[h][j - t0] = w;
+      lsum[h] += w;
+    }
+    // V tile through shared (M1 pattern): the weights above and this load
+    // touch disjoint shared regions, so no barrier between them. One
+    // global V read per row, reused across the group's heads by the (head,
+    // dim) owners — the old direct-V pattern re-read each row per head
+    // (3x bytes from DRAM).
+    if (k_vec) {
+      for (std::uint32_t i = tid; i < jt * k_vec_row; i += kV2Threads) {
+        const std::uint32_t j = i / k_vec_row;
+        const std::uint32_t v = i % k_vec_row;
+        const __half* vr =
+            v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+        const float4 v4 = reinterpret_cast<const float4*>(vr)[v];
+        const __half* vh = reinterpret_cast<const __half*>(&v4);
+        for (std::uint32_t u = 0; u < 8U; ++u) {
+          s_v[j][8U * v + u] = vh[u];
+        }
+      }
+    } else {
+      for (std::uint32_t i = tid; i < jt * head_dim; i += kV2Threads) {
+        const std::uint32_t j = i / head_dim;
+        const std::uint32_t d = i % head_dim;
+        s_v[j][d] =
+            (v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim)[d];
+      }
+    }
+    __syncthreads();
+    // O update partitioned over (head, dim): each pair has exactly one
+    // owner thread, so no races; V comes from the shared tile.
+    for (std::uint32_t round = 0;
+         round * kV2Threads < group * head_dim; ++round) {
+      const std::uint32_t idx = tid + round * kV2Threads;
+      const bool valid = idx < group * head_dim;
+      const std::uint32_t h = valid ? idx / head_dim : 0U;
+      const std::uint32_t d = valid ? idx % head_dim : 0U;
+      float acc = 0.0F;
+      for (std::uint32_t j = 0; j < jt; ++j) {
+        if (valid) {
+          acc += s_w[h][j] * __half2float(s_v[j][d]);
+        }
+      }
+      if (valid) {
+        s_o[h][d] += acc;
+      }
+    }
+    __syncthreads();
+  }
+
+  // Per-head slice sum.
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lsum[h];
+    __syncthreads();
+    if (tid == h) {
+      float l = 0.0F;
+      for (std::uint32_t t = 0; t < kV2Threads; ++t) {
+        l += s_aux[t];
+      }
+      s_l[h] = l;
+    }
+    __syncthreads();
+  }
+
+  // Partials for head h, split s at [(h * n_splits + s) * (head_dim + 2)]:
+  // max, sum, then the unnormalized out row.
+  __syncthreads();
+  if (tid < group) {
+    const std::uint32_t head = kv_head * group + tid;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      (static_cast<std::size_t>(head_dim) + 2);
+    prow[0] = s_m[tid];
+    prow[1] = s_l[tid];
+  }
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV2Threads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    const std::uint32_t head = kv_head * group + g;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      row_elems;
+    prow[2 + d] = s_o[g][d];
+  }
+}
+
+// V4 (n_cells > 8192): 64-cell tiles + register prefetch (one 32-cell
+// try ran 2-6% slower everywhere — more barriers per split — so 64 stands).
+// Same slices
+// (512-cell), partials layout and combine as V3; scores bit-identical to
+// V3/V1 (each dot stays serial over d in V1's order over the same s_q values
+// and table). One shared tile (64x128 halves = 16 KB) serves K in phase A
+// and V in phase B. Global loads go through a per-thread float4 register
+// file first (one full tile = 64*16 = 1024 float4, 4 per thread): before
+// computing tile t the loads of tile t+1 are issued into registers, so the
+// t+1 DRAM latency overlaps the tile-t ALU; after the compute one
+// __syncthreads (all threads done reading the shared tile), store
+// registers -> shared, one __syncthreads (tile fully written). Pair
+// ownership stays V3's (p = tid + 256*k over the slice, s_sco[16] register
+// scores): within a tile the computing pairs are exactly the spec's (h, j)
+// set with j in the tile, only indexed slice-globally, so phase B
+// (weights/max/sum order) is V3's code unchanged. Barriers kept:
+//  - Q-init (cross-thread s_q),
+//  - per tile: post-compute (readers done before overwrite) + post-store
+//    (writers done before reads); the prefetch itself (global -> registers)
+//    needs none (thread-private destination, consumed in order),
+//  - per-head max/sum pairs (next iteration overwrites s_aux while the
+//    leader still reads it) and the pre-partials fence (as V3).
+// Shared: Q 4KB + O 4KB + tile 16KB + s_w 2KB + s_aux 1KB + m/l 64B
+// = 27616 B, so 2 blocks stay resident per CU.
+constexpr std::uint32_t kV4Threads = 256;
+constexpr std::uint32_t kV4TileCells = 64;
+// Measurement modes (test-only, never routed in production): 0 = V4,
+// 1 = phase-A dot replaced by a trivial staged-K read (loads stay live,
+// phase B unchanged), 2 = phase-B O update replaced by a trivial staged-V
+// read (phase A unchanged). Scores/partials stay data-dependent on the
+// staged tiles, so no load is dead.
+template <int kMode = 0>
+__global__ void Inkling2DecodeAttentionV2SplitKernelV4(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride,
+    float* partials, std::uint32_t heads, std::uint32_t group,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    std::uint32_t n_splits, float inv_scale) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::uint32_t c0 = (split * n_cells) / n_splits;
+  const std::uint32_t c1 = ((split + 1) * n_cells) / n_splits;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+
+  __shared__ float s_q[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ float s_o[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ __half s_tile[kV4TileCells][kV2MaxHeadDim];
+  __shared__ float s_w[kV2MaxGroup][kV4TileCells];
+  __shared__ float s_aux[kV4Threads];
+  __shared__ float s_m[kV2MaxGroup];
+  __shared__ float s_l[kV2MaxGroup];
+
+  const std::uint32_t nc = c1 - c0;
+
+  // Q group rows once; O accumulators start at zero.
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV4Threads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    s_q[g][d] =
+        q[(static_cast<std::size_t>(kv_head * group + g)) * head_dim + d];
+    s_o[g][d] = 0.0F;
+  }
+  __syncthreads();
+
+  auto cache_row = [&](std::uint32_t cell) -> std::uint32_t {
+    const std::uint32_t cell_pos = pos - cell;
+    return ring != 0 ? cell_pos % plane_rows : cell_pos;
+  };
+
+  // Owned pairs p = tid + 256*k over [0, group*nc): at most
+  // ceil(8*512/256) = 16 each. Scores stay in registers between phases.
+  const std::size_t total_pairs = static_cast<std::size_t>(group) * nc;
+  const std::uint32_t npairs =
+      tid < total_pairs
+          ? 1U + static_cast<std::uint32_t>((total_pairs - 1U - tid) /
+                                            kV4Threads)
+          : 0U;
+  float s_sco[16];
+  float lmax[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lmax[h] = kV2NegInf;
+  }
+
+  // float4 register file: one full 64-cell tile is 64 rows x 16 float4/row
+  // = 1024 float4 = 4 per thread. Stale lanes (i past the tile) are never
+  // read: the store below guards with the same condition.
+  const std::uint32_t k_vec_row = head_dim / 8U;
+  float4 r_pref[4] = {};
+  auto load_tile = [&](const __half* base, std::uint32_t t0,
+                       std::uint32_t jt) {
+    for (std::uint32_t t = 0; t < 4; ++t) {
+      const std::uint32_t i = tid + kV4Threads * t;
+      if (i >= jt * k_vec_row) {
+        continue;
+      }
+      const std::uint32_t j = i / k_vec_row;
+      const std::uint32_t v = i % k_vec_row;
+      const __half* row =
+          base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+      r_pref[t] = reinterpret_cast<const float4*>(row)[v];
+    }
+  };
+  auto store_tile = [&](std::uint32_t jt) {
+    for (std::uint32_t t = 0; t < 4; ++t) {
+      const std::uint32_t i = tid + kV4Threads * t;
+      if (i >= jt * k_vec_row) {
+        continue;
+      }
+      const std::uint32_t j = i / k_vec_row;
+      const std::uint32_t v = i % k_vec_row;
+      const float4 k4 = r_pref[t];
+      const __half* kh = reinterpret_cast<const __half*>(&k4);
+      for (std::uint32_t u = 0; u < 8U; ++u) {
+        s_tile[j][8U * v + u] = kh[u];
+      }
+    }
+  };
+
+  const std::uint32_t n_tiles = (nc + kV4TileCells - 1U) / kV4TileCells;
+  const std::uint32_t jt0 = n_tiles == 1 ? nc : kV4TileCells;
+
+  // Phase A: K tiles -> serial dots (V1 order) -> global scores + local max.
+  load_tile(k_base, 0, jt0);
+  store_tile(jt0);
+  __syncthreads();
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * kV4TileCells;
+    const std::uint32_t jt =
+        t0 + kV4TileCells < nc ? kV4TileCells : nc - t0;
+    const bool has_next = tt + 1 < n_tiles;
+    const std::uint32_t nt0 = t0 + kV4TileCells;
+    const std::uint32_t njt =
+        has_next ? (nt0 + kV4TileCells < nc ? kV4TileCells : nc - nt0) : 0U;
+    if (has_next) {
+      load_tile(k_base, nt0, njt);  // issued before the compute below, so
+                                    // the next tile's DRAM latency overlaps
+                                    // this tile's dots.
+    }
+    for (std::uint32_t k = 0; k < npairs; ++k) {
+      const std::size_t p = static_cast<std::size_t>(tid) +
+                            static_cast<std::size_t>(kV4Threads) * k;
+      const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+      const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+      if (j < t0 || j >= t0 + jt) {
+        continue;
+      }
+      float acc = 0.0F;
+      if constexpr (kMode == 1) {
+        acc += __half2float(s_tile[j - t0][0]);
+      } else {
+        for (std::uint32_t d = 0; d < head_dim; ++d) {
+          acc += s_q[h][d] * __half2float(s_tile[j - t0][d]);
+        }
+      }
+      const std::uint32_t head = kv_head * group + h;
+      const std::uint32_t cell = c0 + j;
+      const std::uint32_t bucket = cell < extent ? cell : extent;
+      const float score = acc * inv_scale +
+                          table[static_cast<std::size_t>(bucket) * heads + head];
+      scores[static_cast<std::size_t>(head) * scores_stride + cell] = score;
+      s_sco[k] = score;
+      if (score > lmax[h]) {
+        lmax[h] = score;
+      }
+    }
+    __syncthreads();  // all threads done reading s_tile before overwrite.
+    if (has_next) {
+      store_tile(njt);
+      __syncthreads();  // tile t+1 fully written before any thread reads it.
+    }
+  }
+
+  // Per-head slice max (max is order-independent, so this is exact).
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lmax[h];
+    __syncthreads();
+    if (tid == h) {
+      float m = kV2NegInf;
+      for (std::uint32_t t = 0; t < kV4Threads; ++t) {
+        m = fmaxf(m, s_aux[t]);
+      }
+      s_m[h] = m;
+    }
+    __syncthreads();
+  }
+
+  // Phase B: weights from register scores, then O rows from the 64-row V
+  // tile (one global V read per row, reused across the group's heads by the
+  // (head, dim) owners — same order as V3).
+  float lsum[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lsum[h] = 0.0F;
+  }
+  load_tile(v_base, 0, jt0);
+  store_tile(jt0);
+  __syncthreads();
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * kV4TileCells;
+    const std::uint32_t jt =
+        t0 + kV4TileCells < nc ? kV4TileCells : nc - t0;
+    const bool has_next = tt + 1 < n_tiles;
+    const std::uint32_t nt0 = t0 + kV4TileCells;
+    const std::uint32_t njt =
+        has_next ? (nt0 + kV4TileCells < nc ? kV4TileCells : nc - nt0) : 0U;
+    if (has_next) {
+      load_tile(v_base, nt0, njt);
+    }
+    for (std::uint32_t k = 0; k < npairs; ++k) {
+      const std::size_t p = static_cast<std::size_t>(tid) +
+                            static_cast<std::size_t>(kV4Threads) * k;
+      const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+      const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+      if (j < t0 || j >= t0 + jt) {
+        continue;
+      }
+      const float w = expf(s_sco[k] - s_m[h]);
+      s_w[h][j - t0] = w;
+      lsum[h] += w;
+    }
+    // One barrier orders both the weights (s_w, all owners) and the V tile
+    // (stored last iteration) before the O update; the prefetch above needs
+    // none (thread-private registers).
+    __syncthreads();
+    for (std::uint32_t round = 0;
+         round * kV4Threads < group * head_dim; ++round) {
+      const std::uint32_t idx = tid + round * kV4Threads;
+      const bool valid = idx < group * head_dim;
+      const std::uint32_t h = valid ? idx / head_dim : 0U;
+      const std::uint32_t d = valid ? idx % head_dim : 0U;
+      float acc = 0.0F;
+      if constexpr (kMode == 2) {
+        if (valid) {
+          acc += __half2float(s_tile[0][d]);
+        }
+      } else {
+        for (std::uint32_t j = 0; j < jt; ++j) {
+          if (valid) {
+            acc += s_w[h][j] * __half2float(s_tile[j][d]);
+          }
+        }
+      }
+      if (valid) {
+        s_o[h][d] += acc;
+      }
+    }
+    __syncthreads();  // all threads done reading s_tile/s_w before overwrite.
+    if (has_next) {
+      store_tile(njt);
+      __syncthreads();
+    }
+  }
+
+  // Per-head slice sum.
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lsum[h];
+    __syncthreads();
+    if (tid == h) {
+      float l = 0.0F;
+      for (std::uint32_t t = 0; t < kV4Threads; ++t) {
+        l += s_aux[t];
+      }
+      s_l[h] = l;
+    }
+    __syncthreads();
+  }
+
+  // Partials for head h, split s at [(h * n_splits + s) * (head_dim + 2)]:
+  // max, sum, then the unnormalized out row.
+  __syncthreads();
+  if (tid < group) {
+    const std::uint32_t head = kv_head * group + tid;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      (static_cast<std::size_t>(head_dim) + 2);
+    prow[0] = s_m[tid];
+    prow[1] = s_l[tid];
+  }
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV4Threads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    const std::uint32_t head = kv_head * group + g;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      row_elems;
+    prow[2 + d] = s_o[g][d];
+  }
+}
+
+// V5 (n_cells > 8192): V4 with the phase-A dot in packed FP16 pairs.
+// Q is staged once per block as __half2 (2 KB; the F32 Q is gone) and each
+// pair dot is head_dim/2 x v_dot2_f32_f16 over (q2, k2) with F32
+// accumulation. Accumulation order changes (pairwise over d-pairs, not
+// serial over d), so scores are no longer bitwise vs V4 (unit gate rel L2).
+// Loads, tiles, barriers, slices, weights/max/sum/combine order = V4.
+// Shared: Q 2KB + O 4KB + tile 16KB + s_w 2KB + s_aux 1KB + m/l 64B
+// = 25664 B, so 2 blocks stay resident per CU.
+__global__ void Inkling2DecodeAttentionV2SplitKernelV5(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride,
+    float* partials, std::uint32_t heads, std::uint32_t group,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    std::uint32_t n_splits, float inv_scale) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::uint32_t c0 = (split * n_cells) / n_splits;
+  const std::uint32_t c1 = ((split + 1) * n_cells) / n_splits;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+
+  __shared__ __half2 s_q2[kV2MaxGroup][kV2MaxHeadDim / 2];
+  __shared__ float s_o[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ __half s_tile[kV4TileCells][kV2MaxHeadDim];
+  __shared__ float s_w[kV2MaxGroup][kV4TileCells];
+  __shared__ float s_aux[kV4Threads];
+  __shared__ float s_m[kV2MaxGroup];
+  __shared__ float s_l[kV2MaxGroup];
+
+  const std::uint32_t nc = c1 - c0;
+  const std::uint32_t half_dim = head_dim / 2U;
+
+  // Q group rows once, packed as half2 (V5 routes only when head_dim % 8
+  // == 0, so half_dim is even and every pair is in bounds).
+  for (std::uint32_t i = tid; i < group * half_dim; i += kV4Threads) {
+    const std::uint32_t g = i / half_dim;
+    const std::uint32_t e = i % half_dim;
+    const float* qr =
+        q + (static_cast<std::size_t>(kv_head * group + g)) * head_dim;
+    __half2 qp;
+    qp.x = __float2half(qr[2U * e]);
+    qp.y = __float2half(qr[2U * e + 1U]);
+    s_q2[g][e] = qp;
+  }
+  // O accumulators start at zero.
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV4Threads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    s_o[g][d] = 0.0F;
+  }
+  __syncthreads();
+
+  auto cache_row = [&](std::uint32_t cell) -> std::uint32_t {
+    const std::uint32_t cell_pos = pos - cell;
+    return ring != 0 ? cell_pos % plane_rows : cell_pos;
+  };
+
+  // Owned pairs p = tid + 256*k over [0, group*nc): at most
+  // ceil(8*512/256) = 16 each. Scores stay in registers between phases.
+  const std::size_t total_pairs = static_cast<std::size_t>(group) * nc;
+  const std::uint32_t npairs =
+      tid < total_pairs
+          ? 1U + static_cast<std::uint32_t>((total_pairs - 1U - tid) /
+                                            kV4Threads)
+          : 0U;
+  float s_sco[16];
+  float lmax[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lmax[h] = kV2NegInf;
+  }
+
+  // float4 register file: one full 64-cell tile is 64 rows x 16 float4/row
+  // = 1024 float4 = 4 per thread. Stale lanes (i past the tile) are never
+  // read: the store below guards with the same condition.
+  const std::uint32_t k_vec_row = head_dim / 8U;
+  float4 r_pref[4] = {};
+  auto load_tile = [&](const __half* base, std::uint32_t t0,
+                       std::uint32_t jt) {
+    for (std::uint32_t t = 0; t < 4; ++t) {
+      const std::uint32_t i = tid + kV4Threads * t;
+      if (i >= jt * k_vec_row) {
+        continue;
+      }
+      const std::uint32_t j = i / k_vec_row;
+      const std::uint32_t v = i % k_vec_row;
+      const __half* row =
+          base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+      r_pref[t] = reinterpret_cast<const float4*>(row)[v];
+    }
+  };
+  auto store_tile = [&](std::uint32_t jt) {
+    for (std::uint32_t t = 0; t < 4; ++t) {
+      const std::uint32_t i = tid + kV4Threads * t;
+      if (i >= jt * k_vec_row) {
+        continue;
+      }
+      const std::uint32_t j = i / k_vec_row;
+      const std::uint32_t v = i % k_vec_row;
+      const float4 k4 = r_pref[t];
+      const __half* kh = reinterpret_cast<const __half*>(&k4);
+      for (std::uint32_t u = 0; u < 8U; ++u) {
+        s_tile[j][8U * v + u] = kh[u];
+      }
+    }
+  };
+
+  const std::uint32_t n_tiles = (nc + kV4TileCells - 1U) / kV4TileCells;
+  const std::uint32_t jt0 = n_tiles == 1 ? nc : kV4TileCells;
+
+  // Phase A: K tiles -> packed-pair dots (v_dot2_f32_f16) -> global scores
+  // + local max. K rows are 256-byte pitched, so every even-d pair address
+  // is 4-byte aligned for the half2 load.
+  load_tile(k_base, 0, jt0);
+  store_tile(jt0);
+  __syncthreads();
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * kV4TileCells;
+    const std::uint32_t jt =
+        t0 + kV4TileCells < nc ? kV4TileCells : nc - t0;
+    const bool has_next = tt + 1 < n_tiles;
+    const std::uint32_t nt0 = t0 + kV4TileCells;
+    const std::uint32_t njt =
+        has_next ? (nt0 + kV4TileCells < nc ? kV4TileCells : nc - nt0) : 0U;
+    if (has_next) {
+      load_tile(k_base, nt0, njt);  // issued before the compute below, so
+                                    // the next tile's DRAM latency overlaps
+                                    // this tile's dots.
+    }
+    for (std::uint32_t k = 0; k < npairs; ++k) {
+      const std::size_t p = static_cast<std::size_t>(tid) +
+                            static_cast<std::size_t>(kV4Threads) * k;
+      const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+      const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+      if (j < t0 || j >= t0 + jt) {
+        continue;
+      }
+      const __half2* k2row =
+          reinterpret_cast<const __half2*>(&s_tile[j - t0][0]);
+      float acc = 0.0F;
+      for (std::uint32_t e = 0; e < half_dim; ++e) {
+        acc = __builtin_amdgcn_fdot2(s_q2[h][e], k2row[e], acc, false);
+      }
+      const std::uint32_t head = kv_head * group + h;
+      const std::uint32_t cell = c0 + j;
+      const std::uint32_t bucket = cell < extent ? cell : extent;
+      const float score = acc * inv_scale +
+                          table[static_cast<std::size_t>(bucket) * heads + head];
+      scores[static_cast<std::size_t>(head) * scores_stride + cell] = score;
+      s_sco[k] = score;
+      if (score > lmax[h]) {
+        lmax[h] = score;
+      }
+    }
+    __syncthreads();  // all threads done reading s_tile before overwrite.
+    if (has_next) {
+      store_tile(njt);
+      __syncthreads();  // tile t+1 fully written before any thread reads it.
+    }
+  }
+
+  // Per-head slice max (max is order-independent, so this is exact).
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lmax[h];
+    __syncthreads();
+    if (tid == h) {
+      float m = kV2NegInf;
+      for (std::uint32_t t = 0; t < kV4Threads; ++t) {
+        m = fmaxf(m, s_aux[t]);
+      }
+      s_m[h] = m;
+    }
+    __syncthreads();
+  }
+
+  // Phase B: weights from register scores, then O rows from the 64-row V
+  // tile (one global V read per row, reused across the group's heads by the
+  // (head, dim) owners — same order as V4).
+  float lsum[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lsum[h] = 0.0F;
+  }
+  load_tile(v_base, 0, jt0);
+  store_tile(jt0);
+  __syncthreads();
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * kV4TileCells;
+    const std::uint32_t jt =
+        t0 + kV4TileCells < nc ? kV4TileCells : nc - t0;
+    const bool has_next = tt + 1 < n_tiles;
+    const std::uint32_t nt0 = t0 + kV4TileCells;
+    const std::uint32_t njt =
+        has_next ? (nt0 + kV4TileCells < nc ? kV4TileCells : nc - nt0) : 0U;
+    if (has_next) {
+      load_tile(v_base, nt0, njt);
+    }
+    for (std::uint32_t k = 0; k < npairs; ++k) {
+      const std::size_t p = static_cast<std::size_t>(tid) +
+                            static_cast<std::size_t>(kV4Threads) * k;
+      const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+      const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+      if (j < t0 || j >= t0 + jt) {
+        continue;
+      }
+      const float w = expf(s_sco[k] - s_m[h]);
+      s_w[h][j - t0] = w;
+      lsum[h] += w;
+    }
+    // One barrier orders both the weights (s_w, all owners) and the V tile
+    // (stored last iteration) before the O update; the prefetch above needs
+    // none (thread-private registers).
+    __syncthreads();
+    for (std::uint32_t round = 0;
+         round * kV4Threads < group * head_dim; ++round) {
+      const std::uint32_t idx = tid + round * kV4Threads;
+      const bool valid = idx < group * head_dim;
+      const std::uint32_t h = valid ? idx / head_dim : 0U;
+      const std::uint32_t d = valid ? idx % head_dim : 0U;
+      float acc = 0.0F;
+      for (std::uint32_t j = 0; j < jt; ++j) {
+        if (valid) {
+          acc += s_w[h][j] * __half2float(s_tile[j][d]);
+        }
+      }
+      if (valid) {
+        s_o[h][d] += acc;
+      }
+    }
+    __syncthreads();  // all threads done reading s_tile/s_w before overwrite.
+    if (has_next) {
+      store_tile(njt);
+      __syncthreads();
+    }
+  }
+
+  // Per-head slice sum.
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lsum[h];
+    __syncthreads();
+    if (tid == h) {
+      float l = 0.0F;
+      for (std::uint32_t t = 0; t < kV4Threads; ++t) {
+        l += s_aux[t];
+      }
+      s_l[h] = l;
+    }
+    __syncthreads();
+  }
+
+  // Partials for head h, split s at [(h * n_splits + s) * (head_dim + 2)]:
+  // max, sum, then the unnormalized out row.
+  __syncthreads();
+  if (tid < group) {
+    const std::uint32_t head = kv_head * group + tid;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      (static_cast<std::size_t>(head_dim) + 2);
+    prow[0] = s_m[tid];
+    prow[1] = s_l[tid];
+  }
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV4Threads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    const std::uint32_t head = kv_head * group + g;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      row_elems;
+    prow[2 + d] = s_o[g][d];
+  }
+}
+
+// V6 (n_cells > 1024 by default; previously 4608): V5's split-K structure (same grid, 512-cell
+// slices, same partials layout, same combine kernel) with the inner math on
+// the WMMA matrix cores (gfx1151). Per kv head, a 16-row query tile holds
+// that head's group query rows (rows group..15 are zero); K comes in 16-key
+// x 16-dim tiles with f32 accumulate over head_dim 128 (8 steps: wave w
+// covers dims 16*w..16*w+15, summed across waves), scale/rel-bias and the
+// slice max/sum in f32 exactly as V5 applies them; then P x V with WMMA as
+// well (P converted to f16, V tiles 16 keys x 16 dims). Fragment layout and
+// LDS staging copy the inkling2 WMMA prefill kernel: A holds row L%16 and
+// 16 contiguous k, B is fed a transposed tile, C element i is row 2i + L/16,
+// column L%16. Q is scaled by the f16-exact 2^-4 before conversion with the
+// sqrt(2) score factor after (1/sqrt(128) = sqrt(2)/16), so the staged Q is
+// V5's half Q scaled exactly; scores differ from V5 only by the WMMA
+// accumulation order. head_dim must be 128 (the router and the forced entry
+// enforce it).
+using inkling2_dattn_v6_v16h =
+    __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+using inkling2_dattn_v6_v8f =
+    __attribute__((__vector_size__(8 * sizeof(float)))) float;
+
+__device__ __forceinline__ inkling2_dattn_v6_v8f Inkling2DattnV6Wmma(
+    inkling2_dattn_v6_v16h a, inkling2_dattn_v6_v16h b,
+    inkling2_dattn_v6_v8f c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+__device__ __forceinline__ inkling2_dattn_v6_v16h Inkling2DattnV6LoadFrag(
+    const __half* p) {
+  union {
+    inkling2_dattn_v6_v16h f;
+    uint4 u[2];
+  } cvt;
+  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
+  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
+  return cvt.f;
+}
+
+__global__ void Inkling2DecodeAttentionV2SplitKernelV6(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride,
+    float* partials, std::uint32_t heads, std::uint32_t group,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    std::uint32_t n_splits, float /*inv_scale*/) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wave = tid >> 5U;
+  const std::uint32_t sub = lane & 15U;
+  const std::uint32_t half_id = lane >> 4U;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::uint32_t c0 = (split * n_cells) / n_splits;
+  const std::uint32_t c1 = ((split + 1) * n_cells) / n_splits;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+  constexpr float kV6ScoreScale = 1.4142135623730951F;
+
+  __shared__ __half s_qh[16][128];
+  __shared__ __half kv_lds[128 * 24];
+  __shared__ float s_frag[8][32][4];
+  __shared__ __half p_lds[16][24];
+  __shared__ float s_aux[kV4Threads];
+  __shared__ float s_m[kV2MaxGroup];
+  __shared__ float s_l[kV2MaxGroup];
+
+  const std::uint32_t nc = c1 - c0;
+
+  // Q tile: group live rows scaled by the f16-exact 2^-4, rows group..15
+  // zero (the WMMA row tile is 16 rows; dead rows are never written back).
+  for (std::uint32_t i = tid; i < 16U * head_dim; i += kV4Threads) {
+    const std::uint32_t r = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    float v = 0.0F;
+    if (r < group) {
+      v = q[(static_cast<std::size_t>(kv_head * group + r)) * head_dim + d] *
+          0.0625F;
+    }
+    s_qh[r][d] = __float2half(v);
+  }
+  // P dead rows stay zero for the whole split (live rows are rewritten per
+  // tile before the P x V WMMA reads them).
+  for (std::uint32_t i = tid; i < (16U - group) * 16U; i += kV4Threads) {
+    p_lds[group + i / 16U][i % 16U] = __float2half(0.0F);
+  }
+  // O accumulators (per wave: this wave's 16-dim tile over all 16 rows).
+  inkling2_dattn_v6_v8f o_acc = {};
+
+  auto cache_row = [&](std::uint32_t cell) -> std::uint32_t {
+    const std::uint32_t cell_pos = pos - cell;
+    return ring != 0 ? cell_pos % plane_rows : cell_pos;
+  };
+
+  // Owned pairs (h, j) of a tile, dense: qq = h*jt + jj. group*jt <= 128
+  // < 256, so a thread claims at most one pair per 16-key tile: at most 32
+  // over the split (nc <= 512 with 512-cell slices).
+  float s_sco[32];
+  float lmax[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lmax[h] = kV2NegInf;
+  }
+  std::uint32_t nsp = 0;
+
+  // K staging: one 16-key tile is 16 rows x 16 float4/row = 256 float4 =
+  // one per thread; the next tile's loads (registers) overlap this tile's
+  // WMMA below. kv_lds rows are keys with the +8 pad past 128 dims.
+  const std::uint32_t k_vec_row = head_dim / 8U;
+  float4 k_pre = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+  auto load_k_tile = [&](std::uint32_t t0, std::uint32_t jt) {
+    float4 v = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    const std::uint32_t i = tid;
+    if (i < jt * k_vec_row) {
+      const std::uint32_t j = i / k_vec_row;
+      const std::uint32_t vi = i % k_vec_row;
+      const __half* row =
+          k_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+      v = reinterpret_cast<const float4*>(row)[vi];
+    }
+    k_pre = v;
+  };
+  auto store_k_tile = [&](std::uint32_t jt) {
+    const std::uint32_t i = tid;
+    if (i < jt * k_vec_row) {
+      const std::uint32_t j = i / k_vec_row;
+      const std::uint32_t vi = i % k_vec_row;
+      const float4 k4 = k_pre;
+      const __half* kh = reinterpret_cast<const __half*>(&k4);
+      // Packed row: float4 vi holds dims 8*vi..8*vi+7 (V5's 8*v rule), so
+      // the row reads back as 128 contiguous dims for the WMMA fragments.
+      for (std::uint32_t u = 0; u < 8U; ++u) {
+        kv_lds[j * 136U + 8U * vi + u] = kh[u];
+      }
+    }
+  };
+
+  const std::uint32_t n_tiles = (nc + 15U) / 16U;
+  const std::uint32_t jt0 = n_tiles == 1 ? nc : 16U;
+
+  // Phase A: K tiles -> WMMA scores (spilled, summed across the 8 dim
+  // waves) -> global scores + local max. Score = S*sqrt(2) + table.
+  load_k_tile(0, jt0);
+  store_k_tile(jt0);
+  __syncthreads();
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * 16U;
+    const std::uint32_t jt = t0 + 16U < nc ? 16U : nc - t0;
+    const bool has_next = tt + 1 < n_tiles;
+    const std::uint32_t nt0 = t0 + 16U;
+    const std::uint32_t njt =
+        has_next ? (nt0 + 16U < nc ? 16U : nc - nt0) : 0U;
+    if (has_next) {
+      load_k_tile(nt0, njt);
+    }
+    {
+      const std::uint32_t d0 = wave * 16U;
+      const inkling2_dattn_v6_v16h q_frag =
+          Inkling2DattnV6LoadFrag(&s_qh[sub][d0]);
+      const inkling2_dattn_v6_v16h k_frag =
+          Inkling2DattnV6LoadFrag(&kv_lds[sub * 136U + d0]);
+      inkling2_dattn_v6_v8f s_acc = {};
+      s_acc = Inkling2DattnV6Wmma(q_frag, k_frag, s_acc);
+      for (std::uint32_t i = 0; i < 4U; ++i) {
+        s_frag[wave][lane][i] = s_acc[i];
+      }
+    }
+    __syncthreads();
+    for (std::uint32_t qq = tid; qq < group * jt; qq += kV4Threads) {
+      const std::uint32_t h = qq / jt;
+      const std::uint32_t jj = qq % jt;
+      const std::uint32_t frag_lane = ((h & 1U) << 4U) | jj;
+      const std::uint32_t frag_i = h >> 1U;
+      float s = 0.0F;
+#pragma unroll
+      for (std::uint32_t w = 0; w < 8U; ++w) {
+        s += s_frag[w][frag_lane][frag_i];
+      }
+      const std::uint32_t head = kv_head * group + h;
+      const std::uint32_t cell = c0 + t0 + jj;
+      const std::uint32_t bucket = cell < extent ? cell : extent;
+      const float score =
+          s * kV6ScoreScale + table[bucket * heads + head];
+      scores[static_cast<std::size_t>(head) * scores_stride + cell] = score;
+      s_sco[nsp] = score;
+      if (score > lmax[h]) {
+        lmax[h] = score;
+      }
+      ++nsp;
+    }
+    __syncthreads();
+    if (has_next) {
+      store_k_tile(njt);
+      __syncthreads();
+    }
+  }
+
+  // Per-head slice max (max is order-independent, so this is exact).
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lmax[h];
+    __syncthreads();
+    if (tid == h) {
+      float m = kV2NegInf;
+      for (std::uint32_t t = 0; t < kV4Threads; ++t) {
+        m = fmaxf(m, s_aux[t]);
+      }
+      s_m[h] = m;
+    }
+    __syncthreads();
+  }
+  // Phase B: weights from the register scores against the slice max, then
+  // O rows from the transposed 16-key V tile (one global V read per row,
+  // reused across the group's heads). P is converted to f16 for the WMMA;
+  // the V transpose (dims x keys) copies the Qwen layout (one key per lane,
+  // conflict-free LDS writes). o_acc accumulates in registers with no
+  // rescale: the weights already use the final slice max, as in V5.
+  float lsum[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lsum[h] = 0.0F;
+  }
+  auto stage_v_tile = [&](std::uint32_t t0, std::uint32_t jt) {
+    const std::uint32_t v_key = lane % 16U;
+    const std::uint32_t v_slice = (tid / 16U) * 8U;
+    uint4 v = make_uint4(0U, 0U, 0U, 0U);
+    if (v_key < jt) {
+      const __half* row =
+          v_base + (kv_head_base + cache_row(c0 + t0 + v_key)) * head_dim;
+      v = reinterpret_cast<const uint4*>(row + v_slice)[0];
+    }
+    const __half* vh = reinterpret_cast<const __half*>(&v);
+    for (std::uint32_t u = 0; u < 8U; ++u) {
+      kv_lds[(v_slice + u) * 24U + v_key] =
+          v_key < jt ? vh[u] : __float2half(0.0F);
+    }
+  };
+  std::uint32_t nsq = 0;
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * 16U;
+    const std::uint32_t jt = t0 + 16U < nc ? 16U : nc - t0;
+    stage_v_tile(t0, jt);
+    // Same dense traversal as phase A, so nsq replays nsp exactly.
+    for (std::uint32_t qq = tid; qq < group * jt; qq += kV4Threads) {
+      const std::uint32_t h = qq / jt;
+      const std::uint32_t jj = qq % jt;
+      const float w = expf(s_sco[nsq] - s_m[h]);
+      p_lds[h][jj] = __float2half(w);
+      lsum[h] += w;
+      ++nsq;
+    }
+    __syncthreads();
+    // O += P x V for this tile's 16 keys: wave w owns dims 16*w..16*w+15.
+    {
+      const std::uint32_t d0 = wave * 16U;
+      const inkling2_dattn_v6_v16h v_frag =
+          Inkling2DattnV6LoadFrag(&kv_lds[(d0 + sub) * 24U]);
+      const inkling2_dattn_v6_v16h p_frag =
+          Inkling2DattnV6LoadFrag(&p_lds[sub][0]);
+      o_acc = Inkling2DattnV6Wmma(p_frag, v_frag, o_acc);
+    }
+    __syncthreads();
+  }
+
+  // Per-head slice sum.
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lsum[h];
+    __syncthreads();
+    if (tid == h) {
+      float l = 0.0F;
+      for (std::uint32_t t = 0; t < kV4Threads; ++t) {
+        l += s_aux[t];
+      }
+      s_l[h] = l;
+    }
+    __syncthreads();
+  }
+
+  // Partials for head h, split s at [(h * n_splits + s) * (head_dim + 2)]:
+  // max, sum, then the unnormalized out row. m/l match V5's layout exactly;
+  // O comes from the per-wave registers (wave w owns dims 16*w..16*w+15).
+  __syncthreads();
+  if (tid < group) {
+    const std::uint32_t head = kv_head * group + tid;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      (static_cast<std::size_t>(head_dim) + 2);
+    prow[0] = s_m[tid];
+    prow[1] = s_l[tid];
+  }
+  {
+    const std::uint32_t d = wave * 16U + sub;
+    for (std::uint32_t i = 0; i < 8U; ++i) {
+      const std::uint32_t r = 2U * i + half_id;
+      if (r < group) {
+        const std::uint32_t head = kv_head * group + r;
+        float* prow = partials +
+                      (static_cast<std::size_t>(head) * n_splits + split) *
+                          (static_cast<std::size_t>(head_dim) + 2);
+        prow[2 + d] = o_acc[i];
+      }
+    }
+  }
+}
+
+// V6 over the int8 shadow of the full-slot planes. Identical
+// structure, splits, online softmax, partials layout and combine as V6; only
+// the K/V plane loads change: each key row is head_dim int8 values scaled by
+// its per-(head,row) float scale before the WMMA stages (K) / P x V tile (V).
+// The shadow is quantized by Inkling2FullKvQuantRowsKernel right before this
+// launch, so reads stay stream-ordered with the F16 writers. head_dim must be
+// 128, like V6.
+__global__ void Inkling2DecodeAttentionV2SplitKernelV6I8(
+    const float* q, const std::int8_t* k_base, const std::int8_t* v_base,
+    const float* k_scales, const float* v_scales, const float* table,
+    float* scores, std::uint32_t scores_stride, float* partials,
+    std::uint32_t heads, std::uint32_t group, std::uint32_t head_dim,
+    std::uint32_t n_cells, std::uint32_t plane_rows, std::uint32_t ring,
+    std::uint32_t pos, std::uint32_t extent, std::uint32_t n_splits,
+    float /*inv_scale*/) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wave = tid >> 5U;
+  const std::uint32_t sub = lane & 15U;
+  const std::uint32_t half_id = lane >> 4U;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::uint32_t c0 = (split * n_cells) / n_splits;
+  const std::uint32_t c1 = ((split + 1) * n_cells) / n_splits;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+  constexpr float kV6ScoreScale = 1.4142135623730951F;
+
+  __shared__ __half s_qh[16][128];
+  __shared__ __half kv_lds[128 * 24];
+  __shared__ float s_frag[8][32][4];
+  __shared__ __half p_lds[16][24];
+  __shared__ float s_aux[kV4Threads];
+  __shared__ float s_m[kV2MaxGroup];
+  __shared__ float s_l[kV2MaxGroup];
+
+  const std::uint32_t nc = c1 - c0;
+
+  // Q tile: group live rows scaled by the f16-exact 2^-4, rows group..15
+  // zero (identical to V6).
+  for (std::uint32_t i = tid; i < 16U * head_dim; i += kV4Threads) {
+    const std::uint32_t r = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    float v = 0.0F;
+    if (r < group) {
+      v = q[(static_cast<std::size_t>(kv_head * group + r)) * head_dim + d] *
+          0.0625F;
+    }
+    s_qh[r][d] = __float2half(v);
+  }
+  for (std::uint32_t i = tid; i < (16U - group) * 16U; i += kV4Threads) {
+    p_lds[group + i / 16U][i % 16U] = __float2half(0.0F);
+  }
+  inkling2_dattn_v6_v8f o_acc = {};
+
+  auto cache_row = [&](std::uint32_t cell) -> std::uint32_t {
+    const std::uint32_t cell_pos = pos - cell;
+    return ring != 0 ? cell_pos % plane_rows : cell_pos;
+  };
+
+  float s_sco[32];
+  float lmax[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lmax[h] = kV2NegInf;
+  }
+  std::uint32_t nsp = 0;
+
+  // K staging: one 16-key tile is 16 rows x head_dim/8 int8 loads per row;
+  // the packed row is expanded to halves (x * row scale) into kv_lds exactly
+  // where V6 stages the F16 halves.
+  const std::uint32_t k_vec_row = head_dim / 8U;
+  float4 k_pre = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+  auto load_k_tile = [&](std::uint32_t t0, std::uint32_t jt) {
+    float4 v = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    const std::uint32_t i = tid;
+    if (i < jt * k_vec_row) {
+      const std::uint32_t j = i / k_vec_row;
+      const std::uint32_t vi = i % k_vec_row;
+      const std::uint32_t row = cache_row(c0 + t0 + j);
+      const std::int8_t* src =
+          k_base + (kv_head_base + row) * head_dim + 8U * vi;
+      const float s = k_scales[kv_head_base + row];
+      __half* kh = reinterpret_cast<__half*>(&v);
+      for (std::uint32_t u = 0; u < 8U; ++u) {
+        kh[u] = __float2half(static_cast<float>(src[u]) * s);
+      }
+    }
+    k_pre = v;
+  };
+  auto store_k_tile = [&](std::uint32_t jt) {
+    const std::uint32_t i = tid;
+    if (i < jt * k_vec_row) {
+      const std::uint32_t j = i / k_vec_row;
+      const std::uint32_t vi = i % k_vec_row;
+      const float4 k4 = k_pre;
+      const __half* kh = reinterpret_cast<const __half*>(&k4);
+      for (std::uint32_t u = 0; u < 8U; ++u) {
+        kv_lds[j * 136U + 8U * vi + u] = kh[u];
+      }
+    }
+  };
+
+  const std::uint32_t n_tiles = (nc + 15U) / 16U;
+  const std::uint32_t jt0 = n_tiles == 1 ? nc : 16U;
+
+  // Phase A: K tiles -> WMMA scores (identical to V6).
+  load_k_tile(0, jt0);
+  store_k_tile(jt0);
+  __syncthreads();
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * 16U;
+    const std::uint32_t jt = t0 + 16U < nc ? 16U : nc - t0;
+    const bool has_next = tt + 1 < n_tiles;
+    const std::uint32_t nt0 = t0 + 16U;
+    const std::uint32_t njt =
+        has_next ? (nt0 + 16U < nc ? 16U : nc - nt0) : 0U;
+    if (has_next) {
+      load_k_tile(nt0, njt);
+    }
+    {
+      const std::uint32_t d0 = wave * 16U;
+      const inkling2_dattn_v6_v16h q_frag =
+          Inkling2DattnV6LoadFrag(&s_qh[sub][d0]);
+      const inkling2_dattn_v6_v16h k_frag =
+          Inkling2DattnV6LoadFrag(&kv_lds[sub * 136U + d0]);
+      inkling2_dattn_v6_v8f s_acc = {};
+      s_acc = Inkling2DattnV6Wmma(q_frag, k_frag, s_acc);
+      for (std::uint32_t i = 0; i < 4U; ++i) {
+        s_frag[wave][lane][i] = s_acc[i];
+      }
+    }
+    __syncthreads();
+    for (std::uint32_t qq = tid; qq < group * jt; qq += kV4Threads) {
+      const std::uint32_t h = qq / jt;
+      const std::uint32_t jj = qq % jt;
+      const std::uint32_t frag_lane = ((h & 1U) << 4U) | jj;
+      const std::uint32_t frag_i = h >> 1U;
+      float s = 0.0F;
+#pragma unroll
+      for (std::uint32_t w = 0; w < 8U; ++w) {
+        s += s_frag[w][frag_lane][frag_i];
+      }
+      const std::uint32_t head = kv_head * group + h;
+      const std::uint32_t cell = c0 + t0 + jj;
+      const std::uint32_t bucket = cell < extent ? cell : extent;
+      const float score =
+          s * kV6ScoreScale + table[bucket * heads + head];
+      scores[static_cast<std::size_t>(head) * scores_stride + cell] = score;
+      s_sco[nsp] = score;
+      if (score > lmax[h]) {
+        lmax[h] = score;
+      }
+      ++nsp;
+    }
+    __syncthreads();
+    if (has_next) {
+      store_k_tile(njt);
+      __syncthreads();
+    }
+  }
+
+  // Per-head slice max (identical to V6).
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lmax[h];
+    __syncthreads();
+    if (tid == h) {
+      float m = kV2NegInf;
+      for (std::uint32_t t = 0; t < kV4Threads; ++t) {
+        m = fmaxf(m, s_aux[t]);
+      }
+      s_m[h] = m;
+    }
+    __syncthreads();
+  }
+  // Phase B: V tiles from the int8 shadow (x * row scale), then P x V exactly
+  // as V6.
+  float lsum[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lsum[h] = 0.0F;
+  }
+  auto stage_v_tile = [&](std::uint32_t t0, std::uint32_t jt) {
+    const std::uint32_t v_key = lane % 16U;
+    const std::uint32_t v_slice = (tid / 16U) * 8U;
+    __half vh[8];
+    for (std::uint32_t u = 0; u < 8U; ++u) {
+      vh[u] = __float2half(0.0F);
+    }
+    if (v_key < jt) {
+      const std::uint32_t row = cache_row(c0 + t0 + v_key);
+      const std::int8_t* src =
+          v_base + (kv_head_base + row) * head_dim + v_slice;
+      const float s = v_scales[kv_head_base + row];
+      for (std::uint32_t u = 0; u < 8U; ++u) {
+        vh[u] = __float2half(static_cast<float>(src[u]) * s);
+      }
+    }
+    for (std::uint32_t u = 0; u < 8U; ++u) {
+      kv_lds[(v_slice + u) * 24U + v_key] = vh[u];
+    }
+  };
+  std::uint32_t nsq = 0;
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * 16U;
+    const std::uint32_t jt = t0 + 16U < nc ? 16U : nc - t0;
+    stage_v_tile(t0, jt);
+    for (std::uint32_t qq = tid; qq < group * jt; qq += kV4Threads) {
+      const std::uint32_t h = qq / jt;
+      const std::uint32_t jj = qq % jt;
+      const float w = expf(s_sco[nsq] - s_m[h]);
+      p_lds[h][jj] = __float2half(w);
+      lsum[h] += w;
+      ++nsq;
+    }
+    __syncthreads();
+    {
+      const std::uint32_t d0 = wave * 16U;
+      const inkling2_dattn_v6_v16h v_frag =
+          Inkling2DattnV6LoadFrag(&kv_lds[(d0 + sub) * 24U]);
+      const inkling2_dattn_v6_v16h p_frag =
+          Inkling2DattnV6LoadFrag(&p_lds[sub][0]);
+      o_acc = Inkling2DattnV6Wmma(p_frag, v_frag, o_acc);
+    }
+    __syncthreads();
+  }
+
+  // Per-head slice sum and partials (identical to V6).
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lsum[h];
+    __syncthreads();
+    if (tid == h) {
+      float l = 0.0F;
+      for (std::uint32_t t = 0; t < kV4Threads; ++t) {
+        l += s_aux[t];
+      }
+      s_l[h] = l;
+    }
+    __syncthreads();
+  }
+
+  __syncthreads();
+  if (tid < group) {
+    const std::uint32_t head = kv_head * group + tid;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      (static_cast<std::size_t>(head_dim) + 2);
+    prow[0] = s_m[tid];
+    prow[1] = s_l[tid];
+  }
+  {
+    const std::uint32_t d = wave * 16U + sub;
+    for (std::uint32_t i = 0; i < 8U; ++i) {
+      const std::uint32_t r = 2U * i + half_id;
+      if (r < group) {
+        const std::uint32_t head = kv_head * group + r;
+        float* prow = partials +
+                      (static_cast<std::size_t>(head) * n_splits + split) *
+                          (static_cast<std::size_t>(head_dim) + 2);
+        prow[2 + d] = o_acc[i];
+      }
+    }
+  }
+}
+
+// Quantize full-slot plane rows [row_begin, row_end) into the int8
+// shadow. One wave (32 lanes) per (head, row) pair, blockIdx.x = pair; each
+// lane strides the row's head_dim values. s = absmax(row, head) / 127 (s = 1
+// when the absmax is 0), int8 = roundf(x / s) clamped to +-127, one scale per
+// (slot, K|V, head, row). Same rule as Flint's int8 plane.
+__device__ __forceinline__ std::int8_t Inkling2Kv8QuantValue(float x,
+                                                             float s) {
+  float q = roundf(x / s);
+  q = fminf(127.0F, fmaxf(-127.0F, q));
+  return static_cast<std::int8_t>(q);
+}
+
+__global__ void Inkling2FullKvQuantRowsKernel(
+    const __half* k_plane, const __half* v_plane, std::int8_t* k8,
+    std::int8_t* v8, float* k_scales, float* v_scales, std::uint32_t head_dim,
+    std::uint32_t plane_rows, std::uint32_t row_begin,
+    std::uint32_t row_count) {
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t pair = blockIdx.x;
+  const std::uint32_t head = pair / row_count;
+  const std::uint32_t row = row_begin + (pair - head * row_count);
+  const std::size_t row_base =
+      (static_cast<std::size_t>(head) * plane_rows + row) * head_dim;
+  const __half* krow = k_plane + row_base;
+  const __half* vrow = v_plane + row_base;
+  float kmax = 0.0F;
+  float vmax = 0.0F;
+  for (std::uint32_t d = lane; d < head_dim; d += 32U) {
+    kmax = fmaxf(kmax, fabsf(__half2float(krow[d])));
+    vmax = fmaxf(vmax, fabsf(__half2float(vrow[d])));
+  }
+  for (std::uint32_t off = 16U; off > 0U; off >>= 1U) {
+    kmax = fmaxf(kmax, __shfl_xor(kmax, off));
+    vmax = fmaxf(vmax, __shfl_xor(vmax, off));
+  }
+  const float ks = kmax > 0.0F ? kmax / 127.0F : 1.0F;
+  const float vs = vmax > 0.0F ? vmax / 127.0F : 1.0F;
+  const std::size_t scale_idx =
+      static_cast<std::size_t>(head) * plane_rows + row;
+  if (lane == 0U) {
+    k_scales[scale_idx] = ks;
+    v_scales[scale_idx] = vs;
+  }
+  for (std::uint32_t d = lane; d < head_dim; d += 32U) {
+    k8[row_base + d] = Inkling2Kv8QuantValue(__half2float(krow[d]), ks);
+    v8[row_base + d] = Inkling2Kv8QuantValue(__half2float(vrow[d]), vs);
+  }
+}
+
+// V6s (n_cells > 1024 by default; previously 4608): V6's WMMA scores (Phase A) with V5's f32 P x V
+// (Phase B) verbatim — P is never rounded to f16, so V6's 2e-4 floor is
+// gone; the measured limiter (the per-key QK dots) stays on the WMMA
+// cores. Per (split, kv head), 256 threads = 8 wave32s:
+// - Q tile 16x128 in LDS, group rows live scaled by f16-exact 2^-4 (so the
+//   staged Q = V5's half Q scaled exactly), rows group..15 zero.
+// - Phase A over 16-key K tiles (V6's stride-136 staging): S by WMMA (wave
+//   w = dim k-slice 16w..16w+15, f32 accumulate), fragments spilled to LDS
+//   and summed across waves; score = S*sqrt(2) + table (1/sqrt(128) =
+//   sqrt(2)/16), scores to global + register s_sco in V5's owner order +
+//   local max, exactly V5's downstream (scores differ from V5 only by the
+//   WMMA accumulation order).
+// - Phase B over 32-key V tiles: weights from register scores vs slice max,
+//   O rows from the shared V tile in f32, reused across the group's heads —
+//   V5's loop verbatim (same order, same rounding); slice-sum and partials
+//   = V5's layout exactly.
+// - The K staging (first 16*136 halves) and the V tile (32x128 halves, one
+//   float4 per thread per row-half) share one __half array (disjoint
+//   phases); LDS ~26 KB, so 2 blocks stay resident per CU like V5.
+// head_dim must be 128 (the router and the forced entry enforce it).
+__global__ void Inkling2DecodeAttentionV2SplitKernelV6s(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride,
+    float* partials, std::uint32_t heads, std::uint32_t group,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    std::uint32_t n_splits, float /*inv_scale*/) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wave = tid >> 5U;
+  const std::uint32_t sub = lane & 15U;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::uint32_t c0 = (split * n_cells) / n_splits;
+  const std::uint32_t c1 = ((split + 1) * n_cells) / n_splits;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+  constexpr float kV6sScoreScale = 1.4142135623730951F;
+  constexpr std::uint32_t kV6sTileKeys = 16U;
+  constexpr std::uint32_t kV6sVTile = 32U;
+
+  __shared__ __half s_qh[16][128];
+  __shared__ __half kv_lds[kV6sVTile * 128];
+  __shared__ float s_frag[8][32][4];
+  __shared__ float s_w[kV2MaxGroup][kV6sVTile];
+  __shared__ float s_o[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ float s_aux[kV4Threads];
+  __shared__ float s_m[kV2MaxGroup];
+  __shared__ float s_l[kV2MaxGroup];
+
+  const std::uint32_t nc = c1 - c0;
+
+  // Q tile: group live rows scaled by the f16-exact 2^-4, rows group..15
+  // zero (the WMMA row tile is 16 rows; dead rows are never written back).
+  // O accumulators start at zero (V5's Phase B adds into them).
+  for (std::uint32_t i = tid; i < 16U * head_dim; i += kV4Threads) {
+    const std::uint32_t r = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    float v = 0.0F;
+    if (r < group) {
+      v = q[(static_cast<std::size_t>(kv_head * group + r)) * head_dim + d] *
+          0.0625F;
+    }
+    s_qh[r][d] = __float2half(v);
+  }
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV4Threads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    s_o[g][d] = 0.0F;
+  }
+
+  auto cache_row = [&](std::uint32_t cell) -> std::uint32_t {
+    const std::uint32_t cell_pos = pos - cell;
+    return ring != 0 ? cell_pos % plane_rows : cell_pos;
+  };
+
+  // Owned pairs p = tid + 256*k over [0, group*nc): at most
+  // ceil(8*512/256) = 16 each (nc <= 512 with 512-cell slices). Scores stay
+  // in registers between phases, exactly like V5.
+  const std::size_t total_pairs = static_cast<std::size_t>(group) * nc;
+  const std::uint32_t npairs =
+      tid < total_pairs
+          ? 1U + static_cast<std::uint32_t>((total_pairs - 1U - tid) /
+                                            kV4Threads)
+          : 0U;
+  float s_sco[16];
+  float lmax[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lmax[h] = kV2NegInf;
+  }
+
+  // K staging: one 16-key tile is 16 rows x 16 float4/row = 256 float4 =
+  // one per thread; the next tile's loads (registers) overlap this tile's
+  // WMMA below. kv_lds rows are keys with the +8 pad past 128 dims.
+  const std::uint32_t k_vec_row = head_dim / 8U;
+  float4 k_pre = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+  auto load_k_tile = [&](std::uint32_t t0, std::uint32_t jt) {
+    float4 v = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    const std::uint32_t i = tid;
+    if (i < jt * k_vec_row) {
+      const std::uint32_t j = i / k_vec_row;
+      const std::uint32_t vi = i % k_vec_row;
+      const __half* row =
+          k_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+      v = reinterpret_cast<const float4*>(row)[vi];
+    }
+    k_pre = v;
+  };
+  auto store_k_tile = [&](std::uint32_t jt) {
+    const std::uint32_t i = tid;
+    if (i < jt * k_vec_row) {
+      const std::uint32_t j = i / k_vec_row;
+      const std::uint32_t vi = i % k_vec_row;
+      const float4 k4 = k_pre;
+      const __half* kh = reinterpret_cast<const __half*>(&k4);
+      // Packed row: float4 vi holds dims 8*vi..8*vi+7 (V5's 8*v rule), so
+      // the row reads back as 128 contiguous dims for the WMMA fragments.
+      for (std::uint32_t u = 0; u < 8U; ++u) {
+        kv_lds[j * 136U + 8U * vi + u] = kh[u];
+      }
+    }
+  };
+
+  const std::uint32_t n_tiles = (nc + kV6sTileKeys - 1U) / kV6sTileKeys;
+  const std::uint32_t jt0 = n_tiles == 1 ? nc : kV6sTileKeys;
+
+  // Phase A: K tiles -> WMMA scores (spilled, summed across the 8 dim
+  // waves) -> global scores + local max, in V5's owner order. Score =
+  // S*sqrt(2) + table.
+  load_k_tile(0, jt0);
+  store_k_tile(jt0);
+  __syncthreads();
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * kV6sTileKeys;
+    const std::uint32_t jt = t0 + kV6sTileKeys < nc ? kV6sTileKeys : nc - t0;
+    const bool has_next = tt + 1 < n_tiles;
+    const std::uint32_t nt0 = t0 + kV6sTileKeys;
+    const std::uint32_t njt =
+        has_next ? (nt0 + kV6sTileKeys < nc ? kV6sTileKeys : nc - nt0) : 0U;
+    if (has_next) {
+      load_k_tile(nt0, njt);
+    }
+    {
+      const std::uint32_t d0 = wave * 16U;
+      const inkling2_dattn_v6_v16h q_frag =
+          Inkling2DattnV6LoadFrag(&s_qh[sub][d0]);
+      const inkling2_dattn_v6_v16h k_frag =
+          Inkling2DattnV6LoadFrag(&kv_lds[sub * 136U + d0]);
+      inkling2_dattn_v6_v8f s_acc = {};
+      s_acc = Inkling2DattnV6Wmma(q_frag, k_frag, s_acc);
+      for (std::uint32_t i = 0; i < 4U; ++i) {
+        s_frag[wave][lane][i] = s_acc[i];
+      }
+    }
+    __syncthreads();
+    for (std::uint32_t k = 0; k < npairs; ++k) {
+      const std::size_t p = static_cast<std::size_t>(tid) +
+                            static_cast<std::size_t>(kV4Threads) * k;
+      const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+      const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+      if (j < t0 || j >= t0 + jt) {
+        continue;
+      }
+      const std::uint32_t jj = j - t0;
+      const std::uint32_t frag_lane = ((h & 1U) << 4U) | jj;
+      const std::uint32_t frag_i = h >> 1U;
+      float s = 0.0F;
+#pragma unroll
+      for (std::uint32_t w = 0; w < 8U; ++w) {
+        s += s_frag[w][frag_lane][frag_i];
+      }
+      const std::uint32_t head = kv_head * group + h;
+      const std::uint32_t cell = c0 + j;
+      const std::uint32_t bucket = cell < extent ? cell : extent;
+      const float score =
+          s * kV6sScoreScale + table[bucket * heads + head];
+      scores[static_cast<std::size_t>(head) * scores_stride + cell] = score;
+      s_sco[k] = score;
+      if (score > lmax[h]) {
+        lmax[h] = score;
+      }
+    }
+    __syncthreads();
+    if (has_next) {
+      store_k_tile(njt);
+      __syncthreads();
+    }
+  }
+
+  // Per-head slice max (max is order-independent, so this is exact).
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lmax[h];
+    __syncthreads();
+    if (tid == h) {
+      float m = kV2NegInf;
+      for (std::uint32_t t = 0; t < kV4Threads; ++t) {
+        m = fmaxf(m, s_aux[t]);
+      }
+      s_m[h] = m;
+    }
+    __syncthreads();
+  }
+
+  // Phase B: V5's loop verbatim over 32-key tiles (weights from register
+  // scores, O rows from the shared V tile in f32, one global V read per
+  // row reused across the group's heads). P never leaves f32.
+  float lsum[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lsum[h] = 0.0F;
+  }
+  auto stage_v_tile = [&](std::uint32_t t0, std::uint32_t jt) {
+    for (std::uint32_t t = 0; t < 2; ++t) {
+      const std::uint32_t i = tid + kV4Threads * t;
+      if (i >= jt * k_vec_row) {
+        continue;
+      }
+      const std::uint32_t j = i / k_vec_row;
+      const std::uint32_t vi = i % k_vec_row;
+      const __half* row =
+          v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+      // Global row is 256-byte pitched (float4-aligned); the shared store
+      // is element-wise halves (V5's rule), so no shared-alignment
+      // requirement beyond halves.
+      const float4 v4 = reinterpret_cast<const float4*>(row)[vi];
+      const __half* vh = reinterpret_cast<const __half*>(&v4);
+      for (std::uint32_t u = 0; u < 8U; ++u) {
+        kv_lds[j * 128U + 8U * vi + u] = vh[u];
+      }
+    }
+  };
+  const std::uint32_t n_vtiles = (nc + kV6sVTile - 1U) / kV6sVTile;
+  const std::uint32_t vjt0 = n_vtiles == 1 ? nc : kV6sVTile;
+  stage_v_tile(0, vjt0);
+  __syncthreads();
+  for (std::uint32_t tt = 0; tt < n_vtiles; ++tt) {
+    const std::uint32_t t0 = tt * kV6sVTile;
+    const std::uint32_t jt =
+        t0 + kV6sVTile < nc ? kV6sVTile : nc - t0;
+    const bool has_next = tt + 1 < n_vtiles;
+    const std::uint32_t nt0 = t0 + kV6sVTile;
+    const std::uint32_t njt =
+        has_next ? (nt0 + kV6sVTile < nc ? kV6sVTile : nc - nt0) : 0U;
+    for (std::uint32_t k = 0; k < npairs; ++k) {
+      const std::size_t p = static_cast<std::size_t>(tid) +
+                            static_cast<std::size_t>(kV4Threads) * k;
+      const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+      const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+      if (j < t0 || j >= t0 + jt) {
+        continue;
+      }
+      const float w = expf(s_sco[k] - s_m[h]);
+      s_w[h][j - t0] = w;
+      lsum[h] += w;
+    }
+    // One barrier orders both the weights (s_w, all owners) and the V tile
+    // (stored last iteration) before the O update.
+    __syncthreads();
+    for (std::uint32_t round = 0;
+         round * kV4Threads < group * head_dim; ++round) {
+      const std::uint32_t idx = tid + round * kV4Threads;
+      const bool valid = idx < group * head_dim;
+      const std::uint32_t h = valid ? idx / head_dim : 0U;
+      const std::uint32_t d = valid ? idx % head_dim : 0U;
+      float acc = 0.0F;
+      for (std::uint32_t j = 0; j < jt; ++j) {
+        if (valid) {
+          acc += s_w[h][j] * __half2float(kv_lds[j * 128U + d]);
+        }
+      }
+      if (valid) {
+        s_o[h][d] += acc;
+      }
+    }
+    __syncthreads();
+    if (has_next) {
+      stage_v_tile(nt0, njt);
+      __syncthreads();
+    }
+  }
+
+  // Per-head slice sum.
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lsum[h];
+    __syncthreads();
+    if (tid == h) {
+      float l = 0.0F;
+      for (std::uint32_t t = 0; t < kV4Threads; ++t) {
+        l += s_aux[t];
+      }
+      s_l[h] = l;
+    }
+    __syncthreads();
+  }
+
+  // Partials for head h, split s at [(h * n_splits + s) * (head_dim + 2)]:
+  // max, sum, then the unnormalized out row (V5's layout exactly).
+  __syncthreads();
+  if (tid < group) {
+    const std::uint32_t head = kv_head * group + tid;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      (static_cast<std::size_t>(head_dim) + 2);
+    prow[0] = s_m[tid];
+    prow[1] = s_l[tid];
+  }
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV4Threads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    const std::uint32_t head = kv_head * group + g;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      row_elems;
+    prow[2 + d] = s_o[g][d];
+  }
+}
+
+// Small-n path (total n_cells <= 4096, MALL-resident): the same slice
+// grid, but owner threads dot straight from global K with half2 loads — no
+// staging, no tiles — and weights stream through a 256-cell shared window,
+// so a block holds ~12 __syncthreads total. Dots accumulate in scalar
+// d = 0..127 order exactly like V1, so the global scores stay bit-identical;
+// only the max/sum/out summation order changes (inside the 1e-5 test gate).
+// 512 threads per block: 3 pairs each at (group 3, slice 512).
+// UNROUTED (kept for reference) — the small-n range runs M1 with fine
+// slices instead (8-16 blocks at < 0.5/CU could not hide the serial
+// key-loop + sync latency; see the Launch comment).
+constexpr std::uint32_t kV2S1Threads = 512;
+constexpr std::uint32_t kV2S1SubTiles = 256;
+__global__ void Inkling2DecodeAttentionV2SplitKernelS1(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride,
+    float* partials, std::uint32_t heads, std::uint32_t group,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    std::uint32_t n_splits, float inv_scale) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::uint32_t c0 = (split * n_cells) / n_splits;
+  const std::uint32_t c1 = ((split + 1) * n_cells) / n_splits;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+
+  __shared__ float s_q[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ float s_o[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ float s_w[kV2MaxGroup][kV2S1SubTiles];
+  __shared__ float s_aux[kV2S1Threads];
+  __shared__ float s_m[kV2MaxGroup];
+  __shared__ float s_l[kV2MaxGroup];
+
+  const std::uint32_t nc = c1 - c0;
+
+  // Q group rows once; O accumulators start at zero.
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV2S1Threads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    s_q[g][d] =
+        q[(static_cast<std::size_t>(kv_head * group + g)) * head_dim + d];
+    s_o[g][d] = 0.0F;
+  }
+  __syncthreads();
+
+  auto cache_row = [&](std::uint32_t cell) -> std::uint32_t {
+    const std::uint32_t cell_pos = pos - cell;
+    return ring != 0 ? cell_pos % plane_rows : cell_pos;
+  };
+
+  // Owned pairs p = tid + 512*k over [0, group*nc): at most
+  // ceil(8*512/512) = 8 each. Scores stay in registers between phases.
+  const std::size_t total_pairs = static_cast<std::size_t>(group) * nc;
+  const std::uint32_t npairs =
+      tid < total_pairs
+          ? 1U + static_cast<std::uint32_t>((total_pairs - 1U - tid) /
+                                            kV2S1Threads)
+          : 0U;
+  float s_sco[8];
+  float lmax[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lmax[h] = kV2NegInf;
+  }
+
+  // Phase A: serial dots (V1 order) straight from global K.
+  for (std::uint32_t k = 0; k < npairs; ++k) {
+    const std::size_t p = static_cast<std::size_t>(tid) +
+                          static_cast<std::size_t>(kV2S1Threads) * k;
+    const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+    const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+    const std::uint32_t cell = c0 + j;
+    const __half* kr =
+        k_base + (kv_head_base + cache_row(cell)) * head_dim;
+    float acc = 0.0F;
+    for (std::uint32_t d = 0; d < head_dim; d += 2) {
+      const __half2 k2 = reinterpret_cast<const __half2*>(kr)[d / 2];
+      acc += s_q[h][d] * __half2float(k2.x);
+      acc += s_q[h][d + 1] * __half2float(k2.y);
+    }
+    const std::uint32_t head = kv_head * group + h;
+    const std::uint32_t bucket = cell < extent ? cell : extent;
+    const float score = acc * inv_scale +
+                        table[static_cast<std::size_t>(bucket) * heads + head];
+    scores[static_cast<std::size_t>(head) * scores_stride + cell] = score;
+    s_sco[k] = score;
+    if (score > lmax[h]) {
+      lmax[h] = score;
+    }
+  }
+  __syncthreads();
+
+  // Per-head slice max (max is order-independent, so this is exact).
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lmax[h];
+    __syncthreads();
+    if (tid == h) {
+      float m = kV2NegInf;
+      for (std::uint32_t t = 0; t < kV2S1Threads; ++t) {
+        m = fmaxf(m, s_aux[t]);
+      }
+      s_m[h] = m;
+    }
+    __syncthreads();
+  }
+
+  // Phase B: weights from register scores through a 256-cell shared window,
+  // then O rows straight from V (d-consecutive, coalesced).
+  float lsum[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lsum[h] = 0.0F;
+  }
+  for (std::uint32_t t0 = 0; t0 < nc; t0 += kV2S1SubTiles) {
+    const std::uint32_t jt =
+        t0 + kV2S1SubTiles < nc ? kV2S1SubTiles : nc - t0;
+    for (std::uint32_t k = 0; k < npairs; ++k) {
+      const std::size_t p = static_cast<std::size_t>(tid) +
+                            static_cast<std::size_t>(kV2S1Threads) * k;
+      const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+      const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+      if (j < t0 || j >= t0 + jt) {
+        continue;
+      }
+      const float w = expf(s_sco[k] - s_m[h]);
+      s_w[h][j - t0] = w;
+      lsum[h] += w;
+    }
+    __syncthreads();
+    for (std::uint32_t idx = tid; idx < group * head_dim; idx += kV2S1Threads) {
+      const std::uint32_t h = idx / head_dim;
+      const std::uint32_t d = idx % head_dim;
+      float acc = 0.0F;
+      for (std::uint32_t j = 0; j < jt; ++j) {
+        const std::uint32_t cell = c0 + t0 + j;
+        acc += s_w[h][j] *
+               __half2float(
+                   (v_base + (kv_head_base + cache_row(cell)) * head_dim)[d]);
+      }
+      s_o[h][d] += acc;
+    }
+    __syncthreads();
+  }
+
+  // Per-head slice sum.
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lsum[h];
+    __syncthreads();
+    if (tid == h) {
+      float l = 0.0F;
+      for (std::uint32_t t = 0; t < kV2S1Threads; ++t) {
+        l += s_aux[t];
+      }
+      s_l[h] = l;
+    }
+    __syncthreads();
+  }
+
+  // Partials for head h, split s at [(h * n_splits + s) * (head_dim + 2)]:
+  // max, sum, then the unnormalized out row.
+  __syncthreads();
+  if (tid < group) {
+    const std::uint32_t head = kv_head * group + tid;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      (static_cast<std::size_t>(head_dim) + 2);
+    prow[0] = s_m[tid];
+    prow[1] = s_l[tid];
+  }
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV2S1Threads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    const std::uint32_t head = kv_head * group + g;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      row_elems;
+    prow[2 + d] = s_o[g][d];
+  }
+}
+
+// Mid path (1024 < n_cells <= 8192): S1's register dots (half2,
+// serial d-order, scores bit-identical to V1) with the V rows staged
+// through shared once per block instead of re-read at every head —
+// the S1-small direct-V pattern re-reads each row per head (3x bytes),
+// which is free from MALL but not from DRAM. Weights stream through a
+// 32-cell shared window; V streams through a 32-row shared tile reused
+// across the 3 heads by the (head, dim) owners. 256 threads (grid:
+// slices of 1024, few concurrent MALL/DRAM streams), ~18KB shared.
+constexpr std::uint32_t kV2MThreads = 256;
+constexpr std::uint32_t kV2MSubTiles = 32;
+__global__ void Inkling2DecodeAttentionV2SplitKernelM1(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride,
+    float* partials, std::uint32_t heads, std::uint32_t group,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    std::uint32_t n_splits, float inv_scale) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::uint32_t c0 = (split * n_cells) / n_splits;
+  const std::uint32_t c1 = ((split + 1) * n_cells) / n_splits;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+
+  __shared__ float s_q[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ float s_o[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ float s_w[kV2MaxGroup][kV2MSubTiles];
+  __shared__ __half s_v[kV2MSubTiles][kV2MaxHeadDim];
+  __shared__ float s_aux[kV2MThreads];
+  __shared__ float s_m[kV2MaxGroup];
+  __shared__ float s_l[kV2MaxGroup];
+
+  const std::uint32_t nc = c1 - c0;
+
+  // Q group rows once; O accumulators start at zero.
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV2MThreads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    s_q[g][d] =
+        q[(static_cast<std::size_t>(kv_head * group + g)) * head_dim + d];
+    s_o[g][d] = 0.0F;
+  }
+  __syncthreads();
+
+  auto cache_row = [&](std::uint32_t cell) -> std::uint32_t {
+    const std::uint32_t cell_pos = pos - cell;
+    return ring != 0 ? cell_pos % plane_rows : cell_pos;
+  };
+
+  // Owned pairs p = tid + 256*k over [0, group*nc): at most
+  // ceil(8*1024/256) = 32 each. Scores stay in registers between phases.
+  const std::size_t total_pairs = static_cast<std::size_t>(group) * nc;
+  const std::uint32_t npairs =
+      tid < total_pairs
+          ? 1U + static_cast<std::uint32_t>((total_pairs - 1U - tid) /
+                                            kV2MThreads)
+          : 0U;
+  float s_sco[32];
+  float lmax[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lmax[h] = kV2NegInf;
+  }
+
+  // 16-byte V-tile loads need head_dim divisible by 8 (float4 of
+  // halves); the scalar fallback covers the rest. (k_vec declared here
+  // covers Phase B below.)
+  const bool k_vec = (head_dim % 8U) == 0;
+  const std::uint32_t k_vec_row = head_dim / 8U;
+
+  // Phase A: serial dots (V1 order) straight from global K (whole slice,
+  // no tiles: 12 pairs max at group 3).
+  for (std::uint32_t k = 0; k < npairs; ++k) {
+    const std::size_t p = static_cast<std::size_t>(tid) +
+                          static_cast<std::size_t>(kV2MThreads) * k;
+    const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+    const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+    const std::uint32_t cell = c0 + j;
+    const __half* kr =
+        k_base + (kv_head_base + cache_row(cell)) * head_dim;
+    float acc = 0.0F;
+    for (std::uint32_t d = 0; d < head_dim; d += 2) {
+      const __half2 k2 = reinterpret_cast<const __half2*>(kr)[d / 2];
+      acc += s_q[h][d] * __half2float(k2.x);
+      acc += s_q[h][d + 1] * __half2float(k2.y);
+    }
+    const std::uint32_t head = kv_head * group + h;
+    const std::uint32_t bucket = cell < extent ? cell : extent;
+    const float score = acc * inv_scale +
+                        table[static_cast<std::size_t>(bucket) * heads + head];
+    scores[static_cast<std::size_t>(head) * scores_stride + cell] = score;
+    s_sco[k] = score;
+    if (score > lmax[h]) {
+      lmax[h] = score;
+    }
+  }
+  __syncthreads();
+
+  // Per-head slice max (max is order-independent, so this is exact).
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lmax[h];
+    __syncthreads();
+    if (tid == h) {
+      float m = kV2NegInf;
+      for (std::uint32_t t = 0; t < kV2MThreads; ++t) {
+        m = fmaxf(m, s_aux[t]);
+      }
+      s_m[h] = m;
+    }
+    __syncthreads();
+  }
+
+  // Phase B: weights from register scores through a 32-cell shared window,
+  // then O rows from the 32-row shared V tile (one global V read per row,
+  // reused across the 3 heads by the (head, dim) owners).
+  float lsum[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lsum[h] = 0.0F;
+  }
+  for (std::uint32_t t0 = 0; t0 < nc; t0 += kV2MSubTiles) {
+    const std::uint32_t jt =
+        t0 + kV2MSubTiles < nc ? kV2MSubTiles : nc - t0;
+    // Weights (owner threads, register scores) and the V tile load touch
+    // disjoint shared regions, so no barrier between them — one barrier
+    // orders both before the O update, one more before the next tile.
+    for (std::uint32_t k = 0; k < npairs; ++k) {
+      const std::size_t p = static_cast<std::size_t>(tid) +
+                            static_cast<std::size_t>(kV2MThreads) * k;
+      const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+      const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+      if (j < t0 || j >= t0 + jt) {
+        continue;
+      }
+      const float w = expf(s_sco[k] - s_m[h]);
+      s_w[h][j - t0] = w;
+      lsum[h] += w;
+    }
+    // 16-byte V-tile loads (the V3 pattern) where head_dim allows
+    // them; the staged values are identical, only the load width changes.
+    if (k_vec) {
+      for (std::uint32_t i = tid; i < jt * k_vec_row; i += kV2MThreads) {
+        const std::uint32_t j = i / k_vec_row;
+        const std::uint32_t v = i % k_vec_row;
+        const __half* vr =
+            v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+        const float4 v4 = reinterpret_cast<const float4*>(vr)[v];
+        const __half* vh = reinterpret_cast<const __half*>(&v4);
+        for (std::uint32_t u = 0; u < 8U; ++u) {
+          s_v[j][8U * v + u] = vh[u];
+        }
+      }
+    } else {
+      for (std::uint32_t i = tid; i < jt * head_dim; i += kV2MThreads) {
+        const std::uint32_t j = i / head_dim;
+        const std::uint32_t d = i % head_dim;
+        s_v[j][d] =
+            (v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim)[d];
+      }
+    }
+    __syncthreads();
+    for (std::uint32_t i = tid; i < group * head_dim; i += kV2MThreads) {
+      const std::uint32_t h = i / head_dim;
+      const std::uint32_t d = i % head_dim;
+      float acc = 0.0F;
+      for (std::uint32_t j = 0; j < jt; ++j) {
+        acc += s_w[h][j] * __half2float(s_v[j][d]);
+      }
+      s_o[h][d] += acc;
+    }
+    __syncthreads();
+  }
+
+  // Per-head slice sum.
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lsum[h];
+    __syncthreads();
+    if (tid == h) {
+      float l = 0.0F;
+      for (std::uint32_t t = 0; t < kV2MThreads; ++t) {
+        l += s_aux[t];
+      }
+      s_l[h] = l;
+    }
+    __syncthreads();
+  }
+
+  // Partials for head h, split s at [(h * n_splits + s) * (head_dim + 2)]:
+  // max, sum, then the unnormalized out row.
+  __syncthreads();
+  if (tid < group) {
+    const std::uint32_t head = kv_head * group + tid;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      (static_cast<std::size_t>(head_dim) + 2);
+    prow[0] = s_m[tid];
+    prow[1] = s_l[tid];
+  }
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV2MThreads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    const std::uint32_t head = kv_head * group + g;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      row_elems;
+    prow[2 + d] = s_o[g][d];
+  }
+}
+
+// S2: single-launch short-n path (n_cells <= 1024). Same per-cell math
+// as M1 above (serial d-order half2 dots from the same Q and table, so the
+// scores are bit-identical), but each K row is read once per kv head: K is
+// staged through the same 32-cell shared tile V uses (16-byte float4 loads)
+// instead of re-read from global memory once per query head. The combine
+// folds in the same launch: the last block to finish for a kv head (an
+// atomic counter per kv head in a small device scratch, reset by that last
+// block) merges that head's splits exactly like the V2 combine kernel below
+// (same split-ascending order, same sink term, same gate epilogue), so one
+// launch serves the whole slot. Grid: ceil(n/64) splits x kv_heads, capped
+// at 15 splits (n=1024 -> 15x8 = 120 blocks = the resident slots, no
+// spillover wave; n=513 -> 9x8 = 72; 40 CUs). Shared is
+// Q 4KB + O 4KB + K/V tile 8KB + weights 1KB + aux 1KB + m/l, the same
+// ~18.5KB as M1, so 3 blocks stay resident per CU (SWZ=1 pads to 19,264 B,
+// still 3/CU). The last-block protocol
+// assumes the launches sharing `done` are ordered on one stream (true for
+// the decode loop and the tests: each kv head's counter runs 0..n_splits
+// exactly once per launch).
+// measurement probes (microbench only; probe != 0 changes outputs):
+// 0 = today's kernel; 1 = skip the QK dots (K tile loads stay live via a
+// trivial staged-tile read, weights forced to 1); 2 = skip the PV
+// accumulation (V tile loads stay, the O update is skipped); 3 = skip the
+// last-block combine fold (arrival vote, fence and sync stay, the fold is
+// skipped). Picked by SUPERROC_INK_DATTN_PROBE (read once, DattnS2Probe).
+// opt-in parallel score phase (SUPERROC_INK_DATTN_QKPAR=1, read once,
+// DattnS2Qkpar): 8 threads per (head, cell) pair, each 16 dims (8 half2
+// steps, same d order inside its slice), __shfl_xor reduction over the 8
+// lanes (offsets 4, 2, 1); 3 x 32 x 8 = 768 items -> 3 per thread. Only the
+// Phase-A dots are parallel; table term, softmax, PV and combine unchanged.
+// 64-cell tiles (SUPERROC_INK_DATTN_TILE64=1, read once, DattnS2Tile64,
+// on top of QKPAR): kTileCells = 64 halves the tile iterations and syncs;
+// the 8-threads-per-score layout covers 3 x 64 x 8 = 1536 items (6 per
+// thread). K/V staging, table term, softmax, PV and combine unchanged.
+// Conflict-free LDS layout for S2, opt-in via
+// SUPERROC_INK_DATTN_SWZ=1 (read once, DattnS2Swz; kSwz template below).
+// s_kv rows are padded 128 -> 136 halves (stride 68 dwords = 4 mod 32, so
+// consecutive rows no longer alias the same banks) and the half2 column c
+// is stored at c ^ ((c >> 5) & 1): the upper 32 columns flip their LSB, so
+// a wave's 8 QKPAR lanes (16-dim slices 16l..16l+15 of one row) and the PV
+// column readers hit 8 distinct banks instead of colliding 2-way on
+// lanes l and l+4. s_w rows are padded 32 -> 40 floats (stride 40 = 8 mod
+// 32). Both maps are bijections: the same values are written and read in
+// the same order, so the bits are identical. Growth: s_kv +512 B, s_w +256
+// B = +768 B (18,496 -> 19,264 B, still 64 KB / 19,264 = 3 blocks/CU).
+// SWZ applies to the probe-0 (production) instantiations only; the probe
+// kernels keep today's layout.
+template <int kSwz>
+__device__ __forceinline__ std::uint32_t S2KvHalf2(std::uint32_t c) {
+  if constexpr (kSwz == 1) {
+    return c ^ ((c >> 5) & 1U);
+  } else {
+    return c;
+  }
+}
+template <int kSwz>
+__device__ __forceinline__ std::uint32_t S2KvHalf(std::uint32_t d) {
+  if constexpr (kSwz == 1) {
+    return ((S2KvHalf2<kSwz>(d >> 1)) << 1) | (d & 1U);
+  } else {
+    return d;
+  }
+}
+constexpr std::uint32_t kV2S2TileCells = 32;
+template <int kProbe = 0, int kQkpar = 0, int kTileCells = 32, int kSwz = 0,
+          int kFast = 0>
+__global__ void Inkling2DecodeAttentionV2SplitKernelS2(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride,
+    float* out, float* partials, std::uint32_t* done, std::uint32_t heads,
+    std::uint32_t group, std::uint32_t head_dim, std::uint32_t n_cells,
+    std::uint32_t plane_rows, std::uint32_t ring, std::uint32_t pos,
+    std::uint32_t extent, std::uint32_t n_splits, float inv_scale,
+    const float* gate, std::int8_t* qs, float* ds) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::uint32_t c0 = (split * n_cells) / n_splits;
+  const std::uint32_t c1 = ((split + 1) * n_cells) / n_splits;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+
+  __shared__ float s_q[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ float s_o[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ __half
+      s_kv[kTileCells][kV2MaxHeadDim + (kSwz == 1 ? 8U : 0U)];
+  __shared__ float s_w[kV2MaxGroup][kTileCells + (kSwz == 1 ? 8U : 0U)];
+  // SUPERROC_INK_DECODE_KFAST bit 1: the kFast path reduces up to three per-head slices in parallel,
+  // so it needs one 256-entry row per head (+2 KB LDS, 19,264 -> 21,312 B,
+  // still 3 blocks/CU); the default path keeps the single 256-entry row.
+  __shared__ float s_aux[kFast == 1 ? 3U : 1U][kV2MThreads];
+  __shared__ float s_m[kV2MaxGroup];
+  __shared__ float s_l[kV2MaxGroup];
+
+  // pairs per slot in the 8-threads-per-score layout (3 x 32 x 8 =
+  // 768 items -> 3 per thread at 32-cell tiles; 3 x 64 x 8 = 1536 ->
+  // 6 per thread at 64-cell tiles).
+  constexpr std::uint32_t kPairsPerSlot = 3U * kTileCells / 32U;
+
+  const std::uint32_t nc = c1 - c0;
+
+  // Q group rows once; O accumulators start at zero.
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV2MThreads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    s_q[g][d] =
+        q[(static_cast<std::size_t>(kv_head * group + g)) * head_dim + d];
+    s_o[g][d] = 0.0F;
+  }
+  __syncthreads();
+
+  auto cache_row = [&](std::uint32_t cell) -> std::uint32_t {
+    const std::uint32_t cell_pos = pos - cell;
+    return ring != 0 ? cell_pos % plane_rows : cell_pos;
+  };
+
+  // Owned pairs p = tid + 256*k over [0, group*nc): the S2 split rule keeps
+  // nc <= 64, so at most ceil(8*64/256) = 2 each. Scores stay in registers.
+  const std::size_t total_pairs = static_cast<std::size_t>(group) * nc;
+  const std::uint32_t npairs =
+      tid < total_pairs
+          ? 1U + static_cast<std::uint32_t>((total_pairs - 1U - tid) /
+                                            kV2MThreads)
+          : 0U;
+  float s_sco[4];
+  float lmax[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lmax[h] = kV2NegInf;
+  }
+
+  const bool k_vec = (head_dim % 8U) == 0;
+  const std::uint32_t k_vec_row = head_dim / 8U;
+
+  // Stage one 32-cell V tile into s_kv (one float4 per thread). Phase B calls
+  // this per tile; the kFast path also calls it once for tile 0 right after
+  // Phase A so its global reads overlap the two per-head reductions.
+  auto load_v_tile = [&](std::uint32_t t0, std::uint32_t jt) {
+    if (k_vec) {
+      for (std::uint32_t i = tid; i < jt * k_vec_row; i += kV2MThreads) {
+        const std::uint32_t j = i / k_vec_row;
+        const std::uint32_t v = i % k_vec_row;
+        const __half* vr =
+            v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+        const float4 v4 = reinterpret_cast<const float4*>(vr)[v];
+        const __half* vh = reinterpret_cast<const __half*>(&v4);
+        for (std::uint32_t u = 0; u < 8U; ++u) {
+          s_kv[j][S2KvHalf<kSwz>(8U * v + u)] = vh[u];  // SWZ
+        }
+      }
+    } else {
+      for (std::uint32_t i = tid; i < jt * head_dim; i += kV2MThreads) {
+        const std::uint32_t j = i / head_dim;
+        const std::uint32_t d = i % head_dim;
+        s_kv[j][S2KvHalf<kSwz>(d)] =  // SWZ
+            (v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim)[d];
+      }
+    }
+  };
+
+  // Phase A: K tiles staged once per kv head (one float4 per thread, same
+  // 16-byte pattern as M1's V tile), then serial dots (M1's order) from the
+  // staged tile -> global scores + local max.
+  for (std::uint32_t t0 = 0; t0 < nc; t0 += kTileCells) {
+    const std::uint32_t jt =
+        t0 + kTileCells < nc ? kTileCells : nc - t0;
+    if (k_vec) {
+      for (std::uint32_t i = tid; i < jt * k_vec_row; i += kV2MThreads) {
+        const std::uint32_t j = i / k_vec_row;
+        const std::uint32_t v = i % k_vec_row;
+        const __half* kr =
+            k_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+        const float4 k4 = reinterpret_cast<const float4*>(kr)[v];
+        const __half* kh = reinterpret_cast<const __half*>(&k4);
+        for (std::uint32_t u = 0; u < 8U; ++u) {
+          s_kv[j][S2KvHalf<kSwz>(8U * v + u)] = kh[u];  // SWZ
+        }
+      }
+    } else {
+      for (std::uint32_t i = tid; i < jt * head_dim; i += kV2MThreads) {
+        const std::uint32_t j = i / head_dim;
+        const std::uint32_t d = i % head_dim;
+        s_kv[j][S2KvHalf<kSwz>(d)] =  // SWZ
+            (k_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim)[d];
+      }
+    }
+    __syncthreads();
+    if constexpr (kQkpar == 1 && kProbe != 1) {
+      // 8 threads per (head, cell) pair. Slot = tid / 8 (0..31), lane
+      // = tid % 8. Each slot owns pairs slot + 32*k (k < kPairsPerSlot:
+      // 3 per thread at 32-cell tiles, 6 at 64-cell tiles); the 8 lanes
+      // of a slot share one (h, jj) and slice the 128
+      // dims into 16-dim pieces (8 half2 steps, same d order inside the
+      // slice), then a __shfl_xor reduction over the 8 lanes (offsets 4, 2,
+      // 1). Lane 0 writes the score (table term unchanged) and updates the
+      // thread-local max; other lanes keep lmax at -inf so the later
+      // s_aux max reduction stays exact.
+      const std::uint32_t slot = tid / 8U;
+      const std::uint32_t lane = tid % 8U;
+      const std::uint32_t slice = head_dim / 8U;
+      for (std::uint32_t k = 0; k < kPairsPerSlot; ++k) {
+        const std::uint32_t pair = slot + 32U * k;
+        if (pair >= group * jt) {
+          continue;
+        }
+        const std::uint32_t h = pair / jt;
+        const std::uint32_t jj = pair % jt;
+        const __half* kr = s_kv[jj];
+        float part = 0.0F;
+        const std::uint32_t d0 = lane * slice;
+        for (std::uint32_t u = 0; u < slice / 2U; ++u) {
+          const std::uint32_t d = d0 + 2U * u;
+          const __half2 k2 = reinterpret_cast<const __half2*>(kr)[  // SWZ
+              S2KvHalf2<kSwz>(d / 2)];
+          part += s_q[h][d] * __half2float(k2.x);
+          part += s_q[h][d + 1] * __half2float(k2.y);
+        }
+        part += __shfl_xor(part, 4);
+        part += __shfl_xor(part, 2);
+        part += __shfl_xor(part, 1);
+        if (lane == 0) {
+          // Register scores (s_sco) cannot survive across tiles in the
+          // slot layout (k is per-tile here, but Phase B reruns the tile
+          // loop), so Phase B reloads the score from the global scores
+          // buffer written here; only lmax (a max, order-independent)
+          // is kept in registers.
+          const std::uint32_t j = t0 + jj;
+          const std::uint32_t head = kv_head * group + h;
+          const std::uint32_t cell = c0 + j;
+          const std::uint32_t bucket = cell < extent ? cell : extent;
+          const float score =
+              part * inv_scale +
+              table[static_cast<std::size_t>(bucket) * heads + head];
+          scores[static_cast<std::size_t>(head) * scores_stride + cell] =
+              score;
+          if (score > lmax[h]) {
+            lmax[h] = score;
+          }
+        }
+      }
+    } else {
+      for (std::uint32_t k = 0; k < npairs; ++k) {
+        const std::size_t p = static_cast<std::size_t>(tid) +
+                              static_cast<std::size_t>(kV2MThreads) * k;
+        const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+        const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+        if (j < t0 || j >= t0 + jt) {
+          continue;
+        }
+        const __half* kr = s_kv[j - t0];
+        float acc = 0.0F;
+        if constexpr (kProbe == 1) {
+          // probe 1: skip the dots; one staged-tile read keeps the K
+          // tile loads live (weights are forced to 1 in phase B).
+          acc = __half2float(kr[0]);
+        } else {
+          for (std::uint32_t d = 0; d < head_dim; d += 2) {
+            const __half2 k2 = reinterpret_cast<const __half2*>(kr)[  // SWZ
+                S2KvHalf2<kSwz>(d / 2)];
+            acc += s_q[h][d] * __half2float(k2.x);
+            acc += s_q[h][d + 1] * __half2float(k2.y);
+          }
+        }
+        const std::uint32_t head = kv_head * group + h;
+        const std::uint32_t cell = c0 + j;
+        const std::uint32_t bucket = cell < extent ? cell : extent;
+        const float score =
+            acc * inv_scale +
+            table[static_cast<std::size_t>(bucket) * heads + head];
+        scores[static_cast<std::size_t>(head) * scores_stride + cell] = score;
+        s_sco[k] = score;
+        if (score > lmax[h]) {
+          lmax[h] = score;
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // SUPERROC_INK_DECODE_KFAST bit 1: overlap Phase B's first V tile with the reductions below; Phase
+  // B skips its tile-0 V load (same V values, just read earlier).
+  if constexpr (kFast == 1) {
+    if (nc > 0) {
+      const std::uint32_t jt0 = nc < kTileCells ? nc : kTileCells;
+      load_v_tile(0, jt0);
+    }
+  }
+
+  // Per-head slice max (max is order-independent, so this is exact).
+  if constexpr (kFast == 1) {
+    // Group-parallel: threads 0..group-1 each scan their own 256-entry row in
+    // ascending order (max is order-independent), two barriers instead of 2
+    // per head. Falls back to the serial scans when group > 3 (no extra LDS).
+    if (group <= 3U) {
+      for (std::uint32_t h = 0; h < group; ++h) {
+        s_aux[h][tid] = lmax[h];
+      }
+      __syncthreads();
+      if (tid < group) {
+        float m = kV2NegInf;
+        for (std::uint32_t t = 0; t < kV2MThreads; ++t) {
+          m = fmaxf(m, s_aux[tid][t]);
+        }
+        s_m[tid] = m;
+      }
+      __syncthreads();
+    } else {
+      for (std::uint32_t h = 0; h < group; ++h) {
+        s_aux[0][tid] = lmax[h];
+        __syncthreads();
+        if (tid == h) {
+          float m = kV2NegInf;
+          for (std::uint32_t t = 0; t < kV2MThreads; ++t) {
+            m = fmaxf(m, s_aux[0][t]);
+          }
+          s_m[h] = m;
+        }
+        __syncthreads();
+      }
+    }
+  } else {
+    for (std::uint32_t h = 0; h < group; ++h) {
+      s_aux[0][tid] = lmax[h];
+      __syncthreads();
+      if (tid == h) {
+        float m = kV2NegInf;
+        for (std::uint32_t t = 0; t < kV2MThreads; ++t) {
+          m = fmaxf(m, s_aux[0][t]);
+        }
+        s_m[h] = m;
+      }
+      __syncthreads();
+    }
+  }
+
+  // Phase B: weights from register scores through a 32-cell shared window,
+  // then O rows from the 32-row shared V tile (one global V read per row,
+  // reused across the 3 heads by the (head, dim) owners). Identical to M1.
+  float lsum[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lsum[h] = 0.0F;
+  }
+  for (std::uint32_t t0 = 0; t0 < nc; t0 += kTileCells) {
+    const std::uint32_t jt =
+        t0 + kTileCells < nc ? kTileCells : nc - t0;
+    // Weights (owner threads, register scores) and the V tile load touch
+    // disjoint shared regions, so no barrier between them — one barrier
+    // orders both before the O update, one more before the next tile.
+    // the QKPAR score layout is slot-based (Phase A lane 0 wrote
+    // s_sco[k] for pair slot + 32*k), so the weight owner is lane 0 of each
+    // slot; other lanes keep lsum at 0 so the later s_aux sum stays exact.
+    if constexpr (kQkpar == 1 && kProbe != 1) {
+      // weight owner is lane 0 of each slot (same per-tile pair layout
+      // as Phase A). Scores come from the global scores buffer (Phase A
+      // wrote this block's cells there; block syncs cover visibility);
+      // other lanes keep lsum at 0 so the later s_aux sum stays exact.
+      const std::uint32_t slot = tid / 8U;
+      const std::uint32_t lane = tid % 8U;
+      if (lane == 0) {
+        for (std::uint32_t k = 0; k < kPairsPerSlot; ++k) {
+          const std::uint32_t pair = slot + 32U * k;
+          if (pair >= group * jt) {
+            continue;
+          }
+          const std::uint32_t h = pair / jt;
+          const std::uint32_t jj = pair % jt;
+          const std::uint32_t j = t0 + jj;
+          const std::uint32_t head = kv_head * group + h;
+          const std::uint32_t cell = c0 + j;
+          const float s =
+              scores[static_cast<std::size_t>(head) * scores_stride + cell];
+          const float w = expf(s - s_m[h]);
+          s_w[h][jj] = w;
+          lsum[h] += w;
+        }
+      }
+    } else {
+      for (std::uint32_t k = 0; k < npairs; ++k) {
+        const std::size_t p = static_cast<std::size_t>(tid) +
+                              static_cast<std::size_t>(kV2MThreads) * k;
+        const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+        const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+        if (j < t0 || j >= t0 + jt) {
+          continue;
+        }
+        // probe 1: weights forced to 1 (dots already skipped in phase A).
+        const float w =
+            (kProbe == 1) ? 1.0F : expf(s_sco[k] - s_m[h]);
+        s_w[h][j - t0] = w;
+        lsum[h] += w;
+      }
+    }
+    // kFast already staged tile 0 before the reductions.
+    if (!(kFast == 1 && t0 == 0)) {
+      load_v_tile(t0, jt);
+    }
+    __syncthreads();
+    // probe 2: skip the PV accumulation (V tile loads above stay live).
+    if constexpr (kProbe != 2) {
+      for (std::uint32_t i = tid; i < group * head_dim; i += kV2MThreads) {
+        const std::uint32_t h = i / head_dim;
+        const std::uint32_t d = i % head_dim;
+        float acc = 0.0F;
+        for (std::uint32_t j = 0; j < jt; ++j) {
+          acc += s_w[h][j] * __half2float(s_kv[j][S2KvHalf<kSwz>(d)]);
+        }
+        s_o[h][d] += acc;
+      }
+    }
+    __syncthreads();
+  }
+
+  // Per-head slice sum.
+  if constexpr (kFast == 1) {
+    // Group-parallel, each head's 256 entries still summed in ascending t
+    // (same association -> bit-identical). Serial fallback for group > 3.
+    if (group <= 3U) {
+      for (std::uint32_t h = 0; h < group; ++h) {
+        s_aux[h][tid] = lsum[h];
+      }
+      __syncthreads();
+      if (tid < group) {
+        float l = 0.0F;
+        for (std::uint32_t t = 0; t < kV2MThreads; ++t) {
+          l += s_aux[tid][t];
+        }
+        s_l[tid] = l;
+      }
+      __syncthreads();
+    } else {
+      for (std::uint32_t h = 0; h < group; ++h) {
+        s_aux[0][tid] = lsum[h];
+        __syncthreads();
+        if (tid == h) {
+          float l = 0.0F;
+          for (std::uint32_t t = 0; t < kV2MThreads; ++t) {
+            l += s_aux[0][t];
+          }
+          s_l[h] = l;
+        }
+        __syncthreads();
+      }
+    }
+  } else {
+    for (std::uint32_t h = 0; h < group; ++h) {
+      s_aux[0][tid] = lsum[h];
+      __syncthreads();
+      if (tid == h) {
+        float l = 0.0F;
+        for (std::uint32_t t = 0; t < kV2MThreads; ++t) {
+          l += s_aux[0][t];
+        }
+        s_l[h] = l;
+      }
+      __syncthreads();
+    }
+  }
+
+  // Partials for head h, split s at [(h * n_splits + s) * (head_dim + 2)]:
+  // max, sum, then the unnormalized out row. (No fence here: the sum
+  // reduction's loop-end barrier already covers s_m/s_l.)
+  if (tid < group) {
+    const std::uint32_t head = kv_head * group + tid;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      (static_cast<std::size_t>(head_dim) + 2);
+    prow[0] = s_m[tid];
+    prow[1] = s_l[tid];
+  }
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV2MThreads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    const std::uint32_t head = kv_head * group + g;
+    float* prow = partials +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      row_elems;
+    prow[2 + d] = s_o[g][d];
+  }
+
+  // Single-launch combine: this block's partials must be visible device-wide
+  // before the last finisher reads them. One arrival vote per BLOCK (thread
+  // 0): the last block to finish for this kv head folds exactly like
+  // Inkling2DecodeAttentionV2CombineKernel (same split-ascending order,
+  // same sink term, same gate epilogue) and resets this kv head's counter
+  // for the next launch. (A per-thread vote would admit a single thread,
+  // not a block, and diverge at the barriers below.)
+  __threadfence();
+  __shared__ unsigned s2_last;
+  if (tid == 0) {
+    s2_last =
+        (atomicAdd(done + kv_head, 1U) + 1U == n_splits) ? 1U : 0U;
+  }
+  __syncthreads();
+  // probe 3: skip the last-block combine fold (the arrival vote, fence
+  // and sync above stay, so the protocol cost remains in the timing).
+  if (s2_last != 0U && kProbe != 3) {
+    // All n_splits votes are in (that is what the count means), so no block
+    // will touch the counter again until the next launch: the reset fits
+    // anywhere in the tail, no fence needed after the fold.
+    if (tid == 0) {
+      done[kv_head] = 0U;
+    }
+    for (std::uint32_t h = tid; h < group; h += kV2MThreads) {
+      const std::uint32_t head = kv_head * group + h;
+      float m = kV2NegInf;
+      for (std::uint32_t s = 0; s < n_splits; ++s) {
+        const float ms =
+            partials[(static_cast<std::size_t>(head) * n_splits + s) *
+                     row_elems];
+        if (ms > m) {
+          m = ms;
+        }
+      }
+      float l = expf(-m);
+      for (std::uint32_t s = 0; s < n_splits; ++s) {
+        const float* prow = partials +
+                            (static_cast<std::size_t>(head) * n_splits + s) *
+                                row_elems;
+        l += prow[1] * expf(prow[0] - m);
+      }
+      s_m[h] = m;
+      s_l[h] = l;
+    }
+    __syncthreads();
+    for (std::uint32_t p = tid; p < group * head_dim; p += kV2MThreads) {
+      const std::uint32_t h = p / head_dim;
+      const std::uint32_t d = p % head_dim;
+      const std::uint32_t head = kv_head * group + h;
+      const float m = s_m[h];
+      const float l = s_l[h];
+      float acc = 0.0F;
+      for (std::uint32_t s = 0; s < n_splits; ++s) {
+        const float* prow = partials +
+                            (static_cast<std::size_t>(head) * n_splits + s) *
+                                row_elems;
+        acc += prow[2 + d] * expf(prow[0] - m);
+      }
+      // epilogue, same operations in the same order as the V2
+      // combine kernel: sigmoid(gate) scaling, or the plain write.
+      const float o = acc / l;
+      const std::uint32_t oi = static_cast<std::uint32_t>(
+          static_cast<std::size_t>(head) * head_dim + d);
+      float v;
+      if (gate != nullptr) {
+        const float g =
+            gate[static_cast<std::size_t>(head) * head_dim + d];
+        v = o * (1.0F / (1.0F + expf(-g)));
+      } else {
+        v = o;
+      }
+      out[oi] = v;
+      // QFOLD_ATTN: this wave owns the q8_1 block oi/32; quantise it from the
+      // values it just wrote, so the S4 quant launch can be skipped.
+      if (qs != nullptr) {
+        Inkling2QFoldAttnWave(v, oi, qs, ds);
+      }
+    }
+  }
+}
+
+// One block folds every head's splits: m = max max_s,
+// l = sum_s sum_s * exp(m_s - m) + exp(-m) (the zero-logit sink),
+// out = sum_s out_s * exp(m_s - m) / l.
+// `gate` (the attention gate projection, [heads][head_dim]) scales
+// the output by sigmoid(gate) at the final write — the same multiply the
+// separate Inkling2SigmoidMulKernel does (x *= 1/(1+exp(-g))), same two
+// roundings in the same order, so the bits are identical. Null keeps the
+// old epilogue exactly.
+__global__ void Inkling2DecodeAttentionV2CombineKernel(
+    const float* partials, float* out, std::uint32_t heads,
+    std::uint32_t head_dim, std::uint32_t n_splits, const float* gate) {
+  const std::uint32_t tid = threadIdx.x;
+  __shared__ float s_m[24 * 2];
+  for (std::uint32_t h = tid; h < heads; h += kV2Threads) {
+    const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+    float m = kV2NegInf;
+    for (std::uint32_t s = 0; s < n_splits; ++s) {
+      const float ms =
+          partials[(static_cast<std::size_t>(h) * n_splits + s) * row_elems];
+      if (ms > m) {
+        m = ms;
+      }
+    }
+    float l = expf(-m);
+    for (std::uint32_t s = 0; s < n_splits; ++s) {
+      const float* prow = partials +
+                          (static_cast<std::size_t>(h) * n_splits + s) *
+                              row_elems;
+      l += prow[1] * expf(prow[0] - m);
+    }
+    s_m[2 * h] = m;
+    s_m[2 * h + 1] = l;
+  }
+  __syncthreads();
+  const std::uint32_t pairs = heads * head_dim;
+  for (std::uint32_t p = tid; p < pairs; p += kV2Threads) {
+    const std::uint32_t h = p / head_dim;
+    const std::uint32_t d = p % head_dim;
+    const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+    const float m = s_m[2 * h];
+    const float l = s_m[2 * h + 1];
+    float acc = 0.0F;
+    for (std::uint32_t s = 0; s < n_splits; ++s) {
+      const float* prow = partials +
+                          (static_cast<std::size_t>(h) * n_splits + s) *
+                              row_elems;
+      acc += prow[2 + d] * expf(prow[0] - m);
+    }
+    const float o = acc / l;
+    if (gate != nullptr) {
+      const float g =
+          gate[static_cast<std::size_t>(h) * head_dim + d];
+      out[static_cast<std::size_t>(h) * head_dim + d] =
+          o * (1.0F / (1.0F + expf(-g)));
+    } else {
+      out[static_cast<std::size_t>(h) * head_dim + d] = o;
+    }
+  }
+}
+
+// SUPERROC_INK_DATTN_COMBINE_WIDE=1: the same fold as
+// Inkling2DecodeAttentionV2CombineKernel, launched over
+// ceil(heads * head_dim / 256) blocks so each thread owns ONE (head, dim)
+// pair instead of one block of 256 threads walking the pairs with a 256
+// stride (latency-bound: 1.83 ms per token at 32K, 65 splits). Every thread
+// runs the one-block kernel's arithmetic unchanged: its head's m / l with
+// the head loop's expressions (redundant per thread, same order), then the
+// pair loop body's serial split-ascending loop, the same max / rescale /
+// sum expressions and the same gate epilogue. Only which thread does which
+// pair moved, so the bits are identical. Keep these lines equal to the
+// one-block kernel's.
+__global__ void Inkling2DecodeAttentionV2CombineWideKernel(
+    const float* partials, float* out, std::uint32_t heads,
+    std::uint32_t head_dim, std::uint32_t n_splits, const float* gate,
+    std::int8_t* qs, float* ds) {
+  const std::uint32_t pairs = heads * head_dim;
+  const std::uint32_t p = blockIdx.x * kV2Threads + threadIdx.x;
+  if (p >= pairs) {
+    return;
+  }
+  const std::uint32_t h = p / head_dim;
+  const std::uint32_t d = p % head_dim;
+  // Per-head scalars: the one-block kernel's head loop, verbatim.
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  float m = kV2NegInf;
+  for (std::uint32_t s = 0; s < n_splits; ++s) {
+    const float ms =
+        partials[(static_cast<std::size_t>(h) * n_splits + s) * row_elems];
+    if (ms > m) {
+      m = ms;
+    }
+  }
+  float l = expf(-m);
+  for (std::uint32_t s = 0; s < n_splits; ++s) {
+    const float* prow = partials +
+                        (static_cast<std::size_t>(h) * n_splits + s) *
+                            row_elems;
+    l += prow[1] * expf(prow[0] - m);
+  }
+  // Per-pair fold: the one-block kernel's pair loop body, verbatim.
+  float acc = 0.0F;
+  for (std::uint32_t s = 0; s < n_splits; ++s) {
+    const float* prow = partials +
+                        (static_cast<std::size_t>(h) * n_splits + s) *
+                            row_elems;
+    acc += prow[2 + d] * expf(prow[0] - m);
+  }
+  const float o = acc / l;
+  float v;
+  if (gate != nullptr) {
+    const float g =
+        gate[static_cast<std::size_t>(h) * head_dim + d];
+    v = o * (1.0F / (1.0F + expf(-g)));
+  } else {
+    v = o;
+  }
+  out[p] = v;
+  // QFOLD_ATTN: p is this lane's out index, so the wave owns block p/32.
+  if (qs != nullptr) {
+    Inkling2QFoldAttnWave(v, p, qs, ds);
+  }
+}
+
+// V5 rows: S2 with blockIdx.z = row-in-group. Block (split, kv_head, rr)
+// does row r = row_base + rr's exact single-row S2 work on row r's q/table/
+// scores/out/gate/partials buffers and (kv_head, r) done counter, at its
+// pos_r = pos0 + r with its n_cells_r/n_splits_r, over the shared KV planes.
+// Blocks with split >= n_splits_r exit before voting, so each (kv_head, r)
+// counter runs 0..n_splits_r exactly once per launch.
+__global__ void Inkling2DecodeAttentionV2SplitKernelS2Rows(
+    const float* q, std::uint32_t q_stride, const __half* k_base,
+    const __half* v_base, const float* table, std::uint32_t table_stride,
+    float* scores, std::uint32_t scores_stride,
+    std::uint32_t scores_row_stride, float* out, std::uint32_t out_stride,
+    float* partials, std::uint32_t partials_row_stride, std::uint32_t* done,
+    std::uint32_t rows_total, std::uint32_t heads, std::uint32_t group,
+    std::uint32_t head_dim, std::uint32_t plane_rows, std::uint32_t ring,
+    std::uint32_t window, std::uint32_t pos0, std::uint32_t extent,
+    float inv_scale, const float* gate, std::uint32_t gate_stride,
+    std::uint32_t row_base, std::uint32_t s2_cells, std::uint32_t s2_cap,
+    std::int8_t* qs_rows, std::uint32_t qs_stride, float* ds_rows,
+    std::uint32_t ds_stride) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::uint32_t rr = blockIdx.z;
+  const std::uint32_t r = row_base + rr;
+  const std::uint32_t pos_r = pos0 + r;
+  const std::uint32_t n_cells_r =
+      ring != 0 ? (pos_r + 1 < window ? pos_r + 1 : window)
+                : (pos_r + 1 < plane_rows ? pos_r + 1 : plane_rows);
+  // same split rule as the host router (DattnV2RouteRow); geometry
+  // arrives as launch arguments because device code cannot read env.
+  std::uint32_t n_splits_r = (n_cells_r + s2_cells - 1U) / s2_cells;
+  if (n_splits_r < 1U) {
+    n_splits_r = 1U;
+  }
+  if (n_splits_r > s2_cap) {
+    n_splits_r = s2_cap;
+  }
+  if (split >= n_splits_r) {
+    return;
+  }
+  const float* qr = q + static_cast<std::size_t>(r) * q_stride;
+  const float* tabler = table + static_cast<std::size_t>(r) * table_stride;
+  float* scoresr = scores + static_cast<std::size_t>(r) * scores_row_stride;
+  float* outr = out + static_cast<std::size_t>(r) * out_stride;
+  float* partialsr =
+      partials + static_cast<std::size_t>(r) * partials_row_stride;
+  const float* gater =
+      gate != nullptr ? gate + static_cast<std::size_t>(r) * gate_stride
+                      : nullptr;
+  const std::uint32_t c0 = (split * n_cells_r) / n_splits_r;
+  const std::uint32_t c1 = ((split + 1) * n_cells_r) / n_splits_r;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+
+  __shared__ float s_q[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ float s_o[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ __half s_kv[kV2S2TileCells][kV2MaxHeadDim];
+  __shared__ float s_w[kV2MaxGroup][kV2S2TileCells];
+  __shared__ float s_aux[kV2MThreads];
+  __shared__ float s_m[kV2MaxGroup];
+  __shared__ float s_l[kV2MaxGroup];
+
+  const std::uint32_t nc = c1 - c0;
+
+  // Q group rows once; O accumulators start at zero.
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV2MThreads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    s_q[g][d] =
+        qr[(static_cast<std::size_t>(kv_head * group + g)) * head_dim + d];
+    s_o[g][d] = 0.0F;
+  }
+  __syncthreads();
+
+  auto cache_row = [&](std::uint32_t cell) -> std::uint32_t {
+    const std::uint32_t cell_pos = pos_r - cell;
+    return ring != 0 ? cell_pos % plane_rows : cell_pos;
+  };
+
+  // Owned pairs p = tid + 256*k over [0, group*nc): the S2 split rule keeps
+  // nc <= 64, so at most ceil(8*64/256) = 2 each. Scores stay in registers.
+  const std::size_t total_pairs = static_cast<std::size_t>(group) * nc;
+  const std::uint32_t npairs =
+      tid < total_pairs
+          ? 1U + static_cast<std::uint32_t>((total_pairs - 1U - tid) /
+                                            kV2MThreads)
+          : 0U;
+  float s_sco[4];
+  float lmax[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lmax[h] = kV2NegInf;
+  }
+
+  const bool k_vec = (head_dim % 8U) == 0;
+  const std::uint32_t k_vec_row = head_dim / 8U;
+
+  // Phase A: K tiles staged once per kv head (one float4 per thread, same
+  // 16-byte pattern as M1's V tile), then serial dots (M1's order) from the
+  // staged tile -> global scores + local max.
+  for (std::uint32_t t0 = 0; t0 < nc; t0 += kV2S2TileCells) {
+    const std::uint32_t jt =
+        t0 + kV2S2TileCells < nc ? kV2S2TileCells : nc - t0;
+    if (k_vec) {
+      for (std::uint32_t i = tid; i < jt * k_vec_row; i += kV2MThreads) {
+        const std::uint32_t j = i / k_vec_row;
+        const std::uint32_t v = i % k_vec_row;
+        const __half* kr =
+            k_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+        const float4 k4 = reinterpret_cast<const float4*>(kr)[v];
+        const __half* kh = reinterpret_cast<const __half*>(&k4);
+        for (std::uint32_t u = 0; u < 8U; ++u) {
+          s_kv[j][8U * v + u] = kh[u];
+        }
+      }
+    } else {
+      for (std::uint32_t i = tid; i < jt * head_dim; i += kV2MThreads) {
+        const std::uint32_t j = i / head_dim;
+        const std::uint32_t d = i % head_dim;
+        s_kv[j][d] =
+            (k_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim)[d];
+      }
+    }
+    __syncthreads();
+    for (std::uint32_t k = 0; k < npairs; ++k) {
+      const std::size_t p = static_cast<std::size_t>(tid) +
+                            static_cast<std::size_t>(kV2MThreads) * k;
+      const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+      const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+      if (j < t0 || j >= t0 + jt) {
+        continue;
+      }
+      const __half* kr = s_kv[j - t0];
+      float acc = 0.0F;
+      for (std::uint32_t d = 0; d < head_dim; d += 2) {
+        const __half2 k2 = reinterpret_cast<const __half2*>(kr)[d / 2];
+        acc += s_q[h][d] * __half2float(k2.x);
+        acc += s_q[h][d + 1] * __half2float(k2.y);
+      }
+      const std::uint32_t head = kv_head * group + h;
+      const std::uint32_t cell = c0 + j;
+      const std::uint32_t bucket = cell < extent ? cell : extent;
+      const float score = acc * inv_scale +
+                          tabler[static_cast<std::size_t>(bucket) * heads + head];
+      scoresr[static_cast<std::size_t>(head) * scores_stride + cell] = score;
+      s_sco[k] = score;
+      if (score > lmax[h]) {
+        lmax[h] = score;
+      }
+    }
+    __syncthreads();
+  }
+
+  // Per-head slice max (max is order-independent, so this is exact).
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lmax[h];
+    __syncthreads();
+    if (tid == h) {
+      float m = kV2NegInf;
+      for (std::uint32_t t = 0; t < kV2MThreads; ++t) {
+        m = fmaxf(m, s_aux[t]);
+      }
+      s_m[h] = m;
+    }
+    __syncthreads();
+  }
+
+  // Phase B: weights from register scores through a 32-cell shared window,
+  // then O rows from the 32-row shared V tile (one global V read per row,
+  // reused across the 3 heads by the (head, dim) owners). Identical to M1.
+  float lsum[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lsum[h] = 0.0F;
+  }
+  for (std::uint32_t t0 = 0; t0 < nc; t0 += kV2S2TileCells) {
+    const std::uint32_t jt =
+        t0 + kV2S2TileCells < nc ? kV2S2TileCells : nc - t0;
+    // Weights (owner threads, register scores) and the V tile load touch
+    // disjoint shared regions, so no barrier between them — one barrier
+    // orders both before the O update, one more before the next tile.
+    for (std::uint32_t k = 0; k < npairs; ++k) {
+      const std::size_t p = static_cast<std::size_t>(tid) +
+                            static_cast<std::size_t>(kV2MThreads) * k;
+      const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+      const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+      if (j < t0 || j >= t0 + jt) {
+        continue;
+      }
+      const float w = expf(s_sco[k] - s_m[h]);
+      s_w[h][j - t0] = w;
+      lsum[h] += w;
+    }
+    if (k_vec) {
+      for (std::uint32_t i = tid; i < jt * k_vec_row; i += kV2MThreads) {
+        const std::uint32_t j = i / k_vec_row;
+        const std::uint32_t v = i % k_vec_row;
+        const __half* vr =
+            v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+        const float4 v4 = reinterpret_cast<const float4*>(vr)[v];
+        const __half* vh = reinterpret_cast<const __half*>(&v4);
+        for (std::uint32_t u = 0; u < 8U; ++u) {
+          s_kv[j][8U * v + u] = vh[u];
+        }
+      }
+    } else {
+      for (std::uint32_t i = tid; i < jt * head_dim; i += kV2MThreads) {
+        const std::uint32_t j = i / head_dim;
+        const std::uint32_t d = i % head_dim;
+        s_kv[j][d] =
+            (v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim)[d];
+      }
+    }
+    __syncthreads();
+    for (std::uint32_t i = tid; i < group * head_dim; i += kV2MThreads) {
+      const std::uint32_t h = i / head_dim;
+      const std::uint32_t d = i % head_dim;
+      float acc = 0.0F;
+      for (std::uint32_t j = 0; j < jt; ++j) {
+        acc += s_w[h][j] * __half2float(s_kv[j][d]);
+      }
+      s_o[h][d] += acc;
+    }
+    __syncthreads();
+  }
+
+  // Per-head slice sum.
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lsum[h];
+    __syncthreads();
+    if (tid == h) {
+      float l = 0.0F;
+      for (std::uint32_t t = 0; t < kV2MThreads; ++t) {
+        l += s_aux[t];
+      }
+      s_l[h] = l;
+    }
+    __syncthreads();
+  }
+
+  // Partials for head h, split s at [(h * n_splits_r + s) * (head_dim + 2)]:
+  // max, sum, then the unnormalized out row. (No fence here: the sum
+  // reduction's loop-end barrier already covers s_m/s_l.)
+  if (tid < group) {
+    const std::uint32_t head = kv_head * group + tid;
+    float* prow = partialsr +
+                  (static_cast<std::size_t>(head) * n_splits_r + split) *
+                      (static_cast<std::size_t>(head_dim) + 2);
+    prow[0] = s_m[tid];
+    prow[1] = s_l[tid];
+  }
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV2MThreads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    const std::uint32_t head = kv_head * group + g;
+    float* prow = partialsr +
+                  (static_cast<std::size_t>(head) * n_splits_r + split) *
+                      row_elems;
+    prow[2 + d] = s_o[g][d];
+  }
+
+  // Single-launch combine: this block's partials must be visible device-wide
+  // before the last finisher reads them. One arrival vote per BLOCK (thread
+  // 0): the last block to finish for this (kv head, row) folds exactly like
+  // Inkling2DecodeAttentionV2CombineKernel (same split-ascending order,
+  // same sink term, same gate epilogue) and resets this (kv head, row)
+  // counter for the next launch. (A per-thread vote would admit a single
+  // thread, not a block, and diverge at the barriers below.)
+  __threadfence();
+  __shared__ unsigned s2_last;
+  if (tid == 0) {
+    s2_last =
+        (atomicAdd(done + static_cast<std::size_t>(kv_head) * rows_total + r,
+                   1U) +
+         1U == n_splits_r)
+            ? 1U
+            : 0U;
+  }
+  __syncthreads();
+  if (s2_last != 0U) {
+    // All n_splits_r votes are in (that is what the count means), so no block
+    // will touch the counter again until the next launch: the reset fits
+    // anywhere in the tail, no fence needed after the fold.
+    if (tid == 0) {
+      done[static_cast<std::size_t>(kv_head) * rows_total + r] = 0U;
+    }
+    for (std::uint32_t h = tid; h < group; h += kV2MThreads) {
+      const std::uint32_t head = kv_head * group + h;
+      float m = kV2NegInf;
+      for (std::uint32_t s = 0; s < n_splits_r; ++s) {
+        const float ms =
+            partialsr[(static_cast<std::size_t>(head) * n_splits_r + s) *
+                      row_elems];
+        if (ms > m) {
+          m = ms;
+        }
+      }
+      float l = expf(-m);
+      for (std::uint32_t s = 0; s < n_splits_r; ++s) {
+        const float* prow = partialsr +
+                            (static_cast<std::size_t>(head) * n_splits_r + s) *
+                                row_elems;
+        l += prow[1] * expf(prow[0] - m);
+      }
+      s_m[h] = m;
+      s_l[h] = l;
+    }
+    __syncthreads();
+    for (std::uint32_t p = tid; p < group * head_dim; p += kV2MThreads) {
+      const std::uint32_t h = p / head_dim;
+      const std::uint32_t d = p % head_dim;
+      const std::uint32_t head = kv_head * group + h;
+      const float m = s_m[h];
+      const float l = s_l[h];
+      float acc = 0.0F;
+      for (std::uint32_t s = 0; s < n_splits_r; ++s) {
+        const float* prow = partialsr +
+                            (static_cast<std::size_t>(head) * n_splits_r + s) *
+                                row_elems;
+        acc += prow[2 + d] * expf(prow[0] - m);
+      }
+      // epilogue, same operations in the same order as the V2
+      // combine kernel: sigmoid(gate) scaling, or the plain write.
+      // QFOLD_ATTN: the rows producer also writes the row's S4 Q8_1
+      // (same per-wave helper the single row uses) when qs_rows is set.
+      const float o = acc / l;
+      float v;
+      if (gater != nullptr) {
+        const float g =
+            gater[static_cast<std::size_t>(head) * head_dim + d];
+        v = o * (1.0F / (1.0F + expf(-g)));
+      } else {
+        v = o;
+      }
+      const std::uint32_t oi =
+          static_cast<std::uint32_t>(head) * head_dim + d;
+      outr[static_cast<std::size_t>(oi)] = v;
+      if (qs_rows != nullptr && ds_rows != nullptr) {
+        std::int8_t* qs_r =
+            qs_rows + static_cast<std::size_t>(r) * qs_stride;
+        float* ds_r = ds_rows + static_cast<std::size_t>(r) * ds_stride;
+        Inkling2QFoldAttnWave(v, oi, qs_r, ds_r);
+      }
+    }
+  }
+}
+
+// V5 rows: M1 with blockIdx.z = row-in-group, plus S2's in-launch combine
+// tail (same fold, same epilogue) on the (kv_head, r) done counter, so one
+// launch serves the group's rows exactly like one M1 split launch plus the
+// V2 combine per row. n_splits_r repeats the M1 slice rule for row r's
+// n_cells_r; blocks with split >= n_splits_r exit before voting.
+__global__ void Inkling2DecodeAttentionV2SplitKernelM1Rows(
+    const float* q, std::uint32_t q_stride, const __half* k_base,
+    const __half* v_base, const float* table, std::uint32_t table_stride,
+    float* scores, std::uint32_t scores_stride,
+    std::uint32_t scores_row_stride, float* out, std::uint32_t out_stride,
+    float* partials, std::uint32_t partials_row_stride, std::uint32_t* done,
+    std::uint32_t rows_total, std::uint32_t heads, std::uint32_t group,
+    std::uint32_t head_dim, std::uint32_t plane_rows, std::uint32_t ring,
+    std::uint32_t window, std::uint32_t pos0, std::uint32_t extent,
+    float inv_scale, const float* gate, std::uint32_t gate_stride,
+    std::uint32_t row_base, std::int8_t* qs_rows, std::uint32_t qs_stride,
+    float* ds_rows, std::uint32_t ds_stride) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::uint32_t rr = blockIdx.z;
+  const std::uint32_t r = row_base + rr;
+  const std::uint32_t pos_r = pos0 + r;
+  const std::uint32_t n_cells_r =
+      ring != 0 ? (pos_r + 1 < window ? pos_r + 1 : window)
+                : (pos_r + 1 < plane_rows ? pos_r + 1 : plane_rows);
+  const bool use_small_r = n_cells_r <= 1024U && (head_dim % 2U) == 0U;
+  std::uint32_t cells_per_split_r;
+  if (use_small_r) {
+    cells_per_split_r = (n_cells_r + 15U) / 16U;
+    if (cells_per_split_r < 1U) {
+      cells_per_split_r = 1U;
+    }
+  } else if (group <= 4U && n_cells_r >= 4608U) {
+    cells_per_split_r = 2048U;
+  } else {
+    cells_per_split_r = 1024U;
+  }
+  std::uint32_t n_splits_r =
+      (n_cells_r + cells_per_split_r - 1U) / cells_per_split_r;
+  if (n_splits_r < 1U) {
+    n_splits_r = 1U;
+  }
+  if (n_splits_r > models::inkling2::kInkling2DattnMaxSplits) {
+    n_splits_r = models::inkling2::kInkling2DattnMaxSplits;
+  }
+  if (split >= n_splits_r) {
+    return;
+  }
+  const float* qr = q + static_cast<std::size_t>(r) * q_stride;
+  const float* tabler = table + static_cast<std::size_t>(r) * table_stride;
+  float* scoresr = scores + static_cast<std::size_t>(r) * scores_row_stride;
+  float* outr = out + static_cast<std::size_t>(r) * out_stride;
+  float* partialsr =
+      partials + static_cast<std::size_t>(r) * partials_row_stride;
+  const float* gater =
+      gate != nullptr ? gate + static_cast<std::size_t>(r) * gate_stride
+                      : nullptr;
+  const std::uint32_t c0 = (split * n_cells_r) / n_splits_r;
+  const std::uint32_t c1 = ((split + 1) * n_cells_r) / n_splits_r;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+
+  __shared__ float s_q[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ float s_o[kV2MaxGroup][kV2MaxHeadDim];
+  __shared__ float s_w[kV2MaxGroup][kV2MSubTiles];
+  __shared__ __half s_v[kV2MSubTiles][kV2MaxHeadDim];
+  __shared__ float s_aux[kV2MThreads];
+  __shared__ float s_m[kV2MaxGroup];
+  __shared__ float s_l[kV2MaxGroup];
+
+  const std::uint32_t nc = c1 - c0;
+
+  // Q group rows once; O accumulators start at zero.
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV2MThreads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    s_q[g][d] =
+        qr[(static_cast<std::size_t>(kv_head * group + g)) * head_dim + d];
+    s_o[g][d] = 0.0F;
+  }
+  __syncthreads();
+
+  auto cache_row = [&](std::uint32_t cell) -> std::uint32_t {
+    const std::uint32_t cell_pos = pos_r - cell;
+    return ring != 0 ? cell_pos % plane_rows : cell_pos;
+  };
+
+  // Owned pairs p = tid + 256*k over [0, group*nc): at most
+  // ceil(8*1024/256) = 32 each. Scores stay in registers between phases.
+  const std::size_t total_pairs = static_cast<std::size_t>(group) * nc;
+  const std::uint32_t npairs =
+      tid < total_pairs
+          ? 1U + static_cast<std::uint32_t>((total_pairs - 1U - tid) /
+                                            kV2MThreads)
+          : 0U;
+  float s_sco[32];
+  float lmax[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lmax[h] = kV2NegInf;
+  }
+
+  // 16-byte V-tile loads need head_dim divisible by 8 (float4 of
+  // halves); the scalar fallback covers the rest. (k_vec declared here
+  // covers Phase B below.)
+  const bool k_vec = (head_dim % 8U) == 0;
+  const std::uint32_t k_vec_row = head_dim / 8U;
+
+  // Phase A: serial dots (V1 order) straight from global K (whole slice,
+  // no tiles: 12 pairs max at group 3).
+  for (std::uint32_t k = 0; k < npairs; ++k) {
+    const std::size_t p = static_cast<std::size_t>(tid) +
+                          static_cast<std::size_t>(kV2MThreads) * k;
+    const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+    const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+    const std::uint32_t cell = c0 + j;
+    const __half* kr =
+        k_base + (kv_head_base + cache_row(cell)) * head_dim;
+    float acc = 0.0F;
+    for (std::uint32_t d = 0; d < head_dim; d += 2) {
+      const __half2 k2 = reinterpret_cast<const __half2*>(kr)[d / 2];
+      acc += s_q[h][d] * __half2float(k2.x);
+      acc += s_q[h][d + 1] * __half2float(k2.y);
+    }
+    const std::uint32_t head = kv_head * group + h;
+    const std::uint32_t bucket = cell < extent ? cell : extent;
+    const float score = acc * inv_scale +
+                        tabler[static_cast<std::size_t>(bucket) * heads + head];
+    scoresr[static_cast<std::size_t>(head) * scores_stride + cell] = score;
+    s_sco[k] = score;
+    if (score > lmax[h]) {
+      lmax[h] = score;
+    }
+  }
+  __syncthreads();
+
+  // Per-head slice max (max is order-independent, so this is exact).
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lmax[h];
+    __syncthreads();
+    if (tid == h) {
+      float m = kV2NegInf;
+      for (std::uint32_t t = 0; t < kV2MThreads; ++t) {
+        m = fmaxf(m, s_aux[t]);
+      }
+      s_m[h] = m;
+    }
+    __syncthreads();
+  }
+
+  // Phase B: weights from register scores through a 32-cell shared window,
+  // then O rows from the 32-row shared V tile (one global V read per row,
+  // reused across the 3 heads by the (head, dim) owners).
+  float lsum[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lsum[h] = 0.0F;
+  }
+  for (std::uint32_t t0 = 0; t0 < nc; t0 += kV2MSubTiles) {
+    const std::uint32_t jt =
+        t0 + kV2MSubTiles < nc ? kV2MSubTiles : nc - t0;
+    // Weights (owner threads, register scores) and the V tile load touch
+    // disjoint shared regions, so no barrier between them — one barrier
+    // orders both before the O update, one more before the next tile.
+    for (std::uint32_t k = 0; k < npairs; ++k) {
+      const std::size_t p = static_cast<std::size_t>(tid) +
+                            static_cast<std::size_t>(kV2MThreads) * k;
+      const std::uint32_t h = static_cast<std::uint32_t>(p / nc);
+      const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
+      if (j < t0 || j >= t0 + jt) {
+        continue;
+      }
+      const float w = expf(s_sco[k] - s_m[h]);
+      s_w[h][j - t0] = w;
+      lsum[h] += w;
+    }
+    // 16-byte V-tile loads (the V3 pattern) where head_dim allows
+    // them; the staged values are identical, only the load width changes.
+    if (k_vec) {
+      for (std::uint32_t i = tid; i < jt * k_vec_row; i += kV2MThreads) {
+        const std::uint32_t j = i / k_vec_row;
+        const std::uint32_t v = i % k_vec_row;
+        const __half* vr =
+            v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+        const float4 v4 = reinterpret_cast<const float4*>(vr)[v];
+        const __half* vh = reinterpret_cast<const __half*>(&v4);
+        for (std::uint32_t u = 0; u < 8U; ++u) {
+          s_v[j][8U * v + u] = vh[u];
+        }
+      }
+    } else {
+      for (std::uint32_t i = tid; i < jt * head_dim; i += kV2MThreads) {
+        const std::uint32_t j = i / head_dim;
+        const std::uint32_t d = i % head_dim;
+        s_v[j][d] =
+            (v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim)[d];
+      }
+    }
+    __syncthreads();
+    for (std::uint32_t i = tid; i < group * head_dim; i += kV2MThreads) {
+      const std::uint32_t h = i / head_dim;
+      const std::uint32_t d = i % head_dim;
+      float acc = 0.0F;
+      for (std::uint32_t j = 0; j < jt; ++j) {
+        acc += s_w[h][j] * __half2float(s_v[j][d]);
+      }
+      s_o[h][d] += acc;
+    }
+    __syncthreads();
+  }
+
+  // Per-head slice sum.
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lsum[h];
+    __syncthreads();
+    if (tid == h) {
+      float l = 0.0F;
+      for (std::uint32_t t = 0; t < kV2MThreads; ++t) {
+        l += s_aux[t];
+      }
+      s_l[h] = l;
+    }
+    __syncthreads();
+  }
+
+  // Partials for head h, split s at [(h * n_splits_r + s) * (head_dim + 2)]:
+  // max, sum, then the unnormalized out row.
+  __syncthreads();
+  if (tid < group) {
+    const std::uint32_t head = kv_head * group + tid;
+    float* prow = partialsr +
+                  (static_cast<std::size_t>(head) * n_splits_r + split) *
+                      (static_cast<std::size_t>(head_dim) + 2);
+    prow[0] = s_m[tid];
+    prow[1] = s_l[tid];
+  }
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  for (std::uint32_t i = tid; i < group * head_dim; i += kV2MThreads) {
+    const std::uint32_t g = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    const std::uint32_t head = kv_head * group + g;
+    float* prow = partialsr +
+                  (static_cast<std::size_t>(head) * n_splits_r + split) *
+                      row_elems;
+    prow[2 + d] = s_o[g][d];
+  }
+
+  // Single-launch combine on the (kv_head, r) counter: the last block to
+  // finish folds exactly like Inkling2DecodeAttentionV2CombineKernel (same
+  // split-ascending order, same sink term, same gate epilogue) and resets
+  // the counter for the next launch.
+  __threadfence();
+  __shared__ unsigned s2_last;
+  if (tid == 0) {
+    s2_last =
+        (atomicAdd(done + static_cast<std::size_t>(kv_head) * rows_total + r,
+                   1U) +
+         1U == n_splits_r)
+            ? 1U
+            : 0U;
+  }
+  __syncthreads();
+  if (s2_last != 0U) {
+    if (tid == 0) {
+      done[static_cast<std::size_t>(kv_head) * rows_total + r] = 0U;
+    }
+    for (std::uint32_t h = tid; h < group; h += kV2MThreads) {
+      const std::uint32_t head = kv_head * group + h;
+      float m = kV2NegInf;
+      for (std::uint32_t s = 0; s < n_splits_r; ++s) {
+        const float ms =
+            partialsr[(static_cast<std::size_t>(head) * n_splits_r + s) *
+                      row_elems];
+        if (ms > m) {
+          m = ms;
+        }
+      }
+      float l = expf(-m);
+      for (std::uint32_t s = 0; s < n_splits_r; ++s) {
+        const float* prow = partialsr +
+                            (static_cast<std::size_t>(head) * n_splits_r + s) *
+                                row_elems;
+        l += prow[1] * expf(prow[0] - m);
+      }
+      s_m[h] = m;
+      s_l[h] = l;
+    }
+    __syncthreads();
+    for (std::uint32_t p = tid; p < group * head_dim; p += kV2MThreads) {
+      const std::uint32_t h = p / head_dim;
+      const std::uint32_t d = p % head_dim;
+      const std::uint32_t head = kv_head * group + h;
+      const float m = s_m[h];
+      const float l = s_l[h];
+      float acc = 0.0F;
+      for (std::uint32_t s = 0; s < n_splits_r; ++s) {
+        const float* prow = partialsr +
+                            (static_cast<std::size_t>(head) * n_splits_r + s) *
+                                row_elems;
+        acc += prow[2 + d] * expf(prow[0] - m);
+      }
+      // QFOLD_ATTN: as in the S2 rows tail above.
+      const float o = acc / l;
+      float v;
+      if (gater != nullptr) {
+        const float g =
+            gater[static_cast<std::size_t>(head) * head_dim + d];
+        v = o * (1.0F / (1.0F + expf(-g)));
+      } else {
+        v = o;
+      }
+      const std::uint32_t oi =
+          static_cast<std::uint32_t>(head) * head_dim + d;
+      outr[static_cast<std::size_t>(oi)] = v;
+      if (qs_rows != nullptr && ds_rows != nullptr) {
+        std::int8_t* qs_r =
+            qs_rows + static_cast<std::size_t>(r) * qs_stride;
+        float* ds_r = ds_rows + static_cast<std::size_t>(r) * ds_stride;
+        Inkling2QFoldAttnWave(v, oi, qs_r, ds_r);
+      }
+    }
+  }
+}
+
+// V5 rows: V6 with blockIdx.z = row-in-group, plus S2's in-launch combine
+// tail (same fold, same epilogue) on the (kv_head, r) done counter, so one
+// launch serves the group's rows exactly like one V6 split launch plus the
+// V2 combine per row. n_splits_r repeats the 512-cell slice rule for row
+// r's n_cells_r; blocks with split >= n_splits_r exit before voting.
+__global__ void Inkling2DecodeAttentionV2SplitKernelV6Rows(
+    const float* q, std::uint32_t q_stride, const __half* k_base,
+    const __half* v_base, const float* table, std::uint32_t table_stride,
+    float* scores, std::uint32_t scores_stride,
+    std::uint32_t scores_row_stride, float* out, std::uint32_t out_stride,
+    float* partials, std::uint32_t partials_row_stride, std::uint32_t* done,
+    std::uint32_t rows_total, std::uint32_t heads, std::uint32_t group,
+    std::uint32_t head_dim, std::uint32_t plane_rows, std::uint32_t ring,
+    std::uint32_t window, std::uint32_t pos0, std::uint32_t extent,
+    float /*inv_scale*/, const float* gate, std::uint32_t gate_stride,
+    std::uint32_t row_base, std::int8_t* qs_rows, std::uint32_t qs_stride,
+    float* ds_rows, std::uint32_t ds_stride) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wave = tid >> 5U;
+  const std::uint32_t sub = lane & 15U;
+  const std::uint32_t half_id = lane >> 4U;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::uint32_t rr = blockIdx.z;
+  const std::uint32_t r = row_base + rr;
+  const std::uint32_t pos_r = pos0 + r;
+  const std::uint32_t n_cells_r =
+      ring != 0 ? (pos_r + 1 < window ? pos_r + 1 : window)
+                : (pos_r + 1 < plane_rows ? pos_r + 1 : plane_rows);
+  std::uint32_t n_splits_r = (n_cells_r + 511U) / 512U;
+  if (n_splits_r < 1U) {
+    n_splits_r = 1U;
+  }
+  if (n_splits_r > models::inkling2::kInkling2DattnMaxSplits) {
+    n_splits_r = models::inkling2::kInkling2DattnMaxSplits;
+  }
+  if (split >= n_splits_r) {
+    return;
+  }
+  const float* qr = q + static_cast<std::size_t>(r) * q_stride;
+  const float* tabler = table + static_cast<std::size_t>(r) * table_stride;
+  float* scoresr = scores + static_cast<std::size_t>(r) * scores_row_stride;
+  float* outr = out + static_cast<std::size_t>(r) * out_stride;
+  float* partialsr =
+      partials + static_cast<std::size_t>(r) * partials_row_stride;
+  const float* gater =
+      gate != nullptr ? gate + static_cast<std::size_t>(r) * gate_stride
+                      : nullptr;
+  const std::uint32_t c0 = (split * n_cells_r) / n_splits_r;
+  const std::uint32_t c1 = ((split + 1) * n_cells_r) / n_splits_r;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+  constexpr float kV6ScoreScale = 1.4142135623730951F;
+
+  __shared__ __half s_qh[16][128];
+  __shared__ __half kv_lds[128 * 24];
+  __shared__ float s_frag[8][32][4];
+  __shared__ __half p_lds[16][24];
+  __shared__ float s_aux[kV4Threads];
+  __shared__ float s_m[kV2MaxGroup];
+  __shared__ float s_l[kV2MaxGroup];
+
+  const std::uint32_t nc = c1 - c0;
+
+  // Q tile: group live rows scaled by the f16-exact 2^-4, rows group..15
+  // zero (the WMMA row tile is 16 rows; dead rows are never written back).
+  for (std::uint32_t i = tid; i < 16U * head_dim; i += kV4Threads) {
+    const std::uint32_t rq = i / head_dim;
+    const std::uint32_t d = i % head_dim;
+    float v = 0.0F;
+    if (rq < group) {
+      v = qr[(static_cast<std::size_t>(kv_head * group + rq)) * head_dim + d] *
+          0.0625F;
+    }
+    s_qh[rq][d] = __float2half(v);
+  }
+  // P dead rows stay zero for the whole split (live rows are rewritten per
+  // tile before the P x V WMMA reads them).
+  for (std::uint32_t i = tid; i < (16U - group) * 16U; i += kV4Threads) {
+    p_lds[group + i / 16U][i % 16U] = __float2half(0.0F);
+  }
+  // O accumulators (per wave: this wave's 16-dim tile over all 16 rows).
+  inkling2_dattn_v6_v8f o_acc = {};
+
+  auto cache_row = [&](std::uint32_t cell) -> std::uint32_t {
+    const std::uint32_t cell_pos = pos_r - cell;
+    return ring != 0 ? cell_pos % plane_rows : cell_pos;
+  };
+
+  // Owned pairs (h, j) of a tile, dense: qq = h*jt + jj. group*jt <= 128
+  // < 256, so a thread claims at most one pair per 16-key tile: at most 32
+  // over the split (nc <= 512 with 512-cell slices).
+  float s_sco[32];
+  float lmax[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lmax[h] = kV2NegInf;
+  }
+  std::uint32_t nsp = 0;
+
+  // K staging: one 16-key tile is 16 rows x 16 float4/row = 256 float4 =
+  // one per thread; the next tile's loads (registers) overlap this tile's
+  // WMMA below. kv_lds rows are keys with the +8 pad past 128 dims.
+  const std::uint32_t k_vec_row = head_dim / 8U;
+  float4 k_pre = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+  auto load_k_tile = [&](std::uint32_t t0, std::uint32_t jt) {
+    float4 v = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    const std::uint32_t i = tid;
+    if (i < jt * k_vec_row) {
+      const std::uint32_t j = i / k_vec_row;
+      const std::uint32_t vi = i % k_vec_row;
+      const __half* row =
+          k_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+      v = reinterpret_cast<const float4*>(row)[vi];
+    }
+    k_pre = v;
+  };
+  auto store_k_tile = [&](std::uint32_t jt) {
+    const std::uint32_t i = tid;
+    if (i < jt * k_vec_row) {
+      const std::uint32_t j = i / k_vec_row;
+      const std::uint32_t vi = i % k_vec_row;
+      const float4 k4 = k_pre;
+      const __half* kh = reinterpret_cast<const __half*>(&k4);
+      // Packed row: float4 vi holds dims 8*vi..8*vi+7 (V5's 8*v rule), so
+      // the row reads back as 128 contiguous dims for the WMMA fragments.
+      for (std::uint32_t u = 0; u < 8U; ++u) {
+        kv_lds[j * 136U + 8U * vi + u] = kh[u];
+      }
+    }
+  };
+
+  const std::uint32_t n_tiles = (nc + 15U) / 16U;
+  const std::uint32_t jt0 = n_tiles == 1 ? nc : 16U;
+
+  // Phase A: K tiles -> WMMA scores (spilled, summed across the 8 dim
+  // waves) -> global scores + local max. Score = S*sqrt(2) + table.
+  load_k_tile(0, jt0);
+  store_k_tile(jt0);
+  __syncthreads();
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * 16U;
+    const std::uint32_t jt = t0 + 16U < nc ? 16U : nc - t0;
+    const bool has_next = tt + 1 < n_tiles;
+    const std::uint32_t nt0 = t0 + 16U;
+    const std::uint32_t njt =
+        has_next ? (nt0 + 16U < nc ? 16U : nc - nt0) : 0U;
+    if (has_next) {
+      load_k_tile(nt0, njt);
+    }
+    {
+      const std::uint32_t d0 = wave * 16U;
+      const inkling2_dattn_v6_v16h q_frag =
+          Inkling2DattnV6LoadFrag(&s_qh[sub][d0]);
+      const inkling2_dattn_v6_v16h k_frag =
+          Inkling2DattnV6LoadFrag(&kv_lds[sub * 136U + d0]);
+      inkling2_dattn_v6_v8f s_acc = {};
+      s_acc = Inkling2DattnV6Wmma(q_frag, k_frag, s_acc);
+      for (std::uint32_t i = 0; i < 4U; ++i) {
+        s_frag[wave][lane][i] = s_acc[i];
+      }
+    }
+    __syncthreads();
+    for (std::uint32_t qq = tid; qq < group * jt; qq += kV4Threads) {
+      const std::uint32_t h = qq / jt;
+      const std::uint32_t jj = qq % jt;
+      const std::uint32_t frag_lane = ((h & 1U) << 4U) | jj;
+      const std::uint32_t frag_i = h >> 1U;
+      float s = 0.0F;
+#pragma unroll
+      for (std::uint32_t w = 0; w < 8U; ++w) {
+        s += s_frag[w][frag_lane][frag_i];
+      }
+      const std::uint32_t head = kv_head * group + h;
+      const std::uint32_t cell = c0 + t0 + jj;
+      const std::uint32_t bucket = cell < extent ? cell : extent;
+      const float score =
+          s * kV6ScoreScale + tabler[bucket * heads + head];
+      scoresr[static_cast<std::size_t>(head) * scores_stride + cell] = score;
+      s_sco[nsp] = score;
+      if (score > lmax[h]) {
+        lmax[h] = score;
+      }
+      ++nsp;
+    }
+    __syncthreads();
+    if (has_next) {
+      store_k_tile(njt);
+      __syncthreads();
+    }
+  }
+
+  // Per-head slice max (max is order-independent, so this is exact).
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lmax[h];
+    __syncthreads();
+    if (tid == h) {
+      float m = kV2NegInf;
+      for (std::uint32_t t = 0; t < kV4Threads; ++t) {
+        m = fmaxf(m, s_aux[t]);
+      }
+      s_m[h] = m;
+    }
+    __syncthreads();
+  }
+  // Phase B: weights from the register scores against the slice max, then
+  // O rows from the transposed 16-key V tile (one global V read per row,
+  // reused across the group's heads). P is converted to f16 for the WMMA;
+  // the V transpose (dims x keys) copies the Qwen layout (one key per lane,
+  // conflict-free LDS writes). o_acc accumulates in registers with no
+  // rescale: the weights already use the final slice max, as in V5.
+  float lsum[8];
+  for (std::uint32_t h = 0; h < group; ++h) {
+    lsum[h] = 0.0F;
+  }
+  auto stage_v_tile = [&](std::uint32_t t0, std::uint32_t jt) {
+    const std::uint32_t v_key = lane % 16U;
+    const std::uint32_t v_slice = (tid / 16U) * 8U;
+    uint4 v = make_uint4(0U, 0U, 0U, 0U);
+    if (v_key < jt) {
+      const __half* row =
+          v_base + (kv_head_base + cache_row(c0 + t0 + v_key)) * head_dim;
+      v = reinterpret_cast<const uint4*>(row + v_slice)[0];
+    }
+    const __half* vh = reinterpret_cast<const __half*>(&v);
+    for (std::uint32_t u = 0; u < 8U; ++u) {
+      kv_lds[(v_slice + u) * 24U + v_key] =
+          v_key < jt ? vh[u] : __float2half(0.0F);
+    }
+  };
+  std::uint32_t nsq = 0;
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * 16U;
+    const std::uint32_t jt = t0 + 16U < nc ? 16U : nc - t0;
+    stage_v_tile(t0, jt);
+    // Same dense traversal as phase A, so nsq replays nsp exactly.
+    for (std::uint32_t qq = tid; qq < group * jt; qq += kV4Threads) {
+      const std::uint32_t h = qq / jt;
+      const std::uint32_t jj = qq % jt;
+      const float w = expf(s_sco[nsq] - s_m[h]);
+      p_lds[h][jj] = __float2half(w);
+      lsum[h] += w;
+      ++nsq;
+    }
+    __syncthreads();
+    // O += P x V for this tile's 16 keys: wave w owns dims 16*w..16*w+15.
+    {
+      const std::uint32_t d0 = wave * 16U;
+      const inkling2_dattn_v6_v16h v_frag =
+          Inkling2DattnV6LoadFrag(&kv_lds[(d0 + sub) * 24U]);
+      const inkling2_dattn_v6_v16h p_frag =
+          Inkling2DattnV6LoadFrag(&p_lds[sub][0]);
+      o_acc = Inkling2DattnV6Wmma(p_frag, v_frag, o_acc);
+    }
+    __syncthreads();
+  }
+
+  // Per-head slice sum.
+  for (std::uint32_t h = 0; h < group; ++h) {
+    s_aux[tid] = lsum[h];
+    __syncthreads();
+    if (tid == h) {
+      float l = 0.0F;
+      for (std::uint32_t t = 0; t < kV4Threads; ++t) {
+        l += s_aux[t];
+      }
+      s_l[h] = l;
+    }
+    __syncthreads();
+  }
+
+  // Partials for head h, split s at [(h * n_splits_r + s) * (head_dim + 2)]:
+  // max, sum, then the unnormalized out row. m/l match V5's layout exactly;
+  // O comes from the per-wave registers (wave w owns dims 16*w..16*w+15).
+  __syncthreads();
+  if (tid < group) {
+    const std::uint32_t head = kv_head * group + tid;
+    float* prow = partialsr +
+                  (static_cast<std::size_t>(head) * n_splits_r + split) *
+                      (static_cast<std::size_t>(head_dim) + 2);
+    prow[0] = s_m[tid];
+    prow[1] = s_l[tid];
+  }
+  {
+    const std::uint32_t d = wave * 16U + sub;
+    for (std::uint32_t i = 0; i < 8U; ++i) {
+      const std::uint32_t rh = 2U * i + half_id;
+      if (rh < group) {
+        const std::uint32_t head = kv_head * group + rh;
+        float* prow = partialsr +
+                      (static_cast<std::size_t>(head) * n_splits_r + split) *
+                          (static_cast<std::size_t>(head_dim) + 2);
+        prow[2 + d] = o_acc[i];
+      }
+    }
+  }
+
+  // Single-launch combine on the (kv_head, r) counter: the last block to
+  // finish folds exactly like Inkling2DecodeAttentionV2CombineKernel (same
+  // split-ascending order, same sink term, same gate epilogue) and resets
+  // the counter for the next launch.
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  __threadfence();
+  __shared__ unsigned s2_last;
+  if (tid == 0) {
+    s2_last =
+        (atomicAdd(done + static_cast<std::size_t>(kv_head) * rows_total + r,
+                   1U) +
+         1U == n_splits_r)
+            ? 1U
+            : 0U;
+  }
+  __syncthreads();
+  if (s2_last != 0U) {
+    if (tid == 0) {
+      done[static_cast<std::size_t>(kv_head) * rows_total + r] = 0U;
+    }
+    for (std::uint32_t h = tid; h < group; h += kV4Threads) {
+      const std::uint32_t head = kv_head * group + h;
+      float m = kV2NegInf;
+      for (std::uint32_t s = 0; s < n_splits_r; ++s) {
+        const float ms =
+            partialsr[(static_cast<std::size_t>(head) * n_splits_r + s) *
+                      row_elems];
+        if (ms > m) {
+          m = ms;
+        }
+      }
+      float l = expf(-m);
+      for (std::uint32_t s = 0; s < n_splits_r; ++s) {
+        const float* prow = partialsr +
+                            (static_cast<std::size_t>(head) * n_splits_r + s) *
+                                row_elems;
+        l += prow[1] * expf(prow[0] - m);
+      }
+      s_m[h] = m;
+      s_l[h] = l;
+    }
+    __syncthreads();
+    for (std::uint32_t p = tid; p < group * head_dim; p += kV4Threads) {
+      const std::uint32_t h = p / head_dim;
+      const std::uint32_t d = p % head_dim;
+      const std::uint32_t head = kv_head * group + h;
+      const float m = s_m[h];
+      const float l = s_l[h];
+      float acc = 0.0F;
+      for (std::uint32_t s = 0; s < n_splits_r; ++s) {
+        const float* prow = partialsr +
+                            (static_cast<std::size_t>(head) * n_splits_r + s) *
+                                row_elems;
+        acc += prow[2 + d] * expf(prow[0] - m);
+      }
+      // QFOLD_ATTN: as in the S2 rows tail above.
+      const float o = acc / l;
+      float v;
+      if (gater != nullptr) {
+        const float g =
+            gater[static_cast<std::size_t>(head) * head_dim + d];
+        v = o * (1.0F / (1.0F + expf(-g)));
+      } else {
+        v = o;
+      }
+      const std::uint32_t oi =
+          static_cast<std::uint32_t>(head) * head_dim + d;
+      outr[static_cast<std::size_t>(oi)] = v;
+      if (qs_rows != nullptr && ds_rows != nullptr) {
+        std::int8_t* qs_r =
+            qs_rows + static_cast<std::size_t>(r) * qs_stride;
+        float* ds_r = ds_rows + static_cast<std::size_t>(r) * ds_stride;
+        Inkling2QFoldAttnWave(v, oi, qs_r, ds_r);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+// S2 split geometry knobs (read once; unset or malformed = today's
+// 64 cells per split / 15-split cap). Cells clamp to [1, 1024], cap to
+// [1, kInkling2DattnMaxSplits]; the cap never exceeds kInkling2DattnMaxSplits
+// (= 128), so the partials buffer — sized by that constant in
+// inkling2_state.hpp (s.dattn_partials) via
+// Inkling2DattnV2PartialsElements — needs no growth for any allowed value.
+std::uint32_t DattnS2CellsPerSplit() {
+  static const std::uint32_t kCells = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_S2_CELLS");
+    if (e == nullptr || e[0] == '\0') {
+      return 64U;
+    }
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(e, &end, 10);
+    // The S2 kernels keep at most four score pairs per thread (s_sco[4]),
+    // so a split may hold at most 64 cells; larger values fall back.
+    if (end == e || *end != '\0' || v < 1UL || v > 64UL) {
+      return 64U;
+    }
+    return static_cast<std::uint32_t>(v);
+  }();
+  return kCells;
+}
+std::uint32_t DattnS2SplitCap() {
+  static const std::uint32_t kCap = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_S2_CAP");
+    if (e == nullptr || e[0] == '\0') {
+      return 15U;
+    }
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(e, &end, 10);
+    if (end == e || *end != '\0' || v < 1UL ||
+        v > models::inkling2::kInkling2DattnMaxSplits) {
+      return 15U;
+    }
+    return static_cast<std::uint32_t>(v);
+  }();
+  return kCap;
+}
+
+// probe picker (read once; unset or malformed = 0 = today's kernel).
+// Probes change outputs: microbench only, never production.
+int DattnS2Probe() {
+  static const int kProbe = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_PROBE");
+    if (e == nullptr || e[0] == '\0') {
+      return 0;
+    }
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (end == e || *end != '\0' || v < 0L || v > 3L) {
+      return 0;
+    }
+    return static_cast<int>(v);
+  }();
+  return kProbe;
+}
+
+// parallel-score opt-in (read once; =1 enables the 8-threads-per-score
+// Phase A, default 0 = today's serial dots). Quality-gated, opt-in only.
+int DattnS2Qkpar() {
+  static const int kQkpar = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_QKPAR");
+    if (e != nullptr && e[0] == '1' && e[1] == '\0') {
+      return 1;
+    }
+    return 0;
+  }();
+  return kQkpar;
+}
+
+// Wide combine opt-in (read once; =1 launches the combine over
+// ceil(pairs / 256) blocks, one (head, dim) pair per thread, default 0 =
+// today's one block). Bit-identical by construction (same per-pair
+// expressions), so it is an exactness-gated opt-in, not a quality-gated one.
+int DattnCombineWide() {
+  static const int kWide = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_COMBINE_WIDE");
+    if (e != nullptr && e[0] == '1' && e[1] == '\0') {
+      return 1;
+    }
+    return 0;
+  }();
+  return kWide;
+}
+
+// 64-cell-tile opt-in (read once; =1 takes the 64-cell S2 variant,
+// default 0 = today's 32-cell tiles). Only takes effect on top of QKPAR=1;
+// without QKPAR the 32-cell kernel runs. Quality-gated, opt-in only.
+int DattnS2Tile64() {
+  static const int kTile64 = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_TILE64");
+    if (e != nullptr && e[0] == '1' && e[1] == '\0') {
+      return 1;
+    }
+    return 0;
+  }();
+  return kTile64;
+}
+
+// Conflict-free LDS layout opt-in (read once; =1 pads + swizzles
+// the S2 s_kv/s_w layouts, default 0 = today's layout). Bit-identical by
+// construction (same values, same order), so exactness-gated, opt-in only.
+// Applies to the probe-0 (production) S2 instantiations; probe kernels keep
+// today's layout.
+int DattnS2Swz() {
+  static const int kSwz = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_SWZ");
+    if (e != nullptr && e[0] == '1' && e[1] == '\0') {
+      return 1;
+    }
+    return 0;
+  }();
+  return kSwz;
+}
+
+// S2 serves n_cells <= 1024 (float4 K/V tiles need head_dim % 8 == 0;
+// the model and the test use 128) unless SUPERROC_INK_DATTN_S2=0 (= M1).
+bool UseDattnS2(std::uint32_t n_cells, std::uint32_t head_dim) {
+  if (n_cells == 0 || n_cells > 1024 || head_dim % 8 != 0) {
+    return false;
+  }
+  static const bool kAllow = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_S2");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
+  return kAllow;
+}
+
+// S2 last-block counters: one device uint32 per kv head, zeroed once at
+// allocation; the last finisher of each launch resets its head's counter, so
+// no per-launch clear is needed. Sized for 64 kv heads (the model uses 8).
+std::uint32_t* DattnS2Done(std::uint32_t kv_heads) {
+  constexpr std::uint32_t kCap = 64;
+  if (kv_heads == 0 || kv_heads > kCap) {
+    throw std::runtime_error("inkling2 decode s2: kv_heads out of range");
+  }
+  static std::uint32_t* s_done = nullptr;
+  if (s_done == nullptr) {
+    HIP_CHECK(hipMalloc(&s_done, kCap * sizeof(std::uint32_t)));
+    HIP_CHECK(hipMemset(s_done, 0, kCap * sizeof(std::uint32_t)));
+  }
+  return s_done;
+}
+
+// entry for tests: true when the V2 router would take the S2 kernel for
+// this shape (same rule as the launcher branch below).
+bool Inkling2DattnV2UsesS2(std::uint32_t n_cells, std::uint32_t head_dim) {
+  return n_cells <= 1024 && n_cells != 0 && head_dim % 2 == 0 &&
+         UseDattnS2(n_cells, head_dim);
+}
+
+// V5 serves n_cells > 8192 (half2 Q/K pairs need head_dim % 8 == 0;
+// the model and the test use 128) unless SUPERROC_INK_DATTN_V5=0 (= V4).
+bool UseDattnV5(std::uint32_t n_cells, std::uint32_t head_dim) {
+  if (n_cells <= 8192 || head_dim % 8 != 0) {
+    return false;
+  }
+  static const bool kAllow = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_V5");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
+  return kAllow;
+}
+
+// V6 serves n_cells > 4608 (the WMMA fragment layout needs
+// head_dim == 128; the model and the test use 128) unless
+// SUPERROC_INK_DATTN_V6=0 (= today's M1 path below 8192, V5 above).
+// threshold swept down to n_cells > 1024 (V6 beats M1 at every
+// tested n >= 1025: 45 vs 80 us/slot at 1025, 88 vs 244 at 4608).
+// SUPERROC_INK_DATTN_V6S=1 serves the V6s kernel (WMMA scores, f32 P x V)
+// instead (it missed its 150 GB/s target; kept for reference).
+// V6 (f16 P x V) vs V6s (WMMA scores, f32 P x V) inside the n > 1024
+// range (previously 4608). V6 is the default (it won every gate;
+// kernel); SUPERROC_INK_DATTN_V6S=1 opts into the V6s kernel instead.
+// SUPERROC_INK_DATTN_V6=0 still restores the M1/V5 paths.
+bool UseDattnV6s() {
+  static const bool kAllow = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_V6S");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return kAllow;
+}
+bool UseDattnV6(std::uint32_t n_cells, std::uint32_t head_dim) {
+  if (n_cells <= 1024 || head_dim != 128) {
+    return false;
+  }
+  static const bool kAllow = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_V6");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
+  return kAllow;
+}
+
+// The int8 V6 variant replaces the F16 V6 kernel exactly where the
+// router would take V6 (n_cells > 1024, head_dim 128, SUPERROC_INK_DATTN_V6
+// not 0) and V6s is not opted in. Callers keep the lazy catch-up counter for
+// precisely this condition.
+bool Inkling2DattnV2UsesKv8(std::uint32_t n_cells, std::uint32_t head_dim) {
+  return UseDattnV6(n_cells, head_dim) && !UseDattnV6s();
+}
+
+// Quantize F16 plane rows [row_begin, row_end) of one full slot
+// into its int8 shadow (one wave per (head, row); see the kernel above).
+void LaunchInkling2FullKvQuantRows(
+    const __half* k_plane, const __half* v_plane, std::int8_t* k8,
+    std::int8_t* v8, float* k_scales, float* v_scales,
+    std::uint32_t kv_heads, std::uint32_t head_dim, std::uint32_t plane_rows,
+    std::uint32_t row_begin, std::uint32_t row_end, hipStream_t stream) {
+  if (row_end <= row_begin) {
+    return;
+  }
+  if (k_plane == nullptr || v_plane == nullptr || k8 == nullptr ||
+      v8 == nullptr || k_scales == nullptr || v_scales == nullptr) {
+    throw std::runtime_error(
+        "inkling2 kv8 quant: shadow plane pointers are null");
+  }
+  if (kv_heads == 0 || head_dim == 0 || plane_rows == 0 ||
+      row_end > plane_rows) {
+    throw std::runtime_error("inkling2 kv8 quant: invalid geometry");
+  }
+  const std::uint32_t row_count = row_end - row_begin;
+  const std::uint64_t blocks =
+      static_cast<std::uint64_t>(kv_heads) * row_count;
+  if (blocks > 0x7FFFFFFFULL) {
+    throw std::length_error("inkling2 kv8 quant: grid exceeds 2^31-1 blocks");
+  }
+  Inkling2FullKvQuantRowsKernel<<<static_cast<std::uint32_t>(blocks), 32, 0,
+                                  stream>>>(
+      k_plane, v_plane, k8, v8, k_scales, v_scales, head_dim, plane_rows,
+      row_begin, row_count);
+}
+
+// V4 serves n_cells > 8192 (float4 tiles need head_dim % 8 == 0;
+// the model and the test use 128) unless SUPERROC_INK_DATTN_V4=0.
+bool UseDattnV4(std::uint32_t n_cells, std::uint32_t head_dim) {
+  if (n_cells <= 8192 || head_dim % 8 != 0) {
+    return false;
+  }
+  static const bool kAllow = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_V4");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
+  return kAllow;
+}
+
+int Inkling2DattnV2MaxActiveBlocks(std::uint32_t n_cells) {
+  // Matches the Launch branch below (head_dim 128: S1/M1 need even head_dim;
+  // the occupancy probe assumes head_dim 128 like the model and the test).
+  // n <= 1024 reports S2 (the default), M1 (DATTN_S2=0).
+  // n > 8192 reports V5 (the default), V4 (DATTN_V5=0) or V3
+  // (both off).
+  const bool s2 = n_cells <= 1024 && UseDattnS2(n_cells, 128U);
+  const bool v6 = !s2 && UseDattnV6(n_cells, 128U);
+  const bool m1 = !s2 && !v6 && n_cells <= 8192;
+  const bool v5 = !m1 && !s2 && !v6 && UseDattnV5(n_cells, 128U);
+  const bool v4 = !m1 && !s2 && !v6 && !v5 && UseDattnV4(n_cells, 128U);
+  const void* func =
+      s2 ? (const void*)Inkling2DecodeAttentionV2SplitKernelS2<0, 0>
+      : v6 && UseDattnV6s() ? (const void*)Inkling2DecodeAttentionV2SplitKernelV6s
+      : v6 ? (const void*)Inkling2DecodeAttentionV2SplitKernelV6
+      : m1 ? (const void*)Inkling2DecodeAttentionV2SplitKernelM1
+         : v5 ? (const void*)Inkling2DecodeAttentionV2SplitKernelV5
+         : v4 ? (const void*)Inkling2DecodeAttentionV2SplitKernelV4<0>
+              : (const void*)Inkling2DecodeAttentionV2SplitKernel;
+  const int threads = m1 ? kV2MThreads : kV2Threads;
+  int blocks = 0;
+  HIP_CHECK(hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, func,
+                                                         threads, 0));
+  return blocks;
+}
+
+// The split kernels' combine launch. Default: today's one block of
+// kV2Threads. SUPERROC_INK_DATTN_COMBINE_WIDE=1: ceil(pairs / 256) blocks
+// of the wide kernel (one pair per thread, same bits).
+// Returns true only when the wide kernel wrote the Q8_1 slot (qs/ds
+// non-null and every wave owns a whole, 32-aligned block: pairs % 32 == 0).
+bool LaunchV2Combine(const float* partials, float* out, std::uint32_t heads,
+                     std::uint32_t head_dim, std::uint32_t n_splits,
+                     const float* gate, hipStream_t stream, const char* name,
+                     std::int8_t* qs, float* ds) {
+  if (DattnCombineWide() != 0) {
+    const std::uint32_t pairs = heads * head_dim;
+    const std::uint32_t blocks = (pairs + kV2Threads - 1) / kV2Threads;
+    const bool fold = qs != nullptr && ds != nullptr && (pairs % 32U) == 0U;
+    Inkling2DecodeAttentionV2CombineWideKernel<<<blocks, kV2Threads, 0,
+                                                 stream>>>(
+        partials, out, heads, head_dim, n_splits, gate,
+        fold ? qs : nullptr, fold ? ds : nullptr);
+    V2CheckLaunch(name);
+    return fold;
+  }
+  Inkling2DecodeAttentionV2CombineKernel<<<1, kV2Threads, 0, stream>>>(
+      partials, out, heads, head_dim, n_splits, gate);
+  V2CheckLaunch(name);
+  return false;
+}
+
+bool LaunchInkling2DecodeAttentionV2(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride, float* out,
+    float* partials, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    hipStream_t stream, const float* gate, std::int8_t* qs, float* ds,
+    const std::int8_t* k8, const std::int8_t* v8, const float* k8_scales,
+    const float* v8_scales) {
+  if (kv_heads == 0 || heads == 0 || heads % kv_heads != 0) {
+    throw std::runtime_error("inkling2 decode v2: heads must be a nonzero "
+                             "multiple of kv_heads");
+  }
+  const std::uint32_t group = heads / kv_heads;
+  if (group == 0 || group > kV2MaxGroup) {
+    throw std::runtime_error("inkling2 decode v2: group out of range");
+  }
+  if (head_dim == 0 || head_dim > kV2MaxHeadDim) {
+    throw std::runtime_error("inkling2 decode v2: head_dim out of range");
+  }
+  if (heads > 24) {
+    throw std::runtime_error("inkling2 decode v2: heads out of range");
+  }
+  if (n_cells == 0 || plane_rows == 0) {
+    throw std::runtime_error("inkling2 decode v2: empty position range");
+  }
+  if (partials == nullptr) {
+    throw std::runtime_error("inkling2 decode v2: partials is null");
+  }
+  // Path by cell count. n <= 1024 now runs the M1 kernel with
+  // fine slices (16 splits: 32 cells each at n=512, 64 at n=1024, so
+  // 16*8 = 128 blocks >= 3 blocks/CU resident). The old S1 range (512-cell
+  // slices, 8-16 blocks total, < 0.5 blocks/CU) was latency-bound: one
+  // block per CU cannot hide the serial key-loop + sync latency. M1
+  // (1024 < n <= 8192) keeps S1's register dots (half2, serial d-order,
+  // scores bit-identical to V1) but stages V through shared once per
+  // block: S1's direct-V pattern re-reads each row per head (3x bytes),
+  // free from MALL but not from DRAM. V3 (n > 8192) stages K too and
+  // streams coalesced. S1/M1 need even head_dim for their half2 loads,
+  // else they fall back to V3.
+  //
+  // Routing (measured, A-B): the n > 8192
+  // M1-deep try is REJECTED — M1 with 2048-cell slices runs 16384/32768/
+  // 65536 in 2652/6492/12760 us vs V3's 1352/2674/5103 (A-B, stable
+  // within 1% deep): M1's 3x K re-reads stop being cache-absorbed past
+  // ~33 MB footprint (the M1-deep finding, reproduced). So V3 keeps
+  // n > 8192 at every group and M1 keeps n <= 8192, exactly that split.
+  // M1 keeps S1's register dots (half2, serial d-order, scores bit-identical
+  // to V1) but stages V through shared once per block. Slice boundaries stay
+  // proportional ((split * n_cells) / n_splits), so the combine order is
+  // unchanged and exact.
+  // Slice rule: middle slice sizes are cursed on this GPU (nc 256..1152
+  // runs 2.5-8x slower than nc 128 or nc >= 1366 at the same n; A-B-A-B
+  // reproduced). Group <= 4 takes 2048-cell slices at n >= 4608 (nc in
+  // [1153, 2048] everywhere: 8192 -> 4 splits) and the old 1024-cell slices
+  // below 4608 cells (4097: 159 us vs 252 with 2048-cell; 1100: 83 vs 153;
+  // 2048: 146 vs 355; 3000: 160 vs 245); group >= 5 keeps 1024-cell slices.
+  // The small-n range (n <= 1024) takes 16 fine splits. The S1 kernel
+  // above is kept but unrouted. n > 8192 takes the V5 kernel by
+  // default (SUPERROC_INK_DATTN_V5=0 = V4, which keeps its own =0 = V3
+  // escape); same 512-cell slices and combine. n > 1024 takes the
+  // V6 kernel by default (SUPERROC_INK_DATTN_V6=0 = M1 at 1024 < n <= 8192,
+  // V5 above; SUPERROC_INK_DATTN_V6S=1 = the V6s kernel instead); same
+  // 512-cell slices and combine as V5.
+  const bool use_small = n_cells <= 1024 && head_dim % 2 == 0;
+  const bool use_s1 = false;  // unrouted (kept for reference).
+  // S2 takes the small-n range by default (SUPERROC_INK_DATTN_S2=0 keeps
+  // today's M1 path); larger n keep the rules below unchanged.
+  const bool use_s2 = use_small && UseDattnS2(n_cells, head_dim);
+  // V6 takes n > 1024 by default (SUPERROC_INK_DATTN_V6=0 keeps
+  // today's M1 path at 1024 < n <= 8192 and the V5 path above;
+  // SUPERROC_INK_DATTN_V6S=1 takes V6s instead); S2's range is disjoint.
+  // V6 reuses V5's 512-cell slices (cells_per_split stays 512).
+  const bool use_v6 = !use_s2 && UseDattnV6(n_cells, head_dim);
+  const bool use_m1 = !use_s1 && !use_s2 && !use_v6 &&
+                      (use_small || (n_cells <= 8192 && head_dim % 2 == 0));
+  std::uint32_t cells_per_split = 512U;
+  if (use_m1 && !use_small) {
+    if (group <= 4 && n_cells >= 4608U) {
+      cells_per_split = 2048U;
+    } else {
+      // Group >= 5 (1024-cell to n <= 8192), or group <= 4 below 4608
+      // cells (the older rule: 1024-cell slices, 202 us at n=4097).
+      cells_per_split = 1024U;
+    }
+  }
+  if (use_small) {
+    // Fine slices: always 16 splits in the small-n range.
+    cells_per_split = (n_cells + 15U) / 16U;
+    if (cells_per_split < 1U) {
+      cells_per_split = 1U;
+    }
+  }
+  std::uint32_t n_splits = (n_cells + cells_per_split - 1) / cells_per_split;
+  if (use_s2) {
+    // ~64 cells per split (nc <= 64 always): n=1024 -> 15 splits
+    // (120 blocks = exactly the 40-CU x 3-resident slots, no spillover
+    // wave; 16 splits = 128 blocks spills 8 into a second wave ~2x time),
+    // n=513 -> 9 (72 blocks), n=777 -> 13 (104). That is 80-160 blocks at
+    // n=1024 and 40-80 at n=513 on the 40-CU part.
+    // geometry from SUPERROC_INK_DATTN_S2_CELLS / _S2_CAP (64 / 15
+    // when unset).
+    const std::uint32_t s2_cells = DattnS2CellsPerSplit();
+    const std::uint32_t s2_cap = DattnS2SplitCap();
+    n_splits = (n_cells + s2_cells - 1U) / s2_cells;
+    if (n_splits < 1) {
+      n_splits = 1;
+    }
+    if (n_splits > s2_cap) {
+      n_splits = s2_cap;
+    }
+  }
+  if (n_splits < 1) {
+    n_splits = 1;
+  }
+  if (n_splits > models::inkling2::kInkling2DattnMaxSplits) {
+    n_splits = models::inkling2::kInkling2DattnMaxSplits;
+  }
+  const float inv_scale =
+      1.0F / std::sqrt(static_cast<float>(head_dim));
+  const dim3 grid(n_splits, kv_heads);
+  // QFOLD_ATTN: the caller mapped the GENERIC Q8_1 slot (qs/ds). The kernel
+  // that writes `out` also writes it when every wave owns a whole 32-aligned
+  // block; `folded` says the slot now holds the full row, so the separate
+  // quant launch can be skipped. Any other path leaves folded == false.
+  bool folded = false;
+  const std::uint32_t pairs_all = heads * head_dim;
+  const bool fold_req = qs != nullptr && ds != nullptr;
+  if (use_s2) {
+    std::uint32_t* done = DattnS2Done(kv_heads);
+    // probe dispatch (SUPERROC_INK_DATTN_PROBE, read once; 0 = today).
+    // parallel-score dispatch (SUPERROC_INK_DATTN_QKPAR=1, read once).
+    // 64-cell-tile dispatch (SUPERROC_INK_DATTN_TILE64=1, read once,
+    // on top of QKPAR=1; without QKPAR the 32-cell kernel runs).
+    const int s2_probe = DattnS2Probe();
+    const int s2_qkpar = DattnS2Qkpar();
+    const int s2_tile64 = (s2_qkpar == 1) ? DattnS2Tile64() : 0;
+    const int s2_swz = (s2_probe == 0) ? DattnS2Swz() : 0;
+    // One kv_head writes group*head_dim consecutive out values; that base
+    // must be 32-aligned for a wave to own exactly one whole q8_1 block, and
+    // a whole wave must be in range. probe 3 skips the out write entirely.
+    const bool s2_fold = fold_req &&
+                         ((static_cast<std::uint32_t>(group) * head_dim) % 32U) ==
+                             0U &&
+                         s2_probe != 3;
+    std::int8_t* const s2_qs = s2_fold ? qs : nullptr;
+    float* const s2_ds = s2_fold ? ds : nullptr;
+    folded = s2_fold;
+    if (s2_qkpar == 1 && s2_tile64 == 1) {
+      if (s2_probe == 1) {
+        Inkling2DecodeAttentionV2SplitKernelS2<1, 1, 64>
+            <<<grid, kV2MThreads, 0, stream>>>(
+                q, k_base, v_base, table, scores, scores_stride, out, partials,
+                done, heads, group, head_dim, n_cells, plane_rows, ring, pos,
+                extent, n_splits, inv_scale, gate, s2_qs, s2_ds);
+      } else if (s2_probe == 2) {
+        Inkling2DecodeAttentionV2SplitKernelS2<2, 1, 64>
+            <<<grid, kV2MThreads, 0, stream>>>(
+                q, k_base, v_base, table, scores, scores_stride, out, partials,
+                done, heads, group, head_dim, n_cells, plane_rows, ring, pos,
+                extent, n_splits, inv_scale, gate, s2_qs, s2_ds);
+      } else if (s2_probe == 3) {
+        Inkling2DecodeAttentionV2SplitKernelS2<3, 1, 64>
+            <<<grid, kV2MThreads, 0, stream>>>(
+                q, k_base, v_base, table, scores, scores_stride, out, partials,
+                done, heads, group, head_dim, n_cells, plane_rows, ring, pos,
+                extent, n_splits, inv_scale, gate, s2_qs, s2_ds);
+      } else {
+        if (s2_swz == 1) {
+          Inkling2DecodeAttentionV2SplitKernelS2<0, 1, 64, 1>
+              <<<grid, kV2MThreads, 0, stream>>>(
+                  q, k_base, v_base, table, scores, scores_stride, out,
+                  partials, done, heads, group, head_dim, n_cells, plane_rows,
+                  ring, pos, extent, n_splits, inv_scale, gate, s2_qs, s2_ds);
+        } else {
+          Inkling2DecodeAttentionV2SplitKernelS2<0, 1, 64, 0>
+              <<<grid, kV2MThreads, 0, stream>>>(
+                  q, k_base, v_base, table, scores, scores_stride, out,
+                  partials, done, heads, group, head_dim, n_cells, plane_rows,
+                  ring, pos, extent, n_splits, inv_scale, gate, s2_qs, s2_ds);
+        }
+      }
+    } else if (s2_qkpar == 1) {
+      if (s2_probe == 1) {
+        Inkling2DecodeAttentionV2SplitKernelS2<1, 1>
+            <<<grid, kV2MThreads, 0, stream>>>(
+                q, k_base, v_base, table, scores, scores_stride, out, partials,
+                done, heads, group, head_dim, n_cells, plane_rows, ring, pos,
+                extent, n_splits, inv_scale, gate, s2_qs, s2_ds);
+      } else if (s2_probe == 2) {
+        Inkling2DecodeAttentionV2SplitKernelS2<2, 1>
+            <<<grid, kV2MThreads, 0, stream>>>(
+                q, k_base, v_base, table, scores, scores_stride, out, partials,
+                done, heads, group, head_dim, n_cells, plane_rows, ring, pos,
+                extent, n_splits, inv_scale, gate, s2_qs, s2_ds);
+      } else if (s2_probe == 3) {
+        Inkling2DecodeAttentionV2SplitKernelS2<3, 1>
+            <<<grid, kV2MThreads, 0, stream>>>(
+                q, k_base, v_base, table, scores, scores_stride, out, partials,
+                done, heads, group, head_dim, n_cells, plane_rows, ring, pos,
+                extent, n_splits, inv_scale, gate, s2_qs, s2_ds);
+      } else {
+        const bool kfast = Inkling2DecodeKfast(1);
+        if (s2_swz == 1) {
+          if (kfast) {
+            Inkling2DecodeAttentionV2SplitKernelS2<0, 1, 32, 1, 1>
+                <<<grid, kV2MThreads, 0, stream>>>(
+                    q, k_base, v_base, table, scores, scores_stride, out,
+                    partials, done, heads, group, head_dim, n_cells,
+                    plane_rows, ring, pos, extent, n_splits, inv_scale, gate,
+                    s2_qs, s2_ds);
+          } else {
+            Inkling2DecodeAttentionV2SplitKernelS2<0, 1, 32, 1>
+                <<<grid, kV2MThreads, 0, stream>>>(
+                    q, k_base, v_base, table, scores, scores_stride, out,
+                    partials, done, heads, group, head_dim, n_cells,
+                    plane_rows, ring, pos, extent, n_splits, inv_scale, gate,
+                    s2_qs, s2_ds);
+          }
+        } else {
+          if (kfast) {
+            Inkling2DecodeAttentionV2SplitKernelS2<0, 1, 32, 0, 1>
+                <<<grid, kV2MThreads, 0, stream>>>(
+                    q, k_base, v_base, table, scores, scores_stride, out,
+                    partials, done, heads, group, head_dim, n_cells,
+                    plane_rows, ring, pos, extent, n_splits, inv_scale, gate,
+                    s2_qs, s2_ds);
+          } else {
+            Inkling2DecodeAttentionV2SplitKernelS2<0, 1, 32, 0>
+                <<<grid, kV2MThreads, 0, stream>>>(
+                    q, k_base, v_base, table, scores, scores_stride, out,
+                    partials, done, heads, group, head_dim, n_cells,
+                    plane_rows, ring, pos, extent, n_splits, inv_scale, gate,
+                    s2_qs, s2_ds);
+          }
+        }
+      }
+    } else if (s2_probe == 1) {
+      Inkling2DecodeAttentionV2SplitKernelS2<1, 0>
+          <<<grid, kV2MThreads, 0, stream>>>(
+              q, k_base, v_base, table, scores, scores_stride, out, partials,
+              done, heads, group, head_dim, n_cells, plane_rows, ring, pos,
+              extent, n_splits, inv_scale, gate, s2_qs, s2_ds);
+    } else if (s2_probe == 2) {
+      Inkling2DecodeAttentionV2SplitKernelS2<2, 0>
+          <<<grid, kV2MThreads, 0, stream>>>(
+              q, k_base, v_base, table, scores, scores_stride, out, partials,
+              done, heads, group, head_dim, n_cells, plane_rows, ring, pos,
+              extent, n_splits, inv_scale, gate, s2_qs, s2_ds);
+    } else if (s2_probe == 3) {
+      Inkling2DecodeAttentionV2SplitKernelS2<3, 0>
+          <<<grid, kV2MThreads, 0, stream>>>(
+              q, k_base, v_base, table, scores, scores_stride, out, partials,
+              done, heads, group, head_dim, n_cells, plane_rows, ring, pos,
+              extent, n_splits, inv_scale, gate, s2_qs, s2_ds);
+    } else {
+      if (s2_swz == 1) {
+        Inkling2DecodeAttentionV2SplitKernelS2<0, 0, 32, 1>
+            <<<grid, kV2MThreads, 0, stream>>>(
+                q, k_base, v_base, table, scores, scores_stride, out, partials,
+                done, heads, group, head_dim, n_cells, plane_rows, ring, pos,
+                extent, n_splits, inv_scale, gate, s2_qs, s2_ds);
+      } else {
+        Inkling2DecodeAttentionV2SplitKernelS2<0, 0, 32, 0>
+            <<<grid, kV2MThreads, 0, stream>>>(
+                q, k_base, v_base, table, scores, scores_stride, out, partials,
+                done, heads, group, head_dim, n_cells, plane_rows, ring, pos,
+                extent, n_splits, inv_scale, gate, s2_qs, s2_ds);
+      }
+    }
+    V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelS2");
+  } else if (use_s1) {
+    Inkling2DecodeAttentionV2SplitKernelS1<<<grid, kV2S1Threads, 0, stream>>>(
+        q, k_base, v_base, table, scores, scores_stride, partials, heads,
+        group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+        inv_scale);
+    V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelS1");
+  } else if (use_m1) {
+    Inkling2DecodeAttentionV2SplitKernelM1<<<grid, kV2MThreads, 0, stream>>>(
+        q, k_base, v_base, table, scores, scores_stride, partials, heads,
+        group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+        inv_scale);
+    V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelM1");
+  } else if (use_v6) {
+    if (UseDattnV6s()) {
+      Inkling2DecodeAttentionV2SplitKernelV6s<<<grid, kV4Threads, 0, stream>>>(
+          q, k_base, v_base, table, scores, scores_stride, partials, heads,
+          group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+          inv_scale);
+      V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelV6s");
+    } else if (k8 != nullptr && v8 != nullptr && k8_scales != nullptr &&
+               v8_scales != nullptr) {
+      // The full shadow covers rows [0, n_cells) of this slot (the
+      // caller's lazy catch-up, same stream), so the int8 V6 reads it in place
+      // of the F16 planes; same splits/combine as V6.
+      Inkling2DecodeAttentionV2SplitKernelV6I8<<<grid, kV4Threads, 0,
+                                                 stream>>>(
+          q, k8, v8, k8_scales, v8_scales, table, scores, scores_stride,
+          partials, heads, group, head_dim, n_cells, plane_rows, ring, pos,
+          extent, n_splits, inv_scale);
+      V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelV6I8");
+    } else {
+      Inkling2DecodeAttentionV2SplitKernelV6<<<grid, kV4Threads, 0, stream>>>(
+          q, k_base, v_base, table, scores, scores_stride, partials, heads,
+          group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+          inv_scale);
+      V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelV6");
+    }
+  } else if (UseDattnV5(n_cells, head_dim)) {
+    Inkling2DecodeAttentionV2SplitKernelV5<<<grid, kV4Threads, 0, stream>>>(
+        q, k_base, v_base, table, scores, scores_stride, partials, heads,
+        group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+        inv_scale);
+    V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelV5");
+  } else if (UseDattnV4(n_cells, head_dim)) {
+    Inkling2DecodeAttentionV2SplitKernelV4<0><<<grid, kV4Threads, 0, stream>>>(
+        q, k_base, v_base, table, scores, scores_stride, partials, heads,
+        group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+        inv_scale);
+    V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelV4");
+  } else {
+    Inkling2DecodeAttentionV2SplitKernel<<<grid, kV2Threads, 0, stream>>>(
+        q, k_base, v_base, table, scores, scores_stride, partials, heads,
+        group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+        inv_scale);
+    V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernel");
+  }
+  if (!use_s2) {
+    // S2 folds the combine in the same launch (last finisher per kv head);
+    // every other path keeps the separate combine launch. The wide combine
+    // kernel writes the Q8_1 slot when it can (fold_req + whole waves).
+    folded = LaunchV2Combine(
+                 partials, out, heads, head_dim, n_splits, gate, stream,
+                 "Inkling2DecodeAttentionV2CombineKernel",
+                 fold_req && (pairs_all % 32U) == 0U ? qs : nullptr,
+                 fold_req && (pairs_all % 32U) == 0U ? ds : nullptr);
+  }
+  return folded;
+}
+
+// Forced entries for A-B tests: the same checks as V2, fixed 512-cell
+// slices (V3's rule, capped at kInkling2DattnMaxSplits), then the V3 or V4
+// split kernel and the shared combine. Fail closed like the router.
+void CheckForcedSplit(std::uint32_t heads, std::uint32_t kv_heads,
+                      std::uint32_t head_dim, std::uint32_t n_cells,
+                      std::uint32_t plane_rows, const float* partials) {
+  if (kv_heads == 0 || heads == 0 || heads % kv_heads != 0) {
+    throw std::runtime_error("inkling2 decode v3/v4: heads must be a nonzero "
+                             "multiple of kv_heads");
+  }
+  if (heads / kv_heads == 0 || heads / kv_heads > kV2MaxGroup) {
+    throw std::runtime_error("inkling2 decode v3/v4: group out of range");
+  }
+  if (head_dim == 0 || head_dim > kV2MaxHeadDim) {
+    throw std::runtime_error("inkling2 decode v3/v4: head_dim out of range");
+  }
+  if (heads > 24) {
+    throw std::runtime_error("inkling2 decode v3/v4: heads out of range");
+  }
+  if (n_cells == 0 || plane_rows == 0) {
+    throw std::runtime_error("inkling2 decode v3/v4: empty position range");
+  }
+  if (partials == nullptr) {
+    throw std::runtime_error("inkling2 decode v3/v4: partials is null");
+  }
+}
+
+void LaunchSplitForced(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride, float* out,
+    float* partials, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    hipStream_t stream, const float* gate, int v4mode) {
+  CheckForcedSplit(heads, kv_heads, head_dim, n_cells, plane_rows, partials);
+  if (v4mode != 0 && head_dim % 8 != 0) {
+    throw std::runtime_error("inkling2 decode v4: head_dim must divide 8");
+  }
+  if ((v4mode == 5 || v4mode == 6) && head_dim != 128) {
+    throw std::runtime_error("inkling2 decode v6/v6s: head_dim must be 128");
+  }
+  if (v4mode == 2 || v4mode == 3) {
+    // Test switch: the no-dot / no-O variants never run in
+    // production; the harness sets SUPERROC_INK_I15A=1.
+    static const bool kAllow = [] {
+      const char* e = std::getenv("SUPERROC_INK_I15A");
+      return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    if (!kAllow) {
+      throw std::runtime_error("inkling2 decode v4-noarith: test-only, "
+                               "set SUPERROC_INK_I15A=1");
+    }
+  }
+  const std::uint32_t group = heads / kv_heads;
+  std::uint32_t n_splits =
+      (n_cells + kV2CellsPerSplit - 1) / kV2CellsPerSplit;
+  if (n_splits < 1) {
+    n_splits = 1;
+  }
+  if (n_splits > models::inkling2::kInkling2DattnMaxSplits) {
+    n_splits = models::inkling2::kInkling2DattnMaxSplits;
+  }
+  const float inv_scale =
+      1.0F / std::sqrt(static_cast<float>(head_dim));
+  const dim3 grid(n_splits, kv_heads);
+  if (v4mode == 1) {
+    Inkling2DecodeAttentionV2SplitKernelV4<0>
+        <<<grid, kV4Threads, 0, stream>>>(
+            q, k_base, v_base, table, scores, scores_stride, partials, heads,
+            group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+            inv_scale);
+    V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelV4(forced)");
+  } else if (v4mode == 2) {
+    Inkling2DecodeAttentionV2SplitKernelV4<1>
+        <<<grid, kV4Threads, 0, stream>>>(
+            q, k_base, v_base, table, scores, scores_stride, partials, heads,
+            group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+            inv_scale);
+    V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelV4NoDot(forced)");
+  } else if (v4mode == 3) {
+    Inkling2DecodeAttentionV2SplitKernelV4<2>
+        <<<grid, kV4Threads, 0, stream>>>(
+            q, k_base, v_base, table, scores, scores_stride, partials, heads,
+            group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+            inv_scale);
+    V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelV4NoO(forced)");
+  } else if (v4mode == 4) {
+    Inkling2DecodeAttentionV2SplitKernelV5<<<grid, kV4Threads, 0, stream>>>(
+        q, k_base, v_base, table, scores, scores_stride, partials, heads,
+        group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+        inv_scale);
+    V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelV5(forced)");
+  } else if (v4mode == 5) {
+    Inkling2DecodeAttentionV2SplitKernelV6<<<grid, kV4Threads, 0, stream>>>(
+        q, k_base, v_base, table, scores, scores_stride, partials, heads,
+        group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+        inv_scale);
+    V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelV6(forced)");
+  } else if (v4mode == 6) {
+    Inkling2DecodeAttentionV2SplitKernelV6s<<<grid, kV4Threads, 0, stream>>>(
+        q, k_base, v_base, table, scores, scores_stride, partials, heads,
+        group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+        inv_scale);
+    V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelV6s(forced)");
+  } else {
+    Inkling2DecodeAttentionV2SplitKernel<<<grid, kV2Threads, 0, stream>>>(
+        q, k_base, v_base, table, scores, scores_stride, partials, heads,
+        group, head_dim, n_cells, plane_rows, ring, pos, extent, n_splits,
+        inv_scale);
+    V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernel(forced)");
+  }
+  (void)LaunchV2Combine(partials, out, heads, head_dim, n_splits, gate, stream,
+                        "Inkling2DecodeAttentionV2CombineKernel(forced)",
+                        nullptr, nullptr);
+}
+
+void LaunchInkling2DecodeAttentionV3(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride, float* out,
+    float* partials, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    hipStream_t stream, const float* gate) {
+  LaunchSplitForced(q, k_base, v_base, table, scores, scores_stride, out,
+                    partials, heads, kv_heads, head_dim, n_cells, plane_rows,
+                    ring, pos, extent, stream, gate, 0);
+}
+
+void LaunchInkling2DecodeAttentionV4(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride, float* out,
+    float* partials, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    hipStream_t stream, const float* gate) {
+  LaunchSplitForced(q, k_base, v_base, table, scores, scores_stride, out,
+                    partials, heads, kv_heads, head_dim, n_cells, plane_rows,
+                    ring, pos, extent, stream, gate, 1);
+}
+
+// Test-only measurement variants: V4 with the phase-A dot (NoDot) or
+// the phase-B O update (NoO) replaced by a trivial staged-tile read.
+// Guarded by SUPERROC_INK_I15A=1; never routed in production.
+void LaunchInkling2DecodeAttentionV4NoDot(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride, float* out,
+    float* partials, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    hipStream_t stream, const float* gate) {
+  LaunchSplitForced(q, k_base, v_base, table, scores, scores_stride, out,
+                    partials, heads, kv_heads, head_dim, n_cells, plane_rows,
+                    ring, pos, extent, stream, gate, 2);
+}
+
+void LaunchInkling2DecodeAttentionV4NoO(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride, float* out,
+    float* partials, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    hipStream_t stream, const float* gate) {
+  LaunchSplitForced(q, k_base, v_base, table, scores, scores_stride, out,
+                    partials, heads, kv_heads, head_dim, n_cells, plane_rows,
+                    ring, pos, extent, stream, gate, 3);
+}
+
+// forced entry for A-B tests: the V6 split kernel with the same
+// checks (plus head_dim == 128), fixed 512-cell slices and combine as
+// V3/V4/V5.
+void LaunchInkling2DecodeAttentionV6(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride, float* out,
+    float* partials, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    hipStream_t stream, const float* gate) {
+  LaunchSplitForced(q, k_base, v_base, table, scores, scores_stride, out,
+                    partials, heads, kv_heads, head_dim, n_cells, plane_rows,
+                    ring, pos, extent, stream, gate, 5);
+}
+
+// Forced entry for A-B tests: the V6s split kernel (WMMA scores, f32
+// P x V) with the same checks (plus head_dim == 128), fixed 512-cell
+// slices and combine as V3/V4/V5/V6.
+void LaunchInkling2DecodeAttentionV6s(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride, float* out,
+    float* partials, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    hipStream_t stream, const float* gate) {
+  LaunchSplitForced(q, k_base, v_base, table, scores, scores_stride, out,
+                    partials, heads, kv_heads, head_dim, n_cells, plane_rows,
+                    ring, pos, extent, stream, gate, 6);
+}
+
+// Forced entry for A-B tests: the V5 split kernel with the same
+// checks, fixed 512-cell slices and combine as V3/V4.
+void LaunchInkling2DecodeAttentionV5(
+    const float* q, const __half* k_base, const __half* v_base,
+    const float* table, float* scores, std::uint32_t scores_stride, float* out,
+    float* partials, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t head_dim, std::uint32_t n_cells, std::uint32_t plane_rows,
+    std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
+    hipStream_t stream, const float* gate) {
+  LaunchSplitForced(q, k_base, v_base, table, scores, scores_stride, out,
+                    partials, heads, kv_heads, head_dim, n_cells, plane_rows,
+                    ring, pos, extent, stream, gate, 4);
+}
+
+namespace {
+// V5 rows host routing: mirrors LaunchInkling2DecodeAttentionV2's path
+// predicates and per-row split counts exactly (same integer math), so the
+// rows launcher groups consecutive same-path rows and each row's kernel
+// recomputes the identical n_cells_r/n_splits_r on device. Rows that would
+// take V6s (opt-in), V5, V4 or V3 throw: the rows launcher covers the
+// S2/M1/V6 paths the lane's planes (<= 4096 cells) can reach.
+enum class DattnRowsPath : std::uint8_t { kS2, kM1, kV6 };
+struct DattnRowsRoute {
+  DattnRowsPath path;
+  std::uint32_t n_cells;
+  std::uint32_t n_splits;
+};
+DattnRowsRoute DattnV2RouteRow(std::uint32_t pos_r, std::uint32_t ring,
+                               std::uint32_t window, std::uint32_t plane_rows,
+                               std::uint32_t group, std::uint32_t head_dim) {
+  DattnRowsRoute route{DattnRowsPath::kS2, 0, 1};
+  route.n_cells = ring != 0 ? (pos_r + 1 < window ? pos_r + 1 : window)
+                            : (pos_r + 1 < plane_rows ? pos_r + 1
+                                                     : plane_rows);
+  const std::uint32_t n = route.n_cells;
+  const bool use_small = n <= 1024U && head_dim % 2U == 0U;
+  const bool use_s2 = use_small && UseDattnS2(n, head_dim);
+  const bool use_v6 = !use_s2 && UseDattnV6(n, head_dim);
+  if (use_s2) {
+    route.path = DattnRowsPath::kS2;
+    const std::uint32_t s2_cells = DattnS2CellsPerSplit();
+    const std::uint32_t s2_cap = DattnS2SplitCap();
+    std::uint32_t s = (n + s2_cells - 1U) / s2_cells;
+    if (s < 1U) {
+      s = 1U;
+    }
+    if (s > s2_cap) {
+      s = s2_cap;
+    }
+    route.n_splits = s;
+    return route;
+  }
+  if (use_v6) {
+    if (UseDattnV6s()) {
+      throw std::runtime_error(
+          "inkling2 decode rows: V6s path (SUPERROC_INK_DATTN_V6S=1) has no "
+          "rows kernel");
+    }
+    route.path = DattnRowsPath::kV6;
+    std::uint32_t s = (n + 511U) / 512U;
+    if (s < 1U) {
+      s = 1U;
+    }
+    if (s > models::inkling2::kInkling2DattnMaxSplits) {
+      s = models::inkling2::kInkling2DattnMaxSplits;
+    }
+    route.n_splits = s;
+    return route;
+  }
+  const bool use_m1 = use_small || (n <= 8192U && head_dim % 2U == 0U);
+  if (use_m1) {
+    route.path = DattnRowsPath::kM1;
+    std::uint32_t cps;
+    if (use_small) {
+      cps = (n + 15U) / 16U;
+      if (cps < 1U) {
+        cps = 1U;
+      }
+    } else if (group <= 4U && n >= 4608U) {
+      cps = 2048U;
+    } else {
+      cps = 1024U;
+    }
+    std::uint32_t s = (n + cps - 1U) / cps;
+    if (s < 1U) {
+      s = 1U;
+    }
+    if (s > models::inkling2::kInkling2DattnMaxSplits) {
+      s = models::inkling2::kInkling2DattnMaxSplits;
+    }
+    route.n_splits = s;
+    return route;
+  }
+  throw std::runtime_error(
+      "inkling2 decode rows: row routes to V5/V4/V3 (n > 8192); the rows "
+      "launcher covers S2/M1/V6 only");
+}
+}  // namespace
+
+void LaunchInkling2DecodeAttentionV2Rows(
+    const float* q, std::uint32_t q_stride, const __half* k_base,
+    const __half* v_base, const float* table, std::uint32_t table_stride,
+    float* scores, std::uint32_t scores_stride,
+    std::uint32_t scores_row_stride, float* out, std::uint32_t out_stride,
+    float* partials, std::uint32_t partials_row_stride, std::uint32_t* done,
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t head_dim,
+    std::uint32_t plane_rows, std::uint32_t ring, std::uint32_t window,
+    std::uint32_t pos0, std::uint32_t extent, std::uint32_t rows,
+    hipStream_t stream, const float* gate, std::uint32_t gate_stride,
+    std::int8_t* qs_rows, std::uint32_t qs_stride, float* ds_rows,
+    std::uint32_t ds_stride) {
+  if (rows == 0 || rows > 8) {
+    throw std::runtime_error("inkling2 decode rows: rows outside 1..8");
+  }
+  if (kv_heads == 0 || heads == 0 || heads % kv_heads != 0) {
+    throw std::runtime_error(
+        "inkling2 decode rows: heads must be a nonzero multiple of "
+        "kv_heads");
+  }
+  const std::uint32_t group = heads / kv_heads;
+  if (group == 0 || group > kV2MaxGroup) {
+    throw std::runtime_error("inkling2 decode rows: group out of range");
+  }
+  if (head_dim == 0 || head_dim > kV2MaxHeadDim) {
+    throw std::runtime_error("inkling2 decode rows: head_dim out of range");
+  }
+  if (heads > 24) {
+    throw std::runtime_error("inkling2 decode rows: heads out of range");
+  }
+  if (plane_rows == 0 || (ring != 0 && window == 0)) {
+    throw std::runtime_error("inkling2 decode rows: empty position range");
+  }
+  if (q == nullptr || k_base == nullptr || v_base == nullptr ||
+      table == nullptr || scores == nullptr || out == nullptr ||
+      partials == nullptr || done == nullptr) {
+    throw std::runtime_error("inkling2 decode rows: null pointer");
+  }
+  const float inv_scale =
+      1.0F / std::sqrt(static_cast<float>(head_dim));
+  // One launch per maximal consecutive same-path run of rows (positions are
+  // monotonic, so at most one S2/M1 group plus one V6 group can occur).
+  std::uint32_t r = 0;
+  while (r < rows) {
+    DattnRowsRoute first =
+        DattnV2RouteRow(pos0 + r, ring, window, plane_rows, group, head_dim);
+    std::uint32_t run = 1;
+    std::uint32_t s_max = first.n_splits;
+    while (r + run < rows) {
+      DattnRowsRoute next = DattnV2RouteRow(pos0 + r + run, ring, window,
+                                           plane_rows, group, head_dim);
+      if (next.path != first.path) {
+        break;
+      }
+      if (next.n_splits > s_max) {
+        s_max = next.n_splits;
+      }
+      ++run;
+    }
+    const dim3 grid(s_max, kv_heads, run);
+    switch (first.path) {
+      case DattnRowsPath::kS2:
+        Inkling2DecodeAttentionV2SplitKernelS2Rows<<<grid, kV2MThreads, 0,
+                                                    stream>>>(
+            q, q_stride, k_base, v_base, table, table_stride, scores,
+            scores_stride, scores_row_stride, out, out_stride, partials,
+            partials_row_stride, done, rows, heads, group, head_dim,
+            plane_rows, ring, window, pos0, extent, inv_scale, gate,
+            gate_stride, r, DattnS2CellsPerSplit(), DattnS2SplitCap(),
+            qs_rows, qs_stride, ds_rows, ds_stride);
+        V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelS2Rows");
+        break;
+      case DattnRowsPath::kM1:
+        Inkling2DecodeAttentionV2SplitKernelM1Rows<<<grid, kV2MThreads, 0,
+                                                    stream>>>(
+            q, q_stride, k_base, v_base, table, table_stride, scores,
+            scores_stride, scores_row_stride, out, out_stride, partials,
+            partials_row_stride, done, rows, heads, group, head_dim,
+            plane_rows, ring, window, pos0, extent, inv_scale, gate,
+            gate_stride, r, qs_rows, qs_stride, ds_rows, ds_stride);
+        V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelM1Rows");
+        break;
+      case DattnRowsPath::kV6:
+        Inkling2DecodeAttentionV2SplitKernelV6Rows<<<grid, kV4Threads, 0,
+                                                    stream>>>(
+            q, q_stride, k_base, v_base, table, table_stride, scores,
+            scores_stride, scores_row_stride, out, out_stride, partials,
+            partials_row_stride, done, rows, heads, group, head_dim,
+            plane_rows, ring, window, pos0, extent, inv_scale, gate,
+            gate_stride, r, qs_rows, qs_stride, ds_rows, ds_stride);
+        V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelV6Rows");
+        break;
+    }
+    r += run;
+  }
+}
+
+}  // namespace superroc::hip
+#endif  // defined(ENGINE_ENABLE_HIP)

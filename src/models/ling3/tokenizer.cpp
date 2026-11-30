@@ -1,6 +1,9 @@
 #include "src/models/ling3/tokenizer.hpp"
 
+#include <unicode/normalizer2.h>
 #include <unicode/uchar.h>
+#include <unicode/unistr.h>
+#include <unicode/ustring.h>
 
 #include <algorithm>
 #include <cctype>
@@ -359,6 +362,32 @@ std::vector<std::string> LingTokenizer::PreTokenize(std::string_view text) {
   return pieces;
 }
 
+// Unicode NFC through ICU, the normalizer the fork's unicode.cpp also defers
+// to for composition. Pure ASCII -- every gate prompt -- is returned as is
+// without touching ICU, so the 3.0 path (no key) and ASCII input pay nothing.
+std::string LingTokenizer::NfcNormalize(std::string_view text) {
+  const bool ascii = std::all_of(text.begin(), text.end(),
+                                 [](unsigned char c) { return c < 0x80u; });
+  if (ascii || text.empty()) {
+    return std::string(text);
+  }
+  UErrorCode status = U_ZERO_ERROR;
+  const icu::Normalizer2* nfc = icu::Normalizer2::getNFCInstance(status);
+  if (U_FAILURE(status) || nfc == nullptr) {
+    return std::string(text);
+  }
+  icu::UnicodeString src = icu::UnicodeString::fromUTF8(
+      icu::StringPiece(text.data(), static_cast<int32_t>(text.size())));
+  icu::UnicodeString dst;
+  nfc->normalize(src, dst, status);
+  if (U_FAILURE(status)) {
+    return std::string(text);
+  }
+  std::string out;
+  dst.toUTF8String(out);
+  return out;
+}
+
 std::string LingTokenizer::ByteEncode(std::string_view piece) {
   const auto& map = ByteToUnicode();
   std::string out;
@@ -389,6 +418,10 @@ std::optional<LingTokenizer> LingTokenizer::FromGguf(
     }
     return std::nullopt;
   }
+  // tokenizer.ggml.normalizer.nfc: absent in the 3.0 files, true in 3.2.
+  // Only a literal true turns normalization on; anything else is off.
+  const bool want_nfc =
+      gguf.GetMetadataBool("tokenizer.ggml.normalizer.nfc").value_or(false);
 
   bool has_tokens = false;
   bool has_merges = false;
@@ -410,6 +443,7 @@ std::optional<LingTokenizer> LingTokenizer::FromGguf(
   }
 
   LingTokenizer t;
+  t.nfc_ = want_nfc;
   t.texts_ = std::move(texts);
   t.token_to_id_.reserve(t.texts_.size() * 2);
   for (std::size_t i = 0; i < t.texts_.size(); ++i) {
@@ -584,12 +618,20 @@ std::vector<std::int32_t> LingTokenizer::Encode(std::string_view text,
   // and running everything else through the pre-tokenizer. CONTROL and UNKNOWN
   // markers are skipped when parse_special is false; USER_DEFINED ones are
   // still matched, matching the fork's asymmetry.
+  //
+  // With tokenizer.ggml.normalizer.nfc set, each run between special markers
+  // is NFC-normalized before it is pre-tokenized -- the HF tokenizer's
+  // extract_and_normalize order, so a marker's own bytes are never rewritten
+  // and decomposed input ("e" + U+0301) tokenizes as its composed form.
   std::string buffer;
   auto flush_buffer = [&] {
     if (buffer.empty()) {
       return;
     }
-    for (const auto& piece : PreTokenize(buffer)) {
+    const std::string normalized = nfc_ ? NfcNormalize(buffer) : std::string();
+    const std::string_view text_run =
+        nfc_ ? std::string_view(normalized) : std::string_view(buffer);
+    for (const auto& piece : PreTokenize(text_run)) {
       const std::string encoded = ByteEncode(piece);
       const auto ids = BpePiece(encoded);
       out.insert(out.end(), ids.begin(), ids.end());

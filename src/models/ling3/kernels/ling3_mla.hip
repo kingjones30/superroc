@@ -670,11 +670,11 @@ size_t mla_block_scratch_bytes(const MlaShape & sh, int n_seqs, int n_pos) {
 // WARP per (head, token): a block covers LS3_MLA_WPB tokens of one head
 // (grid [n_head][ceil(tok_count/WPB)], 8 warps), so the cache tile staged
 // into LDS is shared by 8 (head, token) pairs.
-//   P2 rev 1 walked the cache in PT-position tiles staged by COALESCED loads
+//   Rev 1 walked the cache in PT-position tiles staged by COALESCED loads
 // with an online (flash-style) softmax, but kept one block per pair: every
 // block still read the whole visible cache itself -- ~29 GB of cache reads
 // plus ~4 GB each of wk_b / wv_b per layer per 512-token chunk.
-//   P2 rev 2 (this kernel) shares the tile across 8 pairs, cutting that
+//   Rev 2 (this kernel) shares the tile across 8 pairs, cutting that
 // traffic 8x. Per pair the arithmetic is rev 1's: warp-lane-strided dots
 // (i = lane + 32*jj ascending, then shfl_down 16..1 -- the same values as
 // rev 1's score loop), the same online softmax bookkeeping in the same pi
@@ -1320,7 +1320,7 @@ static __global__ __launch_bounds__(256) void attn_sk_partial_hs_kernel(
 //   partials out: lane j-range -> part_acc, lane 0 of each head -> m/l.
 // No LDS, no __syncthreads in the position loop, no single-thread sections;
 // occupancy comes from block parallelism, which hides the load latency the
-// one-block-per-CU P5 could not.
+// one-block-per-CU could not.
 // ---------------------------------------------------------------------------
 
 static __global__ __launch_bounds__(256) void attn_sk_partial_rf_kernel(
@@ -1439,6 +1439,191 @@ static __global__ __launch_bounds__(256) void attn_sk_partial_rf_m_kernel(
     const int p_lim = p0 + p_cnt < p_limit ? p0 + p_cnt : p_limit;   // clamp to slice
 
     const int h = (int) threadIdx.x / LANES;
+    const int lane = (int) threadIdx.x % LANES;
+    const int i0 = lane * EI;
+
+    float qw[EI];
+    const float * qrow = q + (int64_t) row * q_tok;
+    const float * q_abs_row = q_abs_dev + (size_t) row * n_head * kv;
+#pragma unroll
+    for (int j = 0; j < EI; ++j) {
+        const int i = i0 + j;
+        qw[j] = i < kv ? q_abs_row[(size_t) h * kv + i]
+                       : qrow[(int64_t) h * head_k + nope + (i - kv)];
+    }
+
+    float mst = -INFINITY;
+    float l = 0.0f;
+    float acc[EI];
+#pragma unroll
+    for (int j = 0; j < EI; ++j) {
+        acc[j] = 0.0f;
+    }
+
+    const int p_lim_local = p_lim > p0 ? p_lim - p0 : 0;   // absolute -> local
+    const float * crow = cache;                     // n_seqs == 1
+    for (int p = 0; p < p_lim_local; ++p) {
+        const float * cp = crow + (int64_t) (p0 + p) * s_pos;
+        float a = 0.0f;
+#pragma unroll
+        for (int j = 0; j < EI; ++j) {
+            a += qw[j] * cp[i0 + j];
+        }
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            a += __shfl_xor(a, off, LANES);
+        }
+        const float s_sc = a * scale;
+        const float mn = fmaxf(mst, s_sc);
+        const float ao = mst == -INFINITY ? 0.0f : expf(mst - mn);
+        const float e = expf(s_sc - mn);
+        mst = mn;
+        l = l * ao + e;
+#pragma unroll
+        for (int j = 0; j < EI; ++j) {
+            acc[j] = acc[j] * ao + e * cp[i0 + j];
+        }
+    }
+
+    const int k_slices = gridDim.x;
+    const size_t sk = ((size_t) row * n_head + h) * k_slices + k;
+    if (lane == 0) {
+        part_m[sk] = p_lim > 0 ? mst : -INFINITY;
+        part_l[sk] = l;
+    }
+#pragma unroll
+    for (int j = 0; j < EI; ++j) {
+        if (i0 + j < kv) {
+            part_acc[sk * (size_t) kv + i0 + j] = acc[j];
+        }
+    }
+}
+
+// The grouped-head variant of attn_sk_partial_rf_m_kernel for models with
+// more than 32 heads (n_head * 8 > 256): one workgroup per (slice, query row,
+// 32-head group), thread t serving head group * 32 + t / 8. Threads whose
+// head lies past n_head exit before touching the cache or publishing, so the
+// slots of heads a group does not have stay unwritten. Body, arithmetic and
+// partial layout [row][head][slice] are the single-group kernel's; a model
+// with at most 32 heads takes that kernel unchanged.
+static __global__ __launch_bounds__(256) void attn_sk_partial_rf_mg_kernel(
+        const float * __restrict__ q,
+        const float * __restrict__ cache,
+        const float * __restrict__ q_abs_dev,
+        float * __restrict__ part_m, float * __restrict__ part_l,
+        float * __restrict__ part_acc,
+        int n_head, int head_k, int nope, int rot, int kv, int kv_a_dim,
+        int n_pos, int m, float scale,
+        int64_t q_tok, int64_t q_seq,
+        int64_t s_pos, int64_t s_seq, int slice) {
+    constexpr int LANES = 8;
+    constexpr int EI = 72;
+    const int k = blockIdx.x;                       // slice
+    const int row = blockIdx.y;                     // query row [0, m)
+    const int h = (int) blockIdx.z * 32 + (int) threadIdx.x / LANES;
+    if (h >= n_head) {
+        return;                                     // this group has no head h
+    }
+    const int p0 = k * slice;
+    const int p_cnt = n_pos - p0 < slice ? n_pos - p0 : slice;
+    const int p_limit = n_pos - m + row + 1;        // row's causal bound
+    const int p_lim = p0 + p_cnt < p_limit ? p0 + p_cnt : p_limit;   // clamp to slice
+
+    const int lane = (int) threadIdx.x % LANES;
+    const int i0 = lane * EI;
+
+    float qw[EI];
+    const float * qrow = q + (int64_t) row * q_tok;
+    const float * q_abs_row = q_abs_dev + (size_t) row * n_head * kv;
+#pragma unroll
+    for (int j = 0; j < EI; ++j) {
+        const int i = i0 + j;
+        qw[j] = i < kv ? q_abs_row[(size_t) h * kv + i]
+                       : qrow[(int64_t) h * head_k + nope + (i - kv)];
+    }
+
+    float mst = -INFINITY;
+    float l = 0.0f;
+    float acc[EI];
+#pragma unroll
+    for (int j = 0; j < EI; ++j) {
+        acc[j] = 0.0f;
+    }
+
+    const int p_lim_local = p_lim > p0 ? p_lim - p0 : 0;   // absolute -> local
+    const float * crow = cache;                     // n_seqs == 1
+    for (int p = 0; p < p_lim_local; ++p) {
+        const float * cp = crow + (int64_t) (p0 + p) * s_pos;
+        float a = 0.0f;
+#pragma unroll
+        for (int j = 0; j < EI; ++j) {
+            a += qw[j] * cp[i0 + j];
+        }
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            a += __shfl_xor(a, off, LANES);
+        }
+        const float s_sc = a * scale;
+        const float mn = fmaxf(mst, s_sc);
+        const float ao = mst == -INFINITY ? 0.0f : expf(mst - mn);
+        const float e = expf(s_sc - mn);
+        mst = mn;
+        l = l * ao + e;
+#pragma unroll
+        for (int j = 0; j < EI; ++j) {
+            acc[j] = acc[j] * ao + e * cp[i0 + j];
+        }
+    }
+
+    const int k_slices = gridDim.x;
+    const size_t sk = ((size_t) row * n_head + h) * k_slices + k;
+    if (lane == 0) {
+        part_m[sk] = p_lim > 0 ? mst : -INFINITY;
+        part_l[sk] = l;
+    }
+#pragma unroll
+    for (int j = 0; j < EI; ++j) {
+        if (i0 + j < kv) {
+            part_acc[sk * (size_t) kv + i0 + j] = acc[j];
+        }
+    }
+}
+
+// The WIDE variant of attn_sk_partial_rf_m_kernel: one workgroup holds EVERY
+// head of a 33..64-head model (n_head * 8 threads; 320 for Raon-1 mini's 40),
+// so a cache slice is read once per (slice, row) for all heads instead of
+// once per 32-head group (the grouped kernel's second group of 40 heads runs
+// 64 of its 256 threads). Thread t serves head t / 8, lane t % 8 -- the
+// single-group kernel's mapping -- and the body, the per-head arithmetic,
+// the per-row causal limit and the [row][head][slice] partial layout are
+// that kernel's verbatim, so the partials are bit-identical to the grouped
+// kernel's. THREADS is the launch bound the caller picks for n_head * 8; it
+// only sets the register budget (one 72-value q slice + 72 accumulators per
+// thread stay in registers).
+template <int THREADS>
+static __global__ __launch_bounds__(THREADS) void attn_sk_partial_rf_mw_kernel(
+        const float * __restrict__ q,
+        const float * __restrict__ cache,
+        const float * __restrict__ q_abs_dev,
+        float * __restrict__ part_m, float * __restrict__ part_l,
+        float * __restrict__ part_acc,
+        int n_head, int head_k, int nope, int rot, int kv, int kv_a_dim,
+        int n_pos, int m, float scale,
+        int64_t q_tok, int64_t q_seq,
+        int64_t s_pos, int64_t s_seq, int slice) {
+    constexpr int LANES = 8;
+    constexpr int EI = 72;
+    const int k = blockIdx.x;                       // slice
+    const int row = blockIdx.y;                     // query row [0, m)
+    const int h = (int) threadIdx.x / LANES;
+    if (h >= n_head) {
+        return;                                     // block larger than the model
+    }
+    const int p0 = k * slice;
+    const int p_cnt = n_pos - p0 < slice ? n_pos - p0 : slice;
+    const int p_limit = n_pos - m + row + 1;        // row's causal bound
+    const int p_lim = p0 + p_cnt < p_limit ? p0 + p_cnt : p_limit;   // clamp to slice
+
     const int lane = (int) threadIdx.x % LANES;
     const int i0 = lane * EI;
 
@@ -1635,12 +1820,64 @@ static __global__ __launch_bounds__(256) void attn_sk_reduce_kernel(
     (void) red; (void) g_tok; (void) g_seq; (void) o_tok; (void) o_seq;
 }
 
+// The split-K reduce without the wv_b de-absorption: the same fixed
+// ascending slice combine (identical arithmetic to attn_sk_reduce_kernel /
+// attn_sk_reduce_m_kernel), published as the combined, un-normalised latent
+// [m][n_head][kv] and 1/sum [m][n_head]. A caller that owns the two absorb
+// matrices runs its output projection on this, so every row of a verify
+// chunk is served from one weight read.
+static __global__ __launch_bounds__(256) void attn_sk_reduce_lat_kernel(
+        const float * __restrict__ part_m, const float * __restrict__ part_l,
+        const float * __restrict__ part_acc,
+        float * __restrict__ lat_out, float * __restrict__ inv_out,
+        int n_head, int k_slices, int kv, int m) {
+    __shared__ float lat[512];
+    __shared__ float s_m, s_l, s_a_old, s_a_k;
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+
+    if (threadIdx.x == 0) {
+        s_m = -INFINITY;
+        s_l = 0.0f;
+    }
+    for (int j = threadIdx.x; j < kv; j += blockDim.x) {
+        lat[j] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int k = 0; k < k_slices; ++k) {
+        const size_t sk = ((size_t) row * n_head + h) * k_slices + k;
+        if (threadIdx.x == 0) {
+            const float mk = part_m[sk];
+            const float mn = fmaxf(s_m, mk);
+            s_a_old = s_m == -INFINITY ? 0.0f : expf(s_m - mn);
+            s_a_k = mk == -INFINITY ? 0.0f : expf(mk - mn);
+            s_m = mn;
+            s_l = s_l * s_a_old + part_l[sk] * s_a_k;
+        }
+        __syncthreads();
+        for (int j = threadIdx.x; j < kv; j += blockDim.x) {
+            lat[j] = lat[j] * s_a_old + part_acc[sk * (size_t) kv + j] * s_a_k;
+        }
+        __syncthreads();
+    }
+
+    float * lrow = lat_out + ((size_t) row * n_head + h) * kv;
+    for (int j = threadIdx.x; j < kv; j += blockDim.x) {
+        lrow[j] = lat[j];
+    }
+    if (threadIdx.x == 0) {
+        inv_out[(size_t) row * n_head + h] = 1.0f / s_l;
+    }
+}
+
 void mla_attn_splitk(const MlaShape & sh, const MlaScalars & sc, const MlaWeights & w,
                      const MlaCache & cache, int n_pos, const MlaInputs & in,
                      const View & out,
                      float * q_abs, float * part_m, float * part_l, float * part_acc,
                      int slice_cap, int head_shared, hipStream_t stream,
-                     int8_t * wo_qs, float * wo_ds) {
+                     int8_t * wo_qs, float * wo_ds, const float * q_abs_pre,
+                     float * lat_out, float * inv_out) {
     if (in.n_tokens != 1 || in.n_seqs != 1) {
         fprintf(stderr, "ling3_mla: mla_attn_splitk is the decode path (n_tokens == 1, "
                         "n_seqs == 1), got %d/%d\n", in.n_tokens, in.n_seqs);
@@ -1659,12 +1896,25 @@ void mla_attn_splitk(const MlaShape & sh, const MlaScalars & sc, const MlaWeight
     if (wo_qs != nullptr) {
         g_mla_wo_q8_epilogues += 1;
     }
-    hipLaunchKernelGGL(attn_sk_prep_kernel,
-                       dim3((unsigned) ((sh.kv + 255) / 256),
-                            (unsigned) sh.n_head),
-                       256, 0, stream, in.q.p, w.wk_b, w.wk_bT, q_abs,
-                       sh.head_k, sh.nope, sh.kv);
-    LING3_HIP_CHECK(hipGetLastError());
+    if (lat_out != nullptr) {
+        if (inv_out == nullptr) {
+            fprintf(stderr, "ling3_mla: the latent reduce needs inv_out with lat_out\n");
+            abort();
+        }
+        if (wo_qs != nullptr || wo_ds != nullptr) {
+            fprintf(stderr, "ling3_mla: the latent reduce cannot write the wo Q8_1 "
+                            "epilogue (lat_out with wo_qs/wo_ds)\n");
+            abort();
+        }
+    }
+    if (q_abs_pre == nullptr) {
+        hipLaunchKernelGGL(attn_sk_prep_kernel,
+                           dim3((unsigned) ((sh.kv + 255) / 256),
+                                (unsigned) sh.n_head),
+                           256, 0, stream, in.q.p, w.wk_b, w.wk_bT, q_abs,
+                           sh.head_k, sh.nope, sh.kv);
+        LING3_HIP_CHECK(hipGetLastError());
+    }
     if (head_shared == 2 && sh.n_head * 8 <= 256 && sh.kv_a() == 8 * 72) {
         // Register-fused: one workgroup per slice, all heads, no LDS
         hipLaunchKernelGGL(attn_sk_partial_rf_kernel, dim3((unsigned) k_slices),
@@ -1692,6 +1942,14 @@ void mla_attn_splitk(const MlaShape & sh, const MlaScalars & sc, const MlaWeight
                            cache.s_pos, cache.s_seq, slice);
     }
     LING3_HIP_CHECK(hipGetLastError());
+    if (lat_out != nullptr) {
+        hipLaunchKernelGGL(attn_sk_reduce_lat_kernel,
+                           dim3((unsigned) sh.n_head, 1u), 128, 0, stream,
+                           part_m, part_l, part_acc, lat_out, inv_out,
+                           sh.n_head, k_slices, sh.kv, 1);
+        LING3_HIP_CHECK(hipGetLastError());
+        return;
+    }
     hipLaunchKernelGGL(attn_sk_reduce_kernel, dim3((unsigned) sh.n_head), 128, 0,
                        stream, in.gate.p, w.wv_b, w.wv_bT,
                        part_m, part_l, part_acc, out.p,
@@ -1705,16 +1963,26 @@ void mla_attn_splitk_m(const MlaShape & sh, const MlaScalars & sc, const MlaWeig
                        const MlaCache & cache, int n_pos, const MlaInputs & in,
                        const View & out, int m,
                        float * q_abs, float * part_m, float * part_l, float * part_acc,
-                       int slice_cap, int head_shared, hipStream_t stream) {
+                       int slice_cap, int head_shared, hipStream_t stream,
+                       int wide_heads, const float * q_abs_pre, float * lat_out,
+                       float * inv_out) {
     if (m < 1 || m > 4 || in.n_tokens != m || in.n_seqs != 1) {
         fprintf(stderr, "ling3_mla: mla_attn_splitk_m needs 1 <= m <= 4 rows with "
                         "n_tokens == m, n_seqs == 1, got m=%d n_tokens=%d n_seqs=%d\n",
                 m, in.n_tokens, in.n_seqs);
         abort();
     }
+    if (lat_out != nullptr) {
+        if (inv_out == nullptr) {
+            fprintf(stderr, "ling3_mla: the latent reduce needs inv_out with lat_out\n");
+            abort();
+        }
+    }
     if (m == 1) {
         mla_attn_splitk(sh, sc, w, cache, n_pos, in, out, q_abs, part_m, part_l,
-                        part_acc, slice_cap, head_shared, stream);
+                        part_acc, slice_cap, head_shared, stream,
+                        /*wo_qs=*/nullptr, /*wo_ds=*/nullptr, q_abs_pre,
+                        lat_out, inv_out);
         return;
     }
     if (n_pos < m) {
@@ -1723,13 +1991,17 @@ void mla_attn_splitk_m(const MlaShape & sh, const MlaScalars & sc, const MlaWeig
                 n_pos, m);
         abort();
     }
-    // The m-row partial is the register-fused variant; it needs the rf shape.
-    if (sh.n_head * 8 > 256 || sh.kv_a() != 8 * 72) {
+    // The m-row partial is the register-fused variant. One 256-thread
+    // workgroup is 8 lanes per head, so up to 32 heads share a workgroup;
+    // wider models (n_head > 32, e.g. Raon-1 mini's 40) run one workgroup
+    // per 32-head group, the arithmetic and partial layout unchanged.
+    if (sh.n_head <= 0 || sh.kv_a() != 8 * 72) {
         fprintf(stderr, "ling3_mla: mla_attn_splitk_m needs the rf shape "
-                        "(n_head*8 <= 256, kv_a == 576), got n_head=%d kv_a=%d\n",
+                        "(n_head > 0, kv_a == 576), got n_head=%d kv_a=%d\n",
                 sh.n_head, sh.kv_a());
         abort();
     }
+    const int head_groups = (sh.n_head + 31) / 32;
     // Host-side audit before any launch (the 2026-10-03T04:43Z GCVM permission
     // fault class: an out-of-range partial access). The partials are indexed
     // [row][head][slice], so this call touches m * n_head * k_slices slots and
@@ -1746,26 +2018,75 @@ void mla_attn_splitk_m(const MlaShape & sh, const MlaScalars & sc, const MlaWeig
                                             : 1.0f / sqrtf((float) sh.head_k);
     // q_abs for every row: the prep kernel handles one row today, so run it
     // per row with the q view offset (same absorption loop, identical values).
-    for (int r = 0; r < m; ++r) {
-        MlaInputs rin = in;
-        rin.q = ViewC{in.q.p + (int64_t) r * in.q.s_tok, in.q.s_tok, in.q.s_seq};
-        rin.n_tokens = 1;
-        hipLaunchKernelGGL(attn_sk_prep_kernel,
-                           dim3((unsigned) ((sh.kv + 255) / 256),
-                                (unsigned) sh.n_head),
-                           256, 0, stream, rin.q.p, w.wk_b, w.wk_bT,
-                           q_abs + (size_t) r * sh.n_head * sh.kv,
-                           sh.head_k, sh.nope, sh.kv);
-        LING3_HIP_CHECK(hipGetLastError());
+    // A caller-supplied q_abs_pre already holds all m rows.
+    if (q_abs_pre == nullptr) {
+        for (int r = 0; r < m; ++r) {
+            MlaInputs rin = in;
+            rin.q = ViewC{in.q.p + (int64_t) r * in.q.s_tok, in.q.s_tok, in.q.s_seq};
+            rin.n_tokens = 1;
+            hipLaunchKernelGGL(attn_sk_prep_kernel,
+                               dim3((unsigned) ((sh.kv + 255) / 256),
+                                    (unsigned) sh.n_head),
+                               256, 0, stream, rin.q.p, w.wk_b, w.wk_bT,
+                               q_abs + (size_t) r * sh.n_head * sh.kv,
+                               sh.head_k, sh.nope, sh.kv);
+            LING3_HIP_CHECK(hipGetLastError());
+        }
     }
-    const dim3 gridp((unsigned) k_slices, (unsigned) m);
-    hipLaunchKernelGGL(attn_sk_partial_rf_m_kernel, gridp, 256, 0, stream,
-                       in.q.p, cache.kv, q_abs, part_m, part_l, part_acc,
-                       sh.n_head, sh.head_k, sh.nope, sh.rot, sh.kv, sh.kv_a(),
-                       n_pos, m, scale,
-                       in.q.s_tok, in.q.s_seq,
-                       cache.s_pos, cache.s_seq, slice);
+    // The wide variant: one workgroup for ALL heads (n_head * 8 threads) when
+    // the caller asks for it and the model has 33..64 heads. Same partial
+    // layout and arithmetic as the grouped kernel below.
+    const bool wide = wide_heads != 0 && head_shared == 2 &&
+                      sh.n_head >= 33 && sh.n_head <= 64;
+    if (wide) {
+        const int threads = sh.n_head * 8;
+        const dim3 gridp((unsigned) k_slices, (unsigned) m);
+        if (threads <= 320) {
+            hipLaunchKernelGGL((attn_sk_partial_rf_mw_kernel<320>), gridp,
+                               (unsigned) threads, 0, stream,
+                               in.q.p, cache.kv, q_abs, part_m, part_l,
+                               part_acc, sh.n_head, sh.head_k, sh.nope,
+                               sh.rot, sh.kv, sh.kv_a(), n_pos, m, scale,
+                               in.q.s_tok, in.q.s_seq,
+                               cache.s_pos, cache.s_seq, slice);
+        } else {
+            // 41..64 heads: 328..512 threads, one launch bound per size class
+            // (the register budget shrinks; the arithmetic does not).
+            hipLaunchKernelGGL((attn_sk_partial_rf_mw_kernel<512>), gridp,
+                               (unsigned) threads, 0, stream,
+                               in.q.p, cache.kv, q_abs, part_m, part_l,
+                               part_acc, sh.n_head, sh.head_k, sh.nope,
+                               sh.rot, sh.kv, sh.kv_a(), n_pos, m, scale,
+                               in.q.s_tok, in.q.s_seq,
+                               cache.s_pos, cache.s_seq, slice);
+        }
+    } else if (head_groups <= 1) {
+        const dim3 gridp((unsigned) k_slices, (unsigned) m);
+        hipLaunchKernelGGL(attn_sk_partial_rf_m_kernel, gridp, 256, 0, stream,
+                           in.q.p, cache.kv, q_abs, part_m, part_l, part_acc,
+                           sh.n_head, sh.head_k, sh.nope, sh.rot, sh.kv, sh.kv_a(),
+                           n_pos, m, scale,
+                           in.q.s_tok, in.q.s_seq,
+                           cache.s_pos, cache.s_seq, slice);
+    } else {
+        const dim3 gridp((unsigned) k_slices, (unsigned) m,
+                         (unsigned) head_groups);
+        hipLaunchKernelGGL(attn_sk_partial_rf_mg_kernel, gridp, 256, 0, stream,
+                           in.q.p, cache.kv, q_abs, part_m, part_l, part_acc,
+                           sh.n_head, sh.head_k, sh.nope, sh.rot, sh.kv, sh.kv_a(),
+                           n_pos, m, scale,
+                           in.q.s_tok, in.q.s_seq,
+                           cache.s_pos, cache.s_seq, slice);
+    }
     LING3_HIP_CHECK(hipGetLastError());
+    if (lat_out != nullptr) {
+        hipLaunchKernelGGL(attn_sk_reduce_lat_kernel,
+                           dim3((unsigned) sh.n_head, (unsigned) m), 128, 0,
+                           stream, part_m, part_l, part_acc, lat_out, inv_out,
+                           sh.n_head, k_slices, sh.kv, m);
+        LING3_HIP_CHECK(hipGetLastError());
+        return;
+    }
     hipLaunchKernelGGL(attn_sk_reduce_m_kernel,
                        dim3((unsigned) sh.n_head, (unsigned) m), 128, 0, stream,
                        in.gate.p, w.wv_b, w.wv_bT,

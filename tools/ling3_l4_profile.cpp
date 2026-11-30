@@ -1,0 +1,207 @@
+// ling3_l4_profile.cpp -- a kernel-profile driver for the Ling-3 prompt and decode passes.
+//
+// `superroc bench` cannot load Ling 3 (it routes bailingmoe3 to the Qwen
+// loader, which refuses it; see tools/ling3_l2_decode.cpp), so this driver
+// reproduces the two bench invocations on the server's
+// own load path and kernels (models/ling3::Model, ROCm backend, routed experts
+// resident, batched prefill), in ONE process so rocprofv3 traces one load:
+//
+//   phase "prefill"  (-p 2048 -n 0): from a fresh session, batch-prefills the
+//                    first <ptok> tokens of the text file in ForwardBatch
+//                    chunks of PrefillBatchChunk() tokens -- the server's rule
+//                    (ling3_text_runner.cpp: cap = PrefillBatchChunk(), one
+//                    EvaluateBatch per chunk). No decode.
+//   phase "decode"   (-p 0 -n 64): from a fresh session, one untimed seed Step
+//                    (BOS, or 0 when the file has no BOS), then exactly <ntok>
+//                    greedy Step tokens -- the server's decode path.
+//
+// A 2 s sleep before and after the seed step leaves unambiguous gaps in the
+// kernel trace, and every phase prints its CLOCK_MONOTONIC bounds in ns (the
+// clock rocprofv3's Start_Timestamp uses), so the analysis script can select
+// exactly the dispatches of each phase and exclude the load's kernels.
+//
+//   superroc_ling3_l4_profile <model.gguf> <text-file> [ptok=2048] [ntok=64] [max-ctx=4096]
+//
+// Exit: 0 ok, 2 load failed (the bind / backend error is printed verbatim),
+// 3 prompt pass failed, 4 decode failed. Every failure line is prefixed so a
+// log grep finds it.
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "src/models/ling3/engine.hpp"
+
+namespace l3 = ::superroc::models::ling3;
+
+namespace {
+
+std::uint64_t MonoNs() {
+  timespec ts{};
+  ::clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000ull +
+         static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+std::string ReadFile(const char* path, bool* ok) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    *ok = false;
+    return {};
+  }
+  std::string data((std::istreambuf_iterator<char>(in)),
+                   std::istreambuf_iterator<char>());
+  *ok = in.good() || in.eof();
+  return data;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::setbuf(stdout, nullptr);
+  if (argc < 3) {
+    std::printf("usage: %s <model.gguf> <text-file> [ptok=2048] [ntok=64] [max-ctx=4096]\n",
+                argv[0]);
+    return 64;
+  }
+  const char* model_path = argv[1];
+  const char* text_path = argv[2];
+  const int ptok = argc > 3 ? std::atoi(argv[3]) : 2048;
+  const int ntok = argc > 4 ? std::atoi(argv[4]) : 64;
+  const std::uint32_t max_ctx = argc > 5 ? (std::uint32_t) std::atoi(argv[5]) : 4096u;
+
+  bool file_ok = false;
+  const std::string text = ReadFile(text_path, &file_ok);
+  if (!file_ok) {
+    std::printf("TEXT_FAIL: cannot read %s\n", text_path);
+    return 3;
+  }
+
+  l3::ModelOptions opt;
+  opt.max_context = max_ctx;
+  opt.backend = l3::BackendKind::kRocm;
+  opt.prefill_batch = 1;
+  opt.stream_experts = false;
+
+  const auto t_load0 = std::chrono::steady_clock::now();
+  std::string err;
+  std::printf("loading %s ...\n", model_path);
+  auto model = l3::Model::Load(model_path, opt, &err);
+  if (!model) {
+    std::printf("LOAD_FAIL: %s\n", err.c_str());
+    return 2;
+  }
+  const double load_s =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+  const l3::Config& c = model->config();
+  std::printf("LOAD_OK: %.1f s, resident %.2f GiB, layers %u (+%u MTP), hidden %u, experts %u top-%u, "
+              "kv_lora %u, context_length %u (max_ctx %u), vocab %u, tokenizer nfc=%d\n",
+              load_s, (double) model->ResidentBytes() / (1u << 30), c.num_layers, c.nextn_layers,
+              c.hidden_size, c.num_experts, c.num_experts_used, c.mla_kv_lora_rank,
+              c.context_length, max_ctx, c.vocab_size, model->tokenizer().nfc() ? 1 : 0);
+
+  // Tokenize once; the prompt pass takes the first ptok ids.
+  std::vector<std::int32_t> ids = model->tokenizer().Encode(text);
+  if (ids.size() > static_cast<std::size_t>(ptok)) ids.resize(static_cast<std::size_t>(ptok));
+  std::printf("PROMPT: %zu tokens from %s (%zu bytes); first ids:", ids.size(), text_path,
+              text.size());
+  for (std::size_t i = 0; i < ids.size() && i < 16; ++i) std::printf(" %d", ids[i]);
+  std::printf("\n");
+
+  // ---- phase 1: prompt pass (-p 2048 -n 0) ---------------------------------
+  {
+    std::string serr;
+    auto session = model->CreateSession(superroc::core::SessionMode::kAutoregressive, max_ctx, &serr);
+    if (!session) {
+      std::printf("STATE_FAIL: %s\n", serr.c_str());
+      return 2;
+    }
+    session->Reset();
+    const std::uint32_t chunk = l3::PrefillBatchChunk();
+    std::printf("PREFILL_CHUNK: %u (PrefillBatchEnabled=%d)\n", chunk,
+                l3::PrefillBatchEnabled() ? 1 : 0);
+    const std::uint64_t b0 = MonoNs();
+    const auto w0 = std::chrono::steady_clock::now();
+    for (std::size_t off = 0; off < ids.size();) {
+      const std::size_t take = std::min<std::size_t>(chunk, ids.size() - off);
+      const auto c0 = std::chrono::steady_clock::now();
+      if (!session->EvaluateBatch(std::span<const std::int32_t>(ids.data() + off, take), &serr)) {
+        std::printf("PREFILL_FAIL at %zu: %s\n", off, serr.c_str());
+        return 3;
+      }
+      const double cs = std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
+      std::printf("CHUNK_OK: off=%zu take=%zu %.3f s (%.1f tok/s)\n", off, take, cs,
+                  cs > 0 ? (double) take / cs : 0.0);
+      off += take;
+    }
+    const std::uint64_t e0 = MonoNs();
+    const double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
+    std::printf("PHASE prefill begin_ns=%llu end_ns=%llu tokens=%zu wall_s=%.3f tok/s=%.2f\n",
+                (unsigned long long) b0, (unsigned long long) e0, ids.size(), pf_s,
+                pf_s > 0 ? (double) ids.size() / pf_s : 0.0);
+  }
+
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+
+  // ---- phase 2: decode only (-p 0 -n 64) -----------------------------------
+  {
+    std::string serr;
+    auto session = model->CreateSession(superroc::core::SessionMode::kAutoregressive, max_ctx, &serr);
+    if (!session) {
+      std::printf("STATE_FAIL: %s\n", serr.c_str());
+      return 2;
+    }
+    session->Reset();
+    const std::int32_t seed = model->tokenizer().Bos() >= 0 ? model->tokenizer().Bos() : 0;
+    const std::uint64_t sb = MonoNs();
+    if (!session->Evaluate(seed, &serr)) {
+      std::printf("SEED_FAIL: %s\n", serr.c_str());
+      return 4;
+    }
+    const std::uint64_t se = MonoNs();
+    std::printf("PHASE seed begin_ns=%llu end_ns=%llu token=%d (untimed)\n",
+                (unsigned long long) sb, (unsigned long long) se, seed);
+
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+
+    std::string out_text;
+    std::vector<std::int32_t> out;
+    int steps = 0;
+    std::int32_t next = session->Argmax();  // token read off the seed Step's logits
+    const std::uint64_t b1 = MonoNs();
+    const auto w1 = std::chrono::steady_clock::now();
+    for (int i = 0; i < ntok; ++i) {
+      out.push_back(next);
+      out_text += model->TokenText(next);
+      if (model->IsStopToken(next)) {
+        std::printf("STOP: eos token %d after %d tokens\n", next, i + 1);
+        break;
+      }
+      if (!session->Evaluate(next, &serr)) {
+        std::printf("STEP_FAIL at %d: %s\n", i, serr.c_str());
+        return 4;
+      }
+      ++steps;
+      next = session->Argmax();
+    }
+    const std::uint64_t e1 = MonoNs();
+    const double dd_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - w1).count();
+    // The timed window holds exactly `steps` Step calls (the decode driver's TG
+    // accounting: the seed Step is outside it).
+    std::printf("DECODE_IDS (%zu):", out.size());
+    for (std::int32_t t : out) std::printf(" %d", t);
+    std::printf("\n");
+    std::printf("PHASE decode begin_ns=%llu end_ns=%llu steps=%d wall_s=%.3f ms/step=%.2f tok/s=%.2f\n",
+                (unsigned long long) b1, (unsigned long long) e1, steps, dd_s,
+                steps > 0 ? 1000.0 * dd_s / steps : 0.0, dd_s > 0 ? steps / dd_s : 0.0);
+    std::printf("----- TEXT BEGIN -----\n%s\n----- TEXT END -----\n", out_text.c_str());
+  }
+  return 0;
+}

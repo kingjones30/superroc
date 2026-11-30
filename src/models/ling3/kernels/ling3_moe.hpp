@@ -62,6 +62,15 @@ int ling3_expert_ffn(int qtype, const void* gate, const void* up,
                      int n_expert, int k, int n_ff, float limit, float* y,
                      hipStream_t stream = nullptr);
 
+/// ling3_expert_ffn with a down tensor of its own type (gate/up share `qtype`).
+/// Ling-3.2-air stores its routed stacks as Q4_0 gate/up with a Q4_1 down in
+/// blocks 2-6, so one type cannot stride all three.
+int ling3_expert_ffn2(int qtype, int dqtype, const void* gate, const void* up,
+                      const void* down, const float* x, const int* ids,
+                      const float* weights, int n_tokens, int n_used,
+                      int n_expert, int k, int n_ff, float limit, float* y,
+                      hipStream_t stream = nullptr);
+
 int ling3_dense_ffn(int qtype, const void* gate, const void* up,
                     const void* down, const float* x, int n_tokens, int k,
                     int n_ff, float limit, float* y,
@@ -69,7 +78,8 @@ int ling3_dense_ffn(int qtype, const void* gate, const void* up,
 
 /// ling3_dense_ffn for the n_used == 1, w == 1.0 case (the
 /// shared expert of a MoE layer, the whole FFN of a dense layer), decode only
-/// (n_tokens == 1), ROCmFP4. Two changes, both bit-identical:
+/// (n_tokens == 1), any Q8_1-activation type (ROCmFP4, and the 3.2 artifact's
+/// Q4_0 / Q4_1 / Q5_0). Two changes, both bit-identical:
 ///   xq_ready  1 = `x` is ALREADY quantised into LING3_Q8_SLOT_FFN_X (the
 ///   resident
 ///             grouped call did it moments ago to the same buffer) -- skip the
@@ -82,6 +92,13 @@ int ling3_dense_ffn_w1(int qtype, const void* gate, const void* up,
                        const void* down, const float* x, int n_tokens, int k,
                        int n_ff, float limit, float* y, int xq_ready,
                        hipStream_t stream = nullptr);
+
+/// The same with a down tensor of its own type (the 3.2 dense layers are Q4_0
+/// gate/up with a Q4_1 down).
+int ling3_dense_ffn_w1_2(int qtype, int dqtype, const void* gate,
+                         const void* up, const void* down, const float* x,
+                         int n_tokens, int k, int n_ff, float limit, float* y,
+                         int xq_ready, hipStream_t stream = nullptr);
 
 #ifdef __cplusplus
 }

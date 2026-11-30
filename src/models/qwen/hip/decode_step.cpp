@@ -9,6 +9,7 @@
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"    // KAT:
 #include "src/models/flint/hip/flint_decode.hpp"
 #include "src/models/glimmer/hip/glimmer_decode.hpp"  // GLIMMER
+#include "src/models/inkling2/hip/inkling2_decode.hpp"
 #include "src/models/lfm2/hip/lfm2_decode.hpp"
 #include "src/models/llama/hip/llama_decode.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
@@ -44,7 +45,8 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                        tokenization::TokenId token_id, std::uint32_t pos,
                        bool compute_logits,
                        QwenRecurrentStateIo recurrent_state,
-                       models::qwen::vision::DeviceInput* image_input) {
+                       models::qwen::vision::DeviceInput* image_input,
+                       const float* inkling_step_row) {
   // GLIMMER: sandwich norms, separate gate, NORM RoPE, SWA. Not graph-safe.
   if (weights.config.attention_only) {
     ExecuteGlimmerDecodeStep(arena, weights, token_id, pos, compute_logits,
@@ -59,6 +61,11 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
   if (weights.config.flint) {
     ExecuteFlintDecodeStep(arena, weights, token_id, pos, compute_logits,
                            image_input);
+    return;
+  }
+  if (weights.config.inkling2) {
+    ExecuteInkling2DecodeStep(arena, weights, token_id, pos, compute_logits,
+                              image_input, inkling_step_row);
     return;
   }
   if (weights.config.llama) {

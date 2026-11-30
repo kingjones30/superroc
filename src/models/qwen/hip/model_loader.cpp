@@ -262,6 +262,9 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
   };
   bool remapped = remap(weights_opt->token_embd) &&
                   remap(weights_opt->output_norm) && remap(weights_opt->output);
+  // INKLING2: the embedding norm and the output head's block-mix query.
+  remapped = remapped && remap(weights_opt->token_embd_norm) &&
+             remap(weights_opt->output_res_query);
   for (auto& layer : weights_opt->layers) {
     remapped = remapped && remap(layer.attn_norm) && remap(layer.attn_q) &&
                remap(layer.attn_k) && remap(layer.attn_v) &&
@@ -283,7 +286,23 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
                remap(layer.nextn_shared_head_norm) &&  // KAT:
                remap(layer.shortconv_conv) && remap(layer.shortconv_in_proj) &&
                remap(layer.shortconv_out_proj) && remap(layer.exp_probs_b) &&
-               remap(layer.attn_sinks);
+               remap(layer.attn_sinks) &&
+               // INKLING2: relative-bias attention, short convolutions, depth
+               // mixes and the re-entered core's controllers.
+               remap(layer.attn_rel) && remap(layer.attn_rel_bias) &&
+               remap(layer.attn_rel_clip) && remap(layer.attn_q_clip) &&
+               remap(layer.attn_sink_proj) && remap(layer.attn_res_query) &&
+               remap(layer.ffn_res_query) && remap(layer.attn_k_conv) &&
+               remap(layer.attn_v_conv) && remap(layer.attn_k_conv_proj) &&
+               remap(layer.attn_v_conv_proj) && remap(layer.attn_post_conv) &&
+               remap(layer.ffn_post_conv) && remap(layer.attn_q_inp_norm) &&
+               remap(layer.attn_k_inp_norm) && remap(layer.attn_v_inp_norm) &&
+               remap(layer.ffn_gate_up_exps) && remap(layer.loop_msg_query);
+    for (std::uint32_t c = 0; c < 4; ++c) {
+      remapped = remapped && remap(layer.loop_ctrl_down[c]) &&
+                 remap(layer.loop_ctrl_gain[c]) &&
+                 remap(layer.loop_ctrl_forget[c]);
+    }
   }
   // KAT: the MTP block is not in layers. Empty tensors remap as true.
   if (weights_opt->mtp.has_value()) {
@@ -344,12 +363,15 @@ bool ModelHasRocmFp4Tensors(const models::QwenModelWeights& weights) {
         HasRocmFp4Tensor(layer.ssm_beta) || HasRocmFp4Tensor(layer.ssm_norm) ||
         HasRocmFp4Tensor(layer.ssm_out) || HasRocmFp4Tensor(layer.ffn_gate) ||
         HasRocmFp4Tensor(layer.ffn_up) || HasRocmFp4Tensor(layer.ffn_down) ||
-        (!skip_experts && (HasRocmFp4Tensor(layer.ffn_gate_exps) ||
-                           HasRocmFp4Tensor(layer.ffn_up_exps) ||
-                           HasRocmFp4Tensor(layer.ffn_down_exps) ||
-                           HasRocmFp4Tensor(layer.ffn_gate_shexp) ||
-                           HasRocmFp4Tensor(layer.ffn_up_shexp) ||
-                           HasRocmFp4Tensor(layer.ffn_down_shexp)))) {  // KAT:
+        (!skip_experts &&
+         (HasRocmFp4Tensor(layer.ffn_gate_exps) ||
+          HasRocmFp4Tensor(layer.ffn_up_exps) ||
+          HasRocmFp4Tensor(layer.ffn_down_exps) ||
+          // the merged gate_up expert tensor (ROCmFP4 types 100/101)
+          HasRocmFp4Tensor(layer.ffn_gate_up_exps) ||
+          HasRocmFp4Tensor(layer.ffn_gate_shexp) ||
+          HasRocmFp4Tensor(layer.ffn_up_shexp) ||
+          HasRocmFp4Tensor(layer.ffn_down_shexp)))) {  // KAT:
       return true;
     }
   }
@@ -422,7 +444,7 @@ std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::Create(
   }
 
   const auto& config = model->GetConfig();
-  // LLAMA (F4): apply the llama policy centrally here so every creator
+  // LLAMA: apply the llama policy centrally here so every creator
   // (serve, prompt, bench) gets it, not only the serve runner.
   if (config.llama) {
     ApplyLlamaExecutionPolicy(policy);
@@ -443,7 +465,7 @@ std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::Create(
   // this, so stock seats (IQ4_XS, Q4_K_XL, Q8_0, BF16) spend zero extra load
   // time and pin no extra device memory. rv27 fix 2: if the load-time scratch
   // grow fails, drop the slot warm mark as well - every FP4 intercept then
-  // declines and the A4 sub16 fallback serves the step, so a captured step
+  // declines and the sub16 fallback serves the step, so a captured step
   // can never reach a lazy allocation.
   if (ModelHasRocmFp4Tensors(model->GetWeights())) {
     const std::size_t wide =

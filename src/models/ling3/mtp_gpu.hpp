@@ -4,10 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "src/core/sampling.hpp"
 #include "src/models/ling3/weights.hpp"
 
 /// The Ling-3.0-flash MTP draft head (block 42) on the GPU.
@@ -58,6 +60,15 @@ struct State;
 [[nodiscard]] State* NewState(std::uint32_t max_ctx);
 void ResetState(State* state) noexcept;
 void DestroyState(State* state) noexcept;
+
+/// True when the head's latent cache is anchored at the start of the sequence,
+/// i.e. its rows are addressed from absolute position 0: a primed head that
+/// began at 0 (windowed) or one that wrote cache row 0 (absolute indexing).
+/// A head that was never primed, or that re-based its window part-way through
+/// (the priming-budget fallback), is NOT anchored. The serve prefix-reuse path
+/// uses this to refuse to draft on a head whose rows do not line up with the
+/// trunk's committed token history.
+[[nodiscard]] bool HeadAnchored(const State* state) noexcept;
 
 /// Bytes one state holds, for a pre-flight check.
 [[nodiscard]] std::size_t StateBytes(std::uint32_t max_ctx);
@@ -120,11 +131,14 @@ void SetAttnWindow(State* state, int rows) noexcept;
                              std::span<const float> h_prev, std::uint32_t pos,
                              std::int32_t* draft_token, std::span<float> h_out,
                              std::string* error_msg = nullptr,
-                             float* top1_p = nullptr);
+                             float* top1_p = nullptr,
+                             std::span<float> logits_out = {});
 // `top1_p`, when non-null, receives the drafted token's top-1 softmax
 // probability over the full vocab (1 / sum_i exp(x_i - x_max), exact to fp32).
 // It is what the p_min confidence gate reads. Null
 // skips the exponent pass -- the priming path never needs it.
+// `logits_out`, when it holds at least `vocab_size` floats, receives the head's
+// logits row the argmax was taken over -- what a sampled draft draws from.
 
 // ---------------------------------------------------------------------------
 // Phase-1 acceptance probe. Off unless LING3_MTP_PROBE=1 is in the
@@ -262,6 +276,34 @@ struct SpecStats {
   double rej_ms_sum{0.0};
   long rej_n_sum{0};
   double rej_tok_sum{0.0};
+  // One MTP ROUND = the head's draft chain plus the 1+n verify, from the first
+  // draft to the end of the state upkeep after it. A k0 step (the p_min gate
+  // rejected the first candidate) has no verify and is not a round; its times
+  // stay in draft_ms / verify_ms / rollback_ms above. round_ms is the wall
+  // clock of the whole round; sync_ms is the part of it not covered by the
+  // GPU-event spans (host-side launch, the waits on the verify and the D2H
+  // readbacks). upkeep_ms is the rewind/install image copy plus the hidden
+  // readback that feeds the next draft.
+  double round_ms{0.0};
+  double round_draft_ms{0.0};
+  double round_verify_ms{0.0};
+  double upkeep_ms{0.0};
+  double sync_ms{0.0};
+  long rounds{0};
+  // Rounds verified by lossless rejection sampling
+  // (SUPERROC_LING3_MTP_SAMPLED): drafts judged and accepted by it, and how
+  // each round ended -- a residual correction (rejected), a bonus sample from
+  // the last row (every draft accepted), or an accepted stop draft. pred_accept
+  // sums each judged draft's acceptance probability sum_x min(p(x), q(x)), so
+  // accepted/drafts can be read against it (diagnostic,
+  // SUPERROC_LING3_MTP_SAMPLED_DEBUG=1).
+  long sampled_steps{0};
+  long sampled_drafts{0};
+  long sampled_accepted{0};
+  long sampled_rejected{0};
+  long sampled_bonus{0};
+  long sampled_stop{0};
+  double sampled_pred_accept{0.0};
 };
 
 /// Per-session speculative state: the head's own latent cache, the KDA
@@ -282,6 +324,50 @@ void ResetSpecState(SpecState* spec) noexcept;
 [[nodiscard]] State* SpecHead(SpecState* spec) noexcept;
 /// Bytes one SpecState holds (the KDA snapshot dominates).
 [[nodiscard]] std::size_t SpecStateBytes(std::uint32_t max_ctx);
+
+/// Lossless rejection sampling for a sampled request: what SpecStep needs
+/// beyond the greedy contract, and what it reports back.
+///
+/// Per verified draft d with draft probability q(d): p is the request's
+/// sampler applied to that verify row (sampler.Distribution(row logits)), the
+/// draft is accepted when sampler.Uniform() * q(d) < p(d) (then
+/// sampler.Accept(d)), otherwise the token is target.SampleResidual(q ids,
+/// q probs, rng) and the block stops. On a fully accepted block the bonus
+/// token is sampled from the last row as a normal step does. The draft side
+/// draws d from the head's logits row with DrawSampledRow (top-K renormalized
+/// at the request temperature) and keeps the K (id, prob) pairs as q. The
+/// output distribution is the target's for any q, so this changes only which
+/// tokens are proposed, never the distribution of the text.
+struct SampledVerify {
+  /// The request's WORKING sampler: a copy the caller owns. The verify accepts
+  /// drafts into it tentatively and leaves the residual correction or the
+  /// bonus in it as a deferred sample (SamplerState::pending_sample); the
+  /// caller publishes RNG and that draw back (CopyDrawStateFrom) and never
+  /// the history, which the scheduler accepts from the published tokens.
+  sampling::SamplerState* sampler{nullptr};
+  /// SUPERROC_MTP_SAMPLED_TOPK: the head's top-K renormalized at the request
+  /// temperature is the draft distribution q.
+  std::size_t top_k{16};
+
+  /// Reports, one per accepted draft in `out` order, when the request armed
+  /// logprobs (empty otherwise). Each is the target's own: the token's
+  /// log-probability under the row it was judged by, before Accept.
+  std::vector<sampling::CapturedTokenLogprobs> row_logprobs;
+  /// Set once the sampled verify ran to completion: the working sampler holds
+  /// exactly the draws this block consumed and the deferred token for the next
+  /// selection. False after any fall-back, in which case the caller must
+  /// discard the working copy (its draws belong to a block that never
+  /// committed).
+  bool verified{false};
+
+  /// The K (id, prob) pairs of every proposed draft, `top_k` per draft in
+  /// draft order, descending logit order within a draft -- the q rows the
+  /// residual draw needs.
+  std::vector<sampling::TokenId> draft_ids;
+  std::vector<float> draft_probs;
+  /// q(d) of every proposed draft, draft order.
+  std::vector<float> draft_q;
+};
 
 /// Runs one speculative decode step.
 ///
@@ -307,19 +393,50 @@ void ResetSpecState(SpecState* spec) noexcept;
 /// and only the tokens up to and including it are reported -- otherwise the
 /// caller's checkpoint would run ahead of the tokens it published and the
 /// scheduler refuses the step.
+///
+/// `sampled`, when non-null, verifies by lossless rejection sampling instead of
+/// the greedy argmax prefix (temperature > 0 requests; see SampledVerify). Null
+/// is the temperature-0 contract above, unchanged.
 [[nodiscard]] bool SpecStep(void* trunk, SpecState* spec, std::int32_t base,
                             const std::vector<float>& h_prev, bool have_h_prev,
                             std::vector<std::int32_t>* out,
                             std::vector<float>* next_logits,
                             std::vector<float>* h_prev_out, SpecStats* stats,
                             const std::function<bool(std::int32_t)>& is_stop,
-                            std::string* error_msg = nullptr);
+                            std::string* error_msg = nullptr,
+                            SampledVerify* sampled = nullptr);
 
 /// The draft length the adaptive policy currently allows, for logging.
 [[nodiscard]] int SpecDraftLength(const SpecState* spec) noexcept;
 
 /// True when the environment asked for speculative decoding (LING3_MTP=1).
 [[nodiscard]] bool SpeculativeEnabled() noexcept;
+
+/// True when SUPERROC_LING3_MTP_CACHE=1 asks the serve prefix-reuse path to
+/// keep reusing prefixes while drafting is on. Ling's reuse is a LIVE
+/// continuation of the same Session, so the MTP head's latent cache,
+/// its window flags and the pending hidden travel with the trunk and are
+/// already at the same position -- nothing is copied or restored. Off (the
+/// default) keeps the earlier behaviour: prefix reuse is disabled whenever
+/// drafting is on.
+[[nodiscard]] bool MtpCacheEnabled() noexcept;
+
+/// True when SUPERROC_LING3_MTP_SAMPLED=1 lets a sampled request (temperature
+/// > 0, no penalties, no grammar, nothing forced) draft and verify by lossless
+/// rejection sampling (SampledVerify). Off (the default) keeps the earlier
+/// behaviour: only greedy requests draft, everything else decodes one token
+/// at a time.
+[[nodiscard]] bool MtpSampledEnabled() noexcept;
+
+/// SUPERROC_MTP_SAMPLED_TOPK: the head's top-K the sampled draft draws from,
+/// 16 by default, clamped to [1, 64]. The same knob the other MTP drafters
+/// read, so one setting covers every model.
+[[nodiscard]] std::size_t MtpSampledTopK() noexcept;
+
+/// SUPERROC_LING3_MTP_SAMPLED_DEBUG=1: also accumulate each judged draft's
+/// acceptance probability sum_x min(p(x), q(x)) into SpecStats, which costs
+/// K probability lookups per draft. Never changes a decision.
+[[nodiscard]] bool MtpSampledDebug() noexcept;
 
 /// Unset LING3_MTP_DEPTH uses the fixed rule. A generation
 /// shorter than depth::kUnprovenMinTokens does not open an unproven

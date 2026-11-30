@@ -1,22 +1,25 @@
-#include "src/models/qwen/moe/qwen_moe_prefill.hpp"
+#include <algorithm>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "src/core/env.hpp"
+#include <cmath>
 
 #include "src/core/rocm_fp4/superroc_fp4_gemm.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_moe_group.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_wmma.hpp"
-
-#include <algorithm>
-#include <cstdio>
-#include <cstddef>
-#include <cstdlib>
-#include <cstring>
-#include "src/core/env.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"  // MOEX:
+#include "src/models/qwen/moe/qwen_moe_prefill.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
 namespace {
 
 constexpr int kThreads = 256;
-// 1024 * top-8 = 8192 slots, the largest shape superroc_fp4_moe_group_batch runs
-// on its parallel kernel (slots <= 8192 and dynamic smem <= 48 KB).
+// 1024 * top-8 = 8192 slots, the largest shape superroc_fp4_moe_group_batch
+// runs on its parallel kernel (slots <= 8192 and dynamic smem <= 48 KB).
 // Default for the SUPERROC_KAT_SUB_TOKENS knob (1024 | 2048 | 4096);
 // larger sub-batches run the grouper's serial kernel.
 constexpr int kSubTokens = 4096;  // 32k grouper handles slots <= 32768.
@@ -56,8 +59,9 @@ int KatLaunchSwiglu(const float* g, const float* u, float* h, int n,
   }
   const int blocks = (n + kThreads - 1) / kThreads;
   KatSwigluKernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(g, u,
-                                                                           h, n);
-  return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK : SUPERROC_FP4_ERR_HIP;
+                                                                          h, n);
+  return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK
+                                         : SUPERROC_FP4_ERR_HIP;
 }
 
 int KatLaunchScale(float* y, const float* sig, int n_tokens, int hidden,
@@ -69,11 +73,11 @@ int KatLaunchScale(float* y, const float* sig, int n_tokens, int hidden,
   if (n > 0x7fffffffLL) {
     return SUPERROC_FP4_ERR_ARG;
   }
-  const int blocks =
-      (static_cast<int>(n) + kThreads - 1) / kThreads;
+  const int blocks = (static_cast<int>(n) + kThreads - 1) / kThreads;
   KatScaleRowsKernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
       y, sig, n_tokens, hidden);
-  return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK : SUPERROC_FP4_ERR_HIP;
+  return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK
+                                         : SUPERROC_FP4_ERR_HIP;
 }
 
 // superroc_fp4_wmma_gemm_dense launches BN=64 blocks, and each block reads four
@@ -100,9 +104,9 @@ std::size_t Q8Bytes(int tiles, int k) {
 int KatSubTokens() {
   static const int sub = [] {
     const char* e = ::superroc::core::GetEnv("SUPERROC_KAT_SUB_TOKENS");
-    if (e != nullptr && (std::strcmp(e, "1024") == 0 ||
-                         std::strcmp(e, "2048") == 0 ||
-                         std::strcmp(e, "4096") == 0)) {
+    if (e != nullptr &&
+        (std::strcmp(e, "1024") == 0 || std::strcmp(e, "2048") == 0 ||
+         std::strcmp(e, "4096") == 0)) {
       return std::atoi(e);
     }
     std::fprintf(stderr, "KAT sub-tokens rejected '%s', using %d\n",
@@ -153,7 +157,8 @@ bool KatSyncProfOn() {
   static const bool on = [] {
     const char* e = std::getenv("KAT_SYNC_PROF");
     const bool v = e != nullptr && e[0] == '1' && e[1] == '\0';
-    if (v) std::atexit(KatSyncProfDump);
+    if (v)
+      std::atexit(KatSyncProfDump);
     return v;
   }();
   return on;
@@ -163,11 +168,16 @@ struct KatBuf {
   void* p = nullptr;
   std::size_t bytes = 0;
 
+  // True when Need(n) would free this buffer while a previous
+  // call's kernels/uploads may still be queued on the stream.
+  bool WouldGrow(std::size_t n) const { return p != nullptr && bytes < n; }
+
   int Need(std::size_t n) {
     if (p != nullptr && bytes >= n) {
       return SUPERROC_FP4_OK;
     }
-    if (n > 0 && KatSyncProfOn()) KatSync().ensure++;
+    if (n > 0 && KatSyncProfOn())
+      KatSync().ensure++;
     if (p != nullptr) {
       hipFree(p);
       p = nullptr;
@@ -185,7 +195,7 @@ struct KatBuf {
     return SUPERROC_FP4_OK;
   }
 
-  template <typename T>
+  template<typename T>
   T* As() {
     return static_cast<T*>(p);
   }
@@ -200,7 +210,8 @@ struct KatScratch {
   KatBuf q8_e, q8_h;
 
   int OrderEvent() {
-    if (KatSyncProfOn()) KatSync().order++;
+    if (KatSyncProfOn())
+      KatSync().order++;
     if (order != nullptr) {
       return SUPERROC_FP4_OK;
     }
@@ -223,7 +234,8 @@ struct KatScratch {
     const int tiles =
         std::max(GroupQ8Tiles(slots, n_expert), DenseQ8Tiles(n_tokens));
     int rc = OrderEvent();
-    if (rc != SUPERROC_FP4_OK) return rc;
+    if (rc != SUPERROC_FP4_OK)
+      return rc;
     const auto need = [&](KatBuf& b, std::size_t n) {
       return rc == SUPERROC_FP4_OK ? (rc = b.Need(n)) : rc;
     };
@@ -236,7 +248,8 @@ struct KatScratch {
     need(grp_cnt, static_cast<std::size_t>(groups) * sizeof(int));
     need(grp_zp, static_cast<std::size_t>(groups + 1) * sizeof(int));
     need(grp_zb, static_cast<std::size_t>(groups + 1) * sizeof(int));
-    need(hdr, static_cast<std::size_t>(SUPERROC_FP4_LS1_HDR_WORDS) * sizeof(int));
+    need(hdr,
+         static_cast<std::size_t>(SUPERROC_FP4_LS1_HDR_WORDS) * sizeof(int));
     need(gate_e, static_cast<std::size_t>(gate_n) * sizeof(float));
     need(up_e, static_cast<std::size_t>(gate_n) * sizeof(float));
     need(hs, static_cast<std::size_t>(gate_n) * sizeof(float));
@@ -252,32 +265,258 @@ KatScratch& Scratch() {
   return s;
 }
 
+namespace fn_rocm = superroc::models::qwen38_flash_next::rocm;
+
+// y[t][i] = sum_{s < n_used} weights[t * n_used + s] *
+// (float) down_half[(t * n_used + s) * hidden + i], accumulated in float with
+// s ascending. The same reduction the grouped path's slot gather sum ends
+// with, so the caller's shared-expert add and combine are unchanged.
+__global__ void MoeF16CombineKernel(const __half* __restrict__ down_half,
+                                    const float* __restrict__ weights,
+                                    float* __restrict__ y, int n_tokens,
+                                    int n_used, int hidden) {
+  const long long i =
+      static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const long long n = static_cast<long long>(n_tokens) * hidden;
+  if (i < n) {
+    const int t = static_cast<int>(i / hidden);
+    const int col = static_cast<int>(i - static_cast<long long>(t) * hidden);
+    const float* w = weights + static_cast<std::size_t>(t) * n_used;
+    const __half* rows =
+        down_half + static_cast<std::size_t>(t) * n_used * hidden + col;
+    float acc = 0.0F;
+    for (int s = 0; s < n_used; ++s) {
+      acc += w[s] * __half2float(rows[static_cast<std::size_t>(s) * hidden]);
+    }
+    y[i] = acc;
+  }
+}
+
+namespace fn_rocm = superroc::models::qwen38_flash_next::rocm;
+
+// MOEX: y[t][i] = sum_{s < n_used} weights[t * n_used + s] *
+// (float) down_half[(t * n_used + s) * hidden + i], accumulated in float with
+// s ascending. The same reduction the grouped path's slot gather sum ends
+// with, so the caller's shared-expert add and combine are unchanged.
+__global__ void MoeF16CombineKernel(const __half* __restrict__ down_half,
+                                    const float* __restrict__ weights,
+                                    float* __restrict__ y, int n_tokens,
+                                    int n_used, int hidden, float down_scale) {
+  const long long i =
+      static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const long long n = static_cast<long long>(n_tokens) * hidden;
+  if (i < n) {
+    const int t = static_cast<int>(i / hidden);
+    const int col = static_cast<int>(i - static_cast<long long>(t) * hidden);
+    const float* w = weights + static_cast<std::size_t>(t) * n_used;
+    const __half* rows = down_half +
+                         static_cast<std::size_t>(t) * n_used * hidden + col;
+    float acc = 0.0F;
+    for (int s = 0; s < n_used; ++s) {
+      acc += w[s] * (__half2float(rows[static_cast<std::size_t>(s) * hidden]) *
+                     down_scale);
+    }
+    y[i] = acc;
+  }
+}
+
+// MOEX: page-locked host buffer for the copied counts and the block map, so
+// the asynchronous uploads read memory that never moves and is never
+// reallocated under a pending copy (the Flash-Next executor pins its tile
+// map the same way). Grown like the device buffers.
+struct F16HostBuf {
+  void* p = nullptr;
+  std::size_t bytes = 0;
+
+  // True when Need(n) would release this pinned buffer while a
+  // previous call's async upload may still read it.
+  bool WouldGrow(std::size_t n) const { return p != nullptr && bytes < n; }
+
+  int Need(std::size_t n) {
+    if (p != nullptr && bytes >= n) {
+      return SUPERROC_FP4_OK;
+    }
+    if (p != nullptr) {
+      hipHostFree(p);
+      p = nullptr;
+      bytes = 0;
+    }
+    if (n == 0) {
+      return SUPERROC_FP4_OK;
+    }
+    if (hipHostMalloc(&p, n) != hipSuccess) {
+      p = nullptr;
+      bytes = 0;
+      return SUPERROC_FP4_ERR_HIP;
+    }
+    bytes = n;
+    return SUPERROC_FP4_OK;
+  }
+
+  template <typename T>
+  T* As() {
+    return static_cast<T*>(p);
+  }
+};
+
+// MOEX: the F16 routed-expert route's own scratch. Device buffers grow on
+// demand and the host side keeps the copied expert counts and the block map,
+// both pinned; nothing here is shared with the grouped path's KatScratch.
+struct F16MoeScratch {
+  KatBuf counts, bounds, cursors, rows_token, rows_slot, blocks;
+  KatBuf x_half, up_half, down_half;
+  F16HostBuf counts_host, blocks_host;
+
+  int Ensure(int n_tokens, int n_used, int n_expert, int hidden, int n_ff,
+             hipStream_t stream) {
+    const std::size_t slots = static_cast<std::size_t>(n_tokens) * n_used;
+    const std::size_t experts = static_cast<std::size_t>(n_expert);
+    const std::size_t compact = fn_rocm::RoutedCompactRows(slots, experts);
+    // Same upper bound the Flash-Next block map is sized with
+    // (32 * ((slots + experts * 15) / 16 + experts + 1) entries).
+    const std::size_t cap =
+        32 * ((slots + experts * 15) / 16 + experts + 1);
+    // Drain the previous call's queued kernels/uploads before any
+    // free+reallocate below. Steady state (no growth) skips the sync.
+    const std::size_t need_counts = experts * sizeof(std::uint32_t);
+    const std::size_t need_bounds = (experts + 1) * sizeof(std::int32_t);
+    const std::size_t need_cursors = experts * sizeof(std::int32_t);
+    const std::size_t need_rows = compact * sizeof(std::int32_t);
+    const std::size_t need_blocks = cap * sizeof(std::int32_t);
+    const std::size_t need_x =
+        static_cast<std::size_t>(n_tokens) * hidden * sizeof(__half);
+    const std::size_t need_up =
+        slots * static_cast<std::size_t>(n_ff) * sizeof(__half);
+    const std::size_t need_down =
+        slots * static_cast<std::size_t>(hidden) * sizeof(__half);
+    if (counts.WouldGrow(need_counts) || bounds.WouldGrow(need_bounds) ||
+        cursors.WouldGrow(need_cursors) || rows_token.WouldGrow(need_rows) ||
+        rows_slot.WouldGrow(need_rows) || blocks.WouldGrow(need_blocks) ||
+        x_half.WouldGrow(need_x) || up_half.WouldGrow(need_up) ||
+        down_half.WouldGrow(need_down) ||
+        counts_host.WouldGrow(need_counts) ||
+        blocks_host.WouldGrow(need_blocks)) {
+      if (hipStreamSynchronize(stream) != hipSuccess) {
+        return SUPERROC_FP4_ERR_HIP;
+      }
+    }
+    int rc = SUPERROC_FP4_OK;
+    const auto need = [&](KatBuf& b, std::size_t n) {
+      return rc == SUPERROC_FP4_OK ? (rc = b.Need(n)) : rc;
+    };
+    const auto need_host = [&](F16HostBuf& b, std::size_t n) {
+      return rc == SUPERROC_FP4_OK ? (rc = b.Need(n)) : rc;
+    };
+    need(counts, need_counts);
+    need(bounds, need_bounds);
+    need(cursors, need_cursors);
+    need(rows_token, need_rows);
+    need(rows_slot, need_rows);
+    need(blocks, need_blocks);
+    need(x_half, need_x);
+    need(up_half, need_up);
+    need(down_half, need_down);
+    need_host(counts_host, need_counts);
+    need_host(blocks_host, need_blocks);
+    return rc;
+  }
+};
+
+F16MoeScratch& F16Scratch() {
+  static F16MoeScratch s;
+  return s;
+}
+
+// MOEX: the block map build is the Flash-Next executor's append_blocks logic
+// verbatim: full 64/128-row tiles and the short remainder tiles are merged so
+// both kinds run side by side across the layer, and each block entry is
+// expert | row tile << 10 | tile << 16.
+std::uint32_t AppendF16Blocks(const std::uint32_t* counts, int n_expert,
+                              std::uint32_t tile_rows,
+                              std::uint32_t row_tiles,
+                              std::int32_t* tiles, std::uint32_t n_tiles) {
+  const std::uint32_t experts = static_cast<std::uint32_t>(n_expert);
+  const std::uint32_t begin = n_tiles;
+  std::uint32_t full = 0;
+  std::uint32_t light = 0;
+  for (std::uint32_t e = 0; e < experts; ++e) {
+    const std::uint32_t r = counts[e];
+    full += r / tile_rows;
+    light += r % tile_rows != 0 ? 1U : 0U;
+  }
+  const std::uint32_t total = full + light;
+  std::uint32_t e_full = 0;
+  std::uint32_t j_full = 0;
+  std::uint32_t e_light = 0;
+  std::uint32_t done_full = 0;
+  std::uint32_t done_light = 0;
+  const auto next_full = [&] {
+    while (e_full < experts && j_full >= counts[e_full] / tile_rows) {
+      ++e_full;
+      j_full = 0;
+    }
+    return e_full | ((j_full++) << 16);
+  };
+  const auto next_light = [&] {
+    while (e_light < experts && counts[e_light] % tile_rows == 0) {
+      ++e_light;
+    }
+    const std::uint32_t tile =
+        e_light | ((counts[e_light] / tile_rows) << 16);
+    ++e_light;
+    return tile;
+  };
+  for (std::uint32_t t = 0; t < total; ++t) {
+    // Keep the two kinds in proportion over the whole layer.
+    const bool take_full =
+        done_light == light ||
+        (done_full < full &&
+         static_cast<std::uint64_t>(done_full) * light <=
+             static_cast<std::uint64_t>(done_light) * full);
+    const std::uint32_t tile = take_full ? next_full() : next_light();
+    done_full += take_full ? 1U : 0U;
+    done_light += take_full ? 0U : 1U;
+    for (std::uint32_t r = 0; r < row_tiles; ++r) {
+      tiles[n_tiles++] = static_cast<std::int32_t>(
+          (tile & 0x3FFU) | (r << 10) | (tile & 0xFFFF0000U));
+    }
+  }
+  return n_tiles - begin;
+}
+
 int Drain(hipStream_t stream) {
-  if (KatSyncProfOn()) KatSync().drain++;
+  if (KatSyncProfOn())
+    KatSync().drain++;
   if (hipStreamSynchronize(stream) != hipSuccess) {
     return SUPERROC_FP4_ERR_HIP;
   }
   return SUPERROC_FP4_OK;
 }
 
-template <typename F>
+template<typename F>
 int OnNull(hipStream_t stream, F&& body) {
   int rc = Drain(stream);
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (rc != SUPERROC_FP4_OK)
+    return rc;
   rc = body();
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (rc != SUPERROC_FP4_OK)
+    return rc;
   hipEvent_t order = Scratch().order;
-  if (hipEventRecord(order, nullptr) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
-  if (KatSyncProfOn()) KatSync().other++;
+  if (hipEventRecord(order, nullptr) != hipSuccess)
+    return SUPERROC_FP4_ERR_HIP;
+  if (KatSyncProfOn())
+    KatSync().other++;
   if (hipStreamWaitEvent(stream, order, 0) != hipSuccess) {
     return SUPERROC_FP4_ERR_HIP;
   }
-  if (KatSyncProfOn()) KatSync().other++;
+  if (KatSyncProfOn())
+    KatSync().other++;
   return SUPERROC_FP4_OK;
 }
 
 int CheckShape(int qtype, int n_tokens, int hidden, int n_ff) {
-  if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) {
+  if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 &&
+      qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) {
     return SUPERROC_FP4_ERR_TYPE;
   }
   if (n_tokens <= 0 || n_tokens > kMaxTokens || hidden <= 0 || n_ff <= 0) {
@@ -324,7 +563,7 @@ int RoutedSub(int qtype, const void* gate, const void* up, const void* down,
   // hdr_dev inside the GEMM kernels, which launch over the host-known bound
   // max_tiles = GroupQ8Tiles(slots, n_expert) (>= the true tile count, the
   // same bound Ensure sized the q8 scratch with).
-  int * hdr_dev = s.hdr.As<int>();
+  int* hdr_dev = s.hdr.As<int>();
   const int max_tiles = GroupQ8Tiles(slots, n_expert);
   int* slot_tok = s.slot_tok.As<int>();
   float* slot_w = s.slot_w.As<float>();
@@ -355,10 +594,12 @@ int RoutedSub(int qtype, const void* gate, const void* up, const void* down,
         slot_w, token_slots, grp_e, grp_off, grp_cnt, grp_zp, slot_dest,
         grp_capacity, slots, hdr_dev);
   });
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (rc != SUPERROC_FP4_OK)
+    return rc;
   const int hs_n = slots * n_ff;
   if (s.gate_e.bytes < static_cast<std::size_t>(hs_n) * sizeof(float) ||
-      s.down_e.bytes < static_cast<std::size_t>(slots) * hidden * sizeof(float)) {
+      s.down_e.bytes <
+          static_cast<std::size_t>(slots) * hidden * sizeof(float)) {
     return SUPERROC_FP4_ERR_ARG;
   }
   // 64-token blocks when the average group holds >= 32 tokens:
@@ -369,62 +610,72 @@ int RoutedSub(int qtype, const void* gate, const void* up, const void* down,
   const bool use64 = Grp64Enabled() && max_tiles >= 2 * grp_capacity;
   if (use64) {
     rc = OnNull(stream, [&] {
-      return superroc_fp4_moe_group_blocks_dev(grp_cnt, hdr_dev, 64, grp_zb, stream);
+      return superroc_fp4_moe_group_blocks_dev(grp_cnt, hdr_dev, 64, grp_zb,
+                                               stream);
     });
-    if (rc != SUPERROC_FP4_OK) return rc;
+    if (rc != SUPERROC_FP4_OK)
+      return rc;
   }
   rc = OnNull(stream, [&] {
-    if (superroc_fp4_wmma_quant(x, slot_tok, slot_dest, s.q8_e.p, slots, hidden) !=
-        SUPERROC_FP4_OK) {
+    if (superroc_fp4_wmma_quant(x, slot_tok, slot_dest, s.q8_e.p, slots,
+                                hidden) != SUPERROC_FP4_OK) {
       return SUPERROC_FP4_ERR_HIP;
     }
     // KAT grouped prefill asks for BK=4 on this call. Ling's gemm_grp
     // still reads SUPERROC_FP4_MOE_V2 and stays at BK=2 when that env is unset.
     if (use64) {
-      if (superroc_fp4_wmma_gemm_grp64_dev(qtype, gate, stride_k, grp_e, grp_off, grp_cnt,
-                                grp_zp, hdr_dev, max_tiles, s.q8_e.p, gate_e,
-                                nullptr, hidden, n_ff, grp_zb) != SUPERROC_FP4_OK) {
+      if (superroc_fp4_wmma_gemm_grp64_dev(
+              qtype, gate, stride_k, grp_e, grp_off, grp_cnt, grp_zp, hdr_dev,
+              max_tiles, s.q8_e.p, gate_e, nullptr, hidden, n_ff,
+              grp_zb) != SUPERROC_FP4_OK) {
         return SUPERROC_FP4_ERR_HIP;
       }
-    } else if (superroc_fp4_wmma_gemm_grp_bk_dev(qtype, gate, stride_k, grp_e, grp_off, grp_cnt,
-                                      grp_zp, hdr_dev, max_tiles, s.q8_e.p, gate_e,
-                                      nullptr, hidden, n_ff, /*bk=*/4) != SUPERROC_FP4_OK) {
+    } else if (superroc_fp4_wmma_gemm_grp_bk_dev(
+                   qtype, gate, stride_k, grp_e, grp_off, grp_cnt, grp_zp,
+                   hdr_dev, max_tiles, s.q8_e.p, gate_e, nullptr, hidden, n_ff,
+                   /*bk=*/4) != SUPERROC_FP4_OK) {
       return SUPERROC_FP4_ERR_HIP;
     }
     if (use64) {
-      if (superroc_fp4_wmma_gemm_grp64_dev(qtype, up, stride_k, grp_e, grp_off, grp_cnt,
-                                grp_zp, hdr_dev, max_tiles, s.q8_e.p, up_e,
-                                nullptr, hidden, n_ff, grp_zb) != SUPERROC_FP4_OK) {
+      if (superroc_fp4_wmma_gemm_grp64_dev(qtype, up, stride_k, grp_e, grp_off,
+                                           grp_cnt, grp_zp, hdr_dev, max_tiles,
+                                           s.q8_e.p, up_e, nullptr, hidden,
+                                           n_ff, grp_zb) != SUPERROC_FP4_OK) {
         return SUPERROC_FP4_ERR_HIP;
       }
-    } else if (superroc_fp4_wmma_gemm_grp_bk_dev(qtype, up, stride_k, grp_e, grp_off, grp_cnt,
-                                      grp_zp, hdr_dev, max_tiles, s.q8_e.p, up_e,
-                                      nullptr, hidden, n_ff, /*bk=*/4) != SUPERROC_FP4_OK) {
+    } else if (superroc_fp4_wmma_gemm_grp_bk_dev(
+                   qtype, up, stride_k, grp_e, grp_off, grp_cnt, grp_zp,
+                   hdr_dev, max_tiles, s.q8_e.p, up_e, nullptr, hidden, n_ff,
+                   /*bk=*/4) != SUPERROC_FP4_OK) {
       return SUPERROC_FP4_ERR_HIP;
     }
     return SUPERROC_FP4_OK;
   });
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (rc != SUPERROC_FP4_OK)
+    return rc;
   rc = KatLaunchSwiglu(gate_e, up_e, hs, hs_n, stream);
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (rc != SUPERROC_FP4_OK)
+    return rc;
   rc = OnNull(stream, [&] {
-    if (superroc_fp4_wmma_quant(hs, nullptr, slot_dest, s.q8_h.p, slots, n_ff) !=
-        SUPERROC_FP4_OK) {
+    if (superroc_fp4_wmma_quant(hs, nullptr, slot_dest, s.q8_h.p, slots,
+                                n_ff) != SUPERROC_FP4_OK) {
       return SUPERROC_FP4_ERR_HIP;
     }
     if (use64) {
-      if (superroc_fp4_wmma_gemm_grp64_dev(qtype, down, stride_ff, grp_e, grp_off, grp_cnt,
-                                grp_zp, hdr_dev, max_tiles, s.q8_h.p, down_e,
-                                slot_w, n_ff, hidden, grp_zb) != SUPERROC_FP4_OK) {
+      if (superroc_fp4_wmma_gemm_grp64_dev(
+              qtype, down, stride_ff, grp_e, grp_off, grp_cnt, grp_zp, hdr_dev,
+              max_tiles, s.q8_h.p, down_e, slot_w, n_ff, hidden,
+              grp_zb) != SUPERROC_FP4_OK) {
         return SUPERROC_FP4_ERR_HIP;
       }
-    } else if (superroc_fp4_wmma_gemm_grp_bk_dev(qtype, down, stride_ff, grp_e, grp_off, grp_cnt,
-                                      grp_zp, hdr_dev, max_tiles, s.q8_h.p, down_e,
-                                      slot_w, n_ff, hidden, /*bk=*/4) != SUPERROC_FP4_OK) {
+    } else if (superroc_fp4_wmma_gemm_grp_bk_dev(
+                   qtype, down, stride_ff, grp_e, grp_off, grp_cnt, grp_zp,
+                   hdr_dev, max_tiles, s.q8_h.p, down_e, slot_w, n_ff, hidden,
+                   /*bk=*/4) != SUPERROC_FP4_OK) {
       return SUPERROC_FP4_ERR_HIP;
     }
-    if (superroc_fp4_slot_gather_sum(down_e, token_slots, y, n_used, hidden, m) !=
-        SUPERROC_FP4_OK) {
+    if (superroc_fp4_slot_gather_sum(down_e, token_slots, y, n_used, hidden,
+                                     m) != SUPERROC_FP4_OK) {
       return SUPERROC_FP4_ERR_HIP;
     }
     return SUPERROC_FP4_OK;
@@ -444,7 +695,8 @@ int LaunchKatMoeRoutedGrouped(int qtype, const void* gate, const void* up,
     return SUPERROC_FP4_ERR_ARG;
   }
   int rc = CheckShape(qtype, n_tokens, hidden, n_ff);
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (rc != SUPERROC_FP4_OK)
+    return rc;
   if (n_used <= 0 || n_used > kMaxUsed || n_expert <= 0 ||
       n_expert > kMaxExpert) {
     return SUPERROC_FP4_ERR_ARG;
@@ -452,13 +704,16 @@ int LaunchKatMoeRoutedGrouped(int qtype, const void* gate, const void* up,
   if (static_cast<long long>(n_tokens) * n_used * n_ff > 0x7fffffffLL) {
     return SUPERROC_FP4_ERR_ARG;
   }
-  if (KatSyncProfOn()) KatSync().chunk = n_tokens;
+  if (KatSyncProfOn())
+    KatSync().chunk = n_tokens;
   if (KatMoeDrain()) {
     rc = Drain(stream);
-    if (rc != SUPERROC_FP4_OK) return rc;
+    if (rc != SUPERROC_FP4_OK)
+      return rc;
   }
   rc = Scratch().Ensure(n_tokens, n_used, n_expert, hidden, n_ff);
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (rc != SUPERROC_FP4_OK)
+    return rc;
   // One zeroing of the device header per chunk; batch32k only ever
   // sets STATUS (sticky ERR), so a single D2H after the sub-batch loop sees
   // every sub-batch's status. Synchronous (16 bytes), hence ordered before
@@ -475,7 +730,8 @@ int LaunchKatMoeRoutedGrouped(int qtype, const void* gate, const void* up,
                    ids + tok * static_cast<std::size_t>(n_used),
                    weights + tok * static_cast<std::size_t>(n_used), m, n_used,
                    n_expert, hidden, n_ff, y + tok * hidden, stream);
-    if (rc != SUPERROC_FP4_OK) return rc;
+    if (rc != SUPERROC_FP4_OK)
+      return rc;
   }
   // The single host read of the chunk's header. A non-OK status fails
   // the chunk with the existing message.
@@ -502,16 +758,19 @@ int LaunchKatMoeSharedDense(int qtype, const void* gate, const void* up,
     return SUPERROC_FP4_ERR_ARG;
   }
   int rc = CheckShape(qtype, n_tokens, hidden, n_ff);
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (rc != SUPERROC_FP4_OK)
+    return rc;
   if (static_cast<long long>(n_tokens) * n_ff > 0x7fffffffLL) {
     return SUPERROC_FP4_ERR_ARG;
   }
   rc = Drain(stream);
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (rc != SUPERROC_FP4_OK)
+    return rc;
   // n_used/n_expert only size the routed half of the scratch. The dense
   // path needs the q8 pad and the [n_tokens, n_ff] SwiGLU rows.
   rc = Scratch().Ensure(n_tokens, /*n_used=*/1, /*n_expert=*/1, hidden, n_ff);
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (rc != SUPERROC_FP4_OK)
+    return rc;
   KatScratch& s = Scratch();
   const int hs_n = n_tokens * n_ff;
   if (s.gate_e.bytes < static_cast<std::size_t>(hs_n) * sizeof(float)) {
@@ -526,34 +785,308 @@ int LaunchKatMoeSharedDense(int qtype, const void* gate, const void* up,
   float* up_e = s.up_e.As<float>();
   float* hs = s.hs.As<float>();
   rc = OnNull(stream, [&] {
-    if (superroc_fp4_wmma_quant(x, nullptr, nullptr, s.q8_e.p, n_tokens, hidden) !=
-        SUPERROC_FP4_OK) {
+    if (superroc_fp4_wmma_quant(x, nullptr, nullptr, s.q8_e.p, n_tokens,
+                                hidden) != SUPERROC_FP4_OK) {
       return SUPERROC_FP4_ERR_HIP;
     }
-    if (superroc_fp4_wmma_gemm_dense(qtype, gate, s.q8_e.p, gate_e, hidden, n_ff,
-                                 n_tokens) != SUPERROC_FP4_OK) {
+    if (superroc_fp4_wmma_gemm_dense(qtype, gate, s.q8_e.p, gate_e, hidden,
+                                     n_ff, n_tokens) != SUPERROC_FP4_OK) {
       return SUPERROC_FP4_ERR_HIP;
     }
     if (superroc_fp4_wmma_gemm_dense(qtype, up, s.q8_e.p, up_e, hidden, n_ff,
-                                 n_tokens) != SUPERROC_FP4_OK) {
+                                     n_tokens) != SUPERROC_FP4_OK) {
       return SUPERROC_FP4_ERR_HIP;
     }
     return SUPERROC_FP4_OK;
   });
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (rc != SUPERROC_FP4_OK)
+    return rc;
   rc = KatLaunchSwiglu(gate_e, up_e, hs, hs_n, stream);
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (rc != SUPERROC_FP4_OK)
+    return rc;
   rc = OnNull(stream, [&] {
-    if (superroc_fp4_wmma_quant(hs, nullptr, nullptr, s.q8_h.p, n_tokens, n_ff) !=
-        SUPERROC_FP4_OK) {
+    if (superroc_fp4_wmma_quant(hs, nullptr, nullptr, s.q8_h.p, n_tokens,
+                                n_ff) != SUPERROC_FP4_OK) {
       return SUPERROC_FP4_ERR_HIP;
     }
     if (superroc_fp4_wmma_gemm_dense(qtype, down, s.q8_h.p, y, n_ff, hidden,
-                                 n_tokens) != SUPERROC_FP4_OK) {
+                                     n_tokens) != SUPERROC_FP4_OK) {
       return SUPERROC_FP4_ERR_HIP;
     }
     return SUPERROC_FP4_OK;
   });
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (rc != SUPERROC_FP4_OK)
+    return rc;
   return KatLaunchScale(y, sig, n_tokens, hidden, stream);
+}
+
+bool MoeF16ExpertsOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_MOE_F16_EXPERTS");
+    return e != nullptr && std::strcmp(e, "1") == 0;
+  }();
+  return on;
+}
+
+// Power-of-two shift on the F16 intermediates (opt-in
+// SUPERROC_MOE_F16_SHIFT; read once, default 0; 0/4/6/8 allowed, else 0).
+int MoeF16Shift() {
+  static const int shift = [] {
+    const char* e = std::getenv("SUPERROC_MOE_F16_SHIFT");
+    if (e == nullptr) return 0;
+    if (std::strcmp(e, "4") == 0) return 4;
+    if (std::strcmp(e, "6") == 0) return 6;
+    if (std::strcmp(e, "8") == 0) return 8;
+    return 0;
+  }();
+  return shift;
+}
+
+// Diagnosis only. Behind SUPERROC_MOE_F16_CHECK=1 (read once): scan one
+// buffer for max |v| over finite values and the count of non-finite values.
+bool MoeF16CheckOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_MOE_F16_CHECK");
+    return e != nullptr && std::strcmp(e, "1") == 0;
+  }();
+  return on;
+}
+
+__global__ void F16CheckStats(const void* p, bool half, long long n,
+                              float* out2) {
+  const long long tid =
+      static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const long long stride =
+      static_cast<long long>(blockDim.x) * gridDim.x;
+  for (long long idx = tid; idx < n; idx += stride) {
+    float v = 0.0F;
+    if (half) {
+      v = __half2float(static_cast<const __half*>(p)[idx]);
+    } else {
+      v = static_cast<const float*>(p)[idx];
+    }
+    const float a = fabsf(v);
+    if (!isfinite(a)) {
+      atomicAdd(&out2[1], 1.0F);
+    } else {
+      int bits = 0;
+      __builtin_memcpy(&bits, &a, sizeof(bits));
+      atomicMax(reinterpret_cast<int*>(out2), bits);
+    }
+  }
+}
+
+float* F16CheckDevOut() {
+  static float* p = nullptr;
+  if (p == nullptr) {
+    if (hipMalloc(&p, 2 * sizeof(float)) != hipSuccess) return nullptr;
+  }
+  return p;
+}
+
+// One stats pass over (p, half, n) on stream; writes finite max and the
+// non-finite count. Returns false on HIP failure (caller keeps its rc).
+bool F16CheckOne(const void* p, bool half, long long n, hipStream_t stream,
+                 float* max_out, long long* nf_out) {
+  float* d = F16CheckDevOut();
+  if (d == nullptr || p == nullptr || n <= 0) return false;
+  if (hipMemsetAsync(d, 0, 2 * sizeof(float), stream) != hipSuccess) {
+    return false;
+  }
+  long long blocks = (n + 255) / 256;
+  if (blocks < 1) blocks = 1;
+  if (blocks > 4096) blocks = 4096;
+  F16CheckStats<<<(unsigned)blocks, kThreads, 0, stream>>>(p, half, n, d);
+  if (hipGetLastError() != hipSuccess) return false;
+  if (hipStreamSynchronize(stream) != hipSuccess) return false;
+  float h[2] = {0.0F, 0.0F};
+  if (hipMemcpy(h, d, 2 * sizeof(float), hipMemcpyDeviceToHost) !=
+      hipSuccess) {
+    return false;
+  }
+  *max_out = h[0];
+  *nf_out = static_cast<long long>(h[1] + 0.5F);
+  return true;
+}
+
+int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
+                           const void* down, const float* x, const int* ids,
+                           const float* weights, int n_tokens, int n_used,
+                           int n_expert, int hidden, int n_ff, float* y,
+                           hipStream_t stream) {
+  // Not taken: the caller keeps today's grouped path.
+  if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST || n_tokens < 128 ||
+      (hidden % 64) != 0 || (n_ff % 64) != 0 || n_expert > 1024 ||
+      n_used < 1 || n_used > 8) {
+    return 1;
+  }
+  if (n_expert <= 0 || gate == nullptr || up == nullptr || down == nullptr ||
+      x == nullptr || ids == nullptr || weights == nullptr || y == nullptr) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  const long long slots_ll = static_cast<long long>(n_tokens) * n_used;
+  if (static_cast<long long>(n_tokens) * hidden > 0x7fffffffLL ||
+      slots_ll * n_ff > 0x7fffffffLL || slots_ll * hidden > 0x7fffffffLL) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  F16MoeScratch& s = F16Scratch();
+  int rc = s.Ensure(n_tokens, n_used, n_expert, hidden, n_ff, stream);
+  if (rc != SUPERROC_FP4_OK) return rc;
+  std::uint32_t* counts = s.counts.As<std::uint32_t>();
+  std::int32_t* bounds = s.bounds.As<std::int32_t>();
+  std::int32_t* cursors = s.cursors.As<std::int32_t>();
+  std::int32_t* rows_token = s.rows_token.As<std::int32_t>();
+  std::int32_t* rows_slot = s.rows_slot.As<std::int32_t>();
+  std::int32_t* blocks = s.blocks.As<std::int32_t>();
+  __half* x_half = s.x_half.As<__half>();
+  __half* up_half = s.up_half.As<__half>();
+  __half* down_half = s.down_half.As<__half>();
+
+  // Expert counts, copied back so the host can size the block map. Both host
+  // buffers are pinned, as the Flash-Next executor pins its tile map, so the
+  // asynchronous copies read page-locked memory; the sync below still orders
+  // the download before the map is built.
+  std::uint32_t* counts_host = s.counts_host.As<std::uint32_t>();
+  std::int32_t* blocks_host = s.blocks_host.As<std::int32_t>();
+  fn_rocm::ExpertCounts(ids, counts, static_cast<std::uint32_t>(n_tokens),
+                        static_cast<std::uint32_t>(n_expert),
+                        static_cast<std::uint32_t>(n_used), stream);
+  if (hipMemcpyAsync(counts_host, counts,
+                     static_cast<std::size_t>(n_expert) *
+                         sizeof(std::uint32_t),
+                     hipMemcpyDeviceToHost, stream) != hipSuccess) {
+    return SUPERROC_FP4_ERR_HIP;
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+
+  // Block map: down blocks first (64-row tiles, 128 rows per block), then the
+  // gate/up pair blocks (128-row tiles, 64 rows per block).
+  const std::uint32_t row_tiles_down =
+      static_cast<std::uint32_t>((hidden + 127) / 128);
+  const std::uint32_t row_tiles_pair =
+      static_cast<std::uint32_t>((n_ff + 63) / 64);
+  std::uint64_t need_blocks = 0;
+  for (int e = 0; e < n_expert; ++e) {
+    need_blocks +=
+        (counts_host[static_cast<std::size_t>(e)] + 63u) / 64u;
+  }
+  need_blocks *= row_tiles_down;
+  std::uint64_t pair_need = 0;
+  for (int e = 0; e < n_expert; ++e) {
+    pair_need +=
+        (counts_host[static_cast<std::size_t>(e)] + 127u) / 128u;
+  }
+  need_blocks += pair_need * row_tiles_pair;
+  if (need_blocks * sizeof(std::int32_t) > s.blocks_host.bytes) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+
+  std::uint32_t n_tiles = 0;
+  const std::uint32_t down_blocks =
+      AppendF16Blocks(counts_host, n_expert, 64, row_tiles_down, blocks_host,
+                      n_tiles);
+  n_tiles += down_blocks;
+  const std::uint32_t pair_offset = n_tiles;
+  const std::uint32_t pair_blocks =
+      AppendF16Blocks(counts_host, n_expert, 128, row_tiles_pair, blocks_host,
+                      n_tiles);
+  n_tiles += pair_blocks;
+  if (n_tiles != 0 &&
+      hipMemcpyAsync(blocks, blocks_host,
+                     static_cast<std::size_t>(n_tiles) * sizeof(std::int32_t),
+                     hipMemcpyHostToDevice, stream) != hipSuccess) {
+    return SUPERROC_FP4_ERR_HIP;
+  }
+
+  // Per-call counter for the check line below.
+  const bool check = MoeF16CheckOn();
+  static int f16check_call = 0;
+  const int my_call = check ? ++f16check_call : 0;
+
+  // Compact the (token, slot) pairs by expert, then narrow the token rows to
+  // F16 once for both routed projections.
+  fn_rocm::RoutedCompact(ids, counts, bounds, cursors, rows_token, rows_slot,
+                         static_cast<std::uint32_t>(n_tokens),
+                         static_cast<std::uint32_t>(n_used),
+                         static_cast<std::uint32_t>(n_expert), stream);
+  fn_rocm::NarrowActivations(x, x_half, false,
+                             static_cast<std::size_t>(n_tokens) * hidden,
+                             stream);
+  float x_max = -1.0F;
+  long long x_nf = -1;
+  float xh_max = -1.0F;
+  long long xh_nf = -1;
+  if (check) {
+    const long long nx = static_cast<long long>(n_tokens) * hidden;
+    if (!F16CheckOne(x, false, nx, stream, &x_max, &x_nf)) {
+      x_max = -1.0F;
+      x_nf = -1;
+    }
+    if (!F16CheckOne(x_half, true, nx, stream, &xh_max, &xh_nf)) {
+      xh_max = -1.0F;
+      xh_nf = -1;
+    }
+  }
+
+  // Exact power-of-two shift before the F16 store, undone in the
+  // combine (opt-in SUPERROC_MOE_F16_SHIFT; 0 keeps today's launch exactly).
+  const int pair_shift = MoeF16Shift();
+  const float down_scale =
+      pair_shift == 0 ? 1.0F : static_cast<float>(1 << pair_shift);
+  // The weights are type 101, so both mapped calls take the F16 kernels.
+  if (!fn_rocm::RoutedMappedGatedF16Gemm(
+          gate, up, fn_rocm::WeightType::kQ4_0_ROCMFP4_FAST, x_half,
+          blocks + pair_offset, pair_blocks, bounds, rows_token, rows_slot,
+          up_half, static_cast<std::size_t>(n_ff),
+          static_cast<std::size_t>(hidden), stream, 1, pair_shift)) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  float up_max = -1.0F;
+  long long up_nf = -1;
+  if (check) {
+    const long long nup =
+        static_cast<long long>(n_tokens) * n_used * n_ff;
+    if (!F16CheckOne(up_half, true, nup, stream, &up_max, &up_nf)) {
+      up_max = -1.0F;
+      up_nf = -1;
+    }
+  }
+  if (!fn_rocm::RoutedMappedF16Gemm(
+          down, fn_rocm::WeightType::kQ4_0_ROCMFP4_FAST, up_half, blocks,
+          down_blocks, bounds, rows_slot, rows_slot, down_half,
+          static_cast<std::size_t>(hidden), static_cast<std::size_t>(n_ff),
+          stream)) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  float down_max = -1.0F;
+  long long down_nf = -1;
+  if (check) {
+    const long long ndown =
+        static_cast<long long>(n_tokens) * n_used * hidden;
+    if (!F16CheckOne(down_half, true, ndown, stream, &down_max, &down_nf)) {
+      down_max = -1.0F;
+      down_nf = -1;
+    }
+  }
+
+  const long long n = static_cast<long long>(n_tokens) * hidden;
+  const int grid = static_cast<int>((n + kThreads - 1) / kThreads);
+  MoeF16CombineKernel<<<static_cast<unsigned>(grid), kThreads, 0, stream>>>(
+      down_half, weights, y, n_tokens, n_used, hidden, down_scale);
+  if (hipGetLastError() != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+  float y_max = -1.0F;
+  long long y_nf = -1;
+  if (check) {
+    if (!F16CheckOne(y, false, n, stream, &y_max, &y_nf)) {
+      y_max = -1.0F;
+      y_nf = -1;
+    }
+    std::fprintf(stderr,
+                 "f16check call=%d x=%.6g/%lld xh=%.6g/%lld up=%.6g/%lld "
+                 "down=%.6g/%lld y=%.6g/%lld\n",
+                 my_call, x_max, x_nf, xh_max, xh_nf, up_max, up_nf,
+                 down_max, down_nf, y_max, y_nf);
+    std::fflush(stderr);
+  }
+  return SUPERROC_FP4_OK;
 }

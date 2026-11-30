@@ -45,3 +45,4 @@ AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request a
 - Constrain tool calls with a grammar limited to the request's tool names and argument keys; unconstrained calls can invent argument names.
 - Sampling at temperature 1.0, top-p 0.95, top-k 20 is recommended; set a sensible output limit because a single turn can run to the 8192-token cap.
 - The model opens its own reasoning block when it decides to reason.
+- Optional decode fusions: `SUPERROC_FLINT_FUSE_QKROPE=1 SUPERROC_FLINT_FUSE_ROUTER=1 SUPERROC_FLINT_FUSE_QUANT=1 SUPERROC_FLINT_FUSE_RESADD=1` keep the outputs byte-identical and raised decode from 69.1 to 72.6 tok/s after a 1.5K-token prompt.

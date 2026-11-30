@@ -167,7 +167,10 @@ __launch_bounds__(256, 2) __global__
                              std::uint32_t key_begin, std::uint32_t window,
                              const float* __restrict__ sinks,
                              std::uint32_t key_limit = 0,
-                             std::uint32_t splits = 1) {
+                             std::uint32_t splits = 1,
+                             std::uint32_t fixed_chunk = 0,
+                             bool skip_tail = false,
+                             bool win_interior = false) {
   // KAT-ATTN: per-instantiation head geometry. Same names as the old file
   // constants, so the body below is untouched; (24,4): GQA 6, widths 6144 /
   // 1024. (16,2): GQA 8, widths 4096 / 512.
@@ -196,7 +199,8 @@ __launch_bounds__(256, 2) __global__
   constexpr std::uint32_t kOTilesPerWave = (kRowBlocks * kWmmaKSteps) / 8;
   constexpr std::uint32_t kSoftmaxLanes = 256 / kRows;
   constexpr std::uint32_t kVtStride = kKeys + 8;
-  static_assert(kSTiles == 4, "eight waves cover four S tiles in two halves");
+  static_assert(kSTiles == 4 || kSTiles == 8,
+                "eight waves cover four S tiles in two halves (eight for 4-head window)");
   static_assert(kOTilesPerWave == kDimTilesPerWave * kRowBlocks,
                 "O tiles per wave");
   static_assert(kKeys % 16 == 0 && kQueryRows % 16 == 0, "16-row WMMA tiles");
@@ -391,9 +395,10 @@ __launch_bounds__(256, 2) __global__
   if constexpr (kFoldedGqa) {
     // One launch, splits in grid.x: each block sweeps one contiguous key
     // range and the merge kernel recombines the partials.
-    if (splits > 1) {
+    // A fixed chunk puts every key in the same block whatever rows share the call.
+    if (splits > 1 || fixed_chunk != 0) {
       const std::uint32_t chunk =
-          (context_end + splits - 1u) / splits;
+          fixed_chunk != 0 ? fixed_chunk : (context_end + splits - 1u) / splits;
       loop_begin = blockIdx.x * chunk;
       max_visible = min(max_visible, loop_begin + chunk);
     }
@@ -408,11 +413,38 @@ __launch_bounds__(256, 2) __global__
   } else {
     (void)window;
   }
+  // Interior-tile bounds for the window path. Max over rows of window
+  // begin (last live row, begin is monotonic) and min over rows of position
+  // (first row). A 16-key tile with key_start >= max_begin and
+  // key_start+15 <= min_pos is seen by every live row, so it runs without
+  // window/causal/tail evaluation. Same visit order, same accumulation.
+  const bool do_interior = kWindowed && win_interior;
+  std::uint32_t interior_max_begin = 0xFFFFFFFFu;
+  std::uint32_t interior_min_pos = 0u;
+  if (do_interior) {
+    const std::uint32_t live_rows =
+        (query_start < batch_size)
+            ? (query_start + kQueryRows <= batch_size
+                   ? kQueryRows
+                   : static_cast<std::uint32_t>(batch_size - query_start))
+            : 0u;
+    if (live_rows != 0u) {
+      const std::uint32_t first_p = start_pos + query_start;
+      const std::uint32_t last_p = first_p + live_rows - 1u;
+      interior_min_pos = first_p;
+      interior_max_begin =
+          (window == 0 || last_p + 1u <= window) ? 0u : last_p + 1u - window;
+    }
+  }
   load_k(loop_begin, k_cur);
   load_v(loop_begin, v_cur);
 
   for (std::uint32_t key_start = loop_begin; key_start < max_visible;
        key_start += kKeys) {
+    // Interior tile test, uniform across the block for this visit.
+    const bool interior_tile =
+        do_interior && (key_start >= interior_max_begin) &&
+        (key_start + 15u <= interior_min_pos);
     // --- stage K from the registers the previous iteration prefetched
     __syncthreads();
 #pragma unroll
@@ -436,12 +468,38 @@ __launch_bounds__(256, 2) __global__
     // --- S = Q K^T ---
     {
       v8f s_acc = {};
+      // 8-tile (4-head) keeps the two-half summation order bit-identical
+      // to the 4-tile path (dims 0..63 then 64..127, then sum), not one
+      // 8-long chain, so the S bytes match the 2-head path exactly.
+      if constexpr (kSTiles == 8) {
+        v8f s0 = {};
+        v8f s1 = {};
 #pragma unroll
-      for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
-        const std::uint32_t d0 = ((s_kh * kKStepsPerWave) + ks) * 16;
-        const v16h k_frag =
-            LoadFrag(&kv_lds[(((s_kb * 16) + sub) * kWmmaKStride) + d0]);
-        s_acc = Wmma(q_frag[ks], k_frag, s_acc);
+        for (std::uint32_t ks = 0; ks < 4; ++ks) {
+          const std::uint32_t d0 = ks * 16;
+          const v16h k_frag =
+              LoadFrag(&kv_lds[(((s_kb * 16) + sub) * kWmmaKStride) + d0]);
+          s0 = Wmma(q_frag[ks], k_frag, s0);
+        }
+#pragma unroll
+        for (std::uint32_t ks = 4; ks < 8; ++ks) {
+          const std::uint32_t d0 = ks * 16;
+          const v16h k_frag =
+              LoadFrag(&kv_lds[(((s_kb * 16) + sub) * kWmmaKStride) + d0]);
+          s1 = Wmma(q_frag[ks], k_frag, s1);
+        }
+#pragma unroll
+        for (std::uint32_t i = 0; i < 8; ++i) {
+          s_acc[i] = s0[i] + s1[i];
+        }
+      } else {
+#pragma unroll
+        for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
+          const std::uint32_t d0 = ((s_kh * kKStepsPerWave) + ks) * 16;
+          const v16h k_frag =
+              LoadFrag(&kv_lds[(((s_kb * 16) + sub) * kWmmaKStride) + d0]);
+          s_acc = Wmma(q_frag[ks], k_frag, s_acc);
+        }
       }
       // Each half writes its own slot, so the reader sums them instead of a
       // read-modify-write that would need a barrier between the halves.
@@ -476,13 +534,17 @@ __launch_bounds__(256, 2) __global__
         const std::uint32_t key_position = key_start + col;
         // The window lower bound is per row (pos = start+row); the
         // block sweep above starts at the earliest row's begin.
+        // Interior tiles skip the per-row window evaluation (uniform
+        // true for every live row); same S WMMA, same softmax code/order.
         [[maybe_unused]] bool window_ok = true;
         if constexpr (kWindowed) {
-          const std::uint32_t row_begin =
-              (window == 0 || absolute_query + 1 <= window)
-                  ? 0u
-                  : absolute_query + 1u - window;
-          window_ok = key_position >= row_begin;
+          if (!interior_tile) {
+            const std::uint32_t row_begin =
+                (window == 0 || absolute_query + 1 <= window)
+                    ? 0u
+                    : absolute_query + 1u - window;
+            window_ok = key_position >= row_begin;
+          }
         }
         // folded GQA: row = (head * batch) + batch row, so the
         // causal bound is per decomposed row; padding rows past the group
@@ -494,15 +556,23 @@ __launch_bounds__(256, 2) __global__
                    key_position <= start_pos + (row_local % batch_size) &&
                    key_position < max_visible;
           } else {
+            if (interior_tile) {
+              return local_query < batch_size &&
+                     key_position < context_end;
+            }
             return local_query < batch_size &&
                    key_position <= absolute_query &&
                    key_position < context_end && window_ok;
           }
         }();
         const std::uint32_t tile = ((col / 16) * kRowBlocks) + rb;
-        vals[m] = valid ? (s_lds[0][tile][row][col % 16] +
-                           s_lds[1][tile][row][col % 16])
-                        : -INFINITY;
+        // 8-tile (4-head) windows keep the whole head dim in one half
+        // (s_kh is 0 for every wave), so there is no second half to sum.
+        float s_sum = s_lds[0][tile][row][col % 16];
+        if constexpr (kSTiles == 4) {
+          s_sum += s_lds[1][tile][row][col % 16];
+        }
+        vals[m] = valid ? s_sum : -INFINITY;
         part_max = fmaxf(part_max, vals[m]);
       }
 #pragma unroll
@@ -621,6 +691,11 @@ __launch_bounds__(256, 2) __global__
           // The window's left edge is the same kind of edge as the
           // causal right edge. A tile straddling some row's window begin, or
           // lying fully before it, is recomputed over visible keys only.
+          // Interior tiles skip edge evaluation entirely (need_* are
+          // false there); same visit order, so accumulation order unchanged.
+          if (interior_tile) {
+            o_acc[rb][t] = next;
+          } else {
           const bool need_right =
               first_key + 15 > start_pos + query_start;
           bool need_left = false;
@@ -639,7 +714,10 @@ __launch_bounds__(256, 2) __global__
                          begin_first < first_key + 16) ||
                         (begin_first > first_key + 15);
           }
-          if (need_right || need_left) {
+          // FASTEDGE skips the straddling-tile ordered-fmaf recompute
+          // (the P=0 masking above and the zeroed K/V past the context
+          // stay); default keeps today's path exactly.
+          if ((need_right || need_left) && !skip_tail) {
             v8f tail = o_acc[rb][t];
             // Keep the position difference uniform across the wave; only the
             // even/odd row owner varies between its two half-waves.
@@ -728,6 +806,7 @@ __launch_bounds__(256, 2) __global__
             }
           }
           o_acc[rb][t] = next;
+          }  // end non-interior edge path
         }
       }
     }
@@ -952,6 +1031,39 @@ __global__ void PackAttentionHeads(const __half* keys, const __half* values,
   }
 }
 
+// Opt-in SUPERROC_ATTN_FASTEDGE=1 skips the causal-tail / window-edge
+// PV recompute in WmmaCausalAttention below (the P=0 masking in the
+// softmax and the zeroed K/V past the context stay). Read once; default
+// off. Applies to every arm of LaunchQwenWmmaAttention via the impl.
+bool AttnFastEdgeOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_ATTN_FASTEDGE");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
+// Opt-in SUPERROC_ATTN_WIN_INTERIOR=1 runs interior window tiles without
+// window/causal/tail evaluation (same S WMMA, same online-softmax code and
+// order, same visit order). Read once; default off (today's code exactly).
+bool AttnWinInteriorOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_ATTN_WIN_INTERIOR");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
+// Opt-in SUPERROC_ATTN_WIN_HEADS=4 instantiates 4 heads per block on the
+// window path only (grid.y halves). Read once; default is today's 2.
+bool AttnWinHeads4On() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_ATTN_WIN_HEADS");
+    return e != nullptr && e[0] == '4' && e[1] == '\0';
+  }();
+  return on;
+}
+
 // KAT-ATTN: the launcher body for one instantiated head config. The grid,
 // strides, pack widths and group loop below derive from <kHq, kHkv>; the
 // <24,4> instantiation is the production path with identical values.
@@ -969,7 +1081,8 @@ bool LaunchQwenWmmaAttentionImpl(
     float* lse_out, std::uint32_t key_begin, bool skip_kv_write,
     std::span<float> packed_k_workspace, std::span<float> packed_v_workspace,
     std::uint32_t window = 0, const float* sinks = nullptr,
-    std::uint32_t key_limit = 0, std::uint32_t splits = 1) {
+    std::uint32_t key_limit = 0, std::uint32_t splits = 1,
+    std::uint32_t fixed_chunk = 0) {
   constexpr std::uint32_t kGqa = kHq / kHkv;
   // Default tile is 32 query rows x 2 heads (kSTiles=4). Llama GQA is 7, which
   // 2 does not divide, so that instantiation uses 1 head x 64 rows instead.
@@ -1055,6 +1168,59 @@ bool LaunchQwenWmmaAttentionImpl(
   // heads no longer fit; every head keeps its original key order.
   // the packed multi-head path keeps its own instantiation and
   // is dead code for the folded tile (small batches never reach it).
+  const bool fast_edge = AttnFastEdgeOn();  // every arm via this impl
+  const bool win_interior = AttnWinInteriorOn();  // interior fast path
+  // 4 heads per block on the window path only (grid.y halves). The
+  // launch has a heads-per-block template parameter (kWmmaHeadsT via
+  // kHeadsPerBlock), so instantiate 4 here; default stays 2.
+  if constexpr (kWindowed && !kFoldedGqa) {
+    if (AttnWinHeads4On() && (kGqa % 4u) == 0u) {
+      constexpr std::uint32_t kHeads4 = 4u;
+      const dim3 grid4(
+          static_cast<unsigned int>((batch_size + kQueryRowsT - 1) / kQueryRowsT),
+          kKvHeads * (kGqa / kHeads4));
+      if constexpr (!kFoldedGqa) {
+        if (batch_size >= 256 && heads_per_group != 0 && key_begin < length &&
+            key_begin % kWmmaKeys == 0) {
+          auto* packed_k =
+              reinterpret_cast<__half*>(packed_k_workspace.data());
+          auto* packed_v =
+              reinterpret_cast<__half*>(packed_v_workspace.data());
+          for (std::uint32_t first = 0; first < kKvHeads;
+               first += heads_per_group) {
+            const auto heads = std::min(heads_per_group, kKvHeads - first);
+            const std::size_t query_offset =
+                static_cast<std::size_t>(first) * kGqa * kHeadDimT;
+            PackAttentionHeads<kHq, kHkv, kHeadDimT>
+                <<<dim3(heads, (length + 15u) / 16u), block_size, 0, stream>>>(
+                    layer_k + first * kHeadDimT, layer_v + first * kHeadDimT,
+                    packed_k, packed_v, length);
+            if (::superroc::hip_check::LaunchFailed()) return false;
+            const dim3 group_grid4(grid4.x, heads * (kGqa / kHeads4));
+            WmmaCausalAttention<kQueryRowsT, kWmmaKeys, true, kHq, kHkv,
+                                kHeadDimT, true, kHeads4>
+                <<<group_grid4, block_size, 0, stream>>>(
+                    q + query_offset, gate ? gate + query_offset : nullptr,
+                    packed_k, packed_v, out_context + query_offset, start_pos,
+                    batch_size,
+                    lse_out ? lse_out + first * kGqa * batch_size : nullptr,
+                    key_begin, window, sinks, key_limit, splits, fixed_chunk,
+                    fast_edge, win_interior);
+            if (::superroc::hip_check::LaunchFailed()) return false;
+          }
+          return true;
+        }
+      }
+      WmmaCausalAttention<kQueryRowsT, kWmmaKeys, false, kHq, kHkv, kHeadDimT,
+                          true, kHeads4>
+          <<<grid4, block_size, 0, stream>>>(
+              q, gate, layer_k, layer_v, out_context, start_pos, batch_size,
+              lse_out, key_begin, window, sinks, key_limit, splits, fixed_chunk,
+              fast_edge, win_interior);
+      if (::superroc::hip_check::LaunchFailed()) return false;
+      return true;
+    }
+  }
   if constexpr (!kFoldedGqa) {
     if (batch_size >= 256 && heads_per_group != 0 && key_begin < length &&
         key_begin % kWmmaKeys == 0) {
@@ -1076,7 +1242,8 @@ bool LaunchQwenWmmaAttentionImpl(
               q + query_offset, gate ? gate + query_offset : nullptr, packed_k,
               packed_v, out_context + query_offset, start_pos, batch_size,
               lse_out ? lse_out + first * kGqa * batch_size : nullptr,
-              key_begin, window, sinks, key_limit);
+              key_begin, window, sinks, key_limit, splits, fixed_chunk,
+              fast_edge, win_interior);
       if (::superroc::hip_check::LaunchFailed()) return false;
     }
     return true;
@@ -1086,7 +1253,8 @@ bool LaunchQwenWmmaAttentionImpl(
                       kWindowed, kHeadsPerBlock, kFoldedGqa>
       <<<grid, block_size, 0, stream>>>(
           q, gate, layer_k, layer_v, out_context, start_pos, batch_size,
-          lse_out, key_begin, window, sinks, key_limit, splits);
+          lse_out, key_begin, window, sinks, key_limit, splits, fixed_chunk,
+          fast_edge, win_interior);
   if (::superroc::hip_check::LaunchFailed()) return false;
   return true;
 }

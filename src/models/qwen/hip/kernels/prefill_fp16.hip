@@ -903,11 +903,50 @@ void LaunchFloatToFp16(const float* x, void* y, std::size_t n,
   HalfCast<<<(n + 255) / 256, 256, 0, stream>>>(x, static_cast<__half*>(y), n);
   SUPERROC_CHECK_LAUNCH("HalfCast");
 }
+// Route Flint's dense (type, m, k) shapes to their fastest
+// memcmp-identical tile (microbench work/flintcand/NOTES-g4.md: every tile
+// is bit-identical for these shapes). Opt-in with
+// SUPERROC_FLINT_DENSE_TILE=1 (read once; default off). Conditions stay
+// narrow to Flint's pairs; everything else falls through to today's chain.
+bool FlintDenseTileOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FLINT_DENSE_TILE");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
 template<HalfEpilogue Epilogue>
 void DirectGemm(superroc::core::GgmlType type, const void* w, const void* x,
                 float* y, std::size_t batch, std::size_t m, std::size_t k,
                 const float* gate, hipStream_t stream) {
   const auto launch = [&]<superroc::core::GgmlType Type>() {
+    if constexpr (Epilogue == HalfEpilogue::kStore) {
+      // Flint attn k/v (Q8_0/Q5_K, m=512, k=2048=H): today's chain
+      // picks the small tile (m<1024); the large tile is 34% faster at
+      // batch 2370 and bit-identical. Batch>=1024 keeps today's small tile
+      // for short prefills; batch>=8192 takes the medium tile (measured
+      // fastest at 11169; in-server batch never exceeds kMaxPromptBatch).
+      if (FlintDenseTileOn() && k == 2048 && m == 512 && batch >= 1024 &&
+          (Type == superroc::core::GgmlType::kQ8_0 ||
+           Type == superroc::core::GgmlType::kQ5_K)) {
+        if (batch < 8192) {
+          HalfPrefillGemmKernel<256, 256, 8, 4, Type, Epilogue>
+              <<<dim3((batch + 255) / 256, (m + 255) / 256), 1024, 0,
+                 stream>>>(w, static_cast<const short*>(x), y, batch, m, k,
+                           nullptr);
+          SUPERROC_CHECK_LAUNCH(
+              "HalfPrefillGemmKernel<256, 256, 8, 4> G4 flint512");
+          return;
+        }
+        HalfPrefillGemmKernel<64, 128, 2, 4, Type, Epilogue>
+            <<<dim3((batch + 127) / 128, (m + 63) / 64), 256, 0, stream>>>(
+                w, static_cast<const short*>(x), y, batch, m, k, nullptr);
+        SUPERROC_CHECK_LAUNCH(
+            "HalfPrefillGemmKernel<64, 128, 2, 4> G4 flint512");
+        return;
+      }
+    }
     // FP4 takes the large KV tile like Q4/Q5/Q6/Q8_0 (bench3:
     // the m=1024 cell misses even for IQ4_XS on the small tile, 1.13-1.27x).
     constexpr bool LargeKvTile = Type == superroc::core::GgmlType::kQ4_K ||

@@ -95,6 +95,9 @@ add_subdirectory(src/models/qwen38_flash_next)
 # Ling-3.0-Flash (bailingmoe3) — model-private scalar CPU oracle.
 add_subdirectory(src/models/ling3)
 
+# Raon-1 mini (raon1) — model-private scalar CPU oracle and ROCm engine.
+add_subdirectory(src/models/raon1)
+
 # Qwen3-TTS — CPU reference + HIP kernels (CustomVoice 12Hz).
 add_subdirectory(src/models/qwen3_tts)
 
@@ -201,6 +204,7 @@ target_link_libraries(superroc_core PUBLIC ICU::uc ICU::i18n Threads::Threads
   PNG::PNG JPEG::JPEG PkgConfig::WEBP CURL::libcurl OpenSSL::Crypto)
 
 add_subdirectory(src/models/qwen)
+add_subdirectory(src/models/inkling2)
 add_subdirectory(src/models/qwen_image_21)
 
 target_link_libraries(superroc_qwen3_tts PUBLIC superroc_core)
@@ -355,7 +359,7 @@ add_executable(superroc-quant
 target_include_directories(superroc-quant PRIVATE tools/superroc-quant)
 target_compile_features(superroc-quant PRIVATE cxx_std_17)
 
-# superroc-quant G4 twin check + MoE roster fixture builders.
+# superroc-quant twin check + MoE roster fixture builders.
 add_executable(g4-twin tools/superroc-quant/g4_twin.cpp)
 target_include_directories(g4-twin PRIVATE tools/superroc-quant)
 target_compile_features(g4-twin PRIVATE cxx_std_17)
@@ -436,7 +440,9 @@ if (BUILD_TESTING)
   add_subdirectory(tests/models/qwen)
   add_subdirectory(tests/models/qwen27b)
   add_subdirectory(tests/models/flint)
+  add_subdirectory(tests/models/inkling2)
   add_subdirectory(tests/models/llama)
+  add_subdirectory(tests/models/ling3)
   superroc_qwen3_asr_register_tests()
   superroc_qwen_image_21_register_tests()
 
@@ -553,6 +559,17 @@ if (BUILD_TESTING)
   target_link_libraries(sampling_test PRIVATE superroc_core)
   add_test(NAME sampling_test COMMAND sampling_test)
   set_tests_properties(sampling_test PROPERTIES LABELS "cpu;sampling")
+
+  # The speculative target interface is HIP-only.
+  if(ENGINE_ENABLE_HIP)
+    add_executable(lookup_sampled_lossless_test
+      tests/core/speculative/lookup_sampled_lossless_test.cpp)
+    target_link_libraries(lookup_sampled_lossless_test PRIVATE superroc_core)
+    add_test(NAME lookup_sampled_lossless_test
+      COMMAND lookup_sampled_lossless_test)
+    set_tests_properties(lookup_sampled_lossless_test PROPERTIES
+      LABELS "cpu;sampling;speculative")
+  endif()
 
   add_executable(openai_chat_test
     tests/cli/openai_chat_test.cpp
@@ -1116,6 +1133,82 @@ if (BUILD_TESTING)
       PROPERTIES LANGUAGE HIP)
     add_test(NAME fp4_slot_owner_test COMMAND fp4_slot_owner_test)
     set_tests_properties(fp4_slot_owner_test PROPERTIES LABELS "gpu;core;rocm_fp4")
+
+    # Inkling MoE: merged gate_up + SITU expert FFN (bit-identity batch gate,
+    # CPU-oracle gates, timing). SKIPs (77) unless SUPERROC_INK_FP4_GGUF +
+    # SUPERROC_INK_FP4FAST_GGUF name the two ROCmFP4 files.
+    add_executable(fp4_situ_expert_test tests/core/rocm_fp4/fp4_situ_expert_test.cpp)
+    target_link_libraries(fp4_situ_expert_test PRIVATE superroc_core)
+    set_source_files_properties(
+      tests/core/rocm_fp4/fp4_situ_expert_test.cpp
+      TARGET_DIRECTORY fp4_situ_expert_test
+      PROPERTIES LANGUAGE HIP)
+    add_test(NAME fp4_situ_expert_test COMMAND fp4_situ_expert_test)
+    set_tests_properties(fp4_situ_expert_test PROPERTIES
+      LABELS "gpu;core;rocm_fp4"
+      SKIP_RETURN_CODE 77)
+
+    # Inkver union SITU: distinct-expert MoE, bit-identity vs batch_situ and
+    # per-row situ on synthetic weights (no model file), plus timing.
+    add_executable(fp4_situ_union_test tests/core/rocm_fp4/fp4_situ_union_test.cpp)
+    target_link_libraries(fp4_situ_union_test PRIVATE superroc_core)
+    set_source_files_properties(
+      tests/core/rocm_fp4/fp4_situ_union_test.cpp
+      TARGET_DIRECTORY fp4_situ_union_test
+      PROPERTIES LANGUAGE HIP)
+    add_test(NAME fp4_situ_union_test COMMAND fp4_situ_union_test)
+    set_tests_properties(fp4_situ_union_test PROPERTIES
+      LABELS "gpu;core;rocm_fp4")
+
+    # Inkling dense shapes across Fp4DenseF16 tiles (no model file):
+    # memcmp each tile vs today's choice + 20-launch hipEvent timing.
+    add_executable(fp4_dense_inktile_test tests/core/rocm_fp4/fp4_dense_inktile_test.cpp)
+    target_link_libraries(fp4_dense_inktile_test PRIVATE superroc_core)
+    set_source_files_properties(
+      tests/core/rocm_fp4/fp4_dense_inktile_test.cpp
+      TARGET_DIRECTORY fp4_dense_inktile_test
+      PROPERTIES LANGUAGE HIP)
+    add_test(NAME fp4_dense_inktile_test COMMAND fp4_dense_inktile_test)
+    set_tests_properties(fp4_dense_inktile_test PROPERTIES
+      LABELS "gpu;core;rocm_fp4")
+
+    # Rows-per-wave gate/down variants vs defaults (bit-identity + timing).
+    # SKIPs (77) unless SUPERROC_INK_FP4_GGUF + SUPERROC_INK_FP4FAST_GGUF name
+    # the two ROCmFP4 files.
+    add_executable(fp4_situ_variant_test tests/core/rocm_fp4/fp4_situ_variant_test.cpp)
+    target_link_libraries(fp4_situ_variant_test PRIVATE superroc_core)
+    set_source_files_properties(
+      tests/core/rocm_fp4/fp4_situ_variant_test.cpp
+      TARGET_DIRECTORY fp4_situ_variant_test
+      PROPERTIES LANGUAGE HIP)
+    add_test(NAME fp4_situ_variant_test COMMAND fp4_situ_variant_test)
+    set_tests_properties(fp4_situ_variant_test PROPERTIES
+      LABELS "gpu;core;rocm_fp4"
+      SKIP_RETURN_CODE 77)
+
+    # Per-slot experts decode bandwidth driver (no gates, timing only).
+    add_executable(fp4_expert_percall_bw_test tests/core/rocm_fp4/fp4_expert_percall_bw_test.cpp)
+    target_link_libraries(fp4_expert_percall_bw_test PRIVATE superroc_core)
+    set_source_files_properties(
+      tests/core/rocm_fp4/fp4_expert_percall_bw_test.cpp
+      TARGET_DIRECTORY fp4_expert_percall_bw_test
+      PROPERTIES LANGUAGE HIP)
+    add_test(NAME fp4_expert_percall_bw_test COMMAND fp4_expert_percall_bw_test)
+    set_tests_properties(fp4_expert_percall_bw_test PROPERTIES
+      LABELS "gpu;core;rocm_fp4"
+      SKIP_RETURN_CODE 77)
+
+    # Step 1: DRAM ceiling bench over a rotating 1 GiB set (no model needed).
+    add_executable(read_bandwidth_bench tests/core/rocm_fp4/read_bandwidth_bench.cpp)
+    target_link_libraries(read_bandwidth_bench PRIVATE superroc_core)
+    set_source_files_properties(
+      tests/core/rocm_fp4/read_bandwidth_bench.cpp
+      TARGET_DIRECTORY read_bandwidth_bench
+      PROPERTIES LANGUAGE HIP)
+    add_test(NAME read_bandwidth_bench COMMAND read_bandwidth_bench)
+    set_tests_properties(read_bandwidth_bench PROPERTIES
+      LABELS "gpu;core;rocm_fp4"
+      SKIP_RETURN_CODE 77)
 
     # 64-token grouped GEMM bit-identity gate.
     add_executable(fp4_grp64_test tests/core/rocm_fp4/fp4_grp64_test.cpp)

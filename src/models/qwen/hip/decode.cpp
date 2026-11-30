@@ -4,6 +4,7 @@
 
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/hip_utils.hpp"
+#include "src/models/flint/hip/flint_attention.hpp"
 #include "src/models/glimmer/hip/glimmer_decode.hpp"  // GLIMMER
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
@@ -54,14 +55,41 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
                            arena_.stream));
 
   // GLIMMER: host audit can throw. Do not capture this path in a HIP graph.
-  if (config.attention_only || config.lfm2 || config.flint || config.llama) {
+  // AUTO changes the launch grid (n_splits) with the live context, but
+  // the graph key (BuildGraphCaptureKey + recurrent identity) does not carry
+  // the split count and HipGraphDecodeExecutor captures only once
+  // (capture_attempted_), so a captured 16-split graph would replay at 128
+  // splits. No re-capture / split-keying path exists: capture is OFF when
+  // AUTO is on (eager split-K still applies the per-pos counts).
+  // With SUPERROC_FLINT_GRAPH_AUTO=1, Flint+split-K+AUTO keeps four
+  // executors keyed by the full-layer split count, so the graph path stays
+  // on under AUTO.
+  const bool flint_graph_auto = config.flint && FlintGraphAutoEnabled() &&
+                                FlintGraphEnabled() && FlintSplitKEnabled() &&
+                                FlintSplitsAutoEnabled();
+  const bool flint_eager_only =
+      config.flint && (!FlintGraphEnabled() || !FlintSplitKEnabled() ||
+                       (FlintSplitsAutoEnabled() && !FlintGraphAutoEnabled()));
+  if (config.attention_only || config.lfm2 || flint_eager_only ||
+      config.llama || config.inkling2) {
+    const float* step_row = nullptr;
+    if (config.inkling2) {
+      step_row = inkling_step_row_;
+      inkling_step_row_ = nullptr;
+    }
     ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos, compute_logits,
-                      recurrent_state, &vision_input_);
+                      recurrent_state, &vision_input_, step_row);
     if (!compute_logits) {
       return 0;
     }
     std::uint32_t next_token_id = 0;
-    HIP_CHECK(hipMemcpyAsync(&next_token_id, d_out_token, sizeof(std::uint32_t),
+    // INKLING2: the loop step argmaxes into its own scratch, not the shared
+    // decode slot this branch otherwise reads.
+    const void* sampled =
+        config.inkling2
+            ? static_cast<const void*>(arena_.GetInkling2Scratch().sampled)
+            : static_cast<const void*>(d_out_token);
+    HIP_CHECK(hipMemcpyAsync(&next_token_id, sampled, sizeof(std::uint32_t),
                              hipMemcpyDeviceToHost, arena_.stream));
     HIP_CHECK(hipStreamSynchronize(arena_.stream));
     return CheckedSampleToken(next_token_id, config.vocab_size);
@@ -78,17 +106,28 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
   }
   graph_key.workload_identity = ExtendQwenGraphWorkloadIdentity(
       graph_key.workload_identity, arena_.RecurrentIoIdentity());
+  // Fold the full-layer split count into the key so each split class
+  // captures its own grid; non-AUTO paths use [0] exactly as the old
+  // single executor.
+  std::size_t graph_idx = 0;
+  if (flint_graph_auto) {
+    const std::uint32_t flint_splits = FlintSplitsFullForPos(pos);
+    graph_key.workload_identity = ExtendQwenGraphWorkloadIdentity(
+        graph_key.workload_identity, flint_splits);
+    graph_idx = FlintGraphAutoIndex(flint_splits);
+  }
+  auto& graph_executor = graph_executors_[graph_idx];
   const QwenGraphRejection graph_rejections = ResolveQwenGraphRejections(
       compute_logits, use_split_k_decode,
-      graph_executor_.IsEnabled() &&
+      graph_executor.IsEnabled() &&
           pos >= vision_input_.layout().PrefixLength());
   detail::EmitQwenGraphEligibility(
       graph_key.execution_identity, graph_key.workload_identity,
       static_cast<std::uint32_t>(graph_rejections));
 
   const auto launch_captured_graph = [&]() {
-    if (!graph_executor_.Launch(arena_.stream, graph_key)) {
-      graph_executor_.Reset();
+    if (!graph_executor.Launch(arena_.stream, graph_key)) {
+      graph_executor.Reset();
       throw std::runtime_error(
           "Qwen HIP graph launch failed; captured graph was invalidated");
     }
@@ -112,22 +151,33 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
           "run (dense decode runs eager).\n");
     }
   }
-  if (graph_rejections == QwenGraphRejection::kNone && !config.is_moe &&
-      !detail::VerifyDebugEnabled()) {
-    if (graph_executor_.IsCapturedFor(graph_key)) {
+  if (graph_rejections == QwenGraphRejection::kNone &&
+      (!config.is_moe || config.flint) && !detail::VerifyDebugEnabled()) {
+    if (graph_executor.IsCapturedFor(graph_key)) {
       launch_captured_graph();
     } else {
       // Target feature taps change the captured copy operations.
-      if (graph_executor_.IsCaptured())
-        graph_executor_.Reset();
+      if (graph_executor.IsCaptured())
+        graph_executor.Reset();
       const bool ok =
-          graph_executor_.TryCapture(arena_.stream, graph_key, [&]() {
+          graph_executor.TryCapture(arena_.stream, graph_key, [&]() {
             ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos,
                               compute_logits, recurrent_state, &vision_input_);
           });
       if (ok) {
         launch_captured_graph();
       } else {
+        // Capture failed for this executor: disable it (the
+        // failure mode would recur on every later token of it) and warn
+        // once per executor.
+        graph_executor.Disable();
+        static bool warned[4] = {false, false, false, false};
+        if (!warned[graph_idx]) {
+          warned[graph_idx] = true;
+          std::fprintf(stderr,
+                       "Super ROC: HIP graph capture failed; decode continues "
+                       "eager for this session.\n");
+        }
         ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos,
                           compute_logits, recurrent_state, &vision_input_);
       }

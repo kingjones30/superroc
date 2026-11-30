@@ -27,13 +27,18 @@
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_identity.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/image.hpp"
 #include "src/core/json.hpp"
 #include "src/core/model_family.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/flint/flint_chat.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
+#include "src/models/inkling2/inkling2_chat.hpp"
+#include "src/models/inkling2/vision/encoder.hpp"
+#include "src/models/inkling2/vision/prompt.hpp"
 #include "src/models/lfm2/lfm2_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/control_tokens.hpp"
@@ -63,6 +68,7 @@
 #include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/inkling2/dspark/dspark_backend.hpp"
 #include "src/models/llama/spm_tokenizer.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
@@ -133,6 +139,30 @@ void LogFp4SlotRefusals(const char* phase) {
 struct QwenImageContext final : TextPromptContext {
   std::shared_ptr<const models::qwen::vision::Prompt> prompt;
 };
+
+// Inkling 2 vision: the prompt tokens live in
+// TextPreparedPrompt; the context carries the encoded image rows and the slot
+// map the prefill walk feeds through SetInklingPromptRows. Rows are host
+// floats, slot-major in slot order, `hidden` floats per token. The cache
+// identity is SHA-256 over a version literal, the tower width, and per image
+// the slot placement plus the decoded RGB pixels; cache_prefixes holds one
+// entry per slot start with the digest of the images strictly before it, so a
+// different image stops reuse at its slot while the same image and text reuse
+// fully.
+struct InklingImageContext final : TextPromptContext {
+  std::vector<float> rows;
+  std::uint32_t hidden{0};
+  struct Slot {
+    std::uint32_t pos_begin{0};
+    std::uint32_t n_tokens{0};
+    std::uint32_t row_begin{0};
+  };
+  std::vector<Slot> slots;
+};
+
+// Identity version for InklingImageContext: bump when the tower, the
+// preprocessor inputs, or the placement hashing changes.
+inline constexpr std::string_view kInklingVisionIdentityVersion = "inkling2v1";
 
 tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
                                                   std::uint32_t max_context) {
@@ -572,7 +602,8 @@ public:
       std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_model,
       std::shared_ptr<const hip::QwenMtpGpuModel> mtp_model,
       speculative::SpeculativeOptions speculative_options,
-      hip::QwenExecutionPolicy execution_policy)
+      hip::QwenExecutionPolicy execution_policy,
+      std::shared_ptr<const hip::InkDsparkGpuModel> ink_dspark_model = nullptr)
       : model_(std::move(model)) {
     resume_tokens_.reserve(kQwenMaxResumeTokens);
     rollback_tokens_.reserve(kQwenMaxResumeTokens);
@@ -590,7 +621,9 @@ public:
       return std::make_unique<speculative::LookupDraftBackend>(
           std::move(inner));
     };
-    if (dflash_model != nullptr && mtp_model != nullptr) {
+    if ((dflash_model != nullptr) + (mtp_model != nullptr) +
+            (ink_dspark_model != nullptr) >
+        1) {
       throw std::invalid_argument(
           "Qwen sessions accept one speculative draft backend");
     }
@@ -636,9 +669,34 @@ public:
       verifier_ = std::make_unique<speculative::SpeculativeVerifier>(
           *executor_, wrap_lookup(std::move(draft_backend)),
           speculative_options);
+    } else if (ink_dspark_model != nullptr) {
+      auto draft_backend = hip::InkDsparkGpuDraftBackend::Create(
+          std::move(ink_dspark_model),
+          hip::InkDsparkGpuDraftConfig{
+              .max_context = max_context,
+              .max_draft_tokens = speculative_options.max_draft_tokens,
+          },
+          &error);
+      if (draft_backend == nullptr) {
+        throw std::runtime_error("Failed to create Ink DSpark session: " +
+                                 error);
+      }
+      ink_backend_ = draft_backend.get();
+      verifier_ = std::make_unique<speculative::SpeculativeVerifier>(
+          *executor_, wrap_lookup(std::move(draft_backend)),
+          speculative_options);
     } else if (speculative_options.prompt_lookup) {
       verifier_ = std::make_unique<speculative::SpeculativeVerifier>(
           *executor_, wrap_lookup(nullptr), speculative_options);
+    }
+  }
+
+  ~QwenTextRunnerState() {
+    // Inkling 2 vision rows: the request owns its rows; the device
+    // copy dies with the session. hipFree cannot throw here.
+    if (inkling_image_rows_ != nullptr) {
+      (void)hipFree(inkling_image_rows_);
+      inkling_image_rows_ = nullptr;
     }
   }
 
@@ -687,6 +745,14 @@ public:
 
   [[nodiscard]] bool speculative() const noexcept {
     return verifier_ != nullptr;
+  }
+
+  /// Installs this request's sampler policy before any prompt pass. A request
+  /// that can receive no draft tokens (sampled on a greedy-only drafter)
+  /// leaves the drafter cold instead of priming it over the prompt.
+  void SetRequestSampling(const sampling::SamplingConfig& sampling) {
+    if (verifier_ != nullptr)
+      verifier_->SetRequestSampling(sampling);
   }
 
   /// The prompt's first token can be published when the target's logits are
@@ -805,7 +871,11 @@ public:
         sequence_.insert(sequence_.end(), tokens.begin(), tokens.end());
       }
     } else {
-      frontier_ = executor_->ForwardPromptBatch(tokens, position, true);
+      // Inkling 2 vision: same image-aware walk as Prefill; the armed
+      // checkpoint fires inside the batched pass at its position.
+      frontier_ = HasInklingImages()
+                      ? ForwardInklingPrompt(tokens, position, true)
+                      : executor_->ForwardPromptBatch(tokens, position, true);
       const auto logits = executor_->CopyLastLogits();
       frontier_logits_.assign(logits.begin(), logits.end());
       if (logits_hook != nullptr && *logits_hook) {
@@ -850,9 +920,13 @@ public:
     // with decode arithmetic, exactly as AR did, before chunking the new
     // prompt suffix. Including it in a prefill chunk changes recurrent state.
     const auto position = static_cast<std::uint32_t>(position_);
-    frontier_ = verifier_ != nullptr
-                    ? verifier_->AdvanceCommittedToken(token, position)
-                    : executor_->ForwardToken(token, position);
+    // A resumed generated token is still prompt work: a request that can
+    // receive no draft tokens skips its drafter append here too.
+    frontier_ =
+        verifier_ != nullptr
+            ? verifier_->AdvanceCommittedToken(
+                  token, position, !verifier_->PrefillDraftUpkeepAllowed())
+            : executor_->ForwardToken(token, position);
     if (verifier_ != nullptr)
       sequence_.push_back(token);
     ++position_;
@@ -1023,8 +1097,12 @@ public:
           "Qwen cancelled verification has no exact frontier");
     // Verification already saved the target state. Its target features are
     // still pending in the draft, so rewinding needs no new per-step copy.
+    // Ink DSpark: cancel is a full drafter Reset, no truncate.
     if (mtp_backend_ != nullptr) {
       mtp_backend_->DiscardPendingTargetContext(
+          static_cast<std::uint32_t>(*rollback_position_));
+    } else if (ink_backend_ != nullptr) {
+      ink_backend_->DiscardPendingTargetContext(
           static_cast<std::uint32_t>(*rollback_position_));
     } else {
       draft_backend_->DiscardPendingTargetContext(
@@ -1058,6 +1136,89 @@ public:
   }
 
   [[nodiscard]] hip::QwenGpuExecutor& executor() const { return *executor_; }
+
+  // Inkling 2 vision: the request's encoded image rows and slot map.
+  // SetPromptContext installs them (or clears them for a text request) before
+  // prefill; the prefill walk sets all rows at once through
+  // SetInklingPromptRows and otherwise runs the unchanged prompt path.
+  void SetInklingImageRows(const InklingImageContext* context) {
+    if (context == nullptr || context->slots.empty()) {
+      inkling_image_slots_.clear();
+      return;
+    }
+    if (context->hidden == 0 || context->rows.empty()) {
+      throw std::invalid_argument("inkling2 image rows are empty");
+    }
+    const std::size_t bytes = context->rows.size() * sizeof(float);
+    if (bytes > inkling_image_capacity_) {
+      if (inkling_image_rows_ != nullptr) {
+        HIP_CHECK(hipFree(inkling_image_rows_));
+        inkling_image_rows_ = nullptr;
+        inkling_image_capacity_ = 0;
+      }
+      HIP_CHECK(hipMalloc(&inkling_image_rows_, bytes));
+      inkling_image_capacity_ = bytes;
+    }
+    HIP_CHECK(hipMemcpyAsync(inkling_image_rows_, context->rows.data(), bytes,
+                             hipMemcpyHostToDevice, executor_->ArenaStream()));
+    inkling_image_hidden_ = context->hidden;
+    inkling_image_slots_.clear();
+    for (const auto& slot : context->slots) {
+      inkling_image_slots_.push_back(
+          {slot.pos_begin, slot.n_tokens, slot.row_begin});
+    }
+  }
+
+  [[nodiscard]] bool HasInklingImages() const noexcept {
+    return !inkling_image_slots_.empty();
+  }
+
+  // Prompt walk with image rows: set all image rows of this span once,
+  // then one ForwardPromptBatch for the whole span (V9: positions absolute,
+  // ascending; the prefill consumes the pair and clears it). Cached-prefix
+  // resumes start above baked rows: skipped rows are a prefix of the
+  // slot-major buffer, so the device pointer advances past them by the first
+  // overlapping slot's own row_begin. The armed prompt checkpoint fires
+  // inside the batched pass at its position.
+  tokenization::TokenId ForwardInklingPrompt(
+      std::span<const TextRunnerToken> tokens, std::uint32_t start_pos,
+      bool compute_logits) {
+    if (tokens.empty() || inkling_image_slots_.empty()) {
+      return executor_->ForwardPromptBatch(tokens, start_pos, compute_logits);
+    }
+    const auto span_end = start_pos + static_cast<std::uint32_t>(tokens.size());
+    std::vector<std::uint32_t> positions;
+    const float* base = static_cast<const float*>(inkling_image_rows_);
+    std::size_t row_offset = 0;
+    bool offset_set = false;
+    for (const auto& slot : inkling_image_slots_) {
+      const auto slot_end = slot.pos_begin + slot.n_tokens;
+      if (slot_end <= start_pos) {
+        continue;
+      }
+      if (slot.pos_begin >= span_end) {
+        break;
+      }
+      if (!offset_set) {
+        row_offset =
+            static_cast<std::size_t>(slot.row_begin) +
+            (start_pos > slot.pos_begin ? start_pos - slot.pos_begin : 0);
+        offset_set = true;
+      }
+      const auto first = std::max(slot.pos_begin, start_pos);
+      const auto last = std::min(slot_end, span_end);
+      for (auto pos = first; pos < last; ++pos) {
+        positions.push_back(pos);
+      }
+    }
+    if (positions.empty()) {
+      return executor_->ForwardPromptBatch(tokens, start_pos, compute_logits);
+    }
+    executor_->SetInklingPromptRows(base + row_offset * inkling_image_hidden_,
+                                    std::move(positions));
+    return executor_->ForwardPromptBatch(tokens, start_pos, compute_logits);
+  }
+
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
   [[nodiscard]] const std::optional<TextRunnerToken>& frontier()
@@ -1097,6 +1258,19 @@ public:
   SaveVerifierSnapshot() const {
     return verifier_ != nullptr ? verifier_->Snapshot() : nullptr;
   }
+
+  struct InklingImageSlot {
+    std::uint32_t pos_begin{0};
+    std::uint32_t n_tokens{0};
+    std::uint32_t row_begin{0};
+  };
+  // Inkling 2 vision rows for the current request: device copy of the
+  // context's host rows plus the slot map. Empty when the request has no
+  // images (or is not inkling2); SetPromptContext refreshes both per request.
+  void* inkling_image_rows_{nullptr};
+  std::size_t inkling_image_capacity_{0};
+  std::uint32_t inkling_image_hidden_{0};
+  std::vector<InklingImageSlot> inkling_image_slots_;
   // Refuse an MTP capture unless the draft prefix covers exactly the
   // target's committed context. A lagging draft would restore at the wrong
   // position and every later Propose would throw (an HTTP 500 in serve),
@@ -1195,6 +1369,7 @@ private:
   // Owned by verifier_; used only to account the session's draft allocations.
   hip::QwenDFlashGpuDraftBackend* draft_backend_{nullptr};
   hip::QwenMtpGpuDraftBackend* mtp_backend_{nullptr};
+  hip::InkDsparkGpuDraftBackend* ink_backend_{nullptr};
   std::vector<TextRunnerToken> sequence_;
   std::size_t position_{0};
   std::optional<TextRunnerToken> frontier_;
@@ -1338,14 +1513,21 @@ public:
       std::shared_ptr<const hip::QwenMtpGpuModel> mtp_model = nullptr,
       speculative::SpeculativeOptions speculative_options = {},
       std::string artifact_fingerprint = {},
-      std::string draft_artifact_fingerprint = {})
+      std::string draft_artifact_fingerprint = {},
+      std::shared_ptr<models::inkling2::vision::Encoder> inkling_vision =
+          nullptr,
+      std::shared_ptr<const hip::InkDsparkGpuModel> ink_dspark_model = nullptr)
       : model_(std::move(model)),
         dflash_model_(std::move(dflash_model)),
         mtp_model_(std::move(mtp_model)),
+        ink_dspark_model_(std::move(ink_dspark_model)),
         max_context_(max_context),
         speculative_options_(speculative_options),
-        execution_policy_(hip::QwenExecutionPolicy::Production()) {
-    if (dflash_model_ != nullptr && mtp_model_ != nullptr) {
+        execution_policy_(hip::QwenExecutionPolicy::Production()),
+        inkling_vision_(std::move(inkling_vision)) {
+    if ((dflash_model_ != nullptr) + (mtp_model_ != nullptr) +
+            (ink_dspark_model_ != nullptr) >
+        1) {
       throw std::invalid_argument(
           "Qwen runner accepts one speculative draft backend");
     }
@@ -1375,10 +1557,12 @@ public:
       // Persistent snapshots cover DFlash and MTP sessions: the identity
       // encodes the draft artifact, and each draft backend persists its draft
       // KV prefix next to the target state, so a file written without a
-      // drafter never restores into a drafter session and vice versa.
-      const bool speculative = dflash_model_ != nullptr ||
-                               mtp_model_ != nullptr ||
-                               speculative_options_.prompt_lookup;
+      // drafter never restores into a drafter session and vice versa. The
+      // Ink DSpark backend persists an empty payload (restore is a cold
+      // drafter) under the same identity rule.
+      const bool speculative =
+          dflash_model_ != nullptr || mtp_model_ != nullptr ||
+          ink_dspark_model_ != nullptr || speculative_options_.prompt_lookup;
       persistence_ = TextRunnerPersistenceDescriptor{
           .compatibility_identity = QwenCompatibilityIdentity(
               artifact_fingerprint, draft_artifact_fingerprint, max_context_,
@@ -1392,7 +1576,7 @@ public:
 
   [[nodiscard]] bool SpeculationEnabled() const noexcept {
     return dflash_model_ != nullptr || mtp_model_ != nullptr ||
-           speculative_options_.prompt_lookup;
+           ink_dspark_model_ != nullptr || speculative_options_.prompt_lookup;
   }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
@@ -1417,21 +1601,24 @@ public:
                 .snapshot = true,
                 .fork = true,
                 .final_token_advance_required = !speculative_enabled,
-                // LLAMA (F14): TokenText pieces are not Decode()-exact.
+                // LLAMA: TokenText pieces are not Decode()-exact.
                 .incremental_text_is_exact =
                     RunnerIncrementalTextIsExact(model_->GetConfig().llama),
                 .multi_token_decode = speculative_enabled,
-                // LFM2 verifies per session: the batched verifier kernels
-                // assume the Qwen DeltaNet stack (see
+                // LFM2 and Inkling 2 verify per session: the batched
+                // verifier kernels assume the Qwen DeltaNet stack (see
                 // ForwardVerificationChunk).
                 .batched_multi_token_decode =
                     speculative_enabled &&
                     !superroc::core::IsLfm2Family(
                         model_->GetConfig().architecture) &&
+                    !model_->GetConfig().inkling2 &&
                     MaximumDecodeBatchWidth() > 1,
                 .batched_multi_token_decode_max_width =
-                    speculative_enabled && !superroc::core::IsLfm2Family(
-                                               model_->GetConfig().architecture)
+                    speculative_enabled &&
+                            !superroc::core::IsLfm2Family(
+                                model_->GetConfig().architecture) &&
+                            !model_->GetConfig().inkling2
                         ? MaximumDecodeBatchWidth()
                         : 0,
                 .prefix_reuse = true,
@@ -1627,7 +1814,7 @@ public:
           QwenChatOptions(request, max_context_));
     }
     if (model_->GetConfig().llama) {
-      // LLAMA (F13): content plus framing_suffix (structured-output
+      // LLAMA: content plus framing_suffix (structured-output
       // instructions); tool requests are refused, not silently dropped.
       // SR-03: client content overlapping a control spelling is encoded with
       // special parsing off; otherwise the render encodes exactly as before.
@@ -1657,12 +1844,161 @@ public:
             return out;
           });
     }
+    // Inkling 2: pinned Inkling2Render — tools, the
+    // "Thinking effort level" line (from reasoning_strength) and tool
+    // results are all rendered there; tool_choice kNone drops the tools.
+    if (model_->GetConfig().inkling2) {
+      const auto messages = std::span<const tokenization::ChatMessage>(
+          request.messages.data(), request.messages.size());
+      const auto tools = request.tool_choice == ChatRequest::ToolChoice::kNone
+                             ? std::span<const tokenization::ChatTool>{}
+                             : std::span<const tokenization::ChatTool>(
+                                   request.tools.data(), request.tools.size());
+      auto options = QwenChatOptions(request, max_context_);
+      tokenization::Inkling2ApplyReasoning(request.reasoning, &options);
+      return tokenization::Inkling2RenderAndTokenize(model_->GetTokenizer(),
+                                                     messages, tools, options);
+    }
     return tokenization::QwenChatTemplate::RenderAndTokenize(
         model_->GetTokenizer(), request.messages,
         request.tool_choice == ChatRequest::ToolChoice::kNone
             ? std::span<const tokenization::ChatTool>{}
             : std::span<const tokenization::ChatTool>{request.tools},
         QwenChatOptions(request, max_context_));
+  }
+
+  // Inkling 2 vision: render the image slots, encode each image once
+  // with the model's mmproj, and pack the rows plus the cache identity into
+  // an InklingImageContext. Slot order is message order, and within a
+  // message byte-offset order (equal offsets keep input order) — the same
+  // order vision::Place assigns markers to slots. Throws fail-closed like
+  // the Qwen vision prompt (bad bytes, oversize images, row/slot mismatch,
+  // or images without --mmproj).
+  [[nodiscard]] std::optional<TextPreparedPrompt> PrepareInklingVisionPrompt(
+      const ChatRequest& request) const {
+    if (inkling_vision_ == nullptr) {
+      throw std::invalid_argument(
+          "image input requires a matching --mmproj sidecar");
+    }
+    const auto messages = std::span<const tokenization::ChatMessage>(
+        request.messages.data(), request.messages.size());
+    const auto tools = request.tool_choice == ChatRequest::ToolChoice::kNone
+                           ? std::span<const tokenization::ChatTool>{}
+                           : std::span<const tokenization::ChatTool>(
+                                 request.tools.data(), request.tools.size());
+    std::vector<models::inkling2::vision::Placement> slots;
+    std::string render_error;
+    auto options = QwenChatOptions(request, max_context_);
+    tokenization::Inkling2ApplyReasoning(request.reasoning, &options);
+    auto tokens = tokenization::Inkling2RenderAndTokenize(
+        model_->GetTokenizer(), messages, tools, options, &render_error,
+        &slots);
+    if (!tokens.has_value()) {
+      throw std::runtime_error(render_error.empty()
+                                   ? "inkling2 vision prompt render failed"
+                                   : render_error);
+    }
+    std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> ordered;
+    for (const auto& message : request.messages) {
+      std::vector<std::size_t> index(message.images.size());
+      for (std::size_t i = 0; i < index.size(); ++i) {
+        index[i] = i;
+      }
+      std::stable_sort(
+          index.begin(), index.end(), [&](std::size_t a, std::size_t b) {
+            if (message.images[a].offset != message.images[b].offset) {
+              return message.images[a].offset < message.images[b].offset;
+            }
+            return a < b;
+          });
+      for (const std::size_t i : index) {
+        ordered.push_back(message.images[i].bytes);
+      }
+    }
+    if (ordered.size() != slots.size()) {
+      throw std::logic_error("inkling2 image slot count does not match");
+    }
+    const auto hidden =
+        static_cast<std::uint32_t>(inkling_vision_->OutputWidth());
+    if (hidden != model_->GetConfig().hidden_size) {
+      throw std::invalid_argument("mmproj projector width does not match");
+    }
+    const auto hash_u32 = [](crypto::Sha256Hasher& hash, std::uint32_t value) {
+      const std::array<std::uint8_t, 4> bytes{
+          static_cast<std::uint8_t>(value),
+          static_cast<std::uint8_t>(value >> 8),
+          static_cast<std::uint8_t>(value >> 16),
+          static_cast<std::uint8_t>(value >> 24)};
+      hash.Update(bytes);
+    };
+    auto context = std::make_shared<InklingImageContext>();
+    context->hidden = hidden;
+    crypto::Sha256Hasher identity;
+    identity.Update({reinterpret_cast<const std::uint8_t*>(
+                         kInklingVisionIdentityVersion.data()),
+                     kInklingVisionIdentityVersion.size()});
+    hash_u32(identity, hidden);
+    std::vector<core::Image> pixels;
+    pixels.reserve(ordered.size());
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+      // Identity of the images strictly before this slot: a different image
+      // stops cache reuse at its slot; shared text before it still reuses.
+      const auto prefix = identity.Digest();
+      context->cache_prefixes.push_back(
+          {static_cast<std::size_t>(slots[i].pos_begin),
+           {prefix.begin(), prefix.end()}});
+      if (ordered[i] == nullptr || ordered[i]->empty()) {
+        throw std::invalid_argument("inkling2 image has no bytes");
+      }
+      core::Image image = core::DecodeImage(*ordered[i]);
+      hash_u32(identity, slots[i].pos_begin);
+      hash_u32(identity, slots[i].n_tokens);
+      hash_u32(identity, image.width);
+      hash_u32(identity, image.height);
+      identity.Update(image.pixels);
+      pixels.push_back(std::move(image));
+    }
+    {
+      const auto digest = identity.Finish();
+      context->cache_identity.assign(digest.begin(), digest.end());
+    }
+    {
+      // The tower reuses scratch across Encode calls; one request's images
+      // encode back to back under the runner lock.
+      std::lock_guard<std::mutex> lock(inkling_vision_mutex_);
+      std::uint32_t row_begin = 0;
+      for (std::size_t i = 0; i < pixels.size(); ++i) {
+        std::string error;
+        auto encoded = inkling_vision_->Encode(pixels[i], &error);
+        if (encoded.n_tokens <= 0 || encoded.data.empty()) {
+          throw std::runtime_error(
+              error.empty() ? "inkling2 vision encode produced no rows"
+                            : error);
+        }
+        if (encoded.width != static_cast<int>(hidden) ||
+            encoded.n_tokens != static_cast<int>(slots[i].n_tokens)) {
+          throw std::runtime_error(
+              "inkling2 vision rows do not match the image slots");
+        }
+        context->slots.push_back(
+            {slots[i].pos_begin, slots[i].n_tokens, row_begin});
+        row_begin += slots[i].n_tokens;
+        context->rows.insert(context->rows.end(), encoded.data.begin(),
+                             encoded.data.end());
+      }
+    }
+    TextPreparedPrompt prepared{std::move(*tokens), std::move(context), 0};
+    // Stable frontier like the text path: the template appends messages only.
+    auto continuation = request;
+    continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
+    if (const auto continued = RenderAndTokenize(continuation)) {
+      prepared.cache_prefix_tokens = static_cast<std::size_t>(
+          std::mismatch(prepared.tokens.begin(), prepared.tokens.end(),
+                        continued->begin(), continued->end())
+              .first -
+          prepared.tokens.begin());
+    }
+    return prepared;
   }
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
@@ -1706,6 +2042,35 @@ public:
       }
       return TextPreparedPrompt{std::move(*tokens), {}, 0};
     }
+    // Inkling 2: tokens-only like LFM2/Glimmer when the request has no
+    // images: with images the vision path below renders the slots,
+    // encodes each image once, and returns a context the prefill walk feeds.
+    if (model_->GetConfig().inkling2) {
+      const bool has_images = std::ranges::any_of(
+          request.messages, [](const auto& m) { return !m.images.empty(); });
+      if (has_images) {
+        return PrepareInklingVisionPrompt(request);
+      }
+      auto tokens = RenderAndTokenize(request);
+      if (!tokens.has_value()) {
+        return std::nullopt;
+      }
+      TextPreparedPrompt prepared{std::move(*tokens), {}, 0};
+      // Stable frontier like Flint: Inkling2Render appends messages only
+      // (the official template never opens an assistant turn), so the
+      // mismatch against a continued render is the reusable prefix. This
+      // only gates reuse; capture itself is shared machinery.
+      auto continuation = request;
+      continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
+      if (const auto continued = RenderAndTokenize(continuation)) {
+        prepared.cache_prefix_tokens = static_cast<std::size_t>(
+            std::mismatch(prepared.tokens.begin(), prepared.tokens.end(),
+                          continued->begin(), continued->end())
+                .first -
+            prepared.tokens.begin());
+      }
+      return prepared;
+    }
     if (model_->GetConfig().flint) {
       auto tokens = RenderAndTokenize(request);
       if (!tokens.has_value()) {
@@ -1733,7 +2098,8 @@ public:
 
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
       const ChatRequest& request) const override {
-    if (model_->GetConfig().flint || model_->GetConfig().llama) {
+    if (model_->GetConfig().flint || model_->GetConfig().llama ||
+        model_->GetConfig().inkling2) {
       auto tokens = RenderAndTokenize(request);
       if (!tokens.has_value()) {
         return std::nullopt;
@@ -1745,9 +2111,27 @@ public:
                                  image_cache_);
   }
 
+  void SetPrefillSampling(
+      TextRunnerState& state,
+      const sampling::SamplingConfig& sampling) const override {
+    RequireQwenState(state).SetRequestSampling(sampling);
+  }
+
   void SetPromptContext(
       TextRunnerState& state,
       std::shared_ptr<const TextPromptContext> context) const override {
+    // Inkling 2 vision: the context carries encoded rows, not a Qwen
+    // DeviceInput — install them on the session (or clear a previous
+    // request's rows) and skip the Qwen vision path, which stays empty for
+    // inkling (its vision-input throw needs vision_input_.Bytes() == 0).
+    const auto* ink =
+        (context != nullptr)
+            ? dynamic_cast<const InklingImageContext*>(context.get())
+            : nullptr;
+    RequireQwenState(state).SetInklingImageRows(ink);
+    if (ink != nullptr) {
+      return;
+    }
     RequireQwenState(state).executor().ConfigureVision(QwenPrompt(context),
                                                        model_->VisionEncoder());
   }
@@ -1755,6 +2139,11 @@ public:
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override {
     if (model_->GetConfig().llama) {
+      return TextGenerationBackend::InitialOutputState::kContent;
+    }
+    // Inkling 2: the block tags carry the channel, exactly as parsed —
+    // no <think> prefill is ever wanted, so this is content like LLAMA.
+    if (model_->GetConfig().inkling2) {
       return TextGenerationBackend::InitialOutputState::kContent;
     }
     if (model_->GetConfig().flint)
@@ -1793,6 +2182,13 @@ public:
     return model_->GetConfig().lfm2;
   }
 
+  // Inkling 2: the <|message_model|> block stream parses
+  // after generation. Arch-gating is exact here: the flag follows the
+  // loaded model's family.
+  [[nodiscard]] bool InklingBlockParse() const override {
+    return model_->GetConfig().inkling2;
+  }
+
   [[nodiscard]] std::string Decode(
       std::span<const TextRunnerToken> tokens) const override {
     if (model_->GetConfig().llama) {
@@ -1813,7 +2209,7 @@ public:
   [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
     return std::make_unique<QwenTextRunnerState>(
         model_, max_context_, dflash_model_, mtp_model_, speculative_options_,
-        execution_policy_);
+        execution_policy_, ink_dspark_model_);
   }
 
   void PreparePrefixReuse(
@@ -1886,9 +2282,16 @@ public:
     const std::size_t consumed =
         std::min(max_input_tokens, prompt.size() - offset);
     const bool decode_ready = offset + consumed == prompt.size();
-    const auto frontier = qwen.executor().ForwardPromptBatch(
-        prompt.subspan(offset, consumed), static_cast<std::uint32_t>(offset),
-        decode_ready);
+    // Inkling 2 vision: image rows ride one batched pass (V9); the
+    // text-only path below is unchanged.
+    const auto frontier =
+        qwen.HasInklingImages()
+            ? qwen.ForwardInklingPrompt(prompt.subspan(offset, consumed),
+                                        static_cast<std::uint32_t>(offset),
+                                        decode_ready)
+            : qwen.executor().ForwardPromptBatch(
+                  prompt.subspan(offset, consumed),
+                  static_cast<std::uint32_t>(offset), decode_ready);
     qwen.set_position(offset + consumed);
     if (decode_ready) {
       qwen.set_frontier(frontier);
@@ -2376,9 +2779,15 @@ private:
   }
 
   mutable models::qwen::vision::ImageCache image_cache_;
+  // Inkling 2 vision tower: opened from --mmproj when the loaded model
+  // is inkling2_loop; null otherwise. Encode calls serialize on
+  // inkling_vision_mutex_ (the tower reuses scratch across Encode calls).
+  std::shared_ptr<models::inkling2::vision::Encoder> inkling_vision_;
+  mutable std::mutex inkling_vision_mutex_;
   std::shared_ptr<const hip::QwenGpuModel> model_;
   std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_model_;
   std::shared_ptr<const hip::QwenMtpGpuModel> mtp_model_;
+  std::shared_ptr<const hip::InkDsparkGpuModel> ink_dspark_model_;
   std::uint32_t max_context_;
   speculative::SpeculativeOptions speculative_options_;
   hip::QwenExecutionPolicy execution_policy_;
@@ -4401,21 +4810,37 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       }
       std::shared_ptr<models::ling3::vision::VisionTower> vision_tower;
       if (!vision_model_path.empty()) {
-        const auto general_name =
-            probe->GetMetadataString("general.name").value_or("");
-        bool name_is_vl = false;
-        for (std::size_t i = 0; i + 1 < general_name.size(); ++i) {
-          char a = general_name[i];
-          char b = general_name[i + 1];
-          if (a >= 'A' && a <= 'Z')
-            a = static_cast<char>(a - 'A' + 'a');
-          if (b >= 'A' && b <= 'Z')
-            b = static_cast<char>(b - 'A' + 'a');
-          if (a == 'v' && b == 'l')
-            name_is_vl = true;
+        // The sidecar itself decides whether this text artifact can take
+        // --mmproj: a Ling text file (3.0-flash-VL, 3.2-air, ...) pairs with a
+        // clip mmproj whose projector is the Ling 3 vision one and whose output
+        // width is the text hidden size. Reading those two keys refuses a
+        // text-only artifact or a foreign projector with a specific reason,
+        // instead of keying vision on the "vl" substring of general.name.
+        std::string mmproj_error;
+        const auto mmproj =
+            core::GgufReader::OpenFile(vision_model_path, &mmproj_error,
+                                       core::GgufReader::FileRole::kMetadata);
+        if (mmproj == nullptr) {
+          SetError(error, "Failed to read Ling mmproj: " + mmproj_error);
+          return false;
         }
-        if (!name_is_vl) {
-          SetError(error, "Ling-3.0-flash text file does not support --mmproj");
+        const std::string projector_type(
+            mmproj->GetMetadataString("clip.projector_type").value_or(""));
+        const std::uint64_t projection_dim =
+            mmproj->GetMetadataUint64("clip.vision.projection_dim").value_or(0);
+        const std::string text_arch(
+            probe->GetMetadataString("general.architecture").value_or(""));
+        const std::uint64_t text_hidden =
+            probe->GetMetadataUint64(text_arch + ".embedding_length")
+                .value_or(0);
+        if (projector_type != "ling3vl") {
+          SetError(error, "mmproj projector '" + projector_type +
+                              "' is not the Ling 3 vision projector (ling3vl)");
+          return false;
+        }
+        if (text_hidden == 0 || projection_dim != text_hidden) {
+          SetError(error,
+                   "mmproj projector width does not match this Ling file");
           return false;
         }
       }
@@ -4662,6 +5087,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       SetError(error, std::string(family->speculative_refusal));
       return false;
     }
+    // inkling2_loop serves through its own executor path (decode, batched
+    // prompt pass, snapshots); the vision/speculative refusals above apply.
     // LFM2: DSpark drafting via dflash2 only. There is no MTP head (and
     // the DeepSeek DSpark enumerator is a different support model), so
     // every other backend refuses here with the arch in the message.
@@ -4682,6 +5109,16 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       SetError(error, std::string(arch) +
                           " supports only --speculative dflash2 "
                           "(--dflash-model); it has no MTP head");
+      return false;
+    }
+    // Inkling 2 accepts only its DSpark drafter via --speculative dspark
+    // Every other backend keeps the family's old
+    // refusal text.
+    if (superroc::core::IsModelFamily(
+            arch, superroc::core::ModelFamilyId::kInkling2Loop) &&
+        speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+        speculative_config.backend != TextSpeculativeBackend::kDSpark) {
+      SetError(error, "inkling2_loop has no speculative decoding yet");
       return false;
     }
   }
@@ -4747,8 +5184,24 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     // the expert path when is_moe, so the dense SwiGLU is not launched.
   }
   std::shared_ptr<models::qwen::vision::Encoder> vision;
+  // Inkling 2 vision: the inkling2v tower opens from --mmproj. The
+  // family table no longer refuses it (model_family.hpp); other families
+  // still fall through to the Qwen tower or the refusal below.
+  std::shared_ptr<models::inkling2::vision::Encoder> inkling_vision;
+  const auto load_arch =
+      reader->GetMetadataString("general.architecture").value_or("");
+  const bool load_inkling = superroc::core::IsModelFamily(
+      load_arch, superroc::core::ModelFamilyId::kInkling2Loop);
   try {
-    if (reader->GetMetadataUint64("qwen35.embedding_length") == 5120) {
+    if (load_inkling && !vision_model_path.empty()) {
+      std::string vision_error;
+      inkling_vision = models::inkling2::vision::Encoder::Open(
+          vision_model_path, &vision_error);
+      if (inkling_vision == nullptr) {
+        throw std::invalid_argument("inkling2 mmproj rejected: " +
+                                    vision_error);
+      }
+    } else if (reader->GetMetadataUint64("qwen35.embedding_length") == 5120) {
       vision = models::qwen::vision::Encoder::Open(model_path,
                                                    vision_model_path, 5120);
     } else if (const auto moe =
@@ -4782,6 +5235,18 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     SetError(error, "Failed to create GPU model: " + load_error);
     return false;
   }
+  // Inkling 2 vision: the tower width must match the text hidden size
+  // (the e2e test checks the same); fail the load, not the first request.
+  if (inkling_vision != nullptr && model->GetConfig().inkling2 &&
+      inkling_vision->OutputWidth() !=
+          static_cast<int>(model->GetConfig().hidden_size)) {
+    SetError(error, "mmproj projector width does not match this model");
+    return false;
+  }
+  if (inkling_vision != nullptr && !model->GetConfig().inkling2) {
+    SetError(error, "inkling2 mmproj loaded for a non-inkling2 model");
+    return false;
+  }
   if (DiskCacheEnabled(resolved_disk_cache_config) &&
       resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
       !FingerprintArtifact(
@@ -4791,7 +5256,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
   }
   return load(std::move(model), error, max_context, session_count,
               prefill_policy, scheduler_policy, speculative_config,
-              std::move(resolved_disk_cache_config), ram_cache_config);
+              std::move(resolved_disk_cache_config), ram_cache_config,
+              std::move(inkling_vision));
 #else
   (void)model_path;
   (void)max_context;
@@ -4822,14 +5288,14 @@ bool ConfigureFp4SlotSets(std::size_t session_count, std::string* error) {
   return true;
 }
 
-bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
-                            std::string* error, std::uint32_t max_context,
-                            std::size_t session_count,
-                            TextPrefillPolicy prefill_policy,
-                            TextSchedulerPolicy scheduler_policy,
-                            TextSpeculativeConfig speculative_config,
-                            TextDiskCacheConfig disk_cache_config,
-                            TextRunnerRamCacheOptions ram_cache_config) {
+bool InferenceBackend::load(
+    std::shared_ptr<const hip::QwenGpuModel> model, std::string* error,
+    std::uint32_t max_context, std::size_t session_count,
+    TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
+    TextSpeculativeConfig speculative_config,
+    TextDiskCacheConfig disk_cache_config,
+    TextRunnerRamCacheOptions ram_cache_config,
+    std::shared_ptr<models::inkling2::vision::Encoder> inkling_vision) {
   if (model == nullptr) {
     SetError(error, "Qwen GPU model must not be null");
     return false;
@@ -4841,8 +5307,16 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
     return false;
   }
 
-  if (speculative_config.backend == TextSpeculativeBackend::kDSpark) {
+  // The kDSpark enumerator is the DeepSeek support model on every family
+  // except inkling2_loop, whose own DSpark sidecar loads below.
+  if (speculative_config.backend == TextSpeculativeBackend::kDSpark &&
+      !model->GetConfig().inkling2) {
     SetError(error, "DSpark HTTP decoding requires a DeepSeek model");
+    return false;
+  }
+  if (speculative_config.backend == TextSpeculativeBackend::kDSpark &&
+      speculative_config.draft_model_path.empty()) {
+    SetError(error, "Inkling DSpark HTTP decoding requires --dspark-model");
     return false;
   }
   // KAT-MTP: a KAT qwen35moe carries its nextn block in the model file, so an
@@ -4924,6 +5398,7 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
   try {
     std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_model;
     std::shared_ptr<const hip::QwenMtpGpuModel> mtp_model;
+    std::shared_ptr<const hip::InkDsparkGpuModel> ink_dspark_model;
     speculative::SpeculativeOptions speculative_options;
     speculative_options.prompt_lookup = speculative_config.prompt_lookup;
     if (speculative_config.backend == TextSpeculativeBackend::kDFlash) {
@@ -4973,6 +5448,52 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
           speculative_config.max_draft_tokens;
       speculative_options.use_batched_verification = true;
       speculative_options.retain_frontier_logits = true;
+      speculative_options.enable_adaptive_draft_length = false;
+    }
+    if (speculative_config.backend == TextSpeculativeBackend::kDSpark) {
+      std::string ink_error;
+      auto ink_reader_owner = core::GgufReader::OpenFile(
+          speculative_config.draft_model_path, &ink_error,
+          core::GgufReader::FileRole::kSidecar);
+      if (ink_reader_owner == nullptr) {
+        SetError(error, "Failed to open Ink DSpark GGUF: " + ink_error);
+        return false;
+      }
+      std::shared_ptr<const core::GgufReader> ink_reader(
+          std::move(ink_reader_owner));
+      if (DiskCacheEnabled(disk_cache_config) &&
+          disk_cache_config.draft_model_artifact_fingerprint.empty() &&
+          !FingerprintArtifact(
+              "InkDSpark", *ink_reader,
+              &disk_cache_config.draft_model_artifact_fingerprint, error)) {
+        return false;
+      }
+      if (DiskCacheEnabled(disk_cache_config) &&
+          !IsSha256Hex(disk_cache_config.draft_model_artifact_fingerprint)) {
+        SetError(error,
+                 "Ink DSpark persistent disk cache configuration is "
+                 "invalid");
+        return false;
+      }
+      Logger::Info("loader", "event=load_phase phase=draft_weights " +
+                                 Logger::MemoryStatus());
+      ink_dspark_model = hip::InkDsparkGpuModel::Create(std::move(ink_reader),
+                                                        model, &ink_error);
+      if (ink_dspark_model == nullptr) {
+        SetError(error, "Failed to create Ink DSpark model: " + ink_error);
+        return false;
+      }
+
+      speculative_options.max_draft_tokens =
+          speculative_config.max_draft_tokens;
+      speculative_options.min_draft_tokens =
+          speculative_config.min_draft_tokens;
+      speculative_options.initial_draft_tokens =
+          speculative_config.max_draft_tokens;
+      speculative_options.use_batched_verification = true;
+      speculative_options.retain_frontier_logits = true;
+      // The DSpark block drafts a fixed width (the measured block), like
+      // DFlash2; the verifier length stays pinned at --draft-tokens.
       speculative_options.enable_adaptive_draft_length = false;
     }
     if (speculative_config.backend == TextSpeculativeBackend::kMtp) {
@@ -5058,12 +5579,14 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
         SpeculativeStatus(speculative_config, model->GetConfig().is_moe);
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled)
       new_state->speculative_draft_limit = speculative_config.max_draft_tokens;
-    new_state->supports_images = model->VisionEncoder() != nullptr;
+    new_state->supports_images =
+        model->VisionEncoder() != nullptr || inkling_vision != nullptr;
     auto runner = std::make_shared<QwenTextRunner>(
         std::move(model), max_context, std::move(dflash_model),
         std::move(mtp_model), speculative_options,
         disk_cache_config.model_artifact_fingerprint,
-        disk_cache_config.draft_model_artifact_fingerprint);
+        disk_cache_config.draft_model_artifact_fingerprint,
+        std::move(inkling_vision), std::move(ink_dspark_model));
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
@@ -5320,6 +5843,10 @@ bool InferenceBackend::load(
     auto new_state = std::make_shared<Impl::State>();
     new_state->sampling_defaults.model = sampling::TextModelPreset::kLing3;
     new_state->sampling_defaults.supplied = {};
+    // The Ling installer loads the tower but this flag is what the chat parser
+    // consults before it accepts image parts; without it an image request is
+    // refused as invalid_messages before the runner ever sees the tower.
+    new_state->supports_images = vision_tower != nullptr;
     auto runner = std::make_shared<Ling3TextRunner>(
         std::move(model), max_context, std::string{}, std::move(vision_tower));
     new_state->model_id = runner->Descriptor().model_id;
@@ -5501,6 +6028,17 @@ bool InferenceBackend::lfm2_pythonic_tools() const {
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();
   return state != nullptr && state->scheduler->runner().Lfm2PythonicTools();
+#else
+  return false;
+#endif
+}
+
+// Inkling 2: no runner serves inkling2_loop yet (the family refusal stays),
+// so this is false until the Inkling runner overrides InklingBlockParse.
+bool InferenceBackend::inkling_block_parse() const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  return state != nullptr && state->scheduler->runner().InklingBlockParse();
 #else
   return false;
 #endif

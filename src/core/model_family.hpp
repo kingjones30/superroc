@@ -22,7 +22,11 @@ enum class ModelFamilyId : std::uint8_t {
   kLfm2Moe,      // LFM2.5: short-conv + GQA MoE on the Qwen chassis
   kLfm2,         // LFM2.5 dense: short-conv + GQA, SwiGLU FFN in every layer
   kFlint,  // RecursiveSI/flint: Qwen-chassis MoE, sliding/NoPE, attention sinks
+  // Inkling 2 (inkling2_loop): relative-bias attention, short convs, MoE and
+  // a re-entered core ("loop") that shares weights across cache slots.
+  kInkling2Loop,
   kLlama,  // plain Llama: dense GQA + SwiGLU, adjacent-pair RoPE, untied output
+  kRaon1,  // Raon-1 mini: hyper-connections, RDA + absorbed MLA, sigmoid MoE
 };
 
 struct ModelFamily {
@@ -36,7 +40,7 @@ struct ModelFamily {
   std::string_view speculative_refusal;
 };
 
-inline constexpr std::array<ModelFamily, 10> kModelFamilies{{
+inline constexpr std::array<ModelFamily, 12> kModelFamilies{{
     {ModelFamilyId::kQwen35Moe, "qwen35moe", false, "", ""},
     {ModelFamilyId::kQwen4Exp, "qwen4exp", false, "", ""},
     {ModelFamilyId::kDeepSeek4, "deepseek4", false, "", ""},
@@ -52,11 +56,22 @@ inline constexpr std::array<ModelFamily, 10> kModelFamilies{{
     {ModelFamilyId::kLfm2, "lfm2", false, "lfm2 does not support vision", ""},
     {ModelFamilyId::kFlint, "flint", false, "flint does not support vision",
      "flint has no speculative decoding yet"},
+    // Inkling 2: served through its own executor path (decode, batched prompt
+    // pass, snapshots). Vision arrives via --mmproj (the inkling2v tower).
+    // It accepts only DSpark drafting via --speculative dspark
+    // The serve loader enforces that backend-by-backend
+    // and keeps the old refusal text for every other backend, so the blanket
+    // refusal stays empty.
+    {ModelFamilyId::kInkling2Loop, "inkling2_loop", false, "", ""},
     // Llama accepts only DFlash2 drafting via --speculative dflash2; the
     // serve loader enforces that backend-by-backend (there is no MTP head),
     // so the blanket refusal stays empty.
     {ModelFamilyId::kLlama, "llama", false, "llama does not support vision",
      ""},
+    // Raon-1 mini: the package in src/models/raon1 (CPU reference forward
+    // first; serving, vision and drafting are not wired yet).
+    {ModelFamilyId::kRaon1, "raon1", false, "raon1 does not support vision",
+     "raon1 has no speculative decoding yet"},
     {ModelFamilyId::kQwen35, "qwen", true, "", ""},
 }};
 

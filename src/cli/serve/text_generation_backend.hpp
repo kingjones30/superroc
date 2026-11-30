@@ -352,6 +352,9 @@ public:
   [[nodiscard]] virtual bool muse_channel_parse() const { return false; }
   /// LFM2: true when the model emits LFM2.5 pythonic tool calls.
   [[nodiscard]] virtual bool lfm2_pythonic_tools() const { return false; }
+  /// Inkling 2: true when the model emits the <|message_model|> block
+  /// stream, parsed after generation with no grammar.
+  [[nodiscard]] virtual bool inkling_block_parse() const { return false; }
   /// Ling3: true when tool calls are parsed after generation with no grammar.
   [[nodiscard]] virtual bool unconstrained_native_tools() const {
     return false;

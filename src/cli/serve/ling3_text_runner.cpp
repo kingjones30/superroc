@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -64,6 +65,7 @@ TextRunnerMeasuredResources Ling3RunnerState::MeasuredResources()
 
 void Ling3RunnerState::Invalidate() noexcept {
   vision_.reset();
+  mtp_draft_latched_ = false;
   if (session_) {
     session_->Reset();
     position_ = 0;
@@ -92,15 +94,22 @@ TextRunnerDescriptor Ling3TextRunner::Descriptor() const {
   // then fault on use.
   d.capabilities.snapshot = false;
   d.capabilities.fork = false;
-  // Prompt-prefix reuse is turned OFF while speculative decoding
-  // is on. A speculative step advances the runner position by 1..n per
-  // scheduler step, and the reuse path validates that position against
-  // prompt+generated on the NEXT request; with drafting on it can land outside
-  // that history and the request dies with "checkpoint is outside executed
-  // token history" (observed on gate (a) prompt 3). Turning the capability off
-  // is the safe resolution -- it only costs prompt-cache reuse, and only in the
-  // drafting-on configuration. With drafting off nothing changes.
-  d.capabilities.prefix_reuse = !models::ling3::mtp::SpeculativeEnabled();
+  // Prompt-prefix reuse was turned OFF while speculative decoding is on,
+  // because a speculative step advances the runner position by 1..n per
+  // scheduler step and the reuse path validates that position against
+  // prompt+generated on the NEXT request. With SUPERROC_LING3_MTP_CACHE=1 it is
+  // kept ON: Ling's reuse is a LIVE continuation of the same Session, so the
+  // MTP head's latent cache, its window flags and pending_h_ travel with the
+  // trunk at the same position and come back with the leased prefix -- nothing
+  // is copied or restored. The position the runner records after a speculative
+  // step is now exactly the committed history (Session::EvaluateSpeculative
+  // appends every emitted token and the stop-token rewind keeps the trunk at
+  // that same length), so the checkpoint validation holds. A prefix whose head
+  // state did NOT travel with it is caught in PreparePrefixReuse, which latches
+  // drafting off rather than drafting on stale rows. Without the switch, reuse
+  // stays off while drafting is on, exactly as before.
+  d.capabilities.prefix_reuse = !models::ling3::mtp::SpeculativeEnabled() ||
+                                models::ling3::mtp::MtpCacheEnabled();
   // The scheduler only calls DecodeStep -- the hook the MTP
   // head implements -- when this capability is advertised. Left false by
   // default, so the default build decodes one token at a time exactly as
@@ -229,6 +238,9 @@ TextPrefillStep Ling3TextRunner::Prefill(
   if (offset == 0) {
     session.Reset();
     s.set_position(0);
+    // A fresh sequence: nothing was reused, so a stale-state latch from an
+    // earlier request must not keep drafting off for this one.
+    s.set_mtp_draft_latched(false);
     // Reset drops the M-RoPE arm. A cache miss prefills from the start, so the
     // image rows and the position table have to be published again before the
     // first embedding lookup.
@@ -300,6 +312,10 @@ TextDecodeSelection Ling3TextRunner::SelectNext(
                  RequireLing3State(state).session().Position());
     throw std::runtime_error("ling3: SelectNext with no logits");
   }
+  // A deferred draw (a sampled block's residual correction or bonus) belongs
+  // to the previous block's target row: Sample returns it here, and it must
+  // not be recomputed from these logits. Its report rides along.
+  const auto deferred = sampler.pending_sample();
   const auto token = static_cast<TextRunnerToken>(sampler.Sample(logits));
   if (s.stop_at_eos() &&
       model_->IsStopToken(static_cast<std::int32_t>(token))) {
@@ -308,8 +324,13 @@ TextDecodeSelection Ling3TextRunner::SelectNext(
   std::optional<sampling::CapturedTokenLogprobs> logprobs;
   if (sampler.logprobs_enabled()) {
     const auto top_n = sampler.logprobs_top_n();
-    logprobs = sampler.CaptureLogprobs(
-        logits, static_cast<sampling::TokenId>(token), top_n);
+    if (deferred && deferred->logprobs &&
+        deferred->token == static_cast<sampling::TokenId>(token)) {
+      logprobs = *deferred->logprobs;
+    } else {
+      logprobs = sampler.CaptureLogprobs(
+          logits, static_cast<sampling::TokenId>(token), top_n);
+    }
     logprobs->text = model_->TokenText(static_cast<std::int32_t>(token));
   }
   return TextDecodeSelection{
@@ -353,23 +374,61 @@ TextDecodeStep Ling3TextRunner::DecodeStep(
   // Only speculate when the whole block fits in what is left of the budget. The
   // extra tokens are already consumed by the time this returns, so returning
   // more than the budget would silently drop text -- the tail of a request must
-  // decode one token at a time.
-  const int n_max = static_cast<int>(session.SpecPolicy().n_max);
+  // decode one token at a time. The live draft length is what the engine will
+  // really draft (LING3_MTP_NMAX); the Session's stored policy is the compile-
+  // time default and can be shorter.
+  const int n_max = session.SpecDraftLength();
   const bool have_room = max_tokens >= static_cast<std::size_t>(n_max) + 1;
+  // Greedy requests draft against the target's argmax (byte-identical text).
+  // An MTP head serves them directly; everything else that is not plain
+  // temperature sampling -- penalties, a grammar, a reasoning budget, loop
+  // guard or word ban, a forced token -- would emit tokens the sampler never
+  // chose, so those take the one-token path and never draft.
+  const bool greedy = sampler.config().can_use_unmodified_argmax();
+  // A sampled request (temperature > 0, nothing else) drafts and verifies by
+  // lossless rejection sampling behind SUPERROC_LING3_MTP_SAMPLED=1: every
+  // emitted token is drawn from the target's own distribution on its row,
+  // so the text has exactly the plain-sampled distribution.
+  const auto& config = sampler.config();
+  const bool sampled =
+      !greedy && models::ling3::mtp::MtpSampledEnabled() &&
+      config.uses_random_sampling() && !config.penalties_enabled() &&
+      config.constraint == nullptr && config.reasoning_budget == nullptr &&
+      config.reasoning_loop_guard == nullptr &&
+      config.reasoning_word_ban == nullptr &&
+      !sampler.ForcedToken().has_value();
   // A short answer does not probe an unproven depth. Position() here is
   // the prompt length; max_tokens is what is left of this step's budget.
   const bool depth_ok = models::ling3::mtp::DepthDraftOk(
       static_cast<int>(session.Position()), static_cast<int>(max_tokens));
-  if (!models::ling3::mtp::SpeculativeEnabled() || !have_room || !depth_ok) {
+  // mtp_draft_latched: a reused prefix arrived without coherent MTP head
+  // state (PreparePrefixReuse), so this request decodes one token at a time
+  // rather than drafting on rows that do not belong to its history. Text is
+  // unchanged -- the plain path is the reference.
+  if (!models::ling3::mtp::SpeculativeEnabled() || (!greedy && !sampled) ||
+      !have_room || !depth_ok || s.mtp_draft_latched()) {
     Advance(state, first.token);
     return TextDecodeStep{.selections = {first}};
+  }
+
+  // The sampled verify works on a copy: it accepts drafts tentatively and
+  // leaves the next selection's draw in it. Only the RNG and that draw go
+  // back to the request's sampler; the scheduler accepts the published tokens
+  // into that itself, once.
+  std::optional<sampling::SamplerState> working;
+  models::ling3::mtp::SampledVerify verify;
+  if (sampled) {
+    working.emplace(sampler);
+    verify.sampler = &*working;
+    verify.top_k = models::ling3::mtp::MtpSampledTopK();
   }
 
   const std::size_t before = session.SpecStats().drafted_total;
   std::vector<std::int32_t> consumed;
   std::string error;
   if (!session.EvaluateSpeculative(static_cast<std::int32_t>(first.token),
-                                   &consumed, &error)) {
+                                   &consumed, &error,
+                                   sampled ? &verify : nullptr)) {
     std::fprintf(stderr,
                  "LS4 DecodeStep: EvaluateSpeculative failed: %s "
                  "(pos=%u tokens=%zu)\n",
@@ -377,12 +436,20 @@ TextDecodeStep Ling3TextRunner::DecodeStep(
     throw std::runtime_error("ling3 speculative advance failed: " + error);
   }
   s.set_position(session.Position());
+  if (sampled && verify.verified) {
+    sampler.CopyDrawStateFrom(*working);
+  }
 
   const std::size_t drafted_now = session.SpecStats().drafted_total - before;
 
   TextDecodeStep step;
   step.selections.push_back(first);
   step.stop = false;
+  if (sampled && sampler.logprobs_enabled() &&
+      verify.row_logprobs.size() + 1 != consumed.size()) {
+    throw std::runtime_error(
+        "ling3 sampled verify: logprobs do not match the accepted drafts");
+  }
   for (std::size_t i = 1; i < consumed.size(); ++i) {
     const auto t = static_cast<TextRunnerToken>(consumed[i]);
     if (s.stop_at_eos() && model_->IsStopToken(consumed[i])) {
@@ -395,13 +462,19 @@ TextDecodeStep Ling3TextRunner::DecodeStep(
     }
     std::optional<sampling::CapturedTokenLogprobs> extra_logprobs;
     if (sampler.logprobs_enabled()) {
-      // Extra MTP tokens bypass the sampler, so there is no distribution to
-      // quote: report a placeholder per token, only when armed, so streaming
-      // and non-streaming stay parallel.
-      extra_logprobs = sampling::CapturedTokenLogprobs{
-          .token = static_cast<sampling::TokenId>(t),
-          .logprob = std::numeric_limits<double>::quiet_NaN(),
-          .text = model_->TokenText(consumed[i])};
+      if (sampled) {
+        // The target's report for the row that judged this draft.
+        extra_logprobs = std::move(verify.row_logprobs[i - 1]);
+      } else {
+        // Greedy MTP tokens bypass the sampler, so there is no distribution
+        // to quote: report a placeholder per token, only when armed, so
+        // streaming and non-streaming stay parallel.
+        extra_logprobs = sampling::CapturedTokenLogprobs{
+            .token = static_cast<sampling::TokenId>(t),
+            .logprob = std::numeric_limits<double>::quiet_NaN(),
+            .text = model_->TokenText(consumed[i])};
+      }
+      extra_logprobs->text = model_->TokenText(consumed[i]);
     }
     step.selections.push_back(TextDecodeSelection{
         false, t, model_->TokenText(consumed[i]), std::move(extra_logprobs)});
@@ -416,6 +489,43 @@ TextDecodeStep Ling3TextRunner::DecodeStep(
 std::size_t Ling3TextRunner::CheckpointPosition(
     const TextRunnerState& state) const {
   return RequireLing3State(state).session().Position();
+}
+
+void Ling3TextRunner::PreparePrefixReuse(
+    TextRunnerState& state, std::span<const TextRunnerToken> prefix) const {
+  Ling3RunnerState& s = RequireLing3State(state);
+  models::ling3::Session& session = s.session();
+  // This hook only matters when reuse and drafting are both on. Without the
+  // switch the scheduler never leases a prefix while drafting is on; with
+  // drafting off nothing drafts regardless.
+  if (!models::ling3::mtp::SpeculativeEnabled() ||
+      !models::ling3::mtp::MtpCacheEnabled()) {
+    s.set_mtp_draft_latched(false);
+    return;
+  }
+  // Ling's prefix reuse is a LIVE continuation: the leased state IS this
+  // Session, so the head's latent cache, its window flags and pending_h_ are
+  // already at the prefix's position -- there is nothing to restore, only to
+  // verify. Both halves must agree with the leased prefix: the trunk/recorded
+  // position is the prefix length, and the head state is coherent at it.
+  const bool coherent =
+      session.Position() == prefix.size() && session.MtpStateCoherent();
+  if (coherent) {
+    if (s.mtp_draft_latched()) {
+      std::fprintf(stderr,
+                   "LING3_MTP_CACHE head=coherent pos=%u prefix=%zu draft=on\n",
+                   session.Position(), prefix.size());
+    }
+    s.set_mtp_draft_latched(false);
+    return;
+  }
+  if (!s.mtp_draft_latched()) {
+    std::fprintf(stderr,
+                 "LING3_MTP_CACHE head=stale pos=%u prefix=%zu draft=off "
+                 "(reused prefix has no coherent MTP head state)\n",
+                 session.Position(), prefix.size());
+  }
+  s.set_mtp_draft_latched(true);
 }
 
 Ling3RunnerState& RequireLing3State(TextRunnerState& state) {
@@ -623,8 +733,10 @@ void Ling3TextRunner::SetPromptContext(
   prepared.image_emb.clear();
   std::string error;
   for (std::size_t i = 0; i < plan->rgb.size(); ++i) {
-    auto rows = vision_->Encode(plan->rgb[i].data(), plan->width[i],
-                                plan->height[i], &error);
+    // Encode takes (height, width): the HWC buffer is plan->height rows of
+    // plan->width pixels, and the tower's patch conv strides it that way.
+    auto rows = vision_->Encode(plan->rgb[i].data(), plan->height[i],
+                                plan->width[i], &error);
     const std::size_t need = static_cast<std::size_t>(plan->grids[i].first) *
                              static_cast<std::size_t>(plan->grids[i].second) *
                              2560u;

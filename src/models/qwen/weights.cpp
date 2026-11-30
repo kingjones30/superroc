@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "src/models/inkling2/inkling2_weights.hpp"
 #include "src/models/qwen/state.hpp"
 
 namespace superroc::models {
@@ -873,7 +874,7 @@ std::optional<QwenModelWeights> BindFlintWeights(
 // vector. Router logits are an F32 projection.
 bool BindKatMoe(const core::GgufReader& reader, QwenLayerWeights& layer,
                 const core::ModelConfig& config, const std::string& prefix,
-                std::string* error_msg, bool require_fp4 = false) {  // audit J7
+                std::string* error_msg, bool require_fp4 = false) {  // audit
   layer.is_moe = true;
   layer.ffn_gate_inp = ExtractTensorRef(reader, prefix + "ffn_gate_inp.weight");
   layer.ffn_gate_exps =
@@ -964,7 +965,7 @@ bool BindKatMoe(const core::GgufReader& reader, QwenLayerWeights& layer,
       return false;
     }
   }
-  if (require_fp4) {  // audit J7
+  if (require_fp4) {  // audit
     const auto is_fp4 = [](core::GgmlType t) {
       return t == core::GgmlType::kQ4_0_ROCMFP4 ||
              t == core::GgmlType::kQ4_0_ROCMFP4_FAST;
@@ -1066,6 +1067,68 @@ bool BindKatFullAttention(const core::GgufReader& reader,
                         prefix + "attn_k_norm.weight", error_msg);
 }
 
+// INKLING2: the tensor set, its exact shapes and its fail-closed checks live
+// in the inkling2 package's binder (the bind test pins them against the real
+// file). This adapter copies its refs onto the chassis struct the GPU
+// executor carries, so no tensor list is maintained twice.
+std::optional<QwenModelWeights> BindInkling2Weights(
+    const core::GgufReader& reader, const core::ModelConfig& config,
+    std::string* error_msg) {
+  auto bound = Inkling2ModelWeights::LoadFromGguf(reader, error_msg);
+  if (!bound.has_value()) {
+    return std::nullopt;
+  }
+  QwenModelWeights weights;
+  weights.config = config;
+  weights.token_embd = bound->token_embd;
+  weights.token_embd_norm = bound->token_embd_norm;
+  weights.output_norm = bound->output_norm;
+  weights.output = bound->output;
+  weights.output_res_query = bound->output_res_query;
+  weights.layers.resize(config.num_layers);
+  for (std::uint32_t i = 0; i < config.num_layers; ++i) {
+    const auto& src = bound->layers[i];
+    auto& layer = weights.layers[i];
+    layer.is_full_attention = !src.is_swa;
+    layer.attn_norm = src.attn_norm;
+    layer.ffn_norm = src.ffn_norm;
+    layer.attn_q = src.attn_q;
+    layer.attn_k = src.attn_k;
+    layer.attn_v = src.attn_v;
+    layer.attn_output = src.attn_output;
+    layer.attn_gate = src.attn_gate;
+    layer.is_moe = true;
+    layer.ffn_gate_inp = src.ffn_gate_inp;
+    layer.exp_probs_b = src.exp_probs_b;
+    layer.ffn_down_exps = src.ffn_down_exps;
+    layer.ffn_gate_up_exps = src.ffn_gate_up_exps;
+    layer.attn_rel = src.attn_rel;
+    layer.attn_rel_bias = src.attn_rel_bias;
+    layer.attn_rel_clip = src.attn_rel_clip;
+    layer.attn_q_clip = src.attn_q_clip;
+    layer.attn_sink_proj = src.attn_sink_proj;
+    layer.attn_res_query = src.attn_res_query;
+    layer.ffn_res_query = src.ffn_res_query;
+    layer.attn_k_conv = src.attn_k_conv;
+    layer.attn_v_conv = src.attn_v_conv;
+    layer.attn_k_conv_proj = src.attn_k_conv_proj;
+    layer.attn_v_conv_proj = src.attn_v_conv_proj;
+    layer.attn_post_conv = src.attn_post_conv;
+    layer.ffn_post_conv = src.ffn_post_conv;
+    layer.attn_q_inp_norm = src.attn_q_inp_norm;
+    layer.attn_k_inp_norm = src.attn_k_inp_norm;
+    layer.attn_v_inp_norm = src.attn_v_inp_norm;
+    if (i >= config.loop_start && i < config.loop_end) {
+      const auto& loop = bound->loop_layers[i - config.loop_start];
+      layer.loop_msg_query = loop.msg_query;
+      layer.loop_ctrl_down = loop.ctrl_down;
+      layer.loop_ctrl_gain = loop.ctrl_gain;
+      layer.loop_ctrl_forget = loop.ctrl_forget;
+    }
+  }
+  return weights;
+}
+
 }  // namespace
 
 std::optional<QwenLayerWeights> LoadMoeMtpBlock(const core::GgufReader& reader,
@@ -1125,6 +1188,9 @@ std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
   }
   if (config_opt->flint) {
     return BindFlintWeights(reader, *config_opt, error_msg);
+  }
+  if (config_opt->inkling2) {
+    return BindInkling2Weights(reader, *config_opt, error_msg);
   }
   if (config_opt->llama) {
     return BindLlamaWeights(reader, *config_opt, error_msg);

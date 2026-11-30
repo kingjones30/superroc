@@ -111,6 +111,12 @@ int main() {
   // refusal stays empty and the serve loader refuses other backends.
   Check(llama != nullptr && llama->speculative_refusal.empty(),
         "llama speculative text");
+  // inkling2_loop has DSpark drafting; like llama, the
+  // blanket refusal stays empty and the serve loader refuses other backends
+  // with the old refusal text.
+  const auto* inkling = FindModelFamily("inkling2_loop");
+  Check(inkling != nullptr && inkling->speculative_refusal.empty(),
+        "inkling speculative text");
 
   // Compile-time use (package constants are initialised from the table).
   static_assert(

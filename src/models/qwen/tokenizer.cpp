@@ -186,6 +186,10 @@ bool IsUnicodeLetterOrMark(UChar32 value) noexcept {
   return (U_GET_GC_MASK(value) & (U_GC_L_MASK | U_GC_M_MASK)) != 0;
 }
 
+bool IsUnicodeMark(UChar32 value) noexcept {
+  return (U_GET_GC_MASK(value) & U_GC_M_MASK) != 0;
+}
+
 bool IsUnicodeNumber(UChar32 value) noexcept {
   const auto category = static_cast<UCharCategory>(u_charType(value));
   return category == U_DECIMAL_DIGIT_NUMBER || category == U_LETTER_NUMBER ||
@@ -704,6 +708,215 @@ std::vector<std::string> FlintPieces(std::string_view text) {
   return out;
 }
 
+// Raon-1 mini pre-tokenizer (tokenizer.ggml.pre = "raon"), the regex
+//   ?[CJK]+
+// | ?(?:(?:(?![CJK])\p{L})\p{M}*)+(?: (?:(?:(?![CJK])\p{L})\p{M}*)+)*
+// | \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
+// | ?[^\s\p{L}\p{N}]+[\r\n/]*
+// | \s*[\r\n]+ | \s+(?!\S) | \s+
+// with CJK = U+4E00..U+9FA5, U+3040..U+309F, U+30A0..U+30FF, as a code-point
+// walk: a CJK run is its own piece, a letter run keeps its marks and may span
+// single spaces, digits are grouped by three from the right, punctuation takes
+// the trailing newlines and slashes. The reference engine splits the same way
+// (unicode_regex_split_custom_raon) because it has no regex engine for the
+// pattern either; the alternatives are tried in this order at every position.
+// The HF tokenizer applies an NFC normalizer before the split, and so does the
+// reference engine for this pre type.
+std::vector<std::string> RaonPieces(std::string_view text) {
+  std::string normalized;
+  if (std::ranges::any_of(text,
+                          [](unsigned char byte) { return byte >= 0x80; })) {
+    UErrorCode status = U_ZERO_ERROR;
+    const auto* nfc = icu::Normalizer2::getNFCInstance(status);
+    if (U_FAILURE(status)) {
+      throw std::runtime_error("could not initialize NFC normalization");
+    }
+    icu::StringByteSink<std::string> sink(&normalized);
+    nfc->normalizeUTF8(0, icu::StringPiece(text), sink, nullptr, status);
+    if (U_FAILURE(status)) {
+      throw std::runtime_error("NFC normalization failed");
+    }
+    text = normalized;
+  }
+
+  // One entry per code point with its byte offset in `text`. A malformed
+  // sequence reads as U+FFFD one byte at a time, like the reference engine's
+  // unicode_cpts_from_utf8, so nothing is dropped.
+  struct CodePoint {
+    UChar32 value;
+    std::size_t offset;
+  };
+  std::vector<CodePoint> cps;
+  cps.reserve(text.size());
+  for (std::size_t offset = 0; offset < text.size();) {
+    const auto first = static_cast<std::uint8_t>(text[offset]);
+    const Utf8CodePoint cp = DecodeUtf8(text, offset);
+    // DecodeUtf8 hands back a malformed sequence as its lead byte alone; the
+    // reference engine reads U+FFFD there and steps one byte.
+    bool valid = cp.length > 1 || first < 0x80;
+    if (cp.length > 1) {
+      // Overlong, surrogate and out-of-range encodings are rejected too.
+      valid = cp.value <= 0x10FFFF &&
+              !(cp.value >= 0xD800 && cp.value <= 0xDFFF) &&
+              (cp.length == 2   ? cp.value >= 0x80
+               : cp.length == 3 ? cp.value >= 0x800
+                                : cp.value >= 0x10000);
+    }
+    if (!valid) {
+      cps.push_back({0xFFFD, offset});
+      offset += 1;
+      continue;
+    }
+    cps.push_back({cp.value, offset});
+    offset += cp.length;
+  }
+  const std::size_t n = cps.size();
+  constexpr UChar32 kOutOfRange = -1;
+
+  auto at = [&](std::size_t i) -> UChar32 {
+    return i < n ? cps[i].value : kOutOfRange;
+  };
+  // [一-龥぀-ゟ゠-ヿ]
+  auto is_cjk = [&](std::size_t i) {
+    const UChar32 v = at(i);
+    return (v >= 0x4E00 && v <= 0x9FA5) || (v >= 0x3040 && v <= 0x30FF);
+  };
+  // (?![CJK])\p{L}
+  auto is_letter = [&](std::size_t i) {
+    return i < n && IsUnicodeLetter(cps[i].value) && !is_cjk(i);
+  };
+  auto is_mark = [&](std::size_t i) {
+    return i < n && IsUnicodeMark(cps[i].value);
+  };
+  auto is_number = [&](std::size_t i) {
+    return i < n && IsUnicodeNumber(cps[i].value);
+  };
+  auto is_whitespace = [&](std::size_t i) {
+    return i < n && IsUnicodeWhitespace(cps[i].value);
+  };
+  // [^\s\p{L}\p{N}]; CJK letters count as letters here.
+  auto is_punct = [&](std::size_t i) {
+    return i < n && !is_whitespace(i) && !IsUnicodeLetter(cps[i].value) &&
+           !is_number(i);
+  };
+
+  std::vector<std::string> pieces;
+  std::size_t prev_end = 0;
+  // Emits code points [prev_end, end) as one piece.
+  auto add_token = [&](std::size_t end) {
+    if (end > prev_end) {
+      const std::size_t begin_byte = cps[prev_end].offset;
+      const std::size_t end_byte = end < n ? cps[end].offset : text.size();
+      pieces.emplace_back(text.substr(begin_byte, end_byte - begin_byte));
+    }
+    prev_end = end;
+  };
+
+  for (std::size_t pos = 0; pos < n;) {
+    const UChar32 c = at(pos);
+    // The CJK, letter and punctuation alternatives take one leading space.
+    std::size_t pos2 = pos + (c == ' ' ? 1 : 0);
+
+    // ' ?[CJK]+'
+    if (is_cjk(pos2)) {
+      do {
+        pos2++;
+      } while (is_cjk(pos2));
+      add_token(pos2);
+      pos = pos2;
+      continue;
+    }
+
+    // ' ?(?:(?:(?![CJK])\p{L})\p{M}*)+(?: (?:(?:(?![CJK])\p{L})\p{M}*)+)*'
+    if (is_letter(pos2)) {
+      while (true) {
+        pos2++;
+        while (is_mark(pos2)) {
+          pos2++;
+        }
+        if (is_letter(pos2)) {
+          continue;
+        }
+        // A single space joins two letter runs.
+        if (at(pos2) == ' ' && is_letter(pos2 + 1)) {
+          pos2++;
+          continue;
+        }
+        break;
+      }
+      add_token(pos2);
+      pos = pos2;
+      continue;
+    }
+
+    // '\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))': groups of three from the right.
+    if (is_number(pos)) {
+      std::size_t count = 0;
+      while (is_number(pos + count)) {
+        ++count;
+      }
+      std::size_t current = pos;
+      const std::size_t remainder = count % 3;
+      if (remainder > 0) {
+        add_token(current + remainder);
+        current += remainder;
+      }
+      while (current < pos + count) {
+        add_token(current + 3);
+        current += 3;
+      }
+      pos += count;
+      continue;
+    }
+
+    // ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
+    if (is_punct(pos2)) {
+      do {
+        pos2++;
+      } while (is_punct(pos2));
+      UChar32 c2 = at(pos2);
+      while (c2 == '\r' || c2 == '\n' || c2 == '/') {
+        c2 = at(++pos2);
+      }
+      add_token(pos2);
+      pos = pos2;
+      continue;
+    }
+
+    // '\s*[\r\n]+': whitespace up to and including the last newline of the run.
+    std::size_t num_ws = 0;
+    std::size_t last_newline_end = 0;
+    while (is_whitespace(pos + num_ws)) {
+      const UChar32 c2 = at(pos + num_ws);
+      if (c2 == '\r' || c2 == '\n') {
+        last_newline_end = pos + num_ws + 1;
+      }
+      num_ws++;
+    }
+    if (last_newline_end > 0) {
+      pos = last_newline_end;
+      add_token(pos);
+      continue;
+    }
+    // '\s+(?!\S)': all but the last space before a non-space.
+    if (num_ws > 1 && at(pos + num_ws) != kOutOfRange) {
+      pos += num_ws - 1;
+      add_token(pos);
+      continue;
+    }
+    // '\s+'
+    if (num_ws > 0) {
+      pos += num_ws;
+      add_token(pos);
+      continue;
+    }
+
+    // No alternative matched: one code point on its own.
+    add_token(++pos);
+  }
+  return pieces;
+}
+
 }  // namespace
 
 std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
@@ -791,7 +1004,17 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
       }
       tokenizer->flint_stop_ids_[i] = *id;
     }
-  } else if (const auto pre =  // audit J3
+  } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
+             std::optional<std::string_view>{"inkling2"}) {
+    // INK: the GPT-4o split under another name. add_bos_token_ stays whatever
+    // tokenizer.ggml.add_bos_token says (false for Inkling 2), so the turn
+    // framing arrives only through the chat render.
+    tokenizer->pre_tokenizer_ = PreTokenizer::kInkling2;
+  } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
+             std::optional<std::string_view>{"raon"}) {
+    // Raon-1 mini: no BOS, ChatML framing arrives through the chat render.
+    tokenizer->pre_tokenizer_ = PreTokenizer::kRaon;
+  } else if (const auto pre =  // audit
              reader.GetMetadataString("tokenizer.ggml.pre")) {
     std::fprintf(stderr,
                  "superroc tokenizer: unknown tokenizer.ggml.pre '%.*s'; using "
@@ -1059,8 +1282,12 @@ std::vector<std::string> QwenTokenizer::PreTokenizePieces(
   if (pre_tokenizer_ == PreTokenizer::kFlint) {
     return FlintPieces(text);
   }
+  if (pre_tokenizer_ == PreTokenizer::kRaon) {
+    return RaonPieces(text);
+  }
   if (pre_tokenizer_ != PreTokenizer::kLlama4 &&
-      pre_tokenizer_ != PreTokenizer::kLlama3) {
+      pre_tokenizer_ != PreTokenizer::kLlama3 &&
+      pre_tokenizer_ != PreTokenizer::kInkling2) {
     if (!text.empty()) {
       pieces.emplace_back(text);
     }
@@ -1118,8 +1345,19 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
     }
     return tokens;
   }
+  // Raon-1 mini: NFC inside RaonPieces, then one BPE per piece.
+  if (pre_tokenizer_ == PreTokenizer::kRaon) {
+    std::vector<TokenId> tokens;
+    for (const std::string& piece : RaonPieces(text)) {
+      const auto piece_tokens = BpeMergeChunk(piece);
+      tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
+    }
+    return tokens;
+  }
   // GLIMMER: GPT-4o pieces, no NFC. Qwen35 still normalizes below.
-  if (pre_tokenizer_ == PreTokenizer::kLlama4) {
+  // INK: inkling2 is the same GPT-4o split under another pre name.
+  if (pre_tokenizer_ == PreTokenizer::kLlama4 ||
+      pre_tokenizer_ == PreTokenizer::kInkling2) {
     std::vector<TokenId> tokens;
     std::size_t offset = 0;
     while (offset < text.size()) {

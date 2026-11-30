@@ -53,6 +53,52 @@ void Require(const FlintLaunchStatus& status) {
 
 }  // namespace
 
+void PrepareFlintRouterF16(QwenGpuArena& arena,
+                           const models::QwenModelWeights& weights) {
+  const auto& config = weights.config;
+  if (!config.flint || !FlintRouterF16Enabled() ||
+      arena.d_flint_router_f16 != nullptr) {
+    return;
+  }
+  const std::size_t hidden = config.hidden_size;
+  const std::size_t n_expert = config.expert_count;
+  if (hidden == 0 || hidden % 8U != 0 || n_expert == 0 ||
+      config.num_layers == 0 ||
+      weights.layers.size() < config.num_layers) {
+    return;
+  }
+  bool any_moe = false;
+  for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+    const auto& layer = weights.layers[l];
+    if (!layer.is_moe) {
+      continue;
+    }
+    any_moe = true;
+    if (layer.ffn_gate_inp.data == nullptr ||
+        layer.ffn_gate_inp.type != core::GgmlType::kF32) {
+      return;
+    }
+  }
+  if (!any_moe) {
+    return;
+  }
+  const std::size_t layer_elems = n_expert * hidden;
+  HIP_CHECK(hipMalloc(&arena.d_flint_router_f16,
+                      static_cast<std::size_t>(config.num_layers) *
+                          layer_elems * 2U));
+  for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+    const auto& layer = weights.layers[l];
+    if (!layer.is_moe) {
+      continue;
+    }
+    Require(LaunchF32ToF16Copy(
+        static_cast<const float*>(layer.ffn_gate_inp.data),
+        static_cast<char*>(arena.d_flint_router_f16) +
+            static_cast<std::size_t>(l) * layer_elems * 2U,
+        layer_elems, arena.stream));
+  }
+}
+
 void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                             const models::QwenModelWeights& weights,
                             tokenization::TokenId token_id, std::uint32_t pos,
@@ -92,12 +138,13 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
     throw std::runtime_error("flint decode scratch is short");
   }
 
-  const std::uint32_t params[2] = {token_id, pos};
-  if (hipMemcpyAsync(scratch.decode.prompt_tokens.data(), params,
-                     sizeof(params), hipMemcpyHostToDevice,
-                     arena.stream) != hipSuccess) {
-    throw std::runtime_error("flint token copy failed");
-  }
+  // The caller has already staged {token_id, pos} in
+  // scratch.decode.prompt_tokens on this stream (ForwardToken copies before
+  // dispatch; ForwardFlintPromptChunk copies per token). Keeping the copy
+  // out of the step makes the step HIP-graph-capturable: every position
+  // read below comes from that device buffer. `token_id`/`pos` remain for
+  // the host audits above.
+  (void)token_id;
 
   LaunchEmbeddingLookup(weights.token_embd.data, weights.token_embd.type,
                         scratch.decode.prompt_tokens.data(),
@@ -120,6 +167,18 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                   static_cast<const float*>(weights.layers[0].attn_norm.data),
                   scratch.decode.normed.data(), hidden, eps, arena.stream);
   }
+  // SUPERROC_FLINT_FUSE_QUANT: reserve the expert FFN input Q8_1 slot once per
+  // step. The post-attention residual-add + RMSNorm then also writes Q8_1 of
+  // its output there, and the routed expert reuses it (no separate act-quant
+  // launch). The map is a pure lookup after the load-time warmup; a failed
+  // reserve drops the whole fusion for this step (the unfused path is intact).
+  int8_t* ffn_x_qs = nullptr;
+  float* ffn_x_ds = nullptr;
+  const bool fuse_quant =
+      FlintFuseQuantEnabled() &&
+      superroc_fp4_ffn_x_map(static_cast<int>(hidden), arena.stream, &ffn_x_qs,
+                             &ffn_x_ds) == SUPERROC_FP4_OK &&
+      ffn_x_qs != nullptr && ffn_x_ds != nullptr;
   for (std::uint32_t l = 0; l < config.num_layers; ++l) {
     const auto& layer = weights.layers[l];
     const bool shared_qkv =
@@ -155,32 +214,95 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                  scratch.decode.normed.data(), scratch.attention.v.data(),
                  kv, hidden, arena.stream);
     }
-    LaunchPerHeadRMSNorm(scratch.attention.q.data(),
-                         static_cast<const float*>(layer.attn_q_norm.data),
-                         scratch.attention.q.data(), heads, head_dim, eps,
-                         arena.stream);
-    LaunchPerHeadRMSNorm(scratch.attention.k.data(),
-                         static_cast<const float*>(layer.attn_k_norm.data),
-                         scratch.attention.k.data(), kv_heads, head_dim, eps,
-                         arena.stream);
     const std::uint32_t* d_pos = scratch.decode.prompt_tokens.data() + 1;
-    if (config.LayerUsesRope(l)) {
-      LaunchRoPE(scratch.attention.q.data(), scratch.attention.k.data(), heads,
-                 kv_heads, head_dim, rotary_dim, d_pos, rope_theta,
-                 arena.stream, nullptr);
+    const bool kv16 = FlintKv16DecodeEnabled() &&
+                      arena.d_glimmer_kv_f16 != nullptr;
+    // K2 int8 takes precedence over KV16 for the reader; writes keep the F16
+    // plane fresh too so prefill WMMA (which reads it) stays valid.
+    const bool kv8 = FlintKv8DecodeEnabled() &&
+                     arena.d_flint_kv8_values != nullptr &&
+                     arena.d_flint_kv8_scales != nullptr;
+    const bool use_rope = config.LayerUsesRope(l);
+    if (FlintFuseQkRopeEnabled()) {
+      // One launch replaces q norm + k norm + rope + fp32 KV write + F16 KV
+      // write. Same per-head reduction, rope math and writes; kv_f16 is null
+      // exactly when the unfused path would skip the F16 write.
+      void* kv_f16 = (kv16 || kv8) ? arena.d_glimmer_kv_f16 : nullptr;
+      Require(LaunchFlintFusedQkRope(
+          scratch.attention.q.data(), scratch.attention.k.data(),
+          scratch.attention.v.data(),
+          static_cast<const float*>(layer.attn_q_norm.data),
+          static_cast<const float*>(layer.attn_k_norm.data), arena.d_kv_cache,
+          v_cache, kv_f16, l, d_pos, use_rope ? 1U : 0U, max_ctx, heads,
+          kv_heads, head_dim, rotary_dim, rope_theta, eps, plane,
+          arena.stream));
+    } else {
+      LaunchPerHeadRMSNorm(scratch.attention.q.data(),
+                           static_cast<const float*>(layer.attn_q_norm.data),
+                           scratch.attention.q.data(), heads, head_dim, eps,
+                           arena.stream);
+      LaunchPerHeadRMSNorm(scratch.attention.k.data(),
+                           static_cast<const float*>(layer.attn_k_norm.data),
+                           scratch.attention.k.data(), kv_heads, head_dim, eps,
+                           arena.stream);
+      if (use_rope) {
+        LaunchRoPE(scratch.attention.q.data(), scratch.attention.k.data(),
+                   heads, kv_heads, head_dim, rotary_dim, d_pos, rope_theta,
+                   arena.stream, nullptr);
+      }
+      Require(LaunchFlintWriteKvDevPos(
+          scratch.attention.k.data(), scratch.attention.v.data(),
+          arena.d_kv_cache, v_cache, l, d_pos, max_ctx, kv_heads, head_dim,
+          arena.stream));
+      if (kv16 || kv8) {
+        Require(LaunchFlintWriteKvF16DevPos(
+            scratch.attention.k.data(), scratch.attention.v.data(),
+            arena.d_glimmer_kv_f16, l, d_pos, max_ctx, kv_heads, head_dim,
+            plane, arena.stream));
+      }
     }
-    Require(LaunchGlimmerWriteKv(
-        scratch.attention.k.data(), scratch.attention.v.data(),
-        arena.d_kv_cache, v_cache, l, pos, max_ctx, kv_heads, head_dim, kv,
-        plane, arena.stream));
+    if (kv8) {
+      Require(LaunchFlintWriteKvI8DevPos(
+          scratch.attention.k.data(), scratch.attention.v.data(),
+          arena.d_flint_kv8_values, arena.d_flint_kv8_scales, l, d_pos,
+          max_ctx, kv_heads, head_dim, plane, plane / head_dim,
+          arena.stream));
+    }
     if (FlintSplitKEnabled()) {
-      const std::uint32_t n_splits =
-          config.LayerSwaWindow(l) == 0U ? 32U : 16U;
-      Require(LaunchFlintDecodeAttention(
-          scratch.attention.q.data(), arena.d_kv_cache, v_cache,
-          scratch.ssm.out.data(), l, d_pos, config.LayerSwaWindow(l), max_ctx,
-          heads, kv_heads, head_dim, n_splits, arena.d_lfm2_attn_partial,
-          static_cast<const float*>(layer.attn_sinks.data), arena.stream));
+      // Split counts settable (unset = 32 / 16). AUTO picks the
+      // full-layer count from the host pos (window keeps 16); the partial
+      // buffer (arena.cpp, 128) already covers the 128 max.
+      const std::uint32_t n_splits = config.LayerSwaWindow(l) == 0U
+                                         ? FlintSplitsFullForPos(pos)
+                                         : FlintSplitsSwaForPos(pos);
+      if (kv8) {
+        const void* k_i8 = arena.d_flint_kv8_values;
+        const void* v_i8 =
+            static_cast<const std::int8_t*>(k_i8) + plane;
+        const float* k_sc = arena.d_flint_kv8_scales;
+        const float* v_sc = k_sc + plane / head_dim;
+        Require(LaunchFlintDecodeAttentionI8(
+            scratch.attention.q.data(), k_i8, k_sc, v_i8, v_sc,
+            scratch.ssm.out.data(), l, d_pos, config.LayerSwaWindow(l), max_ctx,
+            heads, kv_heads, head_dim, n_splits, arena.d_lfm2_attn_partial,
+            static_cast<const float*>(layer.attn_sinks.data), arena.stream));
+      } else if (kv16) {
+        const void* k_f16 = arena.d_glimmer_kv_f16;
+        const void* v_f16 =
+            static_cast<const std::uint16_t*>(k_f16) + plane;
+        Require(LaunchFlintDecodeAttentionF16(
+            scratch.attention.q.data(), k_f16, v_f16,
+            scratch.ssm.out.data(), l, d_pos, config.LayerSwaWindow(l), max_ctx,
+            heads, kv_heads, head_dim, n_splits, arena.d_lfm2_attn_partial,
+            static_cast<const float*>(layer.attn_sinks.data), arena.stream));
+      } else {
+        Require(LaunchFlintDecodeAttention(
+            scratch.attention.q.data(), arena.d_kv_cache, v_cache,
+            scratch.ssm.out.data(), l, d_pos, config.LayerSwaWindow(l),
+            max_ctx, heads, kv_heads, head_dim, n_splits,
+            arena.d_lfm2_attn_partial,
+            static_cast<const float*>(layer.attn_sinks.data), arena.stream));
+      }
     } else {
       Require(LaunchGlimmerWindowAttention(
           scratch.attention.q.data(), nullptr, arena.d_kv_cache, v_cache,
@@ -191,11 +313,32 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
     LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
                scratch.ssm.out.data(), scratch.attention.output.data(), hidden,
                attn, arena.stream);
-    Require(LaunchLfm2AddRMSNorm(
-        scratch.decode.hidden.data(), scratch.attention.output.data(),
-        static_cast<const float*>(layer.ffn_norm.data),
-        scratch.decode.normed.data(), static_cast<std::uint32_t>(hidden), eps,
-        arena.stream));
+    if (layer.is_moe && fuse_quant) {
+      // Same add + RMSNorm, plus the exact Q8_1 of its output into FFN_X that
+      // the routed expert would otherwise quantise itself.
+      Require(LaunchLfm2AddRMSNormQ8(
+          scratch.decode.hidden.data(), scratch.attention.output.data(),
+          static_cast<const float*>(layer.ffn_norm.data),
+          scratch.decode.normed.data(), ffn_x_qs, ffn_x_ds,
+          static_cast<std::uint32_t>(hidden), eps, arena.stream));
+    } else {
+      Require(LaunchLfm2AddRMSNorm(
+          scratch.decode.hidden.data(), scratch.attention.output.data(),
+          static_cast<const float*>(layer.ffn_norm.data),
+          scratch.decode.normed.data(), static_cast<std::uint32_t>(hidden), eps,
+          arena.stream));
+    }
+    const float* next_norm =
+        l + 1U < config.num_layers
+            ? static_cast<const float*>(weights.layers[l + 1U].attn_norm.data)
+            : (compute_logits
+                   ? static_cast<const float*>(weights.output_norm.data)
+                   : nullptr);
+    // SUPERROC_FLINT_FUSE_RESADD: the shared-down + routed residual add and the
+    // following residual add + RMSNorm become one launch that adds the two
+    // operand pairs in the same order (hidden + (routed + shared)), then norms.
+    const bool fused_resadd =
+        layer.is_moe && next_norm != nullptr && FlintFuseResAddEnabled();
     if (!layer.is_moe) {
       LaunchFusedSwiGLUGEMV(layer.ffn_gate.data, layer.ffn_gate.type,
                             layer.ffn_up.data, layer.ffn_up.type,
@@ -214,33 +357,69 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
       LaunchGEMV(layer.ffn_down_shexp.data, layer.ffn_down_shexp.type,
                  scratch.ffn.activation.data(), scratch.attention.output.data(),
                  hidden, shexp_ff, arena.stream);
-      Require(LaunchLfm2MoeRoute(
-          scratch.decode.normed.data(),
-          static_cast<const float*>(layer.ffn_gate_inp.data),
-          static_cast<const float*>(layer.exp_probs_b.data),
-          static_cast<std::uint32_t>(hidden), n_expert, n_used,
-          arena.d_moe_logits, arena.d_moe_ids, arena.d_moe_weights,
-          arena.stream));
-      if (superroc_fp4_expert_ffn_dev(
-              static_cast<int>(layer.ffn_gate_exps.type),
-              layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
-              layer.ffn_down_exps.data, scratch.decode.normed.data(),
-              arena.d_moe_ids, arena.d_moe_weights, static_cast<int>(n_used),
-              static_cast<int>(n_expert), static_cast<int>(hidden),
-              static_cast<int>(expert_ff), 0.0F, scratch.ffn.out.data(),
-              arena.stream) != SUPERROC_FP4_OK) {
+      if (arena.d_flint_router_f16 != nullptr) {
+        const void* gate_f16 =
+            static_cast<const char*>(arena.d_flint_router_f16) +
+            static_cast<std::size_t>(l) * n_expert * hidden * 2U;
+        if (FlintFuseRouterEnabled()) {
+          // One launch: F16 dot blocks + in-kernel last-block top-k.
+          Require(LaunchFlintFusedRouterF16(
+              scratch.decode.normed.data(), gate_f16,
+              static_cast<const float*>(layer.exp_probs_b.data),
+              static_cast<std::uint32_t>(hidden), n_expert, n_used,
+              arena.d_moe_logits, arena.d_moe_ids, arena.d_moe_weights,
+              arena.stream));
+        } else {
+          Require(LaunchLfm2MoeRouteF16(
+              scratch.decode.normed.data(), gate_f16,
+              static_cast<const float*>(layer.exp_probs_b.data),
+              static_cast<std::uint32_t>(hidden), n_expert, n_used,
+              arena.d_moe_logits, arena.d_moe_ids, arena.d_moe_weights,
+              arena.stream));
+        }
+      } else {
+        Require(LaunchLfm2MoeRoute(
+            scratch.decode.normed.data(),
+            static_cast<const float*>(layer.ffn_gate_inp.data),
+            static_cast<const float*>(layer.exp_probs_b.data),
+            static_cast<std::uint32_t>(hidden), n_expert, n_used,
+            arena.d_moe_logits, arena.d_moe_ids, arena.d_moe_weights,
+            arena.stream));
+      }
+      const int expert_rc =
+          fuse_quant
+              ? superroc_fp4_expert_ffn_dev_xq(
+                    static_cast<int>(layer.ffn_gate_exps.type),
+                    layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                    layer.ffn_down_exps.data, scratch.decode.normed.data(),
+                    arena.d_moe_ids, arena.d_moe_weights,
+                    static_cast<int>(n_used), static_cast<int>(n_expert),
+                    static_cast<int>(hidden), static_cast<int>(expert_ff),
+                    0.0F, scratch.ffn.out.data(), arena.stream)
+              : superroc_fp4_expert_ffn_dev(
+                    static_cast<int>(layer.ffn_gate_exps.type),
+                    layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                    layer.ffn_down_exps.data, scratch.decode.normed.data(),
+                    arena.d_moe_ids, arena.d_moe_weights,
+                    static_cast<int>(n_used), static_cast<int>(n_expert),
+                    static_cast<int>(hidden), static_cast<int>(expert_ff),
+                    0.0F, scratch.ffn.out.data(), arena.stream);
+      if (expert_rc != SUPERROC_FP4_OK) {
         throw std::runtime_error("flint decode experts failed");
       }
-      LaunchResidualAdd(scratch.ffn.out.data(), scratch.attention.output.data(),
-                        scratch.ffn.out.data(), hidden, arena.stream);
+      if (!fused_resadd) {
+        LaunchResidualAdd(scratch.ffn.out.data(),
+                          scratch.attention.output.data(),
+                          scratch.ffn.out.data(), hidden, arena.stream);
+      }
     }
-    const float* next_norm =
-        l + 1U < config.num_layers
-            ? static_cast<const float*>(weights.layers[l + 1U].attn_norm.data)
-            : (compute_logits
-                   ? static_cast<const float*>(weights.output_norm.data)
-                   : nullptr);
-    if (next_norm != nullptr) {
+    if (fused_resadd) {
+      Require(LaunchLfm2Add2RMSNorm(
+          scratch.decode.hidden.data(), scratch.ffn.out.data(),
+          scratch.attention.output.data(), next_norm,
+          scratch.decode.normed.data(), static_cast<std::uint32_t>(hidden), eps,
+          arena.stream));
+    } else if (next_norm != nullptr) {
       Require(LaunchLfm2AddRMSNorm(
           scratch.decode.hidden.data(), scratch.ffn.out.data(), next_norm,
           scratch.decode.normed.data(), static_cast<std::uint32_t>(hidden),
@@ -297,6 +476,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptChunk(
   last_hidden_offset_ = 0;
   for (std::size_t i = 0; i < batch; ++i) {
     const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(i);
+    // The decode step reads {token, pos} from device scratch (graph-safe);
+    // stage them here, as ForwardToken does before dispatch.
+    auto step_scratch = arena_.GetScratchView();
+    const std::uint32_t params[2] = {prompt_tokens[i], pos};
+    HIP_CHECK(hipMemcpyAsync(step_scratch.decode.prompt_tokens.data(), params,
+                             sizeof(params), hipMemcpyHostToDevice,
+                             arena_.stream));
     ExecuteFlintDecodeStep(arena_, weights_, prompt_tokens[i], pos,
                            compute_logits && i + 1 == batch, &vision_input_);
     if (capture_prompt_hidden_) {

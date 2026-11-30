@@ -229,7 +229,7 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
   const std::size_t attention = cfg.AttentionSize();
   const std::size_t kv =
       static_cast<std::size_t>(cfg.num_key_value_heads) * cfg.head_dim;
-  const std::size_t enc_in_dim = df_cfg.target_layer_ids.size() * hidden;
+  const std::size_t enc_in_dim = df_cfg.EncoderInputWidth(hidden);
 
   // Feature Fusion Encoder
   weights.fc_norm =
@@ -323,10 +323,12 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
 
 QwenDFlashGpuModel::QwenDFlashGpuModel(
     std::shared_ptr<const core::GgufReader> dflash_reader,
+    std::shared_ptr<const core::GgufReader> target_reader,
     std::shared_ptr<const QwenGpuModel> target_model,
     speculative::QwenDFlashWeights weights, std::vector<void*> allocations,
     std::size_t packed_weight_bytes)
     : dflash_reader_(std::move(dflash_reader)),
+      target_reader_(std::move(target_reader)),
       target_model_(std::move(target_model)),
       weights_(std::move(weights)),
       allocations_(std::move(allocations)),
@@ -400,8 +402,89 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
     }
 
     return std::shared_ptr<const QwenDFlashGpuModel>(new QwenDFlashGpuModel(
-        std::move(dflash_reader), std::move(target_model), std::move(weights),
-        std::move(allocations), packed_bytes));
+        std::move(dflash_reader), nullptr, std::move(target_model),
+        std::move(weights), std::move(allocations), packed_bytes));
+  } catch (const std::exception& ex) {
+    for (void* ptr : allocations) {
+      if (ptr != nullptr)
+        (void)hipFree(ptr);
+    }
+    if (error_msg != nullptr) {
+      *error_msg = ex.what();
+    }
+    return nullptr;
+  }
+}
+
+std::shared_ptr<const QwenDFlashGpuModel>
+QwenDFlashGpuModel::CreateWithSharedTarget(
+    std::shared_ptr<const core::GgufReader> dflash_reader,
+    std::shared_ptr<const core::GgufReader> target_reader,
+    std::string* error_msg) {
+  if (dflash_reader == nullptr || target_reader == nullptr) {
+    if (error_msg != nullptr) {
+      *error_msg = "DFlash reader and target GGUF are required";
+    }
+    return nullptr;
+  }
+
+  auto raw_weights =
+      speculative::QwenDFlashWeights::LoadFromGguf(*dflash_reader, error_msg);
+  if (!raw_weights.has_value()) {
+    return nullptr;
+  }
+  if (raw_weights->dflash_config.target_layer_ids.empty()) {
+    if (error_msg != nullptr) {
+      *error_msg = "DFlash-2 draft declares no target layer taps";
+    }
+    return nullptr;
+  }
+  // Tied token embedding and LM head come from the target file. Only these
+  // two ranges are prefaulted; the target is otherwise far larger than the
+  // drafter and stays on disk.
+  if (!raw_weights->BindSharedTargetTensors(*target_reader, error_msg)) {
+    return nullptr;
+  }
+
+  std::vector<void*> allocations;
+  std::size_t packed_bytes = 0;
+  try {
+    speculative::QwenDFlashWeights weights = *raw_weights;
+    for (const auto& region : dflash_reader->GetMappedRegions())
+      core::PrefaultMappedRange(region.data, region.size);
+    const std::size_t hidden = weights.config.hidden_size;
+    const std::size_t vocab = weights.config.vocab_size;
+    const auto target_bytes = [hidden](const models::QwenTensorRef& tensor) {
+      const std::size_t row_bytes =
+          quant::QuantizedRowBytes(tensor.type, hidden);
+      const std::size_t rows = tensor.num_elements / hidden;
+      return row_bytes * rows;
+    };
+    core::PrefaultMappedRange(weights.token_embedding.data,
+                              target_bytes(weights.token_embedding));
+    core::PrefaultMappedRange(weights.output.data,
+                              target_bytes(weights.output));
+
+    PackDFlashWeights(weights, allocations, packed_bytes);
+
+    weights.token_embedding = PackBlockMatrix(
+        weights.token_embedding, vocab, hidden, allocations, packed_bytes);
+    weights.output = PackBlockMatrix(weights.output, vocab, hidden, allocations,
+                                     packed_bytes);
+    if (weights.token_embedding.empty() || weights.output.empty()) {
+      throw std::runtime_error("DFlash-2 shared target tensors failed to pack");
+    }
+    if (weights.output.type == core::GgmlType::kBF16 &&
+        weights.output.num_elements %
+                quant::QuantizedBlockElements(core::GgmlType::kQ8_0) ==
+            0) {
+      weights.output =
+          QuantizeDraftHead(weights.output, allocations, packed_bytes);
+    }
+
+    return std::shared_ptr<const QwenDFlashGpuModel>(new QwenDFlashGpuModel(
+        std::move(dflash_reader), std::move(target_reader), nullptr,
+        std::move(weights), std::move(allocations), packed_bytes));
   } catch (const std::exception& ex) {
     for (void* ptr : allocations) {
       if (ptr != nullptr)

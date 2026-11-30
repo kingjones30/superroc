@@ -268,6 +268,13 @@ struct MultiRowKeep {
                              std::string* error_msg,
                              MultiRowKeep* keep = nullptr);
 
+/// True when every weight the small-m verify reads has an m-row kernel, i.e.
+/// when `StepMultiDispatch` with LING3_MTP_MULTI=1 will take
+/// StepMultiMultiRow instead of the StepMulti fallback. Exposed for the GPU
+/// bit-identity gate, which has to know its comparison is not vacuous; the
+/// check is the same cached one the guard reads.
+[[nodiscard]] bool MultiRowWeightsSupported();
+
 /// THE dispatch point for a speculative verify.
 ///
 /// With `LING3_MTP_MULTI=0` (the default, and the only mode that compiles until

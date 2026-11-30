@@ -246,6 +246,9 @@ public:
   virtual void SetAdaptiveDraftLimit(std::uint32_t limit) noexcept {
     (void)limit;
   }
+  /// Rows the target can verify in one chunk. Wide-capable targets let copy
+  /// backends widen their drafts; the default keeps today's depth.
+  virtual void SetTargetRowLimit(std::uint32_t rows) noexcept { (void)rows; }
   /// True when the proposal being verified did not come from the adaptive
   /// drafter.
   [[nodiscard]] virtual bool ProposalBypassesAdaptiveLength() const noexcept {

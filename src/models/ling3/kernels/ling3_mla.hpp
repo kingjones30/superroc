@@ -326,6 +326,17 @@ inline int mla_splitk_slice_auto(int n_pos, int target_wg) {
 
 // `wo_qs` / `wo_ds`: see mla_attn -- the reduce kernel
 // quantises `out` into this pair as its epilogue when they are non-null.
+//
+// `q_abs_pre` (default null): the caller has already written the absorbed q
+// into `q_abs` with its own kernel, so the wk_b prep launch is skipped and
+// w.wk_b / w.wk_bT are not read. Values must be the same absorption
+// (`q_abs[h][r] = sum_i wk_b[h][r][i] * q[h][i]`, i ascending).
+//
+// `lat_out` (default null): the reduce publishes the combined, un-normalised
+// latent [n_head][kv] and 1/sum [n_head] instead of de-absorbing through
+// wv_b and writing `out`; w.wv_b / w.wv_bT are then not read and `out` and
+// the wo Q8_1 epilogue are unused (passing wo_qs together with lat_out
+// aborts). `inv_out` must be non-null whenever `lat_out` is.
 void mla_attn_splitk(
     const MlaShape& sh, const MlaScalars& sc, const MlaWeights& w,
     const MlaCache& cache, int n_pos, const MlaInputs& in, const View& out,
@@ -334,7 +345,9 @@ void mla_attn_splitk(
     int head_shared,  // 1 = one workgroup per (8-head group,
                       // slice) so each cache slice is read once per
                       // group instead of once per head
-    hipStream_t stream, std::int8_t* wo_qs = nullptr, float* wo_ds = nullptr);
+    hipStream_t stream, std::int8_t* wo_qs = nullptr, float* wo_ds = nullptr,
+    const float* q_abs_pre = nullptr, float* lat_out = nullptr,
+    float* inv_out = nullptr);
 
 // The whole decode block (RoPE, latent norm, cache append, split-K attention).
 // `pos` is a DEVICE pointer, exactly like mla_block's.
@@ -354,15 +367,35 @@ void mla_block_splitk(const MlaShape& sh, const MlaScalars& sc,
 // are indexed [row][head][slice] and the reduce combines them per row in the
 // same fixed ascending order. in.n_tokens must be m; out is [o_dim, m].
 // head_shared must be 2 (the register-fused variant; other shapes abort).
+// Up to 32 heads run one workgroup per (slice, row); wider models (Raon-1
+// mini's 40) run one workgroup per (slice, row, 32-head group), same
+// arithmetic and partial layout.
 // Partials must hold m * kMlaSplitkMaxSlices slices per head (q_abs must
 // hold m * n_head * kv floats); the launch is clamped to
 // kMlaSplitkMaxSlices slices, so an m-row-sized buffer is never overrun.
+//
+// `wide_heads` (default 0 = the grouped kernel, byte-identical to before):
+// for a model with 33..64 heads, run the m-row partial as ONE workgroup of
+// n_head * 8 threads (320 for 40 heads) that keeps every head's 72 q values
+// and 72 latent accumulators in registers, so each cache slice is read once
+// per (slice, row) for all heads instead of once per 32-head group. The
+// per-head arithmetic, the per-row causal limit and the [row][head][slice]
+// partial layout are the grouped kernel's, so the partials are
+// bit-identical to it (the unit gate compares the part_* buffers).
+//
+// `q_abs_pre` / `lat_out` / `inv_out` are mla_attn_splitk's: with a
+// precomputed q_abs [m][n_head][kv] the per-row wk_b prep launches are
+// skipped, and with lat_out the reduce publishes the combined latent
+// [m][n_head][kv] and 1/sum [m][n_head] instead of de-absorbing through
+// wv_b (`out` and w.wv_b / w.wv_bT are then unused).
 void mla_attn_splitk_m(const MlaShape& sh, const MlaScalars& sc,
                        const MlaWeights& w, const MlaCache& cache, int n_pos,
                        const MlaInputs& in, const View& out, int m,
                        float* q_abs, float* part_m, float* part_l,
                        float* part_acc, int slice_cap, int head_shared,
-                       hipStream_t stream);
+                       hipStream_t stream, int wide_heads = 0,
+                       const float* q_abs_pre = nullptr,
+                       float* lat_out = nullptr, float* inv_out = nullptr);
 
 // Decode convenience: n_tokens == 1, n_pos is the length AFTER this step.
 //

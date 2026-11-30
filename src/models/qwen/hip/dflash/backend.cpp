@@ -286,10 +286,14 @@ std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
   // tail keeps the target tokenizer's special tokens (chat, think, tool
   // call).
   std::vector<std::uint32_t> special_ids;
-  const auto& target = executor->GetModel().GetTargetModel();
   // A llama target has no Qwen tokenizer, and the trim was not measured on its
-  // vocabulary, so it keeps the full draft vocab.
-  if (!target.GetConfig().llama) {
+  // vocabulary, so it keeps the full draft vocab. The same holds for a
+  // shared-target drafter, whose target exists only as a GGUF.
+  const bool qwen_target =
+      executor->GetModel().HasTargetModel() &&
+      !executor->GetModel().GetTargetModel().GetConfig().llama;
+  if (qwen_target) {
+    const auto& target = executor->GetModel().GetTargetModel();
     const auto& special_tokens = target.GetTokenizer().SpecialTokens();
     special_ids.reserve(special_tokens.size());
     for (const auto& entry : special_tokens) {

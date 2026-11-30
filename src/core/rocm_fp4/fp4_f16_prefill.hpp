@@ -8,7 +8,7 @@
 // namespaces) so the HIP fat-binary symdiff shows a pure move; the
 // qwen family (src/models/qwen/hip/prefill_chunk.cpp) calls the same
 // launchers. (The Flash-Next namespace inside src/core is deliberate
-// for symbol stability; the B2 op-registry rename is a follow-up.)
+// for symbol stability; the op-registry rename is a follow-up.)
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -290,6 +290,13 @@ bool Fp4HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
 bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
                      std::size_t batch, std::size_t m, std::size_t k, bool fast,
                      hipStream_t stream);
+
+/// microbench hook: run one Fp4DenseF16 tile directly (0 = <256,128,2,8,1>,
+/// 1 = <256,128,1,4,2>, 2 = <64,128,2,2,4>, 3 = <128,64,4,4,2>). Returns false
+/// for any other tile. Additive; Fp4DenseF16Gemm routing is unchanged.
+bool Fp4DenseF16GemmTile(int tile, const void* w, const __half* x, float* out,
+                         std::size_t batch, std::size_t m, std::size_t k,
+                         bool fast, hipStream_t stream);
 
 /// Fused FP4 SSM projection: rows [0,10240) from the
 /// type-100 qkv tensor, rows [10240,16384) from the type-101 gate tensor,

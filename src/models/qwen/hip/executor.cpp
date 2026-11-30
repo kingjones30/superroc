@@ -3,12 +3,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"  // detach.
+#include "src/models/flint/hip/flint_decode.hpp"
 #include "src/models/llama/spm_tokenizer.hpp"
 
 namespace superroc::hip {
@@ -73,6 +76,9 @@ QwenGpuExecutor::QwenGpuExecutor(std::shared_ptr<const QwenGpuModel> model,
   // and an unattached stream would decline to a different arithmetic than
   // the executor that owns set 0.
   AttachAndWarmRocmFp4ExecutorSet(arena_.stream, weights_, weights_.config);
+  // Flint: F16 router side copy, filled on the arena stream before any step
+  // or capture (no-op for every other config).
+  PrepareFlintRouterF16(arena_, weights_);
   // K-quant MoE scratch, allocated once here (never in-step).
   // R=512 covers decode (1), verify batches and prefill sub-chunks.
   {
@@ -121,6 +127,12 @@ QwenGpuExecutor::~QwenGpuExecutor() {
   }
   if (d_lfm2_row_conv_ != nullptr) {
     (void)hipFree(d_lfm2_row_conv_);
+  }
+  if (d_inkling_row_conv_ != nullptr) {
+    (void)hipFree(d_inkling_row_conv_);
+  }
+  if (d_inkling_verify_logits_ != nullptr) {
+    (void)hipFree(d_inkling_verify_logits_);
   }
   FreeGpuSamplingWorkspace(&sampling_workspace_);
 }
@@ -185,7 +197,8 @@ void QwenGpuExecutor::Reset() noexcept {
   } catch (...) {
     reset_failure_ = std::current_exception();
   }
-  graph_executor_.Reset();
+  for (auto& g : graph_executors_)
+    g.Reset();
 }
 
 std::unique_ptr<QwenGpuSnapshot> QwenGpuExecutor::SaveSnapshot(
@@ -199,6 +212,32 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuExecutor::SaveSnapshot(
 void QwenGpuExecutor::ArmPromptCheckpoint(std::uint32_t position) {
   CheckReset();
   const auto& config = weights_.config;
+  if (config.inkling2) {
+    // INKLING2: the checkpoint is the local slots' rings plus the per-slot
+    // conv state as of `position`. Full-slot rows are positional (read live at
+    // save time). Buffers persist across requests; the captured flag below
+    // fails a save whose walk never reached the armed position.
+    const auto& geometry = arena_.GetInkling2KvGeometry();
+    // F16 ring halves: the loop's planes store __half, so the checkpoint
+    // buffer matches them element for element (conv stays F32 below).
+    const std::size_t ring_halves = geometry.local_plane_elements * 2;
+    const std::size_t conv_floats =
+        static_cast<std::size_t>(config.LoopSlotCount()) *
+        models::inkling2::ConvStateFloats(config);
+    if (ring_halves != 0 && d_prompt_checkpoint_inkling_ring_ == nullptr) {
+      void* ring = nullptr;
+      HIP_CHECK(hipMalloc(&ring, ring_halves * sizeof(std::uint16_t)));
+      d_prompt_checkpoint_inkling_ring_.reset(ring);
+    }
+    if (conv_floats != 0 && d_prompt_checkpoint_inkling_conv_ == nullptr) {
+      void* conv = nullptr;
+      HIP_CHECK(hipMalloc(&conv, conv_floats * sizeof(float)));
+      d_prompt_checkpoint_inkling_conv_.reset(conv);
+    }
+    prompt_checkpoint_position_ = position;
+    prompt_checkpoint_inkling_captured_ = false;
+    return;
+  }
   if (!d_prompt_checkpoint_conv_) {
     const std::size_t layers =
         config.num_layers - config.FullAttentionLayerCount();
@@ -219,6 +258,15 @@ void QwenGpuExecutor::ArmPromptCheckpoint(std::uint32_t position) {
 
 std::unique_ptr<QwenGpuSnapshot> QwenGpuExecutor::SavePromptCheckpoint() {
   CheckReset();
+  if (weights_.config.inkling2) {
+    if (!prompt_checkpoint_inkling_captured_) {
+      throw std::logic_error(
+          "inkling2 prompt checkpoint was never captured at its position");
+    }
+    return arena_.SaveSnapshot(prompt_checkpoint_position_,
+                               d_prompt_checkpoint_inkling_ring_.get(),
+                               d_prompt_checkpoint_inkling_conv_.get());
+  }
   return arena_.SaveSnapshot(prompt_checkpoint_position_,
                              d_prompt_checkpoint_conv_.get(),
                              d_prompt_checkpoint_recurrent_.get());
@@ -233,7 +281,8 @@ void QwenGpuExecutor::ConfigureVision(
     prompt->rope.Validate(arena_.GetMaxContext());
   vision_input_.Configure(std::move(prompt), std::move(encoder), arena_.stream);
   if (previous != vision_input_.rope())
-    graph_executor_.Reset();
+    for (auto& g : graph_executors_)
+      g.Reset();
 }
 
 void QwenGpuExecutor::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
@@ -248,7 +297,8 @@ void QwenGpuExecutor::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
   last_hidden_offset_ = 0;
   arena_.RestoreSnapshot(snapshot);
   vision_input_.RestoreLayout(snapshot.vision_layout_, arena_.stream);
-  graph_executor_.Reset();
+  for (auto& g : graph_executors_)
+    g.Reset();
 }
 
 void QwenGpuExecutor::RestoreCompactSnapshot(
@@ -266,7 +316,8 @@ void QwenGpuExecutor::RestoreCompactSnapshot(
   arena_.RestoreCompactSnapshot(payload, expected_valid_context);
   vision_input_.RestoreLayout(QwenGpuSnapshot::ReadRopeLayout(payload),
                               arena_.stream);
-  graph_executor_.Reset();
+  for (auto& g : graph_executors_)
+    g.Reset();
 }
 
 void QwenGpuExecutor::SaveState(std::uint32_t valid_context) {
@@ -274,7 +325,29 @@ void QwenGpuExecutor::SaveState(std::uint32_t valid_context) {
   replaying_ssm_state_ = false;
   arena_.SaveState(valid_context);
   if (arena_.BeginSsmReplayCapture()) {
-    graph_executor_.Reset();
+    for (auto& g : graph_executors_)
+      g.Reset();
+  }
+  // Neither QwenGpuArena::SaveState nor RestoreState touches
+  // the loop caches (ssm_replay.cpp has no inkling2 branch; the SSM pair
+  // totals are zero-sized for loop configs). The verify rows advance
+  // d_inkling_conv in place, so pin a copy here; RestoreState puts it back.
+  // The KV planes are positional and need no rollback: accepted positions
+  // reuse the rows in place and later positions overwrite rejected rows
+  // before reading them.
+  if (weights_.config.inkling2 && arena_.d_inkling_conv != nullptr) {
+    const std::size_t conv_floats =
+        static_cast<std::size_t>(weights_.config.LoopSlotCount()) *
+        models::inkling2::ConvStateFloats(weights_.config);
+    if (d_inkling_saved_conv_ == nullptr) {
+      float* saved = nullptr;
+      HIP_CHECK(hipMalloc(&saved, conv_floats * sizeof(float)));
+      d_inkling_saved_conv_.reset(saved);
+      inkling_saved_conv_floats_ = conv_floats;
+    }
+    HIP_CHECK(hipMemcpyAsync(d_inkling_saved_conv_.get(), arena_.d_inkling_conv,
+                             inkling_saved_conv_floats_ * sizeof(float),
+                             hipMemcpyDeviceToDevice, arena_.stream));
   }
 }
 
@@ -283,6 +356,12 @@ void QwenGpuExecutor::RestoreState() {
   if (arena_.IsSsmReplayCaptureActive())
     arena_.DisableSsmReplayCapture();
   arena_.RestoreState();
+  if (weights_.config.inkling2 && d_inkling_saved_conv_ != nullptr &&
+      arena_.d_inkling_conv != nullptr) {
+    HIP_CHECK(hipMemcpyAsync(arena_.d_inkling_conv, d_inkling_saved_conv_.get(),
+                             inkling_saved_conv_floats_ * sizeof(float),
+                             hipMemcpyDeviceToDevice, arena_.stream));
+  }
   replaying_ssm_state_ = true;
 }
 
@@ -335,6 +414,22 @@ void QwenGpuExecutor::ReplaySsmState(std::uint32_t position,
 
 std::span<const float> QwenGpuExecutor::CopyLastLogits() {
   CheckReset();
+  // INKLING2: the loop step and the prompt pass write their last-row logits
+  // (unpadded width, softcapped) into the Inkling scratch, never into the
+  // shared decode slot. Read those; the padded tail is -inf so no sampler or
+  // mask can pick a padding id.
+  if (weights_.config.inkling2) {
+    const std::size_t unpadded = weights_.config.vocab_size_unpadded != 0
+                                     ? weights_.config.vocab_size_unpadded
+                                     : weights_.config.vocab_size;
+    HIP_CHECK(hipMemcpyAsync(
+        h_logits_.data(), arena_.GetInkling2Scratch().logits,
+        unpadded * sizeof(float), hipMemcpyDeviceToHost, arena_.stream));
+    HIP_CHECK(hipStreamSynchronize(arena_.stream));
+    std::fill(h_logits_.begin() + static_cast<std::ptrdiff_t>(unpadded),
+              h_logits_.end(), -std::numeric_limits<float>::infinity());
+    return h_logits_;
+  }
   auto scratch = arena_.GetScratchView();
   HIP_CHECK(hipMemcpyAsync(h_logits_.data(), scratch.decode.logits.data(),
                            h_logits_.size() * sizeof(float),
@@ -355,6 +450,31 @@ tokenization::TokenId QwenGpuExecutor::SampleLastLogits(
 
   auto scratch = arena_.GetScratchView();
   auto* const d_out_token = scratch.decode.sampled_token.data();
+  // INKLING2: the loop step and the prompt pass write their last-row logits
+  // (unpadded width) into the Inkling scratch and never into the shared
+  // decode slot, so sampling the slot gave prompt-independent tokens at
+  // temperature > 0. Copy them in, with a -inf tail over the padded ids
+  // (the sampling workspace is sized for the padded vocabulary).
+  if (weights_.config.inkling2) {
+    const std::size_t padded = weights_.config.vocab_size;
+    const std::size_t unpadded = weights_.config.vocab_size_unpadded != 0
+                                     ? weights_.config.vocab_size_unpadded
+                                     : padded;
+    HIP_CHECK(hipMemcpyAsync(
+        scratch.decode.logits.data(), arena_.GetInkling2Scratch().logits,
+        unpadded * sizeof(float), hipMemcpyDeviceToDevice, arena_.stream));
+    if (padded > unpadded) {
+      static const std::vector<float> kNegInfTail(
+          4096, -std::numeric_limits<float>::infinity());
+      for (std::size_t at = unpadded; at < padded;) {
+        const std::size_t count = std::min(kNegInfTail.size(), padded - at);
+        HIP_CHECK(hipMemcpyAsync(scratch.decode.logits.data() + at,
+                                 kNegInfTail.data(), count * sizeof(float),
+                                 hipMemcpyHostToDevice, arena_.stream));
+        at += count;
+      }
+    }
+  }
   LaunchGPUSampling(scratch.decode.logits.data(), d_out_token,
                     weights_.config.vocab_size, parameters,
                     sampler.penalties().data(), sampler.penalties().size(),
@@ -381,6 +501,16 @@ tokenization::TokenId QwenGpuExecutor::SampleCachedLogits(
   if (sampler.NeedsConstraintMask())
     return sampler.Sample(logits);
   auto scratch = arena_.GetScratchView();
+  if (weights_.config.inkling2) {
+    // INKLING2: SampleLastLogits reads the Inkling scratch (unpadded width).
+    const std::size_t unpadded = weights_.config.vocab_size_unpadded != 0
+                                     ? weights_.config.vocab_size_unpadded
+                                     : weights_.config.vocab_size;
+    HIP_CHECK(hipMemcpyAsync(arena_.GetInkling2Scratch().logits, logits.data(),
+                             unpadded * sizeof(float), hipMemcpyHostToDevice,
+                             arena_.stream));
+    return SampleLastLogits(sampler);
+  }
   HIP_CHECK(hipMemcpyAsync(scratch.decode.logits.data(), logits.data(),
                            logits.size_bytes(), hipMemcpyHostToDevice,
                            arena_.stream));
@@ -527,8 +657,10 @@ std::span<const float> QwenGpuExecutor::CopyVerificationLogits(
 }
 
 void QwenGpuExecutor::SetPromptHiddenCapture(
-    bool enabled, std::span<const std::uint32_t> target_layer_ids) {
+    bool enabled, std::span<const std::uint32_t> target_layer_ids,
+    std::uint32_t first_row) {
   capture_prompt_hidden_ = enabled;
+  prompt_hidden_first_row_ = enabled ? first_row : 0;
   h_prompt_hidden_.clear();
   h_verification_hidden_.clear();
   h_verification_logits_.clear();

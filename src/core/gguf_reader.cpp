@@ -1068,8 +1068,25 @@ std::optional<std::uint64_t> GgufReader::GetMetadataUint64(
 std::optional<float> GgufReader::GetMetadataFloat32(
     std::string_view key) const noexcept {
   const auto* meta = FindMetadata(key);
-  if (meta != nullptr && std::holds_alternative<double>(meta->value)) {
-    return static_cast<float>(std::get<double>(meta->value));
+  if (meta == nullptr) {
+    return std::nullopt;
+  }
+  if (const auto* value = std::get_if<double>(&meta->value)) {
+    return static_cast<float>(*value);
+  }
+  // Whole-number floats are sometimes written as an integer KV: inkling2_loop
+  // stores attention.log_scale_floor = 8192 as UINT32. Accept an integer a
+  // float represents exactly, refuse anything that would round.
+  constexpr std::int64_t kExactFloatLimit = 1 << 24;
+  if (const auto* value = std::get_if<std::uint64_t>(&meta->value)) {
+    if (std::in_range<std::int64_t>(*value) &&
+        static_cast<std::int64_t>(*value) <= kExactFloatLimit) {
+      return static_cast<float>(*value);
+    }
+  } else if (const auto* value = std::get_if<std::int64_t>(&meta->value)) {
+    if (*value >= -kExactFloatLimit && *value <= kExactFloatLimit) {
+      return static_cast<float>(*value);
+    }
   }
   return std::nullopt;
 }
@@ -1575,6 +1592,260 @@ std::optional<ModelConfig> GgufReader::ExtractModelConfig(
     }
   }
 
+  if (superroc::core::IsModelFamily(
+          config.architecture, superroc::core::ModelFamilyId::kInkling2Loop)) {
+    // INK: every architectural key is required. The struct defaults are
+    // Qwen's, so a missing key must never be inherited: inkling2_loop files
+    // carry no rope.freq_base, and a default theta would be invisible here.
+    const auto fail = [error_msg](std::string_view key) {
+      if (error_msg != nullptr) {
+        *error_msg =
+            "inkling2_loop is missing or has an invalid " + std::string(key);
+      }
+      return std::nullopt;
+    };
+    if (HasMtpTensors() || embedded_mtp_layers.value_or(0U) != 0U) {
+      if (error_msg != nullptr) {
+        *error_msg = "inkling2_loop does not support MTP";
+      }
+      return std::nullopt;
+    }
+    config.inkling2 = true;
+    config.attn_sinks = true;
+    config.moe_sigmoid_bias = true;
+    config.num_layers = total_layers;
+    config.mtp_num_layers = 0;
+    // No RoPE anywhere: the sliding_window_pattern below is a window flag, not
+    // a RoPE flag.
+    config.rotary_dim = 0;
+    config.full_attention_interval = 1;
+
+    // Uniform per-layer head arrays: llama.cpp keeps a per-layer array; the
+    // chassis wants one pair. A non-uniform file refuses.
+    const auto heads = GetMetadataUintArray(prefix + "attention.head_count");
+    const auto kv_heads =
+        GetMetadataUintArray(prefix + "attention.head_count_kv");
+    if (heads.empty() || heads.size() != total_layers) {
+      return fail("attention.head_count");
+    }
+    if (kv_heads.empty() || kv_heads.size() != total_layers) {
+      return fail("attention.head_count_kv");
+    }
+    for (std::uint32_t i = 0; i < total_layers; ++i) {
+      if (heads[i] != heads[0]) {
+        return fail("attention.head_count (not uniform)");
+      }
+      if (kv_heads[i] != kv_heads[0]) {
+        return fail("attention.head_count_kv (not uniform)");
+      }
+    }
+    config.num_attention_heads = static_cast<std::uint32_t>(heads[0]);
+    config.num_key_value_heads = static_cast<std::uint32_t>(kv_heads[0]);
+
+    const auto embedding = GetMetadataUint32(prefix + "embedding_length");
+    const auto feed_forward = GetMetadataUint32(prefix + "feed_forward_length");
+    if (!embedding.has_value() || *embedding == 0U) {
+      return fail("embedding_length");
+    }
+    if (!feed_forward.has_value() || *feed_forward == 0U) {
+      return fail("feed_forward_length");
+    }
+    const auto key_len = GetMetadataUint32(prefix + "attention.key_length");
+    const auto value_len = GetMetadataUint32(prefix + "attention.value_length");
+    const auto key_len_swa =
+        GetMetadataUint32(prefix + "attention.key_length_swa");
+    const auto value_len_swa =
+        GetMetadataUint32(prefix + "attention.value_length_swa");
+    if (!key_len.has_value() || *key_len == 0U || (*key_len % 2U) != 0U) {
+      return fail("attention.key_length");
+    }
+    if (!value_len.has_value() || *value_len != *key_len) {
+      return fail("attention.value_length");
+    }
+    if (!key_len_swa.has_value() || *key_len_swa != *key_len) {
+      return fail("attention.key_length_swa");
+    }
+    if (!value_len_swa.has_value() || *value_len_swa != *key_len) {
+      return fail("attention.value_length_swa");
+    }
+    config.head_dim = *key_len;
+
+    const auto eps =
+        GetMetadataFloat32(prefix + "attention.layer_norm_rms_epsilon");
+    if (!eps.has_value() || !std::isfinite(*eps) || !(*eps > 0.0F)) {
+      return fail("attention.layer_norm_rms_epsilon");
+    }
+    config.norm_eps_pre = *eps;
+    config.norm_eps_post = *eps;
+
+    if (config.expert_count == 0U || config.expert_used_count == 0U ||
+        config.expert_used_count > config.expert_count) {
+      return fail("expert_count / expert_used_count");
+    }
+    if (config.expert_feed_forward_length == 0U) {
+      return fail("expert_feed_forward_length");
+    }
+    if (config.expert_shared_feed_forward_length != 0U) {
+      return fail(
+          "expert_shared_feed_forward_length (inkling2 has no shared "
+          "expert)");
+    }
+
+    const auto rope_dim = GetMetadataUint32(prefix + "rope.dimension_count");
+    if (rope_dim.has_value() && *rope_dim != 0U) {
+      return fail("rope.dimension_count (inkling2 has no RoPE)");
+    }
+
+    const auto window = GetMetadataUint32(prefix + "attention.sliding_window");
+    if (!window.has_value() || *window == 0U) {
+      return fail("attention.sliding_window");
+    }
+    config.swa_window = *window;
+
+    const auto pattern =
+        GetMetadataUintArray(prefix + "attention.sliding_window_pattern");
+    if (pattern.size() != config.num_layers ||
+        config.num_layers > config.use_rope.size()) {
+      return fail(
+          "attention.sliding_window_pattern length must equal "
+          "block_count");
+    }
+    for (std::uint32_t i = 0; i < config.num_layers; ++i) {
+      if (pattern[i] > 1U) {
+        return fail("attention.sliding_window_pattern is not boolean");
+      }
+      config.use_rope[i] = pattern[i] == 0U ? 0U : 1U;
+    }
+
+    const auto l_cache = GetMetadataUint32(prefix + "shortconv.l_cache");
+    if (!l_cache.has_value() || *l_cache < 2U || *l_cache > 8U) {
+      return fail("shortconv.l_cache");
+    }
+    config.conv_width = *l_cache;
+
+    const auto weights_scale =
+        GetMetadataFloat32(prefix + "expert_weights_scale");
+    if (!weights_scale.has_value() || !std::isfinite(*weights_scale) ||
+        !(*weights_scale > 0.0F)) {
+      return fail("expert_weights_scale");
+    }
+    config.expert_weights_scale = *weights_scale;
+
+    const auto situ = GetMetadataFloat32(prefix + "activation.situ_beta");
+    const auto situ_linear =
+        GetMetadataFloat32(prefix + "activation.situ_linear_beta");
+    if (!situ.has_value() || !std::isfinite(*situ) || !(*situ > 0.0F)) {
+      return fail("activation.situ_beta");
+    }
+    if (!situ_linear.has_value() || !std::isfinite(*situ_linear) ||
+        !(*situ_linear > 0.0F)) {
+      return fail("activation.situ_linear_beta");
+    }
+    config.situ_beta = *situ;
+    config.situ_linear_beta = *situ_linear;
+
+    const auto mix_block = GetMetadataUint32(prefix + "attn_res.block_size");
+    if (!mix_block.has_value() || *mix_block == 0U) {
+      return fail("attn_res.block_size");
+    }
+    config.mix_block_size = *mix_block;
+
+    const auto softcap = GetMetadataFloat32(prefix + "final_logit_softcapping");
+    if (!softcap.has_value() || !std::isfinite(*softcap) ||
+        !(*softcap > 0.0F)) {
+      return fail("final_logit_softcapping");
+    }
+    config.final_softcap = *softcap;
+
+    const auto rel_dims =
+        GetMetadataUint32(prefix + "attention.relative_length");
+    const auto rel_extent =
+        GetMetadataUint32(prefix + "attention.relative_extent");
+    const auto rel_clip =
+        GetMetadataFloat32(prefix + "attention.relative_clip");
+    const auto qk_clip = GetMetadataFloat32(prefix + "attention.qk_clip");
+    if (!rel_dims.has_value() || *rel_dims == 0U) {
+      return fail("attention.relative_length");
+    }
+    if (!rel_extent.has_value() || *rel_extent == 0U) {
+      return fail("attention.relative_extent");
+    }
+    if (!rel_clip.has_value() || !std::isfinite(*rel_clip) ||
+        !(*rel_clip > 0.0F)) {
+      return fail("attention.relative_clip");
+    }
+    if (!qk_clip.has_value() || !std::isfinite(*qk_clip) ||
+        !(*qk_clip > 0.0F)) {
+      return fail("attention.qk_clip");
+    }
+    config.relative_dims = *rel_dims;
+    config.relative_extent = *rel_extent;
+    config.relative_clip = *rel_clip;
+    config.qk_clip = *qk_clip;
+
+    const auto log_alpha =
+        GetMetadataFloat32(prefix + "attention.log_scale_alpha");
+    const auto log_floor =
+        GetMetadataFloat32(prefix + "attention.log_scale_floor");
+    if (!log_alpha.has_value() || !std::isfinite(*log_alpha) ||
+        *log_alpha < 0.0F) {
+      return fail("attention.log_scale_alpha");
+    }
+    if (!log_floor.has_value() || !std::isfinite(*log_floor) ||
+        !(*log_floor > 0.0F)) {
+      return fail("attention.log_scale_floor");
+    }
+    config.log_scale_alpha = *log_alpha;
+    config.log_scale_floor = *log_floor;
+
+    const auto unpadded = GetMetadataUint32(prefix + "vocab_size_unpadded");
+    if (!unpadded.has_value() || *unpadded == 0U ||
+        *unpadded > config.vocab_size) {
+      return fail("vocab_size_unpadded (must not exceed vocab_size)");
+    }
+    config.vocab_size_unpadded = *unpadded;
+
+    // The padded width: the tensor-derived `vocab_size` and the explicit key
+    // must agree, or the embedding and the output head disagree.
+    if (const auto vocab_key = GetMetadataUint32(prefix + "vocab_size");
+        vocab_key.has_value() && *vocab_key != config.vocab_size) {
+      return fail("vocab_size (disagrees with token_embd.weight)");
+    }
+
+    const auto loop_start = GetMetadataUint32(prefix + "loop.start");
+    const auto loop_end = GetMetadataUint32(prefix + "loop.end");
+    const auto loop_count = GetMetadataUint32(prefix + "loop.count");
+    const auto loop_rank = GetMetadataUint32(prefix + "loop.gate_rank");
+    const auto loop_varying = GetMetadataBool(prefix + "loop.varying");
+    if (!loop_start.has_value() || *loop_start == 0U) {
+      return fail("loop.start");
+    }
+    if (!loop_end.has_value() || *loop_end <= *loop_start ||
+        *loop_end > config.num_layers) {
+      return fail("loop.end");
+    }
+    if (!loop_count.has_value() || *loop_count < 2U) {
+      return fail("loop.count");
+    }
+    if (!loop_rank.has_value() || *loop_rank == 0U) {
+      return fail("loop.gate_rank");
+    }
+    if (loop_varying.has_value() && *loop_varying) {
+      return fail("loop.varying (a varying loop is not supported)");
+    }
+    config.loop_start = *loop_start;
+    config.loop_end = *loop_end;
+    config.loop_count = *loop_count;
+    config.loop_gate_rank = *loop_rank;
+    config.loop_varying = loop_varying.has_value() && *loop_varying;
+    // A fixed loop needs at least two passes, its core must sit on block
+    // boundaries (checked in IsValidQwen), and the slot count must stay inside
+    // the fixed arrays.
+    if (config.LoopSlotCount() > config.use_rope.size()) {
+      return fail("loop slots exceed the maximum of 128");
+    }
+  }
+
   if (superroc::core::IsModelFamily(config.architecture,
                                     superroc::core::ModelFamilyId::kLlama)) {
     // LLAMA: a plain dense transformer. Every architectural key is required:
@@ -1681,7 +1952,7 @@ std::optional<ModelConfig> GgufReader::ExtractModelConfig(
     config.mtp_num_layers = 0;
     config.is_moe = false;
     config.attn_sinks = false;
-    // LLAMA (F9): sliding-window attention and scaled RoPE are not
+    // LLAMA: sliding-window attention and scaled RoPE are not
     // implemented; a file declaring them would generate silently wrong
     // output under full causal attention, so refuse it at load.
     if (const auto window =

@@ -2,6 +2,7 @@
 #ifndef SUPERROC_MODELS_LFM2_HIP_LFM2_KERNELS_HPP_
 #define SUPERROC_MODELS_LFM2_HIP_LFM2_KERNELS_HPP_
 
+#include <cstddef>
 #include <cstdint>
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -57,6 +58,21 @@ Lfm2LaunchStatus LaunchLfm2MoeRoute(const float* x, const float* gate_inp,
                                     int* ids, float* weights,
                                     hipStream_t stream);
 
+// Same one-token router as LaunchLfm2MoeRoute, but gate_inp_f16 points at an
+// F16 copy of the gate matrix ([n_expert][k] halves, round-to-nearest-even
+// from the F32 weights). Same pick kernel and ids/weights math; only the
+// logits dot reads F16. Requires k % 8 == 0.
+Lfm2LaunchStatus LaunchLfm2MoeRouteF16(const float* x, const void* gate_inp_f16,
+                                       const float* bias, std::uint32_t k,
+                                       std::uint32_t n_expert,
+                                       std::uint32_t n_used, float* logits,
+                                       int* ids, float* weights,
+                                       hipStream_t stream);
+
+// Elementwise F32 -> F16 copy, n elements, round to nearest even.
+Lfm2LaunchStatus LaunchF32ToF16Copy(const float* src, void* dst_f16,
+                                    std::size_t n, hipStream_t stream);
+
 // LFM2: tiled fp32 flash-attention prefill for head_dim 64 / GQA.
 // q/out are [batch][heads][64]; the KV cache is fp32 head-major
 // (k_cache[((layer*kv_heads+kvh)*max_ctx+pos)*64+d], v_cache = k_cache+plane).
@@ -93,6 +109,15 @@ Lfm2LaunchStatus LaunchLfm2MoeRouteBatch(
     std::uint32_t n_expert, std::uint32_t n_tokens, std::uint32_t n_used,
     float* logits, int* ids, float* weights, hipStream_t stream);
 
+// Pick half of the batch route for callers that already computed
+// logits [n_tokens][n_expert] (e.g. with a GEMM). Same pick kernel,
+// same ids/weights math as LaunchLfm2MoeRouteBatch.
+Lfm2LaunchStatus LaunchLfm2MoePickBatch(const float* logits, const float* bias,
+                                        std::uint32_t n_expert,
+                                        std::uint32_t n_tokens,
+                                        std::uint32_t n_used, int* ids,
+                                        float* weights, hipStream_t stream);
+
 // LFM2: hidden += add, then out = RMSNorm(hidden, eps) * weight, in one
 // 256-thread block. Same arithmetic as LaunchResidualAdd followed by
 // LaunchRMSNorm (generic RMSNormKernel<>), so the result is bit-identical;
@@ -101,6 +126,26 @@ Lfm2LaunchStatus LaunchLfm2AddRMSNorm(float* hidden, const float* add,
                                       const float* weight, float* out,
                                       std::uint32_t dim, float eps,
                                       hipStream_t stream);
+
+// LFM2 (SUPERROC_FLINT_FUSE_QUANT): LaunchLfm2AddRMSNorm plus a Q8_1 copy of
+// the result written into qs/ds with the exact per-32-block loop of
+// superroc_fp4_k_q8_1_quant (one serial thread per block, signed-magnitude max,
+// d = max/127, roundf(x*1/d)), so a consumer reusing that Q8_1 skips its own
+// quantise launch. Norm output is unchanged; dim % 32 == 0 required.
+Lfm2LaunchStatus LaunchLfm2AddRMSNormQ8(float* hidden, const float* add,
+                                        const float* weight, float* out,
+                                        std::int8_t* qs, float* ds,
+                                        std::uint32_t dim, float eps,
+                                        hipStream_t stream);
+
+// LFM2 (SUPERROC_FLINT_FUSE_RESADD): hidden += (add_a + add_b), then
+// out = RMSNorm(hidden) * weight, in one 256-thread block. The additions use
+// the same operand order as LaunchResidualAdd(add_a, add_b) followed by
+// LaunchLfm2AddRMSNorm, so the result is bit-identical; one launch fewer.
+Lfm2LaunchStatus LaunchLfm2Add2RMSNorm(float* hidden, const float* add_a,
+                                       const float* add_b, const float* weight,
+                                       float* out, std::uint32_t dim, float eps,
+                                       hipStream_t stream);
 
 }  // namespace superroc::hip
 

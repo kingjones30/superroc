@@ -2,9 +2,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,6 +25,7 @@
 #include "src/models/ling3/kernels/ling3_moe.hpp"
 #include "src/models/ling3/kernels/ling3_ops.hpp"
 #include "src/models/ling3/rocm_backend.hpp"
+#include "src/models/qwen/hip/mtp/mtp_sampled_row.hpp"
 
 namespace superroc::models::ling3::mtp {
 namespace {
@@ -183,6 +189,9 @@ struct State {
   bool windowed{false};
   int base_pos{0};
   bool base_set{false};
+  /// Absolute (non-windowed) indexing only: cache row 0 has been written for
+  /// this sequence. Cleared by ResetState / SetWindowed; see HeadAnchored.
+  bool anchored{false};
   /// The ATTENTION window, in cache rows. > 0 => the head reads
   /// only the last `attn_win` rows of its cache (LING3_MTP_WINDOW=W); 0 => the
   /// whole cache. Independent of `windowed`, which is about how rows are
@@ -493,6 +502,7 @@ void ResetState(State* st) noexcept {
   st->pos = 0;
   st->base_pos = 0;
   st->base_set = false;
+  st->anchored = false;
 }
 
 /// Window the cache to positions the head actually writes.
@@ -502,6 +512,16 @@ void SetWindowed(State* st, bool windowed) noexcept {
   st->windowed = windowed;
   st->base_pos = 0;
   st->base_set = false;
+  st->anchored = false;
+}
+
+bool HeadAnchored(const State* st) noexcept {
+  if (st == nullptr)
+    return false;
+  // Windowed: the sequence start is the window base, and it must be 0 for the
+  // rows to line up with the trunk's absolute positions. Absolute indexing:
+  // the row for position 0 must have been written.
+  return st->windowed ? (st->base_set && st->base_pos == 0) : st->anchored;
 }
 
 /// LING3_MTP_WINDOW=W. rows <= 0 attends over the whole cache.
@@ -524,13 +544,15 @@ void DestroyState(State* st) noexcept {
 static bool HeadBlock(State* st, std::int32_t x_next,
                       std::span<const float> h_prev, std::uint32_t pos,
                       std::int32_t* draft_token, std::span<float> h_out,
-                      std::string* error_msg, float* top1_p);
+                      std::string* error_msg, float* top1_p,
+                      std::span<float> logits_out = {});
 
 bool DraftNext(State* st, std::int32_t x_next, std::span<const float> h_prev,
                std::uint32_t pos, std::int32_t* draft_token,
-               std::span<float> h_out, std::string* error_msg, float* top1_p) {
+               std::span<float> h_out, std::string* error_msg, float* top1_p,
+               std::span<float> logits_out) {
   return HeadBlock(st, x_next, h_prev, pos, draft_token, h_out, error_msg,
-                   top1_p);
+                   top1_p, logits_out);
 }
 
 bool PrimeNext(State* st, std::int32_t x_next, std::span<const float> h_prev,
@@ -902,12 +924,17 @@ bool PrimeBatch(State* st, const std::int32_t* tokens, const float* h_prev,
     st->base_pos = base;
     st->base_set = true;
   }
+  // Absolute indexing: a chunk that starts at position 0 has now written cache
+  // row 0 for this sequence.
+  if (pos0 == 0)
+    st->anchored = true;
   return true;
 }
 static bool HeadBlock(State* st, std::int32_t x_next,
                       std::span<const float> h_prev, std::uint32_t pos,
                       std::int32_t* draft_token, std::span<float> h_out,
-                      std::string* error_msg, float* top1_p) {
+                      std::string* error_msg, float* top1_p,
+                      std::span<float> logits_out) {
   if (!g.ready || st == nullptr) {
     if (error_msg != nullptr)
       *error_msg = "mtp: not ready";
@@ -1156,6 +1183,16 @@ static bool HeadBlock(State* st, std::int32_t x_next,
         return false;
       }
     }
+    // A sampled draft draws from this very row on the host (DrawSampledRow),
+    // so hand it out after the argmax readback has ordered the stream.
+    if (logits_out.size() >= static_cast<std::size_t>(g.vocab) &&
+        hipMemcpy(logits_out.data(), st->logits,
+                  F(static_cast<std::size_t>(g.vocab)),
+                  hipMemcpyDeviceToHost) != hipSuccess) {
+      if (error_msg != nullptr)
+        *error_msg = "mtp: logits readback";
+      return false;
+    }
   }
   if (hipMemcpy(h_out.data(), st->h_out, F(H), hipMemcpyDeviceToHost) !=
       hipSuccess) {
@@ -1174,6 +1211,10 @@ static bool HeadBlock(State* st, std::int32_t x_next,
       *top1_p = best_p;
   }
   st->pos = static_cast<int>(pos) + 1;
+  // Absolute indexing: this write landed cache row 0, so the head is anchored
+  // at the sequence start (see HeadAnchored).
+  if (pos == 0)
+    st->anchored = true;
   return true;
 }
 
@@ -1385,6 +1426,42 @@ bool SpeculativeEnabled() noexcept {
   return on;
 }
 
+bool MtpCacheEnabled() noexcept {
+  static const bool on = [] {
+    const char* v = std::getenv("SUPERROC_LING3_MTP_CACHE");
+    return v != nullptr && v[0] != '\0' && std::string(v) != "0";
+  }();
+  return on;
+}
+
+bool MtpSampledEnabled() noexcept {
+  static const bool on = [] {
+    const char* v = std::getenv("SUPERROC_LING3_MTP_SAMPLED");
+    return v != nullptr && v[0] != '\0' && std::string(v) != "0";
+  }();
+  return on;
+}
+
+std::size_t MtpSampledTopK() noexcept {
+  static const std::size_t k = [] {
+    const char* v = std::getenv("SUPERROC_MTP_SAMPLED_TOPK");
+    if (v == nullptr || v[0] == '\0')
+      return std::size_t{16};
+    // The same bounds the other MTP drafters apply (DrawSampledRow scores
+    // at most 64 rows).
+    return static_cast<std::size_t>(std::clamp(std::atoi(v), 1, 64));
+  }();
+  return k;
+}
+
+bool MtpSampledDebug() noexcept {
+  static const bool on = [] {
+    const char* v = std::getenv("SUPERROC_LING3_MTP_SAMPLED_DEBUG");
+    return v != nullptr && v[0] != '\0' && std::string(v) != "0";
+  }();
+  return on;
+}
+
 /// One session's speculative state. The head keeps its own plain MLA latent
 /// cache (never rewound -- it is overwritten next step, which is exactly why
 /// Ling's head is cheap to speculate with). What DOES need rewinding is the
@@ -1467,6 +1544,16 @@ double MsBetween(hipEvent_t a, hipEvent_t b) {
   return static_cast<double>(ms);
 }
 
+/// Wall clock since `t0`, in ms. The event pair above measures one span on the
+/// GPU timeline; the round timer needs the host wall clock around the whole
+/// round, so the part of it the GPU spans do not cover (host launch and the
+/// waits on the events) shows up as the sync residual.
+double WallMs(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - t0)
+      .count();
+}
+
 /// Install row `row`'s image of the trunk state. This is the
 /// whole of the "rewind" now -- no Step is replayed. The MLA latent cache is
 /// deliberately NOT restored: it is position-indexed, the verify appended rows
@@ -1483,7 +1570,7 @@ bool KeepInstall(rocm::State* trunk, const SpecState* spec, int row) {
   // Async on the null stream. The image writes were issued on the
   // null stream too, so this orders after them, and it no longer blocks the
   // host on a GPU drain per copy. KeepInstall is followed by an explicit D2H of
-  // the hidden (B1), which is what actually synchronises. KDA slices
+  // the hidden, which is what actually synchronises. KDA slices
   // only, the same bytes KeepImageLayer wrote. The 7 MLA slices are zeros on
   // both sides of the copy.
   const char* conv_row =
@@ -1911,6 +1998,51 @@ void PrintMeasured(const SpecStats& s, const char* tag) {
   std::fprintf(stderr, "\n");
 }
 
+/// One MTP_ROUND line for the rounds that verified a block. Every figure is a
+/// per-round mean except draft_us_per_draft. tok_per_round is the mean number
+/// of tokens a round emits, (accepted + 1), so tok_per_round / round_ms is the
+/// predicted decode rate while drafting.
+void PrintRounds(const SpecStats& s, const char* tag) {
+  if (s.rounds <= 0) {
+    return;
+  }
+  const double rounds = static_cast<double>(s.rounds);
+  std::fprintf(
+      stderr,
+      "MTP_ROUND %srounds=%ld round_ms=%.3f draft_ms=%.3f "
+      "verify_ms=%.3f upkeep_ms=%.3f sync_ms=%.3f "
+      "tok_per_round=%.3f draft_us_per_draft=%.3f\n",
+      tag, s.rounds, s.round_ms / rounds, s.round_draft_ms / rounds,
+      s.round_verify_ms / rounds, s.upkeep_ms / rounds, s.sync_ms / rounds,
+      (static_cast<double>(s.accepted_total) + rounds) / rounds,
+      s.drafted_total > 0
+          ? 1000.0 * s.round_draft_ms / static_cast<double>(s.drafted_total)
+          : 0.0);
+}
+
+/// One MTP_SAMPLED line for the rounds a sampled request verified by lossless
+/// rejection sampling. `tag` as in PrintMeasured. acceptance is what the
+/// target accepted; pred_acceptance is the sum of each judged draft's
+/// acceptance probability sum_x min(p(x), q(x)) over the same drafts, which
+/// the measured rate must match in expectation
+/// (SUPERROC_LING3_MTP_SAMPLED_DEBUG).
+void PrintSampled(const SpecStats& s, const char* tag) {
+  if (s.sampled_steps <= 0) {
+    return;
+  }
+  const double drafts = static_cast<double>(s.sampled_drafts);
+  std::fprintf(stderr,
+               "MTP_SAMPLED %ssteps=%ld drafts=%ld accepted=%ld "
+               "acceptance=%.1f%% pred_acceptance=%.1f%% rejected=%ld "
+               "bonus=%ld stop=%ld\n",
+               tag, s.sampled_steps, s.sampled_drafts, s.sampled_accepted,
+               drafts > 0.0
+                   ? 100.0 * static_cast<double>(s.sampled_accepted) / drafts
+                   : 0.0,
+               drafts > 0.0 ? 100.0 * s.sampled_pred_accept / drafts : 0.0,
+               s.sampled_rejected, s.sampled_bonus, s.sampled_stop);
+}
+
 void InstallSpecReporter() {
   std::atexit([] {
     CloseOpenBucket();
@@ -1925,6 +2057,8 @@ void InstallSpecReporter() {
                  g_cost_plain_ms, g_cost_plain_n, g_cost_acc_ms, g_cost_acc_n,
                  g_cost_rej_ms, g_cost_rej_n, g_cost_rej_tok);
     PrintMeasured(g_total, "");
+    PrintRounds(g_total, "");
+    PrintSampled(g_total, "");
     // The measured cost model per n_pos bucket, in full.
     // best_pt is the full-accept block's cost per emitted token (the structural
     // case (a) tests); spec_pt is the mix that actually ran (case (b)).
@@ -1991,6 +2125,8 @@ void ReportSpecSession(const SpecStats& s, int final_draft_len, int req,
     std::snprintf(tag, sizeof(tag), "req=%d prompt_tokens=%d ", req,
                   prompt_tokens);
     PrintMeasured(s, tag);
+    PrintRounds(s, tag);
+    PrintSampled(s, tag);
   }
   g_total.steps += s.steps;
   g_total.drafted_total += s.drafted_total;
@@ -2008,6 +2144,19 @@ void ReportSpecSession(const SpecStats& s, int final_draft_len, int req,
   g_total.k0_steps += s.k0_steps;
   g_total.k1_steps += s.k1_steps;
   g_total.k2_steps += s.k2_steps;
+  g_total.rounds += s.rounds;
+  g_total.round_ms += s.round_ms;
+  g_total.round_draft_ms += s.round_draft_ms;
+  g_total.round_verify_ms += s.round_verify_ms;
+  g_total.upkeep_ms += s.upkeep_ms;
+  g_total.sync_ms += s.sync_ms;
+  g_total.sampled_steps += s.sampled_steps;
+  g_total.sampled_drafts += s.sampled_drafts;
+  g_total.sampled_accepted += s.sampled_accepted;
+  g_total.sampled_rejected += s.sampled_rejected;
+  g_total.sampled_bonus += s.sampled_bonus;
+  g_total.sampled_stop += s.sampled_stop;
+  g_total.sampled_pred_accept += s.sampled_pred_accept;
 }
 
 bool SpecStep(void* trunk_ptr, SpecState* spec, std::int32_t base,
@@ -2015,11 +2164,17 @@ bool SpecStep(void* trunk_ptr, SpecState* spec, std::int32_t base,
               std::vector<std::int32_t>* out, std::vector<float>* next_logits,
               std::vector<float>* h_prev_out, SpecStats* stats,
               const std::function<bool(std::int32_t)>& is_stop,
-              std::string* error_msg) {
+              std::string* error_msg, SampledVerify* sampled) {
   if (!g.ready || spec == nullptr || spec->head == nullptr ||
       trunk_ptr == nullptr || out == nullptr || next_logits == nullptr) {
     if (error_msg != nullptr)
       *error_msg = "mtp: SpecStep not ready";
+    return false;
+  }
+  if (sampled != nullptr && (sampled->sampler == nullptr ||
+                             sampled->top_k == 0 || sampled->top_k > 64)) {
+    if (error_msg != nullptr)
+      *error_msg = "mtp: sampled verify needs a sampler and a top-K in [1, 64]";
     return false;
   }
   auto* trunk = static_cast<rocm::State*>(trunk_ptr);
@@ -2272,12 +2427,27 @@ bool SpecStep(void* trunk_ptr, SpecState* spec, std::int32_t base,
 
   std::vector<float> h_prev(h_prev_in.begin(), h_prev_in.begin() + H);
   std::vector<float> h_next(H);
+  // The round timer starts here, before the first draft, and stops after the
+  // state upkeep below. Only this path (k_this >= 1) is a round.
+  const auto round_t0 = std::chrono::steady_clock::now();
   hipEventRecord(spec->ev_a);
   // The p_min confidence gate. `k` is the MAX width;
   // `k_this` is how many drafts survive the gate this step (0, 1 or 2). A
   // candidate under p_min is DISCARDED and the chain stops, exactly like the
   // fork (fork/speculative.cpp:1867-1871) -- it never reaches the verify batch.
   int k_this = 0;
+  // A sampled draft draws from the head's logits row instead of taking its
+  // argmax: the row comes back from the head, q is its top-K renormalized at
+  // the request temperature (DrawSampledRow), and the drawn token conditions
+  // the next link. The p_min gate still runs on the head's own confidence
+  // first, exactly as for greedy, so a gated-out candidate consumes no draw.
+  std::vector<float> draft_row;
+  if (sampled != nullptr) {
+    draft_row.resize(V);
+    sampled->draft_ids.reserve(static_cast<std::size_t>(k) * sampled->top_k);
+    sampled->draft_probs.reserve(static_cast<std::size_t>(k) * sampled->top_k);
+    sampled->draft_q.reserve(static_cast<std::size_t>(k));
+  }
   for (int i = 0; i < k; ++i) {
     std::int32_t d = -1;
     float d_p = 0.0F;
@@ -2285,7 +2455,9 @@ bool SpecStep(void* trunk_ptr, SpecState* spec, std::int32_t base,
                    std::span<const float>(h_prev.data(), H),
                    static_cast<std::uint32_t>(trunk->pos) +
                        static_cast<std::uint32_t>(i),
-                   &d, std::span<float>(h_next.data(), H), nullptr, &d_p)) {
+                   &d, std::span<float>(h_next.data(), H), nullptr, &d_p,
+                   sampled != nullptr ? std::span<float>(draft_row)
+                                      : std::span<float>{})) {
       if (error_msg != nullptr)
         *error_msg = "mtp: draft failed";
       return false;
@@ -2293,6 +2465,37 @@ bool SpecStep(void* trunk_ptr, SpecState* spec, std::int32_t base,
     if (d_p < static_cast<float>(spec->policy.p_min)) {
       ++gate_skips;
       break;
+    }
+    if (sampled != nullptr) {
+      const std::size_t K = sampled->top_k;
+      const std::size_t first = sampled->draft_ids.size();
+      tokenization::TokenId drawn = 0;
+      try {
+        drawn = ::superroc::hip::DrawSampledRow(
+            std::span<const float>(draft_row),
+            sampled->sampler->config().temperature, K,
+            sampled->sampler->mutable_rng_state(), sampled->draft_ids,
+            sampled->draft_probs);
+      } catch (const std::exception& e) {
+        if (error_msg != nullptr)
+          *error_msg = std::string("mtp: sampled draft: ") + e.what();
+        return false;
+      }
+      // q(d): the drawn token's mass among the K entries just appended.
+      float q_d = 0.0F;
+      for (std::size_t j = 0; j < K; ++j) {
+        if (sampled->draft_ids[first + j] == drawn) {
+          q_d = sampled->draft_probs[first + j];
+          break;
+        }
+      }
+      if (!(q_d > 0.0F)) {
+        if (error_msg != nullptr)
+          *error_msg = "mtp: sampled draft drew a token outside its row";
+        return false;
+      }
+      sampled->draft_q.push_back(q_d);
+      d = static_cast<std::int32_t>(drawn);
     }
     tokens.push_back(d);
     h_prev.swap(h_next);
@@ -2348,14 +2551,83 @@ bool SpecStep(void* trunk_ptr, SpecState* spec, std::int32_t base,
   hipEventRecord(spec->ev_b);
   const double verify_ms = MsBetween(spec->ev_a, spec->ev_b);
 
-  // Accept the longest greedy-matching prefix of the drafts.
+  // Accept the longest prefix of the drafts the target confirms: greedy, the
+  // argmax of each row; sampled, lossless rejection sampling against the
+  // request's own distribution on that row (SampledVerify). Either way
+  // `accepted` is the number of drafts that stand and row `accepted` is the
+  // frontier the next token comes from.
   int accepted = 0;
-  for (int i = 0; i < k_this; ++i) {
-    const std::int32_t r =
-        Argmax(rows.data() + static_cast<std::size_t>(i) * V, V);
-    if (tokens[static_cast<std::size_t>(i) + 1] == r) {
-      ++accepted;
-    } else {
+  // Sampled verify only. `correction` is the residual draw when a draft was
+  // rejected; `stop_draft` says the block ended on an accepted stop draft.
+  // The deferred token for the next selection is installed after the rewinds
+  // below, so a fall-back never leaves a draw behind in the working sampler.
+  std::int32_t correction = -1;
+  std::optional<sampling::CapturedTokenLogprobs> correction_logprobs;
+  bool stop_draft = false;
+  double pred_accept = 0.0;
+  if (sampled == nullptr) {
+    for (int i = 0; i < k_this; ++i) {
+      const std::int32_t r =
+          Argmax(rows.data() + static_cast<std::size_t>(i) * V, V);
+      if (tokens[static_cast<std::size_t>(i) + 1] == r) {
+        ++accepted;
+      } else {
+        break;
+      }
+    }
+  } else {
+    sampling::SamplerState& ws = *sampled->sampler;
+    const std::size_t K = sampled->top_k;
+    const bool armed = ws.logprobs_enabled();
+    // The target's own report for `t` under the row it was judged by -- what
+    // SamplerState::CaptureLogprobs returns for a sampled request -- taken
+    // from the distribution already built, before any Accept.
+    const auto report = [&](const sampling::SamplingDistribution& target,
+                            std::int32_t t) {
+      sampling::CapturedTokenLogprobs captured;
+      captured.token = static_cast<sampling::TokenId>(t);
+      const double p = target.probability(captured.token);
+      captured.logprob =
+          p > 0.0 ? std::log(p) : -std::numeric_limits<double>::infinity();
+      captured.top = sampling::TopLogprobEntries(target, ws.logprobs_top_n());
+      return captured;
+    };
+    for (int i = 0; i < k_this; ++i) {
+      const std::int32_t d = tokens[static_cast<std::size_t>(i) + 1];
+      const auto target = ws.Distribution(std::span<const float>(rows).subspan(
+          static_cast<std::size_t>(i) * V, V));
+      const double p_d = target.probability(static_cast<sampling::TokenId>(d));
+      const double q_d = sampled->draft_q[static_cast<std::size_t>(i)];
+      if (MtpSampledDebug()) {
+        // P(accept | this row) = sum_x min(p(x), q(x)) over q's K support.
+        const std::size_t first = static_cast<std::size_t>(i) * K;
+        for (std::size_t j = 0; j < K; ++j) {
+          pred_accept +=
+              std::min(target.probability(sampled->draft_ids[first + j]),
+                       static_cast<double>(sampled->draft_probs[first + j]));
+        }
+      }
+      if (ws.Uniform() * q_d < p_d) {
+        if (armed)
+          sampled->row_logprobs.push_back(report(target, d));
+        ws.Accept(static_cast<sampling::TokenId>(d));
+        ++accepted;
+        // A stop ends the block here, as it does for the greedy scan below;
+        // nothing after it is judged and no bonus is drawn.
+        if (is_stop && is_stop(d)) {
+          stop_draft = true;
+          break;
+        }
+        continue;
+      }
+      correction = static_cast<std::int32_t>(target.SampleResidual(
+          std::span<const sampling::TokenId>(sampled->draft_ids)
+              .subspan(static_cast<std::size_t>(i) * K, K),
+          std::span<const float>(sampled->draft_probs)
+              .subspan(static_cast<std::size_t>(i) * K, K),
+          ws.mutable_rng_state()));
+      if (armed)
+        correction_logprobs = report(target, correction);
       break;
     }
   }
@@ -2363,14 +2635,20 @@ bool SpecStep(void* trunk_ptr, SpecState* spec, std::int32_t base,
   out->assign(tokens.begin(),
               tokens.begin() + static_cast<std::size_t>(accepted) + 1);
 
-  // A stop token inside the block ends generation there. If it is not the last
-  // token we must put the trunk back to exactly that point, or the caller's
-  // checkpoint runs ahead of the tokens it published -- which the scheduler
-  // rejects with "checkpoint is outside executed token history". That is what
-  // failed gate (a) prompt 3 on the first primed run.
+  // A stop token inside the block ends generation there. `out[0]` is `base`,
+  // which the caller sampled and checked itself before asking for a
+  // speculative step, so only an accepted draft can end the block -- start the
+  // scan at 1. The caller publishes every token BEFORE the stop and nothing
+  // from it on, and its checkpoint is prompt + published. The trunk must
+  // therefore end exactly AT the stop, not one token past it: keeping the stop
+  // token left position == published + 1 and the scheduler rejected the
+  // request with "checkpoint is outside executed token history" (the multi-row
+  // verify gate (a) prompt 3 failure). The next step re-samples the stop from
+  // the row before it -- whose argmax is exactly that token, which is why it
+  // was accepted -- so the emitted text does not change.
   int stop_at = -1;
   if (is_stop) {
-    for (std::size_t i = 0; i < out->size(); ++i) {
+    for (std::size_t i = 1; i < out->size(); ++i) {
       if (is_stop((*out)[i])) {
         stop_at = static_cast<int>(i);
         break;
@@ -2378,12 +2656,38 @@ bool SpecStep(void* trunk_ptr, SpecState* spec, std::int32_t base,
     }
   }
 
+  // Sampled verify: the token the NEXT selection must emit is decided by the
+  // target row this block ends on -- the stop draft (rewound out of `out`
+  // below, so taken now), the residual correction, or the bonus from the last
+  // row when every draft stood. It is installed into the working sampler as a
+  // deferred sample after the rewinds, never recomputed from later logits.
+  std::int32_t deferred_token = -1;
+  std::optional<sampling::CapturedTokenLogprobs> deferred_logprobs;
+  if (sampled != nullptr) {
+    if (stop_at > 0) {
+      deferred_token = (*out)[static_cast<std::size_t>(stop_at)];
+      if (!sampled->row_logprobs.empty()) {
+        deferred_logprobs = std::move(
+            sampled->row_logprobs[static_cast<std::size_t>(stop_at) - 1]);
+        sampled->row_logprobs.resize(static_cast<std::size_t>(stop_at) - 1);
+      }
+    } else if (correction >= 0) {
+      deferred_token = correction;
+      deferred_logprobs = std::move(correction_logprobs);
+    }
+  }
+
   // The next step drafts from the hidden of the token that ends this block.
   // `Step` leaves that in state->t, so ReadHidden is valid here -- which it is
   // NOT after a ForwardBatch, whose normalising target is its own scratch.
+  // The readback is a D2H copy, so it is part of the round's state upkeep.
+  double hidden_ms = 0.0;
   std::vector<float> hidden_last(H);
   if (h_prev_out != nullptr) {
+    hipEventRecord(spec->ev_a);
     rocm::ReadHidden(trunk, std::span<float>(hidden_last.data(), H), nullptr);
+    hipEventRecord(spec->ev_b);
+    hidden_ms += MsBetween(spec->ev_a, spec->ev_b);
     *h_prev_out = hidden_last;
   }
 
@@ -2424,16 +2728,24 @@ bool SpecStep(void* trunk_ptr, SpecState* spec, std::int32_t base,
       const float* hk = spec->keep.hidden + static_cast<std::size_t>(accepted) *
                                                 spec->keep_hidden_span;
       h_prev_out->resize(H);
-      if (hipMemcpy(h_prev_out->data(), hk, H * sizeof(float),
-                    hipMemcpyDeviceToHost) != hipSuccess) {
+      hipEventRecord(spec->ev_a);
+      const bool copied = hipMemcpy(h_prev_out->data(), hk, H * sizeof(float),
+                                    hipMemcpyDeviceToHost) == hipSuccess;
+      hipEventRecord(spec->ev_b);
+      hidden_ms += MsBetween(spec->ev_a, spec->ev_b);
+      if (!copied) {
         if (error_msg != nullptr)
           *error_msg = "mtp: h_prev image readback failed";
         return false;
       }
     }
   }
-  if (stop_at >= 0 && stop_at + 1 < static_cast<int>(out->size())) {
-    const int keep = stop_at + 1;
+  if (stop_at > 0) {
+    // Keep the tokens BEFORE the stop, so trunk->pos ends at the same length
+    // as the history the caller publishes and validates. stop_at > 0 always
+    // leaves at least `base`, so there is an image row (keep-1) to install and
+    // the caller's next selection is a plain re-sample of the stop.
+    const int keep = stop_at;
     // Same, no replay -- row `keep-1`'s image and its already
     // computed logits are exactly what a stop-token rewind needs.
     hipEventRecord(spec->ev_a);
@@ -2454,8 +2766,12 @@ bool SpecStep(void* trunk_ptr, SpecState* spec, std::int32_t base,
       const float* hk = spec->keep.hidden + static_cast<std::size_t>(keep - 1) *
                                                 spec->keep_hidden_span;
       h_prev_out->resize(H);
-      if (hipMemcpy(h_prev_out->data(), hk, H * sizeof(float),
-                    hipMemcpyDeviceToHost) != hipSuccess) {
+      hipEventRecord(spec->ev_a);
+      const bool copied = hipMemcpy(h_prev_out->data(), hk, H * sizeof(float),
+                                    hipMemcpyDeviceToHost) == hipSuccess;
+      hipEventRecord(spec->ev_b);
+      hidden_ms += MsBetween(spec->ev_a, spec->ev_b);
+      if (!copied) {
         if (error_msg != nullptr) {
           *error_msg = "mtp: h_prev image readback for the stop failed";
         }
@@ -2465,6 +2781,41 @@ bool SpecStep(void* trunk_ptr, SpecState* spec, std::int32_t base,
   }
   if (next_logits->size() < V)
     next_logits->resize(V);
+
+  if (sampled != nullptr) {
+    // Past every fallible step: the working sampler now holds exactly the
+    // draws this block consumed. Hand the next selection its token. A block
+    // that ended on neither a stop nor a rejection samples the bonus from the
+    // last row as a normal step does; its deferred draw belongs to that row,
+    // so the next step emits it instead of resampling (resampling p after a
+    // rejection would be biased: the residual carries the correction).
+    sampling::SamplerState& ws = *sampled->sampler;
+    if (deferred_token < 0) {
+      const auto last = std::span<const float>(rows).subspan(
+          static_cast<std::size_t>(k_this) * V, V);
+      deferred_token = static_cast<std::int32_t>(ws.Sample(last));
+      if (ws.logprobs_enabled()) {
+        deferred_logprobs = ws.CaptureLogprobs(
+            last, static_cast<sampling::TokenId>(deferred_token),
+            ws.logprobs_top_n());
+      }
+    }
+    if (deferred_logprobs.has_value()) {
+      ws.DeferSample(static_cast<sampling::TokenId>(deferred_token),
+                     std::move(*deferred_logprobs));
+    } else {
+      ws.DeferSample(static_cast<sampling::TokenId>(deferred_token));
+    }
+    sampled->verified = true;
+  }
+
+  // The round's state upkeep: the keep-image installs (KDA conv/ssm + hidden
+  // rows) and the hidden readbacks. The KDA image SNAPSHOT the verify writes
+  // lives inside StepMultiDispatch and is therefore part of round_verify.
+  const double upkeep_ms = rollback_ms + hidden_ms;
+  const double round_wall_ms = WallMs(round_t0);
+  const double sync_ms =
+      std::max(0.0, round_wall_ms - draft_ms - verify_ms - upkeep_ms);
 
   // Cost guard. `pt` is what this step cost per token it EMITTED,
   // against what a plain step at the same depth has been costing. The first
@@ -2555,9 +2906,30 @@ bool SpecStep(void* trunk_ptr, SpecState* spec, std::int32_t base,
     stats->draft_ms += draft_ms;
     stats->verify_ms += verify_ms;
     stats->rollback_ms += rollback_ms;
+    // The round breakdown: the same spans, but only for steps that actually
+    // verified a block (k_this >= 1). draft_ms / verify_ms above also carry
+    // the k0 steps and plain fallbacks, so they cannot be divided by rounds.
+    ++stats->rounds;
+    stats->round_ms += round_wall_ms;
+    stats->round_draft_ms += draft_ms;
+    stats->round_verify_ms += verify_ms;
+    stats->upkeep_ms += upkeep_ms;
+    stats->sync_ms += sync_ms;
     const int idx = k_this < 4 ? k_this : 3;
     stats->accept_at_len[idx] += accepted;
     stats->drafted_at_len[idx] += k_this;
+    if (sampled != nullptr) {
+      ++stats->sampled_steps;
+      stats->sampled_drafts += k_this;
+      stats->sampled_accepted += accepted;
+      stats->sampled_pred_accept += pred_accept;
+      if (stop_draft)
+        ++stats->sampled_stop;
+      else if (correction >= 0)
+        ++stats->sampled_rejected;
+      else
+        ++stats->sampled_bonus;
+    }
   }
   return true;
 }
@@ -2591,6 +2963,9 @@ State* NewState(std::uint32_t) {
 }
 void ResetState(State*) noexcept {}
 void DestroyState(State*) noexcept {}
+bool HeadAnchored(const State*) noexcept {
+  return false;
+}
 void SetWindowed(State*, bool) noexcept {}
 void SetAttnWindow(State*, int) noexcept {}
 bool PrimeNext(State*, std::int32_t, std::span<const float>, std::uint32_t,
@@ -2635,6 +3010,18 @@ void ProbeShutdown() {}
 bool SpeculativeEnabled() noexcept {
   return false;
 }
+bool MtpCacheEnabled() noexcept {
+  return false;
+}
+bool MtpSampledEnabled() noexcept {
+  return false;
+}
+std::size_t MtpSampledTopK() noexcept {
+  return 16;
+}
+bool MtpSampledDebug() noexcept {
+  return false;
+}
 bool DepthDraftOk(int, int) noexcept {
   return true;
 }
@@ -2660,8 +3047,8 @@ int SpecDraftLength(const SpecState*) noexcept {
 bool SpecStep(void*, SpecState*, std::int32_t, const std::vector<float>&, bool,
               std::vector<std::int32_t>*, std::vector<float>*,
               std::vector<float>*, SpecStats*,
-              const std::function<bool(std::int32_t)>&,
-              std::string* error_msg) {
+              const std::function<bool(std::int32_t)>&, std::string* error_msg,
+              SampledVerify*) {
   if (error_msg != nullptr) {
     *error_msg = "mtp: built without HIP, so there is no speculative decode";
   }

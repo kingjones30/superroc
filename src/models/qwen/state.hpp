@@ -1,6 +1,7 @@
 #ifndef SUPERROC_MODELS_QWEN_STATE_HPP_
 #define SUPERROC_MODELS_QWEN_STATE_HPP_
 
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -187,12 +188,52 @@ struct QwenLayerWeights {
   QwenTensorRef shortconv_out_proj;  // [hidden -> hidden]
   QwenTensorRef exp_probs_b;         // F32 [expert_count]
   QwenTensorRef attn_sinks;          // FLINT: F32 [num_attention_heads]
+  // INKLING2 (inkling2_loop). Every field below is empty on other families.
+  // Relative-bias attention: the projections of r (n_rel*n_head rows), the
+  // per-bucket table (F32 [relative_dims][extent]) and the clips applied to
+  // q and r before the dot products.
+  QwenTensorRef attn_rel;       // [hidden, relative_dims * heads]
+  QwenTensorRef attn_rel_bias;  // F32 [relative_dims, extent]
+  QwenTensorRef attn_rel_clip;  // F32 [relative_dims, heads]
+  QwenTensorRef attn_q_clip;    // F32 [head_dim, heads]
+  /// The per-head sink logit is a projection of the q input, not a constant.
+  QwenTensorRef attn_sink_proj;  // [hidden, heads]
+  /// Depth-mix queries: the block-start mix of the attention input (one
+  /// column on a local layer, three on a full one) and of the FFN input.
+  QwenTensorRef attn_res_query;  // F32 [hidden, 1|3]
+  QwenTensorRef ffn_res_query;   // F32 [hidden]
+  // Short causal convolutions: the K and V operators, the input-dependent tap
+  // projections of a full layer, and the output convolutions of the attention
+  // and the FFN. F32 [conv_width, channels], tap k of channel c at
+  // c * conv_width + k.
+  QwenTensorRef attn_k_conv;
+  QwenTensorRef attn_v_conv;
+  QwenTensorRef attn_k_conv_proj;  // [hidden, conv_width * kv_heads] full only
+  QwenTensorRef attn_v_conv_proj;  // [hidden, conv_width * kv_heads] full only
+  QwenTensorRef attn_post_conv;    // [conv_width, hidden]
+  QwenTensorRef ffn_post_conv;     // [conv_width, hidden]
+  /// Full layers normalize the Q, K and V inputs separately.
+  QwenTensorRef attn_q_inp_norm;
+  QwenTensorRef attn_k_inp_norm;
+  QwenTensorRef attn_v_inp_norm;
+  /// The MoE's merged gate and up experts: [hidden, 2 * expert_ff, experts].
+  QwenTensorRef ffn_gate_up_exps;
+  /// Re-entered core: the four cross-pass message queries and the down, gain
+  /// and forget projections of each controller. Index order is q, k, v, ffn.
+  QwenTensorRef loop_msg_query;                   // F32 [hidden, 4]
+  std::array<QwenTensorRef, 4> loop_ctrl_down;    // [2 * hidden, gate_rank]
+  std::array<QwenTensorRef, 4> loop_ctrl_gain;    // [gate_rank, hidden]
+  std::array<QwenTensorRef, 4> loop_ctrl_forget;  // [gate_rank, hidden]
 };
 
 /// Full model tensor references mapped directly from GGUF storage.
 struct QwenModelWeights {
   core::ModelConfig config;
   QwenTensorRef token_embd;
+  /// INKLING2: the RMS norm (with gamma) applied to the text embeddings.
+  QwenTensorRef token_embd_norm;
+  /// INKLING2: the depth-mix query of the output head's block mix.
+  QwenTensorRef output_res_query;
   std::vector<QwenLayerWeights> layers;
   QwenTensorRef output_norm;
   QwenTensorRef output;

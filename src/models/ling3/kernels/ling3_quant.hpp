@@ -14,6 +14,18 @@
 // use the fork's unsigned-E4M3 half-scale bit pattern, with S2's e > 0x7e -> 0
 // guard (mmf16dq_ue4m3), which matches rocmfp4_ue4m3_to_fp32_half(). Q8_0 and
 // Q6_K follow ggml-quants.c dequantize_row_q8_0 / dequantize_row_q6_K.
+//
+// The plain legacy quants Q4_0 / Q4_1 / Q5_0 (ids 2 / 3 / 6, the same numbers
+// ggml_type uses) are the Ling-3.2-air artifact: its routed experts, attention
+// and dense projections are Q4_0, five routed-down and the two dense-down
+// tensors are Q4_1, and half the shared experts are Q5_0. Layouts are ggml's
+// block_q4_0 (d | qs[16], 18 B), block_q4_1 (d | m | qs[16], 20 B) and
+// block_q5_0 (d | qh[4] | qs[16], 22 B), decoded exactly as ggml-quants.c
+// dequantize_row_q4_0 / q4_1 / q5_0 do -- Q5_0's element i takes its 5th bit
+// from qh bit i, the layout ggml's quantizer writes. (ggml's CUDA
+// vec_dot_q5_0_q8_1 reads element 16 + 4l's bit from 12 + 4l instead of
+// 16 + 4l -- its own comment says "16 -> 4"; that slip in the deprecated type's
+// GPU path is NOT reproduced here. See kernels/ling3_gemv_q8.hip.)
 
 #include <math.h>
 #include <stddef.h>
@@ -31,6 +43,9 @@ enum { LING3_OK = 0, LING3_ERR_ARG = 1, LING3_ERR_TYPE = 2, LING3_ERR_HIP = 3 };
 
 enum {
   LING3_F32 = 0,
+  LING3_Q4_0 = 2,
+  LING3_Q4_1 = 3,
+  LING3_Q5_0 = 6,
   LING3_Q8_0 = 8,
   LING3_Q5_K = 13,
   LING3_Q6_K = 14,
@@ -135,6 +150,12 @@ LING3_HD inline int ling3_blck_size(int qtype) {
   switch (qtype) {
     case LING3_F32:
       return 1;
+    case LING3_Q4_0:
+      return 32;
+    case LING3_Q4_1:
+      return 32;
+    case LING3_Q5_0:
+      return 32;
     case LING3_Q8_0:
       return 32;
     case LING3_Q5_K:
@@ -154,6 +175,12 @@ LING3_HD inline int ling3_type_size(int qtype) {
   switch (qtype) {
     case LING3_F32:
       return 4;
+    case LING3_Q4_0:
+      return 18;
+    case LING3_Q4_1:
+      return 20;
+    case LING3_Q5_0:
+      return 22;
     case LING3_Q8_0:
       return 34;
     case LING3_Q5_K:
@@ -209,6 +236,37 @@ LING3_HD inline struct ling3_term ling3_term_block(int qtype,
     // block_q8_0: ggml_half d; int8 qs[32]
     t.f = ling3_fp16_to_fp32(ling3_ld16(blk));
     t.c0 = (int)(int8_t)ling3_ld8(blk + 2 + local);
+    return t;
+  }
+  if (qtype == LING3_Q4_0) {
+    // ggml-quants.c dequantize_row_q4_0: d fp16 | qs[16]; the low nibble of
+    // qs[j] is element j, the high nibble element 16 + j, both biased by 8.
+    const uint8_t byte = ling3_ld8(blk + 2 + (local & 15));
+    const int nib = (local < 16) ? (int)(byte & 0x0f) : (int)(byte >> 4);
+    t.f = ling3_fp16_to_fp32(ling3_ld16(blk));
+    t.c0 = nib - 8;
+    return t;
+  }
+  if (qtype == LING3_Q5_0) {
+    // ggml-quants.c dequantize_row_q5_0: d fp16 | qh[4] | qs[16]. Element i
+    // is nibble_i | (qh bit i << 4): element j (< 16) takes qh bit j, element
+    // 16 + j takes qh bit 16 + j -- the layout quantize_row_q5_0_ref writes
+    // (`<< (j + qk/2)`), and what the CPU dequantizer reads back
+    // (`(qh >> (j + 12)) & 0x10`). Bias 16.
+    const uint32_t qh = (uint32_t)ling3_ld8(blk + 2) |
+                        ((uint32_t)ling3_ld8(blk + 3) << 8) |
+                        ((uint32_t)ling3_ld8(blk + 4) << 16) |
+                        ((uint32_t)ling3_ld8(blk + 5) << 24);
+    const int j = local & 15;
+    const uint8_t byte = ling3_ld8(blk + 6 + j);
+    int q;
+    if (local < 16) {
+      q = (int)(byte & 0x0f) | (int)((qh >> j) << 4 & 0x10u);
+    } else {
+      q = (int)(byte >> 4) | (int)((qh >> (j + 12)) & 0x10u);
+    }
+    t.f = ling3_fp16_to_fp32(ling3_ld16(blk));
+    t.c0 = q - 16;
     return t;
   }
   if (qtype == LING3_Q4_0_ROCMFP4 || qtype == LING3_Q4_0_ROCMFP4_FAST) {
@@ -287,6 +345,21 @@ LING3_HD inline float ling3_q5k_value(const uint8_t* blk, int local) {
   return (d * (float)sc) * (float)quant - (dmin * (float)m);
 }
 
+// Q4_1 is the other type whose decoded value is not one product: d * q + m,
+// an unsigned nibble and an additive minimum (ggml block_q4_1: d fp16 | m
+// fp16 | qs[16], 20 B; dequantize_row_q4_1 computes x0*d + m). Association
+// follows ggml: the product first, then the sum.
+LING3_HD inline float ling3_q4_1_value(const uint8_t* blk, int local) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const uint8_t byte = ling3_ld8(blk + 4 + (local & 15));
+  const int nib = (local < 16) ? (int)(byte & 0x0f) : (int)(byte >> 4);
+  const float d = ling3_fp16_to_fp32(ling3_ld16(blk));
+  const float m = ling3_fp16_to_fp32(ling3_ld16(blk + 2));
+  return (float)nib * d + m;
+}
+
 LING3_HD inline float ling3_elem(int qtype, const void* row, int i) {
   int bsz = ling3_blck_size(qtype);
   int tsz = ling3_type_size(qtype);
@@ -294,6 +367,9 @@ LING3_HD inline float ling3_elem(int qtype, const void* row, int i) {
     return 0.f;
   }
   const uint8_t* p = (const uint8_t*)row + ((size_t)(i / bsz) * (size_t)tsz);
+  if (qtype == LING3_Q4_1) {
+    return ling3_q4_1_value(p, i % bsz);
+  }
   return ling3_term_f32(ling3_term_block(qtype, p, i % bsz));
 }
 
