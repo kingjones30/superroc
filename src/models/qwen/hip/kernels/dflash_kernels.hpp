@@ -140,6 +140,14 @@ struct DFlashSelectorSequence {
 // head_rows != 0: `logits` holds rows [0, head_rows) and `tail_logits` holds
 // rows [tail_start, vocab_size), each slot-major; candidates keep their
 // vocabulary ids.
+// `partial_max` / `partial_sumexp` (optional, both or neither): one float per
+// (proposal row, partial block) receiving the row's chunk log-sum-exp while the
+// block scans it. With them, a greedy sequence's confidence output becomes the
+// slot's top-1 softmax probability over the whole scanned vocabulary
+// (SUPERROC_DFLASH_P_MIN in the draft backend); without them confidence stays
+// 1.0 for greedy, exactly as before. Allocate
+// DFlashSelectorPartialBlocks(vocab_size, head_rows, tail_start) floats per
+// proposal row.
 void LaunchDFlashSelectorBatch(
     const float* logits, const float* projected_hidden,
     const void* predecessor_codebook_bf16, const void* successor_codebook_bf16,
@@ -149,7 +157,16 @@ void LaunchDFlashSelectorBatch(
     std::span<const DFlashSelectorSequence> sequences, std::uint32_t vocab_size,
     std::uint32_t selector_rank, std::uint32_t selector_top_k,
     hipStream_t stream, std::uint32_t head_rows = 0U,
-    const float* tail_logits = nullptr, std::uint32_t tail_start = 0U);
+    const float* tail_logits = nullptr, std::uint32_t tail_start = 0U,
+    float* partial_max = nullptr, float* partial_sumexp = nullptr);
+
+/// Partial blocks the selector's vocabulary scan launches for one proposal row
+/// with the same `head_rows` / `tail_start` trim the batch launch takes
+/// (head_rows = 0 scans the whole vocabulary in `logits`). Sizes `partial_max`
+/// and `partial_sumexp`.
+[[nodiscard]] std::uint32_t DFlashSelectorPartialBlocks(
+    std::uint32_t vocab_size, std::uint32_t head_rows,
+    std::uint32_t tail_start) noexcept;
 
 }  // namespace superroc::hip::kernels
 #endif  // defined(ENGINE_ENABLE_HIP)

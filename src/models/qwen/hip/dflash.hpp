@@ -295,6 +295,10 @@ private:
   float* d_selector_candidate_probabilities_{nullptr};
   float* d_selector_uniforms_{nullptr};
   float* d_confidences_{nullptr};
+  // Top-1 probability gate (SUPERROC_DFLASH_P_MIN): the selector vocabulary
+  // scan's per-(row, block) (max, sum-of-exp), one pair per block.
+  float* d_selector_lse_max_{nullptr};
+  float* d_selector_lse_sum_{nullptr};
   std::uint32_t* d_out_token_{nullptr};
   hip_bfloat16* d_bf16_input_{nullptr};
   std::size_t scratch_bytes_{0};

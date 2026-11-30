@@ -35,6 +35,8 @@ public:
   struct Timings {
     double verify_ms{0.0};
     std::uint64_t verify_calls{0};
+    // Rows of the verification chunks (1 + drafted per non-empty round).
+    std::uint64_t verify_rows{0};
     double commit_ms{0.0};
     std::uint64_t commit_calls{0};
   };

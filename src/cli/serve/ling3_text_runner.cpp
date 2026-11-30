@@ -270,7 +270,11 @@ TextPrefillStep Ling3TextRunner::Prefill(
           prompt.begin() + static_cast<std::ptrdiff_t>(i),
           prompt.begin() + static_cast<std::ptrdiff_t>(i + take));
       std::string error;
-      if (!session.EvaluateBatch(chunk, &error)) {
+      // Only the chunk that ends the prompt has its logits read (the
+      // decode below); with SUPERROC_LING3_HEAD_LAST=1 Session::EvaluateBatch
+      // skips the LM head for the others.
+      const bool last_chunk = end == prompt.size();
+      if (!session.EvaluateBatch(chunk, &error, last_chunk)) {
         std::fprintf(stderr,
                      "LS4 Prefill: EvaluateBatch failed: %s (n=%zu pos=%u)\n",
                      error.c_str(), take, session.Position());

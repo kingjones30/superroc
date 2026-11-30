@@ -166,6 +166,10 @@ void DestroyState(State* state) noexcept;
 /// n * vocab -- the teacher-forcing comparison the batch gate runs on. The
 /// all-positions device buffer only exists when LING3_BATCH_ALL_LOGITS=1 was
 /// set when the state was created (a ~322 MB test-only scratch at chunk 512).
+/// An EMPTY span asks for no logits at all -- the LM head is not run for
+/// this chunk -- and is accepted only with SUPERROC_LING3_HEAD_LAST=1 (the
+/// caller's "interior chunk of a prompt" mark); with the switch off it is
+/// the "logits span too small" refusal it always was.
 ///
 /// Fails closed: refuses n above the chunk cap the buffers were sized for, a
 /// position past max_ctx, streamed-expert loads, or any launch error -- the
@@ -291,6 +295,11 @@ struct MultiRowKeep {
 /// True when this load can serve ForwardBatch: weights resident (the routed
 /// experts staged per token have no batched path) and Init succeeded.
 [[nodiscard]] bool BatchCapable() noexcept;
+
+/// SUPERROC_LING3_HEAD_LAST is on: Session::EvaluateBatch then hands an
+/// interior chunk's ForwardBatch an empty `out_logits` (no LM head for it)
+/// and the remaining m = 1 head call runs on the decode GEMV.
+[[nodiscard]] bool HeadLast() noexcept;
 
 }  // namespace superroc::models::ling3::rocm
 

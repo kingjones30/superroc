@@ -336,12 +336,37 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   }
   rocm::Executor::Options exec;
   exec.max_batch = m->PrefillThroughCapacity();
+  // SUPERROC_FN_COPY_VERIFY_ROWS=16|32|64|96|128 widens the speculative verify
+  // so a prompt-lookup copy may propose up to that many source tokens; neural
+  // (MTP) rounds stay at the length controller's k. Unset keeps today's
+  // 8-row path (copy drafts stop at kMaxMtpDraftTokens).
+  const char* copy_verify =
+      ::superroc::core::GetEnv("SUPERROC_FN_COPY_VERIFY_ROWS");
+  std::uint32_t copy_verify_rows = 0;
+  if (copy_verify != nullptr && copy_verify[0] != '\0') {
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(copy_verify, &end, 10);
+    if (end != copy_verify && *end == '\0' &&
+        (parsed == 16 || parsed == 32 || parsed == 64 || parsed == 96 ||
+         parsed == 128)) {
+      copy_verify_rows = static_cast<std::uint32_t>(parsed);
+      std::fprintf(stderr, "FN_COPY_VERIFY_ROWS %lu\n", parsed);
+    } else {
+      std::fprintf(stderr,
+                   "FN_COPY_VERIFY_ROWS invalid "
+                   "SUPERROC_FN_COPY_VERIFY_ROWS='%s' (want 16/32/64/96/128); "
+                   "using 8\n",
+                   copy_verify);
+    }
+  }
   // Neural drafts stop at max_draft_tokens, the length controller's limit. A
   // copy from the prompt may fill every row the verify serves;
-  // SUPERROC_FN_COPY_WIDE=0 keeps copies at the same limit.
+  // SUPERROC_FN_COPY_WIDE=0 keeps copies at the same limit. The wide-verify
+  // switch, if set, overrides both with its row count.
   const char* copy_wide = ::superroc::core::GetEnv("SUPERROC_FN_COPY_WIDE");
   const std::uint32_t verify_drafts =
-      copy_wide != nullptr && copy_wide[0] == '0'
+      copy_verify_rows != 0 ? copy_verify_rows - 1
+      : copy_wide != nullptr && copy_wide[0] == '0'
           ? options.max_draft_tokens
           : std::max(options.max_draft_tokens, kMaxMtpDraftTokens);
   exec.max_logit_rows =
@@ -1382,7 +1407,14 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // Both execution paths use the same request-local copy rule. Scheduling
   // a peer must not change a sampled request's proposals or RNG sequence.
   // A request's first speculative step copies nothing (see PromptLookup).
-  pending->lookup_cap = lookup_.Step(base) ? cap : 0;
+  // the wide copy verify is an isolated single-session route.
+  // ForwardBatch caps a speculative chain at kVecBatch rows, so a batched
+  // cohort keeps today's width even when SUPERROC_FN_COPY_VERIFY_ROWS widens
+  // max_speculative; only DecodeStep (defer_head false) uses the switch.
+  pending->lookup_cap =
+      lookup_.Step(base)
+          ? (defer_head ? std::min<std::size_t>(cap, rocm::kVecBatch) : cap)
+          : 0;
   if (pending->lookup_cap != 0) {
     lookup_.Extend(tokens_, sampled);
   }
@@ -1499,7 +1531,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
     return true;
   }
   sampler.Accept(static_cast<sampling::TokenId>(anchor));
-  std::array<rocm::ArgmaxCandidate, kMaxMtpDraftTokens> greedy{};
+  // A wide copy verify serves up to kMaxCopyVerifyRows rows (k-1 proposals).
+  std::array<rocm::ArgmaxCandidate, rocm::kMaxCopyVerifyRows> greedy{};
   if (gpu_greedy &&
       !exec.GreedyMtpPredictions(std::span(greedy).first(k - 1), sampler,
                                  std::span(chain).subspan(1), error_msg)) {

@@ -25,9 +25,19 @@ struct PreparedPrompt;
 
 /// Batched-prefill knobs (read once per process):
 ///   LING3_PREFILL_BATCH=0  disables batching (token-at-a-time, the old path)
-///   LING3_PREFILL_CHUNK=N  tokens per ForwardBatch call, clamped to [1, 512]
+///   LING3_PREFILL_CHUNK=N  tokens per ForwardBatch call, clamped to [1,
+///   PrefillChunkMax()]
 bool PrefillBatchEnabled();
 std::uint32_t PrefillBatchChunk();
+
+/// The upper bound of LING3_PREFILL_CHUNK: Session::kPrefillChunk unless
+/// SUPERROC_LING3_CHUNK_MAX=<n> raises it (clamped to [1, 8192]). Read once
+/// per process; the ROCm backend sizes every chunk-scratch buffer from the
+/// same value (rocm_backend.cpp BatchChunkCap), so a larger chunk costs
+/// memory in proportion -- the MoE slot buffers and the per-chunk hidden
+/// copies -- and nothing else assumes 512 (the fused prefill attention runs
+/// a chunk in 512-token sub-batches).
+std::uint32_t PrefillChunkMax();
 
 class Session;
 class Model;
@@ -92,9 +102,11 @@ public:
   }
   [[nodiscard]] std::size_t AllocatedBytes() const noexcept;
 
-  /// How many tokens one Prefill call may consume. Batched
+  /// How many tokens one Prefill call may consume by default. Batched
   /// prefill runs chunks of up to this many tokens in one pass per layer
-  /// (ForwardBatch); the effective chunk is min(this, LING3_PREFILL_CHUNK).
+  /// (ForwardBatch); the effective chunk is min(PrefillChunkMax(),
+  /// LING3_PREFILL_CHUNK), where SUPERROC_LING3_CHUNK_MAX may raise the
+  /// bound above this default.
   /// LING3_PREFILL_BATCH=0 caps prefill back to token-at-a-time.
   static constexpr std::uint32_t kPrefillChunk = 512;
 
@@ -152,8 +164,17 @@ public:
   /// Prefill `tokens` in one batched pass (ForwardBatch on the ROCm
   /// backend; the CPU reference deliberately loops single-token steps because
   /// it is the oracle). Leaves the logits of the LAST token in logits_.
+  ///
+  /// `last_chunk` says whether this call ends the prompt (true by default, so
+  /// a single call behaves as it always did). A prompt longer than the chunk
+  /// is a loop of these calls and only the last one's logits are ever read --
+  /// the next chunk's overwrite them -- so with SUPERROC_LING3_HEAD_LAST=1 an
+  /// interior chunk (last_chunk = false) skips the LM head and leaves
+  /// logits_ empty; the per-row hidden the MTP head primes from is produced
+  /// either way. Without the switch the flag changes nothing.
   [[nodiscard]] bool EvaluateBatch(std::span<const std::int32_t> tokens,
-                                   std::string* error_msg = nullptr);
+                                   std::string* error_msg = nullptr,
+                                   bool last_chunk = true);
   /// Publish image rows and M-RoPE for the request that is about to prefill.
   void BindVision(const vision::PreparedPrompt& prepared);
   /// Drop them. A text request must not keep the previous image's positions.
@@ -235,7 +256,7 @@ public:
     return max_context_;
   }
   [[nodiscard]] std::uint32_t PrefillCapacity() const noexcept {
-    return Session::kPrefillChunk;
+    return PrefillChunkMax();
   }
   [[nodiscard]] std::string ModelName() const;
   [[nodiscard]] BackendKind backend() const noexcept {

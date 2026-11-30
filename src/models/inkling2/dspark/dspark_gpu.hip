@@ -1939,6 +1939,127 @@ void Softmax4Host(const float* x, float* y) {
   }
 }
 
+constexpr int kSampleMaxK = 64;
+constexpr int kSampleBlocks = 32;
+constexpr int kSampleThreads = 256;
+
+__device__ __forceinline__ void SampleInsert(float score, std::uint32_t id,
+                                             float* scores, std::uint32_t* ids,
+                                             std::uint32_t top_k) {
+  if (!(score > scores[top_k - 1U])) {
+    return;
+  }
+  std::uint32_t slot = top_k - 1U;
+  while (slot > 0U && score > scores[slot - 1U]) {
+    scores[slot] = scores[slot - 1U];
+    ids[slot] = ids[slot - 1U];
+    --slot;
+  }
+  scores[slot] = score;
+  ids[slot] = id;
+}
+
+__global__ void SamplePartialKernel(const float* __restrict__ row, int vocab,
+                                    float* __restrict__ part_scores,
+                                    std::uint32_t* __restrict__ part_ids,
+                                    std::uint32_t top_k) {
+  float local_scores[kSampleMaxK];
+  std::uint32_t local_ids[kSampleMaxK];
+  for (std::uint32_t i = 0; i < top_k; ++i) {
+    local_scores[i] = -1.0e30F;
+    local_ids[i] = 0;
+  }
+  const int nthreads = static_cast<int>(blockDim.x * gridDim.x);
+  const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  for (int i = tid; i < vocab; i += nthreads) {
+    const float v = row[i];
+    if (!isfinite(v)) {
+      continue;
+    }
+    SampleInsert(v, static_cast<std::uint32_t>(i), local_scores, local_ids,
+                 top_k);
+  }
+  __shared__ float shared_scores[kSampleMaxK];
+  __shared__ std::uint32_t shared_ids[kSampleMaxK];
+  if (threadIdx.x == 0) {
+    for (std::uint32_t i = 0; i < top_k; ++i) {
+      shared_scores[i] = -1.0e30F;
+      shared_ids[i] = 0;
+    }
+  }
+  __syncthreads();
+  for (int t = 0; t < static_cast<int>(blockDim.x); ++t) {
+    __syncthreads();
+    if (static_cast<int>(threadIdx.x) == t) {
+      for (std::uint32_t i = 0; i < top_k; ++i) {
+        if (local_scores[i] > -0.9e30F) {
+          SampleInsert(local_scores[i], local_ids[i], shared_scores,
+                       shared_ids, top_k);
+        }
+      }
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < top_k) {
+    const std::uint32_t out =
+        static_cast<std::uint32_t>(blockIdx.x) * top_k + threadIdx.x;
+    part_scores[out] = shared_scores[threadIdx.x];
+    part_ids[out] = shared_ids[threadIdx.x];
+  }
+}
+
+__global__ void SampleFinalizeKernel(
+    const float* __restrict__ part_scores,
+    const std::uint32_t* __restrict__ part_ids, std::uint32_t n_part,
+    float* __restrict__ out_scores, std::uint32_t* __restrict__ out_ids,
+    float temperature, float uniform, std::uint32_t top_k,
+    std::uint32_t* __restrict__ out_token,
+    std::uint32_t* __restrict__ d_prev, float* __restrict__ out_probs) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) {
+    return;
+  }
+  float scores[kSampleMaxK];
+  std::uint32_t ids[kSampleMaxK];
+  for (std::uint32_t i = 0; i < top_k; ++i) {
+    scores[i] = -1.0e30F;
+    ids[i] = 0;
+  }
+  for (std::uint32_t i = 0; i < n_part; ++i) {
+    const float v = part_scores[i];
+    if (!isfinite(v)) {
+      continue;
+    }
+    SampleInsert(v, part_ids[i], scores, ids, top_k);
+  }
+  const float best = scores[0];
+  const float divisor = fmaxf(temperature, 1e-30F);
+  float weights[kSampleMaxK];
+  float total = 0.0F;
+  for (std::uint32_t i = 0; i < top_k; ++i) {
+    weights[i] = expf((scores[i] - best) / divisor);
+    total += weights[i];
+  }
+  const float inv = 1.0F / fmaxf(total, 1e-30F);
+  float threshold =
+      fminf(fmaxf(uniform, 0.0F), 0.99999994F) * total;
+  std::uint32_t chosen = top_k - 1U;
+  for (std::uint32_t i = 0; i < top_k; ++i) {
+    out_ids[i] = ids[i];
+    out_scores[i] = scores[i];
+    out_probs[i] = weights[i] * inv;
+    threshold -= weights[i];
+    if (threshold < 0.0F && chosen == top_k - 1U) {
+      chosen = i;
+    }
+  }
+  if (top_k == 1) {
+    chosen = 0;
+  }
+  const std::uint32_t tok = ids[chosen];
+  *out_token = tok;
+  *d_prev = tok;
+}
+
 }  // namespace
 
 struct InkDsparkGpuSession::Device {
@@ -2041,6 +2162,13 @@ struct InkDsparkGpuSession::Device {
   std::uint32_t* d_prev = nullptr;
   float* d_pmax = nullptr;
   Scored* partials = nullptr;
+  float* sample_partial_scores = nullptr;
+  std::uint32_t* sample_partial_ids = nullptr;
+  std::uint32_t* sample_tokens = nullptr;
+  std::uint32_t* sample_ids = nullptr;
+  float* sample_scores = nullptr;
+  float* sample_probs = nullptr;
+  float* sample_uniforms = nullptr;
 
   bool fold = true;
   bool fuse = true;
@@ -2062,6 +2190,12 @@ struct InkDsparkGpuSession::Device {
   std::size_t act_q8_cap = 0;
   void* act_bf = nullptr;
   double basis_seconds = 0;
+  // Per-link sampled path: link 0 prepares the block (the same prefix the
+  // full block uses), later links continue it in order. Any Inject,
+  // SkipTo, Reset, or Draft drops the prepared block.
+  bool link_prepared_ = false;
+  std::uint32_t link_pos_ = 0;
+  std::uint32_t link_next_ = 0;
   struct GemmAcc {
     char name[24];
     int m = 0;
@@ -2721,6 +2855,20 @@ struct InkDsparkGpuSession::Device {
     SUPERROC_CHECK_LAUNCH("SwiGluKernel");
   }
 
+  void RewindTo(std::uint32_t position) {
+    if (position > n_pos) {
+      throw std::runtime_error("rewind position is past the injected count");
+    }
+    for (auto& tag : tags) {
+      if (tag != std::numeric_limits<std::uint32_t>::max() &&
+          tag > position) {
+        tag = std::numeric_limits<std::uint32_t>::max();
+      }
+    }
+    link_prepared_ = false;
+    n_pos = position;
+  }
+
   void SkipTo(std::uint32_t position) {
     if (position < n_pos) {
       throw std::runtime_error("skip position is behind the injected count");
@@ -2732,6 +2880,7 @@ struct InkDsparkGpuSession::Device {
     if (position == n_pos) {
       return;
     }
+    link_prepared_ = false;
     if (RingCacheEnabled()) {
       // Zero the skipped slots, wrapping at the cache capacity. A span at or
       // past the capacity zeroes every slot (each residue is covered).
@@ -2794,6 +2943,7 @@ struct InkDsparkGpuSession::Device {
     if (!RingCacheEnabled() && position >= kMaxPos) {
       throw std::runtime_error("inject position exceeds the gpu drafter cache");
     }
+    link_prepared_ = false;
     HIP_CHECK(hipMemcpy(taps, host_taps, sizeof(float) * 4U * kHidden,
                        hipMemcpyHostToDevice));
     HIP_CHECK(hipEventRecord(tap0, stream));
@@ -2845,6 +2995,7 @@ struct InkDsparkGpuSession::Device {
             static_cast<std::uint64_t>(kMaxPos)) {
       throw std::runtime_error("inject position exceeds the gpu drafter cache");
     }
+    link_prepared_ = false;
     constexpr std::uint32_t kChunk = 512;
     const std::size_t row_floats = 4U * kHidden;
     if (inject_staging == nullptr) {
@@ -3151,9 +3302,317 @@ struct InkDsparkGpuSession::Device {
     HIP_CHECK(hipEventRecord(ev1, stream));
   }
 
+  // Block prefix for the per-link path: the launches EnqueueBlock runs
+  // before the recurrent links, always for the full 7-row block, with
+  // `id_prev` as the anchor token. No profiling marks and no event records:
+  // this path leaves the group-time counters alone.
+  void DraftLinkBegin(std::uint32_t pos0, std::uint32_t id_prev) {
+    host_vary.token = id_prev;
+    host_vary.pos0 = pos0;
+    host_vary.hist_end = pos0;
+    for (int layer_i = 0; layer_i < 3; ++layer_i) {
+      const std::uint32_t hist_end = pos0;
+      host_vary.hist_start[layer_i] =
+          layers[layer_i].local && hist_end + 1U > window
+              ? hist_end + 1U - window
+              : 0U;
+    }
+    if (RingCacheEnabled() &&
+        pos0 > static_cast<std::uint32_t>(kMaxPos)) {
+      const std::uint32_t floor =
+          pos0 - static_cast<std::uint32_t>(kMaxPos - kBlock);
+      for (int layer_i = 0; layer_i < 3; ++layer_i) {
+        if (host_vary.hist_start[layer_i] < floor) {
+          host_vary.hist_start[layer_i] = floor;
+        }
+      }
+    }
+    host_vary.ring = RingCacheEnabled() ? 1U : 0U;
+    const std::size_t slot = static_cast<std::size_t>(pos0 - 1U) % tags.size();
+    host_vary.ctx = anchor + slot * kHidden;
+    HIP_CHECK(hipMemcpyAsync(d_vary, &host_vary, sizeof(host_vary),
+                             hipMemcpyHostToDevice, stream));
+    EmbedMaskKernel<<<1, 256, 0, stream>>>(
+        static_cast<const InkQ8Block*>(token_embd), token_norm, mask, hidden,
+        d_vary, head_eps);
+    SUPERROC_CHECK_LAUNCH("EmbedMaskKernel");
+
+    static const char* kLinkQkvName[3] = {"layer0_qkv", "layer1_qkv",
+                                          "layer2_qkv"};
+    static const char* kLinkOName[3] = {"layer0_o", "layer1_o", "layer2_o"};
+    static const char* kLinkGuName[3] = {"layer0_gateup", "layer1_gateup",
+                                         "layer2_gateup"};
+    static const char* kLinkDName[3] = {"layer0_down", "layer1_down",
+                                        "layer2_down"};
+    for (int layer_i = 0; layer_i < 3; ++layer_i) {
+      Layer& layer = layers[layer_i];
+      Rms(normed, hidden, layer.attn_norm, kBlock, kHidden, rms_eps);
+      GemmQ8(layer.qkv, normed, packed_qkv, kBlock, kQkv, kHidden,
+             kLinkQkvName[layer_i], true);
+      PostQkvKernel<<<kBlock * (kHeads + kKvHeads), 32, 0, stream>>>(
+          packed_qkv, query, key, value, layer.attn_q_norm, layer.attn_k_norm,
+          inv_freq, d_vary, rms_eps, layer_i, nullptr);
+      SUPERROC_CHECK_LAUNCH("PostQkvKernel");
+
+      if (OldDraftKernels()) {
+        AttnKernel<<<kBlock * kHeads, 32, 0, stream>>>(
+            query, key, value, layer.cache_k, layer.cache_v, attn, d_vary,
+            layer_i, window, layer.local, scale);
+        SUPERROC_CHECK_LAUNCH("AttnKernel");
+      } else {
+        AttnOnlineKernel<<<kBlock * kHeads, 256, 0, stream>>>(
+            query, key, value, layer.cache_k, layer.cache_v, attn, d_vary,
+            layer_i, window, layer.local, scale);
+        SUPERROC_CHECK_LAUNCH("AttnOnlineKernel");
+      }
+      GemmQ8(layer.attn_output, attn, proj, kBlock, kHidden, kQ,
+             kLinkOName[layer_i], true);
+      LaunchAdd(hidden, proj, kBlock * kHidden);
+      Rms(normed, hidden, layer.ffn_norm, kBlock, kHidden, rms_eps);
+      GemmQ8(layer.gate_up, normed, packed_ffn, kBlock, 2 * kFf, kHidden,
+             kLinkGuName[layer_i], true);
+      {
+        int blocks = 0;
+        int threads = 0;
+        LaunchGrid(kBlock * kFf, &blocks, &threads);
+        SwiGluPackedKernel<<<blocks, threads, 0, stream>>>(packed_ffn, gate);
+        SUPERROC_CHECK_LAUNCH("SwiGluPackedKernel");
+      }
+      GemmQ8(layer.ffn_down, gate, proj, kBlock, kHidden, kFf,
+             kLinkDName[layer_i], true);
+      LaunchAdd(hidden, proj, kBlock * kHidden);
+    }
+
+    Rms(normed, hidden, output_norm, kBlock, kHidden, rms_eps);
+    GemmQ8(output, normed + kHidden, raw_h, kBlock - 1,
+           static_cast<int>(vocab), kHidden, "head", false);
+    HIP_CHECK(hipMemsetAsync(state, 0, sizeof(float) * kRank, stream));
+    SeedPrevKernel<<<1, 1, 0, stream>>>(d_vary, d_prev);
+    SUPERROC_CHECK_LAUNCH("SeedPrevKernel");
+  }
+
+  void EnsureSampleBuffers() {
+    if (sample_partial_scores != nullptr) {
+      return;
+    }
+    sample_partial_scores =
+        AllocF(static_cast<std::size_t>(kSampleBlocks) * kSampleMaxK);
+    sample_scores = AllocF(static_cast<std::size_t>(7) * kSampleMaxK);
+    sample_probs = AllocF(static_cast<std::size_t>(7) * kSampleMaxK);
+    void* pids = nullptr;
+    HIP_CHECK(hipMalloc(
+        &pids, sizeof(std::uint32_t) *
+                   static_cast<std::size_t>(kSampleBlocks) * kSampleMaxK));
+    Keep(pids);
+    sample_partial_ids = static_cast<std::uint32_t*>(pids);
+    void* ptok = nullptr;
+    HIP_CHECK(hipMalloc(&ptok, sizeof(std::uint32_t) * 7));
+    Keep(ptok);
+    sample_tokens = static_cast<std::uint32_t*>(ptok);
+    void* pout = nullptr;
+    HIP_CHECK(hipMalloc(
+        &pout,
+        sizeof(std::uint32_t) * static_cast<std::size_t>(7) * kSampleMaxK));
+    Keep(pout);
+    sample_ids = static_cast<std::uint32_t*>(pout);
+  }
+
+  void DraftLinkCompute(std::uint32_t link) {
+    superroc::hip::LaunchEmbeddingLookup(markov, core::GgmlType::kBF16, d_prev,
+                                         prev_embd, kRank, stream);
+    const float* row = normed + static_cast<std::size_t>(link + 1U) * kHidden;
+    {
+      int blocks = 0;
+      int threads = 0;
+      LaunchGrid(kJoint, &blocks, &threads);
+      PackJointKernel<<<blocks, threads, 0, stream>>>(joint_row, state,
+                                                      prev_embd, row, d_vary);
+      SUPERROC_CHECK_LAUNCH("PackJointKernel");
+    }
+    if (exact) {
+      GemmBf16(joint, joint_row, y, 1, kY, kJoint);
+      LaunchBias(y, joint_bias, kY);
+    } else {
+      // 768 warps, one per output row. The chassis small-batch GEMM
+      // covers this M with 24 blocks and measured 65 GB/s.
+      JointGemvKernel<<<kY / 8, 256, 0, stream>>>(
+          static_cast<const std::uint16_t*>(joint), joint_row, joint_bias, y);
+      SUPERROC_CHECK_LAUNCH("JointGemvKernel");
+    }
+    HeadStateKernel<<<1, kRank, 0, stream>>>(y, state, prev_embd);
+    SUPERROC_CHECK_LAUNCH("HeadStateKernel");
+    if (fold) {
+      int blocks = 0;
+      int threads = 0;
+      LaunchGrid(static_cast<int>(vocab >> 1), &blocks, &threads);
+      if (basis_kind == 2) {
+        BasisSoftcapF16Kernel<<<blocks, threads, 0, stream>>>(
+            raw_h + static_cast<std::size_t>(link) * vocab, basis_bf,
+            bias_logit, prev_embd,
+            logits + static_cast<std::size_t>(link) * vocab,
+            static_cast<int>(vocab), softcap);
+        SUPERROC_CHECK_LAUNCH("BasisSoftcapF16Kernel");
+      } else if (use_bf16_basis) {
+        BasisSoftcapBf16Kernel<<<blocks, threads, 0, stream>>>(
+            raw_h + static_cast<std::size_t>(link) * vocab, basis_bf,
+            bias_logit, prev_embd,
+            logits + static_cast<std::size_t>(link) * vocab,
+            static_cast<int>(vocab), softcap);
+        SUPERROC_CHECK_LAUNCH("BasisSoftcapBf16Kernel");
+      } else {
+        BasisSoftcapKernel<<<blocks, threads, 0, stream>>>(
+            raw_h + static_cast<std::size_t>(link) * vocab, basis, bias_logit,
+            prev_embd, logits + static_cast<std::size_t>(link) * vocab,
+            static_cast<int>(vocab), softcap);
+        SUPERROC_CHECK_LAUNCH("BasisSoftcapKernel");
+      }
+    } else {
+      GemmBf16(hidden_out, prev_embd, corr, 1, kHidden, kRank);
+      LaunchBias(corr, hidden_out_bias, kHidden);
+      GemmQ8(output, corr, raw_c, 1, static_cast<int>(vocab), kHidden);
+      int blocks = 0;
+      int threads = 0;
+      LaunchGrid(static_cast<int>(vocab), &blocks, &threads);
+      AddSoftcapKernel<<<blocks, threads, 0, stream>>>(
+          raw_h + static_cast<std::size_t>(link) * vocab, raw_c,
+          logits + static_cast<std::size_t>(link) * vocab,
+          static_cast<int>(vocab), softcap);
+      SUPERROC_CHECK_LAUNCH("AddSoftcapKernel");
+    }
+  }
+
+  void DraftLinkStep(std::uint32_t link, float* row_host_out) {
+    DraftLinkCompute(link);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    HIP_CHECK(hipMemcpy(row_host_out,
+                        logits + static_cast<std::size_t>(link) * vocab,
+                        sizeof(float) * vocab, hipMemcpyDeviceToHost));
+  }
+
+  void DraftSampledDevice(std::uint32_t pos, std::uint32_t id_prev,
+                          std::uint32_t count, float temperature,
+                          const float* uniforms_host, std::uint32_t top_k,
+                          std::uint32_t* tokens_out, std::uint32_t* ids_out,
+                          float* probs_out) {
+    if (tokens_out == nullptr || ids_out == nullptr || probs_out == nullptr ||
+        uniforms_host == nullptr) {
+      throw std::runtime_error("sampled device output is null");
+    }
+    if (count < 1 || count >= static_cast<std::uint32_t>(kBlock)) {
+      throw std::runtime_error("sampled device count is outside the block");
+    }
+    if (top_k < 1 || top_k > static_cast<std::uint32_t>(kSampleMaxK)) {
+      throw std::runtime_error("sampled device width is outside 1..64");
+    }
+    if (!std::isfinite(temperature) || temperature <= 0.0F) {
+      throw std::runtime_error("sampled device temperature is not positive");
+    }
+    if (pos == 0 || pos != n_pos) {
+      throw std::runtime_error("draft position is not the next token after inject");
+    }
+    if (id_prev >= vocab_padded) {
+      throw std::runtime_error("anchor token id is outside the padded vocab");
+    }
+    const std::size_t slot = static_cast<std::size_t>(pos - 1U) % tags.size();
+    if (tags[slot] != pos - 1U) {
+      throw std::runtime_error("anchor feature for pos-1 is not in the ring");
+    }
+    const bool kept_stamp = stamp_events;
+    stamp_events = false;
+    try {
+      EnsureSampleBuffers();
+      DraftLinkBegin(pos, id_prev);
+      const std::uint32_t n_part =
+          static_cast<std::uint32_t>(kSampleBlocks) * top_k;
+      for (std::uint32_t link = 0; link < count; ++link) {
+        DraftLinkCompute(link);
+        SamplePartialKernel<<<kSampleBlocks, kSampleThreads, 0, stream>>>(
+            logits + static_cast<std::size_t>(link) * vocab,
+            static_cast<int>(vocab), sample_partial_scores,
+            sample_partial_ids, top_k);
+        SUPERROC_CHECK_LAUNCH("SamplePartialKernel");
+        SampleFinalizeKernel<<<1, 1, 0, stream>>>(
+            sample_partial_scores, sample_partial_ids, n_part,
+            sample_scores + static_cast<std::size_t>(link) * top_k,
+            sample_ids + static_cast<std::size_t>(link) * top_k,
+            temperature, uniforms_host[link], top_k,
+            sample_tokens + link, d_prev,
+            sample_probs + static_cast<std::size_t>(link) * top_k);
+        SUPERROC_CHECK_LAUNCH("SampleFinalizeKernel");
+      }
+      HIP_CHECK(hipStreamSynchronize(stream));
+      HIP_CHECK(hipMemcpy(tokens_out, sample_tokens,
+                          sizeof(std::uint32_t) * count,
+                          hipMemcpyDeviceToHost));
+      HIP_CHECK(hipMemcpy(ids_out, sample_ids,
+                          sizeof(std::uint32_t) *
+                              static_cast<std::size_t>(count) * top_k,
+                          hipMemcpyDeviceToHost));
+      HIP_CHECK(hipMemcpy(probs_out, sample_probs,
+                          sizeof(float) * static_cast<std::size_t>(count) *
+                              top_k,
+                          hipMemcpyDeviceToHost));
+    } catch (...) {
+      stamp_events = kept_stamp;
+      link_prepared_ = false;
+      throw;
+    }
+    stamp_events = kept_stamp;
+    link_prepared_ = false;
+  }
+
+  void DraftLink(std::uint32_t pos, std::uint32_t id_prev, std::uint32_t link,
+                 float* row_host_out) {
+    if (row_host_out == nullptr) {
+      throw std::runtime_error("draft link row output is null");
+    }
+    if (link >= static_cast<std::uint32_t>(kBlock) - 1U) {
+      throw std::runtime_error("draft link is past the block");
+    }
+    if (pos == 0 || pos != n_pos) {
+      throw std::runtime_error("draft position is not the next token after inject");
+    }
+    if (id_prev >= vocab_padded) {
+      throw std::runtime_error("anchor token id is outside the padded vocab");
+    }
+    const std::size_t slot = static_cast<std::size_t>(pos - 1U) % tags.size();
+    if (tags[slot] != pos - 1U) {
+      throw std::runtime_error("anchor feature for pos-1 is not in the ring");
+    }
+    // The per-link calls leave the group counters alone.
+    const bool kept_stamp = stamp_events;
+    stamp_events = false;
+    try {
+      if (link == 0) {
+        DraftLinkBegin(pos, id_prev);
+        link_prepared_ = true;
+        link_pos_ = pos;
+        link_next_ = 1;
+      } else {
+        if (!link_prepared_ || pos != link_pos_ || link != link_next_) {
+          throw std::runtime_error("draft link arrived without its prepared block");
+        }
+        HIP_CHECK(hipMemcpy(d_prev, &id_prev, sizeof(std::uint32_t),
+                            hipMemcpyHostToDevice));
+        ++link_next_;
+      }
+      DraftLinkStep(link, row_host_out);
+    } catch (...) {
+      stamp_events = kept_stamp;
+      throw;
+    }
+    stamp_events = kept_stamp;
+    for (std::uint32_t v = 0; v < vocab; ++v) {
+      if (!std::isfinite(row_host_out[v])) {
+        throw std::runtime_error("draft logit is not finite");
+      }
+    }
+  }
+
   void Draft(std::uint32_t pos0, std::uint32_t id_last, std::uint32_t n_new,
              std::uint32_t* ids, InkDsparkBlockStats* stats, float* host_logits,
              double* gpu_seconds, float* pmax_host_or_null = nullptr) {
+    link_prepared_ = false;
     if (ids == nullptr) {
       throw std::runtime_error("draft id output is null");
     }
@@ -3469,12 +3928,26 @@ void InkDsparkGpuSession::Reset() {
   dev_->n_pos = 0;
   std::fill(dev_->tags.begin(), dev_->tags.end(),
             std::numeric_limits<std::uint32_t>::max());
+  dev_->link_prepared_ = false;
 }
 
 bool InkDsparkGpuSession::SkipTo(std::uint32_t position,
                                  std::string* error_msg) {
   try {
     dev_->SkipTo(position);
+    return true;
+  } catch (const std::exception& ex) {
+    if (error_msg != nullptr) {
+      *error_msg = ex.what();
+    }
+    return false;
+  }
+}
+
+bool InkDsparkGpuSession::RewindTo(std::uint32_t position,
+                                   std::string* error_msg) {
+  try {
+    dev_->RewindTo(position);
     return true;
   } catch (const std::exception& ex) {
     if (error_msg != nullptr) {
@@ -3665,6 +4138,37 @@ bool InkDsparkGpuSession::DraftBlock(std::uint32_t pos0, std::uint32_t id_last,
   try {
     dev_->Draft(pos0, id_last, n_new, ids, stats, logits, gpu_seconds,
                 pmax_host_or_null);
+    return true;
+  } catch (const std::exception& ex) {
+    if (error_msg != nullptr) {
+      *error_msg = ex.what();
+    }
+    return false;
+  }
+}
+
+bool InkDsparkGpuSession::DraftLink(std::uint32_t pos, std::uint32_t id_prev,
+                                    std::uint32_t link, float* logits_out,
+                                    std::string* error_msg) {
+  try {
+    dev_->DraftLink(pos, id_prev, link, logits_out);
+    return true;
+  } catch (const std::exception& ex) {
+    if (error_msg != nullptr) {
+      *error_msg = ex.what();
+    }
+    return false;
+  }
+}
+
+bool InkDsparkGpuSession::DraftSampledDevice(
+    std::uint32_t pos, std::uint32_t id_prev, std::uint32_t count,
+    float temperature, const float* uniforms_host, std::uint32_t top_k,
+    std::uint32_t* tokens_out, std::uint32_t* ids_out, float* probs_out,
+    std::string* error_msg) {
+  try {
+    dev_->DraftSampledDevice(pos, id_prev, count, temperature, uniforms_host,
+                             top_k, tokens_out, ids_out, probs_out);
     return true;
   } catch (const std::exception& ex) {
     if (error_msg != nullptr) {

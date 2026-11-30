@@ -93,3 +93,4 @@ file it was built from (3.4 % lower). No quality measurement for the stock Unslo
 - `--draft-tokens 3` is the measured setting for the ROCmFP4 setup; depth 1 was slower and depth 7 no better.
 - With thinking on, the model writes its reasoning before the answer; a small token budget can leave the answer empty.
 - Without the vision projector the model serves text only.
+- Copy-heavy edits (opt-in, one session at a time): `SUPERROC_FN_COPY_VERIFY_ROWS=128` lets prompt lookup check up to 128 copied tokens in one pass instead of 8. On two edit prompts that re-emit a code file and a JSON document with small changes, generation went from 122 to 393 tok/s with output identical to plain decoding; ten general prompt kinds stayed at 68.1 tok/s. Measured with the ROCmFP4 STRIX_LEAN imatrix file, its MTP drafter and prompt lookup on; the wide check uses about 119 MiB more device memory.

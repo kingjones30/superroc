@@ -62,6 +62,38 @@ if (ENGINE_ENABLE_HIP)
   set_tests_properties(inkling2_dspark_gpu_test PROPERTIES
     LABELS "hip;gpu;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
+  # Sampled proposals: every row passes the verifier's row checks, and the
+  # per-link rows are byte-identical to the chained greedy block rows.
+  # Env (set by the run, not here): argv <drafter.gguf> <target.gguf>.
+  # Needs both model files.
+  add_executable(inkling2_dspark_sampled_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dspark_sampled_test.cpp)
+  target_link_libraries(inkling2_dspark_sampled_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  add_test(NAME inkling2_dspark_sampled_test COMMAND inkling2_dspark_sampled_test)
+  set_tests_properties(inkling2_dspark_sampled_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2;external-model"
+    SKIP_RETURN_CODE 77)
+  add_executable(inkling2_dspark_link_equiv_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dspark_link_equiv_test.cpp)
+  target_link_libraries(inkling2_dspark_link_equiv_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  add_test(NAME inkling2_dspark_link_equiv_test COMMAND inkling2_dspark_link_equiv_test)
+  set_tests_properties(inkling2_dspark_link_equiv_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2;external-model"
+    SKIP_RETURN_CODE 77)
+  # Follow-up resume: a restore that re-feeds the recorded prefix rewinds
+  # and drafts; a re-fed prefix with different tokens raises the floor.
+  # Env (set by the run, not here): argv <drafter.gguf> <target.gguf>.
+  # Needs both model files.
+  add_executable(inkling2_dspark_resume_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dspark_resume_test.cpp)
+  target_link_libraries(inkling2_dspark_resume_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  add_test(NAME inkling2_dspark_resume_test COMMAND inkling2_dspark_resume_test)
+  set_tests_properties(inkling2_dspark_resume_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2;external-model"
+    SKIP_RETURN_CODE 77)
   # Checks the draft argmax-probability kernel vs a host softmax-max
   # reference, and the confidence-keep rule (first below-floor index, at
   # least 1). No model file needed.
@@ -132,6 +164,12 @@ if (ENGINE_ENABLE_HIP)
   set_tests_properties(inkling2_prefill_consistency_test PROPERTIES
     LABELS "hip;gpu;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
+  # Dumps the last-row logits of one prompt pass for byte-for-byte A/B of
+  # prompt-pass engine variants (PROBE_OUT, PROBE_N).
+  add_executable(moe_prefill_logits_probe EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/moe_prefill_logits_probe.cpp)
+  target_link_libraries(moe_prefill_logits_probe PRIVATE
+    superroc_core superroc_qwen38_flash_next hip::host roc::hipblas roc::rocblas)
   # Prompt throughput at 512/4096/32768 on Q8_0 + FP4-FAST.
   add_executable(inkling2_prompt_bench_test
     ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_prompt_bench_test.cpp)

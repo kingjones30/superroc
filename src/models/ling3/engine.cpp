@@ -43,14 +43,32 @@ bool PrefillBatchEnabled() {
   return on;
 }
 
+std::uint32_t PrefillChunkMax() {
+  static const std::uint32_t cap = [] {
+    const char* e = std::getenv("SUPERROC_LING3_CHUNK_MAX");
+    long v = e != nullptr ? std::strtol(e, nullptr, 10)
+                          : static_cast<long>(Session::kPrefillChunk);
+    // 8192 = the largest context the prompt pass is measured at; the chunk
+    // scratch grows linearly with the cap (the all-position logits buffer of
+    // LING3_BATCH_ALL_LOGITS alone is 5 GB there).
+    constexpr long kMaxMax = 8192;
+    if (v < 1)
+      v = 1;
+    if (v > kMaxMax)
+      v = kMaxMax;
+    return static_cast<std::uint32_t>(v);
+  }();
+  return cap;
+}
+
 std::uint32_t PrefillBatchChunk() {
   static const std::uint32_t chunk = [] {
     const char* e = std::getenv("LING3_PREFILL_CHUNK");
     long v = e != nullptr ? std::strtol(e, nullptr, 10) : 512;
     if (v < 1)
       v = 1;
-    if (v > static_cast<long>(Session::kPrefillChunk)) {
-      v = static_cast<long>(Session::kPrefillChunk);
+    if (v > static_cast<long>(PrefillChunkMax())) {
+      v = static_cast<long>(PrefillChunkMax());
     }
     return static_cast<std::uint32_t>(v);
   }();
@@ -651,7 +669,7 @@ bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
 }
 
 bool Session::EvaluateBatch(std::span<const std::int32_t> tokens,
-                            std::string* error_msg) {
+                            std::string* error_msg, bool last_chunk) {
   if (position_ == 0 && !vision_guard_) {
     vision::Clear();
   }
@@ -678,7 +696,20 @@ bool Session::EvaluateBatch(std::span<const std::int32_t> tokens,
     }
     return false;
   }
-  logits_.resize(model_->config().vocab_size);
+  // SUPERROC_LING3_HEAD_LAST=1: an interior chunk of a prompt pass asks
+  // ForwardBatch for no logits (an empty span) -- nothing reads them before
+  // the next chunk overwrites them, and the LM head is ~2 % of a 2K pass --
+  // and leaves logits_ empty. The frontier chunk computes them as always;
+  // with the switch off the flag changes nothing.
+  bool want_logits = true;
+#if defined(LING3_WITH_ROCM)
+  want_logits = last_chunk || !rocm::HeadLast();
+#endif
+  if (want_logits) {
+    logits_.resize(model_->config().vocab_size);
+  } else {
+    logits_.clear();
+  }
   const std::size_t H = model_->config().hidden_size;
   const std::size_t n_rows = tokens.size();
 
@@ -718,7 +749,8 @@ bool Session::EvaluateBatch(std::span<const std::int32_t> tokens,
   std::string step_error;
   const bool ok = model_->StepBatch(
       tokens.data(), static_cast<int>(n_rows), state_,
-      std::span<float>(logits_), std::span<float>(spec_rows_.data(), H),
+      want_logits ? std::span<float>(logits_) : std::span<float>(),
+      std::span<float>(spec_rows_.data(), H),
       prime ? std::span<float>(spec_rows_.data(), spec_rows_.size())
             : std::span<float>(),
       &step_error);

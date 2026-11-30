@@ -219,6 +219,8 @@ struct DflashRun {
   std::size_t drafted{0};
   std::size_t accepted{0};
   std::size_t rounds{0};
+  /// Rounds whose proposal the confidence gate emptied (a plain decode step).
+  std::size_t empty_rounds{0};
 };
 
 /// Greedy speculative generation: Prime, then VerifyStep rounds. Mirrors
@@ -276,6 +278,10 @@ DflashRun RunDflash(spec::SpeculativeVerifier& verifier,
     }
     r.seconds += NowSeconds() - round_start;
     ++r.rounds;
+    // A confidence-gated proposal can be empty: that round is one plain step.
+    if (step.draft_count == 0U) {
+      ++run.empty_rounds;
+    }
     bool stop = false;
     for (const auto token : step.emitted_tokens) {
       if (token == eos || tokenizer.IsStopToken(token)) {
@@ -328,7 +334,7 @@ int main(int argc, char** argv) {
                  "usage: raon1_dflash_bench <model.gguf> --draft FILE "
                  "--prompts FILE --tag TAG --out DIR [--max-tokens 256] "
                  "[--max-draft 3] [--section-profile CONTEXT_TOKENS] "
-                 "[--probe 2]\n");
+                 "[--context-pad TOKENS] [--probe 2]\n");
     return 2;
   }
   const std::string model_path = argv[1];
@@ -339,6 +345,7 @@ int main(int argc, char** argv) {
   std::uint32_t max_tokens = 256;
   std::uint32_t max_draft = 3;
   std::uint32_t section_profile = 0;
+  std::uint32_t context_pad = 0;
   int probe_id = 2;
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -366,6 +373,9 @@ int main(int argc, char** argv) {
     } else if (arg == "--section-profile") {
       section_profile = static_cast<std::uint32_t>(
           std::strtoul(next("--section-profile").c_str(), nullptr, 10));
+    } else if (arg == "--context-pad") {
+      context_pad = static_cast<std::uint32_t>(
+          std::strtoul(next("--context-pad").c_str(), nullptr, 10));
     } else if (arg == "--probe") {
       probe_id =
           static_cast<int>(std::strtol(next("--probe").c_str(), nullptr, 10));
@@ -533,18 +543,39 @@ int main(int argc, char** argv) {
         }
         std::printf("\n");
         std::fflush(stdout);
+        // The same chunk with no per-mark stream syncs, twice: the wall time
+        // the profile's syncs inflate (one sync per mark dominates a section
+        // with many small launches). The A/B verdict uses these; the
+        // VERIFY_PROFILE split above only attributes it.
+        for (int rep = 0; rep < 2; ++rep) {
+          target->RestoreState();
+          const double t0 = NowSeconds();
+          (void)target->ForwardVerificationChunk(candidates, section_profile,
+                                                 true, false);
+          std::printf("CHUNK_MS m %u ms %.3f\n", m,
+                      (NowSeconds() - t0) * 1000.0);
+        }
+        target->RestoreState();
+        std::fflush(stdout);
       }
       // One decode step's section split (the same SUPERROC_RAON1_VERIFY_PROFILE
       // marks, added to Model::Step): three steps from the same
       // frontier, each printed as STEP_PROFILE for the per-row comparison
       // against the verify chunks above.
+      const tok::TokenId step_token =
+          base_ids[section_profile % base_ids.size()];
       for (int r = 0; r < 3; ++r) {
         target->RestoreState();
-        const tok::TokenId step_token =
-            base_ids[section_profile % base_ids.size()];
         ::setenv("SUPERROC_RAON1_VERIFY_PROFILE", "1", 1);
         (void)target->ForwardToken(step_token, section_profile, false);
         ::unsetenv("SUPERROC_RAON1_VERIFY_PROFILE");
+      }
+      // The same steps unprofiled: the true per-token cost at this context.
+      for (int r = 0; r < 3; ++r) {
+        target->RestoreState();
+        const double t0 = NowSeconds();
+        (void)target->ForwardToken(step_token, section_profile, false);
+        std::printf("STEP_MS ms %.3f\n", (NowSeconds() - t0) * 1000.0);
       }
       target->FinishVerification();
     } catch (const std::exception& ex) {
@@ -567,6 +598,30 @@ int main(int argc, char** argv) {
     prompt_ids[i] = tokenizer->Encode(*rendered, topt);
   }
 
+  // --context-pad N: the measured continuations start at an N-token context
+  // (the prompt's own ids cycled in front of the real prompt, deterministic).
+  // The round-1 probe below keeps the real prompt, so its drafted ids stay the
+  // reference gate. Both legs see the same padded context, so the text and id
+  // equality gates compare like with like.
+  std::vector<std::vector<tok::TokenId>> measured_ids(prompt_ids);
+  if (context_pad > 0) {
+    for (auto& ids : measured_ids) {
+      if (ids.empty() || ids.size() >= context_pad) {
+        continue;
+      }
+      std::vector<tok::TokenId> padded;
+      padded.reserve(context_pad);
+      const std::size_t fill = context_pad - ids.size();
+      for (std::size_t j = 0; j < fill; ++j) {
+        padded.push_back(ids[j % ids.size()]);
+      }
+      padded.insert(padded.end(), ids.begin(), ids.end());
+      ids = std::move(padded);
+    }
+    std::printf("CONTEXT_PAD tokens %u\n", context_pad);
+    std::fflush(stdout);
+  }
+
   std::size_t plain_tokens = 0;
   std::size_t dflash_tokens = 0;
   double plain_s = 0.0;
@@ -575,6 +630,7 @@ int main(int argc, char** argv) {
   double prime_s = 0.0;
   std::uint64_t plain_steps = 0;
   std::uint64_t rounds = 0;
+  std::size_t empty_rounds = 0;
   std::size_t drafted = 0;
   std::size_t accepted = 0;
   std::size_t texts_equal = 0;
@@ -582,12 +638,12 @@ int main(int argc, char** argv) {
   std::string details;
   for (std::size_t i = 0; i < prompts.size(); ++i) {
     const int id = prompts[i].id;
-    StreamResult plain =
-        RunPlain(*session, prompt_ids[i], max_tokens, *tokenizer, eos, &error);
+    StreamResult plain = RunPlain(*session, measured_ids[i], max_tokens,
+                                  *tokenizer, eos, &error);
     if (plain.failed) {
       return Fail("plain prompt " + std::to_string(id) + ": " + error);
     }
-    DflashRun dflash = RunDflash(verifier, *target, prompt_ids[i], max_tokens,
+    DflashRun dflash = RunDflash(verifier, *target, measured_ids[i], max_tokens,
                                  *tokenizer, eos, &error);
     if (dflash.stream.failed) {
       return Fail("dflash prompt " + std::to_string(id) + ": " + error);
@@ -611,20 +667,21 @@ int main(int argc, char** argv) {
     prime_s += dflash.prime_seconds;
     plain_steps += plain.steps;
     rounds += dflash.rounds;
+    empty_rounds += dflash.empty_rounds;
     drafted += dflash.drafted;
     accepted += dflash.accepted;
-    std::string line = "PROMPT p" + std::to_string(id) + " prompt_tokens " +
-                       std::to_string(prompt_ids[i].size()) + " plain_tokens " +
-                       std::to_string(plain.ids.size()) + " plain_s " +
-                       std::to_string(plain.seconds) + " dflash_tokens " +
-                       std::to_string(dflash.stream.ids.size()) + " dflash_s " +
-                       std::to_string(dflash.stream.seconds) + " prime_s " +
-                       std::to_string(dflash.prime_seconds) + " rounds " +
-                       std::to_string(dflash.rounds) + " drafted " +
-                       std::to_string(dflash.drafted) + " accepted " +
-                       std::to_string(dflash.accepted) + " texts_equal " +
-                       (text_same ? "1" : "0") + " ids_equal " +
-                       (ids_same ? "1" : "0");
+    std::string line =
+        "PROMPT p" + std::to_string(id) + " prompt_tokens " +
+        std::to_string(measured_ids[i].size()) + " plain_tokens " +
+        std::to_string(plain.ids.size()) + " plain_s " +
+        std::to_string(plain.seconds) + " dflash_tokens " +
+        std::to_string(dflash.stream.ids.size()) + " dflash_s " +
+        std::to_string(dflash.stream.seconds) + " prime_s " +
+        std::to_string(dflash.prime_seconds) + " rounds " +
+        std::to_string(dflash.rounds) + " drafted " +
+        std::to_string(dflash.drafted) + " accepted " +
+        std::to_string(dflash.accepted) + " texts_equal " +
+        (text_same ? "1" : "0") + " ids_equal " + (ids_same ? "1" : "0");
     if (!ids_same) {
       line += " first_diff (" + FirstDiff(plain.ids, dflash.stream.ids) + ")";
       details += "p" + std::to_string(id) + " " +
@@ -663,17 +720,29 @@ int main(int argc, char** argv) {
       timings.commit_calls > 0
           ? timings.commit_ms / static_cast<double>(timings.commit_calls)
           : 0.0;
+  // Mean verification-chunk rows per round that verified (1 + drafted; an
+  // empty proposal verifies nothing and is counted apart).
+  const double rows_per_round =
+      timings.verify_calls > 0 ? static_cast<double>(timings.verify_rows) /
+                                     static_cast<double>(timings.verify_calls)
+                               : 0.0;
+  const double empty_pct = rounds > 0
+                               ? 100.0 * static_cast<double>(empty_rounds) /
+                                     static_cast<double>(rounds)
+                               : 0.0;
   std::printf(
       "DFLASH_SUMMARY texts %zu/%zu ids %zu/%zu plain_tok_s %.3f "
       "dflash_tok_s %.3f speedup_pct %.1f accept_pct %.1f accepted_per_round "
       "%.2f drafted_per_round %.2f rounds %llu drafted %zu accepted %zu "
       "verify_ms %.3f commit_ms %.3f plain_step_ms %.3f plain_prompt_s %.3f "
-      "prime_s %.3f plain_tokens %zu dflash_tokens %zu\n",
+      "prime_s %.3f plain_tokens %zu dflash_tokens %zu "
+      "verify_rows %llu rows_per_round %.3f empty_rounds %zu empty_pct %.1f\n",
       texts_equal, prompts.size(), ids_equal, prompts.size(), plain_tok_s,
       dflash_tok_s, speedup, accept_pct, accepted_per_round, drafted_per_round,
       static_cast<unsigned long long>(rounds), drafted, accepted, verify_ms,
       commit_ms, plain_step_ms, plain_prompt_s, prime_s, plain_tokens,
-      dflash_tokens);
+      dflash_tokens, static_cast<unsigned long long>(timings.verify_rows),
+      rows_per_round, empty_rounds, empty_pct);
   if (!details.empty()) {
     std::printf("DFLASH_DIFFS %s\n", details.c_str());
   }
@@ -721,7 +790,9 @@ int main(int argc, char** argv) {
       std::to_string(plain_tok_s) + " dflash " + std::to_string(dflash_tok_s) +
       " (+" + std::to_string(speedup) + "%)" + "; accept " +
       std::to_string(accept_pct) + " % (" + std::to_string(accepted_per_round) +
-      "/round)" + "; verify " + std::to_string(verify_ms) + " ms vs step " +
+      "/round)" + "; rows/round " + std::to_string(rows_per_round) + " empty " +
+      std::to_string(empty_rounds) + " (" + std::to_string(empty_pct) + "%)" +
+      "; verify " + std::to_string(verify_ms) + " ms vs step " +
       std::to_string(plain_step_ms) + "; files " + out_dir;
   std::printf("%s\n", result.c_str());
   std::fflush(stdout);

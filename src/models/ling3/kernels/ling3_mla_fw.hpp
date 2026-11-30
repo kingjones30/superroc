@@ -88,7 +88,10 @@ struct MlaFwBufs {
 /// (fw_deabsorb_kernel) and returns false on ANY audit failure (shape
 /// 32/192/128/64/512/576/head_v 128, chunk_tokens <= in.n_tokens, ...),
 /// leaving the caller to run its proven fallback for the chunk.
-/// tok_count <= 512.
+/// tok_count <= 512 per launch; chunk_tokens may be larger -- a prompt
+/// chunk above 512 tokens (SUPERROC_LING3_CHUNK_MAX) is a loop of
+/// 512-token sub-batches over tok_base, every one passing the chunk's own
+/// chunk_tokens (the causal base n_pos - chunk_tokens is the chunk's).
 bool mla_fw_attn(const MlaShape& sh, const MlaScalars& sc, const MlaWeights& w,
                  int n_pos, const MlaInputs& in, const View& out,
                  const MlaW2Bufs& w2bufs, MlaFwBufs& bufs, int tok_base,

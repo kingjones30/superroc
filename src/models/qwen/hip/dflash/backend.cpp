@@ -650,34 +650,50 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
   std::vector<float> confidences;
   const bool gate_confidence =
       !df_cfg.has_selector && df_cfg.has_confidence_head;
+  // Drafters without a confidence head (the selector route) gate on their
+  // greedy slots' top-1 vocabulary probability when SUPERROC_DFLASH_P_MIN is
+  // set; the kernel writes that probability the scan already prices (greedy
+  // only, so sampled drafting keeps its path probability and no gate).
+  const float p_min = df_cfg.has_selector && temperature == 0.0F
+                          ? DsparkEnvFloat("SUPERROC_DFLASH_P_MIN", 0.0F)
+                          : 0.0F;
+  const bool gate_probability = p_min > 0.0F;
   proposed_tokens_ = executor_->ForwardBlock(
       prompt_tokens.back(), current_pos, count, temperature, sample_uniforms,
-      gate_confidence ? &confidences : nullptr,
+      (gate_confidence || gate_probability) ? &confidences : nullptr,
       temperature > 0.0F ? &proposal.candidate_ids : nullptr,
       temperature > 0.0F ? &proposal.candidate_probabilities : nullptr);
 
-  if (gate_confidence) {
-    const float p_min = DsparkEnvFloat("SUPERROC_DSPARK_CONF_MIN", 0.5F);
-    if (p_min > 0.0F) {
-      std::size_t keep = proposed_tokens_.size();
-      for (std::size_t i = 0; i < confidences.size() && i < keep; ++i) {
-        if (confidences[i] < p_min) {
-          keep = i;
-          break;
-        }
-      }
-      proposed_tokens_.resize(keep);
-      if (temperature > 0.0F && df_cfg.selector_top_k > 0) {
-        const std::size_t width =
-            static_cast<std::size_t>(df_cfg.selector_top_k) * keep;
-        if (proposal.candidate_ids.size() > width) {
-          proposal.candidate_ids.resize(width);
-        }
-        if (proposal.candidate_probabilities.size() > width) {
-          proposal.candidate_probabilities.resize(width);
-        }
+  // Keep the prefix up to the first slot below the threshold; an empty prefix
+  // makes the round a plain decode step (SpeculativeVerifier::VerifyStep, the
+  // empty-proposal branch at speculative_verifier.cpp:1328).
+  const auto keep_confident_prefix = [&](float threshold) {
+    std::size_t keep = proposed_tokens_.size();
+    for (std::size_t i = 0; i < confidences.size() && i < keep; ++i) {
+      if (confidences[i] < threshold) {
+        keep = i;
+        break;
       }
     }
+    proposed_tokens_.resize(keep);
+    if (temperature > 0.0F && df_cfg.selector_top_k > 0) {
+      const std::size_t width =
+          static_cast<std::size_t>(df_cfg.selector_top_k) * keep;
+      if (proposal.candidate_ids.size() > width) {
+        proposal.candidate_ids.resize(width);
+      }
+      if (proposal.candidate_probabilities.size() > width) {
+        proposal.candidate_probabilities.resize(width);
+      }
+    }
+  };
+  if (gate_confidence) {
+    const float conf_min = DsparkEnvFloat("SUPERROC_DSPARK_CONF_MIN", 0.5F);
+    if (conf_min > 0.0F) {
+      keep_confident_prefix(conf_min);
+    }
+  } else if (gate_probability) {
+    keep_confident_prefix(p_min);
   }
 
   proposal.tokens = proposed_tokens_;

@@ -242,6 +242,29 @@ if(ENGINE_ENABLE_HIP)
     $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
   target_link_libraries(superroc_ling3_gemm_test PRIVATE hip::host)
 
+  # Unit gate + microbench for the small-n F32 GEMM (ling3_gemm_f32_smalln,
+  # SUPERROC_LING3_BETA_GEMV): byte identity to a host std::fmaf chain of the
+  # kernel's exact per-output order over k / n / m tails, a double-precision
+  # reference, the measured delta against ling3_gemm_fast (not an identity --
+  # -ffast-math reassociates it), then us/call at the model's ssm_beta shape
+  # for every instantiated tile. Same sources and flags as
+  # superroc_ling3_gemm_test. EXCLUDE_FROM_ALL: built by name, run on an
+  # otherwise idle GPU.
+  add_executable(superroc_ling3_gemm_smalln_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/ling3_gemm_smalln_test.cpp
+    ${LING3_KERNEL_DIR}/ling3_gemm.hip
+    ${LING3_KERNEL_DIR}/ling3_moe_group.hip)
+  set_source_files_properties(${LING3_KERNEL_DIR}/ling3_gemm.hip
+    ${LING3_KERNEL_DIR}/ling3_moe_group.hip PROPERTIES LANGUAGE HIP)
+  set_target_properties(superroc_ling3_gemm_smalln_test PROPERTIES HIP_STANDARD 17
+    HIP_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(superroc_ling3_gemm_smalln_test PRIVATE ${LING3_KERNEL_DIR})
+  target_compile_definitions(superroc_ling3_gemm_smalln_test PRIVATE ENGINE_ENABLE_HIP=1)
+  target_compile_options(superroc_ling3_gemm_smalln_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O2>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
+  target_link_libraries(superroc_ling3_gemm_smalln_test PRIVATE hip::host)
+
   # Decode KDA scan vs the reference kernel. EXCLUDE_FROM_ALL, run on an otherwise idle GPU.
   add_executable(superroc_ling3_kda_decode_bench EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/lk3_kda_decode_bench.cpp

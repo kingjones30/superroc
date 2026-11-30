@@ -18,10 +18,18 @@
 /// pointers in their GGUF encoding.
 namespace superroc::models::qwen38_flash_next::rocm {
 
+/// Widest speculative copy verification batch (
+/// SUPERROC_FN_COPY_VERIFY_ROWS=16|32|64|96|128): a prompt-lookup copy may
+/// propose up to this many source tokens, so the verify serves that many rows.
+/// Neural (MTP) rounds stay at kMaxMtpDraftTokens; only copy rounds reach this
+/// depth. 128 is the widest: the greedy prediction buffer and the per-row
+/// rollback snapshot slots both hold one entry per verify row.
+inline constexpr std::uint32_t kMaxCopyVerifyRows = 128;
+
 /// Stable per-prefix rollback addresses. Growing the depth does not move
 /// existing buffers or invalidate graphs captured for a smaller batch.
 struct RollbackRows {
-  float* rows[7]{};
+  float* rows[kMaxCopyVerifyRows]{};
 };
 
 // Recurrent rollback keeps the state after the first token, then exact
@@ -683,7 +691,12 @@ void MtpAddEmbedding(const float* embedding, float* residual,
                      std::uint32_t n_tokens, std::uint32_t hidden,
                      std::uint32_t streams, hipStream_t stream);
 
-inline constexpr std::uint32_t kArgmaxParts = 64;
+// Vocabulary-tile count for the argmax kernels. It also sizes the per-row
+// result buffer `s_.mtp_argmax`: GatherArgmaxCandidates writes one entry per
+// verify row, so kArgmaxParts must cover the widest copy verify
+// (kMaxCopyVerifyRows - 1 proposals + the anchor = 128 rows). 128 <= kThreads,
+// so the finish kernels still reduce every partial in one block.
+inline constexpr std::uint32_t kArgmaxParts = 128;
 struct ArgmaxCandidate {
   float value;
   std::int32_t index;

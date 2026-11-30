@@ -550,6 +550,13 @@ if (BUILD_TESTING)
   add_test(NAME model_family_test COMMAND model_family_test)
   set_tests_properties(model_family_test PROPERTIES LABELS "cpu;core")
 
+  # The cross-session batched-decode advertisement decision (no GPU).
+  add_executable(batched_decode_plan_test
+    tests/core/batched_decode_plan_test.cpp)
+  target_link_libraries(batched_decode_plan_test PRIVATE superroc_core)
+  add_test(NAME batched_decode_plan_test COMMAND batched_decode_plan_test)
+  set_tests_properties(batched_decode_plan_test PROPERTIES LABELS "cpu;core")
+
   add_executable(heap_placement_test tests/core/heap_placement_test.cpp)
   target_link_libraries(heap_placement_test PRIVATE superroc_core)
   add_test(NAME heap_placement_test COMMAND heap_placement_test)

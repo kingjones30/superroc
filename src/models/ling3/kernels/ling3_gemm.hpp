@@ -48,7 +48,7 @@ extern "C" {
 /// storing (y must be zeroed by the caller in that case; each (r, slot) pair
 /// is written by exactly one block, so no atomics are needed).
 ///
-/// P3 step 1 (MoE-aware grid): with grp_zp (device [n_groups+1] prefix of
+/// Step 1 (MoE-aware grid): with grp_zp (device [n_groups+1] prefix of
 /// ceil(cnt/LS3_TC_GRP) 16-token tiles, grp_zp[0]=0) and total_tiles ==
 /// grp_zp[n_groups], the token-tile axis is flattened through that prefix so
 /// only the blocks the per-group counts imply are launched. Bit-identical to
@@ -64,6 +64,30 @@ int ling3_gemm_grp(int qtype, const void* W, size_t expert_stride,
 /// and layout as the reference ling3_gemm, on the fast tiled kernel.
 int ling3_gemm_fast(int qtype, const void* W, const float* x, float* y, int k,
                     int n, int m);
+
+/// The most output rows ling3_gemm_f32_smalln takes, and its production
+/// tile: tokens x rows per block, k per step (tools/ling3_gemm_smalln_test.cpp
+/// sweeps the alternatives at the model's shape).
+enum { LING3_GEMM_SMALLN_MAX = 64 };
+enum { LING3_SMALLN_TB = 32, LING3_SMALLN_RB = 32, LING3_SMALLN_BK = 64 };
+
+/// Dense F32 GEMM for few output rows: y[t*n + r] = dot(W_row_r, x_t), same
+/// layout as ling3_gemm_fast (W row-major [n][k], x / y token-major, k % 4
+/// == 0), n <= LING3_GEMM_SMALLN_MAX. Exact by construction -- acc = 0, then
+/// one single-rounded __fmaf_rn per element with kk ascending, so the same
+/// inputs give the same bytes from every tile shape; it is NOT bit-identical
+/// to ling3_gemm_fast, whose association -ffast-math chooses per geometry
+///. The grid is one block per 32 tokens x 32
+/// rows instead of 64 tokens x 64 rows, so a 512-token chunk at n = 32 runs
+/// 16 blocks, not 8 half-empty ones.
+int ling3_gemm_f32_smalln(const float* W, const float* x, float* y, int k,
+                          int n, int m);
+
+/// Test/bench only: ling3_gemm_f32_smalln on a named tile (tb tokens x rb
+/// rows per block, bk per k-step) among the instantiated ones;
+/// LING3_ERR_ARG otherwise.
+int ling3_gemm_f32_smalln_cfg(int tb, int rb, int bk, const float* W,
+                              const float* x, float* y, int k, int n, int m);
 
 /// P2-C: token-major gather-sum of the slot-major routed-expert partials:
 /// y[t*K + r] = sum_{s < n_used} partials[slot[t*n_used + s]*K + r].

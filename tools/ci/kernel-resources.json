@@ -541,14 +541,6 @@
    "max_scratch": 528,
    "note": "llama DFlash2 drafter top-k 32 (Nanbeige): 32 candidates per thread; runs once per draft step"
   },
-  "_ZN8superroc3hip7kernels35dflash_selector_partial_topk_kernelILj32EEEvPKfPfPjjjjjj": {
-   "max_scratch": 272,
-   "note": "llama DFlash2 drafter top-k 32 (Nanbeige): 32 candidates per thread; runs once per draft step"
-  },
-  "_ZN8superroc3hip7kernels37dflash_selector_finalize_batch_kernelILj32EEEvPKfPKjS4_PK12hip_bfloat16S9_PjPfS4_SA_SB_NS1_13SelectorBatchEjjj": {
-   "max_scratch": 528,
-   "note": "llama DFlash2 drafter top-k 32 (Nanbeige): 32 candidates per thread; runs once per draft step"
-  },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_117GdnRowSplitKernelEPKfS5_S5_PfS6_jjjNS2_13GdnCheckpointE": {
    "max_scratch": 112,
    "comment": "upstream Flash-Next prefill GDN row-split (newer than baseline b722a61; pure upstream fails identically)"
@@ -557,113 +549,57 @@
    "max_scratch": 256,
    "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 100, BM128 x BN128 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 146, spill 0; private arrays kept in scratch, not a spill"
   },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 100, BM128 x BN128 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 146, spill 0; private arrays kept in scratch, not a spill; 0.21.0 build: 264 B"
-  },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 256,
    "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 100, BM128 x BN16 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 75, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 100, BM128 x BN16 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 75, spill 0; private arrays kept in scratch, not a spill; 0.21.0 build: 264 B"
   },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi48ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 256,
    "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 100, BM128 x BN48 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 92, spill 0; private arrays kept in scratch, not a spill"
   },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi48ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 100, BM128 x BN48 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 92, spill 0; private arrays kept in scratch, not a spill; 0.21.0 build: 264 B"
-  },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 256,
    "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 100, BM128 x BN64 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 100, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 100, BM128 x BN64 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 100, spill 0; private arrays kept in scratch, not a spill; 0.21.0 build: 264 B"
   },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 48,
    "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 100, BM256 x BN128 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 229, spill 0; private arrays kept in scratch, not a spill"
   },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 100, BM256 x BN128 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 229, spill 0; private arrays kept in scratch, not a spill"
-  },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 48,
    "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 100, BM256 x BN16 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 103, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 100, BM256 x BN16 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 103, spill 0; private arrays kept in scratch, not a spill"
   },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 48,
    "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 100, BM256 x BN64 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 151, spill 0; private arrays kept in scratch, not a spill"
   },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 100, BM256 x BN64 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 151, spill 0; private arrays kept in scratch, not a spill"
-  },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 256,
    "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 101, BM128 x BN128 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 146, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 101, BM128 x BN128 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 146, spill 0; private arrays kept in scratch, not a spill; 0.21.0 build: 264 B"
   },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 256,
    "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 101, BM128 x BN16 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 75, spill 0; private arrays kept in scratch, not a spill"
   },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 101, BM128 x BN16 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 75, spill 0; private arrays kept in scratch, not a spill; 0.21.0 build: 264 B"
-  },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi48ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 256,
    "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 101, BM128 x BN48 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 92, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi48ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 101, BM128 x BN48 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 92, spill 0; private arrays kept in scratch, not a spill; 0.21.0 build: 264 B"
   },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 256,
    "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 101, BM128 x BN64 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 100, spill 0; private arrays kept in scratch, not a spill"
   },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 101, BM128 x BN64 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 100, spill 0; private arrays kept in scratch, not a spill; 0.21.0 build: 264 B"
-  },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 48,
    "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 101, BM256 x BN128 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 229, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 101, BM256 x BN128 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 229, spill 0; private arrays kept in scratch, not a spill"
   },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 48,
    "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 101, BM256 x BN16 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 103, spill 0; private arrays kept in scratch, not a spill"
   },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 101, BM256 x BN16 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 103, spill 0; private arrays kept in scratch, not a spill"
-  },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 48,
    "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 101, BM256 x BN64 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 151, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 101, BM256 x BN64 x BK2 (12-parameter template: the merge added Flint's kPairShift = 0); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 151, spill 0; private arrays kept in scratch, not a spill"
   },
   "_ZN8superroc6models17qwen38_flash_next4rocm21Fp4DenseF16GEMMKernelILi256ELi128ELi1ELi4ELi2ELb0ELi1EEEvPKvPK6__halfPfmmm": {
    "max_scratch": 0,
@@ -1057,6 +993,78 @@
   "_ZN8superroc3hip12_GLOBAL__N_128InkDepthMixCopiesKernelTRowsILj5EEEvPKNS0_15Inkling2MixArgsEPKfPfjjf": {
    "max_scratch": 8,
    "comment": "Inkling depth-mix decode kernels (SUPERROC_INK_DECODE_KFAST and the rows path); 8 B"
+  },
+  "_ZN8superroc3hip7kernels35dflash_selector_partial_topk_kernelILj32EEEvPKfPfPjjjjjjS5_S5_": {
+   "max_scratch": 272,
+   "comment": "DFlash selector, top-k 32, with the optional per-row max / sum-exp outputs of the top-1 probability gate (SUPERROC_DFLASH_P_MIN; null when unset)"
+  },
+  "_ZN8superroc3hip7kernels37dflash_selector_finalize_batch_kernelILj32EEEvPKfPKjS4_PK12hip_bfloat16S9_PjPfS4_SA_SB_NS1_13SelectorBatchEjjjS4_S4_": {
+   "max_scratch": 656,
+   "comment": "DFlash selector, top-k 32, with the optional per-row max / sum-exp outputs of the top-1 probability gate (SUPERROC_DFLASH_P_MIN; null when unset)"
+  },
+  "_ZN8superroc6models12_GLOBAL__N_119SamplePartialKernelEPKfiPfPjj": {
+   "max_scratch": 528,
+   "comment": "Inkling DSpark sampled drafting (SUPERROC_INK_DSPARK_SAMPLED), dspark_gpu.hip"
+  },
+  "_ZN8superroc6models12_GLOBAL__N_120SampleFinalizeKernelEPKfPKjjPfPjffjS7_S7_S6_": {
+   "max_scratch": 784,
+   "comment": "Inkling DSpark sampled drafting (SUPERROC_INK_DSPARK_SAMPLED), dspark_gpu.hip"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 264,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 264,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi48ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 264,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 264,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 48,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 48,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 48,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 264,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 264,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi48ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 264,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 264,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 48,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 48,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
+   "max_scratch": 48,
+   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
   }
  }
 }

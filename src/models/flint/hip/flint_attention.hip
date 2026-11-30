@@ -465,6 +465,209 @@ __global__ void __launch_bounds__(kSplitThreads)
   }
 }
 
+// Sliding-window-specialised F16 split-K partial
+// (SUPERROC_FLINT_ATTN_SWAWIN=1). Identical block/split map (one block per KV
+// head and split), identical per-team key assignment, ascending-key score
+// order, online softmax, team reduction and partial layout to
+// FlintSplitKernelAF16, so the partials are bit-identical. Only the global
+// fetches of the split's K rows change: instead of the live lanes of team 0
+// gathering one 16-byte chunk per key row in a dependent 16-step chain (the
+// 513-key window puts only ~33 keys in a split, so 96 of 128 threads idle),
+// all 128 threads stage the chunk into LDS once with coalesced 16-byte loads
+// (16 threads per 256-byte row) and q is staged as float4. V uses one 64-bit
+// quad per lane (dims 4*lane..4*lane+3), a load shape already verified bit-identical.
+// The host selects this kernel only for window != 0, group == kMaxGroup and
+// ceil(window / n_splits) <= kSwaLdsRows.
+constexpr std::uint32_t kSwaLdsRows = 40U;
+
+__global__ void __launch_bounds__(kSplitThreads)
+    FlintSplitKernelAF16Swa(const float* __restrict__ q,
+                            const __half* __restrict__ k_cache,
+                            const __half* __restrict__ v_cache,
+                            float* __restrict__ partial, std::uint32_t layer,
+                            const std::uint32_t* __restrict__ d_pos,
+                            std::uint32_t window, std::uint32_t max_context,
+                            std::uint32_t num_heads,
+                            std::uint32_t num_kv_heads,
+                            std::uint32_t head_dim, std::uint32_t n_splits) {
+  const std::uint32_t kvh = blockIdx.x;
+  const std::uint32_t s = blockIdx.y;
+  if (kvh >= num_kv_heads || s >= n_splits) {
+    return;
+  }
+  const std::uint32_t group = num_heads / num_kv_heads;
+  const std::uint32_t n = *d_pos + 1U;
+  const std::uint32_t begin = (window != 0U && n > window) ? n - window : 0U;
+  const std::uint32_t chunk = (n - begin + n_splits - 1U) / n_splits;
+  const std::uint32_t start = begin + s * chunk;
+  const std::uint32_t end = start + chunk < n ? start + chunk : n;
+  const std::uint32_t rows = end > start ? end - start : 0U;
+  if (group != kMaxGroup || rows > kSwaLdsRows) {
+    return;
+  }
+
+  __shared__ float qsm[kMaxGroup][128];
+  __shared__ __align__(16) __half klds[kSwaLdsRows][128];
+  __shared__ float team_m[kTeams][kMaxGroup];
+  __shared__ float team_l[kTeams][kMaxGroup];
+  __shared__ float team_acc[kTeams][kMaxGroup][128];
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t team = tid / kTeam;
+  const std::uint32_t lane = tid % kTeam;
+  const float scale = 1.0F / sqrtf(static_cast<float>(head_dim));
+
+  // Stage this KV head's q group once with 128-bit loads. Each element is the
+  // same q * scale the scalar staging produced.
+  const float* qh = q + static_cast<std::size_t>(kvh) * kMaxGroup * 128U;
+  for (std::uint32_t i = tid; i < (kMaxGroup * 128U) / 4U; i += kSplitThreads) {
+    const float4 v = *reinterpret_cast<const float4*>(qh + 4U * i);
+    const std::uint32_t flat = 4U * i;
+    float* dst = &qsm[flat / 128U][flat % 128U];
+    dst[0] = v.x * scale;
+    dst[1] = v.y * scale;
+    dst[2] = v.z * scale;
+    dst[3] = v.w * scale;
+  }
+  // Stage the split's K rows into LDS with coalesced 16-byte loads: 16 threads
+  // per row, one 128-thread pass covers 8 rows.
+  for (std::uint32_t i = tid; i < rows * 16U; i += kSplitThreads) {
+    const std::uint32_t r = i / 16U;
+    const std::uint32_t c = (i % 16U) * 8U;
+    const __half* src = k_cache + FlintKvRowF16(layer, kvh, start + r,
+                                                max_context, num_kv_heads) *
+                                        128U +
+                                    c;
+    *reinterpret_cast<uint4*>(&klds[r][c]) =
+        *reinterpret_cast<const uint4*>(src);
+  }
+  __syncthreads();
+
+  float m[kMaxGroup];
+  float l[kMaxGroup];
+  float a[4][kMaxGroup];
+#pragma unroll
+  for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+    m[g] = -INFINITY;
+    l[g] = 0.0F;
+#pragma unroll
+    for (std::uint32_t k = 0; k < 4U; ++k) {
+      a[k][g] = 0.0F;
+    }
+  }
+
+  for (std::uint32_t tb = start + team * kTeam; tb < end;
+       tb += kTeams * kTeam) {
+    const std::uint32_t tn = end - tb < kTeam ? end - tb : kTeam;
+    const bool live = lane < tn;
+    float w[kMaxGroup];
+#pragma unroll
+    for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+      w[g] = 0.0F;
+    }
+    if (live) {
+      const __half* krow = &klds[tb + lane - start][0];
+      for (std::uint32_t c = 0; c < 128U; c += 8U) {
+        float k8[8];
+#pragma unroll
+        for (std::uint32_t d = 0; d < 8U; ++d) {
+          k8[d] = __half2float(krow[c + d]);
+        }
+#pragma unroll
+        for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+          float dot = w[g];
+#pragma unroll
+          for (std::uint32_t d = 0; d < 8U; ++d) {
+            dot += qsm[g][c + d] * k8[d];
+          }
+          w[g] = dot;
+        }
+      }
+    }
+#pragma unroll
+    for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+      const float score = live ? w[g] : -INFINITY;
+      float tmax = score;
+      for (std::uint32_t off = kTeam / 2U; off > 0U; off >>= 1U) {
+        tmax = fmaxf(tmax, __shfl_xor(tmax, static_cast<int>(off),
+                                      static_cast<int>(kTeam)));
+      }
+      const float m_new = fmaxf(m[g], tmax);
+      const float m_ref = m_new == -INFINITY ? 0.0F : m_new;
+      const float resc = expf(m[g] - m_ref);
+      const float p = live ? expf(score - m_ref) : 0.0F;
+      float tsum = p;
+      for (std::uint32_t off = kTeam / 2U; off > 0U; off >>= 1U) {
+        tsum += __shfl_xor(tsum, static_cast<int>(off),
+                           static_cast<int>(kTeam));
+      }
+      l[g] = l[g] * resc + tsum;
+#pragma unroll
+      for (std::uint32_t k = 0; k < 4U; ++k) {
+        a[k][g] *= resc;
+      }
+      m[g] = m_new;
+      w[g] = p;
+    }
+    for (std::uint32_t j = 0; j < tn; ++j) {
+      const std::size_t vbase =
+          FlintKvRowF16(layer, kvh, tb + j, max_context, num_kv_heads) * 128U;
+      const uint2 quad =
+          *reinterpret_cast<const uint2*>(v_cache + vbase + 4U * lane);
+      const __half* vh = reinterpret_cast<const __half*>(&quad);
+      float vk[4];
+#pragma unroll
+      for (std::uint32_t k = 0; k < 4U; ++k) {
+        vk[k] = __half2float(vh[k]);
+      }
+#pragma unroll
+      for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+        const float wj =
+            __shfl(w[g], static_cast<int>(j), static_cast<int>(kTeam));
+#pragma unroll
+        for (std::uint32_t k = 0; k < 4U; ++k) {
+          a[k][g] += wj * vk[k];
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+    if (lane == 0U) {
+      team_m[team][g] = m[g];
+      team_l[team][g] = l[g];
+    }
+#pragma unroll
+    for (std::uint32_t k = 0; k < 4U; ++k) {
+      team_acc[team][g][lane * 4U + k] = a[k][g];
+    }
+  }
+  __syncthreads();
+  const std::uint32_t row = head_dim + 2U;
+  for (std::uint32_t i = tid; i < kMaxGroup * row; i += kSplitThreads) {
+    const std::uint32_t g = i / row;
+    const std::uint32_t j = i % row;
+    float big = -INFINITY;
+    for (std::uint32_t t = 0; t < kTeams; ++t) {
+      big = fmaxf(big, team_m[t][g]);
+    }
+    float val = 0.0F;
+    if (big == -INFINITY) {
+      val = j == 0U ? -INFINITY : 0.0F;
+    } else if (j == 0U) {
+      val = big;
+    } else {
+      for (std::uint32_t t = 0; t < kTeams; ++t) {
+        const float e = expf(team_m[t][g] - big);
+        val += e * (j == 1U ? team_l[t][g] : team_acc[t][g][j - 2U]);
+      }
+    }
+    const std::uint32_t h = kvh * kMaxGroup + g;
+    partial[(static_cast<std::size_t>(h) * n_splits + s) * row + j] = val;
+  }
+}
+
 // K2 int8 split-K kernel: a copy of FlintSplitKernelAF16 whose K/V loads
 // read int8 from the token-major int8 plane scaled by the per-row-head float
 // scale. k_cache points at the K half, v_cache one full values-plane past K;
@@ -803,13 +1006,20 @@ __global__ void FlintWriteKvI8Kernel(
 // restore uses all layers for [0, valid_rows).
 __global__ void FlintKv8QuantRangeKernel(
     const float* __restrict__ src, std::int8_t* __restrict__ dst_i8,
-    float* __restrict__ dst_scales, std::uint32_t max_context,
-    std::uint32_t num_kv_heads, std::uint32_t head_dim,
-    std::uint32_t row_begin, std::uint32_t valid_rows,
+    float* __restrict__ dst_scales, std::uint32_t layers,
+    std::uint32_t max_context, std::uint32_t num_kv_heads,
+    std::uint32_t head_dim, std::uint32_t row_begin, std::uint32_t valid_rows,
     std::uint32_t layer_base, std::size_t plane, std::size_t scale_plane) {
-  const std::uint32_t per_layer = num_kv_heads * 2U;
-  const std::uint32_t half = blockIdx.x / per_layer;
-  const std::uint32_t rem = blockIdx.x % per_layer;
+  // blockIdx.x enumerates half (2) x layers x kv_head, so the half stride is
+  // the whole per-half grid (layers * num_kv_heads), exactly as
+  // GlimmerCastKvKernel decomposes blockIdx.y. The former divisor was
+  // num_kv_heads * 2, which sent `half` over 0..2*layers-1: the 49-layer
+  // snapshot restore then wrote half*plane up to ~37 GiB past the 1.6 GiB
+  // int8 allocation (a page fault at 32K positions), and the 1-layer prefill path
+  // only ever wrote the K half (stale V int8 -> 0/12 texts).
+  const std::uint32_t per_half = layers * num_kv_heads;
+  const std::uint32_t half = blockIdx.x / per_half;
+  const std::uint32_t rem = blockIdx.x % per_half;
   const std::uint32_t l = rem / num_kv_heads;
   const std::uint32_t kv_h = rem % num_kv_heads;
   const std::uint32_t layer = layer_base + l;
@@ -1231,10 +1441,21 @@ FlintLaunchStatus LaunchFlintDecodeAttentionF16(
     return Bad("flint decode attention f16 refused: max_ctx");
   }
   const dim3 grid(num_kv_heads, n_splits);
-  FlintSplitKernelAF16<<<grid, kSplitThreads, 0, stream>>>(
-      q, static_cast<const __half*>(k_f16), static_cast<const __half*>(v_f16),
-      partial, layer, d_pos, window, max_context, num_heads, num_kv_heads,
-      head_dim, n_splits);
+  const std::uint32_t chunk_bound =
+      window != 0U ? (window + n_splits - 1U) / n_splits : 0U;
+  const bool swawin = FlintAttnSwaWinEnabled() && window != 0U &&
+                      group == kMaxGroup && chunk_bound <= kSwaLdsRows;
+  if (swawin) {
+    FlintSplitKernelAF16Swa<<<grid, kSplitThreads, 0, stream>>>(
+        q, static_cast<const __half*>(k_f16),
+        static_cast<const __half*>(v_f16), partial, layer, d_pos, window,
+        max_context, num_heads, num_kv_heads, head_dim, n_splits);
+  } else {
+    FlintSplitKernelAF16<<<grid, kSplitThreads, 0, stream>>>(
+        q, static_cast<const __half*>(k_f16), static_cast<const __half*>(v_f16),
+        partial, layer, d_pos, window, max_context, num_heads, num_kv_heads,
+        head_dim, n_splits);
+  }
   const FlintLaunchStatus split = CheckLaunch("flint split f16 launch failed");
   if (!split.ok) {
     return split;
@@ -1308,7 +1529,7 @@ FlintLaunchStatus LaunchFlintKv8QuantRange(
   }
   const std::uint32_t blocks = 2U * layers * num_kv_heads;
   FlintKv8QuantRangeKernel<<<blocks, kCombineBlock, 0, stream>>>(
-      src, static_cast<std::int8_t*>(dst_i8), dst_scales, max_context,
+      src, static_cast<std::int8_t*>(dst_i8), dst_scales, layers, max_context,
       num_kv_heads, head_dim, row_begin, valid_rows, layer_base, plane,
       scale_plane);
   return CheckLaunch("flint kv8 quant range launch failed");

@@ -75,8 +75,11 @@ struct InkDsparkGpuDraftConfig {
 };
 
 /// Adapts one InkDsparkGpuSession to speculative::IDraftBackend.
-/// Greedy only: SupportsSampledProposals stays false, so the
-/// verifier runs sampled / penalized / constrained requests target-only.
+/// Greedy by default; sampled proposals are behind
+/// SUPERROC_INK_DSPARK_SAMPLED=1 (device draw) or =host (per-link draw),
+/// and only then does SupportsSampledProposals report true. Without the
+/// switch the verifier runs sampled / penalized / constrained requests
+/// target-only.
 /// Committed target tap rows are held in a host pending buffer and injected
 /// into the drafter only after the verify pass has decided them (Q5), at
 /// the next Propose or AppendTargetContext.
@@ -116,13 +119,28 @@ public:
   [[nodiscard]] speculative::DraftProposal Propose(
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens) override;
+
+  /// Sampled proposals: each link's soft-capped row drawn at the request
+  /// temperature (top-K renormalized) and the drawn token fed to the next
+  /// link. The row reports the distribution actually sampled. The
+  /// confidence gate never cuts this path; the governor may still skip a
+  /// whole block before the first draw.
+  [[nodiscard]] speculative::DraftProposal ProposeSampled(
+      std::span<const tokenization::TokenId> prompt_tokens,
+      std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
+      std::uint64_t* rng_state) override;
+  [[nodiscard]] bool SupportsSampledProposals() const noexcept override;
+
   void AcceptFeedback(std::span<const tokenization::TokenId> accepted,
                       tokenization::TokenId correction_token) override;
 
   // Snapshots v1 (Q3): Snapshot writes an empty payload (0 bytes) and
-  // Restore is Reset (a cold drafter). Correctness never depends on the
-  // drafter -- the verify pass decides every token -- and the target's own
-  // prompt-cache state is restored by the target snapshot next to it.
+  // Restore is Reset (a cold drafter), unless SUPERROC_INK_DSPARK_RESUME=1
+  // keeps the device rows and the recorded token history: the next append
+  // then rewinds over a matching restored prefix instead of counting it as
+  // an undeclared gap. Correctness never depends on the drafter -- the
+  // verify pass decides every token -- and the target's own prompt-cache
+  // state is restored by the target snapshot next to it.
   [[nodiscard]] std::size_t SnapshotPayloadBytes() const override;
   [[nodiscard]] std::optional<std::size_t> SnapshotPayloadBytesAt(
       std::uint32_t position) const override;
@@ -151,11 +169,30 @@ private:
   [[nodiscard]] bool FlushPending(std::uint32_t position);
   [[nodiscard]] bool InjectRows(const float* rows, std::uint32_t first,
                                 std::size_t count);
+  void ReportTraces() const;
+  void ResetTraces() noexcept;
   [[nodiscard]] std::size_t FeatureWidth() const noexcept {
     return static_cast<std::size_t>(taps_.size()) *
            model_->GetWeights().config.hidden;
   }
+  // Follow-up coherence (SUPERROC_INK_DSPARK_RESUME=1): whether the rows the
+  // device holds for a restored prefix match the tokens being re-fed, and
+  // the rewind that reuses them.
+  [[nodiscard]] bool ResumeOverlapMatches(
+      std::span<const tokenization::TokenId> tokens,
+      std::uint32_t position) const noexcept;
+  void NoteCommittedTokens(std::span<const tokenization::TokenId> tokens,
+                           std::uint32_t position);
+  [[nodiscard]] bool TryResumeRewind(std::uint32_t position,
+                                     std::string* error_msg);
 
+public:
+  /// Test hook: the lowest position a draft may trust. 0 means no gap.
+  [[nodiscard]] std::uint32_t TestInjectedFloor() const noexcept {
+    return injected_floor_;
+  }
+
+private:
   std::shared_ptr<const InkDsparkGpuModel> model_;
   std::unique_ptr<models::InkDsparkGpuSession> session_;
   InkDsparkGpuDraftConfig config_;
@@ -184,6 +221,34 @@ private:
   // Past the device context cache: proposals stop and committed rows are
   // counted but not injected, until the next Reset.
   bool disabled_{false};
+  // Follow-up coherence (SUPERROC_INK_DSPARK_RESUME=1, unset keeps
+  // today's cold-restore behavior exactly). `token_hist_` records the
+  // committed token at every absolute position the backend has seen, so a
+  // restored prefix can be checked against the rows the device still holds;
+  // unknown positions carry kInvalidTokenId and never compare equal.
+  // `valid_base_` is the lowest position with trustworthy device rows.
+  // `restored_` marks a snapshot restore since the last append.
+  std::vector<tokenization::TokenId> token_hist_;
+  std::uint32_t valid_base_{0};
+  bool restored_{false};
+  // Per-request sampled-path outcome counts, reported when the matching
+  // environment switch is set. Reset at each request boundary.
+  std::uint64_t trace_blocks_{0};
+  std::uint64_t trace_switch_off_{0};
+  std::uint64_t trace_not_ready_{0};
+  std::uint64_t trace_gap_{0};
+  std::uint64_t trace_flush_{0};
+  std::uint64_t trace_pos_{0};
+  std::uint64_t trace_floor_{0};
+  std::uint64_t trace_govern_{0};
+  std::uint64_t trace_zero_{0};
+  std::uint64_t trace_link_fail_{0};
+  double trace_ms_{0.0};
+  // Per-request greedy-path outcome counts, reported under the same switch.
+  std::uint64_t trace_g_blocks_{0};
+  std::uint64_t trace_g_floor_{0};
+  std::uint64_t trace_g_govern_{0};
+  std::uint64_t trace_g_other_{0};
 };
 
 }  // namespace superroc::hip

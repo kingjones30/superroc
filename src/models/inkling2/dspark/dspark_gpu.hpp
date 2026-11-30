@@ -62,6 +62,15 @@ public:
   [[nodiscard]] bool SkipTo(std::uint32_t position,
                             std::string* error_msg = nullptr);
 
+  /// Rewinds the injected position to `position` without touching the rows
+  /// below it: the device cache keeps every row it holds, the anchor ring
+  /// drops entries above `position`, and the next Inject must be at
+  /// `position`. Fails when `position` is past the injected count. Only
+  /// rewinds over rows the caller re-injects before any later draft reads
+  /// them.
+  [[nodiscard]] bool RewindTo(std::uint32_t position,
+                              std::string* error_msg = nullptr);
+
   /// Positions injected so far; the next Inject position.
   [[nodiscard]] std::uint32_t injected() const noexcept;
 
@@ -94,6 +103,24 @@ public:
                                 double* gpu_seconds,
                                 std::string* error_msg = nullptr,
                                 float* pmax_host_or_null = nullptr);
+
+  /// Runs ONE link of the recurrent chain with `id_prev` as that link's
+  /// previous token, and writes that link's soft-capped logit row (one
+  /// `vocab_unpadded` host float, exactly the row the chained argmax path
+  /// uses) to `logits_out`. `link == 0` prepares the block prefix with
+  /// `id_prev` as the anchor; later links continue the same prepared block
+  /// and must arrive in order. Any Inject, SkipTo, Reset, or DraftBlock
+  /// drops the prepared block. The argmax path is untouched when this mode
+  /// is not used.
+  [[nodiscard]] bool DraftLink(std::uint32_t pos, std::uint32_t id_prev,
+                               std::uint32_t link, float* logits_out,
+                               std::string* error_msg = nullptr);
+
+  [[nodiscard]] bool DraftSampledDevice(
+      std::uint32_t pos, std::uint32_t id_prev, std::uint32_t count,
+      float temperature, const float* uniforms_host, std::uint32_t top_k,
+      std::uint32_t* tokens_out, std::uint32_t* ids_out, float* probs_out,
+      std::string* error_msg = nullptr);
 
   /// Means over every Inject and DraftBlock since this session was built.
   /// Group times are hipEvent gaps on the draft stream. They exclude the

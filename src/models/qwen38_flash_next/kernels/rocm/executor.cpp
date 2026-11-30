@@ -103,11 +103,34 @@ bool GdnFp4Q8() {
   return on;
 }
 bool FuseMoeCombine() {
-  static const bool on = LfnEnvExact1("SUPERROC_FN_FUSE_MOE_COMBINE");
+  static const bool on = [] {
+    const bool set = LfnEnvExact1("SUPERROC_FN_FUSE_MOE_COMBINE");
+    if (set) {
+      std::fprintf(stderr,
+                   "SUPERROC_FN_FUSE_MOE_COMBINE 1 (MoE epilogue folded into "
+                   "the following combine)\n");
+    }
+    return set;
+  }();
   return on;
 }
+/// The attention-prep fusion answers to either its original name
+/// (SUPERROC_FN_PREP_ATTN_SPLIT) or SUPERROC_FN_FUSE_ATTN_PREP; both enable
+/// the same bit-identical PrepareAttentionSplit path.
 bool PrepAttnSplit() {
-  static const bool on = LfnEnvExact1("SUPERROC_FN_PREP_ATTN_SPLIT");
+  static const bool on = [] {
+    const bool named = LfnEnvExact1("SUPERROC_FN_PREP_ATTN_SPLIT");
+    const bool alias = LfnEnvExact1("SUPERROC_FN_FUSE_ATTN_PREP");
+    const bool set = named || alias;
+    if (set) {
+      std::fprintf(
+          stderr,
+          "SUPERROC_FN_FUSE_ATTN_PREP 1 (%s; Q/K/V attention prep in "
+          "one launch)\n",
+          named ? "SUPERROC_FN_PREP_ATTN_SPLIT" : "SUPERROC_FN_FUSE_ATTN_PREP");
+    }
+    return set;
+  }();
   return on;
 }
 
@@ -211,6 +234,18 @@ struct PrefillPhase {
   }
   ~PrefillPhase() { prefill_phase = previous; }
 };
+// a wide copy verify (a speculative batch wider than kVecBatch, only
+// possible when SUPERROC_FN_COPY_VERIFY_ROWS widened max_speculative) may take
+// the prefill-style wide expert route too. Unset, max_speculative stays at 8
+// and this phase is never entered, so today's 8-row path is untouched.
+thread_local bool copy_verify_phase = false;
+struct CopyVerifyPhase {
+  bool previous;
+  explicit CopyVerifyPhase(bool enabled) : previous(copy_verify_phase) {
+    copy_verify_phase = enabled;
+  }
+  ~CopyVerifyPhase() { copy_verify_phase = previous; }
+};
 bool MatrixRows(std::uint32_t rows) {
   return prefill_phase || rows > kVecBatch;
 }
@@ -219,7 +254,7 @@ bool MatrixRows(std::uint32_t rows) {
 // weight read for them to pay.
 constexpr std::uint32_t kWidePrefillRows = 128;
 bool ExpertMatrixRows(std::uint32_t rows) {
-  return prefill_phase || rows > 4 * kVecBatch;
+  return prefill_phase || copy_verify_phase || rows > 4 * kVecBatch;
 }
 
 /// Whether mmq's Q8_1 rows of width k carry no padding, so a producer's
@@ -1154,7 +1189,7 @@ Executor::~Executor() {
   if (ple_pending_ || prefetch_.pending) {
     (void)ngram_->WaitRead();
   }
-  (void)hipFree(moe_ones_);  // FLASHNEXT: S7 ones buffer (nullptr-safe)
+  (void)hipFree(moe_ones_);  // FLASHNEXT: ones buffer (nullptr-safe)
   (void)hipFree(batch_logits_);
   (void)hipFree(verification_penalties_);
   for (void* p : allocations_) {
@@ -1416,7 +1451,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
              "expert counts event", error_msg)) {
     return nullptr;
   }
-  // FLASHNEXT: the S8 order event is created only when the model has a
+  // FLASHNEXT: the order event is created only when the model has a
   // type-100/101 tensor (below). A stock load does not pay for it.
   if (const char* env = std::getenv("LFN_DECODE_PROFILE");
       env != nullptr && env[0] == '1' && env[1] == '\0') {
@@ -1628,7 +1663,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.gate_e = take(slots * c.expert_ff);
   s.up_e = take(slots * c.expert_ff);
   s.down_e = take(slots * hidden);
-  // FLASHNEXT: S8 scratch (and its order event) only when some tensor is
+  // FLASHNEXT: scratch (and its order event) only when some tensor is
   // type 100/101. A stock UD-Q4_K_XL load allocates none of it.
   e->fp4_group_cap_ = kFp4GroupCap;
   e->fp4_tiles_cap_ =
@@ -2955,7 +2990,7 @@ bool Executor::Fp4MoePrefill(const DeviceLayer& l, const float* x, float* out,
   }
   // The expert sum is already weighted and gathered into `out`; the epilogue
   // adds the gated shared expert with used=1 and unit weights (the same fold
-  // the S7 decode path uses).
+  // the decode path uses).
   MoeEpilogueVec4(out, moe_ones_, s_.shexp_out, s_.router + c.num_experts,
                   c.num_experts + 1, out, n_tokens, 1, c.hidden_size, stream_);
   return true;
@@ -4254,7 +4289,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   if (!RouteHints(n_tokens, fp4_mapped, error_msg)) {
     return false;
   }
-  // FLASHNEXT: S7 routed FP4 experts on the superroc_fp4 grouped kernel
+  // FLASHNEXT: routed FP4 experts on the superroc_fp4 grouped kernel
   // (decode). One launch per <=8 tokens (kernel limit); narrow batches are <=
   // kVecBatch. limit=0 keeps every routed expert (QFN uses renormalised top-k);
   // the shared expert + sigmoid gate stay in the epilogue. Wide/prefill FP4
@@ -4266,7 +4301,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                        l.ffn_gate_exps.experts == c.num_experts;
   // Wide FP4 batches take the stock F16 WMMA expert GEMMs (same tiles,
   // same epilogue); LFN_FP4_PREFILL=w8a8 keeps today's grouped route, and
-  // narrow decode batches stay on S7 no matter what.
+  // narrow decode batches stay on no matter what.
   const bool fp4_f16 = fp4_all && MatrixRows(n_tokens) &&
                        ExpertMatrixRows(n_tokens) && Fp4PrefillF16();
   if (fp4_all && !fp4_f16) {
@@ -4278,7 +4313,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
         return false;
       }
       // FLASHNEXT: S8 -- wide batches take the grouped prefill route instead
-      // of failing (S7 stopped here).
+      // of failing (stopped here).
       return Fp4MoePrefill(l, x, out, n_tokens, error_msg);
     }
     if (n_tokens == 0 || n_tokens > kVecBatch) {
@@ -4642,6 +4677,10 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   DropReadyQ8();
   const Config& c = config();
   const auto n = static_cast<std::uint32_t>(tokens.size());
+  // a wide copy verify (speculative batch wider than kVecBatch) takes
+  // the prefill-style wide expert route. Unset SUPERROC_FN_COPY_VERIFY_ROWS
+  // caps max_speculative at 8, so this never fires on today's path.
+  const CopyVerifyPhase copy_wide(speculative && n > kVecBatch);
   const std::array<const PrefillCheckpoint*, 2> views{checkpoint, checkpoint2};
   for (const PrefillCheckpoint* view : views) {
     if (view && (mode != ForwardMode::kPrefill || view->source != &session ||
@@ -5067,8 +5106,18 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       ProfHead(0);
     }
     if (!HcMix(head, s_.res + skip * c.HcDim(), false, s_.mixed, nullptr,
-               n_logits, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, n_logits, error_msg)) {
+               n_logits, error_msg)) {
+      return false;
+    }
+    // the Q6_K output head is GEMV-only up to kVecBatch rows. A wide copy
+    // verify runs the same <= 8-row kernel in chunks (DenseBatch) instead of
+    // failing; narrower head calls keep the direct Dense route.
+    const auto& out_head = model_->output();
+    const bool head_ok =
+        out_head.type == GgmlType::kQ6_K && n_logits > kVecBatch
+            ? DenseBatch(out_head, s_.mixed, s_.logits, n_logits, error_msg)
+            : Dense(out_head, s_.mixed, s_.logits, n_logits, error_msg);
+    if (!head_ok) {
       return false;
     }
     if (mark) {
@@ -5859,7 +5908,10 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
                                     std::span<const std::int32_t> drafts,
                                     std::string* error_msg) const {
   const auto rows = predictions.size();
-  if (rows == 0 || rows > options_.max_logit_rows || rows > 7 ||
+  // a wide copy verify serves up to kMaxCopyVerifyRows rows; the argmax
+  // scratch and result buffer (s_.mtp_argmax) hold kArgmaxParts candidates.
+  if (rows == 0 || rows > options_.max_logit_rows ||
+      rows > kMaxCopyVerifyRows || rows > kArgmaxParts ||
       drafts.size() != rows || s_.mtp_ids == nullptr) {
     AssignError(error_msg, "invalid greedy MTP verification request");
     return false;
@@ -5871,15 +5923,16 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
   // workspace is shared, never part of a session or its persistent snapshot.
   std::vector<sampling::TokenPenalty> penalties;
   if (sampler.config().penalties_enabled()) {
+    // Absolute start of each row's sorted penalty history in `penalties`.
+    std::vector<std::uint32_t> row_offsets(rows + 1, 0);
     penalties.reserve(rows * (sampler.penalties().size() + rows));
     // Drafts may violate the target grammar. Only their conditional penalty
     // history is needed here; FinishDecode checks each winner's grammar.
     auto tentative = sampler.WithoutConstraint();
-    GreedyPenaltyRows batch{};
     for (std::size_t row = 0; row < rows; ++row) {
       const auto counts = tentative.penalties();
       penalties.insert(penalties.end(), counts.begin(), counts.end());
-      batch.offsets[row + 1] = static_cast<std::uint32_t>(penalties.size());
+      row_offsets[row + 1] = static_cast<std::uint32_t>(penalties.size());
       if (row + 1 < rows)
         tentative.Accept(static_cast<sampling::TokenId>(drafts[row]));
     }
@@ -5894,7 +5947,6 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
       verification_penalties_ = allocated;
       verification_penalty_capacity_ = capacity;
     }
-    batch.penalties = verification_penalties_;
     if (!penalties.empty() &&
         !Check(hipMemcpyAsync(verification_penalties_, penalties.data(),
                               penalties.size() * sizeof(penalties.front()),
@@ -5902,11 +5954,26 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
                "verification penalty upload", error_msg))
       return false;
     const auto& config = sampler.config();
-    PenalizedArgmax(
-        VerificationLogits(), batch, config.repeat_penalty,
-        config.frequency_penalty, config.presence_penalty,
-        reinterpret_cast<PenaltyArgmaxCandidate*>(s_.mtp_scratch_ids),
-        s_.mtp_argmax, rows, vocab, stream_);
+    // GreedyPenaltyRows carries offsets[8]: the penalty kernel verifies at
+    // most seven rows per launch. A wide copy verify chunks there; each
+    // chunk's offsets are rebased onto its slice of the uploaded histories.
+    constexpr std::uint32_t kPenaltyChunkRows = 7;
+    const auto total = static_cast<std::uint32_t>(rows);
+    for (std::uint32_t r0 = 0; r0 < total; r0 += kPenaltyChunkRows) {
+      const std::uint32_t count = std::min(kPenaltyChunkRows, total - r0);
+      const std::uint32_t base = row_offsets[r0];
+      GreedyPenaltyRows chunk{};
+      chunk.penalties = penalties.empty() ? verification_penalties_
+                                          : verification_penalties_ + base;
+      for (std::uint32_t i = 0; i < count; ++i)
+        chunk.offsets[i + 1] = row_offsets[r0 + i + 1] - base;
+      PenalizedArgmax(
+          VerificationLogits() + static_cast<std::size_t>(r0) * vocab, chunk,
+          config.repeat_penalty, config.frequency_penalty,
+          config.presence_penalty,
+          reinterpret_cast<PenaltyArgmaxCandidate*>(s_.mtp_scratch_ids),
+          s_.mtp_argmax + r0, count, vocab, stream_);
+    }
   } else {
     superroc::hip::LaunchBatchedGPUArgmax(
         VerificationLogits(), s_.mtp_ids, rows, vocab,

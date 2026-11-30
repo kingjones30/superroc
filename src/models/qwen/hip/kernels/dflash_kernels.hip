@@ -1020,17 +1020,44 @@ __device__ void MergeSelectorLists(float* scores, uint32_t* ids,
   __syncthreads();
 }
 
+/// Merges two (max, sum-of-exp) pairs of the streamed log-sum-exp, in place on
+/// the left pair. `sum` is the exponentiated sum relative to `max`; a pair with
+/// `-INFINITY` max contributes nothing.
+__device__ __forceinline__ void MergeLogSumExp(float other_max,
+                                               float other_sum, float* max_in,
+                                               float* sum_in) {
+  if (other_max == -INFINITY) {
+    return;
+  }
+  if (*max_in == -INFINITY) {
+    *max_in = other_max;
+    *sum_in = other_sum;
+    return;
+  }
+  const float merged_max = fmaxf(*max_in, other_max);
+  *sum_in = *sum_in * __expf(*max_in - merged_max) +
+            other_sum * __expf(other_max - merged_max);
+  *max_in = merged_max;
+}
+
 template <uint32_t MaxTopK>
 __global__ void dflash_selector_partial_topk_kernel(
     const float* __restrict__ logits, float* __restrict__ partial_scores,
     uint32_t* __restrict__ partial_ids, uint32_t vocab_size,
     uint32_t selector_top_k, uint32_t partial_count, uint32_t first_block,
-    uint32_t first_id) {
+    uint32_t first_id, float* __restrict__ partial_max,
+    float* __restrict__ partial_sumexp) {
   logits += uint64_t(blockIdx.y) * vocab_size;
   partial_scores += uint64_t(blockIdx.y) * partial_count * selector_top_k;
   partial_ids += uint64_t(blockIdx.y) * partial_count * selector_top_k;
+  if (partial_max != nullptr) {
+    partial_max += uint64_t(blockIdx.y) * partial_count;
+    partial_sumexp += uint64_t(blockIdx.y) * partial_count;
+  }
   __shared__ float shared_scores[kSelectorThreads * MaxTopK];
   __shared__ uint32_t shared_ids[kSelectorThreads * MaxTopK];
+  __shared__ float shared_lse_max[kSelectorThreads];
+  __shared__ float shared_lse_sum[kSelectorThreads];
 
   float local_scores[MaxTopK];
   uint32_t local_ids[MaxTopK];
@@ -1043,9 +1070,23 @@ __global__ void dflash_selector_partial_topk_kernel(
   const uint32_t begin = blockIdx.x * kSelectorTokensPerBlock;
   const uint32_t requested_end = begin + kSelectorTokensPerBlock;
   const uint32_t end = requested_end < vocab_size ? requested_end : vocab_size;
+  // The top-1 probability gate (partial_max != nullptr) accumulates the
+  // log-sum-exp of the very rows this block already reads, so the whole
+  // vocabulary costs no second pass and no second kernel.
+  float thread_max = -INFINITY;
+  float thread_sum = 0.0F;
   for (uint32_t token = begin + threadIdx.x; token < end; token += blockDim.x) {
-    InsertSelectorCandidate(logits[token], token + first_id, local_scores,
-                            local_ids, selector_top_k);
+    const float value = logits[token];
+    InsertSelectorCandidate(value, token + first_id, local_scores, local_ids,
+                            selector_top_k);
+    if (partial_max != nullptr && value != -INFINITY) {
+      if (value > thread_max) {
+        thread_sum = thread_sum * __expf(thread_max - value) + 1.0F;
+        thread_max = value;
+      } else {
+        thread_sum += __expf(value - thread_max);
+      }
+    }
   }
 
   const uint32_t shared_offset = threadIdx.x * MaxTopK;
@@ -1063,6 +1104,27 @@ __global__ void dflash_selector_partial_topk_kernel(
     partial_scores[output_offset + index] = shared_scores[index];
     partial_ids[output_offset + index] = shared_ids[index];
   }
+
+  if (partial_max == nullptr) {
+    return;
+  }
+  shared_lse_max[threadIdx.x] = thread_max;
+  shared_lse_sum[threadIdx.x] = thread_sum;
+  __syncthreads();
+  for (uint32_t stride = kSelectorThreads / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      MergeLogSumExp(shared_lse_max[threadIdx.x + stride],
+                     shared_lse_sum[threadIdx.x + stride],
+                     &shared_lse_max[threadIdx.x],
+                     &shared_lse_sum[threadIdx.x]);
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0U) {
+    const uint32_t lse_offset = blockIdx.x + first_block;
+    partial_max[lse_offset] = shared_lse_max[0];
+    partial_sumexp[lse_offset] = shared_lse_sum[0];
+  }
 }
 
 template <uint32_t MaxTopK>
@@ -1077,7 +1139,9 @@ __device__ __forceinline__ void FinalizeSelector(
     float temperature, const float* __restrict__ sample_uniform,
     uint32_t* __restrict__ candidate_ids,
     float* __restrict__ candidate_probabilities, uint32_t partial_count,
-    uint32_t selector_rank, uint32_t selector_top_k) {
+    uint32_t selector_rank, uint32_t selector_top_k,
+    const float* __restrict__ partial_max,
+    const float* __restrict__ partial_sumexp) {
   // Threads that cooperate on one candidate's low-rank transition score.
   constexpr uint32_t kTransitionLanes = kSelectorThreads / MaxTopK;
   __shared__ float shared_scores[kSelectorThreads * MaxTopK];
@@ -1207,7 +1271,22 @@ __device__ __forceinline__ void FinalizeSelector(
         candidate_probabilities[index] = index == best_index ? 1.0F : 0.0F;
     }
     if (output_confidence != nullptr) {
-      *output_confidence = 1.0F;
+      if (partial_max != nullptr && partial_sumexp != nullptr) {
+        // Top-1 softmax probability of the slot over the whole scanned
+        // vocabulary: 1 / sum(exp(logit - max)). The chosen token stays the
+        // one selected above; this only fills the confidence output.
+        float global_max = -INFINITY;
+        float total = 0.0F;
+        for (uint32_t index = 0; index < partial_count; ++index) {
+          MergeLogSumExp(partial_max[index], partial_sumexp[index], &global_max,
+                         &total);
+        }
+        *output_confidence = global_max == -INFINITY
+                                 ? 0.0F
+                                 : 1.0F / fmaxf(total, 1e-30F);
+      } else {
+        *output_confidence = 1.0F;
+      }
     }
   }
 }
@@ -1225,7 +1304,7 @@ __global__ void dflash_selector_finalize_kernel(
                    predecessor_codebook, successor_codebook, predecessor_token,
                    output_token, output_confidence, temperature, sample_uniform,
                    candidate_ids, candidate_probabilities, partial_count,
-                   selector_rank, selector_top_k);
+                   selector_rank, selector_top_k, nullptr, nullptr);
 }
 
 struct SelectorBatch {
@@ -1241,7 +1320,8 @@ __global__ void dflash_selector_finalize_batch_kernel(
     const hip_bfloat16* successor_codebook, uint32_t* tokens,
     float* confidences, const float* uniforms, uint32_t* candidate_ids,
     float* candidate_probabilities, SelectorBatch batch, uint32_t partial_count,
-    uint32_t selector_rank, uint32_t selector_top_k) {
+    uint32_t selector_rank, uint32_t selector_top_k,
+    const float* partial_max, const float* partial_sumexp) {
   const auto sequence = batch.sequences[blockIdx.x];
   __shared__ uint32_t predecessor;
   if (threadIdx.x == 0U)
@@ -1252,6 +1332,7 @@ __global__ void dflash_selector_finalize_batch_kernel(
     const uint32_t token = batch.token_offsets[blockIdx.x] + step;
     const uint64_t partial = uint64_t(row) * partial_count * selector_top_k;
     const uint64_t candidate = uint64_t(row) * selector_top_k;
+    const uint64_t lse_row = uint64_t(row) * partial_count;
     FinalizeSelector<MaxTopK>(
         partial_scores + partial, partial_ids + partial,
         projected_hidden + uint64_t(row) * selector_rank, predecessor_codebook,
@@ -1262,7 +1343,9 @@ __global__ void dflash_selector_finalize_batch_kernel(
         candidate_ids != nullptr ? candidate_ids + candidate : nullptr,
         candidate_probabilities != nullptr ? candidate_probabilities + candidate
                                            : nullptr,
-        partial_count, selector_rank, selector_top_k);
+        partial_count, selector_rank, selector_top_k,
+        partial_max == nullptr ? nullptr : partial_max + lse_row,
+        partial_sumexp == nullptr ? nullptr : partial_sumexp + lse_row);
     // Thread zero publishes the predecessor for this sequence's next step.
     // Other sequences own separate token, probability and partial buffers.
     if (threadIdx.x == 0U)
@@ -1575,12 +1658,12 @@ void LaunchDFlashSelectorStep(
     dflash_selector_partial_topk_kernel<16U><<<partial_count, kSelectorThreads,
                                                0, stream>>>(
         logits, partial_scores, partial_ids, vocab_size, selector_top_k,
-        partial_count, 0U, 0U);
+        partial_count, 0U, 0U, nullptr, nullptr);
   } else {
     dflash_selector_partial_topk_kernel<32U><<<partial_count, kSelectorThreads,
                                                0, stream>>>(
         logits, partial_scores, partial_ids, vocab_size, selector_top_k,
-        partial_count, 0U, 0U);
+        partial_count, 0U, 0U, nullptr, nullptr);
   }
   SUPERROC_CHECK_LAUNCH("dflash_selector_partial_topk_kernel");
   if (selector_top_k <= 16U) {
@@ -1603,6 +1686,25 @@ void LaunchDFlashSelectorStep(
   SUPERROC_CHECK_LAUNCH("dflash_selector_finalize_kernel");
 }
 
+std::uint32_t DFlashSelectorPartialBlocks(std::uint32_t vocab_size,
+                                          std::uint32_t head_rows,
+                                          std::uint32_t tail_start) noexcept {
+  const auto blocks = [](std::uint32_t tokens) {
+    return static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(tokens) + kSelectorTokensPerBlock - 1U) /
+        kSelectorTokensPerBlock);
+  };
+  if (vocab_size == 0) {
+    return 0;
+  }
+  if (head_rows == 0U) {
+    return blocks(vocab_size);
+  }
+  const std::uint32_t tail =
+      tail_start < vocab_size ? vocab_size - tail_start : 0U;
+  return blocks(head_rows) + blocks(tail);
+}
+
 void LaunchDFlashSelectorBatch(
     const float* logits, const float* projected_hidden,
     const void* predecessor_codebook_bf16, const void* successor_codebook_bf16,
@@ -1612,7 +1714,7 @@ void LaunchDFlashSelectorBatch(
     std::span<const DFlashSelectorSequence> sequences, std::uint32_t vocab_size,
     std::uint32_t selector_rank, std::uint32_t selector_top_k,
     hipStream_t stream, std::uint32_t head_rows, const float* tail_logits,
-    std::uint32_t tail_start) {
+    std::uint32_t tail_start, float* partial_max, float* partial_sumexp) {
   if (sequences.empty() || sequences.size() > 8 || logits == nullptr ||
       projected_hidden == nullptr || predecessor_codebook_bf16 == nullptr ||
       successor_codebook_bf16 == nullptr || tokens == nullptr ||
@@ -1654,23 +1756,23 @@ void LaunchDFlashSelectorBatch(
     dflash_selector_partial_topk_kernel<16U><<<dim3(head_blocks, rows),
                                                kSelectorThreads, 0, stream>>>(
         logits, partial_scores, partial_ids, head, selector_top_k,
-        partial_count, 0U, 0U);
+        partial_count, 0U, 0U, partial_max, partial_sumexp);
     if (tail_blocks != 0U) {
       dflash_selector_partial_topk_kernel<16U><<<dim3(tail_blocks, rows),
                                                  kSelectorThreads, 0, stream>>>(
           tail_logits, partial_scores, partial_ids, tail, selector_top_k,
-          partial_count, head_blocks, tail_start);
+          partial_count, head_blocks, tail_start, partial_max, partial_sumexp);
     }
   } else {
     dflash_selector_partial_topk_kernel<32U><<<dim3(head_blocks, rows),
                                                kSelectorThreads, 0, stream>>>(
         logits, partial_scores, partial_ids, head, selector_top_k,
-        partial_count, 0U, 0U);
+        partial_count, 0U, 0U, partial_max, partial_sumexp);
     if (tail_blocks != 0U) {
       dflash_selector_partial_topk_kernel<32U><<<dim3(tail_blocks, rows),
                                                  kSelectorThreads, 0, stream>>>(
           tail_logits, partial_scores, partial_ids, tail, selector_top_k,
-          partial_count, head_blocks, tail_start);
+          partial_count, head_blocks, tail_start, partial_max, partial_sumexp);
     }
   }
   SUPERROC_CHECK_LAUNCH("dflash_selector_partial_topk_kernel");
@@ -1681,7 +1783,8 @@ void LaunchDFlashSelectorBatch(
         static_cast<const hip_bfloat16*>(predecessor_codebook_bf16),
         static_cast<const hip_bfloat16*>(successor_codebook_bf16), tokens,
         confidences, uniforms, candidate_ids, candidate_probabilities, batch,
-        partial_count, selector_rank, selector_top_k);
+        partial_count, selector_rank, selector_top_k, partial_max,
+        partial_sumexp);
   } else {
     dflash_selector_finalize_batch_kernel<32U><<<sequences.size(),
                                                  kSelectorThreads, 0, stream>>>(
@@ -1689,7 +1792,8 @@ void LaunchDFlashSelectorBatch(
         static_cast<const hip_bfloat16*>(predecessor_codebook_bf16),
         static_cast<const hip_bfloat16*>(successor_codebook_bf16), tokens,
         confidences, uniforms, candidate_ids, candidate_probabilities, batch,
-        partial_count, selector_rank, selector_top_k);
+        partial_count, selector_rank, selector_top_k, partial_max,
+        partial_sumexp);
   }
   SUPERROC_CHECK_LAUNCH("dflash_selector_finalize_batch_kernel");
 }

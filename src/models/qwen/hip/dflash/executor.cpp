@@ -557,6 +557,17 @@ void QwenDFlashGpuExecutor::Allocate() {
       block_size * std::max<std::uint32_t>(df_cfg.selector_top_k, 1));
   allocate_scratch(d_selector_uniforms_, block_size);
   allocate_scratch(d_confidences_, block_size);
+  // Top-1 probability gate scratch (SUPERROC_DFLASH_P_MIN): one (max,
+  // sum-of-exp) pair per (proposal row, scanned vocabulary block). Sized for
+  // the untrimmed scan plus one block; the greedy vocabulary trim only removes
+  // rows. The untrimmed scan is the larger of the two routes in practice.
+  const std::size_t selector_lse_elements =
+      block_size *
+      (static_cast<std::size_t>(
+           kernels::DFlashSelectorPartialBlocks(cfg.vocab_size, 0U, 0U)) +
+       1U);
+  allocate_scratch(d_selector_lse_max_, selector_lse_elements);
+  allocate_scratch(d_selector_lse_sum_, selector_lse_elements);
   allocate_scratch(d_out_token_, block_size);
   // BF16 conversion scratch: large decode blocks round-trip FFN activations,
   // batched context injection converts whole prompt-sized feature blocks.
@@ -838,6 +849,10 @@ void QwenDFlashGpuExecutor::Free() noexcept {
   }
   if (d_confidences_ != nullptr)
     (void)hipFree(d_confidences_);
+  if (d_selector_lse_max_ != nullptr)
+    (void)hipFree(d_selector_lse_max_);
+  if (d_selector_lse_sum_ != nullptr)
+    (void)hipFree(d_selector_lse_sum_);
   if (d_out_token_ != nullptr)
     (void)hipFree(d_out_token_);
   if (d_bf16_input_ != nullptr)
@@ -1510,6 +1525,13 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
                 draft_count * df_cfg.selector_rank, stream_);
     const std::array sequences{
         kernels::DFlashSelectorSequence{draft_count, temperature}};
+    // SUPERROC_DFLASH_P_MIN (greedy only): the selector's vocabulary scan also
+    // accumulates each chunk's log-sum-exp, so the greedy finalize stores each
+    // slot's top-1 softmax probability as the confidence. Unset, or sampled,
+    // keeps today's 1.0 (greedy) and path probability (sampled) exactly.
+    const float p_min_gate = DsparkEnvFloat("SUPERROC_DFLASH_P_MIN", 0.0F);
+    const bool selector_p_gate =
+        out_confidences != nullptr && temperature == 0.0F && p_min_gate > 0.0F;
     kernels::LaunchDFlashSelectorBatch(
         d_logits_, d_selector_hidden_, weights.selector_predecessor.data,
         weights.selector_successor.data, d_out_token_, d_confidences_,
@@ -1521,7 +1543,9 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
             : nullptr,
         sequences, vocab_size, df_cfg.selector_rank, df_cfg.selector_top_k,
         stream_, trimmed ? draft_head_rows_ : 0U,
-        trimmed ? d_logits_tail_ : nullptr, trimmed ? draft_tail_start_ : 0U);
+        trimmed ? d_logits_tail_ : nullptr, trimmed ? draft_tail_start_ : 0U,
+        selector_p_gate ? d_selector_lse_max_ : nullptr,
+        selector_p_gate ? d_selector_lse_sum_ : nullptr);
   } else {
     const float slot_temperature =
         df_cfg.sample_from_anchor ? temperature : 0.0F;

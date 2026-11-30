@@ -295,6 +295,7 @@ Raon1GpuSpeculativeTarget::ForwardVerificationChunk(
   }
   timings_.verify_ms += NowMilliseconds() - start;
   ++timings_.verify_calls;
+  timings_.verify_rows += rows;
   return result;
 }
 

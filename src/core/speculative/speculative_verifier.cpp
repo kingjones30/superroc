@@ -46,6 +46,14 @@ struct SpecStepCost {
 SpecStepCost g_cost{.on = ::superroc::core::GetEnv("SUPERROC_SPEC_STEP_COST") !=
                           nullptr};
 
+bool UpkeepTraceEnabled() {
+  static const bool trace = [] {
+    const char* e = std::getenv("SUPERROC_INK_DSPARK_TRACE");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return trace;
+}
+
 class CostTimer {
 public:
   explicit CostTimer(double& bucket) : bucket_(bucket) {
@@ -621,6 +629,16 @@ SpeculativeVerifier::PreparedStep SpeculativeVerifier::PrepareStep(
           : 0;
   if (draft_backend_ != nullptr)
     draft_backend_->SetAdaptiveDraftLimit(current_draft_length_);
+  if (UpkeepTraceEnabled() && prepared.sampled) {
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true)) {
+      const bool supports = draft_backend_ != nullptr &&
+                            draft_backend_->SupportsSampledProposals();
+      std::fprintf(stderr,
+                   "speculative sampled trace max_draft=%u supports=%d\n",
+                   prepared.max_draft_tokens, supports ? 1 : 0);
+    }
+  }
   // KAT-MTP: a draft backend with no lossless sampled proposals (the MTP
   // head) is dropped for every sampled, penalized or constrained request --
   // drafting is greedy-only, and SUPERROC_MTP_PMIN is never consulted on those
@@ -676,8 +694,14 @@ void SpeculativeVerifier::PrepareTargetOnlyStep(PreparedStep& prepared,
   // (pinned by TestConcurrentTargetOnlySteps). The drafter state for the next
   // greedy request is rebuilt the way a new request already rebuilds it
   // (Prime Reset + PrimeTargetContext, or a cold AppendTargetContext re-prime).
+  const bool supports_sampled =
+      draft_backend_ != nullptr && draft_backend_->SupportsSampledProposals();
   const bool skip_draft_upkeep =
-      prepared.sampled && prepared.max_draft_tokens == 0;
+      prepared.sampled && prepared.max_draft_tokens == 0 && !supports_sampled;
+  if (UpkeepTraceEnabled() && skip_draft_upkeep) {
+    std::fprintf(stderr,
+                 "speculative upkeep skip prepare sampled=1 max_draft=0\n");
+  }
   auto& working_sampler =
       prepared.sampled ? *prepared.working_sampler : request.sampler;
   if (defer_target_only) {
@@ -927,11 +951,19 @@ SpeculativeVerifier::ProcessVerificationChunk(
   if (prepared.target_only) {
     target_executor_->FinishVerification();
     const auto prediction = verification.predictions.front();
+    const bool supports_sampled =
+        draft_backend_ != nullptr && draft_backend_->SupportsSampledProposals();
+    if (UpkeepTraceEnabled() && prepared.sampled &&
+        prepared.max_draft_tokens == 0 && !supports_sampled) {
+      std::fprintf(stderr,
+                   "speculative upkeep skip process sampled=1 max_draft=0\n");
+    }
     // A sampled request with no draft tokens skips the drafter append (same
     // rule as PrepareTargetOnlyStep): a governor-paused greedy step still
     // appends, as does a greedy budget-1 tail step.
     if (capture_target_hidden &&
-        !(prepared.sampled && prepared.max_draft_tokens == 0) &&
+        !(prepared.sampled && prepared.max_draft_tokens == 0 &&
+          !supports_sampled) &&
         !draft_backend_->AppendTargetContext(
             {.prompt_tokens = verification_inputs,
              .prompt_hidden_states = verification.hidden_states,

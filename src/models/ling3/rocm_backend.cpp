@@ -38,6 +38,9 @@
 // The fused WMMA flash prefill attention, LING3_MLA_FW=1.
 #include "src/models/ling3/kernels/ling3_mla_fw.hpp"
 #include "src/models/ling3/vision_prompt.hpp"
+// PrefillChunkMax(): the bound both the runner's chunking and the batch
+// scratch (BatchChunkCap) take from SUPERROC_LING3_CHUNK_MAX.
+#include "src/models/ling3/engine.hpp"
 #endif  // LING3_WITH_ROCM
 
 #if defined(LING3_WITH_ROCM)
@@ -950,16 +953,18 @@ State* NewState(std::uint32_t max_ctx) {
 // ---------------------------------------------------------------------------
 namespace {
 
-/// Same knob the runner uses (engine.cpp's PrefillBatchChunk), read here so
-/// the buffers and the chunking stay consistent without a header cycle.
+/// Same knob the runner uses (engine.cpp's PrefillBatchChunk, including its
+/// SUPERROC_LING3_CHUNK_MAX bound), so the buffers and the chunking stay
+/// consistent. Every buffer below is sized from this cap.
 int BatchChunkCap() {
   static const int cap = [] {
     const char* e = std::getenv("LING3_PREFILL_CHUNK");
     long v = e != nullptr ? std::strtol(e, nullptr, 10) : 512;
     if (v < 1)
       v = 1;
-    if (v > 512)
-      v = 512;
+    if (v > static_cast<long>(PrefillChunkMax())) {
+      v = static_cast<long>(PrefillChunkMax());
+    }
     return static_cast<int>(v);
   }();
   return cap;
@@ -968,6 +973,47 @@ int BatchChunkCap() {
 bool BatchAllLogits() {
   static const bool on = [] {
     const char* e = std::getenv("LING3_BATCH_ALL_LOGITS");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+  }();
+  return on;
+}
+
+/// SUPERROC_LING3_HEAD_LAST=1 (default off): a prompt pass computes the LM
+/// head only where its logits are used. The caller marks an interior chunk
+/// of a prompt with an EMPTY out_logits span (Session::EvaluateBatch's
+/// last_chunk = false) and the head is skipped for it -- the chunk's
+/// last-position logits were overwritten by the next chunk's before anyone
+/// read them, at 21 ms per 512-token chunk (the 64-token tile kernel
+/// running one row over the 330 MB Q6_K head at 16 GB/s). The m = 1 head
+/// call that remains (the frontier chunk's last row) goes through the
+/// decode path's GEMV instead (Step's call: ling3_gemv, for the Q6_K head
+/// lvl_gemv_q6k_cta64_q8, 1.8 ms for the same tensor), whose Q8_1
+/// activation can move the last bits of the first generated token's logits.
+/// The all-position and per-row paths (LING3_BATCH_ALL_LOGITS, the
+/// speculative verify) are untouched.
+bool HeadLastOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_LING3_HEAD_LAST");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+  }();
+  return on;
+}
+
+/// SUPERROC_LING3_BETA_GEMV=1 (default off): the F32 projections with few
+/// output rows (Ling-3.2-air's ssm_beta.weight, [2560 x 32] F32 in the 35
+/// KDA layers) run on the small-n F32 kernel (kernels/ling3_gemm.hip,
+/// ling3_gemm_f32_smalln) instead of the 64-row tile: at n = 32 the tile
+/// kernel's grid is m/64 blocks -- 8 for a 512-token chunk on 40 CUs -- and
+/// each block spent half its weight tile on rows that do not exist
+/// (0.477 ms per call, 67 ms of a 2K pass). Its per-output chain is exact by
+/// construction -- acc = 0, then one single-rounded __fmaf_rn per element
+/// with kk ascending, y = 1.0f * acc -- so it cannot be reassociated and the
+/// same inputs give the same bytes from every tile shape; it is NOT
+/// bit-identical to k_gemm_grp, whose association -ffast-math chooses per
+/// tile geometry.
+bool BetaGemv() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_LING3_BETA_GEMV");
     return e != nullptr && e[0] != '\0' && e[0] != '0';
   }();
   return on;
@@ -2128,7 +2174,11 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
   }
   const bool want_all =
       spec_rows == 0 && out_logits.size() >= static_cast<std::size_t>(n) * V;
-  if (spec_rows == 0 && !want_all && out_logits.size() < V) {
+  // SUPERROC_LING3_HEAD_LAST=1: an empty span is the caller's mark of an
+  // interior chunk of a prompt pass -- no logits are wanted, the LM head is
+  // skipped. Without the switch an empty span is simply too small.
+  const bool want_none = spec_rows == 0 && out_logits.empty() && HeadLastOn();
+  if (spec_rows == 0 && !want_all && !want_none && out_logits.size() < V) {
     return fail("logits span too small");
   }
   // Per-row hidden, so the MTP head can be primed over the prompt.
@@ -2361,6 +2411,15 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
         return ling3_wmma_gemm_dense(type, w, B->q8_hidden, y, g.hidden, n_rows,
                                      n) == LING3_OK;
       }
+      // SUPERROC_LING3_BETA_GEMV=1: the few-row F32 projections (3.2's
+      // ssm_beta, n = 32) on the small-n kernel, whose exact __fmaf_rn
+      // chain is documented in BetaGemv above; it differs from the tile
+      // kernel's compiled association by <= 1.63 eps of sum|w*x|
+      // (tools/ling3_gemm_smalln_test.cpp).
+      if (BetaGemv() && type == LING3_F32 && n_rows <= LING3_GEMM_SMALLN_MAX) {
+        return ling3_gemm_f32_smalln(static_cast<const float*>(w), B->normed, y,
+                                     g.hidden, n_rows, n) == LING3_OK;
+      }
       return ling3_gemm_fast(type, w, B->normed, y, g.hidden, n_rows, n) ==
              LING3_OK;
     };
@@ -2429,6 +2488,26 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
         // gate failure bisects between the two kernels without a rebuild.
         static const bool mla_serial =
             std::getenv("LING3_MLA_SERIAL") != nullptr;
+        // The fused kernel takes at most kMlaFwChunkTokens tokens per launch
+        // (its query staging is one 512-token chunk's rows). A larger chunk
+        // (SUPERROC_LING3_CHUNK_MAX) runs it in sub-batches that share the
+        // chunk's causal base (n_pos - chunk_tokens), so every token sees
+        // the position range it always did. A refusal of any sub-batch
+        // fails the whole condition: the tile kernel below then recomputes
+        // every row of the chunk.
+        const auto mla_fw_chunk = [&]() {
+          for (int tb = 0; tb < n; tb += ::ling3::kMlaFwChunkTokens) {
+            const int tc = std::min(::ling3::kMlaFwChunkTokens, n - tb);
+            if (!::ling3::mla_fw_attn(
+                    ms, msc, mw, pos0 + n, in,
+                    ::ling3::make_view(B->mlaout, ms.o_dim(), n), B->w2, B->fw,
+                    /*tok_base=*/tb, /*tok_count=*/tc,
+                    /*chunk_tokens=*/n, stream)) {
+              return false;
+            }
+          }
+          return true;
+        };
         if (mla_serial) {
           ::ling3::mla_attn(ms, msc, mw, cache, pos0 + n, in,
                             ::ling3::make_view(B->mlaout, ms.o_dim(), n),
@@ -2437,16 +2516,13 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
                    (MlaFwMax() == 0 ||
                     static_cast<int>(pos0 + n) <= MlaFwMax()) &&
                    ::ling3::mla_w2_prep(ms, cache, pos0 + n, B->w2, stream) &&
-                   ::ling3::mla_fw_attn(
-                       ms, msc, mw, pos0 + n, in,
-                       ::ling3::make_view(B->mlaout, ms.o_dim(), n), B->w2,
-                       B->fw, /*tok_base=*/0, /*tok_count=*/n,
-                       /*chunk_tokens=*/n, stream)) {
+                   mla_fw_chunk()) {
           // The fused WMMA flash kernel handled the whole chunk —
           // prep stages the f16 cache once per layer per chunk (shared
           // with the w2 path), then absorb -> flash -> de-absorb/gate, one
-          // attention launch, no materialized S/P. Any refusal in the
-          // condition falls through to the proven paths below.
+          // attention launch per 512-token sub-batch, no materialized S/P.
+          // Any refusal in the condition falls through to the proven paths
+          // below.
         } else if (MlaTile() && MlaTileFits(pos0 + n)) {
           // The ported fork tile kernel. One attention launch for
           // the whole chunk (its f16 cache conversion and the de-absorb GEMM
@@ -2771,6 +2847,10 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
                     hipMemcpyDeviceToHost) != hipSuccess) {
         return fail("all-position logits");
       }
+    } else if (want_none) {
+      // An interior chunk under SUPERROC_LING3_HEAD_LAST=1: nothing reads
+      // this chunk's logits (HeadLastOn), so no LM head runs here. The final
+      // norm above already produced the hidden row that was asked for.
     } else {
       // The original path: the last position's logits. B->t holds
       // norm_rows rows, so the last one is row norm_rows-1 -- NOT row 0.
@@ -2780,8 +2860,17 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
       // template's "SYSTEM" marker.
       const float* last_norm =
           B->t + static_cast<std::size_t>(norm_rows - 1) * H;
-      if (ling3_gemm_fast(g_dev.output_type, g_dev.output, last_norm,
-                          st->logits, g.hidden, g.vocab, 1) != LING3_OK ||
+      // SUPERROC_LING3_HEAD_LAST=1: the m = 1 call takes the decode path's
+      // GEMV (Step's call) -- 1.8 ms against the 64-token tile kernel's
+      // 21 ms on the 330 MB Q6_K head. Its Q8_1 activation can move the last
+      // bits of the logits, which is the switch's text gate.
+      const int rc =
+          HeadLastOn()
+              ? ling3_gemv(g_dev.output_type, g_dev.output, last_norm,
+                           st->logits, g.hidden, g.vocab)
+              : ling3_gemm_fast(g_dev.output_type, g_dev.output, last_norm,
+                                st->logits, g.hidden, g.vocab, 1);
+      if (rc != LING3_OK ||
           hipMemcpy(out_logits.data(), st->logits, V * sizeof(float),
                     hipMemcpyDeviceToHost) != hipSuccess) {
         return fail("logits");
@@ -2820,6 +2909,10 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
 
 bool BatchCapable() noexcept {
   return g.ready && !g_dev.stream_experts;
+}
+
+bool HeadLast() noexcept {
+  return HeadLastOn();
 }
 // ---------------------------------------------------------------------------
 // StepMulti / StepMultiDispatch.
@@ -3882,6 +3975,9 @@ bool ReadHidden(const State*, std::span<float>, std::string*) {
   return false;
 }
 bool BatchCapable() noexcept {
+  return false;
+}
+bool HeadLast() noexcept {
   return false;
 }
 

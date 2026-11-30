@@ -282,7 +282,7 @@ __global__ __launch_bounds__(FW_THREADS) void fw_attn_kernel(
         __syncthreads();
 
         // ---- rescale the O accumulator by exp(mo - mn) per row. With the
-        // standard running max (H1) mn >= mo, so the factor is always <= 1;
+        // standard running max mn >= mo, so the factor is always <= 1;
         // rows whose max did not move this chunk rescale by exactly 1.
 #pragma unroll
         for (int r2 = 0; r2 < 2; ++r2) {
@@ -546,10 +546,15 @@ static bool fw_audit(const MlaShape & sh, const MlaWeights & w, int n_pos,
     else if (in.n_seqs != 1) bad = "n_seqs != 1";
     else if (tok_base < 0 || tok_count <= 0) bad = "tok range";
     else if (tok_base + tok_count > chunk_tokens) bad = "tok range vs chunk";
-    else if (chunk_tokens <= 0 || chunk_tokens > kMlaFwChunkTokens)
-        bad = "chunk_tokens out of (0, 512]";
+    // chunk_tokens only enters as the causal base n_pos - chunk_tokens (the
+    // kernels index everything else by tok_base / tok_count, both bounded by
+    // kMlaFwChunkTokens below), so a prompt chunk larger than 512 tokens
+    // (SUPERROC_LING3_CHUNK_MAX) runs as sub-batches of one 512-token query
+    // staging each, all with the chunk's own base.
+    else if (chunk_tokens <= 0)
+        bad = "chunk_tokens <= 0";
     else if (chunk_tokens > in.n_tokens)
-        bad = "chunk_tokens > in.n_tokens";   // H3, as w2 refuses
+        bad = "chunk_tokens > in.n_tokens";   // As w2 refuses
     else if (tok_count > kMlaFwChunkTokens) bad = "tok_count > 512";
     else if (n_pos <= 0 || n_pos > w2b.cap || (w2b.cap & 63) != 0)
         bad = "n_pos out of (0, cap] or cap not a multiple of 64";

@@ -57,7 +57,7 @@ static int ls3_chk(const char * what) {
                          // thread -- the u32-staged kernel measured
                          // LDS-read-bound; doubling the token span halved
                          // kda_proj).
-// P2 rev 2: the grouped tile drops 32 -> 16. Real routing gives ~312 groups
+// Rev 2: the grouped tile drops 32 -> 16. Real routing gives ~312 groups
 // per layer per 512-token chunk with a ~13-slot average, so a 32-wide token
 // tile idles ~60% of the lanes in the accumulate phase (the W-tile dequant
 // is fixed work per block either way). 16 fills the small groups; the rare
@@ -80,7 +80,7 @@ __global__ __launch_bounds__(256) void k_gemm_grp(
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-    // P3 step 1 (MoE-aware grid): with grp_zp the token-tile axis is
+    // Step 1 (MoE-aware grid): with grp_zp the token-tile axis is
     // FLATTENED into blockIdx.x through the per-group 16-token-tile prefix,
     // so a group of cnt tokens gets exactly ceil(cnt/LS3_TC) blocks instead
     // of the worst-case grid every group paid before. Per-element work,
@@ -426,6 +426,167 @@ extern "C" int ling3_gemm_fast(int qtype, const void * W, const float * x, float
         x, nullptr, y, nullptr, nullptr, 0, k, n, m);
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     return ls3_chk("gemm_fast");
+}
+
+// ---------------------------------------------------------------------------
+// small-n dense F32 GEMM (SUPERROC_LING3_BETA_GEMV=1)
+// ---------------------------------------------------------------------------
+// The few-row F32 projections of a batched prefill chunk -- Ling-3.2-air's
+// ssm_beta.weight, [2560 x 32] F32 in its 35 KDA layers -- ran 0.477 ms per
+// call on k_gemm_grp<64>: at n = 32 the grid (1, 1, m/64) is 8 blocks for a
+// 512-token chunk on 40 CUs, and each block spent half of every weight tile
+// on rows that do not exist. This kernel keeps the same per-output sum order
+// as k_gemm_grp -- acc = 0.f, then one fused multiply-add per element with kk
+// ascending, y = 1.0f * acc -- and changes only who computes what:
+//   grid   (ceil(m / TB), ceil(n / RB)); 256 threads
+//   block  TB tokens x RB rows; LDS holds the [RB][BK] weight tile and the
+//          [TB][BK] activation tile of one k-step (zeros outside n / m / k)
+//   thread group g = tid / TB (256 / TB groups) takes rows g, g + G, ...;
+//          lane = tid % TB is its token, so a wavefront's weight-tile reads
+//          are LDS broadcasts and its activation reads are consecutive
+//          float4s.
+// Same inputs and the same per-output sum order, but the chain is written as
+// __fmaf_rn so it is exact by construction: -ffast-math drops both
+// #pragma clang fp contract(off) and any promise about association (the
+// compiled k_gemm_grp<64> is fused and reassociated, and returns a different
+// last bit for the same dot from its small path than from its dense path), so
+// a bit-identity claim against ling3_gemm_fast cannot be met or checked by
+// matching source statements -- llvm.fma carries no fast-math flags, so this
+// chain is one rounding per element, kk ascending, whatever the tile shape.
+// tools/ling3_gemm_smalln_test.cpp gates every instantiated tile byte for
+// byte against a host std::fmaf chain of the same order, and reports the
+// delta against ling3_gemm_fast.
+// ---------------------------------------------------------------------------
+#define LS3N_NMAX 64   // weight rows: the LDS weight tile is [RB <= 64][BK]
+#define LS3N_T 256
+
+template <int TB, int RB, int BK>
+__global__ __launch_bounds__(LS3N_T) void k_gemm_f32_smalln(
+        const float * __restrict__ W, const float * __restrict__ x,
+        float * __restrict__ y, int k, int n, int m) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    constexpr int NG = LS3N_T / TB;   // thread groups (rows g, g + NG, ...)
+    constexpr int JR = RB / NG;       // rows per thread
+    static_assert(LS3N_T % TB == 0 && RB % NG == 0 && RB <= LS3N_NMAX && BK % 4 == 0,
+                  "tile geometry");
+    const int c0 = (int) blockIdx.x * TB;
+    const int r0 = (int) blockIdx.y * RB;
+    const int g = (int) threadIdx.x / TB;
+    const int lane = (int) threadIdx.x % TB;
+    const int c = c0 + lane;           // this thread's token
+    const bool live = c < m;
+    const int rows = (RB < n - r0) ? RB : n - r0;   // live weight rows
+
+    __shared__ float Wt[RB][BK];
+    __shared__ float Xt[TB][BK];
+
+    float acc[JR];
+#pragma unroll
+    for (int j = 0; j < JR; ++j) {
+        acc[j] = 0.f;
+    }
+
+    for (int k0 = 0; k0 < k; k0 += BK) {
+        // ---- stage the k-tile (zeros outside n / m / k) ----
+        // A float4 at k0 + 4*c4 with k0 + 4*c4 + 4 <= k lies inside the row
+        // (k % 4 == 0, checked on the host); the padded tail is never read
+        // into an accumulator (kk4n below).
+        for (int e = (int) threadIdx.x; e < RB * (BK / 4); e += LS3N_T) {
+            const int rl = e / (BK / 4);
+            const int c4 = e % (BK / 4);
+            const int kk = k0 + c4 * 4;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (rl < rows && kk + 4 <= k) {
+                v = *reinterpret_cast<const float4 *>(
+                    W + (size_t) (r0 + rl) * (size_t) k + (size_t) kk);
+            }
+            *reinterpret_cast<float4 *>(&Wt[rl][c4 * 4]) = v;
+        }
+        for (int e = (int) threadIdx.x; e < TB * (BK / 4); e += LS3N_T) {
+            const int tl = e / (BK / 4);
+            const int c4 = e % (BK / 4);
+            const int kk = k0 + c4 * 4;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (c0 + tl < m && kk + 4 <= k) {
+                v = *reinterpret_cast<const float4 *>(
+                    x + (size_t) (c0 + tl) * (size_t) k + (size_t) kk);
+            }
+            *reinterpret_cast<float4 *>(&Xt[tl][c4 * 4]) = v;
+        }
+        __syncthreads();
+
+        // ---- accumulate: kk ascending, one fused multiply-add per element.
+        // __fmaf_rn, not `acc += w * x`: the builtin is a single-rounded
+        // llvm.fma with no fast-math flags, so the chain cannot be
+        // reassociated or left un-fused by the -ffast-math build, and every
+        // tile shape produces the same bytes for the same dot. ----
+        const int kk4n = ((k - k0) / 4 < BK / 4) ? (k - k0) / 4 : BK / 4;
+        for (int kk4 = 0; kk4 < kk4n; ++kk4) {
+            const float4 xv =
+                *reinterpret_cast<const float4 *>(&Xt[lane][kk4 * 4]);
+#pragma unroll
+            for (int j = 0; j < JR; ++j) {
+                // Rows past n are zero in Wt: their accumulators stay 0 and
+                // are not stored.
+                const float4 wv = *reinterpret_cast<const float4 *>(
+                    &Wt[g + j * NG][kk4 * 4]);
+                acc[j] = __fmaf_rn(wv.x, xv.x, acc[j]);
+                acc[j] = __fmaf_rn(wv.y, xv.y, acc[j]);
+                acc[j] = __fmaf_rn(wv.z, xv.z, acc[j]);
+                acc[j] = __fmaf_rn(wv.w, xv.w, acc[j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // ---- store: y[c * n + r] = 1.0f * acc (the tile kernel's y_scale 1.0f)
+    if (live) {
+#pragma unroll
+        for (int j = 0; j < JR; ++j) {
+            const int r = r0 + g + j * NG;
+            if (r < n) {
+                y[(size_t) c * (size_t) n + (size_t) r] = 1.0f * acc[j];
+            }
+        }
+    }
+}
+
+// The production tile (LING3_SMALLN_*): TB tokens x RB rows per block, BK
+// per k-step (tools/ling3_gemm_smalln_test.cpp sweeps the variants below at
+// the model's shape).
+extern "C" int ling3_gemm_f32_smalln_cfg(int tb, int rb, int bk, const float * W,
+                                         const float * x, float * y, int k, int n,
+                                         int m) {
+    if (W == nullptr || x == nullptr || y == nullptr || n <= 0 || n > LS3N_NMAX ||
+        m <= 0 || k <= 0 || (k % 4) != 0 || tb <= 0 || rb <= 0 || bk <= 0) {
+        return LING3_ERR_ARG;
+    }
+    const dim3 grid((unsigned) ((m + tb - 1) / tb), (unsigned) ((n + rb - 1) / rb));
+#define LS3N_CASE(TB_, RB_, BK_)                                                   \
+    if (tb == (TB_) && rb == (RB_) && bk == (BK_)) {                               \
+        k_gemm_f32_smalln<TB_, RB_, BK_><<<grid, LS3N_T>>>(W, x, y, k, n, m);      \
+        if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;           \
+        return ls3_chk("gemm_f32_smalln");                                         \
+    }
+    LS3N_CASE(32, 32, 64)
+    LS3N_CASE(32, 16, 64)
+    LS3N_CASE(32, 64, 64)
+    LS3N_CASE(16, 32, 64)
+    LS3N_CASE(64, 32, 64)
+    LS3N_CASE(16, 16, 64)
+    LS3N_CASE(64, 64, 64)
+    LS3N_CASE(32, 32, 128)
+    LS3N_CASE(16, 32, 128)
+#undef LS3N_CASE
+    return LING3_ERR_ARG;   // not an instantiated tile
+}
+
+extern "C" int ling3_gemm_f32_smalln(const float * W, const float * x, float * y,
+                                     int k, int n, int m) {
+    return ling3_gemm_f32_smalln_cfg(LING3_SMALLN_TB, LING3_SMALLN_RB, LING3_SMALLN_BK, W, x,
+                                     y, k, n, m);
 }
 
 // ---------------------------------------------------------------------------

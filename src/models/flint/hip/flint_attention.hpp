@@ -91,6 +91,23 @@ inline bool FlintKv8DecodeEnabled() {
   return enabled;
 }
 
+// SUPERROC_FLINT_ATTN_SWAWIN=1 selects a sliding-window-specialised F16 KV
+// split-K partial kernel for the SWA decode layers (window != 0, group == 8,
+// per-split chunk <= 40 keys). Same block/split map, same per-team key
+// assignment, same ascending-key score order, online softmax, team reduction
+// and partial layout as FlintSplitKernelAF16, so partials stay bit-identical.
+// It only changes how the split's K rows are fetched: all 128 threads stage
+// the chunk into LDS with coalesced 16-byte loads (instead of the 32 live
+// lanes gathering one 16-byte chunk per key in a dependent chain) and q is
+// staged as float4. Read once; default off.
+inline bool FlintAttnSwaWinEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_ATTN_SWAWIN");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return enabled;
+}
+
 // SUPERROC_FLINT_SPLITS_FULL selects the split-K split count for full
 // (unwindowed) Flint decode layers; unset (or unparseable) = today's 32.
 // Read once. K3 sweep range: 32 / 64 / 128.

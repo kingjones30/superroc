@@ -1694,13 +1694,22 @@ public:
             .physical_width = 1,
         },
     };
+    // Only families with a real cross-session batched decode path may
+    // advertise one. Everything else (Inkling 2, LFM2, Flint, Llama, Glimmer's
+    // attention-only path) decodes through its own single-session kernels:
+    // advertising a batched width made -j >= 2 route those sessions into the
+    // Qwen-only ForwardTokenBatch, which page-faults the GPU. Without a batched
+    // plan the scheduler runs StepDecodeBatch's serial loop per session. See
+    // ModelConfig::HasBatchedDecodePath.
     // Report actual session widths, including C6. Speculation reserves up to
     // eight token rows per session in the coordinator's existing scratch.
-    for (std::size_t width = 2; width <= MaximumDecodeBatchWidth(); ++width) {
-      plans.push_back({
-          .kind = TextExecutionPlanKind::kBatched,
-          .physical_width = width,
-      });
+    if (model_->GetConfig().HasBatchedDecodePath()) {
+      for (std::size_t width = 2; width <= MaximumDecodeBatchWidth(); ++width) {
+        plans.push_back({
+            .kind = TextExecutionPlanKind::kBatched,
+            .physical_width = width,
+        });
+      }
     }
     return plans;
   }

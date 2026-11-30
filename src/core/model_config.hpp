@@ -156,6 +156,16 @@ struct ModelConfig {
     return inkling2 && layer < use_rope.size() && use_rope[layer] != 0;
   }
 
+  /// True when this config has a tested cross-session batched decode path in
+  /// the Qwen-chassis runner (`QwenGpuExecutor::ForwardTokenBatch`): only the
+  /// plain Qwen hybrid chassis. Inkling 2, LFM2, Flint, Llama and Glimmer's
+  /// attention-only path decode through their own single-session kernels, so
+  /// the server must keep them serial; a batched request there enters the
+  /// Qwen-only path and page-faults the GPU.
+  [[nodiscard]] constexpr bool HasBatchedDecodePath() const noexcept {
+    return !inkling2 && !lfm2 && !flint && !llama && !attention_only;
+  }
+
   [[nodiscard]] constexpr std::uint32_t AttentionSize() const noexcept {
     const std::uint64_t n =
         static_cast<std::uint64_t>(num_attention_heads) * head_dim;

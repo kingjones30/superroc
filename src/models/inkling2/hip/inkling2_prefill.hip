@@ -3237,6 +3237,9 @@ std::uint32_t InkMoeF16TileRows() {
     if (e != nullptr) {
       if (std::strcmp(e, "16") == 0) return 16u;
       if (std::strcmp(e, "48") == 0) return 48u;
+      // 128 feeds each decoded expert weight to twice the tokens per tile
+      // (the paired gate/up and the down GEMM both accept it).
+      if (std::strcmp(e, "128") == 0) return 128u;
     }
     return 64u;
   }();

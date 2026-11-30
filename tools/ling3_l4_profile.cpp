@@ -62,6 +62,16 @@ std::string ReadFile(const char* path, bool* ok) {
   return data;
 }
 
+// GTT bytes in use, system-wide (amdgpu mem_info_gtt_used): the prompt
+// pass's chunk scratch (SUPERROC_LING3_CHUNK_MAX) shows as the difference
+// between the reading after the load and the one after the pass.
+std::uint64_t GttUsed(bool* ok) {
+  std::ifstream in("/sys/class/drm/card0/device/mem_info_gtt_used");
+  std::uint64_t v = 0;
+  *ok = static_cast<bool>(in >> v);
+  return v;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -106,6 +116,8 @@ int main(int argc, char** argv) {
               load_s, (double) model->ResidentBytes() / (1u << 30), c.num_layers, c.nextn_layers,
               c.hidden_size, c.num_experts, c.num_experts_used, c.mla_kv_lora_rank,
               c.context_length, max_ctx, c.vocab_size, model->tokenizer().nfc() ? 1 : 0);
+  bool gtt_ok0 = false;
+  const std::uint64_t gtt_load = GttUsed(&gtt_ok0);
 
   // Tokenize once; the prompt pass takes the first ptok ids.
   std::vector<std::int32_t> ids = model->tokenizer().Encode(text);
@@ -125,14 +137,17 @@ int main(int argc, char** argv) {
     }
     session->Reset();
     const std::uint32_t chunk = l3::PrefillBatchChunk();
-    std::printf("PREFILL_CHUNK: %u (PrefillBatchEnabled=%d)\n", chunk,
-                l3::PrefillBatchEnabled() ? 1 : 0);
+    std::printf("PREFILL_CHUNK: %u (PrefillBatchEnabled=%d, PrefillChunkMax=%u)\n", chunk,
+                l3::PrefillBatchEnabled() ? 1 : 0, l3::PrefillChunkMax());
     const std::uint64_t b0 = MonoNs();
     const auto w0 = std::chrono::steady_clock::now();
     for (std::size_t off = 0; off < ids.size();) {
       const std::size_t take = std::min<std::size_t>(chunk, ids.size() - off);
       const auto c0 = std::chrono::steady_clock::now();
-      if (!session->EvaluateBatch(std::span<const std::int32_t>(ids.data() + off, take), &serr)) {
+      // The server's rule (ling3_text_runner.cpp): only the chunk that ends
+      // the prompt is marked as the last one.
+      if (!session->EvaluateBatch(std::span<const std::int32_t>(ids.data() + off, take), &serr,
+                                  off + take >= ids.size())) {
         std::printf("PREFILL_FAIL at %zu: %s\n", off, serr.c_str());
         return 3;
       }
@@ -146,6 +161,19 @@ int main(int argc, char** argv) {
     std::printf("PHASE prefill begin_ns=%llu end_ns=%llu tokens=%zu wall_s=%.3f tok/s=%.2f\n",
                 (unsigned long long) b0, (unsigned long long) e0, ids.size(), pf_s,
                 pf_s > 0 ? (double) ids.size() / pf_s : 0.0);
+    // GTT after the pass: the batch scratch (sized from the chunk cap) is
+    // allocated by the first chunk, so the difference to the post-load
+    // reading is this pass's device scratch.
+    bool gtt_ok1 = false;
+    const std::uint64_t gtt_pass = GttUsed(&gtt_ok1);
+    if (gtt_ok0 && gtt_ok1) {
+      std::printf("GTT_USED: after_load=%llu after_prefill=%llu scratch=%llu (%.1f MiB)\n",
+                  (unsigned long long) gtt_load, (unsigned long long) gtt_pass,
+                  (unsigned long long) (gtt_pass - gtt_load),
+                  (double) (gtt_pass - gtt_load) / 1048576.0);
+    } else {
+      std::printf("GTT_USED: unavailable (mem_info_gtt_used not readable)\n");
+    }
   }
 
   std::this_thread::sleep_for(std::chrono::seconds(2));
