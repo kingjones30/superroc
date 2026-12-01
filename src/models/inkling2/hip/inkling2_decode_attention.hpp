@@ -197,7 +197,11 @@ void LaunchInkling2DecodeAttentionV2Rows(
     std::uint32_t extent, std::uint32_t rows, hipStream_t stream,
     const float* gate = nullptr, std::uint32_t gate_stride = 0,
     std::int8_t* qs_rows = nullptr, std::uint32_t qs_stride = 0,
-    float* ds_rows = nullptr, std::uint32_t ds_stride = 0);
+    float* ds_rows = nullptr, std::uint32_t ds_stride = 0,
+    const __half* const* k_rows = nullptr,
+    const __half* const* v_rows = nullptr,
+    const std::uint32_t* pos_rows = nullptr,
+    const std::uint32_t* pos_host = nullptr);
 
 }  // namespace superroc::hip
 

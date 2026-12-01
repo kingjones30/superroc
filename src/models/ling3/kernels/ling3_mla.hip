@@ -1877,7 +1877,7 @@ void mla_attn_splitk(const MlaShape & sh, const MlaScalars & sc, const MlaWeight
                      float * q_abs, float * part_m, float * part_l, float * part_acc,
                      int slice_cap, int head_shared, hipStream_t stream,
                      int8_t * wo_qs, float * wo_ds, const float * q_abs_pre,
-                     float * lat_out, float * inv_out) {
+                     float * lat_out, float * inv_out, int wide_heads) {
     if (in.n_tokens != 1 || in.n_seqs != 1) {
         fprintf(stderr, "ling3_mla: mla_attn_splitk is the decode path (n_tokens == 1, "
                         "n_seqs == 1), got %d/%d\n", in.n_tokens, in.n_seqs);
@@ -1915,7 +1915,37 @@ void mla_attn_splitk(const MlaShape & sh, const MlaScalars & sc, const MlaWeight
                            sh.head_k, sh.nope, sh.kv);
         LING3_HIP_CHECK(hipGetLastError());
     }
-    if (head_shared == 2 && sh.n_head * 8 <= 256 && sh.kv_a() == 8 * 72) {
+    // The all-heads wide partial for the single row (one workgroup per
+    // slice, 33..64 heads x 8 lanes): the head-shared kernel's [head][slice]
+    // layout and reduce, one read of each cache slice for every head. Its
+    // per-position sum (8 lanes x 72 dots, online softmax per position) is
+    // ordered differently from the head-shared kernel's (4 lanes x 144 dots
+    // over an 8-position LDS tile), so the values agree to ~1e-6 relative
+    // but are not bit-identical.
+    const bool wide1 = wide_heads != 0 && head_shared == 2 &&
+                       sh.n_head >= 33 && sh.n_head <= 64 &&
+                       sh.kv_a() == 8 * 72;
+    if (wide1) {
+        const int threads = sh.n_head * 8;
+        const dim3 gridp((unsigned) k_slices, 1u);
+        if (threads <= 320) {
+            hipLaunchKernelGGL((attn_sk_partial_rf_mw_kernel<320>), gridp,
+                               (unsigned) threads, 0, stream,
+                               in.q.p, cache.kv, q_abs, part_m, part_l, part_acc,
+                               sh.n_head, sh.head_k, sh.nope, sh.rot, sh.kv,
+                               sh.kv_a(), n_pos, 1, scale,
+                               in.q.s_tok, in.q.s_seq,
+                               cache.s_pos, cache.s_seq, slice);
+        } else {
+            hipLaunchKernelGGL((attn_sk_partial_rf_mw_kernel<512>), gridp,
+                               (unsigned) threads, 0, stream,
+                               in.q.p, cache.kv, q_abs, part_m, part_l, part_acc,
+                               sh.n_head, sh.head_k, sh.nope, sh.rot, sh.kv,
+                               sh.kv_a(), n_pos, 1, scale,
+                               in.q.s_tok, in.q.s_seq,
+                               cache.s_pos, cache.s_seq, slice);
+        }
+    } else if (head_shared == 2 && sh.n_head * 8 <= 256 && sh.kv_a() == 8 * 72) {
         // Register-fused: one workgroup per slice, all heads, no LDS
         hipLaunchKernelGGL(attn_sk_partial_rf_kernel, dim3((unsigned) k_slices),
                             256, 0, stream,
@@ -1982,7 +2012,7 @@ void mla_attn_splitk_m(const MlaShape & sh, const MlaScalars & sc, const MlaWeig
         mla_attn_splitk(sh, sc, w, cache, n_pos, in, out, q_abs, part_m, part_l,
                         part_acc, slice_cap, head_shared, stream,
                         /*wo_qs=*/nullptr, /*wo_ds=*/nullptr, q_abs_pre,
-                        lat_out, inv_out);
+                        lat_out, inv_out, wide_heads);
         return;
     }
     if (n_pos < m) {

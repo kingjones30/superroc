@@ -129,7 +129,7 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | LFM2.5-2.6B | 2.6B dense | [LEAN](https://huggingface.co/kingjones777/LFM2.5-2.6B-ROCmFP4-LEAN-GGUF) | none | 3,317.9 | 104.9 | 108.6 | [card](docs/models/lfm2.5/README.md) |
 | LFM2.5-1.2B-Instruct | 1.2B dense | [LEAN](https://huggingface.co/kingjones777/LFM2.5-1.2B-Instruct-ROCmFP4-GGUF) | none | 6,992.6 | 210.7 | 223.3 | [card](docs/models/lfm2.5/README.md) |
 | Flint 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF) | none | 1,119 ¹ | 58.9 ¹ | — | [card](docs/models/flint/README.md) |
-| Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 | 1,513.8 | 41.3 | 51.1 | [card](docs/models/inkling-2-mini/README.md) |
+| Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 | 1,592.2 | 42.0 | 49.2 | [card](docs/models/inkling-2-mini/README.md) |
 
 ¹ Flint was measured with its own method: a 512-token prompt and 128 generated tokens. Its card has the 4K and 16K numbers.
 

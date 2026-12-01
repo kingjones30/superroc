@@ -1007,6 +1007,47 @@ __global__ void k_route_logits(const float * x, const float * gate, int n_expert
 // returned ids like -1072994156). The sixth was not found. Shipping a router
 // that is right at one shape and wrong at the model's own was not an option, so
 // the core is the earlier network.
+// The router's scratch: the logits, the route core's ints and its status word.
+// One pair per process (the sizes depend only on n_expert / n_groups), grown on
+// demand; shared by ling3_route and ling3_route_tail.
+static float * g_route_sf = nullptr;
+static int * g_route_si = nullptr;
+static int * g_route_rc_d = nullptr;
+static int g_route_nf_cap = 0, g_route_ni_cap = 0;
+static int * g_route_tail_ctr = nullptr;
+
+static int route_scratch(int nf, int ni) {
+    if (nf <= g_route_nf_cap && ni <= g_route_ni_cap && g_route_sf && g_route_si &&
+        g_route_rc_d) {
+        return LING3_OK;
+    }
+    if (g_route_sf) hipFree(g_route_sf);
+    if (g_route_si) hipFree(g_route_si);
+    if (g_route_rc_d) hipFree(g_route_rc_d);
+    g_route_sf = nullptr; g_route_si = nullptr; g_route_rc_d = nullptr;
+    int rc = ling3_hip(hipMalloc(&g_route_sf, (size_t) nf * sizeof(float) + LING3_TAIL_PAD), "route malloc f");
+    if (rc == LING3_OK) rc = ling3_hip(hipMalloc(&g_route_si, (size_t) ni * sizeof(int) + LING3_TAIL_PAD), "route malloc i");
+    if (rc == LING3_OK) rc = ling3_hip(hipMalloc(&g_route_rc_d, sizeof(int)), "route malloc rc");
+    if (rc != LING3_OK) return rc;
+    g_route_nf_cap = nf; g_route_ni_cap = ni;
+    // Phase 4a: the status word goes to the once-per-token device check, so the
+    // decode step has no blocking D2H inside the layer loop.
+    ling3_moe_dev_register_route_rc(g_route_rc_d);
+    return LING3_OK;
+}
+
+static int route_use_ref() {
+    // LING3_ROUTE_REF=1 falls back to the earlier bitonic network for the
+    // route test and regression hunts; cached once on first call so the
+    // per-token cost is a branch.
+    static int use_ref = -1;
+    if (use_ref < 0) {
+        const char * e = getenv("LING3_ROUTE_REF");
+        use_ref = (e && e[0] == '1') ? 1 : 0;
+    }
+    return use_ref;
+}
+
 extern "C" int ling3_route(
         const float * x, const float * gate, const float * bias,
         int k, int n_expert, int n_used, int n_groups, int n_group_used,
@@ -1017,25 +1058,10 @@ extern "C" int ling3_route(
     if (!x || !gate || !ids || !weights || nf < 0 || ni < 0) {
         return LING3_ERR_ARG;
     }
-    static float * sf = nullptr;
-    static int * si = nullptr;
-    static int * rc_d = nullptr;
-    static int nf_cap = 0, ni_cap = 0;
-    int rc = LING3_OK;
-    if (nf > nf_cap || ni > ni_cap || !sf || !si || !rc_d) {
-        if (sf) hipFree(sf);
-        if (si) hipFree(si);
-        if (rc_d) hipFree(rc_d);
-        sf = nullptr; si = nullptr; rc_d = nullptr;
-        rc = ling3_hip(hipMalloc(&sf, (size_t) nf * sizeof(float) + LING3_TAIL_PAD), "route malloc f");
-        if (rc == LING3_OK) rc = ling3_hip(hipMalloc(&si, (size_t) ni * sizeof(int) + LING3_TAIL_PAD), "route malloc i");
-        if (rc == LING3_OK) rc = ling3_hip(hipMalloc(&rc_d, sizeof(int)), "route malloc rc");
-        if (rc != LING3_OK) return rc;
-        nf_cap = nf; ni_cap = ni;
-        // Phase 4a: the status word goes to the once-per-token device check, so the
-        // decode step has no blocking D2H inside the layer loop.
-        ling3_moe_dev_register_route_rc(rc_d);
-    }
+    int rc = route_scratch(nf, ni);
+    if (rc != LING3_OK) return rc;
+    float * sf = g_route_sf;
+    int * rc_d = g_route_rc_d;
     {
         // One warp per row, eight warps per CTA, x staged in LDS. ceil(n_expert / 8)
         // CTAs of 256 threads covers every row once, and the grid-stride loop keeps it
@@ -1054,15 +1080,7 @@ extern "C" int ling3_route(
         // k_route_fast is the default at EVERY in-contract
         // shape -- including the model's own n_group_used = 4 of 8 (v1 refused
         // != 2 and moved the scalar fingerprint to 14650fb0739d0383).
-        // LING3_ROUTE_REF=1 falls back to the earlier bitonic network for the
-        // route test and regression hunts; cached once on first call so the
-        // per-token cost is a branch.
-        static int use_ref = -1;
-        if (use_ref < 0) {
-            const char * e = getenv("LING3_ROUTE_REF");
-            use_ref = (e && e[0] == '1') ? 1 : 0;
-        }
-        if (use_ref) {
+        if (route_use_ref()) {
             k_route<<<1, 256, smem, stream>>>(x, gate, bias, k, n_expert, n_used, n_groups, n_group_used,
                                       w_scale, norm_w, ids, weights, sf, rc_d);
             if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
@@ -1073,4 +1091,351 @@ extern "C" int ling3_route(
         }
     }
     return ling3_chk("route");
+}
+
+// ---------------------------------------------------------------------------
+// The router in one launch.
+//
+// k_route_logits_tail is k_route_logits with the row loop unrolled four
+// elements deep -- the ten loads of a 2,560-wide row issued in groups, so one
+// warp keeps several lines in flight -- and the block that finishes last runs
+// k_route_fast's body in its tail. Bit-identity:
+//
+//   * the per-lane series are k_route_logits's own: s0 over i = lane + 64 j and
+//     s1 over i = lane + 32 + 64 j, each `s += row[i] * xs[i]` in increasing i
+//     (one v_fmac per term, the chain the ISA of the unrolled form shows), then
+//     s0 + s1 and the same __shfl_down tree. The pragma pins the source
+//     association so -ffast-math cannot turn the four statements into a tree;
+//   * the tail is k_route_fast verbatim on the same shared-memory layout, run
+//     by one 256-thread block, on logits it reads after every other block's
+//     stores (each block fences, then arrives on a counter; the block that
+//     sees gridDim.x - 1 arrivals is the last). Its two bitonic sorts are the
+//     same network with the same comparators on the same pairs; only the
+//     barrier between two sub-stages whose pairs all lie inside one warp
+//     (j < 32, and the previous sub-stage also j < 32) is a __syncwarp instead
+//     of a __syncthreads -- for those sub-stages every position a thread reads
+//     or writes was written by a thread of its own warp in the sub-stage
+//     before (h1_argsort_desc_par_w).
+//
+// The counter is reset by the last block before it runs the tail, after every
+// arrival, so the next launch on the stream starts from zero.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void h1_route_row_dot(const float * __restrict__ row,
+                                                 const float * __restrict__ xs,
+                                                 int k, int lane, float & s0, float & s1) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+    int i = lane;
+    for (; i + 192 < k; i += 256) {
+        const float r0 = row[i], r1 = row[i + 64], r2 = row[i + 128], r3 = row[i + 192];
+        const float a0 = xs[i], a1 = xs[i + 64], a2 = xs[i + 128], a3 = xs[i + 192];
+        s0 += r0 * a0;
+        s0 += r1 * a1;
+        s0 += r2 * a2;
+        s0 += r3 * a3;
+    }
+    for (; i < k; i += 64) {
+        s0 += row[i] * xs[i];
+    }
+    int i1 = lane + 32;
+    for (; i1 + 192 < k; i1 += 256) {
+        const float r0 = row[i1], r1 = row[i1 + 64], r2 = row[i1 + 128], r3 = row[i1 + 192];
+        const float a0 = xs[i1], a1 = xs[i1 + 64], a2 = xs[i1 + 128], a3 = xs[i1 + 192];
+        s1 += r0 * a0;
+        s1 += r1 * a1;
+        s1 += r2 * a2;
+        s1 += r3 * a3;
+    }
+    for (; i1 < k; i1 += 64) {
+        s1 += row[i1] * xs[i1];
+    }
+}
+
+// h1_argsort_desc_par with the barrier chosen per sub-stage. A sub-stage j
+// pairs col with col ^ j. For j >= 32 the pairs cross warps: the original
+// thread mapping and __syncthreads. For j < 32 every pair lies inside one
+// 32-position block; here each warp visits the blocks base = warp*32 +
+// m*nwarps*32 (all of them, strided) and its 16 low lanes take a block's 16
+// pairs (col = base + 2 j b + o for lane = j b + o), so the positions a thread
+// touches were written by its own warp in the sub-stage before, provided that
+// sub-stage was also j < 32; __syncwarp orders them, and any other warp's
+// blocks are disjoint from this one's. The comparators, the padding rule and
+// the pair set are h1_argsort_desc_par's, so the permutation is the same.
+__device__ __forceinline__ int h1_argsort_desc_par_w(const float * x, int * dst, int * wa,
+                                                     int ncols, int nt) {
+    const int pad = ling3_pow2_ge(ncols);
+    if (pad < 0 || !x || !dst || !wa) {
+        return LING3_ERR_ARG;
+    }
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int i = tid; i < pad; i += nt) {
+        wa[i] = i;
+    }
+    __syncthreads();
+    int j_prev = -1;   // -1: the init, which crosses warps
+    for (int k = 2; k <= pad; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const bool prev_cross = (j_prev < 0) || (j_prev >= 32);
+            if (j >= 32 || prev_cross) {
+                __syncthreads();
+            } else {
+                __syncwarp();
+            }
+            if (j >= 32) {
+                for (int t = tid; t < pad / 2; t += nt) {
+                    const int col = 2 * j * (t / j) + (t % j);
+                    const int ixj = col ^ j;
+                    const int a = wa[col];
+                    const int b = wa[ixj];
+                    int do_swap = 0;
+                    if ((col & k) == 0) {
+                        if (a >= ncols || (b < ncols && x[a] < x[b])) {
+                            do_swap = 1;
+                        }
+                    } else {
+                        if (b >= ncols || (a < ncols && x[a] > x[b])) {
+                            do_swap = 1;
+                        }
+                    }
+                    if (do_swap) {
+                        wa[col] = b;
+                        wa[ixj] = a;
+                    }
+                }
+            } else {
+                // Every 32-position block of the network, strided over the
+                // warps; each block's 16 pairs are taken by its own warp's low
+                // 16 lanes.
+                const int nwarp = nt >> 5;
+                for (int base = warp * 32; base < pad; base += nwarp * 32) {
+                    if (lane < 16) {
+                        const int col = base + 2 * j * (lane / j) + (lane % j);
+                        if (col < pad) {
+                            const int ixj = col ^ j;
+                            const int a = wa[col];
+                            const int b = wa[ixj];
+                            int do_swap = 0;
+                            if ((col & k) == 0) {
+                                if (a >= ncols || (b < ncols && x[a] < x[b])) {
+                                    do_swap = 1;
+                                }
+                            } else {
+                                if (b >= ncols || (a < ncols && x[a] > x[b])) {
+                                    do_swap = 1;
+                                }
+                            }
+                            if (do_swap) {
+                                wa[col] = b;
+                                wa[ixj] = a;
+                            }
+                        }
+                    }
+                }
+            }
+            j_prev = j;
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < ncols; i += nt) {
+        dst[i] = wa[i];
+    }
+    return LING3_OK;
+}
+
+__global__ void k_route_logits_tail(
+        const float * x, const float * gate, const float * bias,
+        int k, int n_expert, int n_used, int n_groups, int n_group_used,
+        float w_scale, int norm_w,
+        int * ids, float * weights,
+        float * logits, int * rc_out, int * ctr) {
+    extern __shared__ char smem_raw[];
+    float * xs = (float *) smem_raw;
+    const int lane = threadIdx.x & 31;
+    const int sub = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) blockDim.x >> 5;
+    for (int i = (int) threadIdx.x; i < k; i += (int) blockDim.x) {
+        xs[i] = x[i];
+    }
+    __syncthreads();
+    const int stride = (int) gridDim.x * nwarps;
+    for (int e = blockIdx.x * nwarps + sub; e < n_expert; e += stride) {
+        const float * row = gate + (size_t) e * (size_t) k;
+        float s0 = 0.f;
+        float s1 = 0.f;
+        h1_route_row_dot(row, xs, k, lane, s0, s1);
+        float s = s0 + s1;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_down(s, off);
+        }
+        if (lane == 0) {
+            logits[e] = s;
+        }
+    }
+    __syncthreads();
+    __shared__ int s_last;
+    if (threadIdx.x == 0) {
+        __threadfence();
+        const int arrivals = (int) __atomic_fetch_add(ctr, 1, __ATOMIC_ACQ_REL) + 1;
+        s_last = (arrivals == (int) gridDim.x) ? 1 : 0;
+        if (s_last) {
+            // Every block has arrived: nothing touches the counter again in
+            // this launch, and the next launch on the stream starts from zero.
+            __atomic_store_n(ctr, 0, __ATOMIC_RELAXED);
+        }
+    }
+    __syncthreads();
+    if (!s_last) {
+        return;
+    }
+
+    // ---- k_route_fast, verbatim, on the same shared memory ----
+    char * lr2_smem = smem_raw;
+    const int warp   = (int) (threadIdx.x >> 5);
+    const int nt     = (int) blockDim.x;
+    const int nwarps_r = nt / 32;
+    const int nf = ling3_route_nfloat(n_expert, n_groups);
+    const int ni = ling3_route_nint(n_expert, n_groups);
+    if (nf < 0 || ni < 0 || n_expert <= 0 || n_expert > 1024 || n_used <= 0 ||
+        n_used > n_expert || n_groups <= 0 || (n_expert % n_groups) != 0 ||
+        n_group_used < 1 || n_group_used > n_groups) {
+        if (threadIdx.x == 0) *rc_out = LING3_ERR_ARG;
+        return;
+    }
+    const int npg = n_expert / n_groups;
+    if (npg < 2) {
+        if (threadIdx.x == 0) *rc_out = LING3_ERR_ARG;
+        return;
+    }
+    const int pad_e = ling3_pow2_ge(n_expert);
+    const int pad_g = ling3_pow2_ge(n_groups < 1 ? 1 : n_groups);
+    float * probs  = (float *) lr2_smem;
+    float * sel    = probs  + n_expert;
+    float * gscore = sel    + n_expert;
+    int   * si_all = (int *) (gscore + n_groups);
+    int   * ba     = si_all;
+    int   * order  = si_all + 2 * pad_e;
+    int   * ga     = order + n_expert;
+    int   * gorder = ga + pad_g;
+
+    for (int e = (int) threadIdx.x; e < n_expert; e += nt) {
+        const float p = 1.0f / (1.0f + expf(-logits[e]));
+        const float b = bias ? bias[e] : 0.f;
+        probs[e] = p;
+        sel[e]   = p + b;
+    }
+    __syncthreads();
+
+    if (n_groups > 1) {
+        for (int g = warp; g < n_groups; g += nwarps_r) {
+            const int base = g * npg;
+            lr2_top2 t;
+            t.v0 = ling3_neg_inf(); t.i0 = n_expert + base;
+            t.v1 = ling3_neg_inf(); t.i1 = n_expert + base + 1;
+            for (int idx = lane * 2; idx < npg; idx += 64) {
+                lr2_top2 c;
+                c.v0 = sel[base + idx];
+                c.i0 = base + idx;
+                if (idx + 1 < npg) {
+                    c.v1 = sel[base + idx + 1];
+                    c.i1 = base + idx + 1;
+                } else {
+                    c.v1 = ling3_neg_inf();
+                    c.i1 = n_expert + base + idx;
+                }
+                if (!lr2_better(c.v0, c.i0, c.v1, c.i1)) {
+                    const float tv = c.v0; const int ti = c.i0;
+                    c.v0 = c.v1; c.i0 = c.i1; c.v1 = tv; c.i1 = ti;
+                }
+                t = lr2_merge2(t, c);
+            }
+            t = lr2_warp_reduce_top2(t);
+            if (lane == 0) {
+                gscore[g] = t.v0 + t.v1;
+            }
+        }
+        __syncthreads();
+
+        (void) h1_argsort_desc_par_w(gscore, gorder, ga, n_groups, nt);
+        __syncthreads();
+
+        for (int g = (int) threadIdx.x; g < n_groups; g += nt) {
+            int keep = 0;
+            for (int i = 0; i < n_group_used; ++i) {
+                if (gorder[i] == g) { keep = 1; }
+            }
+            if (!keep) {
+                for (int j = 0; j < npg; ++j) { sel[g * npg + j] = ling3_neg_inf(); }
+            }
+        }
+        __syncthreads();
+    }
+
+    (void) h1_argsort_desc_par_w(sel, order, ba, n_expert, nt);
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        float sum = 0.f;
+        for (int i = 0; i < n_used; ++i) {
+            ids[i] = order[i];
+            weights[i] = probs[ids[i]];
+            sum += weights[i];
+        }
+        if (norm_w) {
+            const float den = sum < LING3_WEIGHT_SUM_MIN ? LING3_WEIGHT_SUM_MIN : sum;
+            for (int i = 0; i < n_used; ++i) { weights[i] = weights[i] / den; }
+        }
+        if (w_scale != 0.f && w_scale != 1.f) {
+            for (int i = 0; i < n_used; ++i) { weights[i] *= w_scale; }
+        }
+        *rc_out = LING3_OK;
+    }
+}
+
+extern "C" int ling3_route_tail(
+        const float * x, const float * gate, const float * bias,
+        int k, int n_expert, int n_used, int n_groups, int n_group_used,
+        float w_scale, int norm_w,
+        int * ids, float * weights, hipStream_t stream) {
+    const int nf = ling3_route_nfloat(n_expert, n_groups);
+    const int ni = ling3_route_nint(n_expert, n_groups);
+    if (!x || !gate || !ids || !weights || nf < 0 || ni < 0) {
+        return LING3_ERR_ARG;
+    }
+    if (route_use_ref()) {
+        return LING3_ERR_ARG;
+    }
+    if (g_route_tail_ctr == nullptr) {
+        int * c = nullptr;
+        if (hipMalloc(&c, sizeof(int)) != hipSuccess) return LING3_ERR_ARG;
+        (void) hipMemset(c, 0, sizeof(int));
+        g_route_tail_ctr = c;
+    }
+    int rc = route_scratch(nf, ni);
+    if (rc != LING3_OK) return rc;
+    const size_t smem_x = ((size_t) k * sizeof(float) + 255) & ~(size_t) 255;
+    const size_t smem_r = ((size_t) nf * sizeof(float) + (size_t) ni * sizeof(int) + 255) & ~(size_t) 255;
+    const size_t smem = smem_x > smem_r ? smem_x : smem_r;
+    {
+        static size_t smem_max = 0;
+        if (smem_max == 0) {
+            hipDeviceProp_t prop;
+            if (hipGetDeviceProperties(&prop, 0) != hipSuccess) return LING3_ERR_HIP;
+            smem_max = (size_t) prop.sharedMemPerBlock;
+        }
+        if (smem > smem_max) return LING3_ERR_ARG;
+    }
+    const int nwarps = 8;
+    const int threads = nwarps * 32;
+    int blocks = (n_expert + nwarps - 1) / nwarps;
+    if (blocks < 1) blocks = 1;
+    k_route_logits_tail<<<blocks, threads, smem, stream>>>(
+        x, gate, bias, k, n_expert, n_used, n_groups, n_group_used, w_scale, norm_w,
+        ids, weights, g_route_sf, g_route_rc_d, g_route_tail_ctr);
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    return ling3_chk("route tail");
 }

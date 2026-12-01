@@ -894,6 +894,33 @@ extern "C" int ling3_gemv_q6k(int qtype, const void * W, const float * x, float 
     return ls1_chk("gemv q6k q8");
 }
 
+// ---------------------------------------------------------------------------
+// Matvec against a slot the caller filled. Same kernels as the entry points
+// that quantise for themselves (k_gemv_wide_q8_cta64 / k_gemv_wide_q8_gs via
+// ling3_gemv_fp4_q8, lvl_gemv_q6k_cta64_q8 here on the slot's pair), so the
+// result is what ling3_gemv_q8act / ling3_gemv_q6k produce on the same
+// activation: they quantise it into GENERIC with the same k_q8_1_quant the
+// caller's slot went through.
+// ---------------------------------------------------------------------------
+extern "C" int ling3_gemv_fp4_q8(int qtype, const void * W, int slot,
+                                 float * y, int k, int n, hipStream_t stream);
+
+extern "C" int ling3_gemv_slot(int qtype, const void * W, int slot, float * y,
+                               int k, int n, hipStream_t stream) {
+    if (qtype == LING3_Q6_K) {
+        if (W == nullptr || y == nullptr || n <= 0 || (k & 255) != 0) return LING3_ERR_ARG;
+        if (slot < 0 || slot >= LS1_NSLOT || g_qs[slot] == nullptr || g_cap[slot] < k) {
+            return LING3_ERR_ARG;
+        }
+        lvl_gemv_q6k_cta64_q8<<<n, 64, 0, stream>>>(
+            (const uint8_t *) W, g_qs[slot], g_ds[slot], y, k, n);
+        if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+        return ls1_chk("gemv q6k slot");
+    }
+    if (!ls1_q8act_type(qtype)) return LING3_ERR_TYPE;
+    return ling3_gemv_fp4_q8(qtype, W, slot, y, k, n, stream);
+}
+
 // The same shape for the down projection: one warp per output row, the n_used
 // slots looped in slot order with a warp reduction and no CTA barrier.
 template <bool kFp4Pair>
@@ -1320,11 +1347,16 @@ static int * ls1_route_rc_d = nullptr;
 // The two-type form: gate and up share `qtype`, `down` may be stored differently --
 // Ling-3.2-air's routed stacks are Q4_0 gate/up with a Q4_1 down in blocks 2-6, so one
 // type cannot stride all three tensors. ling3_expert_ffn_dev is the same-type case.
-extern "C" int ling3_expert_ffn_dev2(
+//
+// xq_ready (the _x form): the caller says `x` is ALREADY in LING3_SLOT_FFN_X
+// -- the add_rms_norm that produced it wrote the slot -- and the quantise
+// launch below is skipped; the gate/up kernel then reads the same bytes the
+// launch would have written (same kernel, same input). 0 is the old behaviour.
+extern "C" int ling3_expert_ffn_dev2_x(
         int qtype, int dqtype, const void * gate, const void * up, const void * down,
         const float * x, const int * ids_d, const float * weights_d,
         int n_used, int n_expert, int k, int n_ff, float limit, float * y,
-        hipStream_t stream) {
+        int xq_ready, hipStream_t stream) {
     const size_t rb_k = ling3_row_bytes(qtype, k);
     const size_t rb_ff = ling3_row_bytes(dqtype, n_ff);
     if (!gate || !up || !down || !x || !ids_d || !weights_d || !y) return LING3_ERR_ARG;
@@ -1333,6 +1365,9 @@ extern "C" int ling3_expert_ffn_dev2(
         return LING3_ERR_ARG;
     }
     if ((k % 32) != 0 || (n_ff % 32) != 0) return LING3_ERR_ARG;
+    if (xq_ready && (g_qs[LS1_SLOT_FFN_X] == nullptr || g_cap[LS1_SLOT_FFN_X] < k)) {
+        return LING3_ERR_ARG;
+    }
 
     const size_t nn = (size_t) n_used * (size_t) n_ff;
     if ((int) nn > ls1_moe_hs_cap || ls1_moe_hs == nullptr || ls1_moe_rc == nullptr) {
@@ -1349,8 +1384,11 @@ extern "C" int ling3_expert_ffn_dev2(
         hipMemset(ls1_moe_rc, 0, sizeof(int));
     }
 
-    int rc = ling3_quant_q8(x, k, LS1_SLOT_FFN_X, stream);
-    if (rc != LING3_OK) return rc;
+    int rc = LING3_OK;
+    if (!xq_ready) {
+        rc = ling3_quant_q8(x, k, LS1_SLOT_FFN_X, stream);
+        if (rc != LING3_OK) return rc;
+    }
     const int8_t * xq = g_qs[LS1_SLOT_FFN_X];
     const float * xd = g_ds[LS1_SLOT_FFN_X];
 
@@ -1408,13 +1446,210 @@ extern "C" int ling3_expert_ffn_dev2(
     return ls1_chk("moe down");
 }
 
+extern "C" int ling3_expert_ffn_dev2(
+        int qtype, int dqtype, const void * gate, const void * up, const void * down,
+        const float * x, const int * ids_d, const float * weights_d,
+        int n_used, int n_expert, int k, int n_ff, float limit, float * y,
+        hipStream_t stream) {
+    return ling3_expert_ffn_dev2_x(qtype, dqtype, gate, up, down, x, ids_d, weights_d,
+                                    n_used, n_expert, k, n_ff, limit, y, 0, stream);
+}
+
 extern "C" int ling3_expert_ffn_dev(
         int qtype, const void * gate, const void * up, const void * down,
         const float * x, const int * ids_d, const float * weights_d,
         int n_used, int n_expert, int k, int n_ff, float limit, float * y,
         hipStream_t stream) {
-    return ling3_expert_ffn_dev2(qtype, qtype, gate, up, down, x, ids_d, weights_d,
-                                 n_used, n_expert, k, n_ff, limit, y, stream);
+    return ling3_expert_ffn_dev2_x(qtype, qtype, gate, up, down, x, ids_d, weights_d,
+                                    n_used, n_expert, k, n_ff, limit, y, 0, stream);
+}
+
+// ---------------------------------------------------------------------------
+// The shared expert in three launches (decode fusion). The kernels are
+// k_gemv_wide_q8_cta64's body with the neighbouring small kernels folded in:
+//
+//   k_gemv_wide_q8_cta64_sw    the up row; thread 0 then writes
+//                              h[row] = ling3_swiglu_elem(g[row], u, limit),
+//                              g[row] loaded from the gate kernel's output and
+//                              u the dot this thread just reduced -- the two
+//                              operands k_swiglu loaded, both through a
+//                              volatile round trip so the expression sees the
+//                              stored floats.
+//   k_gemv_wide_q8_cta64_pq_ad the down row. Prologue: k_q8_1_quant's recipe
+//                              (its butterfly verbatim) on h[0..k) into shared
+//                              memory, one warp per 32-value block, so every
+//                              CTA holds the codes the separate launch would
+//                              have written; the dot reads them from LDS.
+//                              Epilogue: t = 0.0f + acc (the zp store), then
+//                              y[row] = add[row] + t -- k_add's a + b on the
+//                              same two floats -- or y[row] = t without add.
+//
+// The dot, its reduction and the #pragma clang fp contract(off) are the
+// cta64 kernel's own; only what happens before and after the loop is new.
+// ---------------------------------------------------------------------------
+#define LS1_SHARED_K_MAX 2048
+
+template <bool kFp4Pair>
+__global__ void k_gemv_wide_q8_cta64_sw(int qtype, const uint8_t * W, size_t row_bytes,
+                                        const int8_t * xq, const float * xd,
+                                        const float * g, float * h, int k, int n,
+                                        float limit) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int row = (int) blockIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const uint8_t * w = W + (size_t) row * row_bytes;
+    const int tsz = ling3_type_size(qtype);
+    const int nblk = k / 32;
+    __shared__ float red[32];
+
+    float s = 0.f;
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        s += ls1_dot_blk32_q8t<kFp4Pair>(qtype, w + (size_t) qb * (size_t) tsz,
+                                  xq + (size_t) qb * 32, xd[qb]);
+    }
+    s = ls1_block_sum(s, red);
+    if (threadIdx.x == 0) {
+        volatile float vu = s;
+        volatile float vg = g[row];
+        volatile float vh = ling3_swiglu_elem(vg, vu, limit);
+        h[row] = vh;
+    }
+}
+
+template <bool kFp4Pair>
+__global__ void k_gemv_wide_q8_cta64_pq_ad(int qtype, const uint8_t * W, size_t row_bytes,
+                                           const float * h, const float * add,
+                                           float * y, int k, int n) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int row = (int) blockIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const uint8_t * w = W + (size_t) row * row_bytes;
+    const int tsz = ling3_type_size(qtype);
+    const int nblk = k / 32;
+    __shared__ float red[32];
+    __shared__ int8_t xqs[LS1_SHARED_K_MAX];
+    __shared__ float xds[LS1_SHARED_K_MAX / 32];
+
+    // k_q8_1_quant, verbatim, over the blocks this warp owns.
+    {
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int nwarps = (int) blockDim.x >> 5;
+        for (int b = warp; b < nblk; b += nwarps) {
+            const volatile float * xb = h + (size_t) b * 32;
+            const float v = xb[lane];
+            float ma = fabsf(v), mv = v;
+            int   mi = lane;
+    #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float oa = __shfl_down(ma, off);
+                const float ov = __shfl_down(mv, off);
+                const int   oi = __shfl_down(mi, off);
+                if (oa > ma || (oa == ma && oi < mi)) {
+                    ma = oa; mv = ov; mi = oi;
+                }
+            }
+            const float d  = mv / 127.f;
+            const float id = d != 0.f ? 1.0f / d : 0.f;
+            if (lane == 0) {
+                xds[b] = d;
+            }
+            const float id_b = __shfl(id, 0);
+            xqs[(size_t) b * 32 + lane] = (int8_t) roundf(v * id_b);
+        }
+    }
+    __syncthreads();
+
+    float s = 0.f;
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        s += ls1_dot_blk32_q8t<kFp4Pair>(qtype, w + (size_t) qb * (size_t) tsz,
+                                  xqs + (size_t) qb * 32, xds[qb]);
+    }
+    s = ls1_block_sum(s, red);
+    if (threadIdx.x == 0) {
+        volatile float vt = 0.0f + s;
+        if (add != nullptr) {
+            volatile float va = add[row];
+            y[row] = va + vt;
+        } else {
+            y[row] = vt;
+        }
+    }
+}
+
+static float * ls1_shared_g = nullptr;
+static float * ls1_shared_h = nullptr;
+static int ls1_shared_cap = 0;
+
+extern "C" int ling3_shared_ffn_d2(int qtype, int dqtype, const void * gate,
+                                   const void * up, const void * down, int k, int n_ff,
+                                   float limit, const float * add, float * y,
+                                   hipStream_t stream) {
+    const size_t rb_k = ling3_row_bytes(qtype, k);
+    const size_t rb_ff = ling3_row_bytes(dqtype, n_ff);
+    if (!gate || !up || !down || !y) return LING3_ERR_ARG;
+    if (!ls1_q8act_type(qtype) || !ls1_q8act_type(dqtype)) return LING3_ERR_ARG;
+    // The LDS the down kernel quantises into is bounded by its INPUT length,
+    // n_ff; the gate / up dots read the slot.
+    if (rb_k == 0 || rb_ff == 0 || k <= 0 || n_ff <= 0 || n_ff > LS1_SHARED_K_MAX) {
+        return LING3_ERR_ARG;
+    }
+    if ((k % 32) != 0 || (n_ff % 32) != 0) return LING3_ERR_ARG;
+    // The FFN_X slot must already hold the quantised input.
+    if (g_qs[LS1_SLOT_FFN_X] == nullptr || g_cap[LS1_SLOT_FFN_X] < k) return LING3_ERR_ARG;
+    if (n_ff > ls1_shared_cap || ls1_shared_g == nullptr || ls1_shared_h == nullptr) {
+        if (ls1_shared_g) { hipFree(ls1_shared_g); ls1_shared_g = nullptr; }
+        if (ls1_shared_h) { hipFree(ls1_shared_h); ls1_shared_h = nullptr; }
+        ls1_shared_cap = 0;
+        if (hipMalloc(&ls1_shared_g, (size_t) n_ff * sizeof(float) + LING3_TAIL_PAD) != hipSuccess) {
+            return LING3_ERR_HIP;
+        }
+        if (hipMalloc(&ls1_shared_h, (size_t) n_ff * sizeof(float) + LING3_TAIL_PAD) != hipSuccess) {
+            hipFree(ls1_shared_g); ls1_shared_g = nullptr;
+            return LING3_ERR_HIP;
+        }
+        ls1_shared_cap = n_ff;
+    }
+    const int8_t * xq = g_qs[LS1_SLOT_FFN_X];
+    const float * xd = g_ds[LS1_SLOT_FFN_X];
+    const bool fp4 = ls1_is_fp4(qtype) != 0;
+    const bool fp4d = ls1_is_fp4(dqtype) != 0;
+    int rc = LING3_OK;
+    if (fp4) {
+        k_gemv_wide_q8_cta64<true><<<n_ff, 64, 0, stream>>>(
+            qtype, (const uint8_t *) gate, rb_k, xq, xd, ls1_shared_g, k, n_ff);
+    } else {
+        k_gemv_wide_q8_cta64<false><<<n_ff, 64, 0, stream>>>(
+            qtype, (const uint8_t *) gate, rb_k, xq, xd, ls1_shared_g, k, n_ff);
+    }
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    if ((rc = ls1_chk("shared gate")) != LING3_OK) return rc;
+    if (fp4) {
+        k_gemv_wide_q8_cta64_sw<true><<<n_ff, 64, 0, stream>>>(
+            qtype, (const uint8_t *) up, rb_k, xq, xd, ls1_shared_g, ls1_shared_h, k, n_ff, limit);
+    } else {
+        k_gemv_wide_q8_cta64_sw<false><<<n_ff, 64, 0, stream>>>(
+            qtype, (const uint8_t *) up, rb_k, xq, xd, ls1_shared_g, ls1_shared_h, k, n_ff, limit);
+    }
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    if ((rc = ls1_chk("shared up swiglu")) != LING3_OK) return rc;
+    if (fp4d) {
+        k_gemv_wide_q8_cta64_pq_ad<true><<<k, 64, 0, stream>>>(
+            dqtype, (const uint8_t *) down, rb_ff, ls1_shared_h, add, y, n_ff, k);
+    } else {
+        k_gemv_wide_q8_cta64_pq_ad<false><<<k, 64, 0, stream>>>(
+            dqtype, (const uint8_t *) down, rb_ff, ls1_shared_h, add, y, n_ff, k);
+    }
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    return ls1_chk("shared down");
 }
 
 // Called by ling3_route once, when it allocates its status word, so that the per-token

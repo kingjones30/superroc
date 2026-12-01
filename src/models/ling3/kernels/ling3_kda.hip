@@ -344,11 +344,6 @@ static __global__ void conv_silu_state_kernel(const float * __restrict__ xq,
 // (2a) decay gate  g1 = gate_lower_bound * sigmoid((f + dt_bias) * a_exp[h])
 //      a_exp holds exp(A_log); the fork multiplies BEFORE the sigmoid
 // ---------------------------------------------------------------------------
-// kNegate is Raon-1 mini's gate sign (see KdaScalars::gate_negate): false is the
-// bailingmoe3 expression, true computes sigmoid(-((f + dt_bias) * a_exp)).
-// The Ling-3.0 call sites always launch kNegate = false, so their arithmetic
-// is unchanged.
-template <bool kNegate>
 static __global__ void gate_kernel(const float * __restrict__ f,
                                    float * __restrict__ g1,
                                    const float * __restrict__ a_exp,
@@ -370,16 +365,7 @@ static __global__ void gate_kernel(const float * __restrict__ f,
         const int t = idx % n_tokens;
         const int s = idx / n_tokens;
         const float fv = f[c + (int64_t) t * f_tok + (int64_t) s * f_seq] + dt_bias[c];
-        // Raon-1 mini's gate sign (sigmoid(-((f + dt_bias) * a_exp))) is a compile-time
-        // branch, so the Ling-3.0 instantiation (false) keeps the exact same
-        // multiply and sigmoid_f call it always had.
-        float gs;
-        if constexpr (kNegate) {
-            gs = -(fv * a);
-        } else {
-            gs = fv * a;
-        }
-        g1[c + (int64_t) t * g_tok + (int64_t) s * g_seq] = lower_bound * sigmoid_f(gs);
+        g1[c + (int64_t) t * g_tok + (int64_t) s * g_seq] = lower_bound * sigmoid_f(fv * a);
     }
 }
 
@@ -847,17 +833,10 @@ void kda_gate_beta(const KdaShape & sh, const KdaScalars & sc, const KdaWeights 
                    const View & g1_out, const View & beta_out,
                    int n_tokens, int n_seqs, hipStream_t stream) {
     const int gbs = 256;
-    if (sc.gate_negate != 0) {
-        hipLaunchKernelGGL(gate_kernel<true>, dim3((sh.d_inner() + gbs - 1) / gbs), gbs, 0, stream,
-                           f.p, g1_out.p, w.a_exp, w.dt_bias, sc.gate_lower_bound,
-                           sh.head_dim, n_tokens, n_seqs, sh.d_inner(),
-                           f.s_tok, f.s_seq, g1_out.s_tok, g1_out.s_seq);
-    } else {
-        hipLaunchKernelGGL(gate_kernel<false>, dim3((sh.d_inner() + gbs - 1) / gbs), gbs, 0, stream,
-                           f.p, g1_out.p, w.a_exp, w.dt_bias, sc.gate_lower_bound,
-                           sh.head_dim, n_tokens, n_seqs, sh.d_inner(),
-                           f.s_tok, f.s_seq, g1_out.s_tok, g1_out.s_seq);
-    }
+    hipLaunchKernelGGL(gate_kernel, dim3((sh.d_inner() + gbs - 1) / gbs), gbs, 0, stream,
+                       f.p, g1_out.p, w.a_exp, w.dt_bias, sc.gate_lower_bound,
+                       sh.head_dim, n_tokens, n_seqs, sh.d_inner(),
+                       f.s_tok, f.s_seq, g1_out.s_tok, g1_out.s_seq);
     LING3_HIP_CHECK(hipGetLastError());
 
     hipLaunchKernelGGL(beta_kernel, dim3(grid_1d(sh.n_head)), 128, 0, stream,
@@ -1678,6 +1657,82 @@ __device__ __forceinline__ float lkf_conv_decode_channel(
     return yv;
 }
 
+// The ssm_beta row dot for the decode fusion (beta_dot): k_gemv_wide's
+// arithmetic on an F32 [n_head][k] matrix, verbatim -- each lane l of a
+// 64-thread row carries `s += w[i] * x[i]` over i = l + 64 j in increasing j
+// (k_gemv_wide's loop body for F32: ling3_elem is 1.0f * w, exact), two
+// roundings per term (its #pragma clang fp contract(off), scoped here so the
+// conv arithmetic around it keeps its own contraction), then the row's
+// 64-lane tree red[t] += red[t + off] for off = 32..1. `sigmoid_f` is applied
+// to the tree's result exactly as block 0 of K1 applied it to the GEMV's
+// stored output, through volatile round trips so the inputs of every
+// expression are stored floats.
+__device__ __forceinline__ float lkf_beta_lane_series(const float * __restrict__ row,
+                                                      const float * __restrict__ x, int k,
+                                                      int lane) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    float s = 0.f;
+    for (int i = lane; i < k; i += 64) {
+        s += row[i] * x[i];
+    }
+    return s;
+}
+
+// All n_head rows on ONE 256-thread block: thread t carries the eight series
+// (lane t % 64, rows t / 64 + 4 m, m = 0..7); the 64 lane sums of a row live
+// in the threads of one 64-thread group, so the tree's off = 32 step pairs
+// lanes t and t + 32 of that group through shared memory and its off = 16..1
+// steps are a __shfl_down butterfly on the group's even warp (the same pairs
+// in the same order). red[8][256] floats of shared memory.
+__device__ __forceinline__ void lkf_beta_rows_block(const float * __restrict__ W,
+                                                    const float * __restrict__ x, int k,
+                                                    int n_head, float * __restrict__ beta_out,
+                                                    float (*red)[256]) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int t = (int) threadIdx.x;
+    const int l = t & 63;
+    const int r0 = t >> 6;
+    float s[8];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) s[m] = 0.f;
+    for (int i = l; i < k; i += 64) {
+        const float xv = x[i];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            s[m] += W[(size_t) (r0 + 4 * m) * (size_t) k + i] * xv;
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < 8; ++m) red[m][t] = s[m];
+    __syncthreads();
+    if (l < 32) {
+        // the even warp of each 64-thread group: off = 32 pairs l and l + 32
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int r = r0 + 4 * m;
+            if (r < n_head) {
+                float v = red[m][t] + red[m][t + 32];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    v += __shfl_down(v, off);
+                }
+                if (l == 0) {
+                    volatile float bin = v;
+                    volatile float bout = sigmoid_f(bin);
+                    beta_out[r] = bout;
+                }
+            }
+        }
+    }
+}
+
+// kBetaDot: block 0 of the z = 3 plane computes every beta row itself (above)
+// instead of reading the GEMV's output. Everything else is the original kernel.
+template <bool kBetaDot>
 static __global__ void kda_conv_gbl2(const float * __restrict__ xq,
                                      const float * __restrict__ xk,
                                      const float * __restrict__ xv,
@@ -1694,12 +1749,14 @@ static __global__ void kda_conv_gbl2(const float * __restrict__ xq,
                                      const float * __restrict__ wv,
                                      const float * __restrict__ a_exp,
                                      const float * __restrict__ dt_bias,
-                                     float lower_bound, float l2_eps, int gate_negate,
+                                     float lower_bound, float l2_eps,
                                      int d_conv, int d_inner, int head_dim, int n_head,
                                      int64_t q_tok, int64_t k_tok, int64_t v_tok, int64_t q_seq,
                                      int64_t yq_tok, int64_t yk_tok, int64_t yv_tok, int64_t y_seq,
                                      int64_t f_tok, int64_t f_seq, int64_t g_tok, int64_t g_seq,
-                                     int64_t bi_tok, int64_t bi_seq, int64_t bo_tok, int64_t bo_seq) {
+                                     int64_t bi_tok, int64_t bi_seq, int64_t bo_tok, int64_t bo_seq,
+                                     const float * __restrict__ beta_w, const float * __restrict__ beta_x,
+                                     int beta_k) {
     const int which = (int) blockIdx.z;
     const int c = (int) blockIdx.x * 256 + (int) threadIdx.x;
     const int s = 0;
@@ -1707,6 +1764,7 @@ static __global__ void kda_conv_gbl2(const float * __restrict__ xq,
     const int hist = d_conv - 1;
     __shared__ float ysm[256];
     __shared__ float s_sum[256];
+    __shared__ float beta_red[8][256];
 
     if (which < 3) {
         const float * x = which == 0 ? xq : (which == 1 ? xk : xv);
@@ -1740,12 +1798,17 @@ static __global__ void kda_conv_gbl2(const float * __restrict__ xq,
     } else {
         const float a = a_exp[c / head_dim];
         const float fv = f[c + (int64_t) t * f_tok + (int64_t) s * f_seq] + dt_bias[c];
-        const float fs = gate_negate != 0 ? -(fv * a) : (fv * a);
-        g1[c + (int64_t) t * g_tok + (int64_t) s * g_seq] = lower_bound * sigmoid_f(fs);
-        if (blockIdx.x == 0 && (int) threadIdx.x < n_head) {
-            const int h = (int) threadIdx.x;
-            beta_out[h + (int64_t) t * bo_tok + (int64_t) s * bo_seq] =
-                sigmoid_f(beta_in[h + (int64_t) t * bi_tok + (int64_t) s * bi_seq]);
+        g1[c + (int64_t) t * g_tok + (int64_t) s * g_seq] = lower_bound * sigmoid_f(fv * a);
+        if constexpr (kBetaDot) {
+            if (blockIdx.x == 0) {
+                lkf_beta_rows_block(beta_w, beta_x, beta_k, n_head, beta_out, beta_red);
+            }
+        } else {
+            if (blockIdx.x == 0 && (int) threadIdx.x < n_head) {
+                const int h = (int) threadIdx.x;
+                beta_out[h + (int64_t) t * bo_tok + (int64_t) s * bo_seq] =
+                    sigmoid_f(beta_in[h + (int64_t) t * bi_tok + (int64_t) s * bi_seq]);
+            }
         }
     }
 }
@@ -2007,20 +2070,37 @@ static bool kda_k2_ok(const KdaShape & sh, const float * o_norm, const ViewC & g
 static void launch_k1(const KdaShape & sh, const KdaScalars & sc, const KdaWeights & w,
                       const KdaInputs & in, const KdaState & st,
                       const View & qv, const View & kv, const View & vv,
-                      const View & gv, const View & bv, hipStream_t stream) {
+                      const View & gv, const View & bv, hipStream_t stream,
+                      bool beta_dot = false) {
     const int d_inner = sh.d_inner();
     const int blocks = d_inner / 256;
-    hipLaunchKernelGGL(kda_conv_gbl2, dim3(blocks, 1, 4), dim3(256), 0, stream,
-                       in.q.p, in.k.p, in.v.p, in.f.p, in.beta.p,
-                       qv.p, kv.p, vv.p, gv.p, bv.p,
-                       st.conv_state,
-                       w.conv_wq, w.conv_wk, w.conv_wv, w.a_exp, w.dt_bias,
-                       sc.gate_lower_bound, sc.l2_eps, sc.gate_negate,
-                       sh.d_conv, d_inner, sh.head_dim, sh.n_head,
-                       in.q.s_tok, in.k.s_tok, in.v.s_tok, in.q.s_seq,
-                       qv.s_tok, kv.s_tok, vv.s_tok, qv.s_seq,
-                       in.f.s_tok, in.f.s_seq, gv.s_tok, gv.s_seq,
-                       in.beta.s_tok, in.beta.s_seq, bv.s_tok, bv.s_seq);
+    if (beta_dot) {
+        hipLaunchKernelGGL((kda_conv_gbl2<true>), dim3(blocks, 1, 4), dim3(256), 0, stream,
+                           in.q.p, in.k.p, in.v.p, in.f.p, in.beta.p,
+                           qv.p, kv.p, vv.p, gv.p, bv.p,
+                           st.conv_state,
+                           w.conv_wq, w.conv_wk, w.conv_wv, w.a_exp, w.dt_bias,
+                           sc.gate_lower_bound, sc.l2_eps,
+                           sh.d_conv, d_inner, sh.head_dim, sh.n_head,
+                           in.q.s_tok, in.k.s_tok, in.v.s_tok, in.q.s_seq,
+                           qv.s_tok, kv.s_tok, vv.s_tok, qv.s_seq,
+                           in.f.s_tok, in.f.s_seq, gv.s_tok, gv.s_seq,
+                           in.beta.s_tok, in.beta.s_seq, bv.s_tok, bv.s_seq,
+                           w.beta_w, w.beta_x, w.beta_k);
+    } else {
+        hipLaunchKernelGGL((kda_conv_gbl2<false>), dim3(blocks, 1, 4), dim3(256), 0, stream,
+                           in.q.p, in.k.p, in.v.p, in.f.p, in.beta.p,
+                           qv.p, kv.p, vv.p, gv.p, bv.p,
+                           st.conv_state,
+                           w.conv_wq, w.conv_wk, w.conv_wv, w.a_exp, w.dt_bias,
+                           sc.gate_lower_bound, sc.l2_eps,
+                           sh.d_conv, d_inner, sh.head_dim, sh.n_head,
+                           in.q.s_tok, in.k.s_tok, in.v.s_tok, in.q.s_seq,
+                           qv.s_tok, kv.s_tok, vv.s_tok, qv.s_seq,
+                           in.f.s_tok, in.f.s_seq, gv.s_tok, gv.s_seq,
+                           in.beta.s_tok, in.beta.s_seq, bv.s_tok, bv.s_seq,
+                           w.beta_w, w.beta_x, w.beta_k);
+    }
     LING3_HIP_CHECK(hipGetLastError());
     g_kda_k1_launches += 1;
 }
@@ -2130,6 +2210,360 @@ void kda_forward_scratch(const KdaShape & sh, const KdaScalars & sc, const KdaWe
         kda_l2_norm(sh, sc.l2_eps, ViewC{k_c, kv.s_tok, kv.s_seq}, kv, n_tokens, n_seqs, stream);
     }
 
+    kda_run_tail(sh, sc, w.o_norm, qv, kv, vv, gv, bv, in.g2, out, st.ssm_state,
+                 n_tokens, n_seqs, wo_qs, wo_ds, stream);
+}
+
+// K1 + K2 as one kernel (decode fusion, fuse_k12). Grid (n_head, 1), block
+// 128: the block of head h runs, for its own 128 channels, what the three
+// conv planes of kda_conv_gbl2, its L2 epilogue and its gate plane did -- the
+// same device function with the same conv-state indices, the same
+// block_sum<256> tree with the upper 128 slots at zero, the same gate formula
+// -- and hands the results to scan_kernel_decode_t32_fused's body through
+// shared memory where K2 read them from the scratch. Every intermediate that
+// K2 loaded from global is stored by a volatile round trip and read back from
+// shared memory, so each expression sees a stored float exactly as it did
+// across the kernel boundary. The scratch q/k/v/g1/beta buffers still receive
+// K1's values (nothing reads them). With kBetaDot the head's beta row is
+// k_gemv_wide's series over 64 lanes and its tree, then the same sigmoid.
+template <bool kBetaDot>
+static __global__ void __launch_bounds__(128) kda_k12_fused(
+        const float * __restrict__ xq, const float * __restrict__ xk,
+        const float * __restrict__ xv, const float * __restrict__ f,
+        const float * __restrict__ beta_in, const float * __restrict__ g2,
+        float * __restrict__ yq, float * __restrict__ yk, float * __restrict__ yv,
+        float * __restrict__ g1, float * __restrict__ beta_out,
+        float * __restrict__ out, float * __restrict__ conv_state,
+        float * __restrict__ ssm_state,
+        const float * __restrict__ wq, const float * __restrict__ wk,
+        const float * __restrict__ wv, const float * __restrict__ a_exp,
+        const float * __restrict__ dt_bias, const float * __restrict__ o_norm,
+        const float * __restrict__ beta_w, const float * __restrict__ beta_x, int beta_k,
+        float lower_bound, float l2_eps, float scale, float rms_eps,
+        int d_conv, int d_inner, int head_dim, int n_head,
+        int64_t xq_tok, int64_t xk_tok, int64_t xv_tok, int64_t x_seq,
+        int64_t yq_tok, int64_t yk_tok, int64_t yv_tok, int64_t y_seq,
+        int64_t f_tok, int64_t f_seq, int64_t g_tok, int64_t g_seq,
+        int64_t b_tok, int64_t b_seq,
+        int64_t g2_tok, int64_t g2_seq,
+        int64_t o_tok, int64_t o_seq,
+        int8_t * __restrict__ qs, float * __restrict__ ds) {
+    constexpr int HD = 128;
+    const int h = (int) blockIdx.x;
+    const int j = (int) threadIdx.x;
+    const int64_t chan = (int64_t) h * HD;
+    const int c = (int) chan + j;
+    const int hist = d_conv - 1;
+    const int t = 0;
+    const int s = 0;
+    __shared__ float ysm[HD];
+    __shared__ float s_sum[256];
+    __shared__ float qn[HD];
+    __shared__ float kn[HD];
+    __shared__ float vn[HD];
+    __shared__ float gg[HD];
+    __shared__ float eg[HD];
+    __shared__ float sbeta;
+    __shared__ float sb[64];
+
+    // ---- K1, this head's 128 channels ----
+    // q: conv + SiLU, then the head's L2 norm (kda_conv_gbl2's which = 0).
+    {
+        float * stq = conv_state + (size_t) 0 * (size_t) hist * (size_t) d_inner;
+        const float yv_ = lkf_conv_decode_channel(xq, yq, stq, wq, d_conv, d_inner,
+                                                  xq_tok, x_seq, yq_tok, y_seq, c, s);
+        ysm[j] = yv_;
+        __syncthreads();
+        const float xv_ = ysm[j];
+        float sq = xv_ * xv_;
+        s_sum[j] = sq;
+        s_sum[j + 128] = 0.0f;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (j < off) {
+                s_sum[j] += s_sum[j + off];
+            }
+            __syncthreads();
+        }
+        const float sum = s_sum[0];
+        __syncthreads();
+        const float l2s = rsqrtf(fmaxf(sum, l2_eps * l2_eps));
+        volatile float nv = l2s * ysm[j];
+        qn[j] = nv;
+        yq[c + (int64_t) t * yq_tok] = nv;
+    }
+    // k: the same (which = 1).
+    {
+        float * stk = conv_state + (size_t) 1 * (size_t) hist * (size_t) d_inner;
+        const float yv_ = lkf_conv_decode_channel(xk, yk, stk, wk, d_conv, d_inner,
+                                                  xk_tok, x_seq, yk_tok, y_seq, c, s);
+        ysm[j] = yv_;
+        __syncthreads();
+        const float xv_ = ysm[j];
+        float sq = xv_ * xv_;
+        s_sum[j] = sq;
+        s_sum[j + 128] = 0.0f;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (j < off) {
+                s_sum[j] += s_sum[j + off];
+            }
+            __syncthreads();
+        }
+        const float sum = s_sum[0];
+        __syncthreads();
+        const float l2s = rsqrtf(fmaxf(sum, l2_eps * l2_eps));
+        volatile float nv = l2s * ysm[j];
+        kn[j] = nv;
+        yk[c + (int64_t) t * yk_tok] = nv;
+    }
+    // v: conv + SiLU only (which = 2).
+    {
+        float * stv = conv_state + (size_t) 2 * (size_t) hist * (size_t) d_inner;
+        const float yv_ = lkf_conv_decode_channel(xv, yv, stv, wv, d_conv, d_inner,
+                                                  xv_tok, x_seq, yv_tok, y_seq, c, s);
+        volatile float vnv = yv_;
+        vn[j] = vnv;
+    }
+    // the gate plane (which = 3): g1 for this head's channels
+    {
+        const float a = a_exp[c / head_dim];
+        const float fv = f[c + (int64_t) t * f_tok + (int64_t) s * f_seq] + dt_bias[c];
+        volatile float gv = lower_bound * sigmoid_f(fv * a);
+        gg[j] = gv;
+        g1[c + (int64_t) t * g_tok + (int64_t) s * g_seq] = gv;
+    }
+    // beta for this head
+    if constexpr (kBetaDot) {
+        if (j < 64) {
+            sb[j] = lkf_beta_lane_series(beta_w + (size_t) h * (size_t) beta_k, beta_x, beta_k, j);
+        }
+        __syncthreads();
+        if (j < 32) {
+            float v = sb[j] + sb[j + 32];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                v += __shfl_down(v, off);
+            }
+            if (j == 0) {
+                volatile float bin = v;
+                volatile float bout = sigmoid_f(bin);
+                sbeta = bout;
+                beta_out[h] = bout;
+            }
+        }
+    } else {
+        if (j == 0) {
+            volatile float bin = beta_in[h + (int64_t) t * b_tok + (int64_t) s * b_seq];
+            volatile float bout = sigmoid_f(bin);
+            sbeta = bout;
+            beta_out[h] = bout;
+        }
+    }
+
+    // ---- K2: scan_kernel_decode_t32_fused's body ----
+    float * srow = ssm_state + (((int64_t) s * n_head + h) * HD + j) * HD;
+
+    float S[HD];
+    #pragma unroll
+    for (int i = 0; i < HD; ++i) {
+        S[i] = srow[i];
+    }
+
+    {
+        eg[j] = expf(gg[j]);
+        __syncthreads();
+        const float beta_val = sbeta;
+
+        float kv = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < HD; ++i) {
+            kv += eg[i] * S[i] * kn[i];
+        }
+
+        const float delta = (vn[j] - kv) * beta_val;
+
+        float acc = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < HD; ++i) {
+            S[i] = eg[i] * S[i] + kn[i] * delta;
+            acc += S[i] * qn[i];
+        }
+
+        const float yscan = acc * scale;
+        out[chan + j + (int64_t) t * o_tok + (int64_t) s * o_seq] = yscan;
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < HD; ++i) {
+        srow[i] = S[i];
+    }
+
+    // out_norm_gate on the token, reading the scan output BACK FROM GLOBAL --
+    // exactly as the unfused K2 does (see scan_kernel_decode_t32_fused).
+    {
+        const float * gr = g2 + chan + (int64_t) t * g2_tok + (int64_t) s * g2_seq;
+        const int64_t oi = chan + j + (int64_t) t * o_tok + (int64_t) s * o_seq;
+        volatile float * vo = out;
+        const float xi = vo[oi];
+        float tmp = 0.0f;
+        tmp += xi * xi;
+        s_sum[j] = tmp;
+        s_sum[j + 128] = 0.0f;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (j < off) {
+                s_sum[j] += s_sum[j + off];
+            }
+            __syncthreads();
+        }
+        const float sum = s_sum[0];
+        __syncthreads();
+        const float mean = sum / (float) HD;
+        const float nscale = rsqrtf(mean + rms_eps);
+        volatile float p1 = nscale * xi;
+        volatile float p2 = p1 * o_norm[j];
+        const float y = p2 * sigmoid_f(gr[j]);
+        out[oi] = y;
+    }
+    __syncthreads();
+
+    if (qs != nullptr && ds != nullptr) {
+        const int lane = j & 31;
+        const int grp = j >> 5;
+        const int64_t dst = chan + j + (int64_t) t * o_tok + (int64_t) s * o_seq;
+        volatile float * vo = out;
+        const float xv = vo[dst];
+        float ma = fabsf(xv), mv = xv;
+        int   mi = lane;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float oa = __shfl_down(ma, off);
+            const float ov = __shfl_down(mv, off);
+            const int   oi = __shfl_down(mi, off);
+            if (oa > ma || (oa == ma && oi < mi)) {
+                ma = oa; mv = ov; mi = oi;
+            }
+        }
+        const float d  = mv / 127.f;
+        const float id = d != 0.f ? 1.0f / d : 0.f;
+        const int b = h * 4 + grp;
+        if (lane == 0) {
+            ds[b] = d;
+        }
+        const float id_b = __shfl(id, 0);
+        qs[(size_t) b * 32 + lane] = (int8_t) roundf(xv * id_b);
+    }
+}
+
+static void launch_k12(const KdaShape & sh, const KdaScalars & sc, const KdaWeights & w,
+                       const KdaInputs & in, const KdaState & st,
+                       const View & qv, const View & kv, const View & vv,
+                       const View & gv, const View & bv, const View & out,
+                       int8_t * wo_qs, float * wo_ds, bool beta_dot, hipStream_t stream) {
+    const float scale = sc.qk_scale != 0.0f ? sc.qk_scale : 1.0f / sqrtf((float) sh.head_dim);
+    if (beta_dot) {
+        hipLaunchKernelGGL((kda_k12_fused<true>), dim3(sh.n_head, 1), dim3(128), 0, stream,
+                           in.q.p, in.k.p, in.v.p, in.f.p, in.beta.p, in.g2.p,
+                           qv.p, kv.p, vv.p, gv.p, bv.p,
+                           out.p, st.conv_state, st.ssm_state,
+                           w.conv_wq, w.conv_wk, w.conv_wv, w.a_exp, w.dt_bias, w.o_norm,
+                           w.beta_w, w.beta_x, w.beta_k,
+                           sc.gate_lower_bound, sc.l2_eps, scale, sc.rms_eps,
+                           sh.d_conv, sh.d_inner(), sh.head_dim, sh.n_head,
+                           in.q.s_tok, in.k.s_tok, in.v.s_tok, in.q.s_seq,
+                           qv.s_tok, kv.s_tok, vv.s_tok, qv.s_seq,
+                           in.f.s_tok, in.f.s_seq, gv.s_tok, gv.s_seq,
+                           in.beta.s_tok, in.beta.s_seq,
+                           in.g2.s_tok, in.g2.s_seq,
+                           out.s_tok, out.s_seq,
+                           wo_qs, wo_ds);
+    } else {
+        hipLaunchKernelGGL((kda_k12_fused<false>), dim3(sh.n_head, 1), dim3(128), 0, stream,
+                           in.q.p, in.k.p, in.v.p, in.f.p, in.beta.p, in.g2.p,
+                           qv.p, kv.p, vv.p, gv.p, bv.p,
+                           out.p, st.conv_state, st.ssm_state,
+                           w.conv_wq, w.conv_wk, w.conv_wv, w.a_exp, w.dt_bias, w.o_norm,
+                           w.beta_w, w.beta_x, w.beta_k,
+                           sc.gate_lower_bound, sc.l2_eps, scale, sc.rms_eps,
+                           sh.d_conv, sh.d_inner(), sh.head_dim, sh.n_head,
+                           in.q.s_tok, in.k.s_tok, in.v.s_tok, in.q.s_seq,
+                           qv.s_tok, kv.s_tok, vv.s_tok, qv.s_seq,
+                           in.f.s_tok, in.f.s_seq, gv.s_tok, gv.s_seq,
+                           in.beta.s_tok, in.beta.s_seq,
+                           in.g2.s_tok, in.g2.s_seq,
+                           out.s_tok, out.s_seq,
+                           wo_qs, wo_ds);
+    }
+    LING3_HIP_CHECK(hipGetLastError());
+    g_kda_k1_launches += 1;
+    g_kda_k2_launches += 1;
+    g_kda_fast_launches += 1;
+}
+
+bool kda_decode_fused_available(const KdaShape & sh, const KdaInputs & in,
+                                const KdaState & st, const KdaWeights & w) {
+    if (!kda_decode_fused_on()) return false;
+    if (kda_decode_ref_requested()) return false;
+    if (std::strcmp(kda_decode_variant_name(), "t32") != 0) return false;
+    if (in.n_tokens != 1 || in.n_seqs != 1) return false;
+    if (!kda_k1_ok(sh, in, st, w)) return false;
+    if (!kda_k2_ok(sh, w.o_norm, in.g2, st.ssm_state, 1, 1)) return false;
+    return true;
+}
+
+void kda_forward_scratch_d2(const KdaShape & sh, const KdaScalars & sc, const KdaWeights & w,
+                            const KdaInputs & in, const KdaState & st, const View & out,
+                            void * scratch, size_t scratch_bytes, hipStream_t stream,
+                            int8_t * wo_qs, float * wo_ds, bool beta_dot, bool fuse_k12) {
+    const int n_tokens = in.n_tokens;
+    const int n_seqs   = in.n_seqs;
+    const int d_inner  = sh.d_inner();
+
+    const size_t need = kda_forward_scratch_bytes(sh, n_tokens, n_seqs);
+    if (scratch == nullptr || scratch_bytes < need) {
+        fprintf(stderr, "ling3_kda: scratch %zu bytes given, %zu needed\n", scratch_bytes, need);
+        abort();
+    }
+
+    float * sp = (float *) scratch;
+    float * q_c = sp; sp += (size_t) d_inner * n_tokens * n_seqs;
+    float * k_c = sp; sp += (size_t) d_inner * n_tokens * n_seqs;
+    float * v_c = sp; sp += (size_t) d_inner * n_tokens * n_seqs;
+    float * g1  = sp; sp += (size_t) d_inner * n_tokens * n_seqs;
+    float * b_o = sp;
+
+    View qv = make_view(q_c, d_inner, n_tokens);
+    View kv = make_view(k_c, d_inner, n_tokens);
+    View vv = make_view(v_c, d_inner, n_tokens);
+    View gv = make_view(g1,  d_inner, n_tokens);
+    View bv = make_view(b_o, sh.n_head,  n_tokens);
+
+    const bool fused_ok = kda_decode_fused_available(sh, in, st, w);
+    if (beta_dot && (w.beta_w == nullptr || w.beta_x == nullptr || w.beta_k <= 0)) {
+        fprintf(stderr, "ling3_kda: beta_dot without the F32 beta matrix\n");
+        abort();
+    }
+    if (fuse_k12 && fused_ok) {
+        launch_k12(sh, sc, w, in, st, qv, kv, vv, gv, bv, out, wo_qs, wo_ds, beta_dot, stream);
+        return;
+    }
+    const bool want_k1 = kda_decode_fused_on() && kda_k1_ok(sh, in, st, w);
+    if (want_k1) {
+        launch_k1(sh, sc, w, in, st, qv, kv, vv, gv, bv, stream, beta_dot);
+    } else {
+        if (beta_dot) {
+            fprintf(stderr, "ling3_kda: beta_dot needs the fused decode path\n");
+            abort();
+        }
+        kda_conv_silu_qkv(sh, in.q, in.k, in.v, qv, kv, vv,
+                          w.conv_wq, w.conv_wk, w.conv_wv,
+                          st.conv_state, n_tokens, n_seqs, stream);
+        kda_gate_beta(sh, sc, w, in.f, in.beta, gv, bv, n_tokens, n_seqs, stream);
+        kda_l2_norm(sh, sc.l2_eps, ViewC{q_c, qv.s_tok, qv.s_seq}, qv, n_tokens, n_seqs, stream);
+        kda_l2_norm(sh, sc.l2_eps, ViewC{k_c, kv.s_tok, kv.s_seq}, kv, n_tokens, n_seqs, stream);
+    }
     kda_run_tail(sh, sc, w.o_norm, qv, kv, vv, gv, bv, in.g2, out, st.ssm_state,
                  n_tokens, n_seqs, wo_qs, wo_ds, stream);
 }

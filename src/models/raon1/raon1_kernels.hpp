@@ -192,10 +192,14 @@ void mla_absorb_q(const void* wT, int w_bf16, const float* q, float* q_abs,
 /// reduce's de-absorption exactly. wT is [n_head][kv][head_v] (wv_b
 /// transposed per head); lat is [m][n_head][kv], inv [m][n_head],
 /// gate [m][g_tok], out [m][o_tok]. w_bf16 != 0 selects the BF16 copy.
+/// `unroll` is the kv loads issued ahead of the accumulate chain: 8 by
+/// default, 1 is the one-load-per-step statement; every value keeps its
+/// ascending kv accumulation order and the same expression, so the output
+/// is bit-identical across unrolls (the unit test gates that).
 void mla_absorb_out(const void* wT, int w_bf16, const float* lat,
                     const float* inv, const float* gate, float* out, int n_head,
                     int head_v, int kv, int m, std::int64_t g_tok,
-                    std::int64_t o_tok, hipStream_t stream);
+                    std::int64_t o_tok, hipStream_t stream, int unroll = 8);
 
 }  // namespace superroc::models::raon1::gpu
 

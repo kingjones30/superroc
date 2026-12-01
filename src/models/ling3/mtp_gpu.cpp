@@ -696,9 +696,23 @@ bool PrimeScratchReady(int m) {
 }  // namespace
 
 bool PrimeBatchEnabled() {
+  // Default on. The row-by-row fallback in Session::EvaluateBatch (the `else`
+  // of the prime_batch branch) runs one full MTP head block per prompt row --
+  // five ling3_gemv weight streams, a serial mla_block over the whole prefix
+  // (n_pos = pos + 1) and the head's MoE FFN -- and discards its output. With
+  // the default chunk (512, Session::kPrefillChunk) equal to the default prime
+  // budget (512, LING3_MTP_PRIME) every served chunk primed, so a served
+  // prompt paid one O(position) head block per token: 1.6K / 14K / 28K-token
+  // prompt passes ran 323.9 / 152.5 / ~81 tok/s, and 601.6 / 500.8 / 402.1 with
+  // the batched prime, greedy texts identical. The batched path writes the
+  // cache rows the head needs from the same inputs through the tiled GEMM.
+  // LING3_MTP_PRIME_BATCH=0 restores the row-by-row path.
   static const bool on = [] {
     const char* e = std::getenv("LING3_MTP_PRIME_BATCH");
-    return e != nullptr && e[0] != '\0' && std::string(e) != "0";
+    if (e == nullptr || e[0] == '\0') {
+      return true;
+    }
+    return std::string(e) != "0";
   }();
   return on;
 }

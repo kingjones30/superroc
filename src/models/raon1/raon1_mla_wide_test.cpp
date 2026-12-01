@@ -1,12 +1,18 @@
-// raon1_mla_wide_test -- gate and micro-benchmark for ling3's WIDE m-row
-// split-K attention partial (mla_attn_splitk_m(..., wide_heads = 1)), the
-// path behind SUPERROC_RAON1_MLA_WIDE=1 for Raon-1 mini's 40 heads.
+// raon1_mla_wide_test -- gate and micro-benchmark for ling3's WIDE split-K
+// attention partial (mla_attn_splitk(_m)(..., wide_heads = 1)), the path
+// behind SUPERROC_RAON1_MLA_WIDE=1 for Raon-1 mini's 40 heads.
 //
 //   bits   (default) one workgroup for all 40 heads (320 threads) against the
-//          grouped kernel (one 256-thread workgroup per 32-head group) at the
-//          verify chunk's real shapes: the part_m / part_l / part_acc buffers
-//          and the reduce's `out` must be BYTE-IDENTICAL (memcmp of the used
-//          slots; no tolerance). n_pos 2048 / 8192, m 2 / 4, slice 1024 / 64.
+//          kernel the switch replaces, at the real shapes (n_pos 2048 / 8192 /
+//          32768, slice 1024 / 512 / 256 / 64):
+//            m 2 / 4 (the verify chunk; the grouped kernel otherwise): the
+//            part_m / part_l / part_acc buffers and the reduce's `out` must be
+//            BYTE-IDENTICAL (memcmp of the used slots; no tolerance). The gate.
+//            m 1 (the decode step; the head-shared kernel otherwise): the two
+//            kernels sum each position in a different order, so the values
+//            are MEASURED, not gated: the max relative difference (against the
+//            largest value of each tensor) is printed, measured ~1e-6, and
+//            only a difference above 1e-4 fails.
 //   bench  hipEvent time of the whole mla_attn_splitk_m call (per-row prep +
 //          partial + reduce) for the grouped and wide launches and the
 //          slice-target sweep (k_slices * m ~ 120 / 240 / 480 workgroups),
@@ -99,11 +105,24 @@ int SliceForTarget(int n_pos, int m, int target_wg) {
   return ling3::mla_splitk_slice_auto(n_pos, target_slices);
 }
 
+/// max |a - b| over the slots, relative to the largest |value| of either
+/// tensor (the tensor-level relative error the per-op compares use).
+float RelMax(const std::vector<float>& a, const std::vector<float>& b) {
+  float scale = 0.0f;
+  float diff = 0.0f;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    scale = std::max(scale, std::max(std::fabs(a[i]), std::fabs(b[i])));
+    diff = std::max(diff, std::fabs(a[i] - b[i]));
+  }
+  return diff / std::max(scale, 1e-30f);
+}
+
 /// One mla_attn_splitk_m call. n_pos is the LAST row's position; the cache
 /// holds all n_pos rows of the single sequence.
 void RunCall(const ling3::MlaShape& sh, const ling3::MlaScalars& sc,
              const ling3::MlaWeights& w, float* cache, int n_pos, int m,
-             int slice, int wide, Scratch& s, hipStream_t stream) {
+             int slice, int wide, Scratch& s, hipStream_t stream,
+             const float* q_abs_pre = nullptr) {
   ling3::MlaCache ch;
   ch.kv = cache;
   ch.s_pos = sh.kv_a();
@@ -118,7 +137,8 @@ void RunCall(const ling3::MlaShape& sh, const ling3::MlaScalars& sc,
   ling3::mla_attn_splitk_m(sh, sc, w, ch, n_pos, in,
                            ling3::make_view(s.out, sh.o_dim(), m), m, s.q_abs,
                            s.part_m, s.part_l, s.part_acc, slice,
-                           /*head_shared=*/2, stream, wide);
+                           /*head_shared=*/2, stream, wide,
+                           /*q_abs_pre=*/q_abs_pre);
 }
 
 int Bits(const ling3::MlaShape& sh, const ling3::MlaScalars& sc,
@@ -155,10 +175,16 @@ int Bits(const ling3::MlaShape& sh, const ling3::MlaScalars& sc,
   std::vector<float> hm2, hl2, ha2;
   std::vector<float> ho2((std::size_t)kMMax * sh.o_dim());
 
-  for (int n_pos : {2048, 8192}) {
-    for (int m : {2, 4}) {
-      for (int slice : {1024, 64}) {
+  for (int n_pos : {2048, 8192, 32768}) {
+    for (int m : {1, 2, 4}) {
+      for (int slice : {1024, 512, 256, 64}) {
+        if (n_pos == 32768 && slice < 192) {
+          continue;  // 32K with a 64/128 slice needs more than kSlots slices
+        }
         const int k_slices = (n_pos + slice - 1) / slice;
+        if (k_slices > kSlots) {
+          continue;
+        }
         const std::size_t slots = (std::size_t)m * heads * k_slices;
         hm.resize(slots);
         hl.resize(slots);
@@ -198,19 +224,35 @@ int Bits(const ling3::MlaShape& sh, const ling3::MlaScalars& sc,
             n_pos, m, slice, k_slices, g_heads * 8,
             pm ? "IDENTICAL" : "DIFFERENT", pl ? "IDENTICAL" : "DIFFERENT",
             pa ? "IDENTICAL" : "DIFFERENT", po ? "IDENTICAL" : "DIFFERENT");
-        if (!ok) {
+        if (ok) {
+          continue;
+        }
+        // The first differing float of the latent partials, for a report.
+        std::size_t first = 0;
+        for (; first < ha.size(); ++first) {
+          if (std::memcmp(&ha[first], &ha2[first], sizeof(float)) != 0) {
+            break;
+          }
+        }
+        if (first < ha.size()) {
+          std::printf("  first_acc_diff index %zu a %a b %a\n", first,
+                      (double)ha[first], (double)ha2[first]);
+        }
+        if (m >= 2) {
           ++g_fail;
-          // The first differing float of the latent partials, for a report.
-          std::size_t first = 0;
-          for (; first < ha.size(); ++first) {
-            if (std::memcmp(&ha[first], &ha2[first], sizeof(float)) != 0) {
-              break;
-            }
-          }
-          if (first < ha.size()) {
-            std::printf("  first_acc_diff index %zu a %a b %a\n", first,
-                        (double)ha[first], (double)ha2[first]);
-          }
+          continue;
+        }
+        // m = 1 is measured, not gated: the two kernels sum each position in
+        // a different order. Only a difference far above the measured ~1e-6
+        // fails.
+        const float r_acc = RelMax(ha, ha2);
+        const float r_l = RelMax(hl, hl2);
+        const float r_out = RelMax(ho, ho2);
+        std::printf(
+            "  M1_MEASURED max_rel part_acc %.3e part_l %.3e out %.3e\n",
+            (double)r_acc, (double)r_l, (double)r_out);
+        if (r_acc > 1e-4F || r_l > 1e-4F || r_out > 1e-4F) {
+          ++g_fail;
         }
       }
     }
@@ -250,27 +292,31 @@ void TimeConfig(const ling3::MlaShape& sh, const ling3::MlaScalars& sc,
   HIPCK(hipEventCreate(&e0));
   HIPCK(hipEventCreate(&e1));
   for (int warm = 0; warm < 5; ++warm) {
-    RunCall(sh, sc, w, cache, n_pos, m, slice, wide, s, nullptr);
+    RunCall(sh, sc, w, cache, n_pos, m, slice, wide, s, nullptr,
+            /*q_abs_pre=*/s.q_abs);
   }
   HIPCK(hipDeviceSynchronize());
   HIPCK(hipEventRecord(e0, nullptr));
   for (int it = 0; it < reps; ++it) {
-    RunCall(sh, sc, w, cache, n_pos, m, slice, wide, s, nullptr);
+    RunCall(sh, sc, w, cache, n_pos, m, slice, wide, s, nullptr,
+            /*q_abs_pre=*/s.q_abs);
   }
   HIPCK(hipEventRecord(e1, nullptr));
   HIPCK(hipEventSynchronize(e1));
   float ms = 0.0f;
   HIPCK(hipEventElapsedTime(&ms, e0, e1));
-  // m == 1: the serial arm's hs partial is one workgroup per (8-head group,
-  // slice); m > 1: grouped = k_slices x m x 2 groups of 256 threads, wide =
-  // k_slices x m workgroups of n_head * 8 threads.
-  const int grid =
-      m == 1 ? (sh.n_head / 8) * k_slices : k_slices * m * (wide ? 1 : 2);
-  const int threads = m == 1 ? 256 : (wide ? sh.n_head * 8 : 256);
+  // m == 1: the hs partial is one workgroup per (8-head group, slice), the
+  // wide partial one workgroup per slice holding all heads; m > 1: grouped =
+  // k_slices x m x 2 groups of 256 threads, wide = k_slices x m workgroups of
+  // n_head * 8 threads. us_per_call covers the partial + reduce (the prep is
+  // skipped: q_abs_pre is passed).
+  const int grid = m == 1 ? (wide ? k_slices : (sh.n_head / 8) * k_slices)
+                          : k_slices * m * (wide ? 1 : 2);
+  const int threads = wide ? sh.n_head * 8 : 256;
   std::printf(
       "BENCH n_pos=%d m=%d mode=%s wide=%d slice=%d k_slices=%d "
       "partial_grid=%d partial_threads=%d us_per_call %.2f\n",
-      n_pos, m, m == 1 ? "serial" : name, wide, slice, k_slices, grid, threads,
+      n_pos, m, name, wide, slice, k_slices, grid, threads,
       ms * 1000.0f / (float)reps);
   std::fflush(stdout);
   hipEventDestroy(e0);
@@ -301,26 +347,28 @@ int Bench(const ling3::MlaShape& sh, const ling3::MlaScalars& sc,
     int slice;
   };
   static const char* const kTargetNames[3] = {"wide120", "wide240", "wide480"};
-  for (int n_pos : {2048, 8192}) {
+  for (int n_pos : {2048, 8192, 32768}) {
     for (int m : {1, 2, 4}) {
-      Config configs[6];
+      Config configs[8];
       int ncfg = 0;
-      configs[ncfg++] = {"grouped1024", 0, 1024};
-      configs[ncfg++] = {"grouped64", 0, 64};
-      if (m > 1) {
-        configs[ncfg++] = {"wide1024", 1, 1024};
-        int target = 120;
-        for (int t = 0; t < 3; ++t) {
-          configs[ncfg++] = {kTargetNames[t], 1,
-                             SliceForTarget(n_pos, m, target)};
-          target *= 2;
-        }
+      configs[ncfg++] = {"hs1024", 0, 1024};
+      if (n_pos <= 64 * kSlots) {
+        configs[ncfg++] = {"hs64", 0, 64};
+      }
+      configs[ncfg++] = {"wide1024", 1, 1024};
+      int target = 120;
+      for (int t = 0; t < 3; ++t) {
+        configs[ncfg++] = {kTargetNames[t], 1,
+                           SliceForTarget(n_pos, m, target)};
+        target *= 2;
       }
       for (int c = 0; c < ncfg; ++c) {
         const Config& cf = configs[c];
-        // m == 1 never takes the wide launch (the single-row entry).
-        const int wide = m == 1 ? 0 : cf.wide;
-        TimeConfig(sh, sc, w, cache, s, n_pos, m, cf.name, wide, cf.slice,
+        const int k_slices = (n_pos + cf.slice - 1) / cf.slice;
+        if (k_slices > kSlots) {
+          continue;
+        }
+        TimeConfig(sh, sc, w, cache, s, n_pos, m, cf.name, cf.wide, cf.slice,
                    reps);
       }
     }
@@ -339,7 +387,7 @@ int main(int argc, char** argv) {
   const int q_dim = sh.q_dim();
   const int kv_a = sh.kv_a();
   const int o_dim = sh.o_dim();
-  const int max_pos = 8192;
+  const int max_pos = 32768;
 
   // Weights: F32 wk_b [n_head][kv][nope], wv_b [n_head][head_v][kv] in the
   // layout the loader binds (the engine passes no transposed copies).

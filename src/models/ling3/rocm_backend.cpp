@@ -81,8 +81,8 @@ void DevZero(void* p, std::size_t bytes) {
     p = static_cast<std::uint8_t*>(p) + chunk;
     // No "src += chunk" -- the source is the same 4 MiB zero
     // block every time. Advancing it walked off the end of kZeros as soon as a
-    // buffer was larger than 4 MiB (DevZero clears the real size):
-    // SIGSEGV in hipMemcpy at load.
+    // buffer was larger than 4 MiB (an earlier fix made DevZero clear real
+    // sizes): SIGSEGV in hipMemcpy at load.
     left -= chunk;
   }
 }
@@ -1115,6 +1115,46 @@ bool BatchProfile() {
   return on;
 }
 
+/// SUPERROC_LING3_DECODE_FUSE=1 turns on the decode-step fusions of Step
+/// (unset = today's kernels, byte for byte); SUPERROC_LING3_DECODE_FUSE_MASK
+/// selects them one by one (default 31: the first five). Every bit is
+/// bit-identical to the kernels it replaces; see the kernels for the proofs.
+///   1  the F32 ssm_beta GEMV folded into the KDA conv kernel (K1)
+///   2  the router's top-8 inside the logits kernel's tail, one launch
+///   4  the one-row add_rms_norm on eight blocks
+///   8  the norm's Q8_1 epilogue reused by every GEMV that reads the row
+///      (act_prepare, the FFN_X quant, the LM head's, and the Q6_K / Q8_0
+///      re-quants read the slot) -- on the eight-block norm
+///  16  KDA K1 + K2 as one kernel
+///  32  the shared expert: no memset / re-quant / swiglu / axpy / add
+enum : int {
+  kFuseBeta = 1,
+  kFuseRoute = 2,
+  kFuseNorm = 4,
+  kFuseQuant = 8,
+  kFuseK12 = 16,
+  kFuseShared = 32,
+};
+int DecodeFuseMask() {
+  static const int mask = [] {
+    const char* e = std::getenv("SUPERROC_LING3_DECODE_FUSE");
+    if (e == nullptr || e[0] == '\0' || e[0] != '1')
+      return 0;
+    // The shared-expert fusion (32) is exact but slower (its down kernel
+    // re-quantises the SwiGLU row once per output-row block), so the default
+    // is the other five.
+    int m = kFuseBeta | kFuseRoute | kFuseNorm | kFuseQuant | kFuseK12;
+    const char* me = std::getenv("SUPERROC_LING3_DECODE_FUSE_MASK");
+    if (me != nullptr && me[0] != '\0') {
+      m = std::atoi(me);
+      if (m < 0)
+        m = 0;
+    }
+    return m;
+  }();
+  return mask;
+}
+
 /// LING3_PREFILL_W8A8=0 opts the MoE prefill back onto the phase-2 float
 /// tiled GEMM (still on the compacted grid). Default ON: the W8A8 path is
 /// the deliverable; the knob is the escape hatch, like LING3_PREFILL_BATCH.
@@ -1672,13 +1712,48 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
   // Q4_0 / Q4_1 / Q5_0 projections take the slot like the FP4 ones do (their
   // block-dots read the same Q8_1 pair).
   const int k_attn_slot = LING3_Q8_SLOT_ATTN_NORM;
-  auto gemv_pre = [](int qtype, const void* W, const float* xsrc, int slot,
-                     float* y, int k, int n) {
+  // The decode fusions (SUPERROC_LING3_DECODE_FUSE). attn_q8 / ffn_q8 /
+  // head_q8 say which Q8_1 slot the norms filled this token; while
+  // attn_q8 is false the layer's projections quantise for themselves, as
+  // they always did.
+  const int fuse = DecodeFuseMask();
+  const bool fuse_norm_row = (fuse & (kFuseNorm | kFuseQuant)) != 0;
+  bool attn_q8 = false;
+  bool head_q8 = false;
+  auto gemv_pre = [&](int qtype, const void* W, const float* xsrc, int slot,
+                      float* y, int k, int n) {
     if (qtype == LING3_Q4_0_ROCMFP4 || qtype == LING3_Q4_0_ROCMFP4_FAST ||
         qtype == LING3_Q4_0 || qtype == LING3_Q4_1 || qtype == LING3_Q5_0) {
       return ling3_gemv_fp4_q8(qtype, W, slot, y, k, n);
     }
+    // kFuseQuant: the Q6_K / Q8_0 projections read the norm's slot instead of
+    // re-quantising the same row (ling3_gemv_slot is the kernel they ran,
+    // on the bytes k_q8_1_quant wrote for it).
+    if ((fuse & kFuseQuant) != 0 && slot == k_attn_slot && attn_q8 &&
+        (qtype == LING3_Q6_K || qtype == LING3_Q8_0)) {
+      return ling3_gemv_slot(qtype, W, slot, y, k, n);
+    }
     return ling3_gemv(qtype, W, xsrc, y, k, n);
+  };
+  // Residual#2 + norm through the eight-block kernel, writing the row's Q8_1
+  // form into `slot` when kFuseQuant is set. Returns 0 when the caller must
+  // run the one-block kernel (switch off or shape not served), 1 when the
+  // eight-block kernel ran, 2 when it also wrote the slot.
+  auto add_rms_norm_fused = [&](const float* a, const float* b, const float* w,
+                                float* y, float* rsum, float eps,
+                                int slot) -> int {
+    if (!fuse_norm_row)
+      return 0;
+    int8_t* qs = nullptr;
+    float* ds = nullptr;
+    if ((fuse & kFuseQuant) != 0) {
+      if (ling3_q8_slot_device(slot, static_cast<int>(H), &qs, &ds) != LING3_OK)
+        return 0;
+    }
+    if (!::ling3::ops_add_rms_norm_mb(a, b, w, y, rsum, static_cast<int>(H),
+                                      eps, qs, ds, stream))
+      return 0;
+    return (fuse & kFuseQuant) != 0 ? 2 : 1;
   };
   // The n_used == 1, w == 1.0 FFN (a dense layer, the shared expert) through
   // the fused form. When that refuses the type BEFORE launching anything -- the
@@ -1715,15 +1790,37 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
     // previous layer, which already holds a[i]+b[i] in registers and so skips
     // the round trip through st->x.
     if (li == 0) {
-      ::ling3::ops_rms_norm(st->x, L.attn_norm, st->normed, g.hidden, 1, g.eps,
-                            stream);
+      // kFuseQuant: the norm's epilogue writes the ATTN slot itself (on the
+      // eight-block kernel); otherwise the plain norm, and act_prepare below.
+      bool done = false;
+      if (fuse_norm_row) {
+        int8_t* qs = nullptr;
+        float* ds = nullptr;
+        if ((fuse & kFuseQuant) != 0 &&
+            ling3_q8_slot_device(k_attn_slot, g.hidden, &qs, &ds) != LING3_OK) {
+          qs = nullptr;
+          ds = nullptr;
+        }
+        if (((fuse & kFuseQuant) == 0) || qs != nullptr) {
+          done = ::ling3::ops_rms_norm_mb(st->x, L.attn_norm, st->normed,
+                                          g.hidden, g.eps, qs, ds, stream);
+          attn_q8 = done && (fuse & kFuseQuant) != 0;
+        }
+      }
+      if (!done) {
+        ::ling3::ops_rms_norm(st->x, L.attn_norm, st->normed, g.hidden, 1,
+                              g.eps, stream);
+      }
     }
     GpuTrace(st, static_cast<std::uint32_t>(li), "attn_norm", st->normed, H);
     // One quantisation of st->normed for every projection in this layer that
     // consumes it. Named slot, no pointer cache: st->normed is about to be
     // overwritten by the next layer's rms_norm, and a pointer-keyed cache would
-    // hand back this layer's vector for the next one.
-    ling3_act_prepare(st->normed, g.hidden, k_attn_slot);
+    // hand back this layer's vector for the next one. (With kFuseQuant the
+    // previous layer's norm already wrote it.)
+    if (!attn_q8) {
+      ling3_act_prepare(st->normed, g.hidden, k_attn_slot);
+    }
 
     if (g.is_mla[li]) {
       const std::size_t q_dim = static_cast<std::size_t>(ms.q_dim());
@@ -1835,19 +1932,6 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
       // attn_out now holds the attention output projection result.
       (void)msc;
     } else {
-      gemv_pre(L.wq.type, L.wq.d, st->normed, k_attn_slot, st->q, g.hidden,
-               static_cast<int>(I));
-      gemv_pre(L.wk.type, L.wk.d, st->normed, k_attn_slot, st->k, g.hidden,
-               static_cast<int>(I));
-      gemv_pre(L.wv.type, L.wv.d, st->normed, k_attn_slot, st->v, g.hidden,
-               static_cast<int>(I));
-      gemv_pre(L.wf.type, L.wf.d, st->normed, k_attn_slot, st->f, g.hidden,
-               static_cast<int>(I));
-      gemv_pre(L.wg.type, L.wg.d, st->normed, k_attn_slot, st->g2, g.hidden,
-               static_cast<int>(I));
-      gemv_pre(L.wbeta.type, L.wbeta.d, st->normed, k_attn_slot, st->beta,
-               g.hidden, static_cast<int>(G));
-
       ::ling3::KdaWeights kw;
       kw.conv_wq = L.conv_q;
       kw.conv_wk = L.conv_k;
@@ -1873,6 +1957,40 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
           static_cast<float*>(st->kda_ssm_device) + st->kda_ssm_off[li];
       ks_state.n_seqs = 1;
 
+      // The decode fusions need both fused kernels' shape checks and the
+      // caller's scratch. kFuseBeta: the F32 ssm_beta GEMV (k_gemv_wide, 32
+      // rows) is folded into the conv kernel, which computes the same series
+      // and tree -- so the GEMV launch is skipped. kFuseK12: K1 + K2 as one
+      // launch. Either off, that piece runs as before.
+      const bool kda_scratch_ok =
+          st->kda_scratch != nullptr &&
+          st->kda_scratch_bytes >= ::ling3::kda_forward_scratch_bytes(ks, 1, 1);
+      const bool kda_fusable =
+          kda_scratch_ok && (fuse & (kFuseBeta | kFuseK12)) != 0 &&
+          ::ling3::kda_decode_fused_available(ks, ki, ks_state, kw);
+      const bool beta_dot =
+          kda_fusable && (fuse & kFuseBeta) != 0 && L.wbeta.type == LING3_F32;
+      if (beta_dot) {
+        kw.beta_w = static_cast<const float*>(L.wbeta.d);
+        kw.beta_x = st->normed;
+        kw.beta_k = g.hidden;
+      }
+
+      gemv_pre(L.wq.type, L.wq.d, st->normed, k_attn_slot, st->q, g.hidden,
+               static_cast<int>(I));
+      gemv_pre(L.wk.type, L.wk.d, st->normed, k_attn_slot, st->k, g.hidden,
+               static_cast<int>(I));
+      gemv_pre(L.wv.type, L.wv.d, st->normed, k_attn_slot, st->v, g.hidden,
+               static_cast<int>(I));
+      gemv_pre(L.wf.type, L.wf.d, st->normed, k_attn_slot, st->f, g.hidden,
+               static_cast<int>(I));
+      gemv_pre(L.wg.type, L.wg.d, st->normed, k_attn_slot, st->g2, g.hidden,
+               static_cast<int>(I));
+      if (!beta_dot) {
+        gemv_pre(L.wbeta.type, L.wbeta.d, st->normed, k_attn_slot, st->beta,
+                 g.hidden, static_cast<int>(G));
+      }
+
       // When the t32 decode fusion is on, K2's epilogue already wrote the
       // wo Q8 slot. Skip k_q8_1_quant and matvec that slot. Other variants keep
       // ling3_gemv, which quantises st->tmp itself.
@@ -1888,9 +2006,13 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
           *error_msg = "ling3 ROCm: kda wo q8 slot";
         return false;
       }
-      if (st->kda_scratch != nullptr &&
-          st->kda_scratch_bytes >=
-              ::ling3::kda_forward_scratch_bytes(ks, 1, 1)) {
+      if (kda_fusable) {
+        ::ling3::kda_forward_scratch_d2(
+            ks, ksc, kw, ki, ks_state,
+            ::ling3::make_view(st->tmp, static_cast<int>(I), 1),
+            st->kda_scratch, st->kda_scratch_bytes, stream, wo_qs, wo_ds,
+            beta_dot, (fuse & kFuseK12) != 0);
+      } else if (kda_scratch_ok) {
         ::ling3::kda_forward_scratch(
             ks, ksc, kw, ki, ks_state,
             ::ling3::make_view(st->tmp, static_cast<int>(I), 1),
@@ -1917,9 +2039,16 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
 
     // Residual add + the norm that consumes it are one kernel.
     // ffn_in is still written -- the second residual add reads it and the trace
-    // hook prints it as ffn_inp.
-    ::ling3::ops_add_rms_norm(st->x, st->attn_out, L.ffn_norm, st->t,
-                              st->ffn_in, g.hidden, 1, g.eps, stream);
+    // hook prints it as ffn_inp. (kFuseQuant: the kernel also writes the
+    // FFN_X slot, so ffn_q8 says the FFN need not quantise st->t.)
+    const int ffn_norm_rc =
+        add_rms_norm_fused(st->x, st->attn_out, L.ffn_norm, st->t, st->ffn_in,
+                           g.eps, LING3_Q8_SLOT_FFN_X);
+    if (ffn_norm_rc == 0) {
+      ::ling3::ops_add_rms_norm(st->x, st->attn_out, L.ffn_norm, st->t,
+                                st->ffn_in, g.hidden, 1, g.eps, stream);
+    }
+    const bool ffn_q8 = ffn_norm_rc == 2;
     GpuTrace(st, static_cast<std::uint32_t>(li), "ffn_inp", st->ffn_in, H);
     GpuTrace(st, static_cast<std::uint32_t>(li), "ffn_norm", st->t, H);
 
@@ -1929,8 +2058,9 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
     if (L.dense) {
       // This is an n_used == 1, w == 1.0 expert whose output
       // IS st->y. xq_ready = 0: there is no grouped call in front of it, so its
-      // FFN_X quant is NOT a duplicate and has to run.
-      if (!ffn_w1(L, g.ffn_len, L.clamp_shexp, st->y, 0)) {
+      // FFN_X quant is NOT a duplicate and has to run -- unless the norm wrote
+      // the slot (ffn_q8, kFuseQuant).
+      if (!ffn_w1(L, g.ffn_len, L.clamp_shexp, st->y, ffn_q8 ? 1 : 0)) {
         if (error_msg)
           *error_msg = "ling3 ROCm: dense FFN (w1)";
         return false;
@@ -1942,9 +2072,27 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
       // token, each draining the pipeline -- are gone from this branch. The
       // streaming branch still needs host ids, because it stages one expert at
       // a time, so it keeps the readback.
-      ling3_route(st->t, static_cast<const float*>(L.router.d), L.probs_bias,
-                  g.hidden, g.n_expert, g.n_used, g.n_groups, g.n_group_used,
-                  g.w_scale, g.norm_w, g_dev.d_ids, g_dev.d_weights);
+      // kFuseRoute: the logits kernel with the top-8 in its tail, one launch;
+      // it refuses (LING3_ERR_ARG) when its shape is not served, and the
+      // two-launch router runs.
+      bool routed = false;
+      if ((fuse & kFuseRoute) != 0) {
+        const int rrc = ling3_route_tail(
+            st->t, static_cast<const float*>(L.router.d), L.probs_bias,
+            g.hidden, g.n_expert, g.n_used, g.n_groups, g.n_group_used,
+            g.w_scale, g.norm_w, g_dev.d_ids, g_dev.d_weights, stream);
+        if (rrc == LING3_ERR_HIP) {
+          if (error_msg)
+            *error_msg = "ling3 ROCm: router (fused tail)";
+          return false;
+        }
+        routed = (rrc == LING3_OK);
+      }
+      if (!routed) {
+        ling3_route(st->t, static_cast<const float*>(L.router.d), L.probs_bias,
+                    g.hidden, g.n_expert, g.n_used, g.n_groups, g.n_group_used,
+                    g.w_scale, g.norm_w, g_dev.d_ids, g_dev.d_weights);
+      }
       // The router's top-k expert ids and the weights it produced, so
       // the fork's ffn_moe_topk / ffn_moe_weights_scaled can be compared per
       // layer.
@@ -1958,10 +2106,13 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
         // launches, 0 syncs, and no status readback -- ling3_moe_dev_check()
         // below does that once for the whole token.
         const Device::ResidentExperts& re = g_dev.experts[expert_slot];
-        if (ling3_expert_ffn_dev2(re.type, re.down_type, re.gate, re.up,
-                                  re.down, st->t, g_dev.d_ids, g_dev.d_weights,
-                                  g.n_used, g.n_expert, g.hidden, g.expert_ff,
-                                  L.clamp_exp, st->y, stream) != LING3_OK) {
+        // ffn_q8: the norm already quantised st->t into FFN_X (kFuseQuant);
+        // the grouped call then skips its own quantise of the same row.
+        if (ling3_expert_ffn_dev2_x(re.type, re.down_type, re.gate, re.up,
+                                    re.down, st->t, g_dev.d_ids,
+                                    g_dev.d_weights, g.n_used, g.n_expert,
+                                    g.hidden, g.expert_ff, L.clamp_exp, st->y,
+                                    ffn_q8 ? 1 : 0, stream) != LING3_OK) {
           if (error_msg)
             *error_msg = "ling3 ROCm: grouped expert FFN";
           return false;
@@ -2020,7 +2171,7 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
       // FFN), then add.
       //
       // Verified against the code, not taken on trust:
-      //   -- ling3_expert_ffn_dev above quantised THIS SAME st->t, of this
+      //   F2 -- ling3_expert_ffn_dev above quantised THIS SAME st->t, of this
       //   same
       //        length, into THIS SAME LING3_Q8_SLOT_FFN_X
       //        (ling3_gemv_q8.hip:812), and everything it ran after that only
@@ -2028,17 +2179,39 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
       //        (LS1_SLOT_MOE_H). So the quant ling3_dense_ffn used to do here
       //        rewrote identical bytes over themselves -> xq_ready = 1, one
       //        launch gone per MoE layer.
-      //   -- the memset + axpy of the n_used == 1 path are dropped; the down
+      //   F3 -- the memset + axpy of the n_used == 1 path are dropped; the down
       //        projection writes st->f itself as f[i] = 0.0f + acc, bitwise
       //        what memset(f,0) + k_axpy(1.0f, p, f) produced. k_add below is
       //        untouched (regrouping (a+b)+c would NOT be bit-identical --
       //        §5).
-      if (!ffn_w1(L, g.expert_ff, L.clamp_shexp, st->f, 1)) {
-        if (error_msg)
-          *error_msg = "ling3 ROCm: shared expert FFN (w1)";
-        return false;
+      // kFuseShared (decode fusion): the shared expert in three launches
+      // against the FFN_X slot -- gate, up with k_swiglu's epilogue, down with
+      // k_q8_1_quant's recipe in its prologue and k_axpy / k_add's sum in its
+      // epilogue, writing st->y = routed + shared directly. The memset,
+      // the Q8_0 re-quant, k_swiglu, k_axpy and k_add go; the values are the
+      // same (see ling3_shared_ffn_d2). Refused for a type it does not carry
+      // (nothing launched), and the earlier path runs.
+      bool shared_done = false;
+      if ((fuse & kFuseShared) != 0) {
+        const int src =
+            ling3_shared_ffn_d2(L.ffn_gate.type, L.ffn_down.type, L.ffn_gate.d,
+                                L.ffn_up.d, L.ffn_down.d, g.hidden, g.expert_ff,
+                                L.clamp_shexp, st->y, st->y, stream);
+        if (src == LING3_ERR_HIP) {
+          if (error_msg)
+            *error_msg = "ling3 ROCm: shared expert FFN (fused)";
+          return false;
+        }
+        shared_done = (src == LING3_OK);
       }
-      ling3_vec_add(st->y, st->f, st->y, g.hidden, stream);
+      if (!shared_done) {
+        if (!ffn_w1(L, g.expert_ff, L.clamp_shexp, st->f, 1)) {
+          if (error_msg)
+            *error_msg = "ling3 ROCm: shared expert FFN (w1)";
+          return false;
+        }
+        ling3_vec_add(st->y, st->f, st->y, g.hidden, stream);
+      }
     }
 
     // Residual#2 fused with the norm that consumes it. The
@@ -2049,14 +2222,29 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
     // the same argument, applied one step further along. The last layer
     // fuses with the FINAL norm instead. ops_final_norm hardcodes LING3_RMS_EPS
     // (it does not take g.eps), so the fused tail must too.
+    // The decode fusions: the eight-block norm (kFuseNorm) with the row's
+    // Q8_1 form into the slot the next consumer reads -- the ATTN slot for the
+    // next layer's projections, GENERIC for the LM head (kFuseQuant).
     if (li + 1 < n_layers) {
-      ::ling3::ops_add_rms_norm(st->ffn_in, st->y,
-                                g_dev.layers[li + 1].attn_norm, st->normed,
-                                st->x, g.hidden, 1, g.eps, stream);
+      const int rc =
+          add_rms_norm_fused(st->ffn_in, st->y, g_dev.layers[li + 1].attn_norm,
+                             st->normed, st->x, g.eps, k_attn_slot);
+      if (rc == 0) {
+        ::ling3::ops_add_rms_norm(st->ffn_in, st->y,
+                                  g_dev.layers[li + 1].attn_norm, st->normed,
+                                  st->x, g.hidden, 1, g.eps, stream);
+      }
+      attn_q8 = (rc == 2);
     } else {
-      ::ling3::ops_add_rms_norm(st->ffn_in, st->y, g_dev.output_norm, st->t,
-                                st->x, g.hidden, 1, ::ling3::LING3_RMS_EPS,
-                                stream);
+      const int rc =
+          add_rms_norm_fused(st->ffn_in, st->y, g_dev.output_norm, st->t, st->x,
+                             ::ling3::LING3_RMS_EPS, LING3_Q8_SLOT_GENERIC);
+      if (rc == 0) {
+        ::ling3::ops_add_rms_norm(st->ffn_in, st->y, g_dev.output_norm, st->t,
+                                  st->x, g.hidden, 1, ::ling3::LING3_RMS_EPS,
+                                  stream);
+      }
+      head_q8 = (rc == 2);
     }
     GpuTrace(st, static_cast<std::uint32_t>(li), "ffn_out", st->y, H);
     GpuTrace(st, static_cast<std::uint32_t>(li), "l_out", st->x, H);
@@ -2096,8 +2284,24 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
   // The final norm is fused into the last layer's residual#2
   // (see the end of the layer loop); it wrote st->t there.
   GpuTrace(st, static_cast<std::uint32_t>(-1), "result_norm_input", st->x, H);
-  ling3_gemv(g_dev.output_type, g_dev.output, st->t, st->logits, g.hidden,
-             g.vocab);
+  // head_q8: the final norm wrote the GENERIC slot (kFuseQuant); the LM head
+  // reads it with the kernel ling3_gemv_q6k / ling3_gemv_fp4 run after their
+  // own quantise.
+  if (head_q8) {
+    const int hrc =
+        ling3_gemv_slot(g_dev.output_type, g_dev.output, LING3_Q8_SLOT_GENERIC,
+                        st->logits, g.hidden, g.vocab, stream);
+    if (hrc == LING3_ERR_HIP) {
+      if (error_msg)
+        *error_msg = "ling3 ROCm: LM head (slot)";
+      return false;
+    }
+    head_q8 = (hrc == LING3_OK);
+  }
+  if (!head_q8) {
+    ling3_gemv(g_dev.output_type, g_dev.output, st->t, st->logits, g.hidden,
+               g.vocab);
+  }
   // The device argmax pair and its blocking 4-byte D2H are gone.
   // The result was `(void)next`-discarded -- sampling is the host
   // Session::Argmax over the logits this step copies out (engine.cpp), never

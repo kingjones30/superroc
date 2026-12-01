@@ -738,7 +738,12 @@ bool Session::EvaluateBatch(std::span<const std::int32_t> tokens,
   // LING3_MTP_PRIME_BATCH=1 primes the WHOLE chunk with
   // one batched head forward instead of PrimeNext per row. It ignores the
   // LING3_MTP_PRIME budget on purpose -- the point is that priming the entire
-  // prompt is now cheap enough to always do. Default off until the gates land.
+  // prompt is now cheap enough to always do. Default on: the row-by-row path
+  // below runs one head block per prompt row, each a serial attention over the
+  // whole prefix, and with the default budget (512) equal to the default chunk
+  // (512) every served chunk primed, so a served 14K-token prompt pass ran at
+  // 152.5 tok/s against 500.8 with the batched prime.
+  // LING3_MTP_PRIME_BATCH=0 selects the row-by-row path.
   const int prime_budget = PrimeBudget();
   const bool prime_batch = spec_ != nullptr && mtp::PrimeBatchEnabled() &&
                            model_->options_.backend == BackendKind::kRocm;

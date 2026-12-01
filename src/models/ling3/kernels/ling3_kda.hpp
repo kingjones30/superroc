@@ -109,6 +109,13 @@ struct KdaWeights {
   const float* a_exp = nullptr;
   const float* dt_bias = nullptr;
   const float* o_norm = nullptr;
+  // The ssm_beta projection as an F32 matrix [n_head][beta_k] and its input,
+  // for kda_forward_scratch_d2 with beta_dot: the kernel then computes beta's
+  // row itself (k_gemv_wide's arithmetic) and `in.beta` is not read. Unused by
+  // every other entry point.
+  const float* beta_w = nullptr;
+  const float* beta_x = nullptr;
+  int beta_k = 0;
 };
 
 struct KdaScalars {
@@ -283,6 +290,34 @@ void kda_forward_scratch(const KdaShape& sh, const KdaScalars& sc,
                          const KdaState& st, const View& out, void* scratch,
                          size_t scratch_bytes, hipStream_t stream,
                          int8_t* wo_qs = nullptr, float* wo_ds = nullptr);
+
+// True when a decode call (n_tokens == n_seqs == 1) would take both fused
+// kernels: the t32 decode variant, K1's and K2's shape checks. The decode
+// fusion of the step asks this before it decides what to launch around the
+// block (the beta projection), then calls kda_forward_scratch_d2.
+bool kda_decode_fused_available(const KdaShape& sh, const KdaInputs& in,
+                                const KdaState& st, const KdaWeights& w);
+
+// kda_forward_scratch for the decode step with two optional fusions, each
+// bit-identical to the kernels it replaces:
+//   beta_dot  K1 (or the fused kernel below) computes beta's row itself from
+//             w.beta_w [n_head][beta_k] x w.beta_x with k_gemv_wide's per-lane
+//             series and tree, and applies the same sigmoid; the caller then
+//             does not launch that GEMV and in.beta is not read.
+//   fuse_k12  K1 + K2 as one kernel: each head's block runs its own 128
+//             channels of the conv, the SiLU, the head's L2 norm, the gate and
+//             (with beta_dot) the head's beta row, then the scan. Same
+//             statements, the same order, the intermediate values through
+//             shared memory where K2 read them from global.
+// Both need kda_decode_fused_available(); a request that cannot be served
+// falls back to the unfused path (beta_dot only when K1 or the fused kernel
+// runs). LING3_KDA_CAPTURE is not served on the fused path.
+void kda_forward_scratch_d2(const KdaShape& sh, const KdaScalars& sc,
+                            const KdaWeights& w, const KdaInputs& in,
+                            const KdaState& st, const View& out, void* scratch,
+                            size_t scratch_bytes, hipStream_t stream,
+                            int8_t* wo_qs, float* wo_ds, bool beta_dot,
+                            bool fuse_k12);
 
 const char* kda_version();  // "ling3-kda/1.0"
 

@@ -96,6 +96,22 @@ inline void ops_add_rms_norm(const float* a, const float* b, const float* w,
   ops_add_rms_norm(a, b, w, y, rsum, n, rows, eps, n, n, n, stream);
 }
 
+// ---------------------------------------------------------------------------
+// 2c. The one-row norms on more than one block (decode), with an optional
+// Q8_1 epilogue into a caller-owned slot (qs[k] int8, ds[k/32] float).
+//     ops_add_rms_norm_mb : as ops_add_rms_norm for rows == 1
+//     ops_rms_norm_mb     : as ops_rms_norm for rows == 1
+//     qs == nullptr : no epilogue, the float row only.
+//     Return false WITHOUT launching when the shape is not served (rows != 1,
+//     n != 2560, w == nullptr, no scratch): the caller then runs the one-block
+//     kernel. Bit-identical to the one-block kernels; see ling3_ops.hip.
+// ---------------------------------------------------------------------------
+bool ops_add_rms_norm_mb(const float* a, const float* b, const float* w,
+                         float* y, float* rsum, int n, float eps, int8_t* qs,
+                         float* ds, hipStream_t stream);
+bool ops_rms_norm_mb(const float* x, const float* w, float* y, int n, float eps,
+                     int8_t* qs, float* ds, hipStream_t stream);
+
 void ops_argmax(const float* logits, int n, int rows, int32_t* out_index,
                 int64_t logits_tok, hipStream_t stream);
 

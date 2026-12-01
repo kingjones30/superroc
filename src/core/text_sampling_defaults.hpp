@@ -15,6 +15,8 @@ enum class TextModelPreset {
   kDeepSeekV4Flash,
   /// Ling-3.0-flash (bailingmoe3).
   kLing3,
+  /// Raon-1 mini (raon1).
+  kRaon1,
 };
 
 // Presence is independent of value: an explicit zero must override a preset.
@@ -73,6 +75,12 @@ inline SamplingConfig ResolveTextSampling(TextModelPreset model,
   // use the same. A request's own sampling fields still win.
   if (model == TextModelPreset::kLing3) {
     result.temperature = 0.6F;
+    result.top_k = 20;
+  }
+  // Raon-1 mini's published generation settings:
+  // temperature 1.0, top-p 0.95, top-k 20, min-p 0. The temperature and
+  // top-p are the generic base above; only top-k has to be set.
+  if (model == TextModelPreset::kRaon1) {
     result.top_k = 20;
   }
   if (supplied.temperature)

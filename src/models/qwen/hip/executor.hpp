@@ -752,6 +752,17 @@ public:
   [[nodiscard]] static std::vector<tokenization::TokenId> ForwardTokenBatch(
       std::span<const QwenGpuBatchItem> items);
 
+  /// Advances two to eight independent Inkling 2 sessions in one cross-session
+  /// rows pass (SUPERROC_INK_BATCH_SESSIONS=1): each item's next token runs
+  /// against that session's own KV / conv state at its own position, all rows
+  /// through the same per-visit arithmetic as ExecuteInkling2DecodeRows. The
+  /// coordinator (items.front()) owns the pass; the others' streams must be
+  /// idle. Each session's softcapped logits and argmax land in its own
+  /// GetInkling2Scratch() so a batched step leaves every session exactly as a
+  /// serial step would. Returns each session's greedy argmax.
+  [[nodiscard]] static std::vector<tokenization::TokenId>
+  ForwardInkling2DecodeRowsBatch(std::span<const QwenGpuBatchItem> items);
+
   /// Runs batched prompt prefill on GPU, returning the first predicted token
   /// ID.
   [[nodiscard]] tokenization::TokenId ForwardPromptBatch(

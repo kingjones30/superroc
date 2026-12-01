@@ -202,8 +202,10 @@ void Raon1GpuSpeculativeTarget::RestoreState() {
 }
 
 void Raon1GpuSpeculativeTarget::SetPromptHiddenCapture(
-    bool enabled, std::span<const std::uint32_t> target_layer_ids) {
+    bool enabled, std::span<const std::uint32_t> target_layer_ids,
+    std::uint32_t first_row) {
   hidden_capture_ = enabled;
+  capture_first_row_ = enabled ? first_row : 0;
   capture_layers_.assign(target_layer_ids.begin(), target_layer_ids.end());
   if (model_ && state_ != nullptr) {
     model_->SetHiddenCapture(state_, capture_layers_, enabled);
@@ -216,7 +218,10 @@ std::span<const float> Raon1GpuSpeculativeTarget::GetPromptHiddenStates()
     return {};
   }
   std::uint32_t width = 0;
-  return model_->GetHiddenCapture(state_, &width);
+  const std::span<const float> rows = model_->GetHiddenCapture(state_, &width);
+  // The caller asked only for the rows from capture_first_row_ on.
+  const std::size_t skip = static_cast<std::size_t>(capture_first_row_) * width;
+  return skip >= rows.size() ? std::span<const float>{} : rows.subspan(skip);
 }
 
 std::span<const float> Raon1GpuSpeculativeTarget::CopyLastHidden() {

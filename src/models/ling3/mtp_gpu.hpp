@@ -91,7 +91,8 @@ void DestroyState(State* state) noexcept;
 /// process() does the same) and nothing downstream of mla_cache_append touches
 /// the cache. That is also why the head's Q8_0 weights never reach the
 /// ROCmFP4-only small-m kernels -- see the note above PrimeBatch.
-/// LING3_MTP_PRIME_BATCH=1 turns it on; default off.
+/// Default on (the row-by-row fallback costs one full head block per prompt
+/// row); LING3_MTP_PRIME_BATCH=0 selects the row-by-row path.
 [[nodiscard]] bool PrimeBatchEnabled();
 [[nodiscard]] bool PrimeBatch(State* state, const std::int32_t* tokens,
                               const float* h_prev, int n, std::uint32_t pos0,

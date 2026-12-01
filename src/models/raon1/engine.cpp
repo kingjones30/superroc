@@ -118,6 +118,58 @@ bool MlaAbsorbEnabled() {
   return on;
 }
 
+/// SUPERROC_RAON1_MLA_WIDE=1 routes the MLA split-K partial through ling3's
+/// all-heads-in-one-workgroup kernel (one workgroup per slice holding every
+/// head, 33..64 heads): in the m-row verify chunk and, with the absorb path,
+/// in the decode step (SUPERROC_RAON1_MLA_WIDE_TARGET=N then picks the
+/// slice). Unset (the default) keeps the head-shared kernel everywhere.
+/// The m >= 2 partial is byte-identical to the grouped kernel's. The single
+/// row's is not: the all-heads kernel sums 8 lanes x 72 dots per position
+/// with an online softmax per position, the head-shared kernel 4 lanes x 144
+/// dots over an 8-position LDS tile, so the values differ by ~1e-6 relative,
+/// deterministically. The gates that cover the single-row path are the 6
+/// greedy texts and the perplexity (raon1_mla_wide_test bits reports both).
+bool MlaWideEnabled() {
+  static const bool on = [] {
+    const char* env = std::getenv("SUPERROC_RAON1_MLA_WIDE");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+  }();
+  return on;
+}
+
+/// SUPERROC_RAON1_MLA_WIDE_TARGET=N (with WIDE): pick the split-K slice so
+/// the wide partial launch has about N workgroups; 0 keeps the decode
+/// path's 120-workgroup target untouched.
+int MlaWideTarget() {
+  static const int target = [] {
+    const char* env = std::getenv("SUPERROC_RAON1_MLA_WIDE_TARGET");
+    if (env == nullptr) {
+      return 0;
+    }
+    const int n = std::atoi(env);
+    return n < 0 ? 0 : n;
+  }();
+  return target;
+}
+
+/// SUPERROC_RAON1_MLA_ABSORB_OUT_UNROLL=N: the kv loads mla_absorb_out issues
+/// ahead of its accumulate chain -- 1, 4, 8 or 16, default 8 (1 is the
+/// one-load-per-step statement, 4 the same order split into four preloaded
+/// steps). Every unroll accumulates in ascending kv order with the same
+/// expressions, so the output is bit-identical across them (the unit test
+/// gates that).
+int MlaAbsorbOutUnroll() {
+  static const int unroll = [] {
+    const char* env = std::getenv("SUPERROC_RAON1_MLA_ABSORB_OUT_UNROLL");
+    const int n = env != nullptr ? std::atoi(env) : 8;
+    if (n == 1 || n == 4 || n == 16) {
+      return n;
+    }
+    return 8;
+  }();
+  return unroll;
+}
+
 /// The largest row count the verification small-m path takes
 /// (SUPERROC_RAON1_VERIFY_SMALLM=1): the speculative verify and commit
 /// passes are at most 1 + the drafter's cap rows. Above it the batched pass
@@ -1867,8 +1919,17 @@ bool Model::Step(std::int32_t token, void* state, std::span<float> logits,
       in.n_seqs = 1;
       const ::ling3::View attn_out_view =
           ::ling3::make_view(st.attn_out, static_cast<int>(c.MlaOutDim()), 1);
-      const int sk_slice =
-          ::ling3::mla_splitk_slice_auto(n_pos, kMlaSplitkTargetWg);
+      // With the absorb path and SUPERROC_RAON1_MLA_WIDE=1 the decode partial
+      // runs ling3's all-heads kernel (one workgroup per slice, all 40 heads;
+      // values within ~1e-6 relative of the head-shared kernel's, not
+      // byte-identical), and WIDE_TARGET (when non-zero) picks the slice
+      // instead of the 120-workgroup default.
+      const bool wide_req = MlaAbsorbEnabled() && MlaWideEnabled();
+      const int wide_target = wide_req ? MlaWideTarget() : 0;
+      int sk_slice = ::ling3::mla_splitk_slice_auto(n_pos, kMlaSplitkTargetWg);
+      if (wide_req && wide_target > 0) {
+        sk_slice = ::ling3::mla_splitk_slice_auto(n_pos, wide_target);
+      }
       const bool sk_fits =
           (n_pos + sk_slice - 1) / sk_slice <= ::ling3::kMlaSplitkMaxSlices;
       // The absorb arm: its own transposed weight copies, a batched q
@@ -1895,13 +1956,14 @@ bool Model::Step(std::int32_t token, void* state, std::span<float> logits,
           mw.wv_b = nullptr;
           mw.wv_bT = nullptr;
         }
-        ::ling3::mla_attn_splitk(msh, msc, mw, cache, n_pos, in, attn_out_view,
-                                 st.mla_sk_q, st.mla_sk_m, st.mla_sk_l,
-                                 st.mla_sk_acc, sk_slice, 2, s,
-                                 /*wo_qs=*/nullptr, /*wo_ds=*/nullptr,
-                                 /*q_abs_pre=*/absorb ? st.mla_sk_q : nullptr,
-                                 /*lat_out=*/absorb ? st.mla_abs_lat : nullptr,
-                                 /*inv_out=*/absorb ? st.mla_abs_inv : nullptr);
+        ::ling3::mla_attn_splitk(
+            msh, msc, mw, cache, n_pos, in, attn_out_view, st.mla_sk_q,
+            st.mla_sk_m, st.mla_sk_l, st.mla_sk_acc, sk_slice, 2, s,
+            /*wo_qs=*/nullptr, /*wo_ds=*/nullptr,
+            /*q_abs_pre=*/absorb ? st.mla_sk_q : nullptr,
+            /*lat_out=*/absorb ? st.mla_abs_lat : nullptr,
+            /*inv_out=*/absorb ? st.mla_abs_inv : nullptr,
+            /*wide_heads=*/absorb && wide_req && sk_fits ? 1 : 0);
         if (absorb) {
           rk::mla_absorb_out(dm.wv_b_abs.p, dm.wv_b_abs.type == GgmlType::kBF16,
                              st.mla_abs_lat, st.mla_abs_inv, st.dummy_gate,
@@ -1909,7 +1971,8 @@ bool Model::Step(std::int32_t token, void* state, std::span<float> logits,
                              static_cast<int>(c.value_length_mla),
                              static_cast<int>(kvl), 1,
                              static_cast<std::int64_t>(c.MlaOutDim()),
-                             static_cast<std::int64_t>(c.MlaOutDim()), s);
+                             static_cast<std::int64_t>(c.MlaOutDim()), s,
+                             MlaAbsorbOutUnroll());
         }
       } else {
         ::ling3::mla_attn(msh, msc, mw, cache, n_pos, in, attn_out_view,
@@ -2488,18 +2551,8 @@ bool Model::Impl::PrefillChunk(const std::int32_t* tokens, std::uint32_t n,
   // SUPERROC_RAON1_MLA_WIDE_TARGET=N picks the split-K slice so the partial
   // launch has about N workgroups (k_slices * m); 0 keeps the decode path's
   // fixed 1024-position slice. Both unset: the previous behavior exactly.
-  const char* mla_wide_env = std::getenv("SUPERROC_RAON1_MLA_WIDE");
-  const bool mla_wide = mla_wide_env != nullptr && mla_wide_env[0] == '1';
-  int mla_wide_target = 0;
-  if (mla_wide) {
-    const char* target_env = std::getenv("SUPERROC_RAON1_MLA_WIDE_TARGET");
-    if (target_env != nullptr) {
-      mla_wide_target = std::atoi(target_env);
-      if (mla_wide_target < 0) {
-        mla_wide_target = 0;
-      }
-    }
-  }
+  const bool mla_wide = MlaWideEnabled();
+  const int mla_wide_target = mla_wide ? MlaWideTarget() : 0;
 
   // A projection y [batch][M] = x [batch][K] . t[M][K]^T: the small-m path's
   // per-row decode GEMV where it applies, the batched GEMM otherwise.
@@ -2730,7 +2783,8 @@ bool Model::Impl::PrefillChunk(const std::int32_t* tokens, std::uint32_t n,
                 b.attn_out + static_cast<std::size_t>(tb) * c.MlaOutDim(),
                 static_cast<int>(heads), static_cast<int>(c.value_length_mla),
                 static_cast<int>(kvl), mc, static_cast<std::int64_t>(heads),
-                static_cast<std::int64_t>(c.MlaOutDim()), s);
+                static_cast<std::int64_t>(c.MlaOutDim()), s,
+                MlaAbsorbOutUnroll());
           }
         }
       } else {

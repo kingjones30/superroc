@@ -37,6 +37,7 @@
 #include "src/models/flint/flint_chat.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
 #include "src/models/inkling2/inkling2_chat.hpp"
+#include "src/models/inkling2/inkling2_state.hpp"
 #include "src/models/inkling2/vision/encoder.hpp"
 #include "src/models/inkling2/vision/prompt.hpp"
 #include "src/models/lfm2/lfm2_chat.hpp"
@@ -78,8 +79,13 @@
 #include "src/models/qwen/hip/mtp/snapshot_guard.hpp"  // draft/target position check.
 #include "src/models/qwen/moe/dispatch.hpp"            // KAT:
 #include "src/models/qwen/state.hpp"                   // KAT:
+// Raon-1 mini: the engine exists only in the ROCm build, so the runner and its
+// loader are HIP-guarded like the other GPU-only families.
+#include "src/cli/serve/raon1_text_runner.hpp"
+#include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/raon1/engine.hpp"
 #endif
 
 namespace superroc::server {
@@ -788,6 +794,8 @@ public:
     // Cleared first: the hook leaves the first token pending during the pass.
     resume_tokens_.clear();
     const TargetLogitsHook armed{*this, decode_ready ? logits_hook : nullptr};
+    const InklingRowsGuard image_rows{*executor_,
+                                      ArmInklingPromptRows(prompt.size(), 0)};
     frontier_ = verifier_->Prime(prompt, decode_ready, total_prompt_tokens);
     frontier_logits_.clear();
     if (decode_ready) {
@@ -860,6 +868,8 @@ public:
     };
     if (verifier_ != nullptr) {
       const TargetLogitsHook armed{*this, logits_hook};
+      const InklingRowsGuard image_rows{
+          *executor_, ArmInklingPromptRows(tokens.size(), position)};
       frontier_ =
           verifier_->PromptThrough(tokens, position, boundary,
                                    total_prompt_tokens, save_target, verifier);
@@ -949,6 +959,9 @@ public:
       throw std::logic_error(
           "Qwen speculative sequence does not match retained position");
     }
+    const InklingRowsGuard image_rows{
+        *executor_, ArmInklingPromptRows(
+                        suffix.size(), static_cast<std::uint32_t>(position_))};
     frontier_ =
         verifier_->ExtendPrompt(suffix, static_cast<std::uint32_t>(position_),
                                 decode_ready, total_prompt_tokens);
@@ -1183,10 +1196,22 @@ public:
   tokenization::TokenId ForwardInklingPrompt(
       std::span<const TextRunnerToken> tokens, std::uint32_t start_pos,
       bool compute_logits) {
-    if (tokens.empty() || inkling_image_slots_.empty()) {
-      return executor_->ForwardPromptBatch(tokens, start_pos, compute_logits);
+    const InklingRowsGuard image_rows{
+        *executor_, ArmInklingPromptRows(tokens.size(), start_pos)};
+    return executor_->ForwardPromptBatch(tokens, start_pos, compute_logits);
+  }
+
+  /// Hands the request's image rows that fall inside
+  /// `[start_pos, start_pos + count)` to the executor for its next prompt
+  /// pass. Returns false, and sets nothing, when no image row is in the span.
+  /// Every path that runs a prompt pass over image positions calls this
+  /// first, the speculative verifier's passes included: a pass that runs
+  /// without it reads the placeholder tokens instead of the image.
+  bool ArmInklingPromptRows(std::size_t count, std::uint32_t start_pos) {
+    if (count == 0 || inkling_image_slots_.empty()) {
+      return false;
     }
-    const auto span_end = start_pos + static_cast<std::uint32_t>(tokens.size());
+    const auto span_end = start_pos + static_cast<std::uint32_t>(count);
     std::vector<std::uint32_t> positions;
     const float* base = static_cast<const float*>(inkling_image_rows_);
     std::size_t row_offset = 0;
@@ -1212,12 +1237,24 @@ public:
       }
     }
     if (positions.empty()) {
-      return executor_->ForwardPromptBatch(tokens, start_pos, compute_logits);
+      return false;
     }
     executor_->SetInklingPromptRows(base + row_offset * inkling_image_hidden_,
                                     std::move(positions));
-    return executor_->ForwardPromptBatch(tokens, start_pos, compute_logits);
+    return true;
   }
+
+  /// Clears image rows a prompt pass did not consume (it threw before its
+  /// prefill), so they cannot reach a later pass over other positions.
+  struct InklingRowsGuard {
+    hip::QwenGpuExecutor& executor;
+    bool armed;
+    ~InklingRowsGuard() {
+      if (armed) {
+        executor.SetInklingPromptRows(nullptr, {});
+      }
+    }
+  };
 
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
@@ -1703,7 +1740,35 @@ public:
     // ModelConfig::HasBatchedDecodePath.
     // Report actual session widths, including C6. Speculation reserves up to
     // eight token rows per session in the coordinator's existing scratch.
-    if (model_->GetConfig().HasBatchedDecodePath()) {
+    // Inkling 2 has its own cross-session rows batch, advertised only when its
+    // switch (SUPERROC_INK_BATCH_SESSIONS=1) is on; the serial guard stays the
+    // default. See ExecuteInkling2DecodeRowsMulti.
+    const bool inkling2_batch =
+        model_->GetConfig().inkling2 &&
+        models::inkling2::Inkling2BatchSessionsEnabled();
+    // The inkling2 cross-session rows batch is a single-token decode
+    // step. With a speculative backend loaded the scheduler takes the
+    // multi-token verify step instead, and the only multi-session verifier is
+    // the Qwen DeltaNet stack (ForwardVerificationBatch), which has no
+    // inkling2 branch; advertising a batched width there fails every request
+    // at its first decode step. Keep that case serial: the per-session
+    // speculative path is exact, just not batched.
+    if (inkling2_batch && SpeculationEnabled()) {
+      static const bool guarded_logged = [] {
+        Logger::Info(
+            "serve",
+            "event=inkling2_batch_guard inkling2 BATCH_SESSIONS=1 with a "
+            "speculative backend loaded: not advertising a batched decode "
+            "width (no inkling2 multi-session speculative verifier); sessions "
+            "decode serially");
+        return true;
+      }();
+      (void)guarded_logged;
+    }
+    const bool inkling2_batch_advertise =
+        inkling2_batch && !SpeculationEnabled();
+    if (model_->GetConfig().HasBatchedDecodePath() ||
+        inkling2_batch_advertise) {
       for (std::size_t width = 2; width <= MaximumDecodeBatchWidth(); ++width) {
         plans.push_back({
             .kind = TextExecutionPlanKind::kBatched,
@@ -2504,7 +2569,12 @@ public:
       });
     }
 
-    const auto frontiers = hip::QwenGpuExecutor::ForwardTokenBatch(items);
+    // Inkling 2 routes through its own cross-session rows pass; every other
+    // family keeps the Qwen batched decoder.
+    const auto frontiers =
+        model_->GetConfig().inkling2
+            ? hip::QwenGpuExecutor::ForwardInkling2DecodeRowsBatch(items)
+            : hip::QwenGpuExecutor::ForwardTokenBatch(items);
     if (frontiers.size() != states.size()) {
       throw std::runtime_error(
           "Qwen batched decode returned an invalid frontier count");
@@ -5075,6 +5145,45 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                 prefill_policy, scheduler_policy, speculative_config,
                 std::move(resolved_disk_cache_config), ram_cache_config);
   }
+  // Raon-1 mini (raon1). Recognised before the registry gate so the artifact
+  // is bound by its own loader instead of falling through into the Qwen one,
+  // which would reinterpret the RDA/MLA file as a Qwen file. Bound and
+  // validated here, in every HIP build, so a bad artifact reports why.
+  if (superroc::core::IsModelFamily(
+          reader->GetMetadataString("general.architecture").value_or(""),
+          superroc::core::ModelFamilyId::kRaon1)) {
+    if (!vision_model_path.empty()) {
+      SetError(error, "raon1 does not support vision");
+      return false;
+    }
+    if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+      SetError(error, "raon1 has no speculative decoding yet");
+      return false;
+    }
+    auto tokenizer =
+        tokenization::QwenTokenizer::CreateFromGguf(*reader, &load_error);
+    if (tokenizer == nullptr) {
+      SetError(error, "Unsupported raon1 tokenizer: " + load_error);
+      return false;
+    }
+    auto model = models::raon1::Model::Load(
+        model_path,
+        models::raon1::ModelOptions{
+            .max_context = max_context,
+            .backend = models::raon1::BackendKind::kRocm,
+        },
+        &load_error);
+    if (model == nullptr) {
+      SetError(error, "Failed to create the raon1 model: " + load_error);
+      return false;
+    }
+    return load(std::move(model),
+                std::shared_ptr<const tokenization::QwenTokenizer>(
+                    std::move(tokenizer)),
+                error, max_context, session_count, prefill_policy,
+                scheduler_policy, speculative_config,
+                std::move(resolved_disk_cache_config), ram_cache_config);
+  }
   // The registry is the architecture gate. Unknown arches
   // fail closed instead of falling through into the Qwen loader; the
   // per-family refusals come from the table.
@@ -5796,6 +5905,72 @@ bool InferenceBackend::load(
     auto runner_pool = std::make_shared<TextRunnerPool>(
         std::move(runner), session_count, std::move(runner_disk_cache),
         ram_cache_config);
+    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
+        std::move(runner_pool), prefill_policy, scheduler_policy);
+    {
+      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+      impl_->state = std::move(new_state);
+    }
+    LogFp4SlotRefusals("load_end");
+    return true;
+  } catch (const std::exception& exception) {
+    SetError(error, exception.what());
+    return false;
+  }
+}
+
+bool InferenceBackend::load(
+    std::shared_ptr<models::raon1::Model> model,
+    std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
+    std::string* error, std::uint32_t max_context, std::size_t session_count,
+    TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
+    TextSpeculativeConfig speculative_config,
+    TextDiskCacheConfig disk_cache_config,
+    TextRunnerRamCacheOptions ram_cache_config) {
+  if (model == nullptr) {
+    SetError(error, "Raon-1 mini model must not be null");
+    return false;
+  }
+  if (tokenizer == nullptr) {
+    SetError(error, "Raon-1 mini tokenizer must not be null");
+    return false;
+  }
+  if (session_count == 0) {
+    SetError(error, "HTTP session count must be at least one");
+    return false;
+  }
+  if (max_context == 0) {
+    max_context = model->MaxContext();
+  }
+  if (max_context < 2 || max_context > model->MaxContext()) {
+    SetError(error, "HTTP context exceeds the loaded Raon-1 mini context");
+    return false;
+  }
+  // The raon1 engine has no speculative target wired into serve yet, so any
+  // drafting backend is refused rather than silently ignored.
+  if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+    SetError(error, "raon1 has no speculative decoding yet");
+    return false;
+  }
+  // Continuation snapshots are not implemented for this runner, so a disk
+  // cache would retain nothing. Refuse instead of pretending to cache.
+  if (DiskCacheEnabled(disk_cache_config)) {
+    SetError(error,
+             "raon1 continuation snapshots are not implemented; --cache-disk "
+             "is unsupported");
+    return false;
+  }
+  (void)ram_cache_config;
+  try {
+    auto new_state = std::make_shared<Impl::State>();
+    new_state->sampling_defaults.model = sampling::TextModelPreset::kRaon1;
+    new_state->sampling_defaults.supplied = {};
+    auto runner = std::make_shared<Raon1TextRunner>(
+        std::move(model), std::move(tokenizer), max_context);
+    new_state->model_id = runner->Descriptor().model_id;
+    new_state->max_context = max_context;
+    auto runner_pool =
+        std::make_shared<TextRunnerPool>(std::move(runner), session_count);
     new_state->scheduler = std::make_shared<TextGenerationScheduler>(
         std::move(runner_pool), prefill_policy, scheduler_policy);
     {

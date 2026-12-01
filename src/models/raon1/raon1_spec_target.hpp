@@ -66,8 +66,8 @@ public:
   void SaveState(std::uint32_t valid_context) override;
   void RestoreState() override;
   void SetPromptHiddenCapture(
-      bool enabled,
-      std::span<const std::uint32_t> target_layer_ids = {}) override;
+      bool enabled, std::span<const std::uint32_t> target_layer_ids = {},
+      std::uint32_t first_row = 0) override;
   [[nodiscard]] std::span<const float> GetPromptHiddenStates()
       const noexcept override;
   [[nodiscard]] std::span<const float> CopyLastHidden() override;
@@ -119,6 +119,8 @@ private:
   // Hidden capture: the engine's tap list and whether the request wants it.
   std::vector<std::uint32_t> capture_layers_;
   bool hidden_capture_{false};
+  /// First captured prompt row GetPromptHiddenStates hands back.
+  std::uint32_t capture_first_row_{0};
 
   std::vector<float> last_logits_;
   std::vector<float> last_hidden_;

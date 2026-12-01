@@ -842,7 +842,12 @@ __global__ __launch_bounds__(256) void mla_absorb_q_kernel(
   }
 }
 
-template <int M, bool kBf16>
+// kUnroll: the kv loop issues kUnroll weight loads (and the matching latent
+// loads) before the kUnroll accumulate steps, so each thread keeps kUnroll
+// independent loads in flight instead of one. The accumulation of every
+// output stays one ascending-kv chain of the same expression, so the result
+// is bit-identical for every kUnroll.
+template <int M, bool kBf16, int kUnroll>
 __global__ __launch_bounds__(256) void mla_absorb_out_kernel(
     const void* __restrict__ wT, const float* __restrict__ lat,
     const float* __restrict__ inv, const float* __restrict__ gate,
@@ -864,7 +869,29 @@ __global__ __launch_bounds__(256) void mla_absorb_out_kernel(
   const std::size_t latbase = static_cast<std::size_t>(h) * kv;
   const std::size_t row_lat =
       static_cast<std::size_t>(n_head) * static_cast<std::size_t>(kv);
-  for (int j = 0; j < kv; ++j) {
+  int j = 0;
+  for (; j + kUnroll <= kv; j += kUnroll) {
+    float w[kUnroll];
+    float lv[M][kUnroll];
+#pragma unroll
+    for (int u = 0; u < kUnroll; ++u) {
+      w[u] = AbsorbWeight<kBf16>(
+          wT, base + static_cast<std::size_t>(j + u) * head_v);
+#pragma unroll
+      for (int row = 0; row < M; ++row) {
+        lv[row][u] =
+            lat[static_cast<std::size_t>(row) * row_lat + latbase + j + u];
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < kUnroll; ++u) {
+#pragma unroll
+      for (int row = 0; row < M; ++row) {
+        acc[row] += w[u] * lv[row][u];
+      }
+    }
+  }
+  for (; j < kv; ++j) {
     const float w =
         AbsorbWeight<kBf16>(wT, base + static_cast<std::size_t>(j) * head_v);
 #pragma unroll
@@ -898,21 +925,47 @@ void LaunchMlaAbsorbQ(const void* wT, int w_bf16, const float* q, float* q_abs,
   SUPERROC_CHECK_LAUNCH("raon1 mla_absorb_q_kernel");
 }
 
+template <int M, int kUnroll>
+void LaunchMlaAbsorbOutUnroll(const void* wT, int w_bf16, const float* lat,
+                              const float* inv, const float* gate, float* out,
+                              int n_head, int head_v, int kv,
+                              std::int64_t g_tok, std::int64_t o_tok,
+                              hipStream_t stream) {
+  const int total = n_head * head_v;
+  const unsigned grid = static_cast<unsigned>((total + 127) / 128);
+  if (w_bf16 != 0) {
+    mla_absorb_out_kernel<M, true, kUnroll><<<grid, 128, 0, stream>>>(
+        wT, lat, inv, gate, out, n_head, head_v, kv, g_tok, o_tok);
+  } else {
+    mla_absorb_out_kernel<M, false, kUnroll><<<grid, 128, 0, stream>>>(
+        wT, lat, inv, gate, out, n_head, head_v, kv, g_tok, o_tok);
+  }
+  SUPERROC_CHECK_LAUNCH("raon1 mla_absorb_out_kernel");
+}
+
 template <int M>
 void LaunchMlaAbsorbOut(const void* wT, int w_bf16, const float* lat,
                         const float* inv, const float* gate, float* out,
                         int n_head, int head_v, int kv, std::int64_t g_tok,
-                        std::int64_t o_tok, hipStream_t stream) {
-  const int total = n_head * head_v;
-  const unsigned grid = static_cast<unsigned>((total + 127) / 128);
-  if (w_bf16 != 0) {
-    mla_absorb_out_kernel<M, true><<<grid, 128, 0, stream>>>(
-        wT, lat, inv, gate, out, n_head, head_v, kv, g_tok, o_tok);
-  } else {
-    mla_absorb_out_kernel<M, false><<<grid, 128, 0, stream>>>(
-        wT, lat, inv, gate, out, n_head, head_v, kv, g_tok, o_tok);
+                        std::int64_t o_tok, hipStream_t stream, int unroll) {
+  switch (unroll) {
+    case 1:
+      LaunchMlaAbsorbOutUnroll<M, 1>(wT, w_bf16, lat, inv, gate, out, n_head,
+                                     head_v, kv, g_tok, o_tok, stream);
+      break;
+    case 4:
+      LaunchMlaAbsorbOutUnroll<M, 4>(wT, w_bf16, lat, inv, gate, out, n_head,
+                                     head_v, kv, g_tok, o_tok, stream);
+      break;
+    case 16:
+      LaunchMlaAbsorbOutUnroll<M, 16>(wT, w_bf16, lat, inv, gate, out, n_head,
+                                      head_v, kv, g_tok, o_tok, stream);
+      break;
+    default:
+      LaunchMlaAbsorbOutUnroll<M, 8>(wT, w_bf16, lat, inv, gate, out, n_head,
+                                     head_v, kv, g_tok, o_tok, stream);
+      break;
   }
-  SUPERROC_CHECK_LAUNCH("raon1 mla_absorb_out_kernel");
 }
 
 void mla_absorb_q(const void* wT, int w_bf16, const float* q, float* q_abs,
@@ -945,7 +998,7 @@ void mla_absorb_q(const void* wT, int w_bf16, const float* q, float* q_abs,
 void mla_absorb_out(const void* wT, int w_bf16, const float* lat,
                     const float* inv, const float* gate, float* out,
                     int n_head, int head_v, int kv, int m, std::int64_t g_tok,
-                    std::int64_t o_tok, hipStream_t stream) {
+                    std::int64_t o_tok, hipStream_t stream, int unroll) {
   if (m < 1 || m > 4) {
     std::fprintf(stderr, "raon1: mla_absorb_out got m=%d (1..4)\n", m);
     std::abort();
@@ -953,19 +1006,19 @@ void mla_absorb_out(const void* wT, int w_bf16, const float* lat,
   switch (m) {
     case 1:
       LaunchMlaAbsorbOut<1>(wT, w_bf16, lat, inv, gate, out, n_head, head_v,
-                            kv, g_tok, o_tok, stream);
+                            kv, g_tok, o_tok, stream, unroll);
       break;
     case 2:
       LaunchMlaAbsorbOut<2>(wT, w_bf16, lat, inv, gate, out, n_head, head_v,
-                            kv, g_tok, o_tok, stream);
+                            kv, g_tok, o_tok, stream, unroll);
       break;
     case 3:
       LaunchMlaAbsorbOut<3>(wT, w_bf16, lat, inv, gate, out, n_head, head_v,
-                            kv, g_tok, o_tok, stream);
+                            kv, g_tok, o_tok, stream, unroll);
       break;
     default:
       LaunchMlaAbsorbOut<4>(wT, w_bf16, lat, inv, gate, out, n_head, head_v,
-                            kv, g_tok, o_tok, stream);
+                            kv, g_tok, o_tok, stream, unroll);
       break;
   }
 }

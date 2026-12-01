@@ -309,6 +309,20 @@ set(SUPERROC_SERVE_TEXT_SOURCES
 # ReferenceModel the Ling-3 CPU backend wraps. superroc_logging and superroc_core are
 # not listed: every consumer already links them directly.
 set(SUPERROC_SERVE_TEXT_LIBRARIES superroc_ling3 superroc_ling3_reference)
+# Raon-1 mini (raon1). Its engine, like the DFlash target seam it reuses, is
+# ROCm-only (src/models/raon1/CMakeLists.txt builds superroc_raon1_gpu only
+# under ENGINE_ENABLE_HIP) and inference_backend.cpp reaches it only inside
+# `#if defined(ENGINE_ENABLE_HIP)`. A CPU build therefore keeps the runner out
+# of both the source list and the link line; a HIP build adds it beside the
+# Ling3 runner, the same way.
+set(SUPERROC_RAON1_TEXT_RUNNER_SOURCE)
+if(ENGINE_ENABLE_HIP)
+  list(APPEND SUPERROC_SERVE_TEXT_SOURCES
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/raon1_text_runner.cpp)
+  list(APPEND SUPERROC_SERVE_TEXT_LIBRARIES superroc_raon1_gpu)
+  set(SUPERROC_RAON1_TEXT_RUNNER_SOURCE
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/raon1_text_runner.cpp)
+endif()
 
 add_executable(superroc
   src/cli/main.cpp
@@ -324,6 +338,7 @@ add_executable(superroc
   src/cli/serve/text_generation_scheduler.cpp
   src/cli/serve/inference_backend.cpp
   ${PROJECT_SOURCE_DIR}/src/cli/serve/ling3_text_runner.cpp
+  ${SUPERROC_RAON1_TEXT_RUNNER_SOURCE}
   src/eval/http_client.cpp
 )
 target_link_libraries(superroc PRIVATE superroc_cache superroc_diagnostics superroc_core superroc_llm_cli superroc_http superroc_recipe CURL::libcurl)

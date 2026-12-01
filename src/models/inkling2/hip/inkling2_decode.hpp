@@ -4,6 +4,7 @@
 #define SUPERROC_MODELS_INKLING2_HIP_INKLING2_DECODE_HPP_
 
 #include <cstdint>
+#include <span>
 
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -49,6 +50,28 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
                                std::uint32_t rows, std::uint32_t pos0,
                                float* logits_out, float* row_conv_out,
                                float* tap_host_out_or_null = nullptr);
+
+/// One session's next token for a cross-session batch: row r runs `token` at
+/// `pos` against `arena`'s own KV / conv state (not pos0 + r of one arena).
+struct Inkling2DecodeRow {
+  QwenGpuArena* arena = nullptr;
+  tokenization::TokenId token = 0;
+  std::uint32_t pos = 0;
+};
+
+/// K (1..8) independent sessions' next tokens as ONE rows pass. Row r runs
+/// against sessions[r].arena's KV / conv state at sessions[r].pos, all through
+/// the same per-visit arithmetic as ExecuteInkling2DecodeRows (which is the
+/// K-row, one-arena special case). The unpadded logits of row r land in
+/// logits_staging[r * vocab_unpadded]; each row's softcapped logits are then
+/// copied into that session's own arena->GetInkling2Scratch().logits and its
+/// argmax into .sampled. For K >= 2 the rows conv and fused DattnV2 attention
+/// families (SUPERROC_INK_ROWS_MULTI bits 32 and 64) must be on. Throws before
+/// any kernel on an illegal shape or a session without the loop caches.
+void ExecuteInkling2DecodeRowsMulti(QwenGpuArena& coordinator,
+                                    const models::QwenModelWeights& weights,
+                                    std::span<const Inkling2DecodeRow> sessions,
+                                    float* logits_staging);
 
 /// Zeroes the SUPERROC_INK_DUMP accumulators: call once per prompt, before its
 /// first token, when the sums are being recorded.

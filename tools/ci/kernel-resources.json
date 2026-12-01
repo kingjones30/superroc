@@ -1065,6 +1065,36 @@
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
    "max_scratch": 48,
    "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
+  },
+  "_Z23k_gemv_wide_q8_cta64_swILb0EEviPKhmPKaPKfS5_Pfiif": {
+   "max_scratch": 16
+  },
+  "_Z23k_gemv_wide_q8_cta64_swILb1EEviPKhmPKaPKfS5_Pfiif": {
+   "max_scratch": 16
+  },
+  "_Z26k_gemv_wide_q8_cta64_pq_adILb0EEviPKhmPKfS3_Pfii": {
+   "max_scratch": 12
+  },
+  "_Z26k_gemv_wide_q8_cta64_pq_adILb1EEviPKhmPKfS3_Pfii": {
+   "max_scratch": 12
+  },
+  "_ZN5ling314norm_mb_kernelILi10ELb0EEEvPKfS2_S2_PfS3_ifPaS3_PNS_18Ling3NormMbScratchE": {
+   "max_scratch": 8
+  },
+  "_ZN5ling314norm_mb_kernelILi10ELb1EEEvPKfS2_S2_PfS3_ifPaS3_PNS_18Ling3NormMbScratchE": {
+   "max_scratch": 8
+  },
+  "_ZN5ling3L13kda_conv_gbl2ILb1EEEvPKfS2_S2_S2_S2_PfS3_S3_S3_S3_S3_S2_S2_S2_S2_S2_ffiiiillllllllllllllllS2_S2_i": {
+   "max_scratch": 12
+  },
+  "_ZN5ling3L13kda_k12_fusedILb0EEEvPKfS2_S2_S2_S2_S2_PfS3_S3_S3_S3_S3_S3_S3_S2_S2_S2_S2_S2_S2_S2_S2_iffffiiiillllllllllllllllllPaS3_": {
+   "max_scratch": 236
+  },
+  "_ZN5ling3L13kda_k12_fusedILb1EEEvPKfS2_S2_S2_S2_S2_PfS3_S3_S3_S3_S3_S3_S3_S2_S2_S2_S2_S2_S2_S2_S2_iffffiiiillllllllllllllllllPaS3_": {
+   "max_scratch": 236
+  },
+  "_ZN8superroc6models5raon13gpu12_GLOBAL__N_113hc_pre_kernelEPKfS5_S5_S5_S5_iiiffPfS6_S6_S6_": {
+   "max_scratch": 3088
   }
  }
 }

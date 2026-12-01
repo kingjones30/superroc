@@ -26,6 +26,12 @@ namespace superroc::models::qwen38_flash_next {
 class Model;
 }
 
+// Raon-1 mini (raon1): the engine has only a ROCm backend, so the loader is
+// declared under the HIP guard below.
+namespace superroc::models::raon1 {
+class Model;
+}
+
 // Ling-3.0-flash (bailingmoe3). Deliberately NOT HIP-guarded: the CPU
 // reference backend is a complete implementation, so `superroc serve` can serve
 // Ling in a CPU-only build as well.
@@ -131,6 +137,19 @@ public:
   /// request-owned sessions, the model's tokenizer, and host-memory
   /// continuation snapshots.
   bool load(std::shared_ptr<models::qwen38_flash_next::Model> model,
+            std::string* error, std::uint32_t max_context = 0,
+            std::size_t session_count = 1,
+            TextPrefillPolicy prefill_policy = {},
+            TextSchedulerPolicy scheduler_policy = {},
+            TextSpeculativeConfig speculative_config = {},
+            TextDiskCacheConfig disk_cache_config = {},
+            TextRunnerRamCacheOptions ram_cache_config = {});
+
+  /// Installs a previously loaded Raon-1 mini model with the shared Qwen
+  /// tokenizer built from the same GGUF. Serial plan, live continuation reuse,
+  /// no snapshots: DFlash is not wired into serve yet.
+  bool load(std::shared_ptr<models::raon1::Model> model,
+            std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
             std::string* error, std::uint32_t max_context = 0,
             std::size_t session_count = 1,
             TextPrefillPolicy prefill_policy = {},

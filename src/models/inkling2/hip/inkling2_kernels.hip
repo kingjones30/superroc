@@ -413,17 +413,51 @@ __global__ void Inkling2ConvKernelRows(
     std::uint32_t tap_stride, std::uint32_t head_channels, float* out,
     std::uint32_t out_stride, std::uint32_t channels, std::uint32_t rows,
     std::uint32_t width, float inv, float* row_state_out,
-    std::uint32_t row_state_stride) {
+    std::uint32_t row_state_stride, float* const* state_rows) {
   const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= channels) {
     return;
   }
-  float* st = state + (static_cast<std::size_t>(seg_offset) + c) * (width - 1);
   const float* w = conv_w + static_cast<std::size_t>(c) * width;
   float cur[8];
   for (std::uint32_t r = 0; r < rows; ++r) {
     cur[r] = x[static_cast<std::size_t>(r) * x_stride + c];
   }
+  if (state_rows != nullptr) {
+    // Cross-session rows: row r is an independent session at its own position,
+    // so it starts from its own state row and never chains into row r+1.
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      float* st_r =
+          state_rows[r] + (static_cast<std::size_t>(seg_offset) + c) * (width - 1);
+      float h[7];
+      for (std::uint32_t j = 0; j + 1 < width; ++j) {
+        h[j] = st_r[j];
+      }
+      const float current = cur[r];
+      float acc = w[width - 1] * current;
+      for (std::uint32_t lag = 0; lag + 1 < width; ++lag) {
+        acc += w[lag] * h[lag];
+      }
+      if (tap != nullptr) {
+        const float* taps = tap + static_cast<std::size_t>(r) * tap_stride +
+            (c / head_channels) * width;
+        for (std::uint32_t lag = 0; lag < width; ++lag) {
+          const float window = lag == 0 ? current : h[width - 1 - lag];
+          acc += taps[lag] * window;
+        }
+      }
+      out[static_cast<std::size_t>(r) * out_stride + c] = (current + acc) * inv;
+      for (std::uint32_t j = 0; j + 1 < width - 1; ++j) {
+        h[j] = h[j + 1];
+      }
+      h[width - 2] = current;
+      for (std::uint32_t j = 0; j + 1 < width; ++j) {
+        st_r[j] = h[j];
+      }
+    }
+    return;
+  }
+  float* st = state + (static_cast<std::size_t>(seg_offset) + c) * (width - 1);
   float h[7];
   for (std::uint32_t j = 0; j + 1 < width; ++j) {
     h[j] = st[j];
@@ -471,7 +505,8 @@ __global__ void Inkling2ConvKVKernelRows(
     std::uint32_t tap_v_stride, std::uint32_t head_channels, float* outk,
     std::uint32_t outk_stride, float* outv, std::uint32_t outv_stride,
     std::uint32_t kv_channels, std::uint32_t rows, std::uint32_t width,
-    float inv, float* row_state_out, std::uint32_t row_state_stride) {
+    float inv, float* row_state_out, std::uint32_t row_state_stride,
+    float* const* state_rows) {
   const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= 2 * kv_channels) {
     return;
@@ -486,12 +521,45 @@ __global__ void Inkling2ConvKVKernelRows(
   const std::uint32_t seg = is_v ? seg_v : seg_k;
   const float* tap = is_v ? tap_v : tap_k;
   const std::uint32_t tap_stride = is_v ? tap_v_stride : tap_k_stride;
-  float* st = state + (static_cast<std::size_t>(seg) + cc) * (width - 1);
   const float* w = conv_w + static_cast<std::size_t>(cc) * width;
   float cur[8];
   for (std::uint32_t r = 0; r < rows; ++r) {
     cur[r] = x[static_cast<std::size_t>(r) * x_stride + cc];
   }
+  if (state_rows != nullptr) {
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      float* st_r =
+          state_rows[r] + (static_cast<std::size_t>(seg) + cc) * (width - 1);
+      float h[7];
+      for (std::uint32_t j = 0; j + 1 < width; ++j) {
+        h[j] = st_r[j];
+      }
+      const float current = cur[r];
+      float acc = w[width - 1] * current;
+      for (std::uint32_t lag = 0; lag + 1 < width; ++lag) {
+        acc += w[lag] * h[lag];
+      }
+      if (tap != nullptr) {
+        const float* taps = tap + static_cast<std::size_t>(r) * tap_stride +
+            (cc / head_channels) * width;
+        for (std::uint32_t lag = 0; lag < width; ++lag) {
+          const float window = lag == 0 ? current : h[width - 1 - lag];
+          acc += taps[lag] * window;
+        }
+      }
+      const float result = (current + acc) * inv;
+      out[static_cast<std::size_t>(r) * out_stride + cc] = result;
+      for (std::uint32_t j = 0; j + 1 < width - 1; ++j) {
+        h[j] = h[j + 1];
+      }
+      h[width - 2] = current;
+      for (std::uint32_t j = 0; j + 1 < width; ++j) {
+        st_r[j] = h[j];
+      }
+    }
+    return;
+  }
+  float* st = state + (static_cast<std::size_t>(seg) + cc) * (width - 1);
   float h[7];
   for (std::uint32_t j = 0; j + 1 < width; ++j) {
     h[j] = st[j];
@@ -536,17 +604,46 @@ __global__ void Inkling2ConvResidKernelRows(
     std::uint32_t conv_out_stride, std::uint32_t channels, std::uint32_t rows,
     std::uint32_t width, float inv, const float* add,
     std::uint32_t add_stride, float* out, std::uint32_t out_stride,
-    bool do_add, float* row_state_out, std::uint32_t row_state_stride) {
+    bool do_add, float* row_state_out, std::uint32_t row_state_stride,
+    float* const* state_rows) {
   const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= channels) {
     return;
   }
-  float* st = state + (static_cast<std::size_t>(seg_offset) + c) * (width - 1);
   const float* w = conv_w + static_cast<std::size_t>(c) * width;
   float cur[8];
   for (std::uint32_t r = 0; r < rows; ++r) {
     cur[r] = x[static_cast<std::size_t>(r) * x_stride + c];
   }
+  if (state_rows != nullptr) {
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      float* st_r =
+          state_rows[r] + (static_cast<std::size_t>(seg_offset) + c) * (width - 1);
+      float h[7];
+      for (std::uint32_t j = 0; j + 1 < width; ++j) {
+        h[j] = st_r[j];
+      }
+      const float current = cur[r];
+      float acc = w[width - 1] * current;
+      for (std::uint32_t lag = 0; lag + 1 < width; ++lag) {
+        acc += w[lag] * h[lag];
+      }
+      const float result = (current + acc) * inv;
+      conv_out[static_cast<std::size_t>(r) * conv_out_stride + c] = result;
+      out[static_cast<std::size_t>(r) * out_stride + c] =
+          do_add ? add[static_cast<std::size_t>(r) * add_stride + c] + result
+                 : result;
+      for (std::uint32_t j = 0; j + 1 < width - 1; ++j) {
+        h[j] = h[j + 1];
+      }
+      h[width - 2] = current;
+      for (std::uint32_t j = 0; j + 1 < width; ++j) {
+        st_r[j] = h[j];
+      }
+    }
+    return;
+  }
+  float* st = state + (static_cast<std::size_t>(seg_offset) + c) * (width - 1);
   float h[7];
   for (std::uint32_t j = 0; j + 1 < width; ++j) {
     h[j] = st[j];
@@ -1191,9 +1288,10 @@ void LaunchInkling2ConvRows(const float* x, std::uint32_t x_stride,
                             std::uint32_t rows, std::uint32_t width, float inv,
                             float* row_state_out,
                             std::uint32_t row_state_stride,
-                            hipStream_t stream) {
-  if (rows < 1 || rows > 8 || x == nullptr || state == nullptr ||
-      conv_w == nullptr || out == nullptr || width < 2 || width > 8) {
+                            hipStream_t stream, float* const* state_rows) {
+  if (rows < 1 || rows > 8 || x == nullptr ||
+      (state == nullptr && state_rows == nullptr) || conv_w == nullptr ||
+      out == nullptr || width < 2 || width > 8) {
     throw std::runtime_error(
         "inkling2 conv rows: rows outside 1..8 or bad argument");
   }
@@ -1202,7 +1300,7 @@ void LaunchInkling2ConvRows(const float* x, std::uint32_t x_stride,
   Inkling2ConvKernelRows<<<blocks, kInkling2Threads, 0, stream>>>(
       x, x_stride, state, seg_offset, conv_w, tap, tap_stride, head_channels,
       out, out_stride, channels, rows, width, inv, row_state_out,
-      row_state_stride);
+      row_state_stride, state_rows);
   CheckLaunch("Inkling2ConvKernelRows");
 }
 
@@ -1220,10 +1318,11 @@ void LaunchInkling2ConvKVRows(const float* xk, std::uint32_t xk_stride,
                               std::uint32_t width, float inv,
                               float* row_state_out,
                               std::uint32_t row_state_stride,
-                              hipStream_t stream) {
+                              hipStream_t stream, float* const* state_rows) {
   if (rows < 1 || rows > 8 || xk == nullptr || xv == nullptr ||
-      state == nullptr || conv_wk == nullptr || conv_wv == nullptr ||
-      outk == nullptr || outv == nullptr || width < 2 || width > 8) {
+      (state == nullptr && state_rows == nullptr) || conv_wk == nullptr ||
+      conv_wv == nullptr || outk == nullptr || outv == nullptr || width < 2 ||
+      width > 8) {
     throw std::runtime_error(
         "inkling2 conv-kv rows: rows outside 1..8 or bad argument");
   }
@@ -1233,7 +1332,7 @@ void LaunchInkling2ConvKVRows(const float* xk, std::uint32_t xk_stride,
       xk, xk_stride, xv, xv_stride, state, seg_k, seg_v, conv_wk, conv_wv,
       tap_k, tap_k_stride, tap_v, tap_v_stride, head_channels, outk,
       outk_stride, outv, outv_stride, kv_channels, rows, width, inv,
-      row_state_out, row_state_stride);
+      row_state_out, row_state_stride, state_rows);
   CheckLaunch("Inkling2ConvKVKernelRows");
 }
 
@@ -1247,10 +1346,11 @@ void LaunchInkling2ConvResidRows(const float* x, std::uint32_t x_stride,
                                  float* out, std::uint32_t out_stride,
                                  bool do_add, float* row_state_out,
                                  std::uint32_t row_state_stride,
-                                 hipStream_t stream) {
-  if (rows < 1 || rows > 8 || x == nullptr || state == nullptr ||
-      conv_w == nullptr || conv_out == nullptr || out == nullptr ||
-      (do_add && add == nullptr) || width < 2 || width > 8) {
+                                 hipStream_t stream, float* const* state_rows) {
+  if (rows < 1 || rows > 8 || x == nullptr ||
+      (state == nullptr && state_rows == nullptr) || conv_w == nullptr ||
+      conv_out == nullptr || out == nullptr || (do_add && add == nullptr) ||
+      width < 2 || width > 8) {
     throw std::runtime_error(
         "inkling2 conv-resid rows: rows outside 1..8 or bad argument");
   }
@@ -1259,7 +1359,7 @@ void LaunchInkling2ConvResidRows(const float* x, std::uint32_t x_stride,
   Inkling2ConvResidKernelRows<<<blocks, kInkling2Threads, 0, stream>>>(
       x, x_stride, state, seg_offset, conv_w, conv_out, conv_out_stride,
       channels, rows, width, inv, add, add_stride, out, out_stride, do_add,
-      row_state_out, row_state_stride);
+      row_state_out, row_state_stride, state_rows);
   CheckLaunch("Inkling2ConvResidKernelRows");
 }
 
@@ -1668,7 +1768,9 @@ __global__ void Inkling2RelNormKvKernelRows(
     std::uint32_t extent, std::uint32_t heads, std::uint32_t plane_rows,
     std::uint32_t ring, std::uint32_t pos0, std::uint32_t v_stride,
     std::uint32_t k_stride, std::uint32_t rel_stride,
-    std::uint32_t sinks_stride, std::uint32_t table_stride, float eps) {
+    std::uint32_t sinks_stride, std::uint32_t table_stride, float eps,
+    __half* const* k_rows, __half* const* v_rows,
+    const std::uint32_t* pos_rows) {
   __shared__ float s_red[kInkling2Threads];
   const std::uint32_t block = blockIdx.x;
   const std::uint32_t r = blockIdx.y;
@@ -1678,7 +1780,9 @@ __global__ void Inkling2RelNormKvKernelRows(
   const float* relrow = rel + static_cast<std::size_t>(r) * rel_stride;
   const float* sinksrow = sinks + static_cast<std::size_t>(r) * sinks_stride;
   float* tablerow = table + static_cast<std::size_t>(r) * table_stride;
-  const std::uint32_t pos_r = pos0 + r;
+  __half* k_base_r = k_rows != nullptr ? k_rows[r] : k_base;
+  __half* v_base_r = v_rows != nullptr ? v_rows[r] : v_base;
+  const std::uint32_t pos_r = pos_rows != nullptr ? pos_rows[r] : pos0 + r;
   const std::uint32_t plane_row_r =
       ring != 0 ? pos_r % plane_rows : pos_r;
   if (block < kv_heads) {
@@ -1701,9 +1805,9 @@ __global__ void Inkling2RelNormKvKernelRows(
           (static_cast<std::size_t>(block) * plane_rows + plane_row_r) *
               head_dim +
           tid;
-      k_base[offset] =
+      k_base_r[offset] =
           __float2half(krow[static_cast<std::size_t>(block) * head_dim + tid]);
-      v_base[offset] = __float2half(dst[tid]);
+      v_base_r[offset] = __float2half(dst[tid]);
     }
     return;
   }
@@ -1732,13 +1836,16 @@ void LaunchInkling2RelNormKvRows(
     float* table, std::uint32_t table_stride, std::uint32_t kv_heads,
     std::uint32_t head_dim, std::uint32_t rel_dims, std::uint32_t heads,
     std::uint32_t extent, std::uint32_t plane_rows, std::uint32_t ring,
-    std::uint32_t pos0, std::uint32_t rows, float eps, hipStream_t stream) {
+    std::uint32_t pos0, std::uint32_t rows, float eps, hipStream_t stream,
+    __half* const* k_rows, __half* const* v_rows,
+    const std::uint32_t* pos_rows) {
   if (rows == 0 || rows > 8) {
     throw std::runtime_error("inkling2 relnormkv rows: rows outside 1..8");
   }
-  if (v == nullptr || k == nullptr || k_base == nullptr ||
-      v_base == nullptr || bias == nullptr || rel == nullptr ||
-      sinks == nullptr || table == nullptr) {
+  if (v == nullptr || k == nullptr ||
+      (k_base == nullptr && k_rows == nullptr) ||
+      (v_base == nullptr && v_rows == nullptr) || bias == nullptr ||
+      rel == nullptr || sinks == nullptr || table == nullptr) {
     throw std::runtime_error("inkling2 relnormkv rows: null pointer");
   }
   const std::uint32_t total = (extent + 1) * heads;
@@ -1748,7 +1855,7 @@ void LaunchInkling2RelNormKvRows(
   Inkling2RelNormKvKernelRows<<<grid, kInkling2Threads, 0, stream>>>(
       v, k, k_base, v_base, bias, rel, sinks, table, kv_heads, head_dim,
       rel_dims, extent, heads, plane_rows, ring, pos0, v_stride, k_stride,
-      rel_stride, sinks_stride, table_stride, eps);
+      rel_stride, sinks_stride, table_stride, eps, k_rows, v_rows, pos_rows);
   CheckLaunch("Inkling2RelNormKvKernelRows");
 }
 

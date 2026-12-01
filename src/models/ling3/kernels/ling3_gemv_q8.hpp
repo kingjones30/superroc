@@ -107,6 +107,39 @@ int ling3_expert_ffn_dev2(int qtype, int dqtype, const void* gate,
                           int n_expert, int k, int n_ff, float limit, float* y,
                           hipStream_t stream = nullptr);
 
+/// ling3_expert_ffn_dev2 with xq_ready: 1 = `x` is ALREADY quantised into
+/// LING3_Q8_SLOT_FFN_X (the norm that produced it wrote the slot), so the
+/// quantise launch is skipped; 0 = today's ling3_expert_ffn_dev2, which is
+/// what ling3_expert_ffn_dev2 itself calls.
+int ling3_expert_ffn_dev2_x(int qtype, int dqtype, const void* gate,
+                            const void* up, const void* down, const float* x,
+                            const int* ids_d, const float* weights_d,
+                            int n_used, int n_expert, int k, int n_ff,
+                            float limit, float* y, int xq_ready,
+                            hipStream_t stream = nullptr);
+
+/// The shared expert of a MoE layer (n_used == 1, w == 1.0) in three launches,
+/// against the FFN_X slot the grouped call (or the norm) already filled:
+///   1. gate row -> g                                  (k_gemv_wide_q8_cta64)
+///   2. up row, with k_swiglu's epilogue: h = swiglu(g, u)   (the same dot)
+///   3. down row, with k_q8_1_quant's recipe on h in the prologue and the
+///      store y[row] = add[row] + (0.0f + acc) when `add` is given, else
+///      y[row] = 0.0f + acc -- the value memset + axpy + k_add produced.
+/// Every Q8_1-activation type (the ROCmFP4 pair and the 3.2 quants incl.
+/// Q8_0); k <= 2048; y may alias add (the routed sum IS the output).
+/// Returns LING3_ERR_ARG before launching anything when it does not apply.
+int ling3_shared_ffn_d2(int qtype, int dqtype, const void* gate, const void* up,
+                        const void* down, int k, int n_ff, float limit,
+                        const float* add, float* y,
+                        hipStream_t stream = nullptr);
+
+/// Matvec against a slot the caller filled: the ROCmFP4 pair, Q4_0 / Q4_1 /
+/// Q5_0 / Q8_0 through ling3_gemv_fp4_q8, Q6_K (k % 256 == 0) through
+/// lvl_gemv_q6k_cta64_q8 on the slot's pair instead of GENERIC. LING3_ERR_TYPE
+/// for any other type (F32 stays with ling3_gemv).
+int ling3_gemv_slot(int qtype, const void* W, int slot, float* y, int k, int n,
+                    hipStream_t stream = nullptr);
+
 /// Register the router's device status word so ling3_moe_dev_check() can read
 /// it. Called once by ling3_route, when it allocates the word it owns.
 void ling3_moe_dev_register_route_rc(int* rc_d);

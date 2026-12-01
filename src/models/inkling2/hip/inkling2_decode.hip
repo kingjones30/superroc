@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -647,8 +648,8 @@ struct Inkling2RowState {
   int8_t* ffn_qs = nullptr;
   float* ffn_ds = nullptr;
   bool conv_proj_done = false;
-  // QFOLD_ATTN: the attention kernel wrote this row's s.attn into the
-  // GENERIC Q8_1 slot, so attn_output GEMV can skip its quant launch.
+  // QFOLD_ATTN: the G3 attention kernel wrote this row's s.attn into the
+  // GENERIC Q8_1 slot, so F3's attn_output GEMV can skip its quant launch.
   bool attn_q8_ready = false;
 };
 
@@ -697,6 +698,18 @@ struct Inkling2StepCtx {
   /// launches the rows path already ran for all rows (kRowsSkip* bits);
   /// the per-row visit keeps its state mutations and skips those launches.
   std::uint32_t rows_skip = 0;
+  /// Cross-session batch (SUPERROC_INK_BATCH_SESSIONS=1): row r is session
+  /// r's next token, so the KV / conv bases and the position come per row
+  /// instead of one arena's base plus pos0 + r. False for the single-session
+  /// verify rows (the arrays below stay empty and every helper uses the
+  /// singleton fields above).
+  bool multi_rows = false;
+  std::uint32_t pos_row[8] = {};
+  __half* k_full_row[8] = {};
+  __half* v_full_row[8] = {};
+  __half* k_local_row[8] = {};
+  __half* v_local_row[8] = {};
+  float* conv_base_row[8] = {};
   /// Multi-row verify: this row's [tap_count][hidden] host tap region (null
   /// selects the single-row device tap path).
   float* tap_host_row = nullptr;
@@ -808,7 +821,7 @@ static InkQ8FoldPlan InkQ8FoldPlanForG0(bool qfold_use,
 
 // Debug check (SUPERROC_INK_QFOLD_CHECK=1): the folded Q8_1 slot must hold the
 // bytes the standalone quant writes for the same floats. The reference quant
-// goes to the GENERIC slot, which nothing reads at the point (its next
+// goes to the GENERIC slot, which nothing reads at the F2 point (its next
 // writer is this layer's attn-out prepare), then both rows are copied back
 // and memcmp'd. One stderr line per slot.
 static void InkQ8FoldSlotCheck(const float* x, std::size_t k, int slot,
@@ -1038,7 +1051,7 @@ static InkRowsFoldF2 InkRowsFoldF2For(
   return out;
 }
 
-// the FFN fold (decode: the mix/norm writes FFN_X, the expert FFN
+// the G4 FFN fold (decode: the mix/norm writes FFN_X, the expert FFN
 // reads it via _xq, no switch). Rows-aware: the rows mix (MixG4) or the rows
 // norm (NormG4) writes the per-row FFN Q8, and the rows MoE reads it via
 // the batch/union _xq entries.
@@ -1079,33 +1092,26 @@ static bool InkRowsFoldFfnFor(const models::QwenModelWeights& weights,
 }
 
 // QFOLD_ATTN S4: the rows attention (V2Rows) writes the per-row S4 Q8
-// exactly when the single row's fused V2 attention folds, and reads it
+// exactly when the single row's fused V2 attention folds, and F3 reads it
 // via verify_m_q. Only the rows-attention path folds (the per-row single
 // path keeps today's shared-slot behaviour). Reads the switch directly:
 // the rows step ctx forces qfold_attn off (no shared-slot folds
 // multi-row), but the rows-aware per-row fold is safe to honor.
 static bool InkRowsFoldS4For(const Inkling2StepCtx& ctx, std::uint32_t nrows) {
+  // The rows (>1) attention now runs the EXACT single-step V2 decode attention
+  // once per row (see Inkling2RowsAttn) instead of the batched rows kernels,
+  // which were NOT byte-identical to the single launcher under the seat env
+  // (DATTN_QKPAR reduces the score dot in a different FP order; the strict
+  // rows-vs-single test fails for bit 64 only). That path writes no rows S4
+  // fold buffer, so F3 must take its standalone-quant branch; reading the fold
+  // slot here would be stale. The standalone quant is byte-identical to the
+  // folded slot (proven: masks 31/63/159/287 pass rows-vs-single under seat).
   (void)ctx;
-  if (nrows < 2) {
-    return false;
-  }
-  if (!Inkling2QFoldAttn()) {
-    return false;
-  }
-  if (!Inkling2UseAttnFuse()) {
-    return false;
-  }
-  if (!Inkling2UseDattnV2()) {
-    return false;
-  }
-  const std::uint32_t mask = Inkling2RowsMulti();
-  if ((mask & 64u) == 0u) {
-    return false;
-  }
-  return true;
+  (void)nrows;
+  return false;
 }
 
-// QFOLD_ATTN: the head norm writes the per-row S6 Q8 and the head GEMV
+// QFOLD_ATTN S6: the head norm writes the per-row S6 Q8 and the head GEMV
 // reads it via verify_m_q (FP4 head only; the Q8_0 head keeps its batch).
 static bool InkRowsFoldS6For(const Inkling2StepCtx& ctx, std::uint32_t nrows) {
   if (nrows < 2) {
@@ -1236,7 +1242,7 @@ static void Inkling2RowsQ8Ensure(std::size_t hidden) {
 }
 
 // rows folds: one Q8_1 copy per row for each folded activation stream
-// (inputs in0/in1/in2, the S4 attention out, the S6 head norm). Row r
+// (F2 inputs in0/in1/in2, the S4 attention out, the S6 head norm). Row r
 // lives at qs + r * dim codes and ds + r * (dim / 32) scales: the same
 // token-major [rows][dim] layout the verify_m_q entry consumes, so the rows
 // producers' per-row writes feed the rows GEMVs with no gather and no
@@ -1278,6 +1284,31 @@ static void Inkling2RowsP2cEnsure(hipStream_t stream) {
     HIP_CHECK(hipMalloc(&g_ink_rows_mixargs, 8 * sizeof(Inkling2MixArgs)));
   }
   (void)stream;
+}
+
+// Cross-session batch staging (SUPERROC_INK_BATCH_SESSIONS=1): per-row
+// positions (attention mask / ring / tau) plus the per-row KV-plane and conv
+// state bases of each session, uploaded once per rows pass and read by the
+// rows kernels.
+static std::uint32_t* g_ink_rows_pos = nullptr;
+static __half** g_ink_rows_kbase = nullptr;
+static __half** g_ink_rows_vbase = nullptr;
+static float** g_ink_rows_convstate = nullptr;
+
+static void Inkling2RowsSessionEnsure(hipStream_t stream) {
+  Inkling2RowsP2cEnsure(stream);
+  if (g_ink_rows_pos == nullptr) {
+    HIP_CHECK(hipMalloc(&g_ink_rows_pos, 8 * sizeof(std::uint32_t)));
+  }
+  if (g_ink_rows_kbase == nullptr) {
+    HIP_CHECK(hipMalloc(&g_ink_rows_kbase, 8 * sizeof(__half*)));
+  }
+  if (g_ink_rows_vbase == nullptr) {
+    HIP_CHECK(hipMalloc(&g_ink_rows_vbase, 8 * sizeof(__half*)));
+  }
+  if (g_ink_rows_convstate == nullptr) {
+    HIP_CHECK(hipMalloc(&g_ink_rows_convstate, 8 * sizeof(float*)));
+  }
 }
 
 // Row stride (in floats) between row 0 and row 1 of a per-row scratch
@@ -1676,9 +1707,9 @@ static void RunVisit_G0(QwenGpuArena& arena,
     }
     float* cur = s.hidden;
     float* inp_sa = restart ? s.prelude : s.hidden;
-    // tap: the residual entering this visit, before this slot's
+    // Debug tap: the residual entering this visit, before this slot's
     // in-place norms (inp_sa is that stream, including the copy-folded
-    // loop restart). This is the capture point; CopyLastHidden reads
+    // loop restart). This is the hidden-state capture point; CopyLastHidden reads
     // arena.d_target_layer_features after the step.
     if (const auto tap_index = arena.GetTargetLayerCaptureIndex(visit);
         tap_index.has_value()) {
@@ -2433,7 +2464,7 @@ static void RunSite_F2(QwenGpuArena& arena,
     }
     return;
   }
-  // QFOLD_USE: row-independent fold decision shared with the rows
+  // QFOLD_USE: row-independent fold decision shared with the rows G0
   // producers (which wrote the per-row fold buffers when this is set).
   const InkRowsFoldF2 fold = InkRowsFoldF2For(weights, entry, ctx, nrows);
   for (std::uint32_t r = 0; r < nrows; ++r) {
@@ -2957,7 +2988,7 @@ static void RunVisit_G3(QwenGpuArena& arena,
       // The gate is a 3072-wide projection of the q input: it scales the
       // attention output BEFORE the row projection (llama.cpp gates kqv, then
       // applies wo). It moves ahead of the attention kernel here so the V2
-      // combine can apply the sigmoid at its final write; the GEMV
+      // combine can apply the sigmoid at its final write (F3); the GEMV
       // itself is independent of everything between, so the move is exact.
       if (!row.gate_done) {  // the list launch may have computed it with q/rel
         InkProfOpen(profile, InkProfGroup::kProjections, static_cast<int>(entry.slot));
@@ -3003,7 +3034,7 @@ static void RunVisit_G3(QwenGpuArena& arena,
     if (kUseDattnV2) {
       if ((ctx.rows_skip & kRowsSkipG3Attn) == 0) {
         // QFOLD_ATTN: the kernel that writes s.attn also writes its Q8_1
-        // bytes into the GENERIC slot when it can, so attn_output GEMV
+        // bytes into the GENERIC slot when it can, so F3's attn_output GEMV
         // can skip the standalone quant launch. Only with the fused gate
         // epilogue: the non-fused path rewrites s.attn with SigmoidMul after
         // this launch, which would invalidate the folded bytes.
@@ -3207,7 +3238,7 @@ static void RunSite_F3(QwenGpuArena& arena,
   for (std::uint32_t r = 0; r < nrows; ++r) {
     InkProfOpen(profile, InkProfGroup::kProjections,
                 static_cast<int>(entry.slot));
-    // QFOLD_ATTN: the attention kernel already wrote this row's s.attn
+    // QFOLD_ATTN: the G3 attention kernel already wrote this row's s.attn
     // Q8_1 bytes into the GENERIC slot, so take the slot GEMV and skip the
     // standalone quant LaunchGEMV would run. If the slot GEMV declines
     // (non-FP4 matrix, force-refuse) the full LaunchGEMV re-quantises
@@ -3864,7 +3895,7 @@ static void RunInkling2HeadProd(QwenGpuArena& arena,
   LaunchRMSNorm(s.normed, static_cast<const float*>(weights.output_norm.data),
                 s.normed, hidden, eps, arena.stream);
   InkProfKern(profile);
-  // tap LoopSlotCount(): the final-norm row (the tap 48 quantity).
+  // Debug tap LoopSlotCount(): the final-norm row.
   if (const auto tap_index =
           arena.GetTargetLayerCaptureIndex(config.LoopSlotCount());
       tap_index.has_value()) {
@@ -3895,7 +3926,7 @@ static void Inkling2RowsHeadNormTap(QwenGpuArena& arena,
   const float eps = ctx.eps;
   InkDecodeProfile* profile = ctx.profile;
   InkProfOpen(profile, InkProfGroup::kHead, -1);
-  // QFOLD_ATTN: with fold slices the norm also writes the row's S6
+  // QFOLD_ATTN S6: with fold slices the norm also writes the row's S6
   // Q8_1 (same kernel body + the per-block quant, identical float output).
   if (fold_qs != nullptr && fold_ds != nullptr) {
     LaunchRMSNormQ8(s.normed,
@@ -3957,7 +3988,7 @@ static void RunInkling2Head(QwenGpuArena& arena,
                          static_cast<const float*>(weights.output_res_query.data),
                          s.normed, hidden, 1, eps, arena.stream);
   InkProfKern(profile);
-  // QFOLD_ATTN: RMSNormQ8Kernel is the RMSNormKernel<> body followed by
+  // QFOLD_ATTN (S6): RMSNormQ8Kernel is the RMSNormKernel<> body followed by
   // the same per-block q8_1 quant (identical float output), writing the
   // GENERIC slot, so the head GEMV can skip its standalone quant launch.
   InkQ8Fold head_fold;
@@ -3976,7 +4007,7 @@ static void RunInkling2Head(QwenGpuArena& arena,
                   s.normed, hidden, eps, arena.stream);
   }
   InkProfKern(profile);
-  // tap LoopSlotCount(): the final-norm row (the tap 48 quantity).
+  // Debug tap LoopSlotCount(): the final-norm row.
   if (const auto tap_index =
           arena.GetTargetLayerCaptureIndex(config.LoopSlotCount());
       tap_index.has_value()) {
@@ -3994,7 +4025,7 @@ static void RunInkling2Head(QwenGpuArena& arena,
       config.vocab_size_unpadded != 0
           ? config.vocab_size_unpadded
           : static_cast<std::uint32_t>(config.vocab_size);
-  // QFOLD_ATTN: the norm kernel already quantised s.normed into the
+  // QFOLD_ATTN (S6): the norm kernel already quantised s.normed into the
   // GENERIC slot; take the slot GEMV and skip LaunchGEMV's quant. A declined
   // slot GEMV falls back to the full LaunchGEMV (identical re-quant).
   if (!(head_fold.on &&
@@ -4279,7 +4310,30 @@ static void Inkling2RowsBuildArgs(Inkling2RowState* rows, std::uint32_t nrows,
       hipMemcpyHostToDevice, stream));
 }
 
-// Family 6 (bit 32): the K/V short convolution for all rows, writing the
+// Cross-session batch: the per-session conv state base for `slot`, uploaded
+// as a device array of row pointers (null outside multi-row batches, where the
+// rows kernel uses the single shared `state`). One upload per rows launch.
+static float* const* Inkling2RowsConvStates(const Inkling2StepCtx& ctx,
+                                            std::uint32_t slot,
+                                            std::uint32_t nrows,
+                                            hipStream_t stream) {
+  if (!ctx.multi_rows) {
+    return nullptr;
+  }
+  static float* host[8];
+  for (std::uint32_t r = 0; r < nrows; ++r) {
+    host[r] = ctx.conv_base_row[r] +
+              static_cast<std::size_t>(slot) * ctx.conv_slot_floats;
+  }
+  Inkling2RowsSessionEnsure(stream);
+  HIP_CHECK(hipMemcpyAsync(
+      g_ink_rows_convstate, host,
+      static_cast<std::size_t>(nrows) * sizeof(float*), hipMemcpyHostToDevice,
+      stream));
+  return g_ink_rows_convstate;
+}
+
+// Family 6 (bit 32): the G1 K/V short convolution for all rows, writing the
 // full per-row conv snapshots (the driver skips its segment copies). The two
 // non-SWA conv-projection GEMVs already ran in the per-row loop (row taps),
 // so the inputs match the single-row order exactly.
@@ -4308,6 +4362,8 @@ static void Inkling2RowsConvG1(QwenGpuArena& arena,
   const float* v_conv = static_cast<const float*>(layer.attn_v_conv.data);
   const bool conv_fuse = Inkling2ConvFuseEnabled();
   hipStream_t stream = arena.stream;
+  float* const* state_rows =
+      Inkling2RowsConvStates(ctx, entry.slot, nrows, stream);
   const std::uint32_t tap_stride = Inkling2RowsStride(rows[1].s.conv_tap,
                                                       rows[0].s.conv_tap);
   if (swa) {
@@ -4317,18 +4373,18 @@ static void Inkling2RowsConvG1(QwenGpuArena& arena,
           models::inkling2::ConvSegK(), models::inkling2::ConvSegV(config),
           k_conv, v_conv, nullptr, 0, nullptr, 0, head_dim, rows[0].s.k, kv32,
           rows[0].s.v, kv32, kv32, nrows, width, ctx.inv_static, row_conv_out,
-          row_conv_stride, stream);
+          row_conv_stride, stream, state_rows);
     } else {
       LaunchInkling2ConvRows(rows[0].s.k, kv32, slot_conv,
                              models::inkling2::ConvSegK(), k_conv, nullptr, 0,
                              head_dim, rows[0].s.k, kv32, kv32, nrows, width,
                              ctx.inv_static, row_conv_out, row_conv_stride,
-                             stream);
+                             stream, state_rows);
       LaunchInkling2ConvRows(rows[0].s.v, kv32, slot_conv,
                              models::inkling2::ConvSegV(config), v_conv,
                              nullptr, 0, head_dim, rows[0].s.v, kv32, kv32,
                              nrows, width, ctx.inv_static, row_conv_out,
-                             row_conv_stride, stream);
+                             row_conv_stride, stream, state_rows);
     }
     return;
   }
@@ -4339,22 +4395,22 @@ static void Inkling2RowsConvG1(QwenGpuArena& arena,
         k_conv, v_conv, rows[0].s.conv_tap, tap_stride,
         rows[0].s.conv_tap + conv_n, tap_stride, head_dim, rows[0].s.k, kv32,
         rows[0].s.v, kv32, kv32, nrows, width, ctx.inv_dynamic, row_conv_out,
-        row_conv_stride, stream);
+        row_conv_stride, stream, state_rows);
     return;
   }
   LaunchInkling2ConvRows(rows[0].s.k, kv32, slot_conv,
                          models::inkling2::ConvSegK(), k_conv,
                          rows[0].s.conv_tap, tap_stride, head_dim, rows[0].s.k,
                          kv32, kv32, nrows, width, ctx.inv_dynamic,
-                         row_conv_out, row_conv_stride, stream);
+                         row_conv_out, row_conv_stride, stream, state_rows);
   LaunchInkling2ConvRows(rows[0].s.v, kv32, slot_conv,
                          models::inkling2::ConvSegV(config), v_conv,
                          rows[0].s.conv_tap + conv_n, tap_stride, head_dim,
                          rows[0].s.v, kv32, kv32, nrows, width, ctx.inv_dynamic,
-                         row_conv_out, row_conv_stride, stream);
+                         row_conv_out, row_conv_stride, stream, state_rows);
 }
 
-// Family 6 (bit 32): the attn-out convolution for all rows. Fused: one
+// Family 6 (bit 32): the G4 attn-out convolution for all rows. Fused: one
 // ConvResidRows (conv + residual/copy, like the single fused launch).
 // Unfused: one ConvRows; the residual/copy stays in the per-row loop.
 static void Inkling2RowsConvG4(QwenGpuArena& arena,
@@ -4379,6 +4435,8 @@ static void Inkling2RowsConvG4(QwenGpuArena& arena,
   const bool restart =
       ctx.copyfold && entry.pass >= 1 && entry.ip == config.loop_start;
   hipStream_t stream = arena.stream;
+  float* const* state_rows =
+      Inkling2RowsConvStates(ctx, entry.slot, nrows, stream);
   const std::uint32_t proj_stride =
       Inkling2RowsStride(rows[1].s.proj, rows[0].s.proj);
   const float* add_base = nullptr;
@@ -4397,7 +4455,7 @@ static void Inkling2RowsConvG4(QwenGpuArena& arena,
         static_cast<const float*>(layer.attn_post_conv.data), rows[0].s.proj,
         proj_stride, hidden_u, nrows, width, ctx.inv_static, add_base,
         add_stride, rows[0].s.hidden, out_stride, !block_start, row_conv_out,
-        row_conv_stride, stream);
+        row_conv_stride, stream, state_rows);
     return;
   }
   LaunchInkling2ConvRows(rows[0].s.proj, proj_stride, slot_conv,
@@ -4405,10 +4463,10 @@ static void Inkling2RowsConvG4(QwenGpuArena& arena,
                          static_cast<const float*>(layer.attn_post_conv.data),
                          nullptr, 0, ctx.head_dim, rows[0].s.proj, proj_stride,
                          hidden_u, nrows, width, ctx.inv_static, row_conv_out,
-                         row_conv_stride, stream);
+                         row_conv_stride, stream, state_rows);
 }
 
-// Family 6 (bit 32): the ffn-out convolution for all rows (fused or plain;
+// Family 6 (bit 32): the G5 ffn-out convolution for all rows (fused or plain;
 // the plain residual stays in the per-row loop).
 static void Inkling2RowsConvG5(QwenGpuArena& arena,
                                const models::QwenModelWeights& weights,
@@ -4429,6 +4487,8 @@ static void Inkling2RowsConvG5(QwenGpuArena& arena,
                          ctx.conv_slot_floats;
   const bool conv_fuse = Inkling2ConvFuseEnabled();
   hipStream_t stream = arena.stream;
+  float* const* state_rows =
+      Inkling2RowsConvStates(ctx, entry.slot, nrows, stream);
   const std::uint32_t ffn_stride =
       Inkling2RowsStride(rows[1].s.ffn_out, rows[0].s.ffn_out);
   const std::uint32_t out_stride =
@@ -4440,7 +4500,7 @@ static void Inkling2RowsConvG5(QwenGpuArena& arena,
         static_cast<const float*>(layer.ffn_post_conv.data), rows[0].s.ffn_out,
         ffn_stride, hidden_u, nrows, width, ctx.inv_static, rows[0].s.hidden,
         out_stride, rows[0].s.hidden, out_stride, true, row_conv_out,
-        row_conv_stride, stream);
+        row_conv_stride, stream, state_rows);
     return;
   }
   LaunchInkling2ConvRows(rows[0].s.ffn_out, ffn_stride, slot_conv,
@@ -4448,10 +4508,10 @@ static void Inkling2RowsConvG5(QwenGpuArena& arena,
                          static_cast<const float*>(layer.ffn_post_conv.data),
                          nullptr, 0, ctx.head_dim, rows[0].s.ffn_out,
                          ffn_stride, hidden_u, nrows, width, ctx.inv_static,
-                         row_conv_out, row_conv_stride, stream);
+                         row_conv_out, row_conv_stride, stream, state_rows);
 }
 
-// Family 7 (bit 64): the fused attention prologue for all rows (fuse path
+// Family 7 (bit 64): the G2 fused attention prologue for all rows (fuse path
 // only; the unfused clips/norms have no R-row form and stay per-row).
 static void Inkling2RowsPrologue(QwenGpuArena& arena,
                                  const models::QwenModelWeights& weights,
@@ -4475,7 +4535,7 @@ static void Inkling2RowsPrologue(QwenGpuArena& arena,
       config.relative_clip, g_ink_rows_tau, !swa, nrows, stream);
 }
 
-// Family 7 (bit 64): the fused attention for all rows: one RelNormKvRows
+// Family 7 (bit 64): the G3 fused attention for all rows: one RelNormKvRows
 // (value norm + KV write + rel table; all rows' KV lands before any row's
 // attention) then one DecodeAttentionV2Rows (row r attends positions <=
 // pos0 + r). Fuse + V2 path only; anything else stays per-row.
@@ -4515,6 +4575,42 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
                    static_cast<std::size_t>(ordinal) * slot_plane;
   hipStream_t stream = arena.stream;
   Inkling2RowsP2cEnsure(stream);
+  // Cross-session batch: row r writes/reads its own session's KV plane at its
+  // own position. Upload the per-row plane bases; positions were staged by the
+  // driver. Outside a batch the rows kernels use k_base/v_base/pos0.
+  __half* const* k_rows_mut = nullptr;
+  __half* const* v_rows_mut = nullptr;
+  const __half* const* k_rows_dev = nullptr;
+  const __half* const* v_rows_dev = nullptr;
+  const std::uint32_t* pos_dev = nullptr;
+  const std::uint32_t* pos_host = nullptr;
+  // Per-row KV plane base pointers (host copy). Populated for a cross-session
+  // batch so the per-row single-step V2 attention below can be handed each
+  // session's own plane; also uploaded (g_ink_rows_kbase/vbase) for the rows
+  // RelNormKv kernel.
+  static __half* host_k[8];
+  static __half* host_v[8];
+  if (ctx.multi_rows) {
+    for (std::uint32_t r = 0; r < nrows; ++r) {
+      host_k[r] = (is_local ? ctx.k_local_row[r] : ctx.k_full_row[r]) +
+                  static_cast<std::size_t>(ordinal) * slot_plane;
+      host_v[r] = (is_local ? ctx.v_local_row[r] : ctx.v_full_row[r]) +
+                  static_cast<std::size_t>(ordinal) * slot_plane;
+    }
+    Inkling2RowsSessionEnsure(stream);
+    HIP_CHECK(hipMemcpyAsync(g_ink_rows_kbase, host_k,
+                             static_cast<std::size_t>(nrows) * sizeof(__half*),
+                             hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipMemcpyAsync(g_ink_rows_vbase, host_v,
+                             static_cast<std::size_t>(nrows) * sizeof(__half*),
+                             hipMemcpyHostToDevice, stream));
+    k_rows_mut = g_ink_rows_kbase;
+    v_rows_mut = g_ink_rows_vbase;
+    k_rows_dev = reinterpret_cast<const __half* const*>(g_ink_rows_kbase);
+    v_rows_dev = reinterpret_cast<const __half* const*>(g_ink_rows_vbase);
+    pos_dev = g_ink_rows_pos;
+    pos_host = ctx.pos_row;
+  }
   const std::uint32_t table_stride =
       Inkling2RowsStride(rows[1].s.table, rows[0].s.table);
   LaunchInkling2RelNormKvRows(
@@ -4524,11 +4620,8 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
       Inkling2RowsStride(rows[1].s.rel, rows[0].s.rel), rows[0].s.sinks,
       Inkling2RowsStride(rows[1].s.sinks, rows[0].s.sinks), rows[0].s.table,
       table_stride, kv_heads, head_dim, config.relative_dims, heads, extent,
-      plane_rows, is_local ? 1U : 0U, rows[0].pos, nrows, eps, stream);
-  HIP_CHECK(hipMemsetAsync(g_ink_rows_done, 0,
-                           static_cast<std::size_t>(kv_heads) * nrows *
-                               sizeof(std::uint32_t),
-                           stream));
+      plane_rows, is_local ? 1U : 0U, rows[0].pos, nrows, eps, stream,
+      k_rows_mut, v_rows_mut, pos_dev);
   const bool fuse = Inkling2UseAttnFuse();
   const std::uint32_t q_stride =
       Inkling2RowsStride(rows[1].s.q, rows[0].s.q);
@@ -4540,34 +4633,72 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
       Inkling2RowsStride(rows[1].s.dattn_partials, rows[0].s.dattn_partials);
   const std::uint32_t gate_stride =
       Inkling2RowsStride(rows[1].s.gate, rows[0].s.gate);
-  // QFOLD_ATTN S4: the rows attention writes each row's S4 Q8_1 into the
-  // per-row fold buffer exactly when the single row folds; reads it via
-  // verify_m_q.
-  const bool fold_s4 = InkRowsFoldS4For(ctx, nrows);
-  if (fold_s4) {
-    InkRowsQ8BufEnsure(g_ink_rows_q8_attn, attn);
-  }
-  LaunchInkling2DecodeAttentionV2Rows(
-      rows[0].s.q, q_stride, k_base, v_base, rows[0].s.table, table_stride,
-      rows[0].s.scores, max_context, scores_row_stride, rows[0].s.attn,
-      attn_stride, rows[0].s.dattn_partials, partials_row_stride,
-      g_ink_rows_done, heads, kv_heads, head_dim, plane_rows,
-      is_local ? 1U : 0U, window, rows[0].pos, extent, nrows, stream,
-      fuse ? rows[0].s.gate : nullptr, gate_stride,
-      fold_s4 ? g_ink_rows_q8_attn.qs : nullptr,
-      fold_s4 ? static_cast<std::uint32_t>(attn) : 0,
-      fold_s4 ? g_ink_rows_q8_attn.ds : nullptr,
-      fold_s4 ? static_cast<std::uint32_t>(attn / 32) : 0);
-  // Debug (SUPERROC_INK_QFOLD_CHECK=1): verify the rows S4 bytes against a
-  // standalone quant of the same rows.
-  if (fold_s4) {
+  if (nrows >= 2) {
+    // Rows (>1): run the EXACT single-step V2 decode attention once per row,
+    // each on its own KV plane at its own position. The batched S2Rows/M1Rows/
+    // V6Rows kernels are NOT byte-identical to the single launcher under the
+    // seat env (DATTN_QKPAR reduces the score dot in a different FP order —
+    // proven: the strict rows-vs-single test passes for every bit except 64
+    // under the seat env), so a byte-exact rows pass needs the single kernel.
+    // A cross-session batch (ctx.multi_rows) gives each row its own session
+    // plane and staged position; the single-arena rows pass shares k_base/
+    // v_base and walks positions pos0+r exactly as the removed batched launch
+    // did. RelNormKv above already wrote each row's plane with per-row exact
+    // math; the row projection and everything downstream stay batched.
     for (std::uint32_t r = 0; r < nrows; ++r) {
-      InkRowsQ8FoldCheck(rows[r].s.attn,
-                         g_ink_rows_q8_attn.qs +
-                             static_cast<std::size_t>(r) * attn,
-                         g_ink_rows_q8_attn.ds +
-                             static_cast<std::size_t>(r) * (attn / 32),
-                         attn, stream, "s4", static_cast<int>(r));
+      const std::size_t rr = r;
+      const __half* const k_r = ctx.multi_rows ? host_k[r] : k_base;
+      const __half* const v_r = ctx.multi_rows ? host_v[r] : v_base;
+      const std::uint32_t pos_r =
+          pos_host != nullptr ? pos_host[r] : (rows[0].pos + r);
+      const std::uint32_t n_cells_r =
+          is_local ? std::min(pos_r + 1U, window)
+                   : std::min(pos_r + 1U, plane_rows);
+      (void)LaunchInkling2DecodeAttentionV2(
+          rows[0].s.q + rr * q_stride, k_r, v_r,
+          rows[0].s.table + rr * table_stride,
+          rows[0].s.scores + rr * scores_row_stride, max_context,
+          rows[0].s.attn + rr * attn_stride,
+          rows[0].s.dattn_partials + rr * partials_row_stride, heads,
+          kv_heads, head_dim, n_cells_r, plane_rows, is_local ? 1U : 0U, pos_r,
+          extent, stream, fuse ? rows[0].s.gate + rr * gate_stride : nullptr,
+          nullptr, nullptr);
+    }
+  } else {
+    HIP_CHECK(hipMemsetAsync(g_ink_rows_done, 0,
+                             static_cast<std::size_t>(kv_heads) * nrows *
+                                 sizeof(std::uint32_t),
+                             stream));
+    // QFOLD_ATTN S4: the rows attention writes each row's S4 Q8_1 into the
+    // per-row fold buffer exactly when the single row folds; F3 reads it via
+    // verify_m_q.
+    const bool fold_s4 = InkRowsFoldS4For(ctx, nrows);
+    if (fold_s4) {
+      InkRowsQ8BufEnsure(g_ink_rows_q8_attn, attn);
+    }
+    LaunchInkling2DecodeAttentionV2Rows(
+        rows[0].s.q, q_stride, k_base, v_base, rows[0].s.table, table_stride,
+        rows[0].s.scores, max_context, scores_row_stride, rows[0].s.attn,
+        attn_stride, rows[0].s.dattn_partials, partials_row_stride,
+        g_ink_rows_done, heads, kv_heads, head_dim, plane_rows,
+        is_local ? 1U : 0U, window, rows[0].pos, extent, nrows, stream,
+        fuse ? rows[0].s.gate : nullptr, gate_stride,
+        fold_s4 ? g_ink_rows_q8_attn.qs : nullptr,
+        fold_s4 ? static_cast<std::uint32_t>(attn) : 0,
+        fold_s4 ? g_ink_rows_q8_attn.ds : nullptr,
+        fold_s4 ? static_cast<std::uint32_t>(attn / 32) : 0, k_rows_dev,
+        v_rows_dev, pos_dev, pos_host);
+    // Debug (SUPERROC_INK_QFOLD_CHECK=1): verify the rows S4 bytes against a
+    // standalone quant of the same rows.
+    if (fold_s4) {
+      for (std::uint32_t r = 0; r < nrows; ++r) {
+        InkRowsQ8FoldCheck(rows[r].s.attn,
+                           g_ink_rows_q8_attn.qs +
+                               static_cast<std::size_t>(r) * attn,
+                           g_ink_rows_q8_attn.ds +
+                               static_cast<std::size_t>(r) * (attn / 32),
+                           attn, stream, "s4", static_cast<int>(r));
+      }
     }
   }
   (void)swa;
@@ -4575,7 +4706,7 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
   (void)attn;
 }
 
-// Family 8 (bit 128): the loop-slot control (count 3) for all rows. The
+// Family 8 (bit 128): the G0 loop-slot control (count 3) for all rows. The
 // per-row skip loop already ran the same fuse check for its row; when every
 // row passes, one ControlFusedRows runs the arithmetic, else the original
 // per-row fused/unfused lines run (shapes are row-independent, so in practice
@@ -4712,7 +4843,7 @@ static void Inkling2RowsControlG0(QwenGpuArena& arena,
       out_stride, stream);
 }
 
-// Family 8 (bit 128): the attention-input norms for all rows. Only the
+// Family 8 (bit 128): the G0 attention-input norms for all rows. Only the
 // fused branches have R-row forms (the plain LaunchRMSNorm branches stay in
 // the per-row skip loop and this function does nothing for them).
 static void Inkling2RowsNormsG0(QwenGpuArena& arena,
@@ -4902,7 +5033,7 @@ static void Inkling2RowsNormsG0(QwenGpuArena& arena,
   // Unfused plain norms: already ran per row in the skip loop.
 }
 
-// Family 8 (bit 128): the FFN control (count 1) for all rows.
+// Family 8 (bit 128): the G4 FFN control (count 1) for all rows.
 static void Inkling2RowsControlG4(QwenGpuArena& arena,
                                   const models::QwenModelWeights& weights,
                                   const models::inkling2::WalkEntry& entry,
@@ -5004,7 +5135,7 @@ static void Inkling2RowsControlG4(QwenGpuArena& arena,
       out_stride, stream);
 }
 
-// Family 8 (bit 128): the FFN norm for all rows (Q8-mapped case only; the
+// Family 8 (bit 128): the G4 FFN norm for all rows (Q8-mapped case only; the
 // plain branch already ran per row in the skip loop). No Q8 is written: in
 // rows mode no consumer reads the shared slot.
 static void Inkling2RowsNormG4(QwenGpuArena& arena,
@@ -5051,7 +5182,7 @@ static void Inkling2RowsNormG4(QwenGpuArena& arena,
                       g_ink_rows_q8ds, hidden / 32, hidden, nrows, eps, stream);
 }
 
-// Family 8 (bit 128): the MoE router for all rows (fused path only; the
+// Family 8 (bit 128): the G4 MoE router for all rows (fused path only; the
 // grouped router has no R-row form and stays per-row).
 static void Inkling2RowsRouterG4(QwenGpuArena& arena,
                                  const models::QwenModelWeights& weights,
@@ -5122,7 +5253,7 @@ static void Inkling2RowsRouterG4(QwenGpuArena& arena,
   }
 }
 
-// Family 9 (bit 256): the mixes for all rows — the loop-slot bank mix
+// Family 9 (bit 256): the G0 mixes for all rows — the loop-slot bank mix
 // plus the attention-input mix. Branch 3 (SWA without control fusion:
 // three 1-column mixes) has no single R-row form and stays in the per-row
 // skip loop; every other branch runs here as one rows launch. No Q8 is
@@ -5267,7 +5398,7 @@ static void Inkling2RowsMixG0(QwenGpuArena& arena,
                                    stream);
 }
 
-// Family 9 (bit 256): the FFN mix for all rows.
+// Family 9 (bit 256): the G4 FFN mix for all rows.
 static void Inkling2RowsMixG4(QwenGpuArena& arena,
                               const models::QwenModelWeights& weights,
                               const models::inkling2::WalkEntry& entry,
@@ -5336,13 +5467,15 @@ static void Inkling2RowsMixHead(QwenGpuArena& arena,
                                    nrows, eps, stream);
 }
 
-void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
-                               const models::QwenModelWeights& weights,
-                               const tokenization::TokenId* tokens,
-                               std::uint32_t rows, std::uint32_t pos0,
-                               float* logits_out, float* row_conv_out,
-                               float* tap_host_out_or_null) {
+static void ExecuteInkling2DecodeRowsImpl(
+    QwenGpuArena& arena, const models::QwenModelWeights& weights,
+    const tokenization::TokenId* tokens, QwenGpuArena* const* row_arenas,
+    const std::uint32_t* row_pos, std::uint32_t rows, std::uint32_t pos0,
+    float* logits_out, float* row_conv_out, float* tap_host_out_or_null) {
   const auto& config = weights.config;
+  // Cross-session batch: when row_arenas is set, row r runs against session
+  // row_arenas[r]'s own KV / conv state at position row_pos[r] (not pos0 + r).
+  const bool multi = row_arenas != nullptr;
   if (!config.inkling2) {
     throw std::runtime_error(
         "inkling2 decode rows called for a non-inkling2 config");
@@ -5356,8 +5489,27 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
   if (logits_out == nullptr) {
     throw std::runtime_error("inkling2 decode rows needs a logits buffer");
   }
+  if (multi) {
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      if (row_arenas[r] == nullptr || row_arenas[r]->d_inkling_kv == nullptr ||
+          row_arenas[r]->d_inkling_conv == nullptr) {
+        throw std::runtime_error(
+            "inkling2 decode batch session lacks the loop caches");
+      }
+    }
+  }
+  auto pos_of = [&](std::uint32_t r) -> std::uint32_t {
+    return multi ? row_pos[r] : pos0 + r;
+  };
   const std::uint32_t max_context = arena.GetMaxContext();
-  if (pos0 + rows > max_context) {
+  if (multi) {
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      if (row_pos[r] >= max_context) {
+        throw std::runtime_error(
+            "inkling2 decode batch position exceeds the GPU context length");
+      }
+    }
+  } else if (pos0 + rows > max_context) {
     throw std::runtime_error(
         "inkling2 decode rows exceed the GPU context length");
   }
@@ -5377,7 +5529,7 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
   // QFOLD_ATTN stays single-row: this path launches the single-row attention
   // once per row into ONE GENERIC slot, and RunSite_F3 consumes the rows'
   // bytes after the whole loop, so rows 0..R-2 would read the last row's
-  // activation. Rows keep the LaunchGEMV quant (falls back when the flag
+  // activation. Rows keep the LaunchGEMV quant (F3 falls back when the flag
   // is false).
   constexpr bool qfold_attn = false;
   const bool mixnorm = Inkling2FuseMixNorm();
@@ -5419,10 +5571,10 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
   for (std::uint32_t r = 0; r < rows; ++r) {
     row_states[r].s = models::inkling2::ScratchAtRows(config, max_context,
                                                       rows_base, rows, r);
-    row_states[r].pos = pos0 + r;
+    row_states[r].pos = pos_of(r);
     row_states[r].block_cap = static_cast<std::uint32_t>(
         models::inkling2::Inkling2BlockRows(config));
-    // Embedding per row (token tokens[r], position pos0 + r): the same
+    // Embedding per row (token tokens[r], position pos_of(r)): the same
     // lookup + token-norm arithmetic as the single-row step.
     LaunchEmbeddingLookup(weights.token_embd.data, weights.token_embd.type,
                           static_cast<std::uint32_t>(tokens[r]),
@@ -5465,6 +5617,26 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
   ctx.conv_slot_floats = conv_slot_floats;
   ctx.hooks_off = true;
   ctx.rows_mode = true;
+  if (multi) {
+    // Each row's own session plane bases (identical offset layout, distinct
+    // arena memory) and its position; the rows kernels read these per row.
+    ctx.multi_rows = true;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      QwenGpuArena& ra = *row_arenas[r];
+      __half* rk = static_cast<__half*>(static_cast<void*>(ra.d_inkling_kv));
+      ctx.k_full_row[r] = rk;
+      ctx.v_full_row[r] = rk + geometry.full_plane_elements;
+      ctx.k_local_row[r] = ctx.v_full_row[r] + geometry.full_plane_elements;
+      ctx.v_local_row[r] = ctx.k_local_row[r] + geometry.local_plane_elements;
+      ctx.conv_base_row[r] = ra.d_inkling_conv;
+      ctx.pos_row[r] = row_pos[r];
+    }
+    Inkling2RowsSessionEnsure(arena.stream);
+    HIP_CHECK(hipMemcpyAsync(
+        g_ink_rows_pos, ctx.pos_row,
+        static_cast<std::size_t>(rows) * sizeof(std::uint32_t),
+        hipMemcpyHostToDevice, arena.stream));
+  }
   const models::inkling2::Walk walk =
       models::inkling2::WalkOrder(config);
   // which rows families run this step (each needs >= 2 rows; nrows == 1
@@ -5478,7 +5650,12 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
                          Inkling2UseDattnV2();
   const bool rows_mix = (rows_mask & 256u) != 0u && rows >= 2;
   const bool rows_ctrl = (rows_mask & 128u) != 0u && rows >= 2;
-  // step 2: taus are identical for every visit of one step (pos0 + r), so
+  if (multi && rows >= 2 && (!rows_conv || !rows_attn)) {
+    throw std::runtime_error(
+        "inkling2 batch sessions require the rows conv + fused V2 attention "
+        "families (SUPERROC_INK_ROWS_MULTI bits 32 and 64)");
+  }
+  // step 2: taus are identical for every visit of one step (pos_of(r)), so
   // upload ALL of the step's taus in ONE H2D here instead of one H2D per
   // prologue launch. Mix args / bank args differ per visit (blocks grow), so
   // they stay one H2D per launch (already single, not per row); the done
@@ -5488,7 +5665,7 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
     Inkling2RowsP2cEnsure(arena.stream);
     float taus_all[8];
     for (std::uint32_t r = 0; r < rows; ++r) {
-      taus_all[r] = Inkling2Tau(pos0 + r, config.log_scale_alpha,
+      taus_all[r] = Inkling2Tau(pos_of(r), config.log_scale_alpha,
                                 config.log_scale_floor);
     }
     HIP_CHECK(hipMemcpyAsync(g_ink_rows_tau, taus_all,
@@ -5496,7 +5673,7 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
                              hipMemcpyHostToDevice, arena.stream));
   }
   for (const auto& entry : walk) {
-    // Control/norms read the mix, so whenever the mix runs as rows the
+    // G0's control/norms read the mix, so whenever the mix runs as rows the
     // per-row loop defers them too; the rows (or deferred per-row) calls run
     // below in single-row order.
     const bool rows_g0 = rows_mix || rows_ctrl;
@@ -5540,7 +5717,7 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
         RunVisit_G1(arena, weights, entry, row_states[r], ctx);
         if (row_conv_out != nullptr) {
           // K/V segments only, right after this row's update (interleaved:
-          // the loops below update other segments for later rows
+          // the G4/G5 loops below update other segments for later rows
           // first, so a deferred copy would leak future rows into rows
           // 0..n-2 snapshots).
           const std::size_t kv_seg_floats =
@@ -5586,7 +5763,7 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
     }
     RunSite_F3(arena, weights, entry, row_states.data(), rows, ctx);
     if (rows_conv) {
-      // s.proj already ran in the attention output step; the rows convolution lands before the
+      // s.proj already ran in F3; the rows convolution lands before the
       // residual/copy joins the stream in the per-row loop.
       Inkling2RowsConvG4(arena, weights, entry, row_states.data(), rows, ctx,
                          row_conv_out == nullptr
@@ -5595,7 +5772,7 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
                                 static_cast<std::size_t>(entry.slot) *
                                     conv_slot_floats));
     }
-    // Like the loop-slot control, the control/norm/router read the mix: defer them whenever
+    // Like G0, the G4 control/norm/router read the mix: defer them whenever
     // the mix runs as rows.
     const bool rows_g4 = rows_mix || rows_ctrl;
     ctx.rows_skip = (rows_conv ? kRowsSkipG4Conv : 0u) |
@@ -5635,7 +5812,7 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
     }
     RunSite_F1(arena, weights, entry, row_states.data(), rows, ctx);
     if (rows_conv) {
-      // s.ffn_out already ran in the FFN output step; the rows convolution lands before the
+      // s.ffn_out already ran in F1; the rows convolution lands before the
       // residual joins the stream in the per-row loop, and it writes the
       // full per-row snapshots (no segment copies below).
       Inkling2RowsConvG5(arena, weights, entry, row_states.data(), rows, ctx,
@@ -5670,7 +5847,7 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
       }
     }
   }
-  // QFOLD_ATTN: the rows head norm writes each row's S6 Q8_1 into the
+  // QFOLD_ATTN S6: the rows head norm writes each row's S6 Q8_1 into the
   // per-row fold buffer exactly when the single row's head folds; the head
   // GEMV reads it via verify_m_q (FP4 head only).
   const bool fold_s6 = InkRowsFoldS6For(ctx, rows);
@@ -5747,6 +5924,70 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
   }
   ctx.tap_host_row = nullptr;
   superroc_fp4_expert_split_flush();
+}
+
+void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
+                               const models::QwenModelWeights& weights,
+                               const tokenization::TokenId* tokens,
+                               std::uint32_t rows, std::uint32_t pos0,
+                               float* logits_out, float* row_conv_out,
+                               float* tap_host_out_or_null) {
+  ExecuteInkling2DecodeRowsImpl(arena, weights, tokens, nullptr, nullptr, rows,
+                                pos0, logits_out, row_conv_out,
+                                tap_host_out_or_null);
+}
+
+void ExecuteInkling2DecodeRowsMulti(
+    QwenGpuArena& coordinator, const models::QwenModelWeights& weights,
+    std::span<const Inkling2DecodeRow> sessions, float* logits_staging) {
+  const std::uint32_t rows = static_cast<std::uint32_t>(sessions.size());
+  if (rows == 0 || rows > 8) {
+    throw std::runtime_error("inkling2 decode rows multi needs 1..8 sessions");
+  }
+  if (logits_staging == nullptr) {
+    throw std::runtime_error(
+        "inkling2 decode rows multi needs a logits buffer");
+  }
+  tokenization::TokenId tokens[8] = {};
+  QwenGpuArena* arenas[8] = {};
+  std::uint32_t pos[8] = {};
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    if (sessions[r].arena == nullptr) {
+      throw std::runtime_error(
+          "inkling2 decode rows multi: null session arena");
+    }
+    arenas[r] = sessions[r].arena;
+    tokens[r] = sessions[r].token;
+    pos[r] = sessions[r].pos;
+  }
+  if (rows == 1 && arenas[0] != &coordinator) {
+    // A single row takes the single-session path, which reads the coordinator
+    // arena's own state; require the session to be that arena.
+    throw std::runtime_error(
+        "inkling2 decode rows multi: one-row coordinator mismatch");
+  }
+  ExecuteInkling2DecodeRowsImpl(coordinator, weights, tokens, arenas, pos, rows,
+                                0, logits_staging, nullptr, nullptr);
+  // Land each row's softcapped logits in its own session scratch and argmax
+  // there, so a batched step leaves every session exactly as a serial step.
+  const auto& config = weights.config;
+  const std::uint32_t vocab =
+      config.vocab_size_unpadded != 0
+          ? config.vocab_size_unpadded
+          : static_cast<std::uint32_t>(config.vocab_size);
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    models::inkling2::Scratch scratch = arenas[r]->GetInkling2Scratch();
+    if (scratch.logits == nullptr || scratch.sampled == nullptr) {
+      throw std::runtime_error(
+          "inkling2 decode rows multi: session scratch is not allocated");
+    }
+    HIP_CHECK(hipMemcpyAsync(
+        scratch.logits,
+        logits_staging + static_cast<std::size_t>(r) * vocab,
+        static_cast<std::size_t>(vocab) * sizeof(float),
+        hipMemcpyDeviceToDevice, coordinator.stream));
+    LaunchGPUArgmax(scratch.logits, scratch.sampled, vocab, coordinator.stream);
+  }
 }
 
 tokenization::TokenId QwenGpuExecutor::ForwardInkling2PromptChunk(    std::span<const tokenization::TokenId> prompt_tokens,

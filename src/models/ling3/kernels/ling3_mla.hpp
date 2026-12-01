@@ -337,6 +337,14 @@ inline int mla_splitk_slice_auto(int n_pos, int target_wg) {
 // wv_b and writing `out`; w.wv_b / w.wv_bT are then not read and `out` and
 // the wo Q8_1 epilogue are unused (passing wo_qs together with lat_out
 // aborts). `inv_out` must be non-null whenever `lat_out` is.
+//
+// `wide_heads` (default 0): non-zero routes the single-row partial through
+// the all-heads-in-one-workgroup kernel (one workgroup per slice holding
+// every head, 33..64 heads) instead of the head-shared one, keeping the
+// [head][slice] partial layout and the reduce. The two kernels sum each
+// position in a different order, so the single-row values agree to ~1e-6
+// relative and are not bit-identical; the m-row wide partial
+// (mla_attn_splitk_m, m >= 2) is bit-identical to the grouped kernel's.
 void mla_attn_splitk(
     const MlaShape& sh, const MlaScalars& sc, const MlaWeights& w,
     const MlaCache& cache, int n_pos, const MlaInputs& in, const View& out,
@@ -347,7 +355,7 @@ void mla_attn_splitk(
                       // group instead of once per head
     hipStream_t stream, std::int8_t* wo_qs = nullptr, float* wo_ds = nullptr,
     const float* q_abs_pre = nullptr, float* lat_out = nullptr,
-    float* inv_out = nullptr);
+    float* inv_out = nullptr, int wide_heads = 0);
 
 // The whole decode block (RoPE, latent norm, cache append, split-K attention).
 // `pos` is a DEVICE pointer, exactly like mla_block's.

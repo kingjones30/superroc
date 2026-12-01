@@ -51,6 +51,18 @@ int ling3_route(const float* x, const float* gate, const float* bias, int k,
                 float w_scale, int norm_w, int* ids, float* weights,
                 hipStream_t stream = nullptr);
 
+/// ling3_route as ONE launch: the logits kernel, and the block that finishes
+/// last runs k_route_fast's body on the logits in its tail (the same
+/// comparators, the same bitonic network; the two sorts take their
+/// intra-warp sub-stages without a block barrier). Same ids / weights as
+/// ling3_route bit for bit. Refuses (LING3_ERR_ARG, nothing launched) when
+/// LING3_ROUTE_REF=1 or the shared memory the pair needs exceeds the device's
+/// per-block limit; the caller then runs ling3_route.
+int ling3_route_tail(const float* x, const float* gate, const float* bias,
+                     int k, int n_expert, int n_used, int n_groups,
+                     int n_group_used, float w_scale, int norm_w, int* ids,
+                     float* weights, hipStream_t stream = nullptr);
+
 int ling3_swiglu(const float* gate, const float* up, float* h, int n,
                  float limit, hipStream_t stream = nullptr);
 int ling3_vec_add(const float* a, const float* b, float* y, int n,

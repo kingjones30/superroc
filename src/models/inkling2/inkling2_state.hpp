@@ -14,6 +14,18 @@
 
 namespace superroc::models::inkling2 {
 
+/// Cross-session batched decode switch (SUPERROC_INK_BATCH_SESSIONS, exact
+/// "1"): lets the decode-rows pass run K sessions' next tokens as one rows
+/// pass, each row against its own KV / conv state at its own position. Read
+/// once; unset, "0" or anything else keeps the serial default (the guard).
+[[nodiscard]] inline bool Inkling2BatchSessionsEnabled() noexcept {
+  static const bool enabled = []() {
+    const char* e = std::getenv("SUPERROC_INK_BATCH_SESSIONS");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return enabled;
+}
+
 /// One entry of the slot walk: the cache slot, its position inside the pass
 /// (block starts are `ip % mix_block_size == 0`), the pass (0 = the physical
 /// pass, >= 1 = a re-entered pass whose inputs get the cross-pass control), and

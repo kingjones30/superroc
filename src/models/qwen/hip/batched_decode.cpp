@@ -14,6 +14,7 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/models/flint/hip/flint_attention.hpp"  // Flint
 #include "src/models/glimmer/hip/glimmer_decode.hpp"  // LFM2 (fp32 KV + attention)
+#include "src/models/inkling2/hip/inkling2_decode.hpp"
 #include "src/models/lfm2/hip/lfm2_attention.hpp"
 #include "src/models/lfm2/hip/lfm2_kernels.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
@@ -1028,6 +1029,88 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     (void)CheckedSampleToken(host_frontiers[row], vocab_size);
   return {host_frontiers.begin(),
           host_frontiers.begin() + static_cast<std::ptrdiff_t>(batch_size)};
+}
+
+std::vector<tokenization::TokenId>
+QwenGpuExecutor::ForwardInkling2DecodeRowsBatch(
+    std::span<const QwenGpuBatchItem> items) {
+  for (const auto& item : items)
+    if (item.executor)
+      item.executor->CheckReset();
+  if (items.size() < 2 || items.size() > 8) {
+    throw std::invalid_argument(
+        "Inkling2 GPU decode batch requires two to eight sessions");
+  }
+  QwenGpuExecutor* coordinator = items.front().executor;
+  if (coordinator == nullptr) {
+    throw std::invalid_argument(
+        "Inkling2 GPU decode batch contains a null session");
+  }
+  const auto* shared_model = coordinator->model_.get();
+  const std::uint64_t shared_policy = coordinator->policy_.Fingerprint();
+  for (std::size_t index = 0; index < items.size(); ++index) {
+    QwenGpuExecutor* executor = items[index].executor;
+    if (executor == nullptr || executor->model_.get() != shared_model ||
+        executor->policy_.Fingerprint() != shared_policy) {
+      throw std::invalid_argument(
+          "Inkling2 GPU decode batch sessions are not execution-compatible");
+    }
+    if (items[index].position >= executor->arena_.GetMaxContext()) {
+      throw std::length_error(
+          "token position exceeds a batched Inkling2 session context");
+    }
+    for (std::size_t previous = 0; previous < index; ++previous) {
+      if (items[previous].executor == executor) {
+        throw std::invalid_argument(
+            "Inkling2 GPU decode batch contains a duplicate session");
+      }
+    }
+    // The coordinator takes ownership of every session's KV / conv state, so
+    // each non-coordinator stream must be idle first.
+    if (executor != coordinator) {
+      HIP_CHECK(hipStreamSynchronize(executor->arena_.stream));
+    }
+  }
+
+  const std::size_t batch_size = items.size();
+  const auto& weights = coordinator->weights_;
+  const auto& config = weights.config;
+  auto& arena = coordinator->arena_;
+  const std::uint32_t vocab =
+      config.vocab_size_unpadded != 0
+          ? config.vocab_size_unpadded
+          : static_cast<std::uint32_t>(config.vocab_size);
+  // Staging holds batch * vocab unpadded logits; a batched Inkling2 step never
+  // reuses d_verification_logits_ elsewhere.
+  coordinator->EnsureVerificationLogits(batch_size);
+  float* staging = coordinator->d_verification_logits_;
+
+  std::array<Inkling2DecodeRow, 8> rows{};
+  for (std::size_t row = 0; row < batch_size; ++row) {
+    rows[row].arena = &items[row].executor->arena_;
+    rows[row].token = items[row].token_id;
+    rows[row].pos = items[row].position;
+  }
+  ExecuteInkling2DecodeRowsMulti(
+      arena, weights,
+      std::span<const Inkling2DecodeRow>(rows.data(), batch_size), staging);
+  HIP_CHECK(hipStreamSynchronize(arena.stream));
+
+  std::vector<tokenization::TokenId> frontiers;
+  frontiers.reserve(batch_size);
+  for (std::size_t row = 0; row < batch_size; ++row) {
+    models::inkling2::Scratch scratch =
+        items[row].executor->arena_.GetInkling2Scratch();
+    if (scratch.sampled == nullptr) {
+      throw std::runtime_error(
+          "Inkling2 GPU decode batch session scratch is not allocated");
+    }
+    std::uint32_t sampled = 0;
+    HIP_CHECK(hipMemcpy(&sampled, scratch.sampled, sizeof(std::uint32_t),
+                        hipMemcpyDeviceToHost));
+    frontiers.push_back(CheckedSampleToken(sampled, vocab));
+  }
+  return frontiers;
 }
 
 std::vector<tokenization::TokenId>

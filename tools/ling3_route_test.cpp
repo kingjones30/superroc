@@ -195,6 +195,38 @@ void RunCase(const char * label, const std::vector<float> & x,
       std::printf("\n");
     }
   }
+
+  // 3. the one-launch router (the logits kernel with the top-8 in its tail):
+  // ids and weights against the reference router's, logits against the shipped
+  // router's (the tail writes them into the same scratch ling3_route used).
+  {
+    hipMemset(d_ib, 0x7f, nid_b); hipMemset(d_wb, 0x7f, nwt_b);
+    const int rc_c = ling3_route_tail(d_x, d_gate, d_bias, k_hidden, n_expert, n_used,
+                                      n_groups, n_group_used, 1.0f, 1, d_ib, d_wb);
+    CHECK(rc_c == LING3_OK, "ling3_route_tail rc");
+    CHECK(hipDeviceSynchronize() == hipSuccess, "sync after tail");
+    std::vector<int> itl(n_used);
+    std::vector<float> wtl(n_used);
+    hipMemcpy(itl.data(), d_ib, nid_b, hipMemcpyDeviceToHost);
+    hipMemcpy(wtl.data(), d_wb, nwt_b, hipMemcpyDeviceToHost);
+    int tiddiff = 0, twdiff = 0;
+    for (int i = 0; i < n_used; ++i) {
+      if (ia[i] != itl[i]) ++tiddiff;
+      if (wa[i] != wtl[i]) ++twdiff;
+    }
+    CHECK(tiddiff == 0, "one-launch router ids differ from the reference router's");
+    CHECK(twdiff == 0, "one-launch router weights differ from the reference router's");
+    if (verbose || tiddiff || twdiff) {
+      std::printf("  ROUTE %-36s tail: ids_diff=%d weights_diff=%d\n", label, tiddiff, twdiff);
+      if (tiddiff) {
+        std::printf("    ref ids:");
+        for (int i = 0; i < n_used && i < 8; ++i) std::printf(" %d", ia[i]);
+        std::printf("\n    tail ids:");
+        for (int i = 0; i < n_used && i < 8; ++i) std::printf(" %d", itl[i]);
+        std::printf("\n");
+      }
+    }
+  }
   hipFree(d_x); hipFree(d_gate); hipFree(d_bias); hipFree(d_la); hipFree(d_lb);
   hipFree(d_ia); hipFree(d_ib); hipFree(d_wa); hipFree(d_wb);
 }
@@ -332,6 +364,24 @@ int main() {
         std::printf("TIME %s: %.2f us/call over %d calls (whole ling3_route: k_route_logits + core)\n",
                     (refv && refv[0] == '1') ? "k_route (REF)" : "k_route_fast (default)",
                     (double) ms * 1000.0 / (double) iters, iters);
+        // The one-launch router at the same shape, when it applies.
+        if (!(refv && refv[0] == '1') && ling3_route_tail(d_tx, d_tgate, d_tbias, k_hidden, n_expert,
+                                                           n_used, n_groups, n_group_used, 1.0f, 1,
+                                                           d_tids, d_tw) == LING3_OK) {
+          for (int i = 0; i < 20; ++i)
+            ling3_route_tail(d_tx, d_tgate, d_tbias, k_hidden, n_expert, n_used,
+                             n_groups, n_group_used, 1.0f, 1, d_tids, d_tw);
+          hipDeviceSynchronize();
+          hipEventRecord(t0);
+          for (int i = 0; i < iters; ++i)
+            ling3_route_tail(d_tx, d_tgate, d_tbias, k_hidden, n_expert, n_used,
+                             n_groups, n_group_used, 1.0f, 1, d_tids, d_tw);
+          hipEventRecord(t1);
+          hipEventSynchronize(t1);
+          hipEventElapsedTime(&ms, t0, t1);
+          std::printf("TIME tail (one launch): %.2f us/call over %d calls (k_route_logits_tail)\n",
+                      (double) ms * 1000.0 / (double) iters, iters);
+        }
         hipEventDestroy(t0);
         hipEventDestroy(t1);
       } else {

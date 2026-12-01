@@ -2901,13 +2901,17 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelS2Rows(
     float inv_scale, const float* gate, std::uint32_t gate_stride,
     std::uint32_t row_base, std::uint32_t s2_cells, std::uint32_t s2_cap,
     std::int8_t* qs_rows, std::uint32_t qs_stride, float* ds_rows,
-    std::uint32_t ds_stride) {
+    std::uint32_t ds_stride,
+    const __half* const* k_rows, const __half* const* v_rows,
+    const std::uint32_t* pos_rows) {
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t split = blockIdx.x;
   const std::uint32_t kv_head = blockIdx.y;
   const std::uint32_t rr = blockIdx.z;
   const std::uint32_t r = row_base + rr;
-  const std::uint32_t pos_r = pos0 + r;
+  const __half* k_plane = k_rows != nullptr ? k_rows[r] : k_base;
+  const __half* v_plane = v_rows != nullptr ? v_rows[r] : v_base;
+  const std::uint32_t pos_r = pos_rows != nullptr ? pos_rows[r] : pos0 + r;
   const std::uint32_t n_cells_r =
       ring != 0 ? (pos_r + 1 < window ? pos_r + 1 : window)
                 : (pos_r + 1 < plane_rows ? pos_r + 1 : plane_rows);
@@ -2990,7 +2994,7 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelS2Rows(
         const std::uint32_t j = i / k_vec_row;
         const std::uint32_t v = i % k_vec_row;
         const __half* kr =
-            k_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+            k_plane + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
         const float4 k4 = reinterpret_cast<const float4*>(kr)[v];
         const __half* kh = reinterpret_cast<const __half*>(&k4);
         for (std::uint32_t u = 0; u < 8U; ++u) {
@@ -3002,7 +3006,7 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelS2Rows(
         const std::uint32_t j = i / head_dim;
         const std::uint32_t d = i % head_dim;
         s_kv[j][d] =
-            (k_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim)[d];
+            (k_plane + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim)[d];
       }
     }
     __syncthreads();
@@ -3079,7 +3083,7 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelS2Rows(
         const std::uint32_t j = i / k_vec_row;
         const std::uint32_t v = i % k_vec_row;
         const __half* vr =
-            v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+            v_plane + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
         const float4 v4 = reinterpret_cast<const float4*>(vr)[v];
         const __half* vh = reinterpret_cast<const __half*>(&v4);
         for (std::uint32_t u = 0; u < 8U; ++u) {
@@ -3091,7 +3095,7 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelS2Rows(
         const std::uint32_t j = i / head_dim;
         const std::uint32_t d = i % head_dim;
         s_kv[j][d] =
-            (v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim)[d];
+            (v_plane + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim)[d];
       }
     }
     __syncthreads();
@@ -3245,13 +3249,17 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelM1Rows(
     std::uint32_t window, std::uint32_t pos0, std::uint32_t extent,
     float inv_scale, const float* gate, std::uint32_t gate_stride,
     std::uint32_t row_base, std::int8_t* qs_rows, std::uint32_t qs_stride,
-    float* ds_rows, std::uint32_t ds_stride) {
+    float* ds_rows, std::uint32_t ds_stride,
+    const __half* const* k_rows, const __half* const* v_rows,
+    const std::uint32_t* pos_rows) {
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t split = blockIdx.x;
   const std::uint32_t kv_head = blockIdx.y;
   const std::uint32_t rr = blockIdx.z;
   const std::uint32_t r = row_base + rr;
-  const std::uint32_t pos_r = pos0 + r;
+  const __half* k_plane = k_rows != nullptr ? k_rows[r] : k_base;
+  const __half* v_plane = v_rows != nullptr ? v_rows[r] : v_base;
+  const std::uint32_t pos_r = pos_rows != nullptr ? pos_rows[r] : pos0 + r;
   const std::uint32_t n_cells_r =
       ring != 0 ? (pos_r + 1 < window ? pos_r + 1 : window)
                 : (pos_r + 1 < plane_rows ? pos_r + 1 : plane_rows);
@@ -3346,7 +3354,7 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelM1Rows(
     const std::uint32_t j = static_cast<std::uint32_t>(p % nc);
     const std::uint32_t cell = c0 + j;
     const __half* kr =
-        k_base + (kv_head_base + cache_row(cell)) * head_dim;
+        k_plane + (kv_head_base + cache_row(cell)) * head_dim;
     float acc = 0.0F;
     for (std::uint32_t d = 0; d < head_dim; d += 2) {
       const __half2 k2 = reinterpret_cast<const __half2*>(kr)[d / 2];
@@ -3411,7 +3419,7 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelM1Rows(
         const std::uint32_t j = i / k_vec_row;
         const std::uint32_t v = i % k_vec_row;
         const __half* vr =
-            v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+            v_plane + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
         const float4 v4 = reinterpret_cast<const float4*>(vr)[v];
         const __half* vh = reinterpret_cast<const __half*>(&v4);
         for (std::uint32_t u = 0; u < 8U; ++u) {
@@ -3423,7 +3431,7 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelM1Rows(
         const std::uint32_t j = i / head_dim;
         const std::uint32_t d = i % head_dim;
         s_v[j][d] =
-            (v_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim)[d];
+            (v_plane + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim)[d];
       }
     }
     __syncthreads();
@@ -3568,7 +3576,9 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelV6Rows(
     std::uint32_t window, std::uint32_t pos0, std::uint32_t extent,
     float /*inv_scale*/, const float* gate, std::uint32_t gate_stride,
     std::uint32_t row_base, std::int8_t* qs_rows, std::uint32_t qs_stride,
-    float* ds_rows, std::uint32_t ds_stride) {
+    float* ds_rows, std::uint32_t ds_stride,
+    const __half* const* k_rows, const __half* const* v_rows,
+    const std::uint32_t* pos_rows) {
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t lane = tid & 31U;
   const std::uint32_t wave = tid >> 5U;
@@ -3578,7 +3588,9 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelV6Rows(
   const std::uint32_t kv_head = blockIdx.y;
   const std::uint32_t rr = blockIdx.z;
   const std::uint32_t r = row_base + rr;
-  const std::uint32_t pos_r = pos0 + r;
+  const __half* k_plane = k_rows != nullptr ? k_rows[r] : k_base;
+  const __half* v_plane = v_rows != nullptr ? v_rows[r] : v_base;
+  const std::uint32_t pos_r = pos_rows != nullptr ? pos_rows[r] : pos0 + r;
   const std::uint32_t n_cells_r =
       ring != 0 ? (pos_r + 1 < window ? pos_r + 1 : window)
                 : (pos_r + 1 < plane_rows ? pos_r + 1 : plane_rows);
@@ -3664,7 +3676,7 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelV6Rows(
       const std::uint32_t j = i / k_vec_row;
       const std::uint32_t vi = i % k_vec_row;
       const __half* row =
-          k_base + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
+          k_plane + (kv_head_base + cache_row(c0 + t0 + j)) * head_dim;
       v = reinterpret_cast<const float4*>(row)[vi];
     }
     k_pre = v;
@@ -3773,7 +3785,7 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelV6Rows(
     uint4 v = make_uint4(0U, 0U, 0U, 0U);
     if (v_key < jt) {
       const __half* row =
-          v_base + (kv_head_base + cache_row(c0 + t0 + v_key)) * head_dim;
+          v_plane + (kv_head_base + cache_row(c0 + t0 + v_key)) * head_dim;
       v = reinterpret_cast<const uint4*>(row + v_slice)[0];
     }
     const __half* vh = reinterpret_cast<const __half*>(&v);
@@ -4874,7 +4886,9 @@ void LaunchInkling2DecodeAttentionV2Rows(
     std::uint32_t pos0, std::uint32_t extent, std::uint32_t rows,
     hipStream_t stream, const float* gate, std::uint32_t gate_stride,
     std::int8_t* qs_rows, std::uint32_t qs_stride, float* ds_rows,
-    std::uint32_t ds_stride) {
+    std::uint32_t ds_stride, const __half* const* k_rows,
+    const __half* const* v_rows, const std::uint32_t* pos_rows,
+    const std::uint32_t* pos_host) {
   if (rows == 0 || rows > 8) {
     throw std::runtime_error("inkling2 decode rows: rows outside 1..8");
   }
@@ -4905,14 +4919,19 @@ void LaunchInkling2DecodeAttentionV2Rows(
       1.0F / std::sqrt(static_cast<float>(head_dim));
   // One launch per maximal consecutive same-path run of rows (positions are
   // monotonic, so at most one S2/M1 group plus one V6 group can occur).
+  // Cross-session rows carry their own positions, which may be out of order,
+  // so routing reads the host position array when one is supplied.
+  auto pos_at = [&](std::uint32_t i) {
+    return pos_host != nullptr ? pos_host[i] : pos0 + i;
+  };
   std::uint32_t r = 0;
   while (r < rows) {
     DattnRowsRoute first =
-        DattnV2RouteRow(pos0 + r, ring, window, plane_rows, group, head_dim);
+        DattnV2RouteRow(pos_at(r), ring, window, plane_rows, group, head_dim);
     std::uint32_t run = 1;
     std::uint32_t s_max = first.n_splits;
     while (r + run < rows) {
-      DattnRowsRoute next = DattnV2RouteRow(pos0 + r + run, ring, window,
+      DattnRowsRoute next = DattnV2RouteRow(pos_at(r + run), ring, window,
                                            plane_rows, group, head_dim);
       if (next.path != first.path) {
         break;
@@ -4932,7 +4951,7 @@ void LaunchInkling2DecodeAttentionV2Rows(
             partials_row_stride, done, rows, heads, group, head_dim,
             plane_rows, ring, window, pos0, extent, inv_scale, gate,
             gate_stride, r, DattnS2CellsPerSplit(), DattnS2SplitCap(),
-            qs_rows, qs_stride, ds_rows, ds_stride);
+            qs_rows, qs_stride, ds_rows, ds_stride, k_rows, v_rows, pos_rows);
         V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelS2Rows");
         break;
       case DattnRowsPath::kM1:
@@ -4942,7 +4961,7 @@ void LaunchInkling2DecodeAttentionV2Rows(
             scores_stride, scores_row_stride, out, out_stride, partials,
             partials_row_stride, done, rows, heads, group, head_dim,
             plane_rows, ring, window, pos0, extent, inv_scale, gate,
-            gate_stride, r, qs_rows, qs_stride, ds_rows, ds_stride);
+            gate_stride, r, qs_rows, qs_stride, ds_rows, ds_stride, k_rows, v_rows, pos_rows);
         V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelM1Rows");
         break;
       case DattnRowsPath::kV6:
@@ -4952,7 +4971,7 @@ void LaunchInkling2DecodeAttentionV2Rows(
             scores_stride, scores_row_stride, out, out_stride, partials,
             partials_row_stride, done, rows, heads, group, head_dim,
             plane_rows, ring, window, pos0, extent, inv_scale, gate,
-            gate_stride, r, qs_rows, qs_stride, ds_rows, ds_stride);
+            gate_stride, r, qs_rows, qs_stride, ds_rows, ds_stride, k_rows, v_rows, pos_rows);
         V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernelV6Rows");
         break;
     }

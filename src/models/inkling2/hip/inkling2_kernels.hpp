@@ -121,7 +121,8 @@ void LaunchInkling2ConvRows(const float* x, std::uint32_t x_stride,
                             std::uint32_t out_stride, std::uint32_t channels,
                             std::uint32_t rows, std::uint32_t width, float inv,
                             float* row_state_out,
-                            std::uint32_t row_state_stride, hipStream_t stream);
+                            std::uint32_t row_state_stride, hipStream_t stream,
+                            float* const* state_rows = nullptr);
 
 /// R-row (1..8) drop-in for LaunchInkling2ConvKV: same contract as
 /// LaunchInkling2ConvRows, with per-half inputs, taps and outputs.
@@ -134,7 +135,7 @@ void LaunchInkling2ConvKVRows(
     std::uint32_t outk_stride, float* outv, std::uint32_t outv_stride,
     std::uint32_t kv_channels, std::uint32_t rows, std::uint32_t width,
     float inv, float* row_state_out, std::uint32_t row_state_stride,
-    hipStream_t stream);
+    hipStream_t stream, float* const* state_rows = nullptr);
 
 /// R-row (1..8) drop-in for LaunchInkling2ConvResid: same contract as
 /// LaunchInkling2ConvRows, plus the per-row conv_out/add/out strides and
@@ -146,7 +147,8 @@ void LaunchInkling2ConvResidRows(
     std::uint32_t conv_out_stride, std::uint32_t channels, std::uint32_t rows,
     std::uint32_t width, float inv, const float* add, std::uint32_t add_stride,
     float* out, std::uint32_t out_stride, bool do_add, float* row_state_out,
-    std::uint32_t row_state_stride, hipStream_t stream);
+    std::uint32_t row_state_stride, hipStream_t stream,
+    float* const* state_rows = nullptr);
 
 /// Conv fusion, default on. SUPERROC_INK_CONV_FUSE=0 keeps the four
 /// separate Inkling2ConvKernel launches per slot.
@@ -318,7 +320,9 @@ void LaunchInkling2RelNormKvRows(
     float* table, std::uint32_t table_stride, std::uint32_t kv_heads,
     std::uint32_t head_dim, std::uint32_t rel_dims, std::uint32_t heads,
     std::uint32_t extent, std::uint32_t plane_rows, std::uint32_t ring,
-    std::uint32_t pos0, std::uint32_t rows, float eps, hipStream_t stream);
+    std::uint32_t pos0, std::uint32_t rows, float eps, hipStream_t stream,
+    __half* const* k_rows = nullptr, __half* const* v_rows = nullptr,
+    const std::uint32_t* pos_rows = nullptr);
 
 /// acc[index] += sum(x): the SUPERROC_INK_DUMP per-slot sums.
 /// Debug sums kept per cache slot (see Scratch::dump for the layout).

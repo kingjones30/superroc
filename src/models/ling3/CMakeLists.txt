@@ -525,6 +525,16 @@ set_source_files_properties(${PROJECT_SOURCE_DIR}/tools/ling3_fusion_w1_test.cpp
   PROPERTIES LANGUAGE HIP)
 
 
+# The eight-block one-row norms (decode fusion) against the one-block kernels:
+# y, rsum and the Q8_1 epilogue (qs, ds) memcmp'd on 2,560-wide rows chosen to
+# hit the amax tie, an all-zero row (d = 0), a -0.0 row, one huge element,
+# subnormals, a uniform row and random rows, for both the residual-add and the
+# plain form, with and without the epilogue; plus the shapes the mb form must
+# refuse. Needs the GPU; small and fast.
+add_executable(superroc_ling3_norm_mb_test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/tools/ling3_norm_mb_test.cpp)
+target_link_libraries(superroc_ling3_norm_mb_test PRIVATE superroc_ling3 ${CMAKE_DL_LIBS})
+
 # The memory ROOF of this box -- achieved read bandwidth for large
 # reads, MALL-cold. Every "% of roof" claim needs this number measured on the same
 # machine. Allocates its own buffer; never touches the model. Run it on an otherwise idle GPU.

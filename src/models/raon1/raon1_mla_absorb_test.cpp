@@ -519,6 +519,65 @@ int main() {
     std::fflush(stdout);
   }
 
+  // ---- the absorb_out kv unroll (loads in flight) keeps every byte ----
+  for (const int m : {1, 2, 4}) {
+    const std::size_t on = static_cast<std::size_t>(m) * o_dim;
+    std::vector<float> ref(on);
+    for (const int unroll : {4, 8, 16}) {
+      HIPCK(hipMemset(d_outm, 0, on * sizeof(float)));
+      HIPCK(hipMemset(d_outm_row, 0, on * sizeof(float)));
+      rk::mla_absorb_out(d_wvT, 0, static_cast<const float*>(d_latm),
+                         static_cast<const float*>(d_invm),
+                         static_cast<const float*>(d_gate4),
+                         static_cast<float*>(d_outm), heads, head_v, kvl, m,
+                         heads, o_dim, nullptr, /*unroll=*/1);
+      rk::mla_absorb_out(d_wvT, 0, static_cast<const float*>(d_latm),
+                         static_cast<const float*>(d_invm),
+                         static_cast<const float*>(d_gate4),
+                         static_cast<float*>(d_outm_row), heads, head_v, kvl, m,
+                         heads, o_dim, nullptr, unroll);
+      HIPCK(hipDeviceSynchronize());
+      HIPCK(hipMemcpy(ref.data(), d_outm, on * sizeof(float),
+                      hipMemcpyDeviceToHost));
+      HIPCK(hipMemcpy(outm_row.data(), d_outm_row, on * sizeof(float),
+                      hipMemcpyDeviceToHost));
+      const bool same =
+          std::memcmp(ref.data(), outm_row.data(), on * sizeof(float)) == 0;
+      std::printf(
+          "ABSORB_OUT_UNROLL m %d unroll %d identical %s of %zu floats\n", m,
+          unroll, same ? "yes" : "no", on);
+      if (!same) {
+        ++g_fail;
+      }
+    }
+    // The BF16 copy's unroll 1 vs 8 must match as well.
+    HIPCK(hipMemset(d_outm, 0, on * sizeof(float)));
+    HIPCK(hipMemset(d_outm_row, 0, on * sizeof(float)));
+    rk::mla_absorb_out(d_wvT16, 1, static_cast<const float*>(d_latm),
+                       static_cast<const float*>(d_invm),
+                       static_cast<const float*>(d_gate4),
+                       static_cast<float*>(d_outm), heads, head_v, kvl, m,
+                       heads, o_dim, nullptr, /*unroll=*/1);
+    rk::mla_absorb_out(d_wvT16, 1, static_cast<const float*>(d_latm),
+                       static_cast<const float*>(d_invm),
+                       static_cast<const float*>(d_gate4),
+                       static_cast<float*>(d_outm_row), heads, head_v, kvl, m,
+                       heads, o_dim, nullptr, /*unroll=*/8);
+    HIPCK(hipDeviceSynchronize());
+    HIPCK(hipMemcpy(ref.data(), d_outm, on * sizeof(float),
+                    hipMemcpyDeviceToHost));
+    HIPCK(hipMemcpy(outm_row.data(), d_outm_row, on * sizeof(float),
+                    hipMemcpyDeviceToHost));
+    const bool same16 =
+        std::memcmp(ref.data(), outm_row.data(), on * sizeof(float)) == 0;
+    std::printf("ABSORB_OUT_UNROLL m %d bf16 unroll 1 vs 8 identical %s\n", m,
+                same16 ? "yes" : "no");
+    if (!same16) {
+      ++g_fail;
+    }
+  }
+  std::fflush(stdout);
+
   // ---- m-row batching: the m-row matvec equals m copies of the m=1 one ----
   for (const int m : {2, 4}) {
     rk::mla_absorb_q(d_wkT, 0, dq, static_cast<float*>(d_qabs_bat), heads, nope,
