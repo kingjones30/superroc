@@ -6,6 +6,44 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.21.2] - 2026-12-01
+
+### Fixed
+
+- Inkling 2 Mini image input with a drafter loaded (`--speculative dspark`,
+  the setup on the model card): the prompt pass ran without the image, so the
+  model read placeholder tokens and described something else. Image requests
+  now see the image with the drafter loaded, on the first request, after other
+  requests and in follow-up turns. Without a drafter, image input was already
+  right.
+- Ling-3 with MTP on (`LING3_MTP=1`): the server primed the MTP head one
+  prompt row at a time, each a full head block with attention over the whole
+  prefix, so served prompts slowed down with their length. The batched prime is
+  now the default: 1.6K / 14K / 28K-token prompts went from 324 / 153 / 81 to
+  602 / 501 / 402 tok/s with identical greedy texts. `LING3_MTP_PRIME_BATCH=0`
+  keeps the old path.
+
+### Added
+
+All of these are opt-in; unset keeps the 0.21.1 behaviour.
+
+- Ling-3: `SUPERROC_LING3_DECODE_FUSE=1`, exact fusions of the decode step;
+  texts and perplexity identical. With all six, 1,194 to 722 kernel launches
+  and 29.69 to 28.39 ms per token at 2K. `SUPERROC_LING3_DECODE_FUSE_MASK`
+  selects them one by one; the default leaves out the shared-expert fusion,
+  which is exact but slower on its own.
+- Inkling 2 Mini: `SUPERROC_INK_BATCH_SESSIONS=1` decodes 2 to 8 concurrent
+  sessions in one pass: total generation 45.3 to 54.3 / 71.0 / 84.8 tok/s at
+  2 / 4 / 8 sessions, every session's text identical to the same request
+  alone. With a speculative drafter loaded, sessions keep decoding one at a
+  time (a one-time log line says so).
+- Raon-1-mini (preview) runs under `superroc serve`, with prompt-cache reuse
+  for follow-up turns. `SUPERROC_RAON1_MLA_WIDE=1` (with
+  `SUPERROC_RAON1_MLA_ABSORB=1`) runs decode attention with every head in one
+  workgroup per cache slice: 2K / 8K / 32K generation 36.3 / 27.5 / 14.4 to
+  40.8 / 38.2 / 32.3 tok/s, texts identical. Long prompts are still slow
+  (about 160 tok/s at 14K tokens).
+
 ## [0.21.1] - 2026-11-30
 
 ### Fixed
