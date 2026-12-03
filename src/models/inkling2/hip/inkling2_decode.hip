@@ -704,6 +704,9 @@ struct Inkling2StepCtx {
   /// launches the rows path already ran for all rows (kRowsSkip* bits);
   /// the per-row visit keeps its state mutations and skips those launches.
   std::uint32_t rows_skip = 0;
+  // Rows of this pass. The producers of every row run before the consumers of
+  // any row, so a slot shared by the rows holds only the last one's bytes.
+  std::uint32_t pass_rows = 1;
   /// Cross-session batch (SUPERROC_INK_BATCH_SESSIONS=1): row r is session
   /// r's next token, so the KV / conv bases and the position come per row
   /// instead of one arena's base plus pos0 + r. False for the single-session
@@ -800,7 +803,7 @@ static InkQ8FoldPlan InkQ8FoldPlanForG0(bool qfold_use,
                                         const models::inkling2::WalkEntry& entry,
                                         const Inkling2StepCtx& ctx) {
   InkQ8FoldPlan plan;
-  if (!qfold_use || !Inkling2CtrlFusedEnabled()) {
+  if (!qfold_use || !Inkling2CtrlFusedEnabled() || ctx.pass_rows >= 2) {
     return plan;
   }
   const auto& config = weights.config;
@@ -6310,6 +6313,7 @@ static void ExecuteInkling2DecodeRowsImpl(
   ctx.n_exec = n_exec;
   ctx.qfold = qfold;
   ctx.qfold_attn = qfold_attn;
+  ctx.pass_rows = rows;
   ctx.mixnorm = mixnorm;
   ctx.copyfold = copyfold;
   ctx.expert_ff = expert_ff;

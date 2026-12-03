@@ -2686,11 +2686,19 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelS2(
   // same sink term, same gate epilogue) and resets this kv head's counter
   // for the next launch. (A per-thread vote would admit a single thread,
   // not a block, and diverge at the barriers below.)
+  // Every wave writes a part of the row, so the block waits for all of them
+  // before thread 0 votes. The last block's second fence drops the shader
+  // array's cache (a barrier only drops the CU's), which can hold a line it
+  // shares with a neighbour's partials from before they were written.
   __threadfence();
+  __syncthreads();
   __shared__ unsigned s2_last;
   if (tid == 0) {
     s2_last =
         (atomicAdd(done + kv_head, 1U) + 1U == n_splits) ? 1U : 0U;
+    if (s2_last != 0U) {
+      __threadfence();
+    }
   }
   __syncthreads();
   // probe 3: skip the last-block combine fold (the arrival vote, fence
@@ -3154,7 +3162,10 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelS2Rows(
   // same sink term, same gate epilogue) and resets this (kv head, row)
   // counter for the next launch. (A per-thread vote would admit a single
   // thread, not a block, and diverge at the barriers below.)
+  // The block waits for all its waves before the vote; the last block fences
+  // again before it reads (see the single-row kernel).
   __threadfence();
+  __syncthreads();
   __shared__ unsigned s2_last;
   if (tid == 0) {
     s2_last =
@@ -3163,6 +3174,9 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelS2Rows(
          1U == n_splits_r)
             ? 1U
             : 0U;
+    if (s2_last != 0U) {
+      __threadfence();
+    }
   }
   __syncthreads();
   if (s2_last != 0U) {
@@ -3487,7 +3501,10 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelM1Rows(
   // finish folds exactly like Inkling2DecodeAttentionV2CombineKernel (same
   // split-ascending order, same sink term, same gate epilogue) and resets
   // the counter for the next launch.
+  // The block waits for all its waves before the vote; the last block fences
+  // again before it reads (see the single-row kernel).
   __threadfence();
+  __syncthreads();
   __shared__ unsigned s2_last;
   if (tid == 0) {
     s2_last =
@@ -3496,6 +3513,9 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelM1Rows(
          1U == n_splits_r)
             ? 1U
             : 0U;
+    if (s2_last != 0U) {
+      __threadfence();
+    }
   }
   __syncthreads();
   if (s2_last != 0U) {
@@ -3866,7 +3886,10 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelV6Rows(
   // split-ascending order, same sink term, same gate epilogue) and resets
   // the counter for the next launch.
   const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  // The block waits for all its waves before the vote; the last block fences
+  // again before it reads (see the single-row kernel).
   __threadfence();
+  __syncthreads();
   __shared__ unsigned s2_last;
   if (tid == 0) {
     s2_last =
@@ -3875,6 +3898,9 @@ __global__ void Inkling2DecodeAttentionV2SplitKernelV6Rows(
          1U == n_splits_r)
             ? 1U
             : 0U;
+    if (s2_last != 0U) {
+      __threadfence();
+    }
   }
   __syncthreads();
   if (s2_last != 0U) {
