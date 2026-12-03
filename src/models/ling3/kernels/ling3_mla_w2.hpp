@@ -51,9 +51,10 @@
 
 namespace ling3 {
 
-/// Query rows of one sub-batch: kMlaW2Batch tokens * n_head. Must equal
-/// rocm_backend's kMlaTokBatchCap * heads (64 * 32); the host audit enforces
-/// tok_count <= kMlaW2Batch at run time.
+/// Query rows of one sub-batch: tok_count * n_head. The host audit enforces
+/// tok_count <= kMlaW2Batch and tok_count * n_head <= kMlaW2Rows at run time,
+/// so a caller with more heads passes fewer tokens per sub-batch (ling3's
+/// 32 heads take 64 tokens = 2048 rows; Raon's 40 take 51 = 2040).
 constexpr int kMlaW2Batch = 64;
 constexpr int kMlaW2Rows = kMlaW2Batch * 32;  // 2048
 

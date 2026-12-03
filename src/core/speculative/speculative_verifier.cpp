@@ -329,15 +329,26 @@ private:
     VerificationChunkResult result;
     result.predictions = std::move(predictions);
     if (capture_hidden) {
-      const auto hidden = executor_.GetVerificationHiddenStates();
-      result.hidden_states.assign(hidden.begin(), hidden.end());
+      // Device drafter round: the device pointer is null on today's host path;
+      // the width rides along so the device rows are shaped without a host
+      // copy.
+      result.hidden_device = executor_.GetVerificationHiddenDevice();
+      if (result.hidden_device != nullptr) {
+        result.hidden_width = executor_.GetVerificationHiddenWidth();
+      } else {
+        const auto hidden = executor_.GetVerificationHiddenStates();
+        result.hidden_states.assign(hidden.begin(), hidden.end());
+      }
       if (!result.predictions.empty()) {
-        if (result.hidden_states.size() % result.predictions.size() != 0) {
+        if (result.hidden_device == nullptr &&
+            result.hidden_states.size() % result.predictions.size() != 0) {
           throw std::runtime_error(
               "batched verification hidden-state capture is malformed");
         }
-        result.hidden_width =
-            result.hidden_states.size() / result.predictions.size();
+        if (result.hidden_device == nullptr) {
+          result.hidden_width =
+              result.hidden_states.size() / result.predictions.size();
+        }
       }
     }
     if (capture_logits) {
@@ -916,9 +927,19 @@ SpeculativeVerifier::ProcessVerificationChunk(
     throw std::runtime_error(
         "target executor returned incomplete verification logits");
   }
-  if (capture_target_hidden && (verification.hidden_width == 0 ||
-                                verification.hidden_states.size() !=
-                                    chunk_rows * verification.hidden_width)) {
+  // Device drafter round: device rows satisfy the capture with an empty host
+  // vector.
+  const bool use_device_hidden = capture_target_hidden &&
+                                 draft_backend_ != nullptr &&
+                                 draft_backend_->SupportsDeviceTargetHidden() &&
+                                 verification.hidden_device != nullptr;
+  if (capture_target_hidden && verification.hidden_width == 0) {
+    throw std::runtime_error(
+        "target executor returned incomplete verification hidden states");
+  }
+  if (capture_target_hidden && !use_device_hidden &&
+      verification.hidden_states.size() !=
+          chunk_rows * verification.hidden_width) {
     throw std::runtime_error(
         "target executor returned incomplete verification hidden states");
   }
@@ -961,15 +982,32 @@ SpeculativeVerifier::ProcessVerificationChunk(
     // A sampled request with no draft tokens skips the drafter append (same
     // rule as PrepareTargetOnlyStep): a governor-paused greedy step still
     // appends, as does a greedy budget-1 tail step.
+    // Device drafter round: device rows cover exactly this forward's chunk, so
+    // the token span is sliced to the chunk when the device path runs; the host
+    // path keeps today's full span.
+    const std::size_t target_rows = chunk_end - chunk_begin;
+    const bool use_device_append =
+        use_device_hidden && target_rows == verification_inputs.size();
+    const std::span<const tokenization::TokenId> verification_input_span(
+        verification_inputs.data(), verification_inputs.size());
     if (capture_target_hidden &&
         !(prepared.sampled && prepared.max_draft_tokens == 0 &&
           !supports_sampled) &&
         !draft_backend_->AppendTargetContext(
-            {.prompt_tokens = verification_inputs,
-             .prompt_hidden_states = verification.hidden_states,
+            {.prompt_tokens =
+                 use_device_append
+                     ? verification_input_span.subspan(chunk_begin, target_rows)
+                     : verification_input_span,
+             .prompt_hidden_states =
+                 use_device_append
+                     ? std::span<const float>{}
+                     : std::span<const float>(verification.hidden_states),
              .hidden_size = verification.hidden_width,
-             .first_token = prediction},
-            cur_pos)) {
+             .first_token = prediction,
+             .hidden_device =
+                 use_device_append ? verification.hidden_device : nullptr},
+            cur_pos + static_cast<std::uint32_t>(use_device_append ? chunk_begin
+                                                                   : 0))) {
       throw std::runtime_error("draft failed to append committed target token");
     }
     auto next = prediction;
@@ -1105,10 +1143,17 @@ SpeculativeVerifier::ProcessVerificationChunk(
     // Only committed input rows reach the draft, in their original order.
     // Pending features remain private until this proposal receives feedback.
     for (std::size_t row = chunk_begin; row < committed_input_count; ++row) {
-      draft_backend_->UpdateTargetHidden(std::span<const float>(
-          verification.hidden_states.data() +
-              ((row - chunk_begin) * verification.hidden_width),
-          verification.hidden_width));
+      if (use_device_hidden) {
+        draft_backend_->UpdateTargetHiddenDevice(
+            verification.hidden_device +
+                ((row - chunk_begin) * verification.hidden_width),
+            verification.hidden_width);
+      } else {
+        draft_backend_->UpdateTargetHidden(std::span<const float>(
+            verification.hidden_states.data() +
+                ((row - chunk_begin) * verification.hidden_width),
+            verification.hidden_width));
+      }
     }
   }
   prepared.verified_rows = chunk_end;

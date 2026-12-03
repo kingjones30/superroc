@@ -473,10 +473,8 @@ int main(int argc, char** argv) {
   if (!ref_dir.empty() && !ref_ours_dir.empty()) {
     return Fail("--ref and --ref-ours are alternatives");
   }
-  if (batched) {
-    // Read by the engine at run time; set before the model loads.
-    ::setenv("SUPERROC_RAON_BATCHED_PREFILL", "1", 1);
-  }
+  // Read by the engine at run time; set before the model loads.
+  ::setenv("SUPERROC_RAON_BATCHED_PREFILL", batched ? "1" : "0", 1);
   std::vector<Prompt> prompts;
   if (!LoadPrompts(prompts_file, &prompts)) {
     return Fail("cannot read prompts from " + prompts_file);

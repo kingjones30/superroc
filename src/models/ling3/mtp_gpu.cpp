@@ -1650,18 +1650,23 @@ bool EnvOff(const char* name) {
 
 }  // namespace
 
-// Default LING3_MTP_MAX_POS, from the measured breakeven (table below),
-// rounded down. The breakeven is content-dependent and the gate is
-// "drafting must never cost speed", so this is the WORST case, not the average:
-//   code   wins at 1.6K (+2.1 %) and 3K (+6.2 %), loses at 6.5K (-2.3 %)
-//   prose  loses at 1.6K (-1.5 %) and 3K (-2.6 %) -- one rejected draft is 2.4x
-//   a
-//          plain step at that depth, and at 96 tokens that alone is -1.5 %
-// So the breakeven for "never costs" is below the 1.6K point: 1024. The bench's
-// 41/58-token prompts sit far under it and keep the full drafting win. Raise
-// the knob if the turns are code and short; the split-K MLA moves it.
-// 0 disables the cap.
-constexpr std::uint32_t kDefaultMaxPos = 1024;
+// Default LING3_MTP_MAX_POS. The cap is off: a re-measure on today's decode
+// path (multi-row verify reading each weight once, cached MTP head state,
+// lossless sampled verify, the depth rule and the per-request cost stop) shows
+// no losing cell. Decode tok/s, median of 3 reps, 256 tokens, cap 1024 -> no
+// cap:
+//   prose 1.6K 33.59 -> 39.88   3K 33.09 -> 38.93   8K 30.74 -> 30.63
+//         13K 29.47 -> 29.32    16K 29.02 -> 28.89
+//   code  1.6K 33.60 -> 36.93   3K 33.09 -> 36.29   6.5K 31.70 -> 34.72
+//         14K 30.68 -> 30.56
+//   sampled T 0.8: prose 3K 33.11 -> 38.69, prose 8K 30.60 -> 30.74,
+//         code 3K 33.08 -> 36.12, code 6.5K 31.67 -> 33.81
+// The worst cell is -0.5 %, inside the rep-to-rep spread, and every greedy
+// text is identical across the two settings. The depth rule and the cost stop
+// still decide per request, so an unlucky mix turns drafting off locally.
+// 0 (or unset) disables the cap; a positive value stops drafting once a
+// session's position reaches it.
+constexpr std::uint32_t kDefaultMaxPos = 0;
 
 bool MaxPosAllows(std::uint32_t pos) {
   static const long cap = [] {

@@ -105,7 +105,8 @@ void LaunchInkling2ControlFusedRows(
     float* gate_pair_rows, float* gate_rows, float* gain_rows,
     float* forget_rows, std::uint32_t rank, std::uint32_t hidden, float eps,
     std::uint32_t rows, std::uint32_t row_stride, std::uint32_t pair_stride,
-    std::uint32_t gate_stride, std::uint32_t out_stride, hipStream_t stream);
+    std::uint32_t gate_stride, std::uint32_t out_stride, hipStream_t stream,
+    std::uint32_t msg_stride = 0);
 
 /// One depth-mix of `query` against `args`, written to `copies` adjacent
 /// [dim] buffers starting at `out`. `copies` is 1..4. Same sums as
@@ -199,6 +200,30 @@ void LaunchInkling2DepthMixRmsRowsVerifyRows(
     std::int8_t* qs0_rows = nullptr, float* ds0_rows = nullptr,
     std::int8_t* qs1_rows = nullptr, float* ds1_rows = nullptr,
     std::int8_t* qs2_rows = nullptr, float* ds2_rows = nullptr);
+
+// Broadcast-query rows depth mixes: query_single is one block shared by all
+// rows and the rows' mix arguments travel by value in the kernel arguments
+// (448 bytes), so there is no staging launch and no upload. Same arithmetic as
+// the query_rows variants.
+void LaunchInkling2DepthMixCopiesVerifyRowsBC(
+    std::uint32_t count, Inkling2MixArgs8 args, const float* query_single,
+    float* out_rows, std::uint32_t dim, std::uint32_t copies,
+    std::uint32_t rows, float eps, hipStream_t stream);
+void LaunchInkling2DepthMixRmsVerifyRowsBC(
+    std::uint32_t count, Inkling2MixArgs8 args, const float* query_single,
+    float* out_rows, const float* gamma, std::uint32_t dim, std::uint32_t rows,
+    float eps, hipStream_t stream, std::int8_t* qs_rows = nullptr,
+    float* ds_rows = nullptr, std::int8_t* qs1_rows = nullptr,
+    float* ds1_rows = nullptr, std::int8_t* qs2_rows = nullptr,
+    float* ds2_rows = nullptr);
+void LaunchInkling2DepthMixRmsRowsVerifyRowsBC(
+    std::uint32_t count, Inkling2MixArgs8 args, const float* query_single,
+    float* out_rows, const float* w0, const float* w1, const float* w2,
+    std::uint32_t n_cols, std::uint32_t dim, std::uint32_t rows, float eps,
+    hipStream_t stream, std::int8_t* qs0_rows = nullptr,
+    float* ds0_rows = nullptr, std::int8_t* qs1_rows = nullptr,
+    float* ds1_rows = nullptr, std::int8_t* qs2_rows = nullptr,
+    float* ds2_rows = nullptr);
 
 void LaunchInkling2RmsNormRowsVerifyRows(
     float* x0_rows, const float* w0, float* x1_rows, const float* w1,

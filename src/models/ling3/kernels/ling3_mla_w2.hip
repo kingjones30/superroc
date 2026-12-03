@@ -190,7 +190,7 @@ constexpr int W2_TSTRIDE = 72;   // halves per LDS row: 64 + 8 pad (16B aligned,
 __global__ __launch_bounds__(256) void w2_scores_kernel(
         const __half * __restrict__ q16, const __half * __restrict__ k16,
         float * __restrict__ scores,
-        int R, int n_pos, int base, int tok_base,
+        int R, int n_head, int n_pos, int base, int tok_base,
         int kv_a) {
     __shared__ __half As[64][W2_TSTRIDE];
     __shared__ __half Bs[64][W2_TSTRIDE];
@@ -206,7 +206,7 @@ __global__ __launch_bounds__(256) void w2_scores_kernel(
     // this tile's LAST row decides how far the loads may reach
     int gr_hi = r0 + 63;
     if (gr_hi >= R) gr_hi = R - 1;
-    const int pl_hi = base + tok_base + (gr_hi >> 5) + 1;
+    const int pl_hi = base + tok_base + (gr_hi / n_head) + 1;
     if (p0 >= pl_hi) return;
 
     const int rt = warp & 3;
@@ -244,7 +244,7 @@ __global__ __launch_bounds__(256) void w2_scores_kernel(
     for (int i = 0; i < 8; ++i) {
         const int gr = r0 + rt * 16 + 2 * i + half_id;
         if (gr >= R) continue;
-        const int pl = base + tok_base + (gr >> 5) + 1;
+        const int pl = base + tok_base + (gr / n_head) + 1;
         const int cp0 = p0 + pt0 * 16 + sub;
         if (cp0 < pl) scores[(int64_t) gr * n_pos + cp0] = c0[i];
         const int cp1 = p0 + pt1 * 16 + sub;
@@ -261,10 +261,10 @@ __global__ __launch_bounds__(256) void w2_scores_kernel(
 __global__ __launch_bounds__(256) void w2_softmax_kernel(
         const float * __restrict__ scores, __half * __restrict__ p16,
         float * __restrict__ rowsum,
-        int n_pos, int cap, int base, int tok_base, int p_hi_pad) {
+        int n_pos, int cap, int n_head, int base, int tok_base, int p_hi_pad) {
     __shared__ float red[256];
     const int r = blockIdx.x;                 // grid is exactly the R live rows
-    const int lt = r >> 5;
+    const int lt = r / n_head;
     const int pl = base + tok_base + lt + 1;
 
     const float * srow = scores + (int64_t) r * n_pos;
@@ -304,7 +304,7 @@ __global__ __launch_bounds__(256) void w2_softmax_kernel(
 __global__ __launch_bounds__(256) void w2_pv_kernel(
         const __half * __restrict__ p16, const __half * __restrict__ vt,
         float * __restrict__ o,
-        int R, int kv, int cap, int base, int tok_base) {
+        int R, int n_head, int kv, int cap, int base, int tok_base) {
     __shared__ __half Ps[64][W2_TSTRIDE];
     __shared__ __half Vs[128][W2_TSTRIDE];
 
@@ -319,7 +319,7 @@ __global__ __launch_bounds__(256) void w2_pv_kernel(
 
     int gr_hi = r0 + 63;
     if (gr_hi >= R) gr_hi = R - 1;
-    const int k_hi = base + tok_base + (gr_hi >> 5) + 1;
+    const int k_hi = base + tok_base + (gr_hi / n_head) + 1;
     const int k_end = (k_hi + 63) & ~63;
 
     v8f c[4] = {};
@@ -377,9 +377,10 @@ __global__ __launch_bounds__(256) void w2_out_kernel(
     const int warp = (int) threadIdx.x >> 5;
     const int lane = (int) threadIdx.x & 31;
     const int r = blockIdx.x * 8 + warp;
-    // R is a multiple of 32 (tok_count * n_head), so the grid is exact and no
-    // warp is dead — but the barrier below must be reached unconditionally
-    // regardless, so `live` guards the work and never returns early.
+    // R is tok_count * n_head; a multiple of 8 whenever n_head is (32 and 40
+    // both are), so the ceil(R/8) grid has no dead warp — but the barrier
+    // below must be reached unconditionally regardless, so `live` guards the
+    // work and never returns early.
     const bool live = r < R;
 
     if (live) {
@@ -509,13 +510,13 @@ bool mla_w2_attn(const MlaShape & sh, const MlaScalars & sc, const MlaWeights & 
                             (unsigned) ((p_hi + 63) / 64)),
                        256, 0, stream,
                        bufs.q16, bufs.k16, scores,
-                       R, n_pos, base, tok_base, sh.kv_a());
+                       R, sh.n_head, n_pos, base, tok_base, sh.kv_a());
     LING3_W2_HIP_CHECK(hipGetLastError());
 
     // 3. softmax (grid = exactly R live rows)
     hipLaunchKernelGGL(w2_softmax_kernel, dim3((unsigned) R), 256, 0, stream,
                        scores, bufs.p16, bufs.rowsum,
-                       n_pos, bufs.cap, base, tok_base, p_hi_pad);
+                       n_pos, bufs.cap, sh.n_head, base, tok_base, p_hi_pad);
     LING3_W2_HIP_CHECK(hipGetLastError());
 
     // 4. pass 2: latent out
@@ -524,7 +525,7 @@ bool mla_w2_attn(const MlaShape & sh, const MlaScalars & sc, const MlaWeights & 
                             (unsigned) (sh.kv / 128)),
                        256, 0, stream,
                        bufs.p16, bufs.vt, bufs.o,
-                       R, sh.kv, bufs.cap, base, tok_base);
+                       R, sh.n_head, sh.kv, bufs.cap, base, tok_base);
     LING3_W2_HIP_CHECK(hipGetLastError());
 
     // 5. de-absorb + gate

@@ -48,13 +48,15 @@ private:
 
 /// Adapts Raon-1 mini to the serve text-runner contract.
 ///
-/// Serial plan only, no snapshot, no batching: the engine's decode step is
-/// token-sequential, and the snapshot family defaults in TextModelRunner throw
-/// for runners that do not advertise the capability, so this deliberately
-/// leaves `capabilities.snapshot` false. Prefix reuse rides the scheduler's
-/// live-continuation lease: a finished turn keeps its session (and therefore
-/// its RDA state and MLA latent rows), and the next turn restores that shared
-/// prefix instead of re-prefilling it.
+/// Serial plan only, no batching: the engine's decode step is token-sequential.
+/// Snapshots ride the engine's own host-side state save / restore (RDA conv
+/// history and delta S, the MLA latent rows, the held tokens and the last
+/// row's logits), so the scheduler keeps an immutable snapshot at the end of
+/// the prompt and a later request restores it and prefills only the new
+/// tokens. Prefix reuse rides the scheduler's live-continuation lease as well:
+/// a finished turn keeps its session (and therefore its RDA state and MLA
+/// latent rows), and the next turn restores that shared prefix instead of
+/// re-prefilling it.
 ///
 /// DFlash (superroc_raon1_spec_target) is not wired into serve yet: this runner
 /// advertises no multi-token decode.
@@ -73,6 +75,25 @@ public:
       std::string_view text) const override;
   [[nodiscard]] std::optional<TextRunnerToken> RawPromptBos() const override;
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
+      const ChatRequest& request) const override;
+  /// Raon-1 mini has no constraint vocabulary: like Ling-3.0, its native
+  /// tool calls (the template's Qwen-family `<tool_call><function=...>`
+  /// framing) are parsed after generation.
+  [[nodiscard]] bool UnconstrainedNativeTools() const override { return true; }
+  /// The template's call syntax is the Qwen native one, so the
+  /// post-generation parser reads the Qwen opener, not Ling's GLM spelling.
+  [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat()
+      const override {
+    return sampling::JsonConstraint::ToolFormat::kQwen;
+  }
+  /// The stable snapshot boundary: the common prefix with the prompt an
+  /// appended empty user message would produce, rounded down to a multiple
+  /// of the engine's prefill chunk. A follow-up that rewrites the assistant
+  /// framing (for example by dropping the reasoning) diverges after that
+  /// boundary, while a restored state continues with exactly a cold run's
+  /// chunk sequence. Prompts under one chunk report no boundary (zero), so
+  /// only the complete prompt is snapshotted.
+  [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override;
   [[nodiscard]] std::string Decode(
       std::span<const TextRunnerToken> tokens) const override;
@@ -98,6 +119,16 @@ public:
 
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override;
+
+  /// The snapshot family: the payload is the engine's host-side snapshot at
+  /// CheckpointPosition(state) (RDA state, MLA rows, tokens, logits), so a
+  /// restored state is positioned exactly at the snapshot's tokens.
+  [[nodiscard]] std::size_t SnapshotPayloadBytes(
+      const TextRunnerState& state) const override;
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override;
+  void RestoreOrFork(TextRunnerState& state,
+                     const TextRunnerSnapshot& snapshot) const override;
 
   [[nodiscard]] const models::raon1::Model& model() const noexcept {
     return *model_;

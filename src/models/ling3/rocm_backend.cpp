@@ -1167,6 +1167,18 @@ bool PrefillW8A8() {
   return on;
 }
 
+/// SUPERROC_LING3_PF_FUSE_SWIGLU=1: fuse the routed swiglu with the Q8_1
+/// quantise of its output (ling3_wmma_swiglu_quant) and fold the slot gather
+/// with float4 loads (ling3_slot_gather_sum). Both are bit-identical rewrites;
+/// the gate is the MoE layer dump, off vs on. Default off.
+bool PfFuseSwiglu() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_LING3_PF_FUSE_SWIGLU");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+  }();
+  return on;
+}
+
 /// Weight types the W8A8 prefill decodes (kernels/ling3_wmma.hip, one
 /// 16-element loader per type), with the k that loader needs: a multiple of
 /// 32, of 256 for Q6_K. Q4_1 rides it too: its additive minimum is applied
@@ -1249,6 +1261,123 @@ static void DumpMoeGroups(const char* path, std::size_t layer, int pos0, int n,
     std::fputc('\n', f);
   }
   std::fclose(f);
+}
+
+/// LING3_MOE_DUMP_BYTES=<file>: byte-identity gate for the routed MoE kernels.
+/// Writes (truncating) one binary record of the first routed layer's MoE
+/// tensors for every batched prefill chunk, so the file ends as the LAST
+/// chunk's record: every output of the grouping kernel (slot_tok, slot_w,
+/// token_slots, slot_dest, grp_e / grp_off / grp_cnt / grp_zp), each changed
+/// kernel's output (eg / eu and y2 from the grouped W8A8 GEMM, q8_t and q8_h
+/// from the quantise, y from the slot gather), one text header line, raw
+/// little-endian arrays. Two dumps of different switch settings must be
+/// memcmp-equal. Opt-in; blocking copies, nothing when unset.
+const char* MoeDumpBytes() {
+  static const char* path = [] {
+    const char* e = std::getenv("LING3_MOE_DUMP_BYTES");
+    return (e != nullptr && e[0] != '\0') ? e : nullptr;
+  }();
+  return path;
+}
+
+static bool FwriteAll(std::FILE* f, const void* p, std::size_t bytes) {
+  return bytes == 0 || std::fwrite(p, 1, bytes, f) == bytes;
+}
+
+static void DumpMoeBytes(const char* path, std::size_t layer, int pos0, int n,
+                         int slots, int hidden, int ff, int n_groups,
+                         const int* slot_tok, const int* slot_dest,
+                         const float* eg, const float* eu, const float* y2,
+                         const void* q8_t, const void* q8_h, const float* y,
+                         const float* slot_w, const int* token_slots,
+                         const int* grp_e, const int* grp_off,
+                         const int* grp_cnt, const int* grp_zp) {
+  const std::size_t s_int = static_cast<std::size_t>(slots);
+  const std::size_t s_ff = s_int * static_cast<std::size_t>(ff);
+  const std::size_t s_hidden = s_int * static_cast<std::size_t>(hidden);
+  const std::size_t n_hidden =
+      static_cast<std::size_t>(n) * static_cast<std::size_t>(hidden);
+  const std::size_t ng = static_cast<std::size_t>(n_groups);
+  // The quantiser's destination is a permutation of [0, slots), and row dp
+  // lands at tile (dp >> 4) * blocks + blk, so exactly ceil(slots/16) * blocks
+  // tiles are ever written.
+  const std::size_t tiles_t =
+      ((s_int + 15) / 16) * (static_cast<std::size_t>(hidden) / 32);
+  const std::size_t tiles_h =
+      ((s_int + 15) / 16) * (static_cast<std::size_t>(ff) / 32);
+  const std::size_t tile_bytes =
+      static_cast<std::size_t>(LING3_WMMA_ACT_TILE_BYTES);
+  std::vector<int> h_tok(s_int), h_dest(s_int), h_tslot(s_int);
+  std::vector<float> h_sw(s_int), h_eg(s_ff), h_eu(s_ff), h_y2(s_hidden),
+      h_y(n_hidden);
+  std::vector<int> h_ge(ng), h_go(ng), h_gc(ng), h_gz(ng + 1);
+  std::vector<unsigned char> h_q8t(tiles_t * tile_bytes),
+      h_q8h(tiles_h * tile_bytes);
+  const int* d_i[3] = {slot_tok, slot_dest, token_slots};
+  int* h_i[3] = {h_tok.data(), h_dest.data(), h_tslot.data()};
+  const float* d_f[5] = {eg, eu, y2, y, slot_w};
+  float* h_f[5] = {h_eg.data(), h_eu.data(), h_y2.data(), h_y.data(),
+                   h_sw.data()};
+  const std::size_t f_bytes[5] = {
+      s_ff * sizeof(float), s_ff * sizeof(float), s_hidden * sizeof(float),
+      n_hidden * sizeof(float), s_int * sizeof(float)};
+  const int* d_g[4] = {grp_e, grp_off, grp_cnt, grp_zp};
+  int* h_g[4] = {h_ge.data(), h_go.data(), h_gc.data(), h_gz.data()};
+  const std::size_t g_bytes[4] = {ng * sizeof(int), ng * sizeof(int),
+                                  ng * sizeof(int), (ng + 1) * sizeof(int)};
+  const void* d_q[2] = {q8_t, q8_h};
+  unsigned char* h_q[2] = {h_q8t.data(), h_q8h.data()};
+  const std::size_t q_bytes[2] = {h_q8t.size(), h_q8h.size()};
+  bool ok = hipDeviceSynchronize() == hipSuccess;
+  for (int i = 0; ok && i < 3; ++i) {
+    ok = hipMemcpy(h_i[i], d_i[i], s_int * sizeof(int),
+                   hipMemcpyDeviceToHost) == hipSuccess;
+  }
+  for (int i = 0; ok && i < 5; ++i) {
+    ok = hipMemcpy(h_f[i], d_f[i], f_bytes[i], hipMemcpyDeviceToHost) ==
+         hipSuccess;
+  }
+  for (int i = 0; ok && i < 4; ++i) {
+    ok = hipMemcpy(h_g[i], d_g[i], g_bytes[i], hipMemcpyDeviceToHost) ==
+         hipSuccess;
+  }
+  for (int i = 0; ok && i < 2; ++i) {
+    ok = hipMemcpy(h_q[i], d_q[i], q_bytes[i], hipMemcpyDeviceToHost) ==
+         hipSuccess;
+  }
+  if (!ok) {
+    std::fprintf(stderr, "LING3_MOE_DUMP_BYTES: copy failed at layer %zu\n",
+                 layer);
+    return;
+  }
+  std::FILE* f = std::fopen(path, "wb");
+  if (f == nullptr) {
+    std::fprintf(stderr, "LING3_MOE_DUMP_BYTES: cannot open %s\n", path);
+    return;
+  }
+  std::fprintf(f,
+               "MOEDUMP layer=%zu off=%d n=%d slots=%d hidden=%d ff=%d "
+               "n_groups=%d tiles_t=%zu tiles_h=%zu tile_bytes=%zu\n",
+               layer, pos0, n, slots, hidden, ff, n_groups, tiles_t, tiles_h,
+               tile_bytes);
+  bool wrote = FwriteAll(f, h_tok.data(), s_int * sizeof(int)) &&
+               FwriteAll(f, h_dest.data(), s_int * sizeof(int)) &&
+               FwriteAll(f, h_tslot.data(), s_int * sizeof(int)) &&
+               FwriteAll(f, h_sw.data(), f_bytes[4]) &&
+               FwriteAll(f, h_ge.data(), g_bytes[0]) &&
+               FwriteAll(f, h_go.data(), g_bytes[1]) &&
+               FwriteAll(f, h_gc.data(), g_bytes[2]) &&
+               FwriteAll(f, h_gz.data(), g_bytes[3]) &&
+               FwriteAll(f, h_eg.data(), f_bytes[0]) &&
+               FwriteAll(f, h_eu.data(), f_bytes[1]) &&
+               FwriteAll(f, h_y2.data(), f_bytes[2]) &&
+               FwriteAll(f, h_q8t.data(), q_bytes[0]) &&
+               FwriteAll(f, h_q8h.data(), q_bytes[1]) &&
+               FwriteAll(f, h_y.data(), f_bytes[3]);
+  if (std::fclose(f) != 0 || !wrote) {
+    std::fprintf(stderr, "LING3_MOE_DUMP_BYTES: write failed at layer %zu\n",
+                 layer);
+  }
 }
 
 /// LING3_MLA_TILE=1 routes batched-prefill MLA attention through
@@ -2100,6 +2229,10 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
                   g_dev.d_ids, static_cast<std::size_t>(g.n_used));
       GpuTrace(st, static_cast<std::uint32_t>(li), "ffn_moe_weights_scaled",
                g_dev.d_weights, static_cast<std::size_t>(g.n_used));
+      // SUPERROC_LING3_GATEUP_FUSE: set when the fused gate/up call below
+      // succeeds (grouped branch only); the shared block then runs the
+      // down-only half.
+      bool gateup_fused = false;
       if (!g_dev.stream_experts) {
         // All 512 are resident: ONE grouped call covers the whole selected set,
         // reading the ids and weights the router just wrote on the device. 3
@@ -2108,11 +2241,29 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
         const Device::ResidentExperts& re = g_dev.experts[expert_slot];
         // ffn_q8: the norm already quantised st->t into FFN_X (kFuseQuant);
         // the grouped call then skips its own quantise of the same row.
-        if (ling3_expert_ffn_dev2_x(re.type, re.down_type, re.gate, re.up,
-                                    re.down, st->t, g_dev.d_ids,
-                                    g_dev.d_weights, g.n_used, g.n_expert,
-                                    g.hidden, g.expert_ff, L.clamp_exp, st->y,
-                                    ffn_q8 ? 1 : 0, stream) != LING3_OK) {
+        // SUPERROC_LING3_GATEUP_FUSE: the routed gate/up/GLU and the shared
+        // expert's gate/up/GLU in one launch (the shared down runs in the
+        // shared block below). The streaming branch never fuses.
+        if (ling3_gateup_fuse_mode() != 0) {
+          const int frc = ling3_expert_ffn_dev2_xf(
+              re.type, re.down_type, re.gate, re.up, re.down, st->t,
+              g_dev.d_ids, g_dev.d_weights, g.n_used, g.n_expert, g.hidden,
+              g.expert_ff, L.clamp_exp, st->y, ffn_q8 ? 1 : 0, stream,
+              L.ffn_gate.type, L.ffn_gate.d, L.ffn_up.d, g.expert_ff,
+              L.clamp_shexp);
+          if (frc == LING3_OK) {
+            gateup_fused = true;
+          } else if (frc != LING3_ERR_ARG) {
+            if (error_msg)
+              *error_msg = "ling3 ROCm: fused expert FFN";
+            return false;
+          }
+        }
+        if (!gateup_fused && ling3_expert_ffn_dev2_x(
+                                 re.type, re.down_type, re.gate, re.up, re.down,
+                                 st->t, g_dev.d_ids, g_dev.d_weights, g.n_used,
+                                 g.n_expert, g.hidden, g.expert_ff, L.clamp_exp,
+                                 st->y, ffn_q8 ? 1 : 0, stream) != LING3_OK) {
           if (error_msg)
             *error_msg = "ling3 ROCm: grouped expert FFN";
           return false;
@@ -2192,7 +2343,24 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
       // same (see ling3_shared_ffn_d2). Refused for a type it does not carry
       // (nothing launched), and the earlier path runs.
       bool shared_done = false;
-      if ((fuse & kFuseShared) != 0) {
+      // SUPERROC_LING3_GATEUP_FUSE: the shared gate/up/GLU already ran in
+      // the fused launch, so only ffn_w1's tail (quant + zp down + add)
+      // runs here -- the same kernels on the same values.
+      if (gateup_fused) {
+        const int stail =
+            ling3_shared_fused_tail(L.ffn_down.type, L.ffn_down.d, g.hidden,
+                                    g.expert_ff, st->f, stream);
+        if (stail == LING3_ERR_HIP) {
+          if (error_msg)
+            *error_msg = "ling3 ROCm: shared expert FFN (fused tail)";
+          return false;
+        }
+        if (stail == LING3_OK) {
+          ling3_vec_add(st->y, st->f, st->y, g.hidden, stream);
+          shared_done = true;
+        }
+      }
+      if (!shared_done && (fuse & kFuseShared) != 0) {
         const int src =
             ling3_shared_ffn_d2(L.ffn_gate.type, L.ffn_down.type, L.ffn_gate.d,
                                 L.ffn_up.d, L.ffn_down.d, g.hidden, g.expert_ff,
@@ -2592,6 +2760,7 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
   };
 
   std::size_t expert_slot = 0;
+  bool moe_bytes_dumped = false;
   for (std::size_t li = 0; li < g_dev.layers.size(); ++li) {
     Layer& L = g_dev.layers[li];
 
@@ -2742,7 +2911,11 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
           // per layer per chunk; per sub-batch, any audit refusal falls back
           // to mla_attn_tok (fail-closed). Sub-batches are independent, so a
           // mixed chunk stays correct.
-          static const bool mla_w2 = std::getenv("LING3_MLA_WMMA2") != nullptr;
+          // Like the other Ling switches, "0" and an empty value are off.
+          static const bool mla_w2 = [] {
+            const char* e = std::getenv("LING3_MLA_WMMA2");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+          }();
           // Below ~4K positions the six-kernel chain is latency-bound and
           // loses to mla_attn_tok end to end (measured on this box: 1.6K 338
           // vs 393 tok/s, 3K 340 vs ~402; from 6.5K up w2 wins: 311 vs 294,
@@ -2960,17 +3133,34 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
                            B->ident, nullptr, 0, g.hidden, g.expert_ff, max_cnt,
                            B->grp_zp, tile_acc) == LING3_OK;
       }
-      moe_ok =
-          moe_ok &&
-          ling3_swiglu(
-              B->eg, B->eu, B->eh,
-              static_cast<int>(slots * static_cast<std::size_t>(g.expert_ff)),
-              L.clamp_exp) == LING3_OK;
+      // With the fused path the swiglu output is quantised
+      // straight into B->q8_h (no B->eh round trip); the separate swiglu +
+      // quant path runs unchanged when the switch is off or down is float.
+      const bool fuse_swiglu = w8a8_down && PfFuseSwiglu();
+      if (fuse_swiglu) {
+        // eg / eu are slot-major already (the gate/up GEMM writes slot rows),
+        // exactly like the B->eh rows the separate quantise reads, so the row
+        // map is identity (x_rows = nullptr) and only slot_dest remaps tiles.
+        moe_ok = moe_ok && ling3_wmma_swiglu_quant(
+                               B->eg, B->eu, /*x_rows=*/nullptr, B->slot_dest,
+                               B->q8_h, static_cast<int>(slots), g.expert_ff,
+                               L.clamp_exp) == LING3_OK;
+      } else {
+        moe_ok =
+            moe_ok &&
+            ling3_swiglu(
+                B->eg, B->eu, B->eh,
+                static_cast<int>(slots * static_cast<std::size_t>(g.expert_ff)),
+                L.clamp_exp) == LING3_OK;
+      }
       if (moe_ok) {
         if (w8a8_down) {
-          moe_ok = ling3_wmma_quant(B->eh, nullptr, B->slot_dest, B->q8_h,
-                                    static_cast<int>(slots),
-                                    g.expert_ff) == LING3_OK &&
+          if (!fuse_swiglu) {
+            moe_ok = ling3_wmma_quant(B->eh, nullptr, B->slot_dest, B->q8_h,
+                                      static_cast<int>(slots),
+                                      g.expert_ff) == LING3_OK;
+          }
+          moe_ok = moe_ok &&
                    ling3_wmma_gemm_grp(
                        re.down_type, re.down, stride_ff, B->grp_e, B->grp_off,
                        B->grp_cnt, B->grp_zp, n_groups, tile_acc, B->q8_h,
@@ -2989,6 +3179,19 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
       eend();
       if (!moe_ok) {
         return fail("routed expert gemm at layer " + std::to_string(li));
+      }
+      // Byte gate: the first routed layer of the chunk, after the gather
+      // and before the shared expert add. Every chunk rewrites the file, so
+      // it ends as the last chunk's record.
+      if (!moe_bytes_dumped) {
+        if (const char* bdump = MoeDumpBytes(); bdump != nullptr) {
+          DumpMoeBytes(bdump, li, pos0, n, static_cast<int>(slots), g.hidden,
+                       g.expert_ff, n_groups, B->slot_tok, B->slot_dest, B->eg,
+                       B->eu, B->y2, B->q8_t, B->q8_h, B->y, B->slot_w,
+                       B->token_slots, B->grp_e, B->grp_off, B->grp_cnt,
+                       B->grp_zp);
+          moe_bytes_dumped = true;
+        }
       }
       ++expert_slot;
       // The shared expert is never routed and never scaled (same as Step).

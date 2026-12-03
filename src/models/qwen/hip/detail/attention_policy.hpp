@@ -68,6 +68,8 @@ struct AttentionSupportParams {
   std::uint32_t head_dim{0};
   bool has_k_cache_f16{false};
   bool has_v_cache_f16{false};
+  bool has_k_cache_q8{false};
+  bool has_v_cache_q8{false};
 };
 
 [[nodiscard]] constexpr bool ShouldAttemptOptimizedAttention(
@@ -161,7 +163,8 @@ template<std::uint32_t kHq, std::uint32_t kHkv,
          params.num_kv_heads == kHkv && params.head_dim == kHeadDim &&
          static_cast<std::size_t>(params.start_pos) + params.batch_size <=
              params.max_context &&
-         params.has_k_cache_f16 && params.has_v_cache_f16;
+         (params.has_k_cache_f16 || params.has_k_cache_q8) &&
+         (params.has_v_cache_f16 || params.has_v_cache_q8);
 }
 
 /// The row-split recurrence needs two scratch planes and a 128 x 128 state

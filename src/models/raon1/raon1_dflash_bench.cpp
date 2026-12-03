@@ -333,7 +333,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: raon1_dflash_bench <model.gguf> --draft FILE "
                  "--prompts FILE --tag TAG --out DIR [--max-tokens 256] "
-                 "[--max-draft 3] [--section-profile CONTEXT_TOKENS] "
+                 "[--max-draft 3] [--max-ctx 4096] "
+                 "[--section-profile CONTEXT_TOKENS] "
                  "[--context-pad TOKENS] [--probe 2]\n");
     return 2;
   }
@@ -346,6 +347,7 @@ int main(int argc, char** argv) {
   std::uint32_t max_draft = 3;
   std::uint32_t section_profile = 0;
   std::uint32_t context_pad = 0;
+  std::uint32_t max_ctx = 4096;
   int probe_id = 2;
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -370,6 +372,9 @@ int main(int argc, char** argv) {
     } else if (arg == "--max-draft") {
       max_draft = static_cast<std::uint32_t>(
           std::strtoul(next("--max-draft").c_str(), nullptr, 10));
+    } else if (arg == "--max-ctx") {
+      max_ctx = static_cast<std::uint32_t>(
+          std::strtoul(next("--max-ctx").c_str(), nullptr, 10));
     } else if (arg == "--section-profile") {
       section_profile = static_cast<std::uint32_t>(
           std::strtoul(next("--section-profile").c_str(), nullptr, 10));
@@ -417,7 +422,7 @@ int main(int argc, char** argv) {
     return Fail(error);
   }
   auto session = model->CreateSession(
-      superroc::core::SessionMode::kAutoregressive, 4096, &error);
+      superroc::core::SessionMode::kAutoregressive, max_ctx, &error);
   if (!session) {
     return Fail(error);
   }
@@ -437,9 +442,9 @@ int main(int argc, char** argv) {
     return Fail("cannot load the DFlash drafter: " + error);
   }
   hip::QwenDFlashGpuDraftConfig draft_config;
-  draft_config.max_context = 4096;
+  draft_config.max_context = max_ctx;
   // The fork's greedy default: --spec-draft-n-max 3, block size 8. The bench
-  // caps this at 3 and 5 through --max-draft; the block stays 8.
+  // caps this through --max-draft; the block stays 8.
   draft_config.max_draft_tokens = max_draft;
   draft_config.policy = spec::DFlashDraftPolicy::kAdaptive;
   draft_config.flat_verify = false;
@@ -451,7 +456,7 @@ int main(int argc, char** argv) {
   spec::IDraftBackend* draft_ptr = draft.get();
 
   auto target = raon1::Raon1GpuSpeculativeTarget::Create(
-      model, 4096, tokenizer.get(), &error);
+      model, max_ctx, tokenizer.get(), &error);
   if (!target) {
     return Fail(error);
   }

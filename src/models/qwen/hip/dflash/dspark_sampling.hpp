@@ -19,6 +19,10 @@ namespace superroc::hip::kernels {
 /// [tail_start, vocab_size), and every emitted id (partial, candidate and
 /// token) is a real token id. `head_rows == 0` keeps the full-vocab behaviour:
 /// `logits` holds `vocab_size` per row and `tail_start` must be zero.
+/// With `table_rows > 0` (trimmed mode only) the scan also covers
+/// `table_rows` gathered logits per row in `table_logits`, whose real ids
+/// are `table_ids` (an id below zero masks the slot): the opt-in
+/// per-request rare-token table.
 void LaunchDSparkMarkovSelect(
     const float* logits, std::uint32_t head_rows, std::uint32_t tail_start,
     const float* tail_logits, const float* hidden, const void* markov_w1_bf16,
@@ -28,7 +32,8 @@ void LaunchDSparkMarkovSelect(
     std::uint32_t* candidate_ids, float* candidate_probabilities,
     std::uint32_t rows, std::uint32_t vocab_size, std::uint32_t hidden_size,
     std::uint32_t markov_rank, std::uint32_t top_k, float temperature,
-    hipStream_t stream);
+    hipStream_t stream, const float* table_logits = nullptr,
+    const std::int32_t* table_ids = nullptr, std::uint32_t table_rows = 0U);
 
 }  // namespace superroc::hip::kernels
 #endif  // defined(ENGINE_ENABLE_HIP)

@@ -12,6 +12,9 @@
 #include <utility>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/models/inkling2/dspark/dspark_tap_fence.hpp"
+#include "src/models/inkling2/dspark/dspark_value.hpp"
+#include "src/models/inkling2/inkling2_state.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/mtp/mtp_sampled_row.hpp"
 
@@ -148,6 +151,58 @@ bool SampledProposalsEnabled() {
   return SampledMode() != 0;
 }
 
+// SUPERROC_DSPARK_WIDTH (read once): unset keeps the P_MIN + GOVERN path
+// exactly. "auto" chooses the draft width by expected tokens per millisecond
+// (device drafter round width rule).
+bool WidthAutoEnv() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("SUPERROC_DSPARK_WIDTH");
+    return e != nullptr && std::strcmp(e, "auto") == 0;
+  }();
+  return enabled;
+}
+
+bool WidthValueEnv() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("SUPERROC_DSPARK_WIDTH");
+    return e != nullptr && std::strcmp(e, "value") == 0;
+  }();
+  return enabled;
+}
+
+constexpr double kWidthEma = 0.05;
+
+inline void WidthEma(double& avg, double sample) {
+  avg += kWidthEma * (sample - avg);
+}
+
+inline std::uint64_t WidthNowNs() {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+// Expected emitted tokens for verifying w drafts with per-row accept
+// probabilities probs[0..w): 1 + p0 + p0*p1 + ...
+inline double WidthExpectedTokens(const double* probs, std::uint32_t w) {
+  double expected = 1.0;
+  double run = 1.0;
+  for (std::uint32_t k = 0; k < w; ++k) {
+    run *= probs[k];
+    expected += run;
+  }
+  return expected;
+}
+
+inline unsigned WidthProbBin(float p) {
+  if (!(p > 0.0F)) {
+    return 0;
+  }
+  const unsigned b = static_cast<unsigned>(p * 10.0F);
+  return b > 9U ? 9U : b;
+}
+
 // SUPERROC_INK_DSPARK_SAMPLED_TOPK (read once): width of each reported
 // proposal row. Default 16, clamped to 1..64.
 std::size_t SampledTopK() {
@@ -265,6 +320,7 @@ void InkDsparkGpuDraftBackend::ResetTraces() noexcept {
   trace_g_floor_ = 0;
   trace_g_govern_ = 0;
   trace_g_other_ = 0;
+  trace_round_ = 0;
 }
 
 bool InkDsparkGpuDraftBackend::ResumeOverlapMatches(
@@ -445,7 +501,7 @@ std::shared_ptr<const InkDsparkGpuModel> InkDsparkGpuModel::Create(
     return nullptr;
   }
   auto head = models::InkDsparkTargetHead::Bind(target_model->GetReader(),
-                                                weights->config, &error);
+                                                *weights, &error);
   if (!head.has_value()) {
     if (error_msg != nullptr) {
       *error_msg = error;
@@ -471,10 +527,179 @@ InkDsparkGpuDraftBackend::InkDsparkGpuDraftBackend(
     : model_(std::move(model)),
       session_(std::move(session)),
       config_(config),
-      taps_(model_->GetWeights().config.taps) {}
+      taps_(model_->GetWeights().config.taps),
+      width_auto_(WidthAutoEnv()),
+      width_value_(WidthValueEnv()) {
+  if (width_value_) {
+    for (int d = 0; d < 4; ++d) {
+      value_plain_ms_[d] = kValueInitPlain[d];
+      std::copy_n(kValueInitVerify[d], 9, value_verify_ms_[d]);
+      std::copy_n(kValueInitDraft[d], 8, value_draft_ms_[d]);
+    }
+    ValueResetRequest();
+  }
+}
+
+void InkDsparkGpuDraftBackend::ValueMarkPlain(std::uint32_t pos) noexcept {
+  if (!width_value_) {
+    return;
+  }
+  value_last_empty_ns_ = WidthNowNs();
+  value_last_empty_depth_ = pos;
+  value_have_empty_ = true;
+  value_paused_ = true;
+  ++value_since_;
+}
+
+void InkDsparkGpuDraftBackend::ValueResetRequest() noexcept {
+  value_gain_ = 0.5;
+  value_since_ = 0;
+  for (int k = 0; k < 7; ++k) {
+    for (int b = 0; b < 12; ++b) {
+      value_acc_[k][b] = kValueProb[k][b] * kValuePrior;
+      value_tot_[k][b] = kValuePrior;
+    }
+  }
+  value_last_propose_ns_ = 0;
+  value_have_empty_ = false;
+  value_first_ = true;
+  value_paused_ = false;
+}
+
+void InkDsparkGpuDraftBackend::ValueTrainFeedback(std::size_t accepted_count,
+                                                  double verify_ms) {
+  const unsigned bucket = ValueBucketForDepth(value_last_depth_);
+  const bool skip_cost = value_first_ || value_paused_;
+  if (!skip_cost && verify_ms > 0.0) {
+    std::uint32_t rows = value_last_keep_ + 1;
+    if (rows < 1) {
+      rows = 1;
+    }
+    if (rows > 8) {
+      rows = 8;
+    }
+    double& avg = value_verify_ms_[bucket][rows];
+    avg += 0.1 * (verify_ms - avg);
+  }
+  if (!skip_cost && value_last_draft_ms_ > 0.0 && value_last_cnt_ >= 1 &&
+      value_last_cnt_ <= 7) {
+    double& avg = value_draft_ms_[bucket][value_last_cnt_];
+    avg += 0.1 * (value_last_draft_ms_ - avg);
+  }
+  const std::size_t rounds =
+      std::min(accepted_count + 1, static_cast<std::size_t>(value_last_keep_));
+  for (std::size_t i = 0; i < rounds; ++i) {
+    const unsigned b = ValueBin12(value_last_pmax_[i]);
+    value_tot_[i][b] += 1.0;
+    if (i < accepted_count) {
+      value_acc_[i][b] += 1.0;
+    }
+  }
+  value_last_propose_ns_ = 0;
+  value_first_ = false;
+  value_paused_ = false;
+}
+
+double InkDsparkGpuDraftBackend::WidthGlobalMean() const noexcept {
+  double acc = 0.0;
+  double tot = 0.0;
+  for (unsigned b = 0; b < 10; ++b) {
+    acc += width_bin_acc_[b];
+    tot += width_bin_tot_[b];
+  }
+  return tot > 0.0 ? acc / tot : 0.5;
+}
+
+double InkDsparkGpuDraftBackend::WidthBinProb(unsigned bin) const noexcept {
+  if (bin < 10 && width_bin_tot_[bin] > 0.0) {
+    return width_bin_acc_[bin] / width_bin_tot_[bin];
+  }
+  return WidthGlobalMean();
+}
+
+std::uint32_t InkDsparkGpuDraftBackend::WidthChoosePost(
+    std::uint32_t count) const noexcept {
+  // Truncation from the rows' own probabilities: the draft cost is sunk
+  // (measured this call), the verify rows are what shrinking saves.
+  double probs[7] = {};
+  for (std::uint32_t i = 0; i < count && i < 7; ++i) {
+    probs[i] = WidthBinProb(WidthProbBin(width_last_pmax_[i]));
+  }
+  double best_rate = 1.0 / (width_last_draft_ms_ + width_verify_ms_[1]);
+  std::uint32_t best = 0;
+  for (std::uint32_t w = 1; w <= count; ++w) {
+    const std::uint32_t rows = w + 1 <= 8 ? w + 1 : 8;
+    const double rate = WidthExpectedTokens(probs, w) /
+                        (width_last_draft_ms_ + width_verify_ms_[rows]);
+    if (rate > best_rate) {
+      best_rate = rate;
+      best = w;
+    }
+  }
+  return best;
+}
+
+void InkDsparkGpuDraftBackend::WidthTrainFeedback(std::size_t accepted_count) {
+  double verify_ms = 0.0;
+  if (width_last_propose_ns_ != 0) {
+    const std::uint64_t now_ns = WidthNowNs();
+    verify_ms = static_cast<double>(now_ns - width_last_propose_ns_) / 1.0e6;
+    std::uint32_t rows = width_last_count_ + 1 <= 8 ? width_last_count_ + 1 : 8;
+    if (rows < 1) {
+      rows = 1;
+    }
+    WidthEma(width_verify_ms_[rows], verify_ms);
+    if (width_last_count_ > 0) {
+      const double c = static_cast<double>(width_last_count_);
+      WidthEma(width_draft_base_ms_,
+               std::max(0.0, width_last_draft_ms_ - width_draft_per_ms_ * c));
+      WidthEma(
+          width_draft_per_ms_,
+          std::max(0.0, (width_last_draft_ms_ - width_draft_base_ms_) / c));
+    }
+  }
+  width_last_propose_ns_ = 0;
+  // Only verified rows train the bins: the accepted prefix plus the first
+  // rejection; rows past it were never examined.
+  const std::size_t rounds =
+      std::min(accepted_count + 1, static_cast<std::size_t>(width_last_count_));
+  for (std::size_t i = 0; i < rounds; ++i) {
+    const unsigned b = WidthProbBin(width_last_pmax_[i]);
+    width_bin_tot_[b] += 1.0;
+    if (i < accepted_count) {
+      width_bin_acc_[b] += 1.0;
+    }
+    if (width_bin_tot_[b] > 1000.0) {
+      width_bin_acc_[b] *= 0.5;
+      width_bin_tot_[b] *= 0.5;
+    }
+  }
+  // Pause rule: eight drafted rounds in a row below the plain-step rate
+  // pause drafting, doubling the pause to 64; a good window resets it to 8.
+  width_window_tok_ += static_cast<double>(accepted_count) + 1.0;
+  width_window_ms_ += width_last_draft_ms_ + verify_ms;
+  ++width_window_n_;
+  if (width_window_n_ >= 8) {
+    const double rate = width_window_tok_ / width_window_ms_;
+    const double plain_rate = 1.0 / width_verify_ms_[1];
+    if (width_window_ms_ > 0.0 && rate < plain_rate) {
+      width_pause_left_ = width_pause_len_;
+      width_pause_len_ = std::min(64UL, width_pause_len_ * 2);
+    } else {
+      width_pause_len_ = 8;
+    }
+    width_window_tok_ = 0.0;
+    width_window_ms_ = 0.0;
+    width_window_n_ = 0;
+  }
+}
 
 InkDsparkGpuDraftBackend::~InkDsparkGpuDraftBackend() {
   ReportTraces();
+  if (dev_pending_ != nullptr) {
+    (void)::hipFree(dev_pending_);
+    dev_pending_ = nullptr;
+  }
 }
 
 std::unique_ptr<InkDsparkGpuDraftBackend> InkDsparkGpuDraftBackend::Create(
@@ -582,22 +807,139 @@ bool InkDsparkGpuDraftBackend::InjectRows(const float* rows,
 }
 
 bool InkDsparkGpuDraftBackend::FlushPending(std::uint32_t position) {
-  if (pending_target_features_.empty()) {
+  const std::size_t width = FeatureWidth();
+  const std::size_t host_rows =
+      width == 0 ? 0 : pending_target_features_.size() / width;
+  const std::size_t dev_rows = dev_pending_count_;
+  if (host_rows == 0 && dev_rows == 0) {
     // Nothing held back: a cold (restored / cancelled) session skips to the
     // caller's frontier, a warm one is already there.
     return AdvanceTo(position);
   }
-  const std::size_t width = FeatureWidth();
-  if (width == 0 || pending_target_features_.size() % width != 0) {
+  if (width == 0 || pending_target_features_.size() != host_rows * width) {
     return false;
   }
-  const std::size_t rows = pending_target_features_.size() / width;
-  if (static_cast<std::size_t>(next_inject_) + rows != position) {
+  // Position order: staged device rows are newer than staged host rows.
+  if (dev_rows != 0) {
+    const std::uint32_t dev_first_want =
+        next_inject_ + static_cast<std::uint32_t>(host_rows);
+    if (dev_pending_first_ != dev_first_want) {
+      return false;
+    }
+  }
+  if (static_cast<std::uint64_t>(next_inject_) + host_rows + dev_rows !=
+      static_cast<std::uint64_t>(position)) {
     return false;
   }
-  std::vector<float> held = std::move(pending_target_features_);
+  if (host_rows != 0) {
+    std::vector<float> held = std::move(pending_target_features_);
+    pending_target_features_.clear();
+    if (!InjectRows(held.data(), next_inject_, host_rows)) {
+      return false;
+    }
+  }
+  if (dev_rows != 0) {
+    const std::uint32_t first = next_inject_;
+    const float* staged = dev_pending_;
+    const std::size_t count = dev_rows;
+    ClearDevicePending();
+    if (!InjectDeviceRows(staged, first, count)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void InkDsparkGpuDraftBackend::ClearDevicePending() noexcept {
+  dev_pending_count_ = 0;
+  dev_pending_first_ = 0;
+}
+
+void InkDsparkGpuDraftBackend::DropPendingRows() noexcept {
   pending_target_features_.clear();
-  return InjectRows(held.data(), next_inject_, rows);
+  ClearDevicePending();
+}
+
+bool InkDsparkGpuDraftBackend::StageDeviceRow(const float* device_row) {
+  const std::size_t width = FeatureWidth();
+  if (device_row == nullptr || width == 0 || session_ == nullptr) {
+    return false;
+  }
+  if (dev_pending_ == nullptr) {
+    if (::hipMalloc(&dev_pending_, 64 * width * sizeof(float)) !=
+        ::hipSuccess) {
+      dev_pending_ = nullptr;
+      return false;
+    }
+  }
+  if (dev_pending_count_ >= 64) {
+    return false;
+  }
+  if (dev_pending_count_ == 0) {
+    const std::size_t host_rows = pending_target_features_.size() / width;
+    dev_pending_first_ = next_inject_ + static_cast<std::uint32_t>(host_rows);
+  }
+  float* dst = dev_pending_ + dev_pending_count_ * width;
+  if (::hipMemcpyAsync(dst, device_row, width * sizeof(float),
+                       ::hipMemcpyDeviceToDevice,
+                       session_->DraftStream()) != ::hipSuccess) {
+    return false;
+  }
+  // The staged copy reads the rows pass's tap buffer; fence the next pass's
+  // overwrite of that buffer behind this copy (no host wait).
+  if (!DsparkTapFenceRecord(session_->DraftStream())) {
+    return false;
+  }
+  ++dev_pending_count_;
+  return true;
+}
+
+void InkDsparkGpuDraftBackend::UpdateTargetHiddenDevice(const float* device_row,
+                                                        std::size_t width) {
+  if (width != FeatureWidth() || device_row == nullptr) {
+    throw std::invalid_argument(
+        "Ink DSpark device target feature width is invalid");
+  }
+  // Staged host-side only in position order; the D2D queues on the draft
+  // stream, whose earlier verify-stream work already synced at readback.
+  if (!StageDeviceRow(device_row)) {
+    throw std::runtime_error("Ink DSpark device target stage failed");
+  }
+}
+
+bool InkDsparkGpuDraftBackend::SupportsDeviceTargetHidden() const noexcept {
+  return (models::inkling2::Inkling2Rows2Mask() & 8u) != 0u;
+}
+
+bool InkDsparkGpuDraftBackend::InjectDeviceRows(const float* dev_rows,
+                                                std::uint32_t first,
+                                                std::size_t count) {
+  if (count == 0) {
+    return true;
+  }
+  if (dev_rows == nullptr || count > 64) {
+    return false;
+  }
+  if (disabled_ ||
+      (!RingCacheEnabled() &&
+       static_cast<std::uint64_t>(first) + count >
+           static_cast<std::uint64_t>(session_->max_positions()))) {
+    return false;
+  }
+  std::string error;
+  if (!session_->InjectDeviceRows(first, static_cast<std::uint32_t>(count),
+                                  dev_rows, &error)) {
+    return false;
+  }
+  // The inject's staging copy reads the rows pass's tap buffer on the direct
+  // path; fence the next pass's overwrite behind it (no host wait). On the
+  // staged path the copy reads our own staging buffer and the fence is a
+  // harmless extra order.
+  if (!DsparkTapFenceRecord(session_->DraftStream())) {
+    return false;
+  }
+  next_inject_ += static_cast<std::uint32_t>(count);
+  return true;
 }
 
 bool InkDsparkGpuDraftBackend::PrimeTargetContext(
@@ -652,11 +994,23 @@ bool InkDsparkGpuDraftBackend::PrimeTargetContext(
 
 bool InkDsparkGpuDraftBackend::AppendTargetContext(
     const speculative::DraftTargetContext& context, std::uint32_t position) {
+  // Device drafter round: device rows arrive in hidden_device with an empty
+  // host span (sliced to this forward's chunk by the verifier); the token span
+  // then counts the rows. Today's host path keeps its span check.
+  const bool dev_append = context.hidden_device != nullptr;
   const bool skip_all = context.skip_tokens == context.prompt_tokens.size();
+  if (dev_append &&
+      (!context.prompt_hidden_states.empty() ||
+       context.hidden_size != FeatureWidth() || context.skip_tokens != 0 ||
+       context.prompt_tokens.size() > 64)) {
+    Reset();
+    return false;
+  }
   if (proposal_active_ || context.skip_tokens > context.prompt_tokens.size() ||
       (!skip_all && (context.hidden_size != FeatureWidth() ||
-                     context.prompt_hidden_states.size() !=
-                         context.prompt_tokens.size() * context.hidden_size))) {
+                     (!dev_append && context.prompt_hidden_states.size() !=
+                                         context.prompt_tokens.size() *
+                                             context.hidden_size)))) {
     Reset();
     return false;
   }
@@ -672,7 +1026,7 @@ bool InkDsparkGpuDraftBackend::AppendTargetContext(
     restored_ = false;
     if (position < next_inject_) {
       const bool coherent =
-          pending_target_features_.empty() &&
+          pending_target_features_.empty() && DevicePendingEmpty() &&
           ResumeOverlapMatches(context.prompt_tokens, position);
       if (TraceEnabled()) {
         std::size_t mismatch_at = context.prompt_tokens.size();
@@ -736,8 +1090,12 @@ bool InkDsparkGpuDraftBackend::AppendTargetContext(
     }
   }
   const std::size_t width = FeatureWidth();
+  // Device drafter round: staged device rows count toward the frontier like
+  // staged host rows (they are newer: staging appends host rows first, device
+  // after).
   const std::size_t pending_rows =
-      width == 0 ? 0U : pending_target_features_.size() / width;
+      width == 0 ? dev_pending_count_
+                 : pending_target_features_.size() / width + dev_pending_count_;
   const std::uint64_t pre_next =
       static_cast<std::uint64_t>(next_inject_) + pending_rows;
   const bool undeclared_gap =
@@ -752,12 +1110,24 @@ bool InkDsparkGpuDraftBackend::AppendTargetContext(
   }
   const std::size_t inject = context.prompt_tokens.size() - context.skip_tokens;
   if (inject > 0) {
-    const float* rows =
-        context.prompt_hidden_states.data() +
-        static_cast<std::size_t>(context.skip_tokens) * context.hidden_size;
-    if (!InjectRows(rows, position + context.skip_tokens, inject)) {
-      Reset();
-      return false;
+    if (dev_append) {
+      // Directly from the verifier's tap buffer: this forward's rows, still
+      // current (the next verify pass queues after this call returns).
+      if (!InjectDeviceRows(
+              context.hidden_device,
+              position + static_cast<std::uint32_t>(context.skip_tokens),
+              inject)) {
+        Reset();
+        return false;
+      }
+    } else {
+      const float* rows =
+          context.prompt_hidden_states.data() +
+          static_cast<std::size_t>(context.skip_tokens) * context.hidden_size;
+      if (!InjectRows(rows, position + context.skip_tokens, inject)) {
+        Reset();
+        return false;
+      }
     }
   }
   // The fresh injected run starts at position + skip_tokens: everything below
@@ -836,12 +1206,15 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::Propose(
   // the cache has a zeroed span. Never SkipTo over it and never draft from it:
   // drop the stale pending rows and remember where injection will resume, so
   // no draft reads the zeros until they fall outside the attention window.
+  // Device drafter round: staged device rows count here too (see
+  // AppendTargetContext).
   const std::size_t width = FeatureWidth();
   if (width == 0 || pending_target_features_.size() % width != 0) {
     throw std::logic_error(
         "Ink DSpark committed target feature history is incomplete");
   }
-  const std::size_t pending_rows = pending_target_features_.size() / width;
+  const std::size_t pending_rows =
+      pending_target_features_.size() / width + dev_pending_count_;
   if (static_cast<std::uint64_t>(next_inject_) + pending_rows !=
       static_cast<std::uint64_t>(current_pos)) {
     if (TraceEnabled()) {
@@ -850,7 +1223,8 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::Propose(
     if (current_pos > injected_floor_) {
       injected_floor_ = current_pos;
     }
-    pending_target_features_.clear();
+    DropPendingRows();
+    ValueMarkPlain(current_pos);
     return proposal;
   }
   if (!FlushPending(current_pos)) {
@@ -860,13 +1234,15 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::Propose(
     if (current_pos > injected_floor_) {
       injected_floor_ = current_pos;
     }
-    pending_target_features_.clear();
+    DropPendingRows();
+    ValueMarkPlain(current_pos);
     return proposal;
   }
   if (disabled_ || current_pos != next_inject_) {
     if (TraceEnabled()) {
       ++trace_g_other_;
     }
+    ValueMarkPlain(current_pos);
     return proposal;
   }
   // Never draft while a zeroed span from an undeclared skip is inside the rows
@@ -880,12 +1256,35 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::Propose(
     if (TraceEnabled()) {
       ++trace_g_floor_;
     }
+    ValueMarkPlain(current_pos);
     return proposal;
   }
   // Governor: committed positions are already injected above, so a pause
   // is a plain empty proposal (the verifier runs a target-only step).
+  // Width-auto replaces the governor pause with its own windowed pause.
+  if (width_value_) {
+    const std::uint64_t now_entry = WidthNowNs();
+    if (value_have_empty_ && !value_first_) {
+      const double plain_sample =
+          static_cast<double>(now_entry - value_last_empty_ns_) / 1.0e6;
+      if (plain_sample > 0.0 && plain_sample < 1000.0) {
+        const unsigned pb = ValueBucketForDepth(value_last_empty_depth_);
+        value_plain_ms_[pb] += 0.1 * (plain_sample - value_plain_ms_[pb]);
+      }
+    }
+  }
   const GovernConfig& govern = GetGovernConfig();
-  if (govern.enabled && govern_pause_left_ > 0) {
+  if (width_auto_) {
+    if (width_pause_left_ > 0) {
+      if (TraceEnabled()) {
+        ++trace_g_govern_;
+      }
+      --width_pause_left_;
+      return proposal;
+    }
+  } else if (width_value_) {
+    // No governor pause in this mode; the gain rule below owns skipping.
+  } else if (govern.enabled && govern_pause_left_ > 0) {
     if (TraceEnabled()) {
       ++trace_g_govern_;
     }
@@ -904,42 +1303,167 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::Propose(
   const std::uint32_t context_budget =
       current_pos < config_.max_context ? config_.max_context - current_pos - 1U
                                         : 0U;
-  const std::uint32_t count =
+  const std::uint32_t cap =
       std::min({max_tokens, config_.max_draft_tokens, context_budget});
-  if (count == 0) {
+  if (cap == 0) {
     if (TraceEnabled()) {
       ++trace_g_other_;
     }
+    ValueMarkPlain(current_pos);
     return proposal;
   }
+  // Width-auto drafts the full count like today; the post-call choice
+  // below truncates to the w that maximises expected tokens per
+  // millisecond, and the pause rule owns sustained-bad regimes.
+  const std::uint32_t count = cap;
   std::array<std::uint32_t, 7> ids{};
   std::array<float, 7> pmax{};
   float* pmax_out = nullptr;
   const PminGate& gate = GetPminGate();
-  // The pmax buffer is only filled when the env is set; otherwise the call
-  // below is today's code path exactly.
-  if (gate.enabled) {
+  // The pmax buffer is only filled when the floor env is set (today's code
+  // path exactly) or width-auto trains its bins on it.
+  if (gate.enabled || width_auto_ || width_value_) {
     pmax_out = pmax.data();
+  }
+  // Device early-stop of the recurrent links: only with a positive floor and
+  // never under width-auto (its bins need every link) or the sampled path
+  // (a separate device function). With no floor the device path is exact.
+  const float stop_floor =
+      (gate.enabled && gate.value > 0.0F && !width_auto_) ? gate.value : 0.0F;
+  // The value rule with the early stop probes after every plain step and
+  // follows the recent rounds faster (both chosen on a separate prompt set).
+  const int value_probe = stop_floor > 0.0F ? 1 : kValueProbe;
+  const double value_alpha = stop_floor > 0.0F ? 0.5 : kValueAlpha;
+  // The value rule decides before the draft call whether drafting is worth
+  // it at all: draft while the recent gain is high or when a probe is due. The
+  // width is chosen after the call, from the fresh probabilities.
+  if (width_value_ &&
+      !(value_gain_ > kValueThr || value_since_ >= value_probe)) {
+    if (TraceEnabled()) {
+      ++trace_g_govern_;
+    }
+    ValueMarkPlain(current_pos);
+    return proposal;
   }
   std::string error;
   // The verifier's sequence ends with the current (anchor) token, the token
   // at current_pos that has not been fed to the target yet -- DraftBlock's
   // id_last, with the context features of current_pos - 1 already injected.
+  const std::uint64_t draft_ns0 =
+      (width_auto_ || width_value_) ? WidthNowNs() : 0;
   if (!session_->DraftBlock(current_pos, prompt_tokens.back(), count,
                             ids.data(), nullptr, nullptr, nullptr, &error,
-                            pmax_out)) {
+                            pmax_out, stop_floor)) {
     LogDraftFailureOnce(error);
     return proposal;
   }
+  if (width_auto_) {
+    width_last_draft_ms_ =
+        static_cast<double>(WidthNowNs() - draft_ns0) / 1.0e6;
+    width_last_count_ = count;
+    width_last_pmax_ = pmax;
+  }
+  if (width_value_) {
+    value_last_draft_ms_ =
+        static_cast<double>(WidthNowNs() - draft_ns0) / 1.0e6;
+    // With the early stop only the links up to the first one below the floor
+    // hold this call's values.
+    value_last_cnt_ = count;
+    if (stop_floor > 0.0F) {
+      for (std::uint32_t i = 0; i < count; ++i) {
+        if (pmax[i] < stop_floor) {
+          value_last_cnt_ = i + 1;
+          break;
+        }
+      }
+    }
+    value_last_pmax_ = pmax;
+    value_last_depth_ = current_pos;
+  }
+  // Width-auto post-choice from the rows' own probabilities replaces the
+  // confidence floor in this mode only; the floor below is today's path.
   std::uint32_t keep = count;
-  if (gate.enabled) {
+  if (width_auto_) {
+    keep = std::min(count, WidthChoosePost(count));
+    // Train on what the verify pass actually examines: the kept drafts.
+    width_last_count_ = keep;
+  } else if (width_value_) {
+    const unsigned bucket = ValueBucketForDepth(current_pos);
+    const double plain = value_plain_ms_[bucket];
+    const double lam = 1.0 / plain;
+    double prob[7][12];
+    for (int k = 0; k < 7; ++k) {
+      for (int b = 0; b < 12; ++b) {
+        prob[k][b] = value_acc_[k][b] / value_tot_[k][b];
+      }
+    }
+    const ValueBest best =
+        ValueBestWidth(pmax.data(), value_last_cnt_, lam, plain,
+                       value_verify_ms_[bucket], prob);
+    const double g =
+        best.value - lam * value_last_draft_ms_ - (1.0 - lam * plain);
+    value_gain_ = (1.0 - value_alpha) * value_gain_ + value_alpha * g;
+    value_since_ = 0;
+    keep = best.w;
+    value_last_keep_ = keep;
+    if (keep == 0) {
+      // No width pays for its verify rows: a plain step follows.
+      if (TraceEnabled()) {
+        ++trace_g_govern_;
+        ++trace_round_;
+      }
+      if (!value_first_ && !value_paused_) {
+        double& avg = value_draft_ms_[bucket][value_last_cnt_];
+        avg += 0.1 * (value_last_draft_ms_ - avg);
+      }
+      value_have_empty_ = true;
+      value_last_empty_ns_ = WidthNowNs();
+      value_last_empty_depth_ = current_pos;
+      value_paused_ = true;
+      proposed_tokens_.clear();
+      proposal.tokens = proposed_tokens_;
+      proposal_active_ = false;
+      return proposal;
+    }
+  } else if (gate.enabled) {
     keep = models::InkDsparkPminKeepCount(pmax.data(), count, gate.value);
   }
   proposed_tokens_.assign(ids.begin(), ids.begin() + keep);
   proposal.tokens = proposed_tokens_;
   proposal_active_ = !proposal.tokens.empty();
-  if (TraceEnabled() && proposal_active_) {
-    ++trace_g_blocks_;
+  if (TraceEnabled()) {
+    if (proposal_active_) {
+      ++trace_g_blocks_;
+    }
+    // The first rounds' drafted tokens, for a same-state check against
+    // another engine on the same target and drafter files.
+    if (trace_round_ < 5) {
+      std::fprintf(
+          stderr,
+          "[ink dspark propose] round=%llu pos=%u drafted=%u kept=%u ids=",
+          static_cast<unsigned long long>(trace_round_), current_pos, count,
+          keep);
+      for (std::uint32_t i = 0; i < count; ++i) {
+        std::fprintf(stderr, "%s%u", i != 0 ? "," : "", ids[i]);
+      }
+      std::fprintf(stderr, "\n");
+    }
+    ++trace_round_;
+  }
+  // The verify pass runs next; AcceptFeedback stamps its end, so the gap
+  // between the two is this round's verify time for the width rule.
+  width_last_propose_ns_ = width_auto_ && proposal_active_ ? WidthNowNs() : 0;
+  if (width_value_) {
+    if (proposal_active_) {
+      value_last_propose_ns_ = WidthNowNs();
+      value_have_empty_ = false;
+    } else {
+      // keep == 0 handled above; any other empty here is unexpected.
+      value_last_empty_ns_ = WidthNowNs();
+      value_last_empty_depth_ = current_pos;
+      value_have_empty_ = true;
+      value_last_propose_ns_ = 0;
+    }
   }
   return proposal;
 }
@@ -979,12 +1503,15 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::ProposeSampled(
   }
   // Same coherence rules as the greedy path: a gap means a target-only step
   // skipped upkeep, so draft nothing until the window covers it again.
+  // Device drafter round: staged device rows count here too (see
+  // AppendTargetContext).
   const std::size_t width = FeatureWidth();
   if (width == 0 || pending_target_features_.size() % width != 0) {
     throw std::logic_error(
         "Ink DSpark committed target feature history is incomplete");
   }
-  const std::size_t pending_rows = pending_target_features_.size() / width;
+  const std::size_t pending_rows =
+      pending_target_features_.size() / width + dev_pending_count_;
   if (static_cast<std::uint64_t>(next_inject_) + pending_rows !=
       static_cast<std::uint64_t>(current_pos)) {
     if (TraceEnabled()) {
@@ -993,7 +1520,7 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::ProposeSampled(
     if (current_pos > injected_floor_) {
       injected_floor_ = current_pos;
     }
-    pending_target_features_.clear();
+    DropPendingRows();
     return proposal;
   }
   if (!FlushPending(current_pos)) {
@@ -1003,7 +1530,7 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::ProposeSampled(
     if (current_pos > injected_floor_) {
       injected_floor_ = current_pos;
     }
-    pending_target_features_.clear();
+    DropPendingRows();
     return proposal;
   }
   if (disabled_ || current_pos != next_inject_) {
@@ -1060,7 +1587,6 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::ProposeSampled(
   }
   LogSampledLengthOnce(count);
   const std::size_t top_k = SampledTopK();
-  const std::uint32_t vocab = model_->GetWeights().config.vocab_unpadded;
   const auto link_start = std::chrono::steady_clock::now();
   std::string error;
   if (SampledMode() == 1) {
@@ -1099,7 +1625,11 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::ProposeSampled(
     }
     return proposal;
   }
-  std::vector<float> row(static_cast<std::size_t>(vocab));
+  // Shortlist: rows are shortlist-width; the draw yields short indexes that
+  // map back to real token ids for the proposal and the next link.
+  const std::uint32_t row_width = session_->logit_row_width();
+  const std::uint32_t* short_map = session_->shortlist_host();
+  std::vector<float> row(static_cast<std::size_t>(row_width));
   proposal.candidates_per_token = top_k;
   proposal.candidate_ids.reserve(static_cast<std::size_t>(count) * top_k);
   proposal.candidate_probabilities.reserve(static_cast<std::size_t>(count) *
@@ -1119,11 +1649,20 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::ProposeSampled(
     }
     // The row reports the distribution actually sampled; rejection sampling
     // downstream corrects any proposal row, so the output stays the target's.
+    const std::size_t cand_base = proposal.candidate_ids.size();
     const tokenization::TokenId drawn = DrawSampledRow(
         SampledLinkRow{row.data(), row.size()}, temperature, top_k, rng_state,
         proposal.candidate_ids, proposal.candidate_probabilities);
-    proposed_tokens_.push_back(drawn);
-    id_prev = drawn;
+    if (short_map != nullptr) {
+      for (std::size_t i = cand_base; i < proposal.candidate_ids.size(); ++i) {
+        proposal.candidate_ids[i] = short_map[proposal.candidate_ids[i]];
+      }
+      proposed_tokens_.push_back(short_map[drawn]);
+      id_prev = short_map[drawn];
+    } else {
+      proposed_tokens_.push_back(drawn);
+      id_prev = drawn;
+    }
   }
   proposal.tokens = proposed_tokens_;
   proposal_active_ = !proposal.tokens.empty();
@@ -1144,6 +1683,16 @@ void InkDsparkGpuDraftBackend::AcceptFeedback(
     tokenization::TokenId correction_token) {
   if (!proposal_active_ || accepted.size() > proposed_tokens_.size()) {
     throw std::logic_error("Ink DSpark GPU proposal feedback is invalid");
+  }
+  if (width_value_) {
+    double verify_ms = 0.0;
+    if (value_last_propose_ns_ != 0) {
+      verify_ms =
+          static_cast<double>(WidthNowNs() - value_last_propose_ns_) / 1.0e6;
+    }
+    ValueTrainFeedback(accepted.size(), verify_ms);
+  } else if (width_auto_) {
+    WidthTrainFeedback(accepted.size());
   }
   if (ResumeEnabled()) {
     // The verifier decided these rows; record them at the history tail so a
@@ -1192,7 +1741,7 @@ void InkDsparkGpuDraftBackend::RestoreSnapshot(
     // next append either continues exactly, rewinds over a matching prefix,
     // or takes the cold path when the prefix differs. Held-back tail rows
     // belong to the abandoned tail and never inject.
-    pending_target_features_.clear();
+    DropPendingRows();
     restored_ = true;
     if (TraceEnabled()) {
       std::fprintf(stderr, "ink dspark restore kept hist=%zu next=%u\n",
@@ -1220,7 +1769,7 @@ void InkDsparkGpuDraftBackend::Reset() noexcept {
   if (session_ != nullptr) {
     session_->Reset();
   }
-  pending_target_features_.clear();
+  DropPendingRows();
   proposed_tokens_.clear();
   token_hist_.clear();
   valid_base_ = 0;
@@ -1233,6 +1782,9 @@ void InkDsparkGpuDraftBackend::Reset() noexcept {
   disabled_ = false;
   govern_ema_ = 2.0;
   govern_pause_left_ = 0;
+  if (width_value_) {
+    ValueResetRequest();
+  }
 }
 
 void InkDsparkGpuDraftBackend::BeginRequest() noexcept {
@@ -1240,6 +1792,9 @@ void InkDsparkGpuDraftBackend::BeginRequest() noexcept {
   ResetTraces();
   govern_ema_ = 2.0;
   govern_pause_left_ = 0;
+  if (width_value_) {
+    ValueResetRequest();
+  }
 }
 
 void InkDsparkGpuDraftBackend::DiscardPendingTargetContext(

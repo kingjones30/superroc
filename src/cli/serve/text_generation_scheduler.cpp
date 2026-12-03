@@ -556,6 +556,9 @@ struct TextGenerationScheduler::Impl {
     }
     incremental_prefill_supported =
         runner_pool->runner().Descriptor().capabilities.incremental_prefill;
+    deterministic_prefill_cuts = runner_pool->runner()
+                                     .Descriptor()
+                                     .capabilities.deterministic_prefill_cuts;
     final_token_advance_required =
         runner_pool->runner()
             .Descriptor()
@@ -1349,9 +1352,12 @@ struct TextGenerationScheduler::Impl {
                            std::memory_order_release);
       last_prefill_request_id = request->id;
       // Bound work for short waiting prefills and captures as well as decoders.
-      // Long prefills alone retain the model's efficient chunk size.
-      const bool bounded_prefill =
-          incremental_prefill_supported && (decoder_runnable || peer_waiting);
+      // Long prefills alone retain the model's efficient chunk size. Runners
+      // with deterministic cuts (Flint) never subdivide: their chunk
+      // boundaries stay a function of their own prompt and position only.
+      const bool bounded_prefill = incremental_prefill_supported &&
+                                   !deterministic_prefill_cuts &&
+                                   (decoder_runnable || peer_waiting);
       const std::size_t budget = bounded_prefill
                                      ? prefill_policy.decode_active_tokens
                                      : request->runner_request.prompt_tokens();
@@ -2255,6 +2261,7 @@ struct TextGenerationScheduler::Impl {
   std::shared_ptr<OutputBudget> output_budget;
   std::shared_ptr<SessionTable> sessions;
   bool incremental_prefill_supported{false};
+  bool deterministic_prefill_cuts{false};
   bool final_token_advance_required{true};
   bool incremental_text_is_exact{false};
   bool multi_token_decode{false};

@@ -118,6 +118,96 @@ void CheckKernel() {
 
 }  // namespace
 
+void CheckArgmaxPmax() {
+  // Same four rows as CheckKernel: ids must equal the host argmax exactly,
+  // probabilities must match the double-precision reference, and the stop
+  // flag must latch exactly when a row falls below the floor.
+  constexpr int kVocab = 1024;
+  constexpr int kRows = 4;
+  std::vector<float> logits(static_cast<std::size_t>(kRows) * kVocab, 0.0F);
+  logits[static_cast<std::size_t>(1) * kVocab + 5] = 10.0F;
+  {
+    std::mt19937 rng(20261127);
+    std::uniform_real_distribution<float> dist(-2.0F, 2.0F);
+    float* row = logits.data() + static_cast<std::size_t>(2) * kVocab;
+    for (int i = 0; i < kVocab; ++i) {
+      row[i] = dist(rng);
+    }
+  }
+  for (int i = 0; i < kVocab; ++i) {
+    logits[static_cast<std::size_t>(3) * kVocab + i] = -0.01F * i;
+  }
+  std::vector<std::uint32_t> want_id(kRows, 0);
+  std::vector<double> want_p(kRows, 0.0);
+  for (int r = 0; r < kRows; ++r) {
+    const float* row = logits.data() + static_cast<std::size_t>(r) * kVocab;
+    for (int i = 1; i < kVocab; ++i) {
+      if (row[i] > row[want_id[r]]) {
+        want_id[r] = static_cast<std::uint32_t>(i);
+      }
+    }
+    const double lmax = row[want_id[r]];
+    double sum = 0.0;
+    for (int i = 0; i < kVocab; ++i) {
+      sum += std::exp(static_cast<double>(row[i]) - lmax);
+    }
+    want_p[r] = 1.0 / sum;
+  }
+  // Floor far below every probability: every row computed, flag stays clear.
+  {
+    std::vector<std::uint32_t> ids(kRows, 0xFFFFFFFFU);
+    std::vector<float> pmax(kRows, -1.0F);
+    int stop = -1;
+    std::string error;
+    if (!superroc::models::DsparkArgmaxPmaxForTest(
+            logits.data(), kRows, kVocab, 1.0e-9F, ids.data(), pmax.data(),
+            &stop, &error)) {
+      Report("argmax-pmax low-floor launch", false, error);
+      return;
+    }
+    for (int r = 0; r < kRows; ++r) {
+      char nums[160];
+      std::snprintf(nums, sizeof(nums), "got=%u want=%u", ids[r], want_id[r]);
+      Report("argmax-pmax low-floor id" + std::to_string(r),
+             ids[r] == want_id[r], nums);
+      const double diff = std::fabs(static_cast<double>(pmax[r]) - want_p[r]);
+      std::snprintf(nums, sizeof(nums), "got=%.9g want=%.9g diff=%.3g",
+                    static_cast<double>(pmax[r]), want_p[r], diff);
+      Report("argmax-pmax low-floor pmax" + std::to_string(r),
+             diff <= 2.0e-5 * (want_p[r] > 1.0 ? want_p[r] : 1.0), nums);
+    }
+    char nums[64];
+    std::snprintf(nums, sizeof(nums), "stop=%d want=0", stop);
+    Report("argmax-pmax low-floor stop", stop == 0, nums);
+  }
+  // Floor above every probability: the first row latches the flag and the
+  // later rows return at once, so every row reports the first row.
+  {
+    std::vector<std::uint32_t> ids(kRows, 0xFFFFFFFFU);
+    std::vector<float> pmax(kRows, -1.0F);
+    int stop = -1;
+    std::string error;
+    if (!superroc::models::DsparkArgmaxPmaxForTest(
+            logits.data(), kRows, kVocab, 2.0F, ids.data(), pmax.data(), &stop,
+            &error)) {
+      Report("argmax-pmax high-floor launch", false, error);
+      return;
+    }
+    char nums[64];
+    std::snprintf(nums, sizeof(nums), "stop=%d want=1", stop);
+    Report("argmax-pmax high-floor stop", stop == 1, nums);
+    for (int r = 0; r < kRows; ++r) {
+      std::snprintf(nums, sizeof(nums), "got=%u want=%u", ids[r], want_id[0]);
+      Report("argmax-pmax high-floor id" + std::to_string(r),
+             ids[r] == want_id[0], nums);
+      std::snprintf(nums, sizeof(nums), "got=%.9g want=%.9g",
+                    static_cast<double>(pmax[r]), static_cast<double>(pmax[0]));
+      Report("argmax-pmax high-floor pmax" + std::to_string(r),
+             pmax[r] == pmax[0], nums);
+    }
+  }
+}
+
 int main() {
   int device_count = 0;
   const hipError_t status = hipGetDeviceCount(&device_count);
@@ -127,6 +217,7 @@ int main() {
   }
   CheckKeep();
   CheckKernel();
+  CheckArgmaxPmax();
   if (g_fail == 0) {
     std::cout << "DSPARK-PMAX-OK exact-cases=" << g_cases << "\n";
   }

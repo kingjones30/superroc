@@ -1,10 +1,20 @@
 #include "src/models/qwen/vision/prompt.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <limits>
+#include <mutex>
+#include <optional>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/models/qwen/control_tokens.hpp"
@@ -100,7 +110,106 @@ void HashU32(crypto::Sha256Hasher& hash, std::uint32_t value) {
       static_cast<std::uint8_t>(value >> 24)};
   hash.Update(bytes);
 }
+
+// Incremental admission reuses the cached token prefix when a text-only
+// render extends a cached render. The prefix is accepted only when the first
+// bytes are identical, the cut sits at a framing special-token start, no
+// content span straddles the cut, the prefix content spans match, the options
+// match and the cached tail equals the current header encoding. Any check
+// failing falls back to the full encode.
+struct IncAdmitEntry {
+  std::string rendered;
+  std::vector<tokenization::TokenId> tokens;
+  std::string options_sig;
+  std::vector<tokenization::ContentSpan> spans;
+  const void* tokenizer = nullptr;
+  std::size_t header_len = 0;
+};
+
+enum class IncAdmitMode : std::uint8_t { Off, Fast, Verify };
+
+IncAdmitMode IncAdmitModeNow() {
+  static const IncAdmitMode mode = [] {
+    const char* e = std::getenv("SUPERROC_SERVE_INCREMENTAL_ADMIT");
+    if (e == nullptr || e[0] == '\0' || e[0] == '0')
+      return IncAdmitMode::Off;
+    if (std::string_view(e) == "verify")
+      return IncAdmitMode::Verify;
+    return IncAdmitMode::Fast;
+  }();
+  return mode;
+}
+
+std::mutex& IncAdmitMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+std::deque<std::shared_ptr<const IncAdmitEntry>>& IncAdmitLru() {
+  static std::deque<std::shared_ptr<const IncAdmitEntry>> lru;
+  return lru;
+}
+
+std::atomic<std::uint64_t>& IncAdmitMismatchAtomic() {
+  static std::atomic<std::uint64_t> count{0};
+  return count;
+}
+
+std::atomic<std::uint64_t>& IncAdmitHitAtomic() {
+  static std::atomic<std::uint64_t> count{0};
+  return count;
+}
+
+std::string IncAdmitOptionsSig(
+    const tokenization::ChatTemplateOptions& options) {
+  std::string sig;
+  sig.push_back(options.add_generation_prompt ? '1' : '0');
+  sig.push_back(options.enable_thinking ? '1' : '0');
+  sig += std::to_string(static_cast<int>(options.reasoning_effort));
+  sig.push_back('|');
+  sig += options.reasoning_strength;
+  sig.push_back('|');
+  sig.push_back(options.preserve_thinking ? '1' : '0');
+  sig.push_back(options.add_vision_id ? '1' : '0');
+  sig.push_back(options.require_tool_call ? '1' : '0');
+  sig.push_back('|');
+  sig += std::to_string(options.max_output_bytes);
+  return sig;
+}
+
+bool IncAdmitPrefixSpansEqual(
+    const std::vector<tokenization::ContentSpan>& fresh,
+    const std::vector<tokenization::ContentSpan>& cached, std::size_t cut) {
+  std::size_t fresh_count = 0;
+  while (fresh_count < fresh.size() && fresh[fresh_count].offset < cut)
+    ++fresh_count;
+  std::size_t cached_count = 0;
+  while (cached_count < cached.size() && cached[cached_count].offset < cut)
+    ++cached_count;
+  if (fresh_count != cached_count)
+    return false;
+  for (std::size_t i = 0; i < fresh_count; ++i) {
+    if (fresh[i].offset != cached[i].offset || fresh[i].size != cached[i].size)
+      return false;
+  }
+  return true;
+}
 }  // namespace
+
+std::uint64_t IncAdmitMismatchCount() {
+  return IncAdmitMismatchAtomic().load(std::memory_order_relaxed);
+}
+
+std::uint64_t IncAdmitHitCount() {
+  return IncAdmitHitAtomic().load(std::memory_order_relaxed);
+}
+
+void IncAdmitResetForTest() {
+  IncAdmitMismatchAtomic().store(0, std::memory_order_relaxed);
+  IncAdmitHitAtomic().store(0, std::memory_order_relaxed);
+  const std::lock_guard lock(IncAdmitMutex());
+  IncAdmitLru().clear();
+}
 
 std::array<std::int32_t, 3> RopeLayout::Position(std::uint32_t physical) const {
   std::int64_t delta = 0;
@@ -284,39 +393,137 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
   identity.Update(
       {reinterpret_cast<const std::uint8_t*>(encoder_identity.data()),
        encoder_identity.size()});
-  std::size_t cursor = 0;
-  std::size_t index = 0;
-  for (const auto& message : messages) {
-    for (const auto& image : message.images) {
-      if (encoder_identity.empty()) {
-        throw std::invalid_argument(
-            "image input requires the model's matching mmproj");
+  const IncAdmitMode inc_mode = IncAdmitModeNow();
+  const bool inc_text_only =
+      std::none_of(messages.begin(), messages.end(),
+                   [](const auto& m) { return !m.images.empty(); });
+  std::string inc_sig;
+  std::string inc_header;
+  if (inc_mode != IncAdmitMode::Off && inc_text_only) {
+    inc_sig = IncAdmitOptionsSig(options);
+    if (options.add_generation_prompt)
+      inc_header =
+          std::string(tokenization::GenerationPrompt(options.enable_thinking));
+  }
+  std::optional<std::vector<tokenization::TokenId>> inc_tokens;
+  if (inc_mode != IncAdmitMode::Off && inc_text_only) {
+    std::shared_ptr<const IncAdmitEntry> hit;
+    {
+      const std::lock_guard lock(IncAdmitMutex());
+      for (const auto& e : IncAdmitLru()) {
+        if (e->tokenizer != &tokenizer || e->options_sig != inc_sig)
+          continue;
+        if (e->header_len > e->rendered.size())
+          continue;
+        const std::size_t cut = e->rendered.size() - e->header_len;
+        if (rendered->size() < cut)
+          continue;
+        if (std::memcmp(rendered->data(), e->rendered.data(), cut) != 0)
+          continue;
+        hit = e;
+        break;
       }
-      if (index >= offsets.size())
-        throw std::logic_error("image rendering lost a part");
-      append(cursor, offsets[index]);
-      auto pixels = image_cache
-                        ? image_cache->Get(image.bytes)
-                        : std::make_shared<const core::Image>(
-                              ResizeImage(core::DecodeImage(*image.bytes)));
-      const ImageGrid grid{static_cast<std::uint32_t>(prompt.tokens.size()),
-                           pixels->height / kResizeFactor,
-                           pixels->width / kResizeFactor};
-      const auto count = std::size_t{grid.height} * grid.width;
-      if (count > max_context - prompt.tokens.size()) {
-        throw std::length_error("image tokens exceed model context");
-      }
-      HashU32(identity, grid.offset);
-      HashU32(identity, grid.height);
-      HashU32(identity, grid.width);
-      identity.Update(pixels->pixels);
-      prompt.tokens.insert(prompt.tokens.end(), count, kImageToken);
-      prompt.rope.images.push_back(grid);
-      prompt.images.push_back({std::move(pixels), grid, identity.Digest()});
-      cursor = offsets[index++] + tokenization::kImagePad.size();
+    }
+    if (hit) {
+      const std::size_t cut = hit->rendered.size() - hit->header_len;
+      do {
+        if (rendered->size() - cut < tokenization::kImStart.size() ||
+            std::memcmp(rendered->data() + cut, tokenization::kImStart.data(),
+                        tokenization::kImStart.size()) != 0)
+          break;
+        if (!IncAdmitPrefixSpansEqual(content_spans, hit->spans, cut))
+          break;
+        bool straddle = false;
+        for (const auto& span : content_spans) {
+          if (span.offset < cut && span.offset + span.size > cut) {
+            straddle = true;
+            break;
+          }
+        }
+        if (straddle)
+          break;
+        const auto header_toks = tokenizer.Encode(inc_header, tok_options);
+        if (hit->tokens.size() < header_toks.size() ||
+            !std::ranges::equal(std::span(hit->tokens).last(header_toks.size()),
+                                header_toks))
+          break;
+        auto tail = tokenization::QwenChatTemplate::EncodeRendered(
+            tokenizer, *rendered, cut, rendered->size(), content_spans,
+            tok_options);
+        const std::size_t prefix_toks = hit->tokens.size() - header_toks.size();
+        if (tail.size() > max_context - prefix_toks) {
+          throw std::length_error(
+              "prompt exceeds the " + std::to_string(max_context) +
+              "-token context; increase --context or shorten the conversation");
+        }
+        std::vector<tokenization::TokenId> combined;
+        combined.reserve(prefix_toks + tail.size());
+        combined.insert(
+            combined.end(), hit->tokens.begin(),
+            hit->tokens.begin() + static_cast<std::ptrdiff_t>(prefix_toks));
+        combined.insert(combined.end(), tail.begin(), tail.end());
+        inc_tokens = std::move(combined);
+      } while (false);
     }
   }
-  append(cursor, rendered->size());
+  bool inc_fast_used = false;
+  if (inc_mode == IncAdmitMode::Fast && inc_tokens.has_value()) {
+    prompt.tokens = *inc_tokens;
+    IncAdmitHitAtomic().fetch_add(1, std::memory_order_relaxed);
+    inc_fast_used = true;
+  }
+  if (!inc_fast_used) {
+    std::size_t cursor = 0;
+    std::size_t index = 0;
+    for (const auto& message : messages) {
+      for (const auto& image : message.images) {
+        if (encoder_identity.empty()) {
+          throw std::invalid_argument(
+              "image input requires the model's matching mmproj");
+        }
+        if (index >= offsets.size())
+          throw std::logic_error("image rendering lost a part");
+        append(cursor, offsets[index]);
+        auto pixels = image_cache
+                          ? image_cache->Get(image.bytes)
+                          : std::make_shared<const core::Image>(
+                                ResizeImage(core::DecodeImage(*image.bytes)));
+        const ImageGrid grid{static_cast<std::uint32_t>(prompt.tokens.size()),
+                             pixels->height / kResizeFactor,
+                             pixels->width / kResizeFactor};
+        const auto count = std::size_t{grid.height} * grid.width;
+        if (count > max_context - prompt.tokens.size()) {
+          throw std::length_error("image tokens exceed model context");
+        }
+        HashU32(identity, grid.offset);
+        HashU32(identity, grid.height);
+        HashU32(identity, grid.width);
+        identity.Update(pixels->pixels);
+        prompt.tokens.insert(prompt.tokens.end(), count, kImageToken);
+        prompt.rope.images.push_back(grid);
+        prompt.images.push_back({std::move(pixels), grid, identity.Digest()});
+        cursor = offsets[index++] + tokenization::kImagePad.size();
+      }
+    }
+    append(cursor, rendered->size());
+    if (inc_mode == IncAdmitMode::Verify && inc_tokens.has_value()) {
+      IncAdmitHitAtomic().fetch_add(1, std::memory_order_relaxed);
+      const auto& fast = *inc_tokens;
+      if (fast != prompt.tokens) {
+        std::size_t first_diff = 0;
+        const std::size_t common = std::min(fast.size(), prompt.tokens.size());
+        while (first_diff < common &&
+               fast[first_diff] == prompt.tokens[first_diff])
+          ++first_diff;
+        if (fast.size() != prompt.tokens.size() && first_diff == common)
+          first_diff = common;
+        IncAdmitMismatchAtomic().fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr, "inc_admit MISMATCH tokens=%zu first_diff=%zu\n",
+                     prompt.tokens.size(), first_diff);
+        std::fflush(stderr);
+      }
+    }
+  }
   // The boundary starts a special token (the assistant turn, or a final user
   // turn an agent replaces each request), after every image.
   // Encode only the mutable suffix; never decode or resize images twice.
@@ -327,6 +534,20 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
       !std::ranges::equal(suffix, std::span(prompt.tokens).last(suffix.size())))
     throw std::logic_error("Qwen stable prefix is not a token boundary");
   prompt.stable_prefix_tokens = prompt.tokens.size() - suffix.size();
+  if (inc_mode != IncAdmitMode::Off && inc_text_only) {
+    auto entry = std::make_shared<IncAdmitEntry>();
+    entry->rendered = *rendered;
+    entry->tokens = prompt.tokens;
+    entry->options_sig = inc_sig;
+    entry->spans = content_spans;
+    entry->tokenizer = &tokenizer;
+    entry->header_len = inc_header.size();
+    const std::lock_guard lock(IncAdmitMutex());
+    auto& lru = IncAdmitLru();
+    lru.push_front(std::move(entry));
+    while (lru.size() > 4)
+      lru.pop_back();
+  }
   prompt.rope.Validate(max_context);
   if (!prompt.images.empty()) {
     const auto digest = identity.Finish();

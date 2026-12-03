@@ -43,6 +43,16 @@ Lfm2LaunchStatus LaunchLfm2ShortConvPrefill(const float* bcx,
                                             std::uint32_t n_tokens,
                                             hipStream_t stream);
 
+// LFM2: in-pass prompt checkpoint for one conv layer. bcx holds this chunk's
+// in-projection rows [n_chunk][3*hidden]; state_in is the layer's incoming
+// conv slot, state_out its checkpoint slot. Writes the state as of the
+// chunk's row n_tokens (same rows the state kernel writes for an n_tokens
+// chunk), before the layer's own state kernel overwrites the live slot.
+Lfm2LaunchStatus LaunchLfm2ShortConvCheckpoint(
+    const float* bcx, const float* state_in, float* state_out,
+    std::uint32_t hidden, std::uint32_t l_cache, std::uint32_t n_tokens,
+    hipStream_t stream);
+
 // LFM2: MoE router, one token. gate_inp = F32 [n_expert][k]
 // (row e at gate_inp + e*k), bias = F32 [n_expert].
 // logits[e] = dot(gate_inp row e, x); p[e] = 1/(1+exp(-logits[e]));
@@ -100,6 +110,14 @@ Lfm2LaunchStatus LaunchLfm2BatchedWriteKvF16(
     std::uint16_t* v_cache, std::uint32_t layer, std::uint32_t start_pos,
     std::uint32_t batch, std::uint32_t max_ctx, std::uint32_t kv,
     hipStream_t stream);
+
+// LFM2: WMMA causal prefill for the 1.2B shape (32 query heads, 8 KV heads,
+// head_dim 64) over the fp16 token-major planes. Same contract as
+// LaunchLfm2PrefillAttentionF16; fp32 accumulation, exact 1/sqrt(64) Q scale.
+Lfm2LaunchStatus LaunchLfm2WmmaAttention64(
+    const float* q, const std::uint16_t* k_cache, const std::uint16_t* v_cache,
+    float* out, std::uint32_t layer, std::uint32_t start_pos,
+    std::uint32_t batch, std::uint32_t max_ctx, hipStream_t stream);
 
 // LFM2: MoE router, n_tokens rows: x [n_tokens][k],
 // logits [n_tokens][n_expert], ids/weights [n_tokens][n_used]. Same math per

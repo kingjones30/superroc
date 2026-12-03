@@ -56,6 +56,7 @@ void print_help(std::string_view program_name) {
       << "  video          Generate MiniMax H3 text-to-video\n"
       << "  transcribe     Transcribe WAV audio with Qwen3-ASR-1.7B\n"
       << "  diagnose       Inspect system hardware, memory, and drivers\n"
+      << "  recipe         Print a model's family and built-in switches\n"
       << "  help           Print help for a specific command\n\n"
       << "Run '" << program_name << " help <COMMAND>' or '" << program_name
       << " <COMMAND> --help' for details on a command\n\n"
@@ -132,6 +133,9 @@ int run(std::span<const char* const> args) {
     if (sub == "diagnose") {
       return superroc::cli::RunDiagnose(help_flag);
     }
+    if (sub == "recipe") {
+      return superroc::cli::RunRecipe(help_flag);
+    }
     std::cerr << "Error: unknown help topic '" << sub << "'\n";
     print_help(program_name);
     return 2;
@@ -173,6 +177,10 @@ int run(std::span<const char* const> args) {
 
   if (first_arg == "serve") {
     return superroc::cli::RunServe(options.subspan(1));
+  }
+
+  if (first_arg == "recipe") {
+    return superroc::cli::RunRecipe(options.subspan(1));
   }
 
   std::cerr << "Error: unknown command '" << first_arg << "'\n";

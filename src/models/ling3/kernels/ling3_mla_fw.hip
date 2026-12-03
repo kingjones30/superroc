@@ -22,8 +22,10 @@
 //
 // Index map of fw_attn_kernel (every access, enumerated — the host audit
 // checks the extents these derive from before launch):
-//   grid   = tok_count blocks; block b = local token lt = b
-//   rows   = rb + gr, rb = lt * n_head (32 rows per block), gr in [0, 32)
+//   grid   = ceil(tok_count * n_head / 32); block b owns rows
+//            [32*b, 32*b + 32) of the chunk's (token, head) rows
+//            (row r = local token r / n_head, head r % n_head)
+//   rows   = rb + gr, rb = 32 * blockIdx.x, gr in [0, 32)
 //   q16    [(rb + gr) * kva + kd],  kd in [0, 576)          uint4 at kd%8==0
 //   k16    [(c0 + p) * kva + kc + d], p in [0, 64),          uint4, d%8==0
 //          c0 + 64 <= round64(n_pos) <= cap (w2 prep pads [n_pos, pad) with
@@ -34,10 +36,14 @@
 //          uint4 at (c0 + ks*16) even-16 alignment; c0+64 <= cap as above
 //   o      [(rb + gr) * kv + gd], gd in [0, 512)             scalar
 //   rowsum [rb + gr]                                          scalar
-//   pl     = (n_pos - chunk_tokens) + (tok_base + lt) + 1 in [1, n_pos]:
-//          the chunk loop bounds c0 < pl, and every score beyond pl is
-//          masked (-inf in the max, 0 in P), so real cache rows in
-//          [pl, n_pos) can never reach the output.
+//   pl[r]  = (n_pos - chunk_tokens) + tok_base + r / n_head + 1 in [1, n_pos]:
+//          the chunk loop runs to the block's largest live pl; every score
+//          beyond a row's own pl is masked (-inf in the max, 0 in P); chunks
+//          past a row's limit rescale by exactly 1 and add exactly 0, so
+//          real cache rows in [pl[r], n_pos) can never reach the output.
+//   K staging overlaps arithmetic: the next 64-dim slice is issued into
+//   registers before the WMMA and published after the slice barrier;
+//   every chunk after the first enters with kc = 0 already published.
 //
 // Index maps of the three helper kernels:
 //   fw_qtrans:  one thread per row r = lt*n_head + h in [0, tok_count*32);
@@ -139,7 +145,8 @@ static_assert(sizeof(FwSmem) <= 61440, "LDS budget: keep the workgroup under "
               "60 KB of the 64 KB limit (1 block/CU, the fork's occupancy)");
 
 // ---------------------------------------------------------------------------
-// The fused flash kernel. Grid: tok_count; one block per token (its 32 heads).
+// The fused flash kernel. Grid: ceil(tok_count * n_head / 32); block b owns
+// 32 consecutive (token, head) rows of the chunk. One grid for both models.
 // ---------------------------------------------------------------------------
 __global__ __launch_bounds__(FW_THREADS) void fw_attn_kernel(
         const __half * __restrict__ q16,
@@ -148,7 +155,7 @@ __global__ __launch_bounds__(FW_THREADS) void fw_attn_kernel(
         float * __restrict__ o,
         float * __restrict__ rowsum,
         int n_head, int kva, int kv, int cap,
-        int base, int tok_base) {
+        int base, int tok_base, int tok_count) {
     __shared__ __align__(16) FwSmem sm;
 
     const int tid  = (int) threadIdx.x;
@@ -157,11 +164,18 @@ __global__ __launch_bounds__(FW_THREADS) void fw_attn_kernel(
     const int sub  = lane & 15;
     const int hid  = lane >> 4;
 
-    const int lt = (int) blockIdx.x;            // local token of the chunk
-    const int pl = base + tok_base + lt + 1;    // uniform causal limit, [1, n_pos]
-    const int rb = lt * n_head;                 // this block's first row
+    const int rb = (int) blockIdx.x * FW_NHEAD;   // this block's first row
+    const int R = tok_count * n_head;
+    if (rb >= R) return;
+    const int rows_live = R - rb < FW_NHEAD ? R - rb : FW_NHEAD;
+    const int last_r = rb + rows_live - 1;
+    const int pl_max = base + tok_base + last_r / n_head + 1;
 
-    // softmax state + Q staging (cooperative, 16B pieces)
+    // This thread's row and its own causal limit (softmax masking only).
+    const int my_row = tid >> 3;
+    const int my_pl = base + tok_base + (rb + my_row) / n_head + 1;
+
+    const uint4 zero4 = {0u, 0u, 0u, 0u};
     if (tid < FW_NHEAD) {
         sm.m_run[tid] = -1.0e30f;
         sm.l_run[tid] = 0.0f;
@@ -169,8 +183,12 @@ __global__ __launch_bounds__(FW_THREADS) void fw_attn_kernel(
     for (int e = tid; e < FW_NHEAD * FW_QPIECES; e += FW_THREADS) {
         const int row = e / FW_QPIECES;
         const int c8 = (e % FW_QPIECES) * 8;
+        if (row < rows_live) {
         *(uint4 *) &sm.Qs[row][c8] =
             *(const uint4 *) &q16[(int64_t) (rb + row) * kva + c8];
+        } else {
+            *(uint4 *) &sm.Qs[row][c8] = zero4;
+        }
     }
     __syncthreads();
 
@@ -178,45 +196,73 @@ __global__ __launch_bounds__(FW_THREADS) void fw_attn_kernel(
     const int pt = warp >> 1;  // GEMM1 position tile (0..3)
     const int d_base = warp * FW_DPERW;   // GEMM2 dim range [d_base, +64)
 
-    // GEMM2 accumulator: warp w owns dims [64*w, 64*w + 64) x all 32 rows =
-    // 2 row tiles x 4 dim tiles x 8 elements = 64 f32 per lane (8 chains —
-    // The measured WMMA sweet spot, far from the 256-VGPR spill regime).
     v8f acc[2][4];
     for (int r2 = 0; r2 < 2; ++r2) {
         for (int dt = 0; dt < 4; ++dt) acc[r2][dt] = {};
     }
 
-    for (int c0 = 0; c0 < pl; c0 += FW_CHUNK) {
-        // ---- GEMM1: S tile for (rt, pt) over the full 576 dims, K staged
-        // through LDS in 64-dim slices (each K element is loaded from global
-        // exactly once per block per chunk).
+    // K-slice prefetch. Each thread owns two uint4 of the staged Ks tile
+    // (the tile is exactly 2 x 256 entries). The next slice (kc + 64) is
+    // issued into registers before the WMMA and published to Ks after the
+    // slice's closing barrier. Same values, earlier issue: the arithmetic
+    // order never changes. kc = 0 of every chunk stages synchronously (no
+    // cross-chunk carry, so no long-lived registers).
+    const int e0 = tid;
+    const int e1 = tid + FW_THREADS;
+    const int p0 = e0 / FW_KPIECES;
+    const int d80 = (e0 % FW_KPIECES) * 8;
+    const int p1 = e1 / FW_KPIECES;
+    const int d81 = (e1 % FW_KPIECES) * 8;
+    uint4 rk0 = {0u, 0u, 0u, 0u};
+    uint4 rk1 = {0u, 0u, 0u, 0u};
+
+    for (int c0 = 0; c0 < pl_max; c0 += FW_CHUNK) {
+        // Every chunk after the first enters with its kc = 0 slice already
+        // published by the previous chunk's last slice (no cross-chunk
+        // register carry: it is published immediately, below).
+        const bool across = (c0 > 0);
+        const bool chunk_next = (c0 + FW_CHUNK < pl_max);
         v8f cs = {};
         for (int kc = 0; kc < FW_KVA; kc += FW_KSLICE) {
-            for (int e = tid; e < FW_CHUNK * FW_KPIECES; e += FW_THREADS) {
-                const int p  = e / FW_KPIECES;
-                const int d8 = (e % FW_KPIECES) * 8;
-                *(uint4 *) &sm.Ks[p][d8] =
-                    *(const uint4 *) &k16[(int64_t) (c0 + p) * kva + kc + d8];
+            if (kc == 0 && !across) {
+                *(uint4 *) &sm.Ks[p0][d80] =
+                    *(const uint4 *) &k16[(int64_t) (c0 + p0) * kva + d80];
+                *(uint4 *) &sm.Ks[p1][d81] =
+                    *(const uint4 *) &k16[(int64_t) (c0 + p1) * kva + d81];
             }
             __syncthreads();
+            if (kc + FW_KSLICE < FW_KVA) {
+                rk0 = *(const uint4 *) &k16[(int64_t) (c0 + p0) * kva + kc + FW_KSLICE + d80];
+                rk1 = *(const uint4 *) &k16[(int64_t) (c0 + p1) * kva + kc + FW_KSLICE + d81];
+            } else if (chunk_next) {
+                // First slice of the next chunk, issued before the last
+                // WMMA (earlier than the softmax, same overlap idea).
+                rk0 = *(const uint4 *) &k16[(int64_t) (c0 + FW_CHUNK + p0) * kva + d80];
+                rk1 = *(const uint4 *) &k16[(int64_t) (c0 + FW_CHUNK + p1) * kva + d81];
+            }
+            // Scheduling fence: keep the slice loads issued here (overlapping
+            // the WMMA below) instead of sinking them to the publish. The
+            // values are consumed after the closing barrier, so the wait for
+            // them can sit there.
+            asm volatile("" ::: "memory");
 #pragma unroll
             for (int ks = 0; ks < FW_KSLICE / 16; ++ks) {
                 cs = Wmma(LoadFrag(&sm.Qs[rt * 16 + sub][kc + ks * 16]),
                           LoadFrag(&sm.Ks[pt * 16 + sub][ks * 16]), cs);
             }
             __syncthreads();
+            if (kc + FW_KSLICE < FW_KVA || chunk_next) {
+                *(uint4 *) &sm.Ks[p0][d80] = rk0;
+                *(uint4 *) &sm.Ks[p1][d81] = rk1;
+            }
         }
 
-        // ---- S tile -> LDS (each element written by exactly one lane)
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             sm.Sf[rt * 16 + 2 * i + hid][pt * 16 + sub] = cs[i];
         }
         __syncthreads();
 
-        // ---- online softmax: one 8-lane group per row, f32, fixed order.
-        // Group g = lanes [8g, 8g+8) of the block (rows never straddle a
-        // warp); thread j of row r owns columns [8j, 8j+8) of the chunk.
         {
             const int row = tid >> 3;
             const int j   = tid & 7;
@@ -229,21 +275,13 @@ __global__ __launch_bounds__(FW_THREADS) void fw_attn_kernel(
             float mx = -1.0e30f;
 #pragma unroll
             for (int q = 0; q < 8; ++q) {
-                if (c0 + cb + q < pl) mx = fmaxf(mx, vv[q]);
+                if (c0 + cb + q < my_pl) mx = fmaxf(mx, vv[q]);
             }
 #pragma unroll
             for (int off = 1; off < 8; off <<= 1) {
                 mx = fmaxf(mx, __shfl_xor(mx, off));
             }
 
-            // The STANDARD online-softmax form. m_new =
-            // fmaxf(m_old, mx) keeps every rescale factor <= 1, so a later
-            // chunk whose max drops far below the running max (a > ~88 gap
-            // overflows expf) can no longer send l_run and the O
-            // accumulator to inf -> NaN in the de-absorb division. All 8
-            // lanes read m_run[row] here, before the j == 0 update below;
-            // the S-tile barrier above and the previous chunk's staging
-            // barriers fence that read against the earlier update.
             const float m_old = sm.m_run[row];
             const float m_new = fmaxf(m_old, mx);
 
@@ -251,7 +289,7 @@ __global__ __launch_bounds__(FW_THREADS) void fw_attn_kernel(
             float ssum = 0.0f;
 #pragma unroll
             for (int q = 0; q < 8; ++q) {
-                const float s = (c0 + cb + q < pl) ? expf(vv[q] - m_new) : 0.0f;
+                const float s = (c0 + cb + q < my_pl) ? expf(vv[q] - m_new) : 0.0f;
                 p8[q] = s;
                 ssum += s;
             }
@@ -260,9 +298,6 @@ __global__ __launch_bounds__(FW_THREADS) void fw_attn_kernel(
                 ssum += __shfl_xor(ssum, off);
             }
 
-            // P -> f16 LDS tile (one 16B store per thread; the columns this
-            // row owns beyond pl are exact zeros, so GEMM2 can round the
-            // position loop up to the 64 boundary for free).
             union {
                 __half h[8];
                 uint4 u;
@@ -281,9 +316,6 @@ __global__ __launch_bounds__(FW_THREADS) void fw_attn_kernel(
         }
         __syncthreads();
 
-        // ---- rescale the O accumulator by exp(mo - mn) per row. With the
-        // standard running max mn >= mo, so the factor is always <= 1;
-        // rows whose max did not move this chunk rescale by exactly 1.
 #pragma unroll
         for (int r2 = 0; r2 < 2; ++r2) {
 #pragma unroll
@@ -296,10 +328,6 @@ __global__ __launch_bounds__(FW_THREADS) void fw_attn_kernel(
             }
         }
 
-        // ---- GEMM2: O += P . V. A fragments from the LDS P tile, B
-        // fragments straight from the staged vt (each warp's 64-dim range is
-        // exclusively its own, so V is read once per block per chunk up to
-        // the fragment's inherent 2-lane duplication).
 #pragma unroll
         for (int ks = 0; ks < FW_CHUNK / 16; ++ks) {
             const v16h a0 = LoadFrag(&sm.Ps[sub][ks * 16]);
@@ -313,12 +341,8 @@ __global__ __launch_bounds__(FW_THREADS) void fw_attn_kernel(
                 acc[1][dt] = Wmma(a1, b, acc[1][dt]);
             }
         }
-        // The next chunk's K staging + its two barriers fence this chunk's P
-        // tile reads before the next softmax overwrites Ps.
     }
 
-    // ---- epilogue: unnormalised latent + rowsum. Every (row, dim) of the
-    // block is written by exactly one lane.
 #pragma unroll
     for (int r2 = 0; r2 < 2; ++r2) {
 #pragma unroll
@@ -326,15 +350,19 @@ __global__ __launch_bounds__(FW_THREADS) void fw_attn_kernel(
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int gr = r2 * 16 + 2 * i + hid;
+                if (gr < rows_live) {
                 o[(int64_t) (rb + gr) * kv + d_base + dt * 16 + sub] =
                     acc[r2][dt][i];
             }
         }
     }
-    if (warp == 0 && lane < FW_NHEAD) {
+    }
+    if (warp == 0 && lane < rows_live) {
         rowsum[rb + lane] = sm.l_run[lane];
     }
 }
+
+
 
 // ---------------------------------------------------------------------------
 // Absorb / de-absorb as WMMA GEMMs. w2's serial-dot packq/out are
@@ -539,10 +567,12 @@ static bool fw_audit(const MlaShape & sh, const MlaWeights & w, int n_pos,
                      const MlaW2Bufs & w2b, const MlaFwBufs & bufs,
                      int tok_base, int tok_count, int chunk_tokens) {
     const char * bad = nullptr;
-    if (sh.n_head != FW_NHEAD || sh.head_k != 192 || sh.nope != 128 ||
-        sh.rot != 64 || sh.kv != FW_KV || sh.kv_a() != FW_KVA ||
+    if (sh.n_head < 1 || sh.n_head > 64 || sh.head_k != 192 ||
+        sh.nope != 128 || sh.rot != 64 || sh.kv != FW_KV ||
+        sh.kv_a() != FW_KVA ||
         sh.head_v != 128)   // deabsorb bakes head_v = 128
-        bad = "unsupported MlaShape (needs 32/192/128/64/512/576/head_v 128)";
+        bad = "unsupported MlaShape (needs 1..64 heads/192/128/64/512/576/"
+              "head_v 128)";
     else if (in.n_seqs != 1) bad = "n_seqs != 1";
     else if (tok_base < 0 || tok_count <= 0) bad = "tok range";
     else if (tok_base + tok_count > chunk_tokens) bad = "tok range vs chunk";
@@ -614,12 +644,16 @@ bool mla_fw_attn(const MlaShape & sh, const MlaScalars & sc, const MlaWeights & 
                        tok_base, tok_count, scale);
     LING3_FW_HIP_CHECK(hipGetLastError());
 
-    // 3. the fused flash kernel — ONE launch for the whole chunk
-    hipLaunchKernelGGL(fw_attn_kernel, dim3((unsigned) tok_count), FW_THREADS,
+    // 3. the fused flash kernel — ONE launch for the whole chunk. Block b
+    // owns 32 consecutive (token, head) rows; one grid for both models.
+    const unsigned fw_grid =
+        ((unsigned) tok_count * (unsigned) sh.n_head + 31u) / 32u;
+    hipLaunchKernelGGL(fw_attn_kernel,
+                       dim3(fw_grid), FW_THREADS,
                        0, stream,
                        bufs.q16, w2bufs.k16, w2bufs.vt, bufs.o, bufs.rowsum,
                        sh.n_head, sh.kv_a(), sh.kv, w2bufs.cap,
-                       base, tok_base);
+                       base, tok_base, tok_count);
     LING3_FW_HIP_CHECK(hipGetLastError());
 
     // 4. de-absorb + gate (WMMA GEMM)

@@ -4566,6 +4566,8 @@ bool LaunchInkling2DecodeAttentionV2(
         inv_scale);
     V2CheckLaunch("Inkling2DecodeAttentionV2SplitKernel");
   }
+  // Every variant above launches exactly one split kernel; the S2 path folds
+  // the combine into it, other paths add one combine launch below.
   if (!use_s2) {
     // S2 folds the combine in the same launch (last finisher per kv head);
     // every other path keeps the separate combine launch. The wide combine

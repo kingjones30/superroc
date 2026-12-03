@@ -28,6 +28,13 @@ add_llama_cpu_test(llama_bind_test
   tests/models/llama/llama_bind_test.cpp)
 set_tests_properties(llama_bind_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# NANBEIGE CHAT: byte-exact render of the GGUF's own template, plus detection.
+# The renderer lives with the serve backend, so compile it into this CPU test.
+add_llama_cpu_test(nanbeige_chat_render_test
+  tests/models/llama/nanbeige_chat_render_test.cpp)
+target_sources(nanbeige_chat_render_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/cli/serve/nanbeige_chat.cpp)
+
 # SUPERROC_CANONICAL_CACHE=1: the prompt state is the same bits wherever
 # earlier requests cut the prompt (llama twin of qwen27b_prompt_split_test;
 # the Qwen test cannot tokenize llama files).

@@ -226,18 +226,12 @@ struct SpecPolicy {
 
 /// LING3_MTP_MAX_POS.
 ///
-/// Drafting is a loss at depth: each verify row pays MLA attention over the
-/// whole context and the MTP head attends over it too, so cost grows with
-/// position while the win per step does not. Measured on an earlier build at
-/// --context 32768, temperature 0: a 6,540-token prompt decodes 22.76 tok/s
-/// with drafting OFF and 17.70 ON (-22 %).
-///
 /// This is the cap. Once a session's position reaches `LING3_MTP_MAX_POS`,
 /// SpecStep runs plain Step instead of drafting -- the same code path
 /// drafting-OFF takes, so the output is byte-identical by construction. The
-/// default is the measured breakeven rounded down; it is a
-/// tunable because split-K MLA moves the breakeven. 0 or unset disables
-/// the cap.
+/// default is no cap (0): the no-cap arm is never slower than the old 1024 cap
+/// in any measured cell, and greedy texts are identical. It remains a tunable
+/// because split-K MLA moves the cost curve. 0 or unset disables the cap.
 [[nodiscard]] bool MaxPosAllows(std::uint32_t pos);
 
 /// Counters for one step and for the process, all measured.

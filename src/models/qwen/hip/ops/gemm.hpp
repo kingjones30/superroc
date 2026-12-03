@@ -90,7 +90,7 @@ private:
 };
 
 /// Computes Matrix-Vector Multiplication: y = A * x
-/// Supports both F32 and BF16 weights A
+/// Supports both F32 and BF16 weights A.
 void LaunchGEMV(
     const void* A, core::GgmlType a_type, const float* x, float* y,
     std::size_t M, std::size_t K, hipStream_t stream = nullptr,
@@ -201,6 +201,13 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
                                 const float* fp32_x, float* y,
                                 std::size_t batch, std::size_t m, std::size_t k,
                                 hipStream_t stream = nullptr);
+
+// Strided Q8_0 batch GEMV, no staging launch.
+void LaunchBatchedQuantGEMMFp32Strided(const void* w, const float* x,
+                                       std::size_t x_stride, float* y,
+                                       std::size_t y_stride, std::size_t batch,
+                                       std::size_t m, std::size_t k,
+                                       hipStream_t stream = nullptr);
 
 /// Quantizes BF16 activation tensor X[B, K] to block_q8_1 activation blocks
 void LaunchQuantizeActivationQ8_1(const void* bf16_x, void* q8_1_out,

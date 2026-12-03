@@ -300,6 +300,11 @@ private:
 
   void* d_kv_f32_{nullptr};
   void* d_kv_f16_{nullptr};
+  // Q8_0-block KV snapshot planes, live only when kv_storage_ is kInt8: the
+  // int8 plane (1 byte per element, K then V) and the fp16 scale plane (one
+  // value per 32 elements, K then V).
+  void* d_kv_i8_{nullptr};
+  void* d_kv_scale_{nullptr};
   void* d_ssm_conv_{nullptr};
   void* d_ssm_deltanet_{nullptr};
   // INKLING2 snapshot stores: the full slots' rows [0, valid) as a K block
@@ -481,6 +486,12 @@ public:
   float* d_ssm_alpha_beta{nullptr};
   float* d_logits{nullptr};
   void* d_attention_kv_f16{nullptr};
+  // Q8_0-block KV planes, live only under kInt8. The int8
+  // plane uses EXACTLY the f16 plane's element offsets (1 byte per element, K
+  // then V); the scale plane holds one fp16 value per 32 elements at index
+  // element_offset / 32 (K then V).
+  void* d_attention_kv_i8{nullptr};
+  void* d_attention_kv_scale{nullptr};
   float* d_kv_cache{nullptr};
   // Token-major fp16 K then V, same element count as d_kv_cache. Null
   // unless policy.glimmer_fp16_kv. Ling leaves this null.
@@ -513,6 +524,24 @@ public:
   // l * expert_count * hidden_size * 2). Filled once by
   // PrepareFlintRouterF16 before any step; null unless the copy is live.
   void* d_flint_router_f16{nullptr};
+  // Flint prompt path, per session (no process-global mutable scratch).
+  // F16 activation scratch (batch*k halves), grown as needed, never freed.
+  void* d_flint_f16_scratch{nullptr};
+  std::size_t flint_f16_scratch_elems{0};
+  // Cast-once record: the scratch holds the cast of flint_cast_src
+  // [flint_cast_batch x k=flint_cast_elems/flint_cast_batch].
+  const float* flint_cast_src{nullptr};
+  std::size_t flint_cast_batch{0};
+  std::size_t flint_cast_elems{0};
+  bool flint_cast_valid{false};
+  // Side-stream overlap (SUPERROC_FLINT_SIDE): one stream plus reusable
+  // events per session, created lazily on first use.
+  hipStream_t flint_side_stream{nullptr};
+  hipEvent_t flint_side_event[4]{nullptr, nullptr, nullptr, nullptr};
+  void* d_flint_side_scratch{nullptr};
+  std::size_t flint_side_scratch_elems{0};
+  // Two-float diagnosis buffer for the MOE_F16_CHECK stats.
+  float* d_flint_check{nullptr};
   int* d_moe_ids{nullptr};
   float* d_moe_weights{nullptr};
   float* d_moe_sig{nullptr};
@@ -763,6 +792,17 @@ public:
   [[nodiscard]] static std::vector<tokenization::TokenId>
   ForwardInkling2DecodeRowsBatch(std::span<const QwenGpuBatchItem> items);
 
+  /// Flint (SUPERROC_FLINT_BATCH_SESSIONS=1): two to eight independent flint
+  /// sessions advanced in one cross-session rows pass. Each item's next token
+  /// runs against that session's own KV planes at its own position, through
+  /// the exact per-token decode arithmetic; the stateless projections share
+  /// one weight read across rows. The coordinator (items.front()) owns the
+  /// pass; the others' streams must be idle. Every session's logits land in
+  /// its own decode scratch and its argmax in .sampled_token. Returns each
+  /// session's greedy argmax.
+  [[nodiscard]] static std::vector<tokenization::TokenId>
+  ForwardFlintDecodeRowsBatch(std::span<const QwenGpuBatchItem> items);
+
   /// Runs batched prompt prefill on GPU, returning the first predicted token
   /// ID.
   [[nodiscard]] tokenization::TokenId ForwardPromptBatch(
@@ -789,6 +829,17 @@ public:
   [[nodiscard]] std::span<const float> GetVerificationHiddenStates()
       const noexcept {
     return h_verification_hidden_;
+  }
+  // Device copy of the verification tap rows ([row][tap][hidden] F32) when
+  // the rows pass ran the device-tap path; null on today's host path. Valid
+  // until the next verification pass overwrites it.
+  [[nodiscard]] const float* GetVerificationHiddenDevice() const noexcept {
+    return last_verify_hidden_device_ ? d_inkling_verify_taps_ : nullptr;
+  }
+  // Row width (tap_count * hidden) of the last verification capture, host
+  // or device path alike. Zero when nothing was captured.
+  [[nodiscard]] std::size_t GetVerificationHiddenWidth() const noexcept {
+    return last_verify_hidden_width_;
   }
   [[nodiscard]] std::span<const float> GetVerificationLogits() const noexcept {
     return h_verification_logits_;
@@ -842,6 +893,12 @@ public:
   // LFM2: final-norm logits for one row still resident from the last
   // LFM2 batched prefill chunk. Does not change the KV cache.
   void MaterializeLfm2RowLogits(std::size_t row);
+  // LFM2: how many ForwardLfm2PromptBatch passes took the short-split
+  // attention form on this executor. The perplexity tool reads it to show
+  // its short passes really engaged the switch.
+  [[nodiscard]] std::uint64_t Lfm2ShortSplitPasses() const noexcept {
+    return lfm2_short_split_passes_;
+  }
   void MaterializeFlintRowLogits(std::size_t row);
 
   /// Samples the most recent device-resident logit row and transfers one token.
@@ -939,6 +996,13 @@ public:
     }
     inkling_prompt_rows_ = device_rows;
     inkling_prompt_positions_ = std::move(positions);
+  }
+  /// The absolute prompt positions of the current request that hold image
+  /// rows, ascending. While the set is non-empty, an Inkling prompt pass or
+  /// decode step over one of these positions that was not handed its image
+  /// row throws instead of embedding the placeholder token. Empty clears it.
+  void SetInklingImagePositions(std::vector<std::uint32_t> positions) {
+    inkling_image_positions_ = std::move(positions);
   }
   [[nodiscard]] models::qwen::vision::DeviceInput& VisionInput() noexcept {
     return vision_input_;
@@ -1074,6 +1138,7 @@ private:
   // that prefill starts.
   const float* inkling_prompt_rows_{nullptr};
   std::vector<std::uint32_t> inkling_prompt_positions_;
+  std::vector<std::uint32_t> inkling_image_positions_;
   std::vector<float> h_logits_;
   PinnedHostBuffer h_prompt_hidden_;
   std::uint32_t prompt_checkpoint_position_{0};
@@ -1110,6 +1175,12 @@ private:
   // vocab_size stride the verifier indexes, so rows are expanded there.
   float* d_inkling_row_conv_{nullptr};
   float* d_inkling_verify_logits_{nullptr};
+  // Device tap rows of the last verification pass (64 x tap x hidden F32);
+  // written instead of h_verification_hidden_ on the device-tap path.
+  float* d_inkling_verify_taps_{nullptr};
+  std::size_t d_inkling_verify_taps_floats_{0};
+  std::size_t last_verify_hidden_width_{0};
+  bool last_verify_hidden_device_{false};
   bool inkling_rows_verified_{false};
   // SaveState's copy of the loop conv state; RestoreState puts
   // it back because the verify rows advance the live state in place.
@@ -1118,6 +1189,7 @@ private:
   std::size_t verification_logits_capacity_{0};
   std::size_t last_verification_rows_{0};
   std::size_t last_hidden_offset_{0};
+  std::uint64_t lfm2_short_split_passes_{0};
   float* d_target_layer_features_{nullptr};
   GpuSamplingWorkspace sampling_workspace_;
   std::optional<tokenization::TokenId> next_token_;

@@ -1,11 +1,136 @@
 # Model recipes
 
-A model carries its own tuned setup in a `superroc-recipe.json` file next to it
-(usually on Hugging Face, beside the GGUF). The fastest setup for a model often
-needs settings that are not in the GGUF: engine variables, sidecar files and
-matching `serve llm` flags. A launcher that only knows the GGUF gets none of
-that; the recipe file ships the tuned setup with the model so any launcher gets
-it.
+A model's fastest setup often needs settings that are not in the GGUF: engine
+variables, sidecar files and matching `serve llm` flags. Two things supply
+them:
+
+- **Built-in family switches.** The engine knows, per model family, which of
+  its speed switches are exact (they change how fast a model runs and nothing
+  else) and turns those on by default for a file whose storage layout they
+  were checked with. A new model quantized like one Super Roc already serves
+  gets them with no flag at all.
+- **A recipe file.** A model can carry its own tuned setup in a
+  `superroc-recipe.json` file next to it (usually on Hugging Face, beside the
+  GGUF): engine variables, sidecar files and `serve llm` flags. `--recipe auto`
+  loads it.
+
+## Built-in family switches
+
+`serve ... llm -m model.gguf` reads the model's header, finds its family
+(`general.architecture`) and exports that family's exact switches before the
+engine starts:
+
+```text
+[recipe] family env SUPERROC_INK_LOOP_FUSE=1
+[recipe] family kept env SUPERROC_INK_PREFILL_CHUNK
+```
+
+A switch is on the exact list only when the code behind it keeps every value
+bit for bit and a served A/B on the family's reference file returned
+byte-identical greedy texts with and without it. A variable that is already
+set, by the command line, the environment or a recipe file, is left alone
+whatever its value, so `SUPERROC_INK_LOOP_FUSE=0 superroc serve ...` still
+turns that one off (each built-in switch is on only for its listed value).
+
+Without `--recipe` (and without `SUPERROC_RECIPE`) the exact switches are set
+only for a file whose storage layout they were checked with. The layout is
+which tensor role is stored in which type (`blk.N.attn_q.weight` in
+`Q4_0_ROCMFP4`, ...), hashed to a 16-digit id; kernels are chosen by it, so
+two files quantized by the same recipe share an id whatever their weights or
+depth, and a file with another quantization of any role has not been proven.
+For such a file the server sets none and says why:
+
+```text
+[recipe] family switches not applied: this file's storage layout (e430ac0a9e33c112) was not checked with them (--recipe family applies them)
+```
+
+`--recipe family` and `--recipe tuned` are explicit and apply the switches to
+any file of the family (the log then notes the unchecked layout). `superroc
+recipe` prints a file's `layout_id` and the family's `checked_layouts`; the
+list grows when `tools/recipe/onboard_like.py` shows on a new file that the
+exact switches return the same replies as none (see below).
+
+| `--recipe` | Built-in switches | Recipe file |
+|---|---|---|
+| absent | the family's exact switches, for a file of a checked storage layout | none |
+| `family` | the family's exact switches | none |
+| `tuned` | exact, plus the family's quality-gated switches and drafting policy | none |
+| `auto` | as with no `--recipe` | `superroc-recipe.json` beside `-m` |
+| a path | as with no `--recipe` | that file |
+| `off` | none | none |
+
+`prompt`, `bench` and `chat` apply the same exact switches, so a speed measured
+with `bench` is the speed `serve` runs at; they print one line saying how many
+switches are on. They take no `--recipe` and read no recipe file. The
+`SUPERROC_RECIPE` environment variable (`off`, `family` or `tuned`) sets the
+mode for them and is the default for `serve` when `--recipe` is absent, so
+`SUPERROC_RECIPE=off` gives the engine with no built-in switch in every
+command, for an A/B against a switch.
+
+`tuned` is the setup the family's model card was measured with, minus anything
+that belongs to one file (an overlay, a drafter file, a routed-expert count).
+Its switches move logits inside the family's quality gate (perplexity within
+the card's bound, coherent texts), so greedy output can differ from the
+default; use it for a new model of the family after checking its quality.
+
+`superroc recipe model.gguf` prints what applies to a file, as one JSON
+object on one line (wrapped below), without loading it:
+
+```sh
+superroc recipe /path/to/Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf
+```
+
+```json
+{
+ "model": "Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf",
+ "architecture": "inkling2_loop",
+ "family_known": true,
+ "name": "Inkling 2 Mini",
+ "tensor_types": {
+  "F32": {"tensors": 478, "elements": 36880896, "bytes": 147523584},
+  "Q4_0_ROCMFP4": {"tensors": 144, "elements": 24765530112, "bytes": 13930610688},
+  "Q4_0_ROCMFP4_FAST": {"tensors": 48, "elements": 339738624, "bytes": 180486144},
+  "Q8_0": {"tensors": 34, "elements": 928235520, "bytes": 986250240}
+ },
+ "tensors": 704,
+ "has_mtp_tensors": false,
+ "has_vision_tensors": false,
+ "layout_id": "eecb8f7b4751b64e",
+ "checked_layouts": ["eecb8f7b4751b64e"],
+ "default_applies_exact": true,
+ "exact": {
+  "SUPERROC_INK_DATTN_COMBINE_WIDE": "1", "SUPERROC_INK_DATTN_SWZ": "1",
+  "SUPERROC_INK_DECODE_KFAST": "1", "SUPERROC_INK_LOOP_FUSE": "1",
+  "SUPERROC_INK_MOE_F16_TR": "128", "SUPERROC_INK_PREFILL_CHUNK": "4096",
+  "SUPERROC_INK_QFOLD_ATTN": "1", "SUPERROC_INK_QFOLD_MOE": "1",
+  "SUPERROC_INK_QFOLD_USE": "1"
+ },
+ "tuned": {
+  "SUPERROC_INK_ATTN_FASTEDGE": "1", "SUPERROC_INK_CTRL_MMA": "1",
+  "SUPERROC_INK_DATTN_QKPAR": "1", "SUPERROC_INK_MOE_SITU_FUSED": "1",
+  "SUPERROC_INK_DSPARK_RESUME": "1", "SUPERROC_INK_DSPARK_SHORTLIST": "1",
+  "SUPERROC_INK_ROWS2": "13", "SUPERROC_DSPARK_P_MIN": "0.8",
+  "SUPERROC_DSPARK_PRIME_BATCH": "2", "SUPERROC_DSPARK_RING": "1",
+  "SUPERROC_DSPARK_WIDTH": "value"
+ }
+}
+```
+
+`GET /props` reports what the running server applied under `recipe.family`:
+`{"architecture": "...", "tier": "exact" | "tuned" | "held", "layout_id":
+"...", "layout_checked": true | false, "env": {...}}`, where `env` holds only
+the switches this process set. `held` means the exact switches were not
+applied because the file's storage layout is not one they were checked with.
+
+Families with built-in switches in this release: Inkling 2 (`inkling2_loop`),
+Flint (`flint`) and Ling 3 (`bailingmoe3`) have both tiers; MoE models on the
+Qwen chassis (`qwen35moe`), Raon-1 (`raon1`) and LFM2 (`lfm2`, `lfm2moe`) have
+a tuned tier only. The
+other families run their fastest exact paths without switches. The exact
+switches were checked on one storage layout per family so far (the Inkling 2
+Mini `A4H8X` file, `Flint-M7` and the Ling-3.0-flash ROCmFP4 file).
+
+## Recipe files
 
 ## Use
 
@@ -14,9 +139,9 @@ superroc serve -i 127.0.0.1 -p 8080 -j 1 llm -m model.gguf --recipe auto
 superroc serve -i 127.0.0.1 -p 8080 -j 1 llm -m model.gguf --recipe tuned.json
 ```
 
-`--recipe off` is the default: every existing command behaves byte-identically
-without the flag. `--recipe auto` loads `superroc-recipe.json` from the
-directory containing `-m`. `--recipe <path>` loads that file.
+`--recipe auto` loads `superroc-recipe.json` from the directory containing
+`-m`. `--recipe <path>` loads that file. Without `--recipe` no file is read.
+`--recipe off` reads no file and applies no built-in switch either.
 
 ## Schema
 
@@ -38,7 +163,9 @@ Schema tag `"superroc-recipe/1"`:
 - `model` must equal the basename of `-m`, else the server refuses to start.
 - `env` keys must match `^(SUPERROC|LFN|LING3)_[A-Z0-9_]+$`, else the server
   refuses. They are exported with `setenv(overwrite=0)`, so a variable set on
-  the command line or in the environment wins over the recipe.
+  the command line or in the environment wins over the recipe. The recipe's
+  values in turn win over the built-in family switches, which are exported
+  after it.
 - `env` values are settings, never paths: 1 to 256 letters, digits and
   `_ . , : + -` only, not starting with a dot. Anything else, an empty value
   included, refuses to start.
@@ -132,7 +259,87 @@ item at startup:
 {"recipe": {"file": "...", "env": {...}, "files": {...}, "file_args": {...}, "args": [...], "ignored": [...]}}
 ```
 
-With `--recipe off` it reports `"recipe": {}`.
+The built-in family switches are reported beside it under `"family"`. With
+`--recipe off` it reports `"recipe": {}`.
+
+## A new model of a served family
+
+`tools/recipe/onboard_like.py` takes a GGUF of a family Super Roc already
+serves from "it loads" to a reviewed serving proposal in one command. It reads
+the file's family and tensor types (`superroc recipe`), starts one fresh
+server per setup (`--recipe off`, the built-in `family` switches, `tuned` when
+the family has that tier, and the best of those with a drafter when one is
+given) and puts the same requests to each:
+
+- greedy replies must be non-empty and not degenerate, and six one-answer
+  questions must come back right (one miss allowed);
+- with the family's exact switches every greedy reply, reasoning included,
+  must be byte-identical to `--recipe off`: this is the proof on *this* file
+  that the default setup changes speed only;
+- tool calls under `tool_choice` `required` and `auto` (five of seven right);
+- a second turn must reuse at least 90 % of the first turn's prompt from the
+  prompt cache;
+- a seeded sampled request must answer, twice;
+- with `--mmproj`, an image request must name the shapes in the probe image on
+  a first request, on a repeat, with a system prompt and in a follow-up turn,
+  and, when a drafter is given, with the drafter loaded and after a text
+  request.
+
+```sh
+python3 tools/recipe/onboard_like.py run --bin build/release/superroc \
+  --model /path/to/New-Model.gguf --mmproj /path/to/mmproj.gguf \
+  --drafter dspark:/path/to/drafter.gguf:7 \
+  --slug new-model --box my-box --out runs/like-new-model
+```
+
+With `--ppl-corpus TEXT` the run also scores TEXT with the family's perplexity
+tool (`flint_ppl`, `inkling2_ppl`, `ling3_ppl`, `qwen35_ppl`, `raon1_ppl`,
+`glimmer_ppl`, `lfm2_ppl`, `qfn_ppl`; they are not in the default build, so
+build the one you need with `cmake --build build/release --target flint_ppl`
+and leave it beside the `superroc` binary or name its folder with
+`--ppl-dir`) once with no switch, once with the exact switches and once with
+the tuned switches. The exact switches must print the same perplexity as no
+switch. The tuned switches must stay within `--ppl-limit` (default 1.02) of
+the exact value; outside it the tuned setup, and a drafter setup built on it,
+is not proposed and the run exits 4. `--ppl-ctx`, `--ppl-chunks` and
+`--ppl-legs` size the windows and pick the legs (`prompt` scores the batched
+prompt pass, `decode` feeds the text token by token); a second call with
+other sizes adds legs and keeps the finished ones. Where the tool prints a
+running value after every window, the tuned line also says in how many
+windows the tuned setup is worse and gives the mean difference of the window
+losses with its standard error. Read that before the ratio: a setup that only
+changes rounding can move one window by a few percent in either direction on
+some files, so score several windows (`--ppl-chunks 8` or more) before a ratio
+is read as a loss. The verdict itself stays the ratio. Without `--ppl-corpus`
+a tuned pick carries a note that its perplexity still has to be checked.
+
+A file that carries MTP tensors gets a draft setup (`--speculative mtp`)
+without `--drafter`; `--drafter none` leaves it out. When only the tuned or
+the draft setup fails to start, the run goes on, proposes the default setup
+and shows that setup's last server lines.
+
+For a file whose storage layout is not on the family's checked list, the
+family setup asks for the exact switches with `--recipe family` and the
+byte-identity check against `--recipe off` is the proof for that layout: when
+it passes, the report names the row to add to the checked list
+(`kCheckedLayouts` in `src/cli/serve/recipe.cpp`), after which `serve -m FILE`
+alone applies the switches to every file quantized the same way. Until then
+the proposed entry and the card draft keep `--recipe family`.
+
+A server that does not come up, or that exits during the requests, is
+reported with the engine's own last lines: an unsupported storage type is
+named there (`Unsupported GGUF storage type 40 in tensor ...` from the file
+reader, `unsupported type N` from a kernel that has no reader for a weight
+type). `tools/recipe/proven-types.json` lists, per family, the storage types
+of files that already passed; a file with other types is flagged, not
+refused, and a run that passes proposes the extended list.
+
+The run writes `REPORT.md` (one row per setup: prompt and generation speed,
+tool calls, gates), `gate.json`, `numbers.txt` and, under `proposed/`, a
+llama-swap model entry for the fastest setup that passed and a model-card
+draft with the run's numbers. Nothing is installed or changed: the files are
+for review. With `--budget-s` the run stops before a setup that would not fit
+the time left and the same command resumes it.
 
 ## Generating a recipe
 

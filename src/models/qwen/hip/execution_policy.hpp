@@ -3,16 +3,20 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include "src/core/env.hpp"
+#include "src/core/model_config.hpp"
 
 namespace superroc::hip {
 
 enum class QwenKvCacheStorage : std::uint8_t {
   kFp32,
   kFp16,
+  // Q8_0-block KV: int8 plane + fp16 scale per 32 .
+  kInt8,
 };
 
 enum class QwenRecurrentStateStorage : std::uint8_t {
@@ -59,6 +63,10 @@ struct QwenExecutionPolicy {
     return kv_cache_storage == QwenKvCacheStorage::kFp16;
   }
 
+  [[nodiscard]] constexpr bool UsesInt8AttentionKv() const noexcept {
+    return kv_cache_storage == QwenKvCacheStorage::kInt8;
+  }
+
   [[nodiscard]] constexpr bool UsesBf16RecurrentState() const noexcept {
     return recurrent_state_storage == QwenRecurrentStateStorage::kBf16;
   }
@@ -67,9 +75,33 @@ struct QwenExecutionPolicy {
   [[nodiscard]] constexpr std::uint64_t Fingerprint() const noexcept {
     return (static_cast<std::uint64_t>(fuse_qk_norm_rope_kv) << 0U) |
            (static_cast<std::uint64_t>(UsesFp16AttentionKv()) << 8U) |
-           (static_cast<std::uint64_t>(UsesBf16RecurrentState()) << 9U);
+           (static_cast<std::uint64_t>(UsesBf16RecurrentState()) << 9U) |
+           (static_cast<std::uint64_t>(UsesInt8AttentionKv()) << 10U);
   }
 };
+
+// SUPERROC_KV8=1 selects the int8 KV in Production ONLY when
+// the model's attention shape is the 27B seat's (24 q heads, 4 kv heads,
+// head_dim 256) and the caller runs one session; otherwise the policy stays
+// kFp16 and one line "kv8: off (<reason>)" goes to stderr. An unset (or
+// non-"1") SUPERROC_KV8 keeps the silent f16 default.
+[[nodiscard]] inline QwenKvCacheStorage ResolveKv8CacheStorage(
+    const core::ModelConfig& config, std::size_t session_count) {
+  const char* env = ::superroc::core::GetEnv("SUPERROC_KV8");
+  if (env == nullptr || std::strcmp(env, "1") != 0) {
+    return QwenKvCacheStorage::kFp16;
+  }
+  if (config.num_attention_heads != 24 || config.num_key_value_heads != 4 ||
+      config.head_dim != 256) {
+    std::fprintf(stderr, "kv8: off (shape)\n");
+    return QwenKvCacheStorage::kFp16;
+  }
+  if (session_count != 1) {
+    std::fprintf(stderr, "kv8: off (sessions)\n");
+    return QwenKvCacheStorage::kFp16;
+  }
+  return QwenKvCacheStorage::kInt8;
+}
 
 /// Resolved route decisions for one layer invocation. This record is pure data
 /// so policy selection can be tested independently from HIP launches.

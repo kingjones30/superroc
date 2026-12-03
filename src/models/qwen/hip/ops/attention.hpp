@@ -4,8 +4,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
+#include <string>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/models/qwen/hip/execution_policy.hpp"
 #include "src/models/qwen/vision/rope.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -37,7 +40,9 @@ void LaunchAttention(const float* q, const float* k, const float* v,
                      std::uint32_t num_kv_heads, std::uint32_t head_dim,
                      hipStream_t stream = nullptr,
                      float* split_k_scratch = nullptr,
-                     bool skip_kv_write = false);
+                     bool skip_kv_write = false, void* k_cache_i8 = nullptr,
+                     void* v_cache_i8 = nullptr, void* k_scale_f16 = nullptr,
+                     void* v_scale_f16 = nullptr);
 
 /// Runs consecutive verification queries with scalar decode arithmetic.
 /// The selected KV cache must already contain all rows. Each row sees only
@@ -49,7 +54,9 @@ void LaunchCausalDecodeAttention(
     std::uint32_t layer_idx, std::uint32_t start_pos, std::size_t batch_size,
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
-    hipStream_t stream = nullptr, std::span<float> split_k_scratch = {});
+    hipStream_t stream = nullptr, std::span<float> split_k_scratch = {},
+    void* k_cache_i8 = nullptr, void* v_cache_i8 = nullptr,
+    void* k_scale_f16 = nullptr, void* v_scale_f16 = nullptr);
 
 /// Computes Grouped-Query Softmax Attention reading position from device memory
 void LaunchAttention(const float* q, const float* k, const float* v,
@@ -58,12 +65,16 @@ void LaunchAttention(const float* q, const float* k, const float* v,
                      std::uint32_t layer_idx, const std::uint32_t* d_pos,
                      std::uint32_t max_context, std::uint32_t num_heads,
                      std::uint32_t num_kv_heads, std::uint32_t head_dim,
-                     hipStream_t stream = nullptr, bool skip_kv_write = false);
+                     hipStream_t stream = nullptr, bool skip_kv_write = false,
+                     void* k_cache_i8 = nullptr, void* v_cache_i8 = nullptr,
+                     void* k_scale_f16 = nullptr, void* v_scale_f16 = nullptr);
 
 /// Fuses per-head Q/K RMSNorm, RoPE, and the KV-cache write for a single decode
 /// token into one launch (opt-c010-qk-rope-kv). Writes the normed+roped Q into
 /// q_out and the normed+roped K into k_out, and K/V into every non-null cache
-/// representation supplied by the caller.
+/// representation supplied by the caller. When the int8 planes (plus fp16
+/// scales) are given, the kernels store Q8_0 blocks instead of f16 (one wave
+/// per block of 32).
 void LaunchFusedQKNormRoPEKvWrite(
     const float* q, const float* k, const float* v, const float* q_weight,
     const float* k_weight, float* q_out, float* k_out, float* k_cache,
@@ -73,7 +84,9 @@ void LaunchFusedQKNormRoPEKvWrite(
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary_dim, float rope_theta, float eps = 1e-6F,
     hipStream_t stream = nullptr,
-    const models::qwen::vision::DeviceRope* rope = nullptr);
+    const models::qwen::vision::DeviceRope* rope = nullptr,
+    void* k_cache_i8 = nullptr, void* v_cache_i8 = nullptr,
+    void* k_scale_f16 = nullptr, void* v_scale_f16 = nullptr);
 
 /// Batched Causal Attention for B tokens with KV Cache. When skip_kv_write is
 /// true the KV cache is assumed already written by the fused prefill kernel
@@ -94,7 +107,9 @@ void LaunchBatchedAttention(const float* q, const float* k, const float* v,
 /// Batched fuse of per-head Q/K RMSNorm, RoPE, and the KV-cache write across B
 /// tokens into one launch (opt-c010-qk-rope-kv). Writes the normed+roped Q into
 /// q_out and the normed+roped K into k_out, and K/V into every non-null cache
-/// representation supplied by the caller.
+/// representation supplied by the caller. When the int8 planes (plus fp16
+/// scales) are given, the kernels store Q8_0 blocks instead of f16 (one wave
+/// per block of 32).
 void LaunchBatchedFusedQKNormRoPEKvWrite(
     const float* q, const float* k, const float* v, const float* q_weight,
     const float* k_weight, float* q_out, float* k_out, float* k_cache,
@@ -104,7 +119,19 @@ void LaunchBatchedFusedQKNormRoPEKvWrite(
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary_dim, float rope_theta, float eps = 1e-6F,
     hipStream_t stream = nullptr,
-    const models::qwen::vision::DeviceRope* rope = nullptr);
+    const models::qwen::vision::DeviceRope* rope = nullptr,
+    void* k_cache_i8 = nullptr, void* v_cache_i8 = nullptr,
+    void* k_scale_f16 = nullptr, void* v_scale_f16 = nullptr);
+
+// every non-fused writer and every reader outside W1/W2
+// refuses int8 arenas loudly at first use (K2-K4 implement the int8 arms).
+inline void ThrowIfKv8PathUnsupported(QwenKvCacheStorage storage,
+                                      const char* path) {
+  if (storage == QwenKvCacheStorage::kInt8) {
+    throw std::logic_error(std::string("kv8: ") + path +
+                           " for int8 KV is not implemented in K1");
+  }
+}
 
 /// Qwen3.8-specific causal GQA tile for gfx1151. The kernel processes 16 query
 /// positions and two query heads per block while reusing one FP16 K/V tile.
@@ -140,6 +167,9 @@ void LaunchBatchedFusedQKNormRoPEKvWrite(
 /// Optional workspace spans hold temporary KV layouts and must not alias live
 /// inputs, outputs or each other. Heads reuse the workspace in bounded groups
 /// when the full layout does not fit. Persistent KV storage is unchanged.
+/// When the int8 planes are given, K/V dequantize from Q8_0 on load; the
+/// packed multi-head path is skipped and the tiled pack has no int8 arm, so
+/// `skip_kv_write` must be true (the fused writer stored the chunk).
 /// Returns false when the shape is unsupported, so the caller can fall back.
 /// Window is the sliding-window size (0 = full attention). Only the
 /// Glimmer (32,2,128) instantiation reads it; the (24,4)/(16,2) arms ignore
@@ -155,7 +185,28 @@ void LaunchBatchedFusedQKNormRoPEKvWrite(
     std::span<float> packed_k_workspace = {},
     std::span<float> packed_v_workspace = {}, std::uint32_t window = 0,
     const float* sinks = nullptr, std::uint32_t key_limit = 0,
+    void* k_cache_i8 = nullptr, void* v_cache_i8 = nullptr,
+    void* k_scale_f16 = nullptr, void* v_scale_f16 = nullptr,
     bool single_sweep = false);
+
+/// SUPERROC_ATTN_FOLDED=1 (read once).
+[[nodiscard]] bool FoldedDecodeAttentionOn();
+
+/// Decode or verification attention for rows at start_pos.. on the matrix unit
+/// (27B 24/4, KAT 16/2 and 9B 16/4, FP16 KV, head dim 256): one block per KV
+/// head and fixed key chunk folds the group's query heads into rows; the split
+/// merge applies the gate. The cache already holds the rows' keys and values.
+/// When the int8 planes are given, K/V dequantize from Q8_0 on load (27B 24/4
+/// shape only; other shapes fail closed by returning false). Returns false when
+/// the shape or scratch does not fit.
+[[nodiscard]] bool LaunchQwenFoldedDecodeAttention(
+    const float* q, const float* gate, void* k_cache_f16, void* v_cache_f16,
+    float* out_context, std::uint32_t layer_idx, std::uint32_t start_pos,
+    std::size_t rows, std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, hipStream_t stream,
+    std::span<float> scratch, void* k_cache_i8 = nullptr,
+    void* v_cache_i8 = nullptr, void* k_scale_f16 = nullptr,
+    void* v_scale_f16 = nullptr);
 
 /// Large-batch causal attention using float32 QK/PV GEMMs and one reusable
 /// [batch, context] score buffer.

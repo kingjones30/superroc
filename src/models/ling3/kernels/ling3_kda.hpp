@@ -198,10 +198,12 @@ int kda_conv_silu_last_path();
 // (2) Decay gate + beta.
 //   g1_out   : [d_inner, n_tokens, n_seqs] = gate_lower_bound * sigmoid((f +
 //   dt_bias) * a_exp) beta_out : [n_head,  n_tokens, n_seqs] = sigmoid(beta)
+//   exp_out writes expf of the gate value instead (the scan2 eg input); the
+//   default false keeps the old output byte-identical.
 void kda_gate_beta(const KdaShape& sh, const KdaScalars& sc,
                    const KdaWeights& w, const ViewC& f, const ViewC& beta,
                    const View& g1_out, const View& beta_out, int n_tokens,
-                   int n_seqs, hipStream_t stream);
+                   int n_seqs, hipStream_t stream, bool exp_out = false);
 
 // L2-normalise q (or k) along head_dim, in place if out aliases in.
 //   scale = rsqrtf(fmaxf(sum(x*x), l2_eps*l2_eps))   (ggml-cuda l2_norm_f32)
@@ -224,6 +226,14 @@ void kda_scan(const KdaShape& sh, const KdaScalars& sc, const ViewC& q,
               const ViewC& k, const ViewC& v, const ViewC& g1,
               const ViewC& beta, const View& out, float* ssm_state,
               int n_tokens, int n_seqs, hipStream_t stream);
+
+// Prefill scan with the key axis spread over lanes
+// (ling3_kda_scan2.hip). eg is expf(g1) from kda_gate_beta(..., exp_out =
+// true). tile 0 = 8 lanes x 16 rows, tile 1 = 16 lanes x 8 rows.
+void kda_scan2(int tile, const KdaShape& sh, const KdaScalars& sc,
+               const ViewC& q, const ViewC& k, const ViewC& eg, const ViewC& v,
+               const ViewC& beta, const View& out, float* ssm_state,
+               int n_tokens, int n_seqs, hipStream_t stream);
 
 // How many decode launches took the fast scan in this process.
 int kda_decode_fast_launches();

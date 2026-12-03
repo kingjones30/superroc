@@ -533,6 +533,17 @@ __global__ void k_moe_group_serial(const int * ids, const float * wts, const int
 }
 
 
+}  // extern "C" -- a kernel template needs C++ linkage; the block reopens below.
+
+// `IdsInSmem` is the staging choice, not the algorithm: with it, the slot ids
+// are copied once into shared memory (`ids_all[slots]` first in the layout,
+// the default shape); without it (SUPERROC_LING3_PF_GROUP_PAR=1), every pass reads ids[] from global instead, so
+// the shared layout is 5,888 ints = 23,552 B at 512 experts and the gate can
+// admit 16,384 slots (a 2,048-token chunk) -- the ids are const, L2-hot (64 KB)
+// and read coalesced/broadcast either way. Both instantiations run the same
+// histogram, prefix, stable scatter and group split in the same order, so
+// their integer tables are identical; the serial body stays the oracle.
+template <bool IdsInSmem>
 __global__ void k_moe_group_parallel(const int * ids, const float * wts, const int * rc_in,
                      int n, int kMaxExperts, int n_used, int n_expert,
                      int group_cap, int grp_capacity, int slots,
@@ -547,12 +558,22 @@ __global__ void k_moe_group_parallel(const int * ids, const float * wts, const i
     (void)n_used;
 
     extern __shared__ int sm[];
-    int * ids_all = sm;
-    int * tot = ids_all + slots;
+    // Layout: [ids_all[slots]] tot[E] cursor[E] round_count[8E]
+    //        round_total[E] ids_tile[256]   (ids_all only when IdsInSmem).
+    int * tot = sm + (IdsInSmem ? slots : 0);
     int * cursor = tot + n_expert;
     int * round_count = cursor + n_expert;          // [NG][n_expert]
     int * round_total = round_count + NG * n_expert;
     int * ids_tile = round_total + n_expert;        // SPR
+    // The one read of a slot's expert id, folded to a direct load of the
+    // chosen space: shared (as shipped) or the caller's global ids[].
+    const auto id_at = [&](int j) -> int {
+        if constexpr (IdsInSmem) {
+            return sm[j];
+        } else {
+            return ids[j];
+        }
+    };
 
     __shared__ int err;
     __shared__ int do_serial;
@@ -602,7 +623,9 @@ __global__ void k_moe_group_parallel(const int * ids, const float * wts, const i
         if (e < 0 || e >= n_expert) {
             atomicExch(&err, 1);
         } else {
-            ids_all[j] = e;
+            if constexpr (IdsInSmem) {
+                sm[j] = e;
+            }
         }
     }
     __syncthreads();
@@ -633,14 +656,14 @@ __global__ void k_moe_group_parallel(const int * ids, const float * wts, const i
         const int e1 = tx + 256;
         int c0 = 0, c1 = 0;
         for (int t = 0; t < slots; t += 8) {
-            const int i0 = ids_all[t];
-            const int i1 = ids_all[t + 1];
-            const int i2 = ids_all[t + 2];
-            const int i3 = ids_all[t + 3];
-            const int i4 = ids_all[t + 4];
-            const int i5 = ids_all[t + 5];
-            const int i6 = ids_all[t + 6];
-            const int i7 = ids_all[t + 7];
+            const int i0 = id_at(t);
+            const int i1 = id_at(t + 1);
+            const int i2 = id_at(t + 2);
+            const int i3 = id_at(t + 3);
+            const int i4 = id_at(t + 4);
+            const int i5 = id_at(t + 5);
+            const int i6 = id_at(t + 6);
+            const int i7 = id_at(t + 7);
             c0 += (i0 == e0) + (i1 == e0) + (i2 == e0) + (i3 == e0)
                 + (i4 == e0) + (i5 == e0) + (i6 == e0) + (i7 == e0);
             c1 += (i0 == e1) + (i1 == e1) + (i2 == e1) + (i3 == e1)
@@ -661,7 +684,7 @@ __global__ void k_moe_group_parallel(const int * ids, const float * wts, const i
         }
         int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
         for (int j = 0; j < slots; ++j) {
-            const int id = ids_all[j];
+            const int id = id_at(j);
             if (nm > 0 && id == mine0) ++c0;
             if (nm > 1 && id == mine1) ++c1;
             if (nm > 2 && id == mine2) ++c2;
@@ -735,7 +758,7 @@ __global__ void k_moe_group_parallel(const int * ids, const float * wts, const i
             for (int k = 0; k < 4; ++k) {
                 const int j = group_base + k * 32 + lane;
                 if (j < slots) {
-                    atomicAdd(round_count + (group * n_expert + ids_all[j]), 1);
+                    atomicAdd(round_count + (group * n_expert + id_at(j)), 1);
                 }
             }
         }
@@ -758,10 +781,10 @@ __global__ void k_moe_group_parallel(const int * ids, const float * wts, const i
                 if (j >= slots) {
                     continue;
                 }
-                const int e = ids_all[j];
+                const int e = id_at(j);
                 int local = 0;
                 for (int t = group_base; t < j; ++t) {
-                    local += (ids_all[t] == e);
+                    local += (id_at(t) == e);
                 }
                 const int p = cursor[e] + round_count[group * n_expert + e] + local;
                 if ((unsigned)p < (unsigned)slots) {
@@ -838,7 +861,7 @@ __global__ void k_moe_group_parallel(const int * ids, const float * wts, const i
     }
 }
 
-
+extern "C" {
 
 /// Launch the tiled router logits. `ty` is clamped to LS1_ROUTE_TY on the HOST, so the
 /// kernel can trust the LDS it indexes -- the lane's bounds discipline: every extent the
@@ -956,24 +979,41 @@ int ling3_moe_group_batch(const int * ids, const float * wts, const int * rc_in,
     int * hdr = g_scratch + (n_expert + 1) + n_expert;
     g_counts_n = n_expert + 1;
 
-    // Layout must match k_moe_group_parallel: ids_all[slots], tot[E], cursor[E],
-    // round_count[8*E], round_total[E], ids_tile[256].
+    // Layout must match k_moe_group_parallel: [ids_all[slots]] tot[E],
+    // cursor[E], round_count[8*E], round_total[E], ids_tile[256].
+    // SUPERROC_LING3_PF_GROUP_PAR=1 is the no-ids_all staging:
+    // 23,552 B at 512 experts, so a 2,048-token chunk (16,384 slots) fits the
+    // 48 KB shape gate and the grouping runs parallel instead of on one
+    // thread. Unset keeps the shape that shipped.
+    static const bool pf_group_par = [] {
+        const char * e = std::getenv("SUPERROC_LING3_PF_GROUP_PAR");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
     const int lk1_ng = 8;
     const int lk1_spr = 256;
-    const long smem_ints = (long)slots + (long)n_expert * (3 + lk1_ng) + lk1_spr;
+    const long smem_ints = (long)(pf_group_par ? 0 : slots) +
+                           (long)n_expert * (3 + lk1_ng) + lk1_spr;
     const long smem_bytes = smem_ints * (long)sizeof(int);
     const char * serial_e = std::getenv("LING3_MOE_GROUP_SERIAL");
     const bool force_serial = serial_e != nullptr && serial_e[0] == '1' && serial_e[1] == '\0';
+    const int slot_cap = pf_group_par ? 16384 : 8192;
     const bool shape_ok = slots == n * kMaxExperts && smem_bytes > 0 && smem_bytes <= 48 * 1024
-                          && slots <= 8192;
+                          && slots <= slot_cap;
     if (force_serial || !shape_ok) {
         k_moe_group_serial<<<1, 1>>>(ids, wts, rc_in, n, kMaxExperts, n_used, n_expert,
                                      group_cap, grp_capacity, slots,
                                      slot_tok, slot_w, token_slots,
                                      grp_e, grp_off, grp_cnt, grp_zp, slot_dest,
                                      counts, fill, hdr);
+    } else if (pf_group_par) {
+        k_moe_group_parallel<false><<<1, 256, (std::size_t)smem_bytes>>>(
+            ids, wts, rc_in, n, kMaxExperts, n_used, n_expert, group_cap,
+            grp_capacity, slots,
+            slot_tok, slot_w, token_slots,
+            grp_e, grp_off, grp_cnt, grp_zp, slot_dest,
+            counts, fill, hdr);
     } else {
-        k_moe_group_parallel<<<1, 256, (std::size_t)smem_bytes>>>(
+        k_moe_group_parallel<true><<<1, 256, (std::size_t)smem_bytes>>>(
             ids, wts, rc_in, n, kMaxExperts, n_used, n_expert, group_cap,
             grp_capacity, slots,
             slot_tok, slot_w, token_slots,

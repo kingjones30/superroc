@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "src/core/sampling.hpp"
@@ -118,6 +119,12 @@ private:
   MtpBatchController batch_policy_;
   /// MTP drafts may use the small head (draft_vocab.hpp).
   bool draft_subset_{false};
+  /// SUPERROC_FN_COPY_VERIFY_ROWS row cap; zero when the switch is unset.
+  std::uint32_t copy_verify_rows_{0};
+  /// SUPERROC_FN_COPY_VERIFY_ADAPT: let each session grow its copy width.
+  bool copy_verify_adapt_{false};
+  /// SUPERROC_FN_COPY_TRACE: one stderr summary line per request at its end.
+  bool copy_trace_{false};
   /// Special tokens at the start of every session's draft table.
   std::uint32_t draft_specials_{0};
   /// Prefix and special tokens: always in the small head.
@@ -359,6 +366,20 @@ private:
                     std::size_t minimum = 1);
   bool FinishDecode(const DecodeRequest& request, const PendingDecode& pending,
                     std::string* error_msg);
+  /// Starts a request's copy policy over: flushes a previous request's trace,
+  /// then resets the adaptive width, its run counter and the trace counters.
+  /// Calls that land in the same request's prefill (Sync, then a divergence
+  /// Reset) do not flush again: only a request that did decode work and has
+  /// not reported yet is flushed.
+  void BeginCopyRequest();
+  /// Prints this request's SUPERROC_FN_COPY_TRACE line and clears the
+  /// counters. `force` marks a request that ended inside DecodeStep (stop or
+  /// filled budget); otherwise the request is flushed at the next request's
+  /// start, which catches one-token/plain-path ends with no in-step signal.
+  void EmitCopyTrace(bool force);
+  void ResetCopyTrace();
+  void RecordCopyWidth(std::uint32_t width);
+  [[nodiscard]] std::uint32_t CurrentCopyWidth() const noexcept;
 
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
@@ -368,6 +389,26 @@ private:
   std::vector<float> verify_logits_;
   std::uint32_t hidden_base_{0};  ///< first position whose hidden row is kept
   MtpLengthController draft_length_;
+  /// SUPERROC_FN_COPY_VERIFY_ADAPT: the copy-verify width this request may use
+  /// (rows; anchor + proposals), its ceiling, and whether adapting.
+  std::uint32_t copy_verify_rows_{8};
+  std::uint32_t copy_verify_max_{8};
+  bool copy_verify_adapt_{false};
+  /// SUPERROC_FN_COPY_VERIFY_ADAPT: accepted copy tokens since the current
+  /// copy run began (a run starts at a fresh match).
+  std::uint64_t copy_run_accepted_{0};
+  /// SUPERROC_FN_COPY_TRACE: one line per request at its end.
+  bool copy_trace_{false};
+  bool copy_trace_open_{false};     ///< a request's trace window is open
+  bool copy_trace_emitted_{false};  ///< its line is already printed
+  bool copy_trace_stepped_{false};  ///< it did decode work (MTP or plain)
+  std::uint64_t copy_trace_rounds_{0};
+  std::uint64_t copy_trace_proposed_{0};
+  std::uint64_t copy_trace_accepted_{0};
+  std::uint64_t copy_trace_runs_{0};
+  std::uint64_t copy_trace_switch_up_{0};    ///< NARROW -> WIDE switches
+  std::uint64_t copy_trace_switch_down_{0};  ///< WIDE -> NARROW switches
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> copy_trace_hist_;
   /// Index of tokens_ for prompt lookup (single-session MTP drafts).
   PromptLookup lookup_;
   SpeculativeStats stats_;

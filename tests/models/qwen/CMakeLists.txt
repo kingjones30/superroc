@@ -58,9 +58,15 @@ add_qwen_cpu_test(qwen_gemm_route_test
 add_qwen_cpu_test(qwen_fp4_f16_gate_test
   tests/models/qwen/fp4_f16_gate_test.cpp
   "cpu;models;qwen;dispatch")
+add_qwen_cpu_test(qwen_kv_q8_format_test
+  tests/models/qwen/kv_q8_format_test.cpp
+  "cpu;models;qwen;hip;kv;format")
 add_qwen_cpu_test(qwen_mtp_snapshot_guard_test
   tests/models/qwen/hip/mtp_snapshot_guard_test.cpp
   "cpu;models;qwen;hip;mtp;snapshot")
+add_qwen_cpu_test(qwen_dflash_draft_vocab_fallback_test
+  tests/models/qwen/hip/dflash/draft_vocab_fallback_test.cpp
+  "cpu;models;qwen;hip;dflash;draft_vocab")
 
 # LFM2: lfm2moe tokenizer + chat render (both SKIP when LFM2_GGUF is unset).
 add_qwen_cpu_test(lfm2_tokenizer_test
@@ -76,6 +82,11 @@ add_qwen_cpu_test(qwen_encode_straddle_test
   tests/models/qwen/qwen_encode_straddle_test.cpp
   "cpu;models;qwen;external-model")
 set_tests_properties(qwen_encode_straddle_test PROPERTIES SKIP_RETURN_CODE 77)
+# Incremental admission self-check (SUPERROC_FN_GGUF for the vocabulary).
+add_qwen_cpu_test(qwen_incremental_admit_test
+  tests/models/qwen/incremental_admit_test.cpp
+  "cpu;models;qwen;external-model")
+set_tests_properties(qwen_incremental_admit_test PROPERTIES SKIP_RETURN_CODE 77)
 # Client tool text renders as content (no model file).
 add_qwen_cpu_test(lfm2_render_spans_test
   tests/models/lfm2/lfm2_render_spans_test.cpp
@@ -178,6 +189,13 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(qwen_attention_component_ops_test
     tests/models/qwen/hip/attention/component_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;component")
+  add_qwen_hip_test(qwen_kv_q8_decode_test
+    tests/models/qwen/hip/attention/kv_q8_decode_test.hip
+    "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;decode;kv8")
+  set_source_files_properties(
+    tests/models/qwen/hip/attention/kv_q8_decode_test.hip
+    TARGET_DIRECTORY qwen_kv_q8_decode_test
+    PROPERTIES LANGUAGE HIP)
 
   add_qwen_hip_test(qwen_ssm_ops_test
     tests/models/qwen/hip/ssm_ops_test.cpp

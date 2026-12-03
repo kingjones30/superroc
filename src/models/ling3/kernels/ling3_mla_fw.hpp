@@ -21,9 +21,14 @@
 // with NOTHING materialized in global memory (w2's materialized S/P16 tiles
 // and its 24 launches per chunk become four launches total).
 //
-// One workgroup = ONE token's 32 query rows (its 32 heads) — a 32-row block
-// with a UNIFORM causal limit pl = (n_pos - chunk_tokens) + t + 1. 256
-// threads = 8 wave32 warps. Position loop in 64-position chunks: GEMM1's
+// One workgroup = 32 consecutive query rows of the chunk's (token, head)
+// rows (one 32-row block; the last block pads rows past the row count with
+// zeroed rows) — a 32-row block where each row carries its OWN causal limit
+// pl[r]. 256 threads = 8 wave32 warps.
+// The per-row arithmetic is identical at every head count: each block's rows
+// take the same GEMM1 WMMA order, the same 8-lane-group online softmax over
+// 64-position chunks and the same GEMM2 accumulation as the 32-head path.
+// Position loop in 64-position chunks: GEMM1's
 // 8 C tiles (2 row tiles x 4 position tiles) cover the 32x64 score tile
 // exactly once (no wave computes S redundantly); the score tile goes
 // through LDS, the softmax runs one 8-lane group per row (f32, fixed order),
@@ -64,8 +69,10 @@ namespace ling3 {
 constexpr int kMlaFwChunkTokens = 512;
 constexpr int kMlaFwRows = kMlaFwChunkTokens * 32;  // 16,384
 
-/// Caller-owned scratch for the fused path (rocm_backend's BatchBufs):
-///   q16    [kMlaFwRows][kv_a()] f16 — absorbed, scaled queries
+/// Caller-owned scratch for the fused path (rocm_backend's BatchBufs). The
+/// caller sizes rows_cap for its own chunk_tokens * n_head (Ling's 512 x 32
+/// is kMlaFwRows; Raon's 512 x 40 is 20,480):
+///   q16    [rows_cap][kv_a()] f16 — absorbed, scaled queries
 ///          (row layout: r = local_token * n_head + h)
 ///   o      [kMlaFwRows][kv] f32 — unnormalised latent out of the flash
 ///          kernel; consumed by the de-absorb GEMM (divide by rowsum,
@@ -86,12 +93,13 @@ struct MlaFwBufs {
 /// MlaW2Bufs the w2 path uses, so one prep serves both). Does absorb
 /// (fw_pack_kernel) -> flash (fw_attn_kernel) -> de-absorb + gate
 /// (fw_deabsorb_kernel) and returns false on ANY audit failure (shape
-/// 32/192/128/64/512/576/head_v 128, chunk_tokens <= in.n_tokens, ...),
-/// leaving the caller to run its proven fallback for the chunk.
-/// tok_count <= 512 per launch; chunk_tokens may be larger -- a prompt
-/// chunk above 512 tokens (SUPERROC_LING3_CHUNK_MAX) is a loop of
-/// 512-token sub-batches over tok_base, every one passing the chunk's own
-/// chunk_tokens (the causal base n_pos - chunk_tokens is the chunk's).
+/// 1..64 heads / 192/128/64/512/576/head_v 128, chunk_tokens <= in.n_tokens,
+/// bufs.rows_cap >= tok_count * n_head, ...), leaving the caller to run its
+/// proven fallback for the chunk. tok_count <= 512 per launch; chunk_tokens
+/// may be larger -- a prompt chunk above 512 tokens (SUPERROC_LING3_CHUNK_MAX)
+/// is a loop of 512-token sub-batches over tok_base, every one passing the
+/// chunk's own chunk_tokens (the causal base n_pos - chunk_tokens is the
+/// chunk's).
 bool mla_fw_attn(const MlaShape& sh, const MlaScalars& sc, const MlaWeights& w,
                  int n_pos, const MlaInputs& in, const View& out,
                  const MlaW2Bufs& w2bufs, MlaFwBufs& bufs, int tok_base,

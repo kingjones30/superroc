@@ -743,8 +743,9 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   m->layers_ = std::move(uploaded.layers);
   m->mtp_ = uploaded.mtp;
   m->mtp_output_ = uploaded.mtp_output;
-  m->draft_row_bytes_ = m->mtp_output_.empty() ? m->output_row_bytes_
-                                               : DeviceRowBytes(m->mtp_output_);
+  m->draft_row_bytes_ = (m->mtp_output_.empty() || !DraftHeadSidecar())
+                            ? m->output_row_bytes_
+                            : DeviceRowBytes(m->mtp_output_);
   if (m->draft_row_bytes_ == 0) {
     if (error_msg != nullptr) {
       *error_msg = "unsupported MTP output head format " +
@@ -755,9 +756,10 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   if (!m->mtp_output_.empty()) {
     std::fprintf(stderr,
                  "LFN_MTP draft head %s row_bytes=%zu (trunk head %zu); "
-                 "drafts read the sidecar copy\n",
+                 "drafts read the %s copy\n",
                  std::string(core::ToString(m->mtp_output_.type)).c_str(),
-                 m->draft_row_bytes_, m->output_row_bytes_);
+                 m->draft_row_bytes_, m->output_row_bytes_,
+                 DraftHeadSidecar() ? "sidecar" : "trunk");
   }
   m->has_mtp_ = mtp != nullptr;
   for (const auto& c : conversions) {

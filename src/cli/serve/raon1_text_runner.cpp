@@ -23,6 +23,24 @@ namespace rchat = superroc::models::raon1::chat;
 /// covers the model family, the tokenizer, the template and the state layout.
 constexpr std::string_view kRaon1StateAbi = "raon1-raon1mini-session-v1";
 
+/// Immutable host-side continuation: the engine snapshot bytes at `position`
+/// (RDA state, MLA rows, tokens, last row's logits). The pool retains these
+/// and restores them into a leased state, which then prefills only the tokens
+/// past the snapshot.
+struct Raon1RunnerSnapshot final : public TextRunnerSnapshot {
+  Raon1RunnerSnapshot(std::shared_ptr<models::raon1::Model> model,
+                      std::vector<std::uint8_t> bytes, std::uint32_t position)
+      : model(std::move(model)), bytes(std::move(bytes)), position(position) {}
+
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
+    return bytes.size();
+  }
+
+  std::shared_ptr<models::raon1::Model> model;
+  std::vector<std::uint8_t> bytes;
+  std::uint32_t position{0};
+};
+
 std::string ToRaonRoleName(tokenization::ChatRole role) {
   switch (role) {
     case tokenization::ChatRole::kSystem:
@@ -70,11 +88,12 @@ TextRunnerDescriptor Raon1TextRunner::Descriptor() const {
   d.state_abi = std::string(kRaon1StateAbi);
   d.max_context = max_context_;
   d.capabilities.incremental_prefill = true;
-  // The snapshot family in TextModelRunner throws unless the runner implements
-  // it, so this stays false rather than advertising a capability that would
-  // then fault on use.
-  d.capabilities.snapshot = false;
-  d.capabilities.fork = false;
+  // The snapshot family is implemented below on the engine's host-side
+  // state save / restore: the scheduler keeps an immutable snapshot at the
+  // end of the prompt (and at the stable PreparePrompt boundary) and a later
+  // request restores it and prefills only the new tokens.
+  d.capabilities.snapshot = true;
+  d.capabilities.fork = true;
   // A finished turn keeps its live session (RDA state + MLA latent rows) and
   // the next turn prefills only the tokens past the shared prefix.
   d.capabilities.prefix_reuse = true;
@@ -86,8 +105,8 @@ TextRunnerDescriptor Raon1TextRunner::Descriptor() const {
   // so the incremental stream is exact and stop sequences can match on it.
   d.capabilities.incremental_text_is_exact = true;
   // No persistence -- superroc's ValidateRunner refuses persistence without
-  // snapshot+fork ("text runner persistence requires snapshot and fork
-  // support"), which is exactly what this runner declares false above.
+  // a persistence descriptor, which this runner leaves nullopt: the disk
+  // tier is refused at load and only the RAM continuation cache is served.
   return d;
 }
 
@@ -102,7 +121,10 @@ TextRunnerResourceClaim Raon1TextRunner::ResourceClaim() const {
   c.state_capacity_bytes = std::nullopt;
   c.per_request_state_bytes = std::nullopt;
   c.temporary_scratch_bytes = std::nullopt;
-  c.retained_snapshot_capacity_bytes = std::size_t{0};
+  // Eight snapshots at a 2,600-token prompt (the seat follow-up probe): each
+  // is the RDA state plus the MLA rows, tokens and logits the engine reports.
+  c.retained_snapshot_capacity_bytes =
+      8 * model_->SnapshotBytesAt(/*position=*/2600);
   c.requires_device_runtime_lock =
       model_->backend() == models::raon1::BackendKind::kRocm;
   return c;
@@ -125,26 +147,40 @@ std::optional<TextRunnerToken> Raon1TextRunner::RawPromptBos() const {
 
 std::optional<std::vector<TextRunnerToken>> Raon1TextRunner::RenderAndTokenize(
     const ChatRequest& request) const {
-  // The compiled raon1 template renders system / user / assistant / tool
-  // content and preserved thinking. It has no tool-definition section and no
-  // assistant tool_calls block, so a request that needs either is refused
-  // (nullopt) rather than silently dropping the definitions while the grammar
-  // would constrain sampling.
-  if (!request.tools.empty() &&
-      request.tool_choice != ChatRequest::ToolChoice::kNone) {
-    return std::nullopt;
-  }
+  // The compiled raon1 template renders the tools-list system turn, system /
+  // user / assistant / tool content, preserved thinking, and assistant
+  // tool_calls in the template's Qwen native framing. Tool calls are parsed
+  // after generation (UnconstrainedNativeTools), so nothing here constrains
+  // sampling; a request without tools renders exactly as before.
   std::vector<rchat::Message> messages;
   messages.reserve(request.messages.size());
   for (const auto& m : request.messages) {
-    if (!m.tool_calls.empty()) {
-      return std::nullopt;
-    }
     rchat::Message out;
     out.role = ToRaonRoleName(m.role);
     out.content = m.content;
     out.reasoning = m.thought;
+    out.tool_calls.reserve(m.tool_calls.size());
+    for (const auto& c : m.tool_calls) {
+      rchat::ToolCall call;
+      call.name = c.name;
+      call.arguments.reserve(c.arguments.size());
+      for (const auto& a : c.arguments) {
+        call.arguments.push_back({a.name, a.value});
+      }
+      out.tool_calls.push_back(std::move(call));
+    }
     messages.push_back(std::move(out));
+  }
+
+  std::vector<rchat::Tool> tools;
+  tools.reserve(request.tools.size());
+  for (const auto& t : request.tools) {
+    rchat::Tool tool;
+    tool.name = t.name;
+    tool.description = t.description;
+    tool.parameters_json = t.parameters_json.empty() ? "{}" : t.parameters_json;
+    tool.definition_json = t.definition_json;
+    tools.push_back(std::move(tool));
   }
 
   rchat::RenderOptions options;
@@ -157,13 +193,44 @@ std::optional<std::vector<TextRunnerToken>> Raon1TextRunner::RenderAndTokenize(
   options.enable_thinking = request.reasoning.enabled.value_or(true);
 
   std::string error;
-  auto rendered = rchat::RenderChat(messages, options, &error);
+  auto rendered = rchat::RenderChat(messages, tools, options, &error);
   if (!rendered.has_value()) {
     return std::nullopt;
   }
   tokenization::TokenizerOptions tokenizer_options;
   tokenizer_options.parse_special_tokens = true;
   return tokenizer_->Encode(*rendered, tokenizer_options);
+}
+
+std::optional<TextPreparedPrompt> Raon1TextRunner::PreparePrompt(
+    const ChatRequest& request) const {
+  for (const auto& message : request.messages) {
+    if (!message.images.empty()) {
+      throw std::invalid_argument("model does not support image input");
+    }
+  }
+  auto tokens = RenderAndTokenize(request);
+  if (!tokens) {
+    return std::nullopt;
+  }
+  TextPreparedPrompt prepared{std::move(*tokens), {}, 0};
+  // Stable frontier like the Qwen text path: the template appends messages
+  // only, so a follow-up that rewrites the assistant framing (for example by
+  // dropping the reasoning) diverges exactly where the continued render
+  // does. The boundary is rounded down to a multiple of the engine's prefill
+  // chunk so a restored state continues with a cold run's own chunk sequence.
+  auto continuation = request;
+  continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
+  if (const auto continued = RenderAndTokenize(continuation)) {
+    const std::size_t stable = static_cast<std::size_t>(
+        std::mismatch(prepared.tokens.begin(), prepared.tokens.end(),
+                      continued->begin(), continued->end())
+            .first -
+        prepared.tokens.begin());
+    const std::uint32_t chunk = models::raon1::PrefillChunkTokens();
+    prepared.cache_prefix_tokens = chunk == 0 ? 0 : stable / chunk * chunk;
+  }
+  return prepared;
 }
 
 std::string Raon1TextRunner::Decode(
@@ -207,9 +274,9 @@ TextPrefillStep Raon1TextRunner::Prefill(
 
   const std::size_t end = std::min(prompt.size(), offset + max_input_tokens);
   if (end > offset) {
-    // Session::EvaluateBatch runs the batched prompt pass in chunks when
-    // SUPERROC_RAON_BATCHED_PREFILL=1 and the token-by-token decode step
-    // otherwise, so both configurations score the same window.
+    // Session::EvaluateBatch runs the batched prompt pass in chunks, or the
+    // token-by-token decode step with SUPERROC_RAON_BATCHED_PREFILL=0, so both
+    // configurations score the same window.
     std::vector<std::int32_t> chunk;
     chunk.reserve(end - offset);
     for (std::size_t i = offset; i < end; ++i) {
@@ -271,6 +338,39 @@ void Raon1TextRunner::Advance(TextRunnerState& state,
 std::size_t Raon1TextRunner::CheckpointPosition(
     const TextRunnerState& state) const {
   return RequireRaon1State(state).session().Position();
+}
+
+std::size_t Raon1TextRunner::SnapshotPayloadBytes(
+    const TextRunnerState& state) const {
+  return RequireRaon1State(state).session().SnapshotBytes();
+}
+
+std::unique_ptr<TextRunnerSnapshot> Raon1TextRunner::Snapshot(
+    const TextRunnerState& state) const {
+  auto& session = RequireRaon1State(state).session();
+  std::vector<std::uint8_t> bytes;
+  std::string error;
+  if (!session.SaveSnapshot(bytes, &error)) {
+    throw std::runtime_error("raon1 snapshot failed: " + error);
+  }
+  return std::make_unique<Raon1RunnerSnapshot>(model_, std::move(bytes),
+                                               session.Position());
+}
+
+void Raon1TextRunner::RestoreOrFork(TextRunnerState& state,
+                                    const TextRunnerSnapshot& snapshot) const {
+  const auto* raon_snapshot =
+      dynamic_cast<const Raon1RunnerSnapshot*>(&snapshot);
+  if (raon_snapshot == nullptr || raon_snapshot->model.get() != model_.get() ||
+      raon_snapshot->bytes.empty()) {
+    throw std::invalid_argument("raon1 snapshot does not belong to this model");
+  }
+  auto& restored = RequireRaon1State(state);
+  std::string error;
+  if (!restored.session().RestoreSnapshot(raon_snapshot->bytes, &error)) {
+    throw std::runtime_error("raon1 snapshot restore failed: " + error);
+  }
+  restored.set_position(restored.session().Position());
 }
 
 Raon1RunnerState& RequireRaon1State(TextRunnerState& state) {

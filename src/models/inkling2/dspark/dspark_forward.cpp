@@ -10,6 +10,7 @@
 #include <fstream>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -470,6 +471,12 @@ bool LoadInkDsparkTapFile(const std::filesystem::path& path,
 InkDsparkSession::InkDsparkSession(const InkDsparkWeights& draft,
                                    const InkDsparkTargetHead& head)
     : draft_(draft), head_(head) {
+  // The host forward below is the classic sidecar's (fuse rows, hidden_out);
+  // the markov-context variant runs on the device session only.
+  if (draft_.config.has_markov_context) {
+    throw std::runtime_error(
+        "host Ink DSpark session reads the classic sidecar only");
+  }
   const auto& cfg = draft_.config;
   const std::size_t block = cfg.block_size;
   const std::size_t h = cfg.hidden;

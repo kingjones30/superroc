@@ -131,10 +131,8 @@ int main(int argc, char** argv) {
   if (n_ctx < 2 || n_chunks_req < 1) {
     return Fail("n_ctx must be >= 2 and n_chunks >= 1");
   }
-  if (batched) {
-    // Read by the engine at run time; set before the model loads.
-    ::setenv("SUPERROC_RAON_BATCHED_PREFILL", "1", 1);
-  }
+  // Read by the engine at run time; set before the model loads.
+  ::setenv("SUPERROC_RAON_BATCHED_PREFILL", batched ? "1" : "0", 1);
 
   std::string text;
   if (!ReadFileBytes(corpus_path, &text)) {

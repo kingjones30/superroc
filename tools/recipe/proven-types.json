@@ -1,0 +1,79 @@
+{
+ "schema": "superroc-proven-types/1",
+ "note": "Per family (GGUF general.architecture): the tensor storage types of model files the family has been served with. A type missing here is not refused; it has not been served in that family yet. A passing onboard_like.py run proposes the extended list.",
+ "families": {
+  "bailingmoe3": {
+   "types": [
+    "F32",
+    "Q4_0",
+    "Q4_0_ROCMFP4",
+    "Q4_0_ROCMFP4_FAST",
+    "Q4_1",
+    "Q5_0",
+    "Q6_K",
+    "Q8_0"
+   ]
+  },
+  "flint": {
+   "types": [
+    "F32",
+    "Q4_0_ROCMFP4_FAST",
+    "Q5_K",
+    "Q6_K",
+    "Q8_0"
+   ]
+  },
+  "inkling2_loop": {
+   "types": [
+    "F32",
+    "Q4_0_ROCMFP4",
+    "Q4_0_ROCMFP4_FAST",
+    "Q8_0"
+   ]
+  },
+  "llama": {
+   "types": [
+    "F32",
+    "Q4_K",
+    "Q6_K"
+   ]
+  },
+  "muse-glimmer": {
+   "types": [
+    "F32",
+    "Q4_0_ROCMFP4_FAST"
+   ]
+  },
+  "qwen35": {
+   "types": [
+    "F32",
+    "Q4_0_ROCMFP4",
+    "Q4_0_ROCMFP4_FAST",
+    "Q5_K",
+    "Q6_K",
+    "Q8_0"
+   ]
+  },
+  "qwen35moe": {
+   "types": [
+    "F32",
+    "Q4_0_ROCMFP4",
+    "Q4_0_ROCMFP4_FAST",
+    "Q6_K",
+    "Q8_0"
+   ]
+  },
+  "qwen4exp": {
+   "types": [
+    "F16",
+    "F32",
+    "Q4_0_ROCMFP4",
+    "Q4_0_ROCMFP4_FAST",
+    "Q5_1",
+    "Q5_K",
+    "Q6_K",
+    "Q8_0"
+   ]
+  }
+ }
+}

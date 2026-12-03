@@ -1,6 +1,7 @@
 #ifndef SUPERROC_MODELS_INKLING2_INKLING2_CHAT_HPP_
 #define SUPERROC_MODELS_INKLING2_INKLING2_CHAT_HPP_
 
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -47,6 +48,25 @@ void Inkling2ApplyReasoning(const ReasoningOptions& reasoning,
     std::span<const ChatTool> tools, const ChatTemplateOptions& options = {},
     std::string* error_msg = nullptr,
     std::vector<models::inkling2::vision::Placement>* image_slots = nullptr);
+
+/// The reusable frontier of a text-only render, without rendering the
+/// continuation: the template appends messages only (a message's bytes depend
+/// on that message and the ones before it, and the effort line sits before the
+/// first non-system message in every render that has one), so the render of
+/// `messages` plus one empty user turn is the render of `messages` plus that
+/// turn's framing, and the tokenizer splits the turn's opening role token off
+/// before anything else (QwenTokenizer::Encode), so the continued ids are
+/// `token_count` ids plus the turn's three. The frontier is the whole prompt.
+/// nullopt when the tokenizer does not split that token: the caller renders
+/// the continuation itself, as before.
+[[nodiscard]] std::optional<std::size_t> Inkling2StableFrontier(
+    const QwenTokenizer& tokenizer, std::size_t token_count);
+
+// Incremental admission counters (SUPERROC_SERVE_INCREMENTAL_ADMIT) for the
+// CPU self-check; the serve path never reads them.
+[[nodiscard]] std::uint64_t Inkling2IncAdmitHitCount();
+[[nodiscard]] std::uint64_t Inkling2IncAdmitMismatchCount();
+void Inkling2IncAdmitResetForTest();
 
 }  // namespace superroc::tokenization
 

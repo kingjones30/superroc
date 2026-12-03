@@ -62,6 +62,10 @@ struct Prompt {
 };
 
 [[nodiscard]] core::Image ResizeImage(const core::Image& image);
+// Incremental admission counters for the CPU self-check.
+[[nodiscard]] std::uint64_t IncAdmitMismatchCount();
+[[nodiscard]] std::uint64_t IncAdmitHitCount();
+void IncAdmitResetForTest();
 [[nodiscard]] Prompt Prepare(
     const tokenization::QwenTokenizer& tokenizer,
     std::span<const tokenization::ChatMessage> messages,

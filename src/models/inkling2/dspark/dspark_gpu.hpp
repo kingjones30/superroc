@@ -6,6 +6,10 @@
 #include <string>
 #include <vector>
 
+#if defined(ENGINE_ENABLE_HIP)
+#include <hip/hip_runtime.h>
+#endif
+
 #include "src/models/inkling2/dspark/dspark_forward.hpp"
 
 namespace superroc::models {
@@ -94,15 +98,32 @@ public:
                                 const float* host_rows,
                                 std::string* error_msg = nullptr);
 
+  /// Device-drafter-round batched inject of device rows (`dev_rows` is `n * 4 *
+  /// hidden` floats on the device, already complete). Same contract and kernels
+  /// as InjectRows with a D2D staging copy and no host wait.
+  [[nodiscard]] bool InjectDeviceRows(std::uint32_t first, std::uint32_t n,
+                                      const float* dev_rows,
+                                      std::string* error_msg = nullptr);
+
+  /// The stream every inject and draft call is queued on (the device drafter
+  /// round stages its pending rows on this stream).
+  [[nodiscard]] hipStream_t DraftStream() const noexcept;
+
   /// `logits`, when non-null, is `n_new * vocab_unpadded` host floats.
   /// `gpu_seconds` is the device time of the block, excluding the host copy.
   /// Group times land in CopyTimes().
+  /// `pmin_floor`, when positive, arms the device early-stop of the recurrent
+  /// links: the first link whose argmax probability falls clearly below the
+  /// floor sets a device flag and every later link kernel returns at once.
+  /// Zero keeps today's path exactly; the sampled and width-auto paths never
+  /// arm it.
   [[nodiscard]] bool DraftBlock(std::uint32_t pos0, std::uint32_t id_last,
                                 std::uint32_t n_new, std::uint32_t* ids,
                                 InkDsparkBlockStats* stats, float* logits,
                                 double* gpu_seconds,
                                 std::string* error_msg = nullptr,
-                                float* pmax_host_or_null = nullptr);
+                                float* pmax_host_or_null = nullptr,
+                                float pmin_floor = 0.0F);
 
   /// Runs ONE link of the recurrent chain with `id_prev` as that link's
   /// previous token, and writes that link's soft-capped logit row (one
@@ -121,6 +142,14 @@ public:
       float temperature, const float* uniforms_host, std::uint32_t top_k,
       std::uint32_t* tokens_out, std::uint32_t* ids_out, float* probs_out,
       std::string* error_msg = nullptr);
+
+  /// Shortlist head (SUPERROC_INK_DSPARK_SHORTLIST=1): rows the device
+  /// reports are shortlist-width, and ids are already real token ids. The
+  /// host per-link path draws over short indexes and maps them with
+  /// ShortlistHost(); null when the switch is off.
+  [[nodiscard]] bool shortlist() const noexcept;
+  [[nodiscard]] std::uint32_t logit_row_width() const noexcept;
+  [[nodiscard]] const std::uint32_t* shortlist_host() const noexcept;
 
   /// Means over every Inject and DraftBlock since this session was built.
   /// Group times are hipEvent gaps on the draft stream. They exclude the
@@ -205,6 +234,19 @@ private:
                                      float* pmax_host_out, int n_rows,
                                      int vocab,
                                      std::string* error_msg = nullptr);
+
+// Test hook (dspark_gpu.hip): runs the fused argmax-plus-probability path
+// over host logits on the device: one id and one probability per row plus
+// the stop flag after the last row for the given floor. The id must equal
+// the host argmax exactly; the probability only needs reference tolerance
+// (its summation order differs from DsparkPmaxForTest by construction).
+// Returns false with *error_msg on HIP failure.
+[[nodiscard]] bool DsparkArgmaxPmaxForTest(const float* logits_host, int n_rows,
+                                           int vocab, float floor,
+                                           std::uint32_t* ids_host_out,
+                                           float* pmax_host_out,
+                                           int* stop_host_out,
+                                           std::string* error_msg = nullptr);
 
 }  // namespace superroc::models
 

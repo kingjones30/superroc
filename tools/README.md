@@ -17,6 +17,7 @@ benchmark/tuning executables; Python tools run from this source tree.
 | `h3/` | MiniMax inventory and quality-artifact commands |
 | `audio/` | Audio reference and quality tools |
 | `ci/` | Repository, dependency, and documentation checks |
+| `recipe/` | Recipe files and model onboarding: `command_to_recipe.py`, the recipe variable list generator, and `onboard_like.py`, which checks a new model of a served family and writes a serving proposal |
 | `llama_parity/` | Regenerates the llama.cpp tool-grammar verdicts `json_constraint_test` replays |
 | `superroc/` | Shared Python helpers and model-specific reference implementations |
 

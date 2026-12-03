@@ -22,6 +22,7 @@
 #include "src/models/qwen/gemm_route.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/int4_plan.hpp"
+#include "src/models/qwen/hip/detail/kv_q8_store.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"
@@ -83,6 +84,16 @@ struct Int4Route {
            (weights_file == nullptr ||
             weights_offset[std::size_t{layer} * detail::kInt4TensorKinds +
                            which] != 0);
+  }
+  // Whether the weights file holds this tensor. Then Matrix reads it from the
+  // file and the FP4 encoder never sees the GGUF tensor, so the route runs on
+  // any GGUF type (K-quants included). Without a weights file the encoder
+  // rounds the tensor itself and only the FP4 types it decodes may route.
+  [[nodiscard]] bool Supplies(detail::Int4Tensor which,
+                              std::uint32_t layer) const {
+    return weights_file != nullptr && layer < layers &&
+           weights_offset[std::size_t{layer} * detail::kInt4TensorKinds +
+                          which] != 0;
   }
   const Int4Input& Input(std::uint32_t set, std::uint32_t layer) {
     Int4Input& in = inputs[std::size_t{set} * layers + layer];
@@ -428,6 +439,30 @@ bool MoeF16MixersOn() {
   return on;
 }
 
+// SUPERROC_F16_MIN_ROWS: lower the F16 prefill route's row gate. Default 128;
+// accepted range 33..128, anything else keeps 128. Read once.
+std::size_t F16PrefillMinRows() {
+  static const std::size_t rows = [] {
+    const char* e = std::getenv("SUPERROC_F16_MIN_ROWS");
+    const long v = e != nullptr ? std::strtol(e, nullptr, 10) : 128;
+    return (v >= 33 && v <= 128) ? static_cast<std::size_t>(v)
+                                 : std::size_t{128};
+  }();
+  return rows;
+}
+
+// SUPERROC_INT4_MIN_ROWS: lower the 4-bit route's row gate. Default 512;
+// accepted range 33..4096, anything else keeps 512. Read once.
+std::size_t Int4PrefillMinRows() {
+  static const std::size_t rows = [] {
+    const char* e = std::getenv("SUPERROC_INT4_MIN_ROWS");
+    const long v = e != nullptr ? std::strtol(e, nullptr, 10) : 512;
+    return (v >= 33 && v <= 4096) ? static_cast<std::size_t>(v)
+                                  : std::size_t{512};
+  }();
+  return rows;
+}
+
 bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
                            std::size_t batch) {
   const auto& config = weights.config;
@@ -439,8 +474,7 @@ bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
   // Canonical cache: the two routes round differently, so every pass takes
   // the F16 route whatever its size. A prompt's state then does not depend on
   // where earlier requests cut it.
-  constexpr std::size_t kF16PrefillMinRows = 128;
-  if (batch < kF16PrefillMinRows && !::superroc::core::CanonicalCacheOn())
+  if (batch < F16PrefillMinRows() && !::superroc::core::CanonicalCacheOn())
     return false;
   const auto supported = [](const models::QwenTensorRef& tensor) {
     // Types 100/101 stay off the fp16 prefill path.
@@ -607,7 +641,10 @@ void QwenGpuExecutor::PrepareInt4Route() {
     if (int4.cols != config.hidden_size)
       continue;
     if (int4.Has(detail::kInt4FfnGate, l) && int4.Has(detail::kInt4FfnUp, l) &&
-        IsQwenFp4(layer.ffn_gate.type) && IsQwenFp4(layer.ffn_up.type)) {
+        (IsQwenFp4(layer.ffn_gate.type) ||
+         int4.Supplies(detail::kInt4FfnGate, l)) &&
+        (IsQwenFp4(layer.ffn_up.type) ||
+         int4.Supplies(detail::kInt4FfnUp, l))) {
       const Int4Input& in = int4.Input(0, l);
       (void)int4.Matrix(layer.ffn_gate, in, config.intermediate_size,
                         arena_.stream, l, detail::kInt4FfnGate);
@@ -616,14 +653,20 @@ void QwenGpuExecutor::PrepareInt4Route() {
     }
     const Int4Input& attn = int4.Input(1, l);
     if (layer.is_full_attention) {
-      if (int4.Has(detail::kInt4AttnQ, l) && IsQwenFp4(layer.attn_q.type))
+      if (int4.Has(detail::kInt4AttnQ, l) &&
+          (IsQwenFp4(layer.attn_q.type) ||
+           int4.Supplies(detail::kInt4AttnQ, l)))
         (void)int4.Matrix(layer.attn_q, attn, 2 * config.AttentionSize(),
                           arena_.stream, l, detail::kInt4AttnQ);
     } else {
-      if (int4.Has(detail::kInt4AttnQkv, l) && IsQwenFp4(layer.attn_qkv.type))
+      if (int4.Has(detail::kInt4AttnQkv, l) &&
+          (IsQwenFp4(layer.attn_qkv.type) ||
+           int4.Supplies(detail::kInt4AttnQkv, l)))
         (void)int4.Matrix(layer.attn_qkv, attn, config.SsmQkvSize(),
                           arena_.stream, l, detail::kInt4AttnQkv);
-      if (int4.Has(detail::kInt4AttnGate, l) && IsQwenFp4(layer.attn_gate.type))
+      if (int4.Has(detail::kInt4AttnGate, l) &&
+          (IsQwenFp4(layer.attn_gate.type) ||
+           int4.Supplies(detail::kInt4AttnGate, l)))
         (void)int4.Matrix(layer.attn_gate, attn, config.ssm_inner_size,
                           arena_.stream, l, detail::kInt4AttnGate);
     }
@@ -638,8 +681,14 @@ bool QwenGpuExecutor::CanCheckpointPromptInPass() const noexcept {
   if (config.inkling2) {
     return vision_input_.layout().images.empty();
   }
-  return !config.attention_only && !config.lfm2 && !config.flint &&
-         !config.llama && vision_input_.layout().images.empty() &&
+  // LFM2: the only per-layer recurrent state is the short-conv state, which
+  // the prefill pass captures at the armed row (no images: vision rows are
+  // unsupported on this path).
+  if (config.lfm2) {
+    return vision_input_.layout().images.empty();
+  }
+  return !config.attention_only && !config.flint && !config.llama &&
+         vision_input_.layout().images.empty() &&
          detail::ShouldUseSsmRowSplitRecurrence(
              IsDeltaNetRowSplitSupported(config.ssm_state_size,
                                          config.SsmValueSize()),
@@ -886,8 +935,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                                      hidden_size, arena_.stream);
       }
       Int4Route& int4_q = Int4();
-      if (half_prefill && batch_size >= 512 && int4_q.cols == hidden_size &&
-          int4_q.Has(detail::kInt4AttnQ, l) && IsQwenFp4(layer.attn_q.type)) {
+      if (half_prefill && batch_size >= Int4PrefillMinRows() &&
+          int4_q.cols == hidden_size && int4_q.Has(detail::kInt4AttnQ, l) &&
+          (IsQwenFp4(layer.attn_q.type) ||
+           int4_q.Supplies(detail::kInt4AttnQ, l))) {
         const Int4Input& in = int4_q.Input(1, l);
         const Int4Matrix& a =
             int4_q.Matrix(layer.attn_q, in, q_projection_size, arena_.stream, l,
@@ -921,6 +972,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
           route_plan.fuse_qk_norm_rope_kv &&
           detail::IsFusedQkNormSupported(config.head_dim);
       if (fused_qknorm_rope_kv) {
+        // Under kInt8 the fused writer (W1) also stores the int8 planes and
+        // the fp16 block scales; the readers dequantize from them on load.
+        // Outside W1 an int8 arena fails loudly on first use.
         LaunchBatchedFusedQKNormRoPEKvWrite(
             arena_.d_q, arena_.d_k, arena_.d_v,
             static_cast<const float*>(layer.attn_q_norm.data),
@@ -934,7 +988,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
             attn_layer_idx, start_pos, batch_size, arena_.GetMaxContext(),
             config.num_attention_heads, config.num_key_value_heads,
             config.head_dim, config.rotary_dim, config.rope_theta, eps,
-            arena_.stream, vision_input_.rope());
+            arena_.stream, vision_input_.rope(), arena_.d_attention_kv_i8,
+            OffsetIfPresent(static_cast<std::int8_t*>(arena_.d_attention_kv_i8),
+                            total_k),
+            arena_.d_attention_kv_scale,
+            OffsetIfPresent(
+                static_cast<std::uint16_t*>(arena_.d_attention_kv_scale),
+                total_k / kQwenQ8BlockSize));
       } else {
         if (!layer.attn_q_norm.empty()) {
           LaunchBatchedPerHeadRMSNorm(
@@ -968,6 +1028,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
       // below only applies RoPE in place and never touches the cache, so it
       // still needs the pack.
       const bool kv_already_written = fused_qknorm_rope_kv;
+      // the int8 planes are null unless kInt8 is on;
+      // the kernel stores Q8_0 blocks when they are given, f16 otherwise.
       const bool wmma_attention = LaunchQwenWmmaAttention(
           arena_.d_q, arena_.d_k, arena_.d_v, arena_.d_ssm_gate,
           arena_.d_kv_cache, OffsetIfPresent(arena_.d_kv_cache, total_k),
@@ -979,7 +1041,14 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
           config.num_key_value_heads, config.head_dim, arena_.stream,
           /*lse_out=*/nullptr, /*key_begin=*/0,
           /*skip_kv_write=*/kv_already_written, attention_workspace.gate,
-          attention_workspace.up);
+          attention_workspace.up, /*window=*/0, /*sinks=*/nullptr,
+          /*key_limit=*/0, arena_.d_attention_kv_i8,
+          OffsetIfPresent(static_cast<std::int8_t*>(arena_.d_attention_kv_i8),
+                          total_k),
+          arena_.d_attention_kv_scale,
+          OffsetIfPresent(
+              static_cast<std::uint16_t*>(arena_.d_attention_kv_scale),
+              total_k / kQwenQ8BlockSize));
       if (wmma_attention) {
         detail::EmitAttentionDispatch("prefill_wmma", "");
       }
@@ -1075,14 +1144,17 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                                      hidden_size, arena_.stream);
       }
       Int4Route& int4_attn = Int4();
-      const bool int4_attn_batch =
-          half_prefill && batch_size >= 512 && int4_attn.cols == hidden_size;
+      const bool int4_attn_batch = half_prefill &&
+                                   batch_size >= Int4PrefillMinRows() &&
+                                   int4_attn.cols == hidden_size;
       const bool int4_qkv = int4_attn_batch &&
                             int4_attn.Has(detail::kInt4AttnQkv, l) &&
-                            IsQwenFp4(layer.attn_qkv.type);
+                            (IsQwenFp4(layer.attn_qkv.type) ||
+                             int4_attn.Supplies(detail::kInt4AttnQkv, l));
       const bool int4_gate = int4_attn_batch &&
                              int4_attn.Has(detail::kInt4AttnGate, l) &&
-                             IsQwenFp4(layer.attn_gate.type);
+                             (IsQwenFp4(layer.attn_gate.type) ||
+                              int4_attn.Supplies(detail::kInt4AttnGate, l));
       const Int4Scratch* attn_packed = nullptr;
       if (int4_qkv || int4_gate)
         attn_packed =
@@ -1549,10 +1621,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
       const Int4Matrix* int4_gate = nullptr;
       const Int4Matrix* int4_up = nullptr;
       Int4Route& int4 = Int4();
-      if (half_prefill && batch_size >= 512 && int4.cols == hidden_size &&
-          int4.Has(detail::kInt4FfnGate, l) &&
-          int4.Has(detail::kInt4FfnUp, l) && IsQwenFp4(layer.ffn_gate.type) &&
-          IsQwenFp4(layer.ffn_up.type)) {
+      if (half_prefill && batch_size >= Int4PrefillMinRows() &&
+          int4.cols == hidden_size && int4.Has(detail::kInt4FfnGate, l) &&
+          int4.Has(detail::kInt4FfnUp, l) &&
+          (IsQwenFp4(layer.ffn_gate.type) ||
+           int4.Supplies(detail::kInt4FfnGate, l)) &&
+          (IsQwenFp4(layer.ffn_up.type) ||
+           int4.Supplies(detail::kInt4FfnUp, l))) {
         int4_ffn = &int4.Input(0, l);
         int4_gate = &int4.Matrix(layer.ffn_gate, *int4_ffn, intermediate_size,
                                  arena_.stream, l, detail::kInt4FfnGate);

@@ -13,6 +13,7 @@
 #include "src/models/lfm2/hip/lfm2_decode.hpp"
 #include "src/models/llama/hip/llama_decode.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "src/models/qwen/hip/detail/kv_q8_store.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/modules/modules.hpp"
@@ -158,11 +159,15 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
 
       // QK-Norm + RoPE + KV-cache write fused into one kernel
       // (opt-c010-qk-rope-kv). The unfused chain stays wired behind the
-      // policy toggle as the independent reference.
+      // policy toggle as the independent reference. W3 has no int8 arm
+      // yet; the readers refuse int8 arenas at first use below.
       const bool fused_qknorm_rope_kv =
           route_plan.fuse_qk_norm_rope_kv &&
           detail::IsFusedQkNormSupported(config.head_dim);
       if (fused_qknorm_rope_kv) {
+        // Under kInt8 the fused writer (W1) also stores the int8 planes and
+        // the fp16 block scales; the readers dequantize from them on load.
+        // Outside W1 an int8 arena fails loudly on first use.
         LaunchFusedQKNormRoPEKvWrite(
             attention_scratch.q.data(), attention_scratch.k.data(),
             attention_scratch.v.data(),
@@ -176,12 +181,21 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
             attn_layer_idx, d_in_pos, arena.GetMaxContext(),
             config.num_attention_heads, config.num_key_value_heads,
             config.head_dim, config.rotary_dim, config.rope_theta, 1e-6F,
-            arena.stream, rope);
+            arena.stream, rope, arena.d_attention_kv_i8,
+            OffsetIfPresent(static_cast<std::int8_t*>(arena.d_attention_kv_i8),
+                            total_k),
+            arena.d_attention_kv_scale,
+            OffsetIfPresent(
+                static_cast<std::uint16_t*>(arena.d_attention_kv_scale),
+                total_k / kQwenQ8BlockSize));
         arena.SnapVerifyStage("qkrope_q", l, attention_scratch.q.data(),
                               attention_scratch.q.size(), 1);
         arena.SnapVerifyStage("qkrope_k", l, attention_scratch.k.data(),
                               attention_scratch.k.size(), 1);
       } else {
+        // W3 (unfused KV write) has no int8 arm yet.
+        ThrowIfKv8PathUnsupported(policy.kv_cache_storage,
+                                  "decode unfused QK-norm/RoPE/KV write (W3)");
         if (!layer.attn_q_norm.empty()) {
           LaunchPerHeadRMSNorm(
               attention_scratch.q.data(),
@@ -212,7 +226,9 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                               attention_scratch.k.size(), 1);
       }
 
-      // Softmax Attention + Gating
+      // Softmax Attention + Gating. The int8 planes are null unless kInt8
+      // is on; the launchers dequantize from them on load, including the
+      // folded and verify-WMMA readers.
       if (use_split_k_decode) {
         LaunchAttention(
             attention_scratch.q.data(), attention_scratch.k.data(),
@@ -224,7 +240,13 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
             ssm_scratch.out.data(), attn_layer_idx, pos, arena.GetMaxContext(),
             config.num_attention_heads, config.num_key_value_heads,
             config.head_dim, arena.stream, attention_scratch.split_k.data(),
-            fused_qknorm_rope_kv);
+            fused_qknorm_rope_kv, arena.d_attention_kv_i8,
+            OffsetIfPresent(static_cast<std::int8_t*>(arena.d_attention_kv_i8),
+                            total_k),
+            arena.d_attention_kv_scale,
+            OffsetIfPresent(
+                static_cast<std::uint16_t*>(arena.d_attention_kv_scale),
+                total_k / kQwenQ8BlockSize));
       } else {
         LaunchAttention(
             attention_scratch.q.data(), attention_scratch.k.data(),
@@ -236,7 +258,13 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
             ssm_scratch.out.data(), attn_layer_idx, d_in_pos,
             arena.GetMaxContext(), config.num_attention_heads,
             config.num_key_value_heads, config.head_dim, arena.stream,
-            fused_qknorm_rope_kv);
+            fused_qknorm_rope_kv, arena.d_attention_kv_i8,
+            OffsetIfPresent(static_cast<std::int8_t*>(arena.d_attention_kv_i8),
+                            total_k),
+            arena.d_attention_kv_scale,
+            OffsetIfPresent(
+                static_cast<std::uint16_t*>(arena.d_attention_kv_scale),
+                total_k / kQwenQ8BlockSize));
       }
 
       arena.SnapVerifyStage("attn_out", l, ssm_scratch.out.data(),

@@ -371,6 +371,130 @@ __device__ __forceinline__ float ls1_dot_q8_0_blk32_q8(const uint8_t * blk,
     return (d * xd) * (float) sumi;
 }
 
+// ---------------------------------------------------------------------------
+// SUPERROC_LING3_DENSE_BW: the same four plain-quant block dots with ordinary
+// scale loads (the head method: grid, loads and scheduling only).
+//
+// What limits the dense row GEMVs (k_gemv_wide_q8_cta64 via
+// ling3_gemv_fp4_q8, 186 GB/s vs the reference's 196 on the same bytes) is
+// the scale read: d (and m for Q4_1) go through ling3_ld16, two ordered
+// volatile byte loads with a waitcnt each, per 32-value block -- the same
+// disease the Q6_K head had. The nibble bytes already go through the
+// ordinary ls1_ld32, which the compiler merges into wide loads. An ordinary
+// 16-bit load reads the same two bytes with the same value, so the dot is
+// bit-identical; the compiler may then issue it as one load and merge it
+// with the neighbours. The FP4 pair needs no variant (its scales are already
+// ordinary blk[16] / blk[17] reads). Same pieces, same order, same tails;
+// only the load spelling changes.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ uint16_t ls1_ld16_ord(const uint8_t * p) {
+    return (uint16_t) ((uint32_t) p[0] | ((uint32_t) p[1] << 8));
+}
+
+__device__ __forceinline__ float ls1_dot_q4_0_blk32_q8_bw(const uint8_t * blk,
+                                                          const int8_t * xq32, float xd) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int * q8 = (const int *) xq32;
+    int v[8];
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int w = ls1_ld32(blk + 2 + 4 * l);
+        v[2 * l + 0] = w & 0x0f0f0f0f;
+        v[2 * l + 1] = (w >> 4) & 0x0f0f0f0f;
+    }
+    const int sumq = ls1_dot_nibbles(v, q8);
+    const int suma = ls1_sum_codes(q8);
+    const float d = ling3_fp16_to_fp32(ls1_ld16_ord(blk));
+    return (d * xd) * (float) (sumq - 8 * suma);
+}
+
+__device__ __forceinline__ float ls1_dot_q4_1_blk32_q8_bw(const uint8_t * blk,
+                                                          const int8_t * xq32, float xd) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int * q8 = (const int *) xq32;
+    int v[8];
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int w = ls1_ld32(blk + 4 + 4 * l);
+        v[2 * l + 0] = w & 0x0f0f0f0f;
+        v[2 * l + 1] = (w >> 4) & 0x0f0f0f0f;
+    }
+    const int sumq = ls1_dot_nibbles(v, q8);
+    const int suma = ls1_sum_codes(q8);
+    const float d4d8 = ling3_fp16_to_fp32(ls1_ld16_ord(blk)) * xd;
+    const float m4s8 = ling3_fp16_to_fp32(ls1_ld16_ord(blk + 2)) * xd;
+    return d4d8 * (float) sumq + m4s8 * (float) suma;
+}
+
+__device__ __forceinline__ float ls1_dot_q5_0_blk32_q8_bw(const uint8_t * blk,
+                                                          const int8_t * xq32, float xd) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int * q8 = (const int *) xq32;
+    const uint32_t qh = (uint32_t) ls1_ld32(blk + 2);
+    int v[8];
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t w = (uint32_t) ls1_ld32(blk + 6 + 4 * l);
+        const uint32_t vh = qh >> (4 * l);
+        uint32_t lo = w & 0x0f0f0f0fu;
+        uint32_t hi = (w >> 4) & 0x0f0f0f0fu;
+        lo |= (vh << 4)  & 0x00000010u;
+        lo |= (vh << 11) & 0x00001000u;
+        lo |= (vh << 18) & 0x00100000u;
+        lo |= (vh << 25) & 0x10000000u;
+        hi |= (vh >> 12) & 0x00000010u;
+        hi |= (vh >> 5)  & 0x00001000u;
+        hi |= (vh << 2)  & 0x00100000u;
+        hi |= (vh << 9)  & 0x10000000u;
+        v[2 * l + 0] = (int) lo;
+        v[2 * l + 1] = (int) hi;
+    }
+    const int sum5 = ls1_dot_nibbles(v, q8);
+    const int suma = ls1_sum_codes(q8);
+    const float d = ling3_fp16_to_fp32(ls1_ld16_ord(blk));
+    return (d * xd) * (float) (sum5 - 16 * suma);
+}
+
+__device__ __forceinline__ float ls1_dot_q8_0_blk32_q8_bw(const uint8_t * blk,
+                                                          const int8_t * xq32, float xd) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int * q8 = (const int *) xq32;
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        sumi = (int) __builtin_amdgcn_sudot4(true, ls1_ld32(blk + 2 + 4 * l), true, q8[l], sumi, false);
+    }
+    const float d = ling3_fp16_to_fp32(ls1_ld16_ord(blk));
+    return (d * xd) * (float) sumi;
+}
+
+__device__ __forceinline__ float ls1_dot_blk32_q8_bw(int qtype, const uint8_t * blk,
+                                                    const int8_t * xq32, float xd) {
+    if (qtype == LING3_Q4_0) return ls1_dot_q4_0_blk32_q8_bw(blk, xq32, xd);
+    if (qtype == LING3_Q4_1) return ls1_dot_q4_1_blk32_q8_bw(blk, xq32, xd);
+    if (qtype == LING3_Q5_0) return ls1_dot_q5_0_blk32_q8_bw(blk, xq32, xd);
+    if (qtype == LING3_Q8_0) return ls1_dot_q8_0_blk32_q8_bw(blk, xq32, xd);
+    return 0.f;
+}
+
+template <bool kFp4Pair>
+__device__ __forceinline__ float ls1_dot_blk32_q8t_bw(int qtype, const uint8_t * blk,
+                                                     const int8_t * xq32, float xd) {
+    if constexpr (kFp4Pair) {
+        return ls1_dot_fp4_blk32_q8(qtype, blk, xq32, xd);
+    } else {
+        return ls1_dot_blk32_q8_bw(qtype, blk, xq32, xd);
+    }
+}
+
 // True for every type the Q8_1-activation matvec carries: the ROCmFP4 pair and
 // the Ling-3.2-air plain quants Q4_0 / Q4_1 / Q5_0 / Q8_0. Host and device.
 static inline int ls1_q8act_type(int qtype) {
@@ -706,6 +830,69 @@ __global__ void k_gemv_wide_q8_cta64_zp(int qtype, const uint8_t * W, size_t row
 }
 
 // ---------------------------------------------------------------------------
+// SUPERROC_LING3_DENSE_BW: the two CTA-per-row matvecs above with the ordinary
+// scale loads (ls1_dot_blk32_q8t_bw). Same grid, same pieces per thread in
+// the same order, same ls1_block_sum reduction tree, same stores: the only
+// thing that changes is what happens inside a block's scale read. Reached
+// only through ling3_gemv_fp4_q8 / ling3_gemv_fp4_q8_zp with the switch on;
+// the FP4 pair runs the same dots either way (its scales were never
+// volatile), so its bytes cannot change.
+// ---------------------------------------------------------------------------
+template <bool kFp4Pair>
+__global__ void k_gemv_wide_q8_cta64_bw(int qtype, const uint8_t * W, size_t row_bytes,
+                               const int8_t * xq, const float * xd,
+                               float * y, int k, int n) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int row = (int) blockIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const uint8_t * w = W + (size_t) row * row_bytes;
+    const int tsz = ling3_type_size(qtype);
+    const int nblk = k / 32;
+    __shared__ float red[32];
+
+    float s = 0.f;
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        s += ls1_dot_blk32_q8t_bw<kFp4Pair>(qtype, w + (size_t) qb * (size_t) tsz,
+                                  xq + (size_t) qb * 32, xd[qb]);
+    }
+    s = ls1_block_sum(s, red);
+    if (threadIdx.x == 0) {
+        y[row] = s;
+    }
+}
+
+template <bool kFp4Pair>
+__global__ void k_gemv_wide_q8_cta64_zp_bw(int qtype, const uint8_t * W, size_t row_bytes,
+                               const int8_t * xq, const float * xd,
+                               float * y, int k, int n) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int row = (int) blockIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const uint8_t * w = W + (size_t) row * row_bytes;
+    const int tsz = ling3_type_size(qtype);
+    const int nblk = k / 32;
+    __shared__ float red[32];
+
+    float s = 0.f;
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        s += ls1_dot_blk32_q8t_bw<kFp4Pair>(qtype, w + (size_t) qb * (size_t) tsz,
+                                  xq + (size_t) qb * 32, xd[qb]);
+    }
+    s = ls1_block_sum(s, red);
+    if (threadIdx.x == 0) {
+        y[row] = 0.0f + s;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // One WARP per row, several consecutive rows per CTA.
 //
 // The measured shape of the two weak decode GEMVs (from an earlier profile)
@@ -874,6 +1061,241 @@ __global__ __launch_bounds__(64) void lvl_gemv_q6k_cta64_q8(
     }
 }
 
+// ---------------------------------------------------------------------------
+// SUPERROC_LING3_HEAD_BW: the Q6_K matvec with the same pieces in the same
+// order per thread and the same 64-thread reduction, loading differently.
+//
+// In lvl_gemv_q6k_cta64_q8 the block's three small loads -- d through
+// ling3_ld16, the two sub-scales through ling3_ld8 -- read through a volatile
+// pointer, and the ISA of that kernel shows what that costs per piece:
+// flat_load_u8 (d.lo), s_waitcnt vmcnt(0), flat_load_d16_u8 (d.hi),
+// s_waitcnt vmcnt(0), flat_load_i8 (sc0), s_waitcnt vmcnt(0), flat_load_i8
+// (sc1), s_waitcnt vmcnt(0), and only then the six 16-byte weight and
+// activation loads. Four ordered round trips, the first of them the block's
+// DRAM miss, before any of the row's bulk is requested; and the piece loop is
+// a runtime-trip loop, so a thread's second piece (threads 0..15 have two)
+// starts its round trips only after its first is computed. Nothing writes the
+// weights during the call, so the ordering bought nothing. Here the three are
+// ordinary loads the compiler batches with the rest, and a thread's two
+// pieces (qb and qb + 64) are loaded before either is dotted. The arithmetic
+// of a piece is the base kernel's text under the same contract(off): the
+// sixteen sudot4 in the same order, then ((dd * sc0) * s0) + ((dd * sc1) * s1)
+// added to the thread's sum in the same piece order; ls1_block_sum is the
+// base kernel's tree. Only what is loaded how, and when, differs.
+// ---------------------------------------------------------------------------
+// The base kernel's text with the three small loads as ordinary loads, and
+// its float tail written as the backend actually emits it for the base. The
+// backend chooses which product of ((dd * sc0) * s0) + ((dd * sc1) * s1) to
+// fold into which fma from the expression's context (a re-spelling with the
+// same words came out as s + dd * t where the base is fma(dd, t, s)), so the
+// tail is pinned to the base's form with explicit fmaf: in the base's ISA the
+// piece contributes t = fma(s0, sc0, s1 * sc1) through s = fma(dd, t, s) with
+// dd = xd[qb] * d (lvl_gemv_q6k_cta64_q8: v_dual_fmac v7, v6, v11 after
+// v_mul v7, v7, v9; v_dual_mul v8, v36, v8; v_fmac v3, v8, v7). The int dot
+// is the base's text and exact; ls1_block_sum is the base's tree.
+__global__ __launch_bounds__(64) void lvl_gemv_q6k_cta64_q8_bw(
+        const uint8_t * __restrict__ W, const int8_t * __restrict__ xq,
+        const float * __restrict__ xd, float * __restrict__ y, int k, int n) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int row = (int) blockIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const int nb32 = k >> 5;                       // 32-value pieces per row
+    const uint8_t * w =
+        W + (size_t) row * (size_t) (nb32 >> 3) * (size_t) LVL_Q6K_TSZ;
+    __shared__ float red[32];
+
+    float s = 0.f;
+    for (int qb = (int) threadIdx.x; qb < nb32; qb += (int) blockDim.x) {
+        const int b = qb >> 3;                      // 256-element block
+        const int p = qb & 7;                       // 32-value piece in it
+        const int half = p >> 2;
+        const int piece = p & 3;
+        const uint8_t * blk = w + (size_t) b * (size_t) LVL_Q6K_TSZ;
+        const uint8_t * qlp =
+            blk + (size_t) half * 64u + (size_t) (piece & 1) * 32u;
+        const uint8_t * qhp = blk + 128u + (size_t) half * 32u;
+        // The block's scale: two bytes as one little-endian half, the value
+        // ling3_ld16 assembles; the two sub-scales as plain byte loads.
+        const float d = ling3_fp16_to_fp32(
+            (uint16_t) ((uint32_t) blk[208] | ((uint32_t) blk[209] << 8)));
+        const int sc0 = (int) (int8_t) blk[192u + (size_t) half * 8u + (size_t) (piece * 2)];
+        const int sc1 = (int) (int8_t) blk[193u + (size_t) half * 8u + (size_t) (piece * 2)];
+        const int8_t * xg = xq + (size_t) qb * 32u;
+        int s0 = 0;
+        int s1 = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t qh4 = ls1_ld32(qhp + 4 * j);
+            const uint32_t ql4 = ls1_ld32(qlp + 4 * j);
+            const uint32_t nib0 = (piece >= 2) ? ((ql4 >> 4) & 0x0f0f0f0fu)
+                                               : (ql4 & 0x0f0f0f0fu);
+            const uint32_t hb0 = (qh4 >> (piece * 2)) & 0x03030303u;
+            const int q0 = (int) (nib0 | (hb0 << 4));
+            const int x0 = (int) ls1_ld32((const uint8_t *) (xg + 4 * j));
+            s0 = (int) __builtin_amdgcn_sudot4(true, q0, true, x0, s0, false);
+            s0 = (int) __builtin_amdgcn_sudot4(true, (int) 0xE0E0E0E0u, true, x0,
+                                               s0, false);
+            const uint32_t qh4b = ls1_ld32(qhp + 16 + 4 * j);
+            const uint32_t ql4b = ls1_ld32(qlp + 16 + 4 * j);
+            const uint32_t nib1 = (piece >= 2) ? ((ql4b >> 4) & 0x0f0f0f0fu)
+                                               : (ql4b & 0x0f0f0f0fu);
+            const uint32_t hb1 = (qh4b >> (piece * 2)) & 0x03030303u;
+            const int q1 = (int) (nib1 | (hb1 << 4));
+            const int x1 = (int) ls1_ld32((const uint8_t *) (xg + 16 + 4 * j));
+            s1 = (int) __builtin_amdgcn_sudot4(true, q1, true, x1, s1, false);
+            s1 = (int) __builtin_amdgcn_sudot4(true, (int) 0xE0E0E0E0u, true, x1,
+                                               s1, false);
+        }
+        const float dd = d * xd[(size_t) qb];
+        const float t = fmaf((float) s0, (float) sc0, (float) s1 * (float) sc1);
+        s = fmaf(dd, t, s);
+    }
+    const float tot = ls1_block_sum(s, red);
+    if (threadIdx.x == 0) {
+        y[row] = 0.0f + tot;
+    }
+}
+
+// SUPERROC_LING3_HEAD_BW: 0 (unset) = the base kernel; 1 = the form above;
+// 2 = the form above, and every call is repeated with the base kernel on the
+// same activation into a private buffer and the two logits rows compared
+// byte for byte on the host (one sync per call; a diagnostic, like the
+// norms' verifier). Tallies every 64 calls; the first differing element of
+// each of the first eight bad calls. With SUPERROC_LING3_BW_DUMP=<dir> the
+// first call's activation and both rows are written there.
+namespace {
+
+struct HeadBwCheck {
+    float * yb = nullptr;
+    float * hy = nullptr;
+    float * hb = nullptr;
+    int    cap = 0;
+    long   calls = 0;
+    long   head_calls = 0;
+    long   bad = 0;
+    long   diff_bytes = 0;
+    bool   dumped = false;
+};
+
+HeadBwCheck & head_bw_check() {
+    static HeadBwCheck s;
+    return s;
+}
+
+int ls1_env_int(const char * name, int dflt) {
+    const char * e = getenv(name);
+    if (e == nullptr || e[0] == '\0') {
+        return dflt;
+    }
+    return atoi(e);
+}
+
+int g_head_bw = -1;   // -1 = read the environment on first use
+
+int ls1_head_bw() {
+    if (g_head_bw < 0) {
+        g_head_bw = ls1_env_int("SUPERROC_LING3_HEAD_BW", 0);
+    }
+    return g_head_bw;
+}
+
+// Write host bytes to <SUPERROC_LING3_BW_DUMP>/<name>.bin; nothing when unset.
+void ls1_bw_write(const char * name, const void * host, size_t bytes) {
+    const char * dir = getenv("SUPERROC_LING3_BW_DUMP");
+    if (dir == nullptr || dir[0] == '\0') return;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s.bin", dir, name);
+    FILE * f = fopen(path, "wb");
+    if (f == nullptr) return;
+    fwrite(host, 1, bytes, f);
+    fclose(f);
+}
+
+// The same for a device buffer, through a scratch the caller owns.
+void ls1_bw_dump(const char * name, const void * dptr, size_t bytes, void ** host) {
+    if (*host == nullptr) *host = std::malloc(bytes ? bytes : 1);
+    if (*host == nullptr) return;
+    if (hipMemcpy(*host, dptr, bytes, hipMemcpyDeviceToHost) != hipSuccess) return;
+    ls1_bw_write(name, *host, bytes);
+}
+
+}  // namespace
+
+static int ls1_head_launch(const uint8_t * W, const int8_t * xq, const float * xd,
+                           float * y, int k, int n, hipStream_t stream) {
+    const int mode = ls1_head_bw();
+    if (mode == 0) {
+        lvl_gemv_q6k_cta64_q8<<<n, 64, 0, stream>>>(W, xq, xd, y, k, n);
+        if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+        return LING3_OK;
+    }
+    HeadBwCheck & c = head_bw_check();
+    if (mode == 2) {
+        // The same kernel serves the attn_q projections (n = 6144) and the
+        // LM head (n = 157184): the buffers grow to the largest n seen.
+        if (n > c.cap) {
+            float * nb = nullptr;
+            if (hipMalloc(&nb, (size_t) n * sizeof(float)) != hipSuccess) return LING3_ERR_HIP;
+            if (c.yb != nullptr) hipFree(c.yb);
+            c.yb = nb;
+            float * nh = (float *) std::realloc(c.hy, (size_t) n * sizeof(float));
+            float * nhb = (float *) std::realloc(c.hb, (size_t) n * sizeof(float));
+            if (nh == nullptr || nhb == nullptr) return LING3_ERR_HIP;
+            c.hy = nh; c.hb = nhb;
+            c.cap = n;
+        }
+        lvl_gemv_q6k_cta64_q8<<<n, 64, 0, stream>>>(W, xq, xd, c.yb, k, n);
+        if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    }
+    lvl_gemv_q6k_cta64_q8_bw<<<n, 64, 0, stream>>>(W, xq, xd, y, k, n);
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    if (mode == 2) {
+        if (hipDeviceSynchronize() != hipSuccess) return LING3_ERR_HIP;
+        ++c.calls;
+        const size_t bytes = (size_t) n * sizeof(float);
+        if (hipMemcpy(c.hy, y, bytes, hipMemcpyDeviceToHost) != hipSuccess) return LING3_ERR_HIP;
+        if (hipMemcpy(c.hb, c.yb, bytes, hipMemcpyDeviceToHost) != hipSuccess) return LING3_ERR_HIP;
+        if (n > 100000) ++c.head_calls;
+        if (!c.dumped && n > 100000) {   // the LM head's call, not an attn_q projection
+            static void * hxq = nullptr, * hxd = nullptr, * hw = nullptr;
+            ls1_bw_dump("head-xq", xq, (size_t) k, &hxq);
+            ls1_bw_dump("head-xd", xd, (size_t) (k / 32) * sizeof(float), &hxd);
+            ls1_bw_dump("head-W-first64k", W, 65536, &hw);
+            ls1_bw_write("head-y-base", c.hb, bytes);
+            ls1_bw_write("head-y-bw", c.hy, bytes);
+            c.dumped = true;
+        }
+        long first = -1;
+        long nb = 0;
+        const unsigned char * a = (const unsigned char *) c.hy;
+        const unsigned char * b = (const unsigned char *) c.hb;
+        for (size_t i = 0; i < bytes; ++i) {
+            if (a[i] != b[i]) {
+                ++nb;
+                if (first < 0) first = (long) (i / 4);
+            }
+        }
+        if (nb != 0) {
+            ++c.bad;
+            c.diff_bytes += nb;
+            if (c.bad <= 8) {
+                fprintf(stderr, "ling3 HEAD_BW check call %ld: %ld differing bytes, first float %ld"
+                        " (base %a bw %a)\n", c.calls, nb, first,
+                        c.hb[first], c.hy[first]);
+            }
+        }
+        if (c.calls % 64 == 0) {
+            fprintf(stderr, "ling3 HEAD_BW check: %ld calls (%ld of them the LM head), %ld bad, %ld differing bytes\n",
+                    c.calls, c.head_calls, c.bad, c.diff_bytes);
+        }
+    }
+    return LING3_OK;
+}
+
 extern "C" int ling3_gemv_q6k(int qtype, const void * W, const float * x, float * y,
                               int k, int n, hipStream_t stream) {
     if (qtype != LING3_Q6_K) {
@@ -888,9 +1310,9 @@ extern "C" int ling3_gemv_q6k(int qtype, const void * W, const float * x, float 
     if (rc != LING3_OK) {
         return rc;
     }
-    lvl_gemv_q6k_cta64_q8<<<n, 64, 0, stream>>>(
-        (const uint8_t *) W, g_qs[LS1_SLOT_GENERIC], g_ds[LS1_SLOT_GENERIC], y, k, n);
-    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    const int lrc = ls1_head_launch((const uint8_t *) W, g_qs[LS1_SLOT_GENERIC],
+                                    g_ds[LS1_SLOT_GENERIC], y, k, n, stream);
+    if (lrc != LING3_OK) return lrc;
     return ls1_chk("gemv q6k q8");
 }
 
@@ -912,9 +1334,8 @@ extern "C" int ling3_gemv_slot(int qtype, const void * W, int slot, float * y,
         if (slot < 0 || slot >= LS1_NSLOT || g_qs[slot] == nullptr || g_cap[slot] < k) {
             return LING3_ERR_ARG;
         }
-        lvl_gemv_q6k_cta64_q8<<<n, 64, 0, stream>>>(
-            (const uint8_t *) W, g_qs[slot], g_ds[slot], y, k, n);
-        if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+        const int lrc = ls1_head_launch((const uint8_t *) W, g_qs[slot], g_ds[slot], y, k, n, stream);
+        if (lrc != LING3_OK) return lrc;
         return ls1_chk("gemv q6k slot");
     }
     if (!ls1_q8act_type(qtype)) return LING3_ERR_TYPE;
@@ -959,6 +1380,373 @@ __global__ void k_moe_down_weighted_rows(int qtype, const uint8_t * down, size_t
             y[j] = acc;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// SUPERROC_LING3_DOWN_BW: the routed down rows, same shape and same
+// arithmetic, loaded differently.
+//
+// The base kernel walks a row's eight slots one after the other, and every
+// slot is a chain: ids[s] (a load the ISA waits for at once), the row's
+// blocks behind it, then d.lo, s_waitcnt, d.hi, s_waitcnt, m.lo, s_waitcnt,
+// m.hi, s_waitcnt -- the fp16 pair through the volatile ling3_ld16 -- then
+// the dot, the five-step warp sum and the lane-0 fma before the next slot's
+// id is even requested. Eight slots x four ordered round trips per row.
+// Here the eight ids and weights are read once into registers, every slot's
+// block is loaded D slots ahead of its dot (all eight up front at D = 8),
+// d / m are ordinary two-byte loads, and the dot is ls1_dot_q4_{0,1}_blk32_q8's
+// text on the loaded words: contract(off), one fmul per product, the add
+// last, then the same ls1_warp_sum tree and the same `acc += weights[s] *
+// part` in slot order. Lanes >= n_ff/32, which load nothing in the base
+// loop, contribute 0 as they did. Q4_0 / Q4_1 and n_used <= 8; anything
+// else and the launcher returns 1 for the caller to run the base kernel.
+// ---------------------------------------------------------------------------
+struct Ls1DownBlk {
+    uint32_t q[4];   // the block's sixteen nibble bytes, four words
+    uint16_t d, m;   // the fp16 scale and minimum (Q4_0 reads d only)
+    int      x8[8];  // the slot's activation block: this lane's 32 codes
+    float    xd;
+};
+
+__device__ __forceinline__ void ls1_down_blk_load(int qtype, const uint8_t * drow,
+                                                  const int8_t * hq_s, const float * hd_s,
+                                                  int lane, int nb, Ls1DownBlk & p) {
+    const int tsz = ling3_type_size(qtype);
+    const bool live = lane < nb;
+    const uint8_t * blk = drow + (live ? (size_t) lane * (size_t) tsz : 0);
+    const uint8_t * xb = (const uint8_t *) (hq_s + (live ? lane * 32 : 0));
+    // Q4_0's nibbles sit at bytes 2..17 (d at 0..1); Q4_1's at 4..19 (d at
+    // 0..1, m at 2..3) -- the same offsets ls1_dot_q4_{0,1}_blk32_q8 reads.
+    const int qo = (qtype == LING3_Q4_0) ? 2 : 4;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        p.q[l] = (uint32_t) ls1_ld32(blk + qo + 4 * l);
+        p.x8[l]     = ls1_ld32(xb + 4 * l);
+        p.x8[4 + l] = ls1_ld32(xb + 16 + 4 * l);
+    }
+    p.d = (uint16_t) ((uint32_t) blk[0] | ((uint32_t) blk[1] << 8));
+    p.m = (uint16_t) ((uint32_t) blk[2] | ((uint32_t) blk[3] << 8));
+    p.xd = live ? hd_s[lane] : 0.f;
+}
+
+// The int part is ls1_dot_q4_{0,1}_blk32_q8's (exact). The float tail is
+// written as the backend emits it for the base kernel, not as the source of
+// the base spells it: under -ffast-math the base's `d4d8 * sumq + m4s8 * suma`
+// (d4d8 = d * xd, m4s8 = m * xd) is emitted as fma(m, suma, d * sumq) * xd
+// and its `(d * xd) * (sumq - 8 * suma)` as (xd * sumq') * d
+// (k_moe_down_weighted_rows<false>: v_mul v0, v3, v0; v_fmac v0, v2, v1;
+// v_mul v0, v0, v43 at the Q4_1 branch, v_mul v0, v43, v0; v_mul v0, v0, v1
+// at Q4_0's; both orders confirmed bitwise on the dumped inputs on the host).
+// fmaf is opaque to the optimizer, so the Q4_1 tail holds. __fmul_rn is NOT:
+// the backend re-associates a three-factor product through it (and folds
+// fmaf(a, b, 0.f) back to a * b), so every spelling of `(xd * I) * d` with
+// __fmul_rn came out as (d * I) * xd here -- 1,758 of 2,560 rows off by up
+// to a few ulp. The first rounding is therefore pinned through a VGPR.
+__device__ __forceinline__ float ls1_mul_rn(float a, float b) {
+    float t = a * b;
+    asm volatile("" : "+v"(t));
+    return t;
+}
+
+__device__ __forceinline__ float ls1_down_blk_dot(int qtype, const Ls1DownBlk & p) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int * q8 = p.x8;
+    int v[8];
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int w = (int) p.q[l];
+        v[2 * l + 0] = w & 0x0f0f0f0f;
+        v[2 * l + 1] = (w >> 4) & 0x0f0f0f0f;
+    }
+    const int sumq = ls1_dot_nibbles(v, q8);
+    const int suma = ls1_sum_codes(q8);
+    if (qtype == LING3_Q4_1) {
+        const float d = ling3_fp16_to_fp32(p.d);
+        const float m = ling3_fp16_to_fp32(p.m);
+        const float t = fmaf(m, (float) suma, ls1_mul_rn(d, (float) sumq));
+        return ls1_mul_rn(t, p.xd);
+    }
+    // Q4_0: (xd * I) * d, the base backend's order, each of the two roundings
+    // pinned (see ls1_mul_rn).
+    const float d = ling3_fp16_to_fp32(p.d);
+    const float fi = (float) (sumq - 8 * suma);
+    return ls1_mul_rn(ls1_mul_rn(p.xd, fi), d);
+}
+
+template <bool kFp4Pair, int D>
+__global__ void k_moe_down_weighted_rows_bw(int qtype, const uint8_t * down, size_t rb_ff,
+                                            const int * ids, const float * weights,
+                                            const int8_t * hq, const float * hd,
+                                            float * y, int n_used, int n_expert,
+                                            int k, int n_ff, int grid_rows, int * rc) {
+    constexpr int NU = 8;
+    const int lane = threadIdx.x & 31;
+    const int sub = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) blockDim.x >> 5;
+    const int nb = n_ff / 32;
+    const int stride = grid_rows * nwarps;
+    for (int j = blockIdx.x * nwarps + sub; j < k; j += stride) {
+        // The slots' ids and weights, once, all eight requested together;
+        // the status word is written after the loads (a store between them
+        // would order them: rc may alias ids as far as the compiler knows).
+        int idv[NU];
+        float wv[NU];
+#pragma unroll
+        for (int s = 0; s < NU; ++s) {
+            if (s < n_used) {
+                idv[s] = ids[s];
+                wv[s] = weights[s];
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < NU; ++s) {
+            if (s < n_used) {
+                if (!(idv[s] >= 0 && idv[s] < n_expert) && lane == 0) {
+                    *rc = LING3_ERR_ARG;
+                }
+            }
+        }
+        float acc = 0.f;
+        Ls1DownBlk ring[D + 1];
+#pragma unroll
+        for (int s = 0; s < D; ++s) {
+            if (s < n_used) {
+                const size_t base = (idv[s] >= 0 && idv[s] < n_expert)
+                                        ? (((size_t) idv[s] * (size_t) k + (size_t) j) * rb_ff) : 0;
+                ls1_down_blk_load(qtype, down + base, hq + (size_t) s * (size_t) n_ff,
+                                  hd + (size_t) s * (size_t) nb, lane, nb, ring[s]);
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < NU; ++s) {
+            if (s < n_used) {
+                if (s + D < n_used) {
+                    const size_t base = (idv[s + D] >= 0 && idv[s + D] < n_expert)
+                                            ? (((size_t) idv[s + D] * (size_t) k + (size_t) j) * rb_ff) : 0;
+                    ls1_down_blk_load(qtype, down + base, hq + (size_t) (s + D) * (size_t) n_ff,
+                                      hd + (size_t) (s + D) * (size_t) nb, lane, nb,
+                                      ring[(s + D) % (D + 1)]);
+                }
+                const Ls1DownBlk & p = ring[s % (D + 1)];
+                float part = (lane < nb) ? ls1_down_blk_dot(qtype, p) : 0.f;
+                part = ls1_warp_sum(part);
+                if (lane == 0) {
+                    // The base's `acc += weights[s] * part` is a single fma
+                    // in its ISA (v_fmac v37, w, acc): the same one here.
+                    acc = fmaf(wv[s], part, acc);
+                }
+            }
+        }
+        if (lane == 0) {
+            y[j] = acc;
+        }
+    }
+}
+
+namespace {
+
+int g_down_bw = -1;      // -1 = read the environment on first use
+int g_down_bw_d = -1;
+
+int ls1_down_bw() {
+    if (g_down_bw < 0) {
+        g_down_bw = ls1_env_int("SUPERROC_LING3_DOWN_BW", 0);
+    }
+    return g_down_bw;
+}
+
+// The prefetch depth D of the form above (SUPERROC_LING3_DOWN_BW_D: 1, 2, 4 or 8; default 2,
+// the measured best: 61.4 -> 52.8 us per call, where depth 8 gave 60.3).
+int ls1_down_bw_depth() {
+    if (g_down_bw_d < 0) {
+        g_down_bw_d = ls1_env_int("SUPERROC_LING3_DOWN_BW_D", 2);
+        if (g_down_bw_d != 1 && g_down_bw_d != 2 && g_down_bw_d != 4 && g_down_bw_d != 8) {
+            g_down_bw_d = 2;
+        }
+    }
+    return g_down_bw_d;
+}
+
+struct DownBwCheck {
+    float * yb = nullptr;
+    float * hy = nullptr;
+    float * hb = nullptr;
+    int    cap = 0;
+    long   calls = 0;
+    long   bad = 0;
+    long   diff_bytes = 0;
+    bool   dumped = false;
+};
+
+DownBwCheck & down_bw_check() {
+    static DownBwCheck s;
+    return s;
+}
+
+}  // namespace
+
+// Launch the bw form of depth `depth` (1, 2, 4, 8); 1 when it does not serve
+// this call (type or n_used), so the caller runs the base kernel.
+static int ls1_gemv_blocks(int n, int nwarps);
+
+static int ls1_down_bw_launch(int depth, int qtype, const uint8_t * down, size_t rb_ff,
+                              const int * ids, const float * weights,
+                              const int8_t * hq, const float * hd, float * y,
+                              int n_used, int n_expert, int k, int n_ff,
+                              int grid_rows, int * rc, hipStream_t stream) {
+    if (depth != 1 && depth != 2 && depth != 4 && depth != 8) return 1;
+    if (n_used > 8 || (qtype != LING3_Q4_0 && qtype != LING3_Q4_1)) return 1;
+    if (ls1_is_fp4(qtype)) return 1;
+    const int nwarps = 8;
+    const int block = nwarps * 32;
+    const unsigned grid = (unsigned) ls1_gemv_blocks(k, nwarps);
+    switch (depth) {
+        case 1: k_moe_down_weighted_rows_bw<false, 1><<<grid, block, 0, stream>>>(
+                    qtype, down, rb_ff, ids, weights, hq, hd, y, n_used, n_expert, k, n_ff, grid_rows, rc); break;
+        case 2: k_moe_down_weighted_rows_bw<false, 2><<<grid, block, 0, stream>>>(
+                    qtype, down, rb_ff, ids, weights, hq, hd, y, n_used, n_expert, k, n_ff, grid_rows, rc); break;
+        case 4: k_moe_down_weighted_rows_bw<false, 4><<<grid, block, 0, stream>>>(
+                    qtype, down, rb_ff, ids, weights, hq, hd, y, n_used, n_expert, k, n_ff, grid_rows, rc); break;
+        default: k_moe_down_weighted_rows_bw<false, 8><<<grid, block, 0, stream>>>(
+                    qtype, down, rb_ff, ids, weights, hq, hd, y, n_used, n_expert, k, n_ff, grid_rows, rc); break;
+    }
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    return LING3_OK;
+}
+
+// The down launch of ling3_expert_ffn_dev2_x with SUPERROC_LING3_DOWN_BW:
+// 0 = the base kernel; 1 = the bw form (depth SUPERROC_LING3_DOWN_BW_D, 8);
+// 2 = the bw form, every call repeated with the base kernel on the same
+// inputs into a private buffer and compared byte for byte (the head's
+// verifier's shape). `check` is the in-model verifier's enable so the forms
+// test can run the plain form under mode 2.
+static int ls1_down_launch(int qtype, const uint8_t * down, size_t rb_ff,
+                           const int * ids, const float * weights,
+                           const int8_t * hq, const float * hd, float * y,
+                           int n_used, int n_expert, int k, int n_ff,
+                           int grid_rows, int * rc, hipStream_t stream) {
+    const int mode = ls1_down_bw();
+    const bool fp4 = ls1_is_fp4(qtype) != 0;
+    if (mode == 0) {
+        if (fp4) {
+            k_moe_down_weighted_rows<true><<<ls1_gemv_blocks(k, 8), 256, 0, stream>>>(
+                qtype, down, rb_ff, ids, weights, hq, hd, y, n_used, n_expert, k, n_ff, grid_rows, rc);
+        } else {
+            k_moe_down_weighted_rows<false><<<ls1_gemv_blocks(k, 8), 256, 0, stream>>>(
+                qtype, down, rb_ff, ids, weights, hq, hd, y, n_used, n_expert, k, n_ff, grid_rows, rc);
+        }
+        if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+        return LING3_OK;
+    }
+    DownBwCheck & c = down_bw_check();
+    const size_t bytes = (size_t) k * sizeof(float);
+    if (mode == 2) {
+        if (c.cap != k) {
+            if (c.yb != nullptr) return LING3_ERR_ARG;
+            if (hipMalloc(&c.yb, bytes) != hipSuccess) return LING3_ERR_HIP;
+            c.hy = (float *) std::malloc(bytes);
+            c.hb = (float *) std::malloc(bytes);
+            if (c.hy == nullptr || c.hb == nullptr) return LING3_ERR_HIP;
+            c.cap = k;
+        }
+        if (fp4) {
+            k_moe_down_weighted_rows<true><<<ls1_gemv_blocks(k, 8), 256, 0, stream>>>(
+                qtype, down, rb_ff, ids, weights, hq, hd, c.yb, n_used, n_expert, k, n_ff, grid_rows, rc);
+        } else {
+            k_moe_down_weighted_rows<false><<<ls1_gemv_blocks(k, 8), 256, 0, stream>>>(
+                qtype, down, rb_ff, ids, weights, hq, hd, c.yb, n_used, n_expert, k, n_ff, grid_rows, rc);
+        }
+        if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    }
+    const int lrc = ls1_down_bw_launch(ls1_down_bw_depth(), qtype, down, rb_ff, ids, weights,
+                                       hq, hd, y, n_used, n_expert, k, n_ff, grid_rows, rc, stream);
+    if (lrc == 1) {
+        // Not served by the bw form: the base kernel, and nothing to compare.
+        if (fp4) {
+            k_moe_down_weighted_rows<true><<<ls1_gemv_blocks(k, 8), 256, 0, stream>>>(
+                qtype, down, rb_ff, ids, weights, hq, hd, y, n_used, n_expert, k, n_ff, grid_rows, rc);
+        } else {
+            k_moe_down_weighted_rows<false><<<ls1_gemv_blocks(k, 8), 256, 0, stream>>>(
+                qtype, down, rb_ff, ids, weights, hq, hd, y, n_used, n_expert, k, n_ff, grid_rows, rc);
+        }
+        if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+        return LING3_OK;
+    }
+    if (lrc != LING3_OK) return lrc;
+    if (mode == 2) {
+        if (hipDeviceSynchronize() != hipSuccess) return LING3_ERR_HIP;
+        ++c.calls;
+        if (hipMemcpy(c.hy, y, bytes, hipMemcpyDeviceToHost) != hipSuccess) return LING3_ERR_HIP;
+        if (hipMemcpy(c.hb, c.yb, bytes, hipMemcpyDeviceToHost) != hipSuccess) return LING3_ERR_HIP;
+        if (!c.dumped) {
+            static void * hq8 = nullptr, * hdd = nullptr, * hids = nullptr, * hww = nullptr;
+            ls1_bw_dump("down-hq", hq, (size_t) n_used * (size_t) n_ff, &hq8);
+            ls1_bw_dump("down-hd", hd, (size_t) n_used * (size_t) (n_ff / 32) * sizeof(float), &hdd);
+            ls1_bw_dump("down-ids", ids, (size_t) n_used * sizeof(int), &hids);
+            ls1_bw_dump("down-weights", weights, (size_t) n_used * sizeof(float), &hww);
+            ls1_bw_write("down-y-base", c.hb, bytes);
+            ls1_bw_write("down-y-bw", c.hy, bytes);
+            c.dumped = true;
+        }
+        long first = -1;
+        long nb = 0;
+        const unsigned char * a = (const unsigned char *) c.hy;
+        const unsigned char * b = (const unsigned char *) c.hb;
+        for (size_t i = 0; i < bytes; ++i) {
+            if (a[i] != b[i]) {
+                ++nb;
+                if (first < 0) first = (long) (i / 4);
+            }
+        }
+        if (nb != 0) {
+            ++c.bad;
+            c.diff_bytes += nb;
+            if (c.bad <= 8) {
+                fprintf(stderr, "ling3 DOWN_BW check call %ld: %ld differing bytes, first float %ld"
+                        " (base %a bw %a)\n", c.calls, nb, first, c.hb[first], c.hy[first]);
+            }
+        }
+        if (c.calls % 64 == 0) {
+            fprintf(stderr, "ling3 DOWN_BW check: %ld calls, %ld bad, %ld differing bytes\n",
+                    c.calls, c.bad, c.diff_bytes);
+        }
+    }
+    return LING3_OK;
+}
+
+// The forms test's and the verifier's entry: form 0 = the base kernel, 1..4 =
+// the bw form of depth 1 / 2 / 4 / 8. Same arguments as the kernel; `hq` /
+// `hd` are a filled Q8_1 slot's pair (LING3_SLOT_MOE_H). No check here.
+extern "C" int ling3_bw_down_rows(int form, int qtype, const void * down, size_t rb_ff,
+                                  const int * ids, const float * weights,
+                                  const int8_t * hq, const float * hd, float * y,
+                                  int n_used, int n_expert, int k, int n_ff, int * rc,
+                                  hipStream_t stream) {
+    if (!down || !ids || !weights || !hq || !hd || !y || !rc) return LING3_ERR_ARG;
+    if (form == 0) {
+        return ls1_down_launch(qtype, (const uint8_t *) down, rb_ff, ids, weights, hq, hd, y,
+                               n_used, n_expert, k, n_ff, 1 << 20, rc, stream);
+    }
+    const int depth = (form == 1) ? 1 : (form == 2) ? 2 : (form == 3) ? 4 : 8;
+    const int lrc = ls1_down_bw_launch(depth, qtype, (const uint8_t *) down, rb_ff, ids, weights,
+                                       hq, hd, y, n_used, n_expert, k, n_ff, 1 << 20, rc, stream);
+    return lrc;
+}
+
+// The forms test picks the two switches for one process: head mode, down
+// mode and the down depth, as the environment would set them (0 = off).
+extern "C" void ling3_bw_test_pick_u(int head_mode, int down_mode, int down_depth, int head_unroll) {
+    (void) head_unroll;
+    g_head_bw = head_mode;
+    g_down_bw = down_mode;
+    g_down_bw_d = (down_depth == 1 || down_depth == 2 || down_depth == 4 || down_depth == 8)
+                      ? down_depth : 8;
+}
+
+extern "C" void ling3_bw_test_pick(int head_mode, int down_mode, int down_depth) {
+    ling3_bw_test_pick_u(head_mode, down_mode, down_depth, 0);
 }
 
 // The LM head: n = 157184, so one CTA per row would be 157k CTAs of 64 threads
@@ -1077,6 +1865,94 @@ extern "C" int ling3_act_prepare(const float * x, int k, int slot, hipStream_t s
     return ling3_quant_q8(x, k, slot, stream);
 }
 
+// SUPERROC_LING3_DENSE_BW: 0 (unset) = today's CTA-per-row kernels; 1 = the
+// _bw forms (ordinary scale loads); 2 = the _bw forms, and every CTA-per-row
+// call is repeated with the base kernel on the same activation into a
+// private buffer and the two rows compared byte for byte on the host (one
+// sync per call, a diagnostic). Tallies every 64 calls; the first differing
+// element of each of the first eight bad calls. With
+// SUPERROC_LING3_BW_DUMP=<dir> the first call's weight, activation and both
+// rows are written there. The grid-strided (n > LS1_GEMV_WIDE_MAX) and the
+// warp-per-row variant paths keep their kernels in every mode.
+namespace {
+
+struct DenseBwCheck {
+    float * yb = nullptr;
+    float * hy = nullptr;
+    float * hb = nullptr;
+    int    cap = 0;
+    long   calls = 0;
+    long   bad = 0;
+    long   diff_bytes = 0;
+    bool   dumped = false;
+};
+
+DenseBwCheck & dense_bw_check() {
+    static DenseBwCheck s;
+    return s;
+}
+
+int g_dense_bw = -1;   // -1 = read the environment on first use
+int g_dense_bw_test = -1; // test override: ling3_dense_fuse_test_pick sets it (>= 0
+                          // wins over the environment; the forms test is the
+                          // only caller)
+
+int ls1_dense_bw() {
+    if (g_dense_bw_test >= 0) return g_dense_bw_test;
+    if (g_dense_bw < 0) {
+        g_dense_bw = ls1_env_int("SUPERROC_LING3_DENSE_BW", 0);
+    }
+    return g_dense_bw;
+}
+
+// Mode-2 compare of one call: y holds the _bw row, yb the base row.
+void ls1_dense_bw_cmp(DenseBwCheck & c, float * y, int n, hipStream_t stream) {
+    if (hipDeviceSynchronize() != hipSuccess) return;
+    ++c.calls;
+    const size_t bytes = (size_t) n * sizeof(float);
+    if (hipMemcpy(c.hy, y, bytes, hipMemcpyDeviceToHost) != hipSuccess) return;
+    if (hipMemcpy(c.hb, c.yb, bytes, hipMemcpyDeviceToHost) != hipSuccess) return;
+    long first = -1;
+    long nb = 0;
+    const unsigned char * a = (const unsigned char *) c.hy;
+    const unsigned char * b = (const unsigned char *) c.hb;
+    for (size_t i = 0; i < bytes; ++i) {
+        if (a[i] != b[i]) {
+            ++nb;
+            if (first < 0) first = (long) (i / 4);
+        }
+    }
+    if (nb != 0) {
+        ++c.bad;
+        c.diff_bytes += nb;
+        if (c.bad <= 8) {
+            fprintf(stderr, "ling3 DENSE_BW check call %ld: %ld differing bytes, first float %ld"
+                    " (base %a bw %a)\n", c.calls, nb, first,
+                    c.hb[first], c.hy[first]);
+        }
+    }
+    if (c.calls % 64 == 0) {
+        fprintf(stderr, "ling3 DENSE_BW check: %ld calls, %ld bad, %ld differing bytes\n",
+                c.calls, c.bad, c.diff_bytes);
+    }
+    (void) stream;
+}
+
+void ls1_dense_bw_grow(DenseBwCheck & c, int n) {
+    if (n <= c.cap) return;
+    float * nb = nullptr;
+    if (hipMalloc(&nb, (size_t) n * sizeof(float)) != hipSuccess) return;
+    if (c.yb != nullptr) hipFree(c.yb);
+    c.yb = nb;
+    float * nh = (float *) std::realloc(c.hy, (size_t) n * sizeof(float));
+    float * nhb = (float *) std::realloc(c.hb, (size_t) n * sizeof(float));
+    if (nh == nullptr || nhb == nullptr) return;
+    c.hy = nh; c.hb = nhb;
+    c.cap = n;
+}
+
+}  // namespace
+
 extern "C" int ling3_gemv_fp4_q8(int qtype, const void * W, int slot,
                                  float * y, int k, int n, hipStream_t stream) {
     size_t rb = ling3_row_bytes(qtype, k);
@@ -1099,6 +1975,49 @@ extern "C" int ling3_gemv_fp4_q8(int qtype, const void * W, int slot,
         return ls1_chk("gemv rows sel");
     }
     if (n <= LS1_GEMV_WIDE_MAX) {
+        const int bw = ls1_dense_bw();
+        if (bw == 2) {
+            DenseBwCheck & c = dense_bw_check();
+            ls1_dense_bw_grow(c, n);
+            if (fp4) {
+                k_gemv_wide_q8_cta64<true><<<n, 64, 0, stream>>>(
+                    qtype, (const uint8_t *) W, rb, qs, ds, c.yb, k, n);
+            } else {
+                k_gemv_wide_q8_cta64<false><<<n, 64, 0, stream>>>(
+                    qtype, (const uint8_t *) W, rb, qs, ds, c.yb, k, n);
+            }
+            if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+            if (fp4) {
+                k_gemv_wide_q8_cta64_bw<true><<<n, 64, 0, stream>>>(
+                    qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+            } else {
+                k_gemv_wide_q8_cta64_bw<false><<<n, 64, 0, stream>>>(
+                    qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+            }
+            if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+            ls1_dense_bw_cmp(c, y, n, stream);
+            if (!c.dumped && getenv("SUPERROC_LING3_BW_DUMP") != nullptr) {
+                static void * hw = nullptr, * hxq = nullptr, * hxd = nullptr;
+                ls1_bw_dump("dense-W", W, (size_t) n * rb, &hw);
+                ls1_bw_dump("dense-xq", qs, (size_t) k, &hxq);
+                ls1_bw_dump("dense-xd", ds, (size_t) (k / 32) * sizeof(float), &hxd);
+                ls1_bw_write("dense-y-base", c.hb, (size_t) n * sizeof(float));
+                ls1_bw_write("dense-y-bw", c.hy, (size_t) n * sizeof(float));
+                c.dumped = true;
+            }
+            return ls1_chk("gemv q8 bwchk");
+        }
+        if (bw == 1) {
+            if (fp4) {
+                k_gemv_wide_q8_cta64_bw<true><<<n, 64, 0, stream>>>(
+                    qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+            } else {
+                k_gemv_wide_q8_cta64_bw<false><<<n, 64, 0, stream>>>(
+                    qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+            }
+            if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+            return ls1_chk("gemv q8 bw");
+        }
         if (fp4) {
             k_gemv_wide_q8_cta64<true><<<n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
         } else {
@@ -1147,6 +2066,51 @@ extern "C" int ling3_gemv_fp4_q8_zp(int qtype, const void * W, int slot,
     }
     if (n > LS1_GEMV_WIDE_MAX) {
         return LING3_ERR_ARG;
+    }
+    {
+        const int bw = ls1_dense_bw();
+        if (bw == 2) {
+            DenseBwCheck & c = dense_bw_check();
+            ls1_dense_bw_grow(c, n);
+            if (fp4) {
+                k_gemv_wide_q8_cta64_zp<true><<<n, 64, 0, stream>>>(
+                    qtype, (const uint8_t *) W, rb, qs, ds, c.yb, k, n);
+            } else {
+                k_gemv_wide_q8_cta64_zp<false><<<n, 64, 0, stream>>>(
+                    qtype, (const uint8_t *) W, rb, qs, ds, c.yb, k, n);
+            }
+            if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+            if (fp4) {
+                k_gemv_wide_q8_cta64_zp_bw<true><<<n, 64, 0, stream>>>(
+                    qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+            } else {
+                k_gemv_wide_q8_cta64_zp_bw<false><<<n, 64, 0, stream>>>(
+                    qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+            }
+            if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+            ls1_dense_bw_cmp(c, y, n, stream);
+            if (!c.dumped && getenv("SUPERROC_LING3_BW_DUMP") != nullptr) {
+                static void * hw = nullptr, * hxq = nullptr, * hxd = nullptr;
+                ls1_bw_dump("dense-zp-W", W, (size_t) n * rb, &hw);
+                ls1_bw_dump("dense-zp-xq", qs, (size_t) k, &hxq);
+                ls1_bw_dump("dense-zp-xd", ds, (size_t) (k / 32) * sizeof(float), &hxd);
+                ls1_bw_write("dense-zp-y-base", c.hb, (size_t) n * sizeof(float));
+                ls1_bw_write("dense-zp-y-bw", c.hy, (size_t) n * sizeof(float));
+                c.dumped = true;
+            }
+            return ls1_chk("gemv q8 zp bwchk");
+        }
+        if (bw == 1) {
+            if (fp4) {
+                k_gemv_wide_q8_cta64_zp_bw<true><<<n, 64, 0, stream>>>(
+                    qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+            } else {
+                k_gemv_wide_q8_cta64_zp_bw<false><<<n, 64, 0, stream>>>(
+                    qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
+            }
+            if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+            return ls1_chk("gemv q8 zp bw");
+        }
     }
     if (fp4) {
         k_gemv_wide_q8_cta64_zp<true><<<n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, qs, ds, y, k, n);
@@ -1294,6 +2258,75 @@ __global__ void k_moe_gate_up_swiglu(int qtype, const uint8_t * gate, const uint
     }
 }
 
+// ---------------------------------------------------------------------------
+// SUPERROC_LING3_GATEUP_FUSE: the routed gate/up/GLU and the shared expert's
+// gate/up/GLU in ONE launch per layer (the reference's fused mul_mat_vec_q
+// with its shared-expert block, ggml/src/ggml-cuda/mmvq.cu:706/:733 at
+// b80ec40: one grid, the shared rows in the last grid-y block).
+//
+// First n_ff * n_used CTAs: k_moe_gate_up_swiglu's body verbatim (same
+// slot/row split, same dots, same block_sum, same swiglu). Last n_ffs CTAs:
+// the shared expert's gate row and up row dotted like k_gemv_wide_q8_cta64's
+// body (same pieces, same order, same block_sum) with the swiglu folded in
+// its epilogue the way k_gemv_wide_q8_cta64_sw does -- each output element
+// computed with today's add order. The fusion removes launches and
+// re-reads, not arithmetic: the shared gate's dots read the same FFN_X slot
+// the separate launches read. Reached only when the shared rows fit the same
+// grid (n_ffs rows of 64 threads next to the routed rows).
+// ---------------------------------------------------------------------------
+template <bool kFp4Pair, bool kFp4Shared>
+__global__ void k_moe_gate_up_swiglu_fused(
+        int qtype, const uint8_t * gate, const uint8_t * up, size_t rb_k,
+        const int * ids, const int8_t * xq, const float * xd,
+        float * hs, float limit, int n_ff, int n_expert, int k, int n_used, int * rc,
+        int sqtype, const uint8_t * sgate, const uint8_t * sup, size_t srb_k,
+        float * shs, float slimit, int n_ffs) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int r = (int) blockIdx.x;
+    __shared__ float red[32];
+    if (r < n_ff * n_used) {
+        const int s = r / n_ff;                  // which selected expert
+        const int j = r - s * n_ff;              // output row inside that expert
+        const int id = ids[s];
+        const bool ok = (id >= 0 && id < n_expert);
+        if (!ok && threadIdx.x == 0) {
+            *rc = LING3_ERR_ARG;
+        }
+        const size_t base = ok ? (((size_t) id * (size_t) n_ff + (size_t) j) * rb_k) : 0;
+        const float g = ls1_block_sum(ls1_dot_row_q8<kFp4Pair>(qtype, gate + base, xq, xd, k), red);
+        const float u = ls1_block_sum(ls1_dot_row_q8<kFp4Pair>(qtype, up + base, xq, xd, k), red);
+        if (threadIdx.x == 0) {
+            hs[(size_t) s * (size_t) n_ff + (size_t) j] = ling3_swiglu_elem(g, u, limit);
+        }
+        return;
+    }
+    const int j = r - n_ff * n_used;             // shared row
+    if (j >= n_ffs) {
+        return;
+    }
+    const uint8_t * gw = sgate + (size_t) j * srb_k;
+    const uint8_t * uw = sup + (size_t) j * srb_k;
+    const int tsz = ling3_type_size(sqtype);
+    const int nblk = k / 32;
+    float g = 0.f;
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        g += ls1_dot_blk32_q8t<kFp4Shared>(sqtype, gw + (size_t) qb * (size_t) tsz,
+                                           xq + (size_t) qb * 32, xd[qb]);
+    }
+    g = ls1_block_sum(g, red);
+    float u = 0.f;
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        u += ls1_dot_blk32_q8t<kFp4Shared>(sqtype, uw + (size_t) qb * (size_t) tsz,
+                                           xq + (size_t) qb * 32, xd[qb]);
+    }
+    u = ls1_block_sum(u, red);
+    if (threadIdx.x == 0) {
+        shs[j] = ling3_swiglu_elem(g, u, slimit);
+    }
+}
+
 template <bool kFp4Pair>
 __global__ void k_moe_down_weighted(int qtype, const uint8_t * down, size_t rb_ff,
                                     const int * ids, const float * weights,
@@ -1416,19 +2449,11 @@ extern "C" int ling3_expert_ffn_dev2_x(
     // the first phase-7 "variant ON" numbers turned out to have exercised ONLY the
     // plain-GEMV half.)
     if (ls1_variant_down()) {
-        const int nwarps = 8;
-        if (ls1_is_fp4(dqtype)) {
-            k_moe_down_weighted_rows<true><<<ls1_gemv_blocks(k, nwarps), nwarps * 32, 0, stream>>>(
-                dqtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
-                g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H], y, n_used, n_expert, k, n_ff,
-                1 << 20, ls1_moe_rc);
-        } else {
-            k_moe_down_weighted_rows<false><<<ls1_gemv_blocks(k, nwarps), nwarps * 32, 0, stream>>>(
-                dqtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
-                g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H], y, n_used, n_expert, k, n_ff,
-                1 << 20, ls1_moe_rc);
-        }
-        if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+        // SUPERROC_LING3_DOWN_BW selects the base rows kernel or its bw form here.
+        const int drc = ls1_down_launch(dqtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
+                                        g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H], y, n_used,
+                                        n_expert, k, n_ff, 1 << 20, ls1_moe_rc, stream);
+        if (drc != LING3_OK) return drc;
         return ls1_chk("moe down rows");
     }
     if (ls1_is_fp4(dqtype)) {
@@ -1462,6 +2487,321 @@ extern "C" int ling3_expert_ffn_dev(
         hipStream_t stream) {
     return ling3_expert_ffn_dev2_x(qtype, qtype, gate, up, down, x, ids_d, weights_d,
                                     n_used, n_expert, k, n_ff, limit, y, 0, stream);
+}
+
+// SUPERROC_LING3_GATEUP_FUSE: 0 (unset) = today's launches (the grouped
+// gate/up plus the shared expert's own three); 1 = the fused gate/up launch
+// (k_moe_gate_up_swiglu_fused: routed gate/up/GLU and the shared gate/up/GLU
+// in one grid) with the shared down running separately; 2 = the fused
+// launch, and every call is repeated with today's kernels on the same
+// inputs into private buffers and the two hs rows plus the two shared rows
+// compared byte for byte on the host (diagnostic). Tallies every 64 calls;
+// the first differing element of each of the first eight bad calls. With
+// SUPERROC_LING3_BW_DUMP=<dir> the first call's inputs and all four rows are
+// written there.
+namespace {
+
+struct GateupFuseCheck {
+    float * hsb = nullptr;
+    float * shb = nullptr;
+    float * hhy = nullptr;
+    float * hhb = nullptr;
+    float * hsy = nullptr;
+    float * hsb2 = nullptr;
+    int    cap_nn = 0;
+    int    cap_ns = 0;
+    long   calls = 0;
+    long   bad = 0;
+    long   diff_bytes = 0;
+    bool   dumped = false;
+};
+
+GateupFuseCheck & gateup_fuse_check() {
+    static GateupFuseCheck s;
+    return s;
+}
+
+int g_gateup_fuse = -1;   // -1 = read the environment on first use
+int g_gateup_fuse_test = -1; // test override: ling3_dense_fuse_test_pick sets it
+                             // (>= 0 wins; the forms test is the only caller)
+
+int ls1_gateup_fuse() {
+    if (g_gateup_fuse_test >= 0) return g_gateup_fuse_test;
+    if (g_gateup_fuse < 0) {
+        g_gateup_fuse = ls1_env_int("SUPERROC_LING3_GATEUP_FUSE", 0);
+    }
+    return g_gateup_fuse;
+}
+
+// Test-only mode picker (tools/ling3_dense_fuse_forms_test.cpp): dense_mode /
+// gateup_mode are the SUPERROC_LING3_DENSE_BW / SUPERROC_LING3_GATEUP_FUSE
+// modes (0 base, 1 form, 2 form + per-call byte check), -1 to use the
+// environment. Production never calls this.
+extern "C" void ling3_dense_fuse_test_pick(int dense_mode, int gateup_mode) {
+    g_dense_bw_test = dense_mode;
+    g_gateup_fuse_test = gateup_mode;
+}
+
+}  // namespace
+
+extern "C" int ling3_gateup_fuse_mode(void) {
+    return ls1_gateup_fuse();
+}
+
+// File-scope shared-expert scratch, single definition: the fused gate/up
+// entry writes the shared rows into ls1_shared_h, and the shared halves
+// (defined with the shared section below) read them.
+static float * ls1_shared_g = nullptr;
+static float * ls1_shared_h = nullptr;
+static int ls1_shared_cap = 0;
+
+// (The fused tail ling3_shared_fused_tail is defined with the shared
+// section below; nothing above needs it.)
+
+// Forward: today's shared gate/up pair into caller buffers, defined after
+// the sw kernel below; the fused entry's mode-2 check runs it.
+static int ls1_shared_gateup_into(int sqtype, const void * sgate, const void * sup,
+                                  size_t srb_k, const int8_t * xq, const float * xd,
+                                  float * sh_g, float * sh_h, int k, int n_ffs,
+                                  float slimit, hipStream_t stream);
+
+namespace {
+
+void ls1_gateup_fuse_cmp(GateupFuseCheck & c, float * hs, float * shs,
+                         size_t nn, int n_ffs) {
+    if (hipDeviceSynchronize() != hipSuccess) return;
+    ++c.calls;
+    const size_t nbytes = nn * sizeof(float);
+    const size_t sbytes = (size_t) n_ffs * sizeof(float);
+    if (hipMemcpy(c.hhy, hs, nbytes, hipMemcpyDeviceToHost) != hipSuccess) return;
+    if (hipMemcpy(c.hhb, c.hsb, nbytes, hipMemcpyDeviceToHost) != hipSuccess) return;
+    if (hipMemcpy(c.hsy, shs, sbytes, hipMemcpyDeviceToHost) != hipSuccess) return;
+    if (hipMemcpy(c.hsb2, c.shb, sbytes, hipMemcpyDeviceToHost) != hipSuccess) return;
+    long first = -1;
+    long nb = 0;
+    const unsigned char * a = (const unsigned char *) c.hhy;
+    const unsigned char * b = (const unsigned char *) c.hhb;
+    for (size_t i = 0; i < nbytes; ++i) {
+        if (a[i] != b[i]) {
+            ++nb;
+            if (first < 0) first = (long) (i / 4);
+        }
+    }
+    const unsigned char * sa = (const unsigned char *) c.hsy;
+    const unsigned char * sb = (const unsigned char *) c.hsb2;
+    long sfirst = -1;
+    for (size_t i = 0; i < sbytes; ++i) {
+        if (sa[i] != sb[i]) {
+            ++nb;
+            if (sfirst < 0) sfirst = (long) (i / 4);
+        }
+    }
+    if (nb != 0) {
+        ++c.bad;
+        c.diff_bytes += nb;
+        if (c.bad <= 8) {
+            fprintf(stderr, "ling3 GATEUP_FUSE check call %ld: %ld differing bytes"
+                    " (hs first %ld base %a fused %a; shared first %ld base %a fused %a)\n",
+                    c.calls, nb, first,
+                    first >= 0 ? c.hhb[first] : 0.f, first >= 0 ? c.hhy[first] : 0.f,
+                    sfirst, sfirst >= 0 ? c.hsb2[sfirst] : 0.f,
+                    sfirst >= 0 ? c.hsy[sfirst] : 0.f);
+        }
+    }
+    if (c.calls % 64 == 0) {
+        fprintf(stderr, "ling3 GATEUP_FUSE check: %ld calls, %ld bad, %ld differing bytes\n",
+                c.calls, c.bad, c.diff_bytes);
+    }
+}
+
+void ls1_gateup_fuse_grow(GateupFuseCheck & c, size_t nn, int n_ffs) {
+    if ((int) nn > c.cap_nn || c.hsb == nullptr) {
+        float * nb = nullptr;
+        if (hipMalloc(&nb, nn * sizeof(float) + LING3_TAIL_PAD) != hipSuccess) return;
+        if (c.hsb != nullptr) hipFree(c.hsb);
+        c.hsb = nb;
+        float * nh = (float *) std::realloc(c.hhy, nn * sizeof(float) + LING3_TAIL_PAD);
+        float * nhb = (float *) std::realloc(c.hhb, nn * sizeof(float) + LING3_TAIL_PAD);
+        if (nh == nullptr || nhb == nullptr) return;
+        c.hhy = nh; c.hhb = nhb;
+        c.cap_nn = (int) nn;
+    }
+    if (n_ffs > c.cap_ns || c.shb == nullptr) {
+        float * nb = nullptr;
+        if (hipMalloc(&nb, (size_t) n_ffs * sizeof(float) + LING3_TAIL_PAD) != hipSuccess) return;
+        if (c.shb != nullptr) hipFree(c.shb);
+        c.shb = nb;
+        float * nh = (float *) std::realloc(c.hsy, (size_t) n_ffs * sizeof(float));
+        float * nhb = (float *) std::realloc(c.hsb2, (size_t) n_ffs * sizeof(float));
+        if (nh == nullptr || nhb == nullptr) return;
+        c.hsy = nh; c.hsb2 = nhb;
+        c.cap_ns = n_ffs;
+    }
+}
+
+}  // namespace
+
+// Routed gate/up/GLU and the shared expert's gate/up/GLU in one launch (see
+// k_moe_gate_up_swiglu_fused), then the routed down exactly as dev2_x runs
+// it. The shared tail is NOT run here: the caller runs
+// ling3_shared_fused_tail (then the add) after this returns. Returns LING3_ERR_ARG when the shapes do not
+// fit one grid (shared rows != routed rows, types outside the Q8_1 set, bad
+// sizes) so the caller falls back to today's two calls; any other error is
+// reported, never retried.
+extern "C" int ling3_expert_ffn_dev2_xf(
+        int qtype, int dqtype, const void * gate, const void * up, const void * down,
+        const float * x, const int * ids_d, const float * weights_d,
+        int n_used, int n_expert, int k, int n_ff, float limit, float * y,
+        int xq_ready, hipStream_t stream,
+        int sqtype, const void * sgate, const void * sup, int n_ffs, float slimit) {
+    const size_t rb_k = ling3_row_bytes(qtype, k);
+    const size_t rb_ff = ling3_row_bytes(dqtype, n_ff);
+    const size_t srb_k = ling3_row_bytes(sqtype, k);
+    if (!gate || !up || !down || !x || !ids_d || !weights_d || !y) return LING3_ERR_ARG;
+    if (!sgate || !sup) return LING3_ERR_ARG;
+    if (!ls1_q8act_type(qtype) || !ls1_q8act_type(dqtype)) return LING3_ERR_ARG;
+    if (!ls1_q8act_type(sqtype)) return LING3_ERR_ARG;
+    if (rb_k == 0 || rb_ff == 0 || srb_k == 0 || n_used <= 0 || n_expert <= 0 ||
+        k <= 0 || n_ff <= 0 || n_ffs <= 0) {
+        return LING3_ERR_ARG;
+    }
+    if ((k % 32) != 0 || (n_ff % 32) != 0 || (n_ffs % 32) != 0) return LING3_ERR_ARG;
+    if (n_ffs != n_ff) return LING3_ERR_ARG;   // one grid: shared rows fit it
+    if (xq_ready && (g_qs[LS1_SLOT_FFN_X] == nullptr || g_cap[LS1_SLOT_FFN_X] < k)) {
+        return LING3_ERR_ARG;
+    }
+
+    const size_t nn = (size_t) n_used * (size_t) n_ff;
+    if ((int) nn > ls1_moe_hs_cap || ls1_moe_hs == nullptr || ls1_moe_rc == nullptr) {
+        if (ls1_moe_hs) { hipFree(ls1_moe_hs); ls1_moe_hs = nullptr; }
+        if (ls1_moe_rc) { hipFree(ls1_moe_rc); ls1_moe_rc = nullptr; }
+        ls1_moe_hs_cap = 0;
+        if (hipMalloc(&ls1_moe_hs, nn * sizeof(float) + LING3_TAIL_PAD) != hipSuccess) {
+            return LING3_ERR_HIP;
+        }
+        if (hipMalloc(&ls1_moe_rc, sizeof(int)) != hipSuccess) {
+            hipFree(ls1_moe_hs); ls1_moe_hs = nullptr; return LING3_ERR_HIP;
+        }
+        ls1_moe_hs_cap = (int) nn;
+        hipMemset(ls1_moe_rc, 0, sizeof(int));
+    }
+    // ls1_shared_h holds the fused shared rows; it is (re)allocated here so
+    // the fused call never depends on the shared path having run first.
+    if (n_ffs > ls1_shared_cap || ls1_shared_h == nullptr) {
+        if (ls1_shared_h) { hipFree(ls1_shared_h); ls1_shared_h = nullptr; }
+        ls1_shared_cap = 0;
+        if (hipMalloc(&ls1_shared_h, (size_t) n_ffs * sizeof(float) + LING3_TAIL_PAD) != hipSuccess) {
+            return LING3_ERR_HIP;
+        }
+        ls1_shared_cap = n_ffs;
+    }
+
+    int rc = LING3_OK;
+    if (!xq_ready) {
+        rc = ling3_quant_q8(x, k, LS1_SLOT_FFN_X, stream);
+        if (rc != LING3_OK) return rc;
+    }
+    const int8_t * xq = g_qs[LS1_SLOT_FFN_X];
+    const float * xd = g_ds[LS1_SLOT_FFN_X];
+    const bool fp4 = ls1_is_fp4(qtype) != 0;
+    const bool fp4s = ls1_is_fp4(sqtype) != 0;
+    const unsigned grid = (unsigned) n_ff * (unsigned) n_used + (unsigned) n_ffs;
+
+    const int fuse = ls1_gateup_fuse();
+    if (fuse == 2) {
+        GateupFuseCheck & c = gateup_fuse_check();
+        ls1_gateup_fuse_grow(c, nn, n_ffs);
+        // Today's routed gate/up into scratch.
+        if (fp4) {
+            k_moe_gate_up_swiglu<true><<<(unsigned) n_ff * (unsigned) n_used, 64, 0, stream>>>(
+                qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
+                ids_d, xq, xd, c.hsb, limit, n_ff, n_expert, k, ls1_moe_rc);
+        } else {
+            k_moe_gate_up_swiglu<false><<<(unsigned) n_ff * (unsigned) n_used, 64, 0, stream>>>(
+                qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
+                ids_d, xq, xd, c.hsb, limit, n_ff, n_expert, k, ls1_moe_rc);
+        }
+        if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+        // Today's shared gate into scratch, then up+swiglu into scratch
+        // (row-exclusive, so the gate scratch doubles as the swiglu input).
+        rc = ls1_shared_gateup_into(sqtype, sgate, sup, srb_k, xq, xd,
+                                    c.shb, c.shb, k, n_ffs, slimit, stream);
+        if (rc != LING3_OK) return rc;
+        if ((rc = ls1_chk("gateup base")) != LING3_OK) return rc;
+    }
+    // The fused launch into the live buffers (the path mode 1 runs alone).
+    if (fp4) {
+        if (fp4s) {
+            k_moe_gate_up_swiglu_fused<true, true><<<grid, 64, 0, stream>>>(
+                qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
+                ids_d, xq, xd, ls1_moe_hs, limit, n_ff, n_expert, k, n_used, ls1_moe_rc,
+                sqtype, (const uint8_t *) sgate, (const uint8_t *) sup, srb_k,
+                ls1_shared_h, slimit, n_ffs);
+        } else {
+            k_moe_gate_up_swiglu_fused<true, false><<<grid, 64, 0, stream>>>(
+                qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
+                ids_d, xq, xd, ls1_moe_hs, limit, n_ff, n_expert, k, n_used, ls1_moe_rc,
+                sqtype, (const uint8_t *) sgate, (const uint8_t *) sup, srb_k,
+                ls1_shared_h, slimit, n_ffs);
+        }
+    } else {
+        if (fp4s) {
+            k_moe_gate_up_swiglu_fused<false, true><<<grid, 64, 0, stream>>>(
+                qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
+                ids_d, xq, xd, ls1_moe_hs, limit, n_ff, n_expert, k, n_used, ls1_moe_rc,
+                sqtype, (const uint8_t *) sgate, (const uint8_t *) sup, srb_k,
+                ls1_shared_h, slimit, n_ffs);
+        } else {
+            k_moe_gate_up_swiglu_fused<false, false><<<grid, 64, 0, stream>>>(
+                qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
+                ids_d, xq, xd, ls1_moe_hs, limit, n_ff, n_expert, k, n_used, ls1_moe_rc,
+                sqtype, (const uint8_t *) sgate, (const uint8_t *) sup, srb_k,
+                ls1_shared_h, slimit, n_ffs);
+        }
+    }
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    if ((rc = ls1_chk("moe gate/up fused")) != LING3_OK) return rc;
+
+    if (fuse == 2) {
+        GateupFuseCheck & c = gateup_fuse_check();
+        ls1_gateup_fuse_cmp(c, ls1_moe_hs, ls1_shared_h, nn, n_ffs);
+        if (!c.dumped && getenv("SUPERROC_LING3_BW_DUMP") != nullptr) {
+            static void * hxq = nullptr, * hxd = nullptr;
+            ls1_bw_dump("gateup-xq", xq, (size_t) k, &hxq);
+            ls1_bw_dump("gateup-xd", xd, (size_t) (k / 32) * sizeof(float), &hxd);
+            ls1_bw_write("gateup-hs-base", c.hhb, nn * sizeof(float));
+            ls1_bw_write("gateup-hs-fused", c.hhy, nn * sizeof(float));
+            ls1_bw_write("gateup-shared-base", c.hsb2, (size_t) n_ffs * sizeof(float));
+            ls1_bw_write("gateup-shared-fused", c.hsy, (size_t) n_ffs * sizeof(float));
+            c.dumped = true;
+        }
+    }
+
+    rc = ling3_quant_q8(ls1_moe_hs, (int) nn, LS1_SLOT_MOE_H, stream);
+    if (rc != LING3_OK) return rc;
+
+    // The routed down exactly as dev2_x runs it.
+    if (ls1_variant_down()) {
+        // SUPERROC_LING3_DOWN_BW selects the base rows kernel or its bw form here.
+        const int drc = ls1_down_launch(dqtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
+                                        g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H], y, n_used,
+                                        n_expert, k, n_ff, 1 << 20, ls1_moe_rc, stream);
+        if (drc != LING3_OK) return drc;
+        return ls1_chk("moe down rows");
+    }
+    if (ls1_is_fp4(dqtype)) {
+        k_moe_down_weighted<true><<<(unsigned) k, 64, 0, stream>>>(dqtype, (const uint8_t *) down, rb_ff,
+                                              ids_d, weights_d,
+                                              g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H],
+                                              y, n_used, n_expert, k, n_ff, ls1_moe_rc);
+    } else {
+        k_moe_down_weighted<false><<<(unsigned) k, 64, 0, stream>>>(dqtype, (const uint8_t *) down, rb_ff,
+                                              ids_d, weights_d,
+                                              g_qs[LS1_SLOT_MOE_H], g_ds[LS1_SLOT_MOE_H],
+                                              y, n_used, n_expert, k, n_ff, ls1_moe_rc);
+    }
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    return ls1_chk("moe down");
 }
 
 // ---------------------------------------------------------------------------
@@ -1518,6 +2858,34 @@ __global__ void k_gemv_wide_q8_cta64_sw(int qtype, const uint8_t * W, size_t row
         volatile float vh = ling3_swiglu_elem(vg, vu, limit);
         h[row] = vh;
     }
+}
+
+// Today's shared gate/up pair into caller buffers (the fused entry's mode-2
+// check runs this): gate rows through k_gemv_wide_q8_cta64, then up +
+// swiglu through k_gemv_wide_q8_cta64_sw. sh_g may alias sh_h (access is
+// row-exclusive: each CTA reads its gate row before writing its output row).
+static int ls1_shared_gateup_into(int sqtype, const void * sgate, const void * sup,
+                                  size_t srb_k, const int8_t * xq, const float * xd,
+                                  float * sh_g, float * sh_h, int k, int n_ffs,
+                                  float slimit, hipStream_t stream) {
+    const bool fp4s = ls1_is_fp4(sqtype) != 0;
+    if (fp4s) {
+        k_gemv_wide_q8_cta64<true><<<n_ffs, 64, 0, stream>>>(
+            sqtype, (const uint8_t *) sgate, srb_k, xq, xd, sh_g, k, n_ffs);
+    } else {
+        k_gemv_wide_q8_cta64<false><<<n_ffs, 64, 0, stream>>>(
+            sqtype, (const uint8_t *) sgate, srb_k, xq, xd, sh_g, k, n_ffs);
+    }
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    if (fp4s) {
+        k_gemv_wide_q8_cta64_sw<true><<<n_ffs, 64, 0, stream>>>(
+            sqtype, (const uint8_t *) sup, srb_k, xq, xd, sh_g, sh_h, k, n_ffs, slimit);
+    } else {
+        k_gemv_wide_q8_cta64_sw<false><<<n_ffs, 64, 0, stream>>>(
+            sqtype, (const uint8_t *) sup, srb_k, xq, xd, sh_g, sh_h, k, n_ffs, slimit);
+    }
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    return LING3_OK;
 }
 
 template <bool kFp4Pair>
@@ -1585,10 +2953,9 @@ __global__ void k_gemv_wide_q8_cta64_pq_ad(int qtype, const uint8_t * W, size_t 
     }
 }
 
-static float * ls1_shared_g = nullptr;
-static float * ls1_shared_h = nullptr;
-static int ls1_shared_cap = 0;
-
+// ls1_shared_g / ls1_shared_h / ls1_shared_cap are declared near the fused
+// gate/up mode getter above (single definition); the halves below read the
+// scratch, whichever entry filled it.
 extern "C" int ling3_shared_ffn_d2(int qtype, int dqtype, const void * gate,
                                    const void * up, const void * down, int k, int n_ff,
                                    float limit, const float * add, float * y,
@@ -1650,6 +3017,28 @@ extern "C" int ling3_shared_ffn_d2(int qtype, int dqtype, const void * gate,
     }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     return ls1_chk("shared down");
+}
+
+// The ffn_w1 tail for a fused shared SwiGLU row (SUPERROC_LING3_GATEUP_FUSE):
+// the row is already in ls1_shared_h (the fused gate/up launch wrote it, in
+// place of the gate + up + swiglu launches), so only the quantise and the
+// zp down run -- the same two entries ffn_w1's tail calls on the same
+// values, writing the same bytes. The caller adds the result into the routed
+// sum itself (k_add below stays untouched). Returns LING3_ERR_ARG before
+// launching anything when it does not apply.
+extern "C" int ling3_shared_fused_tail(int dqtype, const void * down, int k, int n_ffs,
+                                       float * f, hipStream_t stream) {
+    const size_t rb_ff = ling3_row_bytes(dqtype, n_ffs);
+    if (!down || !f) return LING3_ERR_ARG;
+    if (!ls1_q8act_type(dqtype)) return LING3_ERR_ARG;
+    if (rb_ff == 0 || k <= 0 || n_ffs <= 0) return LING3_ERR_ARG;
+    if ((k % 32) != 0 || (n_ffs % 32) != 0) return LING3_ERR_ARG;
+    if (ls1_shared_h == nullptr || n_ffs > ls1_shared_cap) return LING3_ERR_ARG;
+    int rc = ling3_quant_q8(ls1_shared_h, n_ffs, LS1_SLOT_FFN_H, stream);
+    if (rc != LING3_OK) return rc;
+    rc = ling3_gemv_fp4_q8_zp(dqtype, down, LS1_SLOT_FFN_H, f, n_ffs, k, stream);
+    if (rc != LING3_OK) return rc;
+    return ls1_chk("shared fused tail");
 }
 
 // Called by ling3_route once, when it allocates its status word, so that the per-token

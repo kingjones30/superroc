@@ -2,9 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <string_view>
 #include <utility>
 
@@ -251,6 +258,118 @@ std::string ToolMessageHeader(const ChatMessage& message,
   return header;
 }
 
+// Incremental admission, the Qwen path's method (qwen/vision/prompt.cpp):
+// the last four text-only renders keep their bytes, token ids and content
+// spans; a render whose bytes extend a kept one reuses the kept ids and
+// encodes only the bytes after the cut. Inkling's template opens no
+// assistant turn itself (no generation header), so the cut is the kept
+// render's end and the new bytes must open the next turn with a role token:
+// the tokenizer splits a special token off before anything else, so the ids
+// before the cut do not depend on the bytes after it. Content is encoded
+// through the same EncodeRendered as the Qwen path (a span overlapping a
+// marker spelling is plain text), so the prefix spans must match too. Any
+// check failing takes the full path.
+struct InkIncAdmitEntry {
+  std::string rendered;
+  std::vector<TokenId> tokens;
+  std::string options_sig;
+  std::vector<ContentSpan> spans;
+  const QwenTokenizer* tokenizer = nullptr;
+};
+
+enum class IncAdmitMode : std::uint8_t { Off, Fast, Verify };
+
+IncAdmitMode IncAdmitModeNow() {
+  static const IncAdmitMode mode = [] {
+    const char* e = std::getenv("SUPERROC_SERVE_INCREMENTAL_ADMIT");
+    if (e == nullptr || e[0] == '\0' || e[0] == '0')
+      return IncAdmitMode::Off;
+    if (std::string_view(e) == "verify")
+      return IncAdmitMode::Verify;
+    return IncAdmitMode::Fast;
+  }();
+  return mode;
+}
+
+std::mutex& IncAdmitMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+std::deque<std::shared_ptr<const InkIncAdmitEntry>>& IncAdmitLru() {
+  static std::deque<std::shared_ptr<const InkIncAdmitEntry>> lru;
+  return lru;
+}
+
+std::atomic<std::uint64_t>& IncAdmitMismatchAtomic() {
+  static std::atomic<std::uint64_t> count{0};
+  return count;
+}
+
+std::atomic<std::uint64_t>& IncAdmitHitAtomic() {
+  static std::atomic<std::uint64_t> count{0};
+  return count;
+}
+
+// The render reads reasoning_strength only; the other options are in the
+// signature so a change in any of them still takes the full path.
+std::string IncAdmitOptionsSig(const ChatTemplateOptions& options) {
+  std::string sig;
+  sig.push_back(options.add_generation_prompt ? '1' : '0');
+  sig.push_back(options.enable_thinking ? '1' : '0');
+  sig += std::to_string(static_cast<int>(options.reasoning_effort));
+  sig.push_back('|');
+  sig += options.reasoning_strength;
+  sig.push_back('|');
+  sig.push_back(options.preserve_thinking ? '1' : '0');
+  sig.push_back(options.add_vision_id ? '1' : '0');
+  sig.push_back(options.require_tool_call ? '1' : '0');
+  sig.push_back('|');
+  sig += std::to_string(options.max_output_bytes);
+  return sig;
+}
+
+bool IncAdmitPrefixSpansEqual(const std::vector<ContentSpan>& fresh,
+                              const std::vector<ContentSpan>& cached,
+                              std::size_t cut) {
+  std::size_t fresh_count = 0;
+  while (fresh_count < fresh.size() && fresh[fresh_count].offset < cut)
+    ++fresh_count;
+  std::size_t cached_count = 0;
+  while (cached_count < cached.size() && cached[cached_count].offset < cut)
+    ++cached_count;
+  if (fresh_count != cached_count)
+    return false;
+  for (std::size_t i = 0; i < fresh_count; ++i) {
+    if (fresh[i].offset != cached[i].offset || fresh[i].size != cached[i].size)
+      return false;
+  }
+  return true;
+}
+
+// The bytes after the cut open a turn: a role token, which ToolMessageHeader
+// and AppendToolCall spell themselves. Every message's bytes start with one.
+// The token must be one this tokenizer splits off (a special token), else the
+// text before it would be merged with the bytes after the cut.
+bool IncAdmitOpensTurn(const QwenTokenizer& tokenizer, std::string_view bytes) {
+  for (const std::string_view marker :
+       {kSystemToken, kUserToken, kModelToken, kToolToken}) {
+    if (bytes.size() < marker.size() ||
+        std::memcmp(bytes.data(), marker.data(), marker.size()) != 0)
+      continue;
+    return tokenizer.FindSpecialToken(marker).has_value();
+  }
+  return false;
+}
+
+bool AdmitTrace() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_SERVE_ADMIT_TRACE");
+    return e != nullptr && e[0] == '1';
+  }();
+  return on;
+}
+
 }  // namespace
 
 void Inkling2ApplyReasoning(const ReasoningOptions& reasoning,
@@ -427,17 +546,155 @@ std::optional<std::vector<TokenId>> Inkling2RenderAndTokenize(
     return placed->tokens;
   }
   std::vector<ContentSpan> spans;
+  const bool trace = AdmitTrace();
+  const auto render_start = trace ? std::chrono::steady_clock::now()
+                                  : std::chrono::steady_clock::time_point{};
   const auto rendered =
       Inkling2Render(messages, tools, options, error_msg, &spans);
   if (!rendered.has_value()) {
     return std::nullopt;
   }
+  const auto encode_start = trace ? std::chrono::steady_clock::now()
+                                  : std::chrono::steady_clock::time_point{};
   TokenizerOptions encode;
   encode.add_bos = false;
   encode.add_eos = false;
   encode.parse_special_tokens = true;
-  return QwenChatTemplate::EncodeRendered(tokenizer, *rendered, 0,
-                                          rendered->size(), spans, encode);
+  const IncAdmitMode inc_mode = IncAdmitModeNow();
+  std::string inc_sig;
+  if (inc_mode != IncAdmitMode::Off) {
+    inc_sig = IncAdmitOptionsSig(options);
+  }
+  std::optional<std::vector<TokenId>> inc_tokens;
+  std::size_t inc_cut = 0;
+  if (inc_mode != IncAdmitMode::Off) {
+    std::shared_ptr<const InkIncAdmitEntry> hit;
+    {
+      const std::lock_guard lock(IncAdmitMutex());
+      for (const auto& e : IncAdmitLru()) {
+        if (e->tokenizer != &tokenizer || e->options_sig != inc_sig)
+          continue;
+        const std::size_t cut = e->rendered.size();
+        if (rendered->size() < cut)
+          continue;
+        if (std::memcmp(rendered->data(), e->rendered.data(), cut) != 0)
+          continue;
+        hit = e;
+        break;
+      }
+    }
+    if (hit) {
+      const std::size_t cut = hit->rendered.size();
+      do {
+        // New bytes must open a turn; an exact repeat has none, and its
+        // tail is empty: the kept ids are the whole prompt.
+        if (rendered->size() > cut &&
+            !IncAdmitOpensTurn(tokenizer,
+                               std::string_view(*rendered).substr(cut)))
+          break;
+        if (!IncAdmitPrefixSpansEqual(spans, hit->spans, cut))
+          break;
+        bool straddle = false;
+        for (const auto& span : spans) {
+          if (span.offset < cut && span.offset + span.size > cut) {
+            straddle = true;
+            break;
+          }
+        }
+        if (straddle)
+          break;
+        auto tail = QwenChatTemplate::EncodeRendered(
+            tokenizer, *rendered, cut, rendered->size(), spans, encode);
+        std::vector<TokenId> combined;
+        combined.reserve(hit->tokens.size() + tail.size());
+        combined.insert(combined.end(), hit->tokens.begin(), hit->tokens.end());
+        combined.insert(combined.end(), tail.begin(), tail.end());
+        inc_tokens = std::move(combined);
+        inc_cut = cut;
+      } while (false);
+    }
+  }
+  bool inc_fast_used = false;
+  if (inc_mode == IncAdmitMode::Fast && inc_tokens.has_value()) {
+    IncAdmitHitAtomic().fetch_add(1, std::memory_order_relaxed);
+    inc_fast_used = true;
+  }
+  std::vector<TokenId> ids;
+  if (inc_fast_used) {
+    ids = std::move(*inc_tokens);
+  } else {
+    ids = QwenChatTemplate::EncodeRendered(tokenizer, *rendered, 0,
+                                           rendered->size(), spans, encode);
+    if (inc_mode == IncAdmitMode::Verify && inc_tokens.has_value()) {
+      IncAdmitHitAtomic().fetch_add(1, std::memory_order_relaxed);
+      const auto& fast = *inc_tokens;
+      if (fast != ids) {
+        std::size_t first_diff = 0;
+        const std::size_t common = std::min(fast.size(), ids.size());
+        while (first_diff < common && fast[first_diff] == ids[first_diff])
+          ++first_diff;
+        if (fast.size() != ids.size() && first_diff == common)
+          first_diff = common;
+        IncAdmitMismatchAtomic().fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr, "inc_admit MISMATCH tokens=%zu first_diff=%zu\n",
+                     ids.size(), first_diff);
+        std::fflush(stderr);
+      }
+    }
+  }
+  if (trace) {
+    const auto encode_end = std::chrono::steady_clock::now();
+    std::fprintf(
+        stderr,
+        "admit_trace render_ms=%.3f tokenize_ms=%.3f chars=%zu ids=%zu "
+        "mode=%d reuse=%d cut=%zu\n",
+        std::chrono::duration<double, std::milli>(encode_start - render_start)
+            .count(),
+        std::chrono::duration<double, std::milli>(encode_end - encode_start)
+            .count(),
+        rendered->size(), ids.size(), static_cast<int>(inc_mode),
+        inc_tokens.has_value() ? 1 : 0, inc_cut);
+    std::fflush(stderr);
+  }
+  if (inc_mode != IncAdmitMode::Off) {
+    auto entry = std::make_shared<InkIncAdmitEntry>();
+    entry->rendered = *rendered;
+    entry->tokens = ids;
+    entry->options_sig = inc_sig;
+    entry->spans = spans;
+    entry->tokenizer = &tokenizer;
+    const std::lock_guard lock(IncAdmitMutex());
+    auto& lru = IncAdmitLru();
+    lru.push_front(std::move(entry));
+    while (lru.size() > 4)
+      lru.pop_back();
+  }
+  return ids;
+}
+
+std::optional<std::size_t> Inkling2StableFrontier(
+    const QwenTokenizer& tokenizer, std::size_t token_count) {
+  // The empty user turn that opens `<|message_user|>`: Encode splits that
+  // token off first, so the ids before it are the ids of the shorter render.
+  if (!tokenizer.FindSpecialToken(kUserToken).has_value()) {
+    return std::nullopt;
+  }
+  return token_count;
+}
+
+std::uint64_t Inkling2IncAdmitHitCount() {
+  return IncAdmitHitAtomic().load(std::memory_order_relaxed);
+}
+
+std::uint64_t Inkling2IncAdmitMismatchCount() {
+  return IncAdmitMismatchAtomic().load(std::memory_order_relaxed);
+}
+
+void Inkling2IncAdmitResetForTest() {
+  IncAdmitHitAtomic().store(0, std::memory_order_relaxed);
+  IncAdmitMismatchAtomic().store(0, std::memory_order_relaxed);
+  const std::lock_guard lock(IncAdmitMutex());
+  IncAdmitLru().clear();
 }
 
 }  // namespace superroc::tokenization

@@ -11,7 +11,10 @@
 #include <stdexcept>
 #include <vector>
 
+#include "src/core/rocm_fp4/fp4_f16_prefill.hpp"  // LFM2 (F16 dense prompt projections)
 #include "src/models/glimmer/hip/glimmer_decode.hpp"  // LFM2 (fp32 KV + attention)
+#include "src/models/lfm2/hip/lfm2_attention.hpp"  // LFM2 (short-split decode attention)
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"  // LFM2 (NarrowActivations)
 #include "src/models/lfm2/hip/lfm2_kernels.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
@@ -69,6 +72,54 @@ bool Lfm2UseW8A8ForChunk(std::size_t batch) {
   return Lfm2UseW8A8() && batch <= Lfm2W8A8MaxBatch();
 }
 
+// LFM2: WMMA prefill attention opt-in. SUPERROC_LFM2_PF_WMMA=1 (read once)
+// runs the 4-wave WMMA kernel for the 1.2B shape (32 heads, 8 KV heads,
+// head_dim 64) over the fp16 token-major planes. Unset (or anything else)
+// keeps today's scalar tiled kernel byte for byte.
+bool Lfm2PfWmmaEnabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_LFM2_PF_WMMA");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
+// LFM2: F16 dense prompt projections opt-in. SUPERROC_LFM2_PF_F16DENSE=1 (read
+// once) routes every dense, attention and short-conv projection of the prompt
+// pass through the F16 dense kernels (bench: 1.3-1.6x, closer to float64)
+// instead of the dequant-to-BF16 plus hipBLAS path: the FP4 file bytes decode
+// to F16 inside the kernel, so no F16 weight copy is kept (zero extra weight
+// bytes), and the F16 activation rows reuse the bf16 staging buffer. Unset
+// (or anything else) keeps the BF16 path byte for byte. Chunks of at most 2048
+// tokens take the W8A8 path in both cases, so this only acts on longer ones.
+bool Lfm2PfF16DenseEnabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_LFM2_PF_F16DENSE");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
+// LFM2: short-chunk split attention opt-in. SUPERROC_LFM2_SHORT_SPLIT=N (read
+// once): chunks of at most N rows (N up to 64) at a start position of at least
+// 1024 take the decode-style split form (partials per key tile, then one
+// combine per row). Unset (or 0/invalid) keeps today's tiled prefill kernel.
+std::uint32_t Lfm2ShortSplitMaxRows() {
+  static const std::uint32_t n = [] {
+    const char* e = std::getenv("SUPERROC_LFM2_SHORT_SPLIT");
+    if (e == nullptr || e[0] == '\0') {
+      return 0U;
+    }
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (end == e || *end != '\0' || v <= 0) {
+      return 0U;
+    }
+    return static_cast<std::uint32_t>(v > 64 ? 64 : v);
+  }();
+  return n;
+}
+
 // LFM2 (Super Roc): W8A8 needs every projection the w8 branches touch to be
 // a native WMMA quant. Layer 0 is short-conv (no attn_q), so look at all.
 bool Lfm2AllProjectionsNative(const models::QwenModelWeights& weights) {
@@ -109,13 +160,49 @@ void Lfm2Require(const GlimmerLaunchStatus& status) {
   }
 }
 
+// LFM2: one dense projection through the F16 kernels (tile 0 <256,128,2,8,1>
+// on every site but the down projection: the bench's best on gate, attention
+// and short-conv shapes; tile 1 <256,128,1,4,2> on the down projection: the
+// bench's best there). True when the F16 path ran; false keeps today's BF16
+// path (switch off, non-FP4 weights, declined shape).
+bool Lfm2ProjectF16(QwenGpuArena& arena, const models::QwenTensorRef& weight,
+                    const float* fp32, float* y, std::size_t batch,
+                    std::size_t m, std::size_t k, bool down_tile) {
+  if (!Lfm2PfF16DenseEnabled()) {
+    return false;
+  }
+  if (weight.type != core::GgmlType::kQ4_0_ROCMFP4 &&
+      weight.type != core::GgmlType::kQ4_0_ROCMFP4_FAST) {
+    return false;
+  }
+  if (m == 0 || k == 0 || batch == 0 || k % 32 != 0) {
+    return false;
+  }
+  __half* staging = static_cast<__half*>(arena.d_scratch_bf16);
+  if (staging == nullptr) {
+    return false;
+  }
+  namespace fn_rocm = superroc::models::qwen38_flash_next::rocm;
+  fn_rocm::NarrowActivations(fp32, staging, false, batch * k, arena.stream);
+  const bool fast = weight.type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+  if (!fn_rocm::Fp4DenseF16GemmTile(down_tile ? 1 : 0, weight.data, staging, y,
+                                    batch, m, k, fast, arena.stream)) {
+    return false;
+  }
+  Lfm2CheckGpu("lfm2moe prefill f16dense gemm failed");
+  return true;
+}
+
 // LFM2: Glimmer's Project renamed (BF16 dequant + hipBLAS, batch 1 via GEMV).
 void Lfm2Project(QwenGpuArena& arena, const models::QwenTensorRef& weight,
                  const float* fp32, const void* bf16, float* y,
                  std::size_t batch, std::size_t m, std::size_t k,
-                 std::size_t weight_elems) {
+                 std::size_t weight_elems, bool down_tile = false) {
   if (m == 0 || k == 0 || batch == 0) {
     throw std::runtime_error("lfm2moe prefill projection is empty");
+  }
+  if (Lfm2ProjectF16(arena, weight, fp32, y, batch, m, k, down_tile)) {
+    return;
   }
   if (batch == 1) {
     LaunchGEMV(weight.data, weight.type, fp32, y, m, k, arena.stream);
@@ -270,6 +357,17 @@ tokenization::TokenId QwenGpuExecutor::ForwardLfm2PromptBatch(
     }
   }
 
+  // A prompt checkpoint inside this chunk: the recurrence leaves its state at
+  // that row, and the head below reads that row's logits.
+  const std::uint32_t checkpoint_rows =
+      prompt_checkpoint_position_ > start_pos &&
+              prompt_checkpoint_position_ < start_pos + batch
+          ? prompt_checkpoint_position_ - start_pos
+          : 0U;
+  if (checkpoint_rows != 0 && d_prompt_checkpoint_conv_.get() == nullptr) {
+    throw std::logic_error("lfm2moe prompt checkpoint was never armed");
+  }
+
   // LFM2: copy tokens to arena_.d_prompt_tokens.
   std::vector<std::uint32_t> host_tokens(prompt_tokens.begin(),
                                          prompt_tokens.end());
@@ -295,6 +393,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardLfm2PromptBatch(
                             batch * target_layer_count * H);
   }
 
+  bool took_short_split = false;
   for (std::uint32_t l = 0; l < config.num_layers; ++l) {
     PrefillLayerCheckpoint(l);
     const auto& layer = weights_.layers[l];
@@ -317,6 +416,20 @@ tokenization::TokenId QwenGpuExecutor::ForwardLfm2PromptBatch(
       } else {
         Lfm2Project(arena_, layer.shortconv_in_proj, arena_.d_normed, bf16,
                     arena_.d_ffn_gate, batch, 3 * H, H, weight_elems);
+      }
+      if (checkpoint_rows != 0) {
+        // In-pass prompt checkpoint: this layer's state as of the boundary
+        // row, from the incoming state and this chunk's rows, before the
+        // prefill launch below (and its state kernel) moves the live slot on.
+        const std::size_t ckpt_floats = config.Lfm2ConvStateFloats();
+        Lfm2Require(LaunchLfm2ShortConvCheckpoint(
+            arena_.d_ffn_gate,
+            arena_.d_ssm_conv_state +
+                config.Lfm2KindIndex(l) * ckpt_floats,
+            static_cast<float*>(d_prompt_checkpoint_conv_.get()) +
+                config.Lfm2KindIndex(l) * ckpt_floats,
+            static_cast<std::uint32_t>(H), l_cache, checkpoint_rows,
+            arena_.stream));
       }
       Lfm2Require(LaunchLfm2ShortConvPrefill(
           arena_.d_ffn_gate,
@@ -370,21 +483,103 @@ tokenization::TokenId QwenGpuExecutor::ForwardLfm2PromptBatch(
                         head_dim, head_dim, start_pos, rope_theta,
                         arena_.stream, nullptr);  // LFM2 (NEOX, positions start_pos..)
       Lfm2CheckGpu("lfm2moe prefill rope failed");
-      if (kv_f16) {  // LFM2
+      // LFM2: short-chunk split attention (SUPERROC_LFM2_SHORT_SPLIT=N, read
+      // once). Chunks of at most N rows (N up to 64) at start_pos >= 1024 run
+      // the decode split per row: split grid (kv_heads, 32) of 128-thread
+      // blocks writes partials per key tile, combine grid (heads) of 64-thread
+      // blocks merges them. Unset (or batch over the limit, start below 1024,
+      // checkpoint chunk, or shape outside head_dim 64 / group 4) keeps
+      // today's tiled prefill kernel.
+      const std::uint32_t short_max = Lfm2ShortSplitMaxRows();
+      // No checkpoint_rows exclusion: the prompt checkpoint holds the conv
+      // state plus the positional KV prefix, both bit-exact under either
+      // attention path; only the boundary row's logits change at rounding
+      // level. (A chunk carrying a checkpoint still takes the split form
+      // when its rows and start qualify: short chunks routinely do.)
+      const bool short_split =
+          short_max != 0 && batch <= short_max &&
+          batch <= 64U && start_pos >= 1024U && head_dim == 64U &&
+          kv_heads != 0 && (heads % kv_heads) == 0 &&
+          heads / kv_heads == 4U && arena_.d_lfm2_attn_partial != nullptr;
+      if (short_split) {
+        took_short_split = true;
+        if (kv_f16) {  // LFM2 (token-major fp16 plane)
+          Lfm2Require(LaunchLfm2BatchedWriteKvF16(
+              arena_.d_k, arena_.d_v, k_f16, v_f16, config.Lfm2KindIndex(l),
+              start_pos, static_cast<std::uint32_t>(batch), max_ctx,
+              static_cast<std::uint32_t>(kv), arena_.stream));
+        } else {  // LFM2 (fp32 reference cache)
+          Lfm2Require(LaunchGlimmerBatchedWriteKv(
+              arena_.d_k, arena_.d_v, arena_.d_kv_cache, v_cache,
+              config.Lfm2KindIndex(l), start_pos,
+              static_cast<std::uint32_t>(batch), max_ctx, kv_heads, head_dim,
+              batch * kv, plane, arena_.stream));
+        }
+        // LFM2: reuse the token staging as the per-row device positions (the
+        // embedding launch above already queued its read on this stream, and
+        // batched_decode reuses the same buffer the same way).
+        std::vector<std::uint32_t> host_pos(batch);
+        for (std::size_t r = 0; r < batch; ++r) {
+          host_pos[r] = start_pos + static_cast<std::uint32_t>(r);
+        }
+        if (hipMemcpyAsync(arena_.d_prompt_tokens, host_pos.data(),
+                           batch * sizeof(std::uint32_t), hipMemcpyHostToDevice,
+                           arena_.stream) != hipSuccess) {
+          throw std::runtime_error("lfm2moe short-split position copy failed");
+        }
+        constexpr std::uint32_t kShortSplits = 32U;
+        for (std::size_t r = 0; r < batch; ++r) {
+          const float* q_row =
+              arena_.d_q + r * static_cast<std::size_t>(attn);
+          float* out_row =
+              arena_.d_ssm_out + r * static_cast<std::size_t>(attn);
+          const std::uint32_t* row_pos = arena_.d_prompt_tokens + r;
+          if (kv_f16) {
+            Lfm2Require(LaunchLfm2DecodeAttentionF16(
+                q_row, k_f16, v_f16, out_row, config.Lfm2KindIndex(l), row_pos,
+                max_ctx, heads, kv_heads, head_dim, kShortSplits,
+                arena_.d_lfm2_attn_partial, arena_.stream));
+          } else {
+            Lfm2Require(LaunchLfm2DecodeAttention(
+                q_row, arena_.d_kv_cache, v_cache, out_row,
+                config.Lfm2KindIndex(l), row_pos, max_ctx, heads, kv_heads,
+                head_dim, kShortSplits, arena_.d_lfm2_attn_partial,
+                arena_.stream));
+          }
+        }
+      } else if (kv_f16) {  // LFM2
         Lfm2Require(LaunchLfm2BatchedWriteKvF16(
             arena_.d_k, arena_.d_v, k_f16, v_f16, config.Lfm2KindIndex(l),
             start_pos, static_cast<std::uint32_t>(batch), max_ctx,
             static_cast<std::uint32_t>(kv), arena_.stream));
-        Lfm2Require(
-            head_dim == 64U
-                ? LaunchLfm2PrefillAttentionF16(
-                      arena_.d_q, k_f16, v_f16, arena_.d_ssm_out,
-                      config.Lfm2KindIndex(l), start_pos,
-                      static_cast<std::uint32_t>(batch), max_ctx, heads,
-                      kv_heads, arena_.stream)
-                : Lfm2LaunchStatus{
-                      false,
-                      "lfm2 fp16 KV needs head_dim 64 (SUPERROC_LFM2_KV=fp32)"});
+        Lfm2LaunchStatus attn_st{false, "lfm2 attention not run"};
+        if (Lfm2PfWmmaEnabled() && heads == 32U && kv_heads == 8U &&
+            head_dim == 64U) {
+          attn_st = LaunchLfm2WmmaAttention64(
+              arena_.d_q, k_f16, v_f16, arena_.d_ssm_out,
+              config.Lfm2KindIndex(l), start_pos,
+              static_cast<std::uint32_t>(batch), max_ctx, arena_.stream);
+          if (!attn_st.ok) {
+            static bool wmma_logged = false;
+            if (!wmma_logged) {
+              wmma_logged = true;
+              std::fprintf(stderr, "lfm2 wmma attention declined (%s)\n",
+                           attn_st.error != nullptr ? attn_st.error : "?");
+            }
+          }
+        }
+        if (!attn_st.ok) {
+          Lfm2Require(
+              head_dim == 64U
+                  ? LaunchLfm2PrefillAttentionF16(
+                        arena_.d_q, k_f16, v_f16, arena_.d_ssm_out,
+                        config.Lfm2KindIndex(l), start_pos,
+                        static_cast<std::uint32_t>(batch), max_ctx, heads,
+                        kv_heads, arena_.stream)
+                  : Lfm2LaunchStatus{
+                        false,
+                        "lfm2 fp16 KV needs head_dim 64 (SUPERROC_LFM2_KV=fp32)"});
+        }
       } else {  // LFM2 (fp32 reference cache)
       Lfm2Require(LaunchGlimmerBatchedWriteKv(
           arena_.d_k, arena_.d_v, arena_.d_kv_cache, v_cache,
@@ -475,7 +670,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardLfm2PromptBatch(
             batch * I, arena_.stream);
         Lfm2CheckGpu("lfm2moe prefill swiglu failed");
         Lfm2Project(arena_, layer.ffn_down, arena_.d_ffn_act, bf16,
-                    arena_.d_ffn_out, batch, H, I, weight_elems);
+                    arena_.d_ffn_out, batch, H, I, weight_elems,
+                    true);  // LFM2 (down projection takes tile 1)
       }
     } else {  // LFM2 MoE layer
       Lfm2Require(LaunchLfm2MoeRouteBatch(
@@ -485,7 +681,33 @@ tokenization::TokenId QwenGpuExecutor::ForwardLfm2PromptBatch(
           static_cast<std::uint32_t>(H), n_expert,
           static_cast<std::uint32_t>(batch), n_used, arena_.d_moe_logits,
           arena_.d_moe_ids, arena_.d_moe_weights, arena_.stream));
-      if (LaunchKatMoeRoutedGrouped(
+      // LFM2: F16 routed experts behind SUPERROC_LFM2_PF_F16DENSE=1 (the same
+      // kernel Flint wires for its LFM2 layers): taken only when all three
+      // expert tensors share one type and the kernel takes the shape, and
+      // only on chunks of at least 1024 tokens (on shorter ones the grouped
+      // path has the better perplexity).
+      // 0 skips the grouped call, 1 falls through to it, any other value is
+      // an error.
+      bool expert_y_written = false;
+      if (Lfm2PfF16DenseEnabled() && batch >= 1024 &&
+          layer.ffn_gate_exps.type == layer.ffn_up_exps.type &&
+          layer.ffn_gate_exps.type == layer.ffn_down_exps.type) {
+        const int f16_rc = LaunchQwenMoeRoutedF16(
+            static_cast<int>(layer.ffn_gate_exps.type),
+            layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+            layer.ffn_down_exps.data, arena_.d_normed, arena_.d_moe_ids,
+            arena_.d_moe_weights, static_cast<int>(batch),
+            static_cast<int>(n_used), static_cast<int>(n_expert),
+            static_cast<int>(H), static_cast<int>(expert_ff),
+            arena_.d_ffn_out, arena_.stream);
+        if (f16_rc == 0) {
+          expert_y_written = true;
+        } else if (f16_rc != 1) {
+          throw std::runtime_error("lfm2moe F16 routed experts failed");
+        }
+      }
+      if (!expert_y_written &&
+          LaunchKatMoeRoutedGrouped(
               static_cast<int>(layer.ffn_gate_exps.type),
               layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
               layer.ffn_down_exps.data, arena_.d_normed, arena_.d_moe_ids,
@@ -512,6 +734,42 @@ tokenization::TokenId QwenGpuExecutor::ForwardLfm2PromptBatch(
         }
       }
     }
+  }
+  if (took_short_split) {
+    ++lfm2_short_split_passes_;
+  }
+
+  if (checkpoint_rows != 0) {
+    // Runs ahead of the final token's head, whose logits stay readable
+    // below: the boundary row's logits and its argmax, the way the Qwen
+    // pass keeps them.
+    const float* ckpt_hidden = arena_.d_hidden + (checkpoint_rows - 1) * H;
+    LaunchRMSNorm(ckpt_hidden,
+                  static_cast<const float*>(weights_.output_norm.data),
+                  arena_.d_normed, H, eps, arena_.stream);
+    LaunchGEMV(weights_.output.data, weights_.output.type, arena_.d_normed,
+               arena_.d_logits, config.vocab_size, H, arena_.stream);
+    // LFM2: NO scale/softcap call.
+    LaunchBatchedGPUArgmax(
+        arena_.d_logits, reinterpret_cast<std::uint32_t*>(arena_.d_alpha_buf),
+        1, config.vocab_size,
+        std::span<float>(arena_.d_ffn_out, arena_.GetMaxBatch() * H),
+        arena_.stream);
+    h_prompt_checkpoint_logits_.resize(config.vocab_size);
+    std::uint32_t checkpoint_token = 0;
+    if (hipMemcpyAsync(h_prompt_checkpoint_logits_.data(), arena_.d_logits,
+                       config.vocab_size * sizeof(float),
+                       hipMemcpyDeviceToHost, arena_.stream) != hipSuccess ||
+        hipMemcpyAsync(&checkpoint_token, arena_.d_alpha_buf,
+                       sizeof(std::uint32_t), hipMemcpyDeviceToHost,
+                       arena_.stream) != hipSuccess) {
+      throw std::runtime_error("lfm2moe prompt checkpoint logits failed");
+    }
+    if (hipStreamSynchronize(arena_.stream) != hipSuccess) {
+      throw std::runtime_error("lfm2moe prompt checkpoint sync failed");
+    }
+    prompt_checkpoint_frontier_ =
+        CheckedSampleToken(checkpoint_token, config.vocab_size);
   }
 
   // LFM2: tail exactly as Glimmer's but WITHOUT the scale/softcap call.

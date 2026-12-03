@@ -949,6 +949,16 @@ void LaunchZeroQ8ActTail(void* q8_1_out, std::size_t batch, std::size_t k,
   SUPERROC_CHECK_LAUNCH("ZeroQ8ActTailKernel<StoreActivationSum>");
 }
 
+// SUPERROC_W8A8_SMALL_TILE (default off): a prompt of 9..32 new tokens may use
+// one 16- or 32-token tile instead of the 64-token one. Read once.
+bool W8A8SmallTile() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_W8A8_SMALL_TILE");
+    return e != nullptr && e[0] == '1';
+  }();
+  return on;
+}
+
 }  // namespace
 
 void LaunchQuantizeActivationQ8_1(const void* bf16_x, void* q8_1_out,
@@ -1464,10 +1474,37 @@ void LaunchKQuantSmallBatchByType(core::GgmlType type, const void* w,
 // opt-q4kxl: tile-configuration dispatch for WKQuantA8BlockedWmmaGEMMKernel.
 // The configurations mirror the Q8_0 launcher exactly so the two paths share
 // the same occupancy tuning.
+static int KQuantSmallBm() {
+  static const int bm = [] {
+    const char* e = std::getenv("SUPERROC_KQ_SMALL_BM");
+    const int v = e == nullptr ? 0 : std::atoi(e);
+    return v == 32 || v == 64 || v == 6432 ? v : 0;
+  }();
+  return bm;
+}
+
 template<core::GgmlType WType>
 void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
                                std::size_t batch, std::size_t m, std::size_t k,
                                hipStream_t stream) {
+  // SUPERROC_KQ_SMALL_BM=32|64|6432: prompts of 9..95 new tokens take smaller tiles: 64 rows x 32 tokens up to 32 tokens
+  // (6432: for all of 9..95), else 32x64 or 64x64, so a pass launches 2-4x more
+  // workgroups (a 128-row tile gives one workgroup per 128 output rows, 40-136 on the 27B: too few to keep the memory busy).
+  // Every output still adds its K32 terms in the same order, so the bits are the same.
+  if (const int bm = KQuantSmallBm(); bm != 0 && batch > 8 && batch <= 95) {
+    if (batch <= 32 || bm == 6432) {
+      const dim3 grid((static_cast<unsigned int>(batch) + 31) / 32, static_cast<unsigned int>((m + 63) / 64));
+      WKQuantA8BlockedWmmaGEMMKernel<64, 32, 4, 4, 2, WType><<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
+    } else if (bm == 32) {
+      const dim3 grid((static_cast<unsigned int>(batch) + 63) / 64, static_cast<unsigned int>((m + 31) / 32));
+      WKQuantA8BlockedWmmaGEMMKernel<32, 64, 4, 2, 4, WType><<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
+    } else {
+      const dim3 grid((static_cast<unsigned int>(batch) + 63) / 64, static_cast<unsigned int>((m + 63) / 64));
+      WKQuantA8BlockedWmmaGEMMKernel<64, 64, 4, 4, 2, WType><<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
+    }
+    SUPERROC_CHECK_LAUNCH("WKQuantA8BlockedWmmaGEMMKernel small rows");
+    return;
+  }
   if (batch <= 8) {
     constexpr int kBM = 128;
     const dim3 grid(1, static_cast<unsigned int>((m + kBM - 1) / kBM));
@@ -1480,6 +1517,18 @@ void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
           <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
       SUPERROC_CHECK_LAUNCH("WKQuantA8BlockedWmmaGEMMKernel<kBM, 16, 4, 8, 1, WType>");
     }
+    return;
+  }
+  // SUPERROC_W8A8_SMALL_TILE=1: a prompt of 9..32 new tokens takes one 16- or 32-token tile instead of a 64-token one.
+  if (W8A8SmallTile() && batch <= 32) {
+    constexpr int kBM = 128;
+    const dim3 grid(1, static_cast<unsigned int>((m + kBM - 1) / kBM));
+    if (batch <= 16) {
+      WKQuantA8BlockedWmmaGEMMKernel<kBM, 16, 4, 8, 1, WType><<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
+    } else {
+      WKQuantA8BlockedWmmaGEMMKernel<kBM, 32, 4, 4, 2, WType><<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
+    }
+    SUPERROC_CHECK_LAUNCH("WKQuantA8BlockedWmmaGEMMKernel small tile");
     return;
   }
   if (batch >= 96) {
@@ -2065,6 +2114,75 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
   BatchedQuantGEMVKernel<float>
       <<<grid, block, 0, stream>>>(type, w, fp32_x, y, m, k);
   SUPERROC_CHECK_LAUNCH("BatchedQuantGEMVKernel<float>");
+}
+
+// Strided Q8_0 batch GEMV for the rows pass.
+// x holds batch*k floats at stride x_stride; y holds batch*m floats at
+// stride y_stride. Same per-token dot-product order as
+// LaunchBatchedQuantGEMMFp32 for these shapes, no staging launch. Only the
+// rows geometries (Q8_0, batch 2..8) are supported; others return without
+// launching (the caller falls back).
+void LaunchBatchedQuantGEMMFp32Strided(const void* w, const float* x,
+                                       std::size_t x_stride, float* y,
+                                       std::size_t y_stride, std::size_t batch,
+                                       std::size_t m, std::size_t k,
+                                       hipStream_t stream) {
+  if (w == nullptr || x == nullptr || y == nullptr || m == 0 || k == 0 ||
+      batch < 2 || batch > 8 || x_stride < k || y_stride < m) {
+    return;
+  }
+  constexpr std::size_t kVecWarpsPerBlock = 16;
+  constexpr std::size_t kVecRowsPerWave = 2;
+  constexpr std::size_t kVecRowsPerBlock =
+      kVecWarpsPerBlock * kVecRowsPerWave;
+  const unsigned int vec_blocks = static_cast<unsigned int>(
+      (m + kVecRowsPerBlock - 1) / kVecRowsPerBlock);
+  const dim3 vec_block(static_cast<unsigned int>(32 * kVecWarpsPerBlock));
+  switch (batch) {
+    case 2:
+      SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 2,
+                                           kVecRowsPerWave>
+          <<<vec_blocks, vec_block, 0, stream>>>(w, x, y, m, k, 0, x_stride,
+                                                 y_stride);
+      break;
+    case 3:
+      SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 3,
+                                           kVecRowsPerWave>
+          <<<vec_blocks, vec_block, 0, stream>>>(w, x, y, m, k, 0, x_stride,
+                                                 y_stride);
+      break;
+    case 4:
+      SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 4,
+                                           kVecRowsPerWave>
+          <<<vec_blocks, vec_block, 0, stream>>>(w, x, y, m, k, 0, x_stride,
+                                                 y_stride);
+      break;
+    case 5:
+      SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 5,
+                                           kVecRowsPerWave>
+          <<<vec_blocks, vec_block, 0, stream>>>(w, x, y, m, k, 0, x_stride,
+                                                 y_stride);
+      break;
+    case 6:
+      SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 6,
+                                           kVecRowsPerWave>
+          <<<vec_blocks, vec_block, 0, stream>>>(w, x, y, m, k, 0, x_stride,
+                                                 y_stride);
+      break;
+    case 7:
+      SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 7,
+                                           kVecRowsPerWave>
+          <<<vec_blocks, vec_block, 0, stream>>>(w, x, y, m, k, 0, x_stride,
+                                                 y_stride);
+      break;
+    default:
+      SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 8,
+                                           kVecRowsPerWave>
+          <<<vec_blocks, vec_block, 0, stream>>>(w, x, y, m, k, 0, x_stride,
+                                                 y_stride);
+      break;
+  }
+  SUPERROC_CHECK_LAUNCH("SmallBatchQ8_0ExactFp32VecGEMMKernelStrided");
 }
 
 }  // namespace superroc::hip

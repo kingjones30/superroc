@@ -17,6 +17,7 @@
 #include "src/models/glimmer/hip/glimmer_attention.hpp"
 #include "src/models/inkling2/hip/inkling2_kernels.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "src/models/qwen/hip/detail/kv_q8_store.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 
@@ -186,6 +187,9 @@ struct CompactSnapshotLayout {
   std::size_t deltanet_bytes{0};
   std::size_t k_offset{kCompactSnapshotHeaderBytes};
   std::size_t v_offset{0};
+  std::size_t live_kv_scale_bytes_per_plane{0};
+  std::size_t k_scale_offset{0};
+  std::size_t v_scale_offset{0};
   std::size_t conv_offset{0};
   std::size_t deltanet_offset{0};
   std::size_t total_bytes{0};
@@ -210,9 +214,10 @@ CompactSnapshotLayout MakeCompactSnapshotLayout(
       .conv_elements = conv_elements,
       .deltanet_elements = deltanet_elements,
   };
-  const std::size_t kv_element_bytes = kv_storage == QwenKvCacheStorage::kFp16
-                                           ? sizeof(std::uint16_t)
-                                           : sizeof(float);
+  const std::size_t kv_element_bytes =
+      kv_storage == QwenKvCacheStorage::kFp16   ? sizeof(std::uint16_t)
+      : kv_storage == QwenKvCacheStorage::kInt8 ? sizeof(std::int8_t)
+                                                : sizeof(float);
   layout.live_kv_elements_per_plane = CheckedMultiply(
       CheckedMultiply(attention_layers, valid_context), kv_width);
   layout.live_kv_bytes_per_plane =
@@ -222,8 +227,26 @@ CompactSnapshotLayout MakeCompactSnapshotLayout(
       CheckedMultiply(deltanet_elements,
                       QwenRecurrentStateElementBytes(recurrent_state_storage));
   layout.v_offset = CheckedSum(layout.k_offset, layout.live_kv_bytes_per_plane);
-  layout.conv_offset =
-      CheckedSum(layout.v_offset, layout.live_kv_bytes_per_plane);
+  if (kv_storage == QwenKvCacheStorage::kInt8) {
+    // One fp16 scale per 32 int8 elements; the width stays a multiple of 32
+    // (the allocator and the continuation layout enforce it), so every scale
+    // block is whole.
+    if (kv_width % kQwenQ8BlockSize != 0) {
+      throw std::length_error("Q8 compact snapshot width is not a block row");
+    }
+    layout.live_kv_scale_bytes_per_plane =
+        CheckedMultiply(layout.live_kv_elements_per_plane / kQwenQ8BlockSize,
+                        sizeof(std::uint16_t));
+    layout.k_scale_offset =
+        CheckedSum(layout.v_offset, layout.live_kv_bytes_per_plane);
+    layout.v_scale_offset =
+        CheckedSum(layout.k_scale_offset, layout.live_kv_scale_bytes_per_plane);
+    layout.conv_offset =
+        CheckedSum(layout.v_scale_offset, layout.live_kv_scale_bytes_per_plane);
+  } else {
+    layout.conv_offset =
+        CheckedSum(layout.v_offset, layout.live_kv_bytes_per_plane);
+  }
   layout.deltanet_offset = CheckedSum(layout.conv_offset, layout.conv_bytes);
   layout.total_bytes =
       CheckedSum(layout.deltanet_offset, layout.deltanet_bytes);
@@ -256,7 +279,7 @@ CompactSnapshotLayout ParseCompactSnapshotLayout(
   const std::uint32_t recurrent_storage_value =
       GetLittleEndian<std::uint32_t>(payload, 36);
   if (kv_storage_value >
-          static_cast<std::uint32_t>(QwenKvCacheStorage::kFp16) ||
+          static_cast<std::uint32_t>(QwenKvCacheStorage::kInt8) ||
       recurrent_storage_value >
           static_cast<std::uint32_t>(QwenRecurrentStateStorage::kBf16)) {
     throw std::invalid_argument("Qwen compact snapshot precision is invalid");
@@ -311,6 +334,12 @@ QwenGpuSnapshot::~QwenGpuSnapshot() {
   }
   if (d_kv_f16_ != nullptr) {
     (void)hipFree(d_kv_f16_);
+  }
+  if (d_kv_i8_ != nullptr) {
+    (void)hipFree(d_kv_i8_);
+  }
+  if (d_kv_scale_ != nullptr) {
+    (void)hipFree(d_kv_scale_);
   }
   if (d_ssm_conv_ != nullptr) {
     (void)hipFree(d_ssm_conv_);
@@ -412,12 +441,14 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
   SnapshotTransfer transfer;
   if (layout.live_kv_bytes_per_plane != 0) {
     const std::size_t kv_element_bytes =
-        kv_storage_ == QwenKvCacheStorage::kFp16 ? sizeof(std::uint16_t)
-                                                 : sizeof(float);
+        kv_storage_ == QwenKvCacheStorage::kFp16   ? sizeof(std::uint16_t)
+        : kv_storage_ == QwenKvCacheStorage::kInt8 ? sizeof(std::int8_t)
+                                                   : sizeof(float);
     const std::size_t source_pitch = CheckedMultiply(
         CheckedMultiply(valid_context_, kv_width_), kv_element_bytes);
-    const void* source =
-        kv_storage_ == QwenKvCacheStorage::kFp16 ? d_kv_f16_ : d_kv_f32_;
+    const void* source = kv_storage_ == QwenKvCacheStorage::kFp16   ? d_kv_f16_
+                         : kv_storage_ == QwenKvCacheStorage::kInt8 ? d_kv_i8_
+                                                                    : d_kv_f32_;
     if (source == nullptr) {
       throw std::logic_error("Qwen compact snapshot has no KV storage");
     }
@@ -434,6 +465,30 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
                     source_bytes + full_plane_bytes, source_pitch,
                     layout.live_kv_bytes_per_plane / attention_layers_,
                     attention_layers_);
+    if (kv_storage_ == QwenKvCacheStorage::kInt8) {
+      // Scale planes follow the same token-major K-then-V split at one fp16
+      // per 32 elements.
+      if (d_kv_scale_ == nullptr) {
+        throw std::logic_error("Qwen compact snapshot has no KV scale plane");
+      }
+      const std::size_t scale_width = kv_width_ / kQwenQ8BlockSize;
+      const std::size_t scale_pitch =
+          CheckedMultiply(valid_context_, scale_width * sizeof(std::uint16_t));
+      const std::size_t full_scale_plane_bytes = CheckedMultiply(
+          kv_elements_per_plane_ / kQwenQ8BlockSize, sizeof(std::uint16_t));
+      transfer.Copy2D(destination.data() + layout.k_scale_offset,
+                      layout.live_kv_scale_bytes_per_plane / attention_layers_,
+                      d_kv_scale_, scale_pitch,
+                      layout.live_kv_scale_bytes_per_plane / attention_layers_,
+                      attention_layers_);
+      transfer.Copy2D(destination.data() + layout.v_scale_offset,
+                      layout.live_kv_scale_bytes_per_plane / attention_layers_,
+                      static_cast<const std::uint8_t*>(d_kv_scale_) +
+                          full_scale_plane_bytes,
+                      scale_pitch,
+                      layout.live_kv_scale_bytes_per_plane / attention_layers_,
+                      attention_layers_);
+    }
   }
   if (layout.conv_bytes != 0) {
     transfer.Copy(destination.data() + layout.conv_offset, d_ssm_conv_,
@@ -532,10 +587,21 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
       CheckedMultiply(CheckedMultiply(config.FullAttentionLayerCount(), kv),
                       context),
       1);
-  AddAllocation(
-      CheckedMultiply(total_kv, 2),
-      policy.UsesFp16AttentionKv() ? sizeof(std::uint16_t) : sizeof(float),
-      &state);
+  if (policy.UsesInt8AttentionKv()) {
+    // int8 plane (1 byte per element, K then V) plus the
+    // fp16 scale plane (one value per 32 elements, K then V).
+    if (total_kv % kQwenQ8BlockSize != 0) {
+      throw std::length_error("Q8 KV plane is not a multiple of 32 elements");
+    }
+    AddAllocation(CheckedMultiply(total_kv, 2), sizeof(std::int8_t), &state);
+    AddAllocation(CheckedMultiply(total_kv / kQwenQ8BlockSize, 2),
+                  sizeof(std::uint16_t), &state);
+  } else {
+    AddAllocation(
+        CheckedMultiply(total_kv, 2),
+        policy.UsesFp16AttentionKv() ? sizeof(std::uint16_t) : sizeof(float),
+        &state);
+  }
   // The fp16 plane is additive. The fp32 allocation above stays.
   if (policy.glimmer_fp16_kv) {
     AddAllocation(CheckedMultiply(total_kv, 2), sizeof(std::uint16_t), &state);
@@ -560,6 +626,40 @@ QwenGpuMemoryUsage QwenGpuArena::GetMemoryUsage() const {
 
 std::size_t QwenGpuArena::SnapshotPayloadBytes(
     std::uint32_t valid_context) const {
+  if (policy_.UsesInt8AttentionKv()) {
+    // Direct accounting: both int8 planes at one byte per element plus both
+    // scale planes at one fp16 per 32 elements, then conv + DeltaNet.
+    if (valid_context > max_context_)
+      throw std::length_error("Qwen snapshot exceeds the context length");
+    const std::size_t kv_width = config_.num_key_value_heads * config_.head_dim;
+    if (kv_width % kQwenQ8BlockSize != 0) {
+      throw std::length_error("Q8 KV plane is not a multiple of 32 elements");
+    }
+    const std::size_t live_per_plane = CheckedMultiply(
+        CheckedMultiply(config_.FullAttentionLayerCount(), valid_context),
+        kv_width);
+    std::size_t payload = CheckedMultiply(CheckedMultiply(live_per_plane, 2),
+                                          sizeof(std::int8_t));
+    CheckedAdd(
+        CheckedMultiply(CheckedMultiply(live_per_plane / kQwenQ8BlockSize, 2),
+                        sizeof(std::uint16_t)),
+        &payload);
+    const std::size_t recurrent_layers =
+        config_.num_layers - config_.FullAttentionLayerCount();
+    CheckedAdd(CheckedMultiply(
+                   CheckedMultiply(recurrent_layers, config_.SsmQkvSize()),
+                   CheckedMultiply(config_.ssm_conv_kernel, sizeof(float))),
+               &payload);
+    CheckedAdd(CheckedMultiply(
+                   CheckedMultiply(CheckedMultiply(recurrent_layers,
+                                                   config_.ssm_time_step_rank),
+                                   config_.ssm_state_size),
+                   CheckedMultiply(config_.SsmValueSize(),
+                                   QwenRecurrentStateElementBytes(
+                                       policy_.recurrent_state_storage))),
+               &payload);
+    return payload;
+  }
   if (valid_context > max_context_)
     throw std::length_error("Qwen snapshot exceeds the context length");
   if (config_.inkling2) {
@@ -827,9 +927,11 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
 
   // With the compact flag on an FP32 snapshot keeps per SWA layer only
   // the trailing window; kv_elements_per_plane_ keeps full-layout semantics
-  // for the unchanged host compact path.
-  const bool swa_compact =
-      SnapshotSwaCompactEnabled() && !policy_.UsesFp16AttentionKv();
+  // for the unchanged host compact path. The compact path has no int8 arm,
+  // so kInt8 snapshots always take the full path below.
+  const bool swa_compact = SnapshotSwaCompactEnabled() &&
+                           !policy_.UsesFp16AttentionKv() &&
+                           !policy_.UsesInt8AttentionKv();
   if (swa_compact) {
     snapshot->compact_swa_ = true;
     snapshot->swa_windows_.reserve(snapshot->attention_layers_);
@@ -858,18 +960,32 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
   const std::size_t kv_f16_bytes =
       CheckedMultiply(CheckedMultiply(snapshot->kv_elements_per_plane_, 2),
                       sizeof(std::uint16_t));
+  const std::size_t kv_i8_bytes =
+      CheckedMultiply(CheckedMultiply(snapshot->kv_elements_per_plane_, 2),
+                      sizeof(std::int8_t));
+  const std::size_t kv_scale_bytes = CheckedMultiply(
+      CheckedMultiply(snapshot->kv_elements_per_plane_ / kQwenQ8BlockSize, 2),
+      sizeof(std::uint16_t));
   const std::size_t conv_bytes =
       CheckedMultiply(snapshot->conv_elements_, sizeof(float));
   const std::size_t deltanet_bytes = CheckedMultiply(
       snapshot->deltanet_elements_,
       QwenRecurrentStateElementBytes(snapshot->recurrent_state_storage_));
-  CheckedAdd(policy_.UsesFp16AttentionKv() ? kv_f16_bytes : kv_f32_bytes,
+  CheckedAdd(policy_.UsesFp16AttentionKv() ? kv_f16_bytes
+             : policy_.UsesInt8AttentionKv()
+                 ? CheckedSum(kv_i8_bytes, kv_scale_bytes)
+                 : kv_f32_bytes,
              &snapshot->payload_bytes_);
   CheckedAdd(conv_bytes, &snapshot->payload_bytes_);
   CheckedAdd(deltanet_bytes, &snapshot->payload_bytes_);
 
   if (kv_f32_bytes != 0) {
-    if (policy_.UsesFp16AttentionKv()) {
+    if (policy_.UsesInt8AttentionKv()) {
+      ThrowOnHipError(hipMalloc(&snapshot->d_kv_i8_, kv_i8_bytes),
+                      "failed to allocate Qwen int8 snapshot KV");
+      ThrowOnHipError(hipMalloc(&snapshot->d_kv_scale_, kv_scale_bytes),
+                      "failed to allocate Qwen int8 snapshot scales");
+    } else if (policy_.UsesFp16AttentionKv()) {
       ThrowOnHipError(hipMalloc(&snapshot->d_kv_f16_, kv_f16_bytes),
                       "failed to allocate Qwen FP16 snapshot KV");
     } else {
@@ -891,13 +1007,19 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
   SnapshotTransfer transfer;
   if (kv_f32_bytes != 0) {
     const auto element_bytes =
-        policy_.UsesFp16AttentionKv() ? sizeof(std::uint16_t) : sizeof(float);
+        policy_.UsesFp16AttentionKv()   ? sizeof(std::uint16_t)
+        : policy_.UsesInt8AttentionKv() ? sizeof(std::int8_t)
+                                        : sizeof(float);
     // Canonical FP16 KV is token-major; the FP32 reference plane is head-major.
     const auto width =
-        policy_.UsesFp16AttentionKv() ? snapshot->kv_width_ : config_.head_dim;
+        policy_.UsesFp16AttentionKv() || policy_.UsesInt8AttentionKv()
+            ? snapshot->kv_width_
+            : config_.head_dim;
     const auto rows =
         snapshot->attention_layers_ *
-        (policy_.UsesFp16AttentionKv() ? 1U : config_.num_key_value_heads);
+        (policy_.UsesFp16AttentionKv() || policy_.UsesInt8AttentionKv()
+             ? 1U
+             : config_.num_key_value_heads);
     const auto source_pitch =
         CheckedMultiply(CheckedMultiply(max_context_, width), element_bytes);
     const auto target_pitch =
@@ -905,11 +1027,13 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
     const auto source_plane = CheckedMultiply(source_pitch, rows);
     const auto target_plane = CheckedMultiply(target_pitch, rows);
     const auto* source = static_cast<const std::uint8_t*>(
-        policy_.UsesFp16AttentionKv() ? d_attention_kv_f16
-                                      : static_cast<void*>(d_kv_cache));
-    auto* destination = static_cast<std::uint8_t*>(policy_.UsesFp16AttentionKv()
-                                                       ? snapshot->d_kv_f16_
-                                                       : snapshot->d_kv_f32_);
+        policy_.UsesFp16AttentionKv()   ? d_attention_kv_f16
+        : policy_.UsesInt8AttentionKv() ? d_attention_kv_i8
+                                        : static_cast<void*>(d_kv_cache));
+    auto* destination = static_cast<std::uint8_t*>(
+        policy_.UsesFp16AttentionKv()   ? snapshot->d_kv_f16_
+        : policy_.UsesInt8AttentionKv() ? snapshot->d_kv_i8_
+                                        : snapshot->d_kv_f32_);
     if (swa_compact) {
       // Per layer, copy only positions [valid - kept, valid) into the
       // layer's compact block (full layers keep everything, as today).
@@ -939,6 +1063,25 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
         transfer.Copy2D(destination + plane * target_plane, target_pitch,
                         source + plane * source_plane, source_pitch,
                         target_pitch, rows, hipMemcpyDeviceToDevice);
+    }
+    if (policy_.UsesInt8AttentionKv()) {
+      // Scale planes use the same token-major K-then-V split at one fp16 per
+      // 32 elements.
+      const auto scale_width = snapshot->kv_width_ / kQwenQ8BlockSize;
+      const auto scale_source_pitch = CheckedMultiply(
+          CheckedMultiply(max_context_, scale_width), sizeof(std::uint16_t));
+      const auto scale_target_pitch = CheckedMultiply(
+          CheckedMultiply(valid_context, scale_width), sizeof(std::uint16_t));
+      const auto scale_source_plane = CheckedMultiply(scale_source_pitch, rows);
+      const auto scale_target_plane = CheckedMultiply(scale_target_pitch, rows);
+      for (std::size_t plane = 0; plane < 2; ++plane)
+        transfer.Copy2D(static_cast<std::uint8_t*>(snapshot->d_kv_scale_) +
+                            plane * scale_target_plane,
+                        scale_target_pitch,
+                        static_cast<const std::uint8_t*>(d_attention_kv_scale) +
+                            plane * scale_source_plane,
+                        scale_source_pitch, scale_target_pitch, rows,
+                        hipMemcpyDeviceToDevice);
     }
   }
   transfer.Copy(snapshot->d_ssm_conv_,
@@ -1114,8 +1257,9 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
   }
   // A compact snapshot is refused when the flag is off or its window
   // list does not match the arena.
-  const bool swa_compact =
-      SnapshotSwaCompactEnabled() && !policy_.UsesFp16AttentionKv();
+  const bool swa_compact = SnapshotSwaCompactEnabled() &&
+                           !policy_.UsesFp16AttentionKv() &&
+                           !policy_.UsesInt8AttentionKv();
   if (snapshot.compact_swa_ != swa_compact) {
     throw std::invalid_argument(
         "Qwen snapshot compact flag does not match the arena");
@@ -1139,12 +1283,17 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
       CheckedMultiply(snapshot.kv_elements_per_plane_, 2), sizeof(float));
   if (kv_f32_bytes != 0) {
     const auto element_bytes =
-        policy_.UsesFp16AttentionKv() ? sizeof(std::uint16_t) : sizeof(float);
+        policy_.UsesFp16AttentionKv()   ? sizeof(std::uint16_t)
+        : policy_.UsesInt8AttentionKv() ? sizeof(std::int8_t)
+                                        : sizeof(float);
     const auto width =
-        policy_.UsesFp16AttentionKv() ? kv_width : config_.head_dim;
-    const auto rows =
-        attention_layers *
-        (policy_.UsesFp16AttentionKv() ? 1U : config_.num_key_value_heads);
+        policy_.UsesFp16AttentionKv() || policy_.UsesInt8AttentionKv()
+            ? kv_width
+            : config_.head_dim;
+    const auto rows = attention_layers * (policy_.UsesFp16AttentionKv() ||
+                                                  policy_.UsesInt8AttentionKv()
+                                              ? 1U
+                                              : config_.num_key_value_heads);
     const auto source_pitch = CheckedMultiply(
         CheckedMultiply(snapshot.valid_context_, width), element_bytes);
     const auto target_pitch =
@@ -1152,11 +1301,13 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
     const auto source_plane = CheckedMultiply(source_pitch, rows);
     const auto target_plane = CheckedMultiply(target_pitch, rows);
     const auto* source = static_cast<const std::uint8_t*>(
-        policy_.UsesFp16AttentionKv() ? snapshot.d_kv_f16_
-                                      : snapshot.d_kv_f32_);
+        policy_.UsesFp16AttentionKv()   ? snapshot.d_kv_f16_
+        : policy_.UsesInt8AttentionKv() ? snapshot.d_kv_i8_
+                                        : snapshot.d_kv_f32_);
     auto* destination = static_cast<std::uint8_t*>(
-        policy_.UsesFp16AttentionKv() ? d_attention_kv_f16
-                                      : static_cast<void*>(d_kv_cache));
+        policy_.UsesFp16AttentionKv()   ? d_attention_kv_f16
+        : policy_.UsesInt8AttentionKv() ? d_attention_kv_i8
+                                        : static_cast<void*>(d_kv_cache));
     if (swa_compact) {
       // Copy each kept window back to its original positions and
       // zero-fill the never-read-again prefix [0, valid - kept). Positions
@@ -1200,6 +1351,29 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
                              source_pitch, rows, hipMemcpyDeviceToDevice,
                              stream),
             "failed to restore Qwen KV snapshot");
+      if (policy_.UsesInt8AttentionKv()) {
+        const auto scale_width = kv_width / kQwenQ8BlockSize;
+        const auto scale_source_pitch = CheckedMultiply(
+            CheckedMultiply(snapshot.valid_context_, scale_width),
+            sizeof(std::uint16_t));
+        const auto scale_target_pitch = CheckedMultiply(
+            CheckedMultiply(max_context_, scale_width), sizeof(std::uint16_t));
+        const auto scale_source_plane =
+            CheckedMultiply(scale_source_pitch, rows);
+        const auto scale_target_plane =
+            CheckedMultiply(scale_target_pitch, rows);
+        for (std::size_t plane = 0; plane < 2; ++plane)
+          ThrowOnHipError(
+              hipMemcpy2DAsync(
+                  static_cast<std::uint8_t*>(d_attention_kv_scale) +
+                      plane * scale_target_plane,
+                  scale_target_pitch,
+                  static_cast<const std::uint8_t*>(snapshot.d_kv_scale_) +
+                      plane * scale_source_plane,
+                  scale_source_pitch, scale_source_pitch, rows,
+                  hipMemcpyDeviceToDevice, stream),
+              "failed to restore Qwen KV snapshot scales");
+      }
     }
   }
   // Snapshot restored the fp32 reference. Rebuild the fp16 plane's
@@ -1277,18 +1451,24 @@ void QwenGpuArena::RestoreCompactSnapshot(
   Reset();
   if (layout.live_kv_bytes_per_plane != 0) {
     const std::size_t kv_element_bytes =
-        policy_.UsesFp16AttentionKv() ? sizeof(std::uint16_t) : sizeof(float);
+        policy_.UsesFp16AttentionKv()   ? sizeof(std::uint16_t)
+        : policy_.UsesInt8AttentionKv() ? sizeof(std::int8_t)
+                                        : sizeof(float);
     const auto width =
-        policy_.UsesFp16AttentionKv() ? kv_width : config_.head_dim;
-    const auto rows =
-        attention_layers *
-        (policy_.UsesFp16AttentionKv() ? 1U : config_.num_key_value_heads);
+        policy_.UsesFp16AttentionKv() || policy_.UsesInt8AttentionKv()
+            ? kv_width
+            : config_.head_dim;
+    const auto rows = attention_layers * (policy_.UsesFp16AttentionKv() ||
+                                                  policy_.UsesInt8AttentionKv()
+                                              ? 1U
+                                              : config_.num_key_value_heads);
     const std::size_t destination_pitch =
         CheckedMultiply(CheckedMultiply(max_context_, width), kv_element_bytes);
     const std::size_t source_pitch = layout.live_kv_bytes_per_plane / rows;
     auto* destination = static_cast<std::uint8_t*>(
-        policy_.UsesFp16AttentionKv() ? d_attention_kv_f16
-                                      : static_cast<void*>(d_kv_cache));
+        policy_.UsesFp16AttentionKv()   ? d_attention_kv_f16
+        : policy_.UsesInt8AttentionKv() ? d_attention_kv_i8
+                                        : static_cast<void*>(d_kv_cache));
     const std::size_t full_plane_bytes = CheckedMultiply(
         CheckedMultiply(CheckedMultiply(attention_layers, max_context_),
                         kv_width),
@@ -1303,6 +1483,32 @@ void QwenGpuArena::RestoreCompactSnapshot(
                          payload.data() + layout.v_offset, source_pitch,
                          source_pitch, rows, hipMemcpyHostToDevice, stream),
         "failed to restore compact Qwen V cache");
+    if (policy_.UsesInt8AttentionKv()) {
+      const std::size_t scale_destination_pitch = CheckedMultiply(
+          CheckedMultiply(max_context_, kv_width / kQwenQ8BlockSize),
+          sizeof(std::uint16_t));
+      const std::size_t scale_source_pitch =
+          layout.live_kv_scale_bytes_per_plane / rows;
+      auto* scale_destination =
+          static_cast<std::uint8_t*>(d_attention_kv_scale);
+      const std::size_t full_scale_plane_bytes = CheckedMultiply(
+          CheckedMultiply(CheckedMultiply(attention_layers, max_context_),
+                          kv_width / kQwenQ8BlockSize),
+          sizeof(std::uint16_t));
+      ThrowOnHipError(
+          hipMemcpy2DAsync(scale_destination, scale_destination_pitch,
+                           payload.data() + layout.k_scale_offset,
+                           scale_source_pitch, scale_source_pitch, rows,
+                           hipMemcpyHostToDevice, stream),
+          "failed to restore compact Qwen K scales");
+      ThrowOnHipError(
+          hipMemcpy2DAsync(scale_destination + full_scale_plane_bytes,
+                           scale_destination_pitch,
+                           payload.data() + layout.v_scale_offset,
+                           scale_source_pitch, scale_source_pitch, rows,
+                           hipMemcpyHostToDevice, stream),
+          "failed to restore compact Qwen V scales");
+    }
   }
   // Snapshot restored the fp32 reference. Rebuild the fp16 plane's
   // valid rows from it (remaps head-major to token-major).
@@ -1511,6 +1717,18 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     if (config_.inkling2) {
       // The loop's caches live in d_inkling_kv; the chassis plane count is
       // meaningless here (48 slots, 40 of them ringed).
+    } else if (policy_.UsesInt8AttentionKv()) {
+      // the int8 plane replaces the f16 plane element for
+      // element (K then V); the scale plane holds one fp16 per 32 elements
+      // (K then V).
+      if (total_kv % kQwenQ8BlockSize != 0) {
+        throw std::length_error("Q8 KV plane is not a multiple of 32 elements");
+      }
+      HIP_CHECK(
+          hipMalloc(&d_attention_kv_i8, total_kv * sizeof(std::int8_t) * 2));
+      HIP_CHECK(
+          hipMalloc(&d_attention_kv_scale,
+                    (total_kv / kQwenQ8BlockSize) * sizeof(std::uint16_t) * 2));
     } else if (policy_.UsesFp16AttentionKv()) {
       HIP_CHECK(
           hipMalloc(&d_attention_kv_f16, total_kv * sizeof(std::uint16_t) * 2));
@@ -1691,6 +1909,8 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   d_ssm_alpha_beta = other.d_ssm_alpha_beta;
   d_logits = other.d_logits;
   d_attention_kv_f16 = other.d_attention_kv_f16;
+  d_attention_kv_i8 = other.d_attention_kv_i8;
+  d_attention_kv_scale = other.d_attention_kv_scale;
   d_kv_cache = other.d_kv_cache;
   d_glimmer_kv_f16 = other.d_glimmer_kv_f16;
   d_flint_kv8_values = other.d_flint_kv8_values;  // K2 int8
@@ -1709,6 +1929,18 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   d_moe_logits = other.d_moe_logits;
   d_lfm2_attn_partial = other.d_lfm2_attn_partial;
   d_flint_router_f16 = other.d_flint_router_f16;
+  d_flint_f16_scratch = other.d_flint_f16_scratch;
+  flint_f16_scratch_elems = other.flint_f16_scratch_elems;
+  flint_cast_src = other.flint_cast_src;
+  flint_cast_batch = other.flint_cast_batch;
+  flint_cast_elems = other.flint_cast_elems;
+  flint_cast_valid = other.flint_cast_valid;
+  flint_side_stream = other.flint_side_stream;
+  for (int i = 0; i < 4; ++i)
+    flint_side_event[i] = other.flint_side_event[i];
+  d_flint_side_scratch = other.d_flint_side_scratch;
+  flint_side_scratch_elems = other.flint_side_scratch_elems;
+  d_flint_check = other.d_flint_check;
   d_moe_ids = other.d_moe_ids;
   d_moe_weights = other.d_moe_weights;
   d_moe_sig = other.d_moe_sig;
@@ -1764,6 +1996,8 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   other.d_ssm_alpha_beta = nullptr;
   other.d_logits = nullptr;
   other.d_attention_kv_f16 = nullptr;
+  other.d_attention_kv_i8 = nullptr;
+  other.d_attention_kv_scale = nullptr;
   other.d_kv_cache = nullptr;
   other.d_glimmer_kv_f16 = nullptr;
   other.d_flint_kv8_values = nullptr;  // K2 int8
@@ -1781,6 +2015,18 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   other.d_moe_logits = nullptr;
   other.d_lfm2_attn_partial = nullptr;
   other.d_flint_router_f16 = nullptr;
+  other.d_flint_f16_scratch = nullptr;
+  other.flint_f16_scratch_elems = 0;
+  other.flint_cast_src = nullptr;
+  other.flint_cast_batch = 0;
+  other.flint_cast_elems = 0;
+  other.flint_cast_valid = false;
+  other.flint_side_stream = nullptr;
+  for (int i = 0; i < 4; ++i)
+    other.flint_side_event[i] = nullptr;
+  other.d_flint_side_scratch = nullptr;
+  other.flint_side_scratch_elems = 0;
+  other.d_flint_check = nullptr;
   other.d_moe_ids = nullptr;
   other.d_moe_weights = nullptr;
   other.d_moe_sig = nullptr;
@@ -1847,6 +2093,8 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     d_ssm_alpha_beta = other.d_ssm_alpha_beta;
     d_logits = other.d_logits;
     d_attention_kv_f16 = other.d_attention_kv_f16;
+    d_attention_kv_i8 = other.d_attention_kv_i8;
+    d_attention_kv_scale = other.d_attention_kv_scale;
     d_kv_cache = other.d_kv_cache;
     d_glimmer_kv_f16 = other.d_glimmer_kv_f16;
     d_flint_kv8_values = other.d_flint_kv8_values;  // K2 int8
@@ -1865,6 +2113,18 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     d_moe_logits = other.d_moe_logits;
     d_lfm2_attn_partial = other.d_lfm2_attn_partial;
     d_flint_router_f16 = other.d_flint_router_f16;
+    d_flint_f16_scratch = other.d_flint_f16_scratch;
+    flint_f16_scratch_elems = other.flint_f16_scratch_elems;
+    flint_cast_src = other.flint_cast_src;
+    flint_cast_batch = other.flint_cast_batch;
+    flint_cast_elems = other.flint_cast_elems;
+    flint_cast_valid = other.flint_cast_valid;
+    flint_side_stream = other.flint_side_stream;
+    for (int i = 0; i < 4; ++i)
+      flint_side_event[i] = other.flint_side_event[i];
+    d_flint_side_scratch = other.d_flint_side_scratch;
+    flint_side_scratch_elems = other.flint_side_scratch_elems;
+    d_flint_check = other.d_flint_check;
     d_moe_ids = other.d_moe_ids;
     d_moe_weights = other.d_moe_weights;
     d_moe_sig = other.d_moe_sig;
@@ -1920,6 +2180,8 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     other.d_ssm_alpha_beta = nullptr;
     other.d_logits = nullptr;
     other.d_attention_kv_f16 = nullptr;
+    other.d_attention_kv_i8 = nullptr;
+    other.d_attention_kv_scale = nullptr;
     other.d_kv_cache = nullptr;
     other.d_glimmer_kv_f16 = nullptr;
     other.d_flint_kv8_values = nullptr;  // K2 int8
@@ -1937,6 +2199,18 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     other.d_moe_logits = nullptr;
     other.d_lfm2_attn_partial = nullptr;
     other.d_flint_router_f16 = nullptr;
+    other.d_flint_f16_scratch = nullptr;
+    other.flint_f16_scratch_elems = 0;
+    other.flint_cast_src = nullptr;
+    other.flint_cast_batch = 0;
+    other.flint_cast_elems = 0;
+    other.flint_cast_valid = false;
+    other.flint_side_stream = nullptr;
+    for (int i = 0; i < 4; ++i)
+      other.flint_side_event[i] = nullptr;
+    other.d_flint_side_scratch = nullptr;
+    other.flint_side_scratch_elems = 0;
+    other.d_flint_check = nullptr;
     other.d_moe_ids = nullptr;
     other.d_moe_weights = nullptr;
     other.d_moe_sig = nullptr;
@@ -2065,6 +2339,10 @@ void QwenGpuArena::FreeAll() noexcept {
     LogCleanupError(hipFree(d_logits));
   if (d_attention_kv_f16 != nullptr)
     LogCleanupError(hipFree(d_attention_kv_f16));
+  if (d_attention_kv_i8 != nullptr)
+    LogCleanupError(hipFree(d_attention_kv_i8));
+  if (d_attention_kv_scale != nullptr)
+    LogCleanupError(hipFree(d_attention_kv_scale));
   if (d_target_layer_features != nullptr) {
     LogCleanupError(hipFree(d_target_layer_features));
     d_target_layer_features = nullptr;
@@ -2120,6 +2398,19 @@ void QwenGpuArena::FreeAll() noexcept {
   LogCleanupError(hipFree(d_moe_shexp_h));
   LogCleanupError(hipFree(d_moe_shexp_gate));
   LogCleanupError(hipFree(d_moe_shexp_act));
+  // Per-session Flint prompt-path scratch.
+  if (d_flint_f16_scratch != nullptr)
+    LogCleanupError(hipFree(d_flint_f16_scratch));
+  if (d_flint_side_scratch != nullptr)
+    LogCleanupError(hipFree(d_flint_side_scratch));
+  if (d_flint_check != nullptr)
+    LogCleanupError(hipFree(d_flint_check));
+  for (int i = 0; i < 4; ++i) {
+    if (flint_side_event[i] != nullptr)
+      LogCleanupError(hipEventDestroy(flint_side_event[i]));
+  }
+  if (flint_side_stream != nullptr)
+    LogCleanupError(hipStreamDestroy(flint_side_stream));
   if (d_ssm_replay_qkv_ != nullptr)
     LogCleanupError(hipFree(d_ssm_replay_qkv_));
   if (d_ssm_replay_alpha_ != nullptr)
@@ -2169,6 +2460,18 @@ void QwenGpuArena::FreeAll() noexcept {
   d_scratch_q8_act = nullptr;
   d_split_k_attention = nullptr;
   d_weights_bf16 = nullptr;
+  d_flint_f16_scratch = nullptr;
+  flint_f16_scratch_elems = 0;
+  flint_cast_src = nullptr;
+  flint_cast_batch = 0;
+  flint_cast_elems = 0;
+  flint_cast_valid = false;
+  flint_side_stream = nullptr;
+  for (int i = 0; i < 4; ++i)
+    flint_side_event[i] = nullptr;
+  d_flint_side_scratch = nullptr;
+  flint_side_scratch_elems = 0;
+  d_flint_check = nullptr;
   d_ssm_conv_buffers_ = {};
   d_ssm_deltanet_buffers_ = {};
   live_recurrent_ = 0;

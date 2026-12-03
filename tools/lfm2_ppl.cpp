@@ -4,8 +4,14 @@
 // first = n_ctx/2. Print the running perplexity after each chunk.
 // The decode path is the LFM2 single-token loop (ForwardToken), so every
 // chunk is Reset and every position is scored teacher-forced.
+// With chunk=N, the prefill path feeds tokens [0, first) in one
+// ForwardPromptBatch, then the rest in passes of N rows (start positions
+// continue), and scores every row of each short pass through
+// MaterializeLfm2RowLogits(row inside the pass). Without it the prefill
+// path runs each window in a single pass. The tool prints how many passes
+// took the short-split attention form (the executor's own counter).
 // Usage:
-//   lfm2_ppl <model.gguf> <corpus.txt> [n_ctx] [n_chunks] [prefill]
+//   lfm2_ppl <model.gguf> <corpus.txt> [n_ctx] [n_chunks] [prefill] [chunk]
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -49,14 +55,21 @@ int main(int argc, char** argv) {
   try {
     if (argc < 3) {
       std::cerr << "usage: lfm2_ppl <model.gguf> <corpus.txt> "
-                   "[n_ctx] [n_chunks]\n";
+                   "[n_ctx] [n_chunks] [prefill] [chunk]\n";
       return 2;
     }
     const int n_ctx = argc > 3 ? std::stoi(argv[3]) : 4096;
     const int n_chunks_req = argc > 4 ? std::stoi(argv[4]) : 2;
     const bool use_prefill = argc > 5 && std::string(argv[5]) == "prefill";
+    const int chunk = argc > 6 ? std::stoi(argv[6]) : 0;
     if (n_ctx < 2 || n_chunks_req < 1) {
       throw std::runtime_error("n_ctx and n_chunks must be positive");
+    }
+    if (chunk < 0 || chunk == 1) {
+      throw std::runtime_error("chunk must be 0 (one pass) or at least 2");
+    }
+    if (chunk >= 2 && !use_prefill) {
+      throw std::runtime_error("chunk needs the prefill path");
     }
     std::ifstream in(argv[2]);
     if (!in) {
@@ -103,8 +116,8 @@ int main(int argc, char** argv) {
     double sum_nll = 0.0;
     double sum_nll2 = 0.0;
     std::size_t count = 0;
-    for (int chunk = 0; chunk < n_chunk; ++chunk) {
-      const std::size_t start = static_cast<std::size_t>(chunk) * n_ctx;
+    for (int w = 0; w < n_chunk; ++w) {
+      const std::size_t start = static_cast<std::size_t>(w) * n_ctx;
       std::vector<superroc::tokenization::TokenId> ids(
           tokens.begin() + static_cast<std::ptrdiff_t>(start),
           tokens.begin() + static_cast<std::ptrdiff_t>(start + n_ctx));
@@ -113,14 +126,51 @@ int main(int argc, char** argv) {
       }
       if (use_prefill) {
         executor->Reset();
-        (void)executor->ForwardPromptBatch(ids, 0, false);
-        for (int pos = first; pos <= n_ctx - 2; ++pos) {
-          executor->MaterializeLfm2RowLogits(static_cast<std::size_t>(pos));
-          const double nll = TokenNll(executor->CopyLastLogits(),
-                                      ids[static_cast<std::size_t>(pos + 1)]);
-          sum_nll += nll;
-          sum_nll2 += nll * nll;
-          ++count;
+        if (chunk >= 2) {
+          if (first < 2) {
+            throw std::runtime_error("chunked prefill needs first >= 2");
+          }
+          const std::span<const superroc::tokenization::TokenId> head(
+              ids.data(), static_cast<std::size_t>(first));
+          (void)executor->ForwardPromptBatch(head, 0, false);
+          std::size_t start = static_cast<std::size_t>(first);
+          const std::size_t end = static_cast<std::size_t>(n_ctx);
+          const std::size_t step = static_cast<std::size_t>(chunk);
+          while (start < end) {
+            std::size_t len = std::min(step, end - start);
+            if (end - start - len == 1) {
+              ++len;  // the batched prefill path needs at least 2 rows
+            }
+            const std::span<const superroc::tokenization::TokenId> pass(
+                ids.data() + start, len);
+            (void)executor->ForwardPromptBatch(
+                pass, static_cast<std::uint32_t>(start), false);
+            for (std::size_t r = 0; r < len; ++r) {
+              const std::size_t pos = start + r;
+              if (pos < static_cast<std::size_t>(first) ||
+                  pos > static_cast<std::size_t>(n_ctx - 2)) {
+                continue;
+              }
+              executor->MaterializeLfm2RowLogits(r);
+              const double nll = TokenNll(
+                  executor->CopyLastLogits(),
+                  ids[pos + 1]);
+              sum_nll += nll;
+              sum_nll2 += nll * nll;
+              ++count;
+            }
+            start += len;
+          }
+        } else {
+          (void)executor->ForwardPromptBatch(ids, 0, false);
+          for (int pos = first; pos <= n_ctx - 2; ++pos) {
+            executor->MaterializeLfm2RowLogits(static_cast<std::size_t>(pos));
+            const double nll = TokenNll(executor->CopyLastLogits(),
+                                        ids[static_cast<std::size_t>(pos + 1)]);
+            sum_nll += nll;
+            sum_nll2 += nll * nll;
+            ++count;
+          }
         }
       } else {
         // LFM2: token-loop scoring. CopyLastLogits copies decode.logits, the
@@ -143,7 +193,7 @@ int main(int argc, char** argv) {
         }
       }
       const double mean = sum_nll / static_cast<double>(count);
-      std::printf("[%d]%.4f,", chunk + 1, std::exp(mean));
+      std::printf("[%d]%.4f,", w + 1, std::exp(mean));
       std::fflush(stdout);
     }
     std::printf("\n");
@@ -158,6 +208,8 @@ int main(int argc, char** argv) {
     std::printf("Final estimate: PPL = %.4f +/- %.5f\n", ppl, band);
     std::cout << "PPL " << ppl << " scored_tokens=" << count
               << " n_chunk=" << n_chunk << " n_ctx=" << n_ctx
+              << " chunk=" << (chunk >= 2 ? chunk : 0)
+              << " split_passes=" << executor->Lfm2ShortSplitPasses()
               << " corpus=" << argv[2] << "\n";
     return 0;
   } catch (const std::exception& ex) {

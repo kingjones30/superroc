@@ -6,6 +6,10 @@
 // chunk is Reset and every position is scored teacher-forced.
 // Usage:
 //   flint_ppl <model.gguf> <corpus.txt> [n_ctx] [n_chunks] [prefill]  // Flint
+//       [prefill|decode <losses.txt>]
+// With a sixth argument the loss of every scored token goes to that file,
+// one line each: chunk, position, loss in nats. Two runs of the same windows
+// can then be compared token by token. The printed numbers do not change.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -57,6 +61,14 @@ int main(int argc, char** argv) {
     const bool use_prefill = argc > 5 && std::string(argv[5]) == "prefill";  // Flint
     if (n_ctx < 2 || n_chunks_req < 1) {
       throw std::runtime_error("n_ctx and n_chunks must be positive");
+    }
+    std::ofstream loss_out;
+    if (argc > 6) {
+      loss_out.open(argv[6]);
+      if (!loss_out) {
+        throw std::runtime_error(std::string("cannot write ") + argv[6]);
+      }
+      loss_out.precision(9);
     }
     std::ifstream in(argv[2]);
     if (!in) {
@@ -122,6 +134,9 @@ int main(int argc, char** argv) {
           sum_nll += nll;  // Flint
           sum_nll2 += nll * nll;  // Flint
           ++count;  // Flint
+          if (loss_out.is_open()) {
+            loss_out << chunk << ' ' << pos << ' ' << nll << '\n';
+          }
         }  // Flint
       } else {  // Flint
         // Flint: token-loop scoring. CopyLastLogits copies decode.logits, the
@@ -140,6 +155,9 @@ int main(int argc, char** argv) {
             sum_nll += nll;  // Flint
             sum_nll2 += nll * nll;  // Flint
             ++count;  // Flint
+            if (loss_out.is_open()) {
+              loss_out << chunk << ' ' << pos << ' ' << nll << '\n';
+            }
           }  // Flint
         }  // Flint
       }  // Flint

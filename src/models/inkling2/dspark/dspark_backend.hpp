@@ -131,6 +131,16 @@ public:
       std::uint64_t* rng_state) override;
   [[nodiscard]] bool SupportsSampledProposals() const noexcept override;
 
+  [[nodiscard]] bool SupportsDeviceTargetHidden() const noexcept override;
+  void UpdateTargetHiddenDevice(const float* device_row,
+                                std::size_t width) override;
+
+  // Width-auto (SUPERROC_DSPARK_WIDTH=auto): expected-tokens-per-ms draft
+  // width. Chooses the draft count before the call from the global accept
+  // mean, then truncates after the call from the per-row bin probabilities;
+  // replaces P_MIN and GOVERN in this mode only. Verification stays exact.
+  [[nodiscard]] bool WidthAutoActive() const noexcept { return width_auto_; }
+
   void AcceptFeedback(std::span<const tokenization::TokenId> accepted,
                       tokenization::TokenId correction_token) override;
 
@@ -169,12 +179,36 @@ private:
   [[nodiscard]] bool FlushPending(std::uint32_t position);
   [[nodiscard]] bool InjectRows(const float* rows, std::uint32_t first,
                                 std::size_t count);
+  [[nodiscard]] bool InjectDeviceRows(const float* dev_rows,
+                                      std::uint32_t first, std::size_t count);
+  // Device-drafter-round pending device rows: D2D-staged at
+  // UpdateTargetHiddenDevice time (the verify stream already synced), flushed
+  // at the next Propose/Append. `dev_pending_first_` is absolute; both pendings
+  // flush in position order.
+  [[nodiscard]] bool DevicePendingEmpty() const noexcept {
+    return dev_pending_count_ == 0;
+  }
+  void ClearDevicePending() noexcept;
+  // Forget every held-back row, host and device: a restore, a reset or a gap
+  // leaves them describing an abandoned tail.
+  void DropPendingRows() noexcept;
+  [[nodiscard]] bool StageDeviceRow(const float* device_row);
   void ReportTraces() const;
   void ResetTraces() noexcept;
   [[nodiscard]] std::size_t FeatureWidth() const noexcept {
     return static_cast<std::size_t>(taps_.size()) *
            model_->GetWeights().config.hidden;
   }
+  // Device-drafter-round width-auto pieces (SUPERROC_DSPARK_WIDTH=auto).
+  [[nodiscard]] double WidthGlobalMean() const noexcept;
+  [[nodiscard]] double WidthBinProb(unsigned bin) const noexcept;
+  [[nodiscard]] std::uint32_t WidthChoosePost(
+      std::uint32_t count) const noexcept;
+  void WidthTrainFeedback(std::size_t accepted_count);
+  void ValueResetRequest() noexcept;
+  void ValueTrainFeedback(std::size_t accepted_count, double verify_ms);
+  // A plain step follows: remember when and where it starts.
+  void ValueMarkPlain(std::uint32_t pos) noexcept;
   // Follow-up coherence (SUPERROC_INK_DSPARK_RESUME=1): whether the rows the
   // device holds for a restored prefix match the tokens being re-fed, and
   // the rewind that reuses them.
@@ -198,6 +232,12 @@ private:
   InkDsparkGpuDraftConfig config_;
   std::array<std::uint32_t, 4> taps_{};
   std::vector<float> pending_target_features_;
+  // Device-drafter-round device staging ([64][FeatureWidth] floats on the
+  // device); the allocation persists, the count resets per request and per
+  // flush.
+  float* dev_pending_{nullptr};
+  std::uint32_t dev_pending_first_{0};
+  std::size_t dev_pending_count_{0};
   std::vector<tokenization::TokenId> proposed_tokens_;
   std::uint32_t next_inject_{0};
   bool primed_{false};
@@ -218,6 +258,50 @@ private:
   double govern_ema_{2.0};
   unsigned long govern_pause_left_{0};
   std::uint64_t govern_paused_total_{0};
+  // Device-drafter-round width-auto averages (one sample moves an average by at
+  // most 5 %): verify ms per row count 1..8, draft ms as base + per draft, and
+  // the accept probability per drafter-probability bin (halved past ~1000).
+  bool width_auto_{false};
+  double width_verify_ms_[9] = {0.0,  28.0, 36.0, 44.0, 52.0,
+                                60.0, 68.0, 76.0, 84.0};
+  double width_draft_base_ms_{5.0};
+  double width_draft_per_ms_{0.7};
+  double width_bin_acc_[10] = {};
+  double width_bin_tot_[10] = {};
+  // Last draft call, for the post-call choice and the feedback training.
+  std::array<float, 7> width_last_pmax_{};
+  std::uint32_t width_last_count_{0};
+  double width_last_draft_ms_{0.0};
+  std::uint64_t width_last_propose_ns_{0};
+  // Consecutive-trigger pause: 8 bad-window steps, doubling to 64.
+  double width_window_tok_{0.0};
+  double width_window_ms_{0.0};
+  unsigned width_window_n_{0};
+  unsigned long width_pause_left_{0};
+  unsigned long width_pause_len_{8};
+  // SUPERROC_DSPARK_WIDTH=value: draft width by expected value (see
+  // dspark_value.hpp).
+  bool width_value_{false};
+  double value_gain_{0.5};
+  int value_since_{0};
+  // Measured costs per depth bucket, seeded from the tables in
+  // dspark_value.hpp and updated from the wall clock.
+  double value_plain_ms_[4] = {};
+  double value_verify_ms_[4][9] = {};
+  double value_draft_ms_[4][8] = {};
+  double value_acc_[7][12] = {};
+  double value_tot_[7][12] = {};
+  std::array<float, 7> value_last_pmax_{};
+  std::uint32_t value_last_keep_{0};
+  std::uint32_t value_last_cnt_{0};
+  std::uint32_t value_last_depth_{0};
+  double value_last_draft_ms_{0.0};
+  std::uint64_t value_last_propose_ns_{0};
+  std::uint64_t value_last_empty_ns_{0};
+  std::uint32_t value_last_empty_depth_{0};
+  bool value_have_empty_{false};
+  bool value_first_{true};
+  bool value_paused_{false};
   // Past the device context cache: proposals stop and committed rows are
   // counted but not injected, until the next Reset.
   bool disabled_{false};
@@ -249,6 +333,9 @@ private:
   std::uint64_t trace_g_floor_{0};
   std::uint64_t trace_g_govern_{0};
   std::uint64_t trace_g_other_{0};
+  // Greedy proposals so far this request; the first five print their tokens
+  // under the same switch (a same-state check against another engine).
+  std::uint64_t trace_round_{0};
 };
 
 }  // namespace superroc::hip

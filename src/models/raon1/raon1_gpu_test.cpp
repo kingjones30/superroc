@@ -53,6 +53,12 @@ constexpr const char* kFallbackPrompt =
     "arrive?";
 
 constexpr double kCosMin = 0.9999;
+// The regression verdict (the exit code) is looser than the table's 0.9999
+// column, which is a bring-up aid: with quantized weights and activations a
+// healthy engine keeps the residual stream after each block and the final
+// logits above 0.998 against the F32 reference, and a wrong kernel drops them
+// far below this bound from the first block on.
+constexpr double kRegressionCosMin = 0.995;
 
 int Fail(const std::string& what) {
   std::fprintf(stderr, "raon1_gpu_test: %s\n", what.c_str());
@@ -261,20 +267,25 @@ double NowSeconds() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2) {
-    std::fprintf(stderr,
-                 "usage: raon1_gpu_test <model.gguf> [--prompts FILE] "
-                 "[--gen FILE] [--tokens N] [--report FILE] [--json FILE]\n");
-    return 2;
+  // The artifact is the first argument, or RAON1_TARGET_MODEL when the test
+  // runs under ctest. With neither it is skipped (SKIP_RETURN_CODE 77).
+  const bool model_from_arg = argc >= 2 && argv[1][0] != '-';
+  const char* env_model = std::getenv("RAON1_TARGET_MODEL");
+  if (!model_from_arg && (env_model == nullptr || env_model[0] == '\0')) {
+    std::printf(
+        "raon1_gpu_test: skipped (usage: raon1_gpu_test <model.gguf> "
+        "[--prompts FILE] [--gen FILE] [--tokens N] [--report FILE] "
+        "[--json FILE]; or set RAON1_TARGET_MODEL)\n");
+    return 77;
   }
-  const std::string model_path = argv[1];
+  const std::string model_path = model_from_arg ? argv[1] : env_model;
   std::string prompts_file;
   std::string gen_file;
   std::string report_file;
   std::string json_file;
   std::uint32_t max_tokens = 64;
 
-  for (int i = 2; i < argc; ++i) {
+  for (int i = model_from_arg ? 2 : 1; i < argc; ++i) {
     const std::string arg = argv[i];
     const auto next = [&](const char* what) -> std::string {
       if (i + 1 >= argc) {
@@ -457,6 +468,8 @@ int main(int argc, char** argv) {
   std::int32_t worst_block = 0;
   std::string worst_name;
   std::string mla_v_note;
+  std::size_t regressions = 0;
+  std::string first_regression;
   emit("# op table: GPU vs CPU reference, last prompt position\n");
   emit("#block\tname\tn\tcos\trel_max\tverdict\n");
   for (const auto& [key, ce] : cpu_ops.map()) {
@@ -506,6 +519,22 @@ int main(int argc, char** argv) {
     if (!ok) {
       ++failures;
     }
+    const bool is_logits = name == "result_output";
+    if (name == "l_out" || is_logits) {
+      bool regressed = !(std::isfinite(m.cos) && m.cos >= kRegressionCosMin);
+      if (is_logits && !ge.empty() &&
+          std::max_element(ge.begin(), ge.end()) - ge.begin() !=
+              std::max_element(ce.data.begin(), ce.data.end()) -
+                  ce.data.begin()) {
+        regressed = true;  // the two sides pick a different next token
+      }
+      if (regressed) {
+        if (regressions == 0) {
+          first_regression = "block " + std::to_string(block) + " " + name;
+        }
+        ++regressions;
+      }
+    }
     if (std::isfinite(m.cos) && m.cos < worst_cos) {
       worst_cos = m.cos;
       worst_block = block;
@@ -523,6 +552,9 @@ int main(int argc, char** argv) {
       compared, failures, missing, topk_ok, topk_n, worst_cos, worst_block,
       worst_name.c_str());
   emit("GPU_OPS %zu CPU_OPS %zu\n", gpu_ops.map().size(), cpu_ops.map().size());
+  emit("REGRESSION_CHECK l_out and logits cos >= %.3f, same next token: %s\n",
+       kRegressionCosMin,
+       regressions == 0 ? "pass" : ("FAIL at " + first_regression).c_str());
   std::fflush(stdout);
 
   // ---- greedy decode, compared with llama.cpp ----
@@ -659,6 +691,16 @@ int main(int argc, char** argv) {
   }
   if (!report_file.empty()) {
     std::printf("REPORT %s\n", report_file.c_str());
+  }
+  // A residual stream or logits that left the reference fails the run: the
+  // table alone was easy to miss while the process still exited 0.
+  if (regressions > 0) {
+    std::fprintf(stderr,
+                 "raon1_gpu_test: the engine left the CPU reference at %s "
+                 "(%zu of the block outputs and logits below %.3f or a "
+                 "different next token)\n",
+                 first_regression.c_str(), regressions, kRegressionCosMin);
+    return 1;
   }
   return 0;
 }

@@ -20,8 +20,7 @@
 //     the batched projections (the qwen W8A8 GEMM on quantized weights, a
 //     tiled F32 GEMM on the BF16-born ones), ling3's prefill conv / gate /
 //     scan and token-parallel attention, the hyper-connections per token and
-//     the MoE grouped by expert. It sits behind SUPERROC_RAON_BATCHED_PREFILL
-//     (default off) until its gates are accepted.
+//     the MoE grouped by expert. SUPERROC_RAON_BATCHED_PREFILL=0 turns it off.
 //
 // The persistent per-sequence state: per RDA block the ling3 KdaState (conv
 // history + delta-rule S, n_head 40) and per MLA block an F32 latent cache row
@@ -71,10 +70,16 @@ struct ModelOptions {
 using Trace =
     std::function<void(std::uint32_t, const char*, const float*, std::size_t)>;
 
-/// True while SUPERROC_RAON_BATCHED_PREFILL=1: Session::EvaluateBatch and
-/// Session::Sync run their tokens through the batched prompt pass. Unset or
-/// any other value keeps the token-by-token decode step.
+/// True unless SUPERROC_RAON_BATCHED_PREFILL=0: Session::EvaluateBatch and
+/// Session::Sync run their tokens through the batched prompt pass. With 0 they
+/// take the token-by-token decode step.
 bool BatchedPrefillEnabled();
+
+/// The chunk length of the batched prompt pass: the default unless
+/// SUPERROC_RAON1_PF_CHUNK asks for a larger one. The serve snapshot boundary
+/// is rounded down to a multiple of this so a restored state continues with
+/// exactly a cold run's chunk sequence.
+[[nodiscard]] std::uint32_t PrefillChunkTokens();
 
 /// One conversation's state: the recurrent state, the MLA caches and the
 /// position counter. Prefill and decode share it.
@@ -119,6 +124,14 @@ public:
   /// True while Sync is replaying a prompt.
   [[nodiscard]] bool in_prefill() const noexcept { return in_prefill_; }
   [[nodiscard]] std::size_t AllocatedBytes() const noexcept;
+  /// Serve snapshot seams: the payload size at the current position, a save
+  /// of the device state plus the held tokens and logits, and a restore that
+  /// returns the session to the saved position with the saved tokens/logits.
+  [[nodiscard]] std::size_t SnapshotBytes() const noexcept;
+  [[nodiscard]] bool SaveSnapshot(std::vector<std::uint8_t>& out,
+                                  std::string* error_msg) const;
+  [[nodiscard]] bool RestoreSnapshot(std::span<const std::uint8_t> bytes,
+                                     std::string* error_msg);
 
 private:
   friend class Model;
@@ -169,11 +182,12 @@ public:
   /// The batched prompt pass: `tokens` from the state's current position, in
   /// chunks, leaving the last token's logits in `logits`. When `all_logits`
   /// is not empty it must hold tokens.size() * vocab_size floats and gets
-  /// every position's logits.
+  /// every position's logits. `prompt_pass` is true for prompt tokens (the
+  /// prompt-only switches apply) and false for verify and commit chunks.
   [[nodiscard]] bool Prefill(std::span<const std::int32_t> tokens, void* state,
                              std::span<float> logits,
                              std::span<float> all_logits,
-                             std::string* error_msg);
+                             std::string* error_msg, bool prompt_pass);
   /// Allocates the backend state for one sequence of at most `max_context`
   /// positions.
   [[nodiscard]] void* NewState(std::uint32_t max_context,
@@ -200,6 +214,25 @@ public:
                                std::string* error_msg = nullptr) const;
   [[nodiscard]] bool RestoreState(void* state,
                                   std::string* error_msg = nullptr) const;
+
+  /// Host-side snapshot of one sequence for the serve continuation cache: a
+  /// 64-byte header, the held tokens, the last row's logits, every RDA
+  /// block's conv history and delta S, and the MLA latent rows [0, position).
+  /// Restoring writes all of them back, so a restored state continues with
+  /// exactly a cold run's chunk sequence when the snapshot position is a
+  /// multiple of PrefillChunkTokens().
+  [[nodiscard]] std::size_t SnapshotBytesAt(
+      std::uint32_t position) const noexcept;
+  [[nodiscard]] bool SaveSnapshot(void* state,
+                                  std::span<const std::int32_t> tokens,
+                                  std::span<const float> logits,
+                                  std::vector<std::uint8_t>& out,
+                                  std::string* error_msg = nullptr) const;
+  [[nodiscard]] bool RestoreSnapshot(void* state,
+                                     std::span<const std::uint8_t> bytes,
+                                     std::vector<std::int32_t>& tokens,
+                                     std::vector<float>& logits,
+                                     std::string* error_msg = nullptr) const;
 
   /// Trace the next Step's operators (the reference's names). Device buffers
   /// are copied to the host before the callback runs. The batched prompt pass

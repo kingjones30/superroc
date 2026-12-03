@@ -133,6 +133,36 @@ int ling3_shared_ffn_d2(int qtype, int dqtype, const void* gate, const void* up,
                         const float* add, float* y,
                         hipStream_t stream = nullptr);
 
+/// The ffn_w1 tail for a fused shared SwiGLU row (SUPERROC_LING3_GATEUP_FUSE):
+/// the row is already in the shared scratch (ling3_expert_ffn_dev2_xf's
+/// fused launch wrote it, in place of the gate + up + swiglu launches), so
+/// only the quantise and the zp down run -- the same two entries ffn_w1's
+/// tail calls on the same values, writing the same bytes. The caller adds
+/// the result into the routed sum itself. LING3_ERR_ARG (no launch) when it
+/// does not apply.
+int ling3_shared_fused_tail(int dqtype, const void* down, int k, int n_ffs,
+                            float* f, hipStream_t stream = nullptr);
+
+/// Routed gate/up/GLU and the shared expert's gate/up/GLU in one launch
+/// (SUPERROC_LING3_GATEUP_FUSE), then the routed down exactly as
+/// ling3_expert_ffn_dev2_x runs it. `sqtype/sgate/sup/n_ffs/slimit` are the
+/// shared expert's gate type, gate rows, up rows, row count and clamp; the
+/// SwiGLU row lands in the shared scratch for ling3_shared_fused_tail.
+/// LING3_ERR_ARG (no launch) when the shared rows do not fit the routed grid
+/// (n_ffs != n_ff) or a type is outside the Q8_1 set, so the caller falls
+/// back to the two separate calls.
+int ling3_expert_ffn_dev2_xf(int qtype, int dqtype, const void* gate,
+                             const void* up, const void* down, const float* x,
+                             const int* ids_d, const float* weights_d,
+                             int n_used, int n_expert, int k, int n_ff,
+                             float limit, float* y, int xq_ready,
+                             hipStream_t stream, int sqtype, const void* sgate,
+                             const void* sup, int n_ffs, float slimit);
+
+/// The SUPERROC_LING3_GATEUP_FUSE mode (0 off, 1 fused, 2 fused + per-call
+/// byte check), read once from the environment.
+int ling3_gateup_fuse_mode(void);
+
 /// Matvec against a slot the caller filled: the ROCmFP4 pair, Q4_0 / Q4_1 /
 /// Q5_0 / Q8_0 through ling3_gemv_fp4_q8, Q6_K (k % 256 == 0) through
 /// lvl_gemv_q6k_cta64_q8 on the slot's pair instead of GENERIC. LING3_ERR_TYPE

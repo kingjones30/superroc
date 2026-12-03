@@ -95,7 +95,7 @@ struct superroc_fp4_gemv_list_item {
   int n;
 };
 
-/// y_i = W_i * act(slot_i) for 1..4 ROCmFP4 matrices, one launch. Grid is the
+/// y_i = W_i * act(slot_i) for 1..6 ROCmFP4 matrices, one launch. Grid is the
 /// sum of each matrix's block count. Each row's math and order match
 /// superroc_fp4_gemv_fp4_q8's CTA-64 / grid-stride kernel. Returns
 /// SUPERROC_FP4_ERR_ARG (nothing queued) when the warp-per-row variant is on,
@@ -363,7 +363,7 @@ int superroc_fp4_q8_peek(int slot, int8_t* qs_out, float* ds_out, int k);
 /// the capacity is enough. Not safe to call inside a captured graph.
 int superroc_fp4_verify_m_reserve(int total);
 
-/// Matvec of n rows against m = 2..8 token-major activation rows.
+/// Matvec of n rows against m = 2..16 token-major activation rows.
 /// y[t * n + row] matches m calls to superroc_fp4_gemv_fp4 bitwise. Returns
 /// SUPERROC_FP4_ERR_ARG (no allocation) when the reserve is short.
 int superroc_fp4_gemv_verify_m(int qtype, const void* W, const float* x,
@@ -387,6 +387,45 @@ int superroc_fp4_gemv_verify_m_xq(int qtype, const void* W, const float* x,
 int superroc_fp4_gemv_verify_m_q(int qtype, const void* W, const int8_t* xq,
                                  const float* xd, float* y, int k, int n, int m,
                                  hipStream_t stream = nullptr);
+
+// Strided verify GEMVs, no staging launch.
+// x holds m rows of k floats at stride x_stride; y holds m rows of n floats
+// at stride y_stride. Bit-identical to verify_m of the same floats.
+int superroc_fp4_gemv_verify_m_strided(int qtype, const void* W, const float* x,
+                                       int x_stride, float* y, int y_stride,
+                                       int k, int n, int m,
+                                       hipStream_t stream = nullptr);
+
+// Strided-output verify_m_q. xq/xd are the
+// contiguous [m][k] fold buffers; y holds m rows of n floats at stride
+// y_stride. Bit-identical to verify_m_q, no staging launch.
+int superroc_fp4_gemv_verify_m_q_strided(int qtype, const void* W,
+                                         const int8_t* xq, const float* xd,
+                                         float* y, int y_stride, int k, int n,
+                                         int m, hipStream_t stream = nullptr);
+
+// Up to 6 independent rows-verify GEMVs in
+// one launch (the five F2 input projections of a rows pass). Per matrix: FP4
+// weights W with row stride row_bytes, the caller-held Q8_1 activation
+// (xq/xd, [m][k] token-major like the fold buffers), output y ([m][n]
+// token-major at row stride y_stride), k inputs, n outputs. Every row of
+// every matrix keeps its own block with the verify_mt body (same wave walk,
+// same sums, same stores), so y is bit-identical to one
+// superroc_fp4_gemv_verify_m_q per matrix; only the launch is shared.
+struct superroc_fp4_verify_list_item {
+  int qtype;
+  const void* w;
+  unsigned long long row_bytes;
+  const int8_t* xq;
+  const float* xd;
+  float* y;
+  int k;
+  int n;
+  int y_stride;
+};
+int superroc_fp4_gemv_verify_list_q(int count,
+                                    const superroc_fp4_verify_list_item* items,
+                                    int m, hipStream_t stream = nullptr);
 
 /// Exhaustively check the FP4 nibble -> int8 perm codebook against
 /// 2 * superroc_fp4_rocmfp4_code. Returns the number of disagreeing byte lanes
@@ -522,6 +561,34 @@ int superroc_fp4_moe_hs_peek_set(int set, float* out, int n);
 int superroc_fp4_moe_hs_m_peek_set(int set, float* out, int n);
 int superroc_fp4_q8_peek_set(int set, int slot, int8_t* qs_out, float* ds_out,
                              int k);
+
+// Device-only pieces of the union path: the plan (plan[0] = D distinct
+// experts, plan[1+d] the expert id, plan[65+d] its pair count,
+// plan[129+d*64+i] the pair index row * n_used + slot) and the combine (the
+// weighted sum over each row's experts).
+int superroc_fp4_moe_union_plan_only(const int* ids_d, int rows, int n_used,
+                                     int n_expert, int* plan_d, int* rc_d,
+                                     hipStream_t stream);
+int superroc_fp4_moe_union_combine_only(const float* partial,
+                                        const float* weights_d, float* y,
+                                        int rows, int n_used, int k,
+                                        hipStream_t stream);
+
+// Wide routed-expert kernels (inkling2_moe_wide.hip) for 1..8 rows that read
+// each distinct expert's weights once. Fixed geometry: k = 2304, n_ff = 1152,
+// ROCmFP4 weights. The gate + up step writes each pair's Q8_1 hidden row
+// (hq [pairs][n_ff], hd [pairs][n_ff / 32]); the down step writes the
+// unweighted partials [pairs][k] in the plan's order. max_distinct sizes the
+// down grid; blocks beyond the plan's count return at once.
+int superroc_ink_moe_wide_gate(const void* gate_up, size_t rb_k,
+                               const int* ids_d, int rows, const int8_t* xq,
+                               const float* xd, int8_t* hq, float* hd, int n_ff,
+                               int n_used, int n_expert, int k, float beta,
+                               float lb, int* rc_d, hipStream_t stream);
+int superroc_ink_moe_wide_down(int qtype, const void* down, size_t rb_ff,
+                               const int8_t* hq, const float* hd,
+                               float* partial, const int* plan_d,
+                               int max_distinct, hipStream_t stream);
 
 #ifdef __cplusplus
 }

@@ -13,12 +13,14 @@
 #include "src/core/env.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/models/flint/hip/flint_attention.hpp"  // Flint
+#include "src/models/flint/hip/flint_decode.hpp"     // Flint rows pass
 #include "src/models/glimmer/hip/glimmer_decode.hpp"  // LFM2 (fp32 KV + attention)
 #include "src/models/inkling2/hip/inkling2_decode.hpp"
 #include "src/models/lfm2/hip/lfm2_attention.hpp"
 #include "src/models/lfm2/hip/lfm2_kernels.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
+#include "src/models/qwen/hip/detail/kv_q8_store.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/ops.hpp"
@@ -32,6 +34,8 @@ namespace {
 constexpr std::size_t kMaxDecodeBatch = 8;
 static_assert(kQwenMaxDraftTokens + 1 == kMaxDecodeBatch,
               "a verification item is the anchor token plus the drafts");
+// Rows one sequence may verify in a call: drafts of up to 15 tokens.
+constexpr std::size_t kMaxVerifyTokens = 16;
 
 // GPU spans inside one verification forward.
 struct VerifyProf {
@@ -98,6 +102,20 @@ struct VerifyProf {
   }
 }
 
+// Columns per verify pass. The FP4 verify kernel reads each weight block once
+// for up to 16 columns (two waves per block), so a 16-row pass costs about the
+// same as an 8-row one. SUPERROC_VERIFY_WAVE_ROWS=16 opts in; otherwise 8.
+// Read once per process.
+[[nodiscard]] std::size_t VerifyWaveRows() noexcept {
+  static const std::size_t rows = [] {
+    const char* e = std::getenv("SUPERROC_VERIFY_WAVE_ROWS");
+    const bool sixteen =
+        e != nullptr && e[0] == '1' && e[1] == '6' && e[2] == '\0';
+    return sixteen ? std::size_t{16} : std::size_t{8};
+  }();
+  return rows;
+}
+
 [[nodiscard]] std::size_t VerifyTrafficBytes(
     const models::QwenTensorRef& tensor, std::size_t batch) noexcept {
   const std::size_t once = VerifyWeightBytes(tensor.type, tensor.num_elements);
@@ -109,15 +127,15 @@ struct VerifyProf {
     return once;
   }
   // The small-m FP4 path reads each weight tile once.
-  if (IsRocmFp4(tensor.type) && batch >= 2 && batch <= 8) {
+  if (IsRocmFp4(tensor.type) && batch >= 2 && batch <= VerifyWaveRows()) {
     return once;
   }
   return once * batch;
 }
 
-// Chunked-vs-per-row switch for the >8-row integer path.
-// Read per call (only multi-row verify with batch > 8 reaches it): the test
-// toggles it mid-process to compare both forms bit for bit. One
+// Chunked-vs-per-row switch for the >VerifyWaveRows()-row integer path.
+// Read per call (only multi-row verify with batch > VerifyWaveRows() reaches
+// it): the test toggles it mid-process to compare both forms bit for bit. One
 // stderr line per process the first time it is seen on (the read stays per
 // call; only the announcement is once).
 [[nodiscard]] bool VerifyNoChunk() {
@@ -135,8 +153,8 @@ struct VerifyProf {
   return on;
 }
 
-// Batch > 8 as <= 8-row verify_m calls (bit-identical to
-// the one-row arithmetic), with a single tail row via the
+// Batch > VerifyWaveRows() as <= VerifyWaveRows()-row verify_m calls
+// (bit-identical to the one-row arithmetic), with a single tail row via the
 // per-row integer GEMV (likewise identical). False when any chunk refuses;
 // the caller then runs the same fallback as for any refused integer launch.
 bool TryLaunchChunkedVerifyM(core::GgmlType type, const void* weights,
@@ -151,7 +169,8 @@ bool TryLaunchChunkedVerifyM(core::GgmlType type, const void* weights,
                                   output + row * output_size, output_size,
                                   input_size, stream);
     }
-    const auto m = static_cast<int>(std::min<std::size_t>(8, left));
+    const auto m =
+        static_cast<int>(std::min<std::size_t>(VerifyWaveRows(), left));
     if (superroc_fp4_gemv_verify_m(
             RocmFp4Qtype(type), weights, input + row * input_size,
             output + row * output_size, static_cast<int>(input_size),
@@ -172,9 +191,9 @@ bool TryLaunchVerifyInteger(const models::QwenTensorRef& weight,
                             const float* input, float* output,
                             std::size_t batch_size, std::size_t output_size,
                             std::size_t input_size, hipStream_t stream) {
-  // Intercept m = 2..8 first, including the LM head (n > 8192
+  // Intercept m = 2..VerifyWaveRows() first, including the LM head (n > 8192
   // takes the 2048-wide grid stride).
-  if (batch_size >= 2 && batch_size <= 8) {
+  if (batch_size >= 2 && batch_size <= VerifyWaveRows()) {
     const int rc = superroc_fp4_gemv_verify_m(
         RocmFp4Qtype(weight.type), weight.data, input, output,
         static_cast<int>(input_size), static_cast<int>(output_size),
@@ -188,7 +207,7 @@ bool TryLaunchVerifyInteger(const models::QwenTensorRef& weight,
                    "VERIFY_M_FALLBACK rc=%d n=%zu k=%zu warm=%zu batch=%zu\n",
                    rc, output_size, input_size, RocmFp4WarmedK(), batch_size);
     }
-  } else if (batch_size > 8 && !VerifyNoChunk()) {
+  } else if (batch_size > VerifyWaveRows() && !VerifyNoChunk()) {
     if (TryLaunchChunkedVerifyM(weight.type, weight.data, input, output,
                                 batch_size, output_size, input_size, stream)) {
       return true;
@@ -236,7 +255,7 @@ bool VerifyQ8ReuseOn() {
 bool TryLaunchVerifyIntegerGroup(
     std::initializer_list<VerifyGroupMember> members, const float* input,
     std::size_t batch_size, std::size_t input_size, hipStream_t stream) {
-  if (VerifyQ8ReuseOn() && batch_size >= 2 && batch_size <= 8) {
+  if (VerifyQ8ReuseOn() && batch_size >= 2 && batch_size <= VerifyWaveRows()) {
     bool first = true;
     bool ok = true;
     for (const auto& member : members) {
@@ -767,6 +786,12 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     throw std::length_error(
         "Qwen GPU decode width exceeds the coordinator arena capacity");
   }
+  // multi-session batch decode (W3 per-row writes + split-K
+  // readers) has no int8 arms yet, so an int8 coordinator refuses the batch
+  // (the "one session" gate of the SUPERROC_KV8 selection). Single-session
+  // decode stays on the decode_step path.
+  ThrowIfKv8PathUnsupported(coordinator->policy_.kv_cache_storage,
+                            "multi-session batch decode (W3/split-K)");
 
   bool capture_replay = false;
   for (const auto& item : items) {
@@ -872,6 +897,10 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
 
       const std::uint32_t attention_layer =
           layer_index / config.full_attention_interval;
+      // covered by the ForwardTokenBatch int8 refusal above;
+      // defense in depth for the W3 per-row write path.
+      ThrowIfKv8PathUnsupported(coordinator->policy_.kv_cache_storage,
+                                "multi-session per-row write (W3)");
       for (std::size_t row = 0; row < batch_size; ++row) {
         auto& state_arena = items[row].executor->arena_;
         const std::size_t total_k = state_arena.GetAttentionKvPlaneElements();
@@ -1146,7 +1175,7 @@ QwenGpuExecutor::ForwardVerificationBatch(
   const auto& config = weights_.config;
   const bool capture_prompt_hidden_ = coordinator.capture_prompt_hidden_;
   const auto policy = coordinator.policy_.Fingerprint();
-  constexpr std::size_t kMaxRows = kMaxDecodeBatch * kMaxDecodeBatch;
+  constexpr std::size_t kMaxRows = kMaxDecodeBatch * kMaxVerifyTokens;
   std::array<std::size_t, kMaxDecodeBatch> offsets{};
   std::size_t batch_size = 0;
   for (std::size_t index = 0; index < items.size(); ++index) {
@@ -1157,7 +1186,7 @@ QwenGpuExecutor::ForwardVerificationBatch(
         executor->capture_prompt_hidden_ != capture_prompt_hidden_ ||
         !std::ranges::equal(executor->arena_.GetTargetLayerCapture(),
                             arena_.GetTargetLayerCapture()) ||
-        item.tokens.empty() || item.tokens.size() > kMaxDecodeBatch) {
+        item.tokens.empty() || item.tokens.size() > kMaxVerifyTokens) {
       throw std::invalid_argument(
           "Qwen verification has incompatible sessions or token counts");
     }
@@ -1358,6 +1387,10 @@ QwenGpuExecutor::ForwardVerificationBatch(
         const std::uint32_t start_pos = item.position;
         const std::size_t total_k = state_arena.GetAttentionKvPlaneElements();
         if (fused_qknorm_rope_kv) {
+          // Under kInt8 the fused writer (W1) also stores the int8 planes and
+          // the fp16 block scales into each session's arena (the int8 planes
+          // are null unless kInt8 is on; the kernel stores Q8_0 blocks when
+          // they are given, f16 otherwise).
           LaunchBatchedFusedQKNormRoPEKvWrite(
               (scratch.attention.q.data() + offset * attention_size),
               (scratch.attention.k.data() + offset * kv_size),
@@ -1376,10 +1409,20 @@ QwenGpuExecutor::ForwardVerificationBatch(
               state_arena.GetMaxContext(), config.num_attention_heads,
               config.num_key_value_heads, config.head_dim, config.rotary_dim,
               config.rope_theta, 1e-6F, arena_.stream,
-              item.executor->vision_input_.rope());
+              item.executor->vision_input_.rope(),
+              state_arena.d_attention_kv_i8,
+              OffsetIfPresent(
+                  static_cast<std::int8_t*>(state_arena.d_attention_kv_i8),
+                  total_k),
+              state_arena.d_attention_kv_scale,
+              OffsetIfPresent(
+                  static_cast<std::uint16_t*>(state_arena.d_attention_kv_scale),
+                  total_k / kQwenQ8BlockSize));
           // Exact verification projections do not use weight dequantization
           // scratch. Reuse it for independent split-K rows without allocating
-          // another buffer or changing the scalar decode workspace.
+          // another buffer or changing the scalar decode workspace. The int8
+          // planes are null unless kInt8 is on; the launcher dequantizes from
+          // them on load.
           auto attention_scratch = scratch.attention.split_k;
           if (scratch.decode.weight_bf16.size_bytes() >=
               sequence_size * attention_scratch.size_bytes()) {
@@ -1400,7 +1443,14 @@ QwenGpuExecutor::ForwardVerificationBatch(
               attention_layer, start_pos, sequence_size,
               state_arena.GetMaxContext(), config.num_attention_heads,
               config.num_key_value_heads, config.head_dim, arena_.stream,
-              attention_scratch);
+              attention_scratch, state_arena.d_attention_kv_i8,
+              OffsetIfPresent(
+                  static_cast<std::int8_t*>(state_arena.d_attention_kv_i8),
+                  total_k),
+              state_arena.d_attention_kv_scale,
+              OffsetIfPresent(
+                  static_cast<std::uint16_t*>(state_arena.d_attention_kv_scale),
+                  total_k / kQwenQ8BlockSize));
         } else {
           for (std::size_t row = 0; row < sequence_size; ++row) {
             float* const query =
@@ -1428,8 +1478,15 @@ QwenGpuExecutor::ForwardVerificationBatch(
                     row * attention_size,
                 attention_layer, position, state_arena.GetMaxContext(),
                 config.num_attention_heads, config.num_key_value_heads,
-                config.head_dim, arena_.stream,
-                state_arena.d_split_k_attention);
+                config.head_dim, arena_.stream, state_arena.d_split_k_attention,
+                false, state_arena.d_attention_kv_i8,
+                OffsetIfPresent(
+                    static_cast<std::int8_t*>(state_arena.d_attention_kv_i8),
+                    total_k),
+                state_arena.d_attention_kv_scale,
+                OffsetIfPresent(static_cast<std::uint16_t*>(
+                                    state_arena.d_attention_kv_scale),
+                                total_k / kQwenQ8BlockSize));
           }
         }
       }
@@ -2435,6 +2492,437 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
   }
   last_hidden_offset_ = (rows - 1) * H;
   return predictions;
+}
+
+// Flint (SUPERROC_FLINT_BATCH_SESSIONS=1): K independent sessions' next tokens
+// as one cross-session rows pass. Every launch below is a row's exact decode
+// launch (ExecuteFlintDecodeStep), with the stateless projections hoisted to
+// the row-batched forms ForwardFlintVerificationRows already proves
+// bit-identical per row (verify_m / exact GEMM over the rows' contiguous
+// activations). Rows never depend on each other: each reads only its own KV
+// plane at its own position.
+std::vector<tokenization::TokenId> ExecuteFlintDecodeRowsMulti(
+    QwenGpuArena& arena, const models::QwenModelWeights& weights,
+    std::span<const FlintDecodeRow> rows_in, float* logits_staging) {
+  const auto& config = weights.config;
+  if (!config.flint) {
+    throw std::runtime_error("flint rows called for a non-flint config");
+  }
+  const std::size_t n = rows_in.size();
+  if (n < 2 || n > kMaxDecodeBatch) {
+    throw std::invalid_argument(
+        "flint rows pass requires two to eight sessions");
+  }
+  if (logits_staging == nullptr) {
+    throw std::invalid_argument("flint rows pass has no logits staging");
+  }
+  for (const auto& row : rows_in) {
+    if (row.arena == nullptr) {
+      throw std::invalid_argument("flint rows pass contains a null session");
+    }
+    if (row.arena->d_kv_cache == nullptr) {
+      throw std::runtime_error("flint rows pass requires the fp32 KV cache");
+    }
+    if (row.pos >= row.arena->GetMaxContext()) {
+      throw std::length_error(
+          "flint token position exceeds a batched session context");
+    }
+    if (row.arena->GetMaxContext() != arena.GetMaxContext()) {
+      throw std::invalid_argument(
+          "flint rows sessions have different context lengths");
+    }
+  }
+
+  const std::size_t H = config.hidden_size;
+  const std::size_t attn =
+      static_cast<std::size_t>(config.num_attention_heads) * config.head_dim;
+  const std::size_t kv =
+      static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;
+  const std::size_t I = config.intermediate_size;
+  const std::size_t S = config.expert_shared_feed_forward_length;
+  const float eps = config.norm_eps_pre;
+  auto scratch = arena.GetScratchView(n);
+  if (scratch.decode.hidden.size() < n * H ||
+      scratch.decode.normed.size() < n * H ||
+      scratch.attention.q.size() < n * attn ||
+      scratch.attention.k.size() < n * kv ||
+      scratch.attention.v.size() < n * kv ||
+      scratch.ssm.out.size() < n * std::max(H, attn) ||
+      scratch.attention.output.size() < n * H ||
+      scratch.ffn.activation.size() < n * std::max(I, S) ||
+      scratch.ffn.out.size() < n * H ||
+      scratch.decode.prompt_tokens.size() < n) {
+    throw std::runtime_error("flint rows scratch is short");
+  }
+  hipStream_t stream = arena.stream;
+  const std::uint32_t max_ctx = arena.GetMaxContext();
+  const std::uint32_t heads = config.num_attention_heads;
+  const std::uint32_t kv_heads = config.num_key_value_heads;
+  const std::uint32_t head_dim = config.head_dim;
+  const std::uint32_t rotary_dim = config.rotary_dim;
+  const float rope_theta = config.rope_theta;
+  const std::uint32_t n_expert = config.expert_count;
+  const std::uint32_t n_used = config.expert_used_count;
+  const std::uint32_t expert_ff = config.expert_feed_forward_length;
+
+  // Stage the tokens for the shared embedding, then the positions.
+  std::vector<std::uint32_t> host_values(n);
+  for (std::size_t r = 0; r < n; ++r) {
+    host_values[r] = static_cast<std::uint32_t>(rows_in[r].token);
+  }
+  HIP_CHECK(hipMemcpyAsync(scratch.decode.prompt_tokens.data(),
+                           host_values.data(), n * sizeof(std::uint32_t),
+                           hipMemcpyHostToDevice, stream));
+  LaunchBatchedEmbeddingLookup(weights.token_embd.data, weights.token_embd.type,
+                               scratch.decode.prompt_tokens.data(),
+                               scratch.decode.hidden.data(), n, H, stream);
+  for (std::size_t r = 0; r < n; ++r) {
+    host_values[r] = rows_in[r].pos;
+  }
+  HIP_CHECK(hipMemcpyAsync(scratch.decode.prompt_tokens.data(),
+                           host_values.data(), n * sizeof(std::uint32_t),
+                           hipMemcpyHostToDevice, stream));
+  const std::uint32_t* d_pos = scratch.decode.prompt_tokens.data();
+
+  if (config.num_layers != 0) {
+    for (std::size_t r = 0; r < n; ++r) {
+      LaunchRMSNorm(scratch.decode.hidden.data() + r * H,
+                    static_cast<const float*>(weights.layers[0].attn_norm.data),
+                    scratch.decode.normed.data() + r * H, H, eps, stream);
+    }
+  }
+
+  for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+    const auto& layer = weights.layers[l];
+    // Hoisted q/k/v projections: one rows launch per tensor group, the exact
+    // verify_m / exact-GEMM forms (bit-identical per row to LaunchGEMV).
+    const bool shared_qkv = IsRocmFp4(layer.attn_q.type) &&
+                            IsRocmFp4(layer.attn_k.type) &&
+                            IsRocmFp4(layer.attn_v.type) &&
+                            RocmFp4ShapeOk(attn, H) && RocmFp4ShapeOk(kv, H);
+    if (!shared_qkv || !TryLaunchVerifyIntegerGroup(
+                           {{&layer.attn_q, scratch.attention.q.data(), attn},
+                            {&layer.attn_k, scratch.attention.k.data(), kv},
+                            {&layer.attn_v, scratch.attention.v.data(), kv}},
+                           scratch.decode.normed.data(), n, H, stream)) {
+      LaunchVerifyProjection(layer.attn_q, scratch.decode.normed.data(),
+                             scratch.attention.q.data(), n, attn, H, stream,
+                             DecodeSingleIntegerPath(layer.attn_q, attn, H));
+      LaunchVerifyProjection(layer.attn_k, scratch.decode.normed.data(),
+                             scratch.attention.k.data(), n, kv, H, stream,
+                             DecodeSingleIntegerPath(layer.attn_k, kv, H));
+      LaunchVerifyProjection(layer.attn_v, scratch.decode.normed.data(),
+                             scratch.attention.v.data(), n, kv, H, stream,
+                             DecodeSingleIntegerPath(layer.attn_v, kv, H));
+    }
+    const bool use_rope = config.LayerUsesRope(l);
+    const std::uint32_t window = config.LayerSwaWindow(l);
+    const bool fuse_qkrope = FlintFuseQkRopeEnabled();
+    for (std::size_t r = 0; r < n; ++r) {
+      QwenGpuArena& row_arena = *rows_in[r].arena;
+      float* q = scratch.attention.q.data() + r * attn;
+      float* k = scratch.attention.k.data() + r * kv;
+      float* v = scratch.attention.v.data() + r * kv;
+      const std::uint32_t* row_pos = d_pos + r;
+      const std::uint32_t pos = rows_in[r].pos;
+      const std::size_t plane = row_arena.GetAttentionKvPlaneElements();
+      float* v_cache = row_arena.d_kv_cache + plane;
+      const bool kv16 =
+          FlintKv16DecodeEnabled() && row_arena.d_glimmer_kv_f16 != nullptr;
+      const bool kv8 = FlintKv8DecodeEnabled() &&
+                       row_arena.d_flint_kv8_values != nullptr &&
+                       row_arena.d_flint_kv8_scales != nullptr;
+      if (fuse_qkrope) {
+        void* kv_f16 = (kv16 || kv8) ? row_arena.d_glimmer_kv_f16 : nullptr;
+        Require(LaunchFlintFusedQkRope(
+            q, k, v, static_cast<const float*>(layer.attn_q_norm.data),
+            static_cast<const float*>(layer.attn_k_norm.data),
+            row_arena.d_kv_cache, v_cache, kv_f16, l, row_pos,
+            use_rope ? 1U : 0U, max_ctx, heads, kv_heads, head_dim, rotary_dim,
+            rope_theta, eps, plane, stream));
+      } else {
+        LaunchPerHeadRMSNorm(q,
+                             static_cast<const float*>(layer.attn_q_norm.data),
+                             q, heads, head_dim, eps, stream);
+        LaunchPerHeadRMSNorm(k,
+                             static_cast<const float*>(layer.attn_k_norm.data),
+                             k, kv_heads, head_dim, eps, stream);
+        if (use_rope) {
+          LaunchRoPE(q, k, heads, kv_heads, head_dim, rotary_dim, row_pos,
+                     rope_theta, stream, nullptr);
+        }
+        Require(LaunchFlintWriteKvDevPos(k, v, row_arena.d_kv_cache, v_cache, l,
+                                         row_pos, max_ctx, kv_heads, head_dim,
+                                         stream));
+        if (kv16 || kv8) {
+          Require(LaunchFlintWriteKvF16DevPos(k, v, row_arena.d_glimmer_kv_f16,
+                                              l, row_pos, max_ctx, kv_heads,
+                                              head_dim, plane, stream));
+        }
+      }
+      if (kv8) {
+        Require(LaunchFlintWriteKvI8DevPos(k, v, row_arena.d_flint_kv8_values,
+                                           row_arena.d_flint_kv8_scales, l,
+                                           row_pos, max_ctx, kv_heads, head_dim,
+                                           plane, plane / head_dim, stream));
+      }
+      const float* sinks = static_cast<const float*>(layer.attn_sinks.data);
+      if (FlintSplitKEnabled()) {
+        const std::uint32_t n_splits = window == 0U ? FlintSplitsFullForPos(pos)
+                                                    : FlintSplitsSwaForPos(pos);
+        float* partial = row_arena.d_lfm2_attn_partial;
+        if (kv8) {
+          const void* k_i8 = row_arena.d_flint_kv8_values;
+          const void* v_i8 = static_cast<const std::int8_t*>(k_i8) + plane;
+          const float* k_sc = row_arena.d_flint_kv8_scales;
+          const float* v_sc = k_sc + plane / head_dim;
+          Require(LaunchFlintDecodeAttentionI8(
+              q, k_i8, k_sc, v_i8, v_sc, scratch.ssm.out.data() + r * attn, l,
+              row_pos, window, max_ctx, heads, kv_heads, head_dim, n_splits,
+              partial, sinks, stream));
+        } else if (kv16) {
+          const void* k_f16 = row_arena.d_glimmer_kv_f16;
+          const void* v_f16 = static_cast<const std::uint16_t*>(k_f16) + plane;
+          Require(LaunchFlintDecodeAttentionF16(
+              q, k_f16, v_f16, scratch.ssm.out.data() + r * attn, l, row_pos,
+              window, max_ctx, heads, kv_heads, head_dim, n_splits, partial,
+              sinks, stream));
+        } else {
+          Require(LaunchFlintDecodeAttention(
+              q, row_arena.d_kv_cache, v_cache,
+              scratch.ssm.out.data() + r * attn, l, row_pos, window, max_ctx,
+              heads, kv_heads, head_dim, n_splits, partial, sinks, stream));
+        }
+      } else {
+        Require(LaunchGlimmerWindowAttention(
+            q, nullptr, row_arena.d_kv_cache, v_cache,
+            scratch.ssm.out.data() + r * attn, l, pos, window, max_ctx, heads,
+            kv_heads, head_dim, attn, 0, plane,
+            scratch.ssm.out.size() - r * attn, stream, sinks));
+      }
+    }
+    // Hoisted o projection.
+    LaunchVerifyProjection(layer.attn_output, scratch.ssm.out.data(),
+                           scratch.attention.output.data(), n, H, attn, stream,
+                           DecodeSingleIntegerPath(layer.attn_output, H, attn));
+    // Per row: residual add + ffn RMSNorm (decode's exact unfused pair; the
+    // Q8 side copy of FUSE_QUANT is the same norm plus the expert batch's own
+    // per-32-block quant, so the bytes it feeds are identical).
+    for (std::size_t r = 0; r < n; ++r) {
+      Require(
+          LaunchLfm2AddRMSNorm(scratch.decode.hidden.data() + r * H,
+                               scratch.attention.output.data() + r * H,
+                               static_cast<const float*>(layer.ffn_norm.data),
+                               scratch.decode.normed.data() + r * H,
+                               static_cast<std::uint32_t>(H), eps, stream));
+    }
+    const float* next_norm =
+        l + 1U < config.num_layers
+            ? static_cast<const float*>(weights.layers[l + 1U].attn_norm.data)
+            : static_cast<const float*>(weights.output_norm.data);
+    const bool fused_resadd = layer.is_moe && FlintFuseResAddEnabled();
+    if (!layer.is_moe) {
+      // Hoisted dense gate/up + SwiGLU and down.
+      LaunchFfnActivation(layer, scratch, n, I, H, stream);
+      LaunchVerifyProjection(layer.ffn_down, scratch.ffn.activation.data(),
+                             scratch.ffn.out.data(), n, H, I, stream,
+                             DecodeSingleIntegerPath(layer.ffn_down, H, I));
+      // The o-projection was already added to hidden by the add+norm above;
+      // the dense FFN output is the only residual left (decode step's dense
+      // path adds exactly one more term).
+    } else {
+      // Shared expert stays per row (the decode step's exact launches).
+      for (std::size_t r = 0; r < n; ++r) {
+        LaunchFusedSwiGLUGEMV(
+            layer.ffn_gate_shexp.data, layer.ffn_gate_shexp.type,
+            layer.ffn_up_shexp.data, layer.ffn_up_shexp.type,
+            scratch.decode.normed.data() + r * H,
+            scratch.ffn.activation.data() + r * S, S, H, stream);
+        LaunchGEMV(layer.ffn_down_shexp.data, layer.ffn_down_shexp.type,
+                   scratch.ffn.activation.data() + r * S,
+                   scratch.attention.output.data() + r * H, H, S, stream);
+      }
+      // Router stays per row, with the decode step's exact branch (F16 side
+      // copy / fused top-k when armed).
+      for (std::size_t r = 0; r < n; ++r) {
+        QwenGpuArena& row_arena = *rows_in[r].arena;
+        if (row_arena.d_flint_router_f16 != nullptr) {
+          const void* gate_f16 =
+              static_cast<const char*>(row_arena.d_flint_router_f16) +
+              static_cast<std::size_t>(l) * n_expert * H * 2U;
+          if (FlintFuseRouterEnabled()) {
+            Require(LaunchFlintFusedRouterF16(
+                scratch.decode.normed.data() + r * H, gate_f16,
+                static_cast<const float*>(layer.exp_probs_b.data),
+                static_cast<std::uint32_t>(H), n_expert, n_used,
+                arena.d_moe_logits + r * n_expert, arena.d_moe_ids + r * n_used,
+                arena.d_moe_weights + r * n_used, stream));
+          } else {
+            Require(LaunchLfm2MoeRouteF16(
+                scratch.decode.normed.data() + r * H, gate_f16,
+                static_cast<const float*>(layer.exp_probs_b.data),
+                static_cast<std::uint32_t>(H), n_expert, n_used,
+                arena.d_moe_logits + r * n_expert, arena.d_moe_ids + r * n_used,
+                arena.d_moe_weights + r * n_used, stream));
+          }
+        } else {
+          Require(LaunchLfm2MoeRoute(
+              scratch.decode.normed.data() + r * H,
+              static_cast<const float*>(layer.ffn_gate_inp.data),
+              static_cast<const float*>(layer.exp_probs_b.data),
+              static_cast<std::uint32_t>(H), n_expert, n_used,
+              arena.d_moe_logits + r * n_expert, arena.d_moe_ids + r * n_used,
+              arena.d_moe_weights + r * n_used, stream));
+        }
+      }
+      if (superroc_fp4_expert_ffn_dev_batch(
+              static_cast<int>(layer.ffn_gate_exps.type),
+              layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+              layer.ffn_down_exps.data, scratch.decode.normed.data(),
+              arena.d_moe_ids, arena.d_moe_weights, static_cast<int>(n),
+              static_cast<int>(n_used), static_cast<int>(n_expert),
+              static_cast<int>(H), static_cast<int>(expert_ff), 0.0F,
+              scratch.ffn.out.data(), stream) != SUPERROC_FP4_OK) {
+        for (std::size_t r = 0; r < n; ++r) {
+          if (superroc_fp4_expert_ffn_dev(
+                  static_cast<int>(layer.ffn_gate_exps.type),
+                  layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                  layer.ffn_down_exps.data,
+                  scratch.decode.normed.data() + r * H,
+                  arena.d_moe_ids + r * n_used,
+                  arena.d_moe_weights + r * n_used, static_cast<int>(n_used),
+                  static_cast<int>(n_expert), static_cast<int>(H),
+                  static_cast<int>(expert_ff), 0.0F,
+                  scratch.ffn.out.data() + r * H, stream) != SUPERROC_FP4_OK) {
+            throw std::runtime_error("flint decode experts failed");
+          }
+        }
+      }
+      if (!fused_resadd) {
+        for (std::size_t r = 0; r < n; ++r) {
+          LaunchResidualAdd(scratch.ffn.out.data() + r * H,
+                            scratch.attention.output.data() + r * H,
+                            scratch.ffn.out.data() + r * H, H, stream);
+        }
+      }
+    }
+    // Per row: residual add (+ routed/shared) + the next RMSNorm.
+    for (std::size_t r = 0; r < n; ++r) {
+      if (fused_resadd) {
+        Require(LaunchLfm2Add2RMSNorm(
+            scratch.decode.hidden.data() + r * H,
+            scratch.ffn.out.data() + r * H,
+            scratch.attention.output.data() + r * H, next_norm,
+            scratch.decode.normed.data() + r * H, static_cast<std::uint32_t>(H),
+            eps, stream));
+      } else {
+        Require(LaunchLfm2AddRMSNorm(scratch.decode.hidden.data() + r * H,
+                                     scratch.ffn.out.data() + r * H, next_norm,
+                                     scratch.decode.normed.data() + r * H,
+                                     static_cast<std::uint32_t>(H), eps,
+                                     stream));
+      }
+    }
+    // DSpark tap (never armed for a batched session: the serve guard refuses
+    // speculation), kept so the pass mirrors the step exactly.
+    for (std::size_t r = 0; r < n; ++r) {
+      QwenGpuArena& row_arena = *rows_in[r].arena;
+      if (const auto tap = row_arena.GetTargetLayerCaptureIndex(l);
+          tap.has_value()) {
+        HIP_CHECK(hipMemcpyAsync(row_arena.d_target_layer_features + (*tap * H),
+                                 scratch.decode.hidden.data() + r * H,
+                                 H * sizeof(float), hipMemcpyDeviceToDevice,
+                                 stream));
+      }
+    }
+  }
+
+  // Hoisted LM head, then one argmax per row.
+  const std::size_t vocab_size = config.vocab_size;
+  LaunchVerifyProjection(
+      weights.output, scratch.decode.normed.data(), logits_staging, n,
+      vocab_size, H, stream,
+      DecodeSingleIntegerPath(weights.output, vocab_size, H));
+  auto* const d_out_tokens = scratch.decode.prompt_tokens.data();
+  LaunchBatchedGPUArgmax(logits_staging, d_out_tokens, n, vocab_size,
+                         scratch.ffn.out, stream);
+  std::vector<std::uint32_t> host_tokens(n, 0);
+  HIP_CHECK(hipMemcpyAsync(host_tokens.data(), d_out_tokens,
+                           n * sizeof(std::uint32_t), hipMemcpyDeviceToHost,
+                           stream));
+  // Leave every session exactly as a serial decode step would: its own logits
+  // row in its decode scratch and its argmax in .sampled_token.
+  for (std::size_t r = 0; r < n; ++r) {
+    auto row_scratch = rows_in[r].arena->GetScratchView();
+    HIP_CHECK(hipMemcpyAsync(
+        row_scratch.decode.logits.data(), logits_staging + r * vocab_size,
+        vocab_size * sizeof(float), hipMemcpyDeviceToDevice, stream));
+    HIP_CHECK(hipMemcpyAsync(row_scratch.decode.sampled_token.data(),
+                             d_out_tokens + r, sizeof(std::uint32_t),
+                             hipMemcpyDeviceToDevice, stream));
+  }
+  HIP_CHECK(hipStreamSynchronize(stream));
+  std::vector<tokenization::TokenId> tokens;
+  tokens.reserve(n);
+  for (std::size_t r = 0; r < n; ++r) {
+    tokens.push_back(CheckedSampleToken(host_tokens[r], config.vocab_size));
+  }
+  return tokens;
+}
+
+std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardFlintDecodeRowsBatch(
+    std::span<const QwenGpuBatchItem> items) {
+  for (const auto& item : items)
+    if (item.executor)
+      item.executor->CheckReset();
+  if (items.size() < 2 || items.size() > kMaxDecodeBatch) {
+    throw std::invalid_argument(
+        "flint GPU decode batch requires two to eight sessions");
+  }
+  QwenGpuExecutor* coordinator = items.front().executor;
+  if (coordinator == nullptr) {
+    throw std::invalid_argument(
+        "flint GPU decode batch contains a null session");
+  }
+  const auto* shared_model = coordinator->model_.get();
+  const std::uint64_t shared_policy = coordinator->policy_.Fingerprint();
+  for (std::size_t index = 0; index < items.size(); ++index) {
+    QwenGpuExecutor* executor = items[index].executor;
+    if (executor == nullptr || executor->model_.get() != shared_model ||
+        executor->policy_.Fingerprint() != shared_policy) {
+      throw std::invalid_argument(
+          "flint GPU decode batch sessions are not execution-compatible");
+    }
+    if (items[index].position >= executor->arena_.GetMaxContext()) {
+      throw std::length_error(
+          "token position exceeds a batched flint session context");
+    }
+    for (std::size_t previous = 0; previous < index; ++previous) {
+      if (items[previous].executor == executor) {
+        throw std::invalid_argument(
+            "flint GPU decode batch contains a duplicate session");
+      }
+    }
+    // The coordinator takes ownership of every session's KV planes, so each
+    // non-coordinator stream must be idle first.
+    if (executor != coordinator) {
+      HIP_CHECK(hipStreamSynchronize(executor->arena_.stream));
+    }
+    executor->last_hidden_offset_ = 0;
+  }
+
+  auto& arena = coordinator->arena_;
+  coordinator->EnsureVerificationLogits(items.size());
+  std::array<FlintDecodeRow, kMaxDecodeBatch> rows{};
+  for (std::size_t row = 0; row < items.size(); ++row) {
+    rows[row].arena = &items[row].executor->arena_;
+    rows[row].token = items[row].token_id;
+    rows[row].pos = items[row].position;
+  }
+  return ExecuteFlintDecodeRowsMulti(
+      arena, coordinator->weights_,
+      std::span<const FlintDecodeRow>(rows.data(), items.size()),
+      coordinator->d_verification_logits_);
 }
 
 }  // namespace superroc::hip

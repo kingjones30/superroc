@@ -449,6 +449,17 @@ std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::Create(
   if (config.llama) {
     ApplyLlamaExecutionPolicy(policy);
   }
+  // SUPERROC_KV8=1 opts a single-session dense seat into the
+  // int8 KV. Family overrides above already forced fp32 where required; only
+  // a surviving f16 policy on a dense (non-llama/flint/lfm2/attention-only)
+  // model is upgraded. One executor owns one session's arena, so creation
+  // assumes one session; multi-session batch decode refuses int8 arenas at
+  // dispatch (K1 fail-closed).
+  if (policy.kv_cache_storage == QwenKvCacheStorage::kFp16 && !config.llama &&
+      !config.flint && !config.lfm2 && !config.attention_only) {
+    policy.kv_cache_storage =
+        ResolveKv8CacheStorage(config, /*session_count=*/1);
+  }
   const std::uint32_t model_context =
       config.context_length > 0 ? config.context_length : max_context;
   if (max_context == 0 || max_context > model_context) {

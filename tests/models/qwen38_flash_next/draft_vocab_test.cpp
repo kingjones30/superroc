@@ -124,6 +124,19 @@ void CheckDraftHeadPlan() {
           "an empty sidecar head passed as a matching one");
 }
 
+// SUPERROC_FN_DRAFT_HEAD=sidecar keeps the sidecar head; unset or anything
+// else reads the trunk head (the faster default).
+void CheckDraftHeadSwitch() {
+  Require(!qfn::ParseDraftHeadSidecar(nullptr), "unset left the trunk head");
+  Require(!qfn::ParseDraftHeadSidecar(""), "empty left the trunk head");
+  Require(!qfn::ParseDraftHeadSidecar("trunk"), "trunk left the trunk head");
+  Require(!qfn::ParseDraftHeadSidecar("0"), "0 left the trunk head");
+  Require(!qfn::ParseDraftHeadSidecar("SIDECAR"),
+          "uppercase kept the sidecar head");
+  Require(qfn::ParseDraftHeadSidecar("sidecar"),
+          "sidecar did not keep the sidecar head");
+}
+
 int main() {
   try {
     CheckCommonText();
@@ -132,6 +145,7 @@ int main() {
     CheckReset();
     CheckEligibility();
     CheckDraftHeadPlan();
+    CheckDraftHeadSwitch();
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

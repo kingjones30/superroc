@@ -8599,15 +8599,26 @@ bool RoutedMappedF16Gemm(const void* w, WeightType type, const __half* x,
                          const std::int32_t* rows_out, __half* out_half,
                          std::size_t m, std::size_t k, hipStream_t stream,
                          int row_group) {
-  if (type != WeightType::kQ4_0_ROCMFP4_FAST || n_blocks == 0) {
+  if (n_blocks == 0) {
     return false;
   }
-  hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128,
-                                          64, 2, false, true, true>),
-                     dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks,
-                     pad_bounds, rows_in, rows_out, nullptr, nullptr, out_half,
-                     m, k, nullptr, row_group, 0.0f, 0.0f, 0);
-  return true;
+  if (type == WeightType::kQ4_0_ROCMFP4_FAST) {
+    hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128,
+                                            64, 2, false, true, true>),
+                       dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks,
+                       pad_bounds, rows_in, rows_out, nullptr, nullptr,
+                       out_half, m, k, nullptr, row_group, 0.0f, 0.0f, 0);
+    return true;
+  }
+  if (type == WeightType::kQ4_0_ROCMFP4) {
+    hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4, 128, 64,
+                                            2, false, true, true>),
+                       dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks,
+                       pad_bounds, rows_in, rows_out, nullptr, nullptr,
+                       out_half, m, k, nullptr, row_group, 0.0f, 0.0f, 0);
+    return true;
+  }
+  return false;
 }
 
 bool RoutedMappedGatedF16Gemm(const void* gate, const void* up, WeightType type,
@@ -8618,42 +8629,84 @@ bool RoutedMappedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                               const std::int32_t* rows_out, __half* out,
                               std::size_t m, std::size_t k, hipStream_t stream,
                               int row_group, int pair_shift) {
-  if (type != WeightType::kQ4_0_ROCMFP4_FAST || n_blocks == 0) {
+  if (n_blocks == 0) {
+    return false;
+  }
+  if (type != WeightType::kQ4_0_ROCMFP4_FAST &&
+      type != WeightType::kQ4_0_ROCMFP4) {
     return false;
   }
   if (pair_shift == 0) {
-    hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128,
-                                            128, 2, true, true>),
+    if (type == WeightType::kQ4_0_ROCMFP4_FAST) {
+      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST,
+                                              128, 128, 2, true, true>),
+                         dim3(n_blocks), dim3(kThreads), 0, stream, gate, x,
+                         blocks, pad_bounds, rows_in, rows_out, nullptr,
+                         nullptr, out, m, k, up, row_group, 0.0f, 0.0f, 0);
+      return true;
+    }
+    hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4, 128, 128,
+                                            2, true, true>),
                        dim3(n_blocks), dim3(kThreads), 0, stream, gate, x,
                        blocks, pad_bounds, rows_in, rows_out, nullptr, nullptr,
                        out, m, k, up, row_group, 0.0f, 0.0f, 0);
     return true;
   }
   if (pair_shift == 4) {
+    if (type == WeightType::kQ4_0_ROCMFP4_FAST) {
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 128, 2,
+                               true, true, false, RoutedF16Epilogue::SwiGLU,
+                               false, false, false, 4>),
+          dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks,
+          pad_bounds, rows_in, rows_out, nullptr, nullptr, out, m, k, up,
+          row_group, 0.0f, 0.0f, 0);
+      return true;
+    }
     hipLaunchKernelGGL(
-        (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 128, 2, true,
-                             true, false, RoutedF16Epilogue::SwiGLU, false,
-                             false, false, 4>),
+        (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4, 128, 128, 2, true, true,
+                             false, RoutedF16Epilogue::SwiGLU, false, false,
+                             false, 4>),
         dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks, pad_bounds,
         rows_in, rows_out, nullptr, nullptr, out, m, k, up, row_group, 0.0f,
         0.0f, 0);
     return true;
   }
   if (pair_shift == 6) {
+    if (type == WeightType::kQ4_0_ROCMFP4_FAST) {
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 128, 2,
+                               true, true, false, RoutedF16Epilogue::SwiGLU,
+                               false, false, false, 6>),
+          dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks,
+          pad_bounds, rows_in, rows_out, nullptr, nullptr, out, m, k, up,
+          row_group, 0.0f, 0.0f, 0);
+      return true;
+    }
     hipLaunchKernelGGL(
-        (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 128, 2, true,
-                             true, false, RoutedF16Epilogue::SwiGLU, false,
-                             false, false, 6>),
+        (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4, 128, 128, 2, true, true,
+                             false, RoutedF16Epilogue::SwiGLU, false, false,
+                             false, 6>),
         dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks, pad_bounds,
         rows_in, rows_out, nullptr, nullptr, out, m, k, up, row_group, 0.0f,
         0.0f, 0);
     return true;
   }
   if (pair_shift == 8) {
+    if (type == WeightType::kQ4_0_ROCMFP4_FAST) {
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 128, 2,
+                               true, true, false, RoutedF16Epilogue::SwiGLU,
+                               false, false, false, 8>),
+          dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks,
+          pad_bounds, rows_in, rows_out, nullptr, nullptr, out, m, k, up,
+          row_group, 0.0f, 0.0f, 0);
+      return true;
+    }
     hipLaunchKernelGGL(
-        (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 128, 2, true,
-                             true, false, RoutedF16Epilogue::SwiGLU, false,
-                             false, false, 8>),
+        (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4, 128, 128, 2, true, true,
+                             false, RoutedF16Epilogue::SwiGLU, false, false,
+                             false, 8>),
         dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks, pad_bounds,
         rows_in, rows_out, nullptr, nullptr, out, m, k, up, row_group, 0.0f,
         0.0f, 0);

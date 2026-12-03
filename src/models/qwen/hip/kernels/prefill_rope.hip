@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include "src/models/qwen/hip/detail/kv_f16_store.hpp"  // QKS
+#include "src/models/qwen/hip/detail/kv_q8_store.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -28,7 +29,9 @@ __launch_bounds__(256, 4) __global__ void BatchedFusedQKNormRoPEKvWriteKernel(
     const float* __restrict__ k_weight, float* __restrict__ q_out,
     float* __restrict__ k_out, float* __restrict__ k_cache,
     float* __restrict__ v_cache, __half* __restrict__ k_cache_f16,
-    __half* __restrict__ v_cache_f16, std::uint32_t layer_idx,
+    __half* __restrict__ v_cache_f16, std::int8_t* __restrict__ k_cache_i8,
+    std::int8_t* __restrict__ v_cache_i8, __half* __restrict__ k_scale,
+    __half* __restrict__ v_scale, std::uint32_t layer_idx,
     std::uint32_t start_pos, std::size_t batch_size, std::uint32_t max_context,
     std::uint32_t num_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary_dim, float rope_theta, float eps,
@@ -43,6 +46,8 @@ __launch_bounds__(256, 4) __global__ void BatchedFusedQKNormRoPEKvWriteKernel(
   const std::uint32_t half_rot = rotary_dim / 2;
   const std::uint32_t cur_pos = start_pos + static_cast<std::uint32_t>(b);
   __shared__ float s_norm[256];
+  __shared__ float s_q8abs[256];
+  __shared__ int s_q8nan[256];
 
   const std::size_t head_total = static_cast<std::size_t>(num_heads) * head_dim;
   const std::size_t kv_total =
@@ -137,47 +142,85 @@ __launch_bounds__(256, 4) __global__ void BatchedFusedQKNormRoPEKvWriteKernel(
        kv_total) +
       (static_cast<std::size_t>(kv_h) * head_dim);
 
-  for (std::size_t p = tid; p < half_rot; p += blockDim.x) {
-    const float k0 = s_norm[p];
-    const float k1 = s_norm[p + half_rot];
-    const float exponent =
-        static_cast<float>(2 * p) / static_cast<float>(rotary_dim);
-    const float inv_freq = 1.0F / powf(rope_theta, exponent);
-    const float angle =
-        models::qwen::vision::RopePosition(rope, cur_pos, p) * inv_freq;
-    const float cos_val = cosf(angle);
-    const float sin_val = sinf(angle);
-    const float k0_rot = (k0 * cos_val) - (k1 * sin_val);
-    const float k1_rot = (k0 * sin_val) + (k1 * cos_val);
-    k_out[head_base + p] = k0_rot;
-    k_out[head_base + p + half_rot] = k1_rot;
-    if (k_cache != nullptr) {
-      k_cache[cache_offset + p] = k0_rot;
-      k_cache[cache_offset + p + half_rot] = k1_rot;
+  // when the int8 planes are given, store Q8_0 blocks (one
+  // wave per block of 32) instead of f16. The int8 plane reuses the f16
+  // plane's element offsets; the scale index is element offset / 32.
+  if (k_cache_i8 != nullptr) {
+    for (std::size_t p = tid; p < half_rot; p += blockDim.x) {
+      const float k0 = s_norm[p];
+      const float k1 = s_norm[p + half_rot];
+      const float exponent =
+          static_cast<float>(2 * p) / static_cast<float>(rotary_dim);
+      const float inv_freq = 1.0F / powf(rope_theta, exponent);
+      const float angle =
+          models::qwen::vision::RopePosition(rope, cur_pos, p) * inv_freq;
+      const float cos_val = cosf(angle);
+      const float sin_val = sinf(angle);
+      const float k0_rot = (k0 * cos_val) - (k1 * sin_val);
+      const float k1_rot = (k0 * sin_val) + (k1 * cos_val);
+      k_out[head_base + p] = k0_rot;
+      k_out[head_base + p + half_rot] = k1_rot;
+      s_norm[p] = k0_rot;
+      s_norm[p + half_rot] = k1_rot;
     }
-    if (k_cache_f16 != nullptr) {
-      k_cache_f16[f16_offset + p] = QwenKvF16(k0_rot);
-      k_cache_f16[f16_offset + p + half_rot] = QwenKvF16(k1_rot);
+    for (std::size_t i = rotary_dim + tid; i < head_dim; i += blockDim.x) {
+      k_out[head_base + i] = s_norm[i];
     }
-  }
-  for (std::size_t i = rotary_dim + tid; i < head_dim; i += blockDim.x) {
-    const float key = s_norm[i];
-    k_out[head_base + i] = key;
-    if (k_cache != nullptr) {
-      k_cache[cache_offset + i] = key;
+    __syncthreads();
+    QwenStoreQ8RowShared(s_norm, s_q8abs, s_q8nan, k_cache_i8 + f16_offset,
+                         k_scale + f16_offset / kQwenQ8BlockSize);
+  } else {
+    for (std::size_t p = tid; p < half_rot; p += blockDim.x) {
+      const float k0 = s_norm[p];
+      const float k1 = s_norm[p + half_rot];
+      const float exponent =
+          static_cast<float>(2 * p) / static_cast<float>(rotary_dim);
+      const float inv_freq = 1.0F / powf(rope_theta, exponent);
+      const float angle =
+          models::qwen::vision::RopePosition(rope, cur_pos, p) * inv_freq;
+      const float cos_val = cosf(angle);
+      const float sin_val = sinf(angle);
+      const float k0_rot = (k0 * cos_val) - (k1 * sin_val);
+      const float k1_rot = (k0 * sin_val) + (k1 * cos_val);
+      k_out[head_base + p] = k0_rot;
+      k_out[head_base + p + half_rot] = k1_rot;
+      if (k_cache != nullptr) {
+        k_cache[cache_offset + p] = k0_rot;
+        k_cache[cache_offset + p + half_rot] = k1_rot;
+      }
+      if (k_cache_f16 != nullptr) {
+        k_cache_f16[f16_offset + p] = QwenKvF16(k0_rot);
+        k_cache_f16[f16_offset + p + half_rot] = QwenKvF16(k1_rot);
+      }
     }
-    if (k_cache_f16 != nullptr) {
-      k_cache_f16[f16_offset + i] = QwenKvF16(key);
+    for (std::size_t i = rotary_dim + tid; i < head_dim; i += blockDim.x) {
+      const float key = s_norm[i];
+      k_out[head_base + i] = key;
+      if (k_cache != nullptr) {
+        k_cache[cache_offset + i] = key;
+      }
+      if (k_cache_f16 != nullptr) {
+        k_cache_f16[f16_offset + i] = QwenKvF16(key);
+      }
     }
   }
 
-  for (std::size_t i = tid; i < head_dim; i += blockDim.x) {
-    const float val = v[head_base + i];
-    if (v_cache != nullptr) {
-      v_cache[cache_offset + i] = val;
+  if (v_cache_i8 != nullptr) {
+    for (std::size_t i = tid; i < head_dim; i += blockDim.x) {
+      s_norm[i] = v[head_base + i];
     }
-    if (v_cache_f16 != nullptr) {
-      v_cache_f16[f16_offset + i] = QwenKvF16(val);
+    __syncthreads();
+    QwenStoreQ8RowShared(s_norm, s_q8abs, s_q8nan, v_cache_i8 + f16_offset,
+                         v_scale + f16_offset / kQwenQ8BlockSize);
+  } else {
+    for (std::size_t i = tid; i < head_dim; i += blockDim.x) {
+      const float val = v[head_base + i];
+      if (v_cache != nullptr) {
+        v_cache[cache_offset + i] = val;
+      }
+      if (v_cache_f16 != nullptr) {
+        v_cache_f16[f16_offset + i] = QwenKvF16(val);
+      }
     }
   }
 }
@@ -190,12 +233,16 @@ void LaunchBatchedFusedQKNormRoPEKvWrite(
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary_dim, float rope_theta, float eps, hipStream_t stream,
-    const models::qwen::vision::DeviceRope* rope) {
+    const models::qwen::vision::DeviceRope* rope, void* k_cache_i8,
+    void* v_cache_i8, void* k_scale_f16, void* v_scale_f16) {
   const dim3 grid(num_heads + num_kv_heads,
                   static_cast<unsigned int>(batch_size));
   BatchedFusedQKNormRoPEKvWriteKernel<<<grid, 256, 0, stream>>>(
       q, k, v, q_weight, k_weight, q_out, k_out, k_cache, v_cache,
       static_cast<__half*>(k_cache_f16), static_cast<__half*>(v_cache_f16),
+      static_cast<std::int8_t*>(k_cache_i8),
+      static_cast<std::int8_t*>(v_cache_i8),
+      static_cast<__half*>(k_scale_f16), static_cast<__half*>(v_scale_f16),
       layer_idx, start_pos, batch_size, max_context, num_heads, num_kv_heads,
       head_dim, rotary_dim, rope_theta, eps, rope);
   SUPERROC_CHECK_LAUNCH("BatchedFusedQKNormRoPEKvWriteKernel");

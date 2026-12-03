@@ -25,6 +25,7 @@
 
 #include "src/cli/serve/component_text_cache.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/nanbeige_chat.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/crypto/sha256.hpp"
@@ -35,10 +36,12 @@
 #include "src/core/model_family.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/flint/flint_chat.hpp"
+#include "src/models/flint/flint_state.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
 #include "src/models/inkling2/inkling2_chat.hpp"
 #include "src/models/inkling2/inkling2_state.hpp"
 #include "src/models/inkling2/vision/encoder.hpp"
+#include "src/models/inkling2/vision/image_rows.hpp"
 #include "src/models/inkling2/vision/prompt.hpp"
 #include "src/models/lfm2/lfm2_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
@@ -326,6 +329,25 @@ constexpr std::string_view QwenStateAbi(bool speculative,
                            : "qwen-gfx1151-state-v2-fp32-kv";
 }
 
+// Q8_0-block KV snapshots carry int8 + fp16 scales instead of f16 planes, so
+// they need their own state ABI: an f16/fp32-named ABI must never describe an
+// int8 cache entry.
+constexpr std::string_view QwenStateAbi(bool speculative,
+                                        hip::QwenKvCacheStorage kv_storage,
+                                        bool bf16_recurrent_state) noexcept {
+  if (kv_storage != hip::QwenKvCacheStorage::kInt8) {
+    return QwenStateAbi(speculative,
+                        kv_storage == hip::QwenKvCacheStorage::kFp16,
+                        bf16_recurrent_state);
+  }
+  if (bf16_recurrent_state) {
+    return speculative ? "qwen-gfx1151-dflash-state-v3-int8-kv-bf16-recurrent"
+                       : "qwen-gfx1151-state-v2-int8-kv-bf16-recurrent";
+  }
+  return speculative ? "qwen-gfx1151-dflash-state-v3-int8-kv"
+                     : "qwen-gfx1151-state-v2-int8-kv";
+}
+
 // LFM2: a DSpark session carries draft state a plain session cannot
 // resume, so its state ABI names the drafter exactly as QwenStateAbi does.
 constexpr std::string_view Lfm2StateAbi(bool speculative,
@@ -460,7 +482,7 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
   const std::string_view state_abi =
       flint  ? FlintStateAbi(execution_policy.glimmer_fp16_kv)
       : lfm2 ? lfm2_state_abi
-             : QwenStateAbi(speculative, execution_policy.UsesFp16AttentionKv(),
+             : QwenStateAbi(speculative, execution_policy.kv_cache_storage,
                             execution_policy.UsesBf16RecurrentState());
   std::ostringstream identity;
   identity
@@ -500,7 +522,10 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
       << "attention_split_count="
       << hip::detail::kSplitKDecodeAttentionMaxSplits << '\n'
       << "kv_storage="
-      << (execution_policy.UsesFp16AttentionKv() ? "fp16" : "fp32") << '\n'
+      << (execution_policy.UsesInt8AttentionKv()   ? "int8"
+          : execution_policy.UsesFp16AttentionKv() ? "fp16"
+                                                   : "fp32")
+      << '\n'
       << "recurrent_storage="
       << (execution_policy.UsesBf16RecurrentState() ? "bf16" : "fp32") << '\n'
       << "context_tokens=" << max_context << '\n'
@@ -1157,6 +1182,7 @@ public:
   void SetInklingImageRows(const InklingImageContext* context) {
     if (context == nullptr || context->slots.empty()) {
       inkling_image_slots_.clear();
+      executor_->SetInklingImagePositions({});
       return;
     }
     if (context->hidden == 0 || context->rows.empty()) {
@@ -1180,6 +1206,10 @@ public:
       inkling_image_slots_.push_back(
           {slot.pos_begin, slot.n_tokens, slot.row_begin});
     }
+    // The executor refuses a prompt pass over one of these positions that
+    // was not handed its row.
+    executor_->SetInklingImagePositions(
+        models::inkling2::vision::ImagePositions(inkling_image_slots_));
   }
 
   [[nodiscard]] bool HasInklingImages() const noexcept {
@@ -1211,36 +1241,16 @@ public:
     if (count == 0 || inkling_image_slots_.empty()) {
       return false;
     }
-    const auto span_end = start_pos + static_cast<std::uint32_t>(count);
-    std::vector<std::uint32_t> positions;
-    const float* base = static_cast<const float*>(inkling_image_rows_);
-    std::size_t row_offset = 0;
-    bool offset_set = false;
-    for (const auto& slot : inkling_image_slots_) {
-      const auto slot_end = slot.pos_begin + slot.n_tokens;
-      if (slot_end <= start_pos) {
-        continue;
-      }
-      if (slot.pos_begin >= span_end) {
-        break;
-      }
-      if (!offset_set) {
-        row_offset =
-            static_cast<std::size_t>(slot.row_begin) +
-            (start_pos > slot.pos_begin ? start_pos - slot.pos_begin : 0);
-        offset_set = true;
-      }
-      const auto first = std::max(slot.pos_begin, start_pos);
-      const auto last = std::min(slot_end, span_end);
-      for (auto pos = first; pos < last; ++pos) {
-        positions.push_back(pos);
-      }
-    }
-    if (positions.empty()) {
+    models::inkling2::vision::ImageRowSpan span =
+        models::inkling2::vision::ImageRowsInSpan(inkling_image_slots_,
+                                                  start_pos, count);
+    if (span.positions.empty()) {
       return false;
     }
-    executor_->SetInklingPromptRows(base + row_offset * inkling_image_hidden_,
-                                    std::move(positions));
+    const float* base = static_cast<const float*>(inkling_image_rows_);
+    executor_->SetInklingPromptRows(
+        base + span.row_offset * inkling_image_hidden_,
+        std::move(span.positions));
     return true;
   }
 
@@ -1296,11 +1306,7 @@ public:
     return verifier_ != nullptr ? verifier_->Snapshot() : nullptr;
   }
 
-  struct InklingImageSlot {
-    std::uint32_t pos_begin{0};
-    std::uint32_t n_tokens{0};
-    std::uint32_t row_begin{0};
-  };
+  using InklingImageSlot = models::inkling2::vision::ImageSlot;
   // Inkling 2 vision rows for the current request: device copy of the
   // context's host rows plus the slot map. Empty when the request has no
   // images (or is not inkling2); SetPromptContext refreshes both per request.
@@ -1590,6 +1596,22 @@ public:
       execution_policy_.fuse_qk_norm_rope_kv = false;
       execution_policy_.glimmer_fp16_kv = true;
     }
+    // NANBEIGE CHAT: the GGUF carries its own ChatML-plus-reasoning template.
+    // A base llama GGUF has no such template and keeps the plain
+    // concatenation path.
+    nanbeige_chat_ =
+        model_->GetConfig().llama && IsNanbeigeChat(model_->GetReader());
+    // The executor's Create applies the same upgrade centrally; the runner
+    // resolves it here too so its disk identity and state ABI describe the
+    // cache the executor actually allocates. One runner owns one session's
+    // policy, so the single-session gate matches Create.
+    if (execution_policy_.kv_cache_storage == hip::QwenKvCacheStorage::kFp16 &&
+        !model_->GetConfig().llama && !model_->GetConfig().flint &&
+        !superroc::core::IsLfm2Family(model_->GetConfig().architecture) &&
+        !model_->GetConfig().attention_only) {
+      execution_policy_.kv_cache_storage =
+          hip::ResolveKv8CacheStorage(model_->GetConfig(), /*session_count=*/1);
+    }
     if (!artifact_fingerprint.empty()) {
       // Persistent snapshots cover DFlash and MTP sessions: the identity
       // encodes the draft artifact, and each draft backend persists its draft
@@ -1627,14 +1649,19 @@ public:
                 ? std::string(
                       Lfm2StateAbi(speculative_enabled,
                                    execution_policy_.UsesFp16AttentionKv()))
-                : std::string(
-                      QwenStateAbi(speculative_enabled,
-                                   execution_policy_.UsesFp16AttentionKv(),
-                                   execution_policy_.UsesBf16RecurrentState())),
+                : std::string(QwenStateAbi(
+                      speculative_enabled, execution_policy_.kv_cache_storage,
+                      execution_policy_.UsesBf16RecurrentState())),
         .max_context = max_context_,
         .capabilities =
             TextRunnerCapabilities{
                 .incremental_prefill = true,
+                // Flint's dense-down vendor BLAS is batch-shape
+                // dependent, so concurrent sessions diverged when the
+                // scheduler sliced their chunks (512-token bounded steps
+                // while a peer captured or decoded). Flint keeps its own
+                // checkpoint schedule alone and with others present.
+                .deterministic_prefill_cuts = model_->GetConfig().flint,
                 .snapshot = true,
                 .fork = true,
                 .final_token_advance_required = !speculative_enabled,
@@ -1767,8 +1794,28 @@ public:
     }
     const bool inkling2_batch_advertise =
         inkling2_batch && !SpeculationEnabled();
+    // Flint has its own cross-session rows batch (ExecuteFlintDecodeRowsMulti),
+    // advertised only when SUPERROC_FLINT_BATCH_SESSIONS=1 is on. As with
+    // Inkling 2, a speculative backend or a prompt-lookup drafter means the
+    // scheduler takes the multi-token verify step, which has no flint
+    // multi-session form, so keep those sessions serial and say why once.
+    const bool flint_batch =
+        model_->GetConfig().flint && models::flint::FlintBatchSessionsEnabled();
+    if (flint_batch && SpeculationEnabled()) {
+      static const bool flint_guarded_logged = [] {
+        Logger::Info(
+            "serve",
+            "event=flint_batch_guard flint BATCH_SESSIONS=1 with a "
+            "speculative backend or prompt lookup loaded: not advertising a "
+            "batched decode width (no flint multi-session speculative "
+            "verifier); sessions decode serially");
+        return true;
+      }();
+      (void)flint_guarded_logged;
+    }
+    const bool flint_batch_advertise = flint_batch && !SpeculationEnabled();
     if (model_->GetConfig().HasBatchedDecodePath() ||
-        inkling2_batch_advertise) {
+        inkling2_batch_advertise || flint_batch_advertise) {
       for (std::size_t width = 2; width <= MaximumDecodeBatchWidth(); ++width) {
         plans.push_back({
             .kind = TextExecutionPlanKind::kBatched,
@@ -1810,6 +1857,10 @@ public:
   // llama.cpp's Qwen3-Coder format forces "\n</think>" and also ends
   // reasoning at a tool call.
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    if (nanbeige_chat_) {
+      // The template closes reasoning with "\n</think>\n\n" before content.
+      return {"", "\n</think>\n\n", {"</think>"}};
+    }
     return {"<think>", "\n</think>", {"</think>", "<tool_call>"}};
   }
 
@@ -1890,6 +1941,22 @@ public:
     if (model_->GetConfig().llama) {
       // LLAMA: content plus framing_suffix (structured-output
       // instructions); tool requests are refused, not silently dropped.
+      if (nanbeige_chat_) {
+        const auto messages = std::span<const tokenization::ChatMessage>(
+            request.messages.data(), request.messages.size());
+        const auto tools =
+            request.tool_choice == ChatRequest::ToolChoice::kNone
+                ? std::span<const tokenization::ChatTool>{}
+                : std::span<const tokenization::ChatTool>(request.tools.data(),
+                                                          request.tools.size());
+        std::string error;
+        const auto rendered = NanbeigeRender(
+            messages, tools, QwenChatOptions(request, max_context_), &error);
+        if (!rendered.has_value()) {
+          return std::nullopt;
+        }
+        return Tokenize(*rendered);
+      }
       // SR-03: client content overlapping a control spelling is encoded with
       // special parsing off; otherwise the render encodes exactly as before.
       std::vector<core::TextSpan> spans;
@@ -2132,16 +2199,24 @@ public:
       TextPreparedPrompt prepared{std::move(*tokens), {}, 0};
       // Stable frontier like Flint: Inkling2Render appends messages only
       // (the official template never opens an assistant turn), so the
-      // mismatch against a continued render is the reusable prefix. This
-      // only gates reuse; capture itself is shared machinery.
-      auto continuation = request;
-      continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
-      if (const auto continued = RenderAndTokenize(continuation)) {
-        prepared.cache_prefix_tokens = static_cast<std::size_t>(
-            std::mismatch(prepared.tokens.begin(), prepared.tokens.end(),
-                          continued->begin(), continued->end())
-                .first -
-            prepared.tokens.begin());
+      // mismatch against a continued render is the reusable prefix. The
+      // template and the tokenizer settle that without a second render and
+      // tokenise of the whole prompt; a tokenizer that cannot falls back
+      // to rendering the continuation. This only gates reuse; capture
+      // itself is shared machinery.
+      if (const auto frontier = tokenization::Inkling2StableFrontier(
+              model_->GetTokenizer(), prepared.tokens.size())) {
+        prepared.cache_prefix_tokens = *frontier;
+      } else {
+        auto continuation = request;
+        continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
+        if (const auto continued = RenderAndTokenize(continuation)) {
+          prepared.cache_prefix_tokens = static_cast<std::size_t>(
+              std::mismatch(prepared.tokens.begin(), prepared.tokens.end(),
+                            continued->begin(), continued->end())
+                  .first -
+              prepared.tokens.begin());
+        }
       }
       return prepared;
     }
@@ -2213,6 +2288,11 @@ public:
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override {
     if (model_->GetConfig().llama) {
+      if (nanbeige_chat_) {
+        return QwenChatOptions(request, max_context_).enable_thinking
+                   ? TextGenerationBackend::InitialOutputState::kReasoning
+                   : TextGenerationBackend::InitialOutputState::kContent;
+      }
       return TextGenerationBackend::InitialOutputState::kContent;
     }
     // Inkling 2: the block tags carry the channel, exactly as parsed —
@@ -2569,11 +2649,14 @@ public:
       });
     }
 
-    // Inkling 2 routes through its own cross-session rows pass; every other
-    // family keeps the Qwen batched decoder.
+    // Inkling 2 and (switch on) Flint route through their own cross-session
+    // rows passes; every other family keeps the Qwen batched decoder.
     const auto frontiers =
         model_->GetConfig().inkling2
             ? hip::QwenGpuExecutor::ForwardInkling2DecodeRowsBatch(items)
+        : (model_->GetConfig().flint &&
+           models::flint::FlintBatchSessionsEnabled())
+            ? hip::QwenGpuExecutor::ForwardFlintDecodeRowsBatch(items)
             : hip::QwenGpuExecutor::ForwardTokenBatch(items);
     if (frontiers.size() != states.size()) {
       throw std::runtime_error(
@@ -2850,8 +2933,16 @@ public:
 
 private:
   [[nodiscard]] std::size_t MaximumDecodeBatchWidth() const noexcept {
-    if (model_->GetConfig().flint || model_->GetConfig().llama) {
+    if (model_->GetConfig().llama) {
       return 1;
+    }
+    if (model_->GetConfig().flint) {
+      // Flint's cross-session rows batch (SUPERROC_FLINT_BATCH_SESSIONS=1);
+      // its serial guard stays the default.
+      if (!models::flint::FlintBatchSessionsEnabled()) {
+        return 1;
+      }
+      return std::clamp<std::size_t>(max_context_, 1, 8);
     }
     const std::size_t rows_per_session = SpeculationEnabled() ? 8 : 1;
     return std::clamp<std::size_t>(max_context_ / rows_per_session, 1, 8);
@@ -2867,6 +2958,7 @@ private:
   std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_model_;
   std::shared_ptr<const hip::QwenMtpGpuModel> mtp_model_;
   std::shared_ptr<const hip::InkDsparkGpuModel> ink_dspark_model_;
+  bool nanbeige_chat_{false};
   std::uint32_t max_context_;
   speculative::SpeculativeOptions speculative_options_;
   hip::QwenExecutionPolicy execution_policy_;
@@ -4923,10 +5015,33 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
           return false;
         }
       }
-      if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+      // Ling 3 drafts with the MTP block of its own file. `--speculative mtp`
+      // turns that on, like LING3_MTP=1 does, and `-d N` pins the draft
+      // length, like LING3_MTP_NMAX=N; without the flag a set LING3_MTP
+      // still decides. Both variables are read once, further down, when the
+      // model and its runner are built. The family has no other drafter.
+      if (speculative_config.backend == TextSpeculativeBackend::kMtp) {
+        if (!speculative_config.draft_model_path.empty()) {
+          SetError(error,
+                   "Ling 3 drafts with the MTP block inside the model file; "
+                   "--mtp-model is not used");
+          return false;
+        }
+        if (!probe->HasMtpTensors()) {
+          SetError(error, "this Ling file carries no MTP block to draft with");
+          return false;
+        }
+        (void)::setenv("LING3_MTP", "1", 1);
+        if (!speculative_config.default_draft_tokens) {
+          (void)::setenv(
+              "LING3_MTP_NMAX",
+              std::to_string(speculative_config.max_draft_tokens).c_str(), 0);
+        }
+      } else if (speculative_config.backend !=
+                 TextSpeculativeBackend::kDisabled) {
         SetError(error,
-                 "Ling-3.0-flash speculative decoding is not wired; the MTP "
-                 "block is bound but unused");
+                 "Ling 3 drafts only with its own MTP block: use "
+                 "--speculative mtp");
         return false;
       }
       auto tokenizer =
@@ -4984,8 +5099,13 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
         SetError(error, "mmproj projector width does not match this Ling file");
         return false;
       }
+      // The Ling engine runs its own MTP block (LING3_MTP, set above for
+      // --speculative mtp); none of the server-side draft backends is used
+      // for this family, so the runner is built with them off.
+      TextSpeculativeConfig engine_drafts = speculative_config;
+      engine_drafts.backend = TextSpeculativeBackend::kDisabled;
       return load(std::move(ling_model), error, max_context, session_count,
-                  prefill_policy, scheduler_policy, speculative_config,
+                  prefill_policy, scheduler_policy, engine_drafts,
                   disk_cache_config, std::move(vision_tower));
     }
   }
@@ -6008,12 +6128,13 @@ bool InferenceBackend::load(
              "HTTP context exceeds the loaded Ling-3.0-flash model context");
     return false;
   }
-  // Ling's MTP block is bound and validated but never executed, so any
-  // speculative backend is refused rather than silently ignored.
+  // Ling drafts inside its engine (LING3_MTP; `--speculative mtp` sets it
+  // in the path loader, which then passes the backends off). A server-side
+  // draft backend asked for here is refused rather than silently ignored.
   if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
     SetError(error,
-             "Ling-3.0-flash speculative decoding is not wired; the MTP block "
-             "is bound but unused");
+             "Ling 3 drafts inside its engine with the file's own MTP block; "
+             "the server-side draft backends are not used for it");
     return false;
   }
   if (DiskCacheEnabled(disk_cache_config) &&

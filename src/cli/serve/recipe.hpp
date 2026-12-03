@@ -1,9 +1,14 @@
 #pragma once
 
-// Super Roc recipe: a model carries its own tuned setup (env, sidecar files,
-// llm flags) in a superroc-recipe.json file next to it on Hugging Face, so
-// any launcher gets the tuned setup. `--recipe off` (the default) leaves every
-// existing command byte-identical.
+// Super Roc recipes. Two sources set a model's engine switches for
+// `serve ... llm`:
+//  - the built-in family switches: the exact (same output bytes) switches of
+//    the model's family, applied by default; `--recipe tuned` adds the
+//    family's quality-gated ones;
+//  - a superroc-recipe.json file that ships next to a model (env, sidecar
+//    files, llm flags), loaded with `--recipe auto` or `--recipe <path>`.
+// The command line and the environment win over the file, and the file wins
+// over the built-in switches. `--recipe off` applies nothing.
 
 #include <cstdint>
 #include <functional>
@@ -12,6 +17,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace superroc::cli {
@@ -88,8 +94,126 @@ std::optional<std::string> ScanRawOption(
 bool ScanRawPresent(const std::vector<std::string>& args,
                     std::initializer_list<std::string_view> names);
 
-// The recipe record exposed in GET /props. `active` is false when --recipe
-// is off; then /props reports an empty object.
+// ---- Built-in family switches --------------------------------------------
+
+// kExact: the switch changes how fast a model runs and nothing else; greedy
+// output is byte-identical with and without it. Applied by default.
+// kTuned: the switch changes numerics inside the family's quality gate, or a
+// drafting policy. Applied only with `--recipe tuned`.
+enum class FamilyTier : std::uint8_t { kExact, kTuned };
+
+struct FamilySwitch {
+  std::string_view key;
+  std::string_view value;
+  FamilyTier tier;
+};
+
+// The built-in switches of the family that serves a GGUF
+// `general.architecture`, exact tier first. Empty for a family with none and
+// for an unknown architecture.
+std::vector<FamilySwitch> FamilySwitches(std::string_view arch);
+
+// Every (architecture, switch) row of the built-in table, for tests and
+// documentation.
+std::vector<std::pair<std::string_view, FamilySwitch>> AllFamilySwitches();
+
+// The storage layout of a model file: which tensor role is stored in which
+// type. A role is the tensor name with its numeric path components replaced
+// by "N" ("blk.7.attn_q.weight" -> "blk.N.attn_q.weight"); the id is the
+// 64-bit FNV-1a hash of the sorted "role=TYPE" lines. Two files of one family
+// quantized by the same recipe share an id, whatever their weights or depth;
+// a file with another quantization of any tensor role does not.
+std::uint64_t StorageLayoutId(
+    const std::vector<std::pair<std::string, std::string>>& name_and_type);
+// The id as 16 hex digits.
+std::string LayoutIdText(std::uint64_t id);
+
+// The layouts of the files a family's exact switches were checked on: every
+// greedy reply byte-identical to no switches. Empty for a family with no
+// checked file and for an unknown architecture.
+std::vector<std::uint64_t> FamilyCheckedLayouts(std::string_view arch);
+
+// What `--recipe` asks for. An absent flag is kFamily.
+enum class RecipeKind : std::uint8_t { kOff, kFamily, kTuned, kFile };
+struct RecipeChoice {
+  RecipeKind kind = RecipeKind::kFamily;
+  // kFile only: "auto" or the path as given.
+  std::string file;
+  // True unless the family switches were asked for by name (`family` or
+  // `tuned`): with no setting, and beside a recipe file, the family's exact
+  // switches are applied only to a file whose storage layout they were
+  // checked with. `family` and `tuned` apply them regardless.
+  bool by_default = false;
+};
+RecipeChoice ParseRecipeChoice(const std::optional<std::string>& value);
+
+// The recipe setting in force: the --recipe value when the flag was given,
+// else the SUPERROC_RECIPE environment variable, else none (= family).
+std::optional<std::string> RecipeSetting(
+    const std::optional<std::string>& flag);
+
+// `general.architecture` of a GGUF model file (the first shard of a split
+// model). Reads the file's header only. nullopt when the file cannot be read
+// or carries no architecture; `err`, when non-null, then says why.
+std::optional<std::string> ReadModelArchitecture(const std::string& model_path,
+                                                 std::string* err = nullptr);
+
+// Export the family's switches with setenv(overwrite=0): a variable that is
+// already set (by the command line, the environment or a recipe file) is
+// left alone, whatever its value. Returns one `[recipe] ...` line per applied
+// or kept switch; `applied` receives only the keys this call set.
+std::vector<std::string> ApplyFamilyEnv(
+    std::string_view arch, bool tuned,
+    std::map<std::string, std::string>* applied = nullptr);
+
+// What the pre-scan did with the built-in family switches, handed to the
+// serve path once so its startup lines and /props say what took effect.
+struct FamilyPrescan {
+  std::string model;
+  std::string arch;
+  bool tuned = false;
+  // The file's storage layout, and whether the family's exact switches were
+  // checked with it (true for a family without exact switches).
+  std::uint64_t layout_id = 0;
+  bool layout_checked = true;
+  // True when the switches were held back for an unchecked layout (default
+  // mode only).
+  bool held = false;
+  std::vector<std::string> log;
+  std::map<std::string, std::string> applied;
+};
+std::optional<FamilyPrescan> TakeFamilyPrescan(const std::string& model);
+
+// The header facts the family recipe needs: `general.architecture`, the
+// storage types of the tensors (sorted, unique), their count and the storage
+// layout id. nullopt (and *err, when given) for a file whose header cannot be
+// read or names no architecture.
+struct ModelHeaderFacts {
+  std::string arch;
+  std::vector<std::string> types;
+  std::size_t tensors = 0;
+  std::uint64_t layout_id = 0;
+};
+std::optional<ModelHeaderFacts> ReadModelHeaderFacts(
+    const std::string& model_path, std::string* err = nullptr);
+
+// Applies the built-in switches of `model`'s family under `choice` (kFamily
+// or kTuned) and says what happened. nullopt when the header cannot be read.
+// `how_to_apply` is what the "not applied" log line tells the user to type.
+std::optional<FamilyPrescan> RunFamilyRecipe(
+    const std::string& model, const RecipeChoice& choice,
+    std::string_view how_to_apply = "--recipe family");
+
+// `superroc recipe <model.gguf>`: prints, as one JSON object, the model's
+// architecture, its tensor types, and the built-in switches `serve llm`
+// applies to it (exact) or can apply (`--recipe tuned`). Reads the file's
+// header only; no GPU.
+int RunRecipe(std::span<const char* const> args);
+
+// The recipe record exposed in GET /props. `active` is false when no recipe
+// file is loaded; `family_active` is false when no built-in family switches
+// were considered (--recipe off, or a model whose header could not be read).
+// With both false /props reports an empty object.
 struct AppliedRecipe {
   bool active = false;
   std::string file;
@@ -99,6 +223,18 @@ struct AppliedRecipe {
   std::vector<std::string> args;
   // Keys the recipe named that this build does not read.
   std::vector<std::string> ignored;
+  // Built-in family switches: the architecture they were chosen for, the
+  // tier asked for, and the switches this process actually set.
+  bool family_active = false;
+  std::string family_arch;
+  bool family_tuned = false;
+  std::map<std::string, std::string> family_env;
+  // The file's storage layout id (16 hex digits), whether the exact switches
+  // were checked with it, and whether they were held back for it (no
+  // --recipe given).
+  std::string family_layout_id;
+  bool family_layout_checked = true;
+  bool family_held = false;
 };
 void SetAppliedRecipe(AppliedRecipe recipe);
 const AppliedRecipe& GetAppliedRecipe();
@@ -115,8 +251,9 @@ std::vector<std::string> TakePrescanLog(
     std::map<std::string, std::string>* applied_env = nullptr,
     std::map<std::string, std::string>* applied_files = nullptr);
 
-// Early pass at the top of main(): when argv asks for `serve ... llm` with a
-// non-off --recipe, load the file and export its env/files NOW, before the
+// Early pass at the top of main(): when argv asks for `serve ... llm` and
+// --recipe is not off, load the recipe file (if one is named) and export its
+// env/files, then the model family's built-in switches, NOW, before the
 // first SUPERROC_/LFN_ read (RunServe falls back to SUPERROC_HOST/PORT before
 // the llm options are parsed, and several engine readers cache the value in a
 // function-local static on first call). Silent: the serve path logs. Returns

@@ -29,6 +29,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace superroc::models::raon1::gpu {
@@ -138,6 +139,26 @@ void down_experts_q5_0(const void* down_w, const float* x, const int* ids,
 void f32_gemm(const float* x, const float* w, float* y, int batch, int M, int K,
               hipStream_t stream);
 
+/// Same arithmetic as above with a narrower token tile (32, 16 or 8 tokens
+/// per block, 32 rows, 32-wide K stage, 256 threads, each thread owning its
+/// outputs and adding in k order exactly as above). Selects the tile at
+/// runtime; tile 64 calls the path above. Returns false for any other tile.
+bool f32_gemm_tile(const float* x, const float* w, float* y, int batch, int M,
+                   int K, int tile_tokens, hipStream_t stream);
+
+/// The pipelined mix kernel: 128 columns per K stage with a 16- or 32-token
+/// tile, the next stage's global loads issued into registers before the dots
+/// of the current one. Same per-output k-order accumulation as `f32_gemm`,
+/// so the bytes are identical. x [batch][K], w [M][K], y [batch][M]; K must
+/// be a multiple of 128. Returns false for any other tile.
+bool f32_gemm_s128(const float* x, const float* w, float* y, int batch, int M,
+                   int K, int tile_tokens, hipStream_t stream);
+
+/// The 64-token kernel on its own, for the pipelined kernel's byte-equality
+/// test: today's `f32_gemm` for every shape it serves.
+void f32_gemm_wide(const float* x, const float* w, float* y, int batch, int M,
+                   int K, hipStream_t stream);
+
 /// Sorts the routed slots of a chunk by expert. ids is [n_tokens * n_used]
 /// (token-major). Writes offsets [n_expert + 1] (expert e owns compact slots
 /// [offsets[e], offsets[e+1])), slot_pos [n_tokens * n_used] (the compact
@@ -151,6 +172,15 @@ void moe_group(const int* ids, int n_tokens, int n_used, int n_expert,
 /// one expert's compact slots (rows of `row` floats).
 void gather_rows(const float* src, int row, const int* slot_tok, int n_rows,
                  float* dst, hipStream_t stream);
+
+/// y[r][j] = <w[j], x[r]> on Q8_0 weights [n_out][K], sixteen token rows per
+/// launch: the qwen prompt GEMM's own sixteen-row exact instantiation
+/// (SmallBatchQ8_0ExactFp32VecGEMMKernel<16, 16, 3, true, true>), so every
+/// output keeps the width-8 launch's per-row block and reduction order while
+/// each weight block is read once per sixteen rows. The final group passes
+/// its valid row count (the kernel's ragged mask). Opt-in from the engine.
+void expert_q8_rows16(const void* w, const float* x, float* y, int n_rows,
+                      int n_out, int K, hipStream_t stream);
 
 /// Q5_0 expert down projection of one expert's compact slots, the batched
 /// form of down_experts_q5_0: x [n_slots][K] (the SiTU rows), weights the
@@ -168,6 +198,52 @@ void down_experts_q5_0_grouped(const void* down_w, const float* x, int n_slots,
 void moe_sum_batch(const float* down, const int* slot_pos, const float* weights,
                    float* y, int n_used, int n, int n_tokens,
                    hipStream_t stream);
+
+/// Grouped W8A8 int8-WMMA GEMM of one projection over the prompt pass's
+/// expert grouping (SUPERROC_RAON1_PF_MOE_GRP=1), the Q8_0 form of ling3's
+/// grouped kernel: for every group g, its local token c in [0, grp_cnt[g]) --
+/// global slot j = grp_off[g] + c --
+///   y[j * n + r] = sum_k W[expert_g][r][k] * q8_x[j][k]
+/// with W a block_q8_0 stack (expert e at e*expert_stride, row r at
+/// r*(k/32*34)) and q8_x the tiled Q8_1 activations ling3_wmma_quant
+/// writes (LING3_WMMA_ACT_TILE_BYTES bytes per tile) at the group-local
+/// tiles grp_zp[g] .. grp_zp[g+1]-1. The grid is
+/// exactly those tiles (total_tiles must equal grp_zp[n_groups]) x ceil(n/64).
+/// The top-6 weight is applied later by moe_sum_batch (no y_scale here).
+/// Returns false on a bad shape (fail-closed); a HIP launch failure throws.
+bool moe_grp_q8(const void* w, std::size_t expert_stride, const int* grp_expert,
+                const int* grp_off, const int* grp_cnt, const int* grp_zp,
+                int n_groups, int total_tiles, const void* q8_x, float* y,
+                int k, int n, hipStream_t stream);
+
+/// Q4_K form of the grouped GEMM: same grid, staging, lane ownership and
+/// float accumulation order as the Q8_0 form; the weight fetch decodes one
+/// 32-wide sub-block per kb (w = d * sc * q - dmin * m, q staged unsigned
+/// 0..15) and the epilogue subtracts the offset term with the activation sum
+/// from the staged int8 values. k must be a multiple of 256.
+bool moe_grp_q4k(const void* w, std::size_t expert_stride,
+                 const int* grp_expert, const int* grp_off, const int* grp_cnt,
+                 const int* grp_zp, int n_groups, int total_tiles,
+                 const void* q8_x, float* y, int k, int n, hipStream_t stream);
+
+/// Q5_0 form of the grouped GEMM: same grid, staging, lane ownership and
+/// float accumulation order as the Q8_0 form; the weight fetch stages q
+/// unsigned 0..31 and the epilogue subtracts 16 * sum(x):
+/// dot = d * dx * (sum(q * x) - 16 * sum(x)).
+bool moe_grp_q5_0(const void* w, std::size_t expert_stride,
+                  const int* grp_expert, const int* grp_off, const int* grp_cnt,
+                  const int* grp_zp, int n_groups, int total_tiles,
+                  const void* q8_x, float* y, int k, int n, hipStream_t stream);
+
+/// Q6_K form of the grouped GEMM: same grid, staging, lane ownership and
+/// float accumulation order as the Q8_0 form; the weight fetch decodes one
+/// 32-wide sub-block per kb (w = d * sc * (q - 32), q staged unsigned 0..63)
+/// and the epilogue subtracts the 32 * sum(x) term per 16-element half with
+/// that half's own scale. k must be a multiple of 256.
+bool moe_grp_q6k(const void* w, std::size_t expert_stride,
+                 const int* grp_expert, const int* grp_off, const int* grp_cnt,
+                 const int* grp_zp, int n_groups, int total_tiles,
+                 const void* q8_x, float* y, int k, int n, hipStream_t stream);
 
 // ---------------------------------------------------------------------------
 // The MLA absorb matvecs, batched over the rows of a verify chunk.

@@ -138,7 +138,7 @@ if(ENGINE_ENABLE_HIP)
   # explicitly (see the file).
   set_source_files_properties(${LING3_KERNEL_DIR}/ling3_wmma.hip
     PROPERTIES COMPILE_OPTIONS -mwavefrontsize64)
-  foreach(lg3_src ling3_ops.hip ling3_mla.hip ling3_mla_tile.hip ling3_kda.hip ling3_moe.hip ling3_gemm.hip ling3_wmma.hip ling3_gemv_q8.hip ling3_mla_w2.hip ling3_mla_fw.hip ling3_moe_group.hip)
+  foreach(lg3_src ling3_ops.hip ling3_mla.hip ling3_mla_tile.hip ling3_kda.hip ling3_kda_scan2.hip ling3_moe.hip ling3_gemm.hip ling3_wmma.hip ling3_gemv_q8.hip ling3_mla_w2.hip ling3_mla_fw.hip ling3_moe_group.hip)
     if(EXISTS ${LING3_KERNEL_DIR}/${lg3_src})
       list(APPEND LING3_HIP_SOURCES ${LING3_KERNEL_DIR}/${lg3_src})
     else()
@@ -291,6 +291,46 @@ if(ENGINE_ENABLE_HIP)
     $<$<COMPILE_LANGUAGE:CXX>:-O2>
     $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
   target_link_libraries(ling3_kda_fusion_test PRIVATE hip::host)
+
+  # The two decode bandwidth forms (LM head Q6_K matvec, routed down rows)
+  # against today's kernels on the Ling-3.2-air decode shapes, plus read /
+  # write probes on the delta-rule state traffic: whole-buffer memcmp, and
+  # timed cold. EXCLUDE_FROM_ALL: built by name, run on an otherwise idle GPU.
+  add_executable(ling3_bw_forms_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/ling3_bw_forms_test.cpp
+    ${LING3_KERNEL_DIR}/ling3_gemv_q8.hip)
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/tools/ling3_bw_forms_test.cpp
+    ${LING3_KERNEL_DIR}/ling3_gemv_q8.hip PROPERTIES LANGUAGE HIP)
+  set_target_properties(ling3_bw_forms_test PROPERTIES HIP_STANDARD 17
+    HIP_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(ling3_bw_forms_test PRIVATE ${LING3_KERNEL_DIR})
+  # ling3_gemv_q8.hip calls ::superroc::hip_check::LaunchFailed(), declared
+  # under ENGINE_ENABLE_HIP only (the library gets it from superroc_core).
+  target_compile_definitions(ling3_bw_forms_test PRIVATE ENGINE_ENABLE_HIP=1)
+  target_compile_options(ling3_bw_forms_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O2>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
+  target_link_libraries(ling3_bw_forms_test PRIVATE hip::host)
+
+  # The two bandwidth forms (dense row-GEMV ordinary scale loads, fused
+  # routed+shared gate/up) against today's kernels on the Ling-3.2-air
+  # decode shapes: whole-buffer memcmp, and timed cold. EXCLUDE_FROM_ALL:
+  # built by name, run on an otherwise idle GPU.
+  add_executable(ling3_dense_fuse_forms_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/ling3_dense_fuse_forms_test.cpp
+    ${LING3_KERNEL_DIR}/ling3_gemv_q8.hip)
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/tools/ling3_dense_fuse_forms_test.cpp
+    ${LING3_KERNEL_DIR}/ling3_gemv_q8.hip PROPERTIES LANGUAGE HIP)
+  set_target_properties(ling3_dense_fuse_forms_test PROPERTIES HIP_STANDARD 17
+    HIP_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(ling3_dense_fuse_forms_test PRIVATE ${LING3_KERNEL_DIR})
+  # ling3_gemv_q8.hip calls ::superroc::hip_check::LaunchFailed(), declared
+  # under ENGINE_ENABLE_HIP only (the library gets it from superroc_core).
+  target_compile_definitions(ling3_dense_fuse_forms_test PRIVATE ENGINE_ENABLE_HIP=1)
+  target_compile_options(ling3_dense_fuse_forms_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O2>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
+  target_link_libraries(ling3_dense_fuse_forms_test PRIVATE hip::host)
 
 
   # Unit gate for the W8A8 int8-WMMA grouped GEMM (fork-semantics

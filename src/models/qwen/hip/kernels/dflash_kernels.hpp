@@ -139,7 +139,10 @@ struct DFlashSelectorSequence {
 // Requested candidates include one-hot probabilities for greedy sequences.
 // head_rows != 0: `logits` holds rows [0, head_rows) and `tail_logits` holds
 // rows [tail_start, vocab_size), each slot-major; candidates keep their
-// vocabulary ids.
+// vocabulary ids. `table_rows != 0` (trimmed mode only): `table_logits` holds
+// table_rows gathered rows per slot whose vocabulary ids are `table_ids`
+// (an id below zero masks the slot); used by the opt-in per-request
+// rare-token table.
 // `partial_max` / `partial_sumexp` (optional, both or neither): one float per
 // (proposal row, partial block) receiving the row's chunk log-sum-exp while the
 // block scans it. With them, a greedy sequence's confidence output becomes the
@@ -158,7 +161,9 @@ void LaunchDFlashSelectorBatch(
     std::uint32_t selector_rank, std::uint32_t selector_top_k,
     hipStream_t stream, std::uint32_t head_rows = 0U,
     const float* tail_logits = nullptr, std::uint32_t tail_start = 0U,
-    float* partial_max = nullptr, float* partial_sumexp = nullptr);
+    float* partial_max = nullptr, float* partial_sumexp = nullptr,
+    const float* table_logits = nullptr,
+    const std::int32_t* table_ids = nullptr, std::uint32_t table_rows = 0U);
 
 /// Partial blocks the selector's vocabulary scan launches for one proposal row
 /// with the same `head_rows` / `tail_start` trim the batch launch takes

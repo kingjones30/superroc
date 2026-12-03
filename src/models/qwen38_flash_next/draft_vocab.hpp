@@ -3,8 +3,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace superroc::models::qwen38_flash_next {
@@ -40,6 +42,24 @@ struct DraftHeadPlan {
   /// False when a sidecar head was bound but does not match the trunk head.
   bool valid{true};
 };
+
+/// SUPERROC_FN_DRAFT_HEAD=sidecar keeps drafts on the MTP file's own output
+/// head when it carries one; unset or any other value reads the trunk head.
+/// The trunk head is the faster form here: its Q6_K prefix rows are ~30%
+/// fewer bytes than the sidecar's Q8_0 copy for the same row count, and
+/// every draft proposal scores a 98,304-row prefix GEMV. Drafts only steer
+/// speed: the trunk verifies every token either way, so greedy bytes are
+/// unchanged by the choice.
+[[nodiscard]] inline bool ParseDraftHeadSidecar(const char* value) noexcept {
+  return value != nullptr && std::string_view(value) == "sidecar";
+}
+
+/// Whether draft reads use the sidecar head. Read once per process.
+[[nodiscard]] inline bool DraftHeadSidecar() {
+  static const bool sidecar =
+      ParseDraftHeadSidecar(std::getenv("SUPERROC_FN_DRAFT_HEAD"));
+  return sidecar;
+}
 
 /// Chooses the head drafts read. `mtp_present` says the sidecar bound its own
 /// `output.weight`. That head must have the trunk head's exact shape (rows =

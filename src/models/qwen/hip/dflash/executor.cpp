@@ -19,6 +19,7 @@
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
+#include "src/models/qwen/hip/dflash/draft_vocab_gate.hpp"
 #include "src/models/qwen/hip/dflash/dspark_sampling.hpp"
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 #include "src/models/qwen/hip/mtp/detail/allocation.hpp"
@@ -41,6 +42,18 @@ constexpr std::size_t kDFlashGpuPersistentHeaderBytes = 64;
 [[nodiscard]] bool DsparkEnvOff(const char* name) {
   const char* value = ::superroc::core::GetEnv(name);
   return value != nullptr && value[0] == '0' && value[1] == '\0';
+}
+
+// SUPERROC_DRAFT_VOCAB_FALLBACK=1 only (read once). While off every request
+// drafts through its configured head (the trim when active, else the full
+// head); while on the opt-in table takes over for greedy requests decoding
+// alone or in a jointly planned batch, still through the trim when any of
+// those is false, and does not change an emitted token: a cycle that
+// cannot use the table proposes what the full head would propose.
+[[nodiscard]] bool DraftVocabFallbackEnabled() {
+  static const bool enabled = DraftVocabFallbackEnvOn(
+      ::superroc::core::GetEnv("SUPERROC_DRAFT_VOCAB_FALLBACK"));
+  return enabled;
 }
 
 [[nodiscard]] float DsparkEnvFloat(const char* name, float fallback) {
@@ -447,6 +460,81 @@ void QwenDFlashGpuExecutor::ConfigureDraftVocab(
       "(%.1f %%)\n",
       head, tail, vocab, draft_rows_, vocab,
       100.0 * static_cast<double>(draft_rows_) / static_cast<double>(vocab));
+  // The rare-token table exists only for the opt-in fallback; with the
+  // switch off nothing below runs and the trim is unchanged.
+  if (DraftVocabFallbackEnabled()) {
+    if (d_draft_rows_ != nullptr) {
+      (void)hipFree(d_draft_rows_);
+      d_draft_rows_ = nullptr;
+    }
+    if (d_draft_ids_ != nullptr) {
+      (void)hipFree(d_draft_ids_);
+      d_draft_ids_ = nullptr;
+    }
+    if (d_draft_logits_ != nullptr) {
+      (void)hipFree(d_draft_logits_);
+      d_draft_logits_ = nullptr;
+    }
+    AllocateBuffer(d_draft_rows_,
+                   std::size_t{kDFlashDraftTableRows} * draft_row_bytes_);
+    AllocateBuffer(d_draft_ids_, kDFlashDraftTableRows);
+    AllocateBuffer(
+        d_draft_logits_,
+        static_cast<std::size_t>(df_cfg.block_size) * kDFlashDraftTableRows);
+    scratch_bytes_ += std::size_t{kDFlashDraftTableRows} * draft_row_bytes_ +
+                      kDFlashDraftTableRows * sizeof(std::int32_t) +
+                      static_cast<std::size_t>(df_cfg.block_size) *
+                          kDFlashDraftTableRows * sizeof(float);
+    ClearDraftRows(0);
+  }
+}
+
+void QwenDFlashGpuExecutor::ClearDraftRows(std::uint32_t first) {
+  if (d_draft_ids_ == nullptr || first > kDFlashDraftTableRows) {
+    throw std::invalid_argument("invalid DFlash draft table clear");
+  }
+  // Stale gathered rows stay; an ID of -1 masks the slot in the scans.
+  if (first != kDFlashDraftTableRows) {
+    HIP_CHECK(hipMemsetAsync(
+        d_draft_ids_ + first, 0xFF,
+        (kDFlashDraftTableRows - first) * sizeof(std::int32_t), stream_));
+  }
+}
+
+void QwenDFlashGpuExecutor::AppendDraftRows(std::uint32_t first,
+                                            std::span<const std::int32_t> ids) {
+  if (ids.empty()) {
+    return;
+  }
+  const auto& weights = model_->GetWeights();
+  const std::size_t vocab = weights.config.vocab_size;
+  if (d_draft_ids_ == nullptr || first > kDFlashDraftTableRows ||
+      ids.size() > kDFlashDraftTableRows - first || draft_row_bytes_ == 0 ||
+      weights.output.data == nullptr) {
+    throw std::invalid_argument("invalid DFlash draft table append");
+  }
+  for (const std::int32_t id : ids) {
+    if (id < 0 || static_cast<std::size_t>(id) >= vocab) {
+      throw std::invalid_argument("invalid DFlash draft table append");
+    }
+  }
+  // The upload source lives until the next append; every draft
+  // synchronizes this stream before then.
+  draft_upload_.assign(ids.begin(), ids.end());
+  HIP_CHECK(hipMemcpyAsync(d_draft_ids_ + first, draft_upload_.data(),
+                           draft_upload_.size() * sizeof(std::int32_t),
+                           hipMemcpyHostToDevice, stream_));
+  // Appends carry only newly tabled tokens (the first catch-up is bounded
+  // by the table size), so gathering with device copies on the draft
+  // stream needs no new kernel.
+  const auto* head_rows = static_cast<const std::uint8_t*>(weights.output.data);
+  for (std::size_t index = 0; index < ids.size(); ++index) {
+    HIP_CHECK(hipMemcpyAsync(
+        d_draft_rows_ +
+            (static_cast<std::size_t>(first) + index) * draft_row_bytes_,
+        head_rows + static_cast<std::size_t>(ids[index]) * draft_row_bytes_,
+        draft_row_bytes_, hipMemcpyDeviceToDevice, stream_));
+  }
 }
 
 std::unique_ptr<QwenDFlashGpuExecutor> QwenDFlashGpuExecutor::Create(
@@ -836,6 +924,12 @@ void QwenDFlashGpuExecutor::Free() noexcept {
     (void)hipFree(d_logits_);
   if (d_logits_tail_ != nullptr)
     (void)hipFree(d_logits_tail_);
+  if (d_draft_rows_ != nullptr)
+    (void)hipFree(d_draft_rows_);
+  if (d_draft_ids_ != nullptr)
+    (void)hipFree(d_draft_ids_);
+  if (d_draft_logits_ != nullptr)
+    (void)hipFree(d_draft_logits_);
   if (d_selector_hidden_ != nullptr)
     (void)hipFree(d_selector_hidden_);
   if (d_selector_candidate_ids_ != nullptr) {
@@ -1274,7 +1368,8 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
     std::uint32_t draft_count, float temperature,
     std::span<const float> sample_uniforms, std::vector<float>* out_confidences,
     std::vector<tokenization::TokenId>* out_candidate_ids,
-    std::vector<float>* out_candidate_probabilities, const DFlashTrace& trace) {
+    std::vector<float>* out_candidate_probabilities, const DFlashTrace& trace,
+    bool draft_subset) {
   const auto& weights = model_->GetWeights();
   const auto& cfg = model_->GetConfig();
   const auto& df_cfg = model_->GetDFlashConfig();
@@ -1482,8 +1577,14 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
   // block keeps the full unembed. The head
   // rows land slot-major with stride H in d_logits_, the tail rows
   // slot-major with stride (V - T) in d_logits_tail_.
-  const bool trimmed =
-      draft_rows_ != 0 && temperature == 0.0F && trace == nullptr;
+  // Opt-in fallback: with the switch on, a greedy block trims only when
+  // the backend's per-request table fits this cycle (draft_subset); a miss
+  // keeps the full unembed below. With the switch off draft_subset is
+  // ignored and the trim decision is exactly the old one.
+  const bool vocab_fallback = DraftVocabFallbackEnabled();
+  const bool trimmed = draft_rows_ != 0 && temperature == 0.0F &&
+                       trace == nullptr && (!vocab_fallback || draft_subset);
+  const bool use_table = trimmed && vocab_fallback && d_draft_ids_ != nullptr;
   if (trimmed) {
     RunBlockGemm(weights.output, logit_hidden, d_logits_, draft_count,
                  draft_head_rows_, hidden_size);
@@ -1500,6 +1601,19 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
     }
     RunBlockGemm(tail_weight, logit_hidden, d_logits_tail_, draft_count,
                  vocab_size - draft_tail_start_, hidden_size);
+    if (use_table) {
+      // The request's gathered rare-token rows land slot-major with stride
+      // kDFlashDraftTableRows in d_draft_logits_; empty slots keep id -1
+      // and are masked by the selection scans.
+      models::QwenTensorRef table_weight = weights.output;
+      table_weight.data = d_draft_rows_;
+      table_weight.num_elements =
+          std::size_t{kDFlashDraftTableRows} * hidden_size;
+      table_weight.available_bytes =
+          std::size_t{kDFlashDraftTableRows} * draft_row_bytes_;
+      RunBlockGemm(table_weight, logit_hidden, d_draft_logits_, draft_count,
+                   kDFlashDraftTableRows, hidden_size);
+    }
   } else {
     RunBlockGemm(weights.output, logit_hidden, d_logits_, draft_count,
                  vocab_size, hidden_size);
@@ -1545,7 +1659,10 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
         stream_, trimmed ? draft_head_rows_ : 0U,
         trimmed ? d_logits_tail_ : nullptr, trimmed ? draft_tail_start_ : 0U,
         selector_p_gate ? d_selector_lse_max_ : nullptr,
-        selector_p_gate ? d_selector_lse_sum_ : nullptr);
+        selector_p_gate ? d_selector_lse_sum_ : nullptr,
+        use_table ? d_draft_logits_ : nullptr,
+        use_table ? d_draft_ids_ : nullptr,
+        use_table ? kDFlashDraftTableRows : 0U);
   } else {
     const float slot_temperature =
         df_cfg.sample_from_anchor ? temperature : 0.0F;
@@ -1585,7 +1702,12 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
                 : nullptr,
             1, static_cast<std::uint32_t>(vocab_size),
             static_cast<std::uint32_t>(hidden_size), df_cfg.markov_rank,
-            df_cfg.selector_top_k, slot_temperature, stream_);
+            df_cfg.selector_top_k, slot_temperature, stream_,
+            use_table ? d_draft_logits_ + static_cast<std::size_t>(slot) *
+                                              kDFlashDraftTableRows
+                      : nullptr,
+            use_table ? d_draft_ids_ : nullptr,
+            use_table ? kDFlashDraftTableRows : 0U);
         ++kept;
         if (p_min > 0.0F) {
           float slot_conf = 1.0F;

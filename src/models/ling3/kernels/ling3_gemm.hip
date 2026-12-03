@@ -609,13 +609,53 @@ __global__ void k_slot_gather_sum(const float * __restrict__ partials,
     }
 }
 
+// SUPERROC_LING3_PF_FUSE_SWIGLU: the same fold with float4
+// element loads. Every output element keeps its own accumulator and walks the
+// token's slots in the same ascending order, so each sum is the scalar
+// kernel's sum bit for bit; only the four independent elements of one float4
+// share an instruction. Requires k % 4 == 0 for the 16-byte row stride.
+__global__ void k_slot_gather_sum_f4(const float * __restrict__ partials,
+                                     const int * __restrict__ slot,
+                                     float * __restrict__ y,
+                                     int n_used, int k) {
+    const size_t t = blockIdx.x;
+    const int * ts = slot + t * (size_t) n_used;
+    const int kv = k >> 2;
+    for (int r = (int) threadIdx.x; r < kv; r += (int) blockDim.x) {
+        float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int s = 0; s < n_used; ++s) {
+            const float4 v = reinterpret_cast<const float4 *>(
+                partials + (size_t) ts[s] * (size_t) k)[r];
+            a.x += v.x;
+            a.y += v.y;
+            a.z += v.z;
+            a.w += v.w;
+        }
+        reinterpret_cast<float4 *>(y + t * (size_t) k)[r] = a;
+    }
+}
+
+static bool PfFuseGather4(void) {
+    static const bool v = [] {
+        const char * e = getenv("SUPERROC_LING3_PF_FUSE_SWIGLU");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return v;
+}
+
 extern "C" int ling3_slot_gather_sum(const float * partials, const int * slot,
                                      float * y, int n_used, int k, int n_tokens) {
     if (partials == nullptr || slot == nullptr || y == nullptr || n_used <= 0 ||
         k <= 0 || n_tokens <= 0) {
         return LING3_ERR_ARG;
     }
-    k_slot_gather_sum<<<(unsigned) n_tokens, 256>>>(partials, slot, y, n_used, k);
+    if (PfFuseGather4() && (k % 4) == 0) {
+        k_slot_gather_sum_f4<<<(unsigned) n_tokens, 256>>>(partials, slot, y,
+                                                           n_used, k);
+    } else {
+        k_slot_gather_sum<<<(unsigned) n_tokens, 256>>>(partials, slot, y,
+                                                        n_used, k);
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     return ls3_chk("slot_gather_sum");
 }

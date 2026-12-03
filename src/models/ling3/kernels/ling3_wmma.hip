@@ -448,9 +448,77 @@ __global__ __launch_bounds__(256) void k_q8_quant(
 // same bytes.
 
 // ---------------------------------------------------------------------------
+// SUPERROC_LING3_PF_FUSE_SWIGLU: the routed swiglu and the Q8_1
+// quantise of its output in one pass over the slots. The float fed to the
+// reduce/round is ling3_swiglu_elem(gate, up, limit) -- the same call the
+// separate k_swiglu pass makes on the same two floats -- and the tile bytes
+// are written by k_q8_quant's expressions verbatim, so the resulting Q8_1
+// tiles are bit-identical; the only change is that the intermediate float row
+// is never stored and read back. gate_rows is the same row map ling3_wmma_quant
+// takes (nullptr = identity; the routed use is identity because eg / eu are
+// slot-major); dest is the quant destination tile slot (slot_dest).
+__global__ __launch_bounds__(256) void k_swiglu_q8_quant(
+        const float * __restrict__ gate, const float * __restrict__ up,
+        const int * __restrict__ gate_rows, const int * __restrict__ dest,
+        int8_t * __restrict__ q8, int n_rows, int num_blocks, float limit) {
+    const long long w =
+        (long long) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (w >= (long long) n_rows * num_blocks) {
+        return;
+    }
+    const int r = (int) (w / num_blocks);
+    const int blk = (int) (w % num_blocks);
+    const int lane = (int) threadIdx.x & 31;
+    const int src = gate_rows != nullptr ? gate_rows[r] : r;
+    const int dp = dest != nullptr ? dest[r] : r;
+    const int k = num_blocks * 32;
+    const size_t at = (size_t) src * (size_t) k + (size_t) blk * 32 + lane;
+    const float val = ling3_swiglu_elem(gate[at], up[at], limit);
+    float max_abs = fabsf(val);
+    // Width 32 explicitly, as in k_q8_quant (this file is wavefront-64).
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        max_abs = fmaxf(max_abs, __shfl_xor(max_abs, off, 32));
+    }
+    const float d = max_abs / 127.0f;
+    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    const int8_t q = (int8_t) roundf(val * id);
+
+    int8_t * tile =
+        q8 + ((size_t) ((dp >> 4) * num_blocks + blk) * (size_t) kActTileBytes);
+    tile[((lane >> 4) * 256) + ((dp & 15) * 16) + (lane & 15)] = q;
+    if (lane == 0) {
+        reinterpret_cast<float *>(tile + kActScaleOffset)[dp & 15] = d;
+    }
+    int qsum = (int) q;
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        qsum += __shfl_xor(qsum, off, 16);
+    }
+    if ((lane & 15) == 0) {
+        reinterpret_cast<float *>(tile + kActSumOffset)[(dp & 15) * 2 +
+                                                        (lane >> 4)] =
+            d * (float) qsum;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // the GEMM kernel
 // ---------------------------------------------------------------------------
-template <int BM, int BN, int BK, int WM, int WN, int WaveSize, typename Wt>
+// `Gran` (SUPERROC_LING3_PF_BK4_GRAN) stages a BK-4 group in two 2-sub-block
+// granules instead of all four at once: the shared arrays and the register
+// prefetch halve (LDS 22,784 -> 11,392 B, VGPR 201 -> ~101 at <128,16,4>, so
+// 2 -> 5 blocks/CU).  The accumulator still gets one += per 32-block with the
+// same per-element fma shape (mul dw0*c0, fmac dw1*c1, fmac dx -- the
+// disassembly of both instantiations) and in the same sequence as the BK-4
+// kernel it replaces: that kernel's unrolled loop adds its four k-blocks in
+// the order 3, 1, 2, 0 (the compiler's schedule under -ffast-math, not the
+// source's ascending one), so the granules are staged as (3, 1) then (2, 0).
+// The outer step is the granule, so the pipeline (commit / sync / prefetch /
+// consume / sync) runs once per two k-blocks; `BK` keeps its meaning for every
+// other tile choice.
+template <int BM, int BN, int BK, int WM, int WN, int WaveSize, typename Wt,
+          bool Gran = false>
 __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
         int fast, const uint8_t * __restrict__ W, size_t row_bytes,
         size_t expert_stride, const int * __restrict__ grp_expert,
@@ -460,8 +528,10 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
         const float * __restrict__ y_scale, int k, int n) {
     static_assert(WaveSize == 64 && WM * WN == 4, "w64 instantiation only");
     static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
+    static_assert(!Gran || BK == 4, "the granule order is the compiled BK-4 sequence");
     constexpr int kThreads = WM * WN * WaveSize;
     constexpr int kAcc = 256 / WaveSize;
+    constexpr int kStageBK = Gran ? 2 : BK;
     // Q4_1 (Wt::kHasOffset): the tag also loads a per-16 additive minimum m
     // that the K loop applies as m * s16. The shared arrays only grow for
     // that instantiation, so every other type keeps its LDS footprint (and
@@ -474,7 +544,7 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
     constexpr int kStageWaves = kThreads / 32;
     static_assert(kTokTiles <= kStageWaves);
     constexpr int kStageTiles = 1;
-    constexpr int kFetchUnits = BM * BK;
+    constexpr int kFetchUnits = BM * kStageBK;
     constexpr int kPrefetch = (kFetchUnits + kThreads - 1) / kThreads;
     constexpr bool kPartialFetch = (kPrefetch * kThreads) != kFetchUnits;
 
@@ -542,10 +612,10 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
         }
     }
 
-    __shared__ int32x4_t s_a[BK][kRowTiles][32];
-    __shared__ float s_dw[BK][2][kRowTiles][16 + (kOffW ? 16 : 0)];
-    __shared__ int32x4_t s_b[BK][kTokTiles][32];
-    __shared__ float s_dx[BK][kTokTiles][16 + (kOffW ? 32 : 0)];
+    __shared__ int32x4_t s_a[kStageBK][kRowTiles][32];
+    __shared__ float s_dw[kStageBK][2][kRowTiles][16 + (kOffW ? 16 : 0)];
+    __shared__ int32x4_t s_b[kStageBK][kTokTiles][32];
+    __shared__ float s_dx[kStageBK][kTokTiles][16 + (kOffW ? 32 : 0)];
 
     // ---- persistent weight-row pointers (clamped, opt-c179) ----
     const uint8_t * w_row[kPrefetch];
@@ -555,7 +625,7 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
         const int idx = (p * kThreads) + tid;
         const bool unit_live = !kPartialFetch || idx < kFetchUnits;
         const int idx_c = unit_live ? idx : 0;
-        const int r = (int) r_block + (idx_c / BK);
+        const int r = (int) r_block + (idx_c / kStageBK);
         const int r_c = (r < n) ? r : (n - 1);
         w_row[p] = Wg + (size_t) r_c * row_bytes;
         row_live[p] = (r < n && unit_live) ? 1.0f : 0.0f;
@@ -579,20 +649,27 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
     int32x4_t r_q1[kPrefetch];
     float r_dw0[kPrefetch];
     float r_dw1[kPrefetch];
-    int32x4_t r_b[kStageTiles][BK];
-    float r_dx[kStageTiles][BK];
+    int32x4_t r_b[kStageTiles][kStageBK];
+    float r_dx[kStageTiles][kStageBK];
     // Q4_1 only (never touched by the other tags): the additive per-16 m of
     // both k halves, and the two s16 values of each staged activation k-block.
     [[maybe_unused]] float r_dm0[kOffW ? kPrefetch : 1];
     [[maybe_unused]] float r_dm1[kOffW ? kPrefetch : 1];
-    [[maybe_unused]] float r_s16[kOffW ? kStageTiles : 1][BK][2];
+    [[maybe_unused]] float r_s16[kOffW ? kStageTiles : 1][kStageBK][2];
+
+    // k-block index staged in slot i of the granule at kb0: the BK-4 group's
+    // order 3, 1, 2, 0 as two pairs, {3, 1} for the first granule of the
+    // group and {2, 0} for the second (Gran; otherwise the ascending slot).
+    const auto slot_kb = [&](int kb0, int i) -> int {
+        return Gran ? (kb0 & ~3) + ((kb0 & 3) == 0 ? 3 : 2) - 2 * (i & 1) : kb0 + i;
+    };
 
     const auto fetch_stage = [&](int kb0) {
 #pragma unroll
         for (int p = 0; p < kPrefetch; ++p) {
             const int idx = (p * kThreads) + tid;
             const int idx_c = (!kPartialFetch || idx < kFetchUnits) ? idx : 0;
-            const int kb = kb0 + (idx_c % BK);
+            const int kb = slot_kb(kb0, idx_c % kStageBK);
             const int kb_c = (kb < num_kb) ? kb : (num_kb - 1);
             const float live = (kb < num_kb) ? row_live[p] : 0.0f;
             Wt::sub16(w_row[p], kb_c * 2, r_q0[p], r_dw0[p], fast);
@@ -613,8 +690,8 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
                 continue;
             }
 #pragma unroll
-            for (int i = 0; i < BK; ++i) {
-                const int kb = kb0 + i;
+            for (int i = 0; i < kStageBK; ++i) {
+                const int kb = slot_kb(kb0, i);
                 const int kb_c = (kb < num_kb) ? kb : (num_kb - 1);
                 const int8_t * tile =
                     b_base[t] + (size_t) kb_c * (size_t) kActTileBytes;
@@ -645,8 +722,8 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
                     continue;
                 }
             }
-            const int rr = idx / BK;
-            const int kk = idx % BK;
+            const int rr = idx / kStageBK;
+            const int kk = idx % kStageBK;
             const int rs = rr / 16;
             const int rl = rr % 16;
             // w64 D-fragment lane ownership (superroc, verbatim)
@@ -669,7 +746,7 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
                 continue;
             }
 #pragma unroll
-            for (int i = 0; i < BK; ++i) {
+            for (int i = 0; i < kStageBK; ++i) {
                 s_b[i][b_tile[t]][stage_lane] = r_b[t][i];
                 if (stage_lane < 16) {
                     s_dx[i][b_tile[t]][stage_lane] = r_dx[t][i];
@@ -683,15 +760,15 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void k_wmma_grp(
     };
 
     fetch_stage(0);
-    for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
+    for (int kb0 = 0; kb0 < num_kb; kb0 += kStageBK) {
         commit_stage();
         __syncthreads();
-        if (kb0 + BK < num_kb) {
-            fetch_stage(kb0 + BK);
+        if (kb0 + kStageBK < num_kb) {
+            fetch_stage(kb0 + kStageBK);
         }
 
 #pragma unroll
-        for (int kb = 0; kb < BK; ++kb) {
+        for (int kb = 0; kb < kStageBK; ++kb) {
             int32x4_t a0[kWaveRowTiles];
             int32x4_t a1[kWaveRowTiles];
             float dw0[kWaveRowTiles][kAcc];
@@ -1011,6 +1088,31 @@ extern "C" int ling3_wmma_quant(const float * x, const int * x_rows, const int *
     return ls3w_chk("quant");
 }
 
+// Fused swiglu + Q8_1 quantise: h[r][j] =
+// ling3_swiglu_elem(gate[src(r)][j], up[src(r)][j], limit) quantised straight
+// into the tile at dest[r]. Same n_rows/k/grid contract as ling3_wmma_quant;
+// x_rows plays the gate_rows role. Bit-identical to ling3_swiglu followed by
+// ling3_wmma_quant on its output (see k_swiglu_q8_quant).
+extern "C" int ling3_wmma_swiglu_quant(const float * gate, const float * up,
+                                       const int * x_rows, const int * dest,
+                                       void * q8, int n_rows, int k,
+                                       float limit) {
+    if (gate == nullptr || up == nullptr || q8 == nullptr || n_rows <= 0 ||
+        k <= 0 || (k % 32) != 0) {
+        return LING3_ERR_ARG;
+    }
+    const int num_blocks = k / 32;
+    const long long total_warps = (long long) n_rows * num_blocks;
+    const int grid = (int) ((total_warps + 7) / 8);
+    if (grid <= 0) {
+        return LING3_ERR_ARG;
+    }
+    ls3w::k_swiglu_q8_quant<<<(unsigned) grid, 256>>>(
+        gate, up, x_rows, dest, (int8_t *) q8, n_rows, num_blocks, limit);
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    return ls3w_chk("swiglu_quant");
+}
+
 // Raise BK for the grouped MoE expert GEMM,
 // behind LING3_MOE_V2 (0 = int27 BK=2, the default; 1 = BK=8; 4 = BK=4).
 // Fewer K-stage turnarounds (fetch + commit + two __syncthreads per stage:
@@ -1037,24 +1139,40 @@ static int MoeV2(void) {
     return v;
 }
 
-// the grouped tile <BM, 16, BK, 4, 1, 64> for one weight type (BM = 64 for
-// every type but Q4_0, whose 128-row tile is GrpTile<WtQ4_0>)
-template <int BM, int BK, typename Wt>
+// The grouped tile <BM, 16, BK, 4, 1, 64> for one weight type (BM = 64 for
+// every type but Q4_0, whose 128-row tile is GrpTile<WtQ4_0>). `Gran` selects
+// the 2-sub-block staging instantiation of the same kernel.
+template <int BM, int BK, typename Wt, bool Gran = false>
 static void ls3w_launch_grp(int fast, const uint8_t * W, size_t rb,
                             size_t expert_stride, const int * grp_expert,
                             const int * grp_off, const int * grp_cnt,
                             const int * grp_zp, int n_groups, const int8_t * q8_x,
                             float * y, const float * y_scale, int k, int n,
                             const dim3 & grid) {
-    ls3w::k_wmma_grp<BM, 16, BK, 4, 1, 64, Wt><<<grid, 256>>>(
+    ls3w::k_wmma_grp<BM, 16, BK, 4, 1, 64, Wt, Gran><<<grid, 256>>>(
         fast, W, rb, expert_stride, grp_expert, grp_off, grp_cnt, grp_zp,
         n_groups, /*m=*/0, q8_x, y, y_scale, k, n);
+}
+
+// SUPERROC_LING3_PF_BK4_GRAN: stage the BK-4 group in two 2-sub-block
+// granules (see k_wmma_grp): same accumulator sequence as the BK-4 kernel,
+// bit-identical; LDS drops from 4 staged k-blocks to 2 and the per-thread
+// fetch registers halve, so more blocks fit per CU. Only meaningful at BK 4
+// (the seat's LING3_MOE_V2=4); default off. Q4_1 is not staged: its offset
+// term (m * s16) is contracted differently by the compiler in every
+// instantiation, so no granule order reproduces the BK-4 Q4_1 kernel's bits.
+static bool PfBk4Gran(void) {
+    static const bool v = [] {
+        const char * e = std::getenv("SUPERROC_LING3_PF_BK4_GRAN");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return v;
 }
 
 // The two launch bodies ls3w_with_wt instantiates per weight type (file
 // scope: a member template cannot be declared inside an extern "C" function).
 struct Ls3wGrpLaunch {
-    int fast, v2;
+    int fast, v2, gran;
     const uint8_t * w;
     size_t rb, expert_stride;
     const int * grp_expert, * grp_off, * grp_cnt, * grp_zp;
@@ -1066,7 +1184,12 @@ struct Ls3wGrpLaunch {
     dim3 grid;
     template <typename Wt> int operator()() const {
         constexpr int BM = ls3w::GrpTile<Wt>::BM;
-        if (v2 == 4) {
+        if (v2 == 4 && gran && !Wt::kHasOffset) {
+            ls3w_launch_grp<BM, 4, Wt, true>(fast, w, rb, expert_stride,
+                                             grp_expert, grp_off, grp_cnt,
+                                             grp_zp, n_groups, x, y, y_scale,
+                                             k, n, grid);
+        } else if (v2 == 4) {
             ls3w_launch_grp<BM, 4, Wt>(fast, w, rb, expert_stride, grp_expert,
                                        grp_off, grp_cnt, grp_zp, n_groups, x, y,
                                        y_scale, k, n, grid);
@@ -1121,12 +1244,15 @@ extern "C" int ling3_wmma_gemm_grp(int qtype, const void * W, size_t expert_stri
     }
     // transpose grid so consecutive blocks share one expert y-slice.
     // grid.x covers n rows: Q4_0's tile is BM 128 (GrpTile<WtQ4_0>), the
-    // other types' BM 64; grid.y is exactly the per-group BN-16 tiles.
-    const int row_bm = (qtype == LING3_Q4_0) ? ls3w::kQ4_0GroupedBM : 64;
+    // other types' BM 64 (the granule staging keeps each type's tile).
+    // grid.y is exactly the per-group BN-16 tiles.
+    const int v2 = MoeV2();
+    const bool gran = PfBk4Gran() && v2 == 4;
+    const int row_bm = qtype == LING3_Q4_0 ? ls3w::kQ4_0GroupedBM : 64;
     const int row_tiles = (n + row_bm - 1) / row_bm;
     const dim3 grid((unsigned) row_tiles, (unsigned) total_tiles);
     rc = ls3w_with_wt(qtype, Ls3wGrpLaunch{qtype == LING3_Q4_0_ROCMFP4_FAST ? 1 : 0,
-                                           MoeV2(), (const uint8_t *) W, rb,
+                                           v2, gran ? 1 : 0, (const uint8_t *) W, rb,
                                            expert_stride, grp_expert, grp_off,
                                            grp_cnt, grp_zp, n_groups,
                                            (const int8_t *) q8_x, y, y_scale, k, n,
@@ -1384,7 +1510,7 @@ extern "C" int ling3_wmma_gemm_grp_tile(int bm, int bn, int bk, int qtype,
     rc = ls3w_sweep_with_wt(qtype, Ls3wTileLaunch{
         bm, bn, bk,
         Ls3wGrpLaunch{qtype == LING3_Q4_0_ROCMFP4_FAST ? 1 : 0, /*v2=*/0,
-                      (const uint8_t *) W, rb, expert_stride, grp_expert,
+                      /*gran=*/0, (const uint8_t *) W, rb, expert_stride, grp_expert,
                       grp_off, grp_cnt, grp_zp, n_groups, (const int8_t *) q8_x,
                       y, y_scale, k, n, dim3()},
         total_tiles});
@@ -1456,7 +1582,9 @@ extern "C" int ling3_wmma_loader_check(void) {
 }
 
 const char * ling3_wmma_version(void) {
-    return MoeV2() == 4 ? "ling3-wmma/1.2-ls3p8-bk4"
+    return (PfBk4Gran() && MoeV2() == 4)
+               ? "ling3-wmma/1.2-ls3p8-bk4-gran"
+           : MoeV2() == 4 ? "ling3-wmma/1.2-ls3p8-bk4"
            : MoeV2() == 1 ? "ling3-wmma/1.1-ls3p8-bk8"
                   : "ling3-wmma/1.0-ls3p3";
 }

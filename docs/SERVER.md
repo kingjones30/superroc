@@ -1301,8 +1301,10 @@ sampling fields gets, with `n_predict` and `max_tokens` -1 when no default
 limit is set. `modalities.vision` is true only when a vision encoder
 loaded. Fields the server cannot report are omitted rather than sent as zero.
 `recipe` is the applied [recipe](recipes.md): the variables, files and flags
-it set and the variables it named that this build does not read (an empty
-object without `--recipe`). `environment` reports the GPU architecture, the
+a recipe file set and the variables it named that this build does not read,
+and under `family` the built-in switches set for the model's family, with
+tier `held` when they were held back for an unchecked storage layout (an empty
+object with `--recipe off`). `environment` reports the GPU architecture, the
 ROCm version, the kernel and whether the KFD compute-wave save/restore sizes
 check out. `support` lists the request fields the Chat Completions and
 Completions endpoints accept. `canonical_cache` is true when the server runs

@@ -56,6 +56,10 @@ struct VerificationChunkResult {
   std::vector<float> logits;
   std::size_t hidden_width{0};
   std::size_t vocab_size{0};
+  // Device-drafter-round device taps: the same rows as hidden_states would
+  // hold, resident on the device ([row][hidden_width] F32). Null on today's
+  // host path; valid until the target's next verification pass.
+  const float* hidden_device{nullptr};
 };
 
 struct SampledVerificationResult {

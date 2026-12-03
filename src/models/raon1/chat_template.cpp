@@ -44,9 +44,13 @@ std::optional<std::string> Fail(std::string* error_msg, std::string what) {
   return std::nullopt;
 }
 
-/// The assistant body: the thinking block, the content, `<|im_end|>`.
+/// The assistant body: the thinking block, the content, the tool calls (the
+/// template's Qwen native framing, byte-identical to Qwen's AppendToolCalls
+/// for the same inputs), `<|im_end|>`.
 std::string AssistantBody(std::string_view content, std::string_view reasoning,
-                          bool preserve) {
+                          bool preserve,
+                          const std::vector<ToolCall>& tool_calls,
+                          std::string* error_msg, bool* failed) {
   std::string out;
   const std::string reasoning_trimmed = Trim(reasoning);
   if (preserve && !reasoning_trimmed.empty()) {
@@ -57,13 +61,105 @@ std::string AssistantBody(std::string_view content, std::string_view reasoning,
     out += "<think></think>\n\n";
   }
   out += content;
+  bool first_call = true;
+  for (const ToolCall& call : tool_calls) {
+    if (call.name.empty()) {
+      if (error_msg != nullptr) {
+        *error_msg = "assistant tool call has no function name";
+      }
+      *failed = true;
+      return {};
+    }
+    if (first_call) {
+      // The template separates the first call from non-empty content with a
+      // blank line and emits it bare otherwise; later calls take one newline.
+      out += content.empty() ? "<tool_call>\n<function="
+                             : "\n\n<tool_call>\n<function=";
+    } else {
+      out += "\n<tool_call>\n<function=";
+    }
+    first_call = false;
+    out += call.name;
+    out += ">\n";
+    for (const ToolCallArgument& argument : call.arguments) {
+      out += "<parameter=";
+      out += argument.name;
+      out += ">\n";
+      out += argument.value;
+      out += "\n</parameter>\n";
+    }
+    out += "</function>\n</tool_call>";
+  }
   out += kImEnd;
   return out;
+}
+
+/// One tool object as the template's `tojson` dump would carry it: the full
+/// client-supplied object when present (field order preserved), otherwise the
+/// same `{"type": "function", "function": {...}}` shape the Qwen and Ling
+/// renderers hand-build (matching the template's own example block).
+std::string ToolToJson(const Tool& tool) {
+  if (!tool.definition_json.empty()) {
+    return tool.definition_json;
+  }
+  std::string out = "{\"type\": \"function\", \"function\": {\"name\": \"";
+  out += tool.name;
+  out += "\", \"description\": \"";
+  out += tool.description;
+  out += "\", \"parameters\": ";
+  out +=
+      tool.parameters_json.empty() ? std::string("{}") : tool.parameters_json;
+  out += "}}";
+  return out;
+}
+
+/// The tools-list system turn (template lines 57-72): the fixed instruction
+/// block plus, when the first message is a non-empty system turn, that
+/// content after a blank line. Verbatim from the template's own example.
+void AppendToolsSystemTurn(std::string& out, const std::vector<Tool>& tools,
+                           const std::vector<Message>& messages) {
+  out += kImStart;
+  out += "system\n";
+  out += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+  for (const Tool& tool : tools) {
+    out += "\n";
+    out += ToolToJson(tool);
+  }
+  out +=
+      "\n</tools>\n\nIf you choose to call a function ONLY reply in the "
+      "following format with NO suffix:\n\n<tool_call>\n<function="
+      "example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</"
+      "parameter>\n<parameter=example_parameter_2>\nThis is the value for the "
+      "second parameter\nthat can span\nmultiple lines\n</parameter>\n</"
+      "function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls "
+      "MUST follow the specified format: an inner <function=...></function> "
+      "block must be nested within <tool_call></tool_call> XML tags\n- "
+      "Required parameters MUST be specified\n- You may provide optional "
+      "reasoning for your function call in natural language BEFORE the "
+      "function call, but NOT after\n- If there is no function call "
+      "available, answer the question like normal with your current knowledge "
+      "and do not tell the user about function calls\n</IMPORTANT>";
+  if (!messages.empty() && messages[0].role == "system") {
+    const std::string content = Trim(messages[0].content);
+    if (!content.empty()) {
+      out += "\n\n";
+      out += content;
+    }
+  }
+  out += kImEnd;
+  out += "\n";
 }
 
 }  // namespace
 
 std::optional<std::string> RenderChat(const std::vector<Message>& messages,
+                                      const RenderOptions& options,
+                                      std::string* error_msg) {
+  return RenderChat(messages, {}, options, error_msg);
+}
+
+std::optional<std::string> RenderChat(const std::vector<Message>& messages,
+                                      const std::vector<Tool>& tools,
                                       const RenderOptions& options,
                                       std::string* error_msg) {
   if (messages.empty()) {
@@ -72,8 +168,12 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
 
   std::string out;
 
-  // A leading system turn is rendered before the loop and skipped inside it.
-  if (messages[0].role == "system") {
+  if (!tools.empty()) {
+    // A tools list replaces the plain leading-system turn with the template's
+    // tools system turn (which already carries the leading system message).
+    AppendToolsSystemTurn(out, tools, messages);
+  } else if (messages[0].role == "system") {
+    // A leading system turn is rendered before the loop and skipped inside it.
     out += kImStart;
     out += "system\n";
     out += Trim(messages[0].content);
@@ -143,7 +243,12 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
           !options.truncate_history_thinking || i > last_query_index;
       out += kImStart;
       out += "assistant\n";
-      out += AssistantBody(content, reasoning, preserve);
+      bool body_failed = false;
+      out += AssistantBody(content, reasoning, preserve, m.tool_calls,
+                           error_msg, &body_failed);
+      if (body_failed) {
+        return std::nullopt;
+      }
       out += "\n";
     } else if (m.role == "tool") {
       if (i == 0) {

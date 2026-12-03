@@ -1,11 +1,14 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <cstdio>
+#include <span>
 #include <stdexcept>
+#include <string>
 
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/models/flint/hip/flint_attention.hpp"
 #include "src/models/glimmer/hip/glimmer_decode.hpp"  // GLIMMER
+#include "src/models/inkling2/vision/image_rows.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
 #include "src/models/qwen/hip/detail/verify_debug.hpp"
@@ -76,6 +79,16 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
     if (config.inkling2) {
       step_row = inkling_step_row_;
       inkling_step_row_ = nullptr;
+      // An image position needs its image row, here as in the prompt pass.
+      const std::uint32_t handed[1] = {pos};
+      if (const std::string coverage =
+              models::inkling2::vision::ImageCoverageError(
+                  inkling_image_positions_, pos, 1,
+                  std::span<const std::uint32_t>(handed, 0),
+                  step_row != nullptr);
+          !coverage.empty()) {
+        throw std::runtime_error(coverage);
+      }
     }
     ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos, compute_logits,
                       recurrent_state, &vision_input_, step_row);

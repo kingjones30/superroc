@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -3065,6 +3066,13 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
           : std::span<const ContinuationInputPrefix>{};
   // Reuse full checkpoints as well as branching fallbacks. Both cache tiers
   // ensure unmarked legacy entries leave room for the stable boundary.
+  static const bool admit_trace = [] {
+    const char* e = std::getenv("SUPERROC_SERVE_ADMIT_TRACE");
+    return e != nullptr && e[0] == '1';
+  }();
+  const auto lookup_start = admit_trace
+                                ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
   ServingCacheLease lease = impl_->cache->Acquire(
       prompt, is_cancelled, identity,
       [&](ContinuationState& state) {
@@ -3074,6 +3082,8 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
         impl_->validated.runner->SetPromptContext(text_state, context);
       },
       reuse_prompt, cache_prefix_tokens, input_prefixes);
+  const auto lookup_end = admit_trace ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
   if (!lease) {
     return {};
   }
@@ -3188,6 +3198,23 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
     std::erase_if(boundaries, [&lease](std::size_t boundary) {
       return boundary <= lease.cached_tokens();
     });
+  }
+  if (admit_trace) {
+    const bool hit = lease.cache_hit();
+    const double restore_ms = lease.restore_ms();
+    const bool live = hit && restore_ms == 0.0 && !lease.restored_from_disk();
+    const auto lookup = lease.lookup();
+    const std::string miss(lookup.miss_reason.empty() ? "-"
+                                                      : lookup.miss_reason);
+    std::fprintf(
+        stderr,
+        "admit_trace lookup_ms=%.3f restore_ms=%.3f disk=%d hit=%d "
+        "live=%d cached=%zu prompt=%zu restore_bytes=%zu miss=%s\n",
+        std::chrono::duration<double, std::milli>(lookup_end - lookup_start)
+            .count(),
+        restore_ms, lease.restored_from_disk() ? 1 : 0, hit ? 1 : 0,
+        live ? 1 : 0, lease.cached_tokens(), prompt.size(),
+        lease.restored_snapshot_bytes(), miss.c_str());
   }
   Request request(std::make_unique<Request::Impl>(
       impl_->validated.runner, impl_->disk_store, std::move(lease),

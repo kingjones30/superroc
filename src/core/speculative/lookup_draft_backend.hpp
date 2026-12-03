@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -39,6 +40,12 @@ public:
                      static_cast<long>(
                          models::qwen38_flash_next::PromptLookup::kMaxMatch)));
     trace_ = ::superroc::core::GetEnv("SUPERROC_LOOKUP_TRACE") != nullptr;
+    if (const char* e = ::superroc::core::GetEnv("SUPERROC_LOOKUP_BATCH");
+        e && std::string_view(e) == "1")
+      batch_ = true;
+    if (const char* e = ::superroc::core::GetEnv("SUPERROC_LOOKUP_PERIODIC");
+        e && std::string_view(e) == "1")
+      periodic_ = true;
   }
   ~LookupDraftBackend() override {
     if (trace_)
@@ -60,8 +67,10 @@ public:
     neural_limit_ = limit;
   }
   void SetTargetRowLimit(std::uint32_t rows) noexcept override {
+    // The floor stays the default depth: raising kMaxDepth for the lookup
+    // switch must not widen targets that take today's narrow rows.
     wide_cap_ =
-        std::clamp(rows > 0 ? rows - 1 : 0, kMaxDepth, std::uint32_t{48});
+        std::clamp(rows > 0 ? rows - 1 : 0, kDefaultDepth, std::uint32_t{48});
     // Read the env here too so the order of the calls does not matter:
     // an explicit depth clamps to the wide cap, an unset one takes it.
     if (const char* e = ::superroc::core::GetEnv("SUPERROC_LOOKUP_DEPTH");
@@ -79,66 +88,14 @@ public:
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens) override {
     copying_ = false;
-    const std::span<const std::int32_t> committed(
-        reinterpret_cast<const std::int32_t*>(prompt_tokens.data()),
-        prompt_tokens.size());
-    if (lookup_.Step(current_pos)) {
-      lookup_.Extend(committed);
-      // Back-off (wide targets only): after 2 consecutive copy verifies
-      // with accepted < 2, propose nothing for 16 positions, then resume.
-      // The index above stays fresh; only the proposal is skipped.
-      if (WidePolicy()) {
-        if (backing_off_) {
-          if (current_pos < backoff_end_) {
-            DraftProposal empty;
-            empty.start_pos = current_pos;
-            return empty;
-          }
-          misses_ = 0;
-          backing_off_ = false;
-        } else if (misses_ >= 2) {
-          backing_off_ = true;
-          backoff_end_ = current_pos + 16;
-          DraftProposal empty;
-          empty.start_pos = current_pos;
-          return empty;
-        }
-      }
-      const auto match = lookup_.Find(committed, {}, min_match_);
-      if (match.length != 0 && match.start < prompt_tokens.size()) {
-        // A copy earns its width: a wrong fresh match wastes only a few rows.
-        // (wide targets only): after the first verify, the width is earned
-        // from the last verify (8 + 2 per accepted token, capped at depth_).
-        const std::uint32_t earned =
-            !WidePolicy() || !verified_once_
-                ? depth_
-                : std::min(depth_,
-                           static_cast<std::uint32_t>(8 + 2 * last_accepted_));
-        const std::size_t width =
-            lookup_.Continues(match.start)
-                ? earned
-                : std::min<std::size_t>(earned,
-                                        models::qwen38_flash_next::
-                                            PromptLookup::kFreshCopyTokens);
-        const auto count = static_cast<std::uint32_t>(std::min<std::size_t>(
-            {width, max_tokens, prompt_tokens.size() - match.start}));
-        if (count != 0) {
-          DraftProposal proposal;
-          proposal.start_pos = current_pos;
-          proposal.tokens.assign(prompt_tokens.begin() + match.start,
-                                 prompt_tokens.begin() + match.start + count);
-          copying_ = true;
-          copy_start_ = match.start;
-          copy_position_ = current_pos;
-          copy_count_ = count;
-          copy_input_ = prompt_tokens.back();
-          copy_hidden_.clear();
-          hidden_width_ = 0;
-          ++rounds_;
-          proposed_total_ += count;
-          return proposal;
-        }
-      }
+    if (auto copied = TryCopy(prompt_tokens, current_pos, max_tokens))
+      return std::move(*copied);
+    // Back-off (wide targets only): TryCopy proposes nothing while backing
+    // off, and the inner drafter stays skipped exactly as before.
+    if (WidePolicy() && backing_off_ && current_pos < backoff_end_) {
+      DraftProposal empty;
+      empty.start_pos = current_pos;
+      return empty;
     }
     if (inner_ != nullptr)
       return inner_->Propose(prompt_tokens, current_pos,
@@ -146,6 +103,57 @@ public:
     DraftProposal empty;
     empty.start_pos = current_pos;
     return empty;
+  }
+
+  /// Batches the requests this backend can answer through its inner drafter,
+  /// so a wrapping lookup session does not force one forward pass per request.
+  [[nodiscard]] std::vector<DraftProposal> ProposeBatch(
+      std::span<const DraftProposalRequest> requests) override {
+    if (!batch_)
+      return IDraftBackend::ProposeBatch(requests);
+    std::vector<DraftProposal> out(requests.size());
+    struct Pending {
+      DraftProposalRequest request;
+      std::size_t index{0};
+    };
+    std::vector<Pending> pending;
+    pending.reserve(requests.size());
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      auto* self = dynamic_cast<LookupDraftBackend*>(requests[i].backend);
+      if (self == nullptr)
+        throw std::invalid_argument("lookup draft batch mixes backends");
+      self->copying_ = false;
+      if (requests[i].temperature <= 0.0F) {
+        if (auto copied =
+                self->TryCopy(requests[i].tokens, requests[i].position,
+                              requests[i].max_tokens)) {
+          out[i] = std::move(*copied);
+          continue;
+        }
+      }
+      if (self->inner_ == nullptr) {
+        out[i].start_pos = requests[i].position;
+        continue;
+      }
+      DraftProposalRequest request = requests[i];
+      request.backend = self->inner_.get();
+      request.max_tokens =
+          std::min(requests[i].max_tokens, self->neural_limit_);
+      pending.push_back({.request = request, .index = i});
+    }
+    if (!pending.empty()) {
+      std::vector<DraftProposalRequest> collected;
+      collected.reserve(pending.size());
+      for (const auto& item : pending)
+        collected.push_back(item.request);
+      auto proposals = collected.front().backend->ProposeBatch(collected);
+      if (proposals.size() != collected.size())
+        throw std::runtime_error(
+            "lookup draft batch returned the wrong number of proposals");
+      for (std::size_t i = 0; i < proposals.size(); ++i)
+        out[pending[i].index] = std::move(proposals[i]);
+    }
+    return out;
   }
 
   [[nodiscard]] DraftProposal ProposeSampled(
@@ -288,13 +296,84 @@ public:
 
   // Back-off policy: only when the target takes wide rows (Inkling, via
   // the target row limit). Every other target keeps exactly today's depth.
+  // The threshold stays the default depth, as before the depth switch grew
+  // kMaxDepth: only genuinely wide targets use the wide policy.
   [[nodiscard]] bool WidePolicy() const noexcept {
-    return wide_cap_ > kMaxDepth;
+    return wide_cap_ > kDefaultDepth;
   }
 
 private:
-  static constexpr std::uint32_t kMaxDepth =
-      7;  // kMaxDecodeBatch rows per verify
+  /// Copies the continuation of the best prompt match, or nothing when this
+  /// step has no source. With periodic_ the copy wraps into its own proposal
+  /// so a one- or two-token repetition still fills every row.
+  std::optional<DraftProposal> TryCopy(
+      std::span<const tokenization::TokenId> prompt_tokens,
+      std::uint32_t current_pos, std::uint32_t max_tokens) {
+    if (!lookup_.Step(current_pos))
+      return std::nullopt;
+    const std::span<const std::int32_t> committed(
+        reinterpret_cast<const std::int32_t*>(prompt_tokens.data()),
+        prompt_tokens.size());
+    lookup_.Extend(committed);
+    // Back-off (wide targets only): after 2 consecutive copy verifies
+    // with accepted < 2, propose nothing for 16 positions, then resume.
+    // The index above stays fresh; only the proposal is skipped.
+    if (WidePolicy()) {
+      if (backing_off_) {
+        if (current_pos < backoff_end_)
+          return std::nullopt;
+        misses_ = 0;
+        backing_off_ = false;
+      } else if (misses_ >= 2) {
+        backing_off_ = true;
+        backoff_end_ = current_pos + 16;
+        return std::nullopt;
+      }
+    }
+    const auto match = lookup_.Find(committed, {}, min_match_);
+    if (match.length == 0 || match.start >= prompt_tokens.size())
+      return std::nullopt;
+    // A copy earns its width: a wrong fresh match wastes only a few rows.
+    // (wide targets only): after the first verify, the width is earned
+    // from the last verify (8 + 2 per accepted token, capped at depth_).
+    const std::uint32_t earned =
+        !WidePolicy() || !verified_once_
+            ? depth_
+            : std::min(depth_,
+                       static_cast<std::uint32_t>(8 + 2 * last_accepted_));
+    const std::size_t width =
+        lookup_.Continues(match.start)
+            ? earned
+            : std::min<std::size_t>(
+                  earned,
+                  models::qwen38_flash_next::PromptLookup::kFreshCopyTokens);
+    const std::size_t want = std::min<std::size_t>(width, max_tokens);
+    const std::size_t count =
+        periodic_ ? want : std::min(want, prompt_tokens.size() - match.start);
+    if (count == 0)
+      return std::nullopt;
+    DraftProposal proposal;
+    proposal.start_pos = current_pos;
+    for (std::size_t s = match.start; proposal.tokens.size() < count; ++s)
+      proposal.tokens.push_back(
+          s < prompt_tokens.size() ? prompt_tokens[s]
+                                   : proposal.tokens[s - prompt_tokens.size()]);
+    copying_ = true;
+    copy_start_ = match.start;
+    copy_position_ = current_pos;
+    copy_count_ = static_cast<std::uint32_t>(count);
+    copy_input_ = prompt_tokens.back();
+    copy_hidden_.clear();
+    hidden_width_ = 0;
+    ++rounds_;
+    proposed_total_ += count;
+    return proposal;
+  }
+
+  // Copies default to 7 tokens (8 verify rows). The lookup depth switch raises
+  // them to at most 15: a single sequence verifies up to 16 rows.
+  static constexpr std::uint32_t kDefaultDepth = 7;
+  static constexpr std::uint32_t kMaxDepth = 15;
   class EmptySnapshot final : public IDraftBackendSnapshot {
   public:
     [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
@@ -312,11 +391,13 @@ private:
   std::unique_ptr<IDraftBackend> inner_;
   std::string name_;
   models::qwen38_flash_next::PromptLookup lookup_;
-  std::uint32_t depth_{kMaxDepth};
-  std::uint32_t wide_cap_{kMaxDepth};
+  std::uint32_t depth_{kDefaultDepth};
+  std::uint32_t wide_cap_{kDefaultDepth};
   std::size_t min_match_{models::qwen38_flash_next::PromptLookup::kMinMatch};
-  std::uint32_t neural_limit_{kMaxDepth};
+  std::uint32_t neural_limit_{kDefaultDepth};
   bool copying_{false};
+  bool batch_{false};
+  bool periodic_{false};
   bool trace_{false};
   std::size_t copy_start_{0};
   std::uint32_t copy_position_{0};

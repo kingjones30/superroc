@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
+#include <vector>
 
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -37,6 +39,30 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
 /// router is F32, and SUPERROC_FLINT_ROUTER_F16 is not "0".
 void PrepareFlintRouterF16(QwenGpuArena& arena,
                            const models::QwenModelWeights& weights);
+
+/// One session's next token in a cross-session rows pass.
+struct FlintDecodeRow {
+  QwenGpuArena* arena = nullptr;
+  tokenization::TokenId token = 0;
+  std::uint32_t pos = 0;
+};
+
+/// Flint (SUPERROC_FLINT_BATCH_SESSIONS=1): K independent sessions' next
+/// tokens as ONE rows pass. Row r runs against sessions[r].arena's own KV
+/// planes at its own position, every stage through the same per-token
+/// arithmetic as ExecuteFlintDecodeStep: the stateless projections (q/k/v/o,
+/// dense up+down, LM head) run once for all K rows through the exact same
+/// rows forms ForwardFlintVerificationRows already uses, and every stage that
+/// mutates per-session state (qkrope + KV write, split-K attention, norm /
+/// add, shared expert, router, routed experts, argmax) runs per row in row
+/// order. The unpadded logits of row r are written to logits_staging[r *
+/// vocab_size]; each row's logits are then copied into that session's own
+/// decode scratch and its argmax into .sampled_token, so a rows step leaves
+/// every session exactly as a serial step would. Returns each row's greedy
+/// argmax. Throws before any kernel if a row is illegal.
+[[nodiscard]] std::vector<tokenization::TokenId> ExecuteFlintDecodeRowsMulti(
+    QwenGpuArena& scratch_arena, const models::QwenModelWeights& weights,
+    std::span<const FlintDecodeRow> rows, float* logits_staging);
 
 }  // namespace superroc::hip
 

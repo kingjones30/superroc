@@ -1046,7 +1046,8 @@ __global__ void dflash_selector_partial_topk_kernel(
     uint32_t* __restrict__ partial_ids, uint32_t vocab_size,
     uint32_t selector_top_k, uint32_t partial_count, uint32_t first_block,
     uint32_t first_id, float* __restrict__ partial_max,
-    float* __restrict__ partial_sumexp) {
+    float* __restrict__ partial_sumexp,
+    const int32_t* __restrict__ table_ids = nullptr) {
   logits += uint64_t(blockIdx.y) * vocab_size;
   partial_scores += uint64_t(blockIdx.y) * partial_count * selector_top_k;
   partial_ids += uint64_t(blockIdx.y) * partial_count * selector_top_k;
@@ -1077,8 +1078,19 @@ __global__ void dflash_selector_partial_topk_kernel(
   float thread_sum = 0.0F;
   for (uint32_t token = begin + threadIdx.x; token < end; token += blockDim.x) {
     const float value = logits[token];
-    InsertSelectorCandidate(value, token + first_id, local_scores, local_ids,
-                            selector_top_k);
+    if (table_ids != nullptr) {
+      // Table scan: the row id comes from the table; an id below zero masks
+      // a stale slot, which stays out of both the top-k and the LSE.
+      const int32_t table_id = table_ids[token];
+      if (table_id < 0) {
+        continue;
+      }
+      InsertSelectorCandidate(value, static_cast<uint32_t>(table_id),
+                              local_scores, local_ids, selector_top_k);
+    } else {
+      InsertSelectorCandidate(value, token + first_id, local_scores, local_ids,
+                              selector_top_k);
+    }
     if (partial_max != nullptr && value != -INFINITY) {
       if (value > thread_max) {
         thread_sum = thread_sum * __expf(thread_max - value) + 1.0F;
@@ -1658,12 +1670,12 @@ void LaunchDFlashSelectorStep(
     dflash_selector_partial_topk_kernel<16U><<<partial_count, kSelectorThreads,
                                                0, stream>>>(
         logits, partial_scores, partial_ids, vocab_size, selector_top_k,
-        partial_count, 0U, 0U, nullptr, nullptr);
+        partial_count, 0U, 0U, nullptr, nullptr, nullptr);
   } else {
     dflash_selector_partial_topk_kernel<32U><<<partial_count, kSelectorThreads,
                                                0, stream>>>(
         logits, partial_scores, partial_ids, vocab_size, selector_top_k,
-        partial_count, 0U, 0U, nullptr, nullptr);
+        partial_count, 0U, 0U, nullptr, nullptr, nullptr);
   }
   SUPERROC_CHECK_LAUNCH("dflash_selector_partial_topk_kernel");
   if (selector_top_k <= 16U) {
@@ -1714,7 +1726,9 @@ void LaunchDFlashSelectorBatch(
     std::span<const DFlashSelectorSequence> sequences, std::uint32_t vocab_size,
     std::uint32_t selector_rank, std::uint32_t selector_top_k,
     hipStream_t stream, std::uint32_t head_rows, const float* tail_logits,
-    std::uint32_t tail_start, float* partial_max, float* partial_sumexp) {
+    std::uint32_t tail_start, float* partial_max, float* partial_sumexp,
+    const float* table_logits, const std::int32_t* table_ids,
+    std::uint32_t table_rows) {
   if (sequences.empty() || sequences.size() > 8 || logits == nullptr ||
       projected_hidden == nullptr || predecessor_codebook_bf16 == nullptr ||
       successor_codebook_bf16 == nullptr || tokens == nullptr ||
@@ -1722,6 +1736,9 @@ void LaunchDFlashSelectorBatch(
       selector_rank == 0 || selector_top_k == 0 ||
       selector_top_k > kMaxSelectorTopK || selector_top_k > vocab_size)
     throw std::invalid_argument("invalid DFlash selector batch or scratch");
+  if (table_rows != 0U &&
+      (head_rows == 0U || table_logits == nullptr || table_ids == nullptr))
+    throw std::invalid_argument("invalid DFlash selector draft table");
   // A trimmed head covers [0, head_rows) and the tail [tail_start, vocab).
   if ((head_rows == 0U && tail_start != 0U) ||
       (head_rows != 0U && (tail_logits == nullptr || head_rows > tail_start ||
@@ -1751,28 +1768,45 @@ void LaunchDFlashSelectorBatch(
   };
   const std::uint32_t head_blocks = blocks(head);
   const std::uint32_t tail_blocks = blocks(tail);
-  const std::uint32_t partial_count = head_blocks + tail_blocks;
+  const std::uint32_t table_blocks = blocks(table_rows);
+  const std::uint32_t partial_count = head_blocks + tail_blocks + table_blocks;
   if (selector_top_k <= 16U) {
     dflash_selector_partial_topk_kernel<16U><<<dim3(head_blocks, rows),
                                                kSelectorThreads, 0, stream>>>(
         logits, partial_scores, partial_ids, head, selector_top_k,
-        partial_count, 0U, 0U, partial_max, partial_sumexp);
+        partial_count, 0U, 0U, partial_max, partial_sumexp, nullptr);
     if (tail_blocks != 0U) {
       dflash_selector_partial_topk_kernel<16U><<<dim3(tail_blocks, rows),
                                                  kSelectorThreads, 0, stream>>>(
           tail_logits, partial_scores, partial_ids, tail, selector_top_k,
-          partial_count, head_blocks, tail_start, partial_max, partial_sumexp);
+          partial_count, head_blocks, tail_start, partial_max, partial_sumexp,
+          nullptr);
+    }
+    if (table_blocks != 0U) {
+      dflash_selector_partial_topk_kernel<16U><<<dim3(table_blocks, rows),
+                                                 kSelectorThreads, 0, stream>>>(
+          table_logits, partial_scores, partial_ids, table_rows,
+          selector_top_k, partial_count, head_blocks + tail_blocks, 0U,
+          partial_max, partial_sumexp, table_ids);
     }
   } else {
     dflash_selector_partial_topk_kernel<32U><<<dim3(head_blocks, rows),
                                                kSelectorThreads, 0, stream>>>(
         logits, partial_scores, partial_ids, head, selector_top_k,
-        partial_count, 0U, 0U, partial_max, partial_sumexp);
+        partial_count, 0U, 0U, partial_max, partial_sumexp, nullptr);
     if (tail_blocks != 0U) {
       dflash_selector_partial_topk_kernel<32U><<<dim3(tail_blocks, rows),
                                                  kSelectorThreads, 0, stream>>>(
           tail_logits, partial_scores, partial_ids, tail, selector_top_k,
-          partial_count, head_blocks, tail_start, partial_max, partial_sumexp);
+          partial_count, head_blocks, tail_start, partial_max, partial_sumexp,
+          nullptr);
+    }
+    if (table_blocks != 0U) {
+      dflash_selector_partial_topk_kernel<32U><<<dim3(table_blocks, rows),
+                                                 kSelectorThreads, 0, stream>>>(
+          table_logits, partial_scores, partial_ids, table_rows,
+          selector_top_k, partial_count, head_blocks + tail_blocks, 0U,
+          partial_max, partial_sumexp, table_ids);
     }
   }
   SUPERROC_CHECK_LAUNCH("dflash_selector_partial_topk_kernel");

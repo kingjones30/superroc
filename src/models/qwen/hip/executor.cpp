@@ -134,6 +134,9 @@ QwenGpuExecutor::~QwenGpuExecutor() {
   if (d_inkling_verify_logits_ != nullptr) {
     (void)hipFree(d_inkling_verify_logits_);
   }
+  if (d_inkling_verify_taps_ != nullptr) {
+    (void)hipFree(d_inkling_verify_taps_);
+  }
   FreeGpuSamplingWorkspace(&sampling_workspace_);
 }
 
@@ -236,6 +239,21 @@ void QwenGpuExecutor::ArmPromptCheckpoint(std::uint32_t position) {
     }
     prompt_checkpoint_position_ = position;
     prompt_checkpoint_inkling_captured_ = false;
+    return;
+  }
+  if (config.lfm2) {
+    // LFM2: one slot per conv layer in the d_ssm_conv_state layout. No
+    // recurrent buffer: ssm_state_size is 0, so the deltanet snapshot
+    // payload is 0 bytes (the pass-end path already relies on this).
+    const std::size_t floats =
+        static_cast<std::size_t>(config.SsmLayerCount()) *
+        config.Lfm2ConvStateFloats();
+    if (floats != 0 && d_prompt_checkpoint_conv_ == nullptr) {
+      void* conv = nullptr;
+      HIP_CHECK(hipMalloc(&conv, floats * sizeof(float)));
+      d_prompt_checkpoint_conv_.reset(conv);
+    }
+    prompt_checkpoint_position_ = position;
     return;
   }
   if (!d_prompt_checkpoint_conv_) {

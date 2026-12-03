@@ -94,7 +94,9 @@ __global__ void dspark_markov_partial_kernel(
     const hip_bfloat16* __restrict__ w1,
     const hip_bfloat16* __restrict__ w2, const std::uint32_t* __restrict__ tokens,
     float* __restrict__ partial_scores, std::uint32_t* __restrict__ partial_ids,
-    std::uint32_t vocab_size, std::uint32_t rank, std::uint32_t top_k) {
+    std::uint32_t vocab_size, std::uint32_t rank, std::uint32_t top_k,
+    const float* __restrict__ table_logits,
+    const std::int32_t* __restrict__ table_ids, std::uint32_t table_rows) {
   const std::uint32_t row = blockIdx.y;
   const std::uint32_t prev = tokens[row];
   extern __shared__ float shared[];
@@ -120,8 +122,11 @@ __global__ void dspark_markov_partial_kernel(
   // head_rows == 0 keeps the full-vocab scan (tail_start is
   // zero, so the tail pointer aliases the full row). With a trim the scan
   // covers the head ids [0, head_rows) plus the tail ids [tail_start, V);
-  // every candidate id is a real token id.
-  const std::uint32_t row_span = head_rows + (vocab_size - tail_start);
+  // every candidate id is a real token id. With table_rows > 0 the scan
+  // also covers the gathered table segment, whose real ids are table_ids
+  // (below zero masks the slot).
+  const std::uint32_t tail_rows = vocab_size - tail_start;
+  const std::uint32_t row_span = head_rows + tail_rows + table_rows;
   const std::uint32_t n_tiles =
       (row_span + kDsparkTokensPerBlock - 1U) / kDsparkTokensPerBlock;
   const float* row_head =
@@ -133,14 +138,30 @@ __global__ void dspark_markov_partial_kernel(
           ? tail_logits +
                 static_cast<std::uint64_t>(row) * (vocab_size - tail_start)
           : row_head;
+  const float* row_table =
+      table_rows != 0U
+          ? table_logits + static_cast<std::uint64_t>(row) * table_rows
+          : nullptr;
   for (std::uint32_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
     const std::uint32_t begin = tile * kDsparkTokensPerBlock;
     const std::uint32_t end = min(begin + kDsparkTokensPerBlock, row_span);
     for (std::uint32_t j = begin + threadIdx.x; j < end; j += blockDim.x) {
-      const std::uint32_t token =
-          head_rows != 0U && j >= head_rows ? tail_start + (j - head_rows) : j;
+      std::uint32_t token = j;
+      float logit = 0.0F;
+      if (j < head_rows) {
+        logit = row_head[j];
+      } else if (j - head_rows < tail_rows) {
+        token = head_rows != 0U ? tail_start + (j - head_rows) : j;
+        logit = row_tail[j - head_rows];
+      } else {
+        const std::uint32_t slot = j - head_rows - tail_rows;
+        const std::int32_t id = table_ids[slot];
+        if (id < 0)
+          continue;
+        token = static_cast<std::uint32_t>(id);
+        logit = row_table[slot];
+      }
       const hip_bfloat16* cand = w2 + static_cast<std::uint64_t>(token) * rank;
-      const float logit = j < head_rows ? row_head[j] : row_tail[j - head_rows];
       InsertCandidate(logit + DsparkDot(state, cand, rank), token,
                       local_scores, local_ids, top_k);
     }
@@ -286,7 +307,8 @@ void LaunchDSparkMarkovSelect(
     std::uint32_t* candidate_ids, float* candidate_probabilities,
     std::uint32_t rows, std::uint32_t vocab_size, std::uint32_t hidden_size,
     std::uint32_t markov_rank, std::uint32_t top_k, float temperature,
-    hipStream_t stream) {
+    hipStream_t stream, const float* table_logits,
+    const std::int32_t* table_ids, std::uint32_t table_rows) {
   if (logits == nullptr || hidden == nullptr || markov_w1_bf16 == nullptr ||
       markov_w2_bf16 == nullptr || tokens == nullptr ||
       partial_scores == nullptr || partial_ids == nullptr || rows == 0 ||
@@ -296,11 +318,14 @@ void LaunchDSparkMarkovSelect(
       (temperature > 0.0F && uniforms == nullptr)) {
     throw std::invalid_argument("invalid DSpark markov selector shape");
   }
-  const std::uint32_t row_span = head_rows + (vocab_size - tail_start);
+  const std::uint32_t row_span =
+      head_rows + (vocab_size - tail_start) + table_rows;
   if ((head_rows == 0 && tail_start != 0) ||
       (head_rows != 0 &&
        (tail_logits == nullptr || head_rows > tail_start ||
         tail_start >= vocab_size)) ||
+      (table_rows != 0 &&
+       (head_rows == 0 || table_logits == nullptr || table_ids == nullptr)) ||
       top_k > row_span) {
     throw std::invalid_argument("invalid DSpark markov selector trim");
   }
@@ -335,7 +360,8 @@ void LaunchDSparkMarkovSelect(
       logits, head_rows, tail_start, tail_logits,
       static_cast<const hip_bfloat16*>(markov_w1_bf16),
       static_cast<const hip_bfloat16*>(markov_w2_bf16), tokens, partial_scores,
-      partial_ids, vocab_size, markov_rank, top_k);
+      partial_ids, vocab_size, markov_rank, top_k, table_logits, table_ids,
+      table_rows);
   SUPERROC_CHECK_LAUNCH("dspark_markov_partial_kernel");
   dspark_markov_finalize_kernel<<<rows, kDsparkThreads, 0, stream>>>(
       partial_scores, partial_ids, hidden,

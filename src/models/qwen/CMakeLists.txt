@@ -47,6 +47,7 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/llama/hip/llama_decode.hip
     ${PROJECT_SOURCE_DIR}/src/models/llama/hip/llama_prefill.hip
     ${PROJECT_SOURCE_DIR}/src/models/lfm2/hip/lfm2_prefill_attention.hip  # LFM2
+    ${PROJECT_SOURCE_DIR}/src/models/lfm2/hip/lfm2_prefill_attention_wmma.hip  # LFM2
     ${PROJECT_SOURCE_DIR}/src/models/lfm2/hip/lfm2_attention.hip  # LFM2
     ${PROJECT_SOURCE_DIR}/src/models/glimmer/hip/glimmer_prefill.hip  # GLIMMER
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/batched_ssm.hip
@@ -185,6 +186,10 @@ if (ENGINE_ENABLE_HIP)
   add_executable(flint_ppl EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/flint_ppl.cpp)
   target_link_libraries(flint_ppl PRIVATE superroc_core)
+  # Inkling 2: teacher-forced perplexity, decode loop or one prompt pass.
+  add_executable(inkling2_ppl EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/inkling2_ppl.cpp)
+  target_link_libraries(inkling2_ppl PRIVATE superroc_core)
   add_executable(flint_parity EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/flint_parity.cpp)
   target_link_libraries(flint_parity PRIVATE superroc_core)

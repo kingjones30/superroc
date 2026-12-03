@@ -1759,7 +1759,8 @@ HttpResponse LlamaProps(const HttpRequest& req, TextGenerationBackend& b) {
   modalities["video"] = false;
   modalities["audio"] = false;
   resp["modalities"] = std::move(modalities);
-  // The applied superroc recipe, if any (--recipe off reports {}).
+  // The applied recipe: the recipe file's part, when one is loaded, and the
+  // built-in family switches under "family" (--recipe off reports {}).
   json::Value recipe = json::Value::object();
   {
     const superroc::cli::AppliedRecipe& applied =
@@ -1791,6 +1792,21 @@ HttpResponse LlamaProps(const HttpRequest& req, TextGenerationBackend& b) {
         ignored.push_back(key);
       }
       recipe["ignored"] = std::move(ignored);
+    }
+    if (applied.family_active) {
+      json::Value family = json::Value::object();
+      family["architecture"] = applied.family_arch;
+      family["tier"] = applied.family_held
+                           ? "held"
+                           : (applied.family_tuned ? "tuned" : "exact");
+      family["layout_id"] = applied.family_layout_id;
+      family["layout_checked"] = applied.family_layout_checked;
+      json::Value family_env = json::Value::object();
+      for (const auto& kv : applied.family_env) {
+        family_env[kv.first] = kv.second;
+      }
+      family["env"] = std::move(family_env);
+      recipe["family"] = std::move(family);
     }
   }
   resp["recipe"] = std::move(recipe);

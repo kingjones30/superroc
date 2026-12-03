@@ -37,6 +37,12 @@ struct DraftTargetContext {
   /// this and consume all rows. When skip_tokens covers the whole chunk the
   /// caller passes no features at all (empty hidden span, hidden_size zero).
   std::uint32_t skip_tokens{0};
+  /// Device-drafter-round device taps: the same rows as prompt_hidden_states
+  /// would hold, resident on the device ([row][hidden_size] F32, row-major),
+  /// valid until the target's next verification pass. Null keeps today's
+  /// host-span path. A backend that opts in via SupportsDeviceTargetHidden
+  /// reads these instead of the host span whenever both are non-null.
+  const float* hidden_device{nullptr};
 };
 
 class IDraftBackend;
@@ -185,9 +191,28 @@ public:
     return true;
   }
 
+  /// True when the backend consumes device-resident target hidden states
+  /// through UpdateTargetHiddenDevice (device drafter round). The default keeps
+  /// the host span path for every existing backend.
+  [[nodiscard]] virtual bool SupportsDeviceTargetHidden() const noexcept {
+    return false;
+  }
+
   /// Supplies the target hidden state paired with the next correction token.
   virtual void UpdateTargetHidden(std::span<const float> hidden) {
     (void)hidden;
+  }
+
+  /// Device variant of UpdateTargetHidden (device drafter round): one device
+  /// row of `width` floats, valid until the target's next verification pass.
+  /// Only called when SupportsDeviceTargetHidden is true and the target staged
+  /// device rows. The default never runs.
+  virtual void UpdateTargetHiddenDevice(const float* device_row,
+                                        std::size_t width) {
+    (void)device_row;
+    (void)width;
+    throw std::logic_error(
+        "draft backend does not support device target hidden states");
   }
 
   /// Notifies the draft backend of which tokens were accepted and the target

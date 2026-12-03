@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
     Hip(hipMemcpy(weights, info->data, bytes, hipMemcpyHostToDevice),
         "copy weights");
 
-    const int max_m = 8;
+    const int max_m = 16;
     const int total = max_m * k;
     if (superroc_fp4_verify_m_reserve(total) != 0) {
       Die("reserve");
@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
                           sizeof(float)),
         "malloc y");
 
-    for (int m = 2; m <= 8; ++m) {
+    for (int m = 2; m <= 16; ++m) {
       std::vector<float> host_x(static_cast<std::size_t>(m) * static_cast<std::size_t>(k));
       for (int t = 0; t < m; ++t) {
         for (int i = 0; i < k; ++i) {

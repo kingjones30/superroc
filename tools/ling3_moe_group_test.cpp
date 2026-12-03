@@ -496,6 +496,14 @@ int main() {
   CompareCase("router rc", 64, 512, 64, 0, 2);
   CompareCase("group cap overflow", 32, 64, 4, 3, 0);
   CompareCase("two-group fat", 16, 32, 64, 1, 0);
+  // The 2,048-token chunk is 16,384 slots, above the shipped
+  // 8,192 gate. Only meaningful with the no-ids_all staging on; the parallel
+  // arm then is k_moe_group_parallel<false> and the serial arm stays the
+  // oracle (LING3_MOE_GROUP_SERIAL=1).
+  if (getenv("SUPERROC_LING3_PF_GROUP_PAR") != nullptr) {
+    CompareCase("random n=2048 (16k slots)", 2048, 512, 64, 0, 0);
+    CompareCase("one-expert n=2048 (16k slots)", 2048, 512, 64, 1, 0);
+  }
   const double us_s = TimeUs(1, 512, 512, 64, 40);
   const double us_p = TimeUs(0, 512, 512, 64, 40);
   const double us_s1 = TimeUs(1, 1, 512, 64, 40);
@@ -503,6 +511,12 @@ int main() {
   std::printf("TIME n=512 serial %.2f us parallel %.2f us speedup %.2fx\n",
               us_s, us_p, us_p > 0 ? us_s / us_p : 0.0);
   std::printf("TIME n=1 serial %.2f us parallel %.2f us\n", us_s1, us_p1);
+  if (getenv("SUPERROC_LING3_PF_GROUP_PAR") != nullptr) {
+    const double us16s = TimeUs(1, 2048, 512, 64, 10);
+    const double us16p = TimeUs(0, 2048, 512, 64, 10);
+    std::printf("TIME n=2048 serial %.2f us parallel %.2f us speedup %.2fx\n",
+                us16s, us16p, us16p > 0 ? us16s / us16p : 0.0);
+  }
   setenv("LING3_MOE_GROUP_SERIAL", "0", 1);
 
   if (failures) {

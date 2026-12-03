@@ -55,9 +55,18 @@ if(ENGINE_ENABLE_HIP)
   add_library(superroc_raon1_gpu STATIC EXCLUDE_FROM_ALL
     engine.cpp
     raon1_kernels.hip
+    raon1_moe_grp.hip
+    raon1_router_batch.hip
+    raon1_router_gemm.hip
     raon1_spec_target.cpp)
   target_include_directories(superroc_raon1_gpu PUBLIC ${PROJECT_SOURCE_DIR})
-  set_source_files_properties(raon1_kernels.hip PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(raon1_kernels.hip raon1_moe_grp.hip
+    raon1_router_batch.hip raon1_router_gemm.hip PROPERTIES LANGUAGE HIP)
+  # The grouped Q8_0 expert GEMM is the only wave64 kernel here (the
+  # __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64 path needs the target feature,
+  # the same per-source flag ling3_wmma.hip carries).
+  set_source_files_properties(raon1_moe_grp.hip
+    PROPERTIES COMPILE_OPTIONS -mwavefrontsize64)
   # C++20 like the rest of the tree: raon1_kernels.hip includes the qwen
   # decoder header, whose gguf_reader.hpp relies on std::span.
   set_target_properties(superroc_raon1_gpu PROPERTIES HIP_STANDARD 20
@@ -70,7 +79,14 @@ if(ENGINE_ENABLE_HIP)
 
   # Per-op GPU-vs-CPU check on the prompt's last position, greedy
   # 64 ids against llama.cpp's, decode tokens/s.
-  add_executable(raon1_gpu_test EXCLUDE_FROM_ALL raon1_gpu_test.cpp)
+  # It is also the family's regression test (registered with the other GPU
+  # tests in tests/models/qwen27b): any op that differs from the reference
+  # fails it, so test builds compile it with everything else.
+  if (BUILD_TESTING)
+    add_executable(raon1_gpu_test raon1_gpu_test.cpp)
+  else()
+    add_executable(raon1_gpu_test EXCLUDE_FROM_ALL raon1_gpu_test.cpp)
+  endif()
   set_source_files_properties(raon1_gpu_test.cpp
     PROPERTIES COMPILE_OPTIONS "-O2")
   target_link_libraries(raon1_gpu_test PRIVATE superroc_raon1_gpu
@@ -94,7 +110,11 @@ if(ENGINE_ENABLE_HIP)
   foreach(tool raon1_ppl raon1_chat raon1_dflash_bench)
     add_executable(${tool} EXCLUDE_FROM_ALL ${tool}.cpp)
     set_source_files_properties(${tool}.cpp PROPERTIES COMPILE_OPTIONS "-O2")
-    target_link_libraries(${tool} PRIVATE superroc_raon1_gpu)
+    # superroc_ling3_reference: the engine reuses ling3's kernels, and ling3's
+    # engine object (pulled in through them) has a CPU backend that wraps
+    # ling3's ReferenceModel, which lives in that library.
+    target_link_libraries(${tool} PRIVATE superroc_raon1_gpu
+      superroc_ling3_reference)
   endforeach()
 
   # Split-K decode attention against the serial kernel at this family's MLA
@@ -115,4 +135,51 @@ if(ENGINE_ENABLE_HIP)
   set_source_files_properties(raon1_mla_absorb_test.cpp
     PROPERTIES COMPILE_OPTIONS "-O2")
   target_link_libraries(raon1_mla_absorb_test PRIVATE superroc_raon1_gpu)
+
+  # Unit gate for the grouped Q4_K and Q5_0 GEMMs against a CPU reference
+  # using the same tiled Q8_1 activations. Synthetic tensors only.
+  add_executable(raon1_moe_grp_test EXCLUDE_FROM_ALL
+    raon1_moe_grp_test.cpp)
+  set_source_files_properties(raon1_moe_grp_test.cpp
+    PROPERTIES COMPILE_OPTIONS "-O2")
+  # superroc_ling3_reference: the engine reuses ling3's kernels, and ling3's
+  # engine object (pulled in through them) has a CPU backend that wraps
+  # ling3's ReferenceModel, which lives in that library (same as the ppl /
+  # chat tools above).
+  target_link_libraries(raon1_moe_grp_test PRIVATE superroc_raon1_gpu
+    superroc_ling3_reference)
+
+  # Unit gate for the one-launch router of the prompt pass
+  # (SUPERROC_RAON1_PF_ROUTER_BATCH=1): ids and weights byte for byte against
+  # inkling2's rows launcher over Raon's shape and others, plus a per-chunk
+  # micro-benchmark (argument `bench`). Synthetic tensors only.
+  add_executable(raon1_router_batch_test EXCLUDE_FROM_ALL
+    raon1_router_batch_test.cpp)
+  set_source_files_properties(raon1_router_batch_test.cpp
+    PROPERTIES COMPILE_OPTIONS "-O2")
+  target_link_libraries(raon1_router_batch_test PRIVATE superroc_raon1_gpu
+    superroc_ling3_reference)
+
+  # Unit gate for the GEMM-scores router of the prompt pass
+  # (SUPERROC_RAON1_PF_ROUTER_BATCH=2): one-multiply scores against a
+  # float64 CPU run and mode 1's dots, the wave top-k byte for byte
+  # against a CPU top-k on the same scores, plus a per-launch
+  # micro-benchmark (argument `bench`). Synthetic tensors only.
+  add_executable(raon1_router_gemm_test EXCLUDE_FROM_ALL
+    raon1_router_gemm_test.cpp)
+  set_source_files_properties(raon1_router_gemm_test.cpp
+    PROPERTIES COMPILE_OPTIONS "-O2")
+  target_link_libraries(raon1_router_gemm_test PRIVATE superroc_raon1_gpu
+    superroc_ling3_reference)
+
+  # Unit gate for the pre-quantized dense route
+  # (SUPERROC_RAON1_PF_DENSE_GRP=2): narrow F32 tiles byte-identical to the
+  # wide tile, plus the chassis Q8_1 pre-quantized GEMM against the exact
+  # path. Synthetic tensors only.
+  add_executable(raon1_dense_prequant_test EXCLUDE_FROM_ALL
+    raon1_dense_prequant_test.cpp)
+  set_source_files_properties(raon1_dense_prequant_test.cpp
+    PROPERTIES COMPILE_OPTIONS "-O2")
+  target_link_libraries(raon1_dense_prequant_test PRIVATE superroc_raon1_gpu
+    superroc_ling3_reference)
 endif()

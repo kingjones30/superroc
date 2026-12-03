@@ -235,24 +235,25 @@ template<std::uint32_t WavesPerBlock, std::size_t Batch,
          std::size_t TokenGroups = 1, std::size_t TokensPerStep = Batch,
          bool DistributedOutput = false, bool Ragged = false>
 __launch_bounds__(WavesPerBlock * 32, 1) __global__
-    void SmallBatchQ8_0ExactFp32VecGEMMKernel(const void* __restrict__ w,
-                                              const float* __restrict__ x,
-                                              float* __restrict__ y,
-                                              std::size_t wide_m,
-                                              std::size_t wide_k,
-                                              std::size_t valid_rows = 0) {
+    void SmallBatchQ8_0ExactFp32VecGEMMKernel(
+        const void* __restrict__ w, const float* __restrict__ x,
+        float* __restrict__ y, std::size_t wide_m, std::size_t wide_k,
+        std::size_t valid_rows = 0, std::size_t x_stride = 0,
+        std::size_t y_stride = 0) {
   static_assert(HardwareWaveSize == 32 || HardwareWaveSize == 64);
   static_assert(TokenGroups > 0 && TokensPerStep > 0 &&
                 Batch % TokensPerStep == 0);
   using Index = std::conditional_t<NarrowIndex, std::uint32_t, std::size_t>;
   const Index m = static_cast<Index>(wide_m);
   const Index k = static_cast<Index>(wide_k);
+  const Index xs = x_stride == 0 ? k : static_cast<Index>(x_stride);
+  const Index ys = y_stride == 0 ? m : static_cast<Index>(y_stride);
   // Adjacent workgroups reuse a weight row across independent token groups.
   // The second grid dimension still distributes narrow projections by token.
   const Index token_group =
       static_cast<Index>(blockIdx.y) * TokenGroups + blockIdx.x % TokenGroups;
-  x += token_group * Batch * k;
-  y += token_group * Batch * m;
+  x += token_group * Batch * xs;
+  y += token_group * Batch * ys;
   constexpr Index kBlocksPerTile = 32;
   constexpr Index kVectorsPerBlock = kQ8_0BlockSize / 4;
   // Transpose the vector groups and XOR their block indices to fit sixteen
@@ -282,7 +283,7 @@ __launch_bounds__(WavesPerBlock * 32, 1) __global__
       if ((!Ragged || token_group * Batch + token < valid_rows) &&
           source_block < num_blocks) {
         value = *reinterpret_cast<const float4*>(
-            x + (token * k) + (source_block * kQ8_0BlockSize) + (vector * 4));
+            x + (token * xs) + (source_block * kQ8_0BlockSize) + (vector * 4));
       }
       *reinterpret_cast<float4*>(staged_x + (token * kTileStride) +
                                  (XorStage ? vector * 128 + (block ^ vector) * 4
@@ -395,7 +396,7 @@ __launch_bounds__(WavesPerBlock * 32, 1) __global__
       const Index row = row_base + r;
       if ((lane & 1U) == 0 && row < m &&
           (!Ragged || token_group * Batch + lane / 2 < valid_rows))
-        y[(lane / 2) * m + row] = value;
+        y[(lane / 2) * ys + row] = value;
     }
   } else {
 #pragma unroll
@@ -421,7 +422,7 @@ __launch_bounds__(WavesPerBlock * 32, 1) __global__
 #pragma unroll
         for (Index token = 0; token < Batch; ++token) {
           if (!Ragged || token_group * Batch + token < valid_rows)
-            y[(token * m) + row] = sums[r][token];
+            y[(token * ys) + row] = sums[r][token];
         }
       }
     }

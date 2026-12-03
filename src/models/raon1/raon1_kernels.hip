@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "src/core/hip_launch_check.hpp"
+#include "src/models/qwen/hip/kernels/small_batch_gemm.hpp"
 #include "src/models/qwen/hip/quant_ops.hpp"
 
 namespace superroc::models::raon1::gpu {
@@ -446,6 +447,10 @@ __global__ void down_experts_q5_0_kernel(const std::uint8_t* __restrict__ down_w
 constexpr int kF32TileTokens = 64;
 constexpr int kF32TileRows = 32;
 constexpr int kF32TileK = 32;
+/// The pipelined mix kernel's K-stage width (four of the stages above) and
+/// its token tile (16 fits x and w in 24 KB of LDS; 32 is exactly 32 KB).
+constexpr int kF32StageK = 128;
+constexpr int kF32S128Tile = 32;
 
 __global__ void f32_gemm_kernel(const float* __restrict__ x,
                                 const float* __restrict__ w,
@@ -729,6 +734,248 @@ void f32_gemm(const float* x, const float* w, float* y, int batch, int M, int K,
   if (batch <= 0 || M <= 0 || K <= 0) {
     return;
   }
+  // Narrow mixes (one row block) take the pipelined 128-wide stage kernel,
+  // byte-identical to the wide tile below; wider shapes keep it.
+  if (M <= kF32TileRows && (K % kF32StageK) == 0) {
+    f32_gemm_s128(x, w, y, batch, M, K, kF32S128Tile, stream);
+    return;
+  }
+  if (M <= kF32TileRows) {
+    f32_gemm_tile(x, w, y, batch, M, K, 32, stream);
+    return;
+  }
+  const dim3 grid((batch + kF32TileTokens - 1) / kF32TileTokens,
+                  (M + kF32TileRows - 1) / kF32TileRows, 1);
+  f32_gemm_kernel<<<grid, 256, 0, stream>>>(x, w, y, batch, M, K);
+  SUPERROC_CHECK_LAUNCH("raon1 f32_gemm_kernel");
+}
+
+template <int kTileTokens>
+__global__ void f32_gemm_tiled_kernel(const float* __restrict__ x,
+                                      const float* __restrict__ w,
+                                      float* __restrict__ y, int batch, int M,
+                                      int K) {
+  __shared__ float sx[kF32TileK][kTileTokens];
+  __shared__ float sw[kF32TileRows][kF32TileK];
+  constexpr int kPerThread = kTileTokens * kF32TileK / 256;
+  constexpr int kWPerThread = kF32TileRows * kF32TileK / 256;
+  constexpr int kOutPerThread = kTileTokens / 8;
+  const int t0 = blockIdx.x * kTileTokens;
+  const int r0 = blockIdx.y * kF32TileRows;
+  const int tid = threadIdx.x;
+  const int tx = tid & 31;
+  const int ty = tid >> 5;
+  float acc[kOutPerThread];
+#pragma unroll
+  for (int j = 0; j < kOutPerThread; ++j) {
+    acc[j] = 0.0F;
+  }
+  for (int k0 = 0; k0 < K; k0 += kF32TileK) {
+#pragma unroll
+    for (int i = 0; i < kPerThread; ++i) {
+      const int idx = tid + i * 256;
+      const int kk = idx / kTileTokens;
+      const int t = idx - kk * kTileTokens;
+      const int tok = t0 + t;
+      sx[kk][t] = (tok < batch) ? x[static_cast<std::size_t>(tok) * K + k0 + kk]
+                                : 0.0F;
+    }
+#pragma unroll
+    for (int i = 0; i < kWPerThread; ++i) {
+      const int idx = tid + i * 256;
+      const int r = idx / kF32TileK;
+      const int kk = idx - r * kF32TileK;
+      const int row = r0 + r;
+      sw[r][kk] = (row < M) ? w[static_cast<std::size_t>(row) * K + k0 + kk] : 0.0F;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < kF32TileK; ++kk) {
+      const float wv = sw[tx][kk];
+#pragma unroll
+      for (int j = 0; j < kOutPerThread; ++j) {
+        acc[j] += sx[kk][ty * kOutPerThread + j] * wv;
+      }
+    }
+    __syncthreads();
+  }
+  const int row = r0 + tx;
+  if (row >= M) {
+    return;
+  }
+#pragma unroll
+  for (int j = 0; j < kOutPerThread; ++j) {
+    const int tok = t0 + ty * kOutPerThread + j;
+    if (tok < batch) {
+      y[static_cast<std::size_t>(tok) * M + row] = acc[j];
+    }
+  }
+}
+
+bool f32_gemm_tile(const float* x, const float* w, float* y, int batch, int M,
+                   int K, int tile_tokens, hipStream_t stream) {
+  if (batch <= 0 || M <= 0 || K <= 0) {
+    return false;
+  }
+  if (tile_tokens == 64) {
+    f32_gemm(x, w, y, batch, M, K, stream);
+    return true;
+  }
+  dim3 grid(0, 0, 1);
+  const unsigned int row_blocks =
+      (static_cast<unsigned int>(M) + kF32TileRows - 1) / kF32TileRows;
+  if (tile_tokens == 32) {
+    grid = dim3((static_cast<unsigned int>(batch) + 31u) / 32u, row_blocks, 1);
+    f32_gemm_tiled_kernel<32>
+        <<<grid, 256, 0, stream>>>(x, w, y, batch, M, K);
+  } else if (tile_tokens == 16) {
+    grid = dim3((static_cast<unsigned int>(batch) + 15u) / 16u, row_blocks, 1);
+    f32_gemm_tiled_kernel<16>
+        <<<grid, 256, 0, stream>>>(x, w, y, batch, M, K);
+  } else if (tile_tokens == 8) {
+    grid = dim3((static_cast<unsigned int>(batch) + 7u) / 8u, row_blocks, 1);
+    f32_gemm_tiled_kernel<8>
+        <<<grid, 256, 0, stream>>>(x, w, y, batch, M, K);
+  } else {
+    return false;
+  }
+  SUPERROC_CHECK_LAUNCH("raon1 f32_gemm_tiled_kernel");
+  return true;
+}
+
+/// The pipelined mix kernel: 128 columns per K stage with a tile of 16 or 32
+/// tokens, the next stage's global loads issued into registers before the
+/// dots of the current one. The per-output accumulation order is the wide
+/// tile's (k ascending), so the bytes are identical to it.
+template <int kTileTokens>
+__global__ void f32_gemm_s128_kernel(const float* __restrict__ x,
+                                     const float* __restrict__ w,
+                                     float* __restrict__ y, int batch, int M,
+                                     int K) {
+  __shared__ float sx[kF32StageK][kTileTokens];
+  __shared__ float sw[kF32TileRows][kF32StageK];
+  constexpr int kOutPerThread = kTileTokens / 8;
+  constexpr int kXPerThread = kF32StageK * kTileTokens / 256;
+  constexpr int kWPerThread = kF32TileRows * kF32StageK / 256;
+  const int t0 = blockIdx.x * kTileTokens;
+  const int r0 = blockIdx.y * kF32TileRows;
+  const int tid = threadIdx.x;
+  const int tx = tid & 31;
+  const int ty = tid >> 5;
+  float acc[kOutPerThread];
+#pragma unroll
+  for (int j = 0; j < kOutPerThread; ++j) {
+    acc[j] = 0.0F;
+  }
+  float rx[kXPerThread];
+  float rw[kWPerThread];
+  // Prologue: the first K stage into registers.
+#pragma unroll
+  for (int i = 0; i < kXPerThread; ++i) {
+    const int idx = tid + i * 256;
+    const int kk = idx / kTileTokens;
+    const int t = idx - kk * kTileTokens;
+    const int tok = t0 + t;
+    rx[i] = (tok < batch) ? x[static_cast<std::size_t>(tok) * K + kk] : 0.0F;
+  }
+#pragma unroll
+  for (int i = 0; i < kWPerThread; ++i) {
+    const int idx = tid + i * 256;
+    const int r = idx / kF32StageK;
+    const int kk = idx - r * kF32StageK;
+    const int row = r0 + r;
+    rw[i] = (row < M) ? w[static_cast<std::size_t>(row) * K + kk] : 0.0F;
+  }
+  for (int k0 = 0; k0 < K; k0 += kF32StageK) {
+    // Publish the staged loads.
+#pragma unroll
+    for (int i = 0; i < kXPerThread; ++i) {
+      const int idx = tid + i * 256;
+      sx[idx / kTileTokens][idx - (idx / kTileTokens) * kTileTokens] = rx[i];
+    }
+#pragma unroll
+    for (int i = 0; i < kWPerThread; ++i) {
+      const int idx = tid + i * 256;
+      sw[idx / kF32StageK][idx - (idx / kF32StageK) * kF32StageK] = rw[i];
+    }
+    __syncthreads();
+    // The next stage's loads into registers before the current dots.
+    const int nk0 = k0 + kF32StageK;
+    if (nk0 < K) {
+#pragma unroll
+      for (int i = 0; i < kXPerThread; ++i) {
+        const int idx = tid + i * 256;
+        const int kk = idx / kTileTokens;
+        const int t = idx - kk * kTileTokens;
+        const int tok = t0 + t;
+        rx[i] = (tok < batch)
+                    ? x[static_cast<std::size_t>(tok) * K + nk0 + kk]
+                    : 0.0F;
+      }
+#pragma unroll
+      for (int i = 0; i < kWPerThread; ++i) {
+        const int idx = tid + i * 256;
+        const int r = idx / kF32StageK;
+        const int kk = idx - r * kF32StageK;
+        const int row = r0 + r;
+        rw[i] = (row < M)
+                    ? w[static_cast<std::size_t>(row) * K + nk0 + kk]
+                    : 0.0F;
+      }
+    }
+#pragma unroll
+    for (int kk = 0; kk < kF32StageK; ++kk) {
+      const float wv = sw[tx][kk];
+#pragma unroll
+      for (int j = 0; j < kOutPerThread; ++j) {
+        acc[j] += sx[kk][ty * kOutPerThread + j] * wv;
+      }
+    }
+    __syncthreads();
+  }
+  const int row = r0 + tx;
+  if (row >= M) {
+    return;
+  }
+#pragma unroll
+  for (int j = 0; j < kOutPerThread; ++j) {
+    const int tok = t0 + ty * kOutPerThread + j;
+    if (tok < batch) {
+      y[static_cast<std::size_t>(tok) * M + row] = acc[j];
+    }
+  }
+}
+
+bool f32_gemm_s128(const float* x, const float* w, float* y, int batch, int M,
+                   int K, int tile_tokens, hipStream_t stream) {
+  if (batch <= 0 || M <= 0 || K <= 0 || (K % kF32StageK) != 0) {
+    return false;
+  }
+  dim3 grid(0, 0, 1);
+  const unsigned int row_blocks =
+      (static_cast<unsigned int>(M) + kF32TileRows - 1) / kF32TileRows;
+  if (tile_tokens == 16) {
+    grid = dim3((static_cast<unsigned int>(batch) + 15u) / 16u, row_blocks, 1);
+    f32_gemm_s128_kernel<16>
+        <<<grid, 256, 0, stream>>>(x, w, y, batch, M, K);
+  } else if (tile_tokens == 32) {
+    grid = dim3((static_cast<unsigned int>(batch) + 31u) / 32u, row_blocks, 1);
+    f32_gemm_s128_kernel<32>
+        <<<grid, 256, 0, stream>>>(x, w, y, batch, M, K);
+  } else {
+    return false;
+  }
+  SUPERROC_CHECK_LAUNCH("raon1 f32_gemm_s128_kernel");
+  return true;
+}
+
+/// The 64-token kernel on its own, for the pipelined kernel's byte-equality
+/// test: today's `f32_gemm` for every shape it serves.
+void f32_gemm_wide(const float* x, const float* w, float* y, int batch, int M,
+                   int K, hipStream_t stream) {
+  if (batch <= 0 || M <= 0 || K <= 0) {
+    return;
+  }
   const dim3 grid((batch + kF32TileTokens - 1) / kF32TileTokens,
                   (M + kF32TileRows - 1) / kF32TileRows, 1);
   f32_gemm_kernel<<<grid, 256, 0, stream>>>(x, w, y, batch, M, K);
@@ -754,6 +1001,40 @@ void gather_rows(const float* src, int row, const int* slot_tok, int n_rows,
       static_cast<unsigned int>((total + kChunk - 1) / kChunk);
   gather_rows_kernel<<<blocks, 256, 0, stream>>>(src, row, slot_tok, n_rows, dst);
   SUPERROC_CHECK_LAUNCH("raon1 gather_rows_kernel");
+}
+
+void expert_q8_rows16(const void* w, const float* x, float* y, int n_rows,
+                      int n_out, int K, hipStream_t stream) {
+  if (n_rows <= 0 || n_out <= 0 || K <= 0) {
+    return;
+  }
+  // The qwen prompt GEMM's proven sixteen-row instantiation (the one its
+  // q8_projection route launches): sixteen waves of three output rows on 512
+  // threads, 64 KiB of LDS and the 32-bit exact reduction. Per-row
+  // accumulation order does not depend on the batch width, so each output
+  // matches a width-8 launch's. The final group passes its valid row count
+  // and the kernel's ragged mask drops the padding rows.
+  const unsigned int grid = (static_cast<unsigned int>(n_out) + 47) / 48;
+  int off = 0;
+  for (; off + 16 <= n_rows; off += 16) {
+    ::superroc::hip::SmallBatchQ8_0ExactFp32VecGEMMKernel<16, 16, 3, true,
+                                                          true>
+        <<<grid, 512, 0, stream>>>(w, x + static_cast<std::size_t>(off) * K,
+                                   y + static_cast<std::size_t>(off) * n_out,
+                                   static_cast<std::size_t>(n_out),
+                                   static_cast<std::size_t>(K));
+    SUPERROC_CHECK_LAUNCH("raon1 expert_q8_rows16");
+  }
+  if (off < n_rows) {
+    ::superroc::hip::SmallBatchQ8_0ExactFp32VecGEMMKernel<
+        16, 16, 3, true, true, 32, 1, 16, false, true>
+        <<<grid, 512, 0, stream>>>(
+            w, x + static_cast<std::size_t>(off) * K,
+            y + static_cast<std::size_t>(off) * n_out,
+            static_cast<std::size_t>(n_out), static_cast<std::size_t>(K),
+            static_cast<std::size_t>(n_rows - off));
+    SUPERROC_CHECK_LAUNCH("raon1 expert_q8_rows16 ragged");
+  }
 }
 
 void down_experts_q5_0_grouped(const void* down_w, const float* x, int n_slots,

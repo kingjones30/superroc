@@ -11,6 +11,11 @@ endfunction()
 add_inkling2_cpu_test(inkling2_template_test
   tests/models/inkling2/inkling2_template_test.cpp)
 
+# Which image rows a prompt pass needs, and the check that refuses a pass
+# over image positions without them (CPU, no model file).
+add_inkling2_cpu_test(inkling2_image_rows_test
+  tests/models/inkling2/inkling2_image_rows_test.cpp)
+
 # Image-token placement against the V1 prompt (CPU).
 add_inkling2_cpu_test(inkling2_vision_prompt_test
   tests/models/inkling2/inkling2_vision_prompt_test.cpp)
@@ -26,6 +31,13 @@ add_inkling2_cpu_test(inkling2_bind_test
   tests/models/inkling2/inkling2_bind_test.cpp)
 set_tests_properties(inkling2_bind_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# Incremental admission self-check for the Inkling template: verify mode
+# against the full path, and the frontier without a second render
+# (SUPERROC_INK_GGUF for the vocabulary).
+add_inkling2_cpu_test(inkling2_incremental_admit_test
+  tests/models/inkling2/inkling2_incremental_admit_test.cpp)
+set_tests_properties(inkling2_incremental_admit_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # Load the Inkling DSpark sidecar and run one 8-row block on a
 # recorded tap file. Skips (77) when the GGUF paths or the tap file are absent.
 add_inkling2_cpu_test(inkling2_dspark_block_test
@@ -36,6 +48,9 @@ set_tests_properties(inkling2_dspark_block_test PROPERTIES SKIP_RETURN_CODE 77)
 add_inkling2_cpu_test(inkling2_dspark_accept_test
   tests/models/inkling2/inkling2_dspark_accept_test.cpp)
 set_tests_properties(inkling2_dspark_accept_test PROPERTIES SKIP_RETURN_CODE 77)
+
+add_inkling2_cpu_test(inkling2_dspark_value_test
+  tests/models/inkling2/inkling2_dspark_value_test.cpp)
 
 # The forward pass against the llama.cpp reference pack on the Q8_0
 # file. Env (set by the run, not here): SUPERROC_INK_GGUF, SUPERROC_INK_PROMPT,
@@ -80,6 +95,25 @@ if (ENGINE_ENABLE_HIP)
     superroc_core hip::host roc::hipblas roc::rocblas)
   add_test(NAME inkling2_dspark_link_equiv_test COMMAND inkling2_dspark_link_equiv_test)
   set_tests_properties(inkling2_dspark_link_equiv_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2;external-model"
+    SKIP_RETURN_CODE 77)
+  add_executable(inkling2_dspark_shortlist_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dspark_shortlist_test.cpp)
+  target_link_libraries(inkling2_dspark_shortlist_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  add_test(NAME inkling2_dspark_shortlist_test COMMAND inkling2_dspark_shortlist_test)
+  set_tests_properties(inkling2_dspark_shortlist_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2;external-model"
+    SKIP_RETURN_CODE 77)
+  # Markov-context drafter file: a float64 host reference of one draft block
+  # from real target taps against the device session.
+  # argv <variant drafter.gguf> <target.gguf> <tap dir> [seq] [positions].
+  add_executable(inkling2_dspark_ctx_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dspark_ctx_test.cpp)
+  target_link_libraries(inkling2_dspark_ctx_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  add_test(NAME inkling2_dspark_ctx_test COMMAND inkling2_dspark_ctx_test)
+  set_tests_properties(inkling2_dspark_ctx_test PROPERTIES
     LABELS "hip;gpu;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
   # Follow-up resume: a restore that re-feeds the recorded prefix rewinds

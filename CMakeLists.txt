@@ -304,6 +304,7 @@ set(SUPERROC_SERVE_TEXT_SOURCES
   ${PROJECT_SOURCE_DIR}/src/cli/serve/text_model_runner.cpp
   ${PROJECT_SOURCE_DIR}/src/cli/serve/text_generation_scheduler.cpp
   ${PROJECT_SOURCE_DIR}/src/cli/serve/inference_backend.cpp
+  ${PROJECT_SOURCE_DIR}/src/cli/serve/nanbeige_chat.cpp
   ${PROJECT_SOURCE_DIR}/src/cli/serve/ling3_text_runner.cpp)
 # superroc_ling3_reference is EXCLUDE_FROM_ALL; naming it is what pulls in the
 # ReferenceModel the Ling-3 CPU backend wraps. superroc_logging and superroc_core are
@@ -337,6 +338,7 @@ add_executable(superroc
   src/cli/serve/text_model_runner.cpp
   src/cli/serve/text_generation_scheduler.cpp
   src/cli/serve/inference_backend.cpp
+  src/cli/serve/nanbeige_chat.cpp
   ${PROJECT_SOURCE_DIR}/src/cli/serve/ling3_text_runner.cpp
   ${SUPERROC_RAON1_TEXT_RUNNER_SOURCE}
   src/eval/http_client.cpp
@@ -645,6 +647,13 @@ if (BUILD_TESTING)
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/kernel_resources_test.py)
   set_tests_properties(kernel_resources_parser_test PROPERTIES
     LABELS "cpu;kernels" TIMEOUT 30)
+
+  # The model-onboarding command against a stand-in server: no model, no GPU.
+  add_test(NAME onboard_like_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/onboard_like_test.py)
+  set_tests_properties(onboard_like_test PROPERTIES
+    LABELS "cpu;cli" TIMEOUT 300)
 
   add_test(NAME check_docs_test
     COMMAND ${Python3_EXECUTABLE}
@@ -1061,6 +1070,12 @@ if (BUILD_TESTING)
     target_link_libraries(lfm2_verify_test PRIVATE superroc_core)  # LFM2
     add_test(NAME lfm2_verify_test COMMAND lfm2_verify_test)  # LFM2
     set_tests_properties(lfm2_verify_test PROPERTIES  # LFM2
+      LABELS "gpu;models;lfm2;external-model"  # LFM2
+      SKIP_RETURN_CODE 77)  # LFM2
+    add_executable(lfm2_inpass_checkpoint_test tests/models/lfm2/lfm2_inpass_checkpoint_test.cpp)  # LFM2
+    target_link_libraries(lfm2_inpass_checkpoint_test PRIVATE superroc_core)  # LFM2
+    add_test(NAME lfm2_inpass_checkpoint_test COMMAND lfm2_inpass_checkpoint_test)  # LFM2
+    set_tests_properties(lfm2_inpass_checkpoint_test PROPERTIES  # LFM2
       LABELS "gpu;models;lfm2;external-model"  # LFM2
       SKIP_RETURN_CODE 77)  # LFM2
     add_executable(flint_verify_test tests/models/flint/flint_verify_test.cpp)

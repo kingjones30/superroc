@@ -112,7 +112,10 @@ seed. Speed depends on acceptance and verification cost.
 - `dflashModel` — path to the DFlash2 companion draft.
 - `dsparkModel` — path to the DSpark support GGUF.
 - `mtpModel` — path to the MTP draft model. Not needed when the model file
-  carries the MTP block itself.
+  carries the MTP block itself. Ling 3 models draft only with the MTP block
+  inside the model file: `--speculative mtp` turns it on (the same as
+  `LING3_MTP=1`), `--draft-tokens` pins its draft length, and `mtpModel` is
+  refused.
 - `draftTokens` — maximum tokens drafted per step. Wider drafts go faster
   when the guesses are accepted and waste work when they are rejected. The
   default is 7; an MTP block of a dense Qwen model drafts 4 when no value is
@@ -126,10 +129,16 @@ seed. Speed depends on acceptance and verification cost.
 
 **Recipe**
 
-- `--recipe off|auto|PATH` — load a `superroc-recipe.json` that carries a
-  model's tuned settings: engine variables, sidecar files and tuning flags.
-  `auto` reads the file beside `--model`; `off` is the default. Flags on the
-  command line take precedence. See [Model recipes](recipes.md).
+- `--recipe family|tuned|auto|PATH|off` — the engine switches a model runs
+  with. `family` turns on the exact speed switches built in for the model's
+  family; without `--recipe` they are on for a file whose storage layout
+  they were checked with; `tuned` adds the family's quality-gated ones; `auto`
+  also loads the `superroc-recipe.json` beside `--model` (engine variables,
+  sidecar files and tuning flags); a path loads that recipe file; `off`
+  applies nothing. The command line and the environment take precedence over
+  a recipe file, which takes precedence over the built-in switches.
+  `superroc recipe MODEL.gguf` prints what applies to a file. See
+  [Model recipes](recipes.md).
 
 **Speed settings (environment variables)**
 
@@ -330,14 +339,17 @@ superroc bench
 superroc video
 superroc transcribe
 superroc diagnose
+superroc recipe
 ```
 
 `serve` starts the OpenAI-compatible server. `chat` maintains an interactive
 conversation. `prompt` executes one request and exits. `eval` grades the pinned
 DS4 capability questions through an already running OpenAI-compatible server.
 `bench` measures model execution, `video` runs MiniMax H3 generation,
-`transcribe` runs native Qwen3-ASR-1.7B speech recognition, and `diagnose` runs
-non-interactive system and hardware diagnostics.
+`transcribe` runs native Qwen3-ASR-1.7B speech recognition, `diagnose` runs
+non-interactive system and hardware diagnostics, and `recipe MODEL.gguf` prints
+a model file's family, tensor types and built-in switches (see
+[Model recipes](recipes.md)).
 
 All commands support `--help` and `--version`. Unknown options and invalid
 combinations return an error instead of being ignored.

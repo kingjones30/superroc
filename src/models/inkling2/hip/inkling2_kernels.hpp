@@ -28,6 +28,13 @@ struct Inkling2MixArgs {
 };
 static_assert(sizeof(Inkling2MixArgs) == 56, "mix args cross the launch ABI");
 
+/// The mix arguments of up to 8 rows by value: 448 bytes, well under the 4 KiB
+/// kernel argument budget, so the rows mixes need no upload per launch.
+struct Inkling2MixArgs8 {
+  Inkling2MixArgs a[8];
+};
+static_assert(sizeof(Inkling2MixArgs8) == 448, "mix args8 cross the ABI");
+
 /// out = RMSNorm(x) * rsqrt(mean(x^2) + eps), no gamma: the value norm, the
 /// depth-mix states and the control gate inputs.
 void LaunchInkling2RmsNorm(const float* x, float* out, std::uint32_t n,
@@ -66,6 +73,14 @@ void LaunchInkling2DepthMixVerifyRows(std::uint32_t count,
                                       std::uint32_t dim, std::uint32_t n_cols,
                                       std::uint32_t rows, float eps,
                                       hipStream_t stream);
+
+// Broadcast-query rows depth mix: query_single is one [n_cols][dim] block
+// shared by all rows, and the rows' mix arguments travel by value. Same
+// arithmetic as LaunchInkling2DepthMixVerifyRows, no staging launch, no upload.
+void LaunchInkling2DepthMixVerifyRowsBC(
+    std::uint32_t count, Inkling2MixArgs8 args, const float* query_single,
+    float* out_rows, std::uint32_t dim, std::uint32_t n_cols,
+    std::uint32_t rows, float eps, hipStream_t stream);
 
 /// Causal short convolution of one token against its slot state. `state` is
 /// the slot's whole conv buffer; the segment starts at `seg_offset` channels

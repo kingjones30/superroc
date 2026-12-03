@@ -1,6 +1,8 @@
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -26,6 +28,18 @@ void Expect(bool condition, std::string_view message) {
     throw std::runtime_error(std::string(message));
   }
 }
+
+/// The request span type ProposeBatch takes, derived from the virtual
+/// signature, so the test spells no engine namespace.
+template<typename>
+struct BatchArgument;
+template<typename Result, typename Argument>
+struct BatchArgument<Result (IDraftBackend::*)(Argument)> {
+  using type = Argument;
+};
+using BatchRequests =
+    BatchArgument<decltype(&IDraftBackend::ProposeBatch)>::type;
+using BatchRequest = std::ranges::range_value_t<BatchRequests>;
 
 /// Records every call it receives; Propose hands back one fixed token.
 class RecordingDraftBackend final : public IDraftBackend {
@@ -71,6 +85,21 @@ public:
     return proposal;
   }
 
+  [[nodiscard]] std::vector<DraftProposal> ProposeBatch(
+      BatchRequests requests) override {
+    ++batch_calls;
+    last_batch_requests = requests.size();
+    std::vector<DraftProposal> proposals;
+    proposals.reserve(requests.size());
+    for (const auto& request : requests) {
+      DraftProposal proposal;
+      proposal.start_pos = request.position;
+      proposal.tokens = {kFixedToken};
+      proposals.push_back(std::move(proposal));
+    }
+    return proposals;
+  }
+
   [[nodiscard]] bool SupportsSampledProposals() const noexcept override {
     return true;
   }
@@ -103,6 +132,8 @@ public:
   static constexpr TokenId kFixedToken = 999;
 
   std::size_t propose_calls{0};
+  std::size_t batch_calls{0};
+  std::size_t last_batch_requests{0};
   std::size_t sampled_calls{0};
   std::size_t feedback_calls{0};
   std::uint32_t last_propose_position{0};
@@ -288,6 +319,56 @@ int main() {
            "(f) sampled proposal did not come from the inner drafter");
     Expect(!backend.ProposalBypassesAdaptiveLength(),
            "(f) a sampled proposal must not claim a bypassing copy");
+  }
+
+  // (g) SUPERROC_LOOKUP_PERIODIC fills a short repeat from its own proposal.
+  {
+    setenv("SUPERROC_LOOKUP_PERIODIC", "1", 1);
+    LookupDraftBackend backend(nullptr);
+    const std::vector<TokenId> start{1, 2, 3};
+    ProposeOnce(backend, start, 3);
+    std::vector<TokenId> repeated = start;
+    repeated.insert(repeated.end(), 20, 9);
+    const auto periodic = backend.Propose(repeated, repeated.size(), 7);
+    Expect(periodic.tokens.size() == 3,
+           "(g) a periodic copy fills the fresh copy width");
+    for (const auto token : periodic.tokens)
+      Expect(token == 9, "(g) the periodic copy must repeat the run of nines");
+    unsetenv("SUPERROC_LOOKUP_PERIODIC");
+    LookupDraftBackend plain(nullptr);
+    ProposeOnce(plain, start, 3);
+    const auto clipped = plain.Propose(repeated, repeated.size(), 7);
+    Expect(clipped.tokens.size() <= 2,
+           "(g) without the switch a copy stops at the history end");
+  }
+
+  // (h) SUPERROC_LOOKUP_BATCH shares one inner ProposeBatch call.
+  {
+    setenv("SUPERROC_LOOKUP_BATCH", "1", 1);
+    auto inner_a = std::make_unique<RecordingDraftBackend>();
+    auto* inner_a_ptr = inner_a.get();
+    auto inner_b = std::make_unique<RecordingDraftBackend>();
+    auto* inner_b_ptr = inner_b.get();
+    LookupDraftBackend a(std::move(inner_a));
+    LookupDraftBackend b(std::move(inner_b));
+    const std::vector<TokenId> tokens_a{50, 51, 52, 53, 54, 55, 56, 57};
+    const std::vector<TokenId> tokens_b{60, 61, 62, 63, 64, 65, 66, 67};
+    const std::vector<BatchRequest> requests{
+        {.backend = &a, .tokens = tokens_a, .position = 8, .max_tokens = 7},
+        {.backend = &b, .tokens = tokens_b, .position = 8, .max_tokens = 7}};
+    const auto proposals = a.ProposeBatch(requests);
+    Expect(proposals.size() == 2, "(h) batched call returned the wrong size");
+    Expect(inner_a_ptr->batch_calls == 1,
+           "(h) the batch must reach the first inner drafter exactly once");
+    Expect(inner_a_ptr->last_batch_requests == 2,
+           "(h) the inner drafter must see both requests");
+    Expect(inner_b_ptr->batch_calls == 0,
+           "(h) only one inner ProposeBatch call may be made");
+    Expect(inner_a_ptr->propose_calls == 0 && inner_b_ptr->propose_calls == 0,
+           "(h) a batched call must not fall back to per-request proposals");
+    Expect(proposals[0].start_pos == 8 && proposals[1].start_pos == 8,
+           "(h) batched proposals lost their start position");
+    unsetenv("SUPERROC_LOOKUP_BATCH");
   }
 
   std::cout << "All prompt lookup draft backend tests passed.\n";

@@ -92,6 +92,7 @@ struct InkCtrlBatchRows {
   float eps;
   std::uint32_t rows;
   std::uint32_t row_stride;
+  std::uint32_t msg_stride;
   std::uint32_t pair_stride;
   std::uint32_t gate_stride;
   std::uint32_t out_stride;
@@ -267,7 +268,7 @@ __global__ void InkCtrlRmsPairKernelRows(InkCtrlBatchRows batch) {
   }
   const float* src = which == 0
       ? batch.cur[c] + static_cast<std::size_t>(r) * batch.row_stride
-      : batch.message[c] + static_cast<std::size_t>(r) * batch.row_stride;
+      : batch.message[c] + static_cast<std::size_t>(r) * batch.msg_stride;
   float* dst = batch.pair + (static_cast<std::size_t>(r) * batch.count + c) *
                                  2 * batch.hidden +
       static_cast<std::size_t>(which) * batch.hidden;
@@ -351,6 +352,84 @@ __global__ void InkCtrlDownKernelRows(InkCtrlBatchRows batch) {
   }
 }
 
+// One block per (control, rank row) for every token row: each thread reads
+// its weight float4s once and dots them against all rows' pair vectors, so
+// the weights cross the bus once per block instead of once per row. Every
+// row keeps the per-thread accumulation order, the five xor shuffles and
+// the warp tree of the per-row kernel; one barrier serves all rows.
+template <bool kBf16>
+__global__ void InkCtrlDownKernelRowsAll(InkCtrlBatchRows batch) {
+  __shared__ float s_warp[8 * 16];
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31u;
+  const std::uint32_t warp = tid >> 5;
+  const std::uint32_t index = blockIdx.x;
+  const std::uint32_t c = index / batch.rank;
+  const std::uint32_t row = index - c * batch.rank;
+  if (c >= batch.count) {
+    return;
+  }
+  const std::uint32_t R = batch.rows;
+  const std::uint32_t K = batch.hidden * 2;
+  const float* rowp = batch.down[c] + static_cast<std::size_t>(row) * K;
+  const std::uint16_t* row16 =
+      batch.down16[c] + static_cast<std::size_t>(row) * K;
+  const auto* row4 = reinterpret_cast<const float4*>(rowp);
+  const auto* row4_16 = reinterpret_cast<const uint2*>(row16);
+  const std::uint32_t k_vec = K >> 2;
+  float dot[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+  for (std::uint32_t vi = tid; vi < k_vec; vi += kThreads) {
+    const float4 v =
+        kBf16 ? InkWidenBf16x4(row4_16[vi]) : row4[vi];
+    const std::uint32_t k = vi * 4;
+    for (std::uint32_t r = 0; r < R; ++r) {
+      const float* x = batch.pair +
+          (static_cast<std::size_t>(r) * batch.count + c) * K;
+      const float4 xv = *reinterpret_cast<const float4*>(x + k);
+      dot[r] += (v.x * xv.x) + (v.y * xv.y) + (v.z * xv.z) + (v.w * xv.w);
+    }
+  }
+  for (std::uint32_t k = k_vec * 4 + tid; k < K; k += kThreads) {
+    const float w = kBf16 ? InkWidenBf16(row16[k]) : rowp[k];
+    for (std::uint32_t r = 0; r < R; ++r) {
+      const float* x = batch.pair +
+          (static_cast<std::size_t>(r) * batch.count + c) * K;
+      dot[r] += w * x[k];
+    }
+  }
+  for (std::uint32_t r = 0; r < R; ++r) {
+    float d = dot[r];
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      d += __shfl_xor(d, offset);
+    }
+    if (lane == 0) {
+      s_warp[r * 16 + warp] = d;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const std::uint32_t nwarps = kThreads >> 5;
+    for (std::uint32_t r = 0; r < R; ++r) {
+      float block_sum = (lane < nwarps) ? s_warp[r * 16 + lane] : 0.0F;
+      for (int offset = static_cast<int>(nwarps / 2); offset > 0;
+           offset >>= 1) {
+        block_sum += __shfl_xor(block_sum, offset);
+      }
+      if (lane == 0) {
+        const float rz = 0.0F;
+        const float out = block_sum + rz;
+        batch.gate[(static_cast<std::size_t>(r) * batch.count + c) *
+                       batch.rank +
+                   row] = out;
+        if (c + 1 == batch.count) {
+          batch.user_gate[static_cast<std::size_t>(r) * batch.gate_stride +
+                          row] = out;
+        }
+      }
+    }
+  }
+}
+
 template <bool kBf16>
 __global__ void InkCtrlEpilogueKernelRows(InkCtrlBatchRows batch) {
   const std::uint32_t lane = threadIdx.x & 31u;
@@ -376,7 +455,7 @@ __global__ void InkCtrlEpilogueKernelRows(InkCtrlBatchRows batch) {
       k_vec, lane);
   float* cur = batch.cur[c] + static_cast<std::size_t>(r) * batch.row_stride;
   const float* message =
-      batch.message[c] + static_cast<std::size_t>(r) * batch.row_stride;
+      batch.message[c] + static_cast<std::size_t>(r) * batch.msg_stride;
   if (lane == 0) {
     if (c + 1 == batch.count) {
       batch.user_gain[static_cast<std::size_t>(r) * batch.out_stride + i] = g;
@@ -385,6 +464,80 @@ __global__ void InkCtrlEpilogueKernelRows(InkCtrlBatchRows batch) {
     }
     const float cur_v = cur[i];
     cur[i] = cur_v - tanhf(f) * cur_v + tanhf(g) * message[i];
+  }
+}
+
+// One wave per (control, output) for every token row: the gain row and the
+// forget row are loaded once and the small-row arithmetic runs for each row
+// in turn, with the same per-row dot order, xor tree and tail adds.
+template <bool kBf16>
+__global__ void InkCtrlEpilogueKernelRowsAll(InkCtrlBatchRows batch) {
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t warp = threadIdx.x >> 5;
+  const std::uint32_t warp_id = blockIdx.x * 8u + warp;
+  const std::uint32_t work = batch.count * batch.hidden;
+  if (warp_id >= work) {
+    return;
+  }
+  const std::uint32_t c = warp_id / batch.hidden;
+  const std::uint32_t i = warp_id - c * batch.hidden;
+  const std::uint32_t k_vec = batch.rank >> 2;
+  const std::uint32_t R = batch.rows;
+  float4 gq = {0.0F, 0.0F, 0.0F, 0.0F};
+  float4 fq = {0.0F, 0.0F, 0.0F, 0.0F};
+  if (lane < k_vec) {
+    gq = kBf16 ? InkWidenBf16x4(
+                      reinterpret_cast<const uint2*>(
+                          batch.gain16[c] +
+                          static_cast<std::size_t>(i) * batch.rank)[lane])
+                : reinterpret_cast<const float4*>(
+                      batch.gain_w[c] +
+                      static_cast<std::size_t>(i) * batch.rank)[lane];
+    fq = kBf16 ? InkWidenBf16x4(
+                      reinterpret_cast<const uint2*>(
+                          batch.forget16[c] +
+                          static_cast<std::size_t>(i) * batch.rank)[lane])
+                : reinterpret_cast<const float4*>(
+                      batch.forget_w[c] +
+                      static_cast<std::size_t>(i) * batch.rank)[lane];
+  }
+  for (std::uint32_t r = 0; r < R; ++r) {
+    const float* gate = batch.gate +
+        (static_cast<std::size_t>(r) * batch.count + c) * batch.rank;
+    float gd = 0.0F;
+    float fd = 0.0F;
+    if (lane < k_vec) {
+      const float4 xv = reinterpret_cast<const float4*>(gate)[lane];
+      gd += (gq.x * xv.x) + (gq.y * xv.y) + (gq.z * xv.z) + (gq.w * xv.w);
+      fd += (fq.x * xv.x) + (fq.y * xv.y) + (fq.z * xv.z) + (fq.w * xv.w);
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      gd += __shfl_xor(gd, offset);
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      fd += __shfl_xor(fd, offset);
+    }
+    gd += 0.0F;
+    gd += 0.0F;
+    gd += 0.0F;
+    gd += 0.0F;
+    fd += 0.0F;
+    fd += 0.0F;
+    fd += 0.0F;
+    fd += 0.0F;
+    float* cur = batch.cur[c] + static_cast<std::size_t>(r) * batch.row_stride;
+    const float* message =
+        batch.message[c] + static_cast<std::size_t>(r) * batch.msg_stride;
+    if (lane == 0) {
+      if (c + 1 == batch.count) {
+        batch.user_gain[static_cast<std::size_t>(r) * batch.out_stride + i] =
+            gd;
+        batch.user_forget[static_cast<std::size_t>(r) * batch.out_stride +
+                          i] = fd;
+      }
+      const float cur_v = cur[i];
+      cur[i] = cur_v - tanhf(fd) * cur_v + tanhf(gd) * message[i];
+    }
   }
 }
 
@@ -639,6 +792,20 @@ __global__ void InkDepthMixCopiesKernelTRows(
                            dim, copies, eps);
 }
 
+// Broadcast-query copies: query_single is one [dim] block shared by all rows,
+// and the rows' mix arguments ride in the kernel arguments, so the pass needs
+// neither a staging launch nor an upload. Same arithmetic.
+template <unsigned COUNT>
+__global__ void InkDepthMixCopiesKernelTRowsBC(
+    Inkling2MixArgs8 args8, const float* query_single,
+    float* out_rows, std::uint32_t dim, std::uint32_t copies, float eps) {
+  const std::uint32_t r = blockIdx.y;
+  const Inkling2MixArgs args = args8.a[r];
+  InkDepthMixWriteT<COUNT>(args, query_single,
+                           out_rows + static_cast<std::size_t>(r) * copies * dim,
+                           dim, copies, eps);
+}
+
 __device__ void InkQuantRow(const float* row, int8_t* qs, float* ds,
                             std::uint32_t n) {
   if (qs == nullptr || ds == nullptr || (n % 32u) != 0u) {
@@ -870,7 +1037,46 @@ __global__ void InkDepthMixRmsKernelT(Inkling2MixArgs args, const float* query,
 // (1, rows); block (0, r) mixes row r's states, applies the shared gamma
 // RMS and the optional per-row Q8_1 rows with the same operations. Row
 // blocks are contiguous ([dim] floats; Q8 rows hold dim int8 codes +
-// dim / 32 float scales).
+// dim / 32 float scales). Broadcast query, arguments by value.
+template <unsigned COUNT>
+__global__ void InkDepthMixRmsKernelTRowsBC(
+    Inkling2MixArgs8 args8, const float* query_single,
+    float* out_rows, const float* gamma, std::uint32_t dim, float eps,
+    int8_t* qs_rows, float* ds_rows, int8_t* qs1_rows, float* ds1_rows,
+    int8_t* qs2_rows, float* ds2_rows) {
+  const std::uint32_t r = blockIdx.y;
+  const std::size_t qn = static_cast<std::size_t>(dim) / 32u;
+  const std::size_t qcodes = static_cast<std::size_t>(dim);
+  const Inkling2MixArgs args = args8.a[r];
+  float* out = out_rows + static_cast<std::size_t>(r) * dim;
+  int8_t* qs = qs_rows != nullptr
+      ? qs_rows + static_cast<std::size_t>(r) * qcodes
+      : nullptr;
+  float* ds = ds_rows != nullptr ? ds_rows + static_cast<std::size_t>(r) * qn
+                                 : nullptr;
+  int8_t* qs1 = qs1_rows != nullptr
+      ? qs1_rows + static_cast<std::size_t>(r) * qcodes
+      : nullptr;
+  float* ds1 = ds1_rows != nullptr
+      ? ds1_rows + static_cast<std::size_t>(r) * qn
+      : nullptr;
+  int8_t* qs2 = qs2_rows != nullptr
+      ? qs2_rows + static_cast<std::size_t>(r) * qcodes
+      : nullptr;
+  float* ds2 = ds2_rows != nullptr
+      ? ds2_rows + static_cast<std::size_t>(r) * qn
+      : nullptr;
+  InkDepthMixWriteT<COUNT>(args, query_single, out, dim, 1, eps);
+  __syncthreads();
+  InkQwenRms(out, gamma, out, dim, eps);
+  if (qs != nullptr || qs1 != nullptr || qs2 != nullptr) {
+    __syncthreads();
+    InkQuantRow(out, qs, ds, dim);
+    InkQuantRow(out, qs1, ds1, dim);
+    InkQuantRow(out, qs2, ds2, dim);
+  }
+}
+
 template <unsigned COUNT>
 __global__ void InkDepthMixRmsKernelTRows(
     const Inkling2MixArgs* args_rows, const float* query_rows, float* out_rows,
@@ -912,9 +1118,105 @@ __global__ void InkDepthMixRmsKernelTRows(
 }
 
 // Rows depth-mix RMS rows: the multi-block kernel with blockIdx.y = row.
-// Grid (n_cols, rows); block (col, r) mixes row r's states against row r's
-// query column, then that column's shared-gamma RMS and optional per-row
-// Q8_1, with the same operations in the same order.
+// Grid (n_cols, rows); block (col, r) mixes row r's states against the shared
+// [n_cols][dim] query's column, then that column's shared-gamma RMS and
+// optional per-row Q8_1, with the same operations in the same order.
+// Arguments by value.
+template <unsigned COUNT>
+__global__ void InkDepthMixRmsRowsKernelTRowsBC(
+    Inkling2MixArgs8 args8, const float* query_single,
+    float* out_rows, const float* w0, const float* w1, const float* w2,
+    std::uint32_t n_cols, std::uint32_t dim, float eps, int8_t* qs0_rows,
+    float* ds0_rows, int8_t* qs1_rows, float* ds1_rows, int8_t* qs2_rows,
+    float* ds2_rows) {
+  __shared__ float s_red[2 * COUNT][kThreads];
+  __shared__ float s_norm[COUNT];
+  __shared__ float s_prob[COUNT];
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t col = blockIdx.x;
+  const std::uint32_t r = blockIdx.y;
+  const std::size_t qn = static_cast<std::size_t>(dim) / 32u;
+  const std::size_t qcodes = static_cast<std::size_t>(dim);
+  const Inkling2MixArgs args = args8.a[r];
+  const float* q = query_single + static_cast<std::size_t>(col) * dim;
+  const float inv_sqrt_dim = rsqrtf(static_cast<float>(dim));
+  float sq[COUNT] = {0.0F};
+  float dt[COUNT] = {0.0F};
+  for (std::uint32_t i = tid; i < dim; i += kThreads) {
+    const float qi = q[i];
+#pragma unroll
+    for (unsigned k = 0; k < COUNT; ++k) {
+      const float v = args.state[k][i];
+      sq[k] += v * v;
+      dt[k] += v * qi;
+    }
+  }
+#pragma unroll
+  for (unsigned k = 0; k < COUNT; ++k) {
+    s_red[2 * k][tid] = sq[k];
+    s_red[2 * k + 1][tid] = dt[k];
+  }
+  for (std::uint32_t stride = kThreads / 2; stride > 0; stride >>= 1) {
+    __syncthreads();
+    if (tid < stride) {
+#pragma unroll
+      for (unsigned v = 0; v < 2 * COUNT; ++v) {
+        s_red[v][tid] += s_red[v][tid + stride];
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+#pragma unroll
+    for (unsigned k = 0; k < COUNT; ++k) {
+      s_norm[k] = rsqrtf(s_red[2 * k][0] / static_cast<float>(dim) + eps);
+      s_prob[k] = s_red[2 * k + 1][0] * s_norm[k] * inv_sqrt_dim;
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float max_score = -3.402823466e+38F;
+#pragma unroll
+    for (unsigned k = 0; k < COUNT; ++k) {
+      max_score = fmaxf(max_score, s_prob[k]);
+    }
+    float sum = 0.0F;
+#pragma unroll
+    for (unsigned k = 0; k < COUNT; ++k) {
+      const float e = expf(s_prob[k] - max_score);
+      s_prob[k] = e;
+      sum += e;
+    }
+    const float inv = 1.0F / sum;
+#pragma unroll
+    for (unsigned k = 0; k < COUNT; ++k) {
+      s_prob[k] *= inv;
+    }
+  }
+  __syncthreads();
+  float* dst = out_rows +
+      (static_cast<std::size_t>(r) * n_cols + col) * dim;
+  for (std::uint32_t i = tid; i < dim; i += kThreads) {
+    float acc = 0.0F;
+#pragma unroll
+    for (unsigned k = 0; k < COUNT; ++k) {
+      acc += s_prob[k] * s_norm[k] * args.state[k][i];
+    }
+    dst[i] = acc;
+  }
+  __syncthreads();
+  const float* gamma = col == 0 ? w0 : col == 1 ? w1 : w2;
+  InkQwenRms(dst, gamma, dst, dim, eps);
+  int8_t* qs = col == 0 ? qs0_rows : col == 1 ? qs1_rows : qs2_rows;
+  float* ds = col == 0 ? ds0_rows : col == 1 ? ds1_rows : ds2_rows;
+  if (qs != nullptr) {
+    qs += static_cast<std::size_t>(r) * qcodes;
+    ds += static_cast<std::size_t>(r) * qn;
+    __syncthreads();
+    InkQuantRow(dst, qs, ds, dim);
+  }
+}
+
 template <unsigned COUNT>
 __global__ void InkDepthMixRmsRowsKernelTRows(
     const Inkling2MixArgs* args_rows, const float* query_rows, float* out_rows,
@@ -1280,7 +1582,8 @@ void LaunchInkling2ControlFusedRows(
     float* gate_rows, float* gain_rows, float* forget_rows, std::uint32_t rank,
     std::uint32_t hidden, float eps, std::uint32_t rows,
     std::uint32_t row_stride, std::uint32_t pair_stride,
-    std::uint32_t gate_stride, std::uint32_t out_stride, hipStream_t stream) {
+    std::uint32_t gate_stride, std::uint32_t out_stride, hipStream_t stream,
+    std::uint32_t msg_stride) {
   if (count < 1 || count > kMaxCount ||
       !Inkling2ControlFusedShapeOk(hidden, rank)) {
     throw std::runtime_error(
@@ -1305,6 +1608,7 @@ void LaunchInkling2ControlFusedRows(
   batch.eps = eps;
   batch.rows = rows;
   batch.row_stride = row_stride;
+  batch.msg_stride = msg_stride == 0 ? row_stride : msg_stride;
   batch.pair_stride = pair_stride;
   batch.gate_stride = gate_stride;
   batch.out_stride = out_stride;
@@ -1341,23 +1645,54 @@ void LaunchInkling2ControlFusedRows(
   const dim3 pair_grid(count * 2, rows, 1);
   InkCtrlRmsPairKernelRows<<<pair_grid, kThreads, 0, stream>>>(batch);
   CheckLaunch("InkCtrlRmsPairKernelRows");
-  const dim3 down_grid(count * rank, rows, 1);
-  if (use_bf16) {
-    InkCtrlDownKernelRows<true><<<down_grid, kThreads, 0, stream>>>(batch);
+  // Bit 4 of the rows-verify switch folds every token row (8 at most, the
+  // size of the kernels' per-row arrays) of the down and epilogue stages into
+  // one launch per weight row. Unset keeps the one-block-per-row launches.
+  const bool all_rows =
+      rows <= 8u && (models::inkling2::Inkling2Rows2Mask() &
+                     models::inkling2::kInkling2Rows2Control) != 0u;
+  if (all_rows) {
+    const dim3 down_grid_all(count * rank, 1, 1);
+    if (use_bf16) {
+      InkCtrlDownKernelRowsAll<true>
+          <<<down_grid_all, kThreads, 0, stream>>>(batch);
+    } else {
+      InkCtrlDownKernelRowsAll<false>
+          <<<down_grid_all, kThreads, 0, stream>>>(batch);
+    }
+    CheckLaunch("InkCtrlDownKernelRowsAll");
   } else {
-    InkCtrlDownKernelRows<false><<<down_grid, kThreads, 0, stream>>>(batch);
+    const dim3 down_grid(count * rank, rows, 1);
+    if (use_bf16) {
+      InkCtrlDownKernelRows<true><<<down_grid, kThreads, 0, stream>>>(batch);
+    } else {
+      InkCtrlDownKernelRows<false><<<down_grid, kThreads, 0, stream>>>(batch);
+    }
+    CheckLaunch("InkCtrlDownKernelRows");
   }
-  CheckLaunch("InkCtrlDownKernelRows");
   const std::uint32_t warps = count * hidden;
   const std::uint32_t grid = (warps + 7u) / 8u;
-  const dim3 epi_grid(grid, rows, 1);
-  if (use_bf16) {
-    InkCtrlEpilogueKernelRows<true><<<epi_grid, kThreads, 0, stream>>>(batch);
+  if (all_rows) {
+    const dim3 epi_grid_all(grid, 1, 1);
+    if (use_bf16) {
+      InkCtrlEpilogueKernelRowsAll<true>
+          <<<epi_grid_all, kThreads, 0, stream>>>(batch);
+    } else {
+      InkCtrlEpilogueKernelRowsAll<false>
+          <<<epi_grid_all, kThreads, 0, stream>>>(batch);
+    }
+    CheckLaunch("InkCtrlEpilogueKernelRowsAll");
   } else {
-    InkCtrlEpilogueKernelRows<false><<<epi_grid, kThreads, 0, stream>>>(
-        batch);
+    const dim3 epi_grid(grid, rows, 1);
+    if (use_bf16) {
+      InkCtrlEpilogueKernelRows<true><<<epi_grid, kThreads, 0, stream>>>(
+          batch);
+    } else {
+      InkCtrlEpilogueKernelRows<false><<<epi_grid, kThreads, 0, stream>>>(
+          batch);
+    }
+    CheckLaunch("InkCtrlEpilogueKernelRows");
   }
-  CheckLaunch("InkCtrlEpilogueKernelRows");
 }
 
 void LaunchInkling2DepthMixCopies(const Inkling2MixArgs& args,
@@ -1623,6 +1958,46 @@ void LaunchInkling2DepthMixCopiesVerifyRows(
   CheckLaunch("InkDepthMixCopiesKernelRows");
 }
 
+void LaunchInkling2DepthMixCopiesVerifyRowsBC(
+    std::uint32_t count, Inkling2MixArgs8 args, const float* query_single,
+    float* out_rows, std::uint32_t dim, std::uint32_t copies,
+    std::uint32_t rows, float eps, hipStream_t stream) {
+  if (count < 1 || count > 6 || copies < 1 || copies > 4 || dim == 0 ||
+      rows < 1 || rows > 8 || query_single == nullptr || out_rows == nullptr) {
+    throw std::runtime_error(
+        "inkling2 fused depth mix copies verify rows BC: count, copies, dim "
+        "or rows is out of range");
+  }
+  const dim3 grid(1, rows, 1);
+  switch (count) {
+    case 1:
+      InkDepthMixCopiesKernelTRowsBC<1><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, dim, copies, eps);
+      break;
+    case 2:
+      InkDepthMixCopiesKernelTRowsBC<2><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, dim, copies, eps);
+      break;
+    case 3:
+      InkDepthMixCopiesKernelTRowsBC<3><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, dim, copies, eps);
+      break;
+    case 4:
+      InkDepthMixCopiesKernelTRowsBC<4><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, dim, copies, eps);
+      break;
+    case 5:
+      InkDepthMixCopiesKernelTRowsBC<5><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, dim, copies, eps);
+      break;
+    default:
+      InkDepthMixCopiesKernelTRowsBC<6><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, dim, copies, eps);
+      break;
+  }
+  CheckLaunch("InkDepthMixCopiesKernelRowsBC");
+}
+
 void LaunchInkling2DepthMixRmsVerifyRows(
     std::uint32_t count, const Inkling2MixArgs* args_rows,
     const float* query_rows, float* out_rows, const float* gamma,
@@ -1676,6 +2051,61 @@ void LaunchInkling2DepthMixRmsVerifyRows(
       break;
   }
   CheckLaunch("InkDepthMixRmsKernelRows");
+}
+
+void LaunchInkling2DepthMixRmsVerifyRowsBC(
+    std::uint32_t count, Inkling2MixArgs8 args, const float* query_single,
+    float* out_rows, const float* gamma, std::uint32_t dim, std::uint32_t rows,
+    float eps, hipStream_t stream, std::int8_t* qs_rows, float* ds_rows,
+    std::int8_t* qs1_rows, float* ds1_rows, std::int8_t* qs2_rows,
+    float* ds2_rows) {
+  if (count < 1 || count > 6 || dim == 0 || rows < 1 || rows > 8 ||
+      query_single == nullptr || out_rows == nullptr) {
+    throw std::runtime_error(
+        "inkling2 fused depth mix rms verify rows BC: count, dim or rows is "
+        "out of range");
+  }
+  if (!InkQ8PairOk(qs_rows, ds_rows, dim) ||
+      !InkQ8PairOk(qs1_rows, ds1_rows, dim) ||
+      !InkQ8PairOk(qs2_rows, ds2_rows, dim)) {
+    throw std::runtime_error(
+        "inkling2 fused depth mix rms verify rows BC: Q8 pointers need dim "
+        "multiple of 32");
+  }
+  const dim3 grid(1, rows, 1);
+  switch (count) {
+    case 1:
+      InkDepthMixRmsKernelTRowsBC<1><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, gamma, dim, eps, qs_rows, ds_rows,
+          qs1_rows, ds1_rows, qs2_rows, ds2_rows);
+      break;
+    case 2:
+      InkDepthMixRmsKernelTRowsBC<2><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, gamma, dim, eps, qs_rows, ds_rows,
+          qs1_rows, ds1_rows, qs2_rows, ds2_rows);
+      break;
+    case 3:
+      InkDepthMixRmsKernelTRowsBC<3><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, gamma, dim, eps, qs_rows, ds_rows,
+          qs1_rows, ds1_rows, qs2_rows, ds2_rows);
+      break;
+    case 4:
+      InkDepthMixRmsKernelTRowsBC<4><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, gamma, dim, eps, qs_rows, ds_rows,
+          qs1_rows, ds1_rows, qs2_rows, ds2_rows);
+      break;
+    case 5:
+      InkDepthMixRmsKernelTRowsBC<5><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, gamma, dim, eps, qs_rows, ds_rows,
+          qs1_rows, ds1_rows, qs2_rows, ds2_rows);
+      break;
+    default:
+      InkDepthMixRmsKernelTRowsBC<6><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, gamma, dim, eps, qs_rows, ds_rows,
+          qs1_rows, ds1_rows, qs2_rows, ds2_rows);
+      break;
+  }
+  CheckLaunch("InkDepthMixRmsKernelRowsBC");
 }
 
 void LaunchInkling2DepthMixRmsRowsVerifyRows(
@@ -1733,6 +2163,62 @@ void LaunchInkling2DepthMixRmsRowsVerifyRows(
       break;
   }
   CheckLaunch("InkDepthMixRmsRowsKernelRows");
+}
+
+void LaunchInkling2DepthMixRmsRowsVerifyRowsBC(
+    std::uint32_t count, Inkling2MixArgs8 args, const float* query_single,
+    float* out_rows, const float* w0, const float* w1, const float* w2,
+    std::uint32_t n_cols, std::uint32_t dim, std::uint32_t rows, float eps,
+    hipStream_t stream, std::int8_t* qs0_rows, float* ds0_rows,
+    std::int8_t* qs1_rows, float* ds1_rows, std::int8_t* qs2_rows,
+    float* ds2_rows) {
+  if (count < 1 || count > 6 || n_cols < 1 || n_cols > 3 || dim == 0 ||
+      rows < 1 || rows > 8 || query_single == nullptr || out_rows == nullptr) {
+    throw std::runtime_error(
+        "inkling2 fused depth mix rms rows verify rows BC: count, cols, dim "
+        "or rows is out of range");
+  }
+  if (!InkQ8PairOk(qs0_rows, ds0_rows, dim) ||
+      !InkQ8PairOk(qs1_rows, ds1_rows, dim) ||
+      !InkQ8PairOk(qs2_rows, ds2_rows, dim)) {
+    throw std::runtime_error(
+        "inkling2 fused depth mix rms rows verify rows BC: Q8 pointers need "
+        "dim multiple of 32");
+  }
+  const dim3 grid(n_cols, rows, 1);
+  switch (count) {
+    case 1:
+      InkDepthMixRmsRowsKernelTRowsBC<1><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, w0, w1, w2, n_cols, dim, eps,
+          qs0_rows, ds0_rows, qs1_rows, ds1_rows, qs2_rows, ds2_rows);
+      break;
+    case 2:
+      InkDepthMixRmsRowsKernelTRowsBC<2><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, w0, w1, w2, n_cols, dim, eps,
+          qs0_rows, ds0_rows, qs1_rows, ds1_rows, qs2_rows, ds2_rows);
+      break;
+    case 3:
+      InkDepthMixRmsRowsKernelTRowsBC<3><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, w0, w1, w2, n_cols, dim, eps,
+          qs0_rows, ds0_rows, qs1_rows, ds1_rows, qs2_rows, ds2_rows);
+      break;
+    case 4:
+      InkDepthMixRmsRowsKernelTRowsBC<4><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, w0, w1, w2, n_cols, dim, eps,
+          qs0_rows, ds0_rows, qs1_rows, ds1_rows, qs2_rows, ds2_rows);
+      break;
+    case 5:
+      InkDepthMixRmsRowsKernelTRowsBC<5><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, w0, w1, w2, n_cols, dim, eps,
+          qs0_rows, ds0_rows, qs1_rows, ds1_rows, qs2_rows, ds2_rows);
+      break;
+    default:
+      InkDepthMixRmsRowsKernelTRowsBC<6><<<grid, kThreads, 0, stream>>>(
+          args, query_single, out_rows, w0, w1, w2, n_cols, dim, eps,
+          qs0_rows, ds0_rows, qs1_rows, ds1_rows, qs2_rows, ds2_rows);
+      break;
+  }
+  CheckLaunch("InkDepthMixRmsRowsKernelRowsBC");
 }
 
 void LaunchInkling2RmsNormRowsVerifyRows(

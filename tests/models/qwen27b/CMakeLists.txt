@@ -62,6 +62,12 @@ if (ENGINE_ENABLE_HIP)
   # (tied embedding and head), so this exercises CreateWithSharedTarget.
   add_qwen27b_test(raon1_dflash_round1_test dflash_raon_round1_test.cpp
     "gpu;hip;dflash;dflash2;raon1;external-model")
+  # Raon-1 mini's engine against its CPU reference, op by op, at the last
+  # prompt position. The artifact comes from RAON1_TARGET_MODEL; without it
+  # the test is skipped.
+  add_test(NAME raon1_engine_reference_test COMMAND raon1_gpu_test)
+  set_tests_properties(raon1_engine_reference_test PROPERTIES
+    LABELS "qwen27b;gpu;hip;raon1;external-model" SKIP_RETURN_CODE 77)
   add_qwen27b_test(qwen_dflash_noncausal_attention_ops_test attention_test.cpp
     "gpu;hip;dflash;dflash2;kernels")
   target_link_libraries(qwen_dflash_noncausal_attention_ops_test PRIVATE hip::host)

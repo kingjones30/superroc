@@ -973,9 +973,20 @@ bool GgufReader::ParseHeaders(std::string* error_msg) {
     const auto block = quant::QuantizedBlockElements(info.type);
     info.size_bytes = quant::EncodedSizeBytes(info.type, elements);
     if (!info.size_bytes || (block && info.dimensions.front() % block != 0)) {
-      if (error_msg)
-        *error_msg = "Invalid GGUF tensor shape or unsupported storage type: " +
-                     std::string(info.name);
+      if (error_msg) {
+        // Name the cause: a storage type this build has no reader for is
+        // reported by its GGML number, a known type with a bad shape by name.
+        const std::string_view type_name = ToString(info.type);
+        if (type_name == "UNKNOWN" && elements != 0) {
+          *error_msg = "Unsupported GGUF storage type " +
+                       std::to_string(type_raw) + " in tensor " +
+                       std::string(info.name);
+        } else {
+          *error_msg =
+              "Invalid GGUF tensor shape or unsupported storage type: " +
+              std::string(info.name) + " (" + std::string(type_name) + ")";
+        }
+      }
       return false;
     }
 

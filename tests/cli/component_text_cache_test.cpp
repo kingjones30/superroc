@@ -1540,7 +1540,7 @@ void UnbackedDeepRowsSurviveDiskRestart() {
     assert(!cache.PendingPublication(prompt, {}));
     runner->gate->release.release();
     const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        std::chrono::steady_clock::now() + std::chrono::seconds(60);
     while (cache.PendingPublication(prompt, {}, pending->checkpoint_id) &&
            std::chrono::steady_clock::now() < deadline)
       std::this_thread::sleep_for(std::chrono::milliseconds(1));

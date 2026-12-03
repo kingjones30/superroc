@@ -81,6 +81,15 @@ extern "C" {
 int ling3_wmma_quant(const float* x, const int* x_rows, const int* dest,
                      void* q8, int n_rows, int k);
 
+/// Fused silu(gate)*up + the Q8_1 quantise above, one pass over the slots.
+/// h[r][j] = ling3_swiglu_elem(gate[src][j], up[src][j], limit) with
+/// src = x_rows ? x_rows[r] : r, quantised into the tile at dest[r] -- the
+/// same bytes ling3_swiglu into a scratch row followed by ling3_wmma_quant
+/// produces. Same argument contract and codes as ling3_wmma_quant.
+int ling3_wmma_swiglu_quant(const float* gate, const float* up,
+                            const int* x_rows, const int* dest, void* q8,
+                            int n_rows, int k, float limit);
+
 /// Grouped W8A8 WMMA GEMM over the phase-2 grouping arrays (same contract as
 /// ling3_gemm_grp, y_rows = identity): for every group g, local token
 /// c in [0, grp_cnt[g]) -- global slot j = grp_off[g] + c --

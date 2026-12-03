@@ -1182,6 +1182,146 @@ __global__ void Inkling2DepthMixKernelTRows(const Inkling2MixArgs* args_rows,
   }
 }
 
+// Broadcast-query rows depth mix. The query is one [n_cols][dim] block shared
+// by all rows, so block (col, r) reads q = query_single + col * dim, and the
+// rows' mix arguments ride in the kernel arguments. Same arithmetic as
+// Inkling2DepthMixKernelTRows, no staging launch and no upload.
+template <unsigned COUNT>
+__global__ void Inkling2DepthMixKernelTRowsBC(Inkling2MixArgs8 args8,
+                                               const float* query_single,
+                                               float* out_rows,
+                                               std::uint32_t dim,
+                                               std::uint32_t n_cols,
+                                               float eps) {
+  __shared__ float s_red[2 * COUNT][kInkling2Threads];
+  __shared__ float s_norm[COUNT];
+  __shared__ float s_prob[COUNT];
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t col = blockIdx.x;
+  const std::uint32_t r = blockIdx.y;
+  const Inkling2MixArgs args = args8.a[r];
+  const float* q = query_single + static_cast<std::size_t>(col) * dim;
+  const float inv_sqrt_dim = rsqrtf(static_cast<float>(dim));
+
+  float sq[COUNT] = {0.0F};
+  float dt[COUNT] = {0.0F};
+  for (std::uint32_t i = tid; i < dim; i += kInkling2Threads) {
+    const float qi = q[i];
+#pragma unroll
+    for (unsigned k = 0; k < COUNT; ++k) {
+      const float v = args.state[k][i];
+      sq[k] += v * v;
+      dt[k] += v * qi;
+    }
+  }
+#pragma unroll
+  for (unsigned k = 0; k < COUNT; ++k) {
+    s_red[2 * k][tid] = sq[k];
+    s_red[2 * k + 1][tid] = dt[k];
+  }
+  for (std::uint32_t stride = kInkling2Threads / 2; stride > 0;
+       stride >>= 1) {
+    __syncthreads();
+    if (tid < stride) {
+#pragma unroll
+      for (unsigned v = 0; v < 2 * COUNT; ++v) {
+        s_red[v][tid] += s_red[v][tid + stride];
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+#pragma unroll
+    for (unsigned k = 0; k < COUNT; ++k) {
+      s_norm[k] = rsqrtf(s_red[2 * k][0] / static_cast<float>(dim) + eps);
+      s_prob[k] = s_red[2 * k + 1][0] * s_norm[k] * inv_sqrt_dim;
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float max_score = -3.402823466e+38F;
+#pragma unroll
+    for (unsigned k = 0; k < COUNT; ++k) {
+      max_score = fmaxf(max_score, s_prob[k]);
+    }
+    float sum = 0.0F;
+#pragma unroll
+    for (unsigned k = 0; k < COUNT; ++k) {
+      const float e = expf(s_prob[k] - max_score);
+      s_prob[k] = e;
+      sum += e;
+    }
+    const float inv = 1.0F / sum;
+#pragma unroll
+    for (unsigned k = 0; k < COUNT; ++k) {
+      s_prob[k] *= inv;
+    }
+  }
+  __syncthreads();
+  float* dst = out_rows +
+      (static_cast<std::size_t>(r) * n_cols + col) * dim;
+  for (std::uint32_t i = tid; i < dim; i += kInkling2Threads) {
+    float acc = 0.0F;
+#pragma unroll
+    for (unsigned k = 0; k < COUNT; ++k) {
+      acc += s_prob[k] * s_norm[k] * args.state[k][i];
+    }
+    dst[i] = acc;
+  }
+}
+
+void LaunchInkling2DepthMixVerifyRowsBC(std::uint32_t count,
+                                           Inkling2MixArgs8 args,
+                                           const float* query_single,
+                                           float* out_rows, std::uint32_t dim,
+                                           std::uint32_t n_cols,
+                                           std::uint32_t rows, float eps,
+                                           hipStream_t stream) {
+  if (rows < 1 || rows > 8 || n_cols < 1 || query_single == nullptr ||
+      out_rows == nullptr) {
+    throw std::runtime_error(
+        "inkling2 depth mix verify rows BC: rows outside 1..8 or bad pointer");
+  }
+  if (count < 1 || count > 6) {
+    throw std::runtime_error(
+        "inkling2 depth mix verify rows BC: count outside 1..6");
+  }
+  const dim3 grid(n_cols, rows, 1);
+  switch (count) {
+    case 1:
+      Inkling2DepthMixKernelTRowsBC<1>
+          <<<grid, kInkling2Threads, 0, stream>>>(
+              args, query_single, out_rows, dim, n_cols, eps);
+      break;
+    case 2:
+      Inkling2DepthMixKernelTRowsBC<2>
+          <<<grid, kInkling2Threads, 0, stream>>>(
+              args, query_single, out_rows, dim, n_cols, eps);
+      break;
+    case 3:
+      Inkling2DepthMixKernelTRowsBC<3>
+          <<<grid, kInkling2Threads, 0, stream>>>(
+              args, query_single, out_rows, dim, n_cols, eps);
+      break;
+    case 4:
+      Inkling2DepthMixKernelTRowsBC<4>
+          <<<grid, kInkling2Threads, 0, stream>>>(
+              args, query_single, out_rows, dim, n_cols, eps);
+      break;
+    case 5:
+      Inkling2DepthMixKernelTRowsBC<5>
+          <<<grid, kInkling2Threads, 0, stream>>>(
+              args, query_single, out_rows, dim, n_cols, eps);
+      break;
+    default:
+      Inkling2DepthMixKernelTRowsBC<6>
+          <<<grid, kInkling2Threads, 0, stream>>>(
+              args, query_single, out_rows, dim, n_cols, eps);
+      break;
+  }
+  CheckLaunch("Inkling2DepthMixKernelRowsBC");
+}
+
 void LaunchInkling2DepthMixVerifyRows(std::uint32_t count,
                                       const Inkling2MixArgs* args_rows,
                                       const float* query_rows, float* out_rows,

@@ -50,6 +50,19 @@ std::uint32_t PrefillChunkTokens() {
 // row count), against about 0.5 ms per row inside a full pass.
 constexpr std::uint32_t kPrefillTailTokens = 512;
 
+/// SUPERROC_FN_COPY_VERIFY_ADAPT keeps a request's copy-verify width at one of
+/// two states: NARROW (this many rows, today's unset path) or WIDE
+/// (SUPERROC_FN_COPY_VERIFY_ROWS). A request starts NARROW. Eight rows is
+/// today's unset path (kMaxMtpDraftTokens + 1).
+constexpr std::uint32_t kCopyVerifyAdaptStartRows = 8;
+
+/// SUPERROC_FN_COPY_VERIFY_ADAPT: a copy run that has accepted at least this
+/// many tokens (the current round included) may take the WIDE width; a run
+/// that ends on a rejected token with fewer goes back to NARROW. Widths
+/// between NARROW and WIDE are the bad operating points (a 16-row round pays
+/// the wide expert route for at most a handful of tokens).
+constexpr std::uint64_t kCopyVerifyAdaptWideRun = 17;
+
 /// Negative when LFN_MTP_P_MIN is unset: the draft path is unchanged.
 /// A set value in [0, 1] skips a draft whose top-10 softmax is below it,
 /// matching the fork's `--spec-draft-p-min` check.
@@ -359,6 +372,44 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
                    copy_verify);
     }
   }
+  // SUPERROC_FN_COPY_VERIFY_ADAPT=1 with SUPERROC_FN_COPY_VERIFY_ROWS=N: each
+  // request starts its copy-verify width at NARROW (8 rows) and uses only two
+  // states, NARROW or WIDE (N). After a fully accepted copy round whose run
+  // has accumulated at least kCopyVerifyAdaptWideRun accepted tokens it goes
+  // WIDE; a run that ends on a rejected token stays WIDE only if it already
+  // reached that many, otherwise it goes back to NARROW. The width limits
+  // only a continuing match's room. Unset keeps the fixed width.
+  const char* copy_adapt =
+      ::superroc::core::GetEnv("SUPERROC_FN_COPY_VERIFY_ADAPT");
+  if (copy_adapt != nullptr && copy_adapt[0] != '\0') {
+    if (std::strcmp(copy_adapt, "1") == 0) {
+      m->copy_verify_adapt_ = true;
+      std::fprintf(
+          stderr, "FN_COPY_VERIFY_ADAPT 1 (start 8, max %u rows)\n",
+          copy_verify_rows != 0 ? copy_verify_rows : kCopyVerifyAdaptStartRows);
+    } else {
+      std::fprintf(stderr,
+                   "FN_COPY_VERIFY_ADAPT invalid "
+                   "SUPERROC_FN_COPY_VERIFY_ADAPT='%s' (want 1); leaving "
+                   "the fixed width\n",
+                   copy_adapt);
+    }
+  }
+  m->copy_verify_rows_ = copy_verify_rows;
+  // SUPERROC_FN_COPY_TRACE=1: one stderr summary line per request at its end
+  // (copy rounds, proposed/accepted copies, runs, final width, width history).
+  const char* copy_trace = ::superroc::core::GetEnv("SUPERROC_FN_COPY_TRACE");
+  if (copy_trace != nullptr && copy_trace[0] != '\0') {
+    if (std::strcmp(copy_trace, "1") == 0) {
+      m->copy_trace_ = true;
+      std::fprintf(stderr, "FN_COPY_TRACE 1\n");
+    } else {
+      std::fprintf(stderr,
+                   "FN_COPY_TRACE invalid SUPERROC_FN_COPY_TRACE='%s' "
+                   "(want 1); leaving it off\n",
+                   copy_trace);
+    }
+  }
   // Neural drafts stop at max_draft_tokens, the length controller's limit. A
   // copy from the prompt may fill every row the verify serves;
   // SUPERROC_FN_COPY_WIDE=0 keeps copies at the same limit. The wide-verify
@@ -494,6 +545,12 @@ Session::Session(std::shared_ptr<Model> model,
       session_(std::move(session)),
       draft_length_(model_->options_.max_draft_tokens,
                     model_->DecodeConcurrency()),
+      copy_verify_rows_(kCopyVerifyAdaptStartRows),
+      copy_verify_max_(model_->copy_verify_rows_ != 0
+                           ? model_->copy_verify_rows_
+                           : kCopyVerifyAdaptStartRows),
+      copy_verify_adapt_(model_->copy_verify_adapt_),
+      copy_trace_(model_->copy_trace_),
       draft_vocab_(kMtpDraftExtraRows - model_->draft_specials_) {
   logits_.resize(model_->VocabSize());
 }
@@ -518,7 +575,87 @@ bool Session::SyncDraftVocab(std::string* error_msg) {
                               error_msg);
 }
 
-Session::~Session() = default;
+Session::~Session() {
+  // Report the last request if it ended without an in-step end signal and no
+  // later request has started since.
+  EmitCopyTrace(/*force=*/false);
+}
+
+std::uint32_t Session::CurrentCopyWidth() const noexcept {
+  return copy_verify_adapt_ ? copy_verify_rows_ : copy_verify_max_;
+}
+
+void Session::ResetCopyTrace() {
+  copy_trace_rounds_ = 0;
+  copy_trace_proposed_ = 0;
+  copy_trace_accepted_ = 0;
+  copy_trace_runs_ = 0;
+  copy_trace_switch_up_ = 0;
+  copy_trace_switch_down_ = 0;
+  copy_trace_hist_.clear();
+}
+
+void Session::RecordCopyWidth(std::uint32_t width) {
+  for (auto& entry : copy_trace_hist_) {
+    if (entry.first == width) {
+      ++entry.second;
+      return;
+    }
+  }
+  copy_trace_hist_.emplace_back(width, 1);
+}
+
+void Session::EmitCopyTrace(bool force) {
+  if (!copy_trace_)
+    return;
+  if (force) {
+    // The in-step end signal: report the open request once.
+    if (!copy_trace_open_ || copy_trace_emitted_)
+      return;
+  } else {
+    // Flush at the next request's start. Only an open request that did decode
+    // work and has not reported yet needs a line; the extra BeginCopyRequest
+    // of a prefill that diverges and resets is still the same request.
+    if (!copy_trace_open_ || copy_trace_emitted_ || !copy_trace_stepped_)
+      return;
+  }
+  auto hist = copy_trace_hist_;
+  std::sort(hist.begin(), hist.end());
+  std::string widths;
+  for (std::size_t i = 0; i < hist.size(); ++i) {
+    if (i != 0) {
+      widths += ',';
+    }
+    widths += std::to_string(hist[i].first);
+    widths += ':';
+    widths += std::to_string(hist[i].second);
+  }
+  std::fprintf(stderr,
+               "FN_COPY_TRACE rounds=%llu proposed=%llu accepted=%llu "
+               "runs=%llu width_final=%u width_hist=%s switch_up=%llu "
+               "switch_down=%llu\n",
+               static_cast<unsigned long long>(copy_trace_rounds_),
+               static_cast<unsigned long long>(copy_trace_proposed_),
+               static_cast<unsigned long long>(copy_trace_accepted_),
+               static_cast<unsigned long long>(copy_trace_runs_),
+               CurrentCopyWidth(), widths.c_str(),
+               static_cast<unsigned long long>(copy_trace_switch_up_),
+               static_cast<unsigned long long>(copy_trace_switch_down_));
+  copy_trace_emitted_ = true;
+  ResetCopyTrace();
+}
+
+void Session::BeginCopyRequest() {
+  // Report a previous request that ended without an in-step end signal (a
+  // stop that landed on the plain one-token path, say) before starting over.
+  EmitCopyTrace(/*force=*/false);
+  copy_verify_rows_ = kCopyVerifyAdaptStartRows;
+  copy_run_accepted_ = 0;
+  ResetCopyTrace();
+  copy_trace_open_ = true;
+  copy_trace_emitted_ = false;
+  copy_trace_stepped_ = false;
+}
 
 void Session::ResetDraftPolicy() {
   if (continuation_hooks_)
@@ -527,6 +664,8 @@ void Session::ResetDraftPolicy() {
   // A fully reused prompt can start decoding without SyncImpl. It still
   // starts a new request: do not inherit a copy cursor or widen its first step.
   lookup_.BeginRequest();
+  // A new request starts its adaptive copy width, run and trace over at 8.
+  BeginCopyRequest();
 }
 
 std::uint32_t Session::Position() const noexcept {
@@ -550,6 +689,8 @@ void Session::ResetImpl(bool reuse_mtp) {
   lookup_.Clear();
   hidden_base_ = 0;
   draft_length_.Reset();
+  // Flush any pending trace and restart the per-request copy policy at 8.
+  BeginCopyRequest();
   model_->executor_->MtpRewind(*session_, 0);
   if (continuation_hooks_)
     continuation_hooks_->AfterReset();
@@ -1153,6 +1294,9 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
     return false;
   }
   lookup_.BeginRequest();
+  // A new prompt is a new request: restart the adaptive copy width, run and
+  // trace (flushing a previous request's pending trace line).
+  BeginCopyRequest();
   if (!valid_)
     Reset();
   // Recurrent state cannot be rewound, so any divergence restarts the
@@ -1196,6 +1340,8 @@ bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
     AssignError(error_msg, "session context is full");
     return false;
   }
+  if (copy_trace_)
+    copy_trace_stepped_ = true;
   valid_ = false;
   const bool ok = Feed(std::span<const std::int32_t>(&token, 1), error_msg);
   valid_ = ok;
@@ -1223,6 +1369,10 @@ struct Session::PendingDecode {
   std::uint32_t lookup{0};
   /// Committed index the copied tokens were taken from.
   std::size_t lookup_start{0};
+  /// Whether this copy round continues the last accepted copy (a run).
+  bool lookup_continues{false};
+  /// Batched (deferred-head) round: the adaptive width keeps today's cap.
+  bool deferred{false};
   /// Identical copy budget in isolated and batched execution; zero on the
   /// request's first speculative step.
   std::size_t lookup_cap{0};
@@ -1256,8 +1406,14 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
     return false;
   }
   std::size_t room = cap - pending.chain.size();
-  if (!lookup_.Continues(match.start)) {
+  // SUPERROC_FN_COPY_VERIFY_ADAPT limits only a continuing match's room
+  // (room = min(room, width - 1)); a fresh match keeps today's short copy.
+  const bool continues = lookup_.Continues(match.start);
+  pending.lookup_continues = continues;
+  if (!continues) {
     room = std::min(room, PromptLookup::kFreshCopyTokens);
+  } else if (copy_verify_adapt_ && !pending.deferred) {
+    room = std::min(room, static_cast<std::size_t>(copy_verify_rows_ - 1));
   }
   const std::size_t available =
       std::min(room, lookup_.IndexedTokens() - match.start);
@@ -1305,6 +1461,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     return false;
   }
   *result = {};
+  pending->deferred = defer_head;
   const auto is_stop = [&](std::int32_t token) {
     return stop_at_eos && model_->IsStopToken(token);
   };
@@ -1411,6 +1568,9 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // ForwardBatch caps a speculative chain at kVecBatch rows, so a batched
   // cohort keeps today's width even when SUPERROC_FN_COPY_VERIFY_ROWS widens
   // max_speculative; only DecodeStep (defer_head false) uses the switch.
+  // SUPERROC_FN_COPY_VERIFY_ADAPT narrows only a continuing copy's room in
+  // AppendLookup (room = min(room, width - 1)), so the prepared budget is
+  // today's full copy cap; fresh copies and neural widths are unchanged.
   pending->lookup_cap =
       lookup_.Step(base)
           ? (defer_head ? std::min<std::size_t>(cap, rocm::kVecBatch) : cap)
@@ -1659,11 +1819,55 @@ bool Session::FinishDecode(const DecodeRequest& request,
   // rejected copy says nothing about the MTP head, so it is not a failure.
   const std::uint32_t mtp_drafts = k - 1 - pending.lookup;
   const std::uint32_t mtp_accepted = std::min(keep - 1, mtp_drafts);
+  const std::uint32_t copied_accepted = keep - 1 - mtp_accepted;
   stats_.lookup += pending.lookup;
-  stats_.lookup_accepted += keep - 1 - mtp_accepted;
+  stats_.lookup_accepted += copied_accepted;
   if (pending.lookup != 0) {
-    lookup_.Observe(pending.lookup_start, pending.lookup,
-                    keep - 1 - mtp_accepted);
+    lookup_.Observe(pending.lookup_start, pending.lookup, copied_accepted);
+    // SUPERROC_FN_COPY_VERIFY_ADAPT: the copied proposals occupy
+    // the chain tail [k - lookup, k). A run starts at a fresh (non-continuing)
+    // match and accumulates its accepted copy tokens. The width has only two
+    // states per request, NARROW (kCopyVerifyAdaptStartRows, today's path) and
+    // WIDE (the switch's N). A round whose every proposed copy token was
+    // accepted goes WIDE once the run has accepted at least
+    // kCopyVerifyAdaptWideRun tokens (this round included). A round that ends
+    // the run on a rejected copy token stays WIDE only if the run already
+    // reached that many (a long run ended at a natural edit point) and goes
+    // back to NARROW otherwise. Copies left unverified by an MTP failure
+    // before the copy region say nothing about the copy width.
+    const std::uint32_t width_used = CurrentCopyWidth();
+    const std::uint32_t copy_begin =
+        static_cast<std::uint32_t>(chain.size()) - pending.lookup;
+    const bool rejected_copy = keep < chain.size() && keep >= copy_begin;
+    if (copy_verify_adapt_) {
+      if (!pending.lookup_continues) {
+        copy_run_accepted_ = 0;
+      }
+      copy_run_accepted_ += copied_accepted;
+      if (copied_accepted == pending.lookup &&
+          copy_run_accepted_ >= kCopyVerifyAdaptWideRun) {
+        if (copy_verify_rows_ != copy_verify_max_) {
+          ++copy_trace_switch_up_;
+        }
+        copy_verify_rows_ = copy_verify_max_;
+      } else if (rejected_copy &&
+                 copy_run_accepted_ < kCopyVerifyAdaptWideRun) {
+        if (copy_verify_rows_ != kCopyVerifyAdaptStartRows) {
+          ++copy_trace_switch_down_;
+        }
+        copy_verify_rows_ = kCopyVerifyAdaptStartRows;
+      }
+    }
+    if (copy_trace_) {
+      ++copy_trace_rounds_;
+      copy_trace_proposed_ += pending.lookup;
+      copy_trace_accepted_ += copied_accepted;
+      if (!pending.lookup_continues) {
+        ++copy_trace_runs_;
+      }
+      RecordCopyWidth(width_used);
+      copy_trace_stepped_ = true;
+    }
   }
   const bool mtp_all = mtp_accepted == mtp_drafts;
   const std::uint32_t observed = mtp_all ? keep - 1 : mtp_accepted;
@@ -1703,6 +1907,8 @@ bool Session::DecodeStep(std::size_t max_tokens,
                 "session needs a successful Sync after a failed operation");
     return false;
   }
+  if (copy_trace_)
+    copy_trace_stepped_ = true;
   valid_ = false;
   const DecodeRequest request{this, max_tokens, &sampler, result, stop_at_eos};
   PendingDecode pending;
@@ -1712,6 +1918,11 @@ bool Session::DecodeStep(std::size_t max_tokens,
   }
   if (pending.chain.empty()) {
     valid_ = true;
+    // A stop sampled at the anchor (or an exhausted row cap) ends the
+    // request here; report its copy trace.
+    if (copy_trace_ && (result->stop || result->tokens.size() >= max_tokens)) {
+      EmitCopyTrace(/*force=*/true);
+    }
     return true;
   }
   if (pending.lookup != 0)
@@ -1728,6 +1939,12 @@ bool Session::DecodeStep(std::size_t max_tokens,
   }
   const bool ok = FinishDecode(request, pending, error_msg);
   valid_ = ok;
+  // The request ends on a stop or once this step fills the remaining budget;
+  // emit its one SUPERROC_FN_COPY_TRACE line then.
+  if (ok && copy_trace_ &&
+      (result->stop || result->tokens.size() >= max_tokens)) {
+    EmitCopyTrace(/*force=*/true);
+  }
   return ok;
 }
 

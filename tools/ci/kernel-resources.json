@@ -458,6 +458,51 @@
    "max_scratch": 52,
    "comment": "qwen-ROC decode draft-verify GEMV, batch 2..8; superroc_fp4_gemv_q8.hip"
   },
+  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi2EEEviPKhmPKaPKfPfiii": {
+   "max_scratch": 12
+  },
+  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi3EEEviPKhmPKaPKfPfiii": {
+   "max_scratch": 12
+  },
+  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi4EEEviPKhmPKaPKfPfiii": {
+   "max_scratch": 12
+  },
+  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi5EEEviPKhmPKaPKfPfiii": {
+   "max_scratch": 32
+  },
+  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi6EEEviPKhmPKaPKfPfiii": {
+   "max_scratch": 12
+  },
+  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi7EEEviPKhmPKaPKfPfiii": {
+   "max_scratch": 16
+  },
+  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi8EEEviPKhmPKaPKfPfiii": {
+   "max_scratch": 12
+  },
+  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi1EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 12
+  },
+  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi2EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 12
+  },
+  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi3EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 12
+  },
+  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi4EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 12
+  },
+  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi5EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 32
+  },
+  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi6EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 12
+  },
+  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi7EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 16
+  },
+  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi8EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 12
+  },
   "_ZN15superroc_fp4_ks36superroc_fp4_k_moe_gate_up_situ_waveEiPKhmPKiPKaPKfPfffiiiiiPi": {
    "max_scratch": 12,
    "comment": "Inkling MoE gate/up SituWave, default rows-per-wave; superroc_fp4_gemv_q8.hip; vgpr 86, spill 0 (private arrays kept in scratch, not a spill)"
@@ -484,14 +529,6 @@
   },
   "_ZN8superroc3hip18Q8KBlockGEMVKernelILj4EEEvPKvNS_4core8GgmlTypeEPKfPfmm": {
    "max_scratch": 8
-  },
-  "_ZN8superroc3hip19WmmaCausalAttentionILj32ELj16ELb0ELj32ELj2ELj128ELb1ELj4ELb0EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbb": {
-   "max_scratch": 60,
-   "comment": "qwen WMMA causal attention, windowed: kQueryRows 32 x kKeys 16, 32 Q heads / 2 KV heads, head_dim 128, 4 WMMA heads; reached by Flint's windowed layers; src/models/qwen/hip/kernels/attention_wmma.hip; vgpr 256, spill 14"
-  },
-  "_ZN8superroc3hip19WmmaCausalAttentionILj32ELj16ELb0ELj32ELj4ELj128ELb1ELj4ELb0EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbb": {
-   "max_scratch": 60,
-   "comment": "qwen WMMA causal attention, windowed: kQueryRows 32 x kKeys 16, 32 Q heads / 4 KV heads, head_dim 128, 4 WMMA heads; reached by Flint's windowed layers; src/models/qwen/hip/kernels/attention_wmma.hip; vgpr 256, spill 14"
   },
   "_ZN8superroc3hip21EmbeddingLookupKernelEPKvNS_4core8GgmlTypeEjPfm": {
    "max_scratch": 32,
@@ -914,10 +951,6 @@
    "max_scratch": 20,
    "comment": "ROC MoE expert grouping oracle (SUPERROC_FP4_MOE_GROUP_SERIAL=1); superroc_fp4_moe_group.hip; ROCm 7.2.4 measures 20 B (was 16)"
   },
-  "k_moe_group_parallel": {
-   "max_scratch": 20,
-   "comment": "Ling MoE expert grouping per prefill chunk; ling3_moe_group.hip; ROCm 7.2.4 measures 20 B (was 16)"
-  },
   "k_moe_group_serial": {
    "max_scratch": 20,
    "comment": "Ling MoE expert grouping oracle; ling3_moe_group.hip; ROCm 7.2.4 measures 20 B (was 16)"
@@ -986,6 +1019,14 @@
    "max_scratch": 8,
    "comment": "Inkling depth-mix decode kernels (SUPERROC_INK_DECODE_KFAST and the rows path); 8 B"
   },
+  "_ZN8superroc3hip12_GLOBAL__N_127InkDepthMixRmsKernelTRowsBCILj5EEEvNS0_16Inkling2MixArgs8EPKfPfS5_jfPaS6_S7_S6_S7_S6_": {
+   "max_scratch": 8,
+   "comment": "Inkling depth-mix rows kernels with their arguments by value (SUPERROC_INK_ROWS2 bit 4); 8 B"
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_130InkDepthMixCopiesKernelTRowsBCILj5EEEvNS0_16Inkling2MixArgs8EPKfPfjjf": {
+   "max_scratch": 8,
+   "comment": "Inkling depth-mix rows kernels with their arguments by value (SUPERROC_INK_ROWS2 bit 4); 8 B"
+  },
   "_ZN8superroc3hip12_GLOBAL__N_125InkDepthMixRmsKernelTRowsILj5EEEvPKNS0_15Inkling2MixArgsEPKfPfS7_jfPaS8_S9_S8_S9_S8_": {
    "max_scratch": 8,
    "comment": "Inkling depth-mix decode kernels (SUPERROC_INK_DECODE_KFAST and the rows path); 8 B"
@@ -994,20 +1035,12 @@
    "max_scratch": 8,
    "comment": "Inkling depth-mix decode kernels (SUPERROC_INK_DECODE_KFAST and the rows path); 8 B"
   },
-  "_ZN8superroc3hip7kernels35dflash_selector_partial_topk_kernelILj32EEEvPKfPfPjjjjjjS5_S5_": {
-   "max_scratch": 272,
-   "comment": "DFlash selector, top-k 32, with the optional per-row max / sum-exp outputs of the top-1 probability gate (SUPERROC_DFLASH_P_MIN; null when unset)"
-  },
   "_ZN8superroc3hip7kernels37dflash_selector_finalize_batch_kernelILj32EEEvPKfPKjS4_PK12hip_bfloat16S9_PjPfS4_SA_SB_NS1_13SelectorBatchEjjjS4_S4_": {
    "max_scratch": 656,
    "comment": "DFlash selector, top-k 32, with the optional per-row max / sum-exp outputs of the top-1 probability gate (SUPERROC_DFLASH_P_MIN; null when unset)"
   },
   "_ZN8superroc6models12_GLOBAL__N_119SamplePartialKernelEPKfiPfPjj": {
    "max_scratch": 528,
-   "comment": "Inkling DSpark sampled drafting (SUPERROC_INK_DSPARK_SAMPLED), dspark_gpu.hip"
-  },
-  "_ZN8superroc6models12_GLOBAL__N_120SampleFinalizeKernelEPKfPKjjPfPjffjS7_S7_S6_": {
-   "max_scratch": 784,
    "comment": "Inkling DSpark sampled drafting (SUPERROC_INK_DSPARK_SAMPLED), dspark_gpu.hip"
   },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
@@ -1095,6 +1128,90 @@
   },
   "_ZN8superroc6models5raon13gpu12_GLOBAL__N_113hc_pre_kernelEPKfS5_S5_S5_S5_iiiffPfS6_S6_S6_": {
    "max_scratch": 3088
+  },
+  "_ZN8superroc6models12_GLOBAL__N_120SampleFinalizeKernelEPKfPKjjPfPjffjS7_S7_S6_S5_": {
+   "max_scratch": 784,
+   "comment": "Inkling DSpark sampled drafting (SUPERROC_INK_DSPARK_SAMPLED), dspark_gpu.hip"
+  },
+  "_ZN8superroc3hip7kernels35dflash_selector_partial_topk_kernelILj32EEEvPKfPfPjjjjjjS5_S5_PKi": {
+   "max_scratch": 272,
+   "comment": "DFlash selector, top-k 32, with the optional per-row max / sum-exp outputs of the top-1 probability gate (SUPERROC_DFLASH_P_MIN; null when unset)"
+  },
+  "_ZN8superroc3hip22QwenVerifyWmmaPartialsILj24ELj4EEEvPKfPK6__halfS6_PfS7_jjjjbPKaS6_S9_S6_": {
+   "max_scratch": 140,
+   "comment": "qwen WMMA draft-verify partials (SUPERROC_ATTN_VW=1 only); attention_wmma.hip; vgpr 256, spill 34"
+  },
+  "_ZN8superroc3hip22QwenVerifyWmmaPartialsILj16ELj2EEEvPKfPK6__halfS6_PfS7_jjjjbPKaS6_S9_S6_": {
+   "max_scratch": 140,
+   "comment": "qwen WMMA draft-verify partials (SUPERROC_ATTN_VW=1 only); attention_wmma.hip; vgpr 256, spill 34"
+  },
+  "_ZN8superroc3hip22QwenVerifyWmmaPartialsILj16ELj4EEEvPKfPK6__halfS6_PfS7_jjjjbPKaS6_S9_S6_": {
+   "max_scratch": 140,
+   "comment": "qwen WMMA draft-verify partials (SUPERROC_ATTN_VW=1 only); attention_wmma.hip; vgpr 256, spill 34"
+  },
+  "_ZN8superroc3hip22QwenVerifyWmmaPartialsILj32ELj2EEEvPKfPK6__halfS6_PfS7_jjjjbPKaS6_S9_S6_": {
+   "max_scratch": 140,
+   "comment": "qwen WMMA draft-verify partials (SUPERROC_ATTN_VW=1 only); attention_wmma.hip; vgpr 256, spill 34"
+  },
+  "_ZN8superroc3hip19WmmaCausalAttentionILj64ELj16ELb0ELj24ELj4ELj256ELb0ELj1ELb1EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_": {
+   "max_scratch": 128,
+   "comment": "qwen WMMA folded-GQA decode (SUPERROC_ATTN_FOLDED=1 only); attention_wmma.hip; vgpr 256, spill 31"
+  },
+  "_ZN8superroc3hip19WmmaCausalAttentionILj64ELj16ELb0ELj16ELj2ELj256ELb0ELj1ELb1EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_": {
+   "max_scratch": 128,
+   "comment": "qwen WMMA folded-GQA decode (SUPERROC_ATTN_FOLDED=1 only); attention_wmma.hip; vgpr 256, spill 31"
+  },
+  "_ZN8superroc3hip19WmmaCausalAttentionILj64ELj16ELb0ELj16ELj4ELj256ELb0ELj1ELb1EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_": {
+   "max_scratch": 128,
+   "comment": "qwen WMMA folded-GQA decode (SUPERROC_ATTN_FOLDED=1 only); attention_wmma.hip; vgpr 256, spill 31"
+  },
+  "_ZN8superroc3hip19WmmaCausalAttentionILj32ELj16ELb0ELj32ELj2ELj128ELb1ELj4ELb0EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_": {
+   "max_scratch": 60,
+   "comment": "qwen WMMA causal attention, windowed: kQueryRows 32 x kKeys 16, 32 Q heads / 2 KV heads, head_dim 128, 4 WMMA heads; reached by Flint's windowed layers; src/models/qwen/hip/kernels/attention_wmma.hip; vgpr 256, spill 14"
+  },
+  "_ZN8superroc3hip19WmmaCausalAttentionILj32ELj16ELb0ELj32ELj4ELj128ELb1ELj4ELb0EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_": {
+   "max_scratch": 60,
+   "comment": "qwen WMMA causal attention, windowed: kQueryRows 32 x kKeys 16, 32 Q heads / 4 KV heads, head_dim 128, 4 WMMA heads; reached by Flint's windowed layers; src/models/qwen/hip/kernels/attention_wmma.hip; vgpr 256, spill 14"
+  },
+  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi1EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 12,
+   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
+  },
+  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi2EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 12,
+   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
+  },
+  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi3EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 12,
+   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
+  },
+  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi4EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 12,
+   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
+  },
+  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi5EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 32,
+   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
+  },
+  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi6EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 20,
+   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 192, spill 2"
+  },
+  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi7EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 16,
+   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
+  },
+  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi8EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 12,
+   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
+  },
+  "_Z20k_moe_group_parallelILb0EEvPKiPKfS1_iiiiiiiPiPfS4_S4_S4_S4_S4_S4_S4_S4_S4_": {
+   "max_scratch": 20,
+   "comment": "Ling MoE expert grouping per prefill chunk; ling3_moe_group.hip; ROCm 7.2.4 measures 20 B (was 16)"
+  },
+  "_Z20k_moe_group_parallelILb1EEvPKiPKfS1_iiiiiiiPiPfS4_S4_S4_S4_S4_S4_S4_S4_S4_": {
+   "max_scratch": 20,
+   "comment": "Ling MoE expert grouping per prefill chunk; ling3_moe_group.hip; ROCm 7.2.4 measures 20 B (was 16)"
   }
  }
 }

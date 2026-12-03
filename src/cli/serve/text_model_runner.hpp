@@ -141,6 +141,12 @@ struct TextExecutionPlan {
 
 struct TextRunnerCapabilities {
   bool incremental_prefill{false};
+  /// The runner's prefill numerics depend on chunk boundaries (e.g. a vendor
+  /// BLAS whose reduction order is batch-shape-dependent), so a prompt's
+  /// chunk schedule must be a function of its own prompt and position only:
+  /// the scheduler never subdivides its steps for other sessions or active
+  /// decoders. Default false: every other family keeps bounded prefill.
+  bool deterministic_prefill_cuts{false};
   bool snapshot{false};
   bool fork{false};
   bool final_token_advance_required{true};

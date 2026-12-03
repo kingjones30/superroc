@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 
 #include "src/models/qwen/hip/detail/kv_f16_store.hpp"  // QKS
+#include "src/models/qwen/hip/detail/kv_q8_store.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <vector>
 #include <cstdlib>
 #include <cstdio>
+#include <stdexcept>
 
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
@@ -67,6 +69,36 @@ __device__ __forceinline__ float4 LoadHalf4(const __half* source) {
   const float2 lower = __half22float2(pairs[0]);
   const float2 upper = __half22float2(pairs[1]);
   return make_float4(lower.x, lower.y, upper.x, upper.y);
+}
+
+// Dequantize 4 consecutive Q8_0 elements starting at plane element offset
+// `base` (the int8 plane reuses the f16 plane's element offsets one byte per
+// element; the scale index is the element offset / 32).
+__device__ __forceinline__ float4
+LoadQ8Dequant4(const std::int8_t* __restrict__ q,
+               const __half* __restrict__ scales, std::size_t base) {
+  float out[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const std::size_t elem = base + static_cast<std::size_t>(i);
+    const __half d = scales[elem / kQwenQ8BlockSize];
+    out[i] = static_cast<float>(q[elem]) * __half2float(d);
+  }
+  return make_float4(out[0], out[1], out[2], out[3]);
+}
+
+// Dequantize 8 consecutive Q8_0 elements at plane element offset `off` into 8
+// f16 staging slots (used to fill the shared-KV LDS tiles from int8 planes).
+__device__ __forceinline__ void StageQ8Tile8(const std::int8_t* __restrict__ q,
+                                             const __half* __restrict__ scales,
+                                             std::size_t off,
+                                             __half* __restrict__ dst) {
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const std::size_t elem = off + static_cast<std::size_t>(i);
+    const __half d = scales[elem / kQwenQ8BlockSize];
+    dst[i] = __float2half(static_cast<float>(q[elem]) * __half2float(d));
+  }
 }
 
 __global__ void AttentionKernel(
@@ -525,6 +557,149 @@ __launch_bounds__(32) __global__ void QwenDecodeOnlineAttentionHalfKernel(
     output[lane + (vector * 32)] = result;
   }
 }
+// Int8-plane twin of QwenDecodeOnlineAttentionHalfKernel: identical online
+// softmax accumulation, with K/V dequantized from Q8_0 on load.
+__launch_bounds__(32) __global__ void QwenDecodeOnlineAttentionQ8Kernel(
+    const float* __restrict__ q, const float* __restrict__ gate,
+    const std::int8_t* __restrict__ k_cache,
+    const std::int8_t* __restrict__ v_cache,
+    const __half* __restrict__ k_scales, const __half* __restrict__ v_scales,
+    float* __restrict__ out_context, std::uint32_t layer_idx, std::uint32_t pos,
+    std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads) {
+  constexpr std::uint32_t head_dim = 256;
+  constexpr std::uint32_t vector_width = head_dim / 4;
+  constexpr std::uint32_t vectors_per_lane = vector_width / 32;
+
+  const std::size_t row_offset =
+      static_cast<std::size_t>(blockIdx.y) * num_heads * head_dim;
+  q += row_offset;
+  if (gate != nullptr) {
+    gate += row_offset;
+  }
+  out_context += row_offset;
+  pos += blockIdx.y;
+
+  const std::uint32_t head = blockIdx.x;
+  const std::uint32_t lane = threadIdx.x;
+  if (head >= num_heads || lane >= 32) {
+    return;
+  }
+
+  const std::uint32_t group_size = num_heads / num_kv_heads;
+  const std::uint32_t kv_head = head / group_size;
+  const auto* query = reinterpret_cast<const float4*>(
+      q + (static_cast<std::size_t>(head) * head_dim));
+  const std::size_t kv_width =
+      static_cast<std::size_t>(num_kv_heads) * head_dim;
+  const std::size_t cache_head_offset =
+      (static_cast<std::size_t>(layer_idx) * max_context * kv_width) +
+      (static_cast<std::size_t>(kv_head) * head_dim);
+  const float scale = rsqrtf(static_cast<float>(head_dim));
+
+  float4 query_values[vectors_per_lane];
+  float4 output_values[vectors_per_lane] = {};
+#pragma unroll
+  for (std::uint32_t vector = 0; vector < vectors_per_lane; ++vector) {
+    query_values[vector] = query[lane + (vector * 32)];
+  }
+
+  float running_max = -INFINITY;
+  float running_sum = 0.0F;
+  const std::size_t sequence_length = static_cast<std::size_t>(pos) + 1;
+  // Load neighboring keys and values together, then retain the scalar
+  // position order for every softmax and output update.
+  constexpr std::size_t positions_per_load = 2;
+  for (std::size_t position = 0; position < sequence_length;
+       position += positions_per_load) {
+    float scores[positions_per_load]{};
+    float4 values[positions_per_load][vectors_per_lane];
+#pragma unroll
+    for (std::size_t step = 0; step < positions_per_load; ++step) {
+      if (position + step >= sequence_length)
+        break;
+      const auto offset = cache_head_offset + ((position + step) * kv_width);
+      float score = 0.0F;
+#pragma unroll
+      for (std::uint32_t vector = 0; vector < vectors_per_lane; ++vector) {
+        const float4 query_value = query_values[vector];
+        const auto element = (lane + (vector * 32)) * 4;
+        const float4 key_value =
+            LoadQ8Dequant4(k_cache, k_scales, offset + element);
+        values[step][vector] =
+            LoadQ8Dequant4(v_cache, v_scales, offset + element);
+        score += (query_value.x * key_value.x) + (query_value.y * key_value.y) +
+                 (query_value.z * key_value.z) + (query_value.w * key_value.w);
+      }
+      // Lane zero keeps the descending reduction tree. Inside each
+      // 16-lane row, DPP avoids the LDS path used by shuffle instructions.
+      score += __shfl_down(score, 16);
+      score += __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, score),
+                                             0x168, 0xF, 0xF, false));
+      score += __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, score),
+                                             0x164, 0xF, 0xF, false));
+      score += __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, score),
+                                             0x162, 0xF, 0xF, false));
+      score += __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, score),
+                                             0x161, 0xF, 0xF, false));
+      scores[step] = __shfl(score, 0) * scale;
+    }
+
+#pragma unroll
+    for (std::size_t step = 0; step < positions_per_load; ++step) {
+      if (position + step >= sequence_length)
+        break;
+      const float new_max = fmaxf(running_max, scores[step]);
+      const float previous_scale = expf(running_max - new_max);
+      const float value_scale = expf(scores[step] - new_max);
+      running_sum = (running_sum * previous_scale) + value_scale;
+      running_max = new_max;
+
+#pragma unroll
+      for (std::uint32_t vector = 0; vector < vectors_per_lane; ++vector) {
+        const float4 value_data = values[step][vector];
+        float4& output = output_values[vector];
+        // Retain the original half-pair kernel's rounded product and FMA.
+        output.x = __fmaf_rn(output.x, previous_scale,
+                             __fmul_rn(value_data.x, value_scale));
+        output.y = __fmaf_rn(output.y, previous_scale,
+                             __fmul_rn(value_data.y, value_scale));
+        output.z = __fmaf_rn(value_data.z, value_scale,
+                             __fmul_rn(output.z, previous_scale));
+        output.w = __fmaf_rn(value_data.w, value_scale,
+                             __fmul_rn(output.w, previous_scale));
+      }
+    }
+  }
+
+  auto* output = reinterpret_cast<float4*>(
+      out_context + (static_cast<std::size_t>(head) * head_dim));
+  const auto* gate_values =
+      gate == nullptr ? nullptr
+                      : reinterpret_cast<const float4*>(
+                            gate + (static_cast<std::size_t>(head) * head_dim));
+  const float inverse_sum = 1.0F / running_sum;
+#pragma unroll
+  for (std::uint32_t vector = 0; vector < vectors_per_lane; ++vector) {
+    float4 result = output_values[vector];
+    result.x *= inverse_sum;
+    result.y *= inverse_sum;
+    result.z *= inverse_sum;
+    result.w *= inverse_sum;
+    if (gate_values != nullptr) {
+      const float4 gate_value = gate_values[lane + (vector * 32)];
+      result.x *= 1.0F / (1.0F + expf(-gate_value.x));
+      result.y *= 1.0F / (1.0F + expf(-gate_value.y));
+      result.z *= 1.0F / (1.0F + expf(-gate_value.z));
+      result.w *= 1.0F / (1.0F + expf(-gate_value.w));
+    }
+    output[lane + (vector * 32)] = result;
+  }
+}
 
 __launch_bounds__(32) __global__ void QwenDecodeSplitKAttentionPartialsKernel(
     const float* __restrict__ q, const float* __restrict__ k_cache,
@@ -629,14 +804,17 @@ __launch_bounds__(32) __global__ void QwenDecodeSplitKAttentionPartialsKernel(
 }
 
 template<bool ShareKv = false, unsigned Lanes = 32, unsigned kGroup = 6,
-         unsigned kMaxSplits = 32>
+         unsigned kMaxSplits = 32, bool Q8 = false>
 __launch_bounds__(ShareKv ? kGroup * Lanes : 32) __global__
     void QwenDecodeSplitKAttentionHalfPartialsKernel(
         const float* __restrict__ q, const __half* __restrict__ k_cache,
         const __half* __restrict__ v_cache, float* __restrict__ scratch,
         std::uint32_t layer_idx, std::uint32_t pos, std::uint32_t max_context,
         std::uint32_t num_heads, std::uint32_t num_kv_heads,
-        std::uint32_t split_count) {
+        std::uint32_t split_count, const std::int8_t* __restrict__ k_q8,
+        const std::int8_t* __restrict__ v_q8,
+        const __half* __restrict__ k_scales,
+        const __half* __restrict__ v_scales) {
   static_assert(Lanes == 32 || (ShareKv && Lanes == 16));
   static_assert(!ShareKv || kGroup == 6 || kGroup == 8);
   static_assert(kMaxSplits == 32 || kMaxSplits == detail::kKatGqa8MaxSplits);
@@ -741,6 +919,66 @@ __launch_bounds__(ShareKv ? kGroup * Lanes : 32) __global__
           fmaf(value_data.w, value_scale, __fmul_rn(output.w, previous_scale));
     }
   };
+  // Q8_0 twin of `accumulate` for the non-shared path: the caller passes the
+  // K/V plane element offsets of the row start and each 4-wide load
+  // dequantizes from the int8 plane on the fly.
+  const auto accumulate_q8 = [&](std::size_t key_base, std::size_t val_base) {
+    float score = 0.0F;
+    if constexpr (Lanes == 32) {
+#pragma unroll
+      for (std::uint32_t vector = 0; vector < vectors_per_lane; ++vector) {
+        const float4 query_value = query_values[vector];
+        const float4 key_value = LoadQ8Dequant4(
+            k_q8, k_scales, key_base + ((lane + (vector * 32)) * 4));
+        score += (query_value.x * key_value.x) + (query_value.y * key_value.y) +
+                 (query_value.z * key_value.z) + (query_value.w * key_value.w);
+      }
+    } else {
+      float partial[2] = {};
+#pragma unroll
+      for (unsigned half = 0; half < 2; ++half) {
+#pragma unroll
+        for (unsigned vector = 0; vector < 2; ++vector) {
+          const float4 query_value = query_values[half * 2 + vector];
+          const float4 key_value =
+              LoadQ8Dequant4(k_q8, k_scales,
+                             key_base + ((lane + half * 16 + vector * 32) * 4));
+          partial[half] +=
+              (query_value.x * key_value.x) + (query_value.y * key_value.y) +
+              (query_value.z * key_value.z) + (query_value.w * key_value.w);
+        }
+      }
+      score = partial[0] + partial[1];
+    }
+#pragma unroll
+    for (int offset = Lanes / 2; offset > 0; offset /= 2) {
+      score += __shfl_down(score, offset, Lanes);
+    }
+    score = __shfl(score, 0, Lanes) * scale;
+
+    const float new_max = fmaxf(running_max, score);
+    const float previous_scale = expf(running_max - new_max);
+    const float value_scale = expf(score - new_max);
+    running_sum = (running_sum * previous_scale) + value_scale;
+    running_max = new_max;
+
+#pragma unroll
+    for (std::uint32_t vector = 0; vector < vectors_per_lane; ++vector) {
+      const float4 value_data = LoadQ8Dequant4(
+          v_q8, v_scales,
+          val_base + ((lane + (vector / 2) * Lanes + (vector % 2) * 32) * 4));
+      float4& output = output_values[vector];
+      // Preserve the scalar kernel's rounded product and FMA operands.
+      output.x =
+          fmaf(output.x, previous_scale, __fmul_rn(value_data.x, value_scale));
+      output.y =
+          fmaf(output.y, previous_scale, __fmul_rn(value_data.y, value_scale));
+      output.z =
+          fmaf(value_data.z, value_scale, __fmul_rn(output.z, previous_scale));
+      output.w =
+          fmaf(value_data.w, value_scale, __fmul_rn(output.w, previous_scale));
+    }
+  };
   if constexpr (ShareKv) {
     // Query heads of one KV head share the tile (kGroup 6 is 27B 24/4,
     // kGroup 8 is KAT 16/2). Stage the encoded KV once without changing
@@ -761,10 +999,15 @@ __launch_bounds__(ShareKv ? kGroup * Lanes : 32) __global__
         const unsigned dim = (vector % 32) * 8;
         const std::size_t offset =
             cache_head_offset + (begin + token) * kv_width + dim;
-        *reinterpret_cast<uint4*>(keys[token] + dim) =
-            *reinterpret_cast<const uint4*>(k_cache + offset);
-        *reinterpret_cast<uint4*>(values[token] + dim) =
-            *reinterpret_cast<const uint4*>(v_cache + offset);
+        if constexpr (Q8) {
+          StageQ8Tile8(k_q8, k_scales, offset, keys[token] + dim);
+          StageQ8Tile8(v_q8, v_scales, offset, values[token] + dim);
+        } else {
+          *reinterpret_cast<uint4*>(keys[token] + dim) =
+              *reinterpret_cast<const uint4*>(k_cache + offset);
+          *reinterpret_cast<uint4*>(values[token] + dim) =
+              *reinterpret_cast<const uint4*>(v_cache + offset);
+        }
       }
       __syncthreads();
 #pragma unroll 1
@@ -777,7 +1020,11 @@ __launch_bounds__(ShareKv ? kGroup * Lanes : 32) __global__
     for (std::size_t position = partition_begin; position < partition_end;
          ++position) {
       const std::size_t offset = cache_head_offset + position * kv_width;
-      accumulate(k_cache + offset, v_cache + offset);
+      if constexpr (Q8) {
+        accumulate_q8(offset, offset);
+      } else {
+        accumulate(k_cache + offset, v_cache + offset);
+      }
     }
   }
 
@@ -945,14 +1192,18 @@ __device__ __forceinline__ float SharedKvScoresBatched(float (&w)[8], unsigned l
   return s + SharedKvXor<1>(s);
 }
 
-template<unsigned kRows, unsigned kGroup, unsigned kMaxSplits>
+template<unsigned kRows, unsigned kGroup, unsigned kMaxSplits, bool Q8 = false>
 __launch_bounds__(kGroup * 32) __global__
     void QwenVerifySharedKvPartialsKernel(
         const float* __restrict__ q, const __half* __restrict__ k_cache,
         const __half* __restrict__ v_cache, float* __restrict__ scratch,
         std::uint32_t layer_idx, std::uint32_t start_pos,
         std::uint32_t max_context, std::uint32_t num_heads,
-        std::uint32_t num_kv_heads, std::uint32_t split_count) {
+        std::uint32_t num_kv_heads, std::uint32_t split_count,
+        const std::int8_t* __restrict__ k_q8,
+        const std::int8_t* __restrict__ v_q8,
+        const __half* __restrict__ k_scales,
+        const __half* __restrict__ v_scales) {
 #pragma clang fp contract(off)
   constexpr std::uint32_t head_dim = 256;
   constexpr std::uint32_t tile = kGroup;  // one load per thread for a full tile
@@ -1059,10 +1310,15 @@ __launch_bounds__(kGroup * 32) __global__
         const unsigned dim = (vector % 32) * 8;
         const std::size_t offset = cache_head_offset +
                                    (static_cast<std::size_t>(walk) + token) * kv_width + dim;
-        *reinterpret_cast<uint4*>(keys[token] + dim) =
-            *reinterpret_cast<const uint4*>(k_cache + offset);
-        *reinterpret_cast<uint4*>(values[token] + dim) =
-            *reinterpret_cast<const uint4*>(v_cache + offset);
+        if constexpr (Q8) {
+          StageQ8Tile8(k_q8, k_scales, offset, keys[token] + dim);
+          StageQ8Tile8(v_q8, v_scales, offset, values[token] + dim);
+        } else {
+          *reinterpret_cast<uint4*>(keys[token] + dim) =
+              *reinterpret_cast<const uint4*>(k_cache + offset);
+          *reinterpret_cast<uint4*>(values[token] + dim) =
+              *reinterpret_cast<const uint4*>(v_cache + offset);
+        }
       }
       SharedKvSync();
 #pragma unroll 1
@@ -1135,19 +1391,21 @@ __launch_bounds__(kGroup * 32) __global__
   }
 }
 
-template<unsigned kGroup, unsigned kMaxSplits>
-static void LaunchSharedKvPartials(const float* q, const __half* k_cache,
-                                   const __half* v_cache, float* scratch,
-                                   std::uint32_t layer_idx, std::uint32_t start_pos,
-                                   unsigned rows, std::uint32_t max_context,
-                                   std::uint32_t num_heads, std::uint32_t num_kv_heads,
-                                   std::uint32_t splits, hipStream_t stream) {
+template<unsigned kGroup, unsigned kMaxSplits, bool Q8 = false>
+static void LaunchSharedKvPartials(
+    const float* q, const __half* k_cache, const __half* v_cache,
+    float* scratch, std::uint32_t layer_idx, std::uint32_t start_pos,
+    unsigned rows, std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t splits, hipStream_t stream,
+    const std::int8_t* k_q8 = nullptr, const std::int8_t* v_q8 = nullptr,
+    const __half* k_scales = nullptr, const __half* v_scales = nullptr) {
   const dim3 grid(num_kv_heads, splits);
 #define SUPERROC_SHARED_KV_LAUNCH(R)                                                    \
-  QwenVerifySharedKvPartialsKernel<R, kGroup, kMaxSplits>                           \
+  QwenVerifySharedKvPartialsKernel<R, kGroup, kMaxSplits, Q8>                        \
       <<<grid, kGroup * 32, 0, stream>>>(q, k_cache, v_cache, scratch, layer_idx,   \
                                          start_pos, max_context, num_heads,         \
-                                         num_kv_heads, splits);                     \
+                                         num_kv_heads, splits, k_q8, v_q8,          \
+                                         k_scales, v_scales);                      \
   SUPERROC_CHECK_LAUNCH("QwenVerifySharedKvPartialsKernel");
   switch (rows) {
     case 2: SUPERROC_SHARED_KV_LAUNCH(2) break;
@@ -1164,22 +1422,23 @@ static void LaunchSharedKvPartials(const float* q, const __half* k_cache,
 // A verify longer than one block holds splits its rows into groups of at most eight, each
 // sharing every KV tile, so sixteen rows read the cache twice instead of sixteen times. A row
 // keeps its own causal endpoint and scratch slot, so its bits are those of the per-row form.
-template<unsigned kGroup, unsigned kMaxSplits>
-static void LaunchSharedKvRowGroups(const float* q, const __half* k_cache,
-                                    const __half* v_cache, float* scratch,
-                                    std::uint32_t layer_idx, std::uint32_t start_pos,
-                                    unsigned rows, std::uint32_t max_context,
-                                    std::uint32_t num_heads, std::uint32_t num_kv_heads,
-                                    std::uint32_t splits, hipStream_t stream) {
+template<unsigned kGroup, unsigned kMaxSplits, bool Q8 = false>
+static void LaunchSharedKvRowGroups(
+    const float* q, const __half* k_cache, const __half* v_cache,
+    float* scratch, std::uint32_t layer_idx, std::uint32_t start_pos,
+    unsigned rows, std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t splits, hipStream_t stream,
+    const std::int8_t* k_q8 = nullptr, const std::int8_t* v_q8 = nullptr,
+    const __half* k_scales = nullptr, const __half* v_scales = nullptr) {
   const unsigned groups = (rows + 7) / 8;
   unsigned first = 0;
   for (unsigned group = 0; group < groups; ++group) {
     const unsigned count = rows / groups + (group < rows % groups ? 1U : 0U);
-    LaunchSharedKvPartials<kGroup, kMaxSplits>(
+    LaunchSharedKvPartials<kGroup, kMaxSplits, Q8>(
         q + static_cast<std::size_t>(first) * num_heads * 256, k_cache, v_cache,
         scratch + static_cast<std::size_t>(first) * num_heads * kMaxSplits * (256 + 2),
         layer_idx, start_pos + first, count, max_context, num_heads, num_kv_heads, splits,
-        stream);
+        stream, k_q8, v_q8, k_scales, v_scales);
     first += count;
   }
 }
@@ -1222,7 +1481,10 @@ static void LaunchSplitKAttentionHalfPartials(
     const float* q, const __half* k_cache, const __half* v_cache,
     float* scratch, std::uint32_t layer_idx, std::uint32_t start_pos,
     unsigned rows, std::uint32_t max_context, std::uint32_t num_heads,
-    std::uint32_t num_kv_heads, std::uint32_t splits, hipStream_t stream) {
+    std::uint32_t num_kv_heads, std::uint32_t splits, hipStream_t stream,
+    const std::int8_t* k_q8 = nullptr, const std::int8_t* v_q8 = nullptr,
+    const __half* k_scales = nullptr, const __half* v_scales = nullptr) {
+  const bool q8 = (k_q8 != nullptr);
   // Share each KV tile across its six query heads in both scalar decoding
   // and verification. Rows retain independent causal endpoints and scratch.
   if (num_heads == 6 * num_kv_heads &&
@@ -1232,15 +1494,23 @@ static void LaunchSplitKAttentionHalfPartials(
         QwenDecodeSplitKAttentionHalfPartialsKernel<true, 16>
             <<<dim3(num_kv_heads, rows, splits), 96, 0, stream>>>(
                 q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
-                num_heads, num_kv_heads, splits);
+                num_heads, num_kv_heads, splits, nullptr, nullptr, nullptr,
+                nullptr);
         SUPERROC_CHECK_LAUNCH("QwenDecodeSplitKAttentionHalfPartialsKernel<true, 16>");
       };
       const auto shared = [&] {
-        LaunchSharedKvRowGroups<6, 32>(q, k_cache, v_cache, scratch, layer_idx, start_pos,
-                                       rows, max_context, num_heads, num_kv_heads, splits,
-                                       stream);
+        if (q8) {
+          LaunchSharedKvRowGroups<6, 32, true>(
+              q, k_cache, v_cache, scratch, layer_idx, start_pos, rows,
+              max_context, num_heads, num_kv_heads, splits, stream, k_q8, v_q8,
+              k_scales, v_scales);
+        } else {
+          LaunchSharedKvRowGroups<6, 32>(
+              q, k_cache, v_cache, scratch, layer_idx, start_pos, rows,
+              max_context, num_heads, num_kv_heads, splits, stream);
+        }
       };
-      if (SharedKvCheckOn()) {
+      if (!q8 && SharedKvCheckOn()) {
         SharedKvCompare(per_row, shared, scratch,
                         static_cast<std::size_t>(rows) * num_heads * 32 * (256 + 2), rows,
                         start_pos, stream);
@@ -1248,28 +1518,46 @@ static void LaunchSplitKAttentionHalfPartials(
         shared();
       }
     } else {
-      QwenDecodeSplitKAttentionHalfPartialsKernel<true>
-          <<<dim3(num_kv_heads, rows, splits), 192, 0, stream>>>(
-              q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
-              num_heads, num_kv_heads, splits);
-      SUPERROC_CHECK_LAUNCH("QwenDecodeSplitKAttentionHalfPartialsKernel<true>");
+      if (q8) {
+        QwenDecodeSplitKAttentionHalfPartialsKernel<true, 32, 6, 32, true>
+            <<<dim3(num_kv_heads, rows, splits), 192, 0, stream>>>(
+                q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
+                num_heads, num_kv_heads, splits, k_q8, v_q8, k_scales,
+                v_scales);
+        SUPERROC_CHECK_LAUNCH(
+            "QwenDecodeSplitKAttentionHalfPartialsKernel<true, 32, 6, 32, "
+            "true>");
+      } else {
+        QwenDecodeSplitKAttentionHalfPartialsKernel<true>
+            <<<dim3(num_kv_heads, rows, splits), 192, 0, stream>>>(
+                q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
+                num_heads, num_kv_heads, splits, nullptr, nullptr, nullptr,
+                nullptr);
+        SUPERROC_CHECK_LAUNCH("QwenDecodeSplitKAttentionHalfPartialsKernel<true>");
+      }
     }
   } else if (num_heads == 16 && num_kv_heads == 2 &&
              static_cast<std::size_t>(start_pos) + 1 >= 512) {
     // KAT 16/2/256 only. 27B 24/4 stays on the branch above.
+    if (q8) {
+      throw std::logic_error(
+          "kv8: split-K int8 decode is only implemented for the 24/4 head "
+          "shape");
+    }
     if (rows > 1) {
       const auto per_row = [&] {
         QwenDecodeSplitKAttentionHalfPartialsKernel<true, 16, 8,
                                                     detail::kKatGqa8MaxSplits>
             <<<dim3(num_kv_heads, rows, splits), 128, 0, stream>>>(
                 q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
-                num_heads, num_kv_heads, splits);
+                num_heads, num_kv_heads, splits, nullptr, nullptr, nullptr,
+                nullptr);
         SUPERROC_CHECK_LAUNCH("QwenDecodeSplitKAttentionHalfPartialsKernel<true, 16, 8, detail::kKatGqa8MaxSplits>");
       };
       const auto shared = [&] {
         LaunchSharedKvPartials<8, detail::kKatGqa8MaxSplits>(
             q, k_cache, v_cache, scratch, layer_idx, start_pos, rows, max_context, num_heads,
-            num_kv_heads, splits, stream);
+            num_kv_heads, splits, stream, nullptr, nullptr, nullptr, nullptr);
       };
       if (rows > 8) {
         per_row();
@@ -1286,15 +1574,27 @@ static void LaunchSplitKAttentionHalfPartials(
                                                     detail::kKatGqa8MaxSplits>
           <<<dim3(num_kv_heads, rows, splits), 256, 0, stream>>>(
               q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
-              num_heads, num_kv_heads, splits);
+              num_heads, num_kv_heads, splits, nullptr, nullptr, nullptr,
+              nullptr);
       SUPERROC_CHECK_LAUNCH("QwenDecodeSplitKAttentionHalfPartialsKernel<true, 32, 8, detail::kKatGqa8MaxSplits>");
     }
   } else {
-    QwenDecodeSplitKAttentionHalfPartialsKernel<>
-        <<<dim3(num_heads, rows, splits), 32, 0, stream>>>(
-            q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
-            num_heads, num_kv_heads, splits);
-    SUPERROC_CHECK_LAUNCH("QwenDecodeSplitKAttentionHalfPartialsKernel<>");
+    if (q8) {
+      QwenDecodeSplitKAttentionHalfPartialsKernel<false, 32, 6, 32, true>
+          <<<dim3(num_heads, rows, splits), 32, 0, stream>>>(
+              q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
+              num_heads, num_kv_heads, splits, k_q8, v_q8, k_scales, v_scales);
+      SUPERROC_CHECK_LAUNCH(
+          "QwenDecodeSplitKAttentionHalfPartialsKernel<false, 32, 6, 32, "
+          "true>");
+    } else {
+      QwenDecodeSplitKAttentionHalfPartialsKernel<>
+          <<<dim3(num_heads, rows, splits), 32, 0, stream>>>(
+              q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
+              num_heads, num_kv_heads, splits, nullptr, nullptr, nullptr,
+              nullptr);
+      SUPERROC_CHECK_LAUNCH("QwenDecodeSplitKAttentionHalfPartialsKernel<>");
+    }
   }
 }
 
@@ -1305,11 +1605,26 @@ void LaunchAttention(const float* q, const float* k, const float* v,
                      std::uint32_t max_context, std::uint32_t num_heads,
                      std::uint32_t num_kv_heads, std::uint32_t head_dim,
                      hipStream_t stream, float* split_k_scratch,
-                     bool skip_kv_write) {
+                     bool skip_kv_write, void* k_cache_i8, void* v_cache_i8,
+                     void* k_scale_f16, void* v_scale_f16) {
+  const bool q8 = (k_cache_i8 != nullptr);
+  if (q8 && (v_cache_i8 == nullptr || k_scale_f16 == nullptr ||
+             v_scale_f16 == nullptr)) {
+    throw std::logic_error(
+        "kv8: decode attention needs all four int8 planes (K/V values/scales)");
+  }
+  if (q8 && (k_cache != nullptr || k_cache_f16 != nullptr)) {
+    throw std::logic_error(
+        "kv8: decode attention saw f32/f16 planes next to int8 planes");
+  }
   // 1. Write K and V into every non-null selected KV representation across all
   // num_kv_heads. May be skipped when a fused kernel already wrote the cache
   // (opt-c010-qk-rope-kv).
   if (!skip_kv_write) {
+    if (q8) {
+      throw std::logic_error(
+          "kv8: unfused KV write (W3) for int8 KV is not implemented");
+    }
     WriteKVCacheKernel<<<num_kv_heads, 256, 0, stream>>>(
         k, v, k_cache, v_cache, static_cast<__half*>(k_cache_f16),
         static_cast<__half*>(v_cache_f16), layer_idx, pos, max_context,
@@ -1317,6 +1632,19 @@ void LaunchAttention(const float* q, const float* k, const float* v,
     SUPERROC_CHECK_LAUNCH("WriteKVCacheKernel");
   }
 
+  if (FoldedDecodeAttentionOn() && (k_cache != nullptr || split_k_scratch == nullptr) &&
+      std::getenv("SUPERROC_ATTN_VW_TRACE") != nullptr) {
+    std::fprintf(stderr, "vwtrace attn-skip pos=%u kcache=%d scratch=%d\n", pos, k_cache != nullptr ? 1 : 0,
+                 split_k_scratch != nullptr ? 1 : 0);
+  }
+  if (FoldedDecodeAttentionOn() && k_cache == nullptr && split_k_scratch != nullptr &&
+      LaunchQwenFoldedDecodeAttention(
+          q, gate, k_cache_f16, v_cache_f16, out_context, layer_idx, pos, 1, max_context,
+          num_heads, num_kv_heads, head_dim, stream,
+          std::span<float>(split_k_scratch, detail::DecodeAttentionScratchElements(num_heads, head_dim)),
+          k_cache_i8, v_cache_i8, k_scale_f16, v_scale_f16)) {
+    return;
+  }
   const std::size_t sequence_length = static_cast<std::size_t>(pos) + 1;
   const bool split_k_supported = detail::IsSplitKDecodeAttentionSupported(
       sequence_length, num_heads, num_kv_heads, head_dim);
@@ -1336,6 +1664,15 @@ void LaunchAttention(const float* q, const float* k, const float* v,
           q, k_cache, v_cache, split_k_scratch, layer_idx, pos, max_context,
           num_heads, num_kv_heads, split_count);
       SUPERROC_CHECK_LAUNCH("QwenDecodeSplitKAttentionPartialsKernel");
+    } else if (q8) {
+      detail::EmitAttentionDispatch("decode_split_k_q8", "");
+      LaunchSplitKAttentionHalfPartials(
+          q, nullptr, nullptr, split_k_scratch, layer_idx, pos, 1, max_context,
+          num_heads, num_kv_heads, split_count, stream,
+          static_cast<const std::int8_t*>(k_cache_i8),
+          static_cast<const std::int8_t*>(v_cache_i8),
+          static_cast<const __half*>(k_scale_f16),
+          static_cast<const __half*>(v_scale_f16));
     } else {
       detail::EmitAttentionDispatch("decode_split_k_fp16", "");
       LaunchSplitKAttentionHalfPartials(
@@ -1364,6 +1701,18 @@ void LaunchAttention(const float* q, const float* k, const float* v,
           q, gate, k_cache, v_cache, out_context, layer_idx, pos, max_context,
           num_heads, num_kv_heads);
       SUPERROC_CHECK_LAUNCH("QwenDecodeOnlineAttentionKernel");
+    } else if (q8) {
+      detail::EmitAttentionDispatch("decode_online_q8",
+                                    split_k_supported
+                                        ? "decode_split_k_q8: missing_scratch"
+                                        : "decode_split_k_q8: below_threshold");
+      QwenDecodeOnlineAttentionQ8Kernel<<<num_heads, 32, 0, stream>>>(
+          q, gate, static_cast<const std::int8_t*>(k_cache_i8),
+          static_cast<const std::int8_t*>(v_cache_i8),
+          static_cast<const __half*>(k_scale_f16),
+          static_cast<const __half*>(v_scale_f16), out_context, layer_idx, pos,
+          max_context, num_heads, num_kv_heads);
+      SUPERROC_CHECK_LAUNCH("QwenDecodeOnlineAttentionQ8Kernel");
     } else {
       detail::EmitAttentionDispatch(
           "decode_online_fp16", split_k_supported
@@ -1388,6 +1737,10 @@ void LaunchAttention(const float* q, const float* k, const float* v,
           num_heads, num_kv_heads, head_dim);
       SUPERROC_CHECK_LAUNCH("AttentionKernel");
     } else {
+      if (q8) {
+        throw std::logic_error(
+            "kv8: scalar baseline decode for int8 KV is not implemented");
+      }
       detail::EmitAttentionDispatch(
           "decode_baseline_fp16",
           "decode_split_k_fp16: unsupported_shape; decode_online_fp16: "
@@ -1407,7 +1760,28 @@ void LaunchCausalDecodeAttention(
     std::uint32_t layer_idx, std::uint32_t start_pos, std::size_t batch_size,
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, hipStream_t stream,
-    std::span<float> scratch) {
+    std::span<float> scratch, void* k_cache_i8, void* v_cache_i8,
+    void* k_scale_f16, void* v_scale_f16) {
+  const bool q8 = (k_cache_i8 != nullptr);
+  if (q8 && (v_cache_i8 == nullptr || k_scale_f16 == nullptr ||
+             v_scale_f16 == nullptr)) {
+    throw std::logic_error(
+        "kv8: verify attention needs all four int8 planes (K/V values/scales)");
+  }
+  if (q8 && (k_cache != nullptr || k_cache_f16 != nullptr)) {
+    throw std::logic_error(
+        "kv8: verify attention saw f32/f16 planes next to int8 planes");
+  }
+  if (FoldedDecodeAttentionOn() && k_cache != nullptr && std::getenv("SUPERROC_ATTN_VW_TRACE") != nullptr) {
+    std::fprintf(stderr, "vwtrace causal-skip start=%u rows=%zu kcache=1\n", start_pos, batch_size);
+  }
+  if (FoldedDecodeAttentionOn() && k_cache == nullptr &&
+      LaunchQwenFoldedDecodeAttention(q, gate, k_cache_f16, v_cache_f16, out_context, layer_idx,
+                                      start_pos, batch_size, max_context, num_heads, num_kv_heads,
+                                      head_dim, stream, scratch, k_cache_i8, v_cache_i8,
+                                      k_scale_f16, v_scale_f16)) {
+    return;
+  }
   const std::size_t row_scratch =
       detail::DecodeAttentionScratchElements(num_heads, head_dim);
   float* const split_k_scratch =
@@ -1431,6 +1805,20 @@ void LaunchCausalDecodeAttention(
           q, k_cache, v_cache, split_k_scratch, layer_idx, start_pos,
           max_context, num_heads, num_kv_heads, splits);
       SUPERROC_CHECK_LAUNCH("QwenDecodeSplitKAttentionPartialsKernel");
+    } else if (q8) {
+      if (kat_gqa8_long) {
+        throw std::logic_error(
+            "kv8: split-K int8 verify is only implemented for the 24/4 head "
+            "shape");
+      }
+      LaunchSplitKAttentionHalfPartials(
+          q, nullptr, nullptr, split_k_scratch, layer_idx, start_pos,
+          static_cast<unsigned>(batch_size), max_context, num_heads,
+          num_kv_heads, splits, stream,
+          static_cast<const std::int8_t*>(k_cache_i8),
+          static_cast<const std::int8_t*>(v_cache_i8),
+          static_cast<const __half*>(k_scale_f16),
+          static_cast<const __half*>(v_scale_f16));
     } else {
       LaunchSplitKAttentionHalfPartials(
           q, static_cast<const __half*>(k_cache_f16),
@@ -1463,6 +1851,14 @@ void LaunchCausalDecodeAttention(
           q, gate, k_cache, v_cache, out_context, layer_idx, start_pos,
           max_context, num_heads, num_kv_heads);
       SUPERROC_CHECK_LAUNCH("QwenDecodeOnlineAttentionKernel");
+    } else if (q8) {
+      QwenDecodeOnlineAttentionQ8Kernel<<<grid, 32, 0, stream>>>(
+          q, gate, static_cast<const std::int8_t*>(k_cache_i8),
+          static_cast<const std::int8_t*>(v_cache_i8),
+          static_cast<const __half*>(k_scale_f16),
+          static_cast<const __half*>(v_scale_f16), out_context, layer_idx,
+          start_pos, max_context, num_heads, num_kv_heads);
+      SUPERROC_CHECK_LAUNCH("QwenDecodeOnlineAttentionQ8Kernel");
     } else {
       QwenDecodeOnlineAttentionHalfKernel<<<grid, 32, 0, stream>>>(
           q, gate, static_cast<const __half*>(k_cache_f16),
@@ -1474,12 +1870,13 @@ void LaunchCausalDecodeAttention(
   }
   const std::size_t width = static_cast<std::size_t>(num_heads) * head_dim;
   for (std::size_t row = 0; row < batch_size; ++row) {
-    LaunchAttention(
-        q + row * width, nullptr, nullptr,
-        gate == nullptr ? nullptr : gate + row * width, k_cache, v_cache,
-        k_cache_f16, v_cache_f16, out_context + row * width, layer_idx,
-        start_pos + static_cast<std::uint32_t>(row), max_context, num_heads,
-        num_kv_heads, head_dim, stream, split_k_scratch, true);
+    LaunchAttention(q + row * width, nullptr, nullptr,
+                    gate == nullptr ? nullptr : gate + row * width, k_cache,
+                    v_cache, k_cache_f16, v_cache_f16,
+                    out_context + row * width, layer_idx,
+                    start_pos + static_cast<std::uint32_t>(row), max_context,
+                    num_heads, num_kv_heads, head_dim, stream, split_k_scratch,
+                    true, k_cache_i8, v_cache_i8, k_scale_f16, v_scale_f16);
   }
 }
 

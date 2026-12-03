@@ -4,9 +4,12 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <iomanip>
@@ -5375,8 +5378,22 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
   const auto defaults = backend.sampling_defaults();
   parsed.max_tokens = defaults.max_tokens;
   parsed.sampling = defaults.sampling;
+  static const bool admit_trace = [] {
+    const char* e = std::getenv("SUPERROC_SERVE_ADMIT_TRACE");
+    return e != nullptr && e[0] == '1';
+  }();
+  const auto parse_start = admit_trace
+                               ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
   if (auto error = ParseRequest(request, backend, &parsed); error.has_value()) {
     return std::move(*error);
+  }
+  if (admit_trace) {
+    std::fprintf(stderr, "admit_trace parse_ms=%.3f body_bytes=%zu\n",
+                 std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - parse_start)
+                     .count(),
+                 request.body.size());
   }
   if (backend.lfm2_pythonic_tools())
     parsed.chat.constrained_tools =

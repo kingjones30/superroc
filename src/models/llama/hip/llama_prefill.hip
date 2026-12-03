@@ -251,7 +251,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardLlamaPromptBatch(
           v_f16, arena_.d_ssm_out, l, start_pos, batch, max_ctx, heads,
           kv_heads, head_dim, arena_.stream, nullptr, 0,
           /*skip_kv_write=*/true, ws.gate, ws.up, 0, nullptr,
-          /*key_limit=*/0,
+          /*key_limit=*/0, nullptr, nullptr, nullptr, nullptr,
           /*single_sweep=*/::superroc::core::CanonicalCacheOn());
       if (!wmma_ok) {
         static bool logged = false;

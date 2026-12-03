@@ -6,11 +6,18 @@
 
 #include "src/cli/serve/recipe.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include "src/core/env.hpp"
 
@@ -900,6 +907,564 @@ void TestPrescan() {
   fs::remove_all(dir);
 }
 
+// ---- Built-in family switches --------------------------------------------
+
+constexpr std::string_view kKnownKeys[] = {
+#include "src/cli/serve/recipe_env_keys.inc"
+};
+
+bool KnownKey(std::string_view key) {
+  for (const std::string_view known : kKnownKeys) {
+    if (known == key) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A GGUF v3 file with one metadata string, general.architecture, and one
+// 32-element tensor per entry of `tensor_types` (GGML type ids: 0 = F32,
+// 2 = Q4_0, 8 = Q8_0). No entry: no tensors.
+void WriteTinyGguf(const fs::path& path, const std::string& arch,
+                   const std::vector<std::uint32_t>& tensor_types = {}) {
+  std::string bytes = "GGUF";
+  const auto put32 = [&](std::uint32_t v) {
+    bytes.append(reinterpret_cast<const char*>(&v), sizeof(v));
+  };
+  const auto put64 = [&](std::uint64_t v) {
+    bytes.append(reinterpret_cast<const char*>(&v), sizeof(v));
+  };
+  const auto put_string = [&](const std::string& text) {
+    put64(text.size());
+    bytes += text;
+  };
+  put32(3);  // version
+  put64(tensor_types.size());
+  put64(1);  // metadata entries
+  put_string("general.architecture");
+  put32(8);  // string
+  put_string(arch);
+  // Bytes of 32 elements: F32 4 each; Q4_0 a 2-byte scale and 16 nibble
+  // bytes; Q8_0 a 2-byte scale and 32 bytes.
+  const auto encoded_bytes = [](std::uint32_t type) -> std::uint64_t {
+    return type == 0 ? 128 : (type == 2 ? 18 : 34);
+  };
+  std::uint64_t offset = 0;
+  for (std::size_t i = 0; i < tensor_types.size(); ++i) {
+    put_string("t" + std::to_string(i) + ".weight");
+    put32(1);   // dimensions
+    put64(32);  // elements
+    put32(tensor_types[i]);
+    put64(offset);
+    offset += (encoded_bytes(tensor_types[i]) + 31) / 32 * 32;
+  }
+  while (bytes.size() % 32 != 0) {
+    bytes.push_back('\0');
+  }
+  bytes.append(offset, '\0');
+  std::ofstream out(path, std::ios::binary);
+  out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  out.close();
+  if (!out.good()) {
+    Check(false, "write " + path.string());
+  }
+}
+
+void UnsetFamilyKeys() {
+  for (const auto& row : superroc::cli::AllFamilySwitches()) {
+    ::unsetenv(std::string(row.second.key).c_str());
+  }
+}
+
+std::string EnvOr(std::string_view key, const std::string& fallback) {
+  const char* value = ::superroc::core::GetEnv(std::string(key).c_str());
+  return value == nullptr ? fallback : std::string(value);
+}
+
+void TestRaon1FamilyRecipe() {
+  using superroc::cli::FamilySwitch;
+  using superroc::cli::FamilyTier;
+  // The raon1 switches the recipe enables at the tuned tier, in
+  // table order: every engine reader treats only "1" ("2" for the two
+  // multi-level switches) as on, so a preset "0" keeps its route off.
+  const std::vector<std::pair<std::string_view, std::string_view>> want = {
+      {"SUPERROC_RAON1_MLA_ABSORB", "1"},
+      {"SUPERROC_RAON1_MLA_WIDE", "1"},
+      {"SUPERROC_RAON1_MLA_FW", "1"},
+      {"SUPERROC_RAON1_MLA_W2", "1"},
+      {"SUPERROC_RAON1_PF_DELTA2", "1"},
+      {"SUPERROC_RAON1_PF_DENSE_GRP", "2"},
+      {"SUPERROC_RAON1_PF_DENSE_MERGE", "1"},
+      {"SUPERROC_RAON1_PF_EXP16", "1"},
+      {"SUPERROC_RAON1_PF_F32Q8", "1"},
+      {"SUPERROC_RAON1_PF_MOE_GRP", "1"},
+      {"SUPERROC_RAON1_PF_ROUTER_BATCH", "2"},
+  };
+  const std::vector<FamilySwitch> rows = superroc::cli::FamilySwitches("raon1");
+  Check(rows.size() == want.size(), "raon1 family carries the eleven switches");
+  for (std::size_t i = 0; i < want.size() && i < rows.size(); ++i) {
+    Check(rows[i].key == want[i].first && rows[i].value == want[i].second &&
+              rows[i].tier == superroc::cli::FamilyTier::kTuned,
+          "raon1 switch " + std::string(want[i].first) + " in table order");
+  }
+  // The family tier applies nothing: every raon1 switch is quality-gated.
+  UnsetFamilyKeys();
+  std::map<std::string, std::string> applied;
+  (void)superroc::cli::ApplyFamilyEnv("raon1", false, &applied);
+  Check(applied.empty(), "raon1 family tier applies nothing");
+  for (const auto& kv : want) {
+    Check(::superroc::core::GetEnv(std::string(kv.first).c_str()) == nullptr,
+          "raon1 family tier leaves " + std::string(kv.first) + " unset");
+  }
+  // The tuned tier applies all eleven with their table values.
+  applied.clear();
+  const std::vector<std::string> log =
+      superroc::cli::ApplyFamilyEnv("raon1", true, &applied);
+  Check(applied.size() == want.size(),
+        "raon1 tuned tier applies eleven switches");
+  for (const auto& kv : want) {
+    Check(EnvOr(kv.first, "") == std::string(kv.second) &&
+              applied.count(std::string(kv.first)) == 1,
+          "raon1 tuned tier applies " + std::string(kv.first));
+    const std::string line = "[recipe] family env " + std::string(kv.first) +
+                             "=" + std::string(kv.second);
+    Check(std::find(log.begin(), log.end(), line) != log.end(),
+          "raon1 tuned tier logs " + std::string(kv.first));
+  }
+  // A preset variable wins over the recipe, "0" included.
+  UnsetFamilyKeys();
+  for (const auto& kv : want) {
+    ::setenv(std::string(kv.first).c_str(), "0", 1);
+  }
+  std::map<std::string, std::string> kept;
+  const std::vector<std::string> kept_log =
+      superroc::cli::ApplyFamilyEnv("raon1", true, &kept);
+  Check(kept.empty(), "raon1 tuned tier applies nothing over presets");
+  for (const auto& kv : want) {
+    Check(EnvOr(kv.first, "") == "0",
+          "raon1 preset keeps " + std::string(kv.first) + " at 0");
+    const std::string line =
+        "[recipe] family kept env " + std::string(kv.first);
+    Check(std::find(kept_log.begin(), kept_log.end(), line) != kept_log.end(),
+          "raon1 tuned tier logs the kept " + std::string(kv.first));
+  }
+  UnsetFamilyKeys();
+}
+
+void TestFamilyTable() {
+  using superroc::cli::FamilySwitch;
+  using superroc::cli::FamilyTier;
+  const auto rows = superroc::cli::AllFamilySwitches();
+  Check(!rows.empty(), "family table has rows");
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const std::string name =
+        std::string(rows[i].first) + " " + std::string(rows[i].second.key);
+    Check(!rows[i].first.empty(), "family row names an exact family: " + name);
+    Check(KnownKey(rows[i].second.key),
+          "family switch is a variable this build reads: " + name);
+    Check(!rows[i].second.value.empty(), "family switch has a value: " + name);
+    for (std::size_t j = i + 1; j < rows.size(); ++j) {
+      Check(rows[i].first != rows[j].first ||
+                rows[i].second.key != rows[j].second.key,
+            "family switch listed once: " + name);
+    }
+  }
+  // Exact tier first, and a family lookup returns only its own rows.
+  const std::vector<FamilySwitch> ink =
+      superroc::cli::FamilySwitches("inkling2_loop");
+  Check(!ink.empty() && ink.front().tier == FamilyTier::kExact,
+        "inkling2 switches start with the exact tier");
+  bool seen_tuned = false;
+  bool ordered = true;
+  for (const FamilySwitch& sw : ink) {
+    if (sw.tier == FamilyTier::kTuned) {
+      seen_tuned = true;
+    } else if (seen_tuned) {
+      ordered = false;
+    }
+    Check(sw.key.find("FLINT") == std::string_view::npos,
+          "inkling2 lookup holds no Flint switch");
+  }
+  Check(ordered, "exact tier precedes the tuned tier");
+  for (const char* arch : {"lfm2", "lfm2moe"}) {
+    const std::vector<FamilySwitch> lfm2 = superroc::cli::FamilySwitches(arch);
+    Check(lfm2.size() == 2 && lfm2[0].key == "SUPERROC_LFM2_PF_F16DENSE" &&
+              lfm2[0].value == "1" && lfm2[0].tier == FamilyTier::kTuned &&
+              lfm2[1].key == "SUPERROC_LFM2_PF_WMMA" && lfm2[1].value == "1" &&
+              lfm2[1].tier == FamilyTier::kTuned,
+          std::string(arch) + " carries the two tuned prompt switches");
+  }
+  Check(superroc::cli::FamilySwitches("no-such-arch").empty(),
+        "unknown architecture has no switches");
+  Check(superroc::cli::FamilySwitches("").empty(),
+        "empty architecture has no switches");
+}
+
+void TestRecipeChoice() {
+  using superroc::cli::ParseRecipeChoice;
+  using superroc::cli::RecipeKind;
+  Check(ParseRecipeChoice(std::nullopt).kind == RecipeKind::kFamily,
+        "absent --recipe is family");
+  Check(ParseRecipeChoice(std::string("family")).kind == RecipeKind::kFamily,
+        "--recipe family");
+  Check(ParseRecipeChoice(std::string("tuned")).kind == RecipeKind::kTuned,
+        "--recipe tuned");
+  Check(ParseRecipeChoice(std::string("off")).kind == RecipeKind::kOff,
+        "--recipe off");
+  Check(ParseRecipeChoice(std::string("")).kind == RecipeKind::kOff,
+        "--recipe '' is off");
+  const auto auto_choice = ParseRecipeChoice(std::string("auto"));
+  Check(auto_choice.kind == RecipeKind::kFile && auto_choice.file == "auto",
+        "--recipe auto is a file choice");
+  const auto path_choice = ParseRecipeChoice(std::string("/x/r.json"));
+  Check(
+      path_choice.kind == RecipeKind::kFile && path_choice.file == "/x/r.json",
+      "--recipe PATH is a file choice");
+}
+
+void TestFamilyApply() {
+  UnsetFamilyKeys();
+  const fs::path dir = MakeDir("family");
+  const fs::path model = dir / "ink.gguf";
+  WriteTinyGguf(model, "inkling2_loop");
+  std::string err;
+  const std::optional<std::string> arch =
+      superroc::cli::ReadModelArchitecture(model.string(), &err);
+  Check(arch.has_value() && *arch == "inkling2_loop",
+        "architecture read from the header" + (err.empty() ? "" : ": " + err));
+  Check(
+      !superroc::cli::ReadModelArchitecture((dir / "none.gguf").string(), &err)
+              .has_value() &&
+          !err.empty(),
+      "missing model reports why");
+
+  // Exact tier only; a variable that is already set is left alone, whatever
+  // its value.
+  ::setenv("SUPERROC_INK_LOOP_FUSE", "0", 1);
+  std::map<std::string, std::string> applied;
+  const std::vector<std::string> log =
+      superroc::cli::ApplyFamilyEnv("inkling2_loop", false, &applied);
+  Check(EnvOr("SUPERROC_INK_LOOP_FUSE", "") == "0",
+        "family switch leaves a set variable alone");
+  Check(applied.count("SUPERROC_INK_LOOP_FUSE") == 0,
+        "kept variable is not recorded as applied");
+  Check(EnvOr("SUPERROC_INK_DECODE_KFAST", "") == "1" &&
+            applied.count("SUPERROC_INK_DECODE_KFAST") == 1,
+        "exact switch applied");
+  Check(::superroc::core::GetEnv("SUPERROC_INK_CTRL_MMA") == nullptr,
+        "tuned switch not applied by default");
+  bool kept_line = false;
+  bool applied_line = false;
+  for (const std::string& line : log) {
+    kept_line =
+        kept_line || line == "[recipe] family kept env SUPERROC_INK_LOOP_FUSE";
+    applied_line = applied_line ||
+                   line == "[recipe] family env SUPERROC_INK_DECODE_KFAST=1";
+  }
+  Check(kept_line && applied_line, "family log names applied and kept");
+  // Tuned adds the tuned tier.
+  applied.clear();
+  (void)superroc::cli::ApplyFamilyEnv("inkling2_loop", true, &applied);
+  Check(EnvOr("SUPERROC_INK_CTRL_MMA", "") == "1" &&
+            applied.count("SUPERROC_INK_CTRL_MMA") == 1 &&
+            applied.count("SUPERROC_INK_DECODE_KFAST") == 0,
+        "tuned adds the tuned tier and re-applies nothing");
+  // LFM2: the WMMA prompt switch is tuned-only, and a user value (even "0")
+  // wins over the family switch.
+  applied.clear();
+  (void)superroc::cli::ApplyFamilyEnv("lfm2", false, &applied);
+  Check(applied.empty() &&
+            ::superroc::core::GetEnv("SUPERROC_LFM2_PF_WMMA") == nullptr,
+        "lfm2 tuned switch not applied without the tuned tier");
+  ::setenv("SUPERROC_LFM2_PF_WMMA", "0", 1);
+  applied.clear();
+  (void)superroc::cli::ApplyFamilyEnv("lfm2moe", true, &applied);
+  Check(EnvOr("SUPERROC_LFM2_PF_WMMA", "") == "0" &&
+            applied.count("SUPERROC_LFM2_PF_WMMA") == 0,
+        "user opt-out wins over the lfm2moe family switch");
+  UnsetFamilyKeys();
+  applied.clear();
+  (void)superroc::cli::ApplyFamilyEnv("lfm2", true, &applied);
+  Check(EnvOr("SUPERROC_LFM2_PF_WMMA", "") == "1" &&
+            applied.count("SUPERROC_LFM2_PF_WMMA") == 1,
+        "lfm2 tuned switch applied with the tuned tier");
+  UnsetFamilyKeys();
+  Check(superroc::cli::ApplyFamilyEnv("qwen35", true).empty(),
+        "a family without switches applies nothing");
+  fs::remove_all(dir);
+}
+
+void TestFamilyPrescan() {
+  UnsetFamilyKeys();
+  const fs::path dir = MakeDir("famscan");
+  const fs::path model = dir / "ink.gguf";
+  WriteTinyGguf(model, "inkling2_loop");
+  const std::string m = model.string();
+  // Default: the exact tier, before any engine read.
+  const char* plain[] = {"superroc", "serve", "-j",     "1",
+                         "llm",      "-m",    m.c_str()};
+  Check(!superroc::cli::PrescanRecipeEnv({plain, 7}).has_value(),
+        "prescan family default runs");
+  Check(EnvOr("SUPERROC_INK_QFOLD_USE", "") == "1" &&
+            ::superroc::core::GetEnv("SUPERROC_INK_CTRL_MMA") == nullptr,
+        "prescan applies the exact tier by default");
+  const std::optional<superroc::cli::FamilyPrescan> taken =
+      superroc::cli::TakeFamilyPrescan(m);
+  Check(taken.has_value() && taken->arch == "inkling2_loop" && !taken->tuned &&
+            taken->applied.count("SUPERROC_INK_QFOLD_USE") == 1,
+        "prescan hands the family record to the serve path");
+  Check(!superroc::cli::TakeFamilyPrescan(m).has_value(),
+        "family record is taken once");
+  UnsetFamilyKeys();
+  // off: nothing.
+  const char* off[] = {"superroc", "serve",    "llm", "-m",
+                       m.c_str(),  "--recipe", "off"};
+  Check(!superroc::cli::PrescanRecipeEnv({off, 7}).has_value() &&
+            ::superroc::core::GetEnv("SUPERROC_INK_QFOLD_USE") == nullptr &&
+            !superroc::cli::TakeFamilyPrescan(m).has_value(),
+        "--recipe off applies no family switch");
+  // tuned: both tiers.
+  const char* tuned[] = {"superroc", "serve",    "llm",  "-m",
+                         m.c_str(),  "--recipe", "tuned"};
+  Check(!superroc::cli::PrescanRecipeEnv({tuned, 7}).has_value() &&
+            EnvOr("SUPERROC_INK_QFOLD_USE", "") == "1" &&
+            EnvOr("SUPERROC_INK_CTRL_MMA", "") == "1",
+        "--recipe tuned applies both tiers");
+  (void)superroc::cli::TakeFamilyPrescan(m);
+  UnsetFamilyKeys();
+  // A recipe file wins over the family, and the family still fills the rest.
+  Write(
+      dir / "r.json",
+      R"({"schema": "superroc-recipe/1", "model": "ink.gguf", "env": {"SUPERROC_INK_PREFILL_CHUNK": "2048"}})");
+  const std::string recipe = (dir / "r.json").string();
+  const char* file[] = {"superroc", "serve",    "llm",         "-m",
+                        m.c_str(),  "--recipe", recipe.c_str()};
+  Check(!superroc::cli::PrescanRecipeEnv({file, 7}).has_value() &&
+            EnvOr("SUPERROC_INK_PREFILL_CHUNK", "") == "2048" &&
+            EnvOr("SUPERROC_INK_QFOLD_USE", "") == "1",
+        "recipe file wins over the family, which fills the rest");
+  (void)superroc::cli::TakePrescanLog(recipe);
+  (void)superroc::cli::TakeFamilyPrescan(m);
+  UnsetFamilyKeys();
+  // Another family's file gets only its own switches; an unknown
+  // architecture and an unreadable model get none.
+  const fs::path flint = dir / "flint.gguf";
+  WriteTinyGguf(flint, "flint");
+  const std::string f = flint.string();
+  const char* flint_argv[] = {"superroc", "serve", "llm", "-m", f.c_str()};
+  Check(!superroc::cli::PrescanRecipeEnv({flint_argv, 5}).has_value() &&
+            EnvOr("SUPERROC_FLINT_FUSE_ROUTER", "") == "1" &&
+            ::superroc::core::GetEnv("SUPERROC_INK_QFOLD_USE") == nullptr,
+        "a Flint file gets Flint switches only");
+  (void)superroc::cli::TakeFamilyPrescan(f);
+  UnsetFamilyKeys();
+  const fs::path other = dir / "other.gguf";
+  WriteTinyGguf(other, "some-new-arch");
+  const std::string o = other.string();
+  const char* other_argv[] = {"superroc", "serve", "llm", "-m", o.c_str()};
+  const char* gone_argv[] = {"superroc", "serve", "llm", "-m", "gone.gguf"};
+  bool none = !superroc::cli::PrescanRecipeEnv({other_argv, 5}).has_value() &&
+              !superroc::cli::PrescanRecipeEnv({gone_argv, 5}).has_value();
+  for (const auto& row : superroc::cli::AllFamilySwitches()) {
+    none = none && ::superroc::core::GetEnv(
+                       std::string(row.second.key).c_str()) == nullptr;
+  }
+  Check(none, "unknown architecture and unreadable model get no switch");
+  (void)superroc::cli::TakeFamilyPrescan(o);
+  fs::remove_all(dir);
+}
+
+// The exact switches are on by default only for a file whose storage layout
+// they were checked with; --recipe family or tuned applies them regardless.
+void TestCheckedLayouts() {
+  namespace cli = superroc::cli;
+  UnsetFamilyKeys();
+  const fs::path dir = MakeDir("famlayout");
+  using Rows = std::vector<std::pair<std::string, std::string>>;
+  const std::uint64_t two_layers =
+      cli::StorageLayoutId(Rows{{"blk.0.attn_q.weight", "Q8_0"},
+                                {"blk.1.attn_q.weight", "Q8_0"},
+                                {"output.weight", "F32"}});
+  const std::uint64_t nine_layers = cli::StorageLayoutId(
+      Rows{{"output.weight", "F32"}, {"blk.9.attn_q.weight", "Q8_0"}});
+  const std::uint64_t other_type = cli::StorageLayoutId(
+      Rows{{"output.weight", "F32"}, {"blk.9.attn_q.weight", "Q4_0"}});
+  const std::uint64_t mixed =
+      cli::StorageLayoutId(Rows{{"blk.0.attn_q.weight", "Q8_0"},
+                                {"blk.1.attn_q.weight", "Q4_0"},
+                                {"output.weight", "F32"}});
+  Check(two_layers == nine_layers,
+        "the layout id ignores depth and tensor order");
+  Check(two_layers != other_type && two_layers != mixed && other_type != mixed,
+        "another storage type for a role, even in one layer, is another "
+        "layout");
+  Check(cli::LayoutIdText(0x0123456789abcdefULL) == "0123456789abcdef" &&
+            cli::LayoutIdText(0).size() == 16,
+        "layout ids print as 16 hex digits");
+  Check(cli::FamilyCheckedLayouts("qwen35moe").empty() &&
+            cli::FamilyCheckedLayouts("some-new-arch").empty(),
+        "no checked layout for a family without one or an unknown family");
+  for (const std::string_view arch :
+       {"inkling2_loop", "flint", "bailingmoe3"}) {
+    const std::vector<std::uint64_t> ids = cli::FamilyCheckedLayouts(arch);
+    Check(!ids.empty() &&
+              std::find(ids.begin(), ids.end(), std::uint64_t{0}) == ids.end(),
+          "checked layouts of " + std::string(arch) + " are filled in");
+  }
+  const fs::path odd = dir / "odd.gguf";
+  WriteTinyGguf(odd, "inkling2_loop", {0, 2});
+  std::string err;
+  const std::optional<cli::ModelHeaderFacts> facts =
+      cli::ReadModelHeaderFacts(odd.string(), &err);
+  Check(
+      facts.has_value() && facts->arch == "inkling2_loop" &&
+          facts->types == std::vector<std::string>{"F32", "Q4_0"} &&
+          facts->tensors == 2 &&
+          facts->layout_id == cli::StorageLayoutId(Rows{{"t0.weight", "F32"},
+                                                        {"t1.weight", "Q4_0"}}),
+      "header facts: architecture, storage types, layout id: " + err);
+  const std::string id_text = cli::LayoutIdText(facts->layout_id);
+  const cli::RecipeChoice by_default = cli::ParseRecipeChoice(std::nullopt);
+  const cli::RecipeChoice asked =
+      cli::ParseRecipeChoice(std::optional<std::string>("family"));
+  Check(by_default.by_default && !asked.by_default &&
+            by_default.kind == cli::RecipeKind::kFamily &&
+            asked.kind == cli::RecipeKind::kFamily,
+        "an absent setting and an explicit family differ only in by_default");
+  Check(cli::ParseRecipeChoice(std::optional<std::string>("auto")).by_default &&
+            cli::ParseRecipeChoice(std::optional<std::string>("r.json"))
+                .by_default &&
+            !cli::ParseRecipeChoice(std::optional<std::string>("tuned"))
+                 .by_default,
+        "a recipe file does not ask for the family switches by name; tuned "
+        "does");
+  std::optional<cli::FamilyPrescan> got =
+      cli::RunFamilyRecipe(odd.string(), by_default);
+  Check(got.has_value() && got->held && !got->layout_checked &&
+            got->applied.empty() &&
+            ::superroc::core::GetEnv("SUPERROC_INK_LOOP_FUSE") == nullptr &&
+            got->log.size() == 1 &&
+            got->log.front().find(id_text) != std::string::npos &&
+            got->log.front().find("--recipe family") != std::string::npos,
+        "default: an unchecked storage layout holds the switches back and "
+        "says so");
+  got = cli::RunFamilyRecipe(odd.string(), asked);
+  Check(got.has_value() && !got->held && !got->layout_checked &&
+            EnvOr("SUPERROC_INK_LOOP_FUSE", "") == "1" &&
+            ::superroc::core::GetEnv("SUPERROC_INK_CTRL_MMA") == nullptr &&
+            !got->log.empty() &&
+            got->log.front().find("was not checked") != std::string::npos,
+        "--recipe family applies the exact switches and notes the layout");
+  UnsetFamilyKeys();
+  got = cli::RunFamilyRecipe(
+      odd.string(),
+      cli::ParseRecipeChoice(std::optional<std::string>("tuned")));
+  Check(got.has_value() && !got->held && got->tuned &&
+            EnvOr("SUPERROC_INK_CTRL_MMA", "") == "1" &&
+            EnvOr("SUPERROC_INK_LOOP_FUSE", "") == "1",
+        "--recipe tuned applies both tiers to an unchecked layout");
+  UnsetFamilyKeys();
+  // Through main()'s pre-scan, as `serve llm -m FILE` runs it.
+  const std::string o = odd.string();
+  const char* plain[] = {"superroc", "serve", "llm", "-m", o.c_str()};
+  Check(!cli::PrescanRecipeEnv({plain, 5}).has_value() &&
+            ::superroc::core::GetEnv("SUPERROC_INK_LOOP_FUSE") == nullptr,
+        "prescan default sets nothing for an unchecked layout");
+  const std::optional<cli::FamilyPrescan> taken = cli::TakeFamilyPrescan(o);
+  Check(taken.has_value() && taken->held && taken->applied.empty(),
+        "prescan hands the held record to the serve path");
+  ::setenv("SUPERROC_RECIPE", "family", 1);
+  Check(!cli::PrescanRecipeEnv({plain, 5}).has_value() &&
+            EnvOr("SUPERROC_INK_LOOP_FUSE", "") == "1",
+        "SUPERROC_RECIPE=family is an explicit choice");
+  (void)cli::TakeFamilyPrescan(o);
+  ::unsetenv("SUPERROC_RECIPE");
+  UnsetFamilyKeys();
+  // A family without exact switches is never held.
+  const fs::path kat = dir / "kat.gguf";
+  WriteTinyGguf(kat, "qwen35moe", {0, 2});
+  got = cli::RunFamilyRecipe(kat.string(), by_default);
+  Check(got.has_value() && !got->held && got->layout_checked &&
+            got->applied.empty() && got->log.empty(),
+        "a family without exact switches is not held and sets nothing");
+  UnsetFamilyKeys();
+}
+
+void TestRecipeSettingAndOtherCommands() {
+  using superroc::cli::ParseRecipeChoice;
+  using superroc::cli::RecipeKind;
+  using superroc::cli::RecipeSetting;
+  UnsetFamilyKeys();
+  ::unsetenv("SUPERROC_RECIPE");
+  Check(!RecipeSetting(std::nullopt).has_value(),
+        "no flag and no SUPERROC_RECIPE is unset");
+  ::setenv("SUPERROC_RECIPE", "off", 1);
+  Check(ParseRecipeChoice(RecipeSetting(std::nullopt)).kind == RecipeKind::kOff,
+        "SUPERROC_RECIPE=off applies when the flag is absent");
+  Check(ParseRecipeChoice(RecipeSetting(std::string("tuned"))).kind ==
+            RecipeKind::kTuned,
+        "the --recipe flag wins over SUPERROC_RECIPE");
+  const fs::path dir = MakeDir("famcmd");
+  const fs::path model = dir / "ink.gguf";
+  WriteTinyGguf(model, "inkling2_loop");
+  const std::string m = model.string();
+  // serve: the environment default, then the flag over it.
+  const char* serve_env_off[] = {"superroc", "serve", "llm", "-m", m.c_str()};
+  Check(!superroc::cli::PrescanRecipeEnv({serve_env_off, 5}).has_value() &&
+            ::superroc::core::GetEnv("SUPERROC_INK_QFOLD_USE") == nullptr,
+        "serve with SUPERROC_RECIPE=off applies no family switch");
+  const char* serve_flag[] = {"superroc", "serve",    "llm",   "-m",
+                              m.c_str(),  "--recipe", "family"};
+  Check(!superroc::cli::PrescanRecipeEnv({serve_flag, 7}).has_value() &&
+            EnvOr("SUPERROC_INK_QFOLD_USE", "") == "1",
+        "serve --recipe family wins over SUPERROC_RECIPE=off");
+  (void)superroc::cli::TakeFamilyPrescan(m);
+  UnsetFamilyKeys();
+  // prompt / bench / chat: the exact tier unless SUPERROC_RECIPE says else.
+  const char* bench_argv[] = {"superroc", "bench", "-m", m.c_str(), "-p", "64"};
+  Check(!superroc::cli::PrescanRecipeEnv({bench_argv, 6}).has_value() &&
+            ::superroc::core::GetEnv("SUPERROC_INK_QFOLD_USE") == nullptr,
+        "bench with SUPERROC_RECIPE=off applies no family switch");
+  ::unsetenv("SUPERROC_RECIPE");
+  Check(!superroc::cli::PrescanRecipeEnv({bench_argv, 6}).has_value() &&
+            EnvOr("SUPERROC_INK_QFOLD_USE", "") == "1" &&
+            ::superroc::core::GetEnv("SUPERROC_INK_CTRL_MMA") == nullptr,
+        "bench gets the family's exact switches");
+  UnsetFamilyKeys();
+  const char* prompt_argv[] = {"superroc", "prompt", "--model", m.c_str(),
+                               "hi"};
+  ::setenv("SUPERROC_RECIPE", "tuned", 1);
+  Check(!superroc::cli::PrescanRecipeEnv({prompt_argv, 5}).has_value() &&
+            EnvOr("SUPERROC_INK_QFOLD_USE", "") == "1" &&
+            EnvOr("SUPERROC_INK_CTRL_MMA", "") == "1",
+        "prompt with SUPERROC_RECIPE=tuned gets both tiers");
+  UnsetFamilyKeys();
+  ::unsetenv("SUPERROC_RECIPE");
+  const char* chat_argv[] = {"superroc", "chat", "-m", m.c_str()};
+  Check(!superroc::cli::PrescanRecipeEnv({chat_argv, 4}).has_value() &&
+            EnvOr("SUPERROC_INK_QFOLD_USE", "") == "1",
+        "chat gets the family's exact switches");
+  UnsetFamilyKeys();
+  // Other commands are untouched.
+  const char* video_argv[] = {"superroc", "video", "-m", m.c_str()};
+  Check(!superroc::cli::PrescanRecipeEnv({video_argv, 4}).has_value() &&
+            ::superroc::core::GetEnv("SUPERROC_INK_QFOLD_USE") == nullptr,
+        "a command that loads no text model gets no family switch");
+  // A recipe file cannot choose the recipe mode.
+  Write(
+      dir / "r.json",
+      R"({"schema": "superroc-recipe/1", "model": "ink.gguf", "env": {"SUPERROC_RECIPE": "tuned"}})");
+  RecipeSpec spec;
+  std::string err;
+  const bool parsed =
+      superroc::cli::ParseRecipeFile((dir / "r.json").string(), &spec, &err);
+  const bool valid =
+      parsed && superroc::cli::ValidateRecipeForModel(spec, m, TestFlag, &err);
+  Check(!valid && err.find("SUPERROC_RECIPE") != std::string::npos,
+        "a recipe file that sets SUPERROC_RECIPE is refused: " + err);
+  fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -917,6 +1482,13 @@ int main() {
   TestRawScan();
   TestEnvSafety();
   TestPrescan();
+  TestFamilyTable();
+  TestRecipeChoice();
+  TestFamilyApply();
+  TestRaon1FamilyRecipe();
+  TestFamilyPrescan();
+  TestCheckedLayouts();
+  TestRecipeSettingAndOtherCommands();
   if (failures == 0) {
     std::cout << "recipe_test PASS\n";
     return 0;

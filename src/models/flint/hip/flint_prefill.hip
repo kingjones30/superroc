@@ -248,21 +248,13 @@ bool FlintF16DenseEnabled() {
   return FlintF16DenseMode() == 1;
 }
 
-// Lane-owned F16 activation scratch (batch x k __half). hipMalloc on
-// first use, grown when batch*k exceeds it; never freed.
-void*& FlintF16DenseScratchPtr() {
-  static void* p = nullptr;
-  return p;
-}
-
-std::size_t& FlintF16DenseScratchElems() {
-  static std::size_t n = 0;
-  return n;
-}
-
-void* FlintF16DenseScratch(std::size_t elems) {
-  void*& p = FlintF16DenseScratchPtr();
-  std::size_t& have = FlintF16DenseScratchElems();
+// Per-session F16 activation scratch (batch x k __half). hipMalloc on
+// first use, grown when batch*k exceeds it; never freed. This lived
+// in a process-global pointer shared by every session's stream; two
+// sessions' prompt chunks on the device at once raced on its contents.
+void* FlintF16DenseScratch(QwenGpuArena& arena, std::size_t elems) {
+  void*& p = arena.d_flint_f16_scratch;
+  std::size_t& have = arena.flint_f16_scratch_elems;
   if (p == nullptr || have < elems) {
     if (p != nullptr) {
       hipFree(p);
@@ -301,27 +293,14 @@ bool FlintCastOnceOff() {
   }();
   return off;
 }
-const float*& FlintCastOnceSrc() {
-  static const float* p = nullptr;
-  return p;
-}
-std::size_t& FlintCastOnceBatch() {
-  static std::size_t n = 0;
-  return n;
-}
-std::size_t& FlintCastOnceElems() {
-  static std::size_t n = 0;
-  return n;
-}
-bool& FlintCastOnceValid() {
-  static bool v = false;
-  return v;
-}
-void FlintCastOnceInvalidate() {
-  FlintCastOnceValid() = false;
-  FlintCastOnceSrc() = nullptr;
-  FlintCastOnceBatch() = 0;
-  FlintCastOnceElems() = 0;
+// The cast-once record lived in process-global statics next to the
+// scratch; one session's hit test could read another session's source
+// pointer. It now rides the arena with the scratch it describes.
+void FlintCastOnceInvalidate(QwenGpuArena& arena) {
+  arena.flint_cast_valid = false;
+  arena.flint_cast_src = nullptr;
+  arena.flint_cast_batch = 0;
+  arena.flint_cast_elems = 0;
 }
 
 // Prefill router logits from a half copy of the gate weights
@@ -353,7 +332,7 @@ void FlintProject(QwenGpuArena& arena, const models::QwenTensorRef& weight,  // 
     throw std::runtime_error("flint prefill projection is empty");  // LFM2
   }  // LFM2
   if (batch == 1) {  // LFM2
-    FlintCastOnceInvalidate();  // keeps the cast-once cache sound
+    FlintCastOnceInvalidate(arena);  // keeps the cast-once cache sound
     LaunchGEMV(weight.data, weight.type, fp32, y, m, k, stream);  // LFM2
     FlintCheckGpu("flint prefill gemv failed");  // LFM2
     return;  // LFM2
@@ -363,19 +342,19 @@ void FlintProject(QwenGpuArena& arena, const models::QwenTensorRef& weight,  // 
        detail::IsNativeWmmaQuant(weight.type))) {
     const std::size_t elems = batch * k;
     const bool cast_hit =
-        !FlintCastOnceOff() && FlintCastOnceValid() &&
-        FlintCastOnceSrc() == fp32 &&
-        FlintCastOnceBatch() == batch &&
-        FlintCastOnceElems() == elems;
-    void* f16 = FlintF16DenseScratch(elems);  // (grown as needed)
+        !FlintCastOnceOff() && arena.flint_cast_valid &&
+        arena.flint_cast_src == fp32 &&
+        arena.flint_cast_batch == batch &&
+        arena.flint_cast_elems == elems;
+    void* f16 = FlintF16DenseScratch(arena, elems);  // (grown as needed)
     if (!cast_hit) {
       LaunchFloatToFp16(fp32, f16, elems, stream);
       FlintCheckGpu("flint prefill f16 cast failed");
       if (!FlintCastOnceOff()) {
-        FlintCastOnceSrc() = fp32;
-        FlintCastOnceBatch() = batch;
-        FlintCastOnceElems() = elems;
-        FlintCastOnceValid() = true;
+        arena.flint_cast_src = fp32;
+        arena.flint_cast_batch = batch;
+        arena.flint_cast_elems = elems;
+        arena.flint_cast_valid = true;
       }
     }
     LaunchBatchedQuantGEMMFp16(weight.type, weight.data, f16, y, batch, m, k,
@@ -383,7 +362,7 @@ void FlintProject(QwenGpuArena& arena, const models::QwenTensorRef& weight,  // 
     FlintCheckGpu("flint prefill f16 gemm failed");
     return;
   }
-  FlintCastOnceInvalidate();  // (non-F16 path: down, BF16, cached BF16)
+  FlintCastOnceInvalidate(arena);  // (non-F16 path: down, BF16, cached BF16)
   if (m * k > weight_elems) {  // LFM2
     throw std::runtime_error("flint prefill weight scratch is short");  // LFM2
   }  // LFM2
@@ -532,8 +511,10 @@ __global__ void FlintCheckStats(const void* p, bool half, long long n,
   }
 }
 
-float* FlintCheckDevOut() {
-  static float* p = nullptr;
+// The two-float diagnosis buffer was a process-global two sessions
+// could memset/kernel/sync over each other; it now rides the arena.
+float* FlintCheckDevOut(QwenGpuArena& arena) {
+  float*& p = arena.d_flint_check;
   if (p == nullptr) {
     if (hipMalloc(&p, 2 * sizeof(float)) != hipSuccess) return nullptr;
   }
@@ -542,9 +523,9 @@ float* FlintCheckDevOut() {
 
 // One stats pass over (p, half, n) on stream; writes finite max and the
 // non-finite count. Returns false on HIP failure (caller keeps its rc).
-bool FlintCheckOne(const void* p, bool half, long long n, hipStream_t stream,
-                   float* max_out, long long* nf_out) {
-  float* d = FlintCheckDevOut();
+bool FlintCheckOne(QwenGpuArena& arena, const void* p, bool half, long long n,
+                   hipStream_t stream, float* max_out, long long* nf_out) {
+  float* d = FlintCheckDevOut(arena);
   if (d == nullptr || p == nullptr || n <= 0) return false;
   if (hipMemsetAsync(d, 0, 2 * sizeof(float), stream) != hipSuccess) {
     return false;
@@ -592,48 +573,37 @@ bool FlintSideMoeOn() {
   const int m = FlintSideMode();
   return m == 1 || m == 3;
 }
-// One process-wide side stream (non-blocking) plus reusable E0..E3 events
-// (timing disabled). Created once; creation failure disables the side stream
-// (the sequential path below runs instead).
-hipStream_t FlintSideStream() {
-  static hipStream_t s = nullptr;
-  static bool tried = false;
-  if (!tried) {
-    tried = true;
-    if (hipStreamCreateWithFlags(&s, hipStreamNonBlocking) != hipSuccess) {
-      s = nullptr;
+// The side stream, its events and its scratch were process-global, so
+// two sessions' side overlaps shared them. One stream plus reusable E0..E3
+// events (timing disabled) per session, created lazily; creation failure
+// disables the side stream (the sequential path below runs instead).
+hipStream_t FlintSideStream(QwenGpuArena& arena) {
+  if (arena.flint_side_stream == nullptr) {
+    if (hipStreamCreateWithFlags(&arena.flint_side_stream,
+                                 hipStreamNonBlocking) != hipSuccess) {
+      arena.flint_side_stream = nullptr;
     }
   }
-  return s;
+  return arena.flint_side_stream;
 }
-hipEvent_t FlintSideEvent(int i) {
-  static hipEvent_t e[4] = {nullptr, nullptr, nullptr, nullptr};
-  static bool tried[4] = {false, false, false, false};
+hipEvent_t FlintSideEvent(QwenGpuArena& arena, int i) {
   if (i < 0 || i > 3) {
     throw std::runtime_error("flint side event index is out of range");
   }
-  if (!tried[i]) {
-    tried[i] = true;
-    if (hipEventCreateWithFlags(&e[i], hipEventDisableTiming) != hipSuccess) {
-      e[i] = nullptr;
+  if (arena.flint_side_event[i] == nullptr) {
+    if (hipEventCreateWithFlags(&arena.flint_side_event[i],
+                                hipEventDisableTiming) != hipSuccess) {
+      arena.flint_side_event[i] = nullptr;
     }
   }
-  return e[i];
+  return arena.flint_side_event[i];
 }
 // Second F16 activation scratch owned by the side stream: the main stream
 // keeps using FlintF16DenseScratch, and sharing one scratch across two
 // streams would race (today each of q/k/v casts again into the same one).
-void*& FlintSideScratchPtr() {
-  static void* p = nullptr;
-  return p;
-}
-std::size_t& FlintSideScratchElems() {
-  static std::size_t n = 0;
-  return n;
-}
-void* FlintSideScratch(std::size_t elems) {
-  void*& p = FlintSideScratchPtr();
-  std::size_t& have = FlintSideScratchElems();
+void* FlintSideScratch(QwenGpuArena& arena, std::size_t elems) {
+  void*& p = arena.d_flint_side_scratch;
+  std::size_t& have = arena.flint_side_scratch_elems;
   if (p == nullptr || have < elems) {
     if (p != nullptr) {
       hipFree(p);
@@ -657,18 +627,18 @@ bool FlintF16RouteCapable(core::GgmlType t) {
 // the F16 route is taken, the stream + events exist, and no dump/check hook
 // is armed (the checkers synchronize the stream, which would serialize the
 // legs and hide the overlap).
-bool FlintSideActive(std::size_t batch) {
+bool FlintSideActive(QwenGpuArena& arena, std::size_t batch) {
   if (!FlintSideOn() || !FlintF16DenseEnabled() || batch < 128) {
     return false;
   }
   if (FlintMoeF16CheckOn()) {
     return false;
   }
-  if (FlintSideStream() == nullptr) {
+  if (FlintSideStream(arena) == nullptr) {
     return false;
   }
   for (int i = 0; i < 4; ++i) {
-    if (FlintSideEvent(i) == nullptr) {
+    if (FlintSideEvent(arena, i) == nullptr) {
       return false;
     }
   }
@@ -791,19 +761,21 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
     }  // LFM2
   }  // LFM2
 
-  FlintCastOnceInvalidate();  // (chunks share arena pointers, new contents)
+  FlintCastOnceInvalidate(arena_);  // (chunks share arena pointers, new contents)
   // Pre-size both F16 activation scratches once at the arena's max
   // batch, before the first prefill. The growers hipFree an in-flight
   // buffer when a chunk exceeds all previous maxima; the side stream reads
-  // FlintF16DenseScratch while the main thread frees it (page fault under
-  // load). Pre-sized, the growers never fire again.
+  // the main scratch while the main thread frees it (page fault under
+  // load). Pre-sized, the growers never fire again. The scratches
+  // are per session (arena members), so this also needs no cross-session
+  // coordination.
   {
     const std::size_t pre_max =
         static_cast<std::size_t>(arena_.GetMaxBatch());
     const std::size_t pre_k = std::max<std::size_t>(
         {H, attn, I, shexp_ff});  // (every batch*k request)
-    (void)FlintF16DenseScratch(pre_max * pre_k);  // F8c (48 MB at 4096)
-    (void)FlintSideScratch(pre_max * H);  // F8c (16 MB at 4096)
+    (void)FlintF16DenseScratch(arena_, pre_max * pre_k);  // F8c (48 MB at 4096)
+    (void)FlintSideScratch(arena_, pre_max * H);  // F8c (16 MB at 4096)
   }
 
   // LFM2: copy tokens to arena_.d_prompt_tokens. // LFM2
@@ -849,7 +821,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                     arena_.d_k, batch, kv, H);  // LFM2
       FlintProjectQ8(arena_, layer.attn_v, arena_.d_scratch_q8_act,  // LFM2
                     arena_.d_v, batch, kv, H);  // LFM2
-    } else if (FlintSideActive(batch) &&  // overlap k/v with q
+    } else if (FlintSideActive(arena_, batch) &&  // overlap k/v with q
                FlintSideAttnOn() &&  // "attn" or "1"
                FlintF16RouteCapable(layer.attn_q.type) &&
                FlintF16RouteCapable(layer.attn_k.type) &&
@@ -858,24 +830,24 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
       // runs k and v from that copy while the main stream runs q; the main
       // stream waits for k/v before the q/k norms. Same kernels, same
       // inputs, same outputs as the sequential leg.
-      void* f16 = FlintF16DenseScratch(batch * H);
+      void* f16 = FlintF16DenseScratch(arena_, batch * H);
       LaunchFloatToFp16(arena_.d_normed, f16, batch * H,
                         arena_.stream);
       FlintCheckGpu("flint prefill side cast failed");
-      hipStream_t side = FlintSideStream();
-      FlintSideCheck(hipEventRecord(FlintSideEvent(0), arena_.stream),
+      hipStream_t side = FlintSideStream(arena_);
+      FlintSideCheck(hipEventRecord(FlintSideEvent(arena_, 0), arena_.stream),
                      "flint prefill side record E0 failed");
-      FlintSideCheck(hipStreamWaitEvent(side, FlintSideEvent(0)),
+      FlintSideCheck(hipStreamWaitEvent(side, FlintSideEvent(arena_, 0)),
                      "flint prefill side wait E0 failed");
       FlintGemmFromF16(layer.attn_k, f16, arena_.d_k, batch, kv, H,
                        side);
       FlintGemmFromF16(layer.attn_v, f16, arena_.d_v, batch, kv, H,
                        side);
-      FlintSideCheck(hipEventRecord(FlintSideEvent(1), side),
+      FlintSideCheck(hipEventRecord(FlintSideEvent(arena_, 1), side),
                      "flint prefill side record E1 failed");
       FlintGemmFromF16(layer.attn_q, f16, arena_.d_q, batch, attn, H,
                        arena_.stream);
-      FlintSideCheck(hipStreamWaitEvent(arena_.stream, FlintSideEvent(1)),
+      FlintSideCheck(hipStreamWaitEvent(arena_.stream, FlintSideEvent(arena_, 1)),
                      "flint prefill side wait E1 failed");
     } else {  // LFM2
       FlintProject(arena_, layer.attn_q, arena_.d_normed, bf16,  // LFM2
@@ -1057,7 +1029,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
         FlintCheckGpu("flint prefill shexp swiglu q8 failed");
         FlintProjectQ8(arena_, layer.ffn_down_shexp, arena_.d_scratch_q8_act,
                       arena_.d_attn_out, batch, H, shexp_ff);
-      } else if (FlintSideActive(batch) &&  // overlap shared expert
+      } else if (FlintSideActive(arena_, batch) &&  // overlap shared expert
                  FlintSideMoeOn() &&  // "moe" or "1"
                  FlintF16RouteCapable(layer.ffn_gate_shexp.type) &&
                  FlintF16RouteCapable(layer.ffn_up_shexp.type)) {
@@ -1066,12 +1038,12 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
         // the main stream below runs router + routed experts. Same kernels,
         // same inputs, same outputs as the sequential leg.
         side_moe = true;
-        hipStream_t side = FlintSideStream();
-        FlintSideCheck(hipEventRecord(FlintSideEvent(2), arena_.stream),
+        hipStream_t side = FlintSideStream(arena_);
+        FlintSideCheck(hipEventRecord(FlintSideEvent(arena_, 2), arena_.stream),
                        "flint prefill side record E2 failed");
-        FlintSideCheck(hipStreamWaitEvent(side, FlintSideEvent(2)),
+        FlintSideCheck(hipStreamWaitEvent(side, FlintSideEvent(arena_, 2)),
                        "flint prefill side wait E2 failed");
-        void* side_f16 = FlintSideScratch(batch * H);
+        void* side_f16 = FlintSideScratch(arena_, batch * H);
         LaunchFloatToFp16(arena_.d_normed, side_f16, batch * H, side);
         FlintCheckGpu("flint prefill side shexp cast failed");
         FlintGemmFromF16(layer.ffn_gate_shexp, side_f16,
@@ -1089,7 +1061,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
         FlintProject(arena_, layer.ffn_down_shexp, arena_.d_ffn_act, bf16,
                      arena_.d_attn_out, batch, H, shexp_ff, weight_elems,
                      false, side);  // F8 (today's BF16 path, side stream)
-        FlintSideCheck(hipEventRecord(FlintSideEvent(3), side),
+        FlintSideCheck(hipEventRecord(FlintSideEvent(arena_, 3), side),
                        "flint prefill side record E3 failed");
       } else {
         FlintProject(arena_, layer.ffn_gate_shexp, arena_.d_normed, bf16,
@@ -1118,7 +1090,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
           // Same (T, N) geometry as today's F32 call below: A is
           // [n_expert][H] half, X is [batch][H] half, Y is row-major
           // [batch][n_expert] F32; only the accumulation differs.
-          void* x_f16 = FlintF16DenseScratch(batch * H);
+          void* x_f16 = FlintF16DenseScratch(arena_, batch * H);
           LaunchFloatToFp16(arena_.d_normed, x_f16, batch * H,
                             arena_.stream);
           FlintCheckGpu("flint prefill router f16 cast failed");
@@ -1134,7 +1106,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
               static_cast<int>(H), &zero, arena_.d_moe_logits, HIP_R_32F,
               static_cast<int>(n_expert), HIPBLAS_COMPUTE_32F,
               HIPBLAS_GEMM_DEFAULT));
-          FlintCastOnceInvalidate();  // (scratch holds the router cast now)
+          FlintCastOnceInvalidate(arena_);  // (scratch holds the router cast now)
         } else {
           LaunchHipblasGEMM(arena_.hipblas_handle, layer.ffn_gate_inp.data,
                             false, arena_.d_normed, arena_.d_moe_logits, batch,
@@ -1203,13 +1175,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
         long long gx_nf = -1;
         float gy_max = -1.0F;
         long long gy_nf = -1;
-        if (!FlintCheckOne(arena_.d_normed, false, nxy, arena_.stream,
-                           &gx_max, &gx_nf)) {
+        if (!FlintCheckOne(arena_, arena_.d_normed, false, nxy,
+                           arena_.stream, &gx_max, &gx_nf)) {
           gx_max = -1.0F;
           gx_nf = -1;
         }
-        if (!FlintCheckOne(arena_.d_ffn_out, false, nxy, arena_.stream,
-                           &gy_max, &gy_nf)) {
+        if (!FlintCheckOne(arena_, arena_.d_ffn_out, false, nxy,
+                           arena_.stream, &gy_max, &gy_nf)) {
           gy_max = -1.0F;
           gy_nf = -1;
         }
@@ -1218,7 +1190,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
         std::fflush(stderr);
       }
       if (side_moe) {  // shared expert (side stream) done before the add
-        FlintSideCheck(hipStreamWaitEvent(arena_.stream, FlintSideEvent(3)),
+        FlintSideCheck(hipStreamWaitEvent(arena_.stream, FlintSideEvent(arena_, 3)),
                        "flint prefill side wait E3 failed");
       }
       LaunchBatchedResidualAdd(arena_.d_ffn_out, arena_.d_attn_out,

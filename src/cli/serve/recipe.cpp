@@ -1,16 +1,21 @@
 #include "src/cli/serve/recipe.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <memory>
+#include <set>
 #include <sstream>
 
 #include "src/core/env.hpp"
+#include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
+#include "src/core/model_family.hpp"
 
 namespace superroc::cli {
 namespace {
@@ -106,7 +111,9 @@ bool IsRecipeArgFlag(std::string_view canonical) {
 // llm options are parsed (serve.cpp: SUPERROC_HOST, SUPERROC_PORT). No other
 // engine variable read in src/cli/serve sets a listen or auth default.
 bool IsLauncherEnvKey(std::string_view key) {
-  return key == "SUPERROC_HOST" || key == "SUPERROC_PORT";
+  // SUPERROC_RECIPE chooses the recipe mode itself: a recipe cannot set it.
+  return key == "SUPERROC_HOST" || key == "SUPERROC_PORT" ||
+         key == "SUPERROC_RECIPE";
 }
 
 // Variables whose value names a program to run or a file the engine writes
@@ -865,6 +872,465 @@ RecipeMerge MergeRecipeArgs(
   return out;
 }
 
+// ---- Built-in family switches --------------------------------------------
+
+namespace {
+
+using ::superroc::core::ModelFamilyId;
+
+struct FamilyRow {
+  ModelFamilyId family;
+  FamilySwitch sw;
+};
+
+constexpr FamilyTier kExact = FamilyTier::kExact;
+constexpr FamilyTier kTuned = FamilyTier::kTuned;
+
+// One row per (family, switch). A switch is listed as kExact only when the
+// engine code that reads it keeps every value bit for bit (same kernels'
+// arithmetic in the same order, or the same bytes written by another
+// launch) and a served A/B on the family's reference file returned
+// byte-identical greedy texts with and without it. Everything that moves a
+// logit, however little, is kTuned, and so is every drafting policy.
+// A switch that needs another one to act (for example the Flint overlap,
+// which needs the F16 dense route) does nothing without it.
+constexpr FamilyRow kFamilyRows[] = {
+    // Inkling 2 Mini.
+    {ModelFamilyId::kInkling2Loop,
+     {"SUPERROC_INK_DATTN_COMBINE_WIDE", "1", kExact}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DATTN_SWZ", "1", kExact}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DECODE_KFAST", "1", kExact}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_LOOP_FUSE", "1", kExact}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_MOE_F16_TR", "128", kExact}},
+    {ModelFamilyId::kInkling2Loop,
+     {"SUPERROC_INK_PREFILL_CHUNK", "4096", kExact}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_QFOLD_ATTN", "1", kExact}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_QFOLD_MOE", "1", kExact}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_QFOLD_USE", "1", kExact}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_ATTN_FASTEDGE", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_CTRL_MMA", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DATTN_QKPAR", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop,
+     {"SUPERROC_INK_MOE_SITU_FUSED", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DSPARK_RESUME", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop,
+     {"SUPERROC_INK_DSPARK_SHORTLIST", "1", kTuned}},
+    // 13 = wide experts, control rows and device drafter round.
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_ROWS2", "13", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_DSPARK_P_MIN", "0.8", kTuned}},
+    {ModelFamilyId::kInkling2Loop,
+     {"SUPERROC_DSPARK_PRIME_BATCH", "2", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_DSPARK_RING", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_DSPARK_WIDTH", "value", kTuned}},
+    // Flint.
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_ATTN_SWAWIN", "1", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_DENSE_TILE", "1", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_FUSE_QKROPE", "1", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_FUSE_QUANT", "1", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_FUSE_RESADD", "1", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_FUSE_ROUTER", "1", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_SIDE", "attn", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_SNAPSHOT_SWA_COMPACT", "1", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_ATTN_FASTEDGE", "1", kTuned}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_F16_DENSE", "1", kTuned}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_KV16_DECODE", "1", kTuned}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_ROUTER_F16_PF", "1", kTuned}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_SPLITS_AUTO", "512", kTuned}},
+    {ModelFamilyId::kFlint, {"SUPERROC_MOE_F16_EXPERTS", "1", kTuned}},
+    {ModelFamilyId::kFlint, {"SUPERROC_MOE_F16_SHIFT", "4", kTuned}},
+    // Ling 3 (bailingmoe3).
+    {ModelFamilyId::kBailingMoe3, {"SUPERROC_LING3_DECODE_FUSE", "1", kExact}},
+    {ModelFamilyId::kBailingMoe3,
+     {"SUPERROC_LING3_VERIFY_MULTIROW", "1", kExact}},
+    // With MTP drafting on, the prompt cache needs the MTP head's state in
+    // the snapshot; without this switch follow-up turns are not reused.
+    {ModelFamilyId::kBailingMoe3, {"SUPERROC_LING3_MTP_CACHE", "1", kExact}},
+    {ModelFamilyId::kBailingMoe3, {"LING3_MLA_FW", "1", kTuned}},
+    {ModelFamilyId::kBailingMoe3, {"LING3_MLA_TILE", "1", kTuned}},
+    {ModelFamilyId::kBailingMoe3, {"LING3_MLA_TILE_MAX", "16384", kTuned}},
+    {ModelFamilyId::kBailingMoe3, {"LING3_MLA_WMMA2", "1", kTuned}},
+    {ModelFamilyId::kBailingMoe3, {"LING3_MOE_V2", "4", kTuned}},
+    {ModelFamilyId::kBailingMoe3, {"SUPERROC_LING3_MTP_SAMPLED", "1", kTuned}},
+    // MoE on the Qwen chassis (qwen35moe): the F16 prompt route for the
+    // mixers and the experts.
+    {ModelFamilyId::kQwen35Moe, {"SUPERROC_MOE_F16_EXPERTS", "1", kTuned}},
+    {ModelFamilyId::kQwen35Moe, {"SUPERROC_MOE_F16_MIXERS", "1", kTuned}},
+    // Raon-1.
+    {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_MLA_ABSORB", "1", kTuned}},
+    {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_MLA_WIDE", "1", kTuned}},
+    {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_MLA_FW", "1", kTuned}},
+    {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_MLA_W2", "1", kTuned}},
+    {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_PF_DELTA2", "1", kTuned}},
+    {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_PF_DENSE_GRP", "2", kTuned}},
+    {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_PF_DENSE_MERGE", "1", kTuned}},
+    {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_PF_EXP16", "1", kTuned}},
+    {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_PF_F32Q8", "1", kTuned}},
+    {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_PF_MOE_GRP", "1", kTuned}},
+    {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_PF_ROUTER_BATCH", "2", kTuned}},
+    // LFM2 and LFM2 MoE: prompt attention on the matrix units, F16 dense
+    // projections and routed experts. Opt out with the variable set to 0.
+    {ModelFamilyId::kLfm2, {"SUPERROC_LFM2_PF_F16DENSE", "1", kTuned}},
+    {ModelFamilyId::kLfm2, {"SUPERROC_LFM2_PF_WMMA", "1", kTuned}},
+    {ModelFamilyId::kLfm2Moe, {"SUPERROC_LFM2_PF_F16DENSE", "1", kTuned}},
+    {ModelFamilyId::kLfm2Moe, {"SUPERROC_LFM2_PF_WMMA", "1", kTuned}},
+};
+
+}  // namespace
+
+std::vector<FamilySwitch> FamilySwitches(std::string_view arch) {
+  std::vector<FamilySwitch> out;
+  const ::superroc::core::ModelFamily* family =
+      ::superroc::core::FindModelFamily(arch);
+  if (family == nullptr) {
+    return out;
+  }
+  for (const FamilyTier tier : {kExact, kTuned}) {
+    for (const FamilyRow& row : kFamilyRows) {
+      if (row.family == family->id && row.sw.tier == tier) {
+        out.push_back(row.sw);
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<std::pair<std::string_view, FamilySwitch>> AllFamilySwitches() {
+  std::vector<std::pair<std::string_view, FamilySwitch>> out;
+  for (const FamilyRow& row : kFamilyRows) {
+    out.emplace_back(::superroc::core::ModelFamilyArch(row.family), row.sw);
+  }
+  return out;
+}
+
+namespace {
+struct CheckedLayoutRow {
+  ::superroc::core::ModelFamilyId family;
+  std::uint64_t layout;
+  std::string_view file;  // the file the check ran on, for the reader
+};
+// One row per storage layout (StorageLayoutId) of a file whose greedy
+// replies, content and reasoning, were byte-identical with the family's exact
+// switches and with none: tools/recipe/onboard_like.py, check
+// exact_family_vs_off. `superroc recipe FILE` prints a file's layout id. A
+// family with exact switches and no row here gets them only on request
+// (--recipe family).
+constexpr CheckedLayoutRow kCheckedLayouts[] = {
+    {::superroc::core::ModelFamilyId::kInkling2Loop, 0xeecb8f7b4751b64eULL,
+     "Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf"},
+    {::superroc::core::ModelFamilyId::kFlint, 0xf045a4966d7345f9ULL,
+     "Flint-M7.gguf"},
+    {::superroc::core::ModelFamilyId::kBailingMoe3, 0x2f383f1c84d397d1ULL,
+     "Ling-3.0-flash-ROCmFP4-STRIX-MTP-Q4_0-00001-of-00002.gguf"},
+};
+}  // namespace
+
+std::uint64_t StorageLayoutId(
+    const std::vector<std::pair<std::string, std::string>>& name_and_type) {
+  std::set<std::string> lines;
+  for (const auto& [name, type] : name_and_type) {
+    std::string role;
+    std::size_t begin = 0;
+    while (begin <= name.size()) {
+      std::size_t end = name.find('.', begin);
+      if (end == std::string::npos) {
+        end = name.size();
+      }
+      const std::string_view part(name.data() + begin, end - begin);
+      const bool number =
+          !part.empty() && std::all_of(part.begin(), part.end(), [](char c) {
+            return c >= '0' && c <= '9';
+          });
+      role += (role.empty() && begin == 0 ? "" : ".");
+      role += number ? std::string("N") : std::string(part);
+      begin = end + 1;
+    }
+    lines.insert(role + "=" + type);
+  }
+  std::uint64_t hash = 14695981039346656037ULL;  // FNV-1a, 64 bits
+  for (const std::string& line : lines) {
+    for (const char c : line + "\n") {
+      hash ^= static_cast<unsigned char>(c);
+      hash *= 1099511628211ULL;
+    }
+  }
+  return hash;
+}
+
+std::string LayoutIdText(std::uint64_t id) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(16, '0');
+  for (int i = 15; i >= 0; --i) {
+    out[static_cast<std::size_t>(i)] = kHex[id & 0xFU];
+    id >>= 4U;
+  }
+  return out;
+}
+
+std::vector<std::uint64_t> FamilyCheckedLayouts(std::string_view arch) {
+  std::vector<std::uint64_t> out;
+  if (const ::superroc::core::ModelFamily* family =
+          ::superroc::core::FindModelFamily(arch)) {
+    for (const CheckedLayoutRow& row : kCheckedLayouts) {
+      if (row.family == family->id) {
+        out.push_back(row.layout);
+      }
+    }
+  }
+  return out;
+}
+
+std::optional<std::string> RecipeSetting(
+    const std::optional<std::string>& flag) {
+  if (flag.has_value()) {
+    return flag;
+  }
+  if (const char* env = ::superroc::core::GetEnv("SUPERROC_RECIPE")) {
+    return std::string(env);
+  }
+  return std::nullopt;
+}
+
+RecipeChoice ParseRecipeChoice(const std::optional<std::string>& value) {
+  RecipeChoice choice;
+  if (!value.has_value() || *value == "family") {
+    choice.kind = RecipeKind::kFamily;
+    choice.by_default = !value.has_value();
+  } else if (value->empty() || *value == "off") {
+    choice.kind = RecipeKind::kOff;
+  } else if (*value == "tuned") {
+    choice.kind = RecipeKind::kTuned;
+  } else {
+    choice.kind = RecipeKind::kFile;
+    choice.file = *value;
+    choice.by_default = true;  // a recipe file does not ask for them by name
+  }
+  return choice;
+}
+
+std::optional<std::string> ReadModelArchitecture(const std::string& model_path,
+                                                 std::string* err) {
+  std::string reason;
+  const std::unique_ptr<::superroc::core::GgufReader> reader =
+      ::superroc::core::GgufReader::OpenFile(
+          model_path, &reason,
+          ::superroc::core::GgufReader::FileRole::kMetadata);
+  if (reader == nullptr) {
+    if (err != nullptr) {
+      *err = reason.empty() ? "cannot read '" + model_path + "'" : reason;
+    }
+    return std::nullopt;
+  }
+  const std::optional<std::string_view> arch =
+      reader->GetMetadataString("general.architecture");
+  if (!arch.has_value() || arch->empty()) {
+    if (err != nullptr) {
+      *err = "'" + model_path + "' has no general.architecture";
+    }
+    return std::nullopt;
+  }
+  return std::string(*arch);
+}
+
+std::optional<ModelHeaderFacts> ReadModelHeaderFacts(
+    const std::string& model_path, std::string* err) {
+  std::string reason;
+  const std::unique_ptr<::superroc::core::GgufReader> reader =
+      ::superroc::core::GgufReader::OpenFile(
+          model_path, &reason,
+          ::superroc::core::GgufReader::FileRole::kMetadata);
+  if (reader == nullptr) {
+    if (err != nullptr) {
+      *err = reason.empty() ? "cannot read '" + model_path + "'" : reason;
+    }
+    return std::nullopt;
+  }
+  const std::optional<std::string_view> arch =
+      reader->GetMetadataString("general.architecture");
+  if (!arch.has_value() || arch->empty()) {
+    if (err != nullptr) {
+      *err = "'" + model_path + "' has no general.architecture";
+    }
+    return std::nullopt;
+  }
+  ModelHeaderFacts facts;
+  facts.arch = std::string(*arch);
+  std::set<std::string> types;
+  std::vector<std::pair<std::string, std::string>> name_and_type;
+  for (const ::superroc::core::GgufTensorInfo& tensor : reader->GetTensors()) {
+    const std::string type(::superroc::core::ToString(tensor.type));
+    types.insert(type);
+    name_and_type.emplace_back(std::string(tensor.name), type);
+  }
+  facts.types.assign(types.begin(), types.end());
+  facts.tensors = name_and_type.size();
+  facts.layout_id = StorageLayoutId(name_and_type);
+  return facts;
+}
+
+std::vector<std::string> ApplyFamilyEnv(
+    std::string_view arch, bool tuned,
+    std::map<std::string, std::string>* applied) {
+  std::vector<std::string> log;
+  for (const FamilySwitch& sw : FamilySwitches(arch)) {
+    if (sw.tier == kTuned && !tuned) {
+      continue;
+    }
+    const std::string key(sw.key);
+    const std::string value(sw.value);
+    if (::superroc::core::GetEnv(key.c_str()) != nullptr) {
+      log.push_back("[recipe] family kept env " + key);
+      continue;
+    }
+    ::setenv(key.c_str(), value.c_str(), 0);
+    if (applied != nullptr) {
+      (*applied)[key] = value;
+    }
+    log.push_back("[recipe] family env " + key + "=" + value);
+  }
+  return log;
+}
+
+std::optional<FamilyPrescan> RunFamilyRecipe(const std::string& model,
+                                             const RecipeChoice& choice,
+                                             std::string_view how_to_apply) {
+  const std::optional<ModelHeaderFacts> facts = ReadModelHeaderFacts(model);
+  if (!facts.has_value()) {
+    return std::nullopt;
+  }
+  FamilyPrescan result;
+  result.model = model;
+  result.arch = facts->arch;
+  result.tuned = choice.kind == RecipeKind::kTuned;
+  result.layout_id = facts->layout_id;
+  bool has_exact = false;
+  for (const FamilySwitch& sw : FamilySwitches(facts->arch)) {
+    has_exact = has_exact || sw.tier == kExact;
+  }
+  const std::vector<std::uint64_t> checked = FamilyCheckedLayouts(facts->arch);
+  // A header without tensors has no layout to check (and cannot be served).
+  result.layout_checked = !has_exact || facts->tensors == 0 ||
+                          std::find(checked.begin(), checked.end(),
+                                    facts->layout_id) != checked.end();
+  if (!result.layout_checked) {
+    const std::string id = LayoutIdText(facts->layout_id);
+    if (choice.by_default) {
+      result.held = true;
+      result.log.push_back(
+          "[recipe] family switches not applied: this file's storage layout (" +
+          id + ") was not checked with them (" + std::string(how_to_apply) +
+          " applies them)");
+      return result;
+    }
+    result.log.push_back("[recipe] family note: this file's storage layout (" +
+                         id + ") was not checked with these switches");
+  }
+  std::vector<std::string> lines =
+      ApplyFamilyEnv(facts->arch, result.tuned, &result.applied);
+  result.log.insert(result.log.end(), lines.begin(), lines.end());
+  return result;
+}
+
+int RunRecipe(std::span<const char* const> args) {
+  std::vector<std::string> tokens;
+  for (const char* a : args) {
+    tokens.emplace_back(a == nullptr ? "" : a);
+  }
+  std::string model;
+  bool help = tokens.empty();
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    const std::string& t = tokens[i];
+    if (t == "-h" || t == "--help") {
+      help = true;
+    } else if ((t == "-m" || t == "--model") && i + 1 < tokens.size()) {
+      model = tokens[++i];
+    } else if (!t.empty() && t[0] != '-' && model.empty()) {
+      model = t;
+    } else {
+      std::cerr << "Error: unknown argument '" << t << "'\n";
+      return 2;
+    }
+  }
+  if (help || model.empty()) {
+    std::cout
+        << "Usage: superroc recipe <MODEL.gguf>\n\n"
+        << "Prints one JSON object: the model's architecture, its tensor\n"
+        << "types, and the built-in switches `serve llm` applies to it by\n"
+        << "default (exact) or with `--recipe tuned` (tuned). Reads the file\n"
+        << "header only.\n";
+    return help ? 0 : 2;
+  }
+  std::string reason;
+  const std::unique_ptr<::superroc::core::GgufReader> reader =
+      ::superroc::core::GgufReader::OpenFile(
+          model, &reason, ::superroc::core::GgufReader::FileRole::kMetadata);
+  if (reader == nullptr) {
+    std::cerr << "Error: "
+              << (reason.empty() ? "cannot read the model" : reason) << "\n";
+    return 2;
+  }
+  const std::string arch(
+      reader->GetMetadataString("general.architecture").value_or(""));
+  json::Value out = json::Value::object();
+  out["model"] = BasenameOf(model);
+  out["architecture"] = arch;
+  out["family_known"] = ::superroc::core::FindModelFamily(arch) != nullptr;
+  out["name"] =
+      std::string(reader->GetMetadataString("general.name").value_or(""));
+  // Tensor census by storage type: count, elements and bytes.
+  std::map<std::string, std::array<std::uint64_t, 3>> census;
+  for (const ::superroc::core::GgufTensorInfo& tensor : reader->GetTensors()) {
+    auto& slot = census[std::string(::superroc::core::ToString(tensor.type))];
+    slot[0] += 1;
+    slot[1] += tensor.ElementCount();
+    slot[2] += tensor.size_bytes;
+  }
+  json::Value types = json::Value::object();
+  for (const auto& kv : census) {
+    json::Value row = json::Value::object();
+    row["tensors"] = static_cast<unsigned long long>(kv.second[0]);
+    row["elements"] = static_cast<unsigned long long>(kv.second[1]);
+    row["bytes"] = static_cast<unsigned long long>(kv.second[2]);
+    types[kv.first] = std::move(row);
+  }
+  out["tensor_types"] = std::move(types);
+  out["tensors"] = static_cast<unsigned long long>(reader->GetTensorCount());
+  out["has_mtp_tensors"] = reader->HasMtpTensors();
+  out["has_vision_tensors"] = reader->HasVisionTensors();
+  json::Value exact = json::Value::object();
+  json::Value tuned = json::Value::object();
+  for (const FamilySwitch& sw : FamilySwitches(arch)) {
+    (sw.tier == kExact ? exact : tuned)[std::string(sw.key)] =
+        std::string(sw.value);
+  }
+  // The file's storage layout and the layouts the exact switches were
+  // checked with: `serve` holds the exact switches back for another layout
+  // unless --recipe family or tuned asks for them.
+  std::vector<std::pair<std::string, std::string>> name_and_type;
+  for (const ::superroc::core::GgufTensorInfo& tensor : reader->GetTensors()) {
+    name_and_type.emplace_back(
+        std::string(tensor.name),
+        std::string(::superroc::core::ToString(tensor.type)));
+  }
+  const std::uint64_t layout = StorageLayoutId(name_and_type);
+  bool has_exact = false;
+  for (const FamilySwitch& sw : FamilySwitches(arch)) {
+    has_exact = has_exact || sw.tier == kExact;
+  }
+  bool layout_checked = false;
+  json::Value checked = json::Value::array();
+  for (const std::uint64_t id : FamilyCheckedLayouts(arch)) {
+    checked.push_back(LayoutIdText(id));
+    layout_checked = layout_checked || id == layout;
+  }
+  out["layout_id"] = LayoutIdText(layout);
+  out["checked_layouts"] = std::move(checked);
+  out["default_applies_exact"] = has_exact && layout_checked;
+  out["exact"] = std::move(exact);
+  out["tuned"] = std::move(tuned);
+  std::cout << out.dump() << "\n";
+  return 0;
+}
+
 namespace {
 AppliedRecipe& StoredRecipe() {
   static AppliedRecipe stored;
@@ -883,7 +1349,26 @@ PrescanSlot& Slot() {
   static PrescanSlot slot;
   return slot;
 }
+
+struct FamilySlot {
+  bool ran = false;
+  FamilyPrescan result;
+};
+
+FamilySlot& FamilySlotRef() {
+  static FamilySlot slot;
+  return slot;
+}
 }  // namespace
+
+std::optional<FamilyPrescan> TakeFamilyPrescan(const std::string& model) {
+  FamilySlot& slot = FamilySlotRef();
+  if (!slot.ran || slot.result.model != model) {
+    return std::nullopt;
+  }
+  slot.ran = false;
+  return std::move(slot.result);
+}
 
 void SetAppliedRecipe(AppliedRecipe recipe) {
   StoredRecipe() = std::move(recipe);
@@ -918,10 +1403,39 @@ std::optional<int> PrescanRecipeEnv(std::span<const char* const> args) {
   for (const char* a : args) {
     tokens.emplace_back(a == nullptr ? "" : a);
   }
+  // `prompt`, `bench` and `chat` load a text model too. They take no
+  // --recipe and read no recipe file, but they get the model family's exact
+  // switches, so a speed measured there is the speed `serve` runs at.
+  // SUPERROC_RECIPE=off turns that off, =tuned adds the tuned tier.
+  if (tokens.size() >= 3 &&
+      (tokens[1] == "prompt" || tokens[1] == "bench" || tokens[1] == "chat")) {
+    const RecipeChoice choice = ParseRecipeChoice(RecipeSetting(std::nullopt));
+    if (choice.kind == RecipeKind::kOff) {
+      return std::nullopt;
+    }
+    tokens.erase(tokens.begin(), tokens.begin() + 2);
+    const std::optional<std::string> model =
+        ScanRawOption(tokens, {"-m", "--model"});
+    if (!model.has_value() || model->empty()) {
+      return std::nullopt;
+    }
+    if (const std::optional<FamilyPrescan> family =
+            RunFamilyRecipe(*model, choice, "SUPERROC_RECIPE=family")) {
+      if (family->held) {
+        std::cerr << family->log.front() << "\n";
+      } else if (!family->applied.empty()) {
+        std::cerr << "[recipe] family " << family->arch << ": "
+                  << family->applied.size()
+                  << (family->tuned ? " exact and tuned" : " exact")
+                  << " switches on (SUPERROC_RECIPE=off for none)\n";
+      }
+    }
+    return std::nullopt;
+  }
   // Only `serve ... llm` takes --recipe: `serve` must be the command (the
   // first argument, as main dispatches it) and `llm` its subcommand. Other
-  // commands and serve subcommands never export a recipe's variables, and
-  // only the llm arguments are scanned, as on the serve path.
+  // serve subcommands never export a recipe's variables, and only the llm
+  // arguments are scanned, as on the serve path.
   if (tokens.size() < 3 || tokens[1] != "serve") {
     return std::nullopt;
   }
@@ -934,39 +1448,53 @@ std::optional<int> PrescanRecipeEnv(std::span<const char* const> args) {
   }
   tokens.erase(tokens.begin(),
                tokens.begin() + static_cast<std::ptrdiff_t>(llm_at) + 1);
-  const std::optional<std::string> recipe = ScanRawOption(tokens, {"--recipe"});
-  if (!recipe.has_value() || *recipe == "off" || recipe->empty()) {
+  const RecipeChoice choice =
+      ParseRecipeChoice(RecipeSetting(ScanRawOption(tokens, {"--recipe"})));
+  if (choice.kind == RecipeKind::kOff) {
     return std::nullopt;
   }
-  std::string path = *recipe;
   const std::optional<std::string> model =
       ScanRawOption(tokens, {"-m", "--model"});
-  if (path == "auto") {
-    if (!model.has_value() || model->empty()) {
-      return std::nullopt;  // The serve path reports the missing --model.
+  if (choice.kind == RecipeKind::kFile) {
+    std::string path = choice.file;
+    if (path == "auto") {
+      if (!model.has_value() || model->empty()) {
+        return std::nullopt;  // The serve path reports the missing --model.
+      }
+      path = (std::filesystem::path(*model).parent_path() / kAutoFileName)
+                 .string();
     }
-    path =
-        (std::filesystem::path(*model).parent_path() / kAutoFileName).string();
+    RecipeSpec spec;
+    std::string err;
+    if (!ParseRecipeFile(path, &spec, &err)) {
+      std::cerr << "Error: " << err << "\n";
+      return 2;
+    }
+    if (model.has_value() && !model->empty() &&
+        BasenameOf(*model) != spec.model) {
+      std::cerr << "Error: [recipe] model '" << spec.model
+                << "' does not match basename of '" << *model << "' in '"
+                << path << "'\n";
+      return 2;
+    }
+    PrescanSlot& slot = Slot();
+    slot.ran = true;
+    slot.file = path;
+    slot.applied_env.clear();
+    slot.applied_files.clear();
+    slot.log = ApplyRecipeEnv(spec, &slot.applied_env, &slot.applied_files);
   }
-  RecipeSpec spec;
-  std::string err;
-  if (!ParseRecipeFile(path, &spec, &err)) {
-    std::cerr << "Error: " << err << "\n";
-    return 2;
+  // The family's built-in switches come last, so the recipe file's values
+  // (set just above) and everything already in the environment win. A model
+  // whose header cannot be read gets none here; the serve path reports the
+  // model error itself.
+  if (model.has_value() && !model->empty()) {
+    if (std::optional<FamilyPrescan> result = RunFamilyRecipe(*model, choice)) {
+      FamilySlot& family = FamilySlotRef();
+      family.ran = true;
+      family.result = std::move(*result);
+    }
   }
-  if (model.has_value() && !model->empty() &&
-      BasenameOf(*model) != spec.model) {
-    std::cerr << "Error: [recipe] model '" << spec.model
-              << "' does not match basename of '" << *model << "' in '" << path
-              << "'\n";
-    return 2;
-  }
-  PrescanSlot& slot = Slot();
-  slot.ran = true;
-  slot.file = path;
-  slot.applied_env.clear();
-  slot.applied_files.clear();
-  slot.log = ApplyRecipeEnv(spec, &slot.applied_env, &slot.applied_files);
   return std::nullopt;
 }
 

@@ -915,7 +915,9 @@ int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
                            int n_expert, int hidden, int n_ff, float* y,
                            hipStream_t stream) {
   // Not taken: the caller keeps today's grouped path.
-  if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST || n_tokens < 128 ||
+  if ((qtype != SUPERROC_FP4_Q4_0_ROCMFP4 &&
+       qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) ||
+      n_tokens < 128 ||
       (hidden % 64) != 0 || (n_ff % 64) != 0 || n_expert > 1024 ||
       n_used < 1 || n_used > 8) {
     return 1;
@@ -1033,9 +1035,14 @@ int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
   const int pair_shift = MoeF16Shift();
   const float down_scale =
       pair_shift == 0 ? 1.0F : static_cast<float>(1 << pair_shift);
-  // The weights are type 101, so both mapped calls take the F16 kernels.
+  // Both FP4 flavours share the F16 kernels; only the block scale layout
+  // differs, which the kernel template selects on the weight type.
+  const fn_rocm::WeightType wt =
+      qtype == SUPERROC_FP4_Q4_0_ROCMFP4
+          ? fn_rocm::WeightType::kQ4_0_ROCMFP4
+          : fn_rocm::WeightType::kQ4_0_ROCMFP4_FAST;
   if (!fn_rocm::RoutedMappedGatedF16Gemm(
-          gate, up, fn_rocm::WeightType::kQ4_0_ROCMFP4_FAST, x_half,
+          gate, up, wt, x_half,
           blocks + pair_offset, pair_blocks, bounds, rows_token, rows_slot,
           up_half, static_cast<std::size_t>(n_ff),
           static_cast<std::size_t>(hidden), stream, 1, pair_shift)) {
@@ -1052,7 +1059,7 @@ int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
     }
   }
   if (!fn_rocm::RoutedMappedF16Gemm(
-          down, fn_rocm::WeightType::kQ4_0_ROCMFP4_FAST, up_half, blocks,
+          down, wt, up_half, blocks,
           down_blocks, bounds, rows_slot, rows_slot, down_half,
           static_cast<std::size_t>(hidden), static_cast<std::size_t>(n_ff),
           stream)) {

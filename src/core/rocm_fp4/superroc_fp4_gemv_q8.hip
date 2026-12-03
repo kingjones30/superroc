@@ -636,6 +636,41 @@ __global__ void superroc_fp4_k_q8_1_quant(const float * x, int8_t * qs, float * 
     }
 }
 
+// Strided-input Q8_1 quant. x holds m rows of
+// k floats at stride x_stride (row r at x + r * x_stride); qv/dv are the
+// contiguous [m][k] / [m][k/32] the rows GEMV consumes. Same per-block
+// arithmetic as superroc_fp4_k_q8_1_quant, no staging launch.
+__global__ void superroc_fp4_k_q8_1_quant_strided(const float* x,
+                                                 int x_stride, int8_t* qv,
+                                                 float* dv, int m, int k) {
+  const int nb = m * (k / 32);
+  const int b = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (b >= nb) {
+    return;
+  }
+  const int blocks_per_row = k / 32;
+  const int r = b / blocks_per_row;
+  const int br = b - r * blocks_per_row;
+  const float* xb = x + (size_t)r * (size_t)x_stride + (size_t)br * 32;
+  float amax = 0.f;
+  float max = 0.f;
+  for (int j = 0; j < 32; ++j) {
+    const float v = xb[j];
+    const float a = fabsf(v);
+    if (a > amax) {
+      amax = a;
+      max = v;
+    }
+  }
+  const float d = max / 127.f;
+  const float id = d != 0.f ? 1.0f / d : 0.f;
+  dv[b] = d;
+  int8_t* qb = qv + (size_t)b * 32;
+  for (int j = 0; j < 32; ++j) {
+    qb[j] = (int8_t)roundf(xb[j] * id);
+  }
+}
+
 }  // namespace
 
 // Quantise x[0..k) into slot `slot` of the calling stream's set. Returns 0 on success.
@@ -858,7 +893,8 @@ struct Ls1ListDev {
 };
 
 __global__ void superroc_fp4_k_gemv_q8_list(Ls1ListDev i0, Ls1ListDev i1, Ls1ListDev i2,
-                                            Ls1ListDev i3, int count, int k) {
+                                            Ls1ListDev i3, Ls1ListDev i4,
+                                            Ls1ListDev i5, int count, int k) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -873,6 +909,14 @@ __global__ void superroc_fp4_k_gemv_q8_list(Ls1ListDev i0, Ls1ListDev i1, Ls1Lis
             if (count > 3 && local >= i2.blocks) {
                 local -= i2.blocks;
                 it = i3;
+                if (count > 4 && local >= i3.blocks) {
+                    local -= i3.blocks;
+                    it = i4;
+                    if (count > 5 && local >= i4.blocks) {
+                        local -= i4.blocks;
+                        it = i5;
+                    }
+                }
             }
         }
     }
@@ -1423,12 +1467,12 @@ extern "C" int superroc_fp4_gemv_fp4(int qtype, const void * W, const float * x,
     return superroc_fp4_gemv_fp4_q8(qtype, W, SUPERROC_FP4_LS1_SLOT_GENERIC, y, k, n, stream);
 }
 
-// One launch for up to 4 matrices that already have their activations in slots.
+// One launch for up to 6 matrices that already have their activations in slots.
 // Refuses, with nothing queued, when the single-matrix entry would take the
 // warp-per-row kernel: that kernel's add order is not this one's.
 extern "C" int superroc_fp4_gemv_fp4_q8_list(int count, const struct superroc_fp4_gemv_list_item * items,
                                              int k, hipStream_t stream) {
-    if (items == nullptr || count < 1 || count > 4 || k <= 0 || (k % 32) != 0) {
+    if (items == nullptr || count < 1 || count > 6 || k <= 0 || (k % 32) != 0) {
         return SUPERROC_FP4_ERR_ARG;
     }
     if (ls1_variant_gemv()) {
@@ -1436,7 +1480,7 @@ extern "C" int superroc_fp4_gemv_fp4_q8_list(int count, const struct superroc_fp
     }
     const int set = superroc_fp4_slots_for_stream_at(stream, __func__, (long) k, false);
     if (set < 0) return set;
-    Ls1ListDev dev[4];
+    Ls1ListDev dev[6];
     memset(dev, 0, sizeof(dev));
     int grid = 0;
     for (int i = 0; i < count; ++i) {
@@ -1469,7 +1513,7 @@ extern "C" int superroc_fp4_gemv_fp4_q8_list(int count, const struct superroc_fp
         dev[i].tsz = superroc_fp4_type_size(it.qtype);
         grid += blocks;
     }
-    superroc_fp4_k_gemv_q8_list<<<grid, 64, 0, stream>>>(dev[0], dev[1], dev[2], dev[3], count, k);
+    superroc_fp4_k_gemv_q8_list<<<grid, 64, 0, stream>>>(dev[0], dev[1], dev[2], dev[3], dev[4], dev[5], count, k);
     return ls1_chk("gemv q8 list");
 }
 
@@ -3204,6 +3248,41 @@ extern "C" int superroc_fp4_expert_ffn_dev_union_situ_xq(
     return union_situ_impl2(qtype, gate_up, down, nullptr, ids_d, weights_d, rows,
                             n_used, n_expert, k, n_ff, beta, lb, y, stream,
                             0, xq, xd);
+}
+
+// The union path's plan on its own: distinct experts in first-seen order with
+// each expert's (row, slot) pairs. Device only, no upload.
+extern "C" int superroc_fp4_moe_union_plan_only(
+        const int *ids_d, int rows, int n_used, int n_expert, int *plan_d,
+        int *rc_d, hipStream_t stream) {
+    if (ids_d == nullptr || plan_d == nullptr || rc_d == nullptr) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    if (rows < 1 || rows > 8 || n_used <= 0 || n_used > 8 ||
+        rows * n_used > 64) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    superroc_fp4_k_moe_union_plan<<<1, 64, 0, stream>>>(
+        ids_d, rows, n_used, n_expert, plan_d, rc_d);
+    return ls1_chk("moe union plan (plan_only)");
+}
+
+// The union path's combine on its own: the weighted sum over each row's experts.
+extern "C" int superroc_fp4_moe_union_combine_only(
+        const float *partial, const float *weights_d, float *y, int rows,
+        int n_used, int k, hipStream_t stream) {
+    if (partial == nullptr || weights_d == nullptr || y == nullptr) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    if (rows < 1 || rows > 8 || n_used <= 0 || n_used > 8 ||
+        (k % 32) != 0) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    const int total = rows * k;
+    superroc_fp4_k_moe_down_union_combine<<<(
+        (unsigned)((total + 255) / 256)), 256, 0, stream>>>(
+        partial, weights_d, y, rows, n_used, k);
+    return ls1_chk("moe union combine (combine_only)");
 }
 
 // the routed experts and the shared expert of a verify round in one launch per stage, and the
@@ -5087,7 +5166,7 @@ extern "C" int superroc_fp4_moe_hs_m_peek(float * out, int n) {
     return superroc_fp4_moe_hs_m_peek_set(0, out, n);
 }
 
-// Small-m verify GEMV. m = 2..8 columns, one load of each weight
+// Small-m verify GEMV. m = 2..16 columns, one load of each weight
 // block, then the m=1 dot (ls1_dot_fp4_blk32_q8) and the same 64-thread
 // ls1_block_sum. Launch geometry matches superroc_fp4_gemv_fp4_q8: one CTA per row
 // at n <= 8192, otherwise the 2048-wide grid stride. Does not allocate.
@@ -5221,6 +5300,201 @@ __global__ void superroc_fp4_k_gemv_verify_mt(int qtype, const uint8_t * W, size
     }
 }
 
+// Strided-output verify GEMV. y holds m rows
+// of n floats at stride y_stride (row r at y + r * y_stride); xq/xd are the
+// contiguous [m][k] the quant produced. Same per-thread products and order
+// as superroc_fp4_k_gemv_verify_mt, no staging launch.
+template <int M>
+__global__ void superroc_fp4_k_gemv_verify_mt_strided(
+    int qtype, const uint8_t* W, size_t row_bytes, const int8_t* xq,
+    const float* xd, float* y, int k, int n, int y_stride) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const int tsz = superroc_fp4_type_size(qtype);
+  const int nblk = k >> 5;
+  const int lane = (int)threadIdx.x;
+  float even0[M];
+  float even1[M];
+  float odd0[M];
+  float odd1[M];
+  const int npair = M <= 6 ? (n >> 1) : ((n + 1) >> 1);
+  for (int pair = (int)blockIdx.x; pair < npair; pair += (int)gridDim.x) {
+    const int row0 = pair << 1;
+    const int row1 = row0 + 1;
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+      even0[t] = 0.f;
+      even1[t] = 0.f;
+      odd0[t] = 0.f;
+      odd1[t] = 0.f;
+    }
+    const uint8_t* w0 = W + (size_t)row0 * row_bytes;
+    if constexpr (M <= 6) {
+      ls1_wave_walk2<M>(qtype, w0, w0 + row_bytes, true, xq, xd, k, nblk, tsz,
+                       lane, even0, even1, odd0, odd1);
+    } else {
+      const bool has1 = row1 < n;
+      ls1_wave_walk2<M>(qtype, w0, has1 ? w0 + row_bytes : w0, has1, xq, xd, k,
+                       nblk, tsz, lane, even0, even1, odd0, odd1);
+    }
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+      const float r0 =
+          (0.f + ls1_lane0_sum(even0[t])) + ls1_lane0_sum(odd0[t]);
+      if (lane == 0) {
+        y[(size_t)t * (size_t)y_stride + (size_t)row0] = r0;
+      }
+      if (M <= 6 || row1 < n) {
+        const float r1 =
+            (0.f + ls1_lane0_sum(even1[t])) + ls1_lane0_sum(odd1[t]);
+        if (lane == 0) {
+          y[(size_t)t * (size_t)y_stride + (size_t)row1] = r1;
+        }
+      }
+    }
+  }
+  if constexpr (M <= 6) {
+    const int last = n >> 1;
+    if ((n & 1) != 0 && (last % (int)gridDim.x) == (int)blockIdx.x) {
+#pragma unroll
+      for (int t = 0; t < M; ++t) {
+        even0[t] = 0.f;
+        even1[t] = 0.f;
+        odd0[t] = 0.f;
+        odd1[t] = 0.f;
+      }
+      const int row0 = last << 1;
+      const uint8_t* w0 = W + (size_t)row0 * row_bytes;
+      ls1_wave_walk2<M>(qtype, w0, w0, false, xq, xd, k, nblk, tsz, lane, even0,
+                       even1, odd0, odd1);
+#pragma unroll
+      for (int t = 0; t < M; ++t) {
+        const float r0 =
+            (0.f + ls1_lane0_sum(even0[t])) + ls1_lane0_sum(odd0[t]);
+        if (lane == 0) {
+          y[(size_t)t * (size_t)y_stride + (size_t)row0] = r0;
+        }
+      }
+    }
+  }
+}
+
+// Columns 0..7 in the first wave, columns 8..8+MB-1 in the second. Both waves walk the same pair
+// of weight rows with the pair loop above; neither uses LDS or a barrier, so each column keeps
+// the one-row arithmetic and the weights are fetched from memory once for up to 16 columns.
+template <int MB>
+__global__ void superroc_fp4_ls1_k_gemv_verify_two_waves(int qtype, const uint8_t * W, size_t row_bytes,
+                                                        const int8_t * xq, const float * xd,
+                                                        float * y, int k, int n) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int wave = (int) threadIdx.x >> 5;
+    const int lane = (int) threadIdx.x & 31;
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k >> 5;
+    const int8_t * wxq = wave == 0 ? xq : xq + (size_t) 8 * (size_t) k;
+    const float * wxd = wave == 0 ? xd : xd + (size_t) 8 * (size_t) nblk;
+    float * wy = wave == 0 ? y : y + (size_t) 8 * (size_t) n;
+    if (wave == 0) {
+        float even0[8];
+        float even1[8];
+        float odd0[8];
+        float odd1[8];
+        const int npair = (n + 1) >> 1;
+        for (int pair = (int) blockIdx.x; pair < npair; pair += (int) gridDim.x) {
+            const int row0 = pair << 1;
+            const int row1 = row0 + 1;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                even0[t] = 0.f;
+                even1[t] = 0.f;
+                odd0[t] = 0.f;
+                odd1[t] = 0.f;
+            }
+            const uint8_t * w0 = W + (size_t) row0 * row_bytes;
+            const bool has1 = row1 < n;
+            ls1_wave_walk2<8>(qtype, w0, has1 ? w0 + row_bytes : w0, has1, wxq, wxd, k, nblk, tsz, lane, even0, even1,
+                              odd0, odd1);
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const float r0 = (0.f + ls1_lane0_sum(even0[t])) + ls1_lane0_sum(odd0[t]);
+                if (lane == 0) {
+                    wy[(size_t) t * (size_t) n + (size_t) row0] = r0;
+                }
+                if (row1 < n) {
+                    const float r1 = (0.f + ls1_lane0_sum(even1[t])) + ls1_lane0_sum(odd1[t]);
+                    if (lane == 0) {
+                        wy[(size_t) t * (size_t) n + (size_t) row1] = r1;
+                    }
+                }
+            }
+        }
+    } else {
+        float even0[MB];
+        float even1[MB];
+        float odd0[MB];
+        float odd1[MB];
+        const int npair = MB <= 6 ? (n >> 1) : ((n + 1) >> 1);
+        for (int pair = (int) blockIdx.x; pair < npair; pair += (int) gridDim.x) {
+            const int row0 = pair << 1;
+            const int row1 = row0 + 1;
+#pragma unroll
+            for (int t = 0; t < MB; ++t) {
+                even0[t] = 0.f;
+                even1[t] = 0.f;
+                odd0[t] = 0.f;
+                odd1[t] = 0.f;
+            }
+            const uint8_t * w0 = W + (size_t) row0 * row_bytes;
+            if constexpr (MB <= 6) {
+                ls1_wave_walk2<MB>(qtype, w0, w0 + row_bytes, true, wxq, wxd, k, nblk, tsz, lane, even0, even1, odd0,
+                                   odd1);
+            } else {
+                const bool has1 = row1 < n;
+                ls1_wave_walk2<MB>(qtype, w0, has1 ? w0 + row_bytes : w0, has1, wxq, wxd, k, nblk, tsz, lane, even0,
+                                   even1, odd0, odd1);
+            }
+#pragma unroll
+            for (int t = 0; t < MB; ++t) {
+                const float r0 = (0.f + ls1_lane0_sum(even0[t])) + ls1_lane0_sum(odd0[t]);
+                if (lane == 0) {
+                    wy[(size_t) t * (size_t) n + (size_t) row0] = r0;
+                }
+                if (MB <= 6 || row1 < n) {
+                    const float r1 = (0.f + ls1_lane0_sum(even1[t])) + ls1_lane0_sum(odd1[t]);
+                    if (lane == 0) {
+                        wy[(size_t) t * (size_t) n + (size_t) row1] = r1;
+                    }
+                }
+            }
+        }
+        if constexpr (MB <= 6) {
+            const int last = n >> 1;
+            if ((n & 1) != 0 && (last % (int) gridDim.x) == (int) blockIdx.x) {
+#pragma unroll
+                for (int t = 0; t < MB; ++t) {
+                    even0[t] = 0.f;
+                    even1[t] = 0.f;
+                    odd0[t] = 0.f;
+                    odd1[t] = 0.f;
+                }
+                const int row0 = last << 1;
+                const uint8_t * w0 = W + (size_t) row0 * row_bytes;
+                ls1_wave_walk2<MB>(qtype, w0, w0, false, wxq, wxd, k, nblk, tsz, lane, even0, even1, odd0, odd1);
+#pragma unroll
+                for (int t = 0; t < MB; ++t) {
+                    const float r0 = (0.f + ls1_lane0_sum(even0[t])) + ls1_lane0_sum(odd0[t]);
+                    if (lane == 0) {
+                        wy[(size_t) t * (size_t) n + (size_t) row0] = r0;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Launch n rows against m columns in Q8_1. Two rows per group, each pair past the grid wraps to
 // another group, so a tall tensor launches at most SUPERROC_FP4_LS1_GEMV_WIDE_MAX waves.
 static int ls1_launch_rows_q8(int qtype, const uint8_t * W, size_t rb, const int8_t * xq,
@@ -5238,6 +5512,28 @@ static int ls1_launch_rows_q8(int qtype, const uint8_t * W, size_t rb, const int
     }
     using row_kn = void (*)(int, const uint8_t *, size_t, const int8_t *, const float *, float *,
                             int, int);
+    // Columns 9..16: the first 8 columns on wave 0, the rest on wave 1, one
+    // read of each weight block for the whole block of rows.
+    if (m >= 9 && m <= 16) {
+        using wrow_kn = void (*)(int, const uint8_t *, size_t, const int8_t *, const float *, float *,
+                                 int, int);
+        wrow_kn wkn = nullptr;
+        switch (m - 8) {
+            case 1: wkn = superroc_fp4_ls1_k_gemv_verify_two_waves<1>; break;
+            case 2: wkn = superroc_fp4_ls1_k_gemv_verify_two_waves<2>; break;
+            case 3: wkn = superroc_fp4_ls1_k_gemv_verify_two_waves<3>; break;
+            case 4: wkn = superroc_fp4_ls1_k_gemv_verify_two_waves<4>; break;
+            case 5: wkn = superroc_fp4_ls1_k_gemv_verify_two_waves<5>; break;
+            case 6: wkn = superroc_fp4_ls1_k_gemv_verify_two_waves<6>; break;
+            case 7: wkn = superroc_fp4_ls1_k_gemv_verify_two_waves<7>; break;
+            case 8: wkn = superroc_fp4_ls1_k_gemv_verify_two_waves<8>; break;
+            default: return SUPERROC_FP4_ERR_ARG;
+        }
+        const int npair = (n + 1) >> 1;
+        const int grid = npair < SUPERROC_FP4_LS1_GEMV_WIDE_MAX ? npair : SUPERROC_FP4_LS1_GEMV_WIDE_MAX;
+        wkn<<<(unsigned) grid, 64, 0, stream>>>(qtype, W, rb, xq, xd, y, k, n);
+        return SUPERROC_FP4_OK;
+    }
     row_kn kn = nullptr;
     switch (m) {
         case 2: kn = superroc_fp4_k_gemv_verify_mt<2>; break;
@@ -5268,7 +5564,7 @@ static int gemv_verify_m_impl(int qtype, const void * W, const float * x, float 
     }();
     if (force_refuse) return SUPERROC_FP4_ERR_ARG;
     if (W == nullptr || x == nullptr || y == nullptr || n <= 0 || k <= 0 || (k % 32) != 0 ||
-        m < 2 || m > 8) {
+        m < 2 || m > 16) {
         return SUPERROC_FP4_ERR_ARG;
     }
     if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) return SUPERROC_FP4_ERR_ARG;
@@ -5326,6 +5622,351 @@ extern "C" int superroc_fp4_gemv_verify_m_xq(int qtype, const void * W, const fl
     return gemv_verify_m_impl(qtype, W, x, y, k, n, m, stream, false);
 }
 
+// Strided-input/output verify GEMV. x holds m
+// rows of k floats at stride x_stride; y holds m rows of n floats at stride
+// y_stride. Same quant arithmetic (strided reads, contiguous slot writes)
+// and same GEMV products/order (strided writes), so bit-identical to
+// superroc_fp4_gemv_verify_m of the same floats, no staging launch.
+static int gemv_verify_m_strided_impl(int qtype, const void* W,
+                                      const float* x, int x_stride, float* y,
+                                      int y_stride, int k, int n, int m,
+                                      hipStream_t stream) {
+  static const int force_refuse = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_FP4_FORCE_REFUSE");
+    return (e != nullptr && e[0] == '1') ? 1 : 0;
+  }();
+  if (force_refuse) return SUPERROC_FP4_ERR_ARG;
+  if (W == nullptr || x == nullptr || y == nullptr || n <= 0 || k <= 0 ||
+      (k % 32) != 0 || m < 2 || m > 8 || x_stride < k || y_stride < n) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 &&
+      qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST)
+    return SUPERROC_FP4_ERR_ARG;
+  const int set =
+      superroc_fp4_slots_for_stream_at(stream, __func__, (long)k, false);
+  if (set < 0) return set;
+  int8_t* qv = nullptr;
+  float* dv = nullptr;
+  {
+    SuperROCFp4SlotMgr& mgr = superroc_fp4_slots_mgr();
+    std::lock_guard<std::mutex> lk(mgr.mu);
+    SuperROCFp4SlotSet& S = mgr.sets[(size_t)set];
+    const long long need = (long long)m * (long long)k;
+    if (need > S.qv_cap || S.qv == nullptr || S.dv == nullptr) {
+      return SUPERROC_FP4_ERR_ARG;
+    }
+    qv = S.qv;
+    dv = S.dv;
+  }
+  const size_t rb = superroc_fp4_row_bytes(qtype, k);
+  if (rb == 0) return SUPERROC_FP4_ERR_ARG;
+  const int nb = (m * k) / 32;
+  const int threads = 256;
+  superroc_fp4_k_q8_1_quant_strided<<<(nb + threads - 1) / threads, threads, 0,
+                                      stream>>>(x, x_stride, qv, dv, m, k);
+  int qrc = ls1_chk("verify quant strided");
+  if (qrc != SUPERROC_FP4_OK) return SUPERROC_FP4_ERR_HIP;
+  // Strided-y GEMV for m = 2..8.
+  const int npair = (n + 1) >> 1;
+  const int grid =
+      npair < SUPERROC_FP4_LS1_GEMV_WIDE_MAX ? npair : SUPERROC_FP4_LS1_GEMV_WIDE_MAX;
+  switch (m) {
+    case 2:
+      superroc_fp4_k_gemv_verify_mt_strided<2>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, qv, dv, y, k,
+                                    n, y_stride);
+      break;
+    case 3:
+      superroc_fp4_k_gemv_verify_mt_strided<3>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, qv, dv, y, k,
+                                    n, y_stride);
+      break;
+    case 4:
+      superroc_fp4_k_gemv_verify_mt_strided<4>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, qv, dv, y, k,
+                                    n, y_stride);
+      break;
+    case 5:
+      superroc_fp4_k_gemv_verify_mt_strided<5>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, qv, dv, y, k,
+                                    n, y_stride);
+      break;
+    case 6:
+      superroc_fp4_k_gemv_verify_mt_strided<6>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, qv, dv, y, k,
+                                    n, y_stride);
+      break;
+    case 7:
+      superroc_fp4_k_gemv_verify_mt_strided<7>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, qv, dv, y, k,
+                                    n, y_stride);
+      break;
+    case 8:
+      superroc_fp4_k_gemv_verify_mt_strided<8>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, qv, dv, y, k,
+                                    n, y_stride);
+      break;
+    default:
+      return SUPERROC_FP4_ERR_ARG;
+  }
+  return ls1_chk("verify gemv strided");
+}
+
+extern "C" int superroc_fp4_gemv_verify_m_strided(
+    int qtype, const void* W, const float* x, int x_stride, float* y,
+    int y_stride, int k, int n, int m, hipStream_t stream) {
+  return gemv_verify_m_strided_impl(qtype, W, x, x_stride, y, y_stride, k, n, m,
+                                    stream);
+}
+
+// Strided-output verify_m_q. xq/xd are the
+// contiguous [m][k] fold buffers; y holds m rows of n floats at stride
+// y_stride. Same GEMV products/order as verify_m_q, no staging launch.
+extern "C" int superroc_fp4_gemv_verify_m_q_strided(
+    int qtype, const void* W, const int8_t* xq, const float* xd, float* y,
+    int y_stride, int k, int n, int m, hipStream_t stream) {
+  static const int force_refuse = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_FP4_FORCE_REFUSE");
+    return (e != nullptr && e[0] == '1') ? 1 : 0;
+  }();
+  if (force_refuse) return SUPERROC_FP4_ERR_ARG;
+  if (W == nullptr || xq == nullptr || xd == nullptr || y == nullptr || n <= 0 ||
+      k <= 0 || (k % 32) != 0 || m < 2 || m > 8 || y_stride < n) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 &&
+      qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST)
+    return SUPERROC_FP4_ERR_ARG;
+  const size_t rb = superroc_fp4_row_bytes(qtype, k);
+  if (rb == 0) return SUPERROC_FP4_ERR_ARG;
+  const int npair = (n + 1) >> 1;
+  const int grid =
+      npair < SUPERROC_FP4_LS1_GEMV_WIDE_MAX ? npair : SUPERROC_FP4_LS1_GEMV_WIDE_MAX;
+  switch (m) {
+    case 2:
+      superroc_fp4_k_gemv_verify_mt_strided<2>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, xq, xd, y, k,
+                                    n, y_stride);
+      break;
+    case 3:
+      superroc_fp4_k_gemv_verify_mt_strided<3>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, xq, xd, y, k,
+                                    n, y_stride);
+      break;
+    case 4:
+      superroc_fp4_k_gemv_verify_mt_strided<4>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, xq, xd, y, k,
+                                    n, y_stride);
+      break;
+    case 5:
+      superroc_fp4_k_gemv_verify_mt_strided<5>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, xq, xd, y, k,
+                                    n, y_stride);
+      break;
+    case 6:
+      superroc_fp4_k_gemv_verify_mt_strided<6>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, xq, xd, y, k,
+                                    n, y_stride);
+      break;
+    case 7:
+      superroc_fp4_k_gemv_verify_mt_strided<7>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, xq, xd, y, k,
+                                    n, y_stride);
+      break;
+    case 8:
+      superroc_fp4_k_gemv_verify_mt_strided<8>
+          <<<grid, 32, 0, stream>>>(qtype, (const uint8_t*)W, rb, xq, xd, y, k,
+                                    n, y_stride);
+      break;
+    default:
+      return SUPERROC_FP4_ERR_ARG;
+  }
+  return ls1_chk("verify gemv q strided");
+}
+
+// Up to 6 independent rows-verify GEMVs in
+// one launch. Block (i, pair) is exactly what superroc_fp4_k_gemv_verify_mt<M>
+// block pair does for that matrix (same ls1_wave_walk2 call, same sums, same
+// contract(off)); a block finds its matrix by subtracting the pair counts
+// ((n + 1) >> 1 each, scalar compares, at most 6). The type stays a run-time
+// value as in verify_mt. y_stride lets one member write a strided rows
+// target directly.
+template <int M>
+__global__ void superroc_fp4_k_gemv_verify_list(
+    int count, superroc_fp4_verify_list_item i0,
+    superroc_fp4_verify_list_item i1, superroc_fp4_verify_list_item i2,
+    superroc_fp4_verify_list_item i3, superroc_fp4_verify_list_item i4,
+    superroc_fp4_verify_list_item i5) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  int local = (int)blockIdx.x;
+  superroc_fp4_verify_list_item it = i0;
+  if (count > 1 && local >= ((i0.n + 1) >> 1)) {
+    local -= (i0.n + 1) >> 1;
+    it = i1;
+    if (count > 2 && local >= ((i1.n + 1) >> 1)) {
+      local -= (i1.n + 1) >> 1;
+      it = i2;
+      if (count > 3 && local >= ((i2.n + 1) >> 1)) {
+        local -= (i2.n + 1) >> 1;
+        it = i3;
+        if (count > 4 && local >= ((i3.n + 1) >> 1)) {
+          local -= (i3.n + 1) >> 1;
+          it = i4;
+          if (count > 5 && local >= ((i4.n + 1) >> 1)) {
+            local -= (i4.n + 1) >> 1;
+            it = i5;
+          }
+        }
+      }
+    }
+  }
+  if (local < 0 || local >= ((it.n + 1) >> 1)) {
+    return;
+  }
+  const int tsz = superroc_fp4_type_size(it.qtype);
+  const int nblk = it.k >> 5;
+  const int lane = (int)threadIdx.x;
+  float even0[M];
+  float even1[M];
+  float odd0[M];
+  float odd1[M];
+#pragma unroll
+  for (int t = 0; t < M; ++t) {
+    even0[t] = 0.f;
+    even1[t] = 0.f;
+    odd0[t] = 0.f;
+    odd1[t] = 0.f;
+  }
+  const uint8_t* W = (const uint8_t*)it.w;
+  if constexpr (M <= 6) {
+    const int npair = it.n >> 1;
+    if (local < npair) {
+      const int row0 = local << 1;
+      const int row1 = row0 + 1;
+      const uint8_t* w0 = W + (size_t)row0 * (size_t)it.row_bytes;
+      ls1_wave_walk2<M>(it.qtype, w0, w0 + it.row_bytes, true, it.xq, it.xd,
+                        it.k, nblk, tsz, lane, even0, even1, odd0, odd1);
+#pragma unroll
+      for (int t = 0; t < M; ++t) {
+        const float r0 =
+            (0.f + ls1_lane0_sum(even0[t])) + ls1_lane0_sum(odd0[t]);
+        if (lane == 0) {
+          it.y[(size_t)t * (size_t)it.y_stride + (size_t)row0] = r0;
+        }
+        const float r1 =
+            (0.f + ls1_lane0_sum(even1[t])) + ls1_lane0_sum(odd1[t]);
+        if (lane == 0) {
+          it.y[(size_t)t * (size_t)it.y_stride + (size_t)row1] = r1;
+        }
+      }
+    } else if ((it.n & 1) != 0) {
+      const int row0 = npair << 1;
+      const uint8_t* w0 = W + (size_t)row0 * (size_t)it.row_bytes;
+      ls1_wave_walk2<M>(it.qtype, w0, w0, false, it.xq, it.xd, it.k, nblk, tsz,
+                        lane, even0, even1, odd0, odd1);
+#pragma unroll
+      for (int t = 0; t < M; ++t) {
+        const float r0 =
+            (0.f + ls1_lane0_sum(even0[t])) + ls1_lane0_sum(odd0[t]);
+        if (lane == 0) {
+          it.y[(size_t)t * (size_t)it.y_stride + (size_t)row0] = r0;
+        }
+      }
+    }
+  } else {
+    const int row0 = local << 1;
+    const int row1 = row0 + 1;
+    const uint8_t* w0 = W + (size_t)row0 * (size_t)it.row_bytes;
+    const bool has1 = row1 < it.n;
+    ls1_wave_walk2<M>(it.qtype, w0, has1 ? w0 + it.row_bytes : w0, has1, it.xq,
+                      it.xd, it.k, nblk, tsz, lane, even0, even1, odd0, odd1);
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+      const float r0 =
+          (0.f + ls1_lane0_sum(even0[t])) + ls1_lane0_sum(odd0[t]);
+      if (lane == 0) {
+        it.y[(size_t)t * (size_t)it.y_stride + (size_t)row0] = r0;
+      }
+      if (row1 < it.n) {
+        const float r1 =
+            (0.f + ls1_lane0_sum(even1[t])) + ls1_lane0_sum(odd1[t]);
+        if (lane == 0) {
+          it.y[(size_t)t * (size_t)it.y_stride + (size_t)row1] = r1;
+        }
+      }
+    }
+  }
+}
+
+extern "C" int superroc_fp4_gemv_verify_list_q(
+    int count, const superroc_fp4_verify_list_item* items, int m,
+    hipStream_t stream) {
+  if (items == nullptr || count < 1 || count > 6 || m < 1 || m > 8) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  superroc_fp4_verify_list_item dev[6];
+  memset(dev, 0, sizeof(dev));
+  int grid = 0;
+  for (int i = 0; i < count; ++i) {
+    const superroc_fp4_verify_list_item src = items[i];
+    if (src.w == nullptr || src.xq == nullptr || src.xd == nullptr ||
+        src.y == nullptr || src.n <= 0 || src.k <= 0 || (src.k % 32) != 0 ||
+        src.y_stride < src.n ||
+        (src.qtype != SUPERROC_FP4_Q4_0_ROCMFP4 &&
+         src.qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST)) {
+      return SUPERROC_FP4_ERR_ARG;
+    }
+    const size_t rb = superroc_fp4_row_bytes(src.qtype, src.k);
+    if (rb == 0) return SUPERROC_FP4_ERR_ARG;
+    const int pairs = (src.n + 1) >> 1;
+    if (pairs > SUPERROC_FP4_LS1_GEMV_WIDE_MAX) return SUPERROC_FP4_ERR_ARG;
+    if (grid > INT_MAX - pairs) return SUPERROC_FP4_ERR_ARG;
+    dev[i] = src;
+    dev[i].row_bytes = (unsigned long long)rb;
+    grid += pairs;
+  }
+  switch (m) {
+    case 1:
+      superroc_fp4_k_gemv_verify_list<1><<<grid, 32, 0, stream>>>(
+          count, dev[0], dev[1], dev[2], dev[3], dev[4], dev[5]);
+      break;
+    case 2:
+      superroc_fp4_k_gemv_verify_list<2><<<grid, 32, 0, stream>>>(
+          count, dev[0], dev[1], dev[2], dev[3], dev[4], dev[5]);
+      break;
+    case 3:
+      superroc_fp4_k_gemv_verify_list<3><<<grid, 32, 0, stream>>>(
+          count, dev[0], dev[1], dev[2], dev[3], dev[4], dev[5]);
+      break;
+    case 4:
+      superroc_fp4_k_gemv_verify_list<4><<<grid, 32, 0, stream>>>(
+          count, dev[0], dev[1], dev[2], dev[3], dev[4], dev[5]);
+      break;
+    case 5:
+      superroc_fp4_k_gemv_verify_list<5><<<grid, 32, 0, stream>>>(
+          count, dev[0], dev[1], dev[2], dev[3], dev[4], dev[5]);
+      break;
+    case 6:
+      superroc_fp4_k_gemv_verify_list<6><<<grid, 32, 0, stream>>>(
+          count, dev[0], dev[1], dev[2], dev[3], dev[4], dev[5]);
+      break;
+    case 7:
+      superroc_fp4_k_gemv_verify_list<7><<<grid, 32, 0, stream>>>(
+          count, dev[0], dev[1], dev[2], dev[3], dev[4], dev[5]);
+      break;
+    case 8:
+      superroc_fp4_k_gemv_verify_list<8><<<grid, 32, 0, stream>>>(
+          count, dev[0], dev[1], dev[2], dev[3], dev[4], dev[5]);
+      break;
+    default:
+      return SUPERROC_FP4_ERR_ARG;
+  }
+  return ls1_chk("verify gemv list");
+}
+
 // rows fold: the verify_m GEMV against a caller-held Q8_1 copy. Same
 // ls1 rows kernels verify_m runs, so bit-identical to verify_m of the same
 // floats; no quantisation launch and no slot/vq state.
@@ -5338,7 +5979,7 @@ extern "C" int superroc_fp4_gemv_verify_m_q(int qtype, const void * W, const int
     }();
     if (force_refuse) return SUPERROC_FP4_ERR_ARG;
     if (W == nullptr || xq == nullptr || xd == nullptr || y == nullptr || n <= 0 || k <= 0 ||
-        (k % 32) != 0 || m < 2 || m > 8) {
+        (k % 32) != 0 || m < 2 || m > 16) {
         return SUPERROC_FP4_ERR_ARG;
     }
     if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) return SUPERROC_FP4_ERR_ARG;
@@ -5502,12 +6143,12 @@ extern "C" int superroc_fp4_slot_debug_alias_size(void) {
 // quant kernel warmup always launched. Runs at load, outside any capture.
 extern "C" int superroc_fp4_slots_warm_q8(int k, hipStream_t stream) {
     if (k <= 0 || (k % 32) != 0) return SUPERROC_FP4_ERR_ARG;
-    // The verify GEMV quantises m<=8 rows into a buffer grown here,
+    // The verify GEMV quantises m<=16 rows into a buffer grown here,
     // at load, so a captured step never hipMallocs. A reserve failure is
     // ignored exactly as before: the verify call falls back per call with
     // VERIFY_M_SHORT, while the warmed slots still serve.
-    if (k <= INT_MAX / 8) {
-        (void) superroc_fp4_verify_m_reserve(k * 8);
+    if (k <= INT_MAX / 16) {
+        (void) superroc_fp4_verify_m_reserve(k * 16);
     }
     float * zeros = nullptr;
     if (hipMalloc(&zeros, (size_t) k * sizeof(float)) != hipSuccess) {

@@ -139,6 +139,38 @@ __global__ void Lfm2ShortConvPrefillKernel(const float* __restrict__ bcx,
       brow[static_cast<std::size_t>(hidden) + c] * acc;
 }
 
+// In-pass prompt checkpoint: the state as of an inner row. Same rows the
+// state kernel above writes for a chunk of n_tokens rows, from the same
+// incoming state and the same chunk rows, into a separate slot — so a pass
+// can leave the boundary row's state intact while running to its last row.
+__global__ void Lfm2ShortConvCheckpointKernel(const float* __restrict__ bcx,
+                                             const float* __restrict__ state_in,
+                                             float* __restrict__ state_out,
+                                             std::uint32_t hidden,
+                                             std::uint32_t l_cache,
+                                             std::uint32_t n_tokens) {
+  const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= hidden) {
+    return;
+  }
+  const std::uint32_t nm1 = l_cache - 1U;
+  float next[7];
+  for (std::uint32_t j = 0; j < nm1; ++j) {
+    const std::int64_t src = static_cast<std::int64_t>(n_tokens) -
+                             static_cast<std::int64_t>(nm1) +
+                             static_cast<std::int64_t>(j);
+    if (src >= 0) {
+      const float* srow = bcx + static_cast<std::size_t>(src) * 3U * hidden;
+      next[j] = srow[c] * srow[static_cast<std::size_t>(2U) * hidden + c];
+    } else {
+      next[j] = state_in[static_cast<std::size_t>(n_tokens + j) * hidden + c];
+    }
+  }
+  for (std::uint32_t j = 0; j < nm1; ++j) {
+    state_out[static_cast<std::size_t>(j) * hidden + c] = next[j];
+  }
+}
+
 // After the chunk, state row j holds bx of token n-(l-1)+j, or the old
 // state row n+j when the chunk is shorter than the state.
 __global__ void Lfm2ShortConvStateKernel(const float* __restrict__ bcx,
@@ -421,6 +453,29 @@ Lfm2LaunchStatus LaunchLfm2ShortConvPrefill(const float* bcx, const float* conv_
   Lfm2ShortConvStateKernel<<<grid, kBlock, 0, stream>>>(bcx, state, hidden,
                                                         l_cache, n_tokens);
   return CheckLaunch("lfm2 shortconv state launch failed");
+}
+
+Lfm2LaunchStatus LaunchLfm2ShortConvCheckpoint(
+    const float* bcx, const float* state_in, float* state_out,
+    std::uint32_t hidden, std::uint32_t l_cache, std::uint32_t n_tokens,
+    hipStream_t stream) {
+  if (bcx == nullptr || state_in == nullptr || state_out == nullptr) {
+    return Bad("lfm2 shortconv checkpoint refused: null pointer");
+  }
+  if (hidden == 0 || hidden % 32U != 0) {
+    return Bad("lfm2 shortconv checkpoint refused: hidden");
+  }
+  if (l_cache < 2U || l_cache > 8U) {
+    return Bad("lfm2 shortconv checkpoint refused: l_cache");
+  }
+  const Lfm2LaunchStatus tok = CheckTokens(n_tokens);
+  if (!tok.ok) {
+    return tok;
+  }
+  const std::uint32_t grid = (hidden + kBlock - 1U) / kBlock;
+  Lfm2ShortConvCheckpointKernel<<<grid, kBlock, 0, stream>>>(
+      bcx, state_in, state_out, hidden, l_cache, n_tokens);
+  return CheckLaunch("lfm2 shortconv checkpoint launch failed");
 }
 
 Lfm2LaunchStatus LaunchLfm2MoeRoute(const float* x, const float* gate_inp,

@@ -344,6 +344,11 @@ static __global__ void conv_silu_state_kernel(const float * __restrict__ xq,
 // (2a) decay gate  g1 = gate_lower_bound * sigmoid((f + dt_bias) * a_exp[h])
 //      a_exp holds exp(A_log); the fork multiplies BEFORE the sigmoid
 // ---------------------------------------------------------------------------
+// kNegate is Raon-1 mini's gate sign (see KdaScalars::gate_negate): false is the
+// bailingmoe3 expression, true computes sigmoid(-((f + dt_bias) * a_exp)).
+// The Ling call sites always launch kNegate = false, so their arithmetic
+// is unchanged.
+template <bool kNegate, bool kExpOut = false>
 static __global__ void gate_kernel(const float * __restrict__ f,
                                    float * __restrict__ g1,
                                    const float * __restrict__ a_exp,
@@ -365,7 +370,21 @@ static __global__ void gate_kernel(const float * __restrict__ f,
         const int t = idx % n_tokens;
         const int s = idx / n_tokens;
         const float fv = f[c + (int64_t) t * f_tok + (int64_t) s * f_seq] + dt_bias[c];
-        g1[c + (int64_t) t * g_tok + (int64_t) s * g_seq] = lower_bound * sigmoid_f(fv * a);
+        // Raon-1 mini's gate sign (sigmoid(-((f + dt_bias) * a_exp))) is a compile-time
+        // branch, so the Ling instantiation (false) keeps the exact same
+        // multiply and sigmoid_f call it always had.
+        float gs;
+        if constexpr (kNegate) {
+            gs = -(fv * a);
+        } else {
+            gs = fv * a;
+        }
+        const float gv = lower_bound * sigmoid_f(gs);
+        if constexpr (kExpOut) {
+            g1[c + (int64_t) t * g_tok + (int64_t) s * g_seq] = expf(gv);
+        } else {
+            g1[c + (int64_t) t * g_tok + (int64_t) s * g_seq] = gv;
+        }
     }
 }
 
@@ -831,12 +850,35 @@ void kda_conv_silu_qkv(const KdaShape & sh,
 void kda_gate_beta(const KdaShape & sh, const KdaScalars & sc, const KdaWeights & w,
                    const ViewC & f, const ViewC & beta,
                    const View & g1_out, const View & beta_out,
-                   int n_tokens, int n_seqs, hipStream_t stream) {
+                   int n_tokens, int n_seqs, hipStream_t stream,
+                   bool exp_out) {
     const int gbs = 256;
-    hipLaunchKernelGGL(gate_kernel, dim3((sh.d_inner() + gbs - 1) / gbs), gbs, 0, stream,
-                       f.p, g1_out.p, w.a_exp, w.dt_bias, sc.gate_lower_bound,
-                       sh.head_dim, n_tokens, n_seqs, sh.d_inner(),
-                       f.s_tok, f.s_seq, g1_out.s_tok, g1_out.s_seq);
+    const dim3 grid((sh.d_inner() + gbs - 1) / gbs);
+    if (sc.gate_negate != 0) {
+        if (exp_out) {
+            hipLaunchKernelGGL((gate_kernel<true, true>), grid, gbs, 0, stream,
+                               f.p, g1_out.p, w.a_exp, w.dt_bias, sc.gate_lower_bound,
+                               sh.head_dim, n_tokens, n_seqs, sh.d_inner(),
+                               f.s_tok, f.s_seq, g1_out.s_tok, g1_out.s_seq);
+        } else {
+            hipLaunchKernelGGL((gate_kernel<true, false>), grid, gbs, 0, stream,
+                               f.p, g1_out.p, w.a_exp, w.dt_bias, sc.gate_lower_bound,
+                               sh.head_dim, n_tokens, n_seqs, sh.d_inner(),
+                               f.s_tok, f.s_seq, g1_out.s_tok, g1_out.s_seq);
+        }
+    } else {
+        if (exp_out) {
+            hipLaunchKernelGGL((gate_kernel<false, true>), grid, gbs, 0, stream,
+                               f.p, g1_out.p, w.a_exp, w.dt_bias, sc.gate_lower_bound,
+                               sh.head_dim, n_tokens, n_seqs, sh.d_inner(),
+                               f.s_tok, f.s_seq, g1_out.s_tok, g1_out.s_seq);
+        } else {
+            hipLaunchKernelGGL((gate_kernel<false, false>), grid, gbs, 0, stream,
+                               f.p, g1_out.p, w.a_exp, w.dt_bias, sc.gate_lower_bound,
+                               sh.head_dim, n_tokens, n_seqs, sh.d_inner(),
+                               f.s_tok, f.s_seq, g1_out.s_tok, g1_out.s_seq);
+        }
+    }
     LING3_HIP_CHECK(hipGetLastError());
 
     hipLaunchKernelGGL(beta_kernel, dim3(grid_1d(sh.n_head)), 128, 0, stream,
@@ -2198,7 +2240,10 @@ void kda_forward_scratch(const KdaShape & sh, const KdaScalars & sc, const KdaWe
     View gv = make_view(g1,  d_inner, n_tokens);
     View bv = make_view(b_o, sh.n_head,  n_tokens);
 
-    const bool want_k1 = kda_decode_fused_on() && kda_k1_ok(sh, in, st, w);
+    // The fused kernel writes the bailingmoe3 gate sign only; a caller with
+    // gate_negate set takes the separate kernels (kda_gate_beta has both signs).
+    const bool want_k1 =
+        sc.gate_negate == 0 && kda_decode_fused_on() && kda_k1_ok(sh, in, st, w);
     if (want_k1) {
         launch_k1(sh, sc, w, in, st, qv, kv, vv, gv, bv, stream);
     } else {
@@ -2540,7 +2585,9 @@ void kda_forward_scratch_d2(const KdaShape & sh, const KdaScalars & sc, const Kd
     View gv = make_view(g1,  d_inner, n_tokens);
     View bv = make_view(b_o, sh.n_head,  n_tokens);
 
-    const bool fused_ok = kda_decode_fused_available(sh, in, st, w);
+    // Both fused kernels write the bailingmoe3 gate sign only (see above).
+    const bool fused_ok =
+        sc.gate_negate == 0 && kda_decode_fused_available(sh, in, st, w);
     if (beta_dot && (w.beta_w == nullptr || w.beta_x == nullptr || w.beta_k <= 0)) {
         fprintf(stderr, "ling3_kda: beta_dot without the F32 beta matrix\n");
         abort();
@@ -2549,7 +2596,8 @@ void kda_forward_scratch_d2(const KdaShape & sh, const KdaScalars & sc, const Kd
         launch_k12(sh, sc, w, in, st, qv, kv, vv, gv, bv, out, wo_qs, wo_ds, beta_dot, stream);
         return;
     }
-    const bool want_k1 = kda_decode_fused_on() && kda_k1_ok(sh, in, st, w);
+    const bool want_k1 =
+        sc.gate_negate == 0 && kda_decode_fused_on() && kda_k1_ok(sh, in, st, w);
     if (want_k1) {
         launch_k1(sh, sc, w, in, st, qv, kv, vv, gv, bv, stream, beta_dot);
     } else {

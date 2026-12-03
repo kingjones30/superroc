@@ -20,6 +20,7 @@
 #include "src/core/env.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
+#include "src/models/qwen/hip/dflash/draft_vocab_gate.hpp"
 
 namespace superroc::hip {
 namespace {
@@ -501,13 +502,23 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
             static_cast<float>(sampling::Uniform(request.rng_state));
     }
     indices.push_back(index);
+    // Opt-in draft-vocab fallback: greedy requests in this jointly planned
+    // batch may use the trimmed head plus their rare-token table; the table
+    // then decides from the request's own history. The fused batch forward
+    // scores the full head and ignores the flag (a superset of the table);
+    // the per-request fallback forward honors it.
+    const bool draft_subset = backend.UseDraftSubset(
+        request.tokens, request.position,
+        DFlashDraftSubsetAllowed(request.temperature > 0.0F,
+                                 shared_count.has_value()));
     blocks.push_back({backend.executor_.get(),
                       request.tokens.back(),
                       request.position,
                       count,
                       request.temperature,
                       std::span(uniforms[index]).first(count),
-                      {}});
+                      {},
+                      draft_subset});
   }
   if (blocks.empty())
     return proposals;
@@ -520,6 +531,43 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
     proposals[index] = std::move(generated[block]);
   }
   return proposals;
+}
+
+bool QwenDFlashGpuDraftBackend::UseDraftSubset(
+    std::span<const tokenization::TokenId> tokens, std::uint32_t position,
+    bool allowed) {
+  // SUPERROC_DRAFT_VOCAB_FALLBACK=1 only (read once, like the executor).
+  // While off this returns before touching any table state, and the
+  // executor ignores the result, so drafting is unchanged.
+  static const bool enabled = DraftVocabFallbackEnvOn(
+      ::superroc::core::GetEnv("SUPERROC_DRAFT_VOCAB_FALLBACK"));
+  // Some native callers supply only the anchor; the table needs the history.
+  if (!enabled || !allowed || !executor_->DraftTableReady() ||
+      executor_->DraftHeadRows() == 0 ||
+      tokens.size() != std::size_t{position} + 1)
+    return false;
+  const auto committed = tokens.first(position);
+  if (draft_vocab_stale_ || draft_vocab_.scanned() > committed.size()) {
+    executor_->ClearDraftRows(0);
+    draft_vocab_ =
+        models::qwen38_flash_next::MtpDraftVocab(kDFlashDraftTableRows);
+    draft_vocab_stale_ = false;
+  }
+  // Common: already scored by the trim (prefix rows or the special tail).
+  // Everything is a function of this request's own token history, so
+  // batched, isolated and restored sessions draft the same way.
+  const auto common = [&](std::int32_t token) {
+    return DFlashDraftCommon(token, executor_->DraftHeadRows(),
+                             executor_->DraftTailStart());
+  };
+  const auto tabled = static_cast<std::uint32_t>(draft_vocab_.rare().size());
+  draft_added_.clear();
+  draft_vocab_.CatchUp(
+      std::span(reinterpret_cast<const std::int32_t*>(committed.data()),
+                committed.size()),
+      common, &draft_added_);
+  executor_->AppendDraftRows(tabled, draft_added_);
+  return draft_vocab_.Fits(static_cast<std::int32_t>(tokens.back()), common);
 }
 
 std::uint32_t QwenDFlashGpuDraftBackend::PendingFeatureCount(
@@ -658,11 +706,17 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
                           ? DsparkEnvFloat("SUPERROC_DFLASH_P_MIN", 0.0F)
                           : 0.0F;
   const bool gate_probability = p_min > 0.0F;
+  // This request decodes alone, so a greedy cycle is eligible for the
+  // opt-in trimmed head plus rare-token table when the table fits.
+  const bool draft_subset =
+      UseDraftSubset(prompt_tokens, current_pos,
+                     DFlashDraftSubsetAllowed(temperature > 0.0F, true));
   proposed_tokens_ = executor_->ForwardBlock(
       prompt_tokens.back(), current_pos, count, temperature, sample_uniforms,
       (gate_confidence || gate_probability) ? &confidences : nullptr,
       temperature > 0.0F ? &proposal.candidate_ids : nullptr,
-      temperature > 0.0F ? &proposal.candidate_probabilities : nullptr);
+      temperature > 0.0F ? &proposal.candidate_probabilities : nullptr, {},
+      draft_subset);
 
   // Keep the prefix up to the first slot below the threshold; an empty prefix
   // makes the round a plain decode step (SpeculativeVerifier::VerifyStep, the
@@ -787,6 +841,7 @@ void QwenDFlashGpuDraftBackend::RestoreSnapshot(
   proposed_tokens_.clear();
   primed_ = dflash_snapshot->primed;
   proposal_active_ = false;
+  draft_vocab_stale_ = true;
 }
 
 void QwenDFlashGpuDraftBackend::RestorePersistentSnapshot(
@@ -868,6 +923,7 @@ void QwenDFlashGpuDraftBackend::RestorePersistentSnapshot(
   proposed_tokens_.clear();
   primed_ = primed;
   proposal_active_ = false;
+  draft_vocab_stale_ = true;
 }
 
 void QwenDFlashGpuDraftBackend::Reset() noexcept {
@@ -877,6 +933,7 @@ void QwenDFlashGpuDraftBackend::Reset() noexcept {
   proposed_tokens_.clear();
   primed_ = false;
   proposal_active_ = false;
+  draft_vocab_stale_ = true;
 }
 
 }  // namespace superroc::hip

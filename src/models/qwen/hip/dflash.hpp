@@ -14,8 +14,10 @@
 #include "src/core/speculative/draft_backend.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
+#include "src/models/qwen/hip/dflash/draft_vocab_gate.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/tokenizer.hpp"
+#include "src/models/qwen38_flash_next/draft_vocab.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -44,6 +46,10 @@ struct QwenDFlashBlockRequest {
   float temperature{0.0F};
   std::span<const float> uniforms;
   DFlashTrace trace;
+  // Opt-in draft-vocab fallback: draft through the trimmed head plus this
+  // request's rare-token table. False scores the full head. Ignored while
+  // SUPERROC_DRAFT_VOCAB_FALLBACK is off.
+  bool draft_subset{false};
 };
 
 class QwenDFlashGpuSnapshot final {
@@ -167,6 +173,25 @@ public:
   /// once the executor exists.
   void ConfigureDraftVocab(const std::vector<std::uint32_t>& special_ids);
 
+  /// Per-request rare-token table for the opt-in draft-vocab fallback
+  /// (SUPERROC_DRAFT_VOCAB_FALLBACK=1): up to kDFlashDraftTableRows head
+  /// rows gathered from the request's own committed tokens outside the
+  /// trimmed rows, scored after the prefix and the tail. The buffers exist
+  /// only when the switch is on and a trim is active. ClearDraftRows masks
+  /// slots [first, kDFlashDraftTableRows) with id -1; AppendDraftRows fills
+  /// slots from `first` and gathers their head rows.
+  void ClearDraftRows(std::uint32_t first);
+  void AppendDraftRows(std::uint32_t first, std::span<const std::int32_t> ids);
+  [[nodiscard]] std::uint32_t DraftHeadRows() const noexcept {
+    return draft_head_rows_;
+  }
+  [[nodiscard]] std::uint32_t DraftTailStart() const noexcept {
+    return draft_tail_start_;
+  }
+  [[nodiscard]] bool DraftTableReady() const noexcept {
+    return d_draft_ids_ != nullptr;
+  }
+
   /// Ingests target multi-layer hidden states and injects K/V into the draft
   /// cache.
   bool InjectTargetContext(std::span<const float> target_features,
@@ -194,7 +219,7 @@ public:
       std::vector<float>* out_confidences = nullptr,
       std::vector<tokenization::TokenId>* out_candidate_ids = nullptr,
       std::vector<float>* out_candidate_probabilities = nullptr,
-      const DFlashTrace& trace = {});
+      const DFlashTrace& trace = {}, bool draft_subset = false);
 
   /// Shared projections with independent attention, convolution and selector
   /// boundaries. A single request retains the ordinary block execution.
@@ -290,6 +315,13 @@ private:
   std::uint32_t draft_rows_{0};
   std::size_t draft_row_bytes_{0};
   float* d_logits_tail_{nullptr};
+  // Opt-in rare-token table (see ClearDraftRows): gathered head rows, their
+  // token ids (-1 masks an empty slot) and their per-slot logits. Null
+  // while SUPERROC_DRAFT_VOCAB_FALLBACK is off.
+  std::uint8_t* d_draft_rows_{nullptr};
+  std::int32_t* d_draft_ids_{nullptr};
+  float* d_draft_logits_{nullptr};
+  std::vector<std::int32_t> draft_upload_;
   float* d_selector_hidden_{nullptr};
   std::uint32_t* d_selector_candidate_ids_{nullptr};
   float* d_selector_candidate_probabilities_{nullptr};
@@ -408,12 +440,26 @@ private:
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
       std::uint64_t* rng_state);
+  /// Opt-in draft-vocab fallback: tables this request's newly committed
+  /// rare tokens on the executor and reports whether this cycle may draft
+  /// through the trimmed head plus the table. False (the full head) when
+  /// the switch is off, the cycle is not eligible, the anchor is untabled,
+  /// or more than one of the last 32 committed tokens was a miss.
+  [[nodiscard]] bool UseDraftSubset(
+      std::span<const tokenization::TokenId> tokens, std::uint32_t position,
+      bool allowed);
 
   std::unique_ptr<QwenDFlashGpuExecutor> executor_;
   QwenDFlashGpuDraftConfig config_;
   speculative::DFlashLengthController controller_;
   std::vector<float> pending_target_features_;
   std::vector<tokenization::TokenId> proposed_tokens_;
+  // Opt-in draft-vocab fallback state: this request's rare-token table and
+  // miss window. Stale after Reset or a snapshot restore, which rebuilds
+  // the table from the committed tokens on the next proposal.
+  models::qwen38_flash_next::MtpDraftVocab draft_vocab_;
+  std::vector<std::int32_t> draft_added_;
+  bool draft_vocab_stale_{true};
   bool primed_{false};
   bool proposal_active_{false};
 };

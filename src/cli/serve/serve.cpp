@@ -663,7 +663,7 @@ void PrintServeHelp(std::string_view program_name,
   if (subcommand == "llm") {
     std::string model;
     std::string served_model_name;
-    std::string recipe_setting = "off";
+    std::string recipe_setting = "family";
     std::uint32_t max_context = 0;
     std::int64_t max_tokens = -1;
     sampling::SamplingConfig sampling_config;
@@ -728,10 +728,13 @@ void PrintServeHelp(std::string_view program_name,
         "Sampling Defaults", &max_tokens);
     // NOTE (recipe): serve --help for llm is printed from a second parser in
     // PrintServeHelp; the --recipe line below must stay identical in both.
-    parser.AddOption("", "--recipe", "off|auto|PATH",
-                     "Load a superroc-recipe/1 file with tuned settings: auto "
-                     "(superroc-recipe.json beside -m), a path, or off "
-                     "(default: off)",
+    parser.AddOption("", "--recipe", "family|tuned|auto|PATH|off",
+                     "Engine switches for the model: family (the built-in "
+                     "exact switches of its family), tuned (those plus the "
+                     "family's quality-gated ones), auto (also load "
+                     "superroc-recipe.json beside -m), a recipe file path, "
+                     "or off (default: family, for a file whose storage "
+                     "layout the switches were checked with)",
                      "Model", &recipe_setting);
     RegisterSamplingOptions(parser, &sampling_config, "Sampling Defaults", true,
                             true);
@@ -1304,7 +1307,7 @@ int RunServe(std::span<const char* const> args) {
     // Default to LLM server
     std::string model;
     std::string served_model_name;
-    std::string recipe_setting = "off";
+    std::string recipe_setting = "family";
     std::uint32_t max_context = 0;
     std::int64_t max_tokens = -1;
     sampling::SamplingConfig sampling_config;
@@ -1364,10 +1367,13 @@ int RunServe(std::span<const char* const> args) {
         "Context tokens per session (default: 0 = model native context)",
         "Model", &max_context);
     // NOTE (recipe): keep identical to the --recipe line in PrintServeHelp.
-    llm_parser.AddOption("", "--recipe", "off|auto|PATH",
-                         "Load a superroc-recipe/1 file with tuned settings: "
-                         "auto (superroc-recipe.json beside -m), a path, or "
-                         "off (default: off)",
+    llm_parser.AddOption("", "--recipe", "family|tuned|auto|PATH|off",
+                         "Engine switches for the model: family (the built-in "
+                         "exact switches of its family), tuned (those plus "
+                         "the family's quality-gated ones), auto (also load "
+                         "superroc-recipe.json beside -m), a recipe file "
+                         "path, or off (default: family, for a file whose "
+                         "storage layout the switches were checked with)",
                          "Model", &recipe_setting);
     llm_parser.AddOption(
         "-n", "--max-tokens", "N",
@@ -1522,15 +1528,13 @@ int RunServe(std::span<const char* const> args) {
       for (const char* a : sub_args) {
         raw.emplace_back(a == nullptr ? "" : a);
       }
-      const std::optional<std::string> recipe_opt =
-          ScanRawOption(raw, {"--recipe"});
-      if (!recipe_opt.has_value() || *recipe_opt == "off" ||
-          recipe_opt->empty()) {
-        SetAppliedRecipe(AppliedRecipe());
-      } else {
-        const std::optional<std::string> raw_model =
-            ScanRawOption(raw, {"-m", "--model"});
-        std::string recipe_path = *recipe_opt;
+      const RecipeChoice recipe_choice =
+          ParseRecipeChoice(RecipeSetting(ScanRawOption(raw, {"--recipe"})));
+      const std::optional<std::string> raw_model =
+          ScanRawOption(raw, {"-m", "--model"});
+      AppliedRecipe applied;
+      if (recipe_choice.kind == RecipeKind::kFile) {
+        std::string recipe_path = recipe_choice.file;
         if (recipe_path == "auto") {
           if (!raw_model.has_value() || raw_model->empty()) {
             std::cerr << "Error: [recipe] --recipe auto needs --model <PATH>\n";
@@ -1571,7 +1575,6 @@ int RunServe(std::span<const char* const> args) {
         }
         // The pre-scan normally applied these already; print what it did so
         // the startup lines say applied vs kept truthfully.
-        AppliedRecipe applied;
         applied.active = true;
         applied.file = spec.file;
         std::vector<std::string> env_log =
@@ -1603,12 +1606,35 @@ int RunServe(std::span<const char* const> args) {
             }
           }
         }
-        SetAppliedRecipe(std::move(applied));
         recipe_owned = std::move(merged.extra);
         for (const std::string& tok : recipe_owned) {
           recipe_argv.push_back(tok.c_str());
         }
       }
+      // Built-in family switches (every --recipe value but off). The
+      // pre-scan in main() normally exported them already, after the recipe
+      // file and before the first engine read; a caller that reached here
+      // without it gets them now.
+      if (recipe_choice.kind != RecipeKind::kOff && raw_model.has_value() &&
+          !raw_model->empty()) {
+        std::optional<FamilyPrescan> family = TakeFamilyPrescan(*raw_model);
+        if (!family.has_value()) {
+          family = RunFamilyRecipe(*raw_model, recipe_choice);
+        }
+        if (family.has_value()) {
+          for (const std::string& line : family->log) {
+            std::cerr << line << "\n";
+          }
+          applied.family_active = true;
+          applied.family_arch = family->arch;
+          applied.family_tuned = family->tuned;
+          applied.family_env = std::move(family->applied);
+          applied.family_layout_id = LayoutIdText(family->layout_id);
+          applied.family_layout_checked = family->layout_checked;
+          applied.family_held = family->held;
+        }
+      }
+      SetAppliedRecipe(std::move(applied));
     }
     if (!llm_parser.Parse(recipe_argv, &parse_err)) {
       std::cerr << "Error: " << parse_err << "\n";

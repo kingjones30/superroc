@@ -1963,8 +1963,7 @@ bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
     AssignError(error_msg, "invalid draft table append");
     return false;
   }
-  // Rows come from the head the drafts read: the sidecar's own output head
-  // when it has one, else the trunk head.
+  // Rows come from the head the drafts read (draft_head()).
   const auto& output = model_->draft_head();
   const std::size_t row_bytes = model_->draft_row_bytes();
   for (std::size_t i = 0; i < ids.size(); ++i) {
@@ -4539,9 +4538,9 @@ bool Executor::CopyTrunkHidden(const Session& session, std::span<float> hidden,
 bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
                        bool candidates, const Session* draft,
                        std::string* error_msg) const {
-  // Every draft read projects through draft_head(): the sidecar's own output
-  // head when it has one, else the trunk head. Verify and prefill logits
-  // never come through here.
+  // Every draft read projects through draft_head(): the trunk head, unless
+  // SUPERROC_FN_DRAFT_HEAD=sidecar keeps the sidecar copy. Verify and
+  // prefill logits never come through here.
   const DeviceTensor& output = model_->draft_head();
   const std::uint32_t prefix = model_->draft_output().rows;
   const std::uint32_t rows =

@@ -126,7 +126,7 @@ void Raon1GpuSpeculativeTarget::RunPrefill(
     last_logits_.assign(vocab_size_, 0.0F);
   }
   std::string error;
-  if (!model_->Prefill(ids, state_, last_logits_, {}, &error)) {
+  if (!model_->Prefill(ids, state_, last_logits_, {}, &error, true)) {
     throw std::runtime_error(std::string(what) + ": " + error);
   }
   position_ += static_cast<std::uint32_t>(tokens.size());
@@ -261,8 +261,8 @@ Raon1GpuSpeculativeTarget::ForwardVerificationChunk(
   verification_logits_.assign(rows * vocab, 0.0F);
   last_logits_.assign(vocab, 0.0F);
   std::string error;
-  if (!model_->Prefill(ids, state_, last_logits_, verification_logits_,
-                       &error)) {
+  if (!model_->Prefill(ids, state_, last_logits_, verification_logits_, &error,
+                       false)) {
     throw std::runtime_error("raon1 target verification: " + error);
   }
   position_ += static_cast<std::uint32_t>(rows);
@@ -320,7 +320,7 @@ void Raon1GpuSpeculativeTarget::CommitVerificationChunk(
     model_->SetHiddenCapture(state_, {}, false);
   }
   std::string error;
-  const bool ok = model_->Prefill(ids, state_, last_logits_, {}, &error);
+  const bool ok = model_->Prefill(ids, state_, last_logits_, {}, &error, false);
   if (hidden_capture_) {
     model_->SetHiddenCapture(state_, capture_layers_, true);
   }

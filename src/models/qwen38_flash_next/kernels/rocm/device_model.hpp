@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
 
 namespace superroc::models::qwen38_flash_next::rocm {
@@ -96,11 +97,11 @@ public:
   /// The leading draft_head() rows the MTP draft head scores in place (see
   /// draft_vocab.hpp); empty when the draft projects the full vocabulary.
   const DeviceTensor& draft_output() const noexcept { return draft_output_; }
-  /// The head every draft read projects through: the MTP file's own
-  /// output.weight when it carries one, else the trunk head. Verify and
-  /// prefill logits always read output().
+  /// The head every draft read projects through: the trunk head, unless
+  /// SUPERROC_FN_DRAFT_HEAD=sidecar keeps the MTP file's own output.weight
+  /// when it carries one. Verify and prefill logits always read output().
   const DeviceTensor& draft_head() const noexcept {
-    return mtp_output_.empty() ? output_ : mtp_output_;
+    return (mtp_output_.empty() || !DraftHeadSidecar()) ? output_ : mtp_output_;
   }
   /// Special tokens above the prefix: the first rows of each session's
   /// draft table.

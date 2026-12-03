@@ -26,6 +26,27 @@ namespace superroc::models::inkling2 {
   return enabled;
 }
 
+/// Verify-pass rebuild switch (SUPERROC_INK_ROWS2=<bitmask>, unset = today).
+/// Bit 1 runs the routed experts per row, bit 2 the decode attention per row,
+/// bit 4 the control, mixes, norms, router, convolutions, residuals and
+/// gather/scatter of the rows pass, bit 8 keeps the drafter round on the GPU:
+/// the verify rows pass writes its tap rows into a device buffer the drafter
+/// inject reads, with one host wait per round. Read fresh on every call so one
+/// test run can compare both.
+static constexpr std::uint32_t kInkling2Rows2Control = 4u;
+[[nodiscard]] inline std::uint32_t Inkling2Rows2Mask() {
+  const char* e = std::getenv("SUPERROC_INK_ROWS2");
+  if (e == nullptr || e[0] == '\0') {
+    return 0u;
+  }
+  char* end = nullptr;
+  const long v = std::strtol(e, &end, 0);
+  if (end == e || v < 0) {
+    return 0u;
+  }
+  return static_cast<std::uint32_t>(v);
+}
+
 /// One entry of the slot walk: the cache slot, its position inside the pass
 /// (block starts are `ip % mix_block_size == 0`), the pass (0 = the physical
 /// pass, >= 1 = a re-entered pass whose inputs get the cross-pass control), and
