@@ -6,6 +6,105 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.21.3] - 2026-12-03
+
+### Fixed
+
+- Raon-1-mini: every reply was garbage in 0.21.0 to 0.21.2, through
+  `superroc serve` (the 0.21.2 preview) and through the model's own tools. A
+  merge had dropped the model's gate sign from a kernel it shares with Ling-3,
+  so its decay gate was computed with the opposite sign. Replies are correct
+  again, and the engine tracks its CPU reference at every block (cosine at
+  least 0.998 on the quantized files; the broken builds read 0.92 after the
+  first block and 0.50 at the logits). Ling-3 models were not affected and
+  their arithmetic is unchanged.
+- Raon-1-mini under `superroc serve` read prompts token by token unless
+  `SUPERROC_RAON_BATCHED_PREFILL=1` was set (34 tok/s on a 1.9K-token prompt).
+  The batched prompt pass is now the default; `=0` turns it off.
+- Flint: two requests at once give the same replies as a lone request. Two
+  sessions shared scratch state, and a long prompt was cut into other chunks
+  when a second request waited. Two-session throughput costs about 2.7 %. Long
+  prompts are now always cut the same way, so a long Flint reply can be worded
+  differently from 0.21.2 (one of five test replies, the 6K-token one).
+- Ling-3: `--speculative mtp` starts the server again.
+- LFM2: the prompt checkpoint is taken inside the prompt pass, so a prompt no
+  longer ends with a short pass of its own.
+- `raon1_gpu_test` fails when the engine leaves its CPU reference and runs as
+  the GPU test `raon1_engine_reference_test` (model file from
+  `RAON1_TARGET_MODEL`, skipped without it). It used to print its failing rows
+  and exit 0.
+- The Raon-1-mini tools (`raon1_ppl`, `raon1_chat`, `raon1_dflash_bench`) link
+  again.
+
+### Changed
+
+- Built-in recipes: a model file whose storage layout the family's exact
+  switches were checked with gets them without any setting (Inkling 2 Mini
+  A4H8X, Flint-M7, Ling-3.0-flash ROCmFP4). `--recipe tuned` adds the faster
+  switches that are not bit-exact; see `docs/recipes.md`.
+- Ling-3 with MTP on (`LING3_MTP=1`): drafting is no longer capped at 1,024
+  prompt tokens. On Ling-3.2-air, 1.6K / 3K-token prose prompts decode at
+  39.9 / 38.9 tok/s (33.6 / 33.1 with the cap) and code prompts up to 6.5K
+  tokens about 10 % faster; prompts of 8K tokens and more are unchanged, and
+  greedy texts are identical. `LING3_MTP_MAX_POS=<n>` restores a cap.
+- Ling-3 and Raon-1 prompt attention packs rows across tokens and reads the
+  next key slice ahead: one 512-token call at 10K keys 46 -> 23 ms (20 heads)
+  and 23 -> 19 ms (32 heads), outputs byte-equal.
+- Flash-Next drafts read the trunk's output head again, as the older builds
+  did (3 to 4 % faster drafting; `SUPERROC_FN_DRAFT_HEAD=sidecar` keeps the MTP
+  file's copy).
+
+### Added
+
+- Raon-1-mini under `superroc serve`: tool calls, and follow-up turns that
+  reuse the prompt (2,560 of 2,624 tokens on the test conversation).
+- Nanbeige 4.3 chat files: native ChatML rendering, reasoning and tool calls.
+- Inkling 2 Mini: the newer DSpark drafter file loads.
+- `inkling2_ppl` (perplexity) and `flint_ppl`'s per-token loss file.
+
+In the `--recipe tuned` tier, or with their own variable; without either the
+paths are unchanged:
+
+- Inkling 2 Mini decode with the DSpark drafter: 49.3 to 56.1 tok/s on nine
+  prompts (three summaries of 1K, 8K and 16K tokens, six code tasks). Wide
+  expert kernels, control rows and a GPU-side drafter round
+  (`SUPERROC_INK_ROWS2=13`), a draft width chosen by expected value
+  (`SUPERROC_DSPARK_WIDTH=value`) and an early stop in the drafter. The verify
+  pass equals the plain step bit for bit, so replies do not depend on drafting;
+  against the older kernels replies can differ in wording (perplexity ratio
+  0.998 and 1.0005).
+- Raon-1-mini prompt pass: 1.9K / 13.6K-token prompts at 1,050 / 837 tok/s
+  (Q4_K_M) and 1,100 / 880 (Q8_0), from 305 / 161 with the batched pass alone.
+  Not bit-exact: perplexity within 0.15 %.
+- LFM2 and LFM2 MoE prompt pass: attention on the matrix units
+  (`SUPERROC_LFM2_PF_WMMA=1`) and F16 dense projections and routed experts on
+  long chunks (`SUPERROC_LFM2_PF_F16DENSE=1`). 14K-token prompts, off / both:
+  1.2B 3,730 / 6,870, 2.6B 2,100 / 3,510, 8B 2,910 / 6,520, 24B 1,740 / 3,725
+  tok/s through the server. Not bit-exact: on 8K and 14K windows the perplexity ratio of both
+  together is 1.000 on the 1.2B, 1.002 and 1.004 on the 2.6B, 1.0035 and 0.999
+  on the 8B, 0.993 and 0.990 on the 24B.
+
+Opt-in variables:
+
+- Flash-Next: `SUPERROC_FN_COPY_VERIFY_ADAPT=1` (with
+  `SUPERROC_FN_COPY_VERIFY_ROWS=N`) keeps a request's copy verify at 8 rows
+  until a run of 17 accepted tokens shows it is copying, then widens it to N:
+  copy-heavy edit prompts 116.7 to 190.6 tok/s with no loss on prose, texts
+  identical.
+- `SUPERROC_SERVE_INCREMENTAL_ADMIT=1`: a follow-up turn tokenises only its new
+  tail (Flash-Next at 54K tokens: admission 21.8 -> 1.5 ms).
+- Dense 27B: an 8-bit KV cache (`SUPERROC_KV8=1`) and the attention, verify and
+  lookup switches of its recipes.
+- Ling-3: bit-exact layouts for the prompt pass's routed experts and the decode
+  step's head, dense rows and routed experts (`SUPERROC_LING3_PF_GROUP_PAR`,
+  `SUPERROC_LING3_HEAD_BW`, `SUPERROC_LING3_DOWN_BW`, `SUPERROC_LING3_DENSE_BW`,
+  `SUPERROC_LING3_GATEUP_FUSE`).
+- LFM2: `SUPERROC_LFM2_SHORT_SPLIT=N` for the first token of short follow-ups.
+
+### Known limits
+
+- Raon-1-mini under `superroc serve` is still a preview.
+
 ## [0.21.2] - 2026-12-01
 
 ### Fixed
