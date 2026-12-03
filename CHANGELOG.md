@@ -6,6 +6,22 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.21.4] - 2026-12-03
+
+### Fixed
+
+- Inkling 2 Mini: a greedy reply could be worded differently from one run to
+  the next. The decode attention's last block combined the other blocks'
+  partial results without waiting for all of their waves, and read them from a
+  cache that could still hold old lines. The same kernel is in every release
+  since 0.21.0. At a draft width of 4 one machine changed about half of the
+  replies to three of six code prompts; another changed about one drafted reply
+  in 160. Replies now repeat, and a drafted reply equals the plain one (180 of
+  180 on six code prompts). The speed is the same.
+- Inkling 2 Mini with `SUPERROC_INK_QFOLD_USE=1` and the multi-row kernels
+  turned off (`SUPERROC_INK_ROWS_MULTI=0`): verify rows read another row's
+  activations.
+
 ## [0.21.3] - 2026-12-03
 
 ### Fixed
