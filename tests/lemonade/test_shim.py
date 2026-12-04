@@ -114,6 +114,19 @@ class ShimTest(unittest.TestCase):
                          self.superroc_prefix(self.model, "Model-Q4")
                          + ["--speculative", "mtp", "-d", "3"])
 
+    def test_mtp_drafter_path(self):
+        out = self.run_shim(["-m", self.model, "--spec-type", "draft-mtp",
+                             "--model-draft", "/x/mtp.gguf"])
+        argv = out["argv"]
+        start = argv.index("--speculative")
+        self.assertEqual(argv[start:start + 4],
+                         ["--speculative", "mtp", "--mtp-model", "/x/mtp.gguf"])
+        plain = self.run_shim(["-m", self.model, "--spec-type", "draft-mtp"])
+        self.assertNotIn("--mtp-model", plain["argv"])
+        dflash = self.run_shim(["-m", self.model, "--spec-type", "draft-mtp",
+                                "--model-draft", "/x/Qwen3.8-27B-DFlash2-Q4_K_M.gguf"])
+        self.assertNotIn("--mtp-model", dflash["argv"])
+
     def test_dflash_mapping(self):
         out = self.run_shim(["-m", self.model, "--spec-type", "draft-dflash",
                              "--model-draft", "/draft.gguf"])

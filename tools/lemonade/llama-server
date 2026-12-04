@@ -275,6 +275,8 @@ def build_superroc_argv(values, binary):
     spec = values.get("spec_type")
     if spec == "draft-mtp":
         argv += ["--speculative", "mtp"]
+        if values.get("draft") and "dflash" not in os.path.basename(values["draft"]).lower():
+            argv += ["--mtp-model", values["draft"]]
     elif spec == "draft-dflash":
         if not values.get("draft"):
             raise Fallback("draft-dflash without --model-draft")
