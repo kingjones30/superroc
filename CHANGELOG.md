@@ -6,6 +6,28 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-04
+
+### Added
+
+- Qwen4-35B-A3B (GGUF architecture `qwen4exp`) on the Flash-Next engine: the
+  official GGUF files and ROCmFP4 builds, the MTP sidecar
+  (`--speculative mtp --mtp-model FILE`), the vision projector, the `qwen4`
+  pre-tokenizer and the Qwen4 chat template (thinking effort `xhigh`, `high`
+  by default, `low`, `off`). Served prompt tokens equal llama.cpp's on plain,
+  system, tool and multi-turn chats, and long-text perplexity on the official
+  Q4_K_M is 5.0917 (llama.cpp: 5.0999 on the same windows). On a Ryzen AI
+  Max+ 395 with the official Q4_K_M, its Q8_0 MTP file and
+  `--draft-tokens 2`, a 3,231-token prompt is processed at 1,599 tok/s and
+  answered at 72.6 tok/s; the
+  [ROCmFP4 file](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF)
+  runs the same request at 2,716 and 95.5 tok/s with perplexity within 1 %
+  of the Q4_K_M. `--draft-tokens 2` is the measured optimum for this model
+  (the default is 7); drafted replies equal undrafted ones.
+- `flint_agree` (build target, not part of `all`): teacher-forced agreement
+  of a Flint-family file with a reference continuation, on the decode loop or
+  in one prompt pass.
+
 ### Fixed
 
 - Flint 1.1 with `--recipe tuned`: a 3,028-token prompt returned HTTP 500
@@ -16,6 +38,10 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   next larger shift (4, 6, 8, then the grouped path). A call that stays
   finite is unchanged, so Flint 1.0 replies are byte-identical.
   `SUPERROC_MOE_F16_GUARD=0` turns the check off.
+- `superroc bench` refused Flint ("flint requires the fp32 KV cache") and ran
+  Glimmer, llama and LFM2 models with a different KV policy than
+  `superroc serve`. Both now take the per-family policy from one place, and
+  bench prints it as a `[Policy]` line.
 
 ### Changed
 
