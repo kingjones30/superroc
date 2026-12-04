@@ -1317,7 +1317,7 @@ void TestCheckedLayouts() {
             cli::FamilyCheckedLayouts("some-new-arch").empty(),
         "no checked layout for a family without one or an unknown family");
   for (const std::string_view arch :
-       {"inkling2_loop", "flint", "bailingmoe3"}) {
+       {"inkling2_loop", "flint", "bailingmoe3", "qwen4exp"}) {
     const std::vector<std::uint64_t> ids = cli::FamilyCheckedLayouts(arch);
     Check(!ids.empty() &&
               std::find(ids.begin(), ids.end(), std::uint64_t{0}) == ids.end(),
@@ -1332,6 +1332,37 @@ void TestCheckedLayouts() {
             std::find(flint_ids.begin(), flint_ids.end(),
                       0x73fa828d5ef3b240ULL) != flint_ids.end(),
         "Flint's checked layouts are Flint-M7 and the PAS layout");
+  // qwen4exp: exact only, checked on the Qwen4 ROCmFP4 file alone, so a
+  // Flash-Next or Q4_K_M file of the family holds them by default.
+  const std::vector<std::uint64_t> qwen4_ids =
+      cli::FamilyCheckedLayouts("qwen4exp");
+  Check(qwen4_ids.size() == 1 && qwen4_ids.front() == 0xba22017383402cffULL,
+        "qwen4exp's checked layout is the Qwen4 ROCmFP4 file");
+  {
+    bool fuse = false;
+    bool overlap = false;
+    bool tuned = false;
+    for (const cli::FamilySwitch& sw : cli::FamilySwitches("qwen4exp")) {
+      fuse = fuse || (sw.key == "SUPERROC_FN_XPERT_FUSE" && sw.value == "1" &&
+                      sw.tier == cli::FamilyTier::kExact);
+      overlap =
+          overlap || (sw.key == "SUPERROC_FN_ROUND_OVERLAP" &&
+                      sw.value == "1" && sw.tier == cli::FamilyTier::kExact);
+      tuned = tuned || sw.tier == cli::FamilyTier::kTuned;
+    }
+    Check(fuse && overlap && !tuned,
+          "qwen4exp has the two exact switches and no tuned tier");
+  }
+  const fs::path qfn = dir / "qfn.gguf";
+  WriteTinyGguf(qfn, "qwen4exp", {0, 2});
+  {
+    const std::optional<cli::FamilyPrescan> held = cli::RunFamilyRecipe(
+        qfn.string(), cli::ParseRecipeChoice(std::nullopt));
+    Check(held.has_value() && held->held && !held->layout_checked &&
+              held->applied.empty(),
+          "a qwen4exp file of an unchecked layout holds the switches");
+  }
+  UnsetFamilyKeys();
   const fs::path odd = dir / "odd.gguf";
   WriteTinyGguf(odd, "inkling2_loop", {0, 2});
   std::string err;

@@ -6,6 +6,26 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+### Changed
+
+- Faster MTP verify for Qwen4-35B-A3B ROCmFP4 files: the routed experts of a
+  1- to 3-row verify batch run in two launches instead of three (gate, up and
+  the quantization of their output in one, the down projection with two
+  expert slots per wave), and the n-gram rows of the anchor and the first
+  draft are read while the drafts are computed. Both are on by default for
+  the [ROCmFP4 file](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF)
+  (`SUPERROC_FN_XPERT_FUSE`, `SUPERROC_FN_ROUND_OVERLAP`; `--recipe off`
+  turns them off) and leave every value unchanged: replies, drafted and
+  accepted counts and perplexity records are byte-identical. On a Ryzen AI
+  Max+ 395 with `--draft-tokens 2`, the 3,231-token request is answered at
+  99.9 tok/s instead of 95.7, and a mix of six shorter prompts at 90.9 instead
+  of 87.2.
+
+### Fixed
+
+- The Qwen vision projector loads when stored as F16 or Q8_0 (the official
+  Qwen4 projector is published as Q8_0); it was refused unless BF16.
+
 ## [0.22.0] - 2026-12-04
 
 ### Added
