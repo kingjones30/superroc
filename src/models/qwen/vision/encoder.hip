@@ -18,6 +18,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/managed_alloc.hpp"
+#include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/vision/encoder.hpp"
 #include "src/core/hip_launch_check.hpp"
@@ -356,6 +357,37 @@ std::uint16_t ToBf16(float value) {
   const auto bits = std::bit_cast<std::uint32_t>(value);
   return static_cast<std::uint16_t>((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
 }
+
+// The encoder runs its matrices as BF16. A projector stored as F16 or Q8_0
+// (the official Qwen4 projector is Q8_0, with F16 where a row is not a
+// multiple of 32) is converted once, on the host, when it is uploaded.
+bool IsConvertedWeightType(core::GgmlType type) {
+  return type == core::GgmlType::kF16 || type == core::GgmlType::kQ8_0;
+}
+
+std::vector<std::uint16_t> WeightAsBf16(const core::GgufTensorInfo& tensor) {
+  const std::size_t count = tensor.ElementCount();
+  std::vector<std::uint16_t> out(count);
+  if (tensor.type == core::GgmlType::kF16) {
+    const auto* in = static_cast<const std::byte*>(tensor.data);
+    for (std::size_t i = 0; i < count; ++i) {
+      std::uint16_t half;
+      std::memcpy(&half, in + 2 * i, sizeof(half));
+      out[i] = ToBf16(quant::Fp16ToFloat(half));
+    }
+    return out;
+  }
+  const std::size_t columns = tensor.dimensions.front();
+  const std::size_t row_bytes = quant::QuantizedRowBytes(tensor.type, columns);
+  std::vector<float> row(columns);
+  const auto* in = static_cast<const std::byte*>(tensor.data);
+  for (std::size_t r = 0; r < count / columns; ++r) {
+    quant::DequantizeQ8_0(in + r * row_bytes, row.data(), columns);
+    for (std::size_t c = 0; c < columns; ++c)
+      out[r * columns + c] = ToBf16(row[c]);
+  }
+  return out;
+}
 }  // namespace
 
 struct Encoder::Impl {
@@ -428,13 +460,21 @@ struct Encoder::Impl {
                              std::initializer_list<std::uint64_t> shape,
                              core::GgmlType type) {
       const auto* tensor = reader->FindTensor(name);
+      // A matrix asked for as BF16 may also be stored as F16 or Q8_0.
       if (tensor == nullptr ||
           tensor->dimensions != std::vector<std::uint64_t>(shape) ||
-          tensor->type != type) {
-        throw std::invalid_argument("invalid BF16 Qwen vision tensor: " + name);
+          (tensor->type != type && !(type == core::GgmlType::kBF16 &&
+                                     IsConvertedWeightType(tensor->type)))) {
+        throw std::invalid_argument("invalid Qwen vision tensor: " + name);
       }
-      const auto bytes =
-          tensor->ElementCount() * (type == core::GgmlType::kF32 ? 4 : 2);
+      const std::size_t bytes =
+          tensor->type == core::GgmlType::kQ8_0
+              ? quant::EncodedSizeBytes(tensor->type, tensor->ElementCount())
+              : tensor->ElementCount() *
+                    (tensor->type == core::GgmlType::kF32 ? 4 : 2);
+      if (bytes == 0) {
+        throw std::invalid_argument("invalid Qwen vision tensor: " + name);
+      }
       const auto address = reinterpret_cast<std::uintptr_t>(tensor->data);
       const bool mapped = std::any_of(
           reader->GetMappedRegions().begin(), reader->GetMappedRegions().end(),
@@ -508,6 +548,15 @@ struct Encoder::Impl {
       if (tensor.name == "v.patch_embd.weight" ||
           tensor.name == "v.patch_embd.weight.1")
         continue;
+      if (IsConvertedWeightType(tensor.type)) {
+        const std::vector<std::uint16_t> converted = WeightAsBf16(tensor);
+        const std::size_t bytes = converted.size() * sizeof(std::uint16_t);
+        Allocation buffer = Allocation::Weight(bytes);
+        bytes_uploaded += bytes;
+        upload.Copy(buffer.data, converted.data(), bytes);
+        weights.emplace(tensor.name, std::move(buffer));
+        continue;
+      }
       const std::size_t bytes =
           tensor.ElementCount() * (tensor.type == core::GgmlType::kF32 ? 4 : 2);
       Allocation buffer = Allocation::Weight(bytes);
