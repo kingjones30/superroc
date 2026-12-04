@@ -9,6 +9,7 @@
 
 #include "src/core/env.hpp"
 #include "src/core/model_config.hpp"
+#include "src/core/model_family.hpp"
 
 namespace superroc::hip {
 
@@ -79,6 +80,43 @@ struct QwenExecutionPolicy {
            (static_cast<std::uint64_t>(UsesInt8AttentionKv()) << 10U);
   }
 };
+
+/// The family part of the execution policy, shared by every creator that
+/// picks a policy before load (serve, bench): Glimmer (attention-only), Flint
+/// and llama run on the fp32 KV cache with the fp16 plane beside it and no
+/// fused QK-norm-RoPE-KV; LFM2 keeps its token-major KV
+/// (Lfm2KvCacheStorage) without the fused kernel. Any other family keeps
+/// `policy` as it is. Applied in this order, as serve always has.
+inline void ApplyFamilyExecutionPolicy(const core::ModelConfig& config,
+                                       QwenExecutionPolicy& policy) {
+  if (config.attention_only) {
+    policy.kv_cache_storage = QwenKvCacheStorage::kFp32;
+    policy.fuse_qk_norm_rope_kv = false;
+    policy.glimmer_fp16_kv = true;  // Glimmer fp16-KV plane
+  }
+  if (core::IsLfm2Family(config.architecture)) {
+    policy.kv_cache_storage = Lfm2KvCacheStorage();
+    policy.fuse_qk_norm_rope_kv = false;
+  }
+  if (config.flint || config.llama) {
+    policy.kv_cache_storage = QwenKvCacheStorage::kFp32;
+    policy.fuse_qk_norm_rope_kv = false;
+    policy.glimmer_fp16_kv = true;
+  }
+}
+
+[[nodiscard]] constexpr const char* QwenKvCacheStorageName(
+    QwenKvCacheStorage storage) noexcept {
+  switch (storage) {
+    case QwenKvCacheStorage::kFp32:
+      return "fp32";
+    case QwenKvCacheStorage::kFp16:
+      return "fp16";
+    case QwenKvCacheStorage::kInt8:
+      return "int8";
+  }
+  return "?";
+}
 
 // SUPERROC_KV8=1 selects the int8 KV in Production ONLY when
 // the model's attention shape is the 27B seat's (24 q heads, 4 kv heads,

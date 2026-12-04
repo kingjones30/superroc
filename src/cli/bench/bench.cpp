@@ -1330,14 +1330,30 @@ int RunBench(std::span<const char* const> args) {
     const std::size_t required_context =
         std::max<std::size_t>(4096, max_depth + max_test_tokens);
 
-    auto gpu_exec = hip::QwenGpuExecutor::CreateFromGguf(
-        reader, &err, static_cast<std::uint32_t>(required_context));
+    // The KV policy serve picks for this model's family (Flint, Glimmer and
+    // llama need the fp32 KV cache; LFM2 its own KV), then the executor's
+    // central adjustments, so the benchmark runs the served path.
+    auto gpu_model = hip::QwenGpuModel::CreateFromGguf(reader, &err);
+    if (gpu_model == nullptr) {
+      std::cerr << "Error creating Qwen GPU executor: " << err << "\n";
+      PrintModelLoadTime(model_load_start, false);
+      return 1;
+    }
+    auto policy = hip::QwenExecutionPolicy::Production();
+    hip::ApplyFamilyExecutionPolicy(gpu_model->GetConfig(), policy);
+    auto gpu_exec = hip::QwenGpuExecutor::Create(
+        gpu_model, &err, static_cast<std::uint32_t>(required_context), policy);
     if (!gpu_exec) {
       std::cerr << "Error creating Qwen GPU executor: " << err << "\n";
       PrintModelLoadTime(model_load_start, false);
       return 1;
     }
     PrintModelLoadTime(model_load_start);
+    const hip::QwenExecutionPolicy& used = gpu_exec->GetExecutionPolicy();
+    std::cout << "[Policy] kv="
+              << hip::QwenKvCacheStorageName(used.kv_cache_storage)
+              << " fuse_qk_norm_rope_kv=" << used.fuse_qk_norm_rope_kv
+              << " glimmer_fp16_kv=" << used.glimmer_fp16_kv << "\n";
 
     const auto& config = gpu_exec->GetConfig();
     std::shared_ptr<const hip::QwenMtpGpuModel> mtp_gpu_model;

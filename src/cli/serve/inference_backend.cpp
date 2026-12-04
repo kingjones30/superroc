@@ -1582,28 +1582,10 @@ public:
       throw std::invalid_argument(
           "Qwen runner accepts one speculative draft backend");
     }
-    // GLIMMER: fp32 KV. The fused QK-RoPE kernel is NEOX and always-on rope.
-    if (model_->GetConfig().attention_only) {
-      execution_policy_.kv_cache_storage = hip::QwenKvCacheStorage::kFp32;
-      execution_policy_.fuse_qk_norm_rope_kv = false;
-      execution_policy_.glimmer_fp16_kv = true;  // Glimmer fp16-KV plane
-    }
-    // LFM2: fp16 KV (SUPERROC_LFM2_KV=fp32 for the reference), no fused
-    // QK-RoPE-KV (NOT glimmer_fp16_kv).
-    if (superroc::core::IsLfm2Family(model_->GetConfig().architecture)) {
-      execution_policy_.kv_cache_storage = hip::Lfm2KvCacheStorage();
-      execution_policy_.fuse_qk_norm_rope_kv = false;
-    }
-    if (model_->GetConfig().flint) {
-      execution_policy_.kv_cache_storage = hip::QwenKvCacheStorage::kFp32;
-      execution_policy_.fuse_qk_norm_rope_kv = false;
-      execution_policy_.glimmer_fp16_kv = true;
-    }
-    if (model_->GetConfig().llama) {
-      execution_policy_.kv_cache_storage = hip::QwenKvCacheStorage::kFp32;
-      execution_policy_.fuse_qk_norm_rope_kv = false;
-      execution_policy_.glimmer_fp16_kv = true;
-    }
+    // Glimmer, Flint and llama: fp32 KV with the fp16 plane; LFM2: its own
+    // token-major KV (SUPERROC_LFM2_KV=fp32 for the reference). The same
+    // decision `superroc bench` makes.
+    hip::ApplyFamilyExecutionPolicy(model_->GetConfig(), execution_policy_);
     // NANBEIGE CHAT: the GGUF carries its own ChatML-plus-reasoning template.
     // A base llama GGUF has no such template and keeps the plain
     // concatenation path.
