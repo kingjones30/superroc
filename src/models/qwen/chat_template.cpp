@@ -256,10 +256,12 @@ bool AppendMessageContent(std::string& output, const ChatMessage& message,
                           std::size_t& image_count,
                           std::vector<std::size_t>* image_offsets,
                           std::vector<ContentSpan>* content_spans,
-                          bool trim_content = true, bool emit_vision_id = true) {
+                          bool trim_content = true,
+                          bool emit_vision_id = true) {
   if (message.images.empty()) {
-    const std::string_view content =
-        trim_content ? Trim(message.content) : std::string_view(message.content);
+    const std::string_view content = trim_content
+                                         ? Trim(message.content)
+                                         : std::string_view(message.content);
     AppendContent(output, content_spans, content);
     return !content.empty();
   }
@@ -408,7 +410,8 @@ void AppendToolsPrompt(std::string& output, std::span<const ChatTool> tools,
   }
 }
 
-void AppendQwen4ToolsPrompt(std::string& output, std::span<const ChatTool> tools,
+void AppendQwen4ToolsPrompt(std::string& output,
+                            std::span<const ChatTool> tools,
                             std::vector<ContentSpan>* spans) {
   output.append(
       "# Tools\n\nYou may call one or more functions to assist with the user "
@@ -753,11 +756,10 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
     }
     return CreateDefault();
   }
-  const Profile profile = IsQwen38ReasoningTemplate(*template_str)
-                              ? Profile::kQwen38Reasoning
-                          : IsQwen4Template(*template_str)
-                              ? Profile::kQwen4
-                              : Profile::kLegacyChatMl;
+  const Profile profile =
+      IsQwen38ReasoningTemplate(*template_str) ? Profile::kQwen38Reasoning
+      : IsQwen4Template(*template_str)         ? Profile::kQwen4
+                                               : Profile::kLegacyChatMl;
   if (IsQwen38Artifact(reader) && profile != Profile::kQwen38Reasoning) {
     // Some finetunes ship a modified template.
     // Do not pretend it is the pinned reasoning template. Render with the
@@ -807,11 +809,10 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateDefault(
         std::string(kDefaultChatmlTemplate),
         TemplateSha256(kDefaultChatmlTemplate), Profile::kLegacyChatMl));
   }
-  const Profile profile = IsQwen38ReasoningTemplate(raw_template)
-                              ? Profile::kQwen38Reasoning
-                          : IsQwen4Template(raw_template)
-                              ? Profile::kQwen4
-                              : Profile::kLegacyChatMl;
+  const Profile profile =
+      IsQwen38ReasoningTemplate(raw_template) ? Profile::kQwen38Reasoning
+      : IsQwen4Template(raw_template)         ? Profile::kQwen4
+                                              : Profile::kLegacyChatMl;
   return std::unique_ptr<QwenChatTemplate>(new QwenChatTemplate(
       std::string(raw_template), TemplateSha256(raw_template), profile));
 }
@@ -1335,8 +1336,8 @@ std::string_view GenerationPrompt(bool enable_thinking) {
                           QwenChatTemplate::Profile::kQwen38Reasoning);
 }
 
-std::string_view GenerationPrompt(
-    bool enable_thinking, QwenChatTemplate::Profile profile) noexcept {
+std::string_view GenerationPrompt(bool enable_thinking,
+                                  QwenChatTemplate::Profile profile) noexcept {
   if (profile == QwenChatTemplate::Profile::kQwen4) {
     static constexpr std::string_view kQwen4ThinkingSuffix =
         "assistant\n<think>";

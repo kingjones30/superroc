@@ -178,13 +178,12 @@ tokenization::ChatTemplateOptions QwenChatOptions(
     const tokenization::QwenTokenizer* tokenizer = nullptr) {
   // A Qwen4 artifact (its tokenizer carries the qwen4 pre-tokenizer) maps
   // the request's effort to the Qwen4 template's levels (default high).
-  auto options =
-      tokenizer != nullptr && tokenizer->UsesQwen4PreTokenizer()
-          ? tokenization::ResolveQwenChatOptions(
-                request.reasoning, request.add_vision_id,
-                tokenization::QwenChatTemplate::Profile::kQwen4)
-          : tokenization::ResolveQwenChatOptions(request.reasoning,
-                                                 request.add_vision_id);
+  auto options = tokenizer != nullptr && tokenizer->UsesQwen4PreTokenizer()
+                     ? tokenization::ResolveQwenChatOptions(
+                           request.reasoning, request.add_vision_id,
+                           tokenization::QwenChatTemplate::Profile::kQwen4)
+                     : tokenization::ResolveQwenChatOptions(
+                           request.reasoning, request.add_vision_id);
   options.require_tool_call =
       request.tool_choice == ChatRequest::ToolChoice::kRequired;
   // The rendered prompt may be as long as the context can hold.

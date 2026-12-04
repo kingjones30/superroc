@@ -428,8 +428,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   // Wider logit rows for Session::PrefillLogits (tools); speculation keeps
   // its own limit above.
   if (options.max_logit_rows > exec.max_logit_rows) {
-    exec.max_logit_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-        exec.max_batch, options.max_logit_rows));
+    exec.max_logit_rows = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(exec.max_batch, options.max_logit_rows));
   }
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);

@@ -1324,7 +1324,8 @@ void TestCheckedLayouts() {
           "checked layouts of " + std::string(arch) + " are filled in");
   }
   // Flint: Flint-M7 and the PAS layout of Flint and Flint 1.1.
-  const std::vector<std::uint64_t> flint_ids = cli::FamilyCheckedLayouts("flint");
+  const std::vector<std::uint64_t> flint_ids =
+      cli::FamilyCheckedLayouts("flint");
   Check(flint_ids.size() == 2 &&
             std::find(flint_ids.begin(), flint_ids.end(),
                       0xf045a4966d7345f9ULL) != flint_ids.end() &&

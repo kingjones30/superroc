@@ -422,8 +422,9 @@ struct Uploader {
       if (t->empty() || t->type != type || t->cols != (*parts.begin())->cols ||
           (type != core::GgmlType::kF32 && type != core::GgmlType::kQ8_0 &&
            type != core::GgmlType::kBF16 && !IsRocmFp4(type))) {
-        Fail("stacked upload needs F32, BF16, Q8_0 or ROCmFP4 tensors of one "
-             "shape");
+        Fail(
+            "stacked upload needs F32, BF16, Q8_0 or ROCmFP4 tensors of one "
+            "shape");
         return d;
       }
       rows += t->rows;

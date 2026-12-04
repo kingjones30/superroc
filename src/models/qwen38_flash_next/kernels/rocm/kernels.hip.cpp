@@ -1704,8 +1704,8 @@ __launch_bounds__(kSplit * 32) __global__
         else
           return Bf16ToF32(v);
       };
-      const float w0 = widen(h[st].x), w1 = widen(h[st].y),
-                  w2 = widen(h[st].z), w3 = widen(h[st].w);
+      const float w0 = widen(h[st].x), w1 = widen(h[st].y), w2 = widen(h[st].z),
+                  w3 = widen(h[st].w);
 #pragma unroll
       for (unsigned j = 0; j < tokens; ++j) {
         float a = acc[j];
@@ -1792,9 +1792,9 @@ __launch_bounds__(128) __global__
   }
   __syncthreads();
   if (threadIdx.x < tokens) {
-    const float sum = ((part[0][threadIdx.x] + part[1][threadIdx.x]) +
-                       part[2][threadIdx.x]) +
-                      part[3][threadIdx.x];
+    const float sum =
+        ((part[0][threadIdx.x] + part[1][threadIdx.x]) + part[2][threadIdx.x]) +
+        part[3][threadIdx.x];
     out[static_cast<std::size_t>(threadIdx.x) * m + row] = sum;
   }
 }
@@ -5558,9 +5558,10 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr std::uint32_t kRowBlocks = kPackHeads
                                            ? (kQueryRows * kGqa + 15) / 16
                                            : (kQueryRows / 16) * kWmmaHeads;
-  static_assert(!kPackHeads || (kQueryRows == 4 && (kQueryRows * kGqa) % 16 == 0),
-                "four queries pack twelve heads into three tiles (eight "
-                "heads into two)");
+  static_assert(
+      !kPackHeads || (kQueryRows == 4 && (kQueryRows * kGqa) % 16 == 0),
+      "four queries pack twelve heads into three tiles (eight "
+      "heads into two)");
   constexpr std::uint32_t kKeyBlocks = kKeys / 16;
   constexpr std::uint32_t kSTiles = kRowBlocks * kKeyBlocks;
   constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / 2;
@@ -5643,8 +5644,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const std::uint32_t local_query = row_query(s_rb, sub);
     const bool live = row_live(s_rb, sub);
     const float* q_row =
-        q +
-        (static_cast<std::size_t>(live ? local_query : 0) * kAttnWidth) +
+        q + (static_cast<std::size_t>(live ? local_query : 0) * kAttnWidth) +
         (static_cast<std::size_t>(live ? row_head(s_rb, sub) : 0) * kHeadDim);
 #pragma unroll
     for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
@@ -8213,14 +8213,30 @@ bool HcBf16DownGemv(const void* w, const float* xn, float* lo,
                        static_cast<const std::uint16_t*>(w), xn, lo, rows, k);
   };
   switch (tokens) {
-    case 1: launch(HcBf16DownKernel<1>); break;
-    case 2: launch(HcBf16DownKernel<2>); break;
-    case 3: launch(HcBf16DownKernel<3>); break;
-    case 4: launch(HcBf16DownKernel<4>); break;
-    case 5: launch(HcBf16DownKernel<5>); break;
-    case 6: launch(HcBf16DownKernel<6>); break;
-    case 7: launch(HcBf16DownKernel<7>); break;
-    default: launch(HcBf16DownKernel<8>); break;
+    case 1:
+      launch(HcBf16DownKernel<1>);
+      break;
+    case 2:
+      launch(HcBf16DownKernel<2>);
+      break;
+    case 3:
+      launch(HcBf16DownKernel<3>);
+      break;
+    case 4:
+      launch(HcBf16DownKernel<4>);
+      break;
+    case 5:
+      launch(HcBf16DownKernel<5>);
+      break;
+    case 6:
+      launch(HcBf16DownKernel<6>);
+      break;
+    case 7:
+      launch(HcBf16DownKernel<7>);
+      break;
+    default:
+      launch(HcBf16DownKernel<8>);
+      break;
   }
   return true;
 }
@@ -8236,20 +8252,35 @@ bool HcBf16UpSiluGemv(const void* w, const float* lo, float scale, float* gate,
     return false;
   }
   const auto launch = [&](auto kernel, std::uint32_t per_wave) {
-    hipLaunchKernelGGL(kernel, dim3((rows + 4 * per_wave - 1) / (4 * per_wave)),
-                       dim3(128), 0, stream,
-                       static_cast<const std::uint16_t*>(w), lo, scale, gate,
-                       rows);
+    hipLaunchKernelGGL(
+        kernel, dim3((rows + 4 * per_wave - 1) / (4 * per_wave)), dim3(128), 0,
+        stream, static_cast<const std::uint16_t*>(w), lo, scale, gate, rows);
   };
   switch (tokens) {
-    case 1: launch(HcBf16UpSiluKernel<1, 8>, 8); break;
-    case 2: launch(HcBf16UpSiluKernel<2, 8>, 8); break;
-    case 3: launch(HcBf16UpSiluKernel<3, 4>, 4); break;
-    case 4: launch(HcBf16UpSiluKernel<4, 4>, 4); break;
-    case 5: launch(HcBf16UpSiluKernel<5, 2>, 2); break;
-    case 6: launch(HcBf16UpSiluKernel<6, 2>, 2); break;
-    case 7: launch(HcBf16UpSiluKernel<7, 2>, 2); break;
-    default: launch(HcBf16UpSiluKernel<8, 2>, 2); break;
+    case 1:
+      launch(HcBf16UpSiluKernel<1, 8>, 8);
+      break;
+    case 2:
+      launch(HcBf16UpSiluKernel<2, 8>, 8);
+      break;
+    case 3:
+      launch(HcBf16UpSiluKernel<3, 4>, 4);
+      break;
+    case 4:
+      launch(HcBf16UpSiluKernel<4, 4>, 4);
+      break;
+    case 5:
+      launch(HcBf16UpSiluKernel<5, 2>, 2);
+      break;
+    case 6:
+      launch(HcBf16UpSiluKernel<6, 2>, 2);
+      break;
+    case 7:
+      launch(HcBf16UpSiluKernel<7, 2>, 2);
+      break;
+    default:
+      launch(HcBf16UpSiluKernel<8, 2>, 2);
+      break;
   }
   return true;
 }
@@ -10070,10 +10101,9 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
   // The grid, the head split of the epilogue and the shape arguments are
   // written for Flash-Next's 24 query heads (13312 x 2560).
   if (rows != 13312 || cols != 2560 || n_tokens < kF16WideRows ||
-      weights == nullptr || input == nullptr ||
-      q_gamma == nullptr || k_gamma == nullptr || query == nullptr ||
-      gate == nullptr || keys == nullptr || values == nullptr ||
-      position == nullptr)
+      weights == nullptr || input == nullptr || q_gamma == nullptr ||
+      k_gamma == nullptr || query == nullptr || gate == nullptr ||
+      keys == nullptr || values == nullptr || position == nullptr)
     return false;
   const AttentionProjectionOutput output{q_gamma, k_gamma,  query, gate, keys,
                                          values,  position, theta, eps,  rope};

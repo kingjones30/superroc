@@ -1,5 +1,3 @@
-#include "src/models/qwen/chat_template.hpp"
-
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -17,6 +15,7 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
+#include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -265,8 +264,8 @@ void TestGgufPinAndValidation() {
     b.AddMetadataString("tokenizer.ggml.pre", "qwen4");
     auto bin = b.Build();
     std::string err;
-    auto reader = superroc::core::GgufReader::OpenMemory(bin.data(), bin.size(),
-                                                         &err);
+    auto reader =
+        superroc::core::GgufReader::OpenMemory(bin.data(), bin.size(), &err);
     Expect(reader != nullptr, err);
     Expect(!QwenChatTemplate::ValidateGgufTemplate(*reader, &err),
            "qwen4 missing template fails closed");
@@ -280,8 +279,8 @@ void TestGgufPinAndValidation() {
     b.AddMetadataString("tokenizer.chat_template", "modified template");
     auto bin = b.Build();
     std::string err;
-    auto reader = superroc::core::GgufReader::OpenMemory(bin.data(), bin.size(),
-                                                         &err);
+    auto reader =
+        superroc::core::GgufReader::OpenMemory(bin.data(), bin.size(), &err);
     Expect(reader != nullptr, err);
     Expect(!QwenChatTemplate::ValidateGgufTemplate(*reader, &err),
            "qwen4 unpinned template fails closed");

@@ -2263,13 +2263,13 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
     }
     return true;
   }
-  if (IsDenseKQuant(w.type) && w.type != GgmlType::kQ6_K &&
-      q.data != nullptr && w.experts == 1 && w.cols == q.k && q.n > 0 &&
-      q.n <= kVecBatch && w.cols % 256 == 0) {
-    if (qfn_mmq_kquant_dense_vec_preq(
-            static_cast<int>(w.type), w.data, q.data, out,
-            static_cast<int>(w.rows), static_cast<int>(q.n),
-            static_cast<int>(w.cols), stream_) != 0) {
+  if (IsDenseKQuant(w.type) && w.type != GgmlType::kQ6_K && q.data != nullptr &&
+      w.experts == 1 && w.cols == q.k && q.n > 0 && q.n <= kVecBatch &&
+      w.cols % 256 == 0) {
+    if (qfn_mmq_kquant_dense_vec_preq(static_cast<int>(w.type), w.data, q.data,
+                                      out, static_cast<int>(w.rows),
+                                      static_cast<int>(q.n),
+                                      static_cast<int>(w.cols), stream_) != 0) {
       AssignError(error_msg, "K-quant GEMV failed");
       return false;
     }
@@ -3485,8 +3485,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     }
   } else if (!xn_half_ && !MatrixRows(n_tokens) && n_tokens != 0 &&
              n_tokens <= kVecBatch && m.down.type == GgmlType::kBF16 &&
-             m.up.type == GgmlType::kBF16 &&
-             m.down.rows == c.hc_low_rank && m.up.cols == c.hc_low_rank &&
+             m.up.type == GgmlType::kBF16 && m.down.rows == c.hc_low_rank &&
+             m.up.cols == c.hc_low_rank &&
              HcBf16DownGemv(m.down.data, s_.xn, s_.lo, n_tokens, m.down.rows,
                             m.down.cols, stream_)) {
     // Qwen4's BF16 mixers on a decode batch: the four-wave down projection,

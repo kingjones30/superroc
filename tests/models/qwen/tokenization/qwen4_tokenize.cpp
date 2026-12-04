@@ -126,15 +126,16 @@ private:
 int RunSelfTests() {
   std::vector<std::string> vocab;
   vocab.reserve(270);
-  // Byte tokens: ASCII printable stays single char; non-ASCII/control uses GPT-2
-  // spelling for bytes needed below, or raw single-char fallback.
+  // Byte tokens: ASCII printable stays single char; non-ASCII/control uses
+  // GPT-2 spelling for bytes needed below, or raw single-char fallback.
   for (int i = 0; i < 256; ++i) {
     vocab.emplace_back(1, static_cast<char>(i));
   }
   const TokenId kWholeWordId = static_cast<TokenId>(vocab.size());
   vocab.emplace_back("hello");  // No merge rules produce "hello"!
   const TokenId kNfcId = static_cast<TokenId>(vocab.size());
-  vocab.emplace_back("\xC3\xA9");  // U+00E9 precomposed (no GPT-2 remap for >=0xC0)
+  vocab.emplace_back(
+      "\xC3\xA9");  // U+00E9 precomposed (no GPT-2 remap for >=0xC0)
   vocab.emplace_back(kEndOfText);
   const TokenId kImStartId = static_cast<TokenId>(vocab.size());
   vocab.emplace_back(kImStart);
@@ -171,9 +172,9 @@ int RunSelfTests() {
   // No NFC normalization on qwen4: NFD "e\u0301" stays 3 raw UTF-8 bytes
   // ('e', 0xCC, 0x81), NOT collapsed into kNfcId.
   const auto nfd = tok->Encode("e\xCC\x81");
-  Expect(nfd.size() == 3 &&
-             std::find(nfd.begin(), nfd.end(), kNfcId) == nfd.end(),
-         "qwen4 preserves decomposed NFD bytes without NFC normalization");
+  Expect(
+      nfd.size() == 3 && std::find(nfd.begin(), nfd.end(), kNfcId) == nfd.end(),
+      "qwen4 preserves decomposed NFD bytes without NFC normalization");
 
   // RenderAndTokenize routes Qwen4 tokenizer through Profile::kQwen4.
   const auto chat_ids = QwenChatTemplate::RenderAndTokenize(
@@ -222,9 +223,10 @@ int main(int argc, char** argv) {
     } else if (text_path.empty()) {
       text_path = argv[i];
     } else {
-      std::fprintf(stderr,
-                   "usage: qwen4_tokenize <gguf> <text-file> [--per-line|--ids] "
-                   "[--no-parse-special]\n");
+      std::fprintf(
+          stderr,
+          "usage: qwen4_tokenize <gguf> <text-file> [--per-line|--ids] "
+          "[--no-parse-special]\n");
       return 2;
     }
   }

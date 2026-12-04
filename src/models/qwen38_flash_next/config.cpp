@@ -290,9 +290,9 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
       c.indexer_top_k == 2048 && c.compress_ratio == 4 &&
       c.ssm_conv_kernel == 4 && c.ssm_head_dim == 128 &&
       c.ssm_num_k_heads == 16 &&
-      (c.ple_layer < 0 || (c.ple_ngram_size == 3 &&
-                           c.ple_heads_per_ngram == 8 &&
-                           c.ple_conv_kernel == 4));
+      (c.ple_layer < 0 ||
+       (c.ple_ngram_size == 3 && c.ple_heads_per_ngram == 8 &&
+        c.ple_conv_kernel == 4));
   const bool flash_next =
       c.num_layers == 48 && c.hidden_size == 2560 && c.hc_low_rank == 320 &&
       c.num_heads == 24 && c.ssm_num_v_heads == 48 && c.num_experts == 512 &&

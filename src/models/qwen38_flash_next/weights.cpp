@@ -184,9 +184,9 @@ struct Binder {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
-    const auto down_types = {GgmlType::kQ8_0,         GgmlType::kBF16,
-                             GgmlType::kF16,          GgmlType::kF32,
-                             GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
+    const auto down_types = {
+        GgmlType::kQ8_0, GgmlType::kBF16,         GgmlType::kF16,
+        GgmlType::kF32,  GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
     const auto inject_types = {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16,
                                GgmlType::kQ4_0_ROCMFP4,
                                GgmlType::kQ4_0_ROCMFP4_FAST};
@@ -196,7 +196,8 @@ struct Binder {
            prefix + "_inject.weight", hc_dim, c.hc_low_rank, c.hc_count,
            down_types, inject_types, &m.down, &m.inject);
     } else {
-      m.down = Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, down_types);
+      m.down =
+          Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, down_types);
     }
     m.up =
         Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1,
@@ -213,11 +214,10 @@ struct Binder {
     const std::uint64_t hidden = c.hidden_size;
     const std::uint64_t hc_dim = c.HcDim();
     // Qwen4 Q4_K_M files store the dense projections as K-quants.
-    const auto dense = {GgmlType::kQ8_0,         GgmlType::kBF16,
-                        GgmlType::kF16,          GgmlType::kF32,
-                        GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST,
-                        GgmlType::kQ4_K,         GgmlType::kQ5_K,
-                        GgmlType::kQ6_K};
+    const auto dense = {
+        GgmlType::kQ8_0, GgmlType::kBF16,         GgmlType::kF16,
+        GgmlType::kF32,  GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST,
+        GgmlType::kQ4_K, GgmlType::kQ5_K,         GgmlType::kQ6_K};
     const auto experts = {GgmlType::kQ4_K,
                           GgmlType::kQ5_K,
                           GgmlType::kQ6_K,
@@ -231,8 +231,8 @@ struct Binder {
 
     if (linear) {
       Pair(p + "attn_qkv_gate.weight", p + "attn_qkv.weight",
-           p + "attn_gate.weight", hidden, c.SsmConvChannels(),
-           c.SsmValueDim(), dense, dense, &l.ssm_qkv, &l.ssm_gate);
+           p + "attn_gate.weight", hidden, c.SsmConvChannels(), c.SsmValueDim(),
+           dense, dense, &l.ssm_qkv, &l.ssm_gate);
       l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
                          c.SsmConvChannels(), 1, {GgmlType::kF32});
       const auto gates = {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0,
@@ -240,8 +240,8 @@ struct Binder {
                           GgmlType::kQ4_0_ROCMFP4_FAST};
       // Qwen4 GGUFs merge them as beta rows, then alpha rows.
       Pair(p + "ssm_beta_alpha.weight", p + "ssm_beta.weight",
-           p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads,
-           c.ssm_num_v_heads, gates, gates, &l.ssm_beta, &l.ssm_alpha);
+           p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, c.ssm_num_v_heads,
+           gates, gates, &l.ssm_beta, &l.ssm_alpha);
       l.ssm_dt =
           Get(p + "ssm_dt.bias", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
@@ -354,10 +354,9 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   // A ROCm-FP4 (FAST) build may store the embedding table as ROCmFP4 too;
   // the device upload expands it to F32 rows like a Q5_K / Q6_K table.
   const auto embedding = {
-      GgmlType::kQ8_0,         GgmlType::kQ6_K,
-      GgmlType::kQ5_K,         GgmlType::kQ4_K,         GgmlType::kBF16,
-      GgmlType::kF16,          GgmlType::kF32,
-      GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
+      GgmlType::kQ8_0, GgmlType::kQ6_K,         GgmlType::kQ5_K,
+      GgmlType::kQ4_K, GgmlType::kBF16,         GgmlType::kF16,
+      GgmlType::kF32,  GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
   w.token_embd =
       b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1, embedding);
   // The head may also be stored as ROCmFP4: its decode and prompt readers take
@@ -382,11 +381,10 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     if (rows < c.ple_rows) {
       b.Fail("per_layer_token_embd.weight is missing or too short");
     } else {
-      w.ple_table =
-          b.Get("per_layer_token_embd.weight", c.ple_head_dim, rows, 1,
-                {GgmlType::kIQ4_NL, GgmlType::kBF16, GgmlType::kQ5_1,
-                 GgmlType::kQ5_0,
-                 GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
+      w.ple_table = b.Get(
+          "per_layer_token_embd.weight", c.ple_head_dim, rows, 1,
+          {GgmlType::kIQ4_NL, GgmlType::kBF16, GgmlType::kQ5_1, GgmlType::kQ5_0,
+           GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
     }
   }
   w.layers.reserve(c.num_layers);
