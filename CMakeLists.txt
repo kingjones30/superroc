@@ -1152,6 +1152,20 @@ if (BUILD_TESTING)
     set_tests_properties(kat_moe_ffn_test PROPERTIES LABELS "gpu;models;qwen;kat"
       SKIP_RETURN_CODE 77)
 
+    # The F16 routed-expert route's overflow guard, on synthetic experts.
+    add_executable(moe_f16_guard_test tests/models/qwen/hip/moe_f16_guard_test.hip)
+    target_link_libraries(moe_f16_guard_test PRIVATE superroc_core)
+    set_source_files_properties(
+      tests/models/qwen/hip/moe_f16_guard_test.hip
+      TARGET_DIRECTORY moe_f16_guard_test
+      PROPERTIES LANGUAGE HIP)
+    add_test(NAME moe_f16_guard_test COMMAND moe_f16_guard_test)
+    add_test(NAME moe_f16_guard_off_test COMMAND moe_f16_guard_test off)
+    set_tests_properties(moe_f16_guard_test moe_f16_guard_off_test
+      PROPERTIES LABELS "gpu;models;qwen")
+    set_tests_properties(moe_f16_guard_off_test
+      PROPERTIES ENVIRONMENT "SUPERROC_MOE_F16_GUARD=0")
+
     add_executable(mtp_prime_route_test tests/models/qwen/hip/mtp_prime_route_test.hip)
     target_link_libraries(mtp_prime_route_test PRIVATE superroc_core)
     set_source_files_properties(

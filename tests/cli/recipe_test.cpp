@@ -1094,6 +1094,18 @@ void TestFamilyTable() {
               lfm2[1].tier == FamilyTier::kTuned,
           std::string(arch) + " carries the two tuned prompt switches");
   }
+  // Flint's tuned prompt experts keep shift 4 (the F16 overflow guard
+  // reruns a call that overflows at a larger shift, so files with larger
+  // expert products need no other value).
+  bool flint_shift4 = false;
+  for (const FamilySwitch& sw : superroc::cli::FamilySwitches("flint")) {
+    if (sw.key == "SUPERROC_MOE_F16_SHIFT") {
+      flint_shift4 = sw.value == "4" && sw.tier == FamilyTier::kTuned;
+    }
+  }
+  Check(flint_shift4, "Flint's tuned F16 expert shift is 4");
+  Check(KnownKey("SUPERROC_MOE_F16_GUARD"),
+        "the F16 overflow guard's opt-out is a variable this build reads");
   Check(superroc::cli::FamilySwitches("no-such-arch").empty(),
         "unknown architecture has no switches");
   Check(superroc::cli::FamilySwitches("").empty(),
@@ -1311,6 +1323,14 @@ void TestCheckedLayouts() {
               std::find(ids.begin(), ids.end(), std::uint64_t{0}) == ids.end(),
           "checked layouts of " + std::string(arch) + " are filled in");
   }
+  // Flint: Flint-M7 and the PAS layout of Flint and Flint 1.1.
+  const std::vector<std::uint64_t> flint_ids = cli::FamilyCheckedLayouts("flint");
+  Check(flint_ids.size() == 2 &&
+            std::find(flint_ids.begin(), flint_ids.end(),
+                      0xf045a4966d7345f9ULL) != flint_ids.end() &&
+            std::find(flint_ids.begin(), flint_ids.end(),
+                      0x73fa828d5ef3b240ULL) != flint_ids.end(),
+        "Flint's checked layouts are Flint-M7 and the PAS layout");
   const fs::path odd = dir / "odd.gguf";
   WriteTinyGguf(odd, "inkling2_loop", {0, 2});
   std::string err;

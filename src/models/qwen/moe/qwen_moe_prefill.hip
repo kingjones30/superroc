@@ -298,10 +298,14 @@ namespace fn_rocm = superroc::models::qwen38_flash_next::rocm;
 // (float) down_half[(t * n_used + s) * hidden + i], accumulated in float with
 // s ascending. The same reduction the grouped path's slot gather sum ends
 // with, so the caller's shared-expert add and combine are unchanged.
+// With `nonfinite` set, a non-finite sum also stores 1 there: an F16 store
+// that overflowed (to infinity) upstream reaches every sum it feeds, so one
+// flag covers the gate/up and the down stores. y itself is unchanged.
 __global__ void MoeF16CombineKernel(const __half* __restrict__ down_half,
                                     const float* __restrict__ weights,
                                     float* __restrict__ y, int n_tokens,
-                                    int n_used, int hidden, float down_scale) {
+                                    int n_used, int hidden, float down_scale,
+                                    int* __restrict__ nonfinite) {
   const long long i =
       static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
   const long long n = static_cast<long long>(n_tokens) * hidden;
@@ -317,6 +321,9 @@ __global__ void MoeF16CombineKernel(const __half* __restrict__ down_half,
                      down_scale);
     }
     y[i] = acc;
+    if (nonfinite != nullptr && !isfinite(acc)) {
+      *nonfinite = 1;
+    }
   }
 }
 
@@ -366,6 +373,11 @@ struct F16MoeScratch {
   KatBuf counts, bounds, cursors, rows_token, rows_slot, blocks;
   KatBuf x_half, up_half, down_half;
   F16HostBuf counts_host, blocks_host;
+  // Overflow guard: one device int the combine sets on a non-finite sum, its
+  // pinned host copy, and whether the device int has been zeroed yet.
+  KatBuf nonfinite;
+  F16HostBuf nonfinite_host;
+  bool nonfinite_zeroed = false;
 
   int Ensure(int n_tokens, int n_used, int n_expert, int hidden, int n_ff,
              hipStream_t stream) {
@@ -418,6 +430,8 @@ struct F16MoeScratch {
     need(down_half, need_down);
     need_host(counts_host, need_counts);
     need_host(blocks_host, need_blocks);
+    need(nonfinite, sizeof(int));
+    need_host(nonfinite_host, sizeof(int));
     return rc;
   }
 };
@@ -842,6 +856,28 @@ int MoeF16Shift() {
   return shift;
 }
 
+// The next shift with kernels above `shift`, or -1 past the last one.
+int MoeF16NextShift(int shift) {
+  if (shift < 4) return 4;
+  if (shift < 6) return 6;
+  if (shift < 8) return 8;
+  return -1;
+}
+
+// Overflow guard (read once, on unless SUPERROC_MOE_F16_GUARD=0). An F16
+// store above 65504 becomes infinity and the layer's output turns
+// non-finite. With the guard, a call whose combined output is not finite is
+// run again with the next larger shift, and past shift 8 it returns "not
+// taken" so the caller runs the grouped path. A call that stays finite keeps
+// its output bit for bit; the cost is one wait on the stream per call.
+bool MoeF16GuardOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_MOE_F16_GUARD");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+  }();
+  return on;
+}
+
 // Diagnosis only. Behind SUPERROC_MOE_F16_CHECK=1 (read once): scan one
 // buffer for max |v| over finite values and the count of non-finite values.
 bool MoeF16CheckOn() {
@@ -1032,68 +1068,104 @@ int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
 
   // Exact power-of-two shift before the F16 store, undone in the
   // combine (opt-in SUPERROC_MOE_F16_SHIFT; 0 keeps today's launch exactly).
-  const int pair_shift = MoeF16Shift();
-  const float down_scale =
-      pair_shift == 0 ? 1.0F : static_cast<float>(1 << pair_shift);
   // Both FP4 flavours share the F16 kernels; only the block scale layout
   // differs, which the kernel template selects on the weight type.
   const fn_rocm::WeightType wt =
       qtype == SUPERROC_FP4_Q4_0_ROCMFP4
           ? fn_rocm::WeightType::kQ4_0_ROCMFP4
           : fn_rocm::WeightType::kQ4_0_ROCMFP4_FAST;
-  if (!fn_rocm::RoutedMappedGatedF16Gemm(
-          gate, up, wt, x_half,
-          blocks + pair_offset, pair_blocks, bounds, rows_token, rows_slot,
-          up_half, static_cast<std::size_t>(n_ff),
-          static_cast<std::size_t>(hidden), stream, 1, pair_shift)) {
-    return SUPERROC_FP4_ERR_ARG;
-  }
-  float up_max = -1.0F;
-  long long up_nf = -1;
-  if (check) {
-    const long long nup =
-        static_cast<long long>(n_tokens) * n_used * n_ff;
-    if (!F16CheckOne(up_half, true, nup, stream, &up_max, &up_nf)) {
-      up_max = -1.0F;
-      up_nf = -1;
+  const bool guard = MoeF16GuardOn();
+  int* nonfinite = guard ? s.nonfinite.As<int>() : nullptr;
+  int* nonfinite_host = s.nonfinite_host.As<int>();
+  if (guard && !s.nonfinite_zeroed) {
+    if (hipMemsetAsync(nonfinite, 0, sizeof(int), stream) != hipSuccess) {
+      return SUPERROC_FP4_ERR_HIP;
     }
+    s.nonfinite_zeroed = true;
   }
-  if (!fn_rocm::RoutedMappedF16Gemm(
-          down, wt, up_half, blocks,
-          down_blocks, bounds, rows_slot, rows_slot, down_half,
-          static_cast<std::size_t>(hidden), static_cast<std::size_t>(n_ff),
-          stream)) {
-    return SUPERROC_FP4_ERR_ARG;
-  }
-  float down_max = -1.0F;
-  long long down_nf = -1;
-  if (check) {
-    const long long ndown =
-        static_cast<long long>(n_tokens) * n_used * hidden;
-    if (!F16CheckOne(down_half, true, ndown, stream, &down_max, &down_nf)) {
-      down_max = -1.0F;
-      down_nf = -1;
-    }
-  }
-
   const long long n = static_cast<long long>(n_tokens) * hidden;
   const int grid = static_cast<int>((n + kThreads - 1) / kThreads);
-  MoeF16CombineKernel<<<static_cast<unsigned>(grid), kThreads, 0, stream>>>(
-      down_half, weights, y, n_tokens, n_used, hidden, down_scale);
-  if (hipGetLastError() != hipSuccess) return SUPERROC_FP4_ERR_HIP;
-  float y_max = -1.0F;
-  long long y_nf = -1;
-  if (check) {
-    if (!F16CheckOne(y, false, n, stream, &y_max, &y_nf)) {
-      y_max = -1.0F;
-      y_nf = -1;
+  for (int pair_shift = MoeF16Shift();;) {
+    const float down_scale =
+        pair_shift == 0 ? 1.0F : static_cast<float>(1 << pair_shift);
+    if (!fn_rocm::RoutedMappedGatedF16Gemm(
+            gate, up, wt, x_half,
+            blocks + pair_offset, pair_blocks, bounds, rows_token, rows_slot,
+            up_half, static_cast<std::size_t>(n_ff),
+            static_cast<std::size_t>(hidden), stream, 1, pair_shift)) {
+      return SUPERROC_FP4_ERR_ARG;
     }
-    std::fprintf(stderr,
-                 "f16check call=%d x=%.6g/%lld xh=%.6g/%lld up=%.6g/%lld "
-                 "down=%.6g/%lld y=%.6g/%lld\n",
-                 my_call, x_max, x_nf, xh_max, xh_nf, up_max, up_nf,
-                 down_max, down_nf, y_max, y_nf);
-    std::fflush(stderr);
+    float up_max = -1.0F;
+    long long up_nf = -1;
+    if (check) {
+      const long long nup =
+          static_cast<long long>(n_tokens) * n_used * n_ff;
+      if (!F16CheckOne(up_half, true, nup, stream, &up_max, &up_nf)) {
+        up_max = -1.0F;
+        up_nf = -1;
+      }
+    }
+    if (!fn_rocm::RoutedMappedF16Gemm(
+            down, wt, up_half, blocks,
+            down_blocks, bounds, rows_slot, rows_slot, down_half,
+            static_cast<std::size_t>(hidden), static_cast<std::size_t>(n_ff),
+            stream)) {
+      return SUPERROC_FP4_ERR_ARG;
+    }
+    float down_max = -1.0F;
+    long long down_nf = -1;
+    if (check) {
+      const long long ndown =
+          static_cast<long long>(n_tokens) * n_used * hidden;
+      if (!F16CheckOne(down_half, true, ndown, stream, &down_max, &down_nf)) {
+        down_max = -1.0F;
+        down_nf = -1;
+      }
+    }
+
+    MoeF16CombineKernel<<<static_cast<unsigned>(grid), kThreads, 0, stream>>>(
+        down_half, weights, y, n_tokens, n_used, hidden, down_scale,
+        nonfinite);
+    if (hipGetLastError() != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+    float y_max = -1.0F;
+    long long y_nf = -1;
+    if (check) {
+      if (!F16CheckOne(y, false, n, stream, &y_max, &y_nf)) {
+        y_max = -1.0F;
+        y_nf = -1;
+      }
+      std::fprintf(stderr,
+                   "f16check call=%d x=%.6g/%lld xh=%.6g/%lld up=%.6g/%lld "
+                   "down=%.6g/%lld y=%.6g/%lld shift=%d\n",
+                   my_call, x_max, x_nf, xh_max, xh_nf, up_max, up_nf,
+                   down_max, down_nf, y_max, y_nf, pair_shift);
+      std::fflush(stderr);
+    }
+    if (!guard) break;
+    if (hipMemcpyAsync(nonfinite_host, nonfinite, sizeof(int),
+                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+      return SUPERROC_FP4_ERR_HIP;
+    }
+    if (*nonfinite_host == 0) break;
+    // Overflowed: clear the flag (ordered before the next combine), then run
+    // the call again one shift up, or hand it to the grouped path.
+    if (hipMemsetAsync(nonfinite, 0, sizeof(int), stream) != hipSuccess) {
+      return SUPERROC_FP4_ERR_HIP;
+    }
+    const int next = MoeF16NextShift(pair_shift);
+    static bool told = false;
+    if (!told) {
+      told = true;
+      std::fprintf(stderr,
+                   "[moe-f16] routed experts overflowed F16 at shift %d; "
+                   "such calls run again at a larger shift%s\n",
+                   pair_shift,
+                   next < 0 ? " (past shift 8: the grouped path)" : "");
+      std::fflush(stderr);
+    }
+    if (next < 0) return 1;
+    pair_shift = next;
   }
   return SUPERROC_FP4_OK;
 }

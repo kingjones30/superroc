@@ -6,6 +6,23 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+### Fixed
+
+- Flint 1.1 with `--recipe tuned`: a 3,028-token prompt returned HTTP 500
+  ("logit distribution contains no finite values"). In one layer its routed
+  experts' gate x up products reach 1.2 million, which is past the F16 range
+  even after the recipe's shift of 4. The F16 prompt route for routed experts
+  now checks each call's output; a call that overflowed runs again at the
+  next larger shift (4, 6, 8, then the grouped path). A call that stays
+  finite is unchanged, so Flint 1.0 replies are byte-identical.
+  `SUPERROC_MOE_F16_GUARD=0` turns the check off.
+
+### Changed
+
+- The exact Flint switches now apply by default to the Flint and Flint 1.1
+  PAS files (they share one storage layout): on both files the 20 greedy
+  replies are byte-identical with and without them.
+
 ## [0.21.4] - 2026-12-03
 
 ### Fixed

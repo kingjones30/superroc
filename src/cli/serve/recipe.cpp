@@ -1019,6 +1019,10 @@ constexpr CheckedLayoutRow kCheckedLayouts[] = {
      "Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf"},
     {::superroc::core::ModelFamilyId::kFlint, 0xf045a4966d7345f9ULL,
      "Flint-M7.gguf"},
+    // The PAS files of Flint and Flint 1.1 share this layout; the check
+    // passed on both.
+    {::superroc::core::ModelFamilyId::kFlint, 0x73fa828d5ef3b240ULL,
+     "Flint-1.1-40B-A2.5B-Q4_0-ROCmFP4-COHERENT-PAS.gguf"},
     {::superroc::core::ModelFamilyId::kBailingMoe3, 0x2f383f1c84d397d1ULL,
      "Ling-3.0-flash-ROCmFP4-STRIX-MTP-Q4_0-00001-of-00002.gguf"},
 };

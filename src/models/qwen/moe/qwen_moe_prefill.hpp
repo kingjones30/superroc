@@ -44,9 +44,15 @@ int LaunchKatMoeSharedDense(int qtype, const void* gate, const void* up,
 // float, slot ascending -- the same reduction LaunchKatMoeRoutedGrouped
 // produces, so the caller's shared-expert add and combine are unchanged.
 //
+// The F16 stores are scaled down by 2^SUPERROC_MOE_F16_SHIFT (undone in the
+// sum). Unless SUPERROC_MOE_F16_GUARD=0, a call whose sum is not finite (an
+// F16 store overflowed) runs again at the next larger shift (4, 6, 8); a
+// call that stays finite is unchanged bit for bit.
+//
 // Returns SUPERROC_FP4_OK when the launch completed, 1 when the call is not
-// taken (nothing launched: the caller then runs the grouped path), and any
-// other value is an error.
+// taken (nothing launched, or the guard still saw an overflow at shift 8: the
+// caller then runs the grouped path, which writes y in full), and any other
+// value is an error.
 bool MoeF16ExpertsOn();
 
 int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
