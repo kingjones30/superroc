@@ -6,6 +6,8 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-12-04
+
 ### Changed
 
 - Faster MTP verify for Qwen4-35B-A3B ROCmFP4 files: the routed experts of a
