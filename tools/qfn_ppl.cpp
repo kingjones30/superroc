@@ -12,8 +12,11 @@
 //     tokens first+1..n_ctx-1, i.e. n_ctx-first-1 tokens per chunk;
 //   * print cumulative [i] PPL.
 //
-// Usage: qfn_ppl <model.gguf> <corpus.txt> [n_ctx] [max_chunks]
+// Usage: qfn_ppl <model.gguf> <corpus.txt> [n_ctx] [max_chunks] [prefill]
 // n_ctx defaults to 4096. max_chunks 0 (default) scores every full chunk.
+// By default the scored half is fed token by token (decode arithmetic);
+// `prefill` feeds it as prompt passes of up to 1024 tokens and scores every
+// row of each pass (prompt arithmetic, Session::PrefillLogits).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -71,6 +74,8 @@ int main(int argc, char** argv) {
         argc > 3 ? static_cast<std::uint32_t>(std::stoul(argv[3])) : 4096;
     const std::uint32_t max_chunks =
         argc > 4 ? static_cast<std::uint32_t>(std::stoul(argv[4])) : 0;
+    const bool prefill_mode = argc > 5 && std::string(argv[5]) == "prefill";
+    constexpr std::uint32_t kPassRows = 1024;
     if (n_ctx < 2)
       throw std::runtime_error("n_ctx must be >= 2");
     const std::size_t first = static_cast<std::size_t>(n_ctx) / 2;
@@ -96,7 +101,10 @@ int main(int argc, char** argv) {
 
     namespace qfn = superroc::models::qwen38_flash_next;
     auto model = qfn::Model::Load(
-        argv[1], qfn::ModelOptions{.max_context = n_ctx}, &error);
+        argv[1],
+        qfn::ModelOptions{.max_context = n_ctx,
+                          .max_logit_rows = prefill_mode ? kPassRows : 0U},
+        &error);
     if (model == nullptr)
       throw std::runtime_error(error);
     const auto bos = static_cast<std::int32_t>(
@@ -154,8 +162,7 @@ int main(int argc, char** argv) {
       double chunk_nll = 0.0;
       std::size_t chunk_scored = 0;
       std::size_t chunk_hits = 0;
-      auto take = [&](std::int32_t target) {
-        const auto view = session->Logits();
+      auto take_view = [&](std::span<const float> view, std::int32_t target) {
         vocab = view.size();
         const double one = ScoreToken(view, target, &chunk_hits);
         ppl_ref.Add(view, one);
@@ -165,12 +172,34 @@ int main(int argc, char** argv) {
           std::cerr << "chunk " << (chunk + 1) << " scored "
                     << (count + chunk_scored) << "\n";
       };
+      auto take = [&](std::int32_t target) {
+        take_view(session->Logits(), target);
+      };
       // i = 0: logits at position `first` vs original token first+1.
       take(tokens[start + first + 1]);
-      for (std::size_t pos = first + 1; pos + 1 < n_ctx; ++pos) {
-        if (!session->Evaluate(seen[pos], &error))
-          throw std::runtime_error("teacher-forced step failed: " + error);
-        take(tokens[start + pos + 1]);
+      if (prefill_mode) {
+        std::vector<float> rows;
+        for (std::size_t pos = first + 1; pos + 1 < n_ctx;) {
+          const auto w = static_cast<std::uint32_t>(
+              std::min<std::size_t>(kPassRows, n_ctx - 1 - pos));
+          rows.resize(static_cast<std::size_t>(w) * model->VocabSize());
+          if (!session->PrefillLogits(
+                  std::span<const std::int32_t>(seen).subspan(pos, w), w, rows,
+                  &error))
+            throw std::runtime_error("prompt pass failed: " + error);
+          for (std::uint32_t r = 0; r < w; ++r)
+            take_view(std::span<const float>(rows).subspan(
+                          static_cast<std::size_t>(r) * model->VocabSize(),
+                          model->VocabSize()),
+                      tokens[start + pos + r + 1]);
+          pos += w;
+        }
+      } else {
+        for (std::size_t pos = first + 1; pos + 1 < n_ctx; ++pos) {
+          if (!session->Evaluate(seen[pos], &error))
+            throw std::runtime_error("teacher-forced step failed: " + error);
+          take(tokens[start + pos + 1]);
+        }
       }
       if (chunk_scored != scored_per)
         throw std::runtime_error(
@@ -201,7 +230,8 @@ int main(int argc, char** argv) {
               << " scored_tokens=" << count << " vocab=" << vocab
               << " argmax_hits=" << argmax_hits << " add_bos="
               << (add_bos ? 1 : 0) << " model=" << argv[1]
-              << " corpus=" << argv[2] << "\n";
+              << " corpus=" << argv[2]
+              << " mode=" << (prefill_mode ? "prefill" : "decode") << "\n";
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "qfn_ppl: " << e.what() << "\n";

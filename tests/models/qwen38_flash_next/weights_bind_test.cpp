@@ -227,11 +227,15 @@ void CheckEmbeddingList() {
   Require(BindError(fields, HeadTensors(core::GgmlType::kQ4_0_ROCMFP4,
                                         core::GgmlType::kQ6_K)) == kHeadBound,
           "a dual-scale ROCmFP4 embedding table was rejected");
-  // A routed-expert format is still not a valid embedding table.
+  // Qwen4 Q4_K_M GGUFs store the table as Q4_K; the upload expands it.
   Require(BindError(fields, HeadTensors(core::GgmlType::kQ4_K,
+                                        core::GgmlType::kQ6_K)) == kHeadBound,
+          "a Q4_K embedding table was rejected");
+  // A routed-expert-only format is still not a valid embedding table.
+  Require(BindError(fields, HeadTensors(core::GgmlType::kQ5_1,
                                         core::GgmlType::kQ6_K)) ==
-              "tensor token_embd.weight has unsupported format Q4_K",
-          "a Q4_K embedding table was accepted");
+              "tensor token_embd.weight has unsupported format Q5_1",
+          "a Q5_1 embedding table was accepted");
 }
 
 void CheckTiedFallback() {

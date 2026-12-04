@@ -11,6 +11,8 @@ namespace qfn_mmq {
 static int g_routed_max_expert_rows = 0;
 static int g_routed_tile_cols = 0;
 static int prepare_decode_kernels();
+static constexpr int kZeroIds = 1024;
+static int32_t* g_zero_ids = nullptr;
 extern "C" int qfn_mmq_init(int device) {
     if (device < 0) {
         fprintf(stderr, "qfn_mmq_init: invalid device %d\n", device);
@@ -29,6 +31,17 @@ extern "C" int qfn_mmq_init(int device) {
         return -1;
     }
 
+    // One expert slot of id 0 per row lets the routed vector kernel run a
+    // dense projection (qfn_mmq_kquant_dense_vec_preq). Allocated here, never
+    // inside a captured graph.
+    if (g_zero_ids == nullptr) {
+        if (hipMalloc(&g_zero_ids, kZeroIds * sizeof(int32_t)) != hipSuccess ||
+            hipMemset(g_zero_ids, 0, kZeroIds * sizeof(int32_t)) != hipSuccess) {
+            fprintf(stderr, "qfn_mmq_init: zero id buffer allocation failed\n");
+            g_zero_ids = nullptr;
+            return -1;
+        }
+    }
     return prepare_decode_kernels();
 }
 
@@ -192,6 +205,27 @@ extern "C" int qfn_mmq_q8_0_dense(
         const void * W, const float * X, float * out,
         int M, int N, int K, hipStream_t stream) {
     return qfn_mmq_dense_impl<GGML_TYPE_Q8_0>("qfn_mmq_q8_0_dense", W, X, out, M, N, K, stream);
+}
+
+extern "C" int qfn_mmq_kquant_dense(int weight_type, const void* W,
+                                    const float* X, float* out, int M, int N,
+                                    int K, hipStream_t stream) {
+    constexpr const char* tag = "qfn_mmq_kquant_dense";
+    if (K % QK_K != 0) {
+        fprintf(stderr, "%s: K=%d is not a whole K-quant block\n", tag, K);
+        return -1;
+    }
+    switch (static_cast<ggml_type>(weight_type)) {
+        case GGML_TYPE_Q4_K:
+            return qfn_mmq_dense_impl<GGML_TYPE_Q4_K>(tag, W, X, out, M, N, K, stream);
+        case GGML_TYPE_Q5_K:
+            return qfn_mmq_dense_impl<GGML_TYPE_Q5_K>(tag, W, X, out, M, N, K, stream);
+        case GGML_TYPE_Q6_K:
+            return qfn_mmq_dense_impl<GGML_TYPE_Q6_K>(tag, W, X, out, M, N, K, stream);
+        default:
+            fprintf(stderr, "%s: unsupported weight type %d\n", tag, weight_type);
+            return -1;
+    }
 }
 
 template <ggml_type type>
@@ -530,6 +564,19 @@ extern "C" int qfn_mmq_moe_gated_vec_preq(int weight_type, const void* gate,
                                nullptr, true, x_q8);
 }
 
+extern "C" int qfn_mmq_kquant_gated_dense_vec_preq(
+    int weight_type, const void* gate, const void* up, const void* x_q8,
+    float* out, int m, int n, int k, hipStream_t stream) {
+  if (g_zero_ids == nullptr || n <= 0 || n > MMVQ_MAX_BATCH_SIZE) {
+    fprintf(stderr, "qfn_mmq_kquant_gated_dense_vec_preq: bad arguments\n");
+    return -1;
+  }
+  // Every row routed to the one "expert": the gated routed kernel, so the
+  // pair shares one activation read and its SwiGLU.
+  return moe_vector_projection(weight_type, gate, nullptr, g_zero_ids, out, m,
+                               k, n, 1, 1, stream, up, nullptr, true, x_q8);
+}
+
 extern "C" int qfn_mmq_q8_0_moe_raw(const void* W, const float* X,
                                     const int32_t* ids, float* out, int M,
                                     int K, int n_tokens, int n_experts,
@@ -853,6 +900,37 @@ extern "C" int qfn_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
   const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
   mul_mat_vec_q8_dispatch(W, W_gate, static_cast<const block_q8_1*>(X_q8),
                           out_f32, K, M, N, input_stride, stream);
+  return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
+// Dense K-quant GEMV over pre-quantized Q8_1 activations: the routed
+// vector kernel with every row on expert 0 (Q4_K/Q5_K), the dense Q6_K
+// GEMV for Q6_K.
+extern "C" int qfn_mmq_kquant_dense_vec_preq(int weight_type, const void* W,
+                                             const void* X_q8, float* out_f32,
+                                             int M, int N, int K,
+                                             hipStream_t stream) {
+  const auto type = static_cast<ggml_type>(weight_type);
+  if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 ||
+      N > MMVQ_MAX_BATCH_SIZE || K <= 0 || K % QK_K != 0 ||
+      (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
+       type != GGML_TYPE_Q6_K) ||
+      g_zero_ids == nullptr) {
+    fprintf(stderr,
+            "qfn_mmq_kquant_dense_vec_preq: bad arguments type=%d M=%d N=%d "
+            "K=%d\n",
+            weight_type, M, N, K);
+    return -1;
+  }
+  const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
+  if (type == GGML_TYPE_Q6_K) {
+    mul_mat_vec_q6_K_dispatch(W, static_cast<const block_q8_1*>(X_q8), out_f32,
+                              K, M, N, input_stride, stream);
+  } else {
+    mul_mat_vec_moe_dispatch(W, type, static_cast<const block_q8_1*>(X_q8),
+                             g_zero_ids, out_f32, K, M, N, 1, input_stride,
+                             stream);
+  }
   return hipGetLastError() == hipSuccess ? 0 : -3;
 }
 

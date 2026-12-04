@@ -1,9 +1,11 @@
 #include "src/models/qwen38_flash_next/weights.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <initializer_list>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace superroc::models::qwen38_flash_next {
 namespace {
@@ -26,6 +28,8 @@ struct Format {
       return {1, 2};
     case GgmlType::kQ8_0:
       return {32, 34};
+    case GgmlType::kQ5_0:
+      return {32, 22};
     case GgmlType::kQ5_1:
       return {32, 24};
     case GgmlType::kIQ4_NL:
@@ -122,23 +126,82 @@ struct Binder {
     return t;
   }
 
+  /// Rows [row0, row0 + rows) of a bound 2D tensor: whole encoded rows,
+  /// so the slice is byte-exact for every format.
+  static TensorRef Rows(const TensorRef& t, std::uint64_t row0,
+                        std::uint64_t rows) {
+    TensorRef s = t;
+    if (t.empty()) {
+      return s;
+    }
+    const std::uint64_t offset = row0 * t.RowBytes();
+    s.data = static_cast<const std::uint8_t*>(t.data) + offset;
+    s.file_offset = t.file_offset + offset;
+    s.rows = rows;
+    return s;
+  }
+
+  /// Two projections of one input. The Qwen4 GGUF converter writes them as
+  /// one `merged` tensor, `a`'s rows then `b`'s; older files carry them
+  /// separately. Either way the caller gets two views.
+  void Pair(const std::string& merged, const std::string& name_a,
+            const std::string& name_b, std::uint64_t cols, std::uint64_t rows_a,
+            std::uint64_t rows_b, std::initializer_list<GgmlType> types_a,
+            std::initializer_list<GgmlType> types_b, TensorRef* a,
+            TensorRef* b) {
+    if (reader.FindTensor(merged) != nullptr) {
+      std::vector<GgmlType> both(types_a);
+      for (const GgmlType t : types_b) {
+        if (std::find(both.begin(), both.end(), t) == both.end()) {
+          both.push_back(t);
+        }
+      }
+      TensorRef m = GetAny(merged, cols, rows_a + rows_b, 1, both);
+      *a = Rows(m, 0, rows_a);
+      *b = Rows(m, rows_a, rows_b);
+      return;
+    }
+    *a = Get(name_a, cols, rows_a, 1, types_a);
+    *b = Get(name_b, cols, rows_b, 1, types_b);
+  }
+
+  TensorRef GetAny(const std::string& name, std::uint64_t cols,
+                   std::uint64_t rows, std::uint64_t experts,
+                   const std::vector<GgmlType>& types) {
+    // Get() takes an initializer_list; check the type here instead.
+    const auto* info = reader.FindTensor(name);
+    if (info != nullptr &&
+        std::find(types.begin(), types.end(), info->type) == types.end()) {
+      Fail("tensor " + name + " has unsupported format " +
+           std::string(core::ToString(info->type)));
+      return TensorRef{};
+    }
+    return Get(name, cols, rows, experts,
+               {info != nullptr ? info->type : GgmlType::kF32});
+  }
+
   HcMixer Mixer(const std::string& prefix, const Config& c, bool with_inject) {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
-    m.down =
-        Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32,
-             GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
+    const auto down_types = {GgmlType::kQ8_0,         GgmlType::kBF16,
+                             GgmlType::kF16,          GgmlType::kF32,
+                             GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
+    const auto inject_types = {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16,
+                               GgmlType::kQ4_0_ROCMFP4,
+                               GgmlType::kQ4_0_ROCMFP4_FAST};
+    if (with_inject) {
+      // Qwen4 GGUFs merge the down and inject rows of one mixer.
+      Pair(prefix + "_down_inject.weight", prefix + "_down.weight",
+           prefix + "_inject.weight", hc_dim, c.hc_low_rank, c.hc_count,
+           down_types, inject_types, &m.down, &m.inject);
+    } else {
+      m.down = Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, down_types);
+    }
     m.up =
         Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1,
             {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32,
              GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
-    if (with_inject) {
-      m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
-                     {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16,
-                      GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
-    }
     return m;
   }
 
@@ -149,9 +212,12 @@ struct Binder {
     const std::string p = "blk." + std::to_string(il) + ".";
     const std::uint64_t hidden = c.hidden_size;
     const std::uint64_t hc_dim = c.HcDim();
+    // Qwen4 Q4_K_M files store the dense projections as K-quants.
     const auto dense = {GgmlType::kQ8_0,         GgmlType::kBF16,
                         GgmlType::kF16,          GgmlType::kF32,
-                        GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
+                        GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST,
+                        GgmlType::kQ4_K,         GgmlType::kQ5_K,
+                        GgmlType::kQ6_K};
     const auto experts = {GgmlType::kQ4_K,
                           GgmlType::kQ5_K,
                           GgmlType::kQ6_K,
@@ -164,19 +230,18 @@ struct Binder {
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
 
     if (linear) {
-      l.ssm_qkv =
-          Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
-      l.ssm_gate =
-          Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+      Pair(p + "attn_qkv_gate.weight", p + "attn_qkv.weight",
+           p + "attn_gate.weight", hidden, c.SsmConvChannels(),
+           c.SsmValueDim(), dense, dense, &l.ssm_qkv, &l.ssm_gate);
       l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
                          c.SsmConvChannels(), 1, {GgmlType::kF32});
-      l.ssm_alpha =
-          Get(p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, 1,
-              {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0,
-               GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
-      l.ssm_beta = Get(p + "ssm_beta.weight", hidden, c.ssm_num_v_heads, 1,
-                       {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0,
-                        GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
+      const auto gates = {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0,
+                          GgmlType::kQ4_0_ROCMFP4,
+                          GgmlType::kQ4_0_ROCMFP4_FAST};
+      // Qwen4 GGUFs merge them as beta rows, then alpha rows.
+      Pair(p + "ssm_beta_alpha.weight", p + "ssm_beta.weight",
+           p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads,
+           c.ssm_num_v_heads, gates, gates, &l.ssm_beta, &l.ssm_alpha);
       l.ssm_dt =
           Get(p + "ssm_dt.bias", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
@@ -215,7 +280,7 @@ struct Binder {
       l.ple_norm_conv =
           Get(p + "ple_norm_conv.weight", hc_dim, 1, 1, {GgmlType::kF32});
       l.ple_conv1d = Get(p + "ple_conv1d.weight", c.ple_conv_kernel, hc_dim, 1,
-                         {GgmlType::kF32, GgmlType::kF16});
+                         {GgmlType::kF32, GgmlType::kF16, GgmlType::kBF16});
     }
 
     l.router = Get(p + "ffn_gate_inp.weight", hidden, c.num_experts, 1,
@@ -290,7 +355,7 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   // the device upload expands it to F32 rows like a Q5_K / Q6_K table.
   const auto embedding = {
       GgmlType::kQ8_0,         GgmlType::kQ6_K,
-      GgmlType::kQ5_K,         GgmlType::kBF16,
+      GgmlType::kQ5_K,         GgmlType::kQ4_K,         GgmlType::kBF16,
       GgmlType::kF16,          GgmlType::kF32,
       GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
   w.token_embd =
@@ -320,6 +385,7 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
       w.ple_table =
           b.Get("per_layer_token_embd.weight", c.ple_head_dim, rows, 1,
                 {GgmlType::kIQ4_NL, GgmlType::kBF16, GgmlType::kQ5_1,
+                 GgmlType::kQ5_0,
                  GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
     }
   }

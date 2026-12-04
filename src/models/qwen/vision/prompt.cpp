@@ -366,7 +366,12 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
   std::vector<tokenization::ContentSpan> content_spans;
   std::size_t stable_prefix_bytes = 0;
   std::string error;
-  const auto rendered = tokenization::QwenChatTemplate::Render(
+  // Qwen4 artifacts render their own template (the tokenizer carries the
+  // qwen4 pre-tokenizer); everything else keeps the Qwen3.8 profile.
+  const auto rendered = tokenization::QwenChatTemplate::RenderForProfile(
+      tokenizer.UsesQwen4PreTokenizer()
+          ? tokenization::QwenChatTemplate::Profile::kQwen4
+          : tokenization::QwenChatTemplate::Profile::kQwen38Reasoning,
       messages, tools, options, &error, &offsets, &stable_prefix_bytes,
       &content_spans);
   if (!rendered)

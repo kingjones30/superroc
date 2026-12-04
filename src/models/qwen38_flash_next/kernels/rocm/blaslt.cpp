@@ -19,6 +19,15 @@ bool OwnF16(hipDataType type, int m, int k) {
   return type == HIP_R_16F && k == 2560 && (m == 96 || m == 513);
 }
 
+// Qwen4-35B-A3B's BF16 projections (hyper-connection mixers k 8192 / 256,
+// indexer and beta|alpha k 2048) take DenseBf16Gemm's fixed K order: about
+// 4x the library's MT32x32x64 kernel, and a token's row no longer depends on
+// the prefill chunk around it. Flash-Next's BF16 projections are all k 2560
+// and keep their path.
+bool OwnBf16Fixed(hipDataType type, int k) {
+  return type == HIP_R_16BF && k != 2560 && k % 32 == 0;
+}
+
 // SUPERROC_CANONICAL_CACHE=1: see BlasLt::Gemm.
 bool CanonicalHalf(hipDataType type, int k) {
   return ::superroc::core::CanonicalCacheOn() && k % 32 == 0 &&
@@ -159,7 +168,7 @@ bool BlasLt::Gemm(const void* weights, const void* input, float* out,
   // it and DenseBf16Gemm start a token's K chain where its place in the pass
   // says. Half-precision projections take one fixed order instead, whatever
   // the pass holds.
-  if (CanonicalHalf(type, k)) {
+  if (CanonicalHalf(type, k) || OwnBf16Fixed(type, k)) {
     return type == HIP_R_16BF
                ? DenseBf16Gemm(weights, input, out, n, m, k, stream_, true)
                : UnquantizedF16Gemm(weights, static_cast<const __half*>(input),
@@ -180,7 +189,7 @@ bool BlasLt::Prepare(hipDataType type, int m, int n, int k,
     return false;
   }
   return OwnF16(type, m, k) || CanonicalHalf(type, k) ||
-         FindPlan(type, m, n, k, error) != nullptr;
+         OwnBf16Fixed(type, k) || FindPlan(type, m, n, k, error) != nullptr;
 }
 
 BlasLt::Plan* BlasLt::FindPlan(hipDataType type, int m, int n, int k,

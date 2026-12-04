@@ -1547,7 +1547,7 @@ __global__ void NarrowKernel(const float* x, T* out, std::size_t count) {
 /// tokens accumulate in registers, then a wave reduction per token.
 constexpr unsigned kSmallGemmRows = 4;
 template<WeightType type, unsigned tokens, bool grouped = false,
-         bool kWhole = false>
+         bool kWhole = false, unsigned kStepsSet = 0>
 __global__ void SmallGemmKernel(const void* w, const float* x, float* out,
                                 std::uint32_t m, std::uint32_t k) {
   if constexpr (grouped) {
@@ -1565,7 +1565,8 @@ __global__ void SmallGemmKernel(const void* w, const float* x, float* out,
   // A lane's steps are loaded kSteps at a time so their reads overlap (one
   // step at a time leaves a decode-sized projection latency-bound); the
   // steps still accumulate one after another, in order.
-  constexpr unsigned kSteps = kWhole || tokens <= 2 ? 4 : 2;
+  constexpr unsigned kSteps =
+      kStepsSet != 0 ? kStepsSet : (kWhole || tokens <= 2 ? 4 : 2);
   const std::uint32_t stride = warpSize * 4;
   float acc[tokens] = {};
   for (std::uint32_t i_base = lane * 4; i_base < k; i_base += stride * kSteps) {
@@ -1658,6 +1659,197 @@ __global__ void SmallGemmKernel(const void* w, const float* x, float* out,
     const float total = WaveSum(acc[j]);
     if (lane == 0) {
       out[static_cast<std::size_t>(j) * m + row] = total;
+    }
+  }
+}
+
+/// BF16 rows of a long reduction over few output rows (Qwen4's 8192-wide
+/// hyper-connection down projections: 256 rows): kSplit waves share a row,
+/// each over its own contiguous quarter in element order, then one fixed-order
+/// sum of their totals. Four times the waves of the one-wave-per-row kernel.
+template<unsigned tokens, unsigned kSplit, bool kF16 = false>
+__launch_bounds__(kSplit * 32) __global__
+    void Bf16SplitGemvKernel(const std::uint16_t* __restrict__ w,
+                             const float* __restrict__ x,
+                             float* __restrict__ out, std::uint32_t m,
+                             std::uint32_t k) {
+  __shared__ float part[kSplit][tokens];
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t wave = threadIdx.x >> 5u;
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t span = k / kSplit;
+  const std::uint32_t k0 = wave * span;
+  const std::uint16_t* wrow = w + static_cast<std::size_t>(row) * k;
+  constexpr unsigned kSteps = 4;
+  constexpr std::uint32_t kStride = 32 * 4;
+  float acc[tokens] = {};
+  for (std::uint32_t base = k0 + lane * 4; base < k0 + span;
+       base += kStride * kSteps) {
+    ushort4 h[kSteps];
+    float4 xv[kSteps][tokens];
+#pragma unroll
+    for (unsigned st = 0; st < kSteps; ++st) {
+      const std::uint32_t i0 = base + st * kStride;
+      h[st] = *reinterpret_cast<const ushort4*>(wrow + i0);
+#pragma unroll
+      for (unsigned j = 0; j < tokens; ++j)
+        xv[st][j] = *reinterpret_cast<const float4*>(
+            x + static_cast<std::size_t>(j) * k + i0);
+    }
+#pragma unroll
+    for (unsigned st = 0; st < kSteps; ++st) {
+      const auto widen = [](std::uint16_t v) {
+        if constexpr (kF16)
+          return __half2float(__ushort_as_half(v));
+        else
+          return Bf16ToF32(v);
+      };
+      const float w0 = widen(h[st].x), w1 = widen(h[st].y),
+                  w2 = widen(h[st].z), w3 = widen(h[st].w);
+#pragma unroll
+      for (unsigned j = 0; j < tokens; ++j) {
+        float a = acc[j];
+        a = __builtin_fmaf(w0, xv[st][j].x, a);
+        a = __builtin_fmaf(w1, xv[st][j].y, a);
+        a = __builtin_fmaf(w2, xv[st][j].z, a);
+        a = __builtin_fmaf(w3, xv[st][j].w, a);
+        acc[j] = Materialize(a);
+      }
+    }
+  }
+#pragma unroll
+  for (unsigned j = 0; j < tokens; ++j) {
+    const float total = WaveSum(acc[j]);
+    if (lane == 0)
+      part[wave][j] = total;
+  }
+  __syncthreads();
+  if (threadIdx.x < tokens) {
+    float sum = 0.0f;
+#pragma unroll
+    for (unsigned q = 0; q < kSplit; ++q)
+      sum += part[q][threadIdx.x];
+    out[static_cast<std::size_t>(threadIdx.x) * m + row] = sum;
+  }
+}
+
+/// Qwen4 decode mixer down projection (BF16, k a multiple of 8192): four
+/// waves per output row, each over a contiguous quarter with 16-byte weight
+/// loads (eight BF16) all issued before the FMA chain, then a fixed-order
+/// sum of the four wave totals.
+template<unsigned tokens>
+__launch_bounds__(128) __global__
+    void HcBf16DownKernel(const std::uint16_t* __restrict__ w,
+                          const float* __restrict__ x, float* __restrict__ out,
+                          std::uint32_t m, std::uint32_t k) {
+  __shared__ float part[4][tokens];
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t wave = threadIdx.x >> 5u;
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t span = k / 4;
+  const std::uint16_t* wrow = w + static_cast<std::size_t>(row) * k;
+  constexpr unsigned kLoads = tokens <= 2 ? 8 : 4;
+  float acc[tokens] = {};
+  for (std::uint32_t base = wave * span + lane * 8; base < (wave + 1) * span;
+       base += 256 * kLoads) {
+    uint4 h[kLoads];
+#pragma unroll
+    for (unsigned st = 0; st < kLoads; ++st)
+      h[st] = *reinterpret_cast<const uint4*>(wrow + base + st * 256);
+#pragma unroll
+    for (unsigned st = 0; st < kLoads; ++st) {
+      const std::uint32_t i0 = base + st * 256;
+      const std::uint32_t words[4] = {h[st].x, h[st].y, h[st].z, h[st].w};
+      float wv[8];
+#pragma unroll
+      for (unsigned e = 0; e < 4; ++e) {
+        wv[2 * e] = Bf16ToF32(static_cast<std::uint16_t>(words[e] & 0xFFFFu));
+        wv[2 * e + 1] = Bf16ToF32(static_cast<std::uint16_t>(words[e] >> 16));
+      }
+#pragma unroll
+      for (unsigned j = 0; j < tokens; ++j) {
+        const float* xr = x + static_cast<std::size_t>(j) * k + i0;
+        const float4 a = *reinterpret_cast<const float4*>(xr);
+        const float4 b = *reinterpret_cast<const float4*>(xr + 4);
+        float v = acc[j];
+        v = __builtin_fmaf(wv[0], a.x, v);
+        v = __builtin_fmaf(wv[1], a.y, v);
+        v = __builtin_fmaf(wv[2], a.z, v);
+        v = __builtin_fmaf(wv[3], a.w, v);
+        v = __builtin_fmaf(wv[4], b.x, v);
+        v = __builtin_fmaf(wv[5], b.y, v);
+        v = __builtin_fmaf(wv[6], b.z, v);
+        v = __builtin_fmaf(wv[7], b.w, v);
+        acc[j] = Materialize(v);
+      }
+    }
+  }
+#pragma unroll
+  for (unsigned j = 0; j < tokens; ++j) {
+    const float total = WaveSum(acc[j]);
+    if (lane == 0)
+      part[wave][j] = total;
+  }
+  __syncthreads();
+  if (threadIdx.x < tokens) {
+    const float sum = ((part[0][threadIdx.x] + part[1][threadIdx.x]) +
+                       part[2][threadIdx.x]) +
+                      part[3][threadIdx.x];
+    out[static_cast<std::size_t>(threadIdx.x) * m + row] = sum;
+  }
+}
+
+/// Qwen4 decode mixer up projection (BF16, rank 256) with the SiluScale of
+/// its input folded in: a lane holds eight activated inputs per token and
+/// reads eight weights of each of kRows rows with one 16-byte load, all rows'
+/// loads in flight before the sums.
+template<unsigned tokens, unsigned kRows>
+__launch_bounds__(128) __global__
+    void HcBf16UpSiluKernel(const std::uint16_t* __restrict__ w,
+                            const float* __restrict__ lo, float scale,
+                            float* __restrict__ out, std::uint32_t m) {
+  constexpr std::uint32_t kRank = 256;
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t wave = threadIdx.x >> 5u;
+  const std::uint32_t row0 = (blockIdx.x * 4 + wave) * kRows;
+  if (row0 >= m)
+    return;
+  float xs[tokens][8];
+#pragma unroll
+  for (unsigned j = 0; j < tokens; ++j) {
+    const float* xr = lo + static_cast<std::size_t>(j) * kRank + lane * 8;
+    const float4 a = *reinterpret_cast<const float4*>(xr);
+    const float4 b = *reinterpret_cast<const float4*>(xr + 4);
+    const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+    for (unsigned e = 0; e < 8; ++e)
+      xs[j][e] = SiluF(v[e] * scale);
+  }
+  uint4 h[kRows];
+#pragma unroll
+  for (unsigned r = 0; r < kRows; ++r) {
+    const std::uint32_t row = min(row0 + r, m - 1);
+    h[r] = *reinterpret_cast<const uint4*>(
+        w + static_cast<std::size_t>(row) * kRank + lane * 8);
+  }
+#pragma unroll
+  for (unsigned r = 0; r < kRows; ++r) {
+    const std::uint32_t words[4] = {h[r].x, h[r].y, h[r].z, h[r].w};
+    float wv[8];
+#pragma unroll
+    for (unsigned e = 0; e < 4; ++e) {
+      wv[2 * e] = Bf16ToF32(static_cast<std::uint16_t>(words[e] & 0xFFFFu));
+      wv[2 * e + 1] = Bf16ToF32(static_cast<std::uint16_t>(words[e] >> 16));
+    }
+#pragma unroll
+    for (unsigned j = 0; j < tokens; ++j) {
+      float v = 0.0f;
+#pragma unroll
+      for (unsigned e = 0; e < 8; ++e)
+        v = __builtin_fmaf(wv[e], xs[j][e], v);
+      const float total = WaveSum(v);
+      if (lane == 0 && row0 + r < m)
+        out[static_cast<std::size_t>(j) * m + row0 + r] = total;
     }
   }
 }
@@ -5322,6 +5514,7 @@ __device__ __forceinline__ __attribute__((convergent)) void SyncLds() {
 // always visible, earlier blocks only when their bit is set.
 constexpr std::uint32_t kWmmaHeadDim = 256;
 constexpr std::uint32_t kWmmaQueryHeads = 24;
+constexpr std::uint32_t kWmmaQueryHeadsQwen4 = 16;  // Qwen4-35B-A3B
 constexpr std::uint32_t kWmmaKvHeads = 2;
 constexpr std::uint32_t kWmmaGqa = kWmmaQueryHeads / kWmmaKvHeads;
 constexpr std::uint32_t kWmmaAttnWidth = kWmmaQueryHeads * kWmmaHeadDim;
@@ -5347,7 +5540,8 @@ constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
 // Attention keeps the full barrier: the light one loses prefill speed at depth.
 #pragma push_macro("__syncthreads")
 #undef __syncthreads
-template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads>
+template<std::uint32_t kGqa, std::uint32_t kQueryRows, std::uint32_t kKeys,
+         bool kPackHeads>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
@@ -5358,11 +5552,15 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   // geometry constant throughout the key sweep.
   constexpr std::uint32_t ratio = kWmmaRatio;
   constexpr std::uint32_t kHeadDim = kWmmaHeadDim;
+  // Query heads per KV head: 12 (Flash-Next, 24 heads), 8 (Qwen4-35B-A3B).
+  constexpr std::uint32_t kAttnWidth = kGqa * kWmmaKvHeads * kWmmaHeadDim;
+  static_assert(kGqa % kWmmaHeads == 0, "head pairs divide the group");
   constexpr std::uint32_t kRowBlocks = kPackHeads
-                                           ? (kQueryRows * kWmmaGqa + 15) / 16
+                                           ? (kQueryRows * kGqa + 15) / 16
                                            : (kQueryRows / 16) * kWmmaHeads;
-  static_assert(!kPackHeads || kQueryRows * kWmmaGqa == 48,
-                "four queries pack twelve heads into three tiles");
+  static_assert(!kPackHeads || (kQueryRows == 4 && (kQueryRows * kGqa) % 16 == 0),
+                "four queries pack twelve heads into three tiles (eight "
+                "heads into two)");
   constexpr std::uint32_t kKeyBlocks = kKeys / 16;
   constexpr std::uint32_t kSTiles = kRowBlocks * kKeyBlocks;
   constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / 2;
@@ -5370,7 +5568,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr std::uint32_t kOTilesPerWave = (kRowBlocks * kWmmaKSteps) / 8;
   constexpr std::uint32_t kSoftmaxLanes = 4;
   constexpr std::uint32_t kVtStride = kKeys + 8;
-  static_assert(kSTiles == (kPackHeads ? 3 : 2), "two waves per S tile");
+  static_assert(kSTiles == kRowBlocks && kSTiles <= 4, "two waves per S tile");
   static_assert(kOTilesPerWave == 2 * kRowBlocks, "O tiles per wave");
   static_assert(kKeys % 16 == 0 && (kPackHeads || kQueryRows % 16 == 0),
                 "16-row WMMA tiles");
@@ -5394,25 +5592,25 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       first_query_group + (kPackHeads ? pack_group : blockIdx.x);
   const std::uint32_t query_start = query_group * kQueryRows;
   const std::uint32_t kv_head =
-      kPackHeads ? pack_head : blockIdx.y / (kWmmaGqa / kWmmaHeads);
+      kPackHeads ? pack_head : blockIdx.y / (kGqa / kWmmaHeads);
   const std::uint32_t first_query_head =
-      kPackHeads ? kv_head * kWmmaGqa
-                 : (kv_head * kWmmaGqa) +
-                       ((blockIdx.y % (kWmmaGqa / kWmmaHeads)) * kWmmaHeads);
+      kPackHeads ? kv_head * kGqa
+                 : (kv_head * kGqa) +
+                       ((blockIdx.y % (kGqa / kWmmaHeads)) * kWmmaHeads);
   constexpr float attention_scale = 1.0F / 16.0F;
 
   // Row (row block rb, row r) -> (local query, query head, live).
   const auto row_query = [&](std::uint32_t rb, std::uint32_t r) {
-    return kPackHeads ? query_start + (rb * 16 + r) / kWmmaGqa
+    return kPackHeads ? query_start + (rb * 16 + r) / kGqa
                       : query_start + ((rb / kWmmaHeads) * 16) + r;
   };
   const auto row_head = [&](std::uint32_t rb, std::uint32_t r) {
-    return kPackHeads ? first_query_head + (rb * 16 + r) % kWmmaGqa
+    return kPackHeads ? first_query_head + (rb * 16 + r) % kGqa
                       : first_query_head + (rb % kWmmaHeads);
   };
   const auto row_live = [&](std::uint32_t rb, std::uint32_t r) {
     return row_query(rb, r) < n_tokens &&
-           (!kPackHeads || rb * 16 + r < kQueryRows * kWmmaGqa);
+           (!kPackHeads || rb * 16 + r < kQueryRows * kGqa);
   };
 
   // K and V^T have their own buffers so the next tile's S overlaps this
@@ -5446,7 +5644,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const bool live = row_live(s_rb, sub);
     const float* q_row =
         q +
-        (static_cast<std::size_t>(live ? local_query : 0) * kWmmaAttnWidth) +
+        (static_cast<std::size_t>(live ? local_query : 0) * kAttnWidth) +
         (static_cast<std::size_t>(live ? row_head(s_rb, sub) : 0) * kHeadDim);
 #pragma unroll
     for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
@@ -6017,7 +6215,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         }
         const float denominator = row_sum[(rb * 16) + row];
         const std::size_t offset =
-            (static_cast<std::size_t>(row_query(rb, row)) * kWmmaAttnWidth) +
+            (static_cast<std::size_t>(row_query(rb, row)) * kAttnWidth) +
             (static_cast<std::size_t>(row_head(rb, row)) * kHeadDim) +
             (dim_tile * 16) + sub;
         float value =
@@ -8000,6 +8198,62 @@ void SiluScale(float* x, float scale, std::size_t count, hipStream_t stream) {
                      stream, x, scale, count);
 }
 
+bool HcBf16DownGemv(const void* w, const float* xn, float* lo,
+                    std::uint32_t tokens, std::uint32_t rows, std::uint32_t k,
+                    hipStream_t stream) {
+  if (w == nullptr || xn == nullptr || lo == nullptr || tokens == 0 ||
+      tokens > 8 || rows == 0 || k == 0 || k % 8192 != 0 ||
+      ((reinterpret_cast<std::uintptr_t>(w) |
+        reinterpret_cast<std::uintptr_t>(xn)) %
+       16) != 0) {
+    return false;
+  }
+  const auto launch = [&](auto kernel) {
+    hipLaunchKernelGGL(kernel, dim3(rows), dim3(128), 0, stream,
+                       static_cast<const std::uint16_t*>(w), xn, lo, rows, k);
+  };
+  switch (tokens) {
+    case 1: launch(HcBf16DownKernel<1>); break;
+    case 2: launch(HcBf16DownKernel<2>); break;
+    case 3: launch(HcBf16DownKernel<3>); break;
+    case 4: launch(HcBf16DownKernel<4>); break;
+    case 5: launch(HcBf16DownKernel<5>); break;
+    case 6: launch(HcBf16DownKernel<6>); break;
+    case 7: launch(HcBf16DownKernel<7>); break;
+    default: launch(HcBf16DownKernel<8>); break;
+  }
+  return true;
+}
+
+bool HcBf16UpSiluGemv(const void* w, const float* lo, float scale, float* gate,
+                      std::uint32_t tokens, std::uint32_t rows,
+                      std::uint32_t rank, hipStream_t stream) {
+  if (w == nullptr || lo == nullptr || gate == nullptr || tokens == 0 ||
+      tokens > 8 || rows == 0 || rank != 256 ||
+      ((reinterpret_cast<std::uintptr_t>(w) |
+        reinterpret_cast<std::uintptr_t>(lo)) %
+       16) != 0) {
+    return false;
+  }
+  const auto launch = [&](auto kernel, std::uint32_t per_wave) {
+    hipLaunchKernelGGL(kernel, dim3((rows + 4 * per_wave - 1) / (4 * per_wave)),
+                       dim3(128), 0, stream,
+                       static_cast<const std::uint16_t*>(w), lo, scale, gate,
+                       rows);
+  };
+  switch (tokens) {
+    case 1: launch(HcBf16UpSiluKernel<1, 8>, 8); break;
+    case 2: launch(HcBf16UpSiluKernel<2, 8>, 8); break;
+    case 3: launch(HcBf16UpSiluKernel<3, 4>, 4); break;
+    case 4: launch(HcBf16UpSiluKernel<4, 4>, 4); break;
+    case 5: launch(HcBf16UpSiluKernel<5, 2>, 2); break;
+    case 6: launch(HcBf16UpSiluKernel<6, 2>, 2); break;
+    case 7: launch(HcBf16UpSiluKernel<7, 2>, 2); break;
+    default: launch(HcBf16UpSiluKernel<8, 2>, 2); break;
+  }
+  return true;
+}
+
 bool SiluScaleQ8_1(float* x, float scale, std::uint32_t rows, std::uint32_t k,
                    std::uint32_t k_padded, void* x_q8, hipStream_t stream) {
   if (k == 0 || k % 32 != 0 || k_padded < k || k_padded % 32 != 0) {
@@ -8185,8 +8439,11 @@ void LaunchW8A8Tail(const void* w, const void* x_tiled,
 }
 
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
-                   std::uint32_t n_tokens, hipStream_t stream) {
-  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr)
+                   std::uint32_t n_tokens, hipStream_t stream,
+                   std::uint32_t rows, std::uint32_t cols) {
+  // The grid and tail below are written for 320 rows over K = 10240.
+  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr ||
+      rows != 320 || cols != 10240)
     return false;
   const std::size_t tiled = W8A8TailSplit(n_tokens, 10240);
   hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true>),
@@ -9808,8 +10065,12 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       float* gate, __half* keys, __half* values,
                       std::uint32_t n_tokens, const std::uint32_t* position,
                       float theta, float eps, hipStream_t stream,
-                      const qwen::vision::DeviceRope* rope) {
-  if (n_tokens < kF16WideRows || weights == nullptr || input == nullptr ||
+                      const qwen::vision::DeviceRope* rope, std::uint32_t rows,
+                      std::uint32_t cols) {
+  // The grid, the head split of the epilogue and the shape arguments are
+  // written for Flash-Next's 24 query heads (13312 x 2560).
+  if (rows != 13312 || cols != 2560 || n_tokens < kF16WideRows ||
+      weights == nullptr || input == nullptr ||
       q_gamma == nullptr || k_gamma == nullptr || query == nullptr ||
       gate == nullptr || keys == nullptr || values == nullptr ||
       position == nullptr)
@@ -10005,11 +10266,35 @@ void LaunchSmallGemm(const void* w, const float* x, float* out, std::uint32_t m,
                           reinterpret_cast<std::uintptr_t>(x)) %
                              16 ==
                          0;
+    if constexpr (type == WeightType::kBF16 || type == WeightType::kF16) {
+      // Qwen4's half-precision projections over few rows (k 2048: router
+      // F16 257 rows, indexer and beta|alpha BF16; k 8192: the BF16
+      // hyper-connection down projections): four waves per row. Flash-Next's
+      // half-precision rows are k 2560, which this split does not take.
+      if (aligned && k >= 2048 && k % (4 * 32 * 4 * 4) == 0 && m <= 1024) {
+        hipLaunchKernelGGL(
+            (Bf16SplitGemvKernel<tokens, 4, type == WeightType::kF16>), dim3(m),
+            dim3(4 * 32), 0, stream, static_cast<const std::uint16_t*>(w), x,
+            out, m, k);
+        return;
+      }
+    }
     if (aligned && k % (32 * 4 * 4) == 0) {
       hipLaunchKernelGGL((SmallGemmKernel<type, tokens, false, true>),
                          dim3((m + kSmallGemmRows - 1) / kSmallGemmRows),
                          dim3(kSmallGemmRows * 32), 0, stream, w, x, out, m, k);
       return;
+    }
+    if constexpr (type == WeightType::kBF16) {
+      // Qwen4's BF16 up projections read k 256: whole two-step passes
+      // instead of element loads (no Flash-Next tensor has this shape).
+      if (aligned && k % (32 * 4 * 2) == 0) {
+        hipLaunchKernelGGL((SmallGemmKernel<type, tokens, false, true, 2>),
+                           dim3((m + kSmallGemmRows - 1) / kSmallGemmRows),
+                           dim3(kSmallGemmRows * 32), 0, stream, w, x, out, m,
+                           k);
+        return;
+      }
     }
   }
   hipLaunchKernelGGL((SmallGemmKernel<type, tokens>),
@@ -10502,6 +10787,12 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
   }
 }
 
+bool WmmaCausalAttentionSupports(std::uint32_t heads, std::uint32_t kv_heads,
+                                 std::uint32_t d, std::uint32_t ratio) {
+  return (heads == kWmmaQueryHeads || heads == kWmmaQueryHeadsQwen4) &&
+         kv_heads == kWmmaKvHeads && d == kWmmaHeadDim && ratio == kWmmaRatio;
+}
+
 bool WmmaCausalAttention(const float* q, const float* gate,
                          const __half* k_cache, const __half* v_cache,
                          const std::uint32_t* mask, std::uint32_t mask_words,
@@ -10510,33 +10801,49 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
                          bool last_only) {
-  if (heads != kWmmaQueryHeads || kv_heads != kWmmaKvHeads ||
-      d != kWmmaHeadDim || ratio != kWmmaRatio || n_tokens == 0 ||
-      (mask != nullptr && mask_words > kWmmaMaxMaskWords)) {
+  // The sparse tiles gather a union mask of at most kWmmaMaxMaskWords words
+  // over the blocks visible to this pass; `mask_words` is only the row
+  // stride (Qwen4's 1M-token metadata context makes it 8192 words while its
+  // passes below 262,144 tokens stay inside the union capacity). Flash-Next's
+  // stride is exactly the capacity, so this is its old condition.
+  if (!WmmaCausalAttentionSupports(heads, kv_heads, d, ratio) ||
+      n_tokens == 0 ||
+      (mask != nullptr &&
+       (static_cast<std::uint64_t>(start_pos) + n_tokens + ratio - 1) / ratio >
+           static_cast<std::uint64_t>(kWmmaMaxMaskWords) * 32)) {
     return false;
   }
-  if (mask != nullptr) {
-    constexpr std::uint32_t kPackedQueries = 4;
+  const auto launch = [&](auto gqa) {
+    constexpr std::uint32_t kGqa = decltype(gqa)::value;
+    if (mask != nullptr) {
+      constexpr std::uint32_t kPackedQueries = 4;
+      const std::uint32_t first_group =
+          last_only ? (n_tokens - 1) / kPackedQueries : 0;
+      const dim3 grid(
+          (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
+          kWmmaKvHeads);
+      hipLaunchKernelGGL(
+          (WmmaCausalAttentionKernel<kGqa, kPackedQueries, kWmmaKeys, true>),
+          grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+          mask_words, out, start_pos, n_tokens, first_group);
+      return;
+    }
     const std::uint32_t first_group =
-        last_only ? (n_tokens - 1) / kPackedQueries : 0;
+        last_only ? (n_tokens - 1) / kWmmaQueryRows : 0;
     const dim3 grid(
-        (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
-        kWmmaKvHeads);
+        (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
+        kWmmaKvHeads * (kGqa / kWmmaHeads));
     hipLaunchKernelGGL(
-        (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true>), grid,
-        dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask, mask_words,
-        out, start_pos, n_tokens, first_group);
-    return true;
+        (WmmaCausalAttentionKernel<kGqa, kWmmaQueryRows, kWmmaKeys, false>),
+        grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+        mask_words, out, start_pos, n_tokens, first_group);
+  };
+  if (heads == kWmmaQueryHeads) {
+    launch(std::integral_constant<std::uint32_t, kWmmaGqa>{});
+  } else {
+    launch(std::integral_constant<std::uint32_t,
+                                  kWmmaQueryHeadsQwen4 / kWmmaKvHeads>{});
   }
-  const std::uint32_t first_group =
-      last_only ? (n_tokens - 1) / kWmmaQueryRows : 0;
-  const dim3 grid(
-      (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
-      kWmmaKvHeads * (kWmmaGqa / kWmmaHeads));
-  hipLaunchKernelGGL(
-      (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false>), grid,
-      dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask, mask_words,
-      out, start_pos, n_tokens, first_group);
   return true;
 }
 

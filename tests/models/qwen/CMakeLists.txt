@@ -13,12 +13,21 @@ add_qwen_cpu_test(qwen_vision_cache_test
 add_qwen_cpu_test(qwen_tokenizer_test
   tests/models/qwen/tokenization/tokenizer_test.cpp
   "cpu;tokenization;qwen")
+add_qwen_cpu_test(qwen4_tokenize
+  tests/models/qwen/tokenization/qwen4_tokenize.cpp
+  "cpu;tokenization;qwen;qwen4")
 add_qwen_cpu_test(qwen_chat_template_test
   tests/models/qwen/tokenization/chat_template_test.cpp
   "cpu;tokenization;chat_template")
 target_compile_definitions(qwen_chat_template_test PRIVATE
   SUPERROC_QWEN38_CHAT_TEMPLATE_REFERENCE="${PROJECT_SOURCE_DIR}/src/models/qwen/reference/chat_template.jinja"
   SUPERROC_CHAT_TEMPLATE_HF_GOLDENS="${PROJECT_SOURCE_DIR}/tests/fixtures/chat_template_hf_goldens.json")
+
+add_qwen_cpu_test(qwen4_chat_test
+  tests/models/qwen/tokenization/qwen4_chat_test.cpp
+  "cpu;tokenization;chat_template;qwen4")
+target_compile_definitions(qwen4_chat_test PRIVATE
+  SUPERROC_QWEN4_CHAT_RENDER_FIXTURE="${PROJECT_SOURCE_DIR}/tests/fixtures/qwen4_chat_render.json")
 
 add_qwen_cpu_test(qwen_cpu_oracles_test
   tests/models/qwen/cpu/oracles_test.cpp

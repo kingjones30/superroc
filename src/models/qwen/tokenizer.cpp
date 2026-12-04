@@ -981,6 +981,12 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
       std::optional<std::string_view>{"qwen35"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
   } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
+             std::optional<std::string_view>{"qwen4"}) {
+    // Qwen4 uses the same Unicode split regex as qwen35 with
+    // ignore_merges=true and no NFC normalization (llama.cpp qwen4).
+    tokenizer->pre_tokenizer_ = PreTokenizer::kQwen4;
+    tokenizer->ignore_merges_ = true;
+  } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
              std::optional<std::string_view>{"llama4"}) {  // GLIMMER
     tokenizer->pre_tokenizer_ = PreTokenizer::kLlama4;
   } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
@@ -1174,6 +1180,26 @@ void QwenTokenizer::InitializeByteTokens(bool eager_decoded_tokens) {
   }
 }
 
+std::optional<TokenId> QwenTokenizer::TryIgnoreMergesToken(
+    std::string_view piece) const {
+  if (!ignore_merges_) {
+    return std::nullopt;
+  }
+  std::string s;
+  s.reserve(piece.size() * 2);
+  for (const unsigned char c : piece) {
+    const TokenId byte_id = byte_tokens_[c];
+    if (byte_id == kInvalidTokenId) {
+      return std::nullopt;
+    }
+    s += id_to_token_[byte_id];
+  }
+  if (const auto it = token_to_id_.find(s); it != token_to_id_.end()) {
+    return it->second;
+  }
+  return std::nullopt;
+}
+
 std::vector<TokenId> QwenTokenizer::BpeMergeChunk(
     std::string_view chunk) const {
   if (chunk.empty()) {
@@ -1319,17 +1345,10 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
         break;
       }
       const std::string_view piece = text.substr(offset, end - offset);
-      if (ignore_merges_) {
-        std::string s;
-        s.reserve(piece.size() * 2);
-        for (unsigned char c : piece) {
-          s += id_to_token_[byte_tokens_[c]];
-        }
-        if (const auto it = token_to_id_.find(s); it != token_to_id_.end()) {
-          tokens.push_back(it->second);
-          offset = end;
-          continue;
-        }
+      if (const auto direct = TryIgnoreMergesToken(piece)) {
+        tokens.push_back(*direct);
+        offset = end;
+        continue;
       }
       const auto piece_tokens = BpeMergeChunk(piece);
       tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
@@ -1372,14 +1391,17 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
     }
     return tokens;
   }
-  if (pre_tokenizer_ != PreTokenizer::kQwen35) {
+  if (pre_tokenizer_ != PreTokenizer::kQwen35 &&
+      pre_tokenizer_ != PreTokenizer::kQwen4) {
     return BpeMergeChunk(text);
   }
 
-  // Qwen's tokenizer.json normalizes each non-special span before applying
-  // its Unicode split regex. ASCII needs neither conversion nor allocation.
+  // Qwen3.5's tokenizer.json normalizes each non-special span with NFC before
+  // applying its Unicode split regex. Qwen4 keeps raw bytes (no NFC), matching
+  // llama.cpp's qwen4 pre-tokenizer. ASCII needs neither conversion nor alloc.
   std::string normalized;
-  if (std::ranges::any_of(text,
+  if (pre_tokenizer_ == PreTokenizer::kQwen35 &&
+      std::ranges::any_of(text,
                           [](unsigned char byte) { return byte >= 0x80; })) {
     UErrorCode status = U_ZERO_ERROR;
     const auto* nfc = icu::Normalizer2::getNFCInstance(status);
@@ -1393,7 +1415,7 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
   }
 
   std::vector<TokenId> tokens;
-  // Repeated words have identical BPE merges within this normalized span.
+  // Repeated words have identical BPE merges within this span.
   // Keep a small request-local memo: no cross-request state or lock, and no
   // retained copies of long/unbounded pieces.
   std::unordered_map<std::string_view, std::vector<TokenId>> pieces;
@@ -1410,7 +1432,12 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
         continue;
       }
     }
-    auto piece_tokens = BpeMergeChunk(piece);
+    std::vector<TokenId> piece_tokens;
+    if (const auto direct = TryIgnoreMergesToken(piece)) {
+      piece_tokens.push_back(*direct);
+    } else {
+      piece_tokens = BpeMergeChunk(piece);
+    }
     tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
     if (text.size() >= 1024 && piece.size() > 1 && piece.size() <= 64 &&
         pieces.size() < 128)

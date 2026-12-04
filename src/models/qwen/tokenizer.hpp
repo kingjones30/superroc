@@ -108,6 +108,10 @@ public:
   [[nodiscard]] bool UsesInkling2PreTokenizer() const noexcept {
     return pre_tokenizer_ == PreTokenizer::kInkling2;
   }
+  /// Qwen4: same Unicode split as qwen35, with ignore_merges=true and no NFC.
+  [[nodiscard]] bool UsesQwen4PreTokenizer() const noexcept {
+    return pre_tokenizer_ == PreTokenizer::kQwen4;
+  }
   [[nodiscard]] bool AddBosToken() const noexcept { return add_bos_token_; }
   /// The BOS id a RAW prompt (no chat template) has to start with, or nullopt
   /// when this tokenizer does not ask for one: the GGUF
@@ -135,6 +139,9 @@ private:
   enum class PreTokenizer : std::uint8_t {
     kNone,
     kQwen35,
+    // Qwen4: same Unicode split pattern as kQwen35, with ignore_merges=true
+    // and without NFC normalization (matching llama.cpp qwen4).
+    kQwen4,
     kLlama4,  // GLIMMER
     kLlama3,
     kFlint,  // numbers 1-3, CJK/kana isolated, then GPT-4o / kLlama4
@@ -164,6 +171,7 @@ private:
   QwenTokenizer() = default;
 
   void InitializeByteTokens(bool eager_decoded_tokens = true);
+  std::optional<TokenId> TryIgnoreMergesToken(std::string_view piece) const;
   std::vector<TokenId> BpeMergeChunk(std::string_view chunk) const;
   std::vector<TokenId> BpeEncodeText(std::string_view text) const;
 

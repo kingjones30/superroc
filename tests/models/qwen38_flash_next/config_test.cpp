@@ -280,9 +280,43 @@ void CheckDegenerateRatios() {
 
 }  // namespace
 
+// Qwen4-35B-A3B shares the family: 40 layers, 2048 wide, 16 query heads,
+// 256 experts (8 used), 32 DeltaNet value heads, rank-256 mixers. A mix of
+// the two profiles is still refused.
+void CheckQwen4Profile() {
+  auto q4 = ValidMetadata();
+  for (const auto& [key, value] :
+       std::initializer_list<std::pair<const char*, std::uint32_t>>{
+           {"block_count", 40},
+           {"embedding_length", 2048},
+           {"hyper_connection.low_rank", 256},
+           {"attention.head_count", 16},
+           {"ssm.time_step_rank", 32},
+           {"ssm.inner_size", 4096},
+           {"expert_count", 256},
+           {"expert_used_count", 8},
+           {"expert_feed_forward_length", 512},
+           {"expert_shared_feed_forward_length", 512}}) {
+    q4[std::string{"qwen4exp."} + key] = value;
+  }
+  std::vector<std::uint64_t> ratios(40);
+  for (std::size_t i = 3; i < ratios.size(); i += 4)
+    ratios[i] = 4;
+  q4["qwen4exp.attention.compress_ratios"] = ratios;
+  const auto c = Parse(q4);
+  Require(c && c->num_layers == 40 && c->hidden_size == 2048 &&
+              c->num_heads == 16 && c->num_experts == 256 &&
+              c->num_experts_used == 8 && c->ssm_num_v_heads == 32,
+          "Qwen4-35B-A3B profile rejected");
+  auto mixed = q4;
+  mixed["qwen4exp.attention.head_count"] = std::uint32_t{24};
+  Require(!Parse(mixed), "a mixed Flash-Next/Qwen4 profile was accepted");
+}
+
 int main() {
   CheckSidecarCompatibility();
   CheckMalformedMetadata();
   CheckDegenerateRatios();
+  CheckQwen4Profile();
   std::cout << "Flash-Next metadata checks passed.\n";
 }

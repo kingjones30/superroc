@@ -221,6 +221,12 @@ bool LateCheckpointEnabled() {
   }();
   return enabled;
 }
+// Qwen4 Q4_K_M dense projections: K-quant rows read by the vendored mmvq
+// (narrow batches) and mmq (wide) kernels.
+bool IsDenseKQuant(GgmlType t) {
+  return t == GgmlType::kQ4_K || t == GgmlType::kQ5_K || t == GgmlType::kQ6_K;
+}
+
 bool IsFp4(GgmlType t) {
   return t == GgmlType::kQ4_0_ROCMFP4 || t == GgmlType::kQ4_0_ROCMFP4_FAST;
 }
@@ -2257,6 +2263,18 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
     }
     return true;
   }
+  if (IsDenseKQuant(w.type) && w.type != GgmlType::kQ6_K &&
+      q.data != nullptr && w.experts == 1 && w.cols == q.k && q.n > 0 &&
+      q.n <= kVecBatch && w.cols % 256 == 0) {
+    if (qfn_mmq_kquant_dense_vec_preq(
+            static_cast<int>(w.type), w.data, q.data, out,
+            static_cast<int>(w.rows), static_cast<int>(q.n),
+            static_cast<int>(w.cols), stream_) != 0) {
+      AssignError(error_msg, "K-quant GEMV failed");
+      return false;
+    }
+    return true;
+  }
   if (w.type == GgmlType::kQ8_0 && q.data != nullptr) {
     if (w.cols != q.k) {
       AssignError(error_msg, "quantized input width mismatch");
@@ -2291,6 +2309,26 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
                                     static_cast<int>(n_tokens),
                                     static_cast<int>(up.cols), stream_) != 0) {
       AssignError(error_msg, "gated Q8_0 GEMV failed");
+      return false;
+    }
+    return true;
+  }
+  // Qwen4 Q4_K_M's shared expert (Q4_K gate and up): one gated routed-vector
+  // launch for the pair and its SwiGLU on a decode batch.
+  if (!MatrixRows(n_tokens) && n_tokens != 0 && n_tokens <= kVecBatch &&
+      IsDenseKQuant(up.type) && up.type == gate.type && up.rows == gate.rows &&
+      up.cols == gate.cols && up.experts == 1 && gate.experts == 1 &&
+      up.cols % 256 == 0) {
+    Q8Input xq;
+    if (!Quantize(x, n_tokens, up.cols, &xq, error_msg) || xq.data == nullptr) {
+      AssignError(error_msg, "K-quant activation quantization failed");
+      return false;
+    }
+    if (qfn_mmq_kquant_gated_dense_vec_preq(
+            static_cast<int>(up.type), gate.data, up.data, xq.data, out,
+            static_cast<int>(up.rows), static_cast<int>(n_tokens),
+            static_cast<int>(up.cols), stream_) != 0) {
+      AssignError(error_msg, "gated K-quant GEMV failed");
       return false;
     }
     return true;
@@ -2553,6 +2591,37 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     }
     return true;
   }
+  // Qwen4 Q4_K_M dense Q4_K/Q5_K projections: the vendored mmvq kernel on
+  // narrow batches, mmq tiles on wide ones.
+  if ((w.type == GgmlType::kQ4_K || w.type == GgmlType::kQ5_K) &&
+      w.experts == 1 && w.cols % 256 == 0) {
+    if (n_tokens == 0) {
+      return true;
+    }
+    if (!MatrixRows(n_tokens) && n_tokens <= kVecBatch) {
+      Q8Input q;
+      if (!Quantize(x, n_tokens, w.cols, &q, error_msg) || q.data == nullptr) {
+        AssignError(error_msg, "K-quant activation quantization failed");
+        return false;
+      }
+      if (qfn_mmq_kquant_dense_vec_preq(
+              static_cast<int>(w.type), w.data, q.data, out,
+              static_cast<int>(w.rows), static_cast<int>(n_tokens),
+              static_cast<int>(w.cols), stream_) != 0) {
+        AssignError(error_msg, "K-quant GEMV failed");
+        return false;
+      }
+      return true;
+    }
+    if (qfn_mmq_kquant_dense(static_cast<int>(w.type), w.data, x, out,
+                             static_cast<int>(w.rows),
+                             static_cast<int>(n_tokens),
+                             static_cast<int>(w.cols), stream_) != 0) {
+      AssignError(error_msg, "K-quant GEMM failed");
+      return false;
+    }
+    return true;
+  }
   // The ROC artifact's Q6_K output.weight stays quantized on device
   // (see device_model.cpp). Narrow batches run the vendored Q6_K MMVQ GEMV
   // over the same Q8_1 activations as the Q8_0 path. GEMV-only:
@@ -2573,6 +2642,18 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
                                       static_cast<int>(n_tokens),
                                       static_cast<int>(w.cols), stream_) != 0) {
         AssignError(error_msg, "Q6_K GEMV failed");
+        return false;
+      }
+      return true;
+    }
+    // Qwen4 Q4_K_M dense Q6_K projections on wide batches: mmq tiles. The
+    // narrow leg above is the head's (and theirs).
+    if (w.experts == 1 && w.cols % 256 == 0) {
+      if (qfn_mmq_kquant_dense(static_cast<int>(w.type), w.data, x, out,
+                               static_cast<int>(w.rows),
+                               static_cast<int>(n_tokens),
+                               static_cast<int>(w.cols), stream_) != 0) {
+        AssignError(error_msg, "Q6_K GEMM failed");
         return false;
       }
       return true;
@@ -3187,6 +3268,9 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
       case GgmlType::kQ5_K:
         rc = qfn_mmq_q5_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
         break;
+      case GgmlType::kQ6_K:  // Qwen4 Q4_K_M down experts
+        rc = qfn_mmq_q6_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
+        break;
       case GgmlType::kQ5_1:
         rc = qfn_mmq_q5_1_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
         break;
@@ -3393,11 +3477,28 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     auto* const gate_half = reinterpret_cast<__half*>(s_.hc_gate);
     if (!(m.down.type == GgmlType::kQ8_0
               ? HcDownF16Gemm(m.down.data, s_.xn_q8t, gate_half, n_tokens,
-                              stream_)
+                              stream_, m.down.rows, m.down.cols)
               : Fp4HcDownF16Gemm(m.down.data, s_.xn_q8t, gate_half, n_tokens,
                                  stream_))) {
       AssignError(error_msg, "fused HC down projection failed");
       return false;
+    }
+  } else if (!xn_half_ && !MatrixRows(n_tokens) && n_tokens != 0 &&
+             n_tokens <= kVecBatch && m.down.type == GgmlType::kBF16 &&
+             m.up.type == GgmlType::kBF16 &&
+             m.down.rows == c.hc_low_rank && m.up.cols == c.hc_low_rank &&
+             HcBf16DownGemv(m.down.data, s_.xn, s_.lo, n_tokens, m.down.rows,
+                            m.down.cols, stream_)) {
+    // Qwen4's BF16 mixers on a decode batch: the four-wave down projection,
+    // then the up projection with its SiluScale folded in.
+    if (!HcBf16UpSiluGemv(m.up.data, s_.lo,
+                          1.0F / static_cast<float>(c.hc_count), s_.hc_gate,
+                          n_tokens, m.up.rows, m.up.cols, stream_)) {
+      SiluScale(s_.lo, 1.0F / static_cast<float>(c.hc_count),
+                static_cast<std::size_t>(n_tokens) * c.hc_low_rank, stream_);
+      if (!Dense(m.up, s_.lo, s_.hc_gate, n_tokens, error_msg)) {
+        return false;
+      }
     }
   } else {
     if (xn_half_) {
@@ -3937,7 +4038,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
           l.attn_qkv.data, static_cast<const __half*>(s_.x_half),
           l.attn_q_norm.f32(), l.attn_k_norm.f32(), s_.q, s_.attn_gate,
           s.k_cache, s.v_cache, n_tokens, pos, c.rope_theta, c.rms_eps, stream_,
-          s.rope);
+          s.rope, l.attn_qkv.rows, l.attn_qkv.cols);
       if (!prepared) {
         AssignError(error_msg, "fused attention projection failed");
         return false;
@@ -4132,16 +4233,20 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   // split there regroups sparse tiles and changes this request's arithmetic.
   // Its checkpoint keeps the K/V rows and states this pass computes, like any
   // earlier pass's cached prefix; only the stable boundary keeps its split.
-  if (checkpoint_tokens != 0 && checkpoint_tokens < n_tokens) {
+  // The per-row kernel below has no query grouping, so a checkpoint split
+  // only matters where the WMMA tiles serve the heads (Flash-Next's 24).
+  if (checkpoint_tokens != 0 && checkpoint_tokens < n_tokens &&
+      WmmaCausalAttentionSupports(c.num_heads, c.num_kv_heads, c.head_dim,
+                                  c.compress_ratio)) {
     // Sparse tiles compact the union of their queries' selected keys.
     // Keep the checkpoint's query grouping identical to a pass ending there.
-    if (!attend(0, checkpoint_tokens, false) ||
-        !attend(checkpoint_tokens, n_tokens - checkpoint_tokens, false)) {
-      AssignError(error_msg, "checkpoint attention geometry is unsupported");
-      return false;
+    if (attend(0, checkpoint_tokens, false) &&
+        attend(checkpoint_tokens, n_tokens - checkpoint_tokens, false)) {
+      return !project_output ||
+             Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
     }
-    return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    // Refused (a pass past the tiles' union-mask capacity): the per-row
+    // kernel below rewrites every row and has no query grouping to keep.
   }
   if (MatrixRows(n_tokens) && attend(0, n_tokens, last_only)) {
     return !project_output ||

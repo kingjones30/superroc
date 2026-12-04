@@ -173,10 +173,18 @@ struct InklingImageContext final : TextPromptContext {
 // preprocessor inputs, or the placement hashing changes.
 inline constexpr std::string_view kInklingVisionIdentityVersion = "inkling2v1";
 
-tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
-                                                  std::uint32_t max_context) {
-  auto options = tokenization::ResolveQwenChatOptions(request.reasoning,
-                                                      request.add_vision_id);
+tokenization::ChatTemplateOptions QwenChatOptions(
+    const ChatRequest& request, std::uint32_t max_context,
+    const tokenization::QwenTokenizer* tokenizer = nullptr) {
+  // A Qwen4 artifact (its tokenizer carries the qwen4 pre-tokenizer) maps
+  // the request's effort to the Qwen4 template's levels (default high).
+  auto options =
+      tokenizer != nullptr && tokenizer->UsesQwen4PreTokenizer()
+          ? tokenization::ResolveQwenChatOptions(
+                request.reasoning, request.add_vision_id,
+                tokenization::QwenChatTemplate::Profile::kQwen4)
+          : tokenization::ResolveQwenChatOptions(request.reasoning,
+                                                 request.add_vision_id);
   options.require_tool_call =
       request.tool_choice == ChatRequest::ToolChoice::kRequired;
   // The rendered prompt may be as long as the context can hold.
@@ -189,7 +197,7 @@ std::optional<std::size_t> CountQwenPromptTokens(
     const ChatRequest& request, const tokenization::QwenTokenizer& tokenizer,
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
     std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache) {
-  const auto options = QwenChatOptions(request, max_context);
+  const auto options = QwenChatOptions(request, max_context, &tokenizer);
   const auto tools =
       request.tool_choice == ChatRequest::ToolChoice::kNone
           ? std::span<const tokenization::ChatTool>{}
@@ -220,7 +228,7 @@ TextPreparedPrompt PrepareQwenPrompt(
     std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache) {
   const bool has_images = std::ranges::any_of(
       request.messages, [](const auto& m) { return !m.images.empty(); });
-  const auto options = QwenChatOptions(request, max_context);
+  const auto options = QwenChatOptions(request, max_context, &tokenizer);
   auto prompt = std::make_shared<models::qwen::vision::Prompt>(
       models::qwen::vision::Prepare(
           tokenizer, request.messages,
@@ -2005,7 +2013,7 @@ public:
         request.tool_choice == ChatRequest::ToolChoice::kNone
             ? std::span<const tokenization::ChatTool>{}
             : std::span<const tokenization::ChatTool>{request.tools},
-        QwenChatOptions(request, max_context_));
+        QwenChatOptions(request, max_context_, &model_->GetTokenizer()));
   }
 
   // Inkling 2 vision: render the image slots, encode each image once

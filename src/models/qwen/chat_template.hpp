@@ -154,8 +154,10 @@ struct QwenToolCallScan {
 [[nodiscard]] QwenToolCallScan ScanQwenToolCall(std::string_view text);
 
 enum class QwenReasoningEffort : std::uint8_t {
+  kDefault,
   kLow,
   kMedium,
+  kHigh,
   kXHigh,
 };
 
@@ -163,7 +165,7 @@ enum class QwenReasoningEffort : std::uint8_t {
 struct ChatTemplateOptions {
   bool add_generation_prompt{true};
   bool enable_thinking{true};
-  QwenReasoningEffort reasoning_effort{QwenReasoningEffort::kXHigh};
+  QwenReasoningEffort reasoning_effort{QwenReasoningEffort::kDefault};
   /// Pinned Glimmer template's `reasoning_strength`. Empty uses the
   /// effort map (xhigh -> "high", the template's own default).
   std::string reasoning_strength;
@@ -204,6 +206,7 @@ public:
   enum class Profile : std::uint8_t {
     kLegacyChatMl,
     kQwen38Reasoning,
+    kQwen4,
     kMuseGlimmer,  // GLIMMER
     kLfm2,
     kFlint,
@@ -249,6 +252,12 @@ public:
     return "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce";
   }
 
+  // Qwen4: Qwen4-35B-A3B GGUF chat template (11,670 chars).
+  [[nodiscard]] static constexpr std::string_view
+  Qwen4TemplateSha256() noexcept {
+    return "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f";
+  }
+
   // GLIMMER: both muse-glimmer GGUFs carry this template.
   [[nodiscard]] static constexpr std::string_view
   MuseGlimmerTemplateSha256() noexcept {
@@ -285,6 +294,15 @@ public:
       std::size_t* stable_prefix_bytes = nullptr,
       std::vector<ContentSpan>* content_spans = nullptr);
 
+  /// Formats a list of messages using an explicit template profile.
+  [[nodiscard]] static std::optional<std::string> RenderForProfile(
+      Profile profile, std::span<const ChatMessage> messages,
+      std::span<const ChatTool> tools, const ChatTemplateOptions& options = {},
+      std::string* error_msg = nullptr,
+      std::vector<std::size_t>* image_offsets = nullptr,
+      std::size_t* stable_prefix_bytes = nullptr,
+      std::vector<ContentSpan>* content_spans = nullptr);
+
   /// Formats messages and tokenizes the rendered prompt with the given
   /// tokenizer.
   [[nodiscard]] static std::optional<std::vector<TokenId>> RenderAndTokenize(
@@ -296,6 +314,13 @@ public:
       const QwenTokenizer& tokenizer, std::span<const ChatMessage> messages,
       std::span<const ChatTool> tools, const ChatTemplateOptions& options = {},
       std::string* error_msg = nullptr);
+
+  [[nodiscard]] static std::optional<std::vector<TokenId>>
+  RenderAndTokenizeForProfile(Profile profile, const QwenTokenizer& tokenizer,
+                              std::span<const ChatMessage> messages,
+                              std::span<const ChatTool> tools,
+                              const ChatTemplateOptions& options = {},
+                              std::string* error_msg = nullptr);
 
   /// The rendered prompt's bytes from `begin` to `end` as tokens: message
   /// content is read as text and everything else as framing (#383), so a
@@ -319,6 +344,15 @@ private:
   std::string template_sha256_;
   Profile profile_{Profile::kLegacyChatMl};
 };
+
+/// Suffix opened for a new assistant turn for a specific template profile.
+[[nodiscard]] std::string_view GenerationPrompt(
+    bool enable_thinking, QwenChatTemplate::Profile profile) noexcept;
+
+/// Resolve CLI/API controls for a specific template profile.
+[[nodiscard]] ChatTemplateOptions ResolveQwenChatOptions(
+    const ReasoningOptions& reasoning, bool add_vision_id,
+    QwenChatTemplate::Profile profile);
 
 }  // namespace superroc::tokenization
 

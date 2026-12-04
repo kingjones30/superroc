@@ -52,6 +52,9 @@ struct ModelOptions {
   /// Fixed serving capacity used by the calibrated MTP cost model. Keeping
   /// it independent of scheduler timing preserves seeded request replay.
   std::uint32_t decode_concurrency = 1;
+  /// Logit rows one prompt pass may return (Session::PrefillLogits); 0 keeps
+  /// the serving default. Qualification tools only (qfn_ppl prefill mode).
+  std::uint32_t max_logit_rows = 0;
 };
 
 class Session;
@@ -179,6 +182,14 @@ public:
       std::span<const std::int32_t> prompt, std::uint32_t boundary,
       std::unique_ptr<SessionSnapshot>* checkpoint,
       std::string* error_msg = nullptr, double* capture_ms = nullptr);
+  /// Qualification tools only: appends `tokens` (at most one prompt pass)
+  /// with the prompt arithmetic and copies the logits of its last `n_logits`
+  /// tokens into `logits` (n_logits rows of the vocabulary). Needs
+  /// ModelOptions::max_logit_rows >= n_logits and no MTP sidecar.
+  [[nodiscard]] bool PrefillLogits(std::span<const std::int32_t> tokens,
+                                   std::uint32_t n_logits,
+                                   std::span<float> logits,
+                                   std::string* error_msg = nullptr);
   [[nodiscard]] bool Evaluate(std::int32_t token,
                               std::string* error_msg = nullptr);
   struct DecodeResult {

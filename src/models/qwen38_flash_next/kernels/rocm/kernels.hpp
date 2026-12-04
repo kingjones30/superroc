@@ -178,6 +178,18 @@ bool HcCombineMoeF16(
 
 /// x[i] = silu(x[i] * scale), in place over `count` floats.
 void SiluScale(float* x, float scale, std::size_t count, hipStream_t stream);
+/// Decode (1-8 rows) hyper-connection mixer projections over BF16 weights
+/// (Qwen4-35B-A3B): lo[t][r] = W_down[r] . xn[t] for `rows` x `k` (k a
+/// multiple of 8192, aligned rows), and gate[t][r] = W_up[r] .
+/// silu(lo[t] * scale) for a rank of exactly 256 (SiluScale folded in; `lo`
+/// keeps its pre-activation values). False, with nothing launched, when the
+/// shape or alignment does not fit.
+bool HcBf16DownGemv(const void* w, const float* xn, float* lo,
+                    std::uint32_t tokens, std::uint32_t rows, std::uint32_t k,
+                    hipStream_t stream);
+bool HcBf16UpSiluGemv(const void* w, const float* lo, float scale, float* gate,
+                      std::uint32_t tokens, std::uint32_t rows,
+                      std::uint32_t rank, hipStream_t stream);
 /// SiluScale over `rows` rows of `k` that also writes x's Q8_1 rows, each
 /// `k_padded` wide, to `x_q8` as qfn_mmq_quantize_q8_1 would (the padding
 /// blocks are left as they are). False, with nothing launched, unless k and
@@ -230,8 +242,11 @@ void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
 
 /// Q8_0 HC down projection [320,10240], SiLU(x / 4), then F16 output.
 /// Matches the separate operators' rounding. Supports at least 96 tokens.
+/// Flash-Next's 320 x 10240 mixer down projection only: any other `rows` x
+/// `cols` (Qwen4's 256 x 8192) returns false and launches nothing.
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
-                   std::uint32_t n_tokens, hipStream_t stream);
+                   std::uint32_t n_tokens, hipStream_t stream,
+                   std::uint32_t rows = 320, std::uint32_t cols = 10240);
 
 /// Stacked Q8_0 QKV projection [13312,2560], head normalization and RoPE.
 /// Writes Q/gates in F32 and K/V caches in F16, preserving separate rounding.
@@ -243,7 +258,8 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       float* gate, __half* keys, __half* values,
                       std::uint32_t n_tokens, const std::uint32_t* position,
                       float theta, float eps, hipStream_t stream,
-                      const qwen::vision::DeviceRope* rope = nullptr);
+                      const qwen::vision::DeviceRope* rope = nullptr,
+                      std::uint32_t rows = 13312, std::uint32_t cols = 2560);
 
 /// Exact Q8_0 HC up projection and F16-input mixer for the Flash Next
 /// 2560-hidden, rank-320 geometry. Returns false below 96 tokens or for other
@@ -648,6 +664,10 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
                          bool last_only = false);
+/// Whether WmmaCausalAttention serves this head geometry (it launches
+/// nothing and returns false otherwise).
+bool WmmaCausalAttentionSupports(std::uint32_t heads, std::uint32_t kv_heads,
+                                 std::uint32_t d, std::uint32_t ratio);
 
 /// counts[e] = number of (token, slot) pairs routed to expert e.
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,

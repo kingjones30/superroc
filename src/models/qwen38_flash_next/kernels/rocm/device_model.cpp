@@ -81,11 +81,16 @@ bool HostF32Rows(const TensorRef& t, std::vector<float>* rows) {
   rows->assign(count, 0.0F);
   const auto* base = static_cast<const std::uint8_t*>(t.data);
   switch (t.type) {
+    case core::GgmlType::kQ4_K:
     case core::GgmlType::kQ5_K:
     case core::GgmlType::kQ6_K: {
       const std::size_t row_bytes = t.RowBytes();
       for (std::size_t r = 0; r < static_cast<std::size_t>(t.rows); ++r) {
-        if (t.type == core::GgmlType::kQ5_K) {
+        if (t.type == core::GgmlType::kQ4_K) {
+          // Qwen4 Q4_K_M embedding table.
+          superroc::quant::DequantizeQ4_K(base + r * row_bytes,
+                                          rows->data() + r * cols, cols);
+        } else if (t.type == core::GgmlType::kQ5_K) {
           superroc::quant::DequantizeQ5_K(base + r * row_bytes,
                                           rows->data() + r * cols, cols);
         } else {
@@ -114,6 +119,24 @@ bool HostF32Rows(const TensorRef& t, std::vector<float>* rows) {
           static_cast<const std::uint16_t*>(static_cast<const void*>(base));
       for (std::size_t i = 0; i < count; ++i) {
         (*rows)[i] = superroc::quant::Fp16ToFloat(bits[i]);
+      }
+      return true;
+    }
+    case core::GgmlType::kQ8_0: {
+      const std::size_t row_bytes = t.RowBytes();
+      for (std::size_t r = 0; r < static_cast<std::size_t>(t.rows); ++r) {
+        superroc::quant::DequantizeQ8_0(base + r * row_bytes,
+                                        rows->data() + r * cols, cols);
+      }
+      return true;
+    }
+    case core::GgmlType::kBF16: {
+      // Qwen4 stores ple_conv1d as BF16: exact widening to F32.
+      for (std::size_t i = 0; i < count; ++i) {
+        std::uint16_t bits = 0;
+        std::memcpy(&bits, base + 2 * i, sizeof(bits));
+        const std::uint32_t f = static_cast<std::uint32_t>(bits) << 16;
+        std::memcpy(rows->data() + i, &f, sizeof(float));
       }
       return true;
     }
@@ -184,6 +207,8 @@ std::size_t DeviceRowBytes(const DeviceTensor& t) noexcept {
       return static_cast<std::size_t>(t.cols) * 2;
     case core::GgmlType::kQ8_0:
       return static_cast<std::size_t>(t.cols / 32) * 34;
+    case core::GgmlType::kQ4_K:
+      return static_cast<std::size_t>(t.cols / 256) * 144;
     case core::GgmlType::kQ5_K:
       return static_cast<std::size_t>(t.cols / 256) * 176;
     case core::GgmlType::kQ6_K:
@@ -286,7 +311,10 @@ struct Uploader {
     // its activations through the same Q8_1 slots, so its width sizes
     // them. The head gate is by role, so only the trunk/sidecar LM heads
     // reach Copy as Q6_K.
-    if (t.type == core::GgmlType::kQ6_K && t.experts == 1) {
+    if ((t.type == core::GgmlType::kQ6_K || t.type == core::GgmlType::kQ5_K ||
+         t.type == core::GgmlType::kQ4_K) &&
+        t.experts == 1) {
+      // Qwen4's K-quant dense projections read the same Q8_1 slots.
       max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
     }
     return d;
@@ -393,8 +421,9 @@ struct Uploader {
     for (const TensorRef* t : parts) {
       if (t->empty() || t->type != type || t->cols != (*parts.begin())->cols ||
           (type != core::GgmlType::kF32 && type != core::GgmlType::kQ8_0 &&
-           !IsRocmFp4(type))) {
-        Fail("stacked upload needs F32, Q8_0 or ROCmFP4 tensors of one shape");
+           type != core::GgmlType::kBF16 && !IsRocmFp4(type))) {
+        Fail("stacked upload needs F32, BF16, Q8_0 or ROCmFP4 tensors of one "
+             "shape");
         return d;
       }
       rows += t->rows;
@@ -418,7 +447,8 @@ struct Uploader {
         offset += t->SizeBytes();
       }
     }
-    if (type == core::GgmlType::kQ8_0 || IsRocmFp4(type)) {
+    if (type == core::GgmlType::kQ8_0 || type == core::GgmlType::kBF16 ||
+        IsRocmFp4(type)) {
       if (Measuring()) {
         return d;
       }
@@ -434,6 +464,10 @@ struct Uploader {
       // matrix whose output rows split alpha|beta.
       if (type == core::GgmlType::kQ8_0) {
         max_q8_cols = std::max<std::size_t>(max_q8_cols, d.cols);
+      }
+      // Qwen4's BF16 beta|alpha rows stack raw, like the Q8_0 pairs.
+      if (type == core::GgmlType::kBF16) {
+        max_half_cols = std::max<std::size_t>(max_half_cols, d.cols);
       }
       return d;
     }
@@ -463,7 +497,24 @@ struct Uploader {
   }
 
   DeviceMixer Mixer(const HcMixer& m) {
-    return {Copy(m.norm), Copy(m.down), Copy(m.up), Copy(m.inject)};
+    DeviceMixer d{Copy(m.norm), Copy(m.down), Copy(m.up), {}};
+    // Qwen4 GGUFs merge the inject rows into the down projection, so they
+    // arrive as BF16 or Q8_0 views. Four rows: expand them to F32 so the
+    // combines apply them like Flash-Next's F32 inject (exact widening).
+    if (!m.inject.empty() && m.inject.type != core::GgmlType::kF32 &&
+        (m.inject.type == core::GgmlType::kBF16 ||
+         m.inject.type == core::GgmlType::kQ8_0) &&
+        !Measuring()) {
+      std::vector<float> rows;
+      if (!HostF32Rows(m.inject, &rows)) {
+        Fail("inject expansion failed for " + std::string(m.inject.name));
+        return d;
+      }
+      d.inject = CopyHostF32(m.inject, rows.data());
+      return d;
+    }
+    d.inject = Copy(m.inject);
+    return d;
   }
 
   DeviceLayer Layer(const LayerWeights& l) {
@@ -482,8 +533,28 @@ struct Uploader {
       }
       return true;
     };
+    // Qwen4 GGUFs merge qkv and gate into one K-quant tensor whose two views
+    // are adjacent in the file: upload it whole as the stacked input (one
+    // projection, rows qkv then gate, exactly as Stack lays them out).
+    const bool merged_kquant =
+        l.linear && !l.ssm_qkv.empty() && !l.ssm_gate.empty() &&
+        l.ssm_qkv.type == l.ssm_gate.type &&
+        (l.ssm_qkv.type == core::GgmlType::kQ4_K ||
+         l.ssm_qkv.type == core::GgmlType::kQ5_K ||
+         l.ssm_qkv.type == core::GgmlType::kQ6_K) &&
+        l.ssm_qkv.cols == l.ssm_gate.cols && l.ssm_qkv.experts == 1 &&
+        l.ssm_qkv.shard == l.ssm_gate.shard &&
+        l.ssm_gate.file_offset ==
+            l.ssm_qkv.file_offset + l.ssm_qkv.SizeBytes() &&
+        static_cast<const std::uint8_t*>(l.ssm_gate.data) ==
+            static_cast<const std::uint8_t*>(l.ssm_qkv.data) +
+                l.ssm_qkv.SizeBytes();
     if (l.linear && stackable({&l.ssm_qkv, &l.ssm_gate})) {
       d.ssm_in = Stack({&l.ssm_qkv, &l.ssm_gate});
+    } else if (merged_kquant) {
+      TensorRef both = l.ssm_qkv;
+      both.rows += l.ssm_gate.rows;
+      d.ssm_in = Copy(both);
     } else {
       d.ssm_qkv = Copy(l.ssm_qkv);
       d.ssm_gate = Copy(l.ssm_gate);
@@ -517,10 +588,12 @@ struct Uploader {
     d.ple_norm_conv = Copy(l.ple_norm_conv);
     // FLASHNEXT: the ROC artifact stores ple_conv1d as F16 but the conv
     // kernel reads float taps; expand on the host before uploading.
-    if (l.ple_conv1d.type == core::GgmlType::kF16 && !l.ple_conv1d.empty()) {
+    if ((l.ple_conv1d.type == core::GgmlType::kF16 ||
+         l.ple_conv1d.type == core::GgmlType::kBF16) &&
+        !l.ple_conv1d.empty()) {
       std::vector<float> conv;
       if (!HostF32Rows(l.ple_conv1d, &conv)) {
-        Fail("ple_conv1d F16 conversion failed");
+        Fail("ple_conv1d F16/BF16 conversion failed");
       } else {
         d.ple_conv1d = CopyHostF32(l.ple_conv1d, conv.data());
       }
@@ -568,8 +641,8 @@ struct Uploader {
       const bool fp4_embedding =
           !is_head && (t.type == core::GgmlType::kQ4_0_ROCMFP4 ||
                        t.type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
-      if (t.type == core::GgmlType::kQ5_K || t.type == core::GgmlType::kQ6_K ||
-          fp4_embedding) {
+      if (t.type == core::GgmlType::kQ4_K || t.type == core::GgmlType::kQ5_K ||
+          t.type == core::GgmlType::kQ6_K || fp4_embedding) {
         if (!HostF32Rows(t, &host_rows)) {
           Fail("host dequantisation failed for " + std::string(t.name));
           return DeviceTensor{};
@@ -645,7 +718,9 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   // are dequantised to F32 on the host below, so Q6_K is rejected only
   // where the routed expert kernels still cannot read it.
   const auto supported = [&](const TensorRef& t) {
-    if (t.type != core::GgmlType::kQ6_K)
+    // Qwen4 Q4_K_M down experts are Q6_K: the vector and tiled expert
+    // paths both read it (qfn_mmq_moe_vec, qfn_mmq_q6_K_moe_raw).
+    if (t.type != core::GgmlType::kQ6_K || t.experts > 1)
       return true;
     if (error_msg != nullptr)
       *error_msg = "unsupported HIP tensor format Q6_K: " + std::string(t.name);
@@ -729,6 +804,13 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     return nullptr;
   }
   assert(up.requested == measured);
+  // The draft block quantizes hc_count rows per token (its hidden-stream
+  // projection) through the same batched Q8 staging. Flash-Next's Q8_0
+  // mixers already size it past hc_count x hidden; Qwen4 Q4_K_M has no Q8_0
+  // trunk tensor that wide, so a prompt chunk's catch-up overran it.
+  if (mtp != nullptr && m->max_q8_cols_ < w.config.HcDim()) {
+    m->max_q8_cols_ = w.config.HcDim();
+  }
   m->token_embd_ = uploaded.token_embd;
   m->output_ = uploaded.output;
   m->output_row_bytes_ = DeviceRowBytes(m->output_);

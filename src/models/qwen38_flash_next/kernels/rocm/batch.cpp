@@ -645,7 +645,10 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
   // each piece takes the same GEMV the single-session decode path uses, so
   // batching cannot change a row's logits. Other types keep the SmallGemm
   // fallback.
-  if (w.type == core::GgmlType::kQ6_K ||
+  // Qwen4 Q4_K_M's dense Q4_K/Q5_K projections take the same pieces (the
+  // MTP block's eh_proj halves run here at draft rows x streams).
+  if (w.type == core::GgmlType::kQ6_K || w.type == core::GgmlType::kQ4_K ||
+      w.type == core::GgmlType::kQ5_K ||
       w.type == core::GgmlType::kQ4_0_ROCMFP4 ||
       w.type == core::GgmlType::kQ4_0_ROCMFP4_FAST) {
     for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {

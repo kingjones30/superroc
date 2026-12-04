@@ -425,6 +425,12 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
                             exec.max_batch, std::uint64_t{verify_drafts} + 1))
                       : 1;
   exec.max_speculative = exec.max_logit_rows;
+  // Wider logit rows for Session::PrefillLogits (tools); speculation keeps
+  // its own limit above.
+  if (options.max_logit_rows > exec.max_logit_rows) {
+    exec.max_logit_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        exec.max_batch, options.max_logit_rows));
+  }
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
   if (!m->executor_) {
@@ -1150,6 +1156,35 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
     }
     off += n;
   }
+  return true;
+}
+
+bool Session::PrefillLogits(std::span<const std::int32_t> tokens,
+                            std::uint32_t n_logits, std::span<float> logits,
+                            std::string* error_msg) {
+  rocm::Executor& exec = *model_->executor_;
+  const std::size_t vocab = model_->VocabSize();
+  if (MtpEnabled() || tokens.empty() || tokens.size() > exec.max_batch() ||
+      n_logits == 0 || n_logits > tokens.size() ||
+      logits.size() < static_cast<std::size_t>(n_logits) * vocab ||
+      tokens_.size() + tokens.size() > ContextSize()) {
+    AssignError(error_msg, "prefill logits request is outside its limits");
+    return false;
+  }
+  if (!valid_)
+    Reset();
+  valid_ = false;
+  if (!exec.Forward(*session_, tokens, n_logits, logits.data(),
+                    rocm::Executor::ForwardMode::kPrefill, error_msg)) {
+    return false;
+  }
+  const std::size_t n = tokens.size();
+  hidden_base_ = static_cast<std::uint32_t>(
+      tokens_.size() + n - std::min<std::size_t>(n, exec.max_speculative()));
+  tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
+  std::copy_n(logits.data() + (static_cast<std::size_t>(n_logits) - 1) * vocab,
+              vocab, logits_.data());
+  valid_ = true;
   return true;
 }
 

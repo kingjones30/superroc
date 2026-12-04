@@ -19,12 +19,13 @@ namespace q = superroc::models::qwen38_flash_next::rocm;
 namespace {
 
 // The model's full-attention geometry: 24 query heads over 2 KV heads,
-// head_dim 256, 4-token selection blocks.
-constexpr std::uint32_t kHeads = 24;
+// head_dim 256, 4-token selection blocks. main() repeats the WMMA cases with
+// Qwen4-35B-A3B's 16 query heads.
+std::uint32_t kHeads = 24;
 constexpr std::uint32_t kKvHeads = 2;
 constexpr std::uint32_t kDim = 256;
 constexpr std::uint32_t kRatio = 4;
-constexpr std::uint32_t kQWidth = kHeads * kDim;
+std::uint32_t kQWidth = kHeads * kDim;
 constexpr std::uint32_t kKvWidth = kKvHeads * kDim;
 // The per-token kernel accumulates in FP32 over FP16 keys/values; its gated
 // output (order one) stays within this of an FP64 evaluation.
@@ -103,7 +104,7 @@ std::vector<float> Download(HipBuffer<float>* source, std::size_t count) {
 
 void CheckPreparation(std::uint32_t n, std::uint32_t start,
                       std::uint32_t rotary) {
-  constexpr std::uint32_t stride = 2 * (kQWidth + kKvWidth);
+  const std::uint32_t stride = 2 * (kQWidth + kKvWidth);
   const std::size_t count = static_cast<std::size_t>(n) * kQWidth;
   const std::size_t cache_rows = start + n + 2;
   HipBuffer<float> packed(static_cast<std::size_t>(n) * stride);
@@ -836,17 +837,22 @@ int main() {
         {5, 131069, true, true},      {7, 131069, true, true, true},
         {17, 2047, true, true, true}};
     bool ok = true;
-    std::uint32_t seed = 0x1234ABCDU;
-    for (const Case& c : cases) {
-      const double worst = Compare(c.n_tokens, c.start_pos, c.masked, seed++,
-                                   c.sparse, c.bounded);
-      std::cout << "WMMA attention n=" << c.n_tokens << " start=" << c.start_pos
-                << (c.masked ? (c.sparse ? " sparse" : " masked") : " dense")
-                << " worst absolute error " << worst << '\n';
-      // The reference accumulates FP32 probabilities; the WMMA route rounds
-      // Q and P to FP16, so the contract is a small absolute envelope on
-      // values of order one.
-      ok = ok && worst < 2e-2;
+    for (const std::uint32_t heads : {24U, 16U}) {
+      kHeads = heads;
+      kQWidth = kHeads * kDim;
+      std::uint32_t seed = 0x1234ABCDU;
+      for (const Case& c : cases) {
+        const double worst = Compare(c.n_tokens, c.start_pos, c.masked, seed++,
+                                     c.sparse, c.bounded);
+        std::cout << "WMMA attention heads=" << kHeads << " n=" << c.n_tokens
+                  << " start=" << c.start_pos
+                  << (c.masked ? (c.sparse ? " sparse" : " masked") : " dense")
+                  << " worst absolute error " << worst << '\n';
+        // The reference accumulates FP32 probabilities; the WMMA route rounds
+        // Q and P to FP16, so the contract is a small absolute envelope on
+        // values of order one.
+        ok = ok && worst < 2e-2;
+      }
     }
     return ok ? 0 : 1;
   } catch (const std::exception& error) {

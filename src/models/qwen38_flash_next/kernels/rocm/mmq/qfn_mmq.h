@@ -75,6 +75,25 @@ int qfn_mmq_q6_K_dense_vec_preq(const void* W_q6_K, const void* X_q8,
                                 float* out_f32, int M, int N, int K,
                                 hipStream_t stream);
 
+// Dense K-quant (Q4_K/Q5_K/Q6_K) projections, the Qwen4 Q4_K_M dense
+// tensors. The vector form reads 1-8 rows of pre-quantized Q8_1 activations
+// (qfn_mmq_quantize_q8_1's layout); K is a multiple of 256. Token-major
+// output; only N rows are written.
+int qfn_mmq_kquant_dense_vec_preq(int weight_type, const void* W,
+                                  const void* X_q8, float* out_f32, int M,
+                                  int N, int K, hipStream_t stream);
+// silu(W_gate . x) * (W_up . x) for 1-8 pre-quantized rows of a dense
+// Q4_K/Q5_K/Q6_K/Q8_0 pair of one shape (Qwen4's shared expert); output
+// [N][M].
+int qfn_mmq_kquant_gated_dense_vec_preq(int weight_type, const void* W_gate,
+                                        const void* W_up, const void* X_q8,
+                                        float* out_f32, int M, int N, int K,
+                                        hipStream_t stream);
+// The matrix form quantizes its N float rows itself (mmq tiles).
+int qfn_mmq_kquant_dense(int weight_type, const void* W, const float* X_f32,
+                         float* out_f32, int M, int N, int K,
+                         hipStream_t stream);
+
 int qfn_mmq_build_ids_maps(
         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
         int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, hipStream_t stream);

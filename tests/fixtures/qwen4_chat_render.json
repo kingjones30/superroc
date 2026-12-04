@@ -1,0 +1,423 @@
+[
+  {
+    "name": "01_no_system",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Hello, Qwen4!"
+      }
+    ],
+    "tools": [],
+    "add_generation_prompt": true,
+    "text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello, Qwen4!<|im_end|>\n<|im_start|>assistant\n<think>",
+    "sha256": "57e781b83eb8e054768e96dd4c202205df482349ecf1dd0d0c2d2ddd2336dc62"
+  },
+  {
+    "name": "02_system",
+    "messages": [
+      {
+        "role": "system",
+        "content": "Be concise and accurate."
+      },
+      {
+        "role": "user",
+        "content": "What is 2+2?"
+      }
+    ],
+    "tools": [],
+    "add_generation_prompt": true,
+    "text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe concise and accurate.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>",
+    "sha256": "990d4aabb9e846b8775796bedfd4869b8740a4d32f78d53aca5627a8c2bf99e6"
+  },
+  {
+    "name": "03_one_tool",
+    "messages": [
+      {
+        "role": "system",
+        "content": "Use tools when needed."
+      },
+      {
+        "role": "user",
+        "content": "Weather in Tokyo?"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get weather for a city",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              },
+              "days": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          }
+        }
+      }
+    ],
+    "add_generation_prompt": true,
+    "text": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nUse tools when needed.<|im_end|>\n<|im_start|>user\nWeather in Tokyo?<|im_end|>\n<|im_start|>assistant\n<think>",
+    "sha256": "c37d957f71ecd12436524ad9f22ea330414632f2750f0de5020de7bf1f449ab7"
+  },
+  {
+    "name": "04_two_tools",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Check weather and search docs."
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get weather for a city",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              },
+              "days": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "search_docs",
+          "description": "Search documentation",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string"
+              },
+              "filters": {
+                "type": "object",
+                "properties": {
+                  "tag": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "required": [
+              "query"
+            ]
+          }
+        }
+      }
+    ],
+    "add_generation_prompt": true,
+    "text": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search_docs\", \"description\": \"Search documentation\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"filters\": {\"type\": \"object\", \"properties\": {\"tag\": {\"type\": \"string\"}}}}, \"required\": [\"query\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nCheck weather and search docs.<|im_end|>\n<|im_start|>assistant\n<think>",
+    "sha256": "ccaa8ad03ac891b99962171b57d6459b0c1379a17665f12bebbec83d82bbc9ad"
+  },
+  {
+    "name": "05_three_turn",
+    "messages": [
+      {
+        "role": "user",
+        "content": "First question."
+      },
+      {
+        "role": "assistant",
+        "content": "First answer.",
+        "reasoning_content": "Thinking 1."
+      },
+      {
+        "role": "user",
+        "content": "Second question."
+      },
+      {
+        "role": "assistant",
+        "content": "Second answer.",
+        "reasoning_content": "Thinking 2."
+      },
+      {
+        "role": "user",
+        "content": "Third question."
+      }
+    ],
+    "tools": [],
+    "add_generation_prompt": true,
+    "preserve_thinking": true,
+    "text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nFirst question.<|im_end|>\n<|im_start|>assistant\n<think>Thinking 1.</think>First answer.<|im_end|>\n<|im_start|>user\nSecond question.<|im_end|>\n<|im_start|>assistant\n<think>Thinking 2.</think>Second answer.<|im_end|>\n<|im_start|>user\nThird question.<|im_end|>\n<|im_start|>assistant\n<think>",
+    "sha256": "effc40cedcb51d0873ea41eb3fc8ccefcc40182759f64fd2eafbd4c7791f68f1"
+  },
+  {
+    "name": "06_reasoning_content",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Step 1"
+      },
+      {
+        "role": "assistant",
+        "content": "Reply 1",
+        "reasoning_content": "  Private thought 1.  "
+      },
+      {
+        "role": "user",
+        "content": "Step 2"
+      },
+      {
+        "role": "assistant",
+        "content": "Reply 2",
+        "reasoning_content": "Private thought 2."
+      }
+    ],
+    "tools": [],
+    "add_generation_prompt": true,
+    "preserve_thinking": false,
+    "text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nStep 1<|im_end|>\n<|im_start|>assistant\n<think></think>Reply 1<|im_end|>\n<|im_start|>user\nStep 2<|im_end|>\n<|im_start|>assistant\n<think>Private thought 2.</think>Reply 2<|im_end|>\n<|im_start|>assistant\n<think>",
+    "sha256": "fd5e612370d22ab3306e5220e42ccdf97afa893e91c2cbafa43e3d8d69b7372c"
+  },
+  {
+    "name": "07_tool_calls_typed_args",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Search and check weather."
+      },
+      {
+        "role": "assistant",
+        "content": "Calling tools.",
+        "reasoning_content": "Need both tools.",
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "search_docs",
+              "arguments": {
+                "query": "rocm fp4",
+                "limit": 10,
+                "filter": {
+                  "tag": "v1",
+                  "active": true
+                }
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get weather for a city",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              },
+              "days": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "search_docs",
+          "description": "Search documentation",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string"
+              },
+              "filters": {
+                "type": "object",
+                "properties": {
+                  "tag": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "required": [
+              "query"
+            ]
+          }
+        }
+      }
+    ],
+    "add_generation_prompt": true,
+    "text": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search_docs\", \"description\": \"Search documentation\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"filters\": {\"type\": \"object\", \"properties\": {\"tag\": {\"type\": \"string\"}}}}, \"required\": [\"query\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nSearch and check weather.<|im_end|>\n<|im_start|>assistant\n<think>Need both tools.</think>Calling tools.<tool_call>\n<function=search_docs>\n<parameter=query>\nrocm fp4\n</parameter>\n<parameter=limit>\n10\n</parameter>\n<parameter=filter>\n{\"tag\": \"v1\", \"active\": true}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>",
+    "sha256": "3a8f1ff2d3809303ba26c3dd67ce3df76085d26880979d45be57a78ffbc3efe8"
+  },
+  {
+    "name": "08_two_tool_results",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Weather in Rome and Paris?"
+      },
+      {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Call twice.",
+        "tool_calls": [
+          {
+            "id": "call_rome",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": {
+                "city": "Rome",
+                "days": 2
+              }
+            }
+          },
+          {
+            "id": "call_paris",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": {
+                "city": "Paris",
+                "days": 3
+              }
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_paris",
+        "content": "{\"temp\": 18}"
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_rome",
+        "content": "{\"temp\": 24}"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get weather for a city",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              },
+              "days": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          }
+        }
+      }
+    ],
+    "add_generation_prompt": true,
+    "text": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Rome and Paris?<|im_end|>\n<|im_start|>assistant\n<think>Call twice.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"temp\": 24}\n<|im_end|>\n<|im_start|>tool\n{\"temp\": 18}\n<|im_end|>\n<|im_start|>assistant\n<think>",
+    "sha256": "1d105e044bee937085734b80da2d99069b1bed0bebc2cd9ab42acf8e344cce81"
+  },
+  {
+    "name": "09_thinking_off",
+    "messages": [
+      {
+        "role": "system",
+        "content": "Direct answers only."
+      },
+      {
+        "role": "user",
+        "content": "Capital of France?"
+      },
+      {
+        "role": "assistant",
+        "content": "Paris."
+      },
+      {
+        "role": "user",
+        "content": "And Italy?"
+      }
+    ],
+    "tools": [],
+    "enable_thinking": false,
+    "add_generation_prompt": true,
+    "text": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nDirect answers only.<|im_end|>\n<|im_start|>user\nCapital of France?<|im_end|>\n<|im_start|>assistant\n<think></think>Paris.<|im_end|>\n<|im_start|>user\nAnd Italy?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    "sha256": "1135fefeeab29af0566d49ace9fe6257605c1d8be83f68db7c5d8fc8e10ed411"
+  },
+  {
+    "name": "10_add_generation_prompt_false",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Hi"
+      },
+      {
+        "role": "assistant",
+        "content": "Hello!",
+        "reasoning_content": "Greet user."
+      }
+    ],
+    "tools": [],
+    "add_generation_prompt": false,
+    "text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>Greet user.</think>Hello!<|im_end|>\n",
+    "sha256": "00b201f52e13adfcc38a1d9465eef7c9e27f24d63e6323f1aca894f3d291cd59"
+  },
+  {
+    "name": "11_reasoning_effort_low",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Quick check."
+      }
+    ],
+    "tools": [],
+    "enable_thinking": true,
+    "reasoning_effort": "low",
+    "add_generation_prompt": true,
+    "text": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nQuick check.<|im_end|>\n<|im_start|>assistant\n<think>",
+    "sha256": "6def907f58be462fb7f9130a7b7df230e1b7c8dd2e39f982545f643694feec90"
+  },
+  {
+    "name": "12_reasoning_effort_xhigh",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Deep analysis."
+      }
+    ],
+    "tools": [],
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh",
+    "add_generation_prompt": true,
+    "text": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nDeep analysis.<|im_end|>\n<|im_start|>assistant\n<think>",
+    "sha256": "a148e4d6edef72f270270266209866a783d6adef08ce9339fab0937554ab8936"
+  }
+]
