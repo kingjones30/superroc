@@ -28,6 +28,7 @@
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/lfn_launch.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/xpert_moe.hpp"
 // FLASHNEXT: Ling's activation-quantised ROCmFP4 GEMV for narrow decode
 // (types 100/101). The kernels live in superroc_core (lqw cmake); call only.
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
@@ -101,6 +102,52 @@ bool MixFp4Q8() {
 bool GdnFp4Q8() {
   static const bool on = LfnEnvExact1("SUPERROC_FN_GDN_FP4Q8");
   return on;
+}
+/// SUPERROC_FN_XPERT_FUSE=1: verify batches of 1..3 rows run their FP4
+/// routed experts on the two-launch xpert_moe route (gate/up with the Q8_1
+/// of its output folded in; down two slots per wave where an expert row is
+/// 16 blocks or fewer). Every value equals the grouped FP4 route.
+bool RoundOverlap() {
+  static const bool on = [] {
+    const bool set = LfnEnvExact1("SUPERROC_FN_ROUND_OVERLAP");
+    if (set) {
+      std::fprintf(stderr,
+                   "SUPERROC_FN_ROUND_OVERLAP 1 (verify-row n-gram reads start "
+                   "while the chain is drafted)\n");
+    }
+    return set;
+  }();
+  return on;
+}
+bool XpertFuse() {
+  static const bool on = [] {
+    const bool set = LfnEnvExact1("SUPERROC_FN_XPERT_FUSE");
+    if (set) {
+      std::fprintf(stderr,
+                   "SUPERROC_FN_XPERT_FUSE 1 (small-batch FP4 experts on the "
+                   "fused gate/up+quant and paired-slot down kernels)\n");
+    }
+    return set;
+  }();
+  return on;
+}
+/// Rows each wave of the xpert gate/up kernel walks side by side: 1, 2 or 4
+/// (default 2, one row group of the default layout). Speed only.
+int XpertGuRows() {
+  static const int rows = [] {
+    const char* v = std::getenv("SUPERROC_FN_XPERT_GU_ROWS");
+    if (v != nullptr && (v[0] == '1' || v[0] == '4') && v[1] == '\0')
+      return v[0] - '0';
+    return 2;
+  }();
+  return rows;
+}
+/// The FP4 route takes its read-once grouping from
+/// SUPERROC_MOE_ONCE_MIN_ROWS rows (default 4). The xpert route stands in
+/// only for the slot walk, so it steps aside when that knob is set.
+bool XpertSlotWalkRows(int rows) {
+  static const bool knob = std::getenv("SUPERROC_MOE_ONCE_MIN_ROWS") != nullptr;
+  return !knob && rows >= 1 && rows < 4;
 }
 bool FuseMoeCombine() {
   static const bool on = [] {
@@ -1192,10 +1239,17 @@ struct Executor::Int4State {
 Executor::~Executor() {
   // Readers write pinned staging memory; drain them before freeing it,
   // including when a forward failed before reaching PLE.
-  if (ple_pending_ || prefetch_.pending) {
+  if (ple_pending_ || prefetch_.pending || warm_pending_) {
     (void)ngram_->WaitRead();
   }
   (void)hipFree(moe_ones_);  // FLASHNEXT: ones buffer (nullptr-safe)
+  (void)hipFree(xp_xq_);
+  (void)hipFree(xp_xd_);
+  (void)hipFree(xp_hq_);
+  (void)hipFree(xp_hd_);
+  if (xp_rc_host_ != nullptr) {
+    (void)hipHostFree(xp_rc_host_);
+  }
   (void)hipFree(batch_logits_);
   (void)hipFree(verification_penalties_);
   for (void* p : allocations_) {
@@ -3664,6 +3718,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
 
 bool Executor::PleFetch(Session& session, std::span<const std::int32_t> tokens,
                         bool speculative, std::string* error_msg) const {
+  FinishWarm();
   if (ple_pending_ && !WaitPle(error_msg)) {
     return false;
   }
@@ -3763,6 +3818,7 @@ bool Executor::WaitPle(std::string* error_msg) const {
 
 void Executor::PrefetchPle(const Session& session,
                            std::span<const std::int32_t> next) const {
+  FinishWarm();
   const Config& c = config();
   if (ple_pending_ || prefetch_.pending || next.empty() ||
       next.size() > options_.max_batch) {
@@ -3785,6 +3841,36 @@ void Executor::PrefetchPle(const Session& session,
   prefetch_.pending =
       ngram_->StartRead(rows, std::span<float>(prefetch_.rows.data(), count),
                         std::span(&owner, 1));
+}
+
+void Executor::FinishWarm() const {
+  if (warm_pending_) {
+    // The rows land in the table's cache; this buffer is never read.
+    (void)ngram_->WaitRead();
+    warm_pending_ = false;
+  }
+}
+
+void Executor::WarmVerifyRow(const Session& session,
+                             std::span<const std::int32_t> chain) const {
+  const Config& c = config();
+  if (!RoundOverlap() || c.ple_layer < 0 || ngram_ == nullptr ||
+      chain.empty() || ple_pending_ || prefetch_.pending) {
+    return;
+  }
+  FinishWarm();
+  // The verify hashes its rows from the session's history, token by token;
+  // the chain's last token gets the same rows here.
+  NgramHistory history = session.ngram_;
+  warm_rows_.resize(chain.size() * c.ple_heads);
+  HashNgramRows(c, history, chain, warm_rows_);
+  if (warm_emb_.size() < c.PleEmbeddingDim()) {
+    warm_emb_.resize(c.PleEmbeddingDim());
+  }
+  warm_pending_ = ngram_->StartRead(
+      std::span<const std::uint32_t>(warm_rows_)
+          .subspan((chain.size() - 1) * c.ple_heads, c.ple_heads),
+      std::span<float>(warm_emb_.data(), c.PleEmbeddingDim()));
 }
 
 void Executor::FinishPrefetch() const {
@@ -4375,6 +4461,33 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
          (fp4_f16 && c.hidden_size % 64 == 0 && c.expert_ff % 64 == 0);
 }
 
+bool Executor::XpertBuffers(std::string* error_msg) const {
+  if (xp_rc_host_ != nullptr) {
+    return true;
+  }
+  const Config& c = config();
+  const std::size_t xn = static_cast<std::size_t>(kVecBatch) * c.hidden_size;
+  const std::size_t hn =
+      static_cast<std::size_t>(kVecBatch) * ActiveExperts() * c.expert_ff;
+  void* rc = nullptr;
+  if (!Check(hipMalloc(reinterpret_cast<void**>(&xp_xq_), xn), "xpert xq",
+             error_msg) ||
+      !Check(hipMalloc(reinterpret_cast<void**>(&xp_xd_), xn / 32 * 4),
+             "xpert xd", error_msg) ||
+      !Check(hipMalloc(reinterpret_cast<void**>(&xp_hq_), hn), "xpert hq",
+             error_msg) ||
+      !Check(hipMalloc(reinterpret_cast<void**>(&xp_hd_), hn / 32 * 4),
+             "xpert hd", error_msg) ||
+
+      !Check(hipHostMalloc(&rc, sizeof(int), hipHostMallocCoherent),
+             "xpert status", error_msg)) {
+    return false;
+  }
+  *static_cast<volatile int*>(rc) = 0;
+  xp_rc_host_ = static_cast<int*>(rc);
+  return true;
+}
+
 bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                           std::uint32_t n_tokens,
                           std::string* error_msg) const {
@@ -4453,6 +4566,40 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       // line up with the chunk's tokens.
       const bool preq_mixed = !preq && t0 == 0 && MixFp4Q8() &&
                               ReadyFp4Mixed(x, n_tokens, c.hidden_size);
+      const int qtype = static_cast<int>(l.ffn_gate_exps.type);
+      const int group = static_cast<int>(l.ffn_gate_exps.row_group);
+      if (XpertFuse() && XpertSlotWalkRows(m_chunk) &&
+          superroc_xpert_moe_supported(qtype, m_chunk, static_cast<int>(used),
+                                       static_cast<int>(c.hidden_size),
+                                       static_cast<int>(c.expert_ff),
+                                       group) != 0) {
+        if (!XpertBuffers(error_msg)) {
+          return false;
+        }
+        const int8_t* xq = preq         ? s_.fp4_x_q
+                           : preq_mixed ? s_.mixed_fp4_q
+                                        : xp_xq_;
+        const float* xd = preq         ? s_.fp4_x_d
+                          : preq_mixed ? s_.mixed_fp4_d
+                                       : xp_xd_;
+        const float* xin = x + static_cast<std::size_t>(t0) * c.hidden_size;
+        launched =
+            (preq || preq_mixed ||
+             superroc_fp4_quant_to(xin, m_chunk,
+                                   static_cast<int>(c.hidden_size), xp_xq_,
+                                   xp_xd_, stream_) == SUPERROC_FP4_OK) &&
+            superroc_xpert_moe_ffn(
+                qtype, l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                l.ffn_down_exps.data, xq, xd,
+                s_.ids + static_cast<std::size_t>(t0) * used,
+                s_.weights + static_cast<std::size_t>(t0) * used, m_chunk,
+                static_cast<int>(used), static_cast<int>(c.num_experts),
+                static_cast<int>(c.hidden_size), static_cast<int>(c.expert_ff),
+                0.0F, s_.down_e + static_cast<std::size_t>(t0) * c.hidden_size,
+                xp_hq_, xp_hd_, xp_rc_host_, group, XpertGuRows(),
+                stream_) == 0;
+        continue;
+      }
       launched =
           superroc_fp4_expert_ffn_grouped(
               static_cast<int>(l.ffn_gate_exps.type), l.ffn_gate_exps.data,
@@ -4969,6 +5116,14 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // second token failed hipStreamEndCapture.
   if (!prefill_phase && n <= kVecBatch &&
       superroc_fp4_expert_ffn_m_check() != SUPERROC_FP4_OK) {
+    AssignError(error_msg, "FP4 expert FFN failed");
+    return false;
+  }
+  // The xpert route's status word lives in mapped host memory: the sync
+  // above already made it visible, so reading it costs no transfer.
+  if (!prefill_phase && n <= kVecBatch && xp_rc_host_ != nullptr &&
+      *static_cast<volatile int*>(xp_rc_host_) != 0) {
+    *static_cast<volatile int*>(xp_rc_host_) = 0;
     AssignError(error_msg, "FP4 expert FFN failed");
     return false;
   }

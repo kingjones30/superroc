@@ -364,6 +364,13 @@ public:
   /// Projects each session's carried draft hidden state with shared weights.
   [[nodiscard]] bool MtpHeads(std::span<const MtpHeadItem> items,
                               std::string* error_msg) const;
+  /// SUPERROC_FN_ROUND_OVERLAP=1: starts the n-gram table read of the
+  /// last token of a verify chain that is still being drafted, so its rows
+  /// sit in the table's row cache when the verify gathers them. Only the
+  /// time the rows arrive changes; the rows and every value are the same.
+  /// Best effort: nothing starts while another gather is out.
+  void WarmVerifyRow(const Session& session,
+                     std::span<const std::int32_t> chain) const;
   [[nodiscard]] bool MtpForward(Session& session,
                                 std::span<const std::int32_t> tokens,
                                 std::int32_t hidden_row, MtpOutput output,
@@ -561,6 +568,11 @@ private:
   /// Waits for a prefetch in flight before another read; its rows stay
   /// claimable.
   void FinishPrefetch() const;
+  /// Waits for a WarmVerifyRow read before any other table read starts.
+  void FinishWarm() const;
+  mutable bool warm_pending_{false};
+  mutable std::vector<std::uint32_t> warm_rows_;
+  mutable std::vector<float> warm_emb_;
   bool Ple(const DeviceLayer& l, Session& s, std::uint32_t n_tokens, float* res,
            bool speculative, std::string* error_msg,
            bool embeddings_ready = false,
@@ -774,6 +786,14 @@ private:
   // fold the superroc_fp4 expert path's already-weighted expert sum with
   // used=1. Sized for max_batch (S8 prefill folds a whole chunk through it).
   mutable float* moe_ones_ = nullptr;
+  // SUPERROC_FN_XPERT_FUSE scratch: x and SwiGLU output in Q8_1 for up to
+  // kVecBatch rows, and the route's status word (mapped host memory).
+  mutable std::int8_t* xp_xq_ = nullptr;
+  mutable float* xp_xd_ = nullptr;
+  mutable std::int8_t* xp_hq_ = nullptr;
+  mutable float* xp_hd_ = nullptr;
+  mutable int* xp_rc_host_ = nullptr;
+  bool XpertBuffers(std::string* error_msg) const;
   mutable std::uint32_t moe_ones_cap_ = 0;
   // FLASHNEXT: bounds for the grouped FP4 prefill buffers, and the
   // event that orders superroc_fp4's NULL-stream entry points against stream_.

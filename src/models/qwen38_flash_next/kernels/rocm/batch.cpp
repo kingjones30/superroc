@@ -903,6 +903,9 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
     }
   }
   if (c.ple_layer >= 0) {
+    if (ngram_ != nullptr) {
+      FinishWarm();
+    }
     if (ngram_ == nullptr ||
         !ngram_->StartRead(std::span(host_rows_).first(rows * c.ple_heads),
                            std::span(host_emb_, static_cast<std::size_t>(rows) *

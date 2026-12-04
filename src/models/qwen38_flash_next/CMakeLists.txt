@@ -47,6 +47,18 @@ if (ENGINE_ENABLE_HIP)
   target_include_directories(superroc_qwen38_flash_next_mmq SYSTEM PUBLIC ${QFN_MMQ_DIR})
   target_link_libraries(superroc_qwen38_flash_next_mmq PUBLIC hip::host roc::hipblas)
 
+  # Small-batch routed-expert FFN. Its own library so it compiles with the
+  # FP4 kernels' flags (no fast-math): its outputs must equal theirs bit for bit.
+  add_library(superroc_qwen38_flash_next_xpert STATIC
+    ${QFN_ROCM_DIR}/xpert_moe.hip)
+  set_source_files_properties(${QFN_ROCM_DIR}/xpert_moe.hip
+    PROPERTIES LANGUAGE HIP)
+  set_target_properties(superroc_qwen38_flash_next_xpert PROPERTIES
+    POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(superroc_qwen38_flash_next_xpert PUBLIC
+    ${PROJECT_SOURCE_DIR})
+  target_link_libraries(superroc_qwen38_flash_next_xpert PUBLIC hip::host)
+
   set(QFN_HIP_SOURCES
     continuation_adapter.cpp
     ${QFN_ROCM_DIR}/kernels.hip.cpp
@@ -71,7 +83,8 @@ if (ENGINE_ENABLE_HIP)
     ${ROCWMMA_INCLUDE_DIR})
   target_link_libraries(superroc_qwen38_flash_next PUBLIC
     superroc_cache_hip
-    superroc_qwen38_flash_next_mmq hip::host roc::hipblas roc::hipblaslt)
+    superroc_qwen38_flash_next_mmq superroc_qwen38_flash_next_xpert
+    hip::host roc::hipblas roc::hipblaslt)
 
   # FLASHNEXT G3: teacher-forced perplexity on the GPU executor, the superroc-side
   # number to compare with the fork's llama-perplexity on the same file.

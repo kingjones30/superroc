@@ -1585,6 +1585,9 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->draft_sampler = sampler.WithoutConstraint();
   pending->draft_sampler->Accept(static_cast<sampling::TokenId>(anchor));
   pending->chain = {anchor};
+  if (!defer_head) {
+    exec.WarmVerifyRow(*session_, pending->chain);
+  }
   pending->draft = draft_token_;
   pending->width = width;
   pending->base = base;
@@ -1659,6 +1662,9 @@ bool Session::PrepareDecode(const DecodeRequest& request,
       }
       if (AppendLookup(*pending, stop_at_eos)) {
         break;
+      }
+      if (pending->chain.size() < width) {
+        exec.WarmVerifyRow(*session_, pending->chain);
       }
       if (pending->chain.size() < width &&
           !exec.MtpForward(
