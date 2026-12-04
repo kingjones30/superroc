@@ -6,6 +6,17 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+### Added
+
+- Lemonade model catalog: Qwen4-35B-A3B (ROCmFP4 file, vision projector, MTP
+  sidecar, `--draft-tokens 2`) and Flint 1.1 (`--recipe tuned`).
+
+### Fixed
+
+- Lemonade shim: a model whose MTP drafter is a separate file (Qwen4-35B-A3B)
+  now gets `--mtp-model FILE`; before, the engine refused to start it. A
+  DFlash draft file is not passed as an MTP sidecar.
+
 ## [0.22.1] - 2026-12-04
 
 ### Changed

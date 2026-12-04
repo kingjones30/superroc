@@ -660,5 +660,13 @@
     "0",
     "--think",
     "off"
+  ],
+  "Qwen4-35B-A3B-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf": [
+    "--draft-tokens",
+    "2"
+  ],
+  "Flint-1.1-40B-A2.5B-Q4_0-ROCmFP4-COHERENT-PAS.gguf": [
+    "--recipe",
+    "tuned"
   ]
 }

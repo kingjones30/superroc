@@ -738,5 +738,25 @@
     "labels": ["chat", "tool-calling", "vision"],
     "size_gb": 37.63,
     "superroc_args": ["-t", "0", "--presence-penalty", "0", "--think", "off"]
+  },
+  {
+    "name": "Qwen4-35B-A3B",
+    "repo": "kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF",
+    "file": "Qwen4-35B-A3B-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf",
+    "mmproj": "kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF:mmproj-Qwen4-35B-A3B-BF16.gguf",
+    "draft": "ggml-org/Qwen4-35B-A3B-GGUF:mtp-Qwen4-35B-A3B-Q8_0.gguf",
+    "labels": ["chat", "reasoning", "tool-calling", "vision", "mtp"],
+    "size_gb": 34.51,
+    "superroc_args": ["--draft-tokens", "2"]
+  },
+  {
+    "name": "Flint-1.1-40B-A2.5B",
+    "repo": "kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF",
+    "file": "Flint-1.1-40B-A2.5B-Q4_0-ROCmFP4-COHERENT-PAS.gguf",
+    "mmproj": null,
+    "draft": null,
+    "labels": ["chat", "reasoning", "tool-calling"],
+    "size_gb": 23.43,
+    "superroc_args": ["--recipe", "tuned"]
   }
 ]

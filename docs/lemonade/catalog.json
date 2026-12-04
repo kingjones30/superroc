@@ -879,5 +879,33 @@
       "vision"
     ],
     "size": 37.63
+  },
+  "Qwen4-35B-A3B": {
+    "checkpoints": {
+      "main": "kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF:Qwen4-35B-A3B-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf",
+      "mmproj": "kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF:mmproj-Qwen4-35B-A3B-BF16.gguf",
+      "draft": "ggml-org/Qwen4-35B-A3B-GGUF:mtp-Qwen4-35B-A3B-Q8_0.gguf"
+    },
+    "recipe": "llamacpp",
+    "labels": [
+      "chat",
+      "reasoning",
+      "tool-calling",
+      "vision",
+      "mtp"
+    ],
+    "size": 34.51
+  },
+  "Flint-1.1-40B-A2.5B": {
+    "checkpoints": {
+      "main": "kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF:Flint-1.1-40B-A2.5B-Q4_0-ROCmFP4-COHERENT-PAS.gguf"
+    },
+    "recipe": "llamacpp",
+    "labels": [
+      "chat",
+      "reasoning",
+      "tool-calling"
+    ],
+    "size": 23.43
   }
 }
