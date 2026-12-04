@@ -186,6 +186,10 @@ if (ENGINE_ENABLE_HIP)
   add_executable(flint_ppl EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/flint_ppl.cpp)
   target_link_libraries(flint_ppl PRIVATE superroc_core)
+  # Flint: teacher-forced agreement with a reference continuation.
+  add_executable(flint_agree EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/flint_agree.cpp)
+  target_link_libraries(flint_agree PRIVATE superroc_core)
   # Inkling 2: teacher-forced perplexity, decode loop or one prompt pass.
   add_executable(inkling2_ppl EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/inkling2_ppl.cpp)
