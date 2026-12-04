@@ -56,8 +56,9 @@ Without Lemonade, build it ([Build from source](#build-from-source)) and serve a
   variants) with protect rules, a tensor census, manifests and streaming output. For the ROC recipes its output is byte
   for byte the same as the ROCmFPX `llama-quantize`. See [docs/superroc-quant.md](docs/superroc-quant.md).
 - **More model families**: `qwen35` / `qwen35moe` ROC builds (Qwen3.8, KAT-Coder, Ornith, MiniCPM-V, OxCoder, Agnes,
-  Nex, BTL-4, MiMo), `bailingmoe3` (Ling-3.0-flash and Ling-3.0-flash-VL), `lfm2` / `lfm2moe` (LFM2.5), `flint`
-  (Flint 40B-A2.5B: sliding-window and position-free attention layers with attention sinks), `llama`
+  Nex, BTL-4, MiMo), `qwen4exp` (Qwen4-35B-A3B on the Flash-Next engine, with its MTP sidecar and vision projector),
+  `bailingmoe3` (Ling-3.0-flash and Ling-3.0-flash-VL), `lfm2` / `lfm2moe` (LFM2.5), `flint`
+  (Flint 40B-A2.5B and Flint 1.1: sliding-window and position-free attention layers with attention sinks), `llama`
   (Nanbeige4.3-33B-Base, serve-only: [limits](docs/models/llama/README.md)) and Muse Glimmer.
 - **Drafting**: embedded and sidecar MTP heads with a per-request draft depth and exact verification, the DSpark
   drafter, and prompt-cache snapshots that keep working while a drafter is on.
