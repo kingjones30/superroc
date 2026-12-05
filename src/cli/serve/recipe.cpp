@@ -971,10 +971,15 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_PF_F32Q8", "1", kTuned}},
     {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_PF_MOE_GRP", "1", kTuned}},
     {ModelFamilyId::kRaon1, {"SUPERROC_RAON1_PF_ROUTER_BATCH", "2", kTuned}},
-    // LFM2 and LFM2 MoE: prompt attention on the matrix units, F16 dense
-    // projections and routed experts. Opt out with the variable set to 0.
+    // LFM2 and LFM2 MoE. Exact: the one-token attention reads each tile of
+    // the F16 key / value cache in one go (same partial sums, same reduction
+    // order; token streams at 2K, 16K and 32K context are identical). Tuned:
+    // prompt attention on the matrix units, F16 dense projections and routed
+    // experts. Opt out with the variable set to 0.
+    {ModelFamilyId::kLfm2, {"SUPERROC_ATTN_LFM2_WIDE", "1", kExact}},
     {ModelFamilyId::kLfm2, {"SUPERROC_LFM2_PF_F16DENSE", "1", kTuned}},
     {ModelFamilyId::kLfm2, {"SUPERROC_LFM2_PF_WMMA", "1", kTuned}},
+    {ModelFamilyId::kLfm2Moe, {"SUPERROC_ATTN_LFM2_WIDE", "1", kExact}},
     {ModelFamilyId::kLfm2Moe, {"SUPERROC_LFM2_PF_F16DENSE", "1", kTuned}},
     {ModelFamilyId::kLfm2Moe, {"SUPERROC_LFM2_PF_WMMA", "1", kTuned}},
 };
@@ -1031,6 +1036,12 @@ constexpr CheckedLayoutRow kCheckedLayouts[] = {
      "Ling-3.0-flash-ROCmFP4-STRIX-MTP-Q4_0-00001-of-00002.gguf"},
     {::superroc::core::ModelFamilyId::kQwen4Exp, 0xba22017383402cffULL,
      "Qwen4-35B-A3B-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf"},
+    {::superroc::core::ModelFamilyId::kLfm2, 0xe6219e06c901793bULL,
+     "LFM2.5-1.2B-Instruct-Q4_0_ROCMFP4_LEAN.gguf"},
+    {::superroc::core::ModelFamilyId::kLfm2Moe, 0x7f5b78389e524d66ULL,
+     "LFM2.5-8B-A1B-Q4_0_ROCMFP4_LEAN.gguf"},
+    {::superroc::core::ModelFamilyId::kLfm2Moe, 0x74afad4691e548abULL,
+     "LFM2.5-24B-A2B-Q4_0_ROCMFP4_LEAN.gguf"},
 };
 }  // namespace
 

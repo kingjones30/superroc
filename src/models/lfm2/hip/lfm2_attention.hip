@@ -10,6 +10,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
 
 namespace superroc::hip {
 namespace {
@@ -356,6 +360,252 @@ __global__ void Lfm2CombineKernelB(const float* __restrict__ partial,
       den == 0.0F ? 0.0F : num / den;
 }
 
+
+// Split pass for the fp16 token-major cache with a fixed group size G: the
+// same blocks, the same 32-position tiles in the same order per team, and the
+// same per-element arithmetic as Lfm2SplitKernelA, so `partial` is
+// bit-identical. What differs is how the bytes are read: for a full tile every
+// lane issues its whole K row (eight 16-byte loads) and one 4-byte V load per
+// tile row (lane j owns dims 2j and 2j+1, so a tile row is one coalesced
+// 128-byte read) before any of the math, and the V loop is unrolled so the
+// shuffle source lane is a constant. A partial tile (fewer than 32 positions)
+// takes the same arithmetic with guarded loads.
+template <std::uint32_t G>
+__global__ void __launch_bounds__(kSplitThreads)
+    Lfm2SplitKernelWideF16(const float* __restrict__ q,
+                           const std::uint16_t* __restrict__ k_cache,
+                           const std::uint16_t* __restrict__ v_cache,
+                           float* __restrict__ partial, std::uint32_t layer,
+                           const std::uint32_t* __restrict__ d_pos,
+                           std::uint32_t max_context, std::uint32_t num_heads,
+                           std::uint32_t num_kv_heads, std::uint32_t head_dim,
+                           std::uint32_t n_splits) {
+  const std::uint32_t kvh = blockIdx.x;
+  const std::uint32_t s = blockIdx.y;
+  if (kvh >= num_kv_heads || s >= n_splits) {
+    return;
+  }
+  (void)num_heads;
+  const std::uint32_t n = *d_pos + 1U;
+  const std::uint32_t chunk = (n + n_splits - 1U) / n_splits;
+  const std::uint32_t start = s * chunk;
+  const std::uint32_t end = start + chunk < n ? start + chunk : n;
+
+  __shared__ float qsm[G][kFixedHeadDim];
+  __shared__ float team_m[kTeams][G];
+  __shared__ float team_l[kTeams][G];
+  __shared__ float team_acc[kTeams][G][kFixedHeadDim];
+
+  const std::uint32_t tid = threadIdx.x;
+  // A team is one wave: readfirstlane makes the team index (and so every
+  // tile base) a scalar, so tile row addresses are scalar base + lane offset.
+  const std::uint32_t team = static_cast<std::uint32_t>(
+      __builtin_amdgcn_readfirstlane(static_cast<int>(tid / kTeam)));
+  const std::uint32_t lane = tid % kTeam;
+  const float scale = 1.0F / sqrtf(static_cast<float>(head_dim));
+  const float* qh = q + static_cast<std::size_t>(kvh) * G * head_dim;
+  for (std::uint32_t i = tid; i < G * kFixedHeadDim; i += blockDim.x) {
+    qsm[i / kFixedHeadDim][i % kFixedHeadDim] = qh[i] * scale;
+  }
+  __syncthreads();
+
+  // Row of position p for this kv head: base + p * pos_stride (elements).
+  const std::size_t pos_stride =
+      static_cast<std::size_t>(num_kv_heads) * kFixedHeadDim;
+  const std::size_t head_base =
+      (static_cast<std::size_t>(layer) * max_context * num_kv_heads + kvh) *
+      kFixedHeadDim;
+  const std::uint16_t* kb = k_cache + head_base;
+  const std::uint16_t* vb = v_cache + head_base + 2U * lane;
+
+  float m[G];
+  float l[G];
+  float a0[G];
+  float a1[G];
+#pragma unroll
+  for (std::uint32_t g = 0; g < G; ++g) {
+    m[g] = -INFINITY;
+    l[g] = 0.0F;
+    a0[g] = 0.0F;
+    a1[g] = 0.0F;
+  }
+
+  for (std::uint32_t tb = start + team * kTeam; tb < end;
+       tb += kTeams * kTeam) {
+    const std::uint32_t tn = end - tb < kTeam ? end - tb : kTeam;
+    const bool live = lane < tn;
+    float w[G];
+#pragma unroll
+    for (std::uint32_t g = 0; g < G; ++g) {
+      w[g] = 0.0F;
+    }
+    if (tn == kTeam) {
+      // Compiler barrier: keeps the q reads from shared memory inside the
+      // tile instead of holding all G*64 values in registers across tiles.
+      asm volatile("" ::: "memory");
+      uint4 kr[kFixedHeadDim / 8U];
+      const uint4* kp = reinterpret_cast<const uint4*>(
+          kb + static_cast<std::size_t>(tb + lane) * pos_stride);
+#pragma unroll
+      for (std::uint32_t c = 0; c < kFixedHeadDim / 8U; ++c) {
+        kr[c] = kp[c];
+      }
+      unsigned int vr[kTeam];
+#pragma unroll
+      for (std::uint32_t j = 0; j < kTeam; ++j) {
+        vr[j] = *reinterpret_cast<const unsigned int*>(
+            vb + static_cast<std::size_t>(tb + j) * pos_stride);
+      }
+      // Scheduling barrier: every K and V load of the tile is issued before
+      // the first arithmetic, so one wave has the whole tile in flight.
+      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (std::uint32_t c = 0; c < kFixedHeadDim / 8U; ++c) {
+        float k8[8];
+        k8[0] = Lfm2HalfBits(kr[c].x & 0xFFFFU);
+        k8[1] = Lfm2HalfBits(kr[c].x >> 16U);
+        k8[2] = Lfm2HalfBits(kr[c].y & 0xFFFFU);
+        k8[3] = Lfm2HalfBits(kr[c].y >> 16U);
+        k8[4] = Lfm2HalfBits(kr[c].z & 0xFFFFU);
+        k8[5] = Lfm2HalfBits(kr[c].z >> 16U);
+        k8[6] = Lfm2HalfBits(kr[c].w & 0xFFFFU);
+        k8[7] = Lfm2HalfBits(kr[c].w >> 16U);
+#pragma unroll
+        for (std::uint32_t g = 0; g < G; ++g) {
+          float dot = w[g];
+#pragma unroll
+          for (std::uint32_t d = 0; d < 8U; ++d) {
+            dot += qsm[g][c * 8U + d] * k8[d];
+          }
+          w[g] = dot;
+        }
+      }
+#pragma unroll
+      for (std::uint32_t g = 0; g < G; ++g) {
+        const float score = w[g];
+        float tmax = score;
+        for (std::uint32_t off = kTeam / 2U; off > 0U; off >>= 1U) {
+          tmax = fmaxf(tmax, __shfl_xor(tmax, static_cast<int>(off),
+                                        static_cast<int>(kTeam)));
+        }
+        const float m_new = fmaxf(m[g], tmax);
+        const float m_ref = m_new == -INFINITY ? 0.0F : m_new;
+        const float resc = expf(m[g] - m_ref);
+        const float p = expf(score - m_ref);
+        float tsum = p;
+        for (std::uint32_t off = kTeam / 2U; off > 0U; off >>= 1U) {
+          tsum += __shfl_xor(tsum, static_cast<int>(off),
+                             static_cast<int>(kTeam));
+        }
+        l[g] = l[g] * resc + tsum;
+        a0[g] *= resc;
+        a1[g] *= resc;
+        m[g] = m_new;
+        w[g] = p;
+      }
+#pragma unroll
+      for (std::uint32_t j = 0; j < kTeam; ++j) {
+        const float v0 = Lfm2HalfBits(vr[j] & 0xFFFFU);
+        const float v1 = Lfm2HalfBits(vr[j] >> 16U);
+#pragma unroll
+        for (std::uint32_t g = 0; g < G; ++g) {
+          const float wj = __int_as_float(__builtin_amdgcn_readlane(
+              __float_as_int(w[g]), static_cast<int>(j)));
+          a0[g] = __builtin_fmaf(wj, v0, a0[g]);
+          a1[g] = __builtin_fmaf(wj, v1, a1[g]);
+        }
+      }
+      continue;
+    }
+    if (live) {
+      const std::uint16_t* krow =
+          kb + static_cast<std::size_t>(tb + lane) * pos_stride;
+      for (std::uint32_t c = 0; c < kFixedHeadDim; c += 8U) {
+        float k8[8];
+        Lfm2KvLoad8(krow + c, k8);
+#pragma unroll
+        for (std::uint32_t g = 0; g < G; ++g) {
+          float dot = w[g];
+#pragma unroll
+          for (std::uint32_t d = 0; d < 8U; ++d) {
+            dot += qsm[g][c + d] * k8[d];
+          }
+          w[g] = dot;
+        }
+      }
+    }
+#pragma unroll
+    for (std::uint32_t g = 0; g < G; ++g) {
+      const float score = live ? w[g] : -INFINITY;
+      float tmax = score;
+      for (std::uint32_t off = kTeam / 2U; off > 0U; off >>= 1U) {
+        tmax = fmaxf(tmax, __shfl_xor(tmax, static_cast<int>(off),
+                                      static_cast<int>(kTeam)));
+      }
+      const float m_new = fmaxf(m[g], tmax);
+      const float m_ref = m_new == -INFINITY ? 0.0F : m_new;
+      const float resc = expf(m[g] - m_ref);
+      const float p = live ? expf(score - m_ref) : 0.0F;
+      float tsum = p;
+      for (std::uint32_t off = kTeam / 2U; off > 0U; off >>= 1U) {
+        tsum += __shfl_xor(tsum, static_cast<int>(off),
+                           static_cast<int>(kTeam));
+      }
+      l[g] = l[g] * resc + tsum;
+      a0[g] *= resc;
+      a1[g] *= resc;
+      m[g] = m_new;
+      w[g] = p;
+    }
+    for (std::uint32_t j = 0; j < tn; ++j) {
+      const unsigned int vv = *reinterpret_cast<const unsigned int*>(
+          vb + static_cast<std::size_t>(tb + j) * pos_stride);
+      const float v0 = Lfm2HalfBits(vv & 0xFFFFU);
+      const float v1 = Lfm2HalfBits(vv >> 16U);
+#pragma unroll
+      for (std::uint32_t g = 0; g < G; ++g) {
+        const float wj =
+            __shfl(w[g], static_cast<int>(j), static_cast<int>(kTeam));
+        a0[g] += wj * v0;
+        a1[g] += wj * v1;
+      }
+    }
+  }
+
+#pragma unroll
+  for (std::uint32_t g = 0; g < G; ++g) {
+    if (lane == 0U) {
+      team_m[team][g] = m[g];
+      team_l[team][g] = l[g];
+    }
+    team_acc[team][g][2U * lane] = a0[g];
+    team_acc[team][g][2U * lane + 1U] = a1[g];
+  }
+  __syncthreads();
+  const std::uint32_t row = head_dim + 2U;
+  for (std::uint32_t i = tid; i < G * row; i += blockDim.x) {
+    const std::uint32_t g = i / row;
+    const std::uint32_t j = i % row;
+    float big = -INFINITY;
+    for (std::uint32_t t = 0; t < kTeams; ++t) {
+      big = fmaxf(big, team_m[t][g]);
+    }
+    float val = 0.0F;
+    if (big == -INFINITY) {
+      val = j == 0U ? -INFINITY : 0.0F;
+    } else if (j == 0U) {
+      val = big;
+    } else {
+      for (std::uint32_t t = 0; t < kTeams; ++t) {
+        const float e = expf(team_m[t][g] - big);
+        val += e * (j == 1U ? team_l[t][g] : team_acc[t][g][j - 2U]);
+      }
+    }
+    const std::uint32_t h = kvh * G + g;
+    partial[(static_cast<std::size_t>(h) * n_splits + s) * row + j] = val;
+  }
+}
+
 }  // namespace
 
 Lfm2LaunchStatus LaunchLfm2WriteKvDev(
@@ -402,6 +652,121 @@ Lfm2LaunchStatus LaunchLfm2WriteKvDevF16(
 
 namespace {
 
+// SUPERROC_ATTN_LFM2_WIDE: 0 or unset = Lfm2SplitKernelA; 1 = the wide-read
+// split pass for the fp16 token-major cache (bit-identical partials);
+// 2 = run both, compare the partials byte by byte on the host after every
+// call and print a running count to stderr (slow; a gate, not a mode to run).
+int Lfm2WideMode() {
+  static const int mode = [] {
+    const char* v = std::getenv("SUPERROC_ATTN_LFM2_WIDE");
+    if (v == nullptr || v[0] == '\0' || v[0] == '0') {
+      return 0;
+    }
+    return v[0] == '2' ? 2 : 1;
+  }();
+  return mode;
+}
+
+// Device buffer for the reference partials of mode 2 (grown on demand).
+float* Lfm2CheckBuffer(std::size_t floats) {
+  static float* buffer = nullptr;
+  static std::size_t capacity = 0;
+  if (floats > capacity) {
+    if (buffer != nullptr) {
+      (void)hipFree(buffer);
+      buffer = nullptr;
+      capacity = 0;
+    }
+    if (hipMalloc(reinterpret_cast<void**>(&buffer),
+                  floats * sizeof(float)) != hipSuccess) {
+      buffer = nullptr;
+      return nullptr;
+    }
+    capacity = floats;
+  }
+  return buffer;
+}
+
+// Mode 2: copy both partial sets to the host, count differing calls and
+// bytes, and print a line every 256 calls and at every mismatch.
+void Lfm2CheckCompare(const float* reference, const float* got,
+                      std::size_t floats, const std::uint32_t* d_pos,
+                      hipStream_t stream) {
+  static std::vector<float> a;
+  static std::vector<float> b;
+  static unsigned long long calls = 0;
+  static unsigned long long bad_calls = 0;
+  static unsigned long long bad_words = 0;
+  a.resize(floats);
+  b.resize(floats);
+  std::uint32_t pos = 0;
+  if (hipMemcpyAsync(a.data(), reference, floats * sizeof(float),
+                     hipMemcpyDeviceToHost, stream) != hipSuccess ||
+      hipMemcpyAsync(b.data(), got, floats * sizeof(float),
+                     hipMemcpyDeviceToHost, stream) != hipSuccess ||
+      hipMemcpyAsync(&pos, d_pos, sizeof(pos), hipMemcpyDeviceToHost,
+                     stream) != hipSuccess ||
+      hipStreamSynchronize(stream) != hipSuccess) {
+    std::fprintf(stderr, "[lfm2-wide-check] copy failed\n");
+    return;
+  }
+  ++calls;
+  std::size_t diff = 0;
+  if (std::memcmp(a.data(), b.data(), floats * sizeof(float)) != 0) {
+    for (std::size_t i = 0; i < floats; ++i) {
+      if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+        ++diff;
+      }
+    }
+  }
+  if (diff != 0) {
+    ++bad_calls;
+    bad_words += diff;
+    std::fprintf(stderr, "[lfm2-wide-check] MISMATCH pos=%u words=%zu\n",
+                 pos, diff);
+  }
+  if (diff != 0 || (calls % 256ULL) == 0ULL) {
+    std::fprintf(stderr,
+                 "[lfm2-wide-check] calls=%llu bad_calls=%llu bad_words=%llu "
+                 "last_pos=%u\n",
+                 calls, bad_calls, bad_words, pos);
+  }
+}
+
+Lfm2LaunchStatus LaunchLfm2SplitWide(
+    std::uint32_t group, dim3 grid, const float* q,
+    const std::uint16_t* k_cache, const std::uint16_t* v_cache,
+    float* partial, std::uint32_t layer, const std::uint32_t* d_pos,
+    std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    std::uint32_t n_splits, hipStream_t stream) {
+  switch (group) {
+    case 1U:
+      Lfm2SplitKernelWideF16<1U><<<grid, kSplitThreads, 0, stream>>>(
+          q, k_cache, v_cache, partial, layer, d_pos, max_context, num_heads,
+          num_kv_heads, head_dim, n_splits);
+      break;
+    case 2U:
+      Lfm2SplitKernelWideF16<2U><<<grid, kSplitThreads, 0, stream>>>(
+          q, k_cache, v_cache, partial, layer, d_pos, max_context, num_heads,
+          num_kv_heads, head_dim, n_splits);
+      break;
+    case 4U:
+      Lfm2SplitKernelWideF16<4U><<<grid, kSplitThreads, 0, stream>>>(
+          q, k_cache, v_cache, partial, layer, d_pos, max_context, num_heads,
+          num_kv_heads, head_dim, n_splits);
+      break;
+    case 8U:
+      Lfm2SplitKernelWideF16<8U><<<grid, kSplitThreads, 0, stream>>>(
+          q, k_cache, v_cache, partial, layer, d_pos, max_context, num_heads,
+          num_kv_heads, head_dim, n_splits);
+      break;
+    default:
+      return Bad("lfm2 wide split refused: group");
+  }
+  return CheckLaunch("lfm2 wide split launch failed");
+}
+
 template <typename KvT, bool kTokenMajor>
 Lfm2LaunchStatus LaunchLfm2DecodeAttentionT(
     const float* q, const KvT* k_cache, const KvT* v_cache, float* out,
@@ -431,9 +796,38 @@ Lfm2LaunchStatus LaunchLfm2DecodeAttentionT(
     return Bad("lfm2 decode attention refused: max_ctx");
   }
   const dim3 grid(num_kv_heads, n_splits);
-  Lfm2SplitKernelA<KvT, kTokenMajor><<<grid, kSplitThreads, 0, stream>>>(
-      q, k_cache, v_cache, partial, layer, d_pos, max_context, num_heads,
-      num_kv_heads, head_dim, n_splits);
+  const int wide_mode = kTokenMajor ? Lfm2WideMode() : 0;
+  const bool wide = wide_mode != 0 && (group == 1U || group == 2U ||
+                                       group == 4U || group == 8U);
+  if (!wide || wide_mode == 2) {
+    Lfm2SplitKernelA<KvT, kTokenMajor><<<grid, kSplitThreads, 0, stream>>>(
+        q, k_cache, v_cache, partial, layer, d_pos, max_context, num_heads,
+        num_kv_heads, head_dim, n_splits);
+  }
+  if constexpr (kTokenMajor) {
+    if (wide) {
+      const std::size_t floats = static_cast<std::size_t>(num_heads) *
+                                 n_splits * (head_dim + 2U);
+      float* reference = nullptr;
+      if (wide_mode == 2) {
+        reference = Lfm2CheckBuffer(floats);
+        if (reference == nullptr ||
+            hipMemcpyAsync(reference, partial, floats * sizeof(float),
+                           hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+          return Bad("lfm2 wide check copy failed");
+        }
+      }
+      const Lfm2LaunchStatus launched = LaunchLfm2SplitWide(
+          group, grid, q, k_cache, v_cache, partial, layer, d_pos,
+          max_context, num_heads, num_kv_heads, head_dim, n_splits, stream);
+      if (!launched.ok) {
+        return launched;
+      }
+      if (reference != nullptr) {
+        Lfm2CheckCompare(reference, partial, floats, d_pos, stream);
+      }
+    }
+  }
   const Lfm2LaunchStatus split = CheckLaunch("lfm2 split launch failed");
   if (!split.ok) {
     return split;

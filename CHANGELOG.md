@@ -6,6 +6,16 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+### Changed
+
+- LFM2 and LFM2 MoE decode faster at long context: one-token attention reads
+  each tile of the F16 key / value cache in one go (`SUPERROC_ATTN_LFM2_WIDE`,
+  on by default for the LFM2.5 1.2B, 8B-A1B and 24B-A2B ROCmFP4 files,
+  `--recipe off` turns it off). Token streams are identical. On a Ryzen AI
+  Max+ 395, generation at 16K / 32K tokens of context goes from 165 / 135 to
+  185 / 159 tok/s on the 1.2B file, 126 / 108 to 137 / 122 on 8B-A1B and
+  80 / 68 to 87 / 77 on 24B-A2B.
+
 ### Added
 
 - Lemonade model catalog: Qwen4-35B-A3B (ROCmFP4 file, vision projector, MTP

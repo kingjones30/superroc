@@ -1088,11 +1088,15 @@ void TestFamilyTable() {
   Check(ordered, "exact tier precedes the tuned tier");
   for (const char* arch : {"lfm2", "lfm2moe"}) {
     const std::vector<FamilySwitch> lfm2 = superroc::cli::FamilySwitches(arch);
-    Check(lfm2.size() == 2 && lfm2[0].key == "SUPERROC_LFM2_PF_F16DENSE" &&
-              lfm2[0].value == "1" && lfm2[0].tier == FamilyTier::kTuned &&
-              lfm2[1].key == "SUPERROC_LFM2_PF_WMMA" && lfm2[1].value == "1" &&
-              lfm2[1].tier == FamilyTier::kTuned,
-          std::string(arch) + " carries the two tuned prompt switches");
+    Check(lfm2.size() == 3 && lfm2[0].key == "SUPERROC_ATTN_LFM2_WIDE" &&
+              lfm2[0].value == "1" && lfm2[0].tier == FamilyTier::kExact &&
+              lfm2[1].key == "SUPERROC_LFM2_PF_F16DENSE" &&
+              lfm2[1].value == "1" && lfm2[1].tier == FamilyTier::kTuned &&
+              lfm2[2].key == "SUPERROC_LFM2_PF_WMMA" && lfm2[2].value == "1" &&
+              lfm2[2].tier == FamilyTier::kTuned,
+          std::string(arch) +
+              " carries the exact attention switch and the two tuned prompt "
+              "switches");
   }
   // Flint's tuned prompt experts keep shift 4 (the F16 overflow guard
   // reruns a call that overflows at a larger shift, so files with larger
@@ -1181,13 +1185,16 @@ void TestFamilyApply() {
             applied.count("SUPERROC_INK_CTRL_MMA") == 1 &&
             applied.count("SUPERROC_INK_DECODE_KFAST") == 0,
         "tuned adds the tuned tier and re-applies nothing");
-  // LFM2: the WMMA prompt switch is tuned-only, and a user value (even "0")
-  // wins over the family switch.
+  // LFM2: the exact tier holds the one-token attention switch only; the WMMA
+  // prompt switch is tuned-only, and a user value (even "0") wins over the
+  // family switch.
   applied.clear();
   (void)superroc::cli::ApplyFamilyEnv("lfm2", false, &applied);
-  Check(applied.empty() &&
+  Check(applied.size() == 1 && applied.count("SUPERROC_ATTN_LFM2_WIDE") == 1 &&
+            EnvOr("SUPERROC_ATTN_LFM2_WIDE", "") == "1" &&
             ::superroc::core::GetEnv("SUPERROC_LFM2_PF_WMMA") == nullptr,
         "lfm2 tuned switch not applied without the tuned tier");
+  UnsetFamilyKeys();
   ::setenv("SUPERROC_LFM2_PF_WMMA", "0", 1);
   applied.clear();
   (void)superroc::cli::ApplyFamilyEnv("lfm2moe", true, &applied);
