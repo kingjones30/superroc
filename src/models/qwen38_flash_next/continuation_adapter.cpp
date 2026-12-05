@@ -519,6 +519,8 @@ void ContinuationAdapter::BeginRestore(
   state.GuardAll();
   Check(hipStreamSynchronize(model_->executor_->stream()));
   state.session->session_->PreserveSnapshots(0, 0);
+  // The restore rewrites the pooled keys; their int8 copies are rebuilt.
+  state.session->session_->shadow_stale_ = true;
   state.expected = std::move(ordered);
   state.coverage = std::move(coverage);
   state.metadata.fill(std::byte{});

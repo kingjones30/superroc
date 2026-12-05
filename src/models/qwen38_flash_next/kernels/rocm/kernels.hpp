@@ -629,6 +629,52 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   std::uint32_t max_blocks, hipStream_t stream,
                   std::uint32_t live_blocks = 0);
 
+/// Stored context, in tokens, from which a session switches its depth-gated
+/// paths on (the bounded selection prefilter) when their switches are unset.
+/// Below it they cost nothing.
+inline constexpr std::uint32_t kDepthGateTokens = 500000;
+
+/// Whether a session holding `context` tokens runs a depth-gated path:
+/// `mode` -1 = automatic (at or above kDepthGateTokens), 0 = never,
+/// 1 = always.
+constexpr bool DepthGateActive(int mode, std::uint32_t context) {
+  return mode > 0 || (mode < 0 && context >= kDepthGateTokens);
+}
+
+/// Writes the int8 copy and its error / key norms (`meta`, three floats per
+/// block) of the pooled blocks [*first_block, (*start_pos + n_tokens) / ratio)
+/// when `first_block` and `start_pos` are set (the pooling range), else of
+/// [host_first, host_end). `grid_blocks` bounds the number converted.
+void ShadowBlocks(const __half* blocks, std::int8_t* shadow, float* meta,
+                  const std::uint32_t* first_block,
+                  const std::uint32_t* start_pos, std::uint32_t n_tokens,
+                  std::uint32_t ratio, std::uint32_t grid_blocks,
+                  std::uint32_t host_first, std::uint32_t host_end,
+                  hipStream_t stream);
+
+/// SelectBlocks for 1..4 rows (decode, verify) through the bounded
+/// prefilter: the same marks as SelectBlocks, bit for bit, from the int8
+/// copies, an exact rescore of the blocks the bounds cannot rule out, and a
+/// top-k over those candidates only. Scratch, all with the call's row
+/// stride max_blocks: `upper` n_tokens rows of F16, `list` n_tokens rows of
+/// (score bits, block); `q8` n_tokens * 128 ints and `q_meta` n_tokens * 12
+/// floats (the int8 query copies); `hist` n_tokens * 4096 and `counts` n_tokens
+/// counters, zero on entry and left zero; `tau` n_tokens floats. `stats`
+/// (optional, 16 counters) accumulates the candidates per row in [0, 8) and
+/// the selection rows in [8, 16). Returns false (and launches nothing)
+/// outside its geometry.
+bool SelectBlocksBounded(const float* q, const __half* blocks,
+                         const std::int8_t* shadow, const float* meta,
+                         std::uint32_t* mask, int* q8, float* q_meta,
+                         __half* upper, std::uint32_t* hist, float* tau,
+                         std::uint32_t* counts, uint2* list,
+                         std::uint32_t* stats, std::uint32_t n_tokens,
+                         const std::uint32_t* start_pos,
+                         std::uint32_t first_token, std::uint32_t heads,
+                         std::uint32_t dim, std::uint32_t ratio,
+                         std::uint32_t budget, std::uint32_t mask_words,
+                         std::uint32_t max_blocks, hipStream_t stream);
+
 /// Per-token attention (decode and narrow batches). With `partials`
 /// (n_tokens * heads * splits * (d + 2) floats) the key tiles are split
 /// across `splits` blocks per row and merged in a second launch.

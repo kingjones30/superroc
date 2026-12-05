@@ -15,6 +15,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "src/core/hip/host_allocations.hpp"
@@ -156,6 +157,12 @@ private:
     __half* v_cache{nullptr};  ///< [max_context][kv_heads*d]
     float* index_k{nullptr};   ///< [index_capacity_][indexer_dim] raw ring
     __half* block_k{nullptr};  ///< [max_context/ratio][indexer_dim]
+    /// Bounded selection (SUPERROC_FN_SELECT_BOUND): int8 copies of block_k
+    /// and per block {scale, error norm, key norm}; derived data, set only
+    /// while the session runs the prefilter, rebuilt from block_k when it
+    /// starts and after any restore.
+    std::int8_t* block_k8{nullptr};
+    float* block_meta{nullptr};
   };
   /// Per-launch values the kernels read from device memory, so a captured
   /// graph replays at any position.
@@ -171,6 +178,8 @@ private:
     __half* v_cache{nullptr};
     float* index_k{nullptr};
     __half* block_k{nullptr};
+    std::int8_t* block_k8{nullptr};
+    float* block_meta{nullptr};
     std::uint32_t blocks{0};
     float* h{nullptr};  ///< [hc_dim] wide residual handed to the next draft
     float* target_hidden{nullptr};  ///< last max_speculative trunk rows
@@ -204,6 +213,15 @@ private:
   MtpState mtp_;
   Control* control_{nullptr};
   std::uint32_t blocks_{0};  ///< host shadow of Control::blocks
+  /// The int8 block copies no longer match block_k (a restore wrote it);
+  /// the next Run rebuilds them.
+  bool shadow_stale_{false};
+  /// Depth-gated paths this session runs (Executor::UpdateDepthGate): the
+  /// bounded selection prefilter.
+  bool select_bound_{false};
+  /// Storage of the int8 block copies, allocated when the prefilter first
+  /// starts: one {copy, meta} pair per layer, then one for the drafter.
+  std::vector<std::pair<std::int8_t*, float*>> shadow_storage_;
   /// Captured decode graphs by batch shape, and the shapes that ran eagerly
   /// once (the GEMM tier's arena must be grown before capture).
   std::unordered_map<std::uint64_t, hipGraphExec_t> graphs_;
@@ -899,6 +917,29 @@ private:
   std::uint32_t mask_words_{0};
   /// Bounded score scratch, shared by sequential selector chunks.
   std::size_t select_score_floats_{0};
+  /// SUPERROC_FN_SELECT_BOUND scratch, allocated when a session first runs
+  /// the prefilter: four rows of lower-bound histograms (kept zero between
+  /// selections), thresholds, candidate counts, F16 upper bounds and
+  /// candidate lists, rows of mask_words_ * 32 blocks.
+  mutable std::uint32_t* bound_hist_{nullptr};
+  mutable float* bound_tau_{nullptr};
+  /// Candidates per row, kept zero.
+  mutable std::uint32_t* bound_counts_{nullptr};
+  /// 4 rows of int8 query copies (packed).
+  mutable int* bound_q8_{nullptr};
+  /// 4 rows x 4 heads {scale, |q|, |q-q8|}.
+  mutable float* bound_qmeta_{nullptr};
+  mutable __half* bound_upper_{nullptr};  ///< 4 rows of F16 upper bounds
+  mutable uint2* bound_list_{nullptr};    ///< 4 rows of (score bits, block)
+  /// Switches the session's depth-gated paths on or off from its stored
+  /// context (kDepthGateTokens), dropping its graphs when that changes, and
+  /// rebuilds stale int8 block copies (before any capture or replay).
+  bool UpdateDepthGate(Session& session, std::string* error_msg) const;
+  /// Allocates the session's int8 block copies and the shared prefilter
+  /// scratch; false when the device has no room for them.
+  bool AllocateSelectBound(Session& session) const;
+  /// A prefilter allocation failed once: the default selector stays on.
+  mutable bool bound_unavailable_{false};
   std::vector<void*> allocations_;
   /// Coherent pinned storage, read directly by the GPU through s_.ple_emb.
   /// Reused only after the preceding forward has drained its stream.

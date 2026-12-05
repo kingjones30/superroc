@@ -213,6 +213,11 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     return Fail(error, "MTP body batch exceeds executor capacity");
   if (!AnyActive(items))
     return true;
+  // Each session's depth-gated paths follow its stored context.
+  for (const auto& item : items) {
+    if (!UpdateDepthGate(*item.session, error))
+      return false;
+  }
   if (items.size() == 1) {
     const auto& item = items.front();
     return MtpForward(*item.session, item.tokens, item.hidden_row, {}, error);
@@ -321,6 +326,8 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       attention.v_cache = session.mtp_.v_cache;
       attention.index_k = session.mtp_.index_k;
       attention.block_k = session.mtp_.block_k;
+      attention.block_k8 = session.mtp_.block_k8;
+      attention.block_meta = session.mtp_.block_meta;
       const bool sparse = session.mtp_.position + n > c.indexer_top_k;
       const auto complete = (session.mtp_.position + n) / c.compress_ratio;
       const auto pool = sparse ? complete - session.mtp_.blocks : 0;
@@ -830,6 +837,10 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
   }
   if (!AnyActive(items))
     return true;
+  for (const auto& item : items) {
+    if (!UpdateDepthGate(*item.session, error))
+      return false;
+  }
   for (const auto& item : items) {
     auto& session = *item.session;
     if (!session.Cancelled() && session.continuation_hooks_) {

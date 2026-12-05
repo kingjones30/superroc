@@ -181,6 +181,31 @@ bool PrepAttnSplit() {
   return on;
 }
 
+/// A depth-gated switch: unset (or any other value) = -1, automatic at or
+/// above kDepthGateTokens of stored context; "0" = never; "1" = always.
+int DepthGateSwitch(const char* name, const char* what) {
+  const char* e = std::getenv(name);
+  const int mode = e != nullptr && std::strcmp(e, "1") == 0   ? 1
+                   : e != nullptr && std::strcmp(e, "0") == 0 ? 0
+                                                              : -1;
+  if (mode >= 0) {
+    std::fprintf(stderr, "%s %d (%s)\n", name, mode, what);
+  }
+  return mode;
+}
+
+/// SUPERROC_FN_SELECT_BOUND selects a decode or verify batch (1..4 rows)
+/// through the bounded prefilter: int8 block copies bound every score, only
+/// the blocks the bounds cannot rule out are rescored exactly, and the marks
+/// are the exact selector's, bit for bit.
+int SelectBound() {
+  static const int mode =
+      DepthGateSwitch("SUPERROC_FN_SELECT_BOUND",
+                      "decode selection through int8 bounds and an exact "
+                      "rescore of the candidates");
+  return mode;
+}
+
 /// SUPERROC_FN_LAST_ONLY_ROWS: on unless set to 0 (see Executor::Attention).
 bool LastOnlyRows() {
   static const bool on = [] {
@@ -1280,6 +1305,13 @@ Executor::~Executor() {
     (void)ngram_->WaitRead();
   }
   (void)hipFree(moe_ones_);  // FLASHNEXT: ones buffer (nullptr-safe)
+  (void)hipFree(bound_hist_);
+  (void)hipFree(bound_tau_);
+  (void)hipFree(bound_counts_);
+  (void)hipFree(bound_q8_);
+  (void)hipFree(bound_qmeta_);
+  (void)hipFree(bound_upper_);
+  (void)hipFree(bound_list_);
   (void)hipFree(xp_xq_);
   (void)hipFree(xp_xd_);
   (void)hipFree(xp_hq_);
@@ -4281,6 +4313,10 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                       pos, n_tokens, pool_grid, c.compress_ratio,
                       c.indexer_head_dim, c.rotary_dim, c.rope_theta, c.rms_eps,
                       index_capacity, stream_, s.rope);
+    if (s.block_k8 != nullptr) {
+      ShadowBlocks(s.block_k, s.block_k8, s.block_meta, first_block, pos,
+                   n_tokens, c.compress_ratio, pool_grid, 0, 0, stream_);
+    }
     // Align score rows to full cache lines. The selector still considers
     // only complete causal blocks, so padding cannot change the ranking.
     // Wide prefill is never captured: compact score rows to the populated
@@ -4304,6 +4340,22 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       // max_blocks).
       const std::uint32_t live =
           n_tokens > kVecBatch ? (start_pos + t0 + n) / c.compress_ratio : 0;
+      // A session past the depth gate (UpdateDepthGate) selects decode and
+      // verify rows through the exact bounded prefilter.
+      if (s.block_k8 != nullptr && bound_hist_ != nullptr && n <= 4 &&
+          n_tokens <= kVecBatch && max_blocks <= mask_words_ * 32 &&
+          SelectBlocksBounded(
+              s_.iq + static_cast<std::size_t>(t0) * c.indexer_heads *
+                          c.indexer_head_dim,
+              s.block_k, s.block_k8, s.block_meta,
+              s_.mask + static_cast<std::size_t>(t0) * mask_words_, bound_q8_,
+              bound_qmeta_, bound_upper_, bound_hist_, bound_tau_,
+              bound_counts_, bound_list_, nullptr, n, pos, t0, c.indexer_heads,
+              c.indexer_head_dim, c.compress_ratio,
+              c.indexer_top_k / c.compress_ratio, mask_words_, max_blocks,
+              stream_)) {
+        continue;
+      }
       SelectBlocks(s_.iq + static_cast<std::size_t>(t0) * c.indexer_heads *
                                c.indexer_head_dim,
                    s.block_k,
@@ -4902,9 +4954,135 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
   return true;
 }
 
+bool Executor::AllocateSelectBound(Session& session) const {
+  const Config& c = config();
+  std::string error;
+  if (session.shadow_storage_.empty()) {
+    const std::size_t blocks = session.max_context_ / c.compress_ratio + 1;
+    auto& a = session.allocations_;
+    auto& storage = session.shadow_storage_;
+    storage.assign(c.num_layers + 1, {nullptr, nullptr});
+    const auto make = [&](const __half* block_k, std::size_t slot) {
+      if (block_k == nullptr) {
+        return true;
+      }
+      storage[slot] = {
+          Alloc<std::int8_t>(a, blocks * 128, &error,
+                             &session.allocated_bytes_),
+          Alloc<float>(a, blocks * 3, &error, &session.allocated_bytes_)};
+      return storage[slot].first != nullptr && storage[slot].second != nullptr;
+    };
+    bool ok = true;
+    for (std::uint32_t il = 0; il < c.num_layers && ok; ++il) {
+      ok = make(session.attention_[il].block_k, il);
+    }
+    if (!ok || !make(session.mtp_.block_k, c.num_layers)) {
+      storage.clear();
+      return false;
+    }
+  }
+  if (bound_hist_ == nullptr) {
+    const std::size_t rows = std::size_t{4} * mask_words_ * 32;
+    if (!Check(hipMalloc(&bound_hist_, 4 * 4096 * sizeof(std::uint32_t)),
+               "selection bound histogram", &error) ||
+        !Check(hipMalloc(&bound_tau_, 4 * sizeof(float)),
+               "selection bound thresholds", &error) ||
+        !Check(hipMalloc(&bound_counts_, 4 * sizeof(std::uint32_t)),
+               "selection bound counts", &error) ||
+        !Check(hipMalloc(&bound_q8_, 4 * 128 * sizeof(int)),
+               "selection bound query copies", &error) ||
+        !Check(hipMalloc(&bound_qmeta_, 4 * 12 * sizeof(float)),
+               "selection bound query norms", &error) ||
+        !Check(hipMalloc(&bound_upper_, rows * sizeof(__half)),
+               "selection bound upper bounds", &error) ||
+        !Check(hipMalloc(&bound_list_, rows * sizeof(uint2)),
+               "selection bound candidates", &error) ||
+        !Check(hipMemset(bound_hist_, 0, 4 * 4096 * sizeof(std::uint32_t)),
+               "selection bound histogram", &error) ||
+        !Check(hipMemset(bound_counts_, 0, 4 * sizeof(std::uint32_t)),
+               "selection bound counts", &error)) {
+      (void)hipFree(bound_hist_);
+      bound_hist_ = nullptr;
+      return false;
+    }
+  }
+  // The zero fills run on the null stream; the rebuild must follow them.
+  return hipDeviceSynchronize() == hipSuccess;
+}
+
+bool Executor::UpdateDepthGate(Session& session, std::string* error_msg) const {
+  const Config& c = config();
+  bool bound = !bound_unavailable_ && c.indexer_head_dim == 128 &&
+               c.compress_ratio > 0 &&
+               DepthGateActive(SelectBound(), session.position_);
+  const bool was_bound = session.select_bound_;
+  if (bound != session.select_bound_) {
+    // Captured graphs record the selection path: drop them (after any
+    // replay in flight) so the next passes run and capture the new one.
+    if (!Check(hipStreamSynchronize(stream_), "depth gate", error_msg)) {
+      return false;
+    }
+    for (const auto& [key, graph] : session.graphs_) {
+      (void)hipGraphExecDestroy(graph);
+    }
+    session.graphs_.clear();
+    session.warmed_.clear();
+    if (bound && !AllocateSelectBound(session)) {
+      // The prefilter is an exact shortcut: without its memory the
+      // default selector serves every depth.
+      bound_unavailable_ = true;
+      bound = false;
+      std::fprintf(stderr,
+                   "SUPERROC_FN_SELECT_BOUND: buffers unavailable, the "
+                   "default selector stays on\n");
+    }
+    const auto storage = [&](std::size_t slot) {
+      return bound ? session.shadow_storage_[slot]
+                   : std::pair<std::int8_t*, float*>{nullptr, nullptr};
+    };
+    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+      auto& at = session.attention_[il];
+      std::tie(at.block_k8, at.block_meta) = storage(il);
+    }
+    std::tie(session.mtp_.block_k8, session.mtp_.block_meta) =
+        storage(c.num_layers);
+    session.select_bound_ = bound;
+    // The copies are built once from the pooled keys when the path starts.
+    session.shadow_stale_ = bound;
+  }
+  if (session.select_bound_ != was_bound) {
+    std::fprintf(stderr, "depth gate at position %u: bounded selection %s\n",
+                 session.position_, session.select_bound_ ? "on" : "off");
+  }
+  if (!session.shadow_stale_) {
+    return true;
+  }
+  session.shadow_stale_ = false;
+  if (!session.select_bound_) {
+    return true;
+  }
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    auto& at = session.attention_[il];
+    if (at.block_k8 != nullptr && session.blocks_ != 0) {
+      ShadowBlocks(at.block_k, at.block_k8, at.block_meta, nullptr, nullptr, 0,
+                   c.compress_ratio, session.blocks_, 0, session.blocks_,
+                   stream_);
+    }
+  }
+  if (session.mtp_.block_k8 != nullptr && session.mtp_.blocks != 0) {
+    ShadowBlocks(session.mtp_.block_k, session.mtp_.block_k8,
+                 session.mtp_.block_meta, nullptr, nullptr, 0, c.compress_ratio,
+                 session.mtp_.blocks, 0, session.mtp_.blocks, stream_);
+  }
+  return true;
+}
+
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& body, std::string* error_msg,
                    bool synchronize) const {
+  if (!UpdateDepthGate(session, error_msg)) {
+    return false;
+  }
   // A batch shape runs eagerly once before it is captured: the first pass
   // grows the GEMM tier's arena, which capture forbids.
   if (graph && session.warmed_.contains(key)) {
@@ -5921,6 +6099,8 @@ bool Executor::RestoreSnapshot(Session& session,
   }
   SnapshotHeader h{};
   std::memcpy(&h, payload.data(), sizeof(h));
+  // The restore rewrites the pooled keys: their int8 copies follow.
+  session.shadow_stale_ = true;
   const SnapshotHeader mine =
       MakeSnapshotHeader(config(), session.mtp_enabled_, session);
   if (!SameGeometry(h, mine)) {
@@ -6498,6 +6678,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   attn.v_cache = session.mtp_.v_cache;
   attn.index_k = session.mtp_.index_k;
   attn.block_k = session.mtp_.block_k;
+  attn.block_k8 = session.mtp_.block_k8;
+  attn.block_meta = session.mtp_.block_meta;
   // The draft block's attention runs at its own position.
   // Catch-up exports KV for every row but only carries its final residual.
   // Preserve that row's original query tile; earlier attention results
@@ -6549,6 +6731,12 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                         &session.control_->mtp_position, n, pool_grid,
                         c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
                         c.rope_theta, c.rms_eps, capacity, stream_, attn.rope);
+      if (attn.block_k8 != nullptr) {
+        ShadowBlocks(attn.block_k, attn.block_k8, attn.block_meta,
+                     &session.control_->mtp_blocks,
+                     &session.control_->mtp_position, n, c.compress_ratio,
+                     pool_grid, 0, 0, stream_);
+      }
     }
     return true;
   }

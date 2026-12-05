@@ -4194,6 +4194,374 @@ __launch_bounds__(kBlock) __global__
   }
 }
 
+/// Bounded selection prefilter. Each pooled block key k (F16) also has an
+/// int8 copy c with one scale s per block, so that s * c approximates k, and
+/// two norms: |k - s * c| (the copy's error) and |k|, both rounded up. For a
+/// query head q, q . k lies within q . (s c) +- |q| |k - s c| (Cauchy-
+/// Schwarz). Summing the four heads' relu over those ends bounds the exact
+/// score from below (L) and above (U). Every block whose U is below the k-th
+/// largest L cannot be in the exact top-k, so only the others are rescored
+/// with the exact F16 arithmetic; the rest keep U, which is below the k-th
+/// exact score. The marks are therefore the exact selector's, bit for bit.
+constexpr std::uint32_t kShadowMeta = 3;  // scale, error norm, key norm
+constexpr std::uint32_t kShadowBins = 4096;
+
+/// grid: blocks to convert; block 128. Converts block b = base + blockIdx.x,
+/// base = *first_block (+ 0) when first_block is set, else host_first; stops
+/// at (*start_pos + n_tokens) / ratio when start_pos is set, else host_end.
+__launch_bounds__(128) __global__
+    void ShadowBlocksKernel(const __half* blocks, std::int8_t* shadow,
+                            float* meta, const std::uint32_t* first_block,
+                            const std::uint32_t* start_pos,
+                            std::uint32_t n_tokens, std::uint32_t ratio,
+                            std::uint32_t host_first, std::uint32_t host_end) {
+  __shared__ float wave_max[4];
+  __shared__ double wave_e[4];
+  __shared__ double wave_k[4];
+  const std::uint32_t b =
+      (first_block != nullptr ? *first_block : host_first) + blockIdx.x;
+  const std::uint32_t end =
+      start_pos != nullptr ? (*start_pos + n_tokens) / ratio : host_end;
+  if (b >= end)
+    return;
+  const std::uint32_t i = threadIdx.x;
+  const std::uint32_t lane = i & 31u;
+  const std::uint32_t wave = i >> 5;
+  const float k = __half2float(blocks[std::size_t{b} * kSelectDim + i]);
+  float m = fabsf(k);
+  for (unsigned offset = 16; offset > 0; offset /= 2)
+    m = fmaxf(m, __shfl_xor(m, offset, 32));
+  if (lane == 0)
+    wave_max[wave] = m;
+  __syncthreads();
+  m = fmaxf(fmaxf(wave_max[0], wave_max[1]), fmaxf(wave_max[2], wave_max[3]));
+  const float scale = m / 127.0F;
+  const float c =
+      scale > 0.0F ? fminf(fmaxf(rintf(k / scale), -127.0F), 127.0F) : 0.0F;
+  shadow[std::size_t{b} * kSelectDim + i] = static_cast<std::int8_t>(c);
+  const double e = static_cast<double>(k) -
+                   static_cast<double>(c) * static_cast<double>(scale);
+  double ee = e * e;
+  double kk = static_cast<double>(k) * static_cast<double>(k);
+  for (unsigned offset = 16; offset > 0; offset /= 2) {
+    ee += __shfl_xor(ee, offset, 32);
+    kk += __shfl_xor(kk, offset, 32);
+  }
+  if (lane == 0) {
+    wave_e[wave] = ee;
+    wave_k[wave] = kk;
+  }
+  __syncthreads();
+  if (i == 0) {
+    const double se = wave_e[0] + wave_e[1] + wave_e[2] + wave_e[3];
+    const double sk = wave_k[0] + wave_k[1] + wave_k[2] + wave_k[3];
+    float* out = meta + std::size_t{b} * kShadowMeta;
+    out[0] = scale;
+    // Round both norms up: the bounds below must never be too tight.
+    out[1] = static_cast<float>(sqrt(se) * (1.0 + 1e-6)) * (1.0F + 1e-6F);
+    out[2] = static_cast<float>(sqrt(sk) * (1.0 + 1e-6)) * (1.0F + 1e-6F);
+  }
+}
+
+/// grid rows, block 128: each wave quantizes one query head to int8 (scale
+/// = max |q| / 127) and writes the packed values (32 ints per head) and, per
+/// head, {scale, |q|, |q - q8|} rounded up, for ShadowScoreKernel.
+__launch_bounds__(128) __global__
+    void ShadowQueryKernel(const float* q, int* q8, float* q_meta,
+                           std::uint32_t n_tokens) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t h = threadIdx.x >> 5;
+  if (t >= n_tokens)
+    return;
+  const float* row_q = q + (std::size_t{t} * kSelectHeads + h) * kSelectDim;
+  float v[4];
+  float m = 0.0F;
+  double sq = 0.0;
+  for (unsigned j = 0; j < 4; ++j) {
+    v[j] = row_q[lane * 4 + j];
+    m = fmaxf(m, fabsf(v[j]));
+    sq += static_cast<double>(v[j]) * v[j];
+  }
+  for (unsigned offset = 16; offset > 0; offset /= 2) {
+    m = fmaxf(m, __shfl_xor(m, offset, 32));
+    sq += __shfl_xor(sq, offset, 32);
+  }
+  const float scale = m / 127.0F;
+  double ee = 0.0;
+  int packed = 0;
+  for (unsigned j = 0; j < 4; ++j) {
+    const float c = scale > 0.0F
+                        ? fminf(fmaxf(rintf(v[j] / scale), -127.0F), 127.0F)
+                        : 0.0F;
+    const double e = static_cast<double>(v[j]) -
+                     static_cast<double>(c) * static_cast<double>(scale);
+    ee += e * e;
+    packed |= (static_cast<int>(c) & 0xFF) << (8 * j);
+  }
+  for (unsigned offset = 16; offset > 0; offset /= 2)
+    ee += __shfl_xor(ee, offset, 32);
+  q8[(std::size_t{t} * kSelectHeads + h) * (kSelectDim / 4) + lane] = packed;
+  if (lane == 0) {
+    float* out = q_meta + (std::size_t{t} * kSelectHeads + h) * 3;
+    out[0] = scale;
+    out[1] = static_cast<float>(sqrt(sq) * (1.0 + 1e-6)) * 1.000001F;
+    out[2] = static_cast<float>(sqrt(ee) * (1.0 + 1e-6)) * 1.000001F;
+  }
+}
+
+/// grid (rows, key groups), block 256. Bounds L <= score <= U of every
+/// complete block of a row from the int8 copies of the keys and of the query
+/// (ShadowQueryKernel): q . k differs from the integer dot product, scaled,
+/// by at most |q| |k - k8| + |q - q8| |k8|. U goes to `upper` as F16 rounded
+/// up; each L is counted in the row's histogram of its float bits shifted
+/// right by 20 (`hist`, kShadowBins per row, zero on entry).
+__launch_bounds__(256) __global__
+    void ShadowScoreKernel(const int* q8_all, const float* q_meta,
+                           const std::int8_t* shadow, const float* meta,
+                           __half* upper, std::uint32_t* hist,
+                           std::uint32_t n_tokens,
+                           const std::uint32_t* start_pos,
+                           std::uint32_t first_token, std::uint32_t ratio,
+                           std::uint32_t budget, std::uint32_t max_blocks) {
+  __shared__ std::uint32_t bins[kShadowBins];
+  __shared__ int q8[kSelectHeads * kSelectDim / 4];
+  __shared__ float qm[kSelectHeads * 3];
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t complete = (*start_pos + first_token + t + 1) / ratio;
+  const std::uint32_t first = blockIdx.y * blockDim.x;
+  if (t >= n_tokens || complete <= budget || first >= complete)
+    return;
+  const std::uint32_t i = threadIdx.x;
+  if (i < kSelectHeads * kSelectDim / 4)
+    q8[i] = q8_all[std::size_t{t} * kSelectHeads * kSelectDim / 4 + i];
+  if (i < kSelectHeads * 3)
+    qm[i] = q_meta[std::size_t{t} * kSelectHeads * 3 + i];
+  for (unsigned j = i; j < kShadowBins; j += 256)
+    bins[j] = 0;
+  __syncthreads();
+  const std::uint32_t b = first + i;
+  if (b < complete) {
+    const auto* c4 =
+        reinterpret_cast<const int4*>(shadow + std::size_t{b} * kSelectDim);
+    int4 kv[kSelectDim / 16];
+#pragma unroll
+    for (unsigned j = 0; j < kSelectDim / 16; ++j)
+      kv[j] = c4[j];
+    const int* kw = reinterpret_cast<const int*>(kv);
+    const float* bm = meta + std::size_t{b} * kShadowMeta;
+    const float scale = bm[0];
+    const float err = bm[1];
+    const float knorm = bm[2];
+    float lo = 0.0F;
+    float hi = 0.0F;
+#pragma unroll
+    for (unsigned h = 0; h < kSelectHeads; ++h) {
+      int acc = 0;
+#pragma unroll
+      for (unsigned j = 0; j < kSelectDim / 4; ++j)
+        acc = __builtin_amdgcn_sudot4(true, q8[h * (kSelectDim / 4) + j], true,
+                                      kw[j], acc, false);
+      const float x = static_cast<float>(acc) * qm[h * 3] * scale;
+      // |q| |k - k8| + |q - q8| |k8| (|k8| <= |k| + |k - k8|), plus room
+      // for the rounding of the exact and the scaled products.
+      const float margin = qm[h * 3 + 1] * err * 1.000001F +
+                           qm[h * 3 + 2] * (knorm + err) * 1.000001F +
+                           2e-5F * qm[h * 3 + 1] * knorm + 1e-30F;
+      lo += fmaxf(x - margin, 0.0F);
+      hi += fmaxf(x + margin, 0.0F);
+    }
+    lo *= 1.0F - 1e-5F;
+    hi = hi * (1.0F + 1e-5F) + 1e-30F;
+    upper[std::size_t{t} * max_blocks + b] = __float2half_ru(hi);
+    atomicAdd(&bins[__float_as_uint(lo) >> 20], 1u);
+  }
+  __syncthreads();
+  std::uint32_t* row_hist = hist + std::size_t{t} * kShadowBins;
+  for (unsigned j = i; j < kShadowBins; j += 256) {
+    if (bins[j] != 0)
+      atomicAdd(&row_hist[j], bins[j]);
+  }
+}
+
+/// grid rows, block 256. tau = the lower edge of the histogram bin that holds
+/// the budget-th largest lower bound: at most that bound itself.
+__launch_bounds__(256) __global__
+    void ShadowTauKernel(std::uint32_t* hist, float* tau,
+                         const std::uint32_t* start_pos,
+                         std::uint32_t first_token, std::uint32_t ratio,
+                         std::uint32_t budget, std::uint32_t* candidates) {
+  __shared__ std::uint32_t wave_sums[8];
+  __shared__ std::uint32_t state[3];
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t complete = (*start_pos + first_token + t + 1) / ratio;
+  if (complete <= budget) {
+    if (threadIdx.x == 0)
+      tau[t] = 0.0F;
+    return;
+  }
+  if (threadIdx.x == 0)
+    state[0] = 0;
+  __syncthreads();
+  FindHistogramThreshold<kShadowBins, 256>(hist + std::size_t{t} * kShadowBins,
+                                           budget, wave_sums, state);
+  // Leave the histogram zero for the next selection.
+  for (std::uint32_t j = threadIdx.x; j < kShadowBins; j += 256)
+    hist[std::size_t{t} * kShadowBins + j] = 0;
+  if (threadIdx.x == 0) {
+    tau[t] = __uint_as_float(state[0] << 20);
+    if (candidates != nullptr)
+      atomicAdd(&candidates[8 + t], 1u);  // selection rows counted
+  }
+}
+
+/// grid (rows, key groups), block 256. Appends every block whose upper
+/// bound reaches its row's tau to the row's candidate list (block in .y).
+__launch_bounds__(256) __global__
+    void ShadowCandidateKernel(const __half* upper, const float* tau,
+                               std::uint32_t* counts, uint2* list,
+                               std::uint32_t n_tokens,
+                               const std::uint32_t* start_pos,
+                               std::uint32_t first_token, std::uint32_t ratio,
+                               std::uint32_t budget, std::uint32_t max_blocks) {
+  const auto t0 = blockIdx.x;
+  const auto complete = (*start_pos + first_token + t0 + 1) / ratio;
+  const auto b = blockIdx.y * blockDim.x + threadIdx.x;
+  if (t0 >= n_tokens || complete <= budget || b >= complete)
+    return;
+  if (__half2float(upper[std::size_t{t0} * max_blocks + b]) < tau[t0])
+    return;
+  const std::uint32_t slot = atomicAdd(&counts[t0], 1u);
+  list[std::size_t{t0} * max_blocks + slot].y = b;
+}
+
+/// grid (rows, list groups), block 256: one candidate per thread, scored
+/// exactly with SelectScoreKernel's operations in its order (score bits in
+/// .x).
+__global__ void ShadowRescoreKernel(const float* q, const __half* blocks,
+                                    const std::uint32_t* counts, uint2* list,
+                                    std::uint32_t* stats,
+                                    std::uint32_t n_tokens,
+                                    std::uint32_t max_blocks) {
+#pragma clang fp reassociate(off)
+  const auto t0 = blockIdx.x;
+  const auto slot = blockIdx.y * blockDim.x + threadIdx.x;
+  if (t0 >= n_tokens || slot >= counts[t0])
+    return;
+  uint2& entry = list[std::size_t{t0} * max_blocks + slot];
+  const std::uint32_t b = entry.y;
+  std::uint32_t key[kSelectDim / 2];
+#pragma unroll
+  for (unsigned i = 0; i < kSelectDim / 2; ++i)
+    key[i] = reinterpret_cast<const std::uint32_t*>(
+        blocks)[std::size_t{b} * kSelectDim / 2 + i];
+  float total = 0.0F;
+#pragma unroll
+  for (unsigned h = 0; h < kSelectHeads; ++h) {
+    __builtin_amdgcn_sched_barrier(0);
+    const auto* query = q + (std::size_t{t0} * kSelectHeads + h) * kSelectDim;
+    float partial[32];
+#pragma unroll
+    for (unsigned lane = 0; lane < 32; ++lane) {
+      float dot = 0.0F;
+#pragma unroll
+      for (unsigned i = 0; i < 4; ++i) {
+        const auto bits = static_cast<unsigned short>(
+            key[(lane + i * 32) / 2] >> ((lane & 1) * 16));
+        dot = fmaf(query[lane + i * 32], __half2float(__ushort_as_half(bits)),
+                   dot);
+      }
+      partial[lane] = dot;
+      if ((lane + 1) % 16 == 0)
+        __builtin_amdgcn_sched_barrier(0);
+    }
+#pragma unroll
+    for (unsigned delta = 16; delta; delta >>= 1) {
+#pragma unroll
+      for (unsigned lane = 0; lane < delta; ++lane)
+        partial[lane] += partial[lane + delta];
+    }
+    total += fmaxf(partial[0], 0.0F);
+  }
+  entry.x = __float_as_uint(total);
+  if (stats != nullptr)
+    atomicAdd(&stats[t0], 1u);
+}
+
+/// grid rows, block 1024. The marks of SelectMarkKernel computed from the
+/// row's candidate list: every block of the exact top-k (and every block
+/// tied with its last member) is a candidate, so the budget highest scores
+/// of the list, ties going to the lowest blocks, are the same marks. Resets
+/// the row's count for the next selection.
+__launch_bounds__(1024) __global__
+    void ShadowMarkKernel(std::uint32_t* mask, std::uint32_t* counts,
+                          const uint2* list, const std::uint32_t* start_pos,
+                          std::uint32_t first_token, std::uint32_t ratio,
+                          std::uint32_t budget, std::uint32_t mask_words,
+                          std::uint32_t max_blocks) {
+  constexpr std::uint32_t kBlock = 1024;
+  __shared__ std::uint32_t hist[256];
+  __shared__ std::uint32_t wave_sums[kBlock / 32];
+  __shared__ std::uint32_t state[3];
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t pos = *start_pos + first_token + t;
+  const std::uint32_t complete = (pos + 1) / ratio;
+  std::uint32_t* words = mask + static_cast<std::size_t>(t) * mask_words;
+  for (std::uint32_t w = threadIdx.x; w < mask_words; w += blockDim.x)
+    words[w] = complete <= budget ? 0xFFFFFFFFu : 0u;
+  if (complete <= budget)
+    return;
+  const std::uint32_t n = counts[t];
+  const uint2* items = list + static_cast<std::size_t>(t) * max_blocks;
+  // Radix select over a key (8 bits per pass, most significant first):
+  // returns the wanted-th largest key; state[1] = how many items equal to it
+  // are still wanted, state[2] = how many items equal it.
+  const auto select = [&](auto key_of, auto take, std::uint32_t wanted) {
+    std::uint32_t prefix = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      const std::uint32_t high =
+          shift == 24 ? 0u : ~0u << static_cast<unsigned>(shift + 8);
+      if (threadIdx.x < 256)
+        hist[threadIdx.x] = 0;
+      __syncthreads();
+      for (std::uint32_t i = threadIdx.x; i < n; i += kBlock) {
+        if (!take(items[i]))
+          continue;
+        const std::uint32_t key = key_of(items[i]);
+        if ((key & high) == prefix)
+          atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+      }
+      __syncthreads();
+      FindHistogramThreshold<256, kBlock>(hist, wanted, wave_sums, state);
+      prefix |= state[0] << shift;
+      wanted = state[1];
+      __syncthreads();
+    }
+    return prefix;
+  };
+  const std::uint32_t threshold =
+      select([](uint2 v) { return v.x; }, [](uint2) { return true; }, budget);
+  const std::uint32_t take_ties = state[1];
+  const std::uint32_t ties = state[2];
+  __syncthreads();
+  // The lowest-index ties: the take_ties-th largest of ~block among them.
+  std::uint32_t last_tie = 0xFFFFFFFFu;
+  if (take_ties != ties) {
+    last_tie =
+        ~select([](uint2 v) { return ~v.y; },
+                [threshold](uint2 v) { return v.x == threshold; }, take_ties);
+  }
+  __syncthreads();
+  for (std::uint32_t i = threadIdx.x; i < n; i += kBlock) {
+    const uint2 v = items[i];
+    if (v.x > threshold || (v.x == threshold && v.y <= last_tie))
+      atomicOr(&words[v.y / 32], 1u << (v.y % 32));
+  }
+  __syncthreads();
+  if (threadIdx.x == 0)
+    counts[t] = 0;
+}
+
 /// grid n_tokens rows, block 256. Writes row t's selected complete blocks, in
 /// ascending order, to lists[t * capacity ..] and their number to counts[t].
 /// AttentionKernel would otherwise rebuild this list in every (head, split)
@@ -10794,6 +11162,57 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                      dim3(n_tokens <= 4 ? kNarrowMarkThreads : kThreads), 0,
                      stream, mask, scores, start_pos, first_token, ratio,
                      budget, mask_words, max_blocks);
+}
+
+void ShadowBlocks(const __half* blocks, std::int8_t* shadow, float* meta,
+                  const std::uint32_t* first_block,
+                  const std::uint32_t* start_pos, std::uint32_t n_tokens,
+                  std::uint32_t ratio, std::uint32_t grid_blocks,
+                  std::uint32_t host_first, std::uint32_t host_end,
+                  hipStream_t stream) {
+  if (grid_blocks == 0) {
+    return;
+  }
+  hipLaunchKernelGGL(ShadowBlocksKernel, dim3(grid_blocks), dim3(kSelectDim), 0,
+                     stream, blocks, shadow, meta, first_block, start_pos,
+                     n_tokens, ratio, host_first, host_end);
+}
+
+bool SelectBlocksBounded(const float* q, const __half* blocks,
+                         const std::int8_t* shadow, const float* meta,
+                         std::uint32_t* mask, int* q8, float* q_meta,
+                         __half* upper, std::uint32_t* hist, float* tau,
+                         std::uint32_t* counts, uint2* list,
+                         std::uint32_t* stats, std::uint32_t n_tokens,
+                         const std::uint32_t* start_pos,
+                         std::uint32_t first_token, std::uint32_t heads,
+                         std::uint32_t dim, std::uint32_t ratio,
+                         std::uint32_t budget, std::uint32_t mask_words,
+                         std::uint32_t max_blocks, hipStream_t stream) {
+  if (heads != kSelectHeads || dim != kSelectDim || n_tokens == 0 ||
+      n_tokens > 4) {
+    return false;
+  }
+  const std::uint32_t key_groups = (max_blocks + kThreads - 1) / kThreads;
+  hipLaunchKernelGGL(ShadowQueryKernel, dim3(n_tokens), dim3(128), 0, stream, q,
+                     q8, q_meta, n_tokens);
+  hipLaunchKernelGGL(ShadowScoreKernel, dim3(n_tokens, key_groups),
+                     dim3(kThreads), 0, stream, q8, q_meta, shadow, meta, upper,
+                     hist, n_tokens, start_pos, first_token, ratio, budget,
+                     max_blocks);
+  hipLaunchKernelGGL(ShadowTauKernel, dim3(n_tokens), dim3(kThreads), 0, stream,
+                     hist, tau, start_pos, first_token, ratio, budget, stats);
+  hipLaunchKernelGGL(ShadowCandidateKernel, dim3(n_tokens, key_groups),
+                     dim3(kThreads), 0, stream, upper, tau, counts, list,
+                     n_tokens, start_pos, first_token, ratio, budget,
+                     max_blocks);
+  hipLaunchKernelGGL(ShadowRescoreKernel, dim3(n_tokens, key_groups),
+                     dim3(kThreads), 0, stream, q, blocks, counts, list, stats,
+                     n_tokens, max_blocks);
+  hipLaunchKernelGGL(ShadowMarkKernel, dim3(n_tokens), dim3(1024), 0, stream,
+                     mask, counts, list, start_pos, first_token, ratio, budget,
+                     mask_words, max_blocks);
+  return true;
 }
 
 void Attention(const float* q, const __half* k_cache, const __half* v_cache,

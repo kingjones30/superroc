@@ -122,6 +122,81 @@ bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
   if (Download(d_mask, mask.size()) != mask) {
     throw std::runtime_error("selection replay changed the mask");
   }
+  if (n_tokens <= 4) {
+    // The bounded prefilter (int8 copies, error bounds, exact rescore and a
+    // top-k over the candidates) must reproduce the exact marks bit for bit.
+    std::int8_t* d_shadow = nullptr;
+    float* d_meta = nullptr;
+    __half* d_upper = nullptr;
+    std::uint32_t* d_hist = nullptr;
+    float* d_tau = nullptr;
+    std::uint32_t* d_counts = nullptr;
+    uint2* d_list = nullptr;
+    std::uint32_t* d_stats = nullptr;
+    int* d_q8 = nullptr;
+    float* d_qmeta = nullptr;
+    CheckHip(hipMalloc(&d_q8, 4 * 128 * sizeof(int)), "q8");
+    CheckHip(hipMalloc(&d_qmeta, 4 * 12 * sizeof(float)), "qmeta");
+    CheckHip(hipMalloc(&d_shadow, std::size_t{max_blocks} * kDim), "shadow");
+    CheckHip(hipMalloc(&d_meta, std::size_t{max_blocks} * 3 * sizeof(float)),
+             "meta");
+    CheckHip(hipMalloc(&d_upper,
+                       std::size_t{n_tokens} * max_blocks * sizeof(__half)),
+             "upper");
+    CheckHip(
+        hipMalloc(&d_list, std::size_t{n_tokens} * max_blocks * sizeof(uint2)),
+        "list");
+    CheckHip(hipMalloc(&d_hist,
+                       std::size_t{n_tokens} * 4096 * sizeof(std::uint32_t)),
+             "hist");
+    CheckHip(hipMalloc(&d_tau, std::size_t{n_tokens} * sizeof(float)), "tau");
+    CheckHip(hipMalloc(&d_counts, 4 * sizeof(std::uint32_t)), "counts");
+    CheckHip(hipMalloc(&d_stats, 16 * sizeof(std::uint32_t)), "stats");
+    CheckHip(hipMemset(d_stats, 0, 16 * 4), "zero");
+    CheckHip(hipMemset(d_counts, 0, 4 * 4), "zero");
+    CheckHip(hipMemset(d_hist, 0, std::size_t{n_tokens} * 4096 * 4), "zero");
+    q::ShadowBlocks(d_blocks, d_shadow, d_meta, nullptr, nullptr, 0, kRatio,
+                    blocks_needed, 0, blocks_needed, nullptr);
+    for (int pass = 0; pass < 2; ++pass) {
+      CheckHip(hipMemset(d_mask, 0xA5, mask.size() * sizeof(std::uint32_t)),
+               "poison mask");
+      if (!q::SelectBlocksBounded(d_q, d_blocks, d_shadow, d_meta, d_mask, d_q8,
+                                  d_qmeta, d_upper, d_hist, d_tau, d_counts,
+                                  d_list, pass == 0 ? d_stats : nullptr,
+                                  n_tokens, d_pos, 0, kHeads, kDim, kRatio,
+                                  kBudget, mask_words, max_blocks, nullptr)) {
+        throw std::runtime_error("bounded selection refused its geometry");
+      }
+      CheckHip(hipDeviceSynchronize(), "bounded selection");
+      if (Download(d_mask, mask.size()) != mask) {
+        throw std::runtime_error(pass == 0
+                                     ? "bounded selection changed the mask"
+                                     : "bounded selection replay changed "
+                                       "the mask");
+      }
+      // The histograms and counts are left zero for the next selection.
+      for (const auto h : Download(d_hist, std::size_t{n_tokens} * 4096)) {
+        if (h != 0)
+          throw std::runtime_error("bounded selection left a histogram count");
+      }
+      for (const auto c : Download(d_counts, 4)) {
+        if (c != 0)
+          throw std::runtime_error("bounded selection left a candidate count");
+      }
+    }
+    const auto stats = Download(d_stats, 16);
+    std::cout << "bounded selection n=" << n_tokens << " start=" << start_pos
+              << ": marks identical, candidates per row";
+    for (std::uint32_t r = 0; r < n_tokens; ++r)
+      std::cout << ' ' << stats[r];
+    std::cout << " of " << (start_pos + n_tokens) / kRatio << '\n';
+    for (void* ptr : {static_cast<void*>(d_shadow), static_cast<void*>(d_meta),
+                      static_cast<void*>(d_upper), static_cast<void*>(d_list),
+                      static_cast<void*>(d_hist), static_cast<void*>(d_tau),
+                      static_cast<void*>(d_counts), static_cast<void*>(d_stats),
+                      static_cast<void*>(d_q8), static_cast<void*>(d_qmeta)})
+      CheckHip(hipFree(ptr), "free bounded buffers");
+  }
   // Reusing bounded score scratch must retain absolute query positions and
   // causal masks, including a ragged chunk and a different padded stride.
   constexpr std::uint32_t chunk = 31;
@@ -360,10 +435,119 @@ void CheckPooling(unsigned start, unsigned capacity) {
             << ", boundaries and replay exact\n";
 }
 
+// The executor's depth gate: below kDepthGateTokens of stored context the
+// default selector runs and the prefilter's scratch is never touched; from
+// it on the prefilter runs. Both give the default selector's marks.
+void CheckDepthGate() {
+  if (q::DepthGateActive(-1, q::kDepthGateTokens - 1) ||
+      !q::DepthGateActive(-1, q::kDepthGateTokens) ||
+      q::DepthGateActive(0, 0xFFFFFFFFU) || !q::DepthGateActive(1, 0)) {
+    throw std::runtime_error("depth gate switch states");
+  }
+  constexpr std::uint32_t n_tokens = 3;  // verify rows
+  for (const std::uint32_t start_pos :
+       {q::kDepthGateTokens - n_tokens, q::kDepthGateTokens}) {
+    const bool bounded = q::DepthGateActive(-1, start_pos);
+    if (bounded != (start_pos >= q::kDepthGateTokens)) {
+      throw std::runtime_error("depth gate threshold");
+    }
+    const std::uint32_t blocks_needed =
+        (start_pos + n_tokens + 64 + kRatio - 1) / kRatio;
+    const std::uint32_t mask_words = (blocks_needed + 31) / 32;
+    const std::uint32_t max_blocks = mask_words * 32;
+    const std::uint32_t seed = 0x600DD00DU ^ start_pos;
+    const auto qv =
+        MakeValues(std::size_t{n_tokens} * kHeads * kDim, seed, 1.0F);
+    const auto keys =
+        MakeValues(std::size_t{max_blocks} * kDim, seed ^ 0x9999U, 1.0F);
+    std::vector<__half> keys_half(keys.size());
+    std::transform(keys.begin(), keys.end(), keys_half.begin(),
+                   [](float value) { return __float2half_rn(value); });
+    float* d_q = Upload(qv);
+    __half* d_blocks = Upload(keys_half);
+    std::uint32_t* d_pos = Upload(std::vector<std::uint32_t>{start_pos});
+    const std::size_t mask_count = std::size_t{n_tokens} * mask_words;
+    std::uint32_t* d_mask =
+        Upload(std::vector<std::uint32_t>(mask_count, 0xA5A5A5A5U));
+    float* d_scores =
+        Upload(std::vector<float>(std::size_t{n_tokens} * max_blocks, 0.0F));
+    q::SelectBlocks(d_q, d_blocks, d_mask, d_scores, n_tokens, d_pos, 0, kHeads,
+                    kDim, kRatio, kBudget, mask_words, max_blocks, nullptr);
+    CheckHip(hipDeviceSynchronize(), "default selection");
+    const auto expect = Download(d_mask, mask_count);
+    std::int8_t* d_shadow = nullptr;
+    float* d_meta = nullptr;
+    __half* d_upper = nullptr;
+    uint2* d_list = nullptr;
+    int* d_q8 = nullptr;
+    float* d_qmeta = nullptr;
+    float* d_tau = nullptr;
+    CheckHip(hipMalloc(&d_shadow, std::size_t{max_blocks} * kDim), "shadow");
+    CheckHip(hipMalloc(&d_meta, std::size_t{max_blocks} * 3 * sizeof(float)),
+             "meta");
+    CheckHip(hipMalloc(&d_upper, std::size_t{4} * max_blocks * sizeof(__half)),
+             "upper");
+    CheckHip(hipMalloc(&d_list, std::size_t{4} * max_blocks * sizeof(uint2)),
+             "list");
+    CheckHip(hipMalloc(&d_q8, 4 * 128 * sizeof(int)), "q8");
+    CheckHip(hipMalloc(&d_qmeta, 4 * 12 * sizeof(float)), "qmeta");
+    CheckHip(hipMalloc(&d_tau, 4 * sizeof(float)), "tau");
+    std::uint32_t* d_hist =
+        Upload(std::vector<std::uint32_t>(std::size_t{4} * 4096, 0));
+    std::uint32_t* d_counts = Upload(std::vector<std::uint32_t>(4, 0));
+    std::uint32_t* d_stats = Upload(std::vector<std::uint32_t>(16, 0));
+    CheckHip(hipMemset(d_mask, 0xA5, mask_count * sizeof(std::uint32_t)),
+             "poison mask");
+    // The executor's dispatch: the prefilter only from the gate on.
+    if (bounded) {
+      q::ShadowBlocks(d_blocks, d_shadow, d_meta, nullptr, nullptr, 0, kRatio,
+                      blocks_needed, 0, blocks_needed, nullptr);
+      if (!q::SelectBlocksBounded(
+              d_q, d_blocks, d_shadow, d_meta, d_mask, d_q8, d_qmeta, d_upper,
+              d_hist, d_tau, d_counts, d_list, d_stats, n_tokens, d_pos, 0,
+              kHeads, kDim, kRatio, kBudget, mask_words, max_blocks, nullptr)) {
+        throw std::runtime_error("bounded selection refused its geometry");
+      }
+    } else {
+      q::SelectBlocks(d_q, d_blocks, d_mask, d_scores, n_tokens, d_pos, 0,
+                      kHeads, kDim, kRatio, kBudget, mask_words, max_blocks,
+                      nullptr);
+    }
+    CheckHip(hipDeviceSynchronize(), "gated selection");
+    if (Download(d_mask, mask_count) != expect) {
+      throw std::runtime_error(bounded ? "gate above: prefilter changed marks"
+                                       : "gate below: marks changed");
+    }
+    const auto stats = Download(d_stats, 16);
+    std::uint32_t rescored = 0;
+    for (std::uint32_t r = 0; r < n_tokens; ++r)
+      rescored += stats[r];
+    if ((rescored != 0) != bounded) {
+      throw std::runtime_error("depth gate ran the wrong selector");
+    }
+    std::cout << "depth gate start=" << start_pos << " (gate "
+              << q::kDepthGateTokens
+              << "): " << (bounded ? "prefilter" : "default selector")
+              << ", marks identical to the default, rescored blocks "
+              << rescored << '\n';
+    for (void* ptr :
+         {static_cast<void*>(d_q), static_cast<void*>(d_blocks),
+          static_cast<void*>(d_pos), static_cast<void*>(d_mask),
+          static_cast<void*>(d_scores), static_cast<void*>(d_shadow),
+          static_cast<void*>(d_meta), static_cast<void*>(d_upper),
+          static_cast<void*>(d_list), static_cast<void*>(d_q8),
+          static_cast<void*>(d_qmeta), static_cast<void*>(d_tau),
+          static_cast<void*>(d_hist), static_cast<void*>(d_counts),
+          static_cast<void*>(d_stats)})
+      CheckHip(hipFree(ptr), "free depth gate buffers");
+  }
+}
+
 }  // namespace
 
 int main() {
   try {
+    CheckDepthGate();
     CheckQueryPrecisionBoundary();
     CheckPooling(29, 64);
     CheckPooling(29, 16);     // batch wraps the raw-key ring
