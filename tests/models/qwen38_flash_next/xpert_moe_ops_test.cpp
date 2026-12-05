@@ -292,7 +292,9 @@ int main() {
     hipStream_t stream = nullptr;
     CheckHip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
     const Shape shapes[] = {{"qwen4", 2048, 512, 256, 8},
-                            {"flashnext", 2560, 640, 512, 10}};
+                            {"flashnext", 2560, 640, 512, 10},
+                            {"qwen4-7", 2048, 512, 256, 7},
+                            {"flashnext-9", 2560, 640, 512, 9}};
     int failures = 0;
     for (const Shape& sh : shapes) {
       for (int qtype :

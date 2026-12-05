@@ -4481,6 +4481,19 @@ bool Executor::XpertBuffers(std::string* error_msg) const {
 
       !Check(hipHostMalloc(&rc, sizeof(int), hipHostMallocCoherent),
              "xpert status", error_msg)) {
+    // A failed allocation releases the ones that already succeeded, so the
+    // next call starts from empty buffers instead of leaking over them.
+    (void)hipFree(xp_xq_);
+    xp_xq_ = nullptr;
+    (void)hipFree(xp_xd_);
+    xp_xd_ = nullptr;
+    (void)hipFree(xp_hq_);
+    xp_hq_ = nullptr;
+    (void)hipFree(xp_hd_);
+    xp_hd_ = nullptr;
+    if (rc != nullptr) {
+      (void)hipHostFree(rc);
+    }
     return false;
   }
   *static_cast<volatile int*>(rc) = 0;
