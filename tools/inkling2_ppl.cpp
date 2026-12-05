@@ -5,9 +5,13 @@
 // running perplexity is printed after each chunk.
 // Default leg: the single-token decode loop (ForwardToken), the path
 // generation takes. With "prompt": one batched prompt pass per chunk, the
-// path a prompt takes (n_ctx at most 2048, one prompt chunk).
+// path a prompt takes (n_ctx at most 2048, one prompt chunk). With "rowsN"
+// (N = 2..8): after the first token, the chunk is walked N tokens at a time
+// through the verification rows pass (every row committed), the path a
+// drafted reply takes.
 // Usage:
-//   inkling2_ppl <model.gguf> <corpus.txt> [n_ctx=512] [n_chunks=8] [prompt]
+//   inkling2_ppl <model.gguf> <corpus.txt> [n_ctx=512] [n_chunks=8]
+//                [prompt | rowsN]
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -57,6 +61,12 @@ int main(int argc, char** argv) {
     const int n_ctx = argc > 3 ? std::stoi(argv[3]) : 512;
     const int n_chunks_req = argc > 4 ? std::stoi(argv[4]) : 8;
     const bool use_prompt = argc > 5 && std::string(argv[5]) == "prompt";
+    const int rows_n = (argc > 5 && std::string(argv[5]).rfind("rows", 0) == 0)
+                           ? std::stoi(std::string(argv[5]).substr(4))
+                           : 0;
+    if (rows_n != 0 && (rows_n < 2 || rows_n > 8)) {
+      throw std::runtime_error("rowsN takes N in 2..8");
+    }
     if (n_ctx < 4 || n_chunks_req < 1) {
       throw std::runtime_error("n_ctx must be at least 4 and n_chunks 1");
     }
@@ -102,7 +112,7 @@ int main(int argc, char** argv) {
               << " n_ctx=" << n_ctx << " first=" << first
               << " n_chunk=" << n_chunk
               << " leg=" << (use_prompt ? "prompt" : "decode")
-              << " model=" << argv[1] << "\n";
+              << " rows=" << rows_n << " model=" << argv[1] << "\n";
     if (n_chunk < 1) {
       throw std::runtime_error("corpus is shorter than one n_ctx chunk");
     }
@@ -134,6 +144,33 @@ int main(int argc, char** argv) {
           sum_nll += nll;
           sum_nll2 += nll * nll;
           ++count;
+        }
+      } else if (rows_n != 0) {
+        (void)executor->ForwardToken(ids[0], 0, false);
+        for (int pos = 1; pos <= n_ctx - 2; pos += rows_n) {
+          const int n = std::min(rows_n, n_ctx - 1 - pos);
+          const std::vector<superroc::tokenization::TokenId> cands(
+              ids.begin() + pos, ids.begin() + pos + n);
+          (void)executor->ForwardVerificationChunk(
+              cands, static_cast<std::uint32_t>(pos), true);
+          const std::span<const float> rows_logits =
+              executor->GetVerificationLogits();
+          const std::size_t vocab =
+              rows_logits.size() / static_cast<std::size_t>(n);
+          for (int i = 0; i < n; ++i) {
+            const int p = pos + i;
+            if (p >= first) {
+              const double nll = TokenNll(
+                  rows_logits.subspan(static_cast<std::size_t>(i) * vocab,
+                                      vocab),
+                  ids[static_cast<std::size_t>(p + 1)]);
+              sum_nll += nll;
+              sum_nll2 += nll * nll;
+              ++count;
+            }
+          }
+          executor->CommitVerificationChunk(cands,
+                                            static_cast<std::uint32_t>(pos));
         }
       } else {
         for (int pos = 0; pos <= n_ctx - 2; ++pos) {
@@ -167,7 +204,7 @@ int main(int argc, char** argv) {
     std::cout << "PPL " << ppl << " scored_tokens=" << count
               << " n_chunk=" << n_chunk << " n_ctx=" << n_ctx
               << " leg=" << (use_prompt ? "prompt" : "decode")
-              << " corpus=" << argv[2] << "\n";
+              << " rows=" << rows_n << " corpus=" << argv[2] << "\n";
     return 0;
   } catch (const std::exception& ex) {
     std::cerr << "inkling2_ppl: " << ex.what() << "\n";

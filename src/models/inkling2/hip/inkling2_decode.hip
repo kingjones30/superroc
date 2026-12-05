@@ -1361,28 +1361,64 @@ static bool RunF1Wide(QwenGpuArena& arena,
     wide_wts = g_ink_rows_weights;
   }
   const size_t rb_k = superroc_fp4_row_bytes(qtype, static_cast<int>(hidden));
-  if (superroc_ink_moe_wide_gate(
-          layer.ffn_gate_up_exps.data, rb_k, wide_ids,
-          static_cast<int>(nrows), wide_xq, wide_xd, g_ink_wide_hq,
-          g_ink_wide_hd, static_cast<int>(ctx.expert_ff),
-          static_cast<int>(n_exec), static_cast<int>(n_expert),
-          static_cast<int>(hidden), beta, lb, g_ink_wide_rc,
-          stream) != SUPERROC_FP4_OK) {
-    Inkling2RowsFallbackOnce(9, "wide-gate");
-    return false;
-  }
-  if (superroc_fp4_moe_union_plan_only(
-          wide_ids, static_cast<int>(nrows), static_cast<int>(n_exec),
-          static_cast<int>(n_expert), g_ink_wide_plan, g_ink_wide_rc,
-          stream) != SUPERROC_FP4_OK) {
-    Inkling2RowsFallbackOnce(9, "wide-plan");
-    return false;
+  const std::size_t rb_ff = superroc_fp4_row_bytes(qtype, 1152);
+  if (models::inkling2::Inkling2MoePlanEnabled()) {
+    // The union plan first (one thread per pair), then a gate + up that
+    // reads it for 1..3 rows (from 4 rows the self-planning kernel is
+    // faster). Outputs equal the default order's byte for byte.
+    if (superroc_ink_moe_wide_plan(
+            wide_ids, static_cast<int>(nrows), static_cast<int>(n_exec),
+            static_cast<int>(n_expert), g_ink_wide_plan, g_ink_wide_rc,
+            stream) != SUPERROC_FP4_OK) {
+      Inkling2RowsFallbackOnce(9, "wide-plan-first");
+      return false;
+    }
+    const int gate_rc =
+        nrows <= 3
+            ? superroc_ink_moe_wide_gate_plan(
+                  layer.ffn_gate_up_exps.data, rb_k, g_ink_wide_plan,
+                  static_cast<int>(nrows), wide_xq, wide_xd, g_ink_wide_hq,
+                  g_ink_wide_hd, static_cast<int>(ctx.expert_ff),
+                  static_cast<int>(n_exec), static_cast<int>(hidden), beta,
+                  lb, stream)
+            : superroc_ink_moe_wide_gate(
+                  layer.ffn_gate_up_exps.data, rb_k, wide_ids,
+                  static_cast<int>(nrows), wide_xq, wide_xd, g_ink_wide_hq,
+                  g_ink_wide_hd, static_cast<int>(ctx.expert_ff),
+                  static_cast<int>(n_exec), static_cast<int>(n_expert),
+                  static_cast<int>(hidden), beta, lb, g_ink_wide_rc, stream);
+    if (gate_rc != SUPERROC_FP4_OK) {
+      Inkling2RowsFallbackOnce(9, "wide-gate-plan-fed");
+      return false;
+    }
+    static bool said = false;
+    if (!said) {
+      said = true;
+      std::fprintf(stderr, "inkling2: plan-fed routed experts on\n");
+    }
+  } else {
+    if (superroc_ink_moe_wide_gate(
+            layer.ffn_gate_up_exps.data, rb_k, wide_ids,
+            static_cast<int>(nrows), wide_xq, wide_xd, g_ink_wide_hq,
+            g_ink_wide_hd, static_cast<int>(ctx.expert_ff),
+            static_cast<int>(n_exec), static_cast<int>(n_expert),
+            static_cast<int>(hidden), beta, lb, g_ink_wide_rc,
+            stream) != SUPERROC_FP4_OK) {
+      Inkling2RowsFallbackOnce(9, "wide-gate");
+      return false;
+    }
+    if (superroc_fp4_moe_union_plan_only(
+            wide_ids, static_cast<int>(nrows), static_cast<int>(n_exec),
+            static_cast<int>(n_expert), g_ink_wide_plan, g_ink_wide_rc,
+            stream) != SUPERROC_FP4_OK) {
+      Inkling2RowsFallbackOnce(9, "wide-plan");
+      return false;
+    }
   }
   // The combine writes every row's ffn_out directly (rows[0].s.ffn_out spans
   // all rows contiguously, as the union path already relies on). The down
   // grid covers the largest possible distinct count; blocks beyond the plan's
   // count return at once, so the host never reads the count back.
-  const std::size_t rb_ff = superroc_fp4_row_bytes(qtype, 1152);
   if (superroc_ink_moe_wide_down(
           qtype, layer.ffn_down_exps.data, rb_ff, g_ink_wide_hq, g_ink_wide_hd,
           g_ink_wide_part, g_ink_wide_plan, static_cast<int>(nrows * n_exec),
@@ -5245,7 +5281,51 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
     // v_base and walks positions pos0+r exactly as the removed batched launch
     // did. RelNormKv above already wrote each row's plane with per-row exact
     // math; the row projection and everything downstream stay batched.
-    for (std::uint32_t r = 0; r < nrows; ++r) {
+    // Visits on the S2 path, and full-context visits on the V6 path, run
+    // 2..4 rows per launch on shared K/V tiles (same bits per row) when the
+    // rows share one split count; the rest run per row.
+    std::uint32_t r_begin = 0;
+    if (!ctx.multi_rows && models::inkling2::Inkling2VattnSharedEnabled()) {
+      while (r_begin + 2U <= nrows) {
+        const std::uint32_t rc = std::min(nrows - r_begin, 4U);
+        const std::size_t rb = r_begin;
+        bool ran = LaunchInkling2DecodeAttentionS2SharedRows(
+            rows[0].s.q + rb * q_stride, q_stride, k_base, v_base,
+            rows[0].s.table + rb * table_stride, table_stride,
+            rows[0].s.scores + rb * scores_row_stride, max_context,
+            scores_row_stride, rows[0].s.attn + rb * attn_stride, attn_stride,
+            rows[0].s.dattn_partials + rb * partials_row_stride,
+            partials_row_stride, heads, kv_heads, head_dim, plane_rows,
+            is_local ? window : plane_rows, rows[0].pos + r_begin, extent, rc,
+            stream, fuse ? rows[0].s.gate + rb * gate_stride : nullptr,
+            gate_stride);
+        if (!ran && !is_local) {
+          ran = LaunchInkling2DecodeAttentionV6SharedRows(
+              rows[0].s.q + rb * q_stride, q_stride, k_base, v_base,
+              rows[0].s.table + rb * table_stride, table_stride,
+              rows[0].s.scores + rb * scores_row_stride, max_context,
+              scores_row_stride, rows[0].s.attn + rb * attn_stride,
+              attn_stride,
+              rows[0].s.dattn_partials + rb * partials_row_stride,
+              partials_row_stride, heads, kv_heads, head_dim, plane_rows,
+              rows[0].pos + r_begin, extent, rc, stream,
+              fuse ? rows[0].s.gate + rb * gate_stride : nullptr,
+              gate_stride);
+        }
+        if (!ran) {
+          break;
+        }
+        r_begin += rc;
+      }
+      static unsigned long long shared_visits = 0;
+      if (r_begin != 0 && (shared_visits++ & 0xffffULL) == 0ULL) {
+        std::fprintf(stderr,
+                     "inkling2: shared-tile verify attention ran (rows=%u, "
+                     "visits so far %llu)\n",
+                     static_cast<unsigned>(nrows), shared_visits);
+      }
+    }
+    for (std::uint32_t r = r_begin; r < nrows; ++r) {
       const std::size_t rr = r;
       const __half* const k_r = ctx.multi_rows ? host_k[r] : k_base;
       const __half* const v_r = ctx.multi_rows ? host_v[r] : v_base;

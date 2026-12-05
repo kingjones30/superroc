@@ -186,6 +186,44 @@ void LaunchInkling2DecodeAttentionV5(
 // or when a row would take the V6s/V5/V4/V3 path (n > 8192 or the V6S
 // opt-in); the rows launcher covers the S2/M1/V6 paths the lane's planes
 // (<= 4096 cells) can reach.
+// The production S2 decode attention (QKPAR scores, 32-cell tiles) for 2..4
+// rows of one visit in one launch, rows at pos0 + r (window = the plane rows
+// on a full-context visit, whose plane holds positions unwrapped): the rows'
+// K and V tiles are staged once and each row runs the one-row kernel's
+// arithmetic, so its bits equal those of LaunchInkling2DecodeAttentionV2 at
+// that row's position (no Q8_1 fold). Per-row q, table, scores, out, partials
+// and gate at the given strides. Returns false (nothing launched) when the
+// shape, the S2 settings, or a row's split count (all rows must share it)
+// fall outside that case.
+// The production V6 decode attention (full-context visits past 1024 cells)
+// for 2..4 rows in one split launch, rows at pos0 + r: the rows' K and V
+// tiles are staged once and each row runs the one-row kernel's arithmetic;
+// each row's combine then runs as the one-row path's does, so its bits equal
+// those of LaunchInkling2DecodeAttentionV2 at that row's position (no Q8_1
+// fold). Returns false (nothing launched) when the shape, the V6 settings or
+// a row's split count (all rows must share it) fall outside that case.
+bool LaunchInkling2DecodeAttentionV6SharedRows(
+    const float* q, std::uint32_t q_stride, const __half* k_base,
+    const __half* v_base, const float* table, std::uint32_t table_stride,
+    float* scores, std::uint32_t scores_stride,
+    std::uint32_t scores_row_stride, float* out, std::uint32_t out_stride,
+    float* partials, std::uint32_t partials_row_stride, std::uint32_t heads,
+    std::uint32_t kv_heads, std::uint32_t head_dim, std::uint32_t plane_rows,
+    std::uint32_t pos0, std::uint32_t extent, std::uint32_t rows,
+    hipStream_t stream, const float* gate = nullptr,
+    std::uint32_t gate_stride = 0);
+
+bool LaunchInkling2DecodeAttentionS2SharedRows(
+    const float* q, std::uint32_t q_stride, const __half* k_base,
+    const __half* v_base, const float* table, std::uint32_t table_stride,
+    float* scores, std::uint32_t scores_stride,
+    std::uint32_t scores_row_stride, float* out, std::uint32_t out_stride,
+    float* partials, std::uint32_t partials_row_stride, std::uint32_t heads,
+    std::uint32_t kv_heads, std::uint32_t head_dim, std::uint32_t plane_rows,
+    std::uint32_t window, std::uint32_t pos0, std::uint32_t extent,
+    std::uint32_t rows, hipStream_t stream, const float* gate = nullptr,
+    std::uint32_t gate_stride = 0);
+
 void LaunchInkling2DecodeAttentionV2Rows(
     const float* q, std::uint32_t q_stride, const __half* k_base,
     const __half* v_base, const float* table, std::uint32_t table_stride,

@@ -589,6 +589,19 @@ int superroc_ink_moe_wide_down(int qtype, const void* down, size_t rb_ff,
                                const int8_t* hq, const float* hd,
                                float* partial, const int* plan_d,
                                int max_distinct, hipStream_t stream);
+// The gate + up step fed by the union plan (built before the launch):
+// byte-equal outputs, the distinct list read instead of rebuilt.
+int superroc_ink_moe_wide_gate_plan(const void* gate_up, size_t rb_k,
+                                    const int* plan_d, int rows,
+                                    const int8_t* xq, const float* xd,
+                                    int8_t* hq, float* hd, int n_ff,
+                                    int n_used, int k, float beta, float lb,
+                                    hipStream_t stream);
+// The union plan (same layout and order as superroc_fp4_moe_union_plan_only)
+// built by one thread per pair.
+int superroc_ink_moe_wide_plan(const int* ids_d, int rows, int n_used,
+                               int n_expert, int* plan_d, int* rc_d,
+                               hipStream_t stream);
 
 #ifdef __cplusplus
 }

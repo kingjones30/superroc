@@ -441,6 +441,230 @@ __global__ void InkMoeWideDown(const uint8_t* dn, const int8_t* hq,
   }
 }
 
+// Plan-fed gate + up (SUPERROC_INK_MOE_PLAN=1). The distinct list comes from
+// the union plan, built before the launch, so no block builds it, and every
+// lane issues its first weight loads before the activations are staged. The
+// arithmetic of every output is the one of InkMoeWideGate, in the same order.
+template <int R>
+__device__ __forceinline__ void GateStep(const uint4 (&qa)[9],
+                                         const uint4 (&qu)[9], int g,
+                                         int used_mask, bool masked,
+                                         int8_t (*sx)[2304], float (*sd)[72],
+                                         float (&da)[R], float (&db)[R]) {
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int qb = 8 * g + i;
+    uint32_t a, b, cc, dd, s;
+    cut8(qa, i, a, b, cc, dd, s);
+    const int2 v0 = cb16(a), v1 = cb16(b), v2 = cb16(cc), v3 = cb16(dd);
+    const float glo = sc_half((uint8_t)(s & 0xffu));
+    const float ghi = sc_half((uint8_t)((s >> 8) & 0xffu));
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      if (!masked || (used_mask & (1 << r))) {
+        dotb_row(v0, v1, v2, v3, glo, ghi, sx[r], sd[r], qb, da[r]);
+      }
+    }
+    uint32_t e2, f2, g2, h2, s2;
+    cut8(qu, i, e2, f2, g2, h2, s2);
+    const int2 w0 = cb16(e2), w1 = cb16(f2), w2 = cb16(g2), w3 = cb16(h2);
+    const float ulo = sc_half((uint8_t)(s2 & 0xffu));
+    const float uhi = sc_half((uint8_t)((s2 >> 8) & 0xffu));
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      if (!masked || (used_mask & (1 << r))) {
+        dotb_row(w0, w1, w2, w3, ulo, uhi, sx[r], sd[r], qb, db[r]);
+      }
+    }
+  }
+}
+
+template <int R, bool MASKED, int W, int UN>
+__global__ void __launch_bounds__(32 * W)
+    InkMoeWideGatePlan(const uint8_t* gate_up, size_t rb_k, const int* plan,
+                       const int8_t* xq, const float* xd, int8_t* hq,
+                       float* hd, int n_ff, int n_used, float beta, float lb) {
+  const int tid = (int)threadIdx.x, lane = tid & 31, w = tid >> 5;
+  const int t = lane / 9, g = lane - t * 9;
+  const bool row_lane = (lane < 27);
+  constexpr int OUT = W * UN * 3;
+  constexpr int BPE = 1152 / OUT;
+  const int e_idx = (int)blockIdx.x / BPE;
+  const int jb = (int)blockIdx.x - e_idx * BPE;
+  if (e_idx >= plan[0]) {
+    return;
+  }
+  const int e = plan[1 + e_idx];
+  const int P = plan[65 + e_idx];
+  const int j_base = jb * OUT;
+  __shared__ int8_t sx[R][2304];
+  __shared__ float sd[R][72];
+  __shared__ float sh[R][OUT];
+  __shared__ int s_f[8];
+  const uint8_t* ebase = gate_up + (size_t)e * (size_t)(2 * n_ff) * rb_k;
+  const auto load = [&](int c, uint4(&qa)[9], uint4(&qu)[9]) {
+    const int j = j_base + w * (UN * 3) + c * 3 + t;
+    const uint4* rg = (const uint4*)(ebase + (size_t)j * rb_k) + 9 * g;
+    const uint4* ru =
+        (const uint4*)(ebase + (size_t)(n_ff + j) * rb_k) + 9 * g;
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+      qa[i] = rg[i];
+    }
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+      qu[i] = ru[i];
+    }
+  };
+  uint4 qa0[9], qu0[9];
+  if (row_lane) {
+    load(0, qa0, qu0);
+  }
+  if (tid < P) {
+    s_f[tid] = plan[129 + e_idx * 64 + tid];
+  }
+  for (int i = tid; i < R * 576; i += 32 * W) {
+    ((int*)sx)[i] = ((const int*)xq)[i];
+  }
+  for (int i = tid; i < R * 72; i += 32 * W) {
+    ((float*)sd)[i] = xd[i];
+  }
+  __syncthreads();
+  int used_mask = 0;
+  for (int i = 0; i < P; ++i) {
+    const int prow = s_f[i] / n_used;
+    if (prow >= 0 && prow < R) {
+      used_mask |= (1 << prow);
+    }
+  }
+  const auto finish = [&](int c, float(&da)[R], float(&db)[R]) {
+    const int lj = w * (UN * 3) + c * 3 + t;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      if (MASKED && !(used_mask & (1 << r))) {
+        continue;
+      }
+      const float x8 = __shfl_down_sync(~0ull, da[r], 8);
+      const float y8 = __shfl_down_sync(~0ull, db[r], 8);
+      float p = g < 8 ? da[r] : 0.f;
+      float q = g < 8 ? db[r] : 0.f;
+#pragma unroll
+      for (int off = 4; off > 0; off >>= 1) {
+        p += __shfl_down_sync(~0ull, p, (unsigned)off);
+        q += __shfl_down_sync(~0ull, q, (unsigned)off);
+      }
+      if (g == 0 && row_lane) {
+        sh[r][lj] = wide_situ(p + x8, q + y8, beta, lb);
+      }
+    }
+  };
+#pragma unroll 1
+  for (int c = 0; c < UN; ++c) {
+    if (c > 0 && row_lane) {
+      load(c, qa0, qu0);
+    }
+    asm volatile("" ::: "memory");
+    float da[R] = {};
+    float db[R] = {};
+    if (row_lane) {
+      GateStep<R>(qa0, qu0, g, used_mask, MASKED, sx, sd, da, db);
+    }
+    finish(c, da, db);
+  }
+  __syncthreads();
+  constexpr int QB = OUT / 32;
+  const int nq = P * QB;
+  for (int b0 = 0; b0 < nq; b0 += W) {
+    const int b = b0 + w;
+    const bool active = b < nq;
+    int q = 0, f = 0;
+    float v = 0.f;
+    if (active) {
+      const int pi = b / QB;
+      q = b - pi * QB;
+      f = s_f[pi];
+      v = sh[f / n_used][q * 32 + lane];
+    }
+    float m = active ? fabsf(v) : 0.f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      m = fmaxf(m, __shfl_xor_sync(~0ull, m, off));
+    }
+    const unsigned long long bits = __ballot_sync(
+        ~0ull, active && m > 0.f && fabsf(v) == m);
+    float maxv = 0.f;
+    if (m > 0.f) {
+      const int jmin = (int)__ffsll((long long)bits) - 1;
+      maxv = __shfl_sync(~0ull, v, (unsigned)jmin);
+    }
+    if (active) {
+      const float dd = (m > 0.f) ? maxv / 127.f : 0.f;
+      const float id = (dd != 0.f) ? 1.0f / dd : 0.f;
+      const int bo = (j_base + q * 32) >> 5;
+      if (lane == 0) {
+        hd[(size_t)f * (size_t)(n_ff >> 5) + (size_t)bo] = dd;
+      }
+      hq[(size_t)f * (size_t)n_ff + (size_t)(j_base + q * 32 + lane)] =
+          (int8_t)roundf(v * id);
+    }
+  }
+}
+
+// The union plan of a pass built by one thread per pair: the same layout and
+// order as superroc_fp4_moe_union_plan (distinct ids first seen first, each
+// expert's pairs ascending): plan[0] = D, plan[1+d] = id, plan[65+d] = pair
+// count, plan[129+d*64+c] = pair. A bad id sets *rc and counts as expert 0.
+__global__ void __launch_bounds__(64)
+    InkMoeWidePlanFast(const int* ids, int npairs, int n_expert, int* plan,
+                       int* rc) {
+  __shared__ int s_ids[64];
+  __shared__ int s_first[64];
+  const int f = (int)threadIdx.x;
+  int id = 0;
+  if (f < npairs) {
+    id = ids[f];
+    if (id < 0 || id >= n_expert) {
+      *rc = SUPERROC_FP4_ERR_ARG;
+      id = 0;
+    }
+    s_ids[f] = id;
+  }
+  __syncthreads();
+  int lead = f, c = 0;
+  if (f < npairs) {
+    for (int g = f - 1; g >= 0; --g) {
+      if (s_ids[g] == id) {
+        lead = g;
+        ++c;
+      }
+    }
+    s_first[f] = (lead == f) ? 1 : 0;
+  }
+  __syncthreads();
+  if (f < npairs) {
+    int d = 0;
+    for (int g = 0; g < lead; ++g) {
+      d += s_first[g];
+    }
+    plan[129 + d * 64 + c] = f;
+    if (lead == f) {
+      int count = 1;
+      for (int g = f + 1; g < npairs; ++g) {
+        count += (s_ids[g] == id) ? 1 : 0;
+      }
+      plan[1 + d] = id;
+      plan[65 + d] = count;
+    }
+  }
+  if (f == 0) {
+    int D = 0;
+    for (int g = 0; g < npairs; ++g) {
+      D += s_first[g];
+    }
+    plan[0] = D;
+  }
+}
+
 }  // namespace
 
 extern "C" {
@@ -494,6 +718,58 @@ int superroc_ink_moe_wide_down(int qtype, const void* down, size_t rb_ff,
   }
   InkMoeWideDown<<<max_distinct * 12, 256, 0, stream>>>(
       (const uint8_t*)down, hq, hd, partial, plan_d);
+  return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK
+                                         : SUPERROC_FP4_ERR_HIP;
+}
+
+int superroc_ink_moe_wide_gate_plan(const void* gate_up, size_t rb_k,
+                                    const int* plan_d, int rows,
+                                    const int8_t* xq, const float* xd,
+                                    int8_t* hq, float* hd, int n_ff,
+                                    int n_used, int k, float beta, float lb,
+                                    hipStream_t stream) {
+  if (gate_up == nullptr || plan_d == nullptr || xq == nullptr ||
+      xd == nullptr || hq == nullptr || hd == nullptr) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  if (k != 2304 || n_ff != 1152 || rb_k != 1296 || rows < 1 || rows > 8 ||
+      n_used <= 0 || n_used > 8) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  constexpr int W = 4, UN = 16, BPE = 1152 / (W * UN * 3);
+  const int grid = rows * n_used * BPE;
+#define INK_WIDE_GATE_PLAN(RR)                                             \
+  case RR:                                                                 \
+    InkMoeWideGatePlan<RR, (RR > 2), W, UN><<<grid, 32 * W, 0, stream>>>(  \
+        (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd, n_ff,       \
+        n_used, beta, lb);                                                 \
+    break
+  switch (rows) {
+    INK_WIDE_GATE_PLAN(1);
+    INK_WIDE_GATE_PLAN(2);
+    INK_WIDE_GATE_PLAN(3);
+    INK_WIDE_GATE_PLAN(4);
+    INK_WIDE_GATE_PLAN(5);
+    INK_WIDE_GATE_PLAN(6);
+    INK_WIDE_GATE_PLAN(7);
+    INK_WIDE_GATE_PLAN(8);
+    default:
+      return SUPERROC_FP4_ERR_ARG;
+  }
+#undef INK_WIDE_GATE_PLAN
+  return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK
+                                         : SUPERROC_FP4_ERR_HIP;
+}
+
+int superroc_ink_moe_wide_plan(const int* ids_d, int rows, int n_used,
+                               int n_expert, int* plan_d, int* rc_d,
+                               hipStream_t stream) {
+  if (ids_d == nullptr || plan_d == nullptr || rc_d == nullptr ||
+      rows < 1 || rows > 8 || n_used <= 0 || n_used > 8) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  InkMoeWidePlanFast<<<1, 64, 0, stream>>>(ids_d, rows * n_used, n_expert,
+                                           plan_d, rc_d);
   return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK
                                          : SUPERROC_FP4_ERR_HIP;
 }

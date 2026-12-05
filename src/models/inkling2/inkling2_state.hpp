@@ -47,6 +47,34 @@ static constexpr std::uint32_t kInkling2Rows2Control = 4u;
   return static_cast<std::uint32_t>(v);
 }
 
+/// Plan-fed routed experts (SUPERROC_INK_MOE_PLAN, exact "1"): the wide
+/// expert step builds the union plan first and the gate + up and down
+/// kernels read it (weights loaded a step ahead, all of an expert's pairs in
+/// one down walk). Outputs byte-equal to the default kernels, for the plain
+/// step and the rows pass alike. Read once.
+[[nodiscard]] inline bool Inkling2MoePlanEnabled() noexcept {
+  static const bool enabled = []() {
+    const char* e = std::getenv("SUPERROC_INK_MOE_PLAN");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return enabled;
+}
+
+/// Shared-tile verify attention switch (SUPERROC_INK_VATTN_SHARED, exact
+/// "1"): on the S2 attention path of a rows pass (windowed visits, and
+/// full-context visits up to 1024 cells) and on the V6 path (full-context
+/// visits past 1024 cells), 2..4 rows that share one split count run the
+/// production kernel's arithmetic in one launch that stages the rows' K and V
+/// tiles once; each row's bits equal the one-row kernel's.
+/// Read once.
+[[nodiscard]] inline bool Inkling2VattnSharedEnabled() noexcept {
+  static const bool enabled = []() {
+    const char* e = std::getenv("SUPERROC_INK_VATTN_SHARED");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return enabled;
+}
+
 /// One entry of the slot walk: the cache slot, its position inside the pass
 /// (block starts are `ip % mix_block_size == 0`), the pass (0 = the physical
 /// pass, >= 1 = a re-entered pass whose inputs get the cross-pass control), and
