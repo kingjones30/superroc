@@ -140,28 +140,36 @@ __device__ inline Raw FetchRaw(const std::uint8_t* blk, int j, int part) {
 template<int kQ>
 __device__ inline void DecodeRaw(const Raw& r, int j, float* v) {
   if constexpr (kQ == kQ4K) {
-    std::uint8_t hdr[16];
-    __builtin_memcpy(hdr, &r.a, 16);
-    std::uint8_t qs[16];
-    __builtin_memcpy(qs, &r.b, 16);
-    const float d = HalfBitsToFloat(Load16(hdr));
-    const float dmin = HalfBitsToFloat(Load16(hdr + 2));
-    const std::uint8_t* sc = hdr + 4;
+    // Header bytes are taken out of the four words with shifts and selects:
+    // a byte array indexed by the run-time sub-block j would live in scratch.
+    const float d = HalfBitsToFloat(static_cast<std::uint16_t>(r.a.x));
+    const float dmin =
+        HalfBitsToFloat(static_cast<std::uint16_t>(r.a.x >> 16));
+    // Scale bytes 4..15 of the header: sc[i] is header byte 4 + i.
+    const int lo = j & 3;
+    const std::uint32_t w4 = r.a.y;   // bytes 4..7
+    const std::uint32_t w8 = r.a.z;   // bytes 8..11
+    const std::uint32_t w12 = r.a.w;  // bytes 12..15
+    const int b4 = static_cast<int>((w4 >> (8 * lo)) & 0xFF);    // sc[lo]
+    const int b8 = static_cast<int>((w8 >> (8 * lo)) & 0xFF);    // sc[lo + 4]
+    const int b12 = static_cast<int>((w12 >> (8 * lo)) & 0xFF);  // sc[lo + 8]
     int s = 0;
     int mn = 0;
     if (j < 4) {
-      s = sc[j] & 63;
-      mn = sc[j + 4] & 63;
+      s = b4 & 63;
+      mn = b8 & 63;
     } else {
-      s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4);
-      mn = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+      s = (b12 & 0xF) | ((b4 >> 6) << 4);
+      mn = (b12 >> 4) | ((b8 >> 6) << 4);
     }
     const float d1 = MulRn(d, static_cast<float>(s));
     const float m1 = MulRn(dmin, static_cast<float>(mn));
     const int shift = (j % 2) * 4;
+    const std::uint32_t qw[4] = {r.b.x, r.b.y, r.b.z, r.b.w};
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
-      const int q = (qs[i] >> shift) & 0xF;
+      const int q =
+          static_cast<int>((qw[i / 4] >> (8 * (i % 4) + shift)) & 0xF);
       v[i] = SubRn(MulRn(d1, static_cast<float>(q)), m1);
     }
   } else {
