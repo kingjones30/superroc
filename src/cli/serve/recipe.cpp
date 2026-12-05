@@ -902,11 +902,16 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DECODE_KFAST", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_LOOP_FUSE", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_MOE_F16_TR", "128", kExact}},
+    // Multi-row verify pass: the routed experts read one union plan, and
+    // rows that share a split count share one attention launch. Both give
+    // the default kernels' results bit for bit.
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_MOE_PLAN", "1", kExact}},
     {ModelFamilyId::kInkling2Loop,
      {"SUPERROC_INK_PREFILL_CHUNK", "4096", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_QFOLD_ATTN", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_QFOLD_MOE", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_QFOLD_USE", "1", kExact}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_VATTN_SHARED", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_ATTN_FASTEDGE", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_CTRL_MMA", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DATTN_QKPAR", "1", kTuned}},

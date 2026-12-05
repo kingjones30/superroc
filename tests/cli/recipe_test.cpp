@@ -1125,6 +1125,20 @@ void TestFamilyTable() {
         "bailingmoe3 lists the Ling-3.2-air ROCmFP4 and Ling-3.0-flash "
         "layouts");
   }
+  {
+    const std::vector<FamilySwitch> ink_rows =
+        superroc::cli::FamilySwitches("inkling2_loop");
+    int verify_exact = 0;
+    for (const FamilySwitch& sw : ink_rows) {
+      if ((sw.key == "SUPERROC_INK_MOE_PLAN" ||
+           sw.key == "SUPERROC_INK_VATTN_SHARED") &&
+          sw.value == "1" && sw.tier == FamilyTier::kExact) {
+        ++verify_exact;
+      }
+    }
+    Check(verify_exact == 2,
+          "inkling2 carries the two exact verify-pass switches");
+  }
   // Flint's tuned prompt experts keep shift 4 (the F16 overflow guard
   // reruns a call that overflows at a larger shift, so files with larger
   // expert products need no other value).
