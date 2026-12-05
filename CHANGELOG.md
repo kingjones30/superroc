@@ -6,6 +6,8 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.22.2] - 2026-12-05
+
 ### Changed
 
 - LFM2 and LFM2 MoE decode faster at long context: one-token attention reads
