@@ -83,10 +83,12 @@ bool HcQ8On() {
   return on;
 }
 
+// SUPERROC_FN_KQ_DENSE (default on; =0 turns it off), read the same way as
+// in the executor: the K-quant dense route stages F16 rows.
 bool KqDenseInputs() {
   static const bool on = [] {
     const char* e = std::getenv("SUPERROC_FN_KQ_DENSE");
-    return e != nullptr && e[0] == '1' && e[1] == '\0';
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
   }();
   return on;
 }

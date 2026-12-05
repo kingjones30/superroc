@@ -115,10 +115,15 @@ bool KqExperts() {
   }();
   return on;
 }
-/// SUPERROC_FN_KQ_DENSE=1 (opt-in, measured): wide batches of stock Q4_K /
-/// Q6_K dense projections on the F16 matrix-core K-quant kernel.
+/// SUPERROC_FN_KQ_DENSE (default on; =0 turns it off): wide batches of
+/// stock Q4_K / Q6_K dense projections take the F16 matrix-core K-quant
+/// kernel (F16 activations, F32 accumulation) instead of the Q8_1 tiles.
+/// Not exact against the Q8_1 route; quality gated.
 bool KqDense() {
-  static const bool on = LfnEnvExact1("SUPERROC_FN_KQ_DENSE");
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FN_KQ_DENSE");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
   return on;
 }
 bool IsKqDown(GgmlType t) {
@@ -2754,6 +2759,16 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
       n_tokens <= options_.max_batch && w.cols <= model_->max_half_cols() &&
       superroc_kq_routed_supported(static_cast<int>(w.type), 64, w.rows,
                                    w.cols) != 0) {
+    static bool said = false;
+    if (!said) {
+      said = true;
+      std::fprintf(stderr,
+                   "SUPERROC_FN_KQ_DENSE on (K-quant dense projections on "
+                   "the F16 matrix-core route; =0 keeps the Q8_1 tiles; "
+                   "first: type %d, %zu x %zu)\n",
+                   static_cast<int>(w.type), static_cast<std::size_t>(w.rows),
+                   static_cast<std::size_t>(w.cols));
+    }
     PrepareHalfInput(x, n_tokens, w.cols);
     if (superroc_kq_dense_f16(static_cast<int>(w.type), w.data,
                               static_cast<const __half*>(s_.x_half), out,
