@@ -1098,6 +1098,33 @@ void TestFamilyTable() {
               " carries the exact attention switch and the two tuned prompt "
               "switches");
   }
+  {
+    const std::vector<FamilySwitch> ling =
+        superroc::cli::FamilySwitches("bailingmoe3");
+    const auto tier_of = [&](std::string_view key) -> int {
+      for (const FamilySwitch& sw : ling) {
+        if (sw.key == key && sw.value == "1") {
+          return sw.tier == FamilyTier::kExact ? 1 : 2;
+        }
+      }
+      return 0;
+    };
+    Check(tier_of("SUPERROC_LING3_PF_GROUP_PAR") == 1 &&
+              tier_of("SUPERROC_LING3_PF_FUSE_SWIGLU") == 1,
+          "bailingmoe3 carries the two exact prompt switches");
+    Check(tier_of("LING3_MLA_FW") == 2,
+          "bailingmoe3 keeps the fused MLA attention in the tuned tier");
+    const std::vector<std::uint64_t> ling_layouts =
+        superroc::cli::FamilyCheckedLayouts("bailingmoe3");
+    Check(
+        std::find(ling_layouts.begin(), ling_layouts.end(),
+                  std::uint64_t{0xee9fd6d0c8b750adULL}) != ling_layouts.end() &&
+            std::find(ling_layouts.begin(), ling_layouts.end(),
+                      std::uint64_t{0x2f383f1c84d397d1ULL}) !=
+                ling_layouts.end(),
+        "bailingmoe3 lists the Ling-3.2-air ROCmFP4 and Ling-3.0-flash "
+        "layouts");
+  }
   // Flint's tuned prompt experts keep shift 4 (the F16 overflow guard
   // reruns a call that overflows at a larger shift, so files with larger
   // expert products need no other value).

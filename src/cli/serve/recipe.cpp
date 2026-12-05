@@ -949,6 +949,14 @@ constexpr FamilyRow kFamilyRows[] = {
     // With MTP drafting on, the prompt cache needs the MTP head's state in
     // the snapshot; without this switch follow-up turns are not reused.
     {ModelFamilyId::kBailingMoe3, {"SUPERROC_LING3_MTP_CACHE", "1", kExact}},
+    // Prompt pass: the expert grouping of a chunk runs in parallel (one
+    // thread without it once a 2048-token chunk has 16,384 slots), and the
+    // routed swiglu is fused with the quantise of its output. Both reproduce
+    // the serial results bit for bit (kernels/ling3_moe_group.hip,
+    // ling3_wmma_swiglu_quant).
+    {ModelFamilyId::kBailingMoe3, {"SUPERROC_LING3_PF_GROUP_PAR", "1", kExact}},
+    {ModelFamilyId::kBailingMoe3,
+     {"SUPERROC_LING3_PF_FUSE_SWIGLU", "1", kExact}},
     {ModelFamilyId::kBailingMoe3, {"LING3_MLA_FW", "1", kTuned}},
     {ModelFamilyId::kBailingMoe3, {"LING3_MLA_TILE", "1", kTuned}},
     {ModelFamilyId::kBailingMoe3, {"LING3_MLA_TILE_MAX", "16384", kTuned}},
@@ -1034,6 +1042,8 @@ constexpr CheckedLayoutRow kCheckedLayouts[] = {
      "Flint-1.1-40B-A2.5B-Q4_0-ROCmFP4-COHERENT-PAS.gguf"},
     {::superroc::core::ModelFamilyId::kBailingMoe3, 0x2f383f1c84d397d1ULL,
      "Ling-3.0-flash-ROCmFP4-STRIX-MTP-Q4_0-00001-of-00002.gguf"},
+    {::superroc::core::ModelFamilyId::kBailingMoe3, 0xee9fd6d0c8b750adULL,
+     "Ling-3.2-air-Q4_0-ROCmFP4-STRIX-imatrix-headQ6K.gguf"},
     {::superroc::core::ModelFamilyId::kQwen4Exp, 0xba22017383402cffULL,
      "Qwen4-35B-A3B-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf"},
     {::superroc::core::ModelFamilyId::kLfm2, 0xe6219e06c901793bULL,
