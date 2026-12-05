@@ -147,6 +147,9 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(lfm2_kv_f16_test  # LFM2
     tests/models/lfm2/hip/lfm2_kv_f16_test.cpp  # LFM2
     "hip;gpu;kernels;lfm2")  # LFM2
+  add_qwen_hip_test(lfm2_wide_split_test
+    tests/models/lfm2/hip/lfm2_wide_split_test.cpp
+    "hip;gpu;kernels;lfm2")
   add_qwen_hip_test(glimmer_s1_token
     tests/models/glimmer/hip/glimmer_s1_token.cpp
     "hip;gpu;kernels;glimmer;s1;token;external-model")  # GLIMMER
