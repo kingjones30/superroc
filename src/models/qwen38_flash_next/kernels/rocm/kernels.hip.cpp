@@ -4292,7 +4292,7 @@ __global__ void AttentionKernel(
     float* partials, const std::uint32_t* start_pos, std::uint32_t heads,
     std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
     const std::uint32_t* lists, const std::uint32_t* counts,
-    std::uint32_t capacity) {
+    std::uint32_t capacity, std::uint32_t first_row = 0) {
   constexpr std::uint32_t kTile = 256;
   constexpr std::uint32_t kWindow = 1024;  // blocks compacted per pass
   const std::uint32_t split = blockIdx.z;
@@ -4311,7 +4311,7 @@ __global__ void AttentionKernel(
   // A block serves kGroup query heads of one KV head: every K and V row it
   // loads feeds each head's unchanged arithmetic.
   const std::uint32_t h0 = blockIdx.x * kGroup;
-  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t t = blockIdx.y + first_row;
   const std::uint32_t pos = *start_pos + t;
   const std::uint32_t kvh = h0 / (heads / kv_heads);
   const std::uint32_t n_kv = pos + 1;
@@ -5541,7 +5541,7 @@ constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
 #pragma push_macro("__syncthreads")
 #undef __syncthreads
 template<std::uint32_t kGqa, std::uint32_t kQueryRows, std::uint32_t kKeys,
-         bool kPackHeads>
+         bool kPackHeads, bool kLongUnion = false>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
@@ -5697,7 +5697,82 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   __shared__ unsigned wave_counts[8];
   bool compact = false;
   unsigned selected = 0;
-  if (sparse) {
+  if (sparse && kLongUnion) {
+    // Any number of mask words (contexts past 262,144 tokens): the same
+    // consecutive word ranges per thread and the same prefix scan, with the
+    // words visited twice (count, then emit) instead of held in registers.
+    // The compact list is therefore identical, entry for entry, to the one
+    // the register path builds wherever both apply. The launcher admits this
+    // path only when the selections are known to fit the compact list.
+    const unsigned live_rows = min(kQueryRows, n_tokens - query_start);
+    const unsigned word_count = (n_blocks + 31) / 32;
+    const unsigned words_per_thread = (word_count + 255) / 256;
+    const auto union_bits = [&](unsigned w, unsigned* rows) {
+      unsigned bits = 0;
+#pragma unroll
+      for (unsigned r = 0; r < kMaskRows; ++r) {
+        rows[r] = 0;
+        if (r < live_rows) {
+          rows[r] = mask[size_t(query_start + r) * mask_words + w];
+          bits |= rows[r];
+        }
+      }
+      if (w * 32 >= tail_block)
+        bits = ~0u;
+      else if ((w + 1) * 32 > tail_block)
+        bits |= ~0u << (tail_block % 32);
+      if ((w + 1) * 32 > n_blocks)
+        bits &= (1u << (n_blocks % 32)) - 1u;
+      return bits;
+    };
+    unsigned count = 0;
+    for (unsigned j = 0; j < words_per_thread; ++j) {
+      const unsigned w = tid * words_per_thread + j;
+      if (w < word_count) {
+        unsigned rows[kMaskRows];
+        count += __popc(union_bits(w, rows));
+      }
+    }
+    unsigned scan = count;
+#pragma unroll
+    for (unsigned offset = 1; offset < 32; offset *= 2) {
+      unsigned before = __shfl_up(scan, offset, 32);
+      if (lane >= offset)
+        scan += before;
+    }
+    if (lane == 31)
+      wave_counts[wave] = scan;
+    __syncthreads();
+    unsigned prefix = scan - count;
+#pragma unroll
+    for (unsigned w = 0; w < 8; ++w) {
+      if (w < wave)
+        prefix += wave_counts[w];
+      selected += wave_counts[w];
+    }
+    compact = selected <= kListCapacity;
+    for (unsigned j = 0; j < words_per_thread; ++j) {
+      const unsigned word = tid * words_per_thread + j;
+      if (word >= word_count)
+        break;
+      unsigned rows[kMaskRows];
+      unsigned bits = union_bits(word, rows);
+      if (compact) {
+        while (bits) {
+          unsigned bit = __builtin_ctz(bits);
+          unsigned members = 0;
+#pragma unroll
+          for (unsigned r = 0; r < kMaskRows; ++r)
+            members |= ((rows[r] >> bit) & 1u) << r;
+          union_words[prefix++] = (word * 32 + bit) | (members << kMemberShift);
+          bits &= bits - 1;
+        }
+      } else if (word < kListCapacity) {
+        union_words[word] = bits;
+      }
+    }
+    __syncthreads();
+  } else if (sparse) {
     // Consecutive word ranges per thread make the prefix scan preserve
     // increasing block order, including ties and the always-visible tail.
     const unsigned live_rows = min(kQueryRows, n_tokens - query_start);
@@ -10727,9 +10802,30 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                const std::uint32_t* start_pos, std::uint32_t heads,
                std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
                hipStream_t stream, std::uint32_t* lists, std::uint32_t* counts,
-               std::uint32_t list_capacity, bool shared_rows) {
+               std::uint32_t list_capacity, bool shared_rows,
+               std::uint32_t first_row) {
   if (d != 256) {
     return;  // the kernel is written for the model's 256-wide heads
+  }
+  if (first_row != 0) {
+    // Rows first_row .. first_row + n_tokens - 1 of a wide batch, one block
+    // per (head group, row), as the full launch would run them.
+    if (partials != nullptr || (heads / kv_heads) % 4 != 0) {
+      return;
+    }
+    const auto launch_rows = [&](auto kernel, std::uint32_t group) {
+      hipLaunchKernelGGL(kernel, dim3(heads / group, n_tokens, 1),
+                         dim3(kThreads), 0, stream, q, k_cache, v_cache, mask,
+                         mask_words, out, nullptr, start_pos, heads, kv_heads,
+                         d, ratio, nullptr, nullptr, 0u, first_row);
+    };
+    // The kernel choice follows the whole batch's width (first_row + rows).
+    if (first_row + n_tokens <= 2) {
+      launch_rows(AttentionKernel<2>, 2);
+    } else {
+      launch_rows(AttentionKernel<4>, 4);
+    }
+    return;
   }
   const std::uint32_t z = partials != nullptr ? std::max(splits, 1u) : 1u;
   if (ratio != 4 || mask == nullptr || lists == nullptr || counts == nullptr ||
@@ -10804,7 +10900,7 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
     hipLaunchKernelGGL(kernel, dim3(heads / group, n_tokens, z), dim3(kThreads),
                        0, stream, q, k_cache, v_cache, mask, mask_words, out,
                        partials, start_pos, heads, kv_heads, d, ratio, lists,
-                       counts, list_capacity);
+                       counts, list_capacity, 0u);
   };
   if (n_tokens <= 2) {
     launch(AttentionKernel<2>, 2);
@@ -10830,17 +10926,30 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t start_pos, std::uint32_t heads,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
-                         bool last_only) {
+                         bool last_only, std::uint32_t row_budget,
+                         bool force_long_union) {
   // The sparse tiles gather a union mask of at most kWmmaMaxMaskWords words
   // over the blocks visible to this pass; `mask_words` is only the row
   // stride (Qwen4's 1M-token metadata context makes it 8192 words while its
   // passes below 262,144 tokens stay inside the union capacity). Flash-Next's
   // stride is exactly the capacity, so this is its old condition.
+  // Past that capacity the long-union kernel serves the pass when every
+  // row selects at most `row_budget` blocks: four rows' selections plus the
+  // always-visible tail then fit the compact list, so the union never needs
+  // the per-word fallback (which is bounded by the list's LDS).
+  constexpr std::uint32_t kLongListCapacity = 4 * 512 + 4;
+  const std::uint64_t pass_blocks =
+      (static_cast<std::uint64_t>(start_pos) + n_tokens + ratio - 1) / ratio;
+  const bool past_capacity =
+      mask != nullptr &&
+      pass_blocks > static_cast<std::uint64_t>(kWmmaMaxMaskWords) * 32;
+  const bool long_union =
+      mask != nullptr && row_budget != 0 &&
+      4ULL * row_budget + 2 <= kLongListCapacity &&
+      pass_blocks <= static_cast<std::uint64_t>(mask_words) * 32 &&
+      (past_capacity || force_long_union);
   if (!WmmaCausalAttentionSupports(heads, kv_heads, d, ratio) ||
-      n_tokens == 0 ||
-      (mask != nullptr &&
-       (static_cast<std::uint64_t>(start_pos) + n_tokens + ratio - 1) / ratio >
-           static_cast<std::uint64_t>(kWmmaMaxMaskWords) * 32)) {
+      n_tokens == 0 || (past_capacity && !long_union)) {
     return false;
   }
   const auto launch = [&](auto gqa) {
@@ -10852,6 +10961,14 @@ bool WmmaCausalAttention(const float* q, const float* gate,
       const dim3 grid(
           (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
           kWmmaKvHeads);
+      if (long_union) {
+        hipLaunchKernelGGL((WmmaCausalAttentionKernel<kGqa, kPackedQueries,
+                                                      kWmmaKeys, true, true>),
+                           grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                           v_cache, mask, mask_words, out, start_pos, n_tokens,
+                           first_group);
+        return;
+      }
       hipLaunchKernelGGL(
           (WmmaCausalAttentionKernel<kGqa, kPackedQueries, kWmmaKeys, true>),
           grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,

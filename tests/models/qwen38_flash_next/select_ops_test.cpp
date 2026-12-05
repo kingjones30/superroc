@@ -377,8 +377,11 @@ int main() {
          ok;
     ok = Run(129, 131069, 0, true, 0, true) && ok;  // deep, partial word
     ok = Run(1, 9001, 0x0BADF00DU) && ok;           // decode
-    ok = Run(40, 2040, 0xDEADBEEFU) && ok;          // straddles the budget
-    ok = Run(3, 6000, 0x5EED5EEDU, true) && ok;     // all scores tie at zero
+    ok = Run(3, 300001, 0x13572468U) && ok;         // verify rows, deep
+    ok =
+        Run(4, 70001, 0x24681357U, false, 0, true, ScoreLayout::kAligned) && ok;
+    ok = Run(40, 2040, 0xDEADBEEFU) && ok;       // straddles the budget
+    ok = Run(3, 6000, 0x5EED5EEDU, true) && ok;  // all scores tie at zero
     // A threshold tie group that fits exactly, then one that needs the
     // lowest-index prefix. Both must produce the same CPU-sorted mask.
     ok = Run(1, 9001, 0, false, kBudget) && ok;

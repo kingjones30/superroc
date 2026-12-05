@@ -648,7 +648,11 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
                hipStream_t stream, std::uint32_t* lists = nullptr,
                std::uint32_t* counts = nullptr, std::uint32_t list_capacity = 0,
-               bool shared_rows = false);
+               bool shared_rows = false, std::uint32_t first_row = 0);
+/// With `first_row` (wide batches only, no partials) only rows
+/// first_row .. first_row + n_tokens - 1 are attended, each exactly as in the
+/// full launch of first_row + n_tokens rows; `q`, `mask` and `out` keep the
+/// full batch's row indexing.
 
 /// Fused causal attention on the WMMA cores for wide batches: scores, online
 /// softmax, PV and the sigmoid output gate in one launch. `mask` follows
@@ -663,7 +667,12 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t start_pos, std::uint32_t heads,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
-                         bool last_only = false);
+                         bool last_only = false, std::uint32_t row_budget = 0,
+                         bool force_long_union = false);
+/// `row_budget` (blocks selected per mask row, 0 = unknown) lets a sparse
+/// pass past the 262,144-token union capacity run the long-union tiles
+/// instead of being refused. `force_long_union` runs those tiles below the
+/// capacity too (tests: they must match the register path bit for bit).
 /// Whether WmmaCausalAttention serves this head geometry (it launches
 /// nothing and returns false otherwise).
 bool WmmaCausalAttentionSupports(std::uint32_t heads, std::uint32_t kv_heads,

@@ -294,6 +294,10 @@ std::vector<double> Fp64Attention(
   return out;
 }
 
+/// Blocks selected per mask row, as the executor passes it to admit the
+/// long-union tiles past 262,144 tokens (0: the launcher's old capacity).
+std::uint32_t g_row_budget = 0;
+
 /// Runs the per-token reference and the fused WMMA route over the same
 /// cache and reports the worst absolute error of the gated context.
 double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
@@ -362,6 +366,29 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
   q::Attention(d_q.get(), d_k.get(), d_v.get(), mask_ptr, mask_words,
                d_ref.get(), nullptr, 1, n_tokens, d_pos.get(), kHeads, kKvHeads,
                kDim, kRatio, nullptr);
+  if (n_tokens > 16) {
+    // The last-only fallback attends only the final 16 rows (first_row): each
+    // must equal the full launch's row bit for bit, and rows before it stay
+    // as they were.
+    constexpr float poison = -777.0F;
+    HipBuffer<float> d_tail(q_count);
+    Upload(&d_tail, std::vector<float>(q_count, poison));
+    q::Attention(d_q.get(), d_k.get(), d_v.get(), mask_ptr, mask_words,
+                 d_tail.get(), nullptr, 1, 16, d_pos.get(), kHeads, kKvHeads,
+                 kDim, kRatio, nullptr, nullptr, nullptr, 0, false,
+                 n_tokens - 16);
+    CheckHip(hipDeviceSynchronize(), "last-only rows");
+    const auto full = Download(&d_ref, q_count);
+    const auto tail = Download(&d_tail, q_count);
+    const std::size_t begin = std::size_t{n_tokens - 16} * kQWidth;
+    for (std::size_t i = 0; i < q_count; ++i) {
+      if (i < begin ? tail[i] != poison
+                    : std::memcmp(&full[i], &tail[i], sizeof(float)) != 0) {
+        throw std::runtime_error("last-only rows changed a row or guard");
+      }
+    }
+    std::cout << "  last-only rows bit-identical\n";
+  }
   q::SigmoidMul(d_ref.get(), d_gate.get(), q_count, nullptr);
   // The split-key form of the reference must match its single-block form
   // (log-sum-exp merge), the way decode runs it.
@@ -403,7 +430,7 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
   if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
                               mask_ptr, mask_words, d_wmma.get(), n_tokens,
                               start_pos, kHeads, kKvHeads, kDim, kRatio,
-                              nullptr)) {
+                              nullptr, false, g_row_budget)) {
     throw std::runtime_error("WMMA attention rejected the model geometry");
   }
   CheckHip(hipDeviceSynchronize(), "attention synchronization");
@@ -413,12 +440,28 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
   if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
                               mask_ptr, mask_words, d_wmma.get(), n_tokens,
                               start_pos, kHeads, kKvHeads, kDim, kRatio,
-                              nullptr)) {
+                              nullptr, false, g_row_budget)) {
     throw std::runtime_error("WMMA attention replay rejected the geometry");
   }
   const auto replay = Download(&d_wmma, q_count);
   if (std::memcmp(out.data(), replay.data(), q_count * sizeof(float)) != 0) {
     throw std::runtime_error("WMMA attention replay changed the output");
+  }
+  if (masked && bounded) {
+    // The long-union tiles (two sweeps of the mask words) must give the
+    // register path's output bit for bit wherever both apply.
+    if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
+                                mask_ptr, mask_words, d_wmma.get(), n_tokens,
+                                start_pos, kHeads, kKvHeads, kDim, kRatio,
+                                nullptr, false, 512, true)) {
+      throw std::runtime_error("long-union attention rejected the geometry");
+    }
+    const auto long_union = Download(&d_wmma, q_count);
+    if (std::memcmp(out.data(), long_union.data(), q_count * sizeof(float)) !=
+        0) {
+      throw std::runtime_error("long-union attention changed the output");
+    }
+    std::cout << "  long-union tiles bit-identical\n";
   }
   {
     constexpr float poison = -12345.0F;
@@ -426,7 +469,7 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
     if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
                                 mask_ptr, mask_words, d_wmma.get(), n_tokens,
                                 start_pos, kHeads, kKvHeads, kDim, kRatio,
-                                nullptr, true)) {
+                                nullptr, true, g_row_budget)) {
       throw std::runtime_error("last-tile attention rejected the geometry");
     }
     const auto tail = Download(&d_wmma, q_count);
@@ -829,19 +872,30 @@ int main() {
       bool bounded{false};
     };
     const Case cases[] = {
-        {4, 4096, false, false},      {3, 9000, true, true},
-        {100, 0, false, false},       {64, 37, false, false},
-        {100, 0, true, false},        {77, 51, true, false},
-        {96, 4096, true, true},       {70, 8000, true, true},
-        {5, 32765, true, true, true}, {7, 65533, true, true, true},
-        {5, 131069, true, true},      {7, 131069, true, true, true},
-        {17, 2047, true, true, true}};
+        {4, 4096, false, false},
+        {3, 9000, true, true},
+        {100, 0, false, false},
+        {64, 37, false, false},
+        {100, 0, true, false},
+        {77, 51, true, false},
+        {96, 4096, true, true},
+        {70, 8000, true, true},
+        {5, 32765, true, true, true},
+        {7, 65533, true, true, true},
+        {5, 131069, true, true},
+        {7, 131069, true, true, true},
+        {17, 2047, true, true, true},
+        // Past the register union's 262,144 tokens: admitted only with the
+        // per-row budget (long-union tiles), as the executor passes it.
+        {5, 300001, true, true, true},
+        {7, 400003, true, true, true}};
     bool ok = true;
     for (const std::uint32_t heads : {24U, 16U}) {
       kHeads = heads;
       kQWidth = kHeads * kDim;
       std::uint32_t seed = 0x1234ABCDU;
       for (const Case& c : cases) {
+        g_row_budget = c.start_pos + c.n_tokens > 262144 ? 512 : 0;
         const double worst = Compare(c.n_tokens, c.start_pos, c.masked, seed++,
                                      c.sparse, c.bounded);
         std::cout << "WMMA attention heads=" << kHeads << " n=" << c.n_tokens

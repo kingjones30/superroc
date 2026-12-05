@@ -181,6 +181,43 @@ bool PrepAttnSplit() {
   return on;
 }
 
+/// SUPERROC_FN_LAST_ONLY_ROWS: on unless set to 0 (see Executor::Attention).
+bool LastOnlyRows() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FN_LAST_ONLY_ROWS");
+    const bool off = e != nullptr && std::strcmp(e, "0") == 0;
+    if (off) {
+      std::fprintf(stderr,
+                   "SUPERROC_FN_LAST_ONLY_ROWS 0 (last-only fallback attends "
+                   "every row)\n");
+    }
+    return !off;
+  }();
+  return on;
+}
+
+/// SUPERROC_FN_WMMA_LONG_UNION=1 keeps sparse prefill passes past 262,144
+/// tokens on the WMMA tiles (their union list is built in two sweeps of the
+/// mask words) instead of the per-row kernel. =2 also runs the long-union
+/// tiles below that point (a check: they match the register path bit for
+/// bit there). Off by default.
+int WmmaLongUnion() {
+  static const int mode = [] {
+    const char* e = std::getenv("SUPERROC_FN_WMMA_LONG_UNION");
+    const int m = e != nullptr && std::strcmp(e, "1") == 0   ? 1
+                  : e != nullptr && std::strcmp(e, "2") == 0 ? 2
+                                                             : 0;
+    if (m != 0) {
+      std::fprintf(stderr,
+                   "SUPERROC_FN_WMMA_LONG_UNION %d (sparse prefill tiles past "
+                   "262,144 tokens%s)\n",
+                   m, m == 2 ? "; forced below it too" : "");
+    }
+    return m;
+  }();
+  return mode;
+}
+
 /// LFN_VERIFY_ATTN_SHARED=1 sends a narrow verify batch (2..8 rows) through
 /// the shared-row attention kernel, which reads each K/V tile once for all
 /// rows. Off by default: the per-row kernel runs unchanged.
@@ -4308,7 +4345,11 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                      : nullptr,
                 mask_words_, s_.ctx + at(dense_rows), rows - dense_rows,
                 pos + dense_rows, c.num_heads, c.num_kv_heads, c.head_dim,
-                c.compress_ratio, stream_, last)) &&
+                c.compress_ratio, stream_, last,
+                WmmaLongUnion() != 0 && c.compress_ratio != 0
+                    ? c.indexer_top_k / c.compress_ratio
+                    : 0,
+                WmmaLongUnion() == 2)) &&
            (dense_rows == 0 || (last && dense_rows != rows) ||
             WmmaCausalAttention(s_.q + at(0), s_.attn_gate + at(0), s.k_cache,
                                 s.v_cache, nullptr, mask_words_, s_.ctx + at(0),
@@ -4341,13 +4382,26 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   // Narrow batches split each row's key tiles over kAttnSplits blocks so a
   // decode step at depth fills the device.
   const bool split = !MatrixRows(n_tokens);
-  rocm::Attention(s_.q, s.k_cache, s.v_cache, mask, mask_words_, s_.ctx,
-                  split ? s_.attn_partials : nullptr, kAttnSplits, n_tokens,
-                  pos, c.num_heads, c.num_kv_heads, c.head_dim,
-                  c.compress_ratio, stream_, split ? s_.attn_lists : nullptr,
-                  split ? s_.attn_counts : nullptr,
-                  c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
-                  LfnVerifyAttnShared());
+  // A last-only pass refused by the tiles (past their union capacity) needs
+  // only its final tile: the selection above scored just those rows, so the
+  // others hold stale masks, and attending them (often every key) cost
+  // seconds per layer pass past 262,144 tokens. The output was zeroed above.
+  // SUPERROC_FN_LAST_ONLY_ROWS=0 restores the full launch.
+  constexpr std::uint32_t kLastOnlyRows = 16;
+  if (last_only && !split && n_tokens > kLastOnlyRows && LastOnlyRows()) {
+    rocm::Attention(s_.q, s.k_cache, s.v_cache, mask, mask_words_, s_.ctx,
+                    nullptr, kAttnSplits, kLastOnlyRows, pos, c.num_heads,
+                    c.num_kv_heads, c.head_dim, c.compress_ratio, stream_,
+                    nullptr, nullptr, 0, false, n_tokens - kLastOnlyRows);
+  } else {
+    rocm::Attention(
+        s_.q, s.k_cache, s.v_cache, mask, mask_words_, s_.ctx,
+        split ? s_.attn_partials : nullptr, kAttnSplits, n_tokens, pos,
+        c.num_heads, c.num_kv_heads, c.head_dim, c.compress_ratio, stream_,
+        split ? s_.attn_lists : nullptr, split ? s_.attn_counts : nullptr,
+        c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
+        LfnVerifyAttnShared());
+  }
   const std::uint32_t q_dim = c.AttentionQDim();
   const std::size_t ctx_count = static_cast<std::size_t>(n_tokens) * q_dim;
   // A decode batch's output projection reads the gate's Q8_1 rows.
