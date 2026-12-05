@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -67,6 +68,40 @@ bool LfxQ6KHead() {
     return set;
   }();
   return on;
+}
+
+// SUPERROC_FN_HC_Q8 (default on; =0 turns it off): hyper-connection mixer
+// projections stored as BF16 (Qwen4 Q4_K_M) are quantized to Q8_0 on upload,
+// so wide batches take the mixer route of the Q8_0 files (F16 norm, W8A8
+// down, F16 epilogues) instead of the BF16 GEMMs. Not exact against BF16;
+// quality gated. Files that already store the group as Q8_0 are untouched.
+bool HcQ8On() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FN_HC_Q8");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
+/// ggml's reference Q8_0 row quantization: per 32 values d = amax / 127
+/// (stored as F16), q = round(x / d).
+void QuantizeRowQ8_0(const float* x, std::uint8_t* out, std::size_t k) {
+  for (std::size_t b = 0; b < k / 32; ++b) {
+    const float* v = x + b * 32;
+    float amax = 0.0F;
+    for (int i = 0; i < 32; ++i) {
+      amax = std::max(amax, std::fabs(v[i]));
+    }
+    const float d = amax / 127.0F;
+    const float id = d != 0.0F ? 1.0F / d : 0.0F;
+    std::uint8_t* blk = out + b * 34;
+    const std::uint16_t dh = superroc::quant::FloatToFp16(d);
+    std::memcpy(blk, &dh, 2);
+    for (int i = 0; i < 32; ++i) {
+      const auto q = static_cast<std::int8_t>(std::lroundf(v[i] * id));
+      std::memcpy(blk + 2 + i, &q, 1);
+    }
+  }
 }
 
 // FLASHNEXT: expand one tensor's rows to plain F32 on the host. Covers the
@@ -497,8 +532,69 @@ struct Uploader {
     return d;
   }
 
+  // A BF16 projection quantized to Q8_0 on the host (SUPERROC_FN_HC_Q8).
+  DeviceTensor CopyHostQ8_0(const TensorRef& t) {
+    if (t.empty() || !ok || Measuring() || t.cols % 32 != 0 || t.experts > 1) {
+      return Copy(t);
+    }
+    std::vector<float> rows;
+    if (!HostF32Rows(t, &rows)) {
+      Fail("host dequantisation failed for " + std::string(t.name));
+      return DeviceTensor{};
+    }
+    const std::size_t row_bytes = static_cast<std::size_t>(t.cols) / 32 * 34;
+    const std::size_t size = row_bytes * static_cast<std::size_t>(t.rows);
+    std::vector<std::uint8_t> q(size);
+    for (std::size_t r = 0; r < static_cast<std::size_t>(t.rows); ++r) {
+      QuantizeRowQ8_0(rows.data() + r * t.cols, q.data() + r * row_bytes,
+                      t.cols);
+    }
+    DeviceTensor d;
+    void* ptr = nullptr;
+    if (hipMalloc(&ptr, size + kTailMargin) != hipSuccess) {
+      Fail("hipMalloc failed for Q8_0-converted " + std::string(t.name));
+      return d;
+    }
+    allocations.push_back(ptr);
+    bytes += size + kTailMargin;
+    if (hipMemcpy(ptr, q.data(), size, hipMemcpyHostToDevice) != hipSuccess) {
+      Fail("Q8_0-converted upload failed for " + std::string(t.name));
+      return d;
+    }
+    (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin,
+                         nullptr);
+    d.data = ptr;
+    d.type = core::GgmlType::kQ8_0;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    d.experts = 1;
+    max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
+    return d;
+  }
+
+  // Set from the trunk before any mixer is uploaded: only a trunk whose own
+  // mixers are BF16 converts, and then its MTP block's mixers convert with
+  // it. A file that stores the trunk's mixers as Q8_0 keeps every mixer
+  // (the MTP sidecar's included) exactly as stored.
+  bool mixers_q8 = false;
+
+  DeviceTensor MixerProjection(const TensorRef& t) {
+    if (!mixers_q8 || t.type != core::GgmlType::kBF16) {
+      return Copy(t);
+    }
+    static bool said = false;
+    if (!said && !Measuring()) {
+      said = true;
+      std::fprintf(stderr,
+                   "SUPERROC_FN_HC_Q8 on (BF16 mixer projections quantized to "
+                   "Q8_0 on upload; =0 keeps BF16)\n");
+    }
+    return CopyHostQ8_0(t);
+  }
+
   DeviceMixer Mixer(const HcMixer& m) {
-    DeviceMixer d{Copy(m.norm), Copy(m.down), Copy(m.up), {}};
+    DeviceMixer d{
+        Copy(m.norm), MixerProjection(m.down), MixerProjection(m.up), {}};
     // Qwen4 GGUFs merge the inject rows into the down projection, so they
     // arrive as BF16 or Q8_0 views. Four rows: expand them to F32 so the
     // combines apply them like Flash-Next's F32 inject (exact widening).
@@ -656,6 +752,8 @@ struct Uploader {
     u.output = w.output.data == w.token_embd.data
                    ? u.token_embd
                    : copy_embedding(w.output, true);
+    mixers_q8 = HcQ8On() && !w.layers.empty() &&
+                w.layers[0].hc_ffn.down.type == core::GgmlType::kBF16;
     u.hc_head = Mixer(w.hc_head);
     u.layers.reserve(w.layers.size());
     for (const auto& l : w.layers) {
