@@ -26,6 +26,9 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 - Lemonade shim: a model whose MTP drafter is a separate file (Qwen4-35B-A3B)
   now gets `--mtp-model FILE`; before, the engine refused to start it. A
   DFlash draft file is not passed as an MTP sidecar.
+- Qwen4-35B-A3B: when a device allocation fails in the two-launch routed-expert
+  path, the buffers that were already allocated are freed. Before, they were
+  kept and the next call allocated over them.
 
 ## [0.22.1] - 2026-12-04
 
