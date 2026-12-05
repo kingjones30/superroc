@@ -68,10 +68,10 @@ private:
 
 /// Adapts Ling-3.0-flash to the serve text-runner contract.
 ///
-/// Serial plan only, no snapshot, no batching: Ling's KDA recurrence is
-/// token-sequential in the fork, and the snapshot family defaults in
-/// TextModelRunner throw for runners that do not advertise the capability, so
-/// this deliberately leaves `capabilities.snapshot` false.
+/// Serial plan only, no batching. Snapshots ride the session's host-side
+/// save / restore (KDA conv/SSM state, MLA latent rows, token history, last
+/// logits), so the scheduler can keep an immutable prompt-end snapshot and
+/// serve a repeated or shorter-continuation request from it.
 class Ling3TextRunner final : public TextModelRunner {
 public:
   explicit Ling3TextRunner(
@@ -143,6 +143,13 @@ public:
 
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override;
+
+  [[nodiscard]] std::size_t SnapshotPayloadBytes(
+      const TextRunnerState& state) const override;
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override;
+  void RestoreOrFork(TextRunnerState& state,
+                     const TextRunnerSnapshot& snapshot) const override;
 
   [[nodiscard]] const models::ling3::Model& model() const noexcept {
     return *model_;

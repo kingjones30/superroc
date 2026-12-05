@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <utility>
 
@@ -271,6 +272,63 @@ void Model::ResetState(void* state) const {
   }
 }
 
+std::size_t Model::SessionSnapshotBytesAt(
+    std::uint32_t position) const noexcept {
+#if defined(LING3_WITH_ROCM)
+  if (options_.backend == BackendKind::kRocm) {
+    return rocm::SnapshotBytesAt(position) +
+           static_cast<std::size_t>(position) * sizeof(std::int32_t) +
+           static_cast<std::size_t>(weights_->config.vocab_size) *
+               sizeof(float) +
+           64;
+  }
+#endif
+  (void)position;
+  return 0;
+}
+
+std::size_t Model::StateSnapshotBytes(const void* state) const noexcept {
+#if defined(LING3_WITH_ROCM)
+  if (options_.backend == BackendKind::kRocm) {
+    return rocm::SnapshotBytes(static_cast<const rocm::State*>(state));
+  }
+#endif
+  (void)state;
+  return 0;
+}
+
+bool Model::SaveState(const void* state, std::vector<std::uint8_t>& out,
+                      std::string* error_msg) const {
+#if defined(LING3_WITH_ROCM)
+  if (options_.backend == BackendKind::kRocm) {
+    return rocm::SaveSnapshot(static_cast<const rocm::State*>(state), out,
+                              error_msg);
+  }
+#endif
+  (void)state;
+  (void)out;
+  if (error_msg != nullptr) {
+    *error_msg = "ling3: state snapshots need the ROCm backend";
+  }
+  return false;
+}
+
+bool Model::RestoreState(void* state, std::span<const std::uint8_t> bytes,
+                         std::string* error_msg) const {
+#if defined(LING3_WITH_ROCM)
+  if (options_.backend == BackendKind::kRocm) {
+    return rocm::RestoreSnapshot(static_cast<rocm::State*>(state), bytes,
+                                 error_msg);
+  }
+#endif
+  (void)state;
+  (void)bytes;
+  if (error_msg != nullptr) {
+    *error_msg = "ling3: state snapshots need the ROCm backend";
+  }
+  return false;
+}
+
 bool Model::Step(std::int32_t token, void* state, std::span<float> logits,
                  std::string* error_msg) {
   if (state == nullptr) {
@@ -456,6 +514,107 @@ bool Session::CheckCancel(std::string* error_msg) const {
     return true;
   }
   return false;
+}
+
+namespace {
+constexpr std::uint32_t kSessionSnapshotMagic = 0x4c335353u + 1u;
+struct SessionSnapshotHeader {
+  std::uint32_t magic;
+  std::uint32_t position;
+  std::uint64_t tokens;
+  std::uint64_t logits;
+};
+}  // namespace
+
+std::size_t Session::SnapshotBytes() const noexcept {
+  if (state_ == nullptr || !model_) {
+    return 0;
+  }
+  return sizeof(SessionSnapshotHeader) + tokens_.size() * sizeof(std::int32_t) +
+         logits_.size() * sizeof(float) + model_->StateSnapshotBytes(state_);
+}
+
+bool Session::SaveSnapshot(std::vector<std::uint8_t>& out,
+                           std::string* error_msg) const {
+  if (state_ == nullptr || !model_) {
+    if (error_msg != nullptr) {
+      *error_msg = "ling3 snapshot: no session state";
+    }
+    return false;
+  }
+  std::vector<std::uint8_t> backend;
+  if (!model_->SaveState(state_, backend, error_msg)) {
+    return false;
+  }
+  const SessionSnapshotHeader h{kSessionSnapshotMagic, position_,
+                                tokens_.size(), logits_.size()};
+  const std::size_t tok_bytes = tokens_.size() * sizeof(std::int32_t);
+  const std::size_t log_bytes = logits_.size() * sizeof(float);
+  out.resize(sizeof(h) + tok_bytes + log_bytes + backend.size());
+  std::uint8_t* p = out.data();
+  std::memcpy(p, &h, sizeof(h));
+  p += sizeof(h);
+  if (tok_bytes != 0) {
+    std::memcpy(p, tokens_.data(), tok_bytes);
+  }
+  p += tok_bytes;
+  if (log_bytes != 0) {
+    std::memcpy(p, logits_.data(), log_bytes);
+  }
+  p += log_bytes;
+  std::memcpy(p, backend.data(), backend.size());
+  return true;
+}
+
+bool Session::RestoreSnapshot(std::span<const std::uint8_t> bytes,
+                              std::string* error_msg) {
+  const auto fail = [&](const char* what) {
+    if (error_msg != nullptr) {
+      *error_msg = what;
+    }
+    return false;
+  };
+  SessionSnapshotHeader h{};
+  if (state_ == nullptr || !model_ || bytes.size() < sizeof(h)) {
+    return fail("ling3 restore: no session state or short image");
+  }
+  std::memcpy(&h, bytes.data(), sizeof(h));
+  const std::size_t tok_bytes = h.tokens * sizeof(std::int32_t);
+  const std::size_t log_bytes = h.logits * sizeof(float);
+  if (h.magic != kSessionSnapshotMagic || h.tokens != h.position ||
+      bytes.size() < sizeof(h) + tok_bytes + log_bytes) {
+    return fail("ling3 restore: bad session image");
+  }
+  const std::uint8_t* p = bytes.data() + sizeof(h);
+  FlushSpecReport();
+  if (!model_->RestoreState(
+          state_,
+          std::span<const std::uint8_t>(
+              p + tok_bytes + log_bytes,
+              bytes.size() - sizeof(h) - tok_bytes - log_bytes),
+          error_msg)) {
+    return false;
+  }
+  vision::Clear();
+  vision_guard_ = false;
+  tokens_.resize(h.tokens);
+  if (tok_bytes != 0) {
+    std::memcpy(tokens_.data(), p, tok_bytes);
+  }
+  logits_.resize(h.logits);
+  if (log_bytes != 0) {
+    std::memcpy(logits_.data(), p + tok_bytes, log_bytes);
+  }
+  position_ = h.position;
+  in_prefill_ = false;
+  // The MTP head is not in the image: rewind it, so it reads as not
+  // anchored and the runner keeps drafting off for this sequence.
+  pending_h_.clear();
+  pending_h_valid_ = false;
+  if (spec_ != nullptr) {
+    mtp::ResetSpecState(spec_);
+  }
+  return true;
 }
 
 void Session::Reset() {

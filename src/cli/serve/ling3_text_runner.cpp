@@ -89,11 +89,12 @@ TextRunnerDescriptor Ling3TextRunner::Descriptor() const {
   d.state_abi = std::string(kLing3StateAbi);
   d.max_context = max_context_;
   d.capabilities.incremental_prefill = true;
-  // The snapshot family in TextModelRunner throws unless the runner implements
-  // it, so this stays false rather than advertising a capability that would
-  // then fault on use.
-  d.capabilities.snapshot = false;
-  d.capabilities.fork = false;
+  // The snapshot family is implemented below on the session's host-side
+  // save / restore: the scheduler keeps an immutable snapshot at the end of
+  // a prompt, and a repeated prompt (a strict prefix of the live sequence,
+  // which the recurrent state cannot be cut back to) restores it.
+  d.capabilities.snapshot = true;
+  d.capabilities.fork = true;
   // Prompt-prefix reuse was turned OFF while speculative decoding is on,
   // because a speculative step advances the runner position by 1..n per
   // scheduler step and the reuse path validates that position against
@@ -146,10 +147,17 @@ TextRunnerResourceClaim Ling3TextRunner::ResourceClaim() const {
   // yet measurable": the pool skips the check and CreateState fails loudly if
   // memory is really short.
   c.state_capacity_bytes = std::nullopt;
-  c.per_request_state_bytes =
-      model_->SessionBytes(core::SessionMode::kAutoregressive, max_context_);
+  // SessionBytes is a constant placeholder (the device state is not counted
+  // there), so the claim stays "not yet measurable" like the state capacity:
+  // the pool reconciles snapshot restores against this claim, and the real
+  // session bytes (MeasuredResources) are far above the placeholder.
+  c.per_request_state_bytes = std::nullopt;
   c.temporary_scratch_bytes = scratch;
-  c.retained_snapshot_capacity_bytes = std::size_t{0};
+  // Eight prompt-end snapshots of about 3K tokens: the KDA states are fixed
+  // (tens of MB) and the MLA rows grow by kv_a floats per MLA layer and
+  // token. Snapshots larger than the room left are refused by the pool.
+  c.retained_snapshot_capacity_bytes =
+      8 * (model_->SessionSnapshotBytesAt(/*position=*/3200));
   c.requires_device_runtime_lock =
       model_->backend() == models::ling3::BackendKind::kRocm;
   return c;
@@ -493,6 +501,64 @@ TextDecodeStep Ling3TextRunner::DecodeStep(
 std::size_t Ling3TextRunner::CheckpointPosition(
     const TextRunnerState& state) const {
   return RequireLing3State(state).session().Position();
+}
+
+namespace {
+/// Immutable host-side continuation: the session image at `position`.
+struct Ling3RunnerSnapshot final : public TextRunnerSnapshot {
+  Ling3RunnerSnapshot(std::shared_ptr<models::ling3::Model> model,
+                      std::vector<std::uint8_t> bytes, std::uint32_t position)
+      : model(std::move(model)), bytes(std::move(bytes)), position(position) {}
+
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
+    return bytes.size();
+  }
+
+  std::shared_ptr<models::ling3::Model> model;
+  std::vector<std::uint8_t> bytes;
+  std::uint32_t position{0};
+};
+}  // namespace
+
+std::size_t Ling3TextRunner::SnapshotPayloadBytes(
+    const TextRunnerState& state) const {
+  return RequireLing3State(state).session().SnapshotBytes();
+}
+
+std::unique_ptr<TextRunnerSnapshot> Ling3TextRunner::Snapshot(
+    const TextRunnerState& state) const {
+  const auto& session = RequireLing3State(state).session();
+  std::vector<std::uint8_t> bytes;
+  std::string error;
+  if (!session.SaveSnapshot(bytes, &error)) {
+    throw std::runtime_error("ling3 snapshot failed: " + error);
+  }
+  return std::make_unique<Ling3RunnerSnapshot>(model_, std::move(bytes),
+                                               session.Position());
+}
+
+void Ling3TextRunner::RestoreOrFork(TextRunnerState& state,
+                                    const TextRunnerSnapshot& snapshot) const {
+  const auto* ling_snapshot =
+      dynamic_cast<const Ling3RunnerSnapshot*>(&snapshot);
+  if (ling_snapshot == nullptr || ling_snapshot->model.get() != model_.get() ||
+      ling_snapshot->bytes.empty()) {
+    throw std::invalid_argument("ling3 snapshot does not belong to this model");
+  }
+  Ling3RunnerState& s = RequireLing3State(state);
+  models::ling3::Session& session = s.session();
+  std::string error;
+  if (!session.RestoreSnapshot(ling_snapshot->bytes, &error)) {
+    throw std::runtime_error("ling3 snapshot restore failed: " + error);
+  }
+  // The image rows and the M-RoPE position table are per request: publish
+  // them again, as a prefill from position 0 does.
+  if (const auto* vis = s.Vision()) {
+    session.BindVision(*vis);
+  }
+  s.set_position(session.Position());
+  // The MTP head is not part of the image, so this sequence must not draft.
+  s.set_mtp_draft_latched(models::ling3::mtp::SpeculativeEnabled());
 }
 
 void Ling3TextRunner::PreparePrefixReuse(

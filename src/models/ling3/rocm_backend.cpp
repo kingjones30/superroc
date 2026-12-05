@@ -1780,6 +1780,157 @@ void ResetState(State* state) noexcept {
   state->pos = 0;
 }
 
+namespace {
+
+// Snapshot image header. Every count is checked against the restoring state,
+// so an image from another model, context or layout is refused.
+struct SnapshotHeader {
+  std::uint32_t magic;
+  std::uint32_t version;
+  std::int32_t pos;
+  std::uint32_t max_ctx;
+  std::uint64_t step_n;
+  std::uint64_t conv_elems;
+  std::uint64_t ssm_elems;
+  std::uint64_t mla_layers;
+  std::uint64_t kva;
+};
+constexpr std::uint32_t kSnapshotMagic = 0x4c335353u;  // "L3SS"
+constexpr std::uint32_t kSnapshotVersion = 1;
+
+std::size_t SnapshotKva() {
+  return static_cast<std::size_t>(MakeMlaShape().kv_a());
+}
+
+}  // namespace
+
+std::size_t SnapshotBytes(const State* state) noexcept {
+  if (state == nullptr) {
+    return 0;
+  }
+  const std::size_t rows =
+      static_cast<std::size_t>(state->pos > 0 ? state->pos : 0);
+  return sizeof(SnapshotHeader) +
+         (state->kda_conv_elems + state->kda_ssm_elems +
+          state->mla_off.size() * rows * SnapshotKva()) *
+             sizeof(float);
+}
+
+std::size_t SnapshotBytesAt(std::uint32_t position) noexcept {
+  if (!g.ready) {
+    return 0;
+  }
+  const ::ling3::KdaShape ks = MakeKdaShape();
+  std::size_t mla_count = 0;
+  for (std::size_t i = 0; i < g_dev.layers.size(); ++i) {
+    if (g.mla_ord[i] >= 0)
+      ++mla_count;
+  }
+  const std::size_t layers = g_dev.layers.size();
+  return sizeof(SnapshotHeader) +
+         (layers * (static_cast<std::size_t>(ks.embd_r()) +
+                    static_cast<std::size_t>(ks.embd_s())) +
+          mla_count * static_cast<std::size_t>(position) * SnapshotKva()) *
+             sizeof(float);
+}
+
+bool SaveSnapshot(const State* state, std::vector<std::uint8_t>& out,
+                  std::string* error_msg) {
+  const auto fail = [&](const char* what) {
+    if (error_msg != nullptr) {
+      *error_msg = what;
+    }
+    return false;
+  };
+  if (!g.ready || state == nullptr || state->kda_conv_device == nullptr ||
+      state->kda_ssm_device == nullptr || state->mla_cache_device == nullptr) {
+    return fail("ling3 snapshot: no state");
+  }
+  const std::size_t kva = SnapshotKva();
+  const std::size_t rows = static_cast<std::size_t>(state->pos);
+  out.resize(SnapshotBytes(state));
+  SnapshotHeader h{
+      kSnapshotMagic,       kSnapshotVersion,      state->pos,
+      state->max_ctx,       state->step_n,         state->kda_conv_elems,
+      state->kda_ssm_elems, state->mla_off.size(), kva};
+  std::memcpy(out.data(), &h, sizeof(h));
+  std::uint8_t* p = out.data() + sizeof(h);
+  if (hipDeviceSynchronize() != hipSuccess) {
+    return fail("ling3 snapshot: device sync failed");
+  }
+  const auto d2h = [&](const void* src, std::size_t bytes) {
+    if (bytes == 0) {
+      return true;
+    }
+    const bool ok =
+        hipMemcpy(p, src, bytes, hipMemcpyDeviceToHost) == hipSuccess;
+    p += bytes;
+    return ok;
+  };
+  const auto* mla = static_cast<const float*>(state->mla_cache_device);
+  bool ok =
+      d2h(state->kda_conv_device, state->kda_conv_elems * sizeof(float)) &&
+      d2h(state->kda_ssm_device, state->kda_ssm_elems * sizeof(float));
+  for (std::size_t j = 0; ok && j < state->mla_off.size(); ++j) {
+    ok = d2h(mla + state->mla_off[j], rows * kva * sizeof(float));
+  }
+  return ok ? true : fail("ling3 snapshot: device copy failed");
+}
+
+bool RestoreSnapshot(State* state, std::span<const std::uint8_t> bytes,
+                     std::string* error_msg) {
+  const auto fail = [&](const char* what) {
+    if (error_msg != nullptr) {
+      *error_msg = what;
+    }
+    return false;
+  };
+  if (!g.ready || state == nullptr) {
+    return fail("ling3 restore: no state");
+  }
+  SnapshotHeader h{};
+  if (bytes.size() < sizeof(h)) {
+    return fail("ling3 restore: short image");
+  }
+  std::memcpy(&h, bytes.data(), sizeof(h));
+  const std::size_t kva = SnapshotKva();
+  if (h.magic != kSnapshotMagic || h.version != kSnapshotVersion ||
+      h.conv_elems != state->kda_conv_elems ||
+      h.ssm_elems != state->kda_ssm_elems ||
+      h.mla_layers != state->mla_off.size() || h.kva != kva || h.pos < 0 ||
+      static_cast<std::uint32_t>(h.pos) > state->max_ctx) {
+    return fail("ling3 restore: image does not match this state");
+  }
+  const std::size_t rows = static_cast<std::size_t>(h.pos);
+  const std::size_t need =
+      sizeof(h) +
+      (h.conv_elems + h.ssm_elems + h.mla_layers * rows * kva) * sizeof(float);
+  if (bytes.size() != need) {
+    return fail("ling3 restore: image size does not match its header");
+  }
+  const std::uint8_t* p = bytes.data() + sizeof(h);
+  const auto h2d = [&](void* dst, std::size_t n) {
+    if (n == 0) {
+      return true;
+    }
+    const bool ok = hipMemcpy(dst, p, n, hipMemcpyHostToDevice) == hipSuccess;
+    p += n;
+    return ok;
+  };
+  auto* mla = static_cast<float*>(state->mla_cache_device);
+  bool ok = h2d(state->kda_conv_device, h.conv_elems * sizeof(float)) &&
+            h2d(state->kda_ssm_device, h.ssm_elems * sizeof(float));
+  for (std::size_t j = 0; ok && j < state->mla_off.size(); ++j) {
+    ok = h2d(mla + state->mla_off[j], rows * kva * sizeof(float));
+  }
+  if (!ok || hipDeviceSynchronize() != hipSuccess) {
+    return fail("ling3 restore: device copy failed");
+  }
+  state->pos = h.pos;
+  state->step_n = h.step_n;
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // One token.
 // ---------------------------------------------------------------------------

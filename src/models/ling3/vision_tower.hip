@@ -197,15 +197,6 @@ Weights LoadGguf(const std::string& path, std::string* arch_out = nullptr,
   return out;
 }
 
-void Stat(const char* name, const std::vector<float>& a) {
-  double sum = 0;
-  for (float v : a) sum += static_cast<double>(v);
-  std::cerr << "STAT " << name << " n=" << a.size() << " sum=" << sum << " head=";
-  const int k = std::min<int>(8, static_cast<int>(a.size()));
-  for (int i = 0; i < k; ++i) std::cerr << a[static_cast<size_t>(i)] << ' ';
-  std::cerr << "\n";
-}
-
 __device__ float BlockSum(float v) {
   constexpr int kThreads = 256;
   __shared__ float sm[kThreads];
@@ -619,11 +610,6 @@ std::vector<float> RunEncode(const Weights& weights, const unsigned char* rgb,
     d_bias.Upload(Need(weights, "v.patch_embd.bias").data.data(), kEmb);
     LaunchBias(d_tok.p, d_bias.p, n_pos, kEmb);
     CHECK_HIP(hipDeviceSynchronize());
-    {
-      std::vector<float> host(static_cast<size_t>(n_pos) * kEmb);
-      d_tok.Download(host.data(), host.size());
-      Stat("patch_bias", host);
-    }
 
     GpuBuf d_pos(pos_raster.size());
     // reorder position embeddings the same way as patches
@@ -634,11 +620,6 @@ std::vector<float> RunEncode(const Weights& weights, const unsigned char* rgb,
     CHECK_HIP(hipGetLastError());
     LaunchAdd(d_tok.p, d_pos.p, n_pos * kEmb);
     CHECK_HIP(hipDeviceSynchronize());
-    {
-      std::vector<float> host(static_cast<size_t>(n_pos) * kEmb);
-      d_tok.Download(host.data(), host.size());
-      Stat("inp_pos_emb", host);
-    }
 
     std::vector<int> pos_y, pos_x;
     BuildPositions(pw, ph, &pos_y, &pos_x);
@@ -728,11 +709,6 @@ std::vector<float> RunEncode(const Weights& weights, const unsigned char* rgb,
       LaunchBias(d_down.p, dn_b.p, n_pos, kEmb);
       LaunchAdd(d_tok.p, d_down.p, n_pos * kEmb);
       CHECK_HIP(hipDeviceSynchronize());
-      if (il == 0 || il == kLayers - 1) {
-        std::vector<float> host(static_cast<size_t>(n_pos) * kEmb);
-        d_tok.Download(host.data(), host.size());
-        Stat(il == 0 ? "layer_out-0" : "layer_out-26", host);
-      }
     }
 
     // The pre-merger LayerNorm. The 3.0-flash-VL mmproj stores it as
@@ -768,7 +744,6 @@ std::vector<float> RunEncode(const Weights& weights, const unsigned char* rgb,
 
     std::vector<float> emb(static_cast<size_t>(n_out) * kProj);
     d_emb.Download(emb.data(), emb.size());
-    Stat("embeddings", emb);
     if (!dump_prefix.empty()) {
       std::ofstream emb_out(dump_prefix + ".embd.f32", std::ios::binary);
       emb_out.write(reinterpret_cast<const char*>(emb.data()),

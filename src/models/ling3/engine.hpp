@@ -97,6 +97,14 @@ public:
     return tokens_;
   }
   void Reset();
+  /// Saves the sequence at its current position: the backend state, the
+  /// token history and the last row's logits. The MTP head is not saved; a
+  /// restored session drafts only once its head is primed again.
+  [[nodiscard]] bool SaveSnapshot(std::vector<std::uint8_t>& out,
+                                  std::string* error_msg = nullptr) const;
+  [[nodiscard]] std::size_t SnapshotBytes() const noexcept;
+  [[nodiscard]] bool RestoreSnapshot(std::span<const std::uint8_t> bytes,
+                                     std::string* error_msg = nullptr);
   void SetCancellationCheck(std::function<bool()> check) {
     cancel_ = std::move(check);
   }
@@ -295,6 +303,19 @@ public:
   [[nodiscard]] void* NewState(std::string* error_msg) const;
   void DestroyState(void* state) const noexcept;
   void ResetState(void* state) const;
+  /// Host snapshot of a backend state (ROCm only; the reference returns
+  /// false): see rocm::SaveSnapshot / rocm::RestoreSnapshot.
+  [[nodiscard]] std::size_t StateSnapshotBytes(
+      const void* state) const noexcept;
+  /// Bytes of a session snapshot at `position` (0 for the reference).
+  [[nodiscard]] std::size_t SessionSnapshotBytesAt(
+      std::uint32_t position) const noexcept;
+  [[nodiscard]] bool SaveState(const void* state,
+                               std::vector<std::uint8_t>& out,
+                               std::string* error_msg) const;
+  [[nodiscard]] bool RestoreState(void* state,
+                                  std::span<const std::uint8_t> bytes,
+                                  std::string* error_msg) const;
 
   /// The opaque backend blob behind `session`, so the
   /// probe in `mtp_gpu.hpp` can pair `mtp::DraftNext` with the trunk's own

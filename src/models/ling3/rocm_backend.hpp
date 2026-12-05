@@ -150,6 +150,20 @@ struct ExpertPlacement {
 /// Clears the recurrent state and the latent cache and rewinds `pos`. The
 /// device arrays are owned by the backend, so this has to happen here.
 void ResetState(State* state) noexcept;
+/// Bytes of a host snapshot of `state` at its current position: the KDA conv
+/// and SSM states whole and the MLA latent rows [0, pos) of every MLA layer.
+[[nodiscard]] std::size_t SnapshotBytes(const State* state) noexcept;
+/// The same size for a state at `position` (0 before Init).
+[[nodiscard]] std::size_t SnapshotBytesAt(std::uint32_t position) noexcept;
+/// Copies that snapshot into `out` (resized to SnapshotBytes).
+[[nodiscard]] bool SaveSnapshot(const State* state,
+                                std::vector<std::uint8_t>& out,
+                                std::string* error_msg);
+/// Restores a SaveSnapshot image into `state` (same model and context):
+/// conv/SSM states, the MLA rows [0, pos) and pos.
+[[nodiscard]] bool RestoreSnapshot(State* state,
+                                   std::span<const std::uint8_t> bytes,
+                                   std::string* error_msg);
 void DestroyState(State* state) noexcept;
 
 /// Refuses, with the reason.
