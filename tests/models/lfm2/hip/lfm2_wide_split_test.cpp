@@ -8,6 +8,9 @@
 // (2049 and 16411 end their split ranges on a partial 32-position tile) for
 // groups 1, 2, 4 and 8 query heads per KV head, on layer 1 of a two-layer
 // cache. Exit 0 pass, 1 fail, 77 no HIP device.
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <bit>
 #include <cstdint>
 #include <cstdio>
@@ -17,9 +20,6 @@
 #include <random>
 #include <string>
 #include <vector>
-
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include "src/models/lfm2/hip/lfm2_attention.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
@@ -52,8 +52,7 @@ bool HipOk(hipError_t err, const char* what) {
   if (err == hipSuccess) {
     return true;
   }
-  std::cerr << "FAIL hip " << what << " code=" << static_cast<int>(err)
-            << "\n";
+  std::cerr << "FAIL hip " << what << " code=" << static_cast<int>(err) << "\n";
   return false;
 }
 
@@ -66,8 +65,7 @@ int RunForm(const char* wide_value, const std::string& path) {
     setenv("SUPERROC_ATTN_LFM2_WIDE", wide_value, 1);
   }
   const int gate = superroc::test::GateHipDevice(
-      superroc::test::HipDeviceRequirement::kOptional,
-      "lfm2_wide_split_test");
+      superroc::test::HipDeviceRequirement::kOptional, "lfm2_wide_split_test");
   if (gate != 0) {
     return gate;
   }
@@ -98,16 +96,15 @@ int RunForm(const char* wide_value, const std::string& path) {
       !HipOk(hipMalloc(&d_v, plane * 2), "malloc v") ||
       !HipOk(hipMalloc(&d_q, h_q.size() * 4), "malloc q") ||
       !HipOk(hipMalloc(&d_partial, partial_floats * 4), "malloc partial") ||
-      !HipOk(hipMalloc(&d_out, static_cast<std::size_t>(max_heads) *
-                                   kHeadDim * 4),
-             "malloc out") ||
+      !HipOk(
+          hipMalloc(&d_out, static_cast<std::size_t>(max_heads) * kHeadDim * 4),
+          "malloc out") ||
       !HipOk(hipMalloc(&d_pos, 4), "malloc pos") ||
       !HipOk(hipMemcpy(d_k, h_k.data(), plane * 2, hipMemcpyHostToDevice),
              "copy k") ||
       !HipOk(hipMemcpy(d_v, h_v.data(), plane * 2, hipMemcpyHostToDevice),
              "copy v") ||
-      !HipOk(hipMemcpy(d_q, h_q.data(), h_q.size() * 4,
-                       hipMemcpyHostToDevice),
+      !HipOk(hipMemcpy(d_q, h_q.data(), h_q.size() * 4, hipMemcpyHostToDevice),
              "copy q")) {
     return 1;
   }
@@ -135,8 +132,8 @@ int RunForm(const char* wide_value, const std::string& path) {
           d_q, d_k, d_v, d_out, kLayer, d_pos, kMaxCtx, heads, kKvHeads,
           kHeadDim, kSplits, d_partial, nullptr);
       if (!st.ok || !HipOk(hipDeviceSynchronize(), "sync")) {
-        std::cerr << "FAIL launch group=" << group << " depth=" << depth
-                  << " " << (st.error != nullptr ? st.error : "") << "\n";
+        std::cerr << "FAIL launch group=" << group << " depth=" << depth << " "
+                  << (st.error != nullptr ? st.error : "") << "\n";
         rc = 1;
         break;
       }
