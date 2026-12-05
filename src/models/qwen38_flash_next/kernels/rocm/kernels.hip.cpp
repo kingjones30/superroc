@@ -11215,6 +11215,24 @@ bool SelectBlocksBounded(const float* q, const __half* blocks,
   return true;
 }
 
+__global__ void MarkNewestBlockKernel(std::uint32_t* mask,
+                                      const std::uint32_t* start_pos,
+                                      std::uint32_t row, std::uint32_t ratio,
+                                      std::uint32_t budget) {
+  const std::uint32_t complete = (*start_pos + row + 1) / ratio;
+  if (complete > budget) {
+    const std::uint32_t b = complete - 1;
+    mask[b / 32] |= 1u << (b % 32);
+  }
+}
+
+void MarkNewestBlock(std::uint32_t* mask, const std::uint32_t* start_pos,
+                     std::uint32_t row, std::uint32_t ratio,
+                     std::uint32_t budget, hipStream_t stream) {
+  hipLaunchKernelGGL(MarkNewestBlockKernel, dim3(1), dim3(1), 0, stream, mask,
+                     start_pos, row, ratio, budget);
+}
+
 void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                const std::uint32_t* mask, std::uint32_t mask_words, float* out,
                float* partials, std::uint32_t splits, std::uint32_t n_tokens,

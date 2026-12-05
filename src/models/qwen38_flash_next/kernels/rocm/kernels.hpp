@@ -630,8 +630,8 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   std::uint32_t live_blocks = 0);
 
 /// Stored context, in tokens, from which a session switches its depth-gated
-/// paths on (the bounded selection prefilter) when their switches are unset.
-/// Below it they cost nothing.
+/// paths on (the bounded selection prefilter and the drafter selection
+/// reuse) when their switches are unset. Below it they cost nothing.
 inline constexpr std::uint32_t kDepthGateTokens = 500000;
 
 /// Whether a session holding `context` tokens runs a depth-gated path:
@@ -674,6 +674,13 @@ bool SelectBlocksBounded(const float* q, const __half* blocks,
                          std::uint32_t dim, std::uint32_t ratio,
                          std::uint32_t budget, std::uint32_t mask_words,
                          std::uint32_t max_blocks, hipStream_t stream);
+
+/// Sets the bit of the newest complete block of query row `row` (position
+/// *start_pos + row) in one selection mask row, when the row is past the
+/// budget (an all-visible row needs nothing).
+void MarkNewestBlock(std::uint32_t* mask, const std::uint32_t* start_pos,
+                     std::uint32_t row, std::uint32_t ratio,
+                     std::uint32_t budget, hipStream_t stream);
 
 /// Per-token attention (decode and narrow batches). With `partials`
 /// (n_tokens * heads * splits * (d + 2) floats) the key tiles are split

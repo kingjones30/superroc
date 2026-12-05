@@ -217,8 +217,9 @@ private:
   /// the next Run rebuilds them.
   bool shadow_stale_{false};
   /// Depth-gated paths this session runs (Executor::UpdateDepthGate): the
-  /// bounded selection prefilter.
+  /// bounded selection prefilter and the drafter selection reuse.
   bool select_bound_{false};
+  bool mtp_reuse_{false};
   /// Storage of the int8 block copies, allocated when the prefilter first
   /// starts: one {copy, meta} pair per layer, then one for the drafter.
   std::vector<std::pair<std::int8_t*, float*>> shadow_storage_;
@@ -940,6 +941,11 @@ private:
   bool AllocateSelectBound(Session& session) const;
   /// A prefilter allocation failed once: the default selector stays on.
   mutable bool bound_unavailable_{false};
+  /// SUPERROC_FN_MTP_REUSE_SELECT: the drafter's last selection row, whether
+  /// the current Attention call is the drafter's, and whether it reuses it.
+  mutable std::uint32_t* mtp_mask_{nullptr};
+  mutable bool mtp_attention_{false};
+  mutable bool mtp_reuse_now_{false};
   std::vector<void*> allocations_;
   /// Coherent pinned storage, read directly by the GPU through s_.ple_emb.
   /// Reused only after the preceding forward has drained its stream.

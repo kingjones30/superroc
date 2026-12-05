@@ -206,6 +206,18 @@ int SelectBound() {
   return mode;
 }
 
+/// SUPERROC_FN_MTP_REUSE_SELECT: a drafter step that continues a chain (one
+/// row, after the catch-up or the previous step) reuses the previous
+/// drafter row's block selection, plus its newest complete block, instead
+/// of scoring every block again. Changes drafts only; replies stay verified.
+int MtpReuseSelect() {
+  static const int mode =
+      DepthGateSwitch("SUPERROC_FN_MTP_REUSE_SELECT",
+                      "drafter chain steps reuse the previous drafter "
+                      "selection");
+  return mode;
+}
+
 /// SUPERROC_FN_LAST_ONLY_ROWS: on unless set to 0 (see Executor::Attention).
 bool LastOnlyRows() {
   static const bool on = [] {
@@ -1305,6 +1317,7 @@ Executor::~Executor() {
     (void)ngram_->WaitRead();
   }
   (void)hipFree(moe_ones_);  // FLASHNEXT: ones buffer (nullptr-safe)
+  (void)hipFree(mtp_mask_);
   (void)hipFree(bound_hist_);
   (void)hipFree(bound_tau_);
   (void)hipFree(bound_counts_);
@@ -4333,7 +4346,11 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     // Catch-up consumes only the final attention tile. Cover its masks even
     // when the dense/sparse boundary shifts the four-query sparse groups.
     const auto first_query = last_only && n_tokens > 16 ? n_tokens - 16 : 0U;
-    for (std::uint32_t t0 = first_query; t0 < n_tokens; t0 += select_chunk) {
+    // A drafter chain step of a session past the depth gate reuses the
+    // previous drafter row's selection (UpdateDepthGate, MtpForward).
+    const bool reuse = mtp_attention_ && mtp_reuse_now_ && mtp_mask_ != nullptr;
+    for (std::uint32_t t0 = reuse ? n_tokens : first_query; t0 < n_tokens;
+         t0 += select_chunk) {
       const std::uint32_t n = std::min(select_chunk, n_tokens - t0);
       // Batches wider than kVecBatch are never captured, so the host
       // position bounds the scored range (a replayed graph must cover
@@ -4365,6 +4382,19 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                    mask_words_, max_blocks, stream_, live);
     }
     mask = s_.mask;
+    if (reuse) {
+      MarkNewestBlock(mtp_mask_, pos, n_tokens - 1, c.compress_ratio,
+                      c.indexer_top_k / c.compress_ratio, stream_);
+      mask = mtp_mask_;
+    } else if (mtp_attention_ && mtp_mask_ != nullptr &&
+               !Check(hipMemcpyAsync(
+                          mtp_mask_,
+                          s_.mask + std::size_t{n_tokens - 1} * mask_words_,
+                          std::size_t{mask_words_} * sizeof(std::uint32_t),
+                          hipMemcpyDeviceToDevice, stream_),
+                      "drafter selection keep", error_msg)) {
+      return false;
+    }
   }
   // Wide batches run the fused WMMA kernel (never inside a graph: the kv
   // extent is a host value), output gate included, skipping the key tiles
@@ -5016,6 +5046,29 @@ bool Executor::UpdateDepthGate(Session& session, std::string* error_msg) const {
                c.compress_ratio > 0 &&
                DepthGateActive(SelectBound(), session.position_);
   const bool was_bound = session.select_bound_;
+  const bool was_reuse = session.mtp_reuse_;
+  bool reuse = session.mtp_enabled_ && c.compress_ratio > 0 &&
+               DepthGateActive(MtpReuseSelect(), session.position_);
+  if (reuse != session.mtp_reuse_) {
+    if (!Check(hipStreamSynchronize(stream_), "depth gate", error_msg)) {
+      return false;
+    }
+    for (const auto& [key, graph] : session.graphs_) {
+      (void)hipGraphExecDestroy(graph);
+    }
+    session.graphs_.clear();
+    session.warmed_.clear();
+    // The kept row starts empty: a chain step only follows a drafter
+    // selection that wrote it.
+    if (reuse && mtp_mask_ == nullptr &&
+        (hipMalloc(&mtp_mask_, std::size_t{mask_words_} * 4) != hipSuccess ||
+         hipMemset(mtp_mask_, 0, std::size_t{mask_words_} * 4) != hipSuccess)) {
+      (void)hipFree(mtp_mask_);
+      mtp_mask_ = nullptr;
+      reuse = false;
+    }
+    session.mtp_reuse_ = reuse;
+  }
   if (bound != session.select_bound_) {
     // Captured graphs record the selection path: drop them (after any
     // replay in flight) so the next passes run and capture the new one.
@@ -5050,9 +5103,12 @@ bool Executor::UpdateDepthGate(Session& session, std::string* error_msg) const {
     // The copies are built once from the pooled keys when the path starts.
     session.shadow_stale_ = bound;
   }
-  if (session.select_bound_ != was_bound) {
-    std::fprintf(stderr, "depth gate at position %u: bounded selection %s\n",
-                 session.position_, session.select_bound_ ? "on" : "off");
+  if (session.select_bound_ != was_bound || session.mtp_reuse_ != was_reuse) {
+    std::fprintf(stderr,
+                 "depth gate at position %u: bounded selection %s, drafter "
+                 "selection reuse %s\n",
+                 session.position_, session.select_bound_ ? "on" : "off",
+                 session.mtp_reuse_ ? "on" : "off");
   }
   if (!session.shadow_stale_) {
     return true;
@@ -6585,7 +6641,16 @@ bool Executor::MtpForward(Session& session,
                    graph ? graph_pool : pool, hidden_source, output.trace,
                    output.kv_only, subset);
   };
-  if (!Run(session, key, graph, body, error_msg)) {
+  // A chain step (one row continuing the previous drafter row) of a session
+  // past the depth gate reuses that row's selection; fixed per graph key,
+  // since a change of the gate drops the session's graphs.
+  if (!UpdateDepthGate(session, error_msg)) {
+    return false;
+  }
+  mtp_reuse_now_ = session.mtp_reuse_ && hidden_row < 0 && n == 1 && sparse;
+  const bool ran = Run(session, key, graph, body, error_msg);
+  mtp_reuse_now_ = false;
+  if (!ran) {
     return false;
   }
   if (output.token != nullptr) {
@@ -6748,6 +6813,11 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
              !DenseBatch(l.attn_v, s_.mixed, s_.v, n, error_msg)) {
     return false;
   }
+  struct MtpAttentionScope {
+    const Executor* e;
+    ~MtpAttentionScope() { e->mtp_attention_ = false; }
+  } mtp_scope{this};
+  mtp_attention_ = session.mtp_reuse_;
   if (!Attention(l, attn, s_.mixed, s_.block_out, n,
                  &session.control_->mtp_position, &session.control_->mtp_blocks,
                  pos, pool_grid, session.max_context_,
