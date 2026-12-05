@@ -27,6 +27,7 @@
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/kq_routed.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/lfn_launch.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/xpert_moe.hpp"
 // FLASHNEXT: Ling's activation-quantised ROCmFP4 GEMV for narrow decode
@@ -102,6 +103,26 @@ bool MixFp4Q8() {
 bool GdnFp4Q8() {
   static const bool on = LfnEnvExact1("SUPERROC_FN_GDN_FP4Q8");
   return on;
+}
+/// SUPERROC_FN_KQ_EXPERTS (default on; =0 turns it off): wide batches of a
+/// stock K-quant file (Q4_K gate/up, Q4_K or Q6_K down) take the F16
+/// matrix-core routed route (F16 activations, F32 accumulation) instead of
+/// the Q8_1 tile kernels. Not exact against the Q8_1 route; quality gated.
+bool KqExperts() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FN_KQ_EXPERTS");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+/// SUPERROC_FN_KQ_DENSE=1 (opt-in, measured): wide batches of stock Q4_K /
+/// Q6_K dense projections on the F16 matrix-core K-quant kernel.
+bool KqDense() {
+  static const bool on = LfnEnvExact1("SUPERROC_FN_KQ_DENSE");
+  return on;
+}
+bool IsKqDown(GgmlType t) {
+  return t == GgmlType::kQ4_K || t == GgmlType::kQ6_K;
 }
 /// SUPERROC_FN_XPERT_FUSE=1: verify batches of 1..3 rows run their FP4
 /// routed experts on the two-launch xpert_moe route (gate/up with the Q8_1
@@ -2727,6 +2748,21 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     }
     return true;
   }
+  // Stock K-quant dense projections on wide batches (SUPERROC_FN_KQ_DENSE).
+  if (KqDense() && (w.type == GgmlType::kQ4_K || w.type == GgmlType::kQ6_K) &&
+      w.experts == 1 && MatrixRows(n_tokens) && n_tokens >= 16 &&
+      n_tokens <= options_.max_batch && w.cols <= model_->max_half_cols() &&
+      superroc_kq_routed_supported(static_cast<int>(w.type), 64, w.rows,
+                                   w.cols) != 0) {
+    PrepareHalfInput(x, n_tokens, w.cols);
+    if (superroc_kq_dense_f16(static_cast<int>(w.type), w.data,
+                              static_cast<const __half*>(s_.x_half), out,
+                              n_tokens, w.rows, w.cols, stream_) != 0) {
+      AssignError(error_msg, "K-quant F16 dense GEMM failed");
+      return false;
+    }
+    return true;
+  }
   // Qwen4 Q4_K_M dense Q4_K/Q5_K projections: the vendored mmvq kernel on
   // narrow batches, mmq tiles on wide ones.
   if ((w.type == GgmlType::kQ4_K || w.type == GgmlType::kQ5_K) &&
@@ -4587,12 +4623,17 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
                        l.ffn_gate_exps.experts == c.num_experts &&
                        MatrixRows(n_tokens) && ExpertMatrixRows(n_tokens) &&
                        Fp4PrefillF16();
+  const bool kq_down =
+      KqExperts() && l.ffn_gate_exps.type == GgmlType::kQ4_K &&
+      IsKqDown(l.ffn_down_exps.type) &&
+      superroc_kq_routed_supported(static_cast<int>(l.ffn_down_exps.type), 64,
+                                   c.hidden_size, c.expert_ff) != 0;
   return (ExpertMatrixRows(n_tokens) &&
           (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
            l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
           l.ffn_up_exps.type == l.ffn_gate_exps.type &&
           (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
-           l.ffn_down_exps.type == GgmlType::kQ8_0) &&
+           l.ffn_down_exps.type == GgmlType::kQ8_0 || kq_down) &&
           c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0) ||
          (fp4_f16 && c.hidden_size % 64 == 0 && c.expert_ff % 64 == 0);
 }
@@ -4866,7 +4907,37 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     const bool wide_down = routed_64_tiles_ != 0;
     // The down projection's rows are F16 too: the epilogue reads half the
     // bytes of the largest routed intermediate.
-    if (routed_mixed_) {
+    if (IsKqDown(l.ffn_down_exps.type)) {
+      // Stock K-quant down experts (SUPERROC_FN_KQ_EXPERTS): the same tile
+      // map and rows as the F16 route below.
+      static bool said = false;
+      if (!said) {
+        said = true;
+        std::fprintf(stderr,
+                     "SUPERROC_FN_KQ_EXPERTS on (K-quant routed experts on the "
+                     "F16 matrix-core route; =0 keeps the Q8_1 tiles)\n");
+      }
+      // Wide batches take the 128-token tiles of the gate/up pair: each
+      // expert's weights are decoded half as often as on 64-token tiles.
+      const bool kq_wide = routed_pair_tiles_ != 0;
+      if (superroc_kq_routed_f16(
+              static_cast<int>(l.ffn_down_exps.type), l.ffn_down_exps.data,
+              up_half,
+              s_.routed_tiles +
+                  (kq_wide ? routed_pair_offset_ : down_heavy_offset),
+              kq_wide     ? routed_pair_tiles_
+              : wide_down ? down_heavy_tiles
+                          : routed_n_tiles_,
+              kq_wide     ? 128U
+              : wide_down ? 64U
+                          : routed_tile_rows_,
+              s_.routed_bounds, s_.rows_slot, s_.rows_slot,
+              reinterpret_cast<__half*>(s_.down_e), c.hidden_size, c.expert_ff,
+              stream_) != 0) {
+        AssignError(error_msg, "routed K-quant down GEMM failed");
+        return false;
+      }
+    } else if (routed_mixed_) {
       if (!RoutedMappedF16Gemm(
               l.ffn_down_exps.data, down_type, up_half, s_.routed_tiles,
               routed_down_blocks_, s_.routed_bounds, s_.rows_slot, s_.rows_slot,

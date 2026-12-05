@@ -83,6 +83,14 @@ bool HcQ8On() {
   return on;
 }
 
+bool KqDenseInputs() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FN_KQ_DENSE");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
 /// ggml's reference Q8_0 row quantization: per 32 values d = amax / 127
 /// (stored as F16), q = round(x / d).
 void QuantizeRowQ8_0(const float* x, std::uint8_t* out, std::size_t k) {
@@ -341,6 +349,12 @@ struct Uploader {
     // ROC: 2048x10240 tiled vs 2048x2560).
     if (IsRocmFp4(t.type) && t.experts == 1) {
       max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
+    }
+    // The F16 K-quant dense route (SUPERROC_FN_KQ_DENSE) stages its rows in
+    // the F16 input buffer.
+    if ((t.type == core::GgmlType::kQ6_K || t.type == core::GgmlType::kQ4_K) &&
+        t.experts == 1 && KqDenseInputs()) {
+      max_half_cols = std::max<std::size_t>(max_half_cols, t.cols);
     }
     // A Q6_K head kept on device (see copy_embedding) quantizes
     // its activations through the same Q8_1 slots, so its width sizes

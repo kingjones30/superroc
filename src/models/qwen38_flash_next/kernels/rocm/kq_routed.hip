@@ -1,0 +1,493 @@
+#include "src/models/qwen38_flash_next/kernels/rocm/kq_routed.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <cstring>
+
+namespace {
+
+using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+
+constexpr int kQ4K = 12;
+constexpr int kQ6K = 14;
+constexpr int kBM = 128;     // weight rows per block (eight waves of 16)
+constexpr int kStep = 32;    // K values per stage
+constexpr int kPad = 8;      // halves of padding per LDS row (16 bytes)
+constexpr int kThreads = 256;
+
+__host__ __device__ inline float HalfBitsToFloat(std::uint16_t h) {
+  const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16;
+  std::uint32_t exp = (h >> 10) & 0x1FU;
+  std::uint32_t man = h & 0x3FFU;
+  std::uint32_t bits = 0;
+  if (exp == 0) {
+    if (man == 0) {
+      bits = sign;
+    } else {
+      // Subnormal: normalize.
+      exp = 127 - 15 + 1;
+      while ((man & 0x400U) == 0) {
+        man <<= 1;
+        --exp;
+      }
+      man &= 0x3FFU;
+      bits = sign | (exp << 23) | (man << 13);
+    }
+  } else if (exp == 0x1F) {
+    bits = sign | 0x7F800000U | (man << 13);
+  } else {
+    bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
+  }
+  float f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+__host__ __device__ inline float MulRn(float a, float b) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  return __fmul_rn(a, b);
+#else
+  return a * b;
+#endif
+}
+
+__host__ __device__ inline float SubRn(float a, float b) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  return __fsub_rn(a, b);
+#else
+  return a - b;
+#endif
+}
+
+__host__ __device__ inline std::uint16_t Load16(const std::uint8_t* p) {
+  return static_cast<std::uint16_t>(p[0] | (p[1] << 8));
+}
+
+/// Sixteen values l = part*16 .. part*16+15 of the 32-value sub-block `j`
+/// (0..7) of one 256-value superblock, decoded as the reference does.
+template<int kQ>
+__host__ __device__ inline void DecodeSixteen(const std::uint8_t* blk, int j,
+                                              int part, float* v) {
+  if constexpr (kQ == kQ4K) {
+    const float d = HalfBitsToFloat(Load16(blk));
+    const float dmin = HalfBitsToFloat(Load16(blk + 2));
+    const std::uint8_t* sc = blk + 4;
+    int s = 0;
+    int mn = 0;
+    if (j < 4) {
+      s = sc[j] & 63;
+      mn = sc[j + 4] & 63;
+    } else {
+      s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4);
+      mn = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+    }
+    const float d1 = MulRn(d, static_cast<float>(s));
+    const float m1 = MulRn(dmin, static_cast<float>(mn));
+    const std::uint8_t* qs = blk + 16 + (j / 2) * 32 + part * 16;
+    const int shift = (j % 2) * 4;
+    for (int i = 0; i < 16; ++i) {
+      const int q = (qs[i] >> shift) & 0xF;
+      v[i] = SubRn(MulRn(d1, static_cast<float>(q)), m1);
+    }
+  } else {
+    const std::uint8_t* ql = blk;
+    const std::uint8_t* qh = blk + 128;
+    const auto* scales = reinterpret_cast<const std::int8_t*>(blk + 192);
+    const float d = HalfBitsToFloat(Load16(blk + 208));
+    const int n = j / 4;
+    const int quad = j % 4;
+    const float ds =
+        MulRn(d, static_cast<float>(scales[n * 8 + part + 2 * quad]));
+    for (int i = 0; i < 16; ++i) {
+      const int l = part * 16 + i;
+      const std::uint8_t b = ql[n * 64 + l + ((quad & 1) ? 32 : 0)];
+      const int nib = quad >= 2 ? (b >> 4) : (b & 0xF);
+      const int hi = (qh[n * 32 + l] >> (2 * quad)) & 3;
+      const int q = (nib | (hi << 4)) - 32;
+      v[i] = MulRn(ds, static_cast<float>(q));
+    }
+  }
+}
+
+/// The bytes one thread's sixteen values need, loaded one stage ahead.
+struct Raw {
+  uint4 a;           // Q4_K: block header; Q6_K: 16 ql bytes
+  uint4 b;           // Q4_K: 16 code bytes; Q6_K: 16 qh bytes
+  std::uint32_t c;   // Q6_K: scale byte | d bits << 16
+};
+
+template<int kQ>
+__device__ inline Raw FetchRaw(const std::uint8_t* blk, int j, int part) {
+  Raw r;
+  if constexpr (kQ == kQ4K) {
+    r.a = *reinterpret_cast<const uint4*>(blk);
+    r.b = *reinterpret_cast<const uint4*>(blk + 16 + (j / 2) * 32 + part * 16);
+    r.c = 0;
+  } else {
+    const int n = j / 4;
+    const int quad = j % 4;
+    __builtin_memcpy(&r.a, blk + n * 64 + ((quad & 1) ? 32 : 0) + part * 16,
+                     16);
+    __builtin_memcpy(&r.b, blk + 128 + n * 32 + part * 16, 16);
+    const std::uint32_t sc = blk[192 + n * 8 + part + 2 * quad];
+    r.c = sc | (static_cast<std::uint32_t>(Load16(blk + 208)) << 16);
+  }
+  return r;
+}
+
+/// DecodeSixteen on bytes fetched by FetchRaw: the same arithmetic.
+template<int kQ>
+__device__ inline void DecodeRaw(const Raw& r, int j, float* v) {
+  if constexpr (kQ == kQ4K) {
+    std::uint8_t hdr[16];
+    __builtin_memcpy(hdr, &r.a, 16);
+    std::uint8_t qs[16];
+    __builtin_memcpy(qs, &r.b, 16);
+    const float d = HalfBitsToFloat(Load16(hdr));
+    const float dmin = HalfBitsToFloat(Load16(hdr + 2));
+    const std::uint8_t* sc = hdr + 4;
+    int s = 0;
+    int mn = 0;
+    if (j < 4) {
+      s = sc[j] & 63;
+      mn = sc[j + 4] & 63;
+    } else {
+      s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4);
+      mn = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+    }
+    const float d1 = MulRn(d, static_cast<float>(s));
+    const float m1 = MulRn(dmin, static_cast<float>(mn));
+    const int shift = (j % 2) * 4;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int q = (qs[i] >> shift) & 0xF;
+      v[i] = SubRn(MulRn(d1, static_cast<float>(q)), m1);
+    }
+  } else {
+    std::uint8_t ql[16];
+    __builtin_memcpy(ql, &r.a, 16);
+    std::uint8_t qh[16];
+    __builtin_memcpy(qh, &r.b, 16);
+    const int quad = j % 4;
+    const float d = HalfBitsToFloat(static_cast<std::uint16_t>(r.c >> 16));
+    const auto scale = static_cast<std::int8_t>(r.c & 0xFF);
+    const float ds = MulRn(d, static_cast<float>(scale));
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int nib = quad >= 2 ? (ql[i] >> 4) : (ql[i] & 0xF);
+      const int hi = (qh[i] >> (2 * quad)) & 3;
+      const int q = (nib | (hi << 4)) - 32;
+      v[i] = MulRn(ds, static_cast<float>(q));
+    }
+  }
+}
+
+template<int kQ>
+constexpr std::size_t BlockBytes() {
+  return kQ == kQ4K ? 144 : 210;
+}
+
+template<int kQ, int BN, bool kDense = false>
+__launch_bounds__(kThreads) __global__
+    void KqRoutedF16Kernel(const std::uint8_t* __restrict__ w,
+                           const __half* __restrict__ x,
+                           const std::int32_t* __restrict__ tiles,
+                           const std::int32_t* __restrict__ pad_bounds,
+                           const std::int32_t* __restrict__ rows_in,
+                           const std::int32_t* __restrict__ rows_out,
+                           __half* __restrict__ out, std::size_t m,
+                           std::size_t k, float* __restrict__ out_f32 = nullptr,
+                           int n_dense = 0) {
+  constexpr int kTok = BN / 16;
+  constexpr int kStride = kStep + kPad;
+  constexpr int kOutStride = kBM + kPad;
+  __shared__ __attribute__((aligned(16))) _Float16 s_w[kBM * kStride];
+  __shared__ __attribute__((aligned(16))) _Float16 s_x[BN * kStride];
+  __shared__ __attribute__((aligned(16)))
+  _Float16 s_o[kDense ? 1 : BN * kOutStride];
+  constexpr int kOutStrideF = kBM + 4;
+  constexpr int kOutTok = BN < 64 ? BN : 64;  // tokens per epilogue pass
+  __shared__ __attribute__((aligned(16)))
+  float s_of[kDense ? kOutTok * kOutStrideF : 1];
+
+  // Dense mode: one "expert", token tile blockIdx.y, identity rows.
+  const std::int32_t tile = kDense ? 0 : tiles[blockIdx.y];
+  const int expert = kDense ? 0 : tile & 0xFFFF;
+  const int t_local =
+      kDense ? static_cast<int>(blockIdx.y) * BN : (tile >> 16) * BN;
+  const int bucket_begin = kDense ? 0 : pad_bounds[expert];
+  const int bucket_rows =
+      kDense ? n_dense : pad_bounds[expert + 1] - bucket_begin;
+  const int row0 = static_cast<int>(blockIdx.x) * kBM;
+  const int m_i = static_cast<int>(m);
+  const std::size_t row_bytes = (k / 256) * BlockBytes<kQ>();
+  const std::uint8_t* w_expert =
+      w + static_cast<std::size_t>(expert) * m * row_bytes;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int sub = lane & 15;
+  const int half = lane >> 4;
+  const int wr = tid >> 1;
+  const int part = tid & 1;
+  const int w_row = row0 + wr;
+
+  v8f acc[kTok];
+#pragma unroll
+  for (int j = 0; j < kTok; ++j) {
+    acc[j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+  }
+
+  const int num_steps = static_cast<int>(k / kStep);
+  constexpr int kActPer = (BN * 4 + kThreads - 1) / kThreads;
+  // Each stage's raw weight bytes and activation chunks are loaded while the
+  // previous stage multiplies.
+  const auto fetch_w = [&](int kb) {
+    if (w_row < m_i) {
+      const std::uint8_t* blk = w_expert +
+                                static_cast<std::size_t>(w_row) * row_bytes +
+                                static_cast<std::size_t>(kb / 8) *
+                                    BlockBytes<kQ>();
+      return FetchRaw<kQ>(blk, kb % 8, part);
+    }
+    return Raw{make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u), 0u};
+  };
+  const std::uint16_t* act_src[kActPer];
+#pragma unroll
+  for (int i = 0; i < kActPer; ++i) {
+    const int c = tid + i * kThreads;
+    const int t = c >> 2;
+    const int q = c & 3;
+    const int c_row = t_local + t;
+    const std::int32_t src =
+        (c < BN * 4 && c_row < bucket_rows)
+            ? (kDense ? c_row : rows_in[bucket_begin + c_row])
+            : -1;
+    act_src[i] = src >= 0 ? reinterpret_cast<const std::uint16_t*>(x) +
+                                static_cast<std::size_t>(src) * k + q * 8
+                          : nullptr;
+  }
+  const auto fetch_x = [&](int kb, uint4* a) {
+#pragma unroll
+    for (int i = 0; i < kActPer; ++i) {
+      a[i] = act_src[i] != nullptr
+                 ? *reinterpret_cast<const uint4*>(
+                       act_src[i] + static_cast<std::size_t>(kb) * kStep)
+                 : make_uint4(0u, 0u, 0u, 0u);
+    }
+  };
+  Raw raw = fetch_w(0);
+  uint4 act[kActPer];
+  fetch_x(0, act);
+  for (int kb = 0; kb < num_steps; ++kb) {
+    {
+      float v[16];
+      if (w_row < m_i) {
+        DecodeRaw<kQ>(raw, kb % 8, v);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = 0.0F;
+      }
+      v16h h;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) h[i] = static_cast<_Float16>(v[i]);
+      *reinterpret_cast<v16h*>(&s_w[wr * kStride + part * 16]) = h;
+    }
+#pragma unroll
+    for (int i = 0; i < kActPer; ++i) {
+      const int c = tid + i * kThreads;
+      if (c < BN * 4) {
+        *reinterpret_cast<uint4*>(&s_x[(c >> 2) * kStride + (c & 3) * 8]) =
+            act[i];
+      }
+    }
+    __syncthreads();
+    if (kb + 1 < num_steps) {
+      raw = fetch_w(kb + 1);
+      fetch_x(kb + 1, act);
+    }
+    const v16h a_lo =
+        *reinterpret_cast<const v16h*>(&s_w[(wave * 16 + sub) * kStride]);
+    const v16h a_hi =
+        *reinterpret_cast<const v16h*>(&s_w[(wave * 16 + sub) * kStride + 16]);
+#pragma unroll
+    for (int j = 0; j < kTok; ++j) {
+      const v16h b_lo =
+          *reinterpret_cast<const v16h*>(&s_x[(j * 16 + sub) * kStride]);
+      const v16h b_hi =
+          *reinterpret_cast<const v16h*>(&s_x[(j * 16 + sub) * kStride + 16]);
+      acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, acc[j]);
+      acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_hi, b_hi, acc[j]);
+    }
+    __syncthreads();
+  }
+
+  if constexpr (kDense) {
+    // F32 rows through LDS, so each token's 128 outputs leave as 16-byte
+    // chunks; at most 64 tokens per pass.
+#pragma unroll
+    for (int p0 = 0; p0 < kTok; p0 += kOutTok / 16) {
+#pragma unroll
+      for (int j = p0; j < p0 + kOutTok / 16; ++j) {
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+          s_of[((j - p0) * 16 + sub) * kOutStrideF + wave * 16 + 2 * l + half] =
+              acc[j][l];
+        }
+      }
+      __syncthreads();
+      for (int c = tid; c < kOutTok * (kBM / 4); c += kThreads) {
+        const int t = c / (kBM / 4);
+        const int q = c % (kBM / 4);
+        const int tok = t_local + p0 * 16 + t;
+        if (tok >= bucket_rows || row0 + q * 4 >= m_i) continue;
+        *reinterpret_cast<float4*>(out_f32 + static_cast<std::size_t>(tok) * m +
+                                   row0 + q * 4) =
+            *reinterpret_cast<const float4*>(&s_of[t * kOutStrideF + q * 4]);
+      }
+      __syncthreads();
+    }
+    return;
+  }
+  // Transpose through LDS so each token's 128 outputs leave as 16-byte
+  // chunks. Lane (sub, half) holds rows 2l + half of its wave's 16, token
+  // j*16 + sub.
+#pragma unroll
+  for (int j = 0; j < kTok; ++j) {
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+      s_o[(j * 16 + sub) * kOutStride + wave * 16 + 2 * l + half] =
+          static_cast<_Float16>(acc[j][l]);
+    }
+  }
+  __syncthreads();
+  for (int c = tid; c < BN * (kBM / 8); c += kThreads) {
+    const int t = c / (kBM / 8);
+    const int q = c % (kBM / 8);
+    const int c_row = t_local + t;
+    if (c_row >= bucket_rows) continue;
+    const std::int32_t dst = rows_out[bucket_begin + c_row];
+    if (dst < 0 || row0 + q * 8 >= m_i) continue;
+    *reinterpret_cast<uint4*>(out + static_cast<std::size_t>(dst) * m + row0 +
+                              q * 8) =
+        *reinterpret_cast<const uint4*>(&s_o[t * kOutStride + q * 8]);
+  }
+}
+
+template<int kQ>
+bool Launch(const void* w, const __half* x, const std::int32_t* tiles,
+            std::uint32_t n_tiles, std::uint32_t tile_rows,
+            const std::int32_t* pad_bounds, const std::int32_t* rows_in,
+            const std::int32_t* rows_out, __half* out, std::size_t m,
+            std::size_t k, hipStream_t stream) {
+  const dim3 grid(static_cast<unsigned int>((m + kBM - 1) / kBM), n_tiles);
+  const auto* wb = static_cast<const std::uint8_t*>(w);
+  switch (tile_rows) {
+    case 16:
+      hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, 16>), grid, dim3(kThreads), 0,
+                         stream, wb, x, tiles, pad_bounds, rows_in, rows_out,
+                         out, m, k);
+      return true;
+    case 48:
+      hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, 48>), grid, dim3(kThreads), 0,
+                         stream, wb, x, tiles, pad_bounds, rows_in, rows_out,
+                         out, m, k);
+      return true;
+    case 64:
+      hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, 64>), grid, dim3(kThreads), 0,
+                         stream, wb, x, tiles, pad_bounds, rows_in, rows_out,
+                         out, m, k);
+      return true;
+    case 128:
+      hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, 128>), grid, dim3(kThreads), 0,
+                         stream, wb, x, tiles, pad_bounds, rows_in, rows_out,
+                         out, m, k);
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+extern "C" int superroc_kq_routed_supported(int qtype, std::uint32_t tile_rows,
+                                            std::size_t m, std::size_t k) {
+  const bool type_ok = qtype == kQ4K || qtype == kQ6K;
+  const bool tile_ok = tile_rows == 16 || tile_rows == 48 || tile_rows == 64 ||
+                       tile_rows == 128;
+  return type_ok && tile_ok && m != 0 && m % kBM == 0 && k != 0 &&
+                 k % 256 == 0
+             ? 1
+             : 0;
+}
+
+extern "C" int superroc_kq_routed_f16(int qtype, const void* w,
+                                      const __half* x,
+                                      const std::int32_t* tiles,
+                                      std::uint32_t n_tiles,
+                                      std::uint32_t tile_rows,
+                                      const std::int32_t* pad_bounds,
+                                      const std::int32_t* rows_in,
+                                      const std::int32_t* rows_out,
+                                      __half* out, std::size_t m,
+                                      std::size_t k, hipStream_t stream) {
+  if (superroc_kq_routed_supported(qtype, tile_rows, m, k) == 0) {
+    return 1;
+  }
+  if (n_tiles == 0) {
+    return 0;
+  }
+  const bool ok =
+      qtype == kQ4K
+          ? Launch<kQ4K>(w, x, tiles, n_tiles, tile_rows, pad_bounds, rows_in,
+                         rows_out, out, m, k, stream)
+          : Launch<kQ6K>(w, x, tiles, n_tiles, tile_rows, pad_bounds, rows_in,
+                         rows_out, out, m, k, stream);
+  return ok ? 0 : 1;
+}
+
+extern "C" int superroc_kq_dense_f16(int qtype, const void* w,
+                                     const __half* x, float* out,
+                                     std::size_t n, std::size_t m,
+                                     std::size_t k, hipStream_t stream) {
+  if (superroc_kq_routed_supported(qtype, 64, m, k) == 0 || n == 0) {
+    return 1;
+  }
+  const auto* wb = static_cast<const std::uint8_t*>(w);
+  const dim3 grid(static_cast<unsigned int>(m / kBM),
+                  static_cast<unsigned int>((n + 255) / 256));
+  if (qtype == kQ4K) {
+    hipLaunchKernelGGL((KqRoutedF16Kernel<kQ4K, 256, true>), grid,
+                       dim3(kThreads), 0, stream, wb, x, nullptr, nullptr,
+                       nullptr, nullptr, nullptr, m, k, out,
+                       static_cast<int>(n));
+  } else {
+    hipLaunchKernelGGL((KqRoutedF16Kernel<kQ6K, 256, true>), grid,
+                       dim3(kThreads), 0, stream, wb, x, nullptr, nullptr,
+                       nullptr, nullptr, nullptr, m, k, out,
+                       static_cast<int>(n));
+  }
+  return 0;
+}
+
+extern "C" void superroc_kq_decode_row_host(int qtype, const void* row,
+                                            std::size_t k, float* out) {
+  const auto* p = static_cast<const std::uint8_t*>(row);
+  for (std::size_t b = 0; b < k / 256; ++b) {
+    for (int j = 0; j < 8; ++j) {
+      for (int part = 0; part < 2; ++part) {
+        float* v = out + b * 256 + j * 32 + part * 16;
+        if (qtype == kQ4K) {
+          DecodeSixteen<kQ4K>(p + b * 144, j, part, v);
+        } else {
+          DecodeSixteen<kQ6K>(p + b * 210, j, part, v);
+        }
+        for (int i = 0; i < 16; ++i) {
+          v[i] = static_cast<float>(static_cast<_Float16>(v[i]));
+        }
+      }
+    }
+  }
+}
