@@ -84,6 +84,9 @@ public:
   [[nodiscard]] std::uint32_t VocabSize() const noexcept;
   [[nodiscard]] std::uint32_t PrefillCapacity() const noexcept;
   [[nodiscard]] std::uint32_t PrefillThroughCapacity() const noexcept;
+  /// Keeps the n-gram table in host memory or reads it per prompt
+  /// (SUPERROC_FN_PLE_RESIDENT, see engine.cpp).
+  [[nodiscard]] bool PlaceNgramTable(std::string* error_msg);
   [[nodiscard]] std::uint32_t MaxContext() const noexcept {
     return options_.max_context;
   }

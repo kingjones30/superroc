@@ -1,11 +1,15 @@
 #include "src/models/qwen38_flash_next/ngram.hpp"
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -23,6 +27,44 @@ constexpr std::size_t kWorkers = 128;
 constexpr std::size_t kReadBatch = 8;
 constexpr std::size_t kBatchJobs = 1024;
 constexpr std::size_t kCacheBytes = 128 * 1024 * 1024;
+// A resident table (Model::PlaceNgramTable, SUPERROC_FN_PLE_RESIDENT) is read
+// in large direct reads, several at a time, so loading it adds no page cache.
+constexpr std::size_t kResidentChunk = 64 * 1024 * 1024;
+constexpr std::size_t kResidentThreads = 8;
+
+}  // namespace
+
+std::uint64_t NgramMemAvailableBytes() {
+  std::FILE* f = std::fopen("/proc/meminfo", "r");
+  if (f == nullptr) {
+    return 0;
+  }
+  char line[256];
+  unsigned long long kib = 0;
+  while (std::fgets(line, sizeof(line), f) != nullptr) {
+    if (std::sscanf(line, "MemAvailable: %llu kB", &kib) == 1) {
+      break;
+    }
+  }
+  std::fclose(f);
+  return static_cast<std::uint64_t>(kib) * 1024;
+}
+
+bool NgramTable::MakeResident(std::string* error_msg) {
+  if (resident_ != nullptr) {
+    return true;
+  }
+  const std::lock_guard lock(mutex_);
+  if (active_) {
+    if (error_msg != nullptr) {
+      *error_msg = "resident n-gram table: a gather is outstanding";
+    }
+    return false;
+  }
+  return LoadResident(error_msg);
+}
+
+namespace {
 
 // FLASHNEXT: Q5_1 rows, decoded exactly like the reference oracle's copy in
 // cpu_ops.cpp (ggml block_q5_1: fp16 d/m, 32 fifth bits in qh, 16 bytes of
@@ -101,6 +143,82 @@ NgramTable::~NgramTable() {
   if (fd_ >= 0) {
     ::close(fd_);
   }
+  if (resident_map_ != nullptr) {
+    ::munmap(resident_map_, resident_map_bytes_);
+  }
+}
+
+bool NgramTable::LoadResident(std::string* error_msg) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::uint64_t first = base_offset_;
+  const std::uint64_t last = base_offset_ + rows_ * row_bytes_;
+  const std::uint64_t begin = first & ~(kPage - 1);
+  const std::uint64_t end = (last + kPage - 1) & ~(kPage - 1);
+  const std::size_t bytes = end - begin;
+  void* map = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (map == MAP_FAILED) {
+    if (error_msg != nullptr) {
+      *error_msg = std::string("resident n-gram table: mmap failed: ") +
+                   std::strerror(errno);
+    }
+    return false;
+  }
+  (void)::madvise(map, bytes, MADV_HUGEPAGE);
+  auto* dst = static_cast<std::uint8_t*>(map);
+  std::atomic<std::size_t> next{0};
+  std::atomic<bool> ok{true};
+  const auto reader = [&] {
+    for (;;) {
+      const std::size_t at = next.fetch_add(kResidentChunk);
+      if (at >= bytes || !ok.load()) {
+        return;
+      }
+      const std::size_t want = std::min(kResidentChunk, bytes - at);
+      std::size_t got = 0;
+      while (got < want) {
+        const ssize_t n = ::pread(fd_, dst + at + got, want - got,
+                                  static_cast<off_t>(begin + at + got));
+        if (n < 0 && errno == EINTR) {
+          continue;
+        }
+        if (n <= 0) {
+          // The aligned window may end past the file; only table bytes count.
+          if (n == 0 && begin + at + got >= last) {
+            break;
+          }
+          ok.store(false);
+          return;
+        }
+        got += static_cast<std::size_t>(n);
+      }
+    }
+  };
+  std::vector<std::thread> threads;
+  for (std::size_t i = 0; i < kResidentThreads; ++i) {
+    threads.emplace_back(reader);
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+  if (!ok.load()) {
+    ::munmap(map, bytes);
+    if (error_msg != nullptr) {
+      *error_msg = "resident n-gram table: read failed";
+    }
+    return false;
+  }
+  resident_map_ = map;
+  resident_map_bytes_ = bytes;
+  resident_ = dst + (first - begin);
+  const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+  std::fprintf(stderr,
+               "SUPERROC_FN_PLE_RESIDENT 1 (n-gram table resident: %zu bytes, "
+               "%.0f ms)\n",
+               bytes, ms);
+  return true;
 }
 
 std::unique_ptr<NgramTable> NgramTable::Open(
@@ -178,6 +296,10 @@ void NgramTable::DecodeRow(const std::uint8_t* src, float* dst) const {
 }
 
 bool NgramTable::ReadCached(std::uint32_t row, float* dst) {
+  if (resident_ != nullptr) {
+    DecodeRow(resident_ + static_cast<std::size_t>(row) * row_bytes_, dst);
+    return true;
+  }
   if (cache_count_ == 0) {
     return false;
   }

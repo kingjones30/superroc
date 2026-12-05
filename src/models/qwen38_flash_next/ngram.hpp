@@ -74,6 +74,9 @@ struct NgramGatherOwner {
 /// Reads n-gram embedding rows from the GGUF shard with direct I/O and a
 /// bounded cache of compressed rows. The table stays out of the page cache.
 /// Rows are dequantized to F32 and laid out [token][head][ple_head_dim].
+/// MemAvailable from /proc/meminfo in bytes (0 when unknown).
+std::uint64_t NgramMemAvailableBytes();
+
 class NgramTable {
 public:
   ~NgramTable();
@@ -106,6 +109,15 @@ public:
   [[nodiscard]] std::uint32_t RowDim() const noexcept { return row_dim_; }
   [[nodiscard]] std::uint64_t Rows() const noexcept { return rows_; }
   [[nodiscard]] std::size_t RowBytes() const noexcept { return row_bytes_; }
+  /// Whether the whole table was read into host memory at Open
+  /// (SUPERROC_FN_PLE_RESIDENT=1); rows then never touch the disk.
+  [[nodiscard]] bool Resident() const noexcept { return resident_ != nullptr; }
+  /// Reads the whole table into host memory with large direct reads (no
+  /// page cache). Only valid while no gather is outstanding.
+  [[nodiscard]] bool MakeResident(std::string* error_msg);
+  [[nodiscard]] std::uint64_t TableBytes() const noexcept {
+    return rows_ * row_bytes_;
+  }
 
 private:
   NgramTable() = default;
@@ -123,6 +135,7 @@ private:
   // occurrence in the current input, so no row-cache state is retained here.
   std::vector<std::size_t> first_rows_;
   void DecodeRow(const std::uint8_t* src, float* dst) const;
+  bool LoadResident(std::string* error_msg);
   bool ReadCached(std::uint32_t row, float* dst);
   bool ReadOne(std::uint32_t row, float* dst, std::vector<std::uint8_t>& buf,
                NgramCounters* owner);
@@ -139,6 +152,11 @@ private:
 
   int fd_{-1};
   bool direct_{false};
+  // Resident copy: an anonymous mapping holding the page-aligned file window
+  // that covers the table; resident_ points at row 0 inside it.
+  void* resident_map_{nullptr};
+  std::size_t resident_map_bytes_{0};
+  const std::uint8_t* resident_{nullptr};
   std::uint64_t base_offset_{0};
   std::uint64_t rows_{0};
   std::uint32_t row_dim_{0};

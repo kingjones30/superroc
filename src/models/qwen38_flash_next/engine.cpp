@@ -436,7 +436,43 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   if (!m->executor_) {
     return nullptr;
   }
+  if (m->ngram_ && !m->PlaceNgramTable(error_msg)) {
+    return nullptr;
+  }
   return m;
+}
+
+bool Model::PlaceNgramTable(std::string* error_msg) {
+  // SUPERROC_FN_PLE_RESIDENT: 1 keeps the n-gram table in host memory, 0
+  // reads its rows from the file per prompt, unset or "auto" decides from
+  // the memory left once the model is loaded and one session of the full
+  // context is planned: resident when MemAvailable - planned session bytes
+  // - table bytes stays at or above the floor
+  // (SUPERROC_FN_PLE_RESIDENT_FLOOR_GB, default 24). Rows decode from the
+  // same bytes either way: replies are unchanged.
+  const char* e = std::getenv("SUPERROC_FN_PLE_RESIDENT");
+  const std::string mode = e != nullptr ? e : "auto";
+  bool on = mode == "1";
+  if (mode != "0" && mode != "1") {
+    const char* f = std::getenv("SUPERROC_FN_PLE_RESIDENT_FLOOR_GB");
+    const long floor_gb = f != nullptr ? std::strtol(f, nullptr, 10) : 24;
+    const std::uint64_t avail = NgramMemAvailableBytes();
+    const std::uint64_t table = ngram_->TableBytes();
+    const std::uint64_t planned =
+        SessionBytes(core::SessionMode::kSpeculative, options_.max_context);
+    const std::uint64_t floor =
+        static_cast<std::uint64_t>(floor_gb < 0 ? 0 : floor_gb) << 30;
+    on = avail >= table + planned + floor;
+    std::fprintf(stderr,
+                 "SUPERROC_FN_PLE_RESIDENT auto: MemAvailable %.1f GiB - "
+                 "session plan %.1f GiB (context %u) - table %.1f GiB %s floor "
+                 "%ld GiB -> %s\n",
+                 avail / 1073741824.0, planned / 1073741824.0,
+                 options_.max_context, table / 1073741824.0, on ? ">=" : "<",
+                 floor_gb,
+                 on ? "resident" : "rows read from the file per prompt");
+  }
+  return !on || ngram_->MakeResident(error_msg);
 }
 
 std::unique_ptr<Session> Model::CreateSession(core::SessionMode mode,
