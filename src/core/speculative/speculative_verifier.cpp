@@ -1990,7 +1990,10 @@ tokenization::TokenId SpeculativeVerifier::ExtendPrompt(
   // A chunk whose every row falls below the drafter's window boundary needs
   // no features; skip the target's device-to-host hidden capture for it.
   const bool chunk_capture = capture && prompt_skip < tokens.size();
-  target_executor_->SetPromptHiddenCapture(chunk_capture, target_layer_ids);
+  // Rows below position + prompt_skip are never read: copy only the rest
+  // (absolute position, as Prime passes it).
+  target_executor_->SetPromptHiddenCapture(chunk_capture, target_layer_ids,
+                                           position + prompt_skip);
   const auto next =
       target_executor_->ForwardPromptSuffix(tokens, position, compute_logits);
   if (compute_logits && target_logits_hook_) {
@@ -2069,7 +2072,12 @@ tokenization::TokenId SpeculativeVerifier::PromptThrough(
               : 0U;
   const bool chunk_capture =
       capture && (head_skip < head.size() || tail_skip < tail.size());
-  target_executor_->SetPromptHiddenCapture(chunk_capture, target_layer_ids);
+  // The first row either part feeds to the drafter (absolute position);
+  // rows below it are never read and are not copied.
+  const std::uint32_t first_row =
+      head_skip < head.size() ? position + head_skip : boundary + tail_skip;
+  target_executor_->SetPromptHiddenCapture(chunk_capture, target_layer_ids,
+                                           first_row);
   const tokenization::TokenId next =
       target_executor_->ForwardPromptSuffix(tokens, position, true);
   if (target_logits_hook_) {
