@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -317,7 +318,11 @@ double TimeUs(F launch) {
 /// bench: per-launch time of the dense kernel on Qwen4's K-quant dense
 /// shapes and of the routed down kernel on a skewed routing, for the first
 /// layout and every tile of the default one. Ranking only.
-int Bench() {
+/// `bench N1,N2,... [ROUNDS]` times the dense shapes at those token counts
+/// with ROUNDS timed rounds per tile (every value printed) instead of the
+/// default 960 and 4096 with one round each; the first-layout leg is then
+/// skipped, the automatic choice is timed once.
+int Bench(int argc, char** argv) {
   struct Shape {
     const char* name;
     std::size_t m, k;
@@ -326,10 +331,35 @@ int Bench() {
       {"qkv_gate", 12288, 2048},        {"attn_q", 8192, 2048},
       {"ssm_out/attn_out", 2048, 4096}, {"attn_k/v", 512, 2048},
       {"shexp_gate/up", 512, 2048},     {"shexp_down", 2048, 512}};
+  std::vector<std::size_t> toks = {960UL, 4096UL};
+  int rounds = 1;
+  bool sweep = false;
+  if (argc > 2) {
+    sweep = true;
+    const char* p = argv[2];
+    toks.clear();
+    while (*p != '\0') {
+      char* end = nullptr;
+      const long v = std::strtol(p, &end, 10);
+      if (end == p || v <= 0) {
+        std::fprintf(stderr, "bad token list %s\n", argv[2]);
+        return 2;
+      }
+      toks.push_back(static_cast<std::size_t>(v));
+      p = *end == ',' ? end + 1 : end;
+    }
+    if (argc > 3) {
+      rounds = std::atoi(argv[3]);
+    }
+    if (rounds < 1 || rounds > 3) {
+      std::fprintf(stderr, "rounds %d out of range\n", rounds);
+      return 2;
+    }
+  }
   std::uint32_t seed = 777;
   for (int qtype : {12, 14}) {
     for (const Shape& sh : shapes) {
-      for (std::size_t n : {960UL, 4096UL}) {
+      for (std::size_t n : toks) {
         const auto w = MakeWeights(qtype, sh.m, sh.k, seed += 31);
         std::vector<std::uint16_t> x(n * sh.k, HalfBits(0.25F));
         void *dw, *dx, *dout;
@@ -348,18 +378,30 @@ int Bench() {
         superroc_kq_dense_tile(256);
         const double first = TimeUs(run);
         superroc_kq_reference_layout(0);
-        double t[3];
+        double t[3][3] = {};
         const int tiles[3] = {64, 128, 256};
-        for (int i = 0; i < 3; ++i) {
-          superroc_kq_dense_tile(tiles[i]);
-          t[i] = TimeUs(run);
+        for (int r = 0; r < rounds; ++r) {
+          for (int i = 0; i < 3; ++i) {
+            superroc_kq_dense_tile(tiles[i]);
+            t[i][r] = TimeUs(run);
+          }
         }
         superroc_kq_dense_tile(0);
         const double autot = TimeUs(run);
-        std::printf(
-            "BENCH dense q%d %-16s m=%zu k=%zu n=%zu: first256 %.1f us"
-            " | new 64 %.1f 128 %.1f 256 %.1f | auto %.1f us\n",
-            qtype, sh.name, sh.m, sh.k, n, first, t[0], t[1], t[2], autot);
+        if (sweep) {
+          std::printf(
+              "BENCH dense q%d %-16s m=%zu k=%zu n=%zu:"
+              " t64 %.1f %.1f %.1f | t128 %.1f %.1f %.1f |"
+              " t256 %.1f %.1f %.1f | auto %.1f us\n",
+              qtype, sh.name, sh.m, sh.k, n, t[0][0], t[0][1], t[0][2], t[1][0],
+              t[1][1], t[1][2], t[2][0], t[2][1], t[2][2], autot);
+        } else {
+          std::printf(
+              "BENCH dense q%d %-16s m=%zu k=%zu n=%zu: first256 %.1f us"
+              " | new 64 %.1f 128 %.1f 256 %.1f | auto %.1f us\n",
+              qtype, sh.name, sh.m, sh.k, n, first, t[0][0], t[1][0], t[2][0],
+              autot);
+        }
         (void)hipFree(dw);
         (void)hipFree(dx);
         (void)hipFree(dout);
@@ -438,11 +480,54 @@ int Bench() {
   return 0;
 }
 
+/// The tile the rule picks at every measured point of the tile sweep (rows
+/// are {m, k, n, tile for Q4_K, tile for Q6_K}) and at points around the
+/// table: a launch shape the sweep did not list keeps the fill rule, and
+/// the last band of a listed shape runs to every wider token count.
+int TileChoiceCases() {
+  struct Pick {
+    std::size_t m, k, n;
+    int q4, q6;
+  };
+  const Pick picks[] = {
+      {12288, 2048, 256, 256, 256},  {12288, 2048, 512, 256, 256},
+      {12288, 2048, 960, 256, 256},  {12288, 2048, 2048, 256, 256},
+      {12288, 2048, 4096, 256, 256}, {8192, 2048, 256, 256, 256},
+      {8192, 2048, 512, 256, 256},   {8192, 2048, 960, 256, 256},
+      {8192, 2048, 2048, 256, 256},  {8192, 2048, 4096, 256, 256},
+      {2048, 4096, 256, 256, 256},   {2048, 4096, 512, 256, 256},
+      {2048, 4096, 960, 256, 256},   {2048, 4096, 2048, 256, 128},
+      {2048, 4096, 4096, 128, 128},  {2048, 512, 256, 256, 256},
+      {2048, 512, 512, 256, 256},    {2048, 512, 960, 256, 256},
+      {2048, 512, 2048, 256, 256},   {2048, 512, 4096, 256, 256},
+      {512, 2048, 256, 64, 64},      {512, 2048, 512, 128, 128},
+      {512, 2048, 960, 64, 256},     {512, 2048, 2048, 256, 256},
+      {512, 2048, 4096, 128, 128},   {512, 2048, 51200, 128, 128},
+      {2560, 2048, 256, 64, 64},     {2560, 2048, 960, 128, 128},
+  };
+  superroc_kq_dense_tile(0);
+  int bad = 0;
+  for (const Pick& p : picks) {
+    for (int q : {12, 14}) {
+      const int want = q == 12 ? p.q4 : p.q6;
+      const int got = superroc_kq_dense_tile_pick(q, p.n, p.m, p.k);
+      if (got != want && bad++ < 8) {
+        std::fprintf(stderr,
+                     "tile pick q%d m=%zu k=%zu n=%zu: got %d want %d\n", q,
+                     p.m, p.k, p.n, got, want);
+      }
+    }
+  }
+  std::printf("dense tile picks: %s (%zu rows, both qtypes)\n",
+              bad ? "FAIL" : "ok", sizeof(picks) / sizeof(picks[0]));
+  return bad ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "bench") == 0) {
-    return Bench();
+    return Bench(argc, argv);
   }
   int fails = 0;
   std::uint32_t seed = 12345;
@@ -459,6 +544,7 @@ int main(int argc, char** argv) {
     fails += RunDense(qtype, 512, 2048, 300, seed += 977, false);
   }
   superroc_kq_reference_layout(0);
+  fails += TileChoiceCases();
   if (superroc_kq_routed_supported(13, 64, 2048, 512) != 0 ||
       superroc_kq_routed_supported(12, 32, 2048, 512) != 0 ||
       superroc_kq_routed_supported(12, 64, 2000, 512) != 0) {

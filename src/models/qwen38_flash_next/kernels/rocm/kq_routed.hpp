@@ -53,4 +53,9 @@ void superroc_kq_reference_layout(int on);
 /// value restores the automatic choice.
 void superroc_kq_dense_tile(int tile);
 
+/// Tests: the tile the automatic choice picks for this dense launch (the
+/// same arguments superroc_kq_dense_f16 takes, plus the quantization).
+int superroc_kq_dense_tile_pick(int qtype, std::size_t n, std::size_t m,
+                                std::size_t k);
+
 }  // extern "C"

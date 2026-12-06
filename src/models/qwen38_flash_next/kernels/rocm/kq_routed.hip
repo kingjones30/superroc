@@ -497,11 +497,42 @@ void LaunchDenseTile(const std::uint8_t* wb, const __half* x, float* out,
 /// Token tile of a dense launch. Every tile gives the same bits (each
 /// output's K order is fixed); smaller tiles decode each weight more often
 /// but fill the GPU when a projection has few row blocks or few tokens.
-int DenseTile(std::size_t n, std::size_t m) {
+/// The tile comes from the sweep of the model's dense launch shapes (three
+/// timed rounds per tile and token count): the fastest tile per row
+/// blocks, K columns, quantization and token band, the larger tile when
+/// two are within 2 % of each other. Bands of one shape go from the
+/// smallest token count up; 0 as quantization means both. A launch shape
+/// the sweep did not measure keeps the fill rule below.
+int DenseTile(std::size_t n, std::size_t m, std::size_t k, int qtype) {
   if (g_dense_tile != 0) {
     return g_dense_tile;
   }
+  struct Band {
+    std::size_t row_blocks, k, n_hi;
+    int qtype, tile;
+  };
+  constexpr Band kBands[] = {
+      {96, 2048, SIZE_MAX, 0, 256},   // 12288 x 2048 gate/up: 256 at every
+      {64, 2048, SIZE_MAX, 0, 256},   // 8192 x 2048 q: width measured
+      {16, 512, SIZE_MAX, 0, 256},    // 2048 x 512 short expert down
+      {16, 4096, 960, 0, 256},        // 2048 x 4096 out: 256, then 128
+      {16, 4096, 2048, kQ4K, 256},
+      {16, 4096, 2048, kQ6K, 128},
+      {16, 4096, SIZE_MAX, 0, 128},
+      {4, 2048, 256, 0, 64},          // 512 x 2048 kv and gate/up: 64,
+      {4, 2048, 512, 0, 128},         // 128, the wide tile at 2048, 128
+      {4, 2048, 960, kQ4K, 64},       // again past it
+      {4, 2048, 960, kQ6K, 256},
+      {4, 2048, 2048, 0, 256},
+      {4, 2048, SIZE_MAX, 0, 128},
+  };
   const std::size_t row_blocks = m / kBM;
+  for (const Band& b : kBands) {
+    if (b.row_blocks == row_blocks && b.k == k &&
+        (b.qtype == 0 || b.qtype == qtype) && n <= b.n_hi) {
+      return b.tile;
+    }
+  }
   constexpr std::size_t kFill = 160;  // blocks for four per compute unit
   if (row_blocks * ((n + 255) / 256) >= kFill) {
     return 256;
@@ -516,7 +547,7 @@ template<int kQ>
 void LaunchDense(const std::uint8_t* wb, const __half* x, float* out,
                  std::size_t n, std::size_t m, std::size_t k,
                  hipStream_t stream) {
-  switch (DenseTile(n, m)) {
+  switch (DenseTile(n, m, k, kQ)) {
     case 64:
       LaunchDenseTile<kQ, 64>(wb, x, out, n, m, k, stream);
       break;
@@ -609,4 +640,9 @@ extern "C" void superroc_kq_reference_layout(int on) {
 
 extern "C" void superroc_kq_dense_tile(int tile) {
   g_dense_tile = tile == 64 || tile == 128 || tile == 256 ? tile : 0;
+}
+
+extern "C" int superroc_kq_dense_tile_pick(int qtype, std::size_t n,
+                                           std::size_t m, std::size_t k) {
+  return DenseTile(n, m, k, qtype);
 }
