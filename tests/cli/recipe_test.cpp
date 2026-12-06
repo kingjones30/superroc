@@ -1138,6 +1138,17 @@ void TestFamilyTable() {
     }
     Check(verify_exact == 2,
           "inkling2 carries the two exact verify-pass switches");
+    int prompt_tuned = 0;
+    for (const FamilySwitch& sw : ink_rows) {
+      if ((sw.key == "SUPERROC_INK_ATTN_T" ||
+           sw.key == "SUPERROC_INK_MOE_DOWN16") &&
+          sw.value == "1" && sw.tier == FamilyTier::kTuned) {
+        ++prompt_tuned;
+      }
+    }
+    Check(prompt_tuned == 2,
+          "inkling2 keeps the two arithmetic-changing prompt switches in the "
+          "tuned tier");
   }
   // Flint's tuned prompt experts keep shift 4 (the F16 overflow guard
   // reruns a call that overflows at a larger shift, so files with larger

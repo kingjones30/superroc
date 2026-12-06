@@ -3513,6 +3513,59 @@ __global__ void InkSlotWsumKernel(const float* __restrict__ partials,
   }
 }
 
+// The same sum with the down partials stored as F16 (SUPERROC_INK_MOE_DOWN16):
+// each partial is widened back to F32 and the terms are added in the same
+// order; the only change is the F16 rounding of each partial.
+__global__ void InkSlotWsumH16Kernel(const __half* __restrict__ partials,
+                                     const float* __restrict__ slot_w,
+                                     float* __restrict__ y, int n_used, int k) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const std::size_t t = blockIdx.x;
+  for (int r = 2 * static_cast<int>(threadIdx.x); r < k;
+       r += 2 * static_cast<int>(blockDim.x)) {
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    for (int s = 0; s < n_used; ++s) {
+      const std::size_t p = t * static_cast<std::size_t>(n_used) +
+                            static_cast<std::size_t>(s);
+      const float w = slot_w[p];
+      const std::size_t o = p * static_cast<std::size_t>(k) +
+                            static_cast<std::size_t>(r);
+      if (r + 1 < k) {
+        const float2 v =
+            __half22float2(*reinterpret_cast<const __half2*>(partials + o));
+        a0 += w * v.x;
+        a1 += w * v.y;
+      } else {
+        a0 += w * __half2float(partials[o]);
+      }
+    }
+    const std::size_t o = t * static_cast<std::size_t>(k) +
+                          static_cast<std::size_t>(r);
+    y[o] = a0;
+    if (r + 1 < k) {
+      y[o + 1] = a1;
+    }
+  }
+}
+
+// SUPERROC_INK_MOE_DOWN16=1 (read once, tuned tier): the routed down GEMM of
+// the prompt pass writes its per-slot partials as F16 and the slot sum widens
+// them (InkSlotWsumH16Kernel). Unset keeps F32 partials.
+bool InkMoeDown16On() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_MOE_DOWN16");
+    const bool v = e != nullptr && std::strcmp(e, "1") == 0;
+    if (v) {
+      std::fprintf(stderr, "[ink] F16 routed down partials in use\n");
+    }
+    return v;
+  }();
+  return on;
+}
+
 struct InkMoeF16Scratch {
   std::uint32_t* counts = nullptr;  // [n_expert]
   int* pad_bounds = nullptr;        // [n_expert + 1]
@@ -4099,28 +4152,101 @@ int InkMoeF16Pipeline(
       return SUPERROC_FP4_ERR_HIP;
     }
   }
+  // F16 partials reuse the F32 partial buffer (half its bytes).
+  const bool down16 = InkMoeDown16On() && k % 2 == 0;
+  float* down_f32 = down16 ? nullptr : s.down_slot;
+  __half* down_h16 = down16 ? reinterpret_cast<__half*>(s.down_slot) : nullptr;
   const bool down_ok =
       packed != nullptr
           ? f16::RoutedF16GemmPacked(
                 packed->packed_down, type, s.h16, s.tiles, n_tiles, 128,
-                s.pad_bounds, s.rows_slot, s.rows_slot, nullptr, s.down_slot,
-                nullptr, static_cast<std::size_t>(k),
+                s.pad_bounds, s.rows_slot, s.rows_slot, nullptr, down_f32,
+                down_h16, static_cast<std::size_t>(k),
                 static_cast<std::size_t>(n_ff), stream, 256)
           : f16::RoutedF16Gemm(down, type, s.h16, s.tiles, n_tiles, tr,
                                 s.pad_bounds, s.rows_slot, s.rows_slot,
-                                nullptr, s.down_slot, nullptr,
+                                nullptr, down_f32, down_h16,
                                 static_cast<std::size_t>(k),
                                 static_cast<std::size_t>(n_ff), stream, 1);
   if (!down_ok) {
     return SUPERROC_FP4_ERR_ARG;
   }
-  InkSlotWsumKernel<<<static_cast<unsigned>(n), 256, 0, stream>>>(
-      s.down_slot, weights, y, n_used, k);
+  if (down16) {
+    InkSlotWsumH16Kernel<<<static_cast<unsigned>(n), 256, 0, stream>>>(
+        down_h16, weights, y, n_used, k);
+  } else {
+    InkSlotWsumKernel<<<static_cast<unsigned>(n), 256, 0, stream>>>(
+        s.down_slot, weights, y, n_used, k);
+  }
   if (hipGetLastError() != hipSuccess) {
     return SUPERROC_FP4_ERR_HIP;
   }
   return SUPERROC_FP4_OK;
 }
+
+namespace {
+
+// Test tool for quality gates (never in a recipe):
+// SUPERROC_INK_DEBUG_NOISE=EPS multiplies every prompt-pass attention output
+// by (1 + EPS * u), u uniform in [-1, 1) hashed from
+// SUPERROC_INK_DEBUG_NOISE_SEED, the attention visit, the pass start and the
+// element. EPS 1.2e-7 is a +-1 ulp float32 noise: the exact path with it on
+// is a gate's noise control. Unset or 0 leaves the pass unchanged.
+struct InkDebugNoise {
+  float eps = 0.0F;
+  std::uint32_t seed = 0;
+};
+
+const InkDebugNoise& InkDebugNoiseOnce() {
+  static const InkDebugNoise noise = [] {
+    InkDebugNoise n;
+    if (const char* e = std::getenv("SUPERROC_INK_DEBUG_NOISE")) {
+      n.eps = std::strtof(e, nullptr);
+    }
+    if (const char* e = std::getenv("SUPERROC_INK_DEBUG_NOISE_SEED")) {
+      n.seed = static_cast<std::uint32_t>(std::strtoul(e, nullptr, 10));
+    }
+    if (n.eps != 0.0F) {
+      std::fprintf(stderr,
+                   "[ink] debug noise on prompt attention: eps %g seed %u\n",
+                   static_cast<double>(n.eps), n.seed);
+    }
+    return n;
+  }();
+  return noise;
+}
+
+__global__ void InkDebugNoiseKernel(float* __restrict__ x, std::size_t n,
+                                    float eps, std::uint32_t seed) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) {
+    return;
+  }
+  std::uint32_t h = seed ^ (static_cast<std::uint32_t>(i) * 0x9E3779B1U);
+  h ^= h >> 16;
+  h *= 0x85EBCA6BU;
+  h ^= h >> 13;
+  h *= 0xC2B2AE35U;
+  h ^= h >> 16;
+  const float u = static_cast<float>(h >> 8) * (2.0F / 16777216.0F) - 1.0F;
+  x[i] *= 1.0F + eps * u;
+}
+
+void InkDebugNoiseApply(float* x, std::size_t n, std::uint32_t visit,
+                        std::uint32_t pos0, hipStream_t stream) {
+  const InkDebugNoise& noise = InkDebugNoiseOnce();
+  if (noise.eps == 0.0F || n == 0) {
+    return;
+  }
+  const std::uint32_t seed =
+      noise.seed ^ (visit * 0x27D4EB2FU) ^ (pos0 * 0x165667B1U);
+  InkDebugNoiseKernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0,
+                        stream>>>(x, n, noise.eps, seed);
+  HIP_CHECK(hipGetLastError());
+}
+
+}  // namespace
 
 void Inkling2PromptPass(QwenGpuArena& arena,
                         const models::QwenModelWeights& weights,
@@ -5071,6 +5197,8 @@ void Inkling2PromptPass(QwenGpuArena& arena,
           static_cast<const float*>(layer.attn_rel_bias.data), d_sinks, d_attn,
           heads, kv_heads, head_dim, config.relative_dims, extent, n, pos0,
           plane_rows, is_local ? 1U : 0U, is_local ? window : 0U, stream);
+      InkDebugNoiseApply(d_attn, static_cast<std::size_t>(n) * attn, visit,
+                         pos0, stream);
       Inkling2ProfileEnd(prof_attn, kInkling2ProfileAttn, stream);
       SnapOpStage(op_sink, op_armed, 16, d_attn, attn32, attn32, stream);
       const int prof_gate = Inkling2ProfileBegin(stream);

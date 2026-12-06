@@ -63,6 +63,22 @@ void Inkling2WmmaPrefillAttention(
 // bound_loop = false sweeps to the end of the chunk (the old behavior).
 // Inkling2WmmaPrefillAttention calls this with bound_loop = true unless
 // SUPERROC_INK_ATTN_FULLSWEEP=1.
+/// Transposed prompt attention (SUPERROC_INK_ATTN_T=1): same inputs and
+/// output as Inkling2WmmaPrefillAttention for heads 24 / kv 8 / head_dim 128
+/// / rel 16 / extent 1024 (f16 band operands, the three query heads of a KV
+/// head per block).
+void Inkling2PrefillAttentionT(const float* q, const __half* k_planes,
+                               const __half* v_planes, const float* r,
+                               const float* bias, const float* sinks,
+                               float* out, std::uint32_t extent,
+                               std::uint32_t T, std::uint32_t pos0,
+                               std::uint32_t plane_rows, std::uint32_t ring,
+                               std::uint32_t window, hipStream_t stream);
+/// SUPERROC_INK_ATTN_T=1 (read per call).
+bool Inkling2AttnTOn();
+/// Transposed-kernel launches so far in this process.
+std::uint64_t& Inkling2AttnTLaunches();
+
 void Inkling2WmmaPrefillAttentionVariant(
     const float* q, const __half* k_planes, const __half* v_planes,
     const float* r, const float* bias, const float* sinks, float* out,

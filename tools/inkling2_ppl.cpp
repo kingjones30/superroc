@@ -4,28 +4,38 @@
 // token, first = n_ctx/2. Every chunk starts from a reset session. The
 // running perplexity is printed after each chunk.
 // Default leg: the single-token decode loop (ForwardToken), the path
-// generation takes. With "prompt": one batched prompt pass per chunk, the
-// path a prompt takes (n_ctx at most 2048, one prompt chunk). With "rowsN"
+// generation takes. With "prompt": batched prompt passes, the path a prompt
+// takes; an n_ctx above one prompt chunk is fed as consecutive passes of one
+// chunk each (the served pass width). With "rowsN"
 // (N = 2..8): after the first token, the chunk is walked N tokens at a time
 // through the verification rows pass (every row committed), the path a
 // drafted reply takes.
 // Usage:
 //   inkling2_ppl <model.gguf> <corpus.txt> [n_ctx=512] [n_chunks=8]
 //                [prompt | rowsN]
+// INKLING2_PPL_NLL=FILE writes one line per scored token (chunk, position,
+// token, nll) for token-level comparisons between arms.
+// INKLING2_PPL_FIRST=P scores positions P..n_ctx-2 of each chunk instead of
+// n_ctx/2.. (prompt leg; a long window scored on its tail only).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/models/inkling2/hip/inkling2_prefill_attention.hpp"
+#include "src/models/inkling2/inkling2_state.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -70,10 +80,6 @@ int main(int argc, char** argv) {
     if (n_ctx < 4 || n_chunks_req < 1) {
       throw std::runtime_error("n_ctx must be at least 4 and n_chunks 1");
     }
-    if (use_prompt && n_ctx > 2048) {
-      throw std::runtime_error(
-          "the prompt leg scores one prompt chunk: n_ctx is at most 2048");
-    }
     std::ifstream in(argv[2]);
     if (!in) {
       throw std::runtime_error(std::string("cannot open ") + argv[2]);
@@ -107,7 +113,10 @@ int main(int argc, char** argv) {
     const auto tokens = tokenizer.Encode(text, options);
     const int n_chunk_max = static_cast<int>(tokens.size()) / n_ctx;
     const int n_chunk = std::min(n_chunks_req, n_chunk_max);
-    const int first = n_ctx / 2;
+    int first = n_ctx / 2;
+    if (const char* f = std::getenv("INKLING2_PPL_FIRST")) {
+      first = std::max(1, std::min(n_ctx - 2, std::atoi(f)));
+    }
     std::cerr << "tokens=" << tokens.size() << " add_bos=" << (add_bos ? 1 : 0)
               << " n_ctx=" << n_ctx << " first=" << first
               << " n_chunk=" << n_chunk
@@ -120,6 +129,15 @@ int main(int argc, char** argv) {
     double sum_nll = 0.0;
     double sum_nll2 = 0.0;
     std::size_t count = 0;
+    std::FILE* nll_out = nullptr;
+    if (const char* path = std::getenv("INKLING2_PPL_NLL")) {
+      nll_out = std::fopen(path, "w");
+      if (nll_out == nullptr) {
+        throw std::runtime_error(std::string("cannot write ") + path);
+      }
+    }
+    const std::size_t pass_rows =
+        superroc::models::inkling2::Inkling2PrefillChunk();
     for (int chunk = 0; chunk < n_chunk; ++chunk) {
       const std::size_t start = static_cast<std::size_t>(chunk) * n_ctx;
       std::vector<superroc::tokenization::TokenId> ids(
@@ -130,20 +148,64 @@ int main(int argc, char** argv) {
       }
       executor->Reset();
       if (use_prompt) {
-        const std::vector<float> all =
-            executor->ForwardInkling2PromptAllLogits(ids, 0);
-        const std::size_t vocab = all.size() / ids.size();
-        if (vocab == 0 || vocab * ids.size() != all.size()) {
-          throw std::runtime_error("the prompt pass returned no logit rows");
-        }
-        for (int pos = first; pos <= n_ctx - 2; ++pos) {
-          const double nll =
-              TokenNll(std::span<const float>(all).subspan(
-                           static_cast<std::size_t>(pos) * vocab, vocab),
-                       ids[static_cast<std::size_t>(pos + 1)]);
-          sum_nll += nll;
-          sum_nll2 += nll * nll;
-          ++count;
+        for (std::size_t at = 0; at < ids.size(); at += pass_rows) {
+          const std::size_t rows = std::min(pass_rows, ids.size() - at);
+          const std::vector<float> all =
+              executor->ForwardInkling2PromptAllLogits(
+                  std::span<const superroc::tokenization::TokenId>(ids).subspan(
+                      at, rows),
+                  static_cast<std::uint32_t>(at));
+          const std::size_t vocab = all.size() / rows;
+          if (vocab == 0 || vocab * rows != all.size()) {
+            throw std::runtime_error("the prompt pass returned no logit rows");
+          }
+          // Score this pass's rows on several host threads, then add them
+          // up in position order (the sum does not depend on the threads).
+          std::vector<double> row_nll(rows, 0.0);
+          std::mutex err_mu;
+          std::string err;
+          const unsigned n_threads = 16;
+          std::vector<std::thread> pool;
+          for (unsigned w = 0; w < n_threads; ++w) {
+            pool.emplace_back([&, w]() {
+              for (std::size_t i = w; i < rows; i += n_threads) {
+                const int pos = static_cast<int>(at + i);
+                if (pos < first || pos > n_ctx - 2) {
+                  continue;
+                }
+                try {
+                  row_nll[i] = TokenNll(
+                      std::span<const float>(all).subspan(i * vocab, vocab),
+                      ids[static_cast<std::size_t>(pos + 1)]);
+                } catch (const std::exception& ex) {
+                  const std::lock_guard<std::mutex> lock(err_mu);
+                  if (err.empty()) {
+                    err = ex.what();
+                  }
+                }
+              }
+            });
+          }
+          for (auto& th : pool) {
+            th.join();
+          }
+          if (!err.empty()) {
+            throw std::runtime_error(err);
+          }
+          for (std::size_t i = 0; i < rows; ++i) {
+            const int pos = static_cast<int>(at + i);
+            if (pos < first || pos > n_ctx - 2) {
+              continue;
+            }
+            const double nll = row_nll[i];
+            sum_nll += nll;
+            sum_nll2 += nll * nll;
+            ++count;
+            if (nll_out != nullptr) {
+              std::fprintf(nll_out, "%d %d %u %.6f\n", chunk, pos,
+                           static_cast<unsigned>(ids[pos + 1]), nll);
+            }
+          }
         }
       } else if (rows_n != 0) {
         (void)executor->ForwardToken(ids[0], 0, false);
@@ -160,10 +222,10 @@ int main(int argc, char** argv) {
           for (int i = 0; i < n; ++i) {
             const int p = pos + i;
             if (p >= first) {
-              const double nll = TokenNll(
-                  rows_logits.subspan(static_cast<std::size_t>(i) * vocab,
-                                      vocab),
-                  ids[static_cast<std::size_t>(p + 1)]);
+              const double nll =
+                  TokenNll(rows_logits.subspan(
+                               static_cast<std::size_t>(i) * vocab, vocab),
+                           ids[static_cast<std::size_t>(p + 1)]);
               sum_nll += nll;
               sum_nll2 += nll * nll;
               ++count;
@@ -201,6 +263,11 @@ int main(int argc, char** argv) {
       band = second * ppl;
     }
     std::printf("Final estimate: PPL = %.4f +/- %.5f\n", ppl, band);
+    if (nll_out != nullptr) {
+      std::fclose(nll_out);
+    }
+    std::cerr << "[ink] transposed attention launches "
+              << superroc::hip::Inkling2AttnTLaunches() << "\n";
     std::cout << "PPL " << ppl << " scored_tokens=" << count
               << " n_chunk=" << n_chunk << " n_ctx=" << n_ctx
               << " leg=" << (use_prompt ? "prompt" : "decode")

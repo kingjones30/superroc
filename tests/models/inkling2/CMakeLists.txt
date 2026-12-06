@@ -381,6 +381,16 @@ if (ENGINE_ENABLE_HIP)
   set_tests_properties(inkling2_prologue_exact_test PROPERTIES
     LABELS "hip;gpu;models;inkling2"
     SKIP_RETURN_CODE 77)
+  # Transposed prompt attention vs the served kernel at the real shapes
+  # (synthetic inputs, no model file); "time" prints us per call.
+  add_executable(inkling2_attn_t_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_attn_t_test.cpp)
+  target_link_libraries(inkling2_attn_t_test PRIVATE superroc_core hip::host)
+  add_test(NAME inkling2_attn_t_test COMMAND inkling2_attn_t_test)
+  set_tests_properties(inkling2_attn_t_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    ENVIRONMENT "SUPERROC_INK_ATTN_FASTEDGE=1"
+    SKIP_RETURN_CODE 77)
   # Plan-fed routed gate + up and the shared-tile rows attention vs the
   # paths they replace, bit for bit (no model file: synthetic inputs).
   add_executable(inkling2_verify_shared_test

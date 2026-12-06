@@ -7091,8 +7091,8 @@ std::vector<float> QwenGpuExecutor::ForwardInkling2PromptAllLogits(
   if (prompt_tokens.empty()) {
     return {};
   }
-  if (prompt_tokens.size() > 2048) {
-    throw std::length_error("all-logits prompt exceeds one 2048 prompt chunk");
+  if (prompt_tokens.size() > models::inkling2::Inkling2PrefillChunk()) {
+    throw std::length_error("all-logits prompt exceeds one prompt chunk");
   }
   if (prompt_tokens.size() + start_pos > arena_.GetMaxContext()) {
     throw std::length_error("prompt exceeds the GPU context length");

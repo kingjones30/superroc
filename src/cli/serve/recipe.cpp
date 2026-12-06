@@ -917,6 +917,10 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_QFOLD_USE", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_VATTN_SHARED", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_ATTN_FASTEDGE", "1", kTuned}},
+    // Prompt pass: the transposed attention kernel (three query heads per
+    // block, f16 band operands) and F16 routed down partials.
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_ATTN_T", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_MOE_DOWN16", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_CTRL_MMA", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DATTN_QKPAR", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop,
