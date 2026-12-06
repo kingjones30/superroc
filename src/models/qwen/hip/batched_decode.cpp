@@ -2384,14 +2384,36 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
                    scratch.attention.output.data() + r * H, H, S,
                    arena_.stream);
       }
+      // Each row routes with the one-token step's router: the F16 copy
+      // (fused or two-kernel) when the step has it, else the F32 router.
+      // A different router changes the expert pick in rare near ties and
+      // the expert weights in the last bits, so a drafted reply would not
+      // be the plain reply.
+      const void* gate_f16 =
+          arena_.d_flint_router_f16 != nullptr
+              ? static_cast<const char*>(arena_.d_flint_router_f16) +
+                    static_cast<std::size_t>(l) * n_expert * H * 2U
+              : nullptr;
       for (std::size_t r = 0; r < rows; ++r) {
-        Require(LaunchLfm2MoeRoute(
-            scratch.decode.normed.data() + r * H,
-            static_cast<const float*>(layer.ffn_gate_inp.data),
-            static_cast<const float*>(layer.exp_probs_b.data),
-            static_cast<std::uint32_t>(H), n_expert, n_used,
-            arena_.d_moe_logits + r * n_expert, arena_.d_moe_ids + r * n_used,
-            arena_.d_moe_weights + r * n_used, arena_.stream));
+        const float* x = scratch.decode.normed.data() + r * H;
+        const float* bias = static_cast<const float*>(layer.exp_probs_b.data);
+        float* logits = arena_.d_moe_logits + r * n_expert;
+        int* ids = arena_.d_moe_ids + r * n_used;
+        float* weights = arena_.d_moe_weights + r * n_used;
+        const auto h32 = static_cast<std::uint32_t>(H);
+        if (gate_f16 != nullptr && FlintFuseRouterEnabled()) {
+          Require(LaunchFlintFusedRouterF16(x, gate_f16, bias, h32, n_expert,
+                                            n_used, logits, ids, weights,
+                                            arena_.stream));
+        } else if (gate_f16 != nullptr) {
+          Require(LaunchLfm2MoeRouteF16(x, gate_f16, bias, h32, n_expert,
+                                        n_used, logits, ids, weights,
+                                        arena_.stream));
+        } else {
+          Require(LaunchLfm2MoeRoute(
+              x, static_cast<const float*>(layer.ffn_gate_inp.data), bias, h32,
+              n_expert, n_used, logits, ids, weights, arena_.stream));
+        }
       }
       if (superroc_fp4_expert_ffn_dev_batch(
               static_cast<int>(layer.ffn_gate_exps.type),
