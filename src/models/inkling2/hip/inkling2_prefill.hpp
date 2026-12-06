@@ -198,6 +198,18 @@ void LaunchPrefillControlGainForgetCombineRef(
     float* gain, float* forget, std::uint32_t n, std::uint32_t hidden,
     const float* cur_src, float* cur_out, const float* msg, hipStream_t stream);
 
+// The same prologue as LaunchPrefillAttnPrologue, one wave per job and no
+// barriers, bit-identical to it (SUPERROC_INK_PF_PROLOGUE_WAVE=1 selects it
+// there). Returns false without launching unless head_dim is 128 and
+// rel_dims is 16.
+bool LaunchPrefillAttnPrologueWave(float* q, const float* q_scale, float* k,
+                                   float* v, float* rel, const float* rel_scale,
+                                   const float* taus_or_null, std::uint32_t n,
+                                   std::uint32_t heads, std::uint32_t kv_heads,
+                                   std::uint32_t head_dim,
+                                   std::uint32_t rel_dims, float qk_clip,
+                                   float rel_clip, float eps,
+                                   hipStream_t stream, bool kv_in_conv);
 // The fused attention prologue: one launch replacing the six above.
 // taus_or_null is d_taus on global (!swa) visits, nullptr on swa visits;
 // tau scales q and rel only, as a second multiply like ScaleByTau.

@@ -3,7 +3,9 @@
 // kv_heads 8, head_dim 128, rel_dims 16, qk_clip 22.627, rel_clip 8.0,
 // eps 1e-6); n in {1, 37, 2048}, with and without taus. memcmp of q, k, v,
 // rel after the six old launches vs after the fused launch: 0 differing
-// bytes. Exit 0 pass, 1 fail, 77 no HIP device.
+// bytes. The wave form (LaunchPrefillAttnPrologueWave) is compared with the
+// fused launch the same way, n in {1, 3, 37, 2048, 2049}, with and without
+// taus and kv_in_conv. Exit 0 pass, 1 fail, 77 no HIP device.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -192,6 +194,88 @@ void RunCase(std::mt19937& rng, std::uint32_t n, bool use_taus) {
   (void)hipFree(dt.p);
 }
 
+// Wave form vs fused launch, bit for bit (q, k, v, rel).
+void RunWaveCase(std::mt19937& rng, std::uint32_t n, bool use_taus,
+                 bool kv_in_conv) {
+  const std::size_t sizes[4] = {
+      static_cast<std::size_t>(n) * kHeads * kHeadDim,
+      static_cast<std::size_t>(n) * kKvHeads * kHeadDim,
+      static_cast<std::size_t>(n) * kKvHeads * kHeadDim,
+      static_cast<std::size_t>(n) * kHeads * kRelDims};
+  // Wide enough that most rows exceed the clip thresholds, so the sums
+  // reach the clipped q, k and rel outputs too.
+  std::uniform_real_distribution<float> dist(-4.0F, 4.0F);
+  std::uniform_real_distribution<float> tdist(1.0F, 2.0F);
+  std::vector<float> host[4];
+  for (int t = 0; t < 4; ++t) {
+    host[t].resize(sizes[t]);
+    for (float& x : host[t])
+      x = dist(rng);
+  }
+  std::vector<float> q_scale(static_cast<std::size_t>(kHeads) * kHeadDim);
+  std::vector<float> rel_scale(static_cast<std::size_t>(kHeads) * kRelDims);
+  std::vector<float> taus(n);
+  for (float& x : q_scale)
+    x = dist(rng);
+  for (float& x : rel_scale)
+    x = dist(rng);
+  for (float& x : taus)
+    x = tdist(rng);
+  DevBuf a[4], b[4];
+  bool ok = true;
+  for (int t = 0; t < 4; ++t) {
+    a[t] = Alloc(sizes[t]);
+    b[t] = Alloc(sizes[t]);
+    ok = ok && a[t].ok && b[t].ok && Put(host[t], a[t]) && Put(host[t], b[t]);
+  }
+  DevBuf dqs = Alloc(q_scale.size()), drs = Alloc(rel_scale.size()),
+         dt = Alloc(n);
+  ok = ok && dqs.ok && drs.ok && dt.ok && Put(q_scale, dqs) &&
+       Put(rel_scale, drs) && Put(taus, dt);
+  bool launched = false;
+  if (ok) {
+    superroc::hip::LaunchPrefillAttnPrologue(
+        a[0].p, dqs.p, a[1].p, a[2].p, a[3].p, drs.p, use_taus ? dt.p : nullptr,
+        n, kHeads, kKvHeads, kHeadDim, kRelDims, kQkClip, kRelClip, kEps,
+        nullptr, kv_in_conv);
+    launched = superroc::hip::LaunchPrefillAttnPrologueWave(
+        b[0].p, dqs.p, b[1].p, b[2].p, b[3].p, drs.p, use_taus ? dt.p : nullptr,
+        n, kHeads, kKvHeads, kHeadDim, kRelDims, kQkClip, kRelClip, kEps,
+        nullptr, kv_in_conv);
+    ok = HipOk(hipDeviceSynchronize(), "sync");
+  }
+  const char* names[4] = {"q", "k", "v", "rel"};
+  for (int t = 0; t < 4; ++t) {
+    std::vector<float> ha(sizes[t]), hb(sizes[t]);
+    std::size_t diff = 1;
+    std::string first;
+    if (ok && launched && Get(a[t], ha) && Get(b[t], hb)) {
+      diff = 0;
+      for (std::size_t i = 0; i < sizes[t]; ++i) {
+        if (std::memcmp(&ha[i], &hb[i], sizeof(float)) != 0) {
+          if (diff == 0) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), " first=%zu old=%a new=%a", i,
+                          static_cast<double>(ha[i]),
+                          static_cast<double>(hb[i]));
+            first = buf;
+          }
+          ++diff;
+        }
+      }
+    }
+    Report("wave n=" + std::to_string(n) +
+               " taus=" + (use_taus ? "on" : "off") +
+               " kv_in_conv=" + (kv_in_conv ? "on" : "off") + " " + names[t],
+           diff == 0, "diff elements=" + std::to_string(diff) + first);
+    (void)hipFree(a[t].p);
+    (void)hipFree(b[t].p);
+  }
+  (void)hipFree(dqs.p);
+  (void)hipFree(drs.p);
+  (void)hipFree(dt.p);
+}
+
 }  // namespace
 
 int main() {
@@ -205,6 +289,11 @@ int main() {
   for (std::uint32_t n : {1u, 37u, 2048u}) {
     RunCase(rng, n, false);
     RunCase(rng, n, true);
+  }
+  for (std::uint32_t n : {1u, 3u, 37u, 2048u, 2049u}) {
+    for (int m = 0; m < 4; ++m) {
+      RunWaveCase(rng, n, (m & 1) != 0, (m & 2) != 0);
+    }
   }
   std::cout << (g_fail == 0 ? "PASS" : "FAIL")
             << " inkling2-prologue-exact-test\n";

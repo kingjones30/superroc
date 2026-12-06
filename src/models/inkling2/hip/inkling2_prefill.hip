@@ -2919,6 +2919,174 @@ __global__ void PrefillAttnPrologueKernel(
   }
 }
 
+// Wave form of PrefillAttnPrologueKernel for head_dim 128 and rel_dims 16
+// (SUPERROC_INK_PF_PROLOGUE_WAVE=1). One 32-lane wave per 128-wide job,
+// two jobs per wave for the 16-wide rel segment; no LDS, no barriers.
+// Lane i of a 128-wide job holds the squares a_j of elements i + 32 j. The
+// block tree's strides 64 and 32 become (a0 + a2) + (a1 + a3), and strides
+// 16 .. 1 are the same adds through __shfl_down: every partial sum is the
+// one the block tree forms, in the same order, so the total and every
+// stored value are bit-identical to the block kernel's. Contraction is off
+// for the squares and sums, so no multiply fuses into an add here (the
+// block kernel's LDS round trips keep them apart there).
+constexpr std::uint32_t kPrologueWaveDim = 128;
+constexpr std::uint32_t kPrologueWaveRel = 16;
+
+__device__ __forceinline__ void PrologueWaveStore(
+    float* x, std::size_t base, std::uint32_t idx, float vv, float total,
+    bool rms, std::uint32_t head_dim, float eps, float threshold,
+    const float* taus, std::uint32_t t, bool use_tau) {
+  if (rms) {
+    // head_dim arrives at run time, as in the block kernel: a constant
+    // divisor would compile to another division sequence.
+    const float inv = rsqrtf(total / static_cast<float>(head_dim) + eps);
+    x[base + idx] = vv * inv;
+  } else {
+    const float norm = sqrtf(total) + 1e-6F;
+    const float factor = fminf(fmaxf(threshold / norm, 0.0F), 1.0F);
+    float o = vv * factor;
+    if (use_tau) {
+      o *= taus[t];
+    }
+    x[base + idx] = o;
+  }
+}
+
+__global__ void PrefillAttnPrologueWaveKernel(
+    float* q, const float* q_scale, float* k, float* v, float* rel,
+    const float* rel_scale, const float* taus, std::uint32_t n,
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t head_dim,
+    float qk_clip, float rel_clip, float eps, std::uint32_t blocks_q,
+    std::uint32_t blocks_qk, std::uint32_t blocks_qkv) {
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t wave = threadIdx.x >> 5u;
+  const std::uint32_t b = blockIdx.x;
+  if (b >= blocks_qkv) {
+    // rel: two 16-wide jobs per wave, 16 per block.
+    const std::uint32_t half = lane >> 4u;
+    const std::uint32_t sub = lane & 15u;
+    const std::uint32_t job = (b - blocks_qkv) * 16u + wave * 2u + half;
+    const bool valid = job < n * heads;
+    const std::uint32_t h = job % heads;
+    const std::uint32_t t = job / heads;
+    const std::size_t base =
+        (static_cast<std::size_t>(t) * heads + h) * kPrologueWaveRel;
+    float vv = 0.0F;
+    float acc = 0.0F;
+    {
+#pragma clang fp contract(off)
+      if (valid) {
+        vv = rel[base + sub];
+        vv = vv *
+             rel_scale[static_cast<std::size_t>(h) * kPrologueWaveRel + sub];
+        acc = vv * vv;
+      }
+#pragma unroll
+      for (std::uint32_t stride = 8; stride > 0; stride >>= 1) {
+        acc = acc + __shfl_down(acc, static_cast<int>(stride), 32);
+      }
+    }
+    const float total = __shfl(acc, static_cast<int>(half * 16u), 32);
+    if (valid) {
+      PrologueWaveStore(rel, base, sub, vv, total, false, head_dim, eps,
+                        rel_clip, taus, t, taus != nullptr);
+    }
+    return;
+  }
+  // q / k / v: one 128-wide job per wave, 8 per block.
+  std::uint32_t seg = 0;
+  std::uint32_t job0 = b * 8u;
+  std::uint32_t jobs = n * heads;
+  std::uint32_t head_count = heads;
+  float* x = q;
+  const float* scale = q_scale;
+  if (b >= blocks_qk) {
+    seg = 2;
+    job0 = (b - blocks_qk) * 8u;
+    jobs = n * kv_heads;
+    head_count = kv_heads;
+    x = v;
+    scale = nullptr;
+  } else if (b >= blocks_q) {
+    seg = 1;
+    job0 = (b - blocks_q) * 8u;
+    jobs = n * kv_heads;
+    head_count = kv_heads;
+    x = k;
+    scale = nullptr;
+  }
+  const std::uint32_t job = job0 + wave;
+  if (job >= jobs) {
+    return;
+  }
+  const std::uint32_t h = job % head_count;
+  const std::uint32_t t = job / head_count;
+  const std::size_t base =
+      (static_cast<std::size_t>(t) * head_count + h) * kPrologueWaveDim;
+  const std::size_t sbase = static_cast<std::size_t>(h) * kPrologueWaveDim;
+  float vv[4];
+  float s = 0.0F;
+  {
+#pragma clang fp contract(off)
+    float a[4];
+#pragma unroll
+    for (std::uint32_t j = 0; j < 4; ++j) {
+      const std::uint32_t idx = lane + 32u * j;
+      float x0 = x[base + idx];
+      if (seg != 2) {
+        x0 = x0 * (scale != nullptr ? scale[sbase + idx] : 1.0F);
+      }
+      vv[j] = x0;
+      a[j] = x0 * x0;
+    }
+    // strides 64 and 32 of the block tree, then 16 .. 1.
+    s = (a[0] + a[2]) + (a[1] + a[3]);
+#pragma unroll
+    for (std::uint32_t stride = 16; stride > 0; stride >>= 1) {
+      s = s + __shfl_down(s, static_cast<int>(stride), 32);
+    }
+  }
+  const float total = __shfl(s, 0, 32);
+  const float threshold = qk_clip;
+#pragma unroll
+  for (std::uint32_t j = 0; j < 4; ++j) {
+    PrologueWaveStore(x, base, lane + 32u * j, vv[j], total, seg == 2,
+                      head_dim, eps, threshold, taus, t,
+                      taus != nullptr && seg == 0);
+  }
+}
+
+bool InkPfPrologueWaveOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_PF_PROLOGUE_WAVE");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
+bool LaunchPrefillAttnPrologueWave(float* q, const float* q_scale, float* k,
+                                   float* v, float* rel,
+                                   const float* rel_scale,
+                                   const float* taus_or_null, std::uint32_t n,
+                                   std::uint32_t heads, std::uint32_t kv_heads,
+                                   std::uint32_t head_dim,
+                                   std::uint32_t rel_dims, float qk_clip,
+                                   float rel_clip, float eps,
+                                   hipStream_t stream, bool kv_in_conv) {
+  if (n == 0 || heads == 0 || kv_heads == 0 ||
+      head_dim != kPrologueWaveDim || rel_dims != kPrologueWaveRel) {
+    return false;
+  }
+  const std::uint32_t wq = (n * heads + 7u) / 8u;
+  const std::uint32_t wkv = kv_in_conv ? 0u : (n * kv_heads + 7u) / 8u;
+  const std::uint32_t wr = (n * heads + 15u) / 16u;
+  PrefillAttnPrologueWaveKernel<<<wq + wkv + wkv + wr, 256, 0, stream>>>(
+      q, q_scale, k, v, rel, rel_scale, taus_or_null, n, heads, kv_heads,
+      head_dim, qk_clip, rel_clip, eps, wq, wq + wkv, wq + wkv + wkv);
+  HIP_CHECK(hipGetLastError());
+  return true;
+}
+
 void LaunchPrefillAttnPrologue(float* q, const float* q_scale, float* k,
                                float* v, float* rel, const float* rel_scale,
                                const float* taus_or_null, std::uint32_t n,
@@ -2946,6 +3114,13 @@ void LaunchPrefillAttnPrologue(float* q, const float* q_scale, float* k,
       LaunchPrefillScaleByTau(rel, taus_or_null, heads * rel_dims, n,
                               stream);
     }
+    return;
+  }
+  if (InkPfPrologueWaveOn() &&
+      LaunchPrefillAttnPrologueWave(q, q_scale, k, v, rel, rel_scale,
+                                    taus_or_null, n, heads, kv_heads,
+                                    head_dim, rel_dims, qk_clip, rel_clip,
+                                    eps, stream, kv_in_conv)) {
     return;
   }
   const std::uint32_t g_qkv = 256u / head_dim;

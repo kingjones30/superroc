@@ -906,6 +906,10 @@ constexpr FamilyRow kFamilyRows[] = {
     // rows that share a split count share one attention launch. Both give
     // the default kernels' results bit for bit.
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_MOE_PLAN", "1", kExact}},
+    // Prompt pass: the attention prologue as one wave per row and head
+    // (no barriers); same sums in the same order as the block kernel.
+    {ModelFamilyId::kInkling2Loop,
+     {"SUPERROC_INK_PF_PROLOGUE_WAVE", "1", kExact}},
     {ModelFamilyId::kInkling2Loop,
      {"SUPERROC_INK_PREFILL_CHUNK", "4096", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_QFOLD_ATTN", "1", kExact}},
