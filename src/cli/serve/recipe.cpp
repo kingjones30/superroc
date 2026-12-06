@@ -933,6 +933,8 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_DSPARK_WIDTH", "value", kTuned}},
     // Flint.
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_ATTN_SWAWIN", "1", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_ATTN_WIDE", "1", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_SWA_WIDEV", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_DENSE_TILE", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_FUSE_QKROPE", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_FUSE_QUANT", "1", kExact}},

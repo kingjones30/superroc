@@ -465,6 +465,270 @@ __global__ void __launch_bounds__(kSplitThreads)
   }
 }
 
+// Wide-read F16 split pass (SUPERROC_FLINT_ATTN_WIDE=1), for a fixed group
+// size G. Same block/split map, same 32-position tiles in the same order per
+// team, same per-element arithmetic, team reduction and partial layout as
+// FlintSplitKernelAF16, so `partial` is bit-identical. Only the reads change:
+// for a full tile every lane issues its whole K row (sixteen 16-byte loads)
+// before any of the math, V is read with one 8-byte load per tile row (lane
+// j owns dims 4j .. 4j+3, so a tile row is one coalesced 256-byte read), and
+// the V loop is unrolled so the shuffle source lane is a constant. The V
+// update is an explicit fma of the shuffled weight, as in the reference
+// kernel, so the unrolled loop cannot fold the rescale multiply into it
+// instead. A partial tile (fewer than 32 positions) takes the same
+// arithmetic with guarded loads.
+template <std::uint32_t G>
+__global__ void __launch_bounds__(kSplitThreads)
+    FlintSplitKernelWideF16(const float* __restrict__ q,
+                            const __half* __restrict__ k_cache,
+                            const __half* __restrict__ v_cache,
+                            float* __restrict__ partial, std::uint32_t layer,
+                            const std::uint32_t* __restrict__ d_pos,
+                            std::uint32_t window, std::uint32_t max_context,
+                            std::uint32_t num_kv_heads,
+                            std::uint32_t head_dim, std::uint32_t n_splits) {
+  const std::uint32_t kvh = blockIdx.x;
+  const std::uint32_t s = blockIdx.y;
+  if (kvh >= num_kv_heads || s >= n_splits) {
+    return;
+  }
+  const std::uint32_t n = *d_pos + 1U;
+  const std::uint32_t begin = (window != 0U && n > window) ? n - window : 0U;
+  const std::uint32_t chunk = (n - begin + n_splits - 1U) / n_splits;
+  const std::uint32_t start = begin + s * chunk;
+  const std::uint32_t end = start + chunk < n ? start + chunk : n;
+
+  __shared__ float qsm[G][128];
+  __shared__ float team_m[kTeams][G];
+  __shared__ float team_l[kTeams][G];
+  __shared__ float team_acc[kTeams][G][128];
+
+  const std::uint32_t tid = threadIdx.x;
+  // A team is one wave: readfirstlane makes the team index (and so every
+  // tile base) a scalar, so tile row addresses are scalar base + lane offset.
+  const std::uint32_t team = static_cast<std::uint32_t>(
+      __builtin_amdgcn_readfirstlane(static_cast<int>(tid / kTeam)));
+  const std::uint32_t lane = tid % kTeam;
+  const float scale = 1.0F / sqrtf(static_cast<float>(head_dim));
+  const float* qh = q + static_cast<std::size_t>(kvh) * G * head_dim;
+  for (std::uint32_t i = tid; i < G * 128U; i += blockDim.x) {
+    qsm[i / 128U][i % 128U] = qh[i] * scale;
+  }
+  __syncthreads();
+
+  // Row of position p for this kv head: base + p * pos_stride (elements).
+  const std::size_t pos_stride = static_cast<std::size_t>(num_kv_heads) * 128U;
+  const std::size_t head_base =
+      (static_cast<std::size_t>(layer) * max_context * num_kv_heads + kvh) *
+      128U;
+  const __half* kb = k_cache + head_base;
+  const __half* vb = v_cache + head_base + 4U * lane;
+
+  float m[G];
+  float l[G];
+  float a[4][G];
+#pragma unroll
+  for (std::uint32_t g = 0; g < G; ++g) {
+    m[g] = -INFINITY;
+    l[g] = 0.0F;
+#pragma unroll
+    for (std::uint32_t k = 0; k < 4U; ++k) {
+      a[k][g] = 0.0F;
+    }
+  }
+
+  for (std::uint32_t tb = start + team * kTeam; tb < end;
+       tb += kTeams * kTeam) {
+    const std::uint32_t tn = end - tb < kTeam ? end - tb : kTeam;
+    const bool live = lane < tn;
+    float w[G];
+#pragma unroll
+    for (std::uint32_t g = 0; g < G; ++g) {
+      w[g] = 0.0F;
+    }
+    if (tn == kTeam) {
+      // Compiler barrier: keeps the q reads from shared memory inside the
+      // tile instead of holding all G*128 values in registers across tiles.
+      asm volatile("" ::: "memory");
+      uint4 kr[16];
+      const uint4* kp = reinterpret_cast<const uint4*>(
+          kb + static_cast<std::size_t>(tb + lane) * pos_stride);
+#pragma unroll
+      for (std::uint32_t c = 0; c < 16U; ++c) {
+        kr[c] = kp[c];
+      }
+      // Scheduling barrier: every K load of the tile is issued before the
+      // first arithmetic, so one wave has the tile's K rows in flight.
+      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (std::uint32_t c = 0; c < 16U; ++c) {
+        const __half* kh = reinterpret_cast<const __half*>(&kr[c]);
+        float k8[8];
+#pragma unroll
+        for (std::uint32_t d = 0; d < 8U; ++d) {
+          k8[d] = __half2float(kh[d]);
+        }
+#pragma unroll
+        for (std::uint32_t g = 0; g < G; ++g) {
+          float dot = w[g];
+#pragma unroll
+          for (std::uint32_t d = 0; d < 8U; ++d) {
+            dot += qsm[g][c * 8U + d] * k8[d];
+          }
+          w[g] = dot;
+        }
+      }
+#pragma unroll
+      for (std::uint32_t g = 0; g < G; ++g) {
+        const float score = w[g];
+        float tmax = score;
+        for (std::uint32_t off = kTeam / 2U; off > 0U; off >>= 1U) {
+          tmax = fmaxf(tmax, __shfl_xor(tmax, static_cast<int>(off),
+                                        static_cast<int>(kTeam)));
+        }
+        const float m_new = fmaxf(m[g], tmax);
+        const float m_ref = m_new == -INFINITY ? 0.0F : m_new;
+        const float resc = expf(m[g] - m_ref);
+        const float p = expf(score - m_ref);
+        float tsum = p;
+        for (std::uint32_t off = kTeam / 2U; off > 0U; off >>= 1U) {
+          tsum += __shfl_xor(tsum, static_cast<int>(off),
+                             static_cast<int>(kTeam));
+        }
+        l[g] = l[g] * resc + tsum;
+#pragma unroll
+        for (std::uint32_t k = 0; k < 4U; ++k) {
+          a[k][g] *= resc;
+        }
+        m[g] = m_new;
+        w[g] = p;
+      }
+#pragma unroll
+      for (std::uint32_t j = 0; j < kTeam; ++j) {
+        const uint2 vq = *reinterpret_cast<const uint2*>(
+            vb + static_cast<std::size_t>(tb + j) * pos_stride);
+        const __half* vh = reinterpret_cast<const __half*>(&vq);
+        float vk[4];
+#pragma unroll
+        for (std::uint32_t k = 0; k < 4U; ++k) {
+          vk[k] = __half2float(vh[k]);
+        }
+#pragma unroll
+        for (std::uint32_t g = 0; g < G; ++g) {
+          const float wj = __int_as_float(__builtin_amdgcn_readlane(
+              __float_as_int(w[g]), static_cast<int>(j)));
+#pragma unroll
+          for (std::uint32_t k = 0; k < 4U; ++k) {
+            a[k][g] = __builtin_fmaf(wj, vk[k], a[k][g]);
+          }
+        }
+      }
+      continue;
+    }
+    if (live) {
+      const uint4* kp = reinterpret_cast<const uint4*>(
+          kb + static_cast<std::size_t>(tb + lane) * pos_stride);
+      for (std::uint32_t c = 0; c < 16U; ++c) {
+        const uint4 raw = kp[c];
+        const __half* kh = reinterpret_cast<const __half*>(&raw);
+        float k8[8];
+#pragma unroll
+        for (std::uint32_t d = 0; d < 8U; ++d) {
+          k8[d] = __half2float(kh[d]);
+        }
+#pragma unroll
+        for (std::uint32_t g = 0; g < G; ++g) {
+          float dot = w[g];
+#pragma unroll
+          for (std::uint32_t d = 0; d < 8U; ++d) {
+            dot += qsm[g][c * 8U + d] * k8[d];
+          }
+          w[g] = dot;
+        }
+      }
+    }
+#pragma unroll
+    for (std::uint32_t g = 0; g < G; ++g) {
+      const float score = live ? w[g] : -INFINITY;
+      float tmax = score;
+      for (std::uint32_t off = kTeam / 2U; off > 0U; off >>= 1U) {
+        tmax = fmaxf(tmax, __shfl_xor(tmax, static_cast<int>(off),
+                                      static_cast<int>(kTeam)));
+      }
+      const float m_new = fmaxf(m[g], tmax);
+      const float m_ref = m_new == -INFINITY ? 0.0F : m_new;
+      const float resc = expf(m[g] - m_ref);
+      const float p = live ? expf(score - m_ref) : 0.0F;
+      float tsum = p;
+      for (std::uint32_t off = kTeam / 2U; off > 0U; off >>= 1U) {
+        tsum += __shfl_xor(tsum, static_cast<int>(off),
+                           static_cast<int>(kTeam));
+      }
+      l[g] = l[g] * resc + tsum;
+#pragma unroll
+      for (std::uint32_t k = 0; k < 4U; ++k) {
+        a[k][g] *= resc;
+      }
+      m[g] = m_new;
+      w[g] = p;
+    }
+    for (std::uint32_t j = 0; j < tn; ++j) {
+      const uint2 quad = *reinterpret_cast<const uint2*>(
+          vb + static_cast<std::size_t>(tb + j) * pos_stride);
+      const __half* vh = reinterpret_cast<const __half*>(&quad);
+      float vk[4];
+#pragma unroll
+      for (std::uint32_t k = 0; k < 4U; ++k) {
+        vk[k] = __half2float(vh[k]);
+      }
+#pragma unroll
+      for (std::uint32_t g = 0; g < G; ++g) {
+        const float wj =
+            __shfl(w[g], static_cast<int>(j), static_cast<int>(kTeam));
+#pragma unroll
+        for (std::uint32_t k = 0; k < 4U; ++k) {
+          a[k][g] = __builtin_fmaf(wj, vk[k], a[k][g]);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (std::uint32_t g = 0; g < G; ++g) {
+    if (lane == 0U) {
+      team_m[team][g] = m[g];
+      team_l[team][g] = l[g];
+    }
+#pragma unroll
+    for (std::uint32_t k = 0; k < 4U; ++k) {
+      team_acc[team][g][4U * lane + k] = a[k][g];
+    }
+  }
+  __syncthreads();
+  const std::uint32_t row = head_dim + 2U;
+  for (std::uint32_t i = tid; i < G * row; i += blockDim.x) {
+    const std::uint32_t g = i / row;
+    const std::uint32_t j = i % row;
+    float big = -INFINITY;
+    for (std::uint32_t t = 0; t < kTeams; ++t) {
+      big = fmaxf(big, team_m[t][g]);
+    }
+    float val = 0.0F;
+    if (big == -INFINITY) {
+      val = j == 0U ? -INFINITY : 0.0F;
+    } else if (j == 0U) {
+      val = big;
+    } else {
+      for (std::uint32_t t = 0; t < kTeams; ++t) {
+        const float e = expf(team_m[t][g] - big);
+        val += e * (j == 1U ? team_l[t][g] : team_acc[t][g][j - 2U]);
+      }
+    }
+    const std::uint32_t h = kvh * G + g;
+    partial[(static_cast<std::size_t>(h) * n_splits + s) * row + j] = val;
+  }
+}
+
 // Sliding-window-specialised F16 split-K partial
 // (SUPERROC_FLINT_ATTN_SWAWIN=1). Identical block/split map (one block per KV
 // head and split), identical per-team key assignment, ascending-key score
@@ -627,6 +891,233 @@ __global__ void __launch_bounds__(kSplitThreads)
 #pragma unroll
         for (std::uint32_t k = 0; k < 4U; ++k) {
           a[k][g] += wj * vk[k];
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+    if (lane == 0U) {
+      team_m[team][g] = m[g];
+      team_l[team][g] = l[g];
+    }
+#pragma unroll
+    for (std::uint32_t k = 0; k < 4U; ++k) {
+      team_acc[team][g][lane * 4U + k] = a[k][g];
+    }
+  }
+  __syncthreads();
+  const std::uint32_t row = head_dim + 2U;
+  for (std::uint32_t i = tid; i < kMaxGroup * row; i += kSplitThreads) {
+    const std::uint32_t g = i / row;
+    const std::uint32_t j = i % row;
+    float big = -INFINITY;
+    for (std::uint32_t t = 0; t < kTeams; ++t) {
+      big = fmaxf(big, team_m[t][g]);
+    }
+    float val = 0.0F;
+    if (big == -INFINITY) {
+      val = j == 0U ? -INFINITY : 0.0F;
+    } else if (j == 0U) {
+      val = big;
+    } else {
+      for (std::uint32_t t = 0; t < kTeams; ++t) {
+        const float e = expf(team_m[t][g] - big);
+        val += e * (j == 1U ? team_l[t][g] : team_acc[t][g][j - 2U]);
+      }
+    }
+    const std::uint32_t h = kvh * kMaxGroup + g;
+    partial[(static_cast<std::size_t>(h) * n_splits + s) * row + j] = val;
+  }
+}
+
+// Window kernel with wide V reads (SUPERROC_FLINT_SWA_WIDEV=1): the kernel
+// above with one change, for a full 32-position tile every lane loads all 32
+// V quads before the first update and the update loop is unrolled (constant
+// source lane, explicit fma as the reference compiles it). Same K staging,
+// scores, online softmax, update order and partial layout, so the partials
+// are bit-identical.
+__global__ void __launch_bounds__(kSplitThreads)
+    FlintSplitKernelAF16SwaWide(const float* __restrict__ q,
+                            const __half* __restrict__ k_cache,
+                            const __half* __restrict__ v_cache,
+                            float* __restrict__ partial, std::uint32_t layer,
+                            const std::uint32_t* __restrict__ d_pos,
+                            std::uint32_t window, std::uint32_t max_context,
+                            std::uint32_t num_heads,
+                            std::uint32_t num_kv_heads,
+                            std::uint32_t head_dim, std::uint32_t n_splits) {
+  const std::uint32_t kvh = blockIdx.x;
+  const std::uint32_t s = blockIdx.y;
+  if (kvh >= num_kv_heads || s >= n_splits) {
+    return;
+  }
+  const std::uint32_t group = num_heads / num_kv_heads;
+  const std::uint32_t n = *d_pos + 1U;
+  const std::uint32_t begin = (window != 0U && n > window) ? n - window : 0U;
+  const std::uint32_t chunk = (n - begin + n_splits - 1U) / n_splits;
+  const std::uint32_t start = begin + s * chunk;
+  const std::uint32_t end = start + chunk < n ? start + chunk : n;
+  const std::uint32_t rows = end > start ? end - start : 0U;
+  if (group != kMaxGroup || rows > kSwaLdsRows) {
+    return;
+  }
+
+  __shared__ float qsm[kMaxGroup][128];
+  __shared__ __align__(16) __half klds[kSwaLdsRows][128];
+  __shared__ float team_m[kTeams][kMaxGroup];
+  __shared__ float team_l[kTeams][kMaxGroup];
+  __shared__ float team_acc[kTeams][kMaxGroup][128];
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t team = static_cast<std::uint32_t>(
+      __builtin_amdgcn_readfirstlane(static_cast<int>(tid / kTeam)));
+  const std::uint32_t lane = tid % kTeam;
+  const float scale = 1.0F / sqrtf(static_cast<float>(head_dim));
+
+  // Stage this KV head's q group once with 128-bit loads. Each element is the
+  // same q * scale the scalar staging produced.
+  const float* qh = q + static_cast<std::size_t>(kvh) * kMaxGroup * 128U;
+  for (std::uint32_t i = tid; i < (kMaxGroup * 128U) / 4U; i += kSplitThreads) {
+    const float4 v = *reinterpret_cast<const float4*>(qh + 4U * i);
+    const std::uint32_t flat = 4U * i;
+    float* dst = &qsm[flat / 128U][flat % 128U];
+    dst[0] = v.x * scale;
+    dst[1] = v.y * scale;
+    dst[2] = v.z * scale;
+    dst[3] = v.w * scale;
+  }
+  // Stage the split's K rows into LDS with coalesced 16-byte loads: 16 threads
+  // per row, one 128-thread pass covers 8 rows.
+  for (std::uint32_t i = tid; i < rows * 16U; i += kSplitThreads) {
+    const std::uint32_t r = i / 16U;
+    const std::uint32_t c = (i % 16U) * 8U;
+    const __half* src = k_cache + FlintKvRowF16(layer, kvh, start + r,
+                                                max_context, num_kv_heads) *
+                                        128U +
+                                    c;
+    *reinterpret_cast<uint4*>(&klds[r][c]) =
+        *reinterpret_cast<const uint4*>(src);
+  }
+  __syncthreads();
+
+  float m[kMaxGroup];
+  float l[kMaxGroup];
+  float a[4][kMaxGroup];
+#pragma unroll
+  for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+    m[g] = -INFINITY;
+    l[g] = 0.0F;
+#pragma unroll
+    for (std::uint32_t k = 0; k < 4U; ++k) {
+      a[k][g] = 0.0F;
+    }
+  }
+
+  for (std::uint32_t tb = start + team * kTeam; tb < end;
+       tb += kTeams * kTeam) {
+    const std::uint32_t tn = end - tb < kTeam ? end - tb : kTeam;
+    const bool live = lane < tn;
+    float w[kMaxGroup];
+#pragma unroll
+    for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+      w[g] = 0.0F;
+    }
+    if (live) {
+      const __half* krow = &klds[tb + lane - start][0];
+      for (std::uint32_t c = 0; c < 128U; c += 8U) {
+        float k8[8];
+#pragma unroll
+        for (std::uint32_t d = 0; d < 8U; ++d) {
+          k8[d] = __half2float(krow[c + d]);
+        }
+#pragma unroll
+        for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+          float dot = w[g];
+#pragma unroll
+          for (std::uint32_t d = 0; d < 8U; ++d) {
+            dot += qsm[g][c + d] * k8[d];
+          }
+          w[g] = dot;
+        }
+      }
+    }
+#pragma unroll
+    for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+      const float score = live ? w[g] : -INFINITY;
+      float tmax = score;
+      for (std::uint32_t off = kTeam / 2U; off > 0U; off >>= 1U) {
+        tmax = fmaxf(tmax, __shfl_xor(tmax, static_cast<int>(off),
+                                      static_cast<int>(kTeam)));
+      }
+      const float m_new = fmaxf(m[g], tmax);
+      const float m_ref = m_new == -INFINITY ? 0.0F : m_new;
+      const float resc = expf(m[g] - m_ref);
+      const float p = live ? expf(score - m_ref) : 0.0F;
+      float tsum = p;
+      for (std::uint32_t off = kTeam / 2U; off > 0U; off >>= 1U) {
+        tsum += __shfl_xor(tsum, static_cast<int>(off),
+                           static_cast<int>(kTeam));
+      }
+      l[g] = l[g] * resc + tsum;
+#pragma unroll
+      for (std::uint32_t k = 0; k < 4U; ++k) {
+        a[k][g] *= resc;
+      }
+      m[g] = m_new;
+      w[g] = p;
+    }
+    if (tn == kTeam) {
+      // Full tile: every V quad of the tile is loaded before the first
+      // update, and the loop is unrolled so the source lane is a constant.
+      uint2 vr[kTeam];
+#pragma unroll
+      for (std::uint32_t j = 0; j < kTeam; ++j) {
+        const std::size_t vbase =
+            FlintKvRowF16(layer, kvh, tb + j, max_context, num_kv_heads) *
+            128U;
+        vr[j] = *reinterpret_cast<const uint2*>(v_cache + vbase + 4U * lane);
+      }
+      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (std::uint32_t j = 0; j < kTeam; ++j) {
+        const __half* vh = reinterpret_cast<const __half*>(&vr[j]);
+        float vk[4];
+#pragma unroll
+        for (std::uint32_t k = 0; k < 4U; ++k) {
+          vk[k] = __half2float(vh[k]);
+        }
+#pragma unroll
+        for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+          const float wj = __int_as_float(__builtin_amdgcn_readlane(
+              __float_as_int(w[g]), static_cast<int>(j)));
+#pragma unroll
+          for (std::uint32_t k = 0; k < 4U; ++k) {
+            a[k][g] = __builtin_fmaf(wj, vk[k], a[k][g]);
+          }
+        }
+      }
+      continue;
+    }
+    for (std::uint32_t j = 0; j < tn; ++j) {
+      const std::size_t vbase =
+          FlintKvRowF16(layer, kvh, tb + j, max_context, num_kv_heads) * 128U;
+      const uint2 quad =
+          *reinterpret_cast<const uint2*>(v_cache + vbase + 4U * lane);
+      const __half* vh = reinterpret_cast<const __half*>(&quad);
+      float vk[4];
+#pragma unroll
+      for (std::uint32_t k = 0; k < 4U; ++k) {
+        vk[k] = __half2float(vh[k]);
+      }
+#pragma unroll
+      for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+        const float wj =
+            __shfl(w[g], static_cast<int>(j), static_cast<int>(kTeam));
+#pragma unroll
+        for (std::uint32_t k = 0; k < 4U; ++k) {
+          a[k][g] = __builtin_fmaf(wj, vk[k], a[k][g]);
         }
       }
     }
@@ -1445,11 +1936,33 @@ FlintLaunchStatus LaunchFlintDecodeAttentionF16(
       window != 0U ? (window + n_splits - 1U) / n_splits : 0U;
   const bool swawin = FlintAttnSwaWinEnabled() && window != 0U &&
                       group == kMaxGroup && chunk_bound <= kSwaLdsRows;
-  if (swawin) {
+  const __half* kh = static_cast<const __half*>(k_f16);
+  const __half* vh = static_cast<const __half*>(v_f16);
+  if (swawin && FlintSwaWideVEnabled()) {
+    FlintSplitKernelAF16SwaWide<<<grid, kSplitThreads, 0, stream>>>(
+        q, kh, vh, partial, layer, d_pos, window, max_context, num_heads,
+        num_kv_heads, head_dim, n_splits);
+  } else if (swawin) {
     FlintSplitKernelAF16Swa<<<grid, kSplitThreads, 0, stream>>>(
         q, static_cast<const __half*>(k_f16),
         static_cast<const __half*>(v_f16), partial, layer, d_pos, window,
         max_context, num_heads, num_kv_heads, head_dim, n_splits);
+  } else if (FlintAttnWideEnabled() && group == 8U) {
+    FlintSplitKernelWideF16<8U><<<grid, kSplitThreads, 0, stream>>>(
+        q, kh, vh, partial, layer, d_pos, window, max_context, num_kv_heads,
+        head_dim, n_splits);
+  } else if (FlintAttnWideEnabled() && group == 4U) {
+    FlintSplitKernelWideF16<4U><<<grid, kSplitThreads, 0, stream>>>(
+        q, kh, vh, partial, layer, d_pos, window, max_context, num_kv_heads,
+        head_dim, n_splits);
+  } else if (FlintAttnWideEnabled() && group == 2U) {
+    FlintSplitKernelWideF16<2U><<<grid, kSplitThreads, 0, stream>>>(
+        q, kh, vh, partial, layer, d_pos, window, max_context, num_kv_heads,
+        head_dim, n_splits);
+  } else if (FlintAttnWideEnabled() && group == 1U) {
+    FlintSplitKernelWideF16<1U><<<grid, kSplitThreads, 0, stream>>>(
+        q, kh, vh, partial, layer, d_pos, window, max_context, num_kv_heads,
+        head_dim, n_splits);
   } else {
     FlintSplitKernelAF16<<<grid, kSplitThreads, 0, stream>>>(
         q, static_cast<const __half*>(k_f16), static_cast<const __half*>(v_f16),

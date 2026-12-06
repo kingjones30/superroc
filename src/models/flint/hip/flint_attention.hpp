@@ -108,6 +108,33 @@ inline bool FlintAttnSwaWinEnabled() {
   return enabled;
 }
 
+// SUPERROC_FLINT_ATTN_WIDE=1 selects the wide-read F16 split-K partial
+// kernel for the decode layers the window kernel above does not take (group
+// 1, 2, 4 or 8). Same block/split map, same per-team key assignment, same
+// ascending-key score order, online softmax, team reduction and partial
+// layout as FlintSplitKernelAF16, so partials stay bit-identical. It only
+// changes how K and V are read: each lane loads its whole K row (all 16
+// loads issued before the math) and one 8-byte V quad per tile row. Read
+// once; default off.
+inline bool FlintAttnWideEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_ATTN_WIDE");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return enabled;
+}
+
+// SUPERROC_FLINT_SWA_WIDEV=1 (with SUPERROC_FLINT_ATTN_SWAWIN=1) gives the
+// window kernel wide V reads: for a full tile every V quad is loaded before
+// the first update. Bit-identical partials. Read once; default off.
+inline bool FlintSwaWideVEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_SWA_WIDEV");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return enabled;
+}
+
 // SUPERROC_FLINT_SPLITS_FULL selects the split-K split count for full
 // (unwindowed) Flint decode layers; unset (or unparseable) = today's 32.
 // Read once. K3 sweep range: 32 / 64 / 128.
