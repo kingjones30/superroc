@@ -6,6 +6,52 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.22.3] - 2026-12-06
+
+### Changed
+
+- Qwen4-35B-A3B on the official Q4_K_M file: a faster prompt pass. Routed
+  experts and dense projections stored as Q4_K / Q6_K run through F16 kernels
+  that read the K-quant weights directly (`SUPERROC_FN_KQ_EXPERTS`,
+  `SUPERROC_FN_KQ_DENSE`), and BF16 hyper-connection mixers are converted to
+  Q8_0 at load (`SUPERROC_FN_HC_Q8`). All three are on by default; `=0` turns
+  each off. Replies on this file change slightly (perplexity ratio 0.997
+  and 1.002 against 0.22.2 on two test texts). On a Ryzen AI Max+ 395, new
+  prompts of 1K / 2K / 8K / 32K tokens go from 1,580 / 1,387 / 1,366 / 1,469
+  to 2,085 / 2,352 / 2,251 / 2,230 tok/s, and generation after them from
+  77 / 71 / 79 / 73 to 89 / 85 / 92 / 83 tok/s.
+- Qwen4-35B-A3B and Qwen3.8-Flash-Next: the n-gram table is held in host
+  memory when there is room (`SUPERROC_FN_PLE_RESIDENT`: unset decides from
+  free memory with a floor of `SUPERROC_FN_PLE_RESIDENT_FLOOR_GB`, default 24;
+  `1` forces it, `0` reads rows from the file per prompt as before). Replies
+  are unchanged. On the Qwen4 ROCmFP4 file a new 2K prompt is 32 % faster
+  and a new 8K prompt 17 % faster.
+- Qwen4-35B-A3B at very long context: the prompt pass no longer slows down
+  past 262,144 tokens of context, with identical results. From 500,000 tokens
+  of context, generation uses an exact two-stage block selection and reuses the
+  drafter's selection (`SUPERROC_FN_SELECT_BOUND`,
+  `SUPERROC_FN_MTP_REUSE_SELECT`, automatic; `=0` turns each off): 91.5 to
+  about 96.5 tok/s at 804K tokens, replies identical. An opt-in switch,
+  `SUPERROC_FN_WMMA_LONG_UNION=1`, makes the prompt pass 3 to 17 % faster past
+  262,144 tokens; replies differ with it.
+- Inkling 2 Mini: two exact switches for the multi-row verify pass are part of
+  the family recipe (`SUPERROC_INK_MOE_PLAN`, `SUPERROC_INK_VATTN_SHARED`).
+  Replies are identical; generation with the drafter is about 2 % faster.
+- Ling 3: two exact prompt-pass switches are part of the family recipe
+  (`SUPERROC_LING3_PF_GROUP_PAR`, `SUPERROC_LING3_PF_FUSE_SWIGLU`). Replies are
+  identical; the prompt pass is 5 to 7 % faster.
+
+### Fixed
+
+- Ling 3: an identical repeated request is served from the prompt cache.
+  Before, the whole prompt was evaluated again.
+- Qwen4-35B-A3B and Qwen3.8-Flash-Next: a model still loads when the n-gram
+  table cannot be held in memory in automatic mode.
+- The BF16 weight conversion used by several prompt passes reports an error
+  for a weight type it cannot decode instead of leaving the buffer unchanged,
+  and a failed launch of the F16 K-quant kernels ends the request with an
+  error.
+
 ## [0.22.2] - 2026-12-05
 
 ### Changed
