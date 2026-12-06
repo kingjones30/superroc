@@ -45,4 +45,12 @@ int superroc_kq_routed_supported(int qtype, std::uint32_t tile_rows,
 void superroc_kq_decode_row_host(int qtype, const void* row, std::size_t k,
                                  float* out);
 
+/// Tests: 1 launches the eight-row-group layout with separate LDS buffers
+/// (the first version), which must give the same bits; 0 the default.
+void superroc_kq_reference_layout(int on);
+
+/// Tests and benches: force the dense token tile (64, 128 or 256); any other
+/// value restores the automatic choice.
+void superroc_kq_dense_tile(int tile);
+
 }  // extern "C"

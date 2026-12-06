@@ -8,6 +8,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -127,20 +128,30 @@ int RunCase(int qtype, std::size_t m, std::size_t k, std::uint32_t tile_rows,
   up(dbounds, bounds.data(), bounds.size() * 4, "bounds");
   up(din, rows_in.data(), rows_in.size() * 4, "in");
   up(dro, rows_out.data(), rows_out.size() * 4, "ro");
-  if (superroc_kq_routed_f16(qtype, dw, static_cast<const __half*>(dx),
-                             static_cast<const std::int32_t*>(dtiles),
-                             static_cast<std::uint32_t>(tiles.size()),
-                             tile_rows,
-                             static_cast<const std::int32_t*>(dbounds),
-                             static_cast<const std::int32_t*>(din),
-                             static_cast<const std::int32_t*>(dro),
-                             static_cast<__half*>(dout), m, k, nullptr) != 0) {
-    std::fprintf(stderr, "launch refused\n");
-    return 1;
+  // The first layout (reference_layout 1), then the default; every output
+  // bit must match.
+  std::vector<std::uint16_t> first(out.size());
+  for (int layout = 1; layout >= 0; --layout) {
+    superroc_kq_reference_layout(layout);
+    up(dout, out.data(), out.size() * 2, "out");
+    if (superroc_kq_routed_f16(
+            qtype, dw, static_cast<const __half*>(dx),
+            static_cast<const std::int32_t*>(dtiles),
+            static_cast<std::uint32_t>(tiles.size()), tile_rows,
+            static_cast<const std::int32_t*>(dbounds),
+            static_cast<const std::int32_t*>(din),
+            static_cast<const std::int32_t*>(dro), static_cast<__half*>(dout),
+            m, k, nullptr) != 0) {
+      std::fprintf(stderr, "launch refused\n");
+      return 1;
+    }
+    CheckHip(hipDeviceSynchronize(), "sync");
+    CheckHip(hipMemcpy(layout ? first.data() : out.data(), dout, out.size() * 2,
+                       hipMemcpyDeviceToHost),
+             "back");
   }
-  CheckHip(hipDeviceSynchronize(), "sync");
-  CheckHip(hipMemcpy(out.data(), dout, out.size() * 2, hipMemcpyDeviceToHost),
-           "back");
+  const bool same_bits =
+      std::memcmp(first.data(), out.data(), out.size() * 2) == 0;
 
   const std::size_t row_bytes = (k / 256) * (qtype == 12 ? 144 : 210);
   std::vector<float> wdec(m * k);
@@ -191,9 +202,14 @@ int RunCase(int qtype, std::size_t m, std::size_t k, std::uint32_t tile_rows,
       }
     }
   }
+  if (!same_bits) {
+    ++bad;
+  }
   std::printf(
-      "q%d m=%zu k=%zu tile=%u tiles=%zu rows=%d: %s (worst err/|sum| %.2e)\n",
-      qtype, m, k, tile_rows, tiles.size(), total, bad ? "FAIL" : "ok", worst);
+      "q%d m=%zu k=%zu tile=%u tiles=%zu rows=%d: %s (worst err/|sum| %.2e, "
+      "bits vs first layout %s)\n",
+      qtype, m, k, tile_rows, tiles.size(), total, bad ? "FAIL" : "ok", worst,
+      same_bits ? "same" : "DIFFER");
   (void)hipFree(dw);
   (void)hipFree(dx);
   (void)hipFree(dout);
@@ -206,7 +222,7 @@ int RunCase(int qtype, std::size_t m, std::size_t k, std::uint32_t tile_rows,
 
 /// Dense mode: out[t][r] F32 for every token row.
 int RunDense(int qtype, std::size_t m, std::size_t k, std::size_t n,
-             std::uint32_t seed) {
+             std::uint32_t seed, bool host_check = true) {
   const auto w = MakeWeights(qtype, m, k, seed);
   std::vector<std::uint16_t> x(n * k);
   for (auto& v : x) {
@@ -220,19 +236,29 @@ int RunDense(int qtype, std::size_t m, std::size_t k, std::size_t n,
   CheckHip(hipMalloc(&dout, out.size() * 4), "malloc out");
   CheckHip(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice), "w");
   CheckHip(hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice), "x");
-  if (superroc_kq_dense_f16(qtype, dw, static_cast<const __half*>(dx),
-                            static_cast<float*>(dout), n, m, k, nullptr) != 0) {
-    std::fprintf(stderr, "dense launch refused\n");
-    return 1;
+  std::vector<float> first(out.size());
+  for (int layout = 1; layout >= 0; --layout) {
+    superroc_kq_reference_layout(layout);
+    CheckHip(hipMemcpy(dout, out.data(), out.size() * 4, hipMemcpyHostToDevice),
+             "out");
+    if (superroc_kq_dense_f16(qtype, dw, static_cast<const __half*>(dx),
+                              static_cast<float*>(dout), n, m, k,
+                              nullptr) != 0) {
+      std::fprintf(stderr, "dense launch refused\n");
+      return 1;
+    }
+    CheckHip(hipDeviceSynchronize(), "sync");
+    CheckHip(hipMemcpy(layout ? first.data() : out.data(), dout, out.size() * 4,
+                       hipMemcpyDeviceToHost),
+             "back");
   }
-  CheckHip(hipDeviceSynchronize(), "sync");
-  CheckHip(hipMemcpy(out.data(), dout, out.size() * 4, hipMemcpyDeviceToHost),
-           "back");
+  const bool same_bits =
+      std::memcmp(first.data(), out.data(), out.size() * 4) == 0;
   const std::size_t row_bytes = (k / 256) * (qtype == 12 ? 144 : 210);
   std::vector<float> wrow(k);
-  int bad = 0;
+  int bad = same_bits ? 0 : 1;
   double worst = 0.0;
-  for (std::size_t r = 0; r < m; ++r) {
+  for (std::size_t r = 0; host_check && r < m; ++r) {
     superroc_kq_decode_row_host(qtype, w.data() + r * row_bytes, k,
                                 wrow.data());
     for (std::size_t t = 0; t < n; ++t) {
@@ -251,17 +277,173 @@ int RunDense(int qtype, std::size_t m, std::size_t k, std::size_t n,
       }
     }
   }
-  std::printf("dense q%d m=%zu k=%zu n=%zu: %s (worst err/|sum| %.2e)\n", qtype,
-              m, k, n, bad ? "FAIL" : "ok", worst);
+  std::printf(
+      "dense q%d m=%zu k=%zu n=%zu: %s (worst err/|sum| %.2e%s, "
+      "bits vs first layout %s)\n",
+      qtype, m, k, n, bad ? "FAIL" : "ok", worst,
+      host_check ? "" : ", no host check", same_bits ? "same" : "DIFFER");
   (void)hipFree(dw);
   (void)hipFree(dx);
   (void)hipFree(dout);
   return bad ? 1 : 0;
 }
 
+/// Microseconds per launch (median of 9 timed rounds of 5 after a warm-up)
+/// of a callable that queues one launch on the null stream.
+template<typename F>
+double TimeUs(F launch) {
+  hipEvent_t a, b;
+  CheckHip(hipEventCreate(&a), "event");
+  CheckHip(hipEventCreate(&b), "event");
+  launch();
+  CheckHip(hipDeviceSynchronize(), "warm");
+  std::vector<double> v;
+  for (int r = 0; r < 9; ++r) {
+    CheckHip(hipEventRecord(a, nullptr), "record");
+    for (int i = 0; i < 5; ++i)
+      launch();
+    CheckHip(hipEventRecord(b, nullptr), "record");
+    CheckHip(hipEventSynchronize(b), "sync");
+    float ms = 0.0F;
+    CheckHip(hipEventElapsedTime(&ms, a, b), "elapsed");
+    v.push_back(ms * 1000.0 / 5.0);
+  }
+  std::sort(v.begin(), v.end());
+  (void)hipEventDestroy(a);
+  (void)hipEventDestroy(b);
+  return v[v.size() / 2];
+}
+
+/// bench: per-launch time of the dense kernel on Qwen4's K-quant dense
+/// shapes and of the routed down kernel on a skewed routing, for the first
+/// layout and every tile of the default one. Ranking only.
+int Bench() {
+  struct Shape {
+    const char* name;
+    std::size_t m, k;
+  };
+  const Shape shapes[] = {
+      {"qkv_gate", 12288, 2048},        {"attn_q", 8192, 2048},
+      {"ssm_out/attn_out", 2048, 4096}, {"attn_k/v", 512, 2048},
+      {"shexp_gate/up", 512, 2048},     {"shexp_down", 2048, 512}};
+  std::uint32_t seed = 777;
+  for (int qtype : {12, 14}) {
+    for (const Shape& sh : shapes) {
+      for (std::size_t n : {960UL, 4096UL}) {
+        const auto w = MakeWeights(qtype, sh.m, sh.k, seed += 31);
+        std::vector<std::uint16_t> x(n * sh.k, HalfBits(0.25F));
+        void *dw, *dx, *dout;
+        CheckHip(hipMalloc(&dw, w.size()), "malloc w");
+        CheckHip(hipMalloc(&dx, x.size() * 2), "malloc x");
+        CheckHip(hipMalloc(&dout, n * sh.m * 4), "malloc out");
+        CheckHip(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice), "w");
+        CheckHip(hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice),
+                 "x");
+        const auto run = [&] {
+          superroc_kq_dense_f16(qtype, dw, static_cast<const __half*>(dx),
+                                static_cast<float*>(dout), n, sh.m, sh.k,
+                                nullptr);
+        };
+        superroc_kq_reference_layout(1);
+        superroc_kq_dense_tile(256);
+        const double first = TimeUs(run);
+        superroc_kq_reference_layout(0);
+        double t[3];
+        const int tiles[3] = {64, 128, 256};
+        for (int i = 0; i < 3; ++i) {
+          superroc_kq_dense_tile(tiles[i]);
+          t[i] = TimeUs(run);
+        }
+        superroc_kq_dense_tile(0);
+        const double autot = TimeUs(run);
+        std::printf(
+            "BENCH dense q%d %-16s m=%zu k=%zu n=%zu: first256 %.1f us"
+            " | new 64 %.1f 128 %.1f 256 %.1f | auto %.1f us\n",
+            qtype, sh.name, sh.m, sh.k, n, first, t[0], t[1], t[2], autot);
+        (void)hipFree(dw);
+        (void)hipFree(dx);
+        (void)hipFree(dout);
+      }
+    }
+    // Routed down (m 2048, k 512) over 256 experts, eight per token, with a
+    // skewed load: expert e gets a share proportional to 1 / (1 + e / 24).
+    for (std::size_t n : {960UL, 4096UL}) {
+      const int experts = 256;
+      const std::size_t m = 2048, k = 512;
+      double wsum = 0.0;
+      for (int e = 0; e < experts; ++e)
+        wsum += 1.0 / (1.0 + e / 24.0);
+      std::vector<std::int32_t> bounds(experts + 1, 0);
+      for (int e = 0; e < experts; ++e) {
+        const int c = static_cast<int>(8.0 * n / (1.0 + e / 24.0) / wsum);
+        bounds[e + 1] = bounds[e] + c;
+      }
+      const int total = bounds[experts];
+      std::vector<std::int32_t> rin(total), rout(total), tiles;
+      for (int c = 0; c < total; ++c) {
+        rin[c] = static_cast<std::int32_t>(NextRandom(&seed) % total);
+        rout[c] = c;
+      }
+      for (int e = 0; e < experts; ++e) {
+        for (int j = 0; j * 128 < bounds[e + 1] - bounds[e]; ++j) {
+          tiles.push_back(e | (j << 16));
+        }
+      }
+      const auto w = MakeWeights(qtype, experts * m, k, seed += 31);
+      std::vector<std::uint16_t> x(static_cast<std::size_t>(total) * k,
+                                   HalfBits(0.25F));
+      void *dw, *dx, *dout, *dt, *db, *di, *dro;
+      CheckHip(hipMalloc(&dw, w.size()), "malloc w");
+      CheckHip(hipMalloc(&dx, x.size() * 2), "malloc x");
+      CheckHip(hipMalloc(&dout, static_cast<std::size_t>(total) * m * 2), "o");
+      CheckHip(hipMalloc(&dt, tiles.size() * 4), "t");
+      CheckHip(hipMalloc(&db, bounds.size() * 4), "b");
+      CheckHip(hipMalloc(&di, rin.size() * 4), "i");
+      CheckHip(hipMalloc(&dro, rout.size() * 4), "r");
+      CheckHip(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice), "w");
+      CheckHip(hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice),
+               "x");
+      CheckHip(
+          hipMemcpy(dt, tiles.data(), tiles.size() * 4, hipMemcpyHostToDevice),
+          "t");
+      CheckHip(hipMemcpy(db, bounds.data(), bounds.size() * 4,
+                         hipMemcpyHostToDevice),
+               "b");
+      CheckHip(hipMemcpy(di, rin.data(), rin.size() * 4, hipMemcpyHostToDevice),
+               "i");
+      CheckHip(
+          hipMemcpy(dro, rout.data(), rout.size() * 4, hipMemcpyHostToDevice),
+          "r");
+      const auto run = [&] {
+        superroc_kq_routed_f16(qtype, dw, static_cast<const __half*>(dx),
+                               static_cast<const std::int32_t*>(dt),
+                               static_cast<std::uint32_t>(tiles.size()), 128,
+                               static_cast<const std::int32_t*>(db),
+                               static_cast<const std::int32_t*>(di),
+                               static_cast<const std::int32_t*>(dro),
+                               static_cast<__half*>(dout), m, k, nullptr);
+      };
+      superroc_kq_reference_layout(1);
+      const double first = TimeUs(run);
+      superroc_kq_reference_layout(0);
+      const double now = TimeUs(run);
+      std::printf(
+          "BENCH routed-down q%d n=%zu rows=%d tiles=%zu: first %.1f us"
+          " | new %.1f us\n",
+          qtype, n, total, tiles.size(), first, now);
+      for (void* p : {dw, dx, dout, dt, db, di, dro})
+        (void)hipFree(p);
+    }
+  }
+  return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 1 && std::strcmp(argv[1], "bench") == 0) {
+    return Bench();
+  }
   int fails = 0;
   std::uint32_t seed = 12345;
   for (int qtype : {12, 14}) {
@@ -271,7 +453,12 @@ int main() {
     fails += RunCase(qtype, 512, 2048, 64, seed += 977);
     fails += RunDense(qtype, 512, 2048, 77, seed += 977);
     fails += RunDense(qtype, 2048, 4096, 130, seed += 977);
+    // Real dense shapes at prompt widths (bits against the first layout).
+    fails += RunDense(qtype, 12288, 2048, 966, seed += 977, false);
+    fails += RunDense(qtype, 2048, 4096, 4096, seed += 977, false);
+    fails += RunDense(qtype, 512, 2048, 300, seed += 977, false);
   }
+  superroc_kq_reference_layout(0);
   if (superroc_kq_routed_supported(13, 64, 2048, 512) != 0 ||
       superroc_kq_routed_supported(12, 32, 2048, 512) != 0 ||
       superroc_kq_routed_supported(12, 64, 2000, 512) != 0) {

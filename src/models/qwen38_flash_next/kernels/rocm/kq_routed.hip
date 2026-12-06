@@ -196,7 +196,22 @@ constexpr std::size_t BlockBytes() {
   return kQ == kQ4K ? 144 : 210;
 }
 
-template<int kQ, int BN, bool kDense = false>
+/// How the eight waves of a block split its kBM x BN output: WR row groups
+/// times WT token groups. Every output element takes the same matrix-core
+/// steps in the same K order in every layout, so the layout changes no
+/// result bit; it sets how many fragment bytes each wave reads from LDS per
+/// stage (16 x 256 waves read 17 KB, 64 x 64 waves 8 KB).
+constexpr int LayoutRows(int bn) {
+  return bn == 256 ? 2 : (bn == 128 || bn == 64) ? 4 : 8;
+}
+
+/// Tests compare the eight-row-group layout with separate LDS buffers (the
+/// first version of this kernel) bit for bit against the default.
+bool g_reference_layout = false;
+/// Tests and benches: the dense token tile (64, 128 or 256); 0 = automatic.
+int g_dense_tile = 0;
+
+template<int kQ, int BN, bool kDense, int WR, bool kUnion>
 __launch_bounds__(kThreads) __global__
     void KqRoutedF16Kernel(const std::uint8_t* __restrict__ w,
                            const __half* __restrict__ x,
@@ -207,17 +222,32 @@ __launch_bounds__(kThreads) __global__
                            __half* __restrict__ out, std::size_t m,
                            std::size_t k, float* __restrict__ out_f32 = nullptr,
                            int n_dense = 0) {
-  constexpr int kTok = BN / 16;
+  constexpr int kWT = 8 / WR;
+  constexpr int kRowsW = kBM / WR;  // weight rows per wave
+  constexpr int kTokW = BN / kWT;   // tokens per wave
+  constexpr int kRF = kRowsW / 16;
+  constexpr int kTF = kTokW / 16;
+  static_assert(kRowsW % 16 == 0 && kTokW % 16 == 0, "wave tile");
   constexpr int kStride = kStep + kPad;
   constexpr int kOutStride = kBM + kPad;
-  __shared__ __attribute__((aligned(16))) _Float16 s_w[kBM * kStride];
-  __shared__ __attribute__((aligned(16))) _Float16 s_x[BN * kStride];
-  __shared__ __attribute__((aligned(16)))
-  _Float16 s_o[kDense ? 1 : BN * kOutStride];
   constexpr int kOutStrideF = kBM + 4;
-  constexpr int kOutTok = BN < 64 ? BN : 64;  // tokens per epilogue pass
-  __shared__ __attribute__((aligned(16)))
-  float s_of[kDense ? kOutTok * kOutStrideF : 1];
+  // Epilogue tokens per pass. With the stage buffers and the epilogue in
+  // one LDS region (kUnion) a pass must fit in the stage bytes, which leaves
+  // room for more resident blocks.
+  constexpr int kOutTok =
+      kDense ? (kUnion ? 32 : 64) : (kUnion && BN > 64 ? 64 : BN);
+  constexpr int kStageBytes = (kBM + BN) * kStride * 2;
+  constexpr int kEpiBytes =
+      kDense ? kOutTok * kOutStrideF * 4 : kOutTok * kOutStride * 2;
+  constexpr int kLdsBytes =
+      kUnion ? (kStageBytes > kEpiBytes ? kStageBytes : kEpiBytes)
+             : kStageBytes + kEpiBytes;
+  __shared__ __attribute__((aligned(16))) unsigned char s_lds[kLdsBytes];
+  auto* const s_w = reinterpret_cast<_Float16*>(s_lds);
+  auto* const s_x = s_w + kBM * kStride;
+  unsigned char* const s_epi = kUnion ? s_lds : s_lds + kStageBytes;
+  auto* const s_o = reinterpret_cast<_Float16*>(s_epi);
+  auto* const s_of = reinterpret_cast<float*>(s_epi);
 
   // Dense mode: one "expert", token tile blockIdx.y, identity rows.
   const std::int32_t tile = kDense ? 0 : tiles[blockIdx.y];
@@ -241,11 +271,16 @@ __launch_bounds__(kThreads) __global__
   const int wr = tid >> 1;
   const int part = tid & 1;
   const int w_row = row0 + wr;
+  const int wave_row = (wave / kWT) * kRowsW;  // first weight row of the wave
+  const int wave_tok = (wave % kWT) * kTokW;   // first token of the wave
 
-  v8f acc[kTok];
+  v8f acc[kRF][kTF];
 #pragma unroll
-  for (int j = 0; j < kTok; ++j) {
-    acc[j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+  for (int i = 0; i < kRF; ++i) {
+#pragma unroll
+    for (int j = 0; j < kTF; ++j) {
+      acc[i][j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    }
   }
 
   const int num_steps = static_cast<int>(k / kStep);
@@ -316,71 +351,97 @@ __launch_bounds__(kThreads) __global__
       raw = fetch_w(kb + 1);
       fetch_x(kb + 1, act);
     }
-    const v16h a_lo =
-        *reinterpret_cast<const v16h*>(&s_w[(wave * 16 + sub) * kStride]);
-    const v16h a_hi =
-        *reinterpret_cast<const v16h*>(&s_w[(wave * 16 + sub) * kStride + 16]);
+    // K values 0..15 of the stage for every output of the wave, then
+    // 16..31: each output's chain is the same two steps in the same order.
 #pragma unroll
-    for (int j = 0; j < kTok; ++j) {
-      const v16h b_lo =
-          *reinterpret_cast<const v16h*>(&s_x[(j * 16 + sub) * kStride]);
-      const v16h b_hi =
-          *reinterpret_cast<const v16h*>(&s_x[(j * 16 + sub) * kStride + 16]);
-      acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, acc[j]);
-      acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_hi, b_hi, acc[j]);
+    for (int hk = 0; hk < 2; ++hk) {
+      v16h a[kRF];
+#pragma unroll
+      for (int i = 0; i < kRF; ++i) {
+        a[i] = *reinterpret_cast<const v16h*>(
+            &s_w[(wave_row + i * 16 + sub) * kStride + hk * 16]);
+      }
+#pragma unroll
+      for (int j = 0; j < kTF; ++j) {
+        const v16h b = *reinterpret_cast<const v16h*>(
+            &s_x[(wave_tok + j * 16 + sub) * kStride + hk * 16]);
+#pragma unroll
+        for (int i = 0; i < kRF; ++i) {
+          acc[i][j] =
+              __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], b, acc[i][j]);
+        }
+      }
     }
     __syncthreads();
   }
 
-  if constexpr (kDense) {
-    // F32 rows through LDS, so each token's 128 outputs leave as 16-byte
-    // chunks; at most 64 tokens per pass.
+  // Lane (sub, half) holds rows 2l + half of each 16-row fragment i, token
+  // j*16 + sub. Outputs go through LDS so each token's 128 outputs leave as
+  // 16-byte chunks, kOutTok tokens per pass.
 #pragma unroll
-    for (int p0 = 0; p0 < kTok; p0 += kOutTok / 16) {
+  for (int p0 = 0; p0 < BN; p0 += kOutTok) {
 #pragma unroll
-      for (int j = p0; j < p0 + kOutTok / 16; ++j) {
+    for (int j = 0; j < kTF; ++j) {
+      const int tok = wave_tok + j * 16;
+      if (tok < p0 || tok >= p0 + kOutTok) continue;
+#pragma unroll
+      for (int i = 0; i < kRF; ++i) {
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
-          s_of[((j - p0) * 16 + sub) * kOutStrideF + wave * 16 + 2 * l + half] =
-              acc[j][l];
+          const int r = wave_row + i * 16 + 2 * l + half;
+          if constexpr (kDense) {
+            s_of[(tok - p0 + sub) * kOutStrideF + r] = acc[i][j][l];
+          } else {
+            s_o[(tok - p0 + sub) * kOutStride + r] =
+                static_cast<_Float16>(acc[i][j][l]);
+          }
         }
       }
-      __syncthreads();
+    }
+    __syncthreads();
+    if constexpr (kDense) {
       for (int c = tid; c < kOutTok * (kBM / 4); c += kThreads) {
         const int t = c / (kBM / 4);
         const int q = c % (kBM / 4);
-        const int tok = t_local + p0 * 16 + t;
+        const int tok = t_local + p0 + t;
         if (tok >= bucket_rows || row0 + q * 4 >= m_i) continue;
         *reinterpret_cast<float4*>(out_f32 + static_cast<std::size_t>(tok) * m +
                                    row0 + q * 4) =
             *reinterpret_cast<const float4*>(&s_of[t * kOutStrideF + q * 4]);
       }
+    } else {
+      for (int c = tid; c < kOutTok * (kBM / 8); c += kThreads) {
+        const int t = c / (kBM / 8);
+        const int q = c % (kBM / 8);
+        const int c_row = t_local + p0 + t;
+        if (c_row >= bucket_rows) continue;
+        const std::int32_t dst = rows_out[bucket_begin + c_row];
+        if (dst < 0 || row0 + q * 8 >= m_i) continue;
+        *reinterpret_cast<uint4*>(out + static_cast<std::size_t>(dst) * m +
+                                  row0 + q * 8) =
+            *reinterpret_cast<const uint4*>(&s_o[t * kOutStride + q * 8]);
+      }
+    }
+    if (p0 + kOutTok < BN) {
       __syncthreads();
     }
-    return;
   }
-  // Transpose through LDS so each token's 128 outputs leave as 16-byte
-  // chunks. Lane (sub, half) holds rows 2l + half of its wave's 16, token
-  // j*16 + sub.
-#pragma unroll
-  for (int j = 0; j < kTok; ++j) {
-#pragma unroll
-    for (int l = 0; l < 8; ++l) {
-      s_o[(j * 16 + sub) * kOutStride + wave * 16 + 2 * l + half] =
-          static_cast<_Float16>(acc[j][l]);
-    }
-  }
-  __syncthreads();
-  for (int c = tid; c < BN * (kBM / 8); c += kThreads) {
-    const int t = c / (kBM / 8);
-    const int q = c % (kBM / 8);
-    const int c_row = t_local + t;
-    if (c_row >= bucket_rows) continue;
-    const std::int32_t dst = rows_out[bucket_begin + c_row];
-    if (dst < 0 || row0 + q * 8 >= m_i) continue;
-    *reinterpret_cast<uint4*>(out + static_cast<std::size_t>(dst) * m + row0 +
-                              q * 8) =
-        *reinterpret_cast<const uint4*>(&s_o[t * kOutStride + q * 8]);
+}
+
+template<int kQ, int BN>
+void LaunchTile(dim3 grid, const std::uint8_t* wb, const __half* x,
+                const std::int32_t* tiles, const std::int32_t* pad_bounds,
+                const std::int32_t* rows_in, const std::int32_t* rows_out,
+                __half* out, std::size_t m, std::size_t k, hipStream_t stream) {
+  if (g_reference_layout) {
+    hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, BN, false, 8, false>), grid,
+                       dim3(kThreads), 0, stream, wb, x, tiles, pad_bounds,
+                       rows_in, rows_out, out, m, k);
+  } else {
+    hipLaunchKernelGGL(
+        (KqRoutedF16Kernel<kQ, BN, false, LayoutRows(BN), true>), grid,
+        dim3(kThreads), 0, stream, wb, x, tiles, pad_bounds, rows_in,
+        rows_out, out, m, k);
   }
 }
 
@@ -394,27 +455,77 @@ bool Launch(const void* w, const __half* x, const std::int32_t* tiles,
   const auto* wb = static_cast<const std::uint8_t*>(w);
   switch (tile_rows) {
     case 16:
-      hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, 16>), grid, dim3(kThreads), 0,
-                         stream, wb, x, tiles, pad_bounds, rows_in, rows_out,
-                         out, m, k);
+      LaunchTile<kQ, 16>(grid, wb, x, tiles, pad_bounds, rows_in, rows_out,
+                         out, m, k, stream);
       return hipGetLastError() == hipSuccess;
     case 48:
-      hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, 48>), grid, dim3(kThreads), 0,
-                         stream, wb, x, tiles, pad_bounds, rows_in, rows_out,
-                         out, m, k);
+      LaunchTile<kQ, 48>(grid, wb, x, tiles, pad_bounds, rows_in, rows_out,
+                         out, m, k, stream);
       return hipGetLastError() == hipSuccess;
     case 64:
-      hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, 64>), grid, dim3(kThreads), 0,
-                         stream, wb, x, tiles, pad_bounds, rows_in, rows_out,
-                         out, m, k);
+      LaunchTile<kQ, 64>(grid, wb, x, tiles, pad_bounds, rows_in, rows_out,
+                         out, m, k, stream);
       return hipGetLastError() == hipSuccess;
     case 128:
-      hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, 128>), grid, dim3(kThreads), 0,
-                         stream, wb, x, tiles, pad_bounds, rows_in, rows_out,
-                         out, m, k);
+      LaunchTile<kQ, 128>(grid, wb, x, tiles, pad_bounds, rows_in, rows_out,
+                          out, m, k, stream);
       return hipGetLastError() == hipSuccess;
     default:
       return false;
+  }
+}
+
+template<int kQ, int BN>
+void LaunchDenseTile(const std::uint8_t* wb, const __half* x, float* out,
+                     std::size_t n, std::size_t m, std::size_t k,
+                     hipStream_t stream) {
+  const dim3 grid(static_cast<unsigned int>(m / kBM),
+                  static_cast<unsigned int>((n + BN - 1) / BN));
+  if (g_reference_layout) {
+    hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, BN, true, 8, false>), grid,
+                       dim3(kThreads), 0, stream, wb, x, nullptr, nullptr,
+                       nullptr, nullptr, nullptr, m, k, out,
+                       static_cast<int>(n));
+  } else {
+    hipLaunchKernelGGL(
+        (KqRoutedF16Kernel<kQ, BN, true, LayoutRows(BN), true>), grid,
+        dim3(kThreads), 0, stream, wb, x, nullptr, nullptr, nullptr, nullptr,
+        nullptr, m, k, out, static_cast<int>(n));
+  }
+}
+
+/// Token tile of a dense launch. Every tile gives the same bits (each
+/// output's K order is fixed); smaller tiles decode each weight more often
+/// but fill the GPU when a projection has few row blocks or few tokens.
+int DenseTile(std::size_t n, std::size_t m) {
+  if (g_dense_tile != 0) {
+    return g_dense_tile;
+  }
+  const std::size_t row_blocks = m / kBM;
+  constexpr std::size_t kFill = 160;  // blocks for four per compute unit
+  if (row_blocks * ((n + 255) / 256) >= kFill) {
+    return 256;
+  }
+  if (row_blocks * ((n + 127) / 128) >= kFill) {
+    return 128;
+  }
+  return 64;
+}
+
+template<int kQ>
+void LaunchDense(const std::uint8_t* wb, const __half* x, float* out,
+                 std::size_t n, std::size_t m, std::size_t k,
+                 hipStream_t stream) {
+  switch (DenseTile(n, m)) {
+    case 64:
+      LaunchDenseTile<kQ, 64>(wb, x, out, n, m, k, stream);
+      break;
+    case 128:
+      LaunchDenseTile<kQ, 128>(wb, x, out, n, m, k, stream);
+      break;
+    default:
+      LaunchDenseTile<kQ, 256>(wb, x, out, n, m, k, stream);
+      break;
   }
 }
 
@@ -464,18 +575,10 @@ extern "C" int superroc_kq_dense_f16(int qtype, const void* w,
     return 1;
   }
   const auto* wb = static_cast<const std::uint8_t*>(w);
-  const dim3 grid(static_cast<unsigned int>(m / kBM),
-                  static_cast<unsigned int>((n + 255) / 256));
   if (qtype == kQ4K) {
-    hipLaunchKernelGGL((KqRoutedF16Kernel<kQ4K, 256, true>), grid,
-                       dim3(kThreads), 0, stream, wb, x, nullptr, nullptr,
-                       nullptr, nullptr, nullptr, m, k, out,
-                       static_cast<int>(n));
+    LaunchDense<kQ4K>(wb, x, out, n, m, k, stream);
   } else {
-    hipLaunchKernelGGL((KqRoutedF16Kernel<kQ6K, 256, true>), grid,
-                       dim3(kThreads), 0, stream, wb, x, nullptr, nullptr,
-                       nullptr, nullptr, nullptr, m, k, out,
-                       static_cast<int>(n));
+    LaunchDense<kQ6K>(wb, x, out, n, m, k, stream);
   }
   return hipGetLastError() == hipSuccess ? 0 : 1;
 }
@@ -498,4 +601,12 @@ extern "C" void superroc_kq_decode_row_host(int qtype, const void* row,
       }
     }
   }
+}
+
+extern "C" void superroc_kq_reference_layout(int on) {
+  g_reference_layout = on != 0;
+}
+
+extern "C" void superroc_kq_dense_tile(int tile) {
+  g_dense_tile = tile == 64 || tile == 128 || tile == 256 ? tile : 0;
 }
