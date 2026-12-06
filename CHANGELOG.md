@@ -6,6 +6,40 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.22.4] - 2026-12-06
+
+### Changed
+
+- Flint and Flint 1.1: faster generation, replies identical. The q, k and v
+  projections of a token run in one launch (`SUPERROC_FLINT_QKV_ONE`), and
+  one-token attention reads the key and value cache in wide loads
+  (`SUPERROC_FLINT_ATTN_WIDE`, `SUPERROC_FLINT_SWA_WIDEV`). All three are part
+  of the family recipe. On a Ryzen AI Max+ 395, Flint 1.1 generates 2.7 %
+  faster after a 3K prompt (63.2 to 64.9 tok/s); at long context the wide
+  loads add more (8.6 % after a 29K prompt in a separate run).
+- Inkling 2 Mini: a faster prompt pass, replies identical. The 4,096-row
+  prompt pass of the tuned recipe now takes effect when serving (before, a
+  served prompt pass stayed at 2,048 rows), and the attention prologue runs as
+  one wave per row and head (`SUPERROC_INK_PF_PROLOGUE_WAVE`, part of the
+  family recipe). With the drafter loaded, new prompts of 2K / 8K / 32K
+  tokens go from 1,574 / 1,676 / 1,481 to 1,702 / 1,715 / 1,513 tok/s.
+- Qwen3.8-Flash-Next on the ROCmFP4 file: generation runs with the exact
+  switches of the family recipe that the Qwen4 file already had, and two
+  more exact fusions join that recipe for both files
+  (`SUPERROC_FN_FUSE_MOE_COMBINE`, `SUPERROC_FN_FUSE_ATTN_PREP`). Replies are
+  identical; on the Qwen4 ROCmFP4 file generation is 1.2 to 1.5 % faster.
+- Qwen4-35B-A3B on the official Q4_K_M file: the dense K-quant kernel picks
+  its token tile from the layer's shape. Replies are identical; new prompts
+  of 1K / 8K / 32K tokens are about 1.5 % faster.
+
+### Fixed
+
+- Qwen4-35B-A3B and Qwen3.8-Flash-Next: the weight pool no longer reserves
+  290 to 350 MB of device memory for tables that are expanded at load and
+  kept in their own allocation.
+- Inkling 2 Mini: the expert gate that takes its pairs from a plan refuses
+  a pair count above what the plan format allows.
+
 ## [0.22.3] - 2026-12-06
 
 ### Changed
