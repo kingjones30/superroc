@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <future>
 #include <limits>
 #include <mutex>
@@ -653,7 +654,6 @@ void QwenDFlashGpuExecutor::Allocate() {
       d_selector_candidate_probabilities_,
       block_size * std::max<std::uint32_t>(df_cfg.selector_top_k, 1));
   allocate_scratch(d_selector_uniforms_, block_size);
-  allocate_scratch(d_confidences_, block_size);
   // Top-1 probability gate scratch (SUPERROC_DFLASH_P_MIN): one (max,
   // sum-of-exp) pair per (proposal row, scanned vocabulary block). Sized for
   // the untrimmed scan plus one block; the greedy vocabulary trim only removes
@@ -665,7 +665,10 @@ void QwenDFlashGpuExecutor::Allocate() {
        1U);
   allocate_scratch(d_selector_lse_max_, selector_lse_elements);
   allocate_scratch(d_selector_lse_sum_, selector_lse_elements);
-  allocate_scratch(d_out_token_, block_size);
+  allocate_scratch(d_out_token_, 2 * block_size);
+  d_confidences_ = reinterpret_cast<float*>(d_out_token_ + block_size);
+  HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&h_block_io_),
+                          3 * block_size * sizeof(std::uint32_t), 0));
   // BF16 conversion scratch: large decode blocks round-trip FFN activations,
   // batched context injection converts whole prompt-sized feature blocks.
   allocate_scratch(d_bf16_input_,
@@ -970,8 +973,11 @@ void QwenDFlashGpuExecutor::Free() noexcept {
   if (d_selector_uniforms_ != nullptr) {
     (void)hipFree(d_selector_uniforms_);
   }
-  if (d_confidences_ != nullptr)
-    (void)hipFree(d_confidences_);
+  d_confidences_ = nullptr;  // inside d_out_token_
+  if (h_block_io_ != nullptr) {
+    (void)hipHostFree(h_block_io_);
+    h_block_io_ = nullptr;
+  }
   if (d_selector_lse_max_ != nullptr)
     (void)hipFree(d_selector_lse_max_);
   if (d_selector_lse_sum_ != nullptr)
@@ -1581,7 +1587,13 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
   if (g_dspark_prof.on) {
     HIP_CHECK(hipEventRecord(g_dspark_prof.ev[0], stream_));
   }
-  HIP_CHECK(hipMemcpyAsync(d_out_token_, block_tokens.data(),
+  static_assert(sizeof(tokenization::TokenId) == sizeof(std::uint32_t));
+  if (block_tokens.size() > df_cfg.block_size) {
+    throw std::logic_error("DFlash block exceeds the block size");
+  }
+  std::memcpy(h_block_io_, block_tokens.data(),
+              block_tokens.size() * sizeof(block_tokens.front()));
+  HIP_CHECK(hipMemcpyAsync(d_out_token_, h_block_io_,
                            block_tokens.size() * sizeof(block_tokens.front()),
                            hipMemcpyHostToDevice, stream_));
   if (weights.token_embedding.data != nullptr) {
@@ -1912,22 +1924,18 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
     return {};
   }
 
-  const auto token_copy =
-      hipMemcpyAsync(tokens.data(), d_out_token_ + 1U,
-                     draft_count * sizeof(tokenization::TokenId),
-                     hipMemcpyDeviceToHost, stream_);
+  // One copy: tokens [1, 1 + draft_count) and, when asked, the confidences
+  // [block_size, block_size + draft_count) of the shared allocation.
+  const std::size_t block_size = df_cfg.block_size;
+  std::uint32_t* readback = h_block_io_ + block_size;
+  const std::size_t readback_elements = out_confidences != nullptr
+                                            ? block_size - 1U + draft_count
+                                            : std::size_t{draft_count};
+  const auto token_copy = hipMemcpyAsync(
+      readback, d_out_token_ + 1U, readback_elements * sizeof(std::uint32_t),
+      hipMemcpyDeviceToHost, stream_);
   if (token_copy != hipSuccess) {
     throw std::runtime_error("DFlash GPU selector download failed");
-  }
-
-  if (out_confidences != nullptr) {
-    out_confidences->resize(draft_count);
-    const auto confidence_copy = hipMemcpyAsync(
-        out_confidences->data(), d_confidences_, draft_count * sizeof(float),
-        hipMemcpyDeviceToHost, stream_);
-    if (confidence_copy != hipSuccess) {
-      throw std::runtime_error("DFlash GPU confidence download failed");
-    }
   }
   const std::size_t candidate_count =
       static_cast<std::size_t>(draft_count) * df_cfg.selector_top_k;
@@ -1957,6 +1965,12 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
   }
   if (hipStreamSynchronize(stream_) != hipSuccess) {
     throw std::runtime_error("DFlash GPU block synchronization failed");
+  }
+  std::memcpy(tokens.data(), readback, draft_count * sizeof(std::uint32_t));
+  if (out_confidences != nullptr) {
+    out_confidences->resize(draft_count);
+    std::memcpy(out_confidences->data(), readback + (block_size - 1U),
+                draft_count * sizeof(float));
   }
   g_dspark_prof.Record(draft_count);
 

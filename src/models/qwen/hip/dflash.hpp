@@ -373,7 +373,12 @@ private:
   // scan's per-(row, block) (max, sum-of-exp), one pair per block.
   float* d_selector_lse_max_{nullptr};
   float* d_selector_lse_sum_{nullptr};
+  // [block_size] proposal tokens followed by [block_size] confidences
+  // (d_confidences_ points into this allocation), so one copy reads both.
   std::uint32_t* d_out_token_{nullptr};
+  // Pinned host mirror: [block_size] upload slots, then [2 * block_size]
+  // for the readback of d_out_token_.
+  std::uint32_t* h_block_io_{nullptr};
   hip_bfloat16* d_bf16_input_{nullptr};
   std::size_t scratch_bytes_{0};
   void* d_batch_scratch_{nullptr};
