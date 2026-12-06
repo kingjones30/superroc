@@ -430,6 +430,26 @@ inline bool FlintFuseResAddEnabled() {
     std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
     hipStream_t stream);
 
+// Split partials the decode-attention scratch holds (arena: num_heads x this
+// x (head_dim + 2) floats): 128 splits for one row, times eight verify rows.
+inline constexpr std::uint32_t kFlintAttnPartialSplits = 128U * 8U;
+
+// Verification rows: LaunchFlintDecodeAttentionF16 for `rows` consecutive
+// rows in one launch (split kernels: blockIdx.x = row, so the rows of one
+// (KV head, split) tile run together; combine: blockIdx.z = row). Row r
+// reads q + r * num_heads * head_dim and d_pos[r], uses partial block r and
+// writes out + r * num_heads * head_dim; every row runs the one-token kernel
+// body with the same split count, so each row is bit-identical to its own
+// launch. rows * n_splits must fit kFlintAttnPartialSplits. Refused (nothing
+// launched) when the one-token launcher would pick a kernel that has no rows
+// form.
+[[nodiscard]] FlintLaunchStatus LaunchFlintDecodeAttentionF16Rows(
+    const float* q, const void* k_f16, const void* v_f16, float* out,
+    std::uint32_t layer, const std::uint32_t* d_pos, std::uint32_t rows,
+    std::uint32_t window, std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t n_splits,
+    float* partial, const float* sinks, hipStream_t stream);
+
 // Flint (SUPERROC_FLINT_FUSE_ROUTER): one launch replacing the F16 router dot
 // (one block per expert, logits written to `logits`) and the top-k pick (the
 // last block to finish runs the same pick over `logits`). Same ids/weights as
@@ -461,6 +481,30 @@ inline bool FlintFuseResAddEnabled() {
     const void* a_q8_0, const float* x, float* y, std::size_t m, std::size_t k,
     float* hidden, const float* weight, float* out, std::int8_t* qs, float* ds,
     float eps, hipStream_t stream);
+
+// Verification rows: LaunchFlintFusedQkRope for `rows` (1..8) rows in one
+// launch. Row r uses q + r * num_heads * head_dim, k and v + r *
+// num_kv_heads * head_dim and d_pos[r]; each row runs the one-token body, so
+// its norms, rope and KV writes are bit-identical to its own launch.
+[[nodiscard]] FlintLaunchStatus LaunchFlintFusedQkRopeRows(
+    float* q, float* k, const float* v, const float* q_norm_w,
+    const float* k_norm_w, float* k_cache, float* v_cache, void* kv_f16,
+    std::uint32_t layer, const std::uint32_t* d_pos, std::uint32_t rows,
+    std::uint32_t use_rope, std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
+    hipStream_t stream);
+
+// Verification rows: LaunchFlintFusedRouterF16 for `rows` (1..8) rows in
+// one launch. Row r reads x + r * k and writes logits + r * n_expert, ids and
+// weights + r * n_used; each row runs the one-token kernel body with its own
+// completion counter, so its ids and weights are bit-identical to its own
+// launch.
+[[nodiscard]] FlintLaunchStatus LaunchFlintFusedRouterF16Rows(
+    const float* x, const void* gate_inp_f16, const float* bias,
+    std::uint32_t k, std::uint32_t n_expert, std::uint32_t n_used,
+    std::uint32_t rows, float* logits, int* ids, float* weights,
+    hipStream_t stream);
 
 }  // namespace superroc::hip
 

@@ -494,6 +494,8 @@ private:
   // rates this server has learned, kept across requests, and the kept slots'
   // probabilities of the round awaiting feedback.
   bool width_value_{false};
+  // Flint target: the value width reads kFlintVerifyMs (value_width.hpp).
+  bool flint_verify_costs_{false};
   DFlashValueWidth value_table_;
   std::vector<float> value_last_p_;
   // Rows one Inkling verify pass can leave on the device (its tap buffer).

@@ -4,7 +4,9 @@
 // SaveState point; every row must agree on argmax and memcmp on logits, and
 // after CommitVerificationChunk accepts the first k rows the next decode
 // token must still reproduce the reference row (KV of a partial accept --
-// Flint keeps no recurrent state).
+// Flint keeps no recurrent state). The drafter taps of the verify rows must
+// equal the one-token step's taps, and a prompt pass that skips leading tap
+// rows must leave the copied rows unchanged.
 // usage: flint_verify_test [gguf]  (or FLINT_GGUF under ctest)
 // Exit 0 pass, 1 fail, 77 skipped (no file named).
 
@@ -188,6 +190,68 @@ int main(int argc, const char* const* argv) {
         std::cout << "flint verify w=" << w << " OK\n";
       }
       failed = failed || !width_ok;
+    }
+
+    // Drafter taps (the five layer outputs a DFlash2 drafter reads). The
+    // verify rows' taps must equal the one-token step's taps row by row,
+    // and a prompt pass told to skip leading rows must copy the remaining
+    // rows unchanged.
+    const std::vector<std::uint32_t> taps = {5, 15, 26, 36, 46};
+    const std::size_t tap_width = taps.size() * config.hidden_size;
+    {
+      const std::size_t w = kMaxWidth;
+      const auto tokens = std::span(cand).first(w);
+      executor->Reset();
+      executor->SetPromptHiddenCapture(true, taps);
+      (void)executor->ForwardPromptBatch(prime);
+      const auto full = executor->GetPromptHiddenStates();
+      const std::vector<float> full_copy(full.begin(), full.end());
+      Expect(full_copy.size() == kPromptSize * tap_width,
+             "prompt tap capture size");
+      executor->SaveState(kPromptSize);
+      std::vector<float> ref_taps;
+      for (std::size_t r = 0; r < w; ++r) {
+        (void)executor->ForwardToken(
+            tokens[r], kPromptSize + static_cast<std::uint32_t>(r), true);
+        const auto hidden = executor->CopyLastHidden();
+        Expect(hidden.size() == tap_width, "decode tap width");
+        ref_taps.insert(ref_taps.end(), hidden.begin(), hidden.end());
+      }
+      executor->RestoreState();
+      executor->SaveState(kPromptSize);
+      (void)executor->ForwardVerificationChunk(tokens, kPromptSize, true);
+      const auto got = executor->GetVerificationHiddenStates();
+      bool taps_ok = got.size() == ref_taps.size();
+      for (std::size_t r = 0; taps_ok && r < w; ++r) {
+        const auto a =
+            std::span<const float>(ref_taps).subspan(r * tap_width, tap_width);
+        const auto b = got.subspan(r * tap_width, tap_width);
+        if (!ByteEqual(a, b)) {
+          std::cout << "verify taps row=" << r << " idx=" << FirstDiff(a, b)
+                    << "\n";
+          taps_ok = false;
+        }
+      }
+      executor->RestoreState();
+      if (taps_ok) {
+        std::cout << "flint verify taps w=" << w << " OK\n";
+      }
+      failed = failed || !taps_ok;
+
+      constexpr std::uint32_t kFirstRow = 10;
+      executor->Reset();
+      executor->SetPromptHiddenCapture(true, taps, kFirstRow);
+      (void)executor->ForwardPromptBatch(prime);
+      const auto tail = executor->GetPromptHiddenStates();
+      const std::size_t from = kFirstRow * tap_width;
+      const bool skip_ok =
+          tail.size() == full_copy.size() &&
+          ByteEqual(tail.subspan(from),
+                    std::span<const float>(full_copy).subspan(from));
+      std::cout << "flint prompt taps first_row=" << kFirstRow
+                << (skip_ok ? " OK" : " DIFFER") << "\n";
+      failed = failed || !skip_ok;
+      executor->SetPromptHiddenCapture(false);
     }
 
     if (failed) {

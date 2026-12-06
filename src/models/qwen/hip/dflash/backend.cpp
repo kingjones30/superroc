@@ -313,6 +313,20 @@ std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
       executor->GetModel().GetTargetModel().GetConfig().inkling2;
   std::unique_ptr<QwenDFlashGpuDraftBackend> backend(
       new QwenDFlashGpuDraftBackend(std::move(executor), config));
+  const bool flint_target =
+      backend->executor_->GetModel().HasTargetModel() &&
+      backend->executor_->GetModel().GetTargetModel().GetConfig().flint;
+  if (flint_target) {
+    // Draft width by expected value with Flint's verify cost per row count,
+    // unless SUPERROC_FLINT_DFLASH_WIDTH=fixed keeps every drafted slot.
+    const char* width = ::superroc::core::GetEnv("SUPERROC_FLINT_DFLASH_WIDTH");
+    backend->width_value_ =
+        width == nullptr || std::string_view(width) != "fixed";
+    backend->flint_verify_costs_ = true;
+    if (backend->width_value_) {
+      backend->executor_->SetGreedySlotProbabilities(true);
+    }
+  }
   if (inkling_target) {
     // Greedy-only, as the Inkling DSpark drafter by default: sampled,
     // penalized and constrained requests run target-only.
@@ -818,9 +832,12 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
   } else if (gate_probability) {
     keep_confident_prefix(p_min);
   } else if (value_width) {
-    // Inkling verify costs per row count (the DSpark table, by depth).
+    // Verify costs per row count by depth: Flint's own table, else the
+    // Inkling DSpark table.
+    const unsigned bucket = ValueBucketForDepth(current_pos);
     const std::size_t keep = value_table_.Choose(
-        confidences, kValueInitVerify[ValueBucketForDepth(current_pos)]);
+        confidences, flint_verify_costs_ ? kFlintVerifyMs[bucket]
+                                         : kValueInitVerify[bucket]);
     proposed_tokens_.resize(std::min(keep, proposed_tokens_.size()));
     value_last_p_.assign(confidences.begin(),
                          confidences.begin() +

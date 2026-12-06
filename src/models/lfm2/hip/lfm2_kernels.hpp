@@ -140,6 +140,13 @@ Lfm2LaunchStatus LaunchLfm2MoePickBatch(const float* logits, const float* bias,
 // 256-thread block. Same arithmetic as LaunchResidualAdd followed by
 // LaunchRMSNorm (generic RMSNormKernel<>), so the result is bit-identical;
 // one launch instead of two. weight may be null (scale 1).
+// Rows form of LaunchLfm2AddRMSNorm: `rows` consecutive rows of `dim` floats
+// in one launch, each row bit-identical to its own launch.
+Lfm2LaunchStatus LaunchLfm2AddRMSNormRows(float* hidden, const float* add,
+                                          const float* weight, float* out,
+                                          std::uint32_t rows, std::uint32_t dim,
+                                          float eps, hipStream_t stream);
+
 Lfm2LaunchStatus LaunchLfm2AddRMSNorm(float* hidden, const float* add,
                                       const float* weight, float* out,
                                       std::uint32_t dim, float eps,

@@ -22,6 +22,30 @@ void Expect(bool condition, const std::string& message) {
 constexpr std::array<double, 9> kVerify{0.0,  20.0, 27.0, 34.0, 41.0,
                                         48.0, 55.0, 62.0, 69.0};
 
+// Flint's verify table: a plain step first, every further row costs more,
+// deeper buckets cost more, and a confident block keeps its slots.
+void TestFlintTable() {
+  using superroc::hip::kFlintVerifyMs;
+  for (int b = 0; b < 4; ++b) {
+    for (int r = 2; r <= 8; ++r) {
+      Expect(kFlintVerifyMs[b][r] > kFlintVerifyMs[b][r - 1],
+             "a Flint verify row costs time");
+    }
+    if (b > 0) {
+      Expect(kFlintVerifyMs[b][1] >= kFlintVerifyMs[b - 1][1],
+             "a deeper Flint bucket is not cheaper");
+    }
+  }
+  superroc::hip::DFlashValueWidth table;
+  const std::vector<float> sure(7, 0.999F);
+  Expect(table.Choose(sure, kFlintVerifyMs[1]) == 7U,
+         "sure Flint slots keep the block");
+  const std::vector<float> unsure(7, 0.01F);
+  Expect(table.Choose(unsure, kFlintVerifyMs[3]) == 0U,
+         "unsure Flint slots make a plain step");
+  std::cout << "PASS flint table\n";
+}
+
 void TestBins() {
   using superroc::hip::DFlashValueWidth;
   Expect(DFlashValueWidth::Bin(0.0F) == 0U, "zero is bin 0");
@@ -80,6 +104,7 @@ void TestTraining() {
 int main() {
   try {
     TestBins();
+    TestFlintTable();
     TestChoosePrior();
     TestTraining();
     return 0;

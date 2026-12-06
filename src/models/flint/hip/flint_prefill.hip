@@ -1,5 +1,6 @@
 // Flint batched prefill. Batch >= 2; caller handles 1. // LFM2
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/models/flint/flint_capture.hpp"
 #include "src/models/qwen/hip/executor.hpp"  // LFM2
 
 #include <algorithm>  // LFM2
@@ -802,6 +803,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
     h_prompt_hidden_.resize(prompt_capture_offset +
                             batch * target_layer_count * H);  // LFM2
   }  // LFM2
+  // Rows before the drafter's first consumed row (absolute position
+  // prompt_hidden_first_row_) are never read: copy only the rows after it.
+  const std::size_t tap_skip = models::flint::FlintTapSkipRows(
+      prompt_hidden_first_row_, start_pos, batch);
 
   for (std::uint32_t l = 0; l < config.num_layers; ++l) {  // LFM2
     PrefillLayerCheckpoint(l);  // LFM2
@@ -1200,15 +1205,17 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
     LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,  // LFM2
                              arena_.d_hidden, batch, H, arena_.stream);  // LFM2
     FlintCheckGpu("flint prefill ffn residual failed");  // LFM2
-    if (capture_prompt_hidden_ && target_layer_count > 0) {  // LFM2
+    if (capture_prompt_hidden_ && target_layer_count > 0 &&
+        tap_skip < batch) {  // LFM2
       if (const auto tap = arena_.GetTargetLayerCaptureIndex(l);  // LFM2
           tap.has_value()) {  // LFM2
-        float* destination = h_prompt_hidden_.data() +  // LFM2
-                             prompt_capture_offset + (*tap * H);  // LFM2
+        float* destination = h_prompt_hidden_.data() + prompt_capture_offset +
+                             (tap_skip * target_layer_count + *tap) * H;
         if (hipMemcpy2DAsync(  // LFM2
                 destination, target_layer_count * H * sizeof(float),
-                arena_.d_hidden, H * sizeof(float), H * sizeof(float),
-                batch, hipMemcpyDeviceToHost, arena_.stream) != hipSuccess) {
+                arena_.d_hidden + tap_skip * H, H * sizeof(float),
+                H * sizeof(float), batch - tap_skip, hipMemcpyDeviceToHost,
+                arena_.stream) != hipSuccess) {
           throw std::runtime_error("flint target-layer tap copy failed");
         }
       }  // LFM2

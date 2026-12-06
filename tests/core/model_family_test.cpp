@@ -100,8 +100,9 @@ int main() {
   Check(flint != nullptr &&
             flint->vision_refusal == "flint does not support vision",
         "flint vision text");
-  Check(flint != nullptr && flint->speculative_refusal ==
-                                "flint has no speculative decoding yet",
+  // flint gained DFlash2 drafting; like llama, the blanket refusal stays
+  // empty and the serve loader refuses other backends.
+  Check(flint != nullptr && flint->speculative_refusal.empty(),
         "flint speculative text");
   const auto* llama = FindModelFamily("llama");
   Check(llama != nullptr &&

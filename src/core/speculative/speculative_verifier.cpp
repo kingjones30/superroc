@@ -243,10 +243,11 @@ public:
     for (const auto& item : items) {
       auto* target = dynamic_cast<QwenGpuSpeculativeTarget*>(item.executor);
       // the static batched verifier runs the Qwen layer stack;
-      // llama and inkling2 targets verify per session through their own
-      // prefill paths.
+      // llama, inkling2 and flint targets verify per session through their
+      // own paths.
       if (target == nullptr || target->executor_.GetConfig().llama ||
-          target->executor_.GetConfig().inkling2)
+          target->executor_.GetConfig().inkling2 ||
+          target->executor_.GetConfig().flint)
         return ISpeculativeTargetExecutor::ForwardVerificationBatch(items);
       targets.push_back(target);
       gpu_items.push_back({&target->executor_, item.tokens, item.position,
@@ -631,8 +632,12 @@ SpeculativeVerifier::PreparedStep SpeculativeVerifier::PrepareStep(
   prepared.sampled = otherwise_sampled || loop_guard_forced;
   if (prepared.sampled)
     prepared.working_sampler.emplace(request.sampler);
+  const bool past_context_gate =
+      options_.draft_context_limit != 0 &&
+      request.position >= options_.draft_context_limit;
   prepared.max_draft_tokens =
       request.max_emitted_tokens > 1 && draft_backend_ != nullptr &&
+              !past_context_gate &&
               (!prepared.sampled || draft_backend_->SupportsSampledProposals())
           ? std::min(std::max(current_draft_length_,
                               draft_backend_->ExtraDraftCapacity()),
@@ -1386,8 +1391,11 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
     }
     row_logprobs.push_back(std::move(logged));
   };
+  // The context gate holds here too (see PrepareStep).
+  const bool past_context_gate = options_.draft_context_limit != 0 &&
+                                 cur_pos >= options_.draft_context_limit;
   const std::uint32_t max_draft_tokens =
-      max_emitted_tokens > 1
+      max_emitted_tokens > 1 && !past_context_gate
           ? std::min(draft_backend_ != nullptr
                          ? std::max(current_draft_length_,
                                     draft_backend_->ExtraDraftCapacity())

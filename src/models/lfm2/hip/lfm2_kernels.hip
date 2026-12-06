@@ -594,7 +594,7 @@ namespace {
 // ResidualAddKernel (out = a + b) then RMSNormKernel<> (one 256-thread
 // block, strided sum of squares, tree reduction, (x * inv_rms) * w), fused.
 // Every value is formed by the same expression in the same order.
-__global__ void Lfm2AddRMSNormKernel(float* __restrict__ hidden,
+__device__ __forceinline__ void Lfm2AddRMSNormBody(float* __restrict__ hidden,
                                      const float* __restrict__ add,
                                      const float* __restrict__ weight,
                                      float* __restrict__ out,
@@ -623,7 +623,42 @@ __global__ void Lfm2AddRMSNormKernel(float* __restrict__ hidden,
   }
 }
 
+__global__ void Lfm2AddRMSNormKernel(float* __restrict__ hidden,
+                                     const float* __restrict__ add,
+                                     const float* __restrict__ weight,
+                                     float* __restrict__ out,
+                                     std::uint32_t dim, float eps) {
+  Lfm2AddRMSNormBody(hidden, add, weight, out, dim, eps);
+}
+
+// Rows form: block r runs the one-row body on row r of hidden, add and out.
+__global__ void Lfm2AddRMSNormRowsKernel(float* __restrict__ hidden,
+                                     const float* __restrict__ add,
+                                     const float* __restrict__ weight,
+                                     float* __restrict__ out,
+                                     std::uint32_t dim, float eps) {
+  const std::size_t r = blockIdx.x;
+  Lfm2AddRMSNormBody(hidden + r * dim, add + r * dim, weight, out + r * dim,
+                     dim, eps);
+}
+
 }  // namespace
+
+Lfm2LaunchStatus LaunchLfm2AddRMSNormRows(float* hidden, const float* add,
+                                          const float* weight, float* out,
+                                          std::uint32_t rows,
+                                          std::uint32_t dim, float eps,
+                                          hipStream_t stream) {
+  if (hidden == nullptr || add == nullptr || out == nullptr) {
+    return Bad("lfm2 add rmsnorm rows refused: null pointer");
+  }
+  if (dim == 0 || rows == 0) {
+    return Bad("lfm2 add rmsnorm rows refused: shape");
+  }
+  Lfm2AddRMSNormRowsKernel<<<rows, kBlock, 0, stream>>>(hidden, add, weight,
+                                                         out, dim, eps);
+  return CheckLaunch("lfm2 add rmsnorm rows launch failed");
+}
 
 Lfm2LaunchStatus LaunchLfm2AddRMSNorm(float* hidden, const float* add,
                                       const float* weight, float* out,

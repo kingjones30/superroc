@@ -15,6 +15,18 @@ namespace superroc::hip {
 /// chosen width maximizes tokens per verify millisecond; width 0 is a plain
 /// step. The rates start at the bin's own probability (a Laplace prior) and
 /// learn from every judged link: the accepted ones and the first rejection.
+/// Flint's verify cost in ms of r = 1 .. 8 rows (index r; 0 unused) for the
+/// depth buckets below 1K, 1K-8K, 8K-20K and above 20K, measured on one
+/// Strix Halo box (Flint 1.0, one request): r = 1 is the plain one-token step
+/// (15.1 / 15.3 / 16.1 / 19.6 ms); each further row adds 4.2 / 4.3 / 4.4 /
+/// 4.8 ms (verify-row pass with shared weight reads, rows attention launched
+/// row-fastest; speculative cost counters and served rounds of depth 2-5).
+inline constexpr double kFlintVerifyMs[4][9] = {
+    {0.0, 15.1, 19.3, 23.5, 27.7, 31.9, 36.1, 40.3, 44.5},
+    {0.0, 15.3, 19.6, 23.9, 28.2, 32.5, 36.8, 41.1, 45.4},
+    {0.0, 16.1, 20.5, 24.9, 29.3, 33.7, 38.1, 42.5, 46.9},
+    {0.0, 19.6, 24.4, 29.2, 34.0, 38.8, 43.6, 48.4, 53.2}};
+
 class DFlashValueWidth {
 public:
   static constexpr std::size_t kLinks = 7;

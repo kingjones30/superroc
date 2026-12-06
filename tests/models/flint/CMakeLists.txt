@@ -16,6 +16,9 @@ add_flint_cpu_test(flint_chat_test
 target_compile_definitions(flint_chat_test PRIVATE
   FLINT_RENDER="${PROJECT_SOURCE_DIR}/tests/models/flint/fixtures/render.json")
 
+add_flint_cpu_test(flint_capture_test
+  tests/models/flint/flint_capture_test.cpp)
+
 add_flint_cpu_test(flint_bind_test
   tests/models/flint/flint_bind_test.cpp)
 set_tests_properties(flint_bind_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -47,6 +50,14 @@ if (ENGINE_ENABLE_HIP)
 
   add_flint_hip_test(flint_wide_split_test
     tests/models/flint/hip/flint_wide_split_test.cpp
+    "hip;gpu;kernels;flint")
+
+  add_flint_hip_test(flint_rows_attention_test
+    tests/models/flint/hip/flint_rows_attention_test.cpp
+    "hip;gpu;kernels;flint")
+
+  add_flint_hip_test(flint_rows_router_test
+    tests/models/flint/hip/flint_rows_router_test.cpp
     "hip;gpu;kernels;flint")
 
   add_flint_hip_test(flint_qkv_one_test

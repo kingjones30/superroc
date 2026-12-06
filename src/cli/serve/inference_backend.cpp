@@ -5335,10 +5335,12 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                           "drafter (--dflash-model); it has no MTP head");
       return false;
     }
-    // plain Llama accepts only DFlash2 drafting, for the same
+    // plain Llama and Flint accept only DFlash2 drafting, for the same
     // reason as LFM2 (no MTP head in the target file).
-    if (superroc::core::IsModelFamily(arch,
-                                      superroc::core::ModelFamilyId::kLlama) &&
+    if ((superroc::core::IsModelFamily(arch,
+                                       superroc::core::ModelFamilyId::kLlama) ||
+         superroc::core::IsModelFamily(
+             arch, superroc::core::ModelFamilyId::kFlint)) &&
         speculative_config.backend != TextSpeculativeBackend::kDisabled &&
         speculative_config.backend != TextSpeculativeBackend::kDFlash) {
       SetError(error, std::string(arch) +
@@ -5676,6 +5678,18 @@ bool InferenceBackend::load(
       }
 
       speculative_options.dflash_policy = speculative_config.dflash_policy;
+      // SUPERROC_DRAFT_CONTEXT_LIMIT=N: no DFlash2 drafts from position N on
+      // (the plain target step runs; the drafter keeps its context).
+      if (const char* limit =
+              ::superroc::core::GetEnv("SUPERROC_DRAFT_CONTEXT_LIMIT")) {
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(limit, &end, 10);
+        if (end != limit && *end == '\0' &&
+            parsed <= std::numeric_limits<std::uint32_t>::max()) {
+          speculative_options.draft_context_limit =
+              static_cast<std::uint32_t>(parsed);
+        }
+      }
       speculative_options.max_draft_tokens =
           speculative_config.max_draft_tokens;
       speculative_options.min_draft_tokens =

@@ -33,6 +33,10 @@ struct SpeculativeOptions {
   bool retain_frontier_logits{false};
   DFlashDraftPolicy dflash_policy{DFlashDraftPolicy::kAdaptive};
   bool prompt_lookup{false};
+  /// Context gate: from this position on a step proposes no draft tokens and
+  /// runs the plain target step (drafter upkeep continues, so the drafter
+  /// stays consistent). 0 = no gate.
+  std::uint32_t draft_context_limit{0};
 };
 
 struct SpeculativeStats {

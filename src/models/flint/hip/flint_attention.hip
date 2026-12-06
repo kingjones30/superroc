@@ -228,7 +228,8 @@ __global__ void __launch_bounds__(kSplitThreads)
   }
 }
 
-__global__ void FlintCombineKernelB(const float* __restrict__ partial,
+__device__ __forceinline__ void FlintCombineBodyB(
+                                    const float* __restrict__ partial,
                                     float* __restrict__ out,
                                     const float* __restrict__ sinks,
                                     std::uint32_t num_heads,
@@ -261,6 +262,28 @@ __global__ void FlintCombineKernelB(const float* __restrict__ partial,
   }
   out[static_cast<std::size_t>(h) * head_dim + d] =
       den == 0.0F ? 0.0F : num / den;
+}
+
+__global__ void FlintCombineKernelB(const float* __restrict__ partial,
+                                    float* __restrict__ out,
+                                    const float* __restrict__ sinks,
+                                    std::uint32_t num_heads,
+                                    std::uint32_t head_dim,
+                                    std::uint32_t n_splits) {
+  FlintCombineBodyB(partial, out, sinks, num_heads, head_dim, n_splits);
+}
+
+// Rows form (blockIdx.z = row) of the combine.
+__global__ void FlintCombineKernelBRows(const float* __restrict__ partial,
+                                    float* __restrict__ out,
+                                    const float* __restrict__ sinks,
+                                    std::uint32_t num_heads,
+                                    std::uint32_t head_dim,
+                                    std::uint32_t n_splits) {
+  const std::size_t r = blockIdx.z;
+  FlintCombineBodyB(
+      partial + r * num_heads * n_splits * (head_dim + 2U),
+      out + r * num_heads * head_dim, sinks, num_heads, head_dim, n_splits);
 }
 
 __global__ void FlintWriteKvDevPosKernel(
@@ -478,17 +501,16 @@ __global__ void __launch_bounds__(kSplitThreads)
 // instead. A partial tile (fewer than 32 positions) takes the same
 // arithmetic with guarded loads.
 template <std::uint32_t G>
-__global__ void __launch_bounds__(kSplitThreads)
-    FlintSplitKernelWideF16(const float* __restrict__ q,
+__device__ __forceinline__ void FlintSplitBodyWideF16(
+                            const float* __restrict__ q,
                             const __half* __restrict__ k_cache,
                             const __half* __restrict__ v_cache,
                             float* __restrict__ partial, std::uint32_t layer,
                             const std::uint32_t* __restrict__ d_pos,
                             std::uint32_t window, std::uint32_t max_context,
                             std::uint32_t num_kv_heads,
-                            std::uint32_t head_dim, std::uint32_t n_splits) {
-  const std::uint32_t kvh = blockIdx.x;
-  const std::uint32_t s = blockIdx.y;
+                            std::uint32_t head_dim, std::uint32_t n_splits,
+    std::uint32_t kvh, std::uint32_t s) {
   if (kvh >= num_kv_heads || s >= n_splits) {
     return;
   }
@@ -729,6 +751,47 @@ __global__ void __launch_bounds__(kSplitThreads)
   }
 }
 
+template <std::uint32_t G>
+__global__ void __launch_bounds__(kSplitThreads)
+    FlintSplitKernelWideF16(const float* __restrict__ q,
+                            const __half* __restrict__ k_cache,
+                            const __half* __restrict__ v_cache,
+                            float* __restrict__ partial, std::uint32_t layer,
+                            const std::uint32_t* __restrict__ d_pos,
+                            std::uint32_t window, std::uint32_t max_context,
+                            std::uint32_t num_kv_heads,
+                            std::uint32_t head_dim, std::uint32_t n_splits) {
+  FlintSplitBodyWideF16<G>(q, k_cache, v_cache, partial, layer, d_pos, window,
+                           max_context, num_kv_heads, head_dim, n_splits,
+                           blockIdx.x, blockIdx.y);
+}
+
+// Rows form for verification: blockIdx.x is the row, (blockIdx.y, blockIdx.z)
+// the one-token launch's (KV head, split), so the rows of one split tile run
+// next to each other and read the same K/V lines. Row r reads its own query,
+// position and partial block; every block runs the one-token body unchanged,
+// so each row's partials are bit-identical to its own launch.
+template <std::uint32_t G>
+__global__ void __launch_bounds__(kSplitThreads)
+    FlintSplitKernelWideF16Rows(const float* __restrict__ q,
+                            const __half* __restrict__ k_cache,
+                            const __half* __restrict__ v_cache,
+                            float* __restrict__ partial, std::uint32_t layer,
+                            const std::uint32_t* __restrict__ d_pos,
+                            std::uint32_t window, std::uint32_t max_context,
+                            std::uint32_t num_kv_heads,
+                            std::uint32_t head_dim, std::uint32_t n_splits) {
+  const std::size_t r = blockIdx.x;
+  const std::size_t q_stride = static_cast<std::size_t>(num_kv_heads) * G *
+                               head_dim;
+  const std::size_t p_stride = static_cast<std::size_t>(num_kv_heads) * G *
+                               n_splits * (head_dim + 2U);
+  FlintSplitBodyWideF16<G>(q + r * q_stride, k_cache, v_cache,
+                           partial + r * p_stride, layer, d_pos + r, window,
+                           max_context, num_kv_heads, head_dim, n_splits,
+                           blockIdx.y, blockIdx.z);
+}
+
 // Sliding-window-specialised F16 split-K partial
 // (SUPERROC_FLINT_ATTN_SWAWIN=1). Identical block/split map (one block per KV
 // head and split), identical per-team key assignment, ascending-key score
@@ -938,8 +1001,8 @@ __global__ void __launch_bounds__(kSplitThreads)
 // source lane, explicit fma as the reference compiles it). Same K staging,
 // scores, online softmax, update order and partial layout, so the partials
 // are bit-identical.
-__global__ void __launch_bounds__(kSplitThreads)
-    FlintSplitKernelAF16SwaWide(const float* __restrict__ q,
+__device__ __forceinline__ void FlintSplitBodyAF16SwaWide(
+                            const float* __restrict__ q,
                             const __half* __restrict__ k_cache,
                             const __half* __restrict__ v_cache,
                             float* __restrict__ partial, std::uint32_t layer,
@@ -947,9 +1010,8 @@ __global__ void __launch_bounds__(kSplitThreads)
                             std::uint32_t window, std::uint32_t max_context,
                             std::uint32_t num_heads,
                             std::uint32_t num_kv_heads,
-                            std::uint32_t head_dim, std::uint32_t n_splits) {
-  const std::uint32_t kvh = blockIdx.x;
-  const std::uint32_t s = blockIdx.y;
+                            std::uint32_t head_dim, std::uint32_t n_splits,
+    std::uint32_t kvh, std::uint32_t s) {
   if (kvh >= num_kv_heads || s >= n_splits) {
     return;
   }
@@ -1157,6 +1219,42 @@ __global__ void __launch_bounds__(kSplitThreads)
     const std::uint32_t h = kvh * kMaxGroup + g;
     partial[(static_cast<std::size_t>(h) * n_splits + s) * row + j] = val;
   }
+}
+
+__global__ void __launch_bounds__(kSplitThreads)
+    FlintSplitKernelAF16SwaWide(const float* __restrict__ q,
+                            const __half* __restrict__ k_cache,
+                            const __half* __restrict__ v_cache,
+                            float* __restrict__ partial, std::uint32_t layer,
+                            const std::uint32_t* __restrict__ d_pos,
+                            std::uint32_t window, std::uint32_t max_context,
+                            std::uint32_t num_heads,
+                            std::uint32_t num_kv_heads,
+                            std::uint32_t head_dim, std::uint32_t n_splits) {
+  FlintSplitBodyAF16SwaWide(q, k_cache, v_cache, partial, layer, d_pos, window,
+                            max_context, num_heads, num_kv_heads, head_dim,
+                            n_splits, blockIdx.x, blockIdx.y);
+}
+
+// Rows form (blockIdx.x = row), as FlintSplitKernelWideF16Rows.
+__global__ void __launch_bounds__(kSplitThreads)
+    FlintSplitKernelAF16SwaWideRows(const float* __restrict__ q,
+                            const __half* __restrict__ k_cache,
+                            const __half* __restrict__ v_cache,
+                            float* __restrict__ partial, std::uint32_t layer,
+                            const std::uint32_t* __restrict__ d_pos,
+                            std::uint32_t window, std::uint32_t max_context,
+                            std::uint32_t num_heads,
+                            std::uint32_t num_kv_heads,
+                            std::uint32_t head_dim, std::uint32_t n_splits) {
+  const std::size_t r = blockIdx.x;
+  const std::size_t q_stride = static_cast<std::size_t>(num_heads) * head_dim;
+  const std::size_t p_stride =
+      static_cast<std::size_t>(num_heads) * n_splits * (head_dim + 2U);
+  FlintSplitBodyAF16SwaWide(q + r * q_stride, k_cache, v_cache,
+                            partial + r * p_stride, layer, d_pos + r, window,
+                            max_context, num_heads, num_kv_heads, head_dim,
+                            n_splits, blockIdx.y, blockIdx.z);
 }
 
 // K2 int8 split-K kernel: a copy of FlintSplitKernelAF16 whose K/V loads
@@ -1587,7 +1685,7 @@ __device__ __forceinline__ void FlintFusedRopePair(float* xh,
   xh[idx1] = x0 * sin_val + x1 * cos_val;
 }
 
-__global__ void FlintFusedQkRopeKernel(
+__device__ __forceinline__ void FlintFusedQkRopeBody(
     float* __restrict__ q, float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ q_norm_w, const float* __restrict__ k_norm_w,
     float* __restrict__ k_cache, float* __restrict__ v_cache,
@@ -1645,6 +1743,46 @@ __global__ void FlintFusedQkRopeKernel(
   }
 }
 
+__global__ void FlintFusedQkRopeKernel(
+    float* __restrict__ q, float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ q_norm_w, const float* __restrict__ k_norm_w,
+    float* __restrict__ k_cache, float* __restrict__ v_cache,
+    __half* __restrict__ kv_f16, std::uint32_t layer,
+    const std::uint32_t* __restrict__ d_pos, std::uint32_t use_rope,
+    std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    std::uint32_t rotary_dim, float rope_theta, float eps,
+    std::size_t plane) {
+  FlintFusedQkRopeBody(
+      q, k, v, q_norm_w, k_norm_w, k_cache, v_cache, kv_f16, layer, d_pos,
+      use_rope, max_context, num_heads, num_kv_heads, head_dim, rotary_dim,
+      rope_theta, eps, plane);
+}
+
+// Verification rows: blockIdx.y is the row (q, k, v and d_pos of row r);
+// every row runs the one-token body, so its norms, rope and KV writes are
+// bit-identical to its own launch.
+__global__ void FlintFusedQkRopeRowsKernel(
+    float* __restrict__ q, float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ q_norm_w, const float* __restrict__ k_norm_w,
+    float* __restrict__ k_cache, float* __restrict__ v_cache,
+    __half* __restrict__ kv_f16, std::uint32_t layer,
+    const std::uint32_t* __restrict__ d_pos, std::uint32_t use_rope,
+    std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    std::uint32_t rotary_dim, float rope_theta, float eps,
+    std::size_t plane) {
+  const std::size_t r = blockIdx.y;
+  const std::size_t q_stride = static_cast<std::size_t>(num_heads) * head_dim;
+  const std::size_t kv_stride =
+      static_cast<std::size_t>(num_kv_heads) * head_dim;
+  FlintFusedQkRopeBody(q + r * q_stride, k + r * kv_stride,
+                       v + r * kv_stride, q_norm_w, k_norm_w, k_cache,
+                       v_cache, kv_f16, layer, d_pos + r, use_rope,
+                       max_context, num_heads, num_kv_heads, head_dim,
+                       rotary_dim, rope_theta, eps, plane);
+}
+
 // ---- SUPERROC_FLINT_FUSE_ROUTER ------------------------------------------
 // One launch replaces Lfm2MoeDotF16Kernel (grid n_expert, one expert per
 // block, logits[e] = block reduction) followed by Lfm2MoePickKernel. Every
@@ -1658,11 +1796,12 @@ __global__ void FlintFusedQkRopeKernel(
 // process).
 __device__ unsigned int flint_fuse_router_counter = 0U;
 
-__global__ void FlintFusedRouterF16Kernel(
+__device__ __forceinline__ void FlintFusedRouterF16Body(
     const float* __restrict__ x, const __half* __restrict__ gate_inp,
     const float* __restrict__ bias, std::uint32_t k, std::uint32_t n_expert,
     std::uint32_t n_used, float* __restrict__ logits,
-    int* __restrict__ ids, float* __restrict__ weights) {
+    int* __restrict__ ids, float* __restrict__ weights,
+    unsigned int* counter) {
   const std::uint32_t e = blockIdx.x;
   if (e >= n_expert) {
     return;
@@ -1698,17 +1837,19 @@ __global__ void FlintFusedRouterF16Kernel(
   if (threadIdx.x == 0) {
     logits[e] = red[0];
     __threadfence();
-    const unsigned int old = atomicAdd(&flint_fuse_router_counter, 1U);
+    const unsigned int old = atomicAdd(counter, 1U);
     const bool is_last = old == (n_expert - 1U);
     is_last_sh = is_last ? 1 : 0;
     if (is_last) {
-      flint_fuse_router_counter = 0U;
+      *counter = 0U;
     }
   }
   __syncthreads();
   if (is_last_sh == 0) {
     return;
   }
+  // The elected block fences again before it reads the other blocks' logits,
+  // and reads them with device-scope atomic loads (not from a cached copy).
   __threadfence();
   // Verbatim Lfm2MoePickKernel body for a single token (t = 0): same sigmoid,
   // same bias add, the same n_used rounds of the block argmax (larger sel
@@ -1769,6 +1910,31 @@ __global__ void FlintFusedRouterF16Kernel(
     ids[i] = esel[i];
     weights[i] = p_sh[esel[i]] / denom;
   }
+}
+
+__global__ void FlintFusedRouterF16Kernel(
+    const float* __restrict__ x, const __half* __restrict__ gate_inp,
+    const float* __restrict__ bias, std::uint32_t k, std::uint32_t n_expert,
+    std::uint32_t n_used, float* __restrict__ logits,
+    int* __restrict__ ids, float* __restrict__ weights) {
+  FlintFusedRouterF16Body(x, gate_inp, bias, k, n_expert, n_used, logits, ids,
+                          weights, &flint_fuse_router_counter);
+}
+
+// Verification rows: blockIdx.y is the row; each row has its own counter,
+// logits, ids and weights, and runs the one-token body unchanged.
+__device__ unsigned int flint_fuse_router_rows_counter[8] = {};
+
+__global__ void FlintFusedRouterF16RowsKernel(
+    const float* __restrict__ x, const __half* __restrict__ gate_inp,
+    const float* __restrict__ bias, std::uint32_t k, std::uint32_t n_expert,
+    std::uint32_t n_used, float* __restrict__ logits,
+    int* __restrict__ ids, float* __restrict__ weights) {
+  const std::size_t r = blockIdx.y;
+  FlintFusedRouterF16Body(x + r * k, gate_inp, bias, k, n_expert, n_used,
+                          logits + r * n_expert, ids + r * n_used,
+                          weights + r * n_used,
+                          &flint_fuse_router_rows_counter[r]);
 }
 
 // ---- SUPERROC_FLINT_FFN_HEAD -----------------------------------------------
@@ -2146,6 +2312,37 @@ FlintLaunchStatus LaunchFlintFusedQkRope(
   return CheckLaunch("flint fused qkrope launch failed");
 }
 
+FlintLaunchStatus LaunchFlintFusedQkRopeRows(
+    float* q, float* k, const float* v, const float* q_norm_w,
+    const float* k_norm_w, float* k_cache, float* v_cache, void* kv_f16,
+    std::uint32_t layer, const std::uint32_t* d_pos, std::uint32_t rows,
+    std::uint32_t use_rope, std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
+    hipStream_t stream) {
+  if (q == nullptr || k == nullptr || v == nullptr || q_norm_w == nullptr ||
+      k_norm_w == nullptr || k_cache == nullptr || v_cache == nullptr ||
+      d_pos == nullptr || rows == 0 || rows > 8U || num_heads == 0 ||
+      num_kv_heads == 0 || (num_heads % num_kv_heads) != 0 || head_dim == 0 ||
+      head_dim > kCombineBlock || max_context == 0) {
+    return Bad("flint fused qkrope rows refused by host audit");
+  }
+  if (use_rope != 0U &&
+      (rotary_dim == 0 || (rotary_dim % 2U) != 0 ||
+       rotary_dim > head_dim)) {
+    return Bad("flint fused qkrope rows refused: rotary_dim");
+  }
+  if (kv_f16 != nullptr && plane == 0) {
+    return Bad("flint fused qkrope rows refused: plane");
+  }
+  FlintFusedQkRopeRowsKernel<<<dim3(num_heads, rows), kFlintFuseThreads, 0,
+                               stream>>>(
+      q, k, v, q_norm_w, k_norm_w, k_cache, v_cache,
+      static_cast<__half*>(kv_f16), layer, d_pos, use_rope, max_context,
+      num_heads, num_kv_heads, head_dim, rotary_dim, rope_theta, eps, plane);
+  return CheckLaunch("flint fused qkrope rows launch failed");
+}
+
 FlintLaunchStatus LaunchFlintFusedRouterF16(
     const float* x, const void* gate_inp_f16, const float* bias, std::uint32_t k,
     std::uint32_t n_expert, std::uint32_t n_used, float* logits, int* ids,
@@ -2209,6 +2406,27 @@ FlintLaunchStatus LaunchFlintOprojNormQ8(
       a_q8_0, x, y, m, k, hidden, weight, out, qs, ds,
       static_cast<std::uint32_t>(m), eps);
   return CheckLaunch("flint oproj norm launch failed");
+}
+
+FlintLaunchStatus LaunchFlintFusedRouterF16Rows(
+    const float* x, const void* gate_inp_f16, const float* bias,
+    std::uint32_t k,
+    std::uint32_t n_expert, std::uint32_t n_used, std::uint32_t rows,
+    float* logits, int* ids, float* weights, hipStream_t stream) {
+  if (x == nullptr || gate_inp_f16 == nullptr || bias == nullptr ||
+      logits == nullptr || ids == nullptr || weights == nullptr ||
+      n_expert == 0 || n_expert > kFlintFuseThreads || n_used == 0 ||
+      n_used > 8U || n_used > n_expert || rows == 0 || rows > 8U) {
+    return Bad("flint fused router rows refused by host audit");
+  }
+  if (k == 0 || (k % 8U) != 0U) {
+    return Bad("flint fused router rows refused: k % 8");
+  }
+  FlintFusedRouterF16RowsKernel<<<dim3(n_expert, rows), kFlintFuseThreads, 0,
+                                  stream>>>(
+      x, static_cast<const __half*>(gate_inp_f16), bias, k, n_expert, n_used,
+      logits, ids, weights);
+  return CheckLaunch("flint fused router rows launch failed");
 }
 
 FlintLaunchStatus LaunchFlintWriteKvDevPos(
@@ -2370,6 +2588,63 @@ FlintLaunchStatus LaunchFlintDecodeAttentionF16(
   FlintCombineKernelB<<<num_heads, kCombineBlock, 0, stream>>>(
       partial, out, sinks, num_heads, head_dim, n_splits);
   return CheckLaunch("flint combine launch failed");
+}
+
+FlintLaunchStatus LaunchFlintDecodeAttentionF16Rows(
+    const float* q, const void* k_f16, const void* v_f16, float* out,
+    std::uint32_t layer, const std::uint32_t* d_pos, std::uint32_t rows,
+    std::uint32_t window, std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t n_splits,
+    float* partial, const float* sinks, hipStream_t stream) {
+  if (q == nullptr || k_f16 == nullptr || v_f16 == nullptr ||
+      out == nullptr || d_pos == nullptr || partial == nullptr) {
+    return Bad("flint rows attention f16 refused: null pointer");
+  }
+  if (rows == 0 || head_dim != kFixedHeadDim || num_kv_heads == 0 ||
+      num_heads == 0 || (num_heads % num_kv_heads) != 0 || n_splits == 0 ||
+      n_splits > kMaxSplits || rows * n_splits > kFlintAttnPartialSplits ||
+      max_context == 0) {
+    return Bad("flint rows attention f16 refused by host audit");
+  }
+  const std::uint32_t group = num_heads / num_kv_heads;
+  if (group > kMaxGroup) {
+    return Bad("flint rows attention f16 refused: group");
+  }
+  // The one-token launcher's kernel choice, per layer; a choice with no
+  // rows form is refused so the caller launches row by row.
+  const dim3 grid(rows, num_kv_heads, n_splits);
+  const std::uint32_t chunk_bound =
+      window != 0U ? (window + n_splits - 1U) / n_splits : 0U;
+  const bool swawin = FlintAttnSwaWinEnabled() && window != 0U &&
+                      group == kMaxGroup && chunk_bound <= kSwaLdsRows;
+  const __half* kh = static_cast<const __half*>(k_f16);
+  const __half* vh = static_cast<const __half*>(v_f16);
+  if (swawin && FlintSwaWideVEnabled()) {
+    FlintSplitKernelAF16SwaWideRows<<<grid, kSplitThreads, 0, stream>>>(
+        q, kh, vh, partial, layer, d_pos, window, max_context, num_heads,
+        num_kv_heads, head_dim, n_splits);
+  } else if (swawin) {
+    return Bad("flint rows attention f16 refused: no rows form");
+  } else if (FlintAttnWideEnabled() && group == 8U) {
+    FlintSplitKernelWideF16Rows<8U><<<grid, kSplitThreads, 0, stream>>>(
+        q, kh, vh, partial, layer, d_pos, window, max_context, num_kv_heads,
+        head_dim, n_splits);
+  } else if (FlintAttnWideEnabled() && group == 4U) {
+    FlintSplitKernelWideF16Rows<4U><<<grid, kSplitThreads, 0, stream>>>(
+        q, kh, vh, partial, layer, d_pos, window, max_context, num_kv_heads,
+        head_dim, n_splits);
+  } else {
+    return Bad("flint rows attention f16 refused: no rows form");
+  }
+  const FlintLaunchStatus split =
+      CheckLaunch("flint rows split f16 launch failed");
+  if (!split.ok) {
+    return split;
+  }
+  FlintCombineKernelBRows<<<dim3(num_heads, 1, rows), kCombineBlock, 0,
+                            stream>>>(partial, out, sinks, num_heads, head_dim,
+                                      n_splits);
+  return CheckLaunch("flint rows combine launch failed");
 }
 
 FlintLaunchStatus LaunchFlintWriteKvI8DevPos(

@@ -1789,6 +1789,40 @@ void Require(const FlintLaunchStatus& status) {
   }
 }
 
+// SUPERROC_FLINT_VROWS_SHEXP=0 keeps the Flint verify rows' shared expert one
+// row at a time (the one-token step's own launches). Unset or any other value
+// runs it once for all rows through the exact shared projections the dense
+// FFN rows already use.
+// SUPERROC_FLINT_VROWS_ROUTER=0 keeps the verify rows' fused F16 router one
+// launch per row; unset or any other value routes all rows in one launch
+// (each row bit-identical to its own launch).
+bool FlintVerifyRowsRouterOn() {
+  static const bool on = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_FLINT_VROWS_ROUTER");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
+// SUPERROC_FLINT_VROWS_ATTN=0 keeps the verify rows' attention one launch
+// per row; unset or any other value runs consecutive rows with the same
+// split count in one launch (each row bit-identical to its own launch).
+bool FlintVerifyRowsAttentionOn() {
+  static const bool on = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_FLINT_VROWS_ATTN");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
+bool FlintVerifyRowsSharedExpertOn() {
+  static const bool on = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_FLINT_VROWS_SHEXP");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
 }  // namespace
 
 // LFM2: speculative verification for lfm2moe, rows 2..8. The projections run
@@ -2184,6 +2218,7 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
       scratch.ssm.out.size() < rows * std::max(H, attn) ||
       scratch.attention.output.size() < rows * H ||
       scratch.ffn.activation.size() < rows * std::max(I, S) ||
+      scratch.ffn.gate.size() < rows * S || scratch.ffn.up.size() < rows * S ||
       scratch.ffn.out.size() < rows * H ||
       scratch.decode.prompt_tokens.size() < rows) {
     throw std::runtime_error("flint verify scratch is short");
@@ -2280,24 +2315,39 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
                              DecodeSingleIntegerPath(layer.attn_v, kv, H));
     }
     // Row order matters: row r reads the K/V rows the rows before it wrote.
+    // With the rows attention every row's K/V is written first; row r still
+    // reads only positions up to its own, so it sees the same entries.
     const float* sinks = static_cast<const float*>(layer.attn_sinks.data);
+    const bool rows_attn =
+        FlintVerifyRowsAttentionOn() && FlintSplitKEnabled() &&
+        FlintKv16DecodeEnabled() && arena_.d_glimmer_kv_f16 != nullptr &&
+        !(FlintKv8DecodeEnabled() && arena_.d_flint_kv8_values != nullptr &&
+          arena_.d_flint_kv8_scales != nullptr);
+    // With the one-token step's fused q/k norm + rope + KV write switched on,
+    // all rows take that same kernel body in one launch.
+    const bool rows_prep =
+        FlintFuseQkRopeEnabled() &&
+        LaunchFlintFusedQkRopeRows(
+            scratch.attention.q.data(), scratch.attention.k.data(),
+            scratch.attention.v.data(),
+            static_cast<const float*>(layer.attn_q_norm.data),
+            static_cast<const float*>(layer.attn_k_norm.data),
+            arena_.d_kv_cache, v_cache,
+            ((FlintKv16DecodeEnabled() && arena_.d_glimmer_kv_f16 != nullptr) ||
+             (FlintKv8DecodeEnabled() && arena_.d_flint_kv8_values != nullptr &&
+              arena_.d_flint_kv8_scales != nullptr))
+                ? arena_.d_glimmer_kv_f16
+                : nullptr,
+            l, d_pos, static_cast<std::uint32_t>(rows),
+            config.LayerUsesRope(l) ? 1U : 0U, max_ctx, heads, kv_heads,
+            head_dim, rotary_dim, rope_theta, eps, plane, arena_.stream)
+            .ok;
     for (std::size_t r = 0; r < rows; ++r) {
       float* q = scratch.attention.q.data() + r * attn;
       float* k = scratch.attention.k.data() + r * kv;
       float* v = scratch.attention.v.data() + r * kv;
       const std::uint32_t* row_pos = d_pos + r;
       const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(r);
-      LaunchPerHeadRMSNorm(q, static_cast<const float*>(layer.attn_q_norm.data),
-                           q, heads, head_dim, eps, arena_.stream);
-      LaunchPerHeadRMSNorm(k, static_cast<const float*>(layer.attn_k_norm.data),
-                           k, kv_heads, head_dim, eps, arena_.stream);
-      if (config.LayerUsesRope(l)) {
-        LaunchRoPE(q, k, heads, kv_heads, head_dim, rotary_dim, row_pos,
-                   rope_theta, arena_.stream, nullptr);
-      }
-      Require(LaunchGlimmerWriteKv(k, v, arena_.d_kv_cache, v_cache, l, pos,
-                                   max_ctx, kv_heads, head_dim, kv, plane,
-                                   arena_.stream));
       const bool kv16 =
           FlintKv16DecodeEnabled() && arena_.d_glimmer_kv_f16 != nullptr;
       // K2 int8 takes precedence over KV16 for the reader; writes keep the
@@ -2305,16 +2355,34 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
       const bool kv8 = FlintKv8DecodeEnabled() &&
                        arena_.d_flint_kv8_values != nullptr &&
                        arena_.d_flint_kv8_scales != nullptr;
-      if (kv16 || kv8) {
-        Require(LaunchFlintWriteKvF16(k, v, arena_.d_glimmer_kv_f16, l, pos,
-                                      max_ctx, kv_heads, head_dim, plane,
-                                      arena_.stream));
+      if (!rows_prep) {
+        LaunchPerHeadRMSNorm(q,
+                             static_cast<const float*>(layer.attn_q_norm.data),
+                             q, heads, head_dim, eps, arena_.stream);
+        LaunchPerHeadRMSNorm(k,
+                             static_cast<const float*>(layer.attn_k_norm.data),
+                             k, kv_heads, head_dim, eps, arena_.stream);
+        if (config.LayerUsesRope(l)) {
+          LaunchRoPE(q, k, heads, kv_heads, head_dim, rotary_dim, row_pos,
+                     rope_theta, arena_.stream, nullptr);
+        }
+        Require(LaunchGlimmerWriteKv(k, v, arena_.d_kv_cache, v_cache, l, pos,
+                                     max_ctx, kv_heads, head_dim, kv, plane,
+                                     arena_.stream));
+        if (kv16 || kv8) {
+          Require(LaunchFlintWriteKvF16(k, v, arena_.d_glimmer_kv_f16, l, pos,
+                                        max_ctx, kv_heads, head_dim, plane,
+                                        arena_.stream));
+        }
       }
       if (kv8) {
         Require(LaunchFlintWriteKvI8(k, v, arena_.d_flint_kv8_values,
                                      arena_.d_flint_kv8_scales, l, pos, max_ctx,
                                      kv_heads, head_dim, plane,
                                      plane / head_dim, arena_.stream));
+      }
+      if (rows_attn) {
+        continue;  // attention below, all rows in shared launches
       }
       if (FlintSplitKEnabled()) {
         // Split counts settable (unset = 32 / 16). AUTO picks the
@@ -2354,35 +2422,98 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
             scratch.ssm.out.size() - r * attn, arena_.stream, sinks));
       }
     }
+    if (rows_attn) {
+      // Consecutive rows with the same split count share one launch (as
+      // many as the partial buffer holds); a refused form, or a
+      // different count, falls back to the one-token launch for that row.
+      const void* k_f16 = arena_.d_glimmer_kv_f16;
+      const void* v_f16 = static_cast<const std::uint16_t*>(k_f16) + plane;
+      const std::uint32_t window = config.LayerSwaWindow(l);
+      const auto splits_at = [&](std::size_t r) {
+        const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(r);
+        return window == 0U ? FlintSplitsFullForPos(pos)
+                            : FlintSplitsSwaForPos(pos);
+      };
+      std::size_t r0 = 0;
+      while (r0 < rows) {
+        const std::uint32_t n_splits = splits_at(r0);
+        std::size_t r1 = r0 + 1;
+        while (r1 < rows && splits_at(r1) == n_splits &&
+               (r1 - r0 + 1) * n_splits <= kFlintAttnPartialSplits) {
+          ++r1;
+        }
+        const bool shared =
+            r1 - r0 >= 2 &&
+            LaunchFlintDecodeAttentionF16Rows(
+                scratch.attention.q.data() + r0 * attn, k_f16, v_f16,
+                scratch.ssm.out.data() + r0 * attn, l, d_pos + r0,
+                static_cast<std::uint32_t>(r1 - r0), window, max_ctx, heads,
+                kv_heads, head_dim, n_splits, arena_.d_lfm2_attn_partial, sinks,
+                arena_.stream)
+                .ok;
+        if (!shared) {
+          for (std::size_t r = r0; r < r1; ++r) {
+            Require(LaunchFlintDecodeAttentionF16(
+                scratch.attention.q.data() + r * attn, k_f16, v_f16,
+                scratch.ssm.out.data() + r * attn, l, d_pos + r, window,
+                max_ctx, heads, kv_heads, head_dim, splits_at(r),
+                arena_.d_lfm2_attn_partial, sinks, arena_.stream));
+          }
+        }
+        r0 = r1;
+      }
+    }
     LaunchVerifyProjection(layer.attn_output, scratch.ssm.out.data(),
                            scratch.attention.output.data(), rows, H, attn,
                            arena_.stream,
                            DecodeSingleIntegerPath(layer.attn_output, H, attn));
-    for (std::size_t r = 0; r < rows; ++r) {
-      Require(LaunchLfm2AddRMSNorm(  // Flint: residual + ffn_norm
-          scratch.decode.hidden.data() + r * H,
-          scratch.attention.output.data() + r * H,
-          static_cast<const float*>(layer.ffn_norm.data),
-          scratch.decode.normed.data() + r * H, static_cast<std::uint32_t>(H),
-          eps, arena_.stream));
-    }
+    // Flint: residual + ffn_norm, all rows in one launch of the same body.
+    Require(LaunchLfm2AddRMSNormRows(
+        scratch.decode.hidden.data(), scratch.attention.output.data(),
+        static_cast<const float*>(layer.ffn_norm.data),
+        scratch.decode.normed.data(), static_cast<std::uint32_t>(rows),
+        static_cast<std::uint32_t>(H), eps, arena_.stream));
     if (!layer.is_moe) {  // Flint dense layer
       LaunchFfnActivation(layer, scratch, rows, I, H, arena_.stream);
       LaunchVerifyProjection(layer.ffn_down, scratch.ffn.activation.data(),
                              scratch.ffn.out.data(), rows, H, I, arena_.stream,
                              DecodeSingleIntegerPath(layer.ffn_down, H, I));
     } else {  // Flint MoE layer
-      // The ungated shared expert stays per row: the decode step's launches.
-      for (std::size_t r = 0; r < rows; ++r) {
-        LaunchFusedSwiGLUGEMV(
-            layer.ffn_gate_shexp.data, layer.ffn_gate_shexp.type,
-            layer.ffn_up_shexp.data, layer.ffn_up_shexp.type,
-            scratch.decode.normed.data() + r * H,
-            scratch.ffn.activation.data() + r * S, S, H, arena_.stream);
-        LaunchGEMV(layer.ffn_down_shexp.data, layer.ffn_down_shexp.type,
-                   scratch.ffn.activation.data() + r * S,
-                   scratch.attention.output.data() + r * H, H, S,
-                   arena_.stream);
+      // The ungated shared expert. Q8_0 gate/up/down: one read of each
+      // matrix for all rows through the shared projections (the dense FFN
+      // rows' form, bitwise each row's fused SwiGLU GEMV and GEMV). Other
+      // types, or the switch off: the one-token step's launches per row.
+      const bool shexp_rows =
+          FlintVerifyRowsSharedExpertOn() &&
+          layer.ffn_gate_shexp.type == core::GgmlType::kQ8_0 &&
+          layer.ffn_up_shexp.type == core::GgmlType::kQ8_0 &&
+          layer.ffn_down_shexp.type == core::GgmlType::kQ8_0;
+      if (shexp_rows) {
+        LaunchVerifyProjection(
+            layer.ffn_gate_shexp, scratch.decode.normed.data(),
+            scratch.ffn.gate.data(), rows, S, H, arena_.stream, false);
+        LaunchVerifyProjection(layer.ffn_up_shexp, scratch.decode.normed.data(),
+                               scratch.ffn.up.data(), rows, S, H, arena_.stream,
+                               false);
+        LaunchBatchedSwiGLUActivation(
+            scratch.ffn.gate.data(), scratch.ffn.up.data(),
+            scratch.ffn.activation.data(), nullptr, rows * S, arena_.stream);
+        LaunchVerifyProjection(
+            layer.ffn_down_shexp, scratch.ffn.activation.data(),
+            scratch.attention.output.data(), rows, H, S, arena_.stream,
+            DecodeSingleIntegerPath(layer.ffn_down_shexp, H, S));
+      } else {
+        for (std::size_t r = 0; r < rows; ++r) {
+          LaunchFusedSwiGLUGEMV(
+              layer.ffn_gate_shexp.data, layer.ffn_gate_shexp.type,
+              layer.ffn_up_shexp.data, layer.ffn_up_shexp.type,
+              scratch.decode.normed.data() + r * H,
+              scratch.ffn.activation.data() + r * S, S, H, arena_.stream);
+          LaunchGEMV(layer.ffn_down_shexp.data, layer.ffn_down_shexp.type,
+                     scratch.ffn.activation.data() + r * S,
+                     scratch.attention.output.data() + r * H, H, S,
+                     arena_.stream);
+        }
       }
       // Each row routes with the one-token step's router: the F16 copy
       // (fused or two-kernel) when the step has it, else the F32 router.
@@ -2394,7 +2525,17 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
               ? static_cast<const char*>(arena_.d_flint_router_f16) +
                     static_cast<std::size_t>(l) * n_expert * H * 2U
               : nullptr;
-      for (std::size_t r = 0; r < rows; ++r) {
+      const bool router_rows =
+          gate_f16 != nullptr && FlintFuseRouterEnabled() &&
+          FlintVerifyRowsRouterOn() &&
+          LaunchFlintFusedRouterF16Rows(
+              scratch.decode.normed.data(), gate_f16,
+              static_cast<const float*>(layer.exp_probs_b.data),
+              static_cast<std::uint32_t>(H), n_expert, n_used,
+              static_cast<std::uint32_t>(rows), arena_.d_moe_logits,
+              arena_.d_moe_ids, arena_.d_moe_weights, arena_.stream)
+              .ok;
+      for (std::size_t r = 0; r < rows && !router_rows; ++r) {
         const float* x = scratch.decode.normed.data() + r * H;
         const float* bias = static_cast<const float*>(layer.exp_probs_b.data);
         float* logits = arena_.d_moe_logits + r * n_expert;
@@ -2440,11 +2581,9 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
           }
         }
       }
-      for (std::size_t r = 0; r < rows; ++r) {
-        LaunchResidualAdd(scratch.ffn.out.data() + r * H,
-                          scratch.attention.output.data() + r * H,
-                          scratch.ffn.out.data() + r * H, H, arena_.stream);
-      }
+      // Elementwise: one launch over all rows adds the same pairs.
+      LaunchResidualAdd(scratch.ffn.out.data(), scratch.attention.output.data(),
+                        scratch.ffn.out.data(), rows * H, arena_.stream);
     }
     // Flint: residual + the next RMSNorm (next layer's attn_norm, or
     // output_norm after the last layer).
@@ -2452,12 +2591,10 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
         l + 1U < config.num_layers
             ? static_cast<const float*>(weights_.layers[l + 1U].attn_norm.data)
             : static_cast<const float*>(weights_.output_norm.data);
-    for (std::size_t r = 0; r < rows; ++r) {
-      Require(LaunchLfm2AddRMSNorm(
-          scratch.decode.hidden.data() + r * H, scratch.ffn.out.data() + r * H,
-          next_norm, scratch.decode.normed.data() + r * H,
-          static_cast<std::uint32_t>(H), eps, arena_.stream));
-    }
+    Require(LaunchLfm2AddRMSNormRows(
+        scratch.decode.hidden.data(), scratch.ffn.out.data(), next_norm,
+        scratch.decode.normed.data(), static_cast<std::uint32_t>(rows),
+        static_cast<std::uint32_t>(H), eps, arena_.stream));
     // DSpark tap: the layer output is the hidden state the drafter's
     // feature-fusion encoder consumes (same point as the Qwen paths).
     if (capture_prompt_hidden_) {

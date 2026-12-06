@@ -1706,11 +1706,13 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     }
     // LFM2 / Flint: split-K decode-attention scratch (n_splits max 128;
     // K3 sweeps SUPERROC_FLINT_SPLITS_FULL up to 128 on the F16 reader).
+    // Flint's verify rows keep up to eight rows' partials at once.
     if (config_.lfm2 || config_.flint || config_.llama) {
+      const std::size_t splits = config_.flint ? kFlintAttnPartialSplits : 128U;
       HIP_CHECK(
           hipMalloc(&d_lfm2_attn_partial,
                     static_cast<std::size_t>(config_.num_attention_heads) *
-                        128 * (head_dim + 2) * sizeof(float)));
+                        splits * (head_dim + 2) * sizeof(float)));
     }
 
     const std::size_t total_kv = GetAttentionKvPlaneElements();

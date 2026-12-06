@@ -54,8 +54,11 @@ inline constexpr std::array<ModelFamily, 12> kModelFamilies{{
     {ModelFamilyId::kLfm2Moe, "lfm2moe", false,
      "lfm2moe does not support vision", ""},
     {ModelFamilyId::kLfm2, "lfm2", false, "lfm2 does not support vision", ""},
+    // Flint accepts only DFlash2 drafting via --speculative dflash2; the
+    // serve loader enforces that backend-by-backend (there is no MTP head),
+    // so the blanket refusal stays empty.
     {ModelFamilyId::kFlint, "flint", false, "flint does not support vision",
-     "flint has no speculative decoding yet"},
+     ""},
     // Inkling 2: served through its own executor path (decode, batched prompt
     // pass, snapshots). Vision arrives via --mmproj (the inkling2v tower).
     // It accepts DSpark drafting via --speculative dspark and DFlash-2
