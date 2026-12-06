@@ -381,6 +381,21 @@ if (ENGINE_ENABLE_HIP)
   set_tests_properties(inkling2_prologue_exact_test PROPERTIES
     LABELS "hip;gpu;models;inkling2"
     SKIP_RETURN_CODE 77)
+  # Plan-fed routed gate + up and the shared-tile rows attention vs the
+  # paths they replace, bit for bit (no model file: synthetic inputs).
+  add_executable(inkling2_verify_shared_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_verify_shared_test.cpp)
+  target_link_libraries(inkling2_verify_shared_test PRIVATE
+    superroc_core superroc_qwen38_flash_next hip::host roc::hipblas
+    roc::rocblas)
+  set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_verify_shared_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  add_test(NAME inkling2_verify_shared_test
+    COMMAND inkling2_verify_shared_test)
+  set_tests_properties(inkling2_verify_shared_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    SKIP_RETURN_CODE 77)
   # F16 routed gate/up hook vs today's W8A8 gate/up inside the MoE
   # (no model file; random type-100 stacks). Needs the inkling2 prefill TU
   # (InkMoeGateUpF16) and the Flash-Next routed kernels (LANGUAGE HIP).

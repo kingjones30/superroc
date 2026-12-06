@@ -495,12 +495,15 @@ __global__ void __launch_bounds__(32 * W)
     return;
   }
   const int e = plan[1 + e_idx];
-  const int P = plan[65 + e_idx];
+  // The plan format allows 64 pairs per expert (plan[129 + d * 64 + c]);
+  // router ids give at most `rows`, but a bad id is planned as expert 0, so
+  // the list below is sized for the format and P is held to it.
+  const int P = min(plan[65 + e_idx], 64);
   const int j_base = jb * OUT;
   __shared__ int8_t sx[R][2304];
   __shared__ float sd[R][72];
   __shared__ float sh[R][OUT];
-  __shared__ int s_f[8];
+  __shared__ int s_f[64];
   const uint8_t* ebase = gate_up + (size_t)e * (size_t)(2 * n_ff) * rb_k;
   const auto load = [&](int c, uint4(&qa)[9], uint4(&qu)[9]) {
     const int j = j_base + w * (UN * 3) + c * 3 + t;
@@ -520,8 +523,8 @@ __global__ void __launch_bounds__(32 * W)
   if (row_lane) {
     load(0, qa0, qu0);
   }
-  if (tid < P) {
-    s_f[tid] = plan[129 + e_idx * 64 + tid];
+  for (int i = tid; i < P; i += 32 * W) {
+    s_f[i] = plan[129 + e_idx * 64 + i];
   }
   for (int i = tid; i < R * 576; i += 32 * W) {
     ((int*)sx)[i] = ((const int*)xq)[i];

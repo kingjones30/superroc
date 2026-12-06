@@ -1,0 +1,358 @@
+// Verify-pass kernels against the paths they replace, bit for bit, on
+// fixed-seed synthetic data (no model file):
+//  - the plan-fed routed gate + up (superroc_ink_moe_wide_plan then
+//    superroc_ink_moe_wide_gate_plan) against the self-planning gate + up
+//    (superroc_ink_moe_wide_gate): hq and hd bytes, 1..4 rows, distinct
+//    experts per row, an expert repeated across rows, and every row on
+//    the same expert set;
+//  - the shared-tile rows attention (S2 and V6 forms) against one
+//    LaunchInkling2DecodeAttentionV2 call per row at pos0 + r: out bytes,
+//    2..4 rows, local (ring) and full-context visits, with and without the
+//    gate epilogue. Rows whose split counts differ must be refused (no
+//    launch), which is what sends production to the per-row path.
+// The decode switches the production recipe sets are exported first.
+// Exit 0 pass, 1 fail, 77 no HIP device.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
+#include "src/models/inkling2/hip/inkling2_decode_attention.hpp"
+
+#if !defined(ENGINE_ENABLE_HIP)
+int main() {
+  std::cerr << "FAIL inkling2_verify_shared_test built without HIP\n";
+  return 1;
+}
+#else
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+namespace {
+
+int g_fail = 0;
+
+void Report(const std::string& cas, bool pass, const std::string& numbers) {
+  std::cout << (pass ? "PASS " : "FAIL ") << cas << ": " << numbers << "\n";
+  if (!pass) {
+    g_fail = 1;
+  }
+}
+
+bool HipOk(hipError_t err, const char* what) {
+  if (err == hipSuccess) {
+    return true;
+  }
+  std::cerr << "FAIL hip " << what << " code=" << static_cast<int>(err) << " ("
+            << hipGetErrorString(err) << ")\n";
+  g_fail = 1;
+  return false;
+}
+
+template<typename T>
+T* DevAlloc(std::size_t elems) {
+  T* p = nullptr;
+  if (!HipOk(hipMalloc(&p, elems * sizeof(T)), "malloc")) {
+    return nullptr;
+  }
+  (void)hipMemset(p, 0, elems * sizeof(T));
+  return p;
+}
+
+template<typename T>
+bool ToDev(const std::vector<T>& h, T* d) {
+  return HipOk(
+      hipMemcpy(d, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice),
+      "h2d");
+}
+
+template<typename T>
+std::vector<T> FromDev(const T* d, std::size_t elems) {
+  std::vector<T> h(elems);
+  if (!HipOk(hipMemcpy(h.data(), d, elems * sizeof(T), hipMemcpyDeviceToHost),
+             "d2h")) {
+    h.clear();
+  }
+  return h;
+}
+
+template<typename T>
+std::size_t DiffBytes(const std::vector<T>& a, const std::vector<T>& b) {
+  if (a.size() != b.size() || a.empty()) {
+    return 1;
+  }
+  const auto* x = reinterpret_cast<const unsigned char*>(a.data());
+  const auto* y = reinterpret_cast<const unsigned char*>(b.data());
+  std::size_t diff = 0;
+  for (std::size_t i = 0; i < a.size() * sizeof(T); ++i) {
+    diff += x[i] != y[i] ? 1 : 0;
+  }
+  return diff;
+}
+
+// ---- plan-fed gate + up ---------------------------------------------------
+
+constexpr int kHidden = 2304;
+constexpr int kFf = 1152;
+constexpr std::size_t kRowBytes = 1296;  // one ROCmFP4 row of 2304 values
+constexpr int kUsed = 8;
+constexpr int kExperts = 16;
+constexpr float kBeta = 4.0F;
+constexpr float kLinearBeta = 25.0F;
+
+void GateCase(std::mt19937& rng, const std::string& name, int rows,
+              const std::vector<int>& ids, const std::uint8_t* d_w) {
+  std::uniform_int_distribution<int> qdist(-127, 127);
+  std::uniform_real_distribution<float> sdist(0.001F, 0.02F);
+  std::vector<std::int8_t> xq(static_cast<std::size_t>(rows) * kHidden);
+  std::vector<float> xd(static_cast<std::size_t>(rows) * (kHidden / 32));
+  for (auto& v : xq)
+    v = static_cast<std::int8_t>(qdist(rng));
+  for (auto& v : xd)
+    v = sdist(rng);
+  const std::size_t pairs = static_cast<std::size_t>(rows) * kUsed;
+  const std::size_t hq_elems = pairs * kFf;
+  const std::size_t hd_elems = pairs * (kFf / 32);
+  int* d_ids = DevAlloc<int>(ids.size());
+  int* d_plan = DevAlloc<int>(129 + 64 * 64);
+  int* d_rc = DevAlloc<int>(1);
+  std::int8_t* d_xq = DevAlloc<std::int8_t>(xq.size());
+  float* d_xd = DevAlloc<float>(xd.size());
+  std::int8_t* d_hq_a = DevAlloc<std::int8_t>(hq_elems);
+  std::int8_t* d_hq_b = DevAlloc<std::int8_t>(hq_elems);
+  float* d_hd_a = DevAlloc<float>(hd_elems);
+  float* d_hd_b = DevAlloc<float>(hd_elems);
+  bool ok = d_ids && d_plan && d_rc && d_xq && d_xd && d_hq_a && d_hq_b &&
+            d_hd_a && d_hd_b && ToDev(ids, d_ids) && ToDev(xq, d_xq) &&
+            ToDev(xd, d_xd);
+  int rc_a = -1, rc_p = -1, rc_b = -1;
+  if (ok) {
+    rc_a = superroc_ink_moe_wide_gate(
+        d_w, kRowBytes, d_ids, rows, d_xq, d_xd, d_hq_a, d_hd_a, kFf, kUsed,
+        kExperts, kHidden, kBeta, kLinearBeta, d_rc, nullptr);
+    rc_p = superroc_ink_moe_wide_plan(d_ids, rows, kUsed, kExperts, d_plan,
+                                      d_rc, nullptr);
+    rc_b = superroc_ink_moe_wide_gate_plan(
+        d_w, kRowBytes, d_plan, rows, d_xq, d_xd, d_hq_b, d_hd_b, kFf, kUsed,
+        kHidden, kBeta, kLinearBeta, nullptr);
+    ok = HipOk(hipDeviceSynchronize(), "sync gate");
+  }
+  std::size_t dq = 1, dd = 1;
+  if (ok && rc_a == 0 && rc_p == 0 && rc_b == 0) {
+    dq = DiffBytes(FromDev(d_hq_a, hq_elems), FromDev(d_hq_b, hq_elems));
+    dd = DiffBytes(FromDev(d_hd_a, hd_elems), FromDev(d_hd_b, hd_elems));
+  }
+  Report("gate " + name + " rows=" + std::to_string(rows), dq == 0 && dd == 0,
+         "rc=" + std::to_string(rc_a) + "/" + std::to_string(rc_p) + "/" +
+             std::to_string(rc_b) + " hq diffbytes=" + std::to_string(dq) +
+             " hd diffbytes=" + std::to_string(dd));
+  (void)hipFree(d_ids);
+  (void)hipFree(d_plan);
+  (void)hipFree(d_rc);
+  (void)hipFree(d_xq);
+  (void)hipFree(d_xd);
+  (void)hipFree(d_hq_a);
+  (void)hipFree(d_hq_b);
+  (void)hipFree(d_hd_a);
+  (void)hipFree(d_hd_b);
+}
+
+void GateCases(std::mt19937& rng) {
+  // Weight bytes kept below 0x78 so every scale byte decodes to a finite
+  // value; the comparison is bit for bit either way.
+  const std::size_t w_bytes =
+      static_cast<std::size_t>(kExperts) * 2 * kFf * kRowBytes;
+  std::vector<std::uint8_t> w(w_bytes);
+  std::uniform_int_distribution<int> bdist(0, 0x77);
+  for (auto& b : w)
+    b = static_cast<std::uint8_t>(bdist(rng));
+  std::uint8_t* d_w = DevAlloc<std::uint8_t>(w_bytes);
+  if (d_w == nullptr || !ToDev(w, d_w)) {
+    return;
+  }
+  for (int rows = 1; rows <= 4; ++rows) {
+    // Distinct experts within each row, chosen at random.
+    std::vector<int> ids;
+    for (int r = 0; r < rows; ++r) {
+      std::vector<int> pool(kExperts);
+      for (int e = 0; e < kExperts; ++e)
+        pool[e] = e;
+      std::shuffle(pool.begin(), pool.end(), rng);
+      ids.insert(ids.end(), pool.begin(), pool.begin() + kUsed);
+    }
+    GateCase(rng, "random", rows, ids, d_w);
+    if (rows >= 2) {
+      // One expert repeated in every row, the rest distinct.
+      std::vector<int> rep = ids;
+      for (int r = 0; r < rows; ++r) {
+        bool has = false;
+        for (int j = 0; j < kUsed; ++j)
+          has = has || rep[r * kUsed + j] == 5;
+        if (!has)
+          rep[r * kUsed + (r % kUsed)] = 5;
+      }
+      GateCase(rng, "repeated", rows, rep, d_w);
+      // Every row on the same expert set (in another order).
+      std::vector<int> same;
+      for (int r = 0; r < rows; ++r)
+        for (int j = 0; j < kUsed; ++j)
+          same.push_back((j * 3 + r) % kUsed);
+      GateCase(rng, "same-set", rows, same, d_w);
+    }
+  }
+  (void)hipFree(d_w);
+}
+
+// ---- shared-tile rows attention -----------------------------------------
+
+constexpr std::uint32_t kHeads = 24;
+constexpr std::uint32_t kKv = 8;
+constexpr std::uint32_t kDim = 128;
+constexpr std::uint32_t kExtent = 1024;
+constexpr std::uint32_t kWindow = 1024;
+
+enum class Form { kS2, kV6 };
+
+void AttnCase(std::mt19937& rng, const std::string& name, Form form, bool ring,
+              std::uint32_t plane_rows, std::uint32_t pos0, std::uint32_t rows,
+              bool with_gate, bool expect_refused) {
+  const std::size_t qw = static_cast<std::size_t>(kHeads) * kDim;
+  const std::size_t tw = static_cast<std::size_t>(kExtent + 1) * kHeads;
+  const std::uint32_t scores_stride = plane_rows;
+  const std::size_t sw = static_cast<std::size_t>(kHeads) * scores_stride;
+  const std::size_t pw =
+      superroc::hip::Inkling2DattnV2PartialsElements(kHeads, kDim);
+  const std::size_t plane = static_cast<std::size_t>(kKv) * plane_rows * kDim;
+  std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+  std::vector<float> q(qw * rows), table(tw * rows), gate(qw * rows);
+  std::vector<__half> kh(plane), vh(plane);
+  for (float& v : q)
+    v = dist(rng);
+  for (float& v : table)
+    v = dist(rng);
+  for (float& v : gate)
+    v = dist(rng);
+  for (__half& v : kh)
+    v = __float2half(dist(rng));
+  for (__half& v : vh)
+    v = __float2half(dist(rng));
+  float* d_q = DevAlloc<float>(q.size());
+  float* d_t = DevAlloc<float>(table.size());
+  float* d_g = DevAlloc<float>(gate.size());
+  __half* d_k = DevAlloc<__half>(plane);
+  __half* d_v = DevAlloc<__half>(plane);
+  float* d_sa = DevAlloc<float>(sw * rows);
+  float* d_sb = DevAlloc<float>(sw * rows);
+  float* d_oa = DevAlloc<float>(qw * rows);
+  float* d_ob = DevAlloc<float>(qw * rows);
+  float* d_pa = DevAlloc<float>(pw * rows);
+  float* d_pb = DevAlloc<float>(pw * rows);
+  bool ok = d_q && d_t && d_g && d_k && d_v && d_sa && d_sb && d_oa && d_ob &&
+            d_pa && d_pb && ToDev(q, d_q) && ToDev(table, d_t) &&
+            ToDev(gate, d_g) && ToDev(kh, d_k) && ToDev(vh, d_v);
+  bool ran = false;
+  if (ok) {
+    try {
+      // Reference: one V2 call per row at its own position.
+      for (std::uint32_t r = 0; r < rows; ++r) {
+        const std::uint32_t pos = pos0 + r;
+        const std::uint32_t n_cells =
+            ring ? (pos + 1 < kWindow ? pos + 1 : kWindow)
+                 : (pos + 1 < plane_rows ? pos + 1 : plane_rows);
+        (void)superroc::hip::LaunchInkling2DecodeAttentionV2(
+            d_q + r * qw, d_k, d_v, d_t + r * tw, d_sa + r * sw, scores_stride,
+            d_oa + r * qw, d_pa + r * pw, kHeads, kKv, kDim, n_cells,
+            plane_rows, ring ? 1U : 0U, pos, kExtent, nullptr,
+            with_gate ? d_g + r * qw : nullptr);
+      }
+      const float* g = with_gate ? d_g : nullptr;
+      if (form == Form::kS2) {
+        ran = superroc::hip::LaunchInkling2DecodeAttentionS2SharedRows(
+            d_q, qw, d_k, d_v, d_t, tw, d_sb, scores_stride, sw, d_ob, qw, d_pb,
+            pw, kHeads, kKv, kDim, plane_rows, ring ? kWindow : plane_rows,
+            pos0, kExtent, rows, nullptr, g, qw);
+      } else {
+        ran = superroc::hip::LaunchInkling2DecodeAttentionV6SharedRows(
+            d_q, qw, d_k, d_v, d_t, tw, d_sb, scores_stride, sw, d_ob, qw, d_pb,
+            pw, kHeads, kKv, kDim, plane_rows, pos0, kExtent, rows, nullptr, g,
+            qw);
+      }
+    } catch (const std::exception& e) {
+      std::cerr << "FAIL " << name << " threw: " << e.what() << "\n";
+      ok = false;
+    }
+    ok = ok && HipOk(hipDeviceSynchronize(), "sync attn");
+  }
+  const std::string cas = "attn " + name + " rows=" + std::to_string(rows) +
+                          " pos0=" + std::to_string(pos0) +
+                          (with_gate ? " gate" : "");
+  if (!ok) {
+    Report(cas, false, "launch failed");
+  } else if (expect_refused) {
+    Report(cas, !ran, ran ? "launched (expected a refusal)" : "refused");
+  } else if (!ran) {
+    Report(cas, false, "refused (expected a launch)");
+  } else {
+    const std::size_t diff =
+        DiffBytes(FromDev(d_oa, qw * rows), FromDev(d_ob, qw * rows));
+    Report(cas, diff == 0, "out diffbytes=" + std::to_string(diff));
+  }
+  for (void* p : {static_cast<void*>(d_q), static_cast<void*>(d_t),
+                  static_cast<void*>(d_g), static_cast<void*>(d_k),
+                  static_cast<void*>(d_v), static_cast<void*>(d_sa),
+                  static_cast<void*>(d_sb), static_cast<void*>(d_oa),
+                  static_cast<void*>(d_ob), static_cast<void*>(d_pa),
+                  static_cast<void*>(d_pb)}) {
+    (void)hipFree(p);
+  }
+}
+
+void AttnCases(std::mt19937& rng) {
+  const std::uint32_t local_rows = kWindow + 2048;  // window + one chunk
+  for (std::uint32_t rows = 2; rows <= 4; ++rows) {
+    for (int g = 0; g < 2; ++g) {
+      const bool gate = g == 1;
+      // Local visit past the window: every row sees 1024 cells.
+      AttnCase(rng, "s2-local", Form::kS2, true, local_rows, 5000, rows, gate,
+               false);
+      // Local visit inside the first window, ring not yet wrapped.
+      AttnCase(rng, "s2-local-early", Form::kS2, true, local_rows, 200, rows,
+               gate, false);
+      // Full-context visit at or below 1024 cells.
+      AttnCase(rng, "s2-full", Form::kS2, false, 4096, 101, rows, gate, false);
+      // Full-context visit past 1024 cells.
+      AttnCase(rng, "v6-full", Form::kV6, false, 4096, 2001, rows, gate, false);
+    }
+  }
+  // Rows whose split counts differ are refused.
+  AttnCase(rng, "s2-split-edge", Form::kS2, false, 4096, 62, 4, false, true);
+  AttnCase(rng, "v6-split-edge", Form::kV6, false, 8192, 2046, 4, false, true);
+}
+
+}  // namespace
+
+int main() {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
+    std::cout << "inkling2_verify_shared_test: no HIP device; skipping\n";
+    return 77;
+  }
+  // The decode switches of the production recipe (read once on first use).
+  (void)::setenv("SUPERROC_INK_DATTN_QKPAR", "1", 0);
+  (void)::setenv("SUPERROC_INK_DATTN_SWZ", "1", 0);
+  (void)::setenv("SUPERROC_INK_DECODE_KFAST", "1", 0);
+  (void)::setenv("SUPERROC_INK_DATTN_COMBINE_WIDE", "1", 0);
+  std::mt19937 rng(20261206);
+  GateCases(rng);
+  AttnCases(rng);
+  std::cout << (g_fail == 0 ? "PASS" : "FAIL")
+            << " inkling2-verify-shared-test\n";
+  return g_fail == 0 ? 0 : 1;
+}
+#endif
