@@ -93,8 +93,10 @@ TextRunnerDescriptor Ling3TextRunner::Descriptor() const {
   // save / restore: the scheduler keeps an immutable snapshot at the end of
   // a prompt, and a repeated prompt (a strict prefix of the live sequence,
   // which the recurrent state cannot be cut back to) restores it.
-  d.capabilities.snapshot = true;
-  d.capabilities.fork = true;
+  const bool can_snapshot =
+      model_->backend() == models::ling3::BackendKind::kRocm;
+  d.capabilities.snapshot = can_snapshot;
+  d.capabilities.fork = can_snapshot;
   // Prompt-prefix reuse was turned OFF while speculative decoding is on,
   // because a speculative step advances the runner position by 1..n per
   // scheduler step and the reuse path validates that position against

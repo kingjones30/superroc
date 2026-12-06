@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 #include "src/models/qwen/hip/kernels/small_batch_gemm.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
@@ -489,7 +490,8 @@ void LaunchDequantizeToBf16(core::GgmlType type, const void* w,
 
   if (type == core::GgmlType::kQ8_0) {
     if (n_elems % kQ8_0BlockSize != 0) {
-      return;
+      throw std::runtime_error(
+          "LaunchDequantizeToBf16: Q8_0 element count is not a block multiple");
     }
     const std::size_t n_blocks = n_elems / kQ8_0BlockSize;
     constexpr unsigned int blocks_per_tb = warps_per_block * 8u;
@@ -502,7 +504,9 @@ void LaunchDequantizeToBf16(core::GgmlType type, const void* w,
   if (type == core::GgmlType::kQ5_K || type == core::GgmlType::kQ6_K ||
       type == core::GgmlType::kQ8_K) {
     if (n_elems % kQ5KBlockSize != 0) {
-      return;
+      throw std::runtime_error(
+          "LaunchDequantizeToBf16: K-quant element count is not a block "
+          "multiple");
     }
     const std::size_t n_blocks = n_elems / kQ5KBlockSize;
     const std::size_t grid =
@@ -523,7 +527,8 @@ void LaunchDequantizeToBf16(core::GgmlType type, const void* w,
   if (type == core::GgmlType::kQ4_0_ROCMFP4 ||
       type == core::GgmlType::kQ4_0_ROCMFP4_FAST) {
     if (n_elems % 32 != 0) {
-      return;
+      throw std::runtime_error(
+          "LaunchDequantizeToBf16: FP4 element count is not a block multiple");
     }
     constexpr unsigned int threads = 256;
     const unsigned int grid =
@@ -533,7 +538,8 @@ void LaunchDequantizeToBf16(core::GgmlType type, const void* w,
     SUPERROC_CHECK_LAUNCH("DequantizeRocmFp4ToBf16Kernel");
     return;
   }
-  // Unsupported quant type: no-op.
+  throw std::runtime_error(
+      "LaunchDequantizeToBf16: weight type has no BF16 decoder");
 }
 
 }  // namespace superroc::hip

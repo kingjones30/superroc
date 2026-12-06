@@ -397,22 +397,22 @@ bool Launch(const void* w, const __half* x, const std::int32_t* tiles,
       hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, 16>), grid, dim3(kThreads), 0,
                          stream, wb, x, tiles, pad_bounds, rows_in, rows_out,
                          out, m, k);
-      return true;
+      return hipGetLastError() == hipSuccess;
     case 48:
       hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, 48>), grid, dim3(kThreads), 0,
                          stream, wb, x, tiles, pad_bounds, rows_in, rows_out,
                          out, m, k);
-      return true;
+      return hipGetLastError() == hipSuccess;
     case 64:
       hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, 64>), grid, dim3(kThreads), 0,
                          stream, wb, x, tiles, pad_bounds, rows_in, rows_out,
                          out, m, k);
-      return true;
+      return hipGetLastError() == hipSuccess;
     case 128:
       hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, 128>), grid, dim3(kThreads), 0,
                          stream, wb, x, tiles, pad_bounds, rows_in, rows_out,
                          out, m, k);
-      return true;
+      return hipGetLastError() == hipSuccess;
     default:
       return false;
   }
@@ -477,7 +477,7 @@ extern "C" int superroc_kq_dense_f16(int qtype, const void* w,
                        nullptr, nullptr, nullptr, m, k, out,
                        static_cast<int>(n));
   }
-  return 0;
+  return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 
 extern "C" void superroc_kq_decode_row_host(int qtype, const void* row,

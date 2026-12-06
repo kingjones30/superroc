@@ -5119,6 +5119,18 @@ bool Executor::AllocateSelectBound(Session& session) const {
                "selection bound counts", &error)) {
       (void)hipFree(bound_hist_);
       bound_hist_ = nullptr;
+      (void)hipFree(bound_tau_);
+      bound_tau_ = nullptr;
+      (void)hipFree(bound_counts_);
+      bound_counts_ = nullptr;
+      (void)hipFree(bound_q8_);
+      bound_q8_ = nullptr;
+      (void)hipFree(bound_qmeta_);
+      bound_qmeta_ = nullptr;
+      (void)hipFree(bound_upper_);
+      bound_upper_ = nullptr;
+      (void)hipFree(bound_list_);
+      bound_list_ = nullptr;
       return false;
     }
   }
