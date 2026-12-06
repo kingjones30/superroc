@@ -326,10 +326,30 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
           heads, kv_heads, head_dim, attn, 0, plane, scratch.ssm.out.size(),
           arena.stream, static_cast<const float*>(layer.attn_sinks.data)));
     }
-    LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
-               scratch.ssm.out.data(), scratch.attention.output.data(), hidden,
-               attn, arena.stream);
-    if (layer.is_moe && fuse_quant) {
+    // SUPERROC_FLINT_OPROJ_NORM: projection + add/norm/Q8_1 in one launch.
+    const bool oproj_norm_want =
+        layer.is_moe && fuse_quant && FlintOprojNormEnabled() &&
+        layer.attn_output.type == core::GgmlType::kQ8_0 &&
+        hidden % 32U == 0U && attn % 32U == 0U;
+    // A refused launch (host audit, nothing queued) falls back to the two.
+    const bool oproj_norm =
+        oproj_norm_want &&
+        LaunchFlintOprojNormQ8(
+            layer.attn_output.data, scratch.ssm.out.data(),
+            scratch.attention.output.data(), hidden, attn,
+            scratch.decode.hidden.data(),
+            static_cast<const float*>(layer.ffn_norm.data),
+            scratch.decode.normed.data(), ffn_x_qs, ffn_x_ds, eps,
+            arena.stream)
+            .ok;
+    if (!oproj_norm) {
+      LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
+                 scratch.ssm.out.data(), scratch.attention.output.data(),
+                 hidden, attn, arena.stream);
+    }
+    if (oproj_norm) {
+      // The add + RMSNorm + Q8_1 ran in the projection launch.
+    } else if (layer.is_moe && fuse_quant) {
       // Same add + RMSNorm, plus the exact Q8_1 of its output into FFN_X that
       // the routed expert would otherwise quantise itself.
       Require(LaunchLfm2AddRMSNormQ8(
@@ -365,18 +385,47 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                  scratch.ffn.activation.data(), scratch.ffn.out.data(), hidden,
                  intermediate, arena.stream);
     } else {
-      LaunchFusedSwiGLUGEMV(layer.ffn_gate_shexp.data, layer.ffn_gate_shexp.type,
-                            layer.ffn_up_shexp.data, layer.ffn_up_shexp.type,
-                            scratch.decode.normed.data(),
-                            scratch.ffn.activation.data(), shexp_ff, hidden,
-                            arena.stream);
-      LaunchGEMV(layer.ffn_down_shexp.data, layer.ffn_down_shexp.type,
-                 scratch.ffn.activation.data(), scratch.attention.output.data(),
-                 hidden, shexp_ff, arena.stream);
-      if (arena.d_flint_router_f16 != nullptr) {
-        const void* gate_f16 =
-            static_cast<const char*>(arena.d_flint_router_f16) +
-            static_cast<std::size_t>(l) * n_expert * hidden * 2U;
+      const void* gate_f16 =
+          arena.d_flint_router_f16 != nullptr
+              ? static_cast<const void*>(
+                    static_cast<const char*>(arena.d_flint_router_f16) +
+                    static_cast<std::size_t>(l) * n_expert * hidden * 2U)
+              : nullptr;
+      const bool shexp_q8 =
+          layer.ffn_gate_shexp.type == core::GgmlType::kQ8_0 &&
+          layer.ffn_up_shexp.type == core::GgmlType::kQ8_0 &&
+          shexp_ff >= 2U && shexp_ff % 2U == 0U && hidden % 32U == 0U;
+      // SUPERROC_FLINT_FFN_HEAD: router + shared gate/up in one launch.
+      // A refused launch (host audit, nothing queued) falls back to the two.
+      const bool ffn_head =
+          gate_f16 != nullptr && FlintFuseRouterEnabled() &&
+          FlintFfnHeadEnabled() && shexp_q8 &&
+          LaunchFlintFfnHead(
+              scratch.decode.normed.data(), gate_f16,
+              static_cast<const float*>(layer.exp_probs_b.data),
+              static_cast<std::uint32_t>(hidden), n_expert, n_used,
+              arena.d_moe_logits, arena.d_moe_ids, arena.d_moe_weights,
+              layer.ffn_gate_shexp.data, layer.ffn_up_shexp.data,
+              scratch.ffn.activation.data(), shexp_ff, arena.stream)
+              .ok;
+      if (!ffn_head) {
+        LaunchFusedSwiGLUGEMV(
+            layer.ffn_gate_shexp.data, layer.ffn_gate_shexp.type,
+            layer.ffn_up_shexp.data, layer.ffn_up_shexp.type,
+            scratch.decode.normed.data(), scratch.ffn.activation.data(),
+            shexp_ff, hidden, arena.stream);
+      }
+      // SUPERROC_FLINT_FFN_TAIL: the shared down runs in the routed down
+      // launch; when the expert path cannot take it, it runs after it.
+      const bool ffn_tail = fuse_quant && FlintFfnTailEnabled() &&
+                            layer.ffn_down_shexp.type == core::GgmlType::kQ8_0;
+      if (!ffn_tail) {
+        LaunchGEMV(layer.ffn_down_shexp.data, layer.ffn_down_shexp.type,
+                   scratch.ffn.activation.data(),
+                   scratch.attention.output.data(), hidden, shexp_ff,
+                   arena.stream);
+      }
+      if (!ffn_head && gate_f16 != nullptr) {
         if (FlintFuseRouterEnabled()) {
           // One launch: F16 dot blocks + in-kernel last-block top-k.
           Require(LaunchFlintFusedRouterF16(
@@ -393,7 +442,7 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
               arena.d_moe_logits, arena.d_moe_ids, arena.d_moe_weights,
               arena.stream));
         }
-      } else {
+      } else if (!ffn_head) {
         Require(LaunchLfm2MoeRoute(
             scratch.decode.normed.data(),
             static_cast<const float*>(layer.ffn_gate_inp.data),
@@ -402,24 +451,50 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
             arena.d_moe_logits, arena.d_moe_ids, arena.d_moe_weights,
             arena.stream));
       }
-      const int expert_rc =
-          fuse_quant
-              ? superroc_fp4_expert_ffn_dev_xq(
-                    static_cast<int>(layer.ffn_gate_exps.type),
-                    layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
-                    layer.ffn_down_exps.data, scratch.decode.normed.data(),
-                    arena.d_moe_ids, arena.d_moe_weights,
-                    static_cast<int>(n_used), static_cast<int>(n_expert),
-                    static_cast<int>(hidden), static_cast<int>(expert_ff),
-                    0.0F, scratch.ffn.out.data(), arena.stream)
-              : superroc_fp4_expert_ffn_dev(
-                    static_cast<int>(layer.ffn_gate_exps.type),
-                    layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
-                    layer.ffn_down_exps.data, scratch.decode.normed.data(),
-                    arena.d_moe_ids, arena.d_moe_weights,
-                    static_cast<int>(n_used), static_cast<int>(n_expert),
-                    static_cast<int>(hidden), static_cast<int>(expert_ff),
-                    0.0F, scratch.ffn.out.data(), arena.stream);
+      // SUPERROC_FLINT_MOE_FOLD: the gate/up launch also quantises its output.
+      const bool moe_fold = fuse_quant && FlintMoeFoldEnabled();
+      int expert_rc = SUPERROC_FP4_OK;
+      if (ffn_tail || moe_fold) {
+        const superroc_fp4_q8_0_side side{
+            layer.ffn_down_shexp.data, scratch.ffn.activation.data(),
+            scratch.attention.output.data(), static_cast<int>(hidden),
+            static_cast<int>(shexp_ff)};
+        int side_done = 0;
+        expert_rc = superroc_fp4_expert_ffn_dev_xq_side(
+            static_cast<int>(layer.ffn_gate_exps.type),
+            layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+            layer.ffn_down_exps.data, scratch.decode.normed.data(),
+            arena.d_moe_ids, arena.d_moe_weights, static_cast<int>(n_used),
+            static_cast<int>(n_expert), static_cast<int>(hidden),
+            static_cast<int>(expert_ff), 0.0F, scratch.ffn.out.data(),
+            ffn_tail ? &side : nullptr, &side_done, moe_fold ? 1 : 0,
+            arena.stream);
+        if (ffn_tail && expert_rc == SUPERROC_FP4_OK && side_done == 0) {
+          LaunchGEMV(layer.ffn_down_shexp.data, layer.ffn_down_shexp.type,
+                     scratch.ffn.activation.data(),
+                     scratch.attention.output.data(), hidden, shexp_ff,
+                     arena.stream);
+        }
+      } else {
+        expert_rc =
+            fuse_quant
+                ? superroc_fp4_expert_ffn_dev_xq(
+                      static_cast<int>(layer.ffn_gate_exps.type),
+                      layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                      layer.ffn_down_exps.data, scratch.decode.normed.data(),
+                      arena.d_moe_ids, arena.d_moe_weights,
+                      static_cast<int>(n_used), static_cast<int>(n_expert),
+                      static_cast<int>(hidden), static_cast<int>(expert_ff),
+                      0.0F, scratch.ffn.out.data(), arena.stream)
+                : superroc_fp4_expert_ffn_dev(
+                      static_cast<int>(layer.ffn_gate_exps.type),
+                      layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                      layer.ffn_down_exps.data, scratch.decode.normed.data(),
+                      arena.d_moe_ids, arena.d_moe_weights,
+                      static_cast<int>(n_used), static_cast<int>(n_expert),
+                      static_cast<int>(hidden), static_cast<int>(expert_ff),
+                      0.0F, scratch.ffn.out.data(), arena.stream);
+      }
       if (expert_rc != SUPERROC_FP4_OK) {
         throw std::runtime_error("flint decode experts failed");
       }

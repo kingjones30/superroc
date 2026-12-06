@@ -1766,6 +1766,342 @@ __global__ void FlintFusedRouterF16Kernel(
   }
 }
 
+// ---- SUPERROC_FLINT_FFN_HEAD -----------------------------------------------
+// The router and the shared expert's gate/up read the same normed hidden and
+// write independent outputs, so they share one launch. Blocks [0, n_expert)
+// run FlintFusedRouterF16Kernel's body verbatim (own counter, same last-block
+// pick); the remaining blocks run the Q8_0 branch of
+// Wave32FusedQuantSwiGLUGEMVKernel_2Rows verbatim, one row pair per wave
+// (pair = shexp block * 8 + wave), so every logit, id, weight and activation
+// is bit-identical to the two launches.
+__device__ unsigned int flint_ffn_head_counter = 0U;
+
+constexpr std::uint32_t kFfnHeadWaves = kFlintFuseThreads / 32U;
+
+struct Q8_0BlockHead {
+  __half d;
+  std::int8_t qs[32];
+};
+static_assert(sizeof(Q8_0BlockHead) == 34, "block_q8_0 must be 34 bytes");
+
+__launch_bounds__(kFlintFuseThreads, 2) __global__ void FlintFfnHeadKernel(
+    const float* __restrict__ x, const __half* __restrict__ gate_inp,
+    const float* __restrict__ bias, std::uint32_t k, std::uint32_t n_expert,
+    std::uint32_t n_used, float* __restrict__ logits, int* __restrict__ ids,
+    float* __restrict__ weights, const void* __restrict__ gate_w,
+    const void* __restrict__ up_w, float* __restrict__ out, std::size_t M) {
+  if (blockIdx.x >= n_expert) {
+    // Shared expert gate/up + SwiGLU, Q8_0 x Q8_0, K = k.
+    const std::size_t K = k;
+    const std::size_t tid = threadIdx.x;
+    const std::size_t lane_id = tid & 31u;
+    const std::size_t warp_id = tid >> 5u;
+    const std::size_t pair_idx =
+        ((blockIdx.x - n_expert) * kFfnHeadWaves) + warp_id;
+    const std::size_t m0 = pair_idx * 2;
+    const std::size_t m1 = m0 + 1;
+    if (m0 >= M) {
+      return;
+    }
+    const std::size_t num_blocks = K / 32U;
+    const auto* g0_blocks =
+        static_cast<const Q8_0BlockHead*>(gate_w) + (m0 * num_blocks);
+    const auto* u0_blocks =
+        static_cast<const Q8_0BlockHead*>(up_w) + (m0 * num_blocks);
+    const auto* g1_blocks =
+        (m1 < M)
+            ? (static_cast<const Q8_0BlockHead*>(gate_w) + (m1 * num_blocks))
+            : nullptr;
+    const auto* u1_blocks =
+        (m1 < M) ? (static_cast<const Q8_0BlockHead*>(up_w) + (m1 * num_blocks))
+                 : nullptr;
+
+    float sum_g0 = 0.0F, sum_u0 = 0.0F;
+    float sum_g1 = 0.0F, sum_u1 = 0.0F;
+
+    for (std::size_t b = lane_id; b < num_blocks; b += 32) {
+      const float* xb = x + (b * 32U);
+      const Q8_0BlockHead& gb0 = g0_blocks[b];
+      const Q8_0BlockHead& ub0 = u0_blocks[b];
+      const float dg0 = __half2float(gb0.d);
+      const float du0 = __half2float(ub0.d);
+
+      float blk_g0 = 0.0F, blk_u0 = 0.0F;
+#pragma unroll
+      for (int i = 0; i < 32; ++i) {
+        blk_g0 += static_cast<float>(gb0.qs[i]) * xb[i];
+        blk_u0 += static_cast<float>(ub0.qs[i]) * xb[i];
+      }
+      sum_g0 += dg0 * blk_g0;
+      sum_u0 += du0 * blk_u0;
+
+      if (g1_blocks != nullptr && u1_blocks != nullptr) {
+        const Q8_0BlockHead& gb1 = g1_blocks[b];
+        const Q8_0BlockHead& ub1 = u1_blocks[b];
+        const float dg1 = __half2float(gb1.d);
+        const float du1 = __half2float(ub1.d);
+        float blk_g1 = 0.0F, blk_u1 = 0.0F;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+          blk_g1 += static_cast<float>(gb1.qs[i]) * xb[i];
+          blk_u1 += static_cast<float>(ub1.qs[i]) * xb[i];
+        }
+        sum_g1 += dg1 * blk_g1;
+        sum_u1 += du1 * blk_u1;
+      }
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+      sum_g0 += __shfl_xor(sum_g0, off);
+      sum_u0 += __shfl_xor(sum_u0, off);
+      sum_g1 += __shfl_xor(sum_g1, off);
+      sum_u1 += __shfl_xor(sum_u1, off);
+    }
+
+    if (lane_id == 0) {
+      const float sig_g0 = 1.0F / (1.0F + expf(-sum_g0));
+      out[m0] = (sum_g0 * sig_g0) * sum_u0;
+      if (m1 < M) {
+        const float sig_g1 = 1.0F / (1.0F + expf(-sum_g1));
+        out[m1] = (sum_g1 * sig_g1) * sum_u1;
+      }
+    }
+    return;
+  }
+  // Router: FlintFusedRouterF16Kernel's body, block e = blockIdx.x.
+  const std::uint32_t e = blockIdx.x;
+  const auto* gvec = reinterpret_cast<const uint4*>(
+      gate_inp + static_cast<std::size_t>(e) * k);
+  float partial = 0.0F;
+  for (std::uint32_t c = threadIdx.x; c * 8U < k; c += blockDim.x) {
+    const std::uint32_t base = c * 8U;
+    const uint4 gv = gvec[c];
+    const auto* hp = reinterpret_cast<const __half2*>(&gv);
+    const float2 g0 = __half22float2(hp[0]);
+    const float2 g1 = __half22float2(hp[1]);
+    const float2 g2 = __half22float2(hp[2]);
+    const float2 g3 = __half22float2(hp[3]);
+    const float4 x0 = *reinterpret_cast<const float4*>(x + base);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + base + 4U);
+    partial += (g0.x * x0.x) + (g0.y * x0.y) + (g1.x * x0.z) + (g1.y * x0.w) +
+               (g2.x * x1.x) + (g2.y * x1.y) + (g3.x * x1.z) + (g3.y * x1.w);
+  }
+  __shared__ float red[256];
+  red[threadIdx.x] = partial;
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x / 2U; s > 0U; s >>= 1U) {
+    if (threadIdx.x < s) {
+      red[threadIdx.x] += red[threadIdx.x + s];
+    }
+    __syncthreads();
+  }
+  __shared__ int is_last_sh;
+  if (threadIdx.x == 0) {
+    logits[e] = red[0];
+    __threadfence();
+    const unsigned int old = atomicAdd(&flint_ffn_head_counter, 1U);
+    const bool is_last = old == (n_expert - 1U);
+    is_last_sh = is_last ? 1 : 0;
+    if (is_last) {
+      flint_ffn_head_counter = 0U;
+    }
+  }
+  __syncthreads();
+  if (is_last_sh == 0) {
+    return;
+  }
+  const std::uint32_t te = threadIdx.x;
+  __shared__ float p_sh[kFlintFuseThreads];
+  __shared__ float red_v[kFlintFuseThreads];
+  __shared__ int red_i[kFlintFuseThreads];
+  __shared__ int esel[8];
+  constexpr int kNoExpert = std::numeric_limits<int>::max();
+  constexpr double kMoeWeightFloor = 6.103515625e-5;
+  float sel = -INFINITY;
+  if (te < n_expert) {
+    const float logit = __hip_atomic_load(logits + te, __ATOMIC_RELAXED,
+                                          __HIP_MEMORY_SCOPE_AGENT);
+    const float p = 1.0F / (1.0F + expf(-logit));
+    p_sh[te] = p;
+    sel = p + bias[te];
+    if (!(sel == sel)) {
+      sel = -INFINITY;
+    }
+  }
+  bool taken = te >= n_expert;
+  for (std::uint32_t i = 0; i < n_used; ++i) {
+    red_v[te] = taken ? -INFINITY : sel;
+    red_i[te] = taken ? kNoExpert : static_cast<int>(te);
+    __syncthreads();
+    for (std::uint32_t s = blockDim.x / 2U; s > 0U; s >>= 1U) {
+      if (te < s) {
+        const float ov = red_v[te + s];
+        const int oi = red_i[te + s];
+        if (ov > red_v[te] || (ov == red_v[te] && oi < red_i[te])) {
+          red_v[te] = ov;
+          red_i[te] = oi;
+        }
+      }
+      __syncthreads();
+    }
+    const int best = red_i[0];
+    __syncthreads();
+    if (static_cast<int>(te) == best) {
+      taken = true;
+    }
+    if (te == 0) {
+      esel[i] = best;
+    }
+  }
+  if (te != 0) {
+    return;
+  }
+  double sum = 0.0;
+  for (std::uint32_t i = 0; i < n_used; ++i) {
+    sum += static_cast<double>(p_sh[esel[i]]);
+  }
+  const float denom =
+      static_cast<float>(sum > kMoeWeightFloor ? sum : kMoeWeightFloor);
+  for (std::uint32_t i = 0; i < n_used; ++i) {
+    ids[i] = esel[i];
+    weights[i] = p_sh[esel[i]] / denom;
+  }
+}
+
+// ---- SUPERROC_FLINT_OPROJ_NORM ---------------------------------------------
+// The attention output projection (Q8_0) and the residual add + RMSNorm + Q8_1
+// that consumes it, in one launch. Every wave runs the Q8_0 branch of
+// Q8KBlockGEMVKernel_2Rows verbatim on one row pair (pair = block * 8 +
+// wave) and its writing lane fences; the block that completes the grid resets
+// the counter and runs Lfm2AddRMSNormQ8Kernel's body verbatim with its 256
+// threads, reading the projection back at device scope. Same y, hidden, out,
+// qs and ds as the two launches.
+__device__ unsigned int flint_oproj_norm_counter = 0U;
+
+__launch_bounds__(kFlintFuseThreads, 2) __global__ void FlintOprojNormQ8Kernel(
+    const void* __restrict__ A, const float* __restrict__ x,
+    float* __restrict__ y, std::size_t M, std::size_t K,
+    float* __restrict__ hidden, const float* __restrict__ weight,
+    float* __restrict__ out, std::int8_t* __restrict__ qs,
+    float* __restrict__ ds, std::uint32_t dim, float eps) {
+  {
+    const std::size_t tid = threadIdx.x;
+    const std::size_t lane_id = tid & 31u;
+    const std::size_t warp_id = tid >> 5u;
+    const std::size_t pair_idx = (blockIdx.x * kFfnHeadWaves) + warp_id;
+    const std::size_t m0 = pair_idx * 2;
+    const std::size_t m1 = m0 + 1;
+    if (m0 < M) {
+      const std::size_t num_blocks = K / 32U;
+      const auto* row0_blocks =
+          static_cast<const Q8_0BlockHead*>(A) + (m0 * num_blocks);
+      const auto* row1_blocks =
+          (m1 < M) ? (static_cast<const Q8_0BlockHead*>(A) + (m1 * num_blocks))
+                   : nullptr;
+      float sum0 = 0.0F;
+      float sum1 = 0.0F;
+
+      for (std::size_t b = lane_id; b < num_blocks; b += 32) {
+        const float* xb = x + (b * 32U);
+        const Q8_0BlockHead& wblk0 = row0_blocks[b];
+        const float d0 = __half2float(wblk0.d);
+        float blk_dot0 = 0.0F;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+          blk_dot0 += static_cast<float>(wblk0.qs[i]) * xb[i];
+        }
+        sum0 += d0 * blk_dot0;
+
+        if (row1_blocks != nullptr) {
+          const Q8_0BlockHead& wblk1 = row1_blocks[b];
+          const float d1 = __half2float(wblk1.d);
+          float blk_dot1 = 0.0F;
+#pragma unroll
+          for (int i = 0; i < 32; ++i) {
+            blk_dot1 += static_cast<float>(wblk1.qs[i]) * xb[i];
+          }
+          sum1 += d1 * blk_dot1;
+        }
+      }
+
+      for (int off = 16; off > 0; off >>= 1) {
+        sum0 += __shfl_xor(sum0, off);
+        sum1 += __shfl_xor(sum1, off);
+      }
+
+      if (lane_id == 0) {
+        y[m0] = sum0;
+        if (m1 < M) {
+          y[m1] = sum1;
+        }
+        __threadfence();
+      }
+    }
+  }
+  __shared__ int is_last_sh;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const unsigned int old = atomicAdd(&flint_oproj_norm_counter, 1U);
+    const bool is_last = old == (gridDim.x - 1U);
+    is_last_sh = is_last ? 1 : 0;
+    if (is_last) {
+      flint_oproj_norm_counter = 0U;
+    }
+  }
+  __syncthreads();
+  if (is_last_sh == 0) {
+    return;
+  }
+  __threadfence();
+  // Lfm2AddRMSNormQ8Kernel's body, add = y.
+  __shared__ float s_sum[kFlintFuseThreads];
+  const std::uint32_t tid = threadIdx.x;
+  float sum_sq = 0.0F;
+  for (std::uint32_t i = tid; i < dim; i += blockDim.x) {
+    const float val =
+        hidden[i] + __hip_atomic_load(y + i, __ATOMIC_RELAXED,
+                                      __HIP_MEMORY_SCOPE_AGENT);
+    hidden[i] = val;
+    sum_sq += val * val;
+  }
+  s_sum[tid] = sum_sq;
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x / 2U; stride > 0U; stride /= 2U) {
+    if (tid < stride) {
+      s_sum[tid] += s_sum[tid + stride];
+    }
+    __syncthreads();
+  }
+  const float mean_sq = s_sum[0] / static_cast<float>(dim);
+  const float inv_rms = rsqrtf(mean_sq + eps);
+  for (std::uint32_t i = tid; i < dim; i += blockDim.x) {
+    const float w = weight != nullptr ? weight[i] : 1.0F;
+    out[i] = (hidden[i] * inv_rms) * w;
+  }
+  __syncthreads();
+  const std::uint32_t nb = dim / 32U;
+  for (std::uint32_t b = tid; b < nb; b += blockDim.x) {
+    const float* xb = out + static_cast<std::size_t>(b) * 32U;
+    float amax = 0.0F;
+    float max = 0.0F;
+    for (std::uint32_t j = 0; j < 32U; ++j) {
+      const float v = xb[j];
+      const float a = fabsf(v);
+      if (a > amax) {
+        amax = a;
+        max = v;
+      }
+    }
+    const float d = max / 127.0F;
+    const float id = d != 0.0F ? 1.0F / d : 0.0F;
+    ds[b] = d;
+    std::int8_t* qb = qs + static_cast<std::size_t>(b) * 32U;
+    for (std::uint32_t j = 0; j < 32U; ++j) {
+      qb[j] = static_cast<std::int8_t>(roundf(xb[j] * id));
+    }
+  }
+}
+
 }  // namespace
 
 FlintLaunchStatus LaunchFlintFusedQkRope(
@@ -1815,6 +2151,51 @@ FlintLaunchStatus LaunchFlintFusedRouterF16(
       x, static_cast<const __half*>(gate_inp_f16), bias, k, n_expert, n_used,
       logits, ids, weights);
   return CheckLaunch("flint fused router launch failed");
+}
+
+FlintLaunchStatus LaunchFlintFfnHead(
+    const float* x, const void* gate_inp_f16, const float* bias,
+    std::uint32_t k, std::uint32_t n_expert, std::uint32_t n_used,
+    float* logits, int* ids, float* weights, const void* shexp_gate_q8_0,
+    const void* shexp_up_q8_0, float* shexp_out, std::size_t shexp_ff,
+    hipStream_t stream) {
+  if (x == nullptr || gate_inp_f16 == nullptr || bias == nullptr ||
+      logits == nullptr || ids == nullptr || weights == nullptr ||
+      n_expert == 0 || n_expert > kFlintFuseThreads || n_used == 0 ||
+      n_used > 8U || shexp_gate_q8_0 == nullptr || shexp_up_q8_0 == nullptr ||
+      shexp_out == nullptr || shexp_ff < 2U || (shexp_ff % 2U) != 0U) {
+    return Bad("flint ffn head refused by host audit");
+  }
+  if (k == 0 || (k % 32U) != 0U) {
+    return Bad("flint ffn head refused: k % 32");
+  }
+  const std::size_t pairs = shexp_ff / 2U;
+  const std::size_t shexp_blocks =
+      (pairs + kFfnHeadWaves - 1U) / kFfnHeadWaves;
+  FlintFfnHeadKernel<<<static_cast<std::uint32_t>(n_expert + shexp_blocks),
+                       kFlintFuseThreads, 0, stream>>>(
+      x, static_cast<const __half*>(gate_inp_f16), bias, k, n_expert, n_used,
+      logits, ids, weights, shexp_gate_q8_0, shexp_up_q8_0, shexp_out,
+      shexp_ff);
+  return CheckLaunch("flint ffn head launch failed");
+}
+
+FlintLaunchStatus LaunchFlintOprojNormQ8(
+    const void* a_q8_0, const float* x, float* y, std::size_t m, std::size_t k,
+    float* hidden, const float* weight, float* out, std::int8_t* qs,
+    float* ds, float eps, hipStream_t stream) {
+  if (a_q8_0 == nullptr || x == nullptr || y == nullptr || hidden == nullptr ||
+      out == nullptr || qs == nullptr || ds == nullptr || m < 2U ||
+      (m % 2U) != 0U || (m % 32U) != 0U || k == 0U || (k % 32U) != 0U) {
+    return Bad("flint oproj norm refused by host audit");
+  }
+  const std::size_t pairs = m / 2U;
+  const std::size_t blocks = (pairs + kFfnHeadWaves - 1U) / kFfnHeadWaves;
+  FlintOprojNormQ8Kernel<<<static_cast<std::uint32_t>(blocks),
+                           kFlintFuseThreads, 0, stream>>>(
+      a_q8_0, x, y, m, k, hidden, weight, out, qs, ds,
+      static_cast<std::uint32_t>(m), eps);
+  return CheckLaunch("flint oproj norm launch failed");
 }
 
 FlintLaunchStatus LaunchFlintWriteKvDevPos(

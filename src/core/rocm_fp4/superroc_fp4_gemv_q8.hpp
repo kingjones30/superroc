@@ -140,6 +140,32 @@ int superroc_fp4_expert_ffn_dev_xq(int qtype, const void* gate, const void* up,
                                    float limit, float* y,
                                    hipStream_t stream = nullptr);
 
+/// One Q8_0 matvec, y[0..m) = A[m][k] . x, to run inside another launch.
+/// m even, k % 32 == 0.
+struct superroc_fp4_q8_0_side {
+  const void* a;
+  const float* x;
+  float* y;
+  int m;
+  int k;
+};
+
+/// superroc_fp4_expert_ffn_dev_xq that also runs `side` in the grid of its
+/// down launch (blocks after the down blocks, one row pair per wave, the same
+/// arithmetic as the Q8_0 block GEMV). *side_done is 1 when the side ran; on
+/// any other down path (or a side that is not m even / k % 32) it is 0 and
+/// nothing of the side was queued, so the caller runs it. side may be null.
+/// fold_hq != 0 quantises the gate/up output for the down projection inside
+/// the gate/up launch (the CTA that completes a 32-value group quantises it
+/// with the quant kernel's body), one launch fewer. The expert output is
+/// bit-identical to superroc_fp4_expert_ffn_dev_xq.
+int superroc_fp4_expert_ffn_dev_xq_side(
+    int qtype, const void* gate, const void* up, const void* down,
+    const float* x, const int* ids_d, const float* weights_d, int n_used,
+    int n_expert, int k, int n_ff, float limit, float* y,
+    const struct superroc_fp4_q8_0_side* side, int* side_done, int fold_hq,
+    hipStream_t stream = nullptr);
+
 /// moebatch: the same FFN over `rows` rows of one layer in one launch per stage
 /// (gate/up+SwiGLU, then the weighted down projection). Bit-identical to
 /// calling superroc_fp4_expert_ffn_dev once per row. quantize_x == 0 reuses the

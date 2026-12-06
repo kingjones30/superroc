@@ -136,6 +136,54 @@ inline bool FlintQkvOneEnabled() {
   return enabled;
 }
 
+// SUPERROC_FLINT_FFN_HEAD=1 runs the fused router and the shared expert's
+// Q8_0 gate/up + SwiGLU of a MoE decode layer as one launch
+// (LaunchFlintFfnHead: the same per-output arithmetic as the two launches).
+// Read once; default off.
+inline bool FlintFfnHeadEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_FFN_HEAD");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return enabled;
+}
+
+// SUPERROC_FLINT_FFN_TAIL=1 runs the shared expert's Q8_0 down projection
+// inside the routed experts' down launch (superroc_fp4_expert_ffn_dev_xq_side:
+// the same per-output arithmetic as the separate GEMV). Read once; default
+// off.
+inline bool FlintFfnTailEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_FFN_TAIL");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return enabled;
+}
+
+// SUPERROC_FLINT_MOE_FOLD=1 quantises the routed experts' gate/up output for
+// the down projection inside the gate/up launch (the block that completes a
+// 32-value group runs the quant kernel's body on it), one launch fewer per
+// MoE layer, same bytes. Read once; default off.
+inline bool FlintMoeFoldEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_MOE_FOLD");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return enabled;
+}
+
+// SUPERROC_FLINT_OPROJ_NORM=1 runs a MoE layer's Q8_0 attention output
+// projection and the residual add + RMSNorm + Q8_1 after it as one launch
+// (LaunchFlintOprojNormQ8: the last block to finish runs the norm, same
+// bytes). Read once; default off.
+inline bool FlintOprojNormEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_OPROJ_NORM");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return enabled;
+}
+
 // SUPERROC_FLINT_SWA_WIDEV=1 (with SUPERROC_FLINT_ATTN_SWAWIN=1) gives the
 // window kernel wide V reads: for a full tile every V quad is loaded before
 // the first update. Bit-identical partials. Read once; default off.
@@ -390,6 +438,29 @@ inline bool FlintFuseResAddEnabled() {
     const float* x, const void* gate_inp_f16, const float* bias,
     std::uint32_t k, std::uint32_t n_expert, std::uint32_t n_used,
     float* logits, int* ids, float* weights, hipStream_t stream);
+
+// Flint (SUPERROC_FLINT_FFN_HEAD): LaunchFlintFusedRouterF16 and the shared
+// expert's Q8_0 gate/up + SwiGLU (LaunchFusedSwiGLUGEMV) in one launch; both
+// read x. Router blocks first, then one row pair per wave of the shared
+// expert. Same logits, ids, weights and activations as the two launches.
+// Requires n_expert <= 256, k % 32 == 0 and an even shexp_ff; both shared
+// expert matrices must be Q8_0 (the caller checks the types).
+[[nodiscard]] FlintLaunchStatus LaunchFlintFfnHead(
+    const float* x, const void* gate_inp_f16, const float* bias,
+    std::uint32_t k, std::uint32_t n_expert, std::uint32_t n_used,
+    float* logits, int* ids, float* weights, const void* shexp_gate_q8_0,
+    const void* shexp_up_q8_0, float* shexp_out, std::size_t shexp_ff,
+    hipStream_t stream);
+
+// Flint (SUPERROC_FLINT_OPROJ_NORM): the Q8_0 attention output projection
+// (y = A[m][k] . x, LaunchGEMV) and LaunchLfm2AddRMSNormQ8(hidden, y, weight,
+// out, qs, ds, m, eps) in one launch; the block that completes the
+// projection runs the norm. Same y, hidden, out, qs and ds as the two
+// launches. m (= the hidden width) even and a multiple of 32, k % 32 == 0.
+[[nodiscard]] FlintLaunchStatus LaunchFlintOprojNormQ8(
+    const void* a_q8_0, const float* x, float* y, std::size_t m, std::size_t k,
+    float* hidden, const float* weight, float* out, std::int8_t* qs, float* ds,
+    float eps, hipStream_t stream);
 
 }  // namespace superroc::hip
 
