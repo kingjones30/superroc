@@ -6,6 +6,63 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.22.5] - 2026-12-06
+
+### Added
+
+- Flint and Flint 1.1: DFlash2 drafting (`--speculative dflash2
+  --dflash-model <file> -d 3`, with or without `--prompt-lookup`). The verify
+  pass checks up to eight drafted rows at once and is exact: greedy replies
+  are identical to plain serving. The published Flint DFlash2 drafter works
+  with both files. On a Ryzen AI Max+ 395 with `--recipe tuned`, drafter plus
+  prompt lookup against plain serving after 1K / 2K / 8K / 32K prompts
+  (means over summary, prose and code requests): Flint 69.9 / 69.3 / 63.9 /
+  51.1 to 79.9 / 75.0 / 67.3 / 57.2 tok/s, Flint 1.1 70.6 / 70.0 / 64.5 / 51.4
+  to 83.1 / 81.8 / 64.1 / 60.1 tok/s. Single requests range from 8 % slower
+  (Flint 1.1, a summary after 8K) to 36 % faster. Use it with the tuned
+  recipe: without `--recipe tuned` the drafter gains 6 to 10 % up to 2K but is
+  13 to 14 % slower after a 32K prompt on both files (and 6 % slower after 8K
+  on Flint 1.1). `SUPERROC_DRAFT_CONTEXT_LIMIT=N` stops drafting from
+  position N. The prompt pass is 3 to 8 % slower with the drafter loaded.
+- Inkling 2 Mini: DFlash2 drafting with the public Inkling DFlash2 drafter
+  (`--speculative dflash2 --dflash-model <file> -d 7`). Greedy replies are
+  identical to `--speculative off`; sampled requests run without drafting.
+  The number of drafted slots kept per round follows the drafter's confidence
+  (`SUPERROC_INK_DFLASH_WIDTH=fixed` keeps every slot). On a Ryzen AI Max+ 395
+  with the tuned recipe: nine short prompts 62.7 tok/s against 56.0 with the
+  DSpark drafter and 46.8 with none; after 2K / 8K prompts 52.2 / 48.2
+  against 51.2 / 47.3 and 43.8 / 41.8.
+
+### Changed
+
+- Flint and Flint 1.1: faster generation, replies identical. Four launch
+  merges in the one-token step join the family recipe
+  (`SUPERROC_FLINT_OPROJ_NORM`, `SUPERROC_FLINT_FFN_HEAD`,
+  `SUPERROC_FLINT_FFN_TAIL`, `SUPERROC_FLINT_MOE_FOLD`). On a Ryzen AI Max+
+  395, Flint 1.1 after 1K / 2K / 8K / 32K prompts goes from 66.5 / 65.8 /
+  60.8 / 49.2 to 70.5 / 69.7 / 64.2 / 51.6 tok/s.
+- Inkling 2 Mini with the tuned recipe: a faster prompt pass. Prompt
+  attention loads keys and values once per three query heads
+  (`SUPERROC_INK_ATTN_T`) and the routed-down partial sums are kept in F16
+  (`SUPERROC_INK_MOE_DOWN16`). Both change rounding, so replies with
+  `--recipe tuned` can differ from 0.22.4 (perplexity ratio 0.9997 and 1.0004
+  on two 4K test texts; two 32K windows stay inside the spread of a 1-ulp
+  noise control). `SUPERROC_INK_LOOP_FUSE2` joins the exact family recipe.
+  With the DSpark drafter loaded, new prompts of 2K / 8K / 32K tokens go from
+  1,702 / 1,689 / 1,473 to 1,879 / 1,864 / 1,639 tok/s.
+
+### Fixed
+
+- Flint and Flint 1.1 with `--prompt-lookup`: verification rows take the same
+  router path as the one-token step. Before, a greedy reply with prompt
+  lookup could differ from the reply without it (2 to 3 of 9 test requests).
+- Flint: the block that finishes the fused router reads the other blocks'
+  results after a memory fence.
+- Inkling 2 Mini: `--prompt-lookup` is refused at load. It never worked for
+  this model: with the tuned recipe every greedy request failed, and without
+  it replies that copied text from the prompt could differ from plain
+  serving.
+
 ## [0.22.4] - 2026-12-06
 
 ### Changed
