@@ -483,6 +483,12 @@ if (ENGINE_ENABLE_HIP)
   set_tests_properties(inkling2_attn_group_bench PROPERTIES
     LABELS "hip;gpu;models;inkling2"
     SKIP_RETURN_CODE 77)
+  # Wall-clock cost of one verification pass by row count (bench, no CTest
+  # entry; needs the model file).
+  add_executable(inkling2_verify_cost_bench EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_verify_cost_bench.cpp)
+  target_link_libraries(inkling2_verify_cost_bench PRIVATE
+    superroc_core superroc_qwen38_flash_next hip::host roc::hipblas roc::rocblas)
   # Verification rows through the prompt pass vs token-by-token decode.
   add_executable(inkling2_verify_rows_test
     ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_verify_rows_test.cpp)
