@@ -1,5 +1,6 @@
 #include "src/models/qwen/dflash_weights.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -352,6 +353,37 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
     }
   }
 
+  // The executor applies one sliding window to every layer; record whether
+  // the file's per-layer pattern (when present) agrees.
+  const auto pattern =
+      reader.GetMetadataUintArray(prefix + "attention.sliding_window_pattern");
+  if (!pattern.empty() && pattern.size() != config.num_layers) {
+    df_cfg.every_layer_windowed = false;
+  }
+  for (const std::uint64_t windowed : pattern) {
+    df_cfg.every_layer_windowed = df_cfg.every_layer_windowed && windowed == 1U;
+  }
+
+  // Selector score cap. Only the after-correction form is applied: it leaves
+  // the greedy choice unchanged. A cap before the transition would change
+  // which candidate wins; it is recorded and refused by BindInklingTarget.
+  if (df_cfg.has_selector) {
+    const auto softcap =
+        reader.GetMetadataFloat32(prefix + "final_logit_softcapping");
+    const auto after_correction =
+        reader.GetMetadataBool(prefix + "selector_softcap_after_correction");
+    if (softcap.has_value() && after_correction.has_value()) {
+      if (!std::isfinite(*softcap) || *softcap < 0.0F) {
+        SetError(error_msg,
+                 "DFlash-2 'dflash.final_logit_softcapping' must be finite "
+                 "and nonnegative");
+        return std::nullopt;
+      }
+      df_cfg.selector_softcap = *after_correction ? *softcap : 0.0F;
+      df_cfg.softcap_before_correction = !*after_correction && *softcap > 0.0F;
+    }
+  }
+
   // GGUF target_layers are layer-input indices (llama.cpp converter writes
   // HF id + 1). SuperROC captures layer OUTPUT of the stored id. The selector
   // (27B) path always rewrites N → N−1. DSpark pdk-1 stored GGUF as-is;
@@ -370,7 +402,14 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
     return std::nullopt;
   }
   df_cfg.target_layer_ids.reserve(encoded_target_layers->size());
+  df_cfg.stored_target_layer_ids.reserve(encoded_target_layers->size());
   for (const std::uint64_t encoded_layer : *encoded_target_layers) {
+    if (!std::in_range<std::uint32_t>(encoded_layer)) {
+      SetError(error_msg, "DFlash-2 target layer indices are out of range");
+      return std::nullopt;
+    }
+    df_cfg.stored_target_layer_ids.push_back(
+        static_cast<std::uint32_t>(encoded_layer));
     std::uint32_t normalized = 0;
     if (df_cfg.has_selector) {
       if (encoded_layer == 0 ||
@@ -518,6 +557,12 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
 
   const std::size_t encoder_input =
       df_cfg.target_layer_ids.size() * df_cfg.target_hidden_size;
+  // The target's token-embedding norm, carried by drafters of a target that
+  // normalizes its embedding (Inkling 2).
+  if (!BindOptionalTensor(reader, "token_embd_norm.weight", hidden, false,
+                          weights.embedding_norm, error_msg)) {
+    return std::nullopt;
+  }
   if (!BindRequiredTensor(reader, "fc.weight", hidden * encoder_input, true,
                           weights.fc_projection, error_msg) ||
       !BindRequiredTensor(reader, "enc.output_norm.weight", hidden, false,
@@ -660,6 +705,60 @@ bool QwenDFlashWeights::BindSharedTargetTensors(const core::GgufReader& target,
     output = {};
     return false;
   }
+  return true;
+}
+
+bool QwenDFlashWeights::BindInklingTarget(const core::ModelConfig& target,
+                                          std::string* error_msg) {
+  auto& df_cfg = dflash_config;
+  const auto fail = [error_msg](const char* message) {
+    SetError(error_msg, message);
+    return false;
+  };
+  if (!target.inkling2) {
+    return fail("BindInklingTarget needs an Inkling 2 target");
+  }
+  if (!df_cfg.has_selector) {
+    return fail("an Inkling 2 target takes only a DFlash-2 selector drafter");
+  }
+  if (!df_cfg.every_layer_windowed) {
+    return fail("an Inkling 2 DFlash-2 drafter must window every layer");
+  }
+  if (df_cfg.softcap_before_correction) {
+    return fail(
+        "an Inkling 2 DFlash-2 drafter must cap its selector after the "
+        "correction");
+  }
+  if (embedding_norm.empty()) {
+    return fail(
+        "an Inkling 2 DFlash-2 drafter must carry token_embd_norm.weight");
+  }
+  if (config.hidden_size != target.hidden_size ||
+      df_cfg.target_hidden_size != target.hidden_size) {
+    return fail(
+        "DFlash-2 hidden or target state width does not match the Inkling 2 "
+        "target");
+  }
+  const std::uint32_t real_vocab = target.vocab_size_unpadded != 0
+                                       ? target.vocab_size_unpadded
+                                       : target.vocab_size;
+  if (config.vocab_size != real_vocab ||
+      config.vocab_size > target.vocab_size ||
+      df_cfg.mask_token_id >= config.vocab_size) {
+    return fail(
+        "DFlash-2 draft vocabulary or mask token does not match the Inkling 2 "
+        "target's unpadded vocabulary");
+  }
+  if (config.norm_eps_pre != target.norm_eps_pre) {
+    return fail("DFlash-2 RMS epsilon does not match the Inkling 2 target");
+  }
+  if (df_cfg.stored_target_layer_ids.empty() ||
+      df_cfg.stored_target_layer_ids.back() > target.LoopSlotCount()) {
+    return fail(
+        "DFlash-2 target layer taps exceed the Inkling 2 loop slots and its "
+        "final-norm row");
+  }
+  df_cfg.target_layer_ids = df_cfg.stored_target_layer_ids;
   return true;
 }
 

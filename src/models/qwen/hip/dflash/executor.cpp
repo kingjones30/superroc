@@ -1437,6 +1437,17 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
         weights.token_embedding.data, weights.token_embedding.type,
         d_out_token_, d_block_hidden_, block_count, hidden_size, stream_);
   }
+  if (!weights.embedding_norm.empty()) {
+    // A target that normalizes its token embedding (Inkling 2): every block
+    // row, anchor and masks, enters the stack normalized.
+    LaunchBatchedRMSNorm(d_block_hidden_,
+                         static_cast<const float*>(weights.embedding_norm.data),
+                         d_block_normed_, nullptr, block_count, hidden_size,
+                         weights.config.norm_eps_pre, stream_);
+    HIP_CHECK(hipMemcpyAsync(d_block_hidden_, d_block_normed_,
+                             block_count * hidden_size * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream_));
+  }
   TraceTensor(trace, "embedding", d_block_hidden_, block_count * hidden_size,
               stream_);
 
@@ -1637,15 +1648,16 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
                  hidden_size);
     TraceTensor(trace, "selector_hidden", d_selector_hidden_,
                 draft_count * df_cfg.selector_rank, stream_);
-    const std::array sequences{
-        kernels::DFlashSelectorSequence{draft_count, temperature}};
+    const std::array sequences{kernels::DFlashSelectorSequence{
+        draft_count, temperature, df_cfg.selector_softcap}};
     // SUPERROC_DFLASH_P_MIN (greedy only): the selector's vocabulary scan also
     // accumulates each chunk's log-sum-exp, so the greedy finalize stores each
     // slot's top-1 softmax probability as the confidence. Unset, or sampled,
     // keeps today's 1.0 (greedy) and path probability (sampled) exactly.
     const float p_min_gate = DsparkEnvFloat("SUPERROC_DFLASH_P_MIN", 0.0F);
     const bool selector_p_gate =
-        out_confidences != nullptr && temperature == 0.0F && p_min_gate > 0.0F;
+        out_confidences != nullptr && temperature == 0.0F &&
+        (p_min_gate > 0.0F || greedy_slot_probabilities_);
     kernels::LaunchDFlashSelectorBatch(
         d_logits_, d_selector_hidden_, weights.selector_predecessor.data,
         weights.selector_successor.data, d_out_token_, d_confidences_,

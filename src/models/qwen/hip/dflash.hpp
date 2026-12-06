@@ -15,6 +15,7 @@
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/dflash/draft_vocab_gate.hpp"
+#include "src/models/qwen/hip/dflash/value_width.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
@@ -173,6 +174,14 @@ public:
   /// once the executor exists.
   void ConfigureDraftVocab(const std::vector<std::uint32_t>& special_ids);
 
+  /// Greedy selector blocks report each slot's top-1 softmax probability over
+  /// the scanned vocabulary as its confidence (the same scan the
+  /// SUPERROC_DFLASH_P_MIN gate uses), whenever the caller asks for
+  /// confidences. The proposed tokens do not change.
+  void SetGreedySlotProbabilities(bool enabled) noexcept {
+    greedy_slot_probabilities_ = enabled;
+  }
+
   /// Per-request rare-token table for the opt-in draft-vocab fallback
   /// (SUPERROC_DRAFT_VOCAB_FALLBACK=1): up to kDFlashDraftTableRows head
   /// rows gathered from the request's own committed tokens outside the
@@ -310,6 +319,7 @@ private:
   float* d_logits_{nullptr};
   // Trimmed draft vocabulary: rows [0, draft_head_rows_) plus
   // [draft_tail_start_, vocab_size). Zero means the full head.
+  bool greedy_slot_probabilities_{false};
   std::uint32_t draft_head_rows_{0};
   std::uint32_t draft_tail_start_{0};
   std::uint32_t draft_rows_{0};
@@ -402,9 +412,20 @@ public:
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
       std::uint64_t* rng_state) override;
+  /// True for every target except Inkling 2, which keeps its DSpark default:
+  /// sampled, penalized and constrained requests run target-only (replies
+  /// identical to an undrafted run with the same seed).
   [[nodiscard]] bool SupportsSampledProposals() const noexcept override {
-    return true;
+    return sampled_proposals_;
   }
+  /// Inkling 2 verify passes may leave their tap rows on the device
+  /// (SUPERROC_INK_ROWS2 bit 3); this backend copies them to its host pending
+  /// rows, so it takes both forms.
+  [[nodiscard]] bool SupportsDeviceTargetHidden() const noexcept override {
+    return device_target_hidden_;
+  }
+  void UpdateTargetHiddenDevice(const float* device_row,
+                                std::size_t width) override;
   [[nodiscard]] std::vector<speculative::DraftProposal> ProposeBatch(
       std::span<const speculative::DraftProposalRequest> requests) override;
 
@@ -462,6 +483,24 @@ private:
   bool draft_vocab_stale_{true};
   bool primed_{false};
   bool proposal_active_{false};
+  bool sampled_proposals_{true};
+  bool device_target_hidden_{false};
+  // Inkling 2 cold append: a request that resumes a context this drafter has
+  // no rows for (the previous request ran target-only and reset it) starts at
+  // that position over a zeroed history. Proposals stay off until the
+  // committed position reaches this floor, one attention window past the
+  // hole, so no draft reads a zeroed row. 0 = no hole.
+  // Inkling 2 draft width by expected value (value_width.hpp): the accept
+  // rates this server has learned, kept across requests, and the kept slots'
+  // probabilities of the round awaiting feedback.
+  bool width_value_{false};
+  DFlashValueWidth value_table_;
+  std::vector<float> value_last_p_;
+  // Rows one Inkling verify pass can leave on the device (its tap buffer).
+  static constexpr std::size_t kMaxDeviceRows = 64;
+  bool cold_append_{false};
+  std::uint32_t draft_floor_{0};
+  std::vector<float> device_rows_;
 };
 
 }  // namespace superroc::hip

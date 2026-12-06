@@ -5346,13 +5346,14 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                           "(--dflash-model); it has no MTP head");
       return false;
     }
-    // Inkling 2 accepts only its DSpark drafter via --speculative dspark
-    // Every other backend keeps the family's old
-    // refusal text.
+    // Inkling 2 accepts its DSpark drafter via --speculative dspark and a
+    // DFlash-2 drafter via --speculative dflash2. Every other backend keeps
+    // the family's old refusal text.
     if (superroc::core::IsModelFamily(
             arch, superroc::core::ModelFamilyId::kInkling2Loop) &&
         speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-        speculative_config.backend != TextSpeculativeBackend::kDSpark) {
+        speculative_config.backend != TextSpeculativeBackend::kDSpark &&
+        speculative_config.backend != TextSpeculativeBackend::kDFlash) {
       SetError(error, "inkling2_loop has no speculative decoding yet");
       return false;
     }

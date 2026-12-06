@@ -19,6 +19,14 @@ struct QwenDFlashConfig {
   /// extracted.
   std::vector<std::uint32_t> target_layer_ids;
 
+  /// `dflash.target_layers` exactly as stored. Every stored id N names the
+  /// target hidden state N in the trainer's numbering (0 = the embedding
+  /// row). A target whose capture id N already means that state (an
+  /// Inkling 2 loop slot input, its final-norm row at the slot count) takes
+  /// these ids unchanged; the Qwen capture (the OUTPUT of layer id) takes
+  /// `target_layer_ids`, the selector path's N - 1 rewrite of them.
+  std::vector<std::uint32_t> stored_target_layer_ids;
+
   /// Width of one extracted target layer's state, i.e. the second dimension
   /// of fc.weight before the draft hidden size. Qwen drafters read a target
   /// of the same width as the draft, so the GGUF omits the key; a target
@@ -41,8 +49,23 @@ struct QwenDFlashConfig {
   std::uint32_t selector_rank{0};
   std::uint32_t selector_top_k{0};
 
+  /// Selector score cap: a positive value bounds each candidate's corrected
+  /// score s (draft logit plus low-rank transition) as cap * tanh(s / cap)
+  /// before the sampled draw (`dflash.final_logit_softcapping` with
+  /// `dflash.selector_softcap_after_correction`). The cap is monotone, so the
+  /// greedy choice and the candidate list are the same with or without it.
+  float selector_softcap{0.0F};
+  /// The file asks for the cap BEFORE the transition correction, which would
+  /// change the greedy choice. No target cap path implements it; targets that
+  /// need the trainer's selector (Inkling 2) refuse such a file, the others
+  /// keep running uncapped as before.
+  bool softcap_before_correction{false};
+
   /// Attention topology. DFlash-2 is non-causal inside the current block.
   std::uint32_t sliding_window{0};
+  /// False when `dflash.attention.sliding_window_pattern` turns the window
+  /// off for some layer; the executor windows every layer alike.
+  bool every_layer_windowed{true};
 
   /// Number of transformer blocks in the draft model.
   std::uint32_t num_layers{0};
@@ -101,6 +124,10 @@ struct QwenDFlashWeights {
 
   // Shared / tied target embeddings and LM head
   models::QwenTensorRef token_embedding;
+  /// Optional F32 [hidden] RMSNorm applied to every embedded block row (the
+  /// anchor and the masks). Present when the target normalizes its token
+  /// embedding (Inkling 2); the drafter file then carries the target's copy.
+  models::QwenTensorRef embedding_norm;
   models::QwenTensorRef output_norm;
   models::QwenTensorRef output;
 
@@ -131,6 +158,17 @@ struct QwenDFlashWeights {
   /// drafter's own hidden size and vocabulary.
   [[nodiscard]] bool BindSharedTargetTensors(const core::GgufReader& target,
                                              std::string* error_msg = nullptr);
+
+  /// Checks this drafter against an Inkling 2 target and binds its tap ids.
+  /// Inkling's capture id N is the hidden state entering loop slot N (N =
+  /// LoopSlotCount() is the final-norm row), the trainer's state N, so the
+  /// stored ids apply unchanged. The draft scores the real (unpadded)
+  /// vocabulary, the leading rows of the target's padded embedding and head;
+  /// it must be a selector drafter that windows every layer, carries the
+  /// target's embedding norm, reads target states as wide as the target's
+  /// hidden size and caps its selector after the correction (or not at all).
+  [[nodiscard]] bool BindInklingTarget(const core::ModelConfig& target,
+                                       std::string* error_msg = nullptr);
 };
 
 }  // namespace superroc::speculative

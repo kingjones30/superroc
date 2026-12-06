@@ -379,6 +379,15 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
   LaunchBatchedEmbeddingLookup(weights.token_embedding.data,
                                weights.token_embedding.type, scratch.tokens,
                                scratch.hidden, rows, hidden_size, stream);
+  if (!weights.embedding_norm.empty()) {
+    LaunchBatchedRMSNorm(scratch.hidden,
+                         static_cast<const float*>(weights.embedding_norm.data),
+                         scratch.normed, nullptr, rows, hidden_size,
+                         weights.config.norm_eps_pre, stream);
+    HIP_CHECK(hipMemcpyAsync(scratch.hidden, scratch.normed,
+                             rows * hidden_size * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream));
+  }
   emit("embedding", scratch.hidden, hidden_size);
   const auto project = [&](const models::QwenTensorRef& weight,
                            const float* input, float* output,
@@ -526,7 +535,8 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
   emit("logits", scratch.logits, config.vocab_size, true);
   std::array<kernels::DFlashSelectorSequence, 8> sequences{};
   for (std::size_t index = 0; index < requests.size(); ++index)
-    sequences[index] = {counts[index], requests[index].temperature};
+    sequences[index] = {counts[index], requests[index].temperature,
+                        draft.selector_softcap};
   kernels::LaunchDFlashSelectorBatch(
       scratch.logits, scratch.selector, weights.selector_predecessor.data,
       weights.selector_successor.data, scratch.tokens, scratch.confidences,

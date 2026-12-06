@@ -58,8 +58,9 @@ inline constexpr std::array<ModelFamily, 12> kModelFamilies{{
      "flint has no speculative decoding yet"},
     // Inkling 2: served through its own executor path (decode, batched prompt
     // pass, snapshots). Vision arrives via --mmproj (the inkling2v tower).
-    // It accepts only DSpark drafting via --speculative dspark
-    // The serve loader enforces that backend-by-backend
+    // It accepts DSpark drafting via --speculative dspark and DFlash-2
+    // drafting via --speculative dflash2. The serve loader enforces that
+    // backend-by-backend
     // and keeps the old refusal text for every other backend, so the blanket
     // refusal stays empty.
     {ModelFamilyId::kInkling2Loop, "inkling2_loop", false, "", ""},

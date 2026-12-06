@@ -219,6 +219,13 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
   };
 }
 
+/// Capture ids a target accepts: its layers, or for Inkling 2 its loop
+/// slots plus the final-norm row (id == LoopSlotCount()).
+[[nodiscard]] std::uint32_t TargetCaptureIdLimit(
+    const core::ModelConfig& target) noexcept {
+  return target.inkling2 ? target.LoopSlotCount() + 1U : target.num_layers;
+}
+
 void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
                        std::vector<void*>& allocations,
                        std::size_t& packed_bytes) {
@@ -239,6 +246,8 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
 
   weights.output_norm =
       CopyVectorF32(weights.output_norm, hidden, allocations, packed_bytes);
+  weights.embedding_norm =
+      CopyVectorF32(weights.embedding_norm, hidden, allocations, packed_bytes);
 
   // Candidate selector (dflash2). Absent on the DSpark markov path.
   if (df_cfg.has_selector) {
@@ -359,9 +368,18 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
   }
 
   const auto& target_config = target_model->GetConfig();
+  if (target_config.inkling2) {
+    if (!raw_weights->BindInklingTarget(target_config, error_msg)) {
+      return nullptr;
+    }
+  } else {
+    // Only an Inkling target normalizes its token embedding.
+    raw_weights->embedding_norm = {};
+  }
   const auto& draft_config = raw_weights->config;
   if (target_config.hidden_size != draft_config.hidden_size ||
-      target_config.vocab_size != draft_config.vocab_size) {
+      (target_config.vocab_size != draft_config.vocab_size &&
+       !target_config.inkling2)) {
     if (error_msg != nullptr) {
       *error_msg =
           "DFlash-2 target hidden/vocabulary dimensions do not match the "
@@ -371,7 +389,7 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
   }
   if (raw_weights->dflash_config.target_layer_ids.empty() ||
       raw_weights->dflash_config.target_layer_ids.back() >=
-          target_config.num_layers) {
+          TargetCaptureIdLimit(target_config)) {
     if (error_msg != nullptr) {
       *error_msg =
           "DFlash-2 target layer taps exceed the target model layer count";
@@ -439,6 +457,9 @@ QwenDFlashGpuModel::CreateWithSharedTarget(
     }
     return nullptr;
   }
+  // Only an Inkling target normalizes its token embedding, and it is always
+  // resident (Create).
+  raw_weights->embedding_norm = {};
   // Tied token embedding and LM head come from the target file. Only these
   // two ranges are prefaulted; the target is otherwise far larger than the
   // drafter and stays on disk.

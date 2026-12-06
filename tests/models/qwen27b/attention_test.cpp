@@ -431,6 +431,106 @@ void TestBatchedSelector() {
   }
 }
 
+/// After-correction softcap on the batched selector: sampled sequences draw
+/// from cap * tanh(score / cap) of the corrected candidate scores (the
+/// probabilities they report match a host reference), greedy sequences keep
+/// the uncapped argmax and one-hot probabilities, and a zero cap is the old
+/// path bit for bit.
+void TestBatchedSelectorSoftcap() {
+  using superroc::hip::kernels::DFlashSelectorSequence;
+  using superroc::test::DeviceBuffer;
+  using superroc::test::Expect;
+  constexpr std::uint32_t vocab = 2065, rank = 32, top_k = 16, anchor = 9;
+  const auto bf16 = [](float value) {
+    return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(value) >>
+                                      16);
+  };
+  const auto fp32 = [](std::uint16_t value) {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(value) << 16);
+  };
+  std::vector<std::uint16_t> predecessor(vocab * rank), successor(vocab * rank);
+  for (std::size_t index = 0; index < predecessor.size(); ++index) {
+    predecessor[index] = bf16(Sample(index, 131));
+    successor[index] = bf16(Sample(index, 137));
+  }
+  std::vector<float> logits(vocab), hidden(rank);
+  for (std::size_t index = 0; index < vocab; ++index)
+    logits[index] = 6.0F * Sample(index, 139);
+  for (std::size_t index = 0; index < rank; ++index)
+    hidden[index] = 4.0F * Sample(index, 149);
+  DeviceBuffer<std::uint16_t> d_predecessor(predecessor),
+      d_successor(successor);
+  DeviceBuffer<float> d_logits(logits), d_hidden(hidden),
+      d_uniform(std::vector<float>{0.61F}), d_confidence(1);
+  const auto partials =
+      superroc::hip::kernels::DFlashSelectorScratchElements(vocab);
+  DeviceBuffer<float> d_scores(partials);
+  DeviceBuffer<std::uint32_t> d_ids(partials);
+  struct Out {
+    std::vector<std::uint32_t> tokens, candidates;
+    std::vector<float> probabilities, confidence;
+  };
+  const auto run = [&](float temperature, float softcap) {
+    DeviceBuffer<std::uint32_t> d_tokens(std::vector<std::uint32_t>{anchor, 0}),
+        d_candidates(top_k);
+    DeviceBuffer<float> d_probabilities(top_k);
+    const std::array sequences{DFlashSelectorSequence{1, temperature, softcap}};
+    superroc::hip::kernels::LaunchDFlashSelectorBatch(
+        d_logits.data(), d_hidden.data(), d_predecessor.data(),
+        d_successor.data(), d_tokens.data(), d_confidence.data(),
+        d_scores.data(), d_ids.data(), d_uniform.data(), d_candidates.data(),
+        d_probabilities.data(), sequences, vocab, rank, top_k, nullptr);
+    return Out{d_tokens.CopyToHost(), d_candidates.CopyToHost(),
+               d_probabilities.CopyToHost(), d_confidence.CopyToHost()};
+  };
+  for (const float cap : {0.5F, 30.0F}) {
+    const Out plain = run(0.8F, 0.0F);
+    const Out capped = run(0.8F, cap);
+    Expect(plain.candidates == capped.candidates,
+           "the cap must not change the candidate list");
+    std::vector<double> scores(top_k);
+    for (std::size_t c = 0; c < top_k; ++c) {
+      double score = logits[capped.candidates[c]];
+      for (std::size_t r = 0; r < rank; ++r)
+        score += static_cast<double>(fp32(predecessor[anchor * rank + r])) *
+                 hidden[r] * fp32(successor[capped.candidates[c] * rank + r]);
+      scores[c] = cap * std::tanh(score / cap);
+    }
+    const double maximum = *std::ranges::max_element(scores);
+    double denominator = 0;
+    for (const double value : scores)
+      denominator += std::exp((value - maximum) / 0.8);
+    double cumulative = 0;
+    std::size_t selected = top_k - 1;
+    bool found = false;
+    for (std::size_t c = 0; c < top_k; ++c) {
+      const double p = std::exp((scores[c] - maximum) / 0.8) / denominator;
+      Expect(std::abs(capped.probabilities[c] - p) < 2e-6,
+             "capped sampled probabilities differ from the host reference");
+      cumulative += p;
+      if (!found && cumulative > 0.61) {
+        selected = c;
+        found = true;
+      }
+    }
+    Expect(capped.tokens[1] == capped.candidates[selected],
+           "the capped draw chose the wrong candidate");
+    const Out greedy_plain = run(0.0F, 0.0F);
+    const Out greedy_capped = run(0.0F, cap);
+    Expect(greedy_plain.tokens == greedy_capped.tokens &&
+               greedy_plain.probabilities == greedy_capped.probabilities,
+           "the cap must leave greedy selection unchanged");
+    std::cout << "PASS selector softcap " << cap << " sampled pick "
+              << capped.tokens[1] << " greedy pick " << greedy_capped.tokens[1]
+              << "\n";
+  }
+  const Out zero_a = run(0.8F, 0.0F);
+  const Out zero_b = run(0.8F, 0.0F);
+  Expect(zero_a.tokens == zero_b.tokens &&
+             zero_a.probabilities == zero_b.probabilities,
+         "a zero cap is deterministic");
+}
+
 /// Runs the reference and one candidate route over the same operands and
 /// reports the largest absolute difference. The kernels accumulate the QK dot
 /// product in a different order -- the reference walks head_dim in one thread,
@@ -890,6 +990,7 @@ int main() {
   TestSelector(2065);
   TestSelector(248320);
   TestBatchedSelector();
+  TestBatchedSelectorSoftcap();
   // No injected history at all: only the eight in-block keys are attended.
   TestRouteEquivalence(0, 0, "empty history");
   // Shallow: the whole history is inside the sliding window.

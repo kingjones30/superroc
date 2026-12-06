@@ -131,6 +131,11 @@ void LaunchDFlashSelectorStep(
 struct DFlashSelectorSequence {
   std::uint32_t count;
   float temperature;
+  /// Positive: sampled sequences draw from the capped corrected scores
+  /// cap * tanh(score / cap) (the drafter's after-correction softcap). Greedy
+  /// sequences ignore it: the cap is monotone and could only merge scores
+  /// that round to the same value at saturation.
+  float softcap{0.0F};
 };
 
 // Proposal rows are contiguous by sequence. Each token sequence includes its

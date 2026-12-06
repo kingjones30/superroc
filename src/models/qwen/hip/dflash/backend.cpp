@@ -13,14 +13,18 @@
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "src/core/env.hpp"
+#include "src/core/hip/hip_utils.hpp"
 #include "src/core/sampling.hpp"
+#include "src/models/inkling2/dspark/dspark_value.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/dflash/draft_vocab_gate.hpp"
+#include "src/models/qwen/hip/dflash/value_width.hpp"
 
 namespace superroc::hip {
 namespace {
@@ -145,14 +149,15 @@ public:
                           std::size_t target_feature_width,
                           QwenDFlashGpuDraftConfig config,
                           float controller_state, std::uint32_t last_full_width,
-                          bool primed)
+                          bool primed, std::uint32_t draft_floor = 0)
       : gpu_snapshot(std::move(gpu_snapshot)),
         pending_target_features(std::move(pending_target_features)),
         target_feature_width(target_feature_width),
         config(config),
         controller_state(controller_state),
         last_full_width(last_full_width),
-        primed(primed) {}
+        primed(primed),
+        draft_floor(draft_floor) {}
 
   [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
     return (gpu_snapshot != nullptr ? gpu_snapshot->PayloadBytes() : 0) +
@@ -247,6 +252,7 @@ public:
   float controller_state{0.0F};
   std::uint32_t last_full_width{0};
   bool primed{false};
+  std::uint32_t draft_floor{0};
 };
 
 }  // namespace
@@ -302,8 +308,27 @@ std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
     }
   }
   executor->ConfigureDraftVocab(special_ids);
-  return std::unique_ptr<QwenDFlashGpuDraftBackend>(
+  const bool inkling_target =
+      executor->GetModel().HasTargetModel() &&
+      executor->GetModel().GetTargetModel().GetConfig().inkling2;
+  std::unique_ptr<QwenDFlashGpuDraftBackend> backend(
       new QwenDFlashGpuDraftBackend(std::move(executor), config));
+  if (inkling_target) {
+    // Greedy-only, as the Inkling DSpark drafter by default: sampled,
+    // penalized and constrained requests run target-only.
+    backend->sampled_proposals_ = false;
+    backend->device_target_hidden_ = true;
+    backend->cold_append_ = true;
+    // Draft width by expected value (the Inkling DSpark rule) unless
+    // SUPERROC_INK_DFLASH_WIDTH=fixed keeps every drafted slot.
+    const char* width = ::superroc::core::GetEnv("SUPERROC_INK_DFLASH_WIDTH");
+    backend->width_value_ =
+        width == nullptr || std::string_view(width) != "fixed";
+    if (backend->width_value_) {
+      backend->executor_->SetGreedySlotProbabilities(true);
+    }
+  }
+  return backend;
 }
 
 std::unique_ptr<QwenDFlashGpuDraftBackend>
@@ -413,8 +438,10 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
   for (std::size_t index = 0; index < requests.size(); ++index) {
     auto* backend =
         dynamic_cast<QwenDFlashGpuDraftBackend*>(requests[index].backend);
+    // The Inkling rules (cold-append floor, value width) run per request.
     if (backend == nullptr ||
-        &backend->executor_->GetModel() != &executor_->GetModel())
+        &backend->executor_->GetModel() != &executor_->GetModel() ||
+        backend->width_value_ || backend->draft_floor_ != 0)
       return IDraftBackend::ProposeBatch(requests);
     backends[index] = backend;
   }
@@ -621,6 +648,42 @@ bool QwenDFlashGpuDraftBackend::AppendTargetContext(
     const speculative::DraftTargetContext& context, std::uint32_t position) {
   // A chunk whose every row is skipped advances the committed context without
   // features, so its context may carry none.
+  if (cold_append_ && context.hidden_device != nullptr &&
+      context.prompt_hidden_states.empty() && context.hidden_size != 0 &&
+      context.skip_tokens < context.prompt_tokens.size()) {
+    // Device tap rows (one verify pass, at most kMaxDeviceRows): bring them
+    // to the host path once.
+    if (context.hidden_size != executor_->GetTargetFeaturesSize() ||
+        context.prompt_tokens.size() > kMaxDeviceRows) {
+      return false;
+    }
+    device_rows_.resize(context.prompt_tokens.size() * context.hidden_size);
+    HIP_CHECK(hipMemcpy(device_rows_.data(), context.hidden_device,
+                        device_rows_.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    speculative::DraftTargetContext host = context;
+    host.prompt_hidden_states = device_rows_;
+    host.hidden_device = nullptr;
+    return AppendTargetContext(host, position);
+  }
+  if (!primed_ && cold_append_ && !proposal_active_ && position > 0 &&
+      pending_target_features_.empty()) {
+    // The rows land at `position`; everything below it is unknown, and so are
+    // the rows this chunk skips. Drafts wait until no window reads a hole.
+    Reset();
+    if (!executor_->SkipTargetContext(0, position)) {
+      return false;
+    }
+    primed_ = true;
+    const bool appended = AppendTargetContext(context, position);
+    if (!appended) {
+      Reset();
+      return false;
+    }
+    draft_floor_ =
+        position + context.skip_tokens + executor_->GetHistoryCapacity();
+    return true;
+  }
   const bool skip_all = context.skip_tokens == context.prompt_tokens.size();
   if (!primed_ || proposal_active_ ||
       context.skip_tokens > context.prompt_tokens.size() ||
@@ -673,6 +736,9 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
 
   speculative::DraftProposal proposal;
   proposal.start_pos = current_pos;
+  if (current_pos < draft_floor_) {
+    return proposal;
+  }
   const std::uint32_t context_budget =
       current_pos < config_.max_context ? config_.max_context - current_pos - 1U
                                         : 0;
@@ -706,6 +772,8 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
                           ? DsparkEnvFloat("SUPERROC_DFLASH_P_MIN", 0.0F)
                           : 0.0F;
   const bool gate_probability = p_min > 0.0F;
+  const bool value_width = width_value_ && temperature == 0.0F &&
+                           df_cfg.has_selector && !gate_probability;
   // This request decodes alone, so a greedy cycle is eligible for the
   // opt-in trimmed head plus rare-token table when the table fits.
   const bool draft_subset =
@@ -713,7 +781,8 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
                      DFlashDraftSubsetAllowed(temperature > 0.0F, true));
   proposed_tokens_ = executor_->ForwardBlock(
       prompt_tokens.back(), current_pos, count, temperature, sample_uniforms,
-      (gate_confidence || gate_probability) ? &confidences : nullptr,
+      (gate_confidence || gate_probability || value_width) ? &confidences
+                                                           : nullptr,
       temperature > 0.0F ? &proposal.candidate_ids : nullptr,
       temperature > 0.0F ? &proposal.candidate_probabilities : nullptr, {},
       draft_subset);
@@ -748,6 +817,15 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
     }
   } else if (gate_probability) {
     keep_confident_prefix(p_min);
+  } else if (value_width) {
+    // Inkling verify costs per row count (the DSpark table, by depth).
+    const std::size_t keep = value_table_.Choose(
+        confidences, kValueInitVerify[ValueBucketForDepth(current_pos)]);
+    proposed_tokens_.resize(std::min(keep, proposed_tokens_.size()));
+    value_last_p_.assign(confidences.begin(),
+                         confidences.begin() +
+                             static_cast<std::ptrdiff_t>(std::min(
+                                 confidences.size(), proposed_tokens_.size())));
   }
 
   proposal.tokens = proposed_tokens_;
@@ -764,6 +842,10 @@ void QwenDFlashGpuDraftBackend::AcceptFeedback(
   }
 
   controller_.Observe(accepted.size(), proposed_tokens_.size());
+  if (width_value_) {
+    value_table_.Train(value_last_p_, accepted.size());
+    value_last_p_.clear();
+  }
   proposal_active_ = false;
   proposed_tokens_.clear();
 }
@@ -777,6 +859,21 @@ void QwenDFlashGpuDraftBackend::UpdateTargetHidden(
   }
   pending_target_features_.insert(pending_target_features_.end(),
                                   hidden.begin(), hidden.end());
+}
+
+void QwenDFlashGpuDraftBackend::UpdateTargetHiddenDevice(
+    const float* device_row, std::size_t width) {
+  if (!device_target_hidden_ || device_row == nullptr ||
+      width != executor_->GetTargetFeaturesSize()) {
+    throw std::invalid_argument(
+        "DFlash committed device target feature width is invalid");
+  }
+  // The verify pass has finished (its logits were read); the row stays valid
+  // until the target's next pass, so a blocking copy is enough.
+  const std::size_t offset = pending_target_features_.size();
+  pending_target_features_.resize(offset + width);
+  HIP_CHECK(hipMemcpy(pending_target_features_.data() + offset, device_row,
+                      width * sizeof(float), hipMemcpyDeviceToHost));
 }
 
 void QwenDFlashGpuDraftBackend::DiscardPendingTargetContext(
@@ -812,7 +909,7 @@ QwenDFlashGpuDraftBackend::Snapshot() const {
   return std::make_unique<QwenDFlashDraftSnapshot>(
       executor_->SaveSnapshot(), pending_target_features_,
       executor_->GetTargetFeaturesSize(), config_, controller_.State(),
-      controller_.LastFullWidth(), primed_);
+      controller_.LastFullWidth(), primed_, draft_floor_);
 }
 
 void QwenDFlashGpuDraftBackend::RestoreSnapshot(
@@ -842,6 +939,8 @@ void QwenDFlashGpuDraftBackend::RestoreSnapshot(
   primed_ = dflash_snapshot->primed;
   proposal_active_ = false;
   draft_vocab_stale_ = true;
+  draft_floor_ = dflash_snapshot->draft_floor;
+  value_last_p_.clear();
 }
 
 void QwenDFlashGpuDraftBackend::RestorePersistentSnapshot(
@@ -923,6 +1022,11 @@ void QwenDFlashGpuDraftBackend::RestorePersistentSnapshot(
   proposed_tokens_.clear();
   primed_ = primed;
   proposal_active_ = false;
+  // The persistent form carries no floor: a disk entry written inside a cold
+  // hole can draft over zeroed rows. That costs acceptance only; every token
+  // is still the verifier's.
+  draft_floor_ = 0;
+  value_last_p_.clear();
   draft_vocab_stale_ = true;
 }
 
@@ -934,6 +1038,8 @@ void QwenDFlashGpuDraftBackend::Reset() noexcept {
   primed_ = false;
   proposal_active_ = false;
   draft_vocab_stale_ = true;
+  draft_floor_ = 0;
+  value_last_p_.clear();
 }
 
 }  // namespace superroc::hip

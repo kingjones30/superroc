@@ -93,6 +93,28 @@ void AddU32Array(std::vector<std::uint8_t>& o, std::string_view key,
   }
 }
 
+void AddBoolArray(std::vector<std::uint8_t>& o, std::string_view key,
+                  const std::vector<bool>& values) {
+  PutKey(o, key);
+  PutU32(o, 9);
+  PutU32(o, 7);
+  PutU64(o, values.size());
+  for (const bool v : values) {
+    o.push_back(v ? 1 : 0);
+  }
+}
+
+// Extra keys and tensors of a drafter for a target that normalizes its token
+// embedding and caps its selector scores (the Inkling 2 DFlash-2 layout).
+struct DrafterExtras {
+  bool embedding_norm{false};
+  // 0: no softcap keys; 1: cap after correction; 2: cap before correction.
+  int softcap_mode{0};
+  // Empty: no sliding_window_pattern key.
+  std::vector<bool> window_pattern;
+  std::vector<std::uint32_t> target_layers{2};
+};
+
 struct Tensor {
   std::string name;
   std::vector<std::uint64_t> dims;
@@ -157,7 +179,8 @@ std::vector<std::uint8_t> WriteGguf(const std::vector<std::uint8_t>& kv,
 // key_value is what dflash.target_hidden_size declares when the key is present.
 std::vector<std::uint8_t> SyntheticDrafter(bool with_target_hidden_key,
                                            std::uint32_t fc_in,
-                                           std::uint32_t key_value) {
+                                           std::uint32_t key_value,
+                                           const DrafterExtras& extras = {}) {
   constexpr std::uint32_t kHidden = 32;
   constexpr std::uint32_t kFf = 64;
   constexpr std::uint32_t kHeads = 2;
@@ -199,7 +222,22 @@ std::vector<std::uint8_t> SyntheticDrafter(bool with_target_hidden_key,
   add([&] { AddU32(kv_bytes, "dflash.attention.sliding_window", kWindow); });
   add([&] { AddU32(kv_bytes, "tokenizer.ggml.mask_token_id", 1); });
   add([&] { AddBool(kv_bytes, "dflash.attention.causal", false); });
-  add([&] { AddU32Array(kv_bytes, "dflash.target_layers", {2}); });
+  add([&] {
+    AddU32Array(kv_bytes, "dflash.target_layers", extras.target_layers);
+  });
+  if (extras.softcap_mode != 0) {
+    add([&] { AddF32(kv_bytes, "dflash.final_logit_softcapping", 30.0F); });
+    add([&] {
+      AddBool(kv_bytes, "dflash.selector_softcap_after_correction",
+              extras.softcap_mode == 1);
+    });
+  }
+  if (!extras.window_pattern.empty()) {
+    add([&] {
+      AddBoolArray(kv_bytes, "dflash.attention.sliding_window_pattern",
+                   extras.window_pattern);
+    });
+  }
   if (with_target_hidden_key) {
     add([&] { AddU32(kv_bytes, "dflash.target_hidden_size", key_value); });
   }
@@ -211,6 +249,9 @@ std::vector<std::uint8_t> SyntheticDrafter(bool with_target_hidden_key,
   ts.push_back(F32Tensor("fc.weight", {fc_in, kHidden}));
   ts.push_back(F32Tensor("enc.output_norm.weight", {kHidden}));
   ts.push_back(F32Tensor("output_norm.weight", {kHidden}));
+  if (extras.embedding_norm) {
+    ts.push_back(F32Tensor("token_embd_norm.weight", {kHidden}));
+  }
   ts.push_back(F32Tensor("blk.0.attn_norm.weight", {kHidden}));
   ts.push_back(F32Tensor("blk.0.attn_q.weight", {kHidden, attn}));
   ts.push_back(F32Tensor("blk.0.attn_k.weight", {kHidden, kv}));
@@ -287,6 +328,135 @@ void TestTargetHiddenSizing() {
   Expect(error.find("target_hidden_size") != std::string::npos,
          "the zero-width error names the key: " + error);
   std::cout << "PASS zero target_hidden_size fails: " << error << "\n";
+}
+
+// The Inkling 2 DFlash-2 keys: the target's embedding norm binds, the
+// after-correction cap is read, a before-correction cap is refused, the
+// stored tap ids survive beside the selector path's N - 1 rewrite, and the
+// sliding-window pattern is recorded. Files without the keys load as before.
+void TestEmbeddingNormSoftcapAndTaps() {
+  std::string error;
+  DrafterExtras ink;
+  ink.embedding_norm = true;
+  ink.softcap_mode = 1;
+  ink.window_pattern = {true};
+  ink.target_layers = {5, 23, 41, 48};
+  auto loaded = LoadSynth(SyntheticDrafter(false, 4 * 32, 0, ink), error);
+  Expect(loaded.has_value(), "Inkling-style drafter must load: " + error);
+  const auto& df = loaded->dflash_config;
+  Expect(!loaded->embedding_norm.empty() &&
+             loaded->embedding_norm.num_elements == 32,
+         "token_embd_norm.weight binds as the embedding norm");
+  Expect(df.selector_softcap == 30.0F, "after-correction cap 30 is read");
+  Expect(df.every_layer_windowed, "an all-true pattern windows every layer");
+  Expect(
+      df.stored_target_layer_ids == std::vector<std::uint32_t>({5, 23, 41, 48}),
+      "stored tap ids are kept as written");
+  Expect(df.target_layer_ids == std::vector<std::uint32_t>({4, 22, 40, 47}),
+         "the selector path still rewrites N to N - 1");
+  std::cout << "PASS embedding norm, cap 30, stored taps 5,23,41,48\n";
+
+  error.clear();
+  DrafterExtras before = ink;
+  before.softcap_mode = 2;
+  auto early = LoadSynth(SyntheticDrafter(false, 4 * 32, 0, before), error);
+  Expect(early.has_value(), "a before-correction cap still loads: " + error);
+  Expect(early->dflash_config.softcap_before_correction &&
+             early->dflash_config.selector_softcap == 0.0F,
+         "a before-correction cap is recorded, not applied");
+  std::cout << "PASS before-correction cap is recorded and not applied\n";
+
+  error.clear();
+  DrafterExtras mixed = ink;
+  mixed.window_pattern = {false};
+  auto partial = LoadSynth(SyntheticDrafter(false, 4 * 32, 0, mixed), error);
+  Expect(partial.has_value(), "a mixed pattern still loads: " + error);
+  Expect(!partial->dflash_config.every_layer_windowed,
+         "a false entry is recorded");
+  std::cout << "PASS window pattern with a false entry is recorded\n";
+
+  error.clear();
+  auto plain = LoadSynth(SyntheticDrafter(false, 32, 0), error);
+  Expect(plain.has_value(), "plain drafter must load: " + error);
+  Expect(plain->embedding_norm.empty(), "no norm without the tensor");
+  Expect(plain->dflash_config.selector_softcap == 0.0F,
+         "no cap without the keys");
+  Expect(plain->dflash_config.every_layer_windowed,
+         "no pattern key windows every layer");
+  std::cout << "PASS plain drafter keeps no norm and no cap\n";
+}
+
+superroc::core::ModelConfig InklingTarget() {
+  superroc::core::ModelConfig target;
+  target.inkling2 = true;
+  target.hidden_size = 32;
+  target.vocab_size = 24;
+  target.vocab_size_unpadded = 16;
+  target.num_layers = 24;
+  target.loop_start = 6;
+  target.loop_end = 18;
+  target.loop_count = 3;
+  return target;
+}
+
+// BindInklingTarget: the stored ids become the capture ids (Inkling's 48 loop
+// slots plus the final-norm row 48), and every mismatch is a load error.
+void TestBindInklingTarget() {
+  DrafterExtras ink;
+  ink.embedding_norm = true;
+  ink.softcap_mode = 1;
+  ink.window_pattern = {true};
+  ink.target_layers = {5, 23, 41, 48};
+  const auto load = [&](const DrafterExtras& extras) {
+    std::string error;
+    auto weights = LoadSynth(SyntheticDrafter(false, 4 * 32, 0, extras), error);
+    Expect(weights.has_value(), "synthetic drafter loads: " + error);
+    return *weights;
+  };
+  const auto target = InklingTarget();
+  Expect(target.LoopSlotCount() == 48, "the test target has 48 loop slots");
+  std::string error;
+  auto good = load(ink);
+  Expect(good.BindInklingTarget(target, &error), "bind: " + error);
+  Expect(good.dflash_config.target_layer_ids ==
+             std::vector<std::uint32_t>({5, 23, 41, 48}),
+         "an Inkling target captures the stored ids");
+  std::cout << "PASS Inkling bind keeps taps 5,23,41,48\n";
+
+  const auto refused = [&](const char* what, auto weights,
+                           superroc::core::ModelConfig config) {
+    std::string message;
+    Expect(!weights.BindInklingTarget(config, &message),
+           std::string(what) + " must be refused");
+    std::cout << "PASS " << what << " refused: " << message << "\n";
+  };
+  auto wide_vocab = target;
+  wide_vocab.vocab_size_unpadded = 20;
+  refused("an unpadded vocabulary mismatch", load(ink), wide_vocab);
+  auto plain_target = target;
+  plain_target.inkling2 = false;
+  refused("a non-Inkling target", load(ink), plain_target);
+  auto wide_hidden = target;
+  wide_hidden.hidden_size = 64;
+  refused("a hidden size mismatch", load(ink), wide_hidden);
+  auto eps = target;
+  eps.norm_eps_pre = 1e-5F;
+  refused("an epsilon mismatch", load(ink), eps);
+  DrafterExtras no_norm = ink;
+  no_norm.embedding_norm = false;
+  refused("a drafter without token_embd_norm", load(no_norm), target);
+  DrafterExtras before = ink;
+  before.softcap_mode = 2;
+  refused("a before-correction cap", load(before), target);
+  DrafterExtras mixed = ink;
+  mixed.window_pattern = {false};
+  refused("a layer without the window", load(mixed), target);
+  DrafterExtras short_pattern = ink;
+  short_pattern.window_pattern = {true, true};
+  refused("a pattern of the wrong length", load(short_pattern), target);
+  DrafterExtras past = ink;
+  past.target_layers = {5, 23, 41, 49};
+  refused("a tap past the final-norm row", load(past), target);
 }
 
 // GGUF header walk (the reader has no key enumeration): prints every
@@ -569,6 +739,8 @@ void TestRealRaonDrafter(const char* path) {
 int main() {
   try {
     TestTargetHiddenSizing();
+    TestEmbeddingNormSoftcapAndTaps();
+    TestBindInklingTarget();
     const char* path = superroc::core::GetEnv("SUPERROC_RAON1_DFLASH_MODEL");
     if (path == nullptr || path[0] == '\0') {
       path = "/mnt/models/raon1mini/dflash-raon-1-mini-Q8_0.gguf";

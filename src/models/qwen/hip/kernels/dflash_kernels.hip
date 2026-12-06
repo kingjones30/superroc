@@ -1153,7 +1153,7 @@ __device__ __forceinline__ void FinalizeSelector(
     float* __restrict__ candidate_probabilities, uint32_t partial_count,
     uint32_t selector_rank, uint32_t selector_top_k,
     const float* __restrict__ partial_max,
-    const float* __restrict__ partial_sumexp) {
+    const float* __restrict__ partial_sumexp, float softcap) {
   // Threads that cooperate on one candidate's low-rank transition score.
   constexpr uint32_t kTransitionLanes = kSelectorThreads / MaxTopK;
   __shared__ float shared_scores[kSelectorThreads * MaxTopK];
@@ -1248,6 +1248,14 @@ __device__ __forceinline__ void FinalizeSelector(
   }
 
   if (temperature > 0.0F) {
+    if (softcap > 0.0F) {
+      // After-correction cap: the same monotone map on every path score,
+      // so the best index is still the maximum.
+      for (uint32_t index = 0; index < selector_top_k; ++index) {
+        path_scores[index] = softcap * tanhf(path_scores[index] / softcap);
+      }
+      best_score = path_scores[best_index];
+    }
     const float divisor = fmaxf(temperature, FLT_MIN);
     float denominator = 0.0F;
     for (uint32_t index = 0; index < selector_top_k; ++index) {
@@ -1316,7 +1324,7 @@ __global__ void dflash_selector_finalize_kernel(
                    predecessor_codebook, successor_codebook, predecessor_token,
                    output_token, output_confidence, temperature, sample_uniform,
                    candidate_ids, candidate_probabilities, partial_count,
-                   selector_rank, selector_top_k, nullptr, nullptr);
+                   selector_rank, selector_top_k, nullptr, nullptr, 0.0F);
 }
 
 struct SelectorBatch {
@@ -1357,7 +1365,8 @@ __global__ void dflash_selector_finalize_batch_kernel(
                                            : nullptr,
         partial_count, selector_rank, selector_top_k,
         partial_max == nullptr ? nullptr : partial_max + lse_row,
-        partial_sumexp == nullptr ? nullptr : partial_sumexp + lse_row);
+        partial_sumexp == nullptr ? nullptr : partial_sumexp + lse_row,
+        sequence.softcap);
     // Thread zero publishes the predecessor for this sequence's next step.
     // Other sequences own separate token, probability and partial buffers.
     if (threadIdx.x == 0U)
@@ -1752,6 +1761,7 @@ void LaunchDFlashSelectorBatch(
         sequence.count >
             std::numeric_limits<std::uint32_t>::max() - 8U - rows ||
         !std::isfinite(sequence.temperature) || sequence.temperature < 0.0F ||
+        !std::isfinite(sequence.softcap) || sequence.softcap < 0.0F ||
         (sequence.temperature > 0.0F && uniforms == nullptr))
       throw std::invalid_argument("invalid DFlash selector sequence");
     batch.sequences[index] = sequence;
