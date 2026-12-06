@@ -472,7 +472,22 @@ bool Model::PlaceNgramTable(std::string* error_msg) {
                  floor_gb,
                  on ? "resident" : "rows read from the file per prompt");
   }
-  return !on || ngram_->MakeResident(error_msg);
+  if (!on || ngram_->MakeResident(error_msg)) {
+    return true;
+  }
+  if (mode == "1") {
+    return false;
+  }
+  // Automatic placement never costs the load: a table that could not be
+  // held in memory is read from the file per prompt, as before.
+  std::fprintf(stderr,
+               "SUPERROC_FN_PLE_RESIDENT auto: table not held in memory "
+               "(%s); rows are read from the file per prompt\n",
+               error_msg != nullptr ? error_msg->c_str() : "unknown error");
+  if (error_msg != nullptr) {
+    error_msg->clear();
+  }
+  return true;
 }
 
 std::unique_ptr<Session> Model::CreateSession(core::SessionMode mode,

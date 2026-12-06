@@ -550,8 +550,13 @@ struct Uploader {
 
   // A BF16 projection quantized to Q8_0 on the host (SUPERROC_FN_HC_Q8).
   DeviceTensor CopyHostQ8_0(const TensorRef& t) {
-    if (t.empty() || !ok || Measuring() || t.cols % 32 != 0 || t.experts > 1) {
+    if (t.empty() || !ok || t.cols % 32 != 0 || t.experts > 1) {
       return Copy(t);
+    }
+    if (Measuring()) {
+      // The converted copy gets its own allocation below, outside the
+      // measured weight pool: the measuring pass counts nothing for it.
+      return DeviceTensor{};
     }
     std::vector<float> rows;
     if (!HostF32Rows(t, &rows)) {
@@ -917,6 +922,13 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   }
   if (!up.ok || !stager->Finish(error_msg)) {
     return nullptr;
+  }
+  if (up.requested != measured) {
+    std::fprintf(stderr,
+                 "weight pool plan mismatch: measured %llu B, requested "
+                 "%llu B\n",
+                 static_cast<unsigned long long>(measured),
+                 static_cast<unsigned long long>(up.requested));
   }
   assert(up.requested == measured);
   // The draft block quantizes hc_count rows per token (its hidden-stream
