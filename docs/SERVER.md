@@ -174,6 +174,16 @@ as on the Qwen chassis. A DSpark session's state ABI and disk-cache
 identity name the drafter, so its checkpoints never restore into a
 plain session (or the reverse).
 
+Flint targets accept DFlash2 drafting through the same route
+(`--speculative dflash2 --dflash-model <Flint-DFlash2.gguf> -d 3`), with or
+without `--prompt-lookup`. The verify pass checks up to eight rows and is
+exact, so greedy output is token-identical to drafter-off serving. Inkling 2
+Mini accepts its DSpark drafter (`--speculative dspark --dspark-model <file>
+-d 7`) and a DFlash2 drafter (`--speculative dflash2 --dflash-model <file>
+-d 7`); greedy output is token-identical to drafter-off serving and sampled
+requests run without drafting. Inkling 2 Mini refuses `--prompt-lookup` at
+load (`inkling2_loop does not support --prompt-lookup yet`).
+
 After a text model loads, the server runs one short greedy generation through
 the normal request path before it starts listening (`event=warmup` in the
 log). The first real request then does not pay the first-use costs: kernel

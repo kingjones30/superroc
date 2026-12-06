@@ -5359,6 +5359,16 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       SetError(error, "inkling2_loop has no speculative decoding yet");
       return false;
     }
+    // Prompt lookup verifies copied tokens through this family's multi-row
+    // verify pass, which does not serve them exactly yet: with the tuned
+    // recipe every greedy request failed, without it replies could differ
+    // from plain serving. Refuse at load until it does.
+    if (superroc::core::IsModelFamily(
+            arch, superroc::core::ModelFamilyId::kInkling2Loop) &&
+        speculative_config.prompt_lookup) {
+      SetError(error, "inkling2_loop does not support --prompt-lookup yet");
+      return false;
+    }
   }
   // KAT: qwen35moe binds on the Qwen chassis. Refuse vision, the DeepSeek
   // DSpark enumerator, and a sidecar MTP draft. `--speculative dflash2` is
