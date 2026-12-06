@@ -901,6 +901,9 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DATTN_SWZ", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DECODE_KFAST", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_LOOP_FUSE", "1", kExact}},
+    // Prompt pass: the multi-query depth mixes and the K / V conv epilogue
+    // (same sums in the same order as the separate kernels).
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_LOOP_FUSE2", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_MOE_F16_TR", "128", kExact}},
     // Multi-row verify pass: the routed experts read one union plan, and
     // rows that share a split count share one attention launch. Both give
