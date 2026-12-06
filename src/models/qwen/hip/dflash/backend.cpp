@@ -326,6 +326,12 @@ std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
     if (backend->width_value_) {
       backend->executor_->SetGreedySlotProbabilities(true);
     }
+    // Context injection and drafter snapshots run without host waits;
+    // SUPERROC_FLINT_DRAFT_ASYNC=0 keeps the waits.
+    const char* async = ::superroc::core::GetEnv("SUPERROC_FLINT_DRAFT_ASYNC");
+    if (async == nullptr || std::string_view(async) != "0") {
+      backend->executor_->EnableAsyncInjection();
+    }
   }
   if (inkling_target) {
     // Greedy-only, as the Inkling DSpark drafter by default: sampled,

@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -77,6 +79,9 @@ private:
 
   void* d_k_{nullptr};
   void* d_v_{nullptr};
+  // Recorded after the payload copies when the executor queues them without a
+  // host wait; every reader waits for it.
+  hipEvent_t ready_{nullptr};
   std::size_t elements_per_layer_{0};
   std::uint32_t num_layers_{0};
   std::uint32_t kv_width_{0};
@@ -201,6 +206,16 @@ public:
     return d_draft_ids_ != nullptr;
   }
 
+  /// Queues context injection and snapshot copies without waiting for the
+  /// GPU: injected features are first copied to a device stage in one upload
+  /// (the host waits for that upload only), the projections and snapshot
+  /// copies stay on this executor's stream, and readers of a snapshot wait
+  /// for its ready event. Values and stream order are unchanged.
+  void EnableAsyncInjection();
+  /// Waits for queued work on this executor's stream (before another stream
+  /// reads its cache).
+  void Settle() const;
+
   /// Ingests target multi-layer hidden states and injects K/V into the draft
   /// cache.
   bool InjectTargetContext(std::span<const float> target_features,
@@ -272,7 +287,8 @@ private:
   bool InjectTargetContextChunk(std::span<const float> target_features,
                                 std::uint32_t position,
                                 std::uint32_t num_tokens,
-                                const DFlashTrace& trace);
+                                const DFlashTrace& trace,
+                                const float* device_features = nullptr);
   void Allocate();
   void Free() noexcept;
   [[nodiscard]] static std::size_t BatchScratchBytes(
@@ -292,6 +308,22 @@ private:
   std::uint32_t history_capacity_{0};
   std::uint32_t injection_capacity_{0};
   hipStream_t stream_{nullptr};
+  // EnableAsyncInjection: device stage for one injection's rows and the
+  // event the host waits on before its source may change.
+  bool async_inject_{false};
+  float* d_feature_stage_{nullptr};
+  std::size_t feature_stage_rows_{0};
+  hipEvent_t stage_copied_{nullptr};
+  // One spare pair of full-window snapshot buffers (K and V), refilled by a
+  // helper thread after a snapshot takes it.
+  [[nodiscard]] bool TakeSpareSnapshotBuffers(void** k, void** v) const;
+  void RefillSpareSnapshotBuffers() const;
+  std::size_t spare_bytes_{0};
+  mutable std::mutex spare_mutex_;
+  mutable std::mutex spare_fill_mutex_;
+  mutable void* spare_k_{nullptr};
+  mutable void* spare_v_{nullptr};
+  mutable std::future<void> spare_fill_;
   hipblasHandle_t hipblas_handle_{nullptr};
   std::unique_ptr<HipblasLtGemm> hipblaslt_gemm_;
 

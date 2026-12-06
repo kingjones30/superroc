@@ -139,6 +139,11 @@ void QwenDFlashGpuExecutor::InjectTargetContextBatch(
     throw std::invalid_argument(
         "DFlash2 context batch requires one to eight sessions");
   auto& coordinator = *requests.front().executor;
+  // The coordinator's stream writes every session's cache.
+  for (const auto& request : requests) {
+    if (request.executor != nullptr)
+      request.executor->Settle();
+  }
   const auto& config = coordinator.model_->GetConfig();
   const auto& weights = coordinator.model_->GetWeights();
   const auto feature_width = coordinator.GetTargetFeaturesSize();
@@ -174,6 +179,8 @@ void QwenDFlashGpuExecutor::InjectTargetContextBatch(
               request.features, request.position, counts[index], request.trace))
         throw std::runtime_error("DFlash2 context injection failed");
     }
+    for (const auto& request : requests)
+      request.executor->Settle();
     return;
   }
   const auto stream = coordinator.stream_;
@@ -271,6 +278,11 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
     throw std::invalid_argument(
         "DFlash2 block batch requires one to eight sessions");
   auto& coordinator = *requests.front().executor;
+  // The coordinator's stream reads every session's cache.
+  for (const auto& request : requests) {
+    if (request.executor != nullptr)
+      request.executor->Settle();
+  }
   const auto& config = coordinator.model_->GetConfig();
   const auto& draft = coordinator.model_->GetDFlashConfig();
   const auto& weights = coordinator.model_->GetWeights();

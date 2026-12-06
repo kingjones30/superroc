@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -257,6 +259,10 @@ void TraceTensor(const DFlashTrace& trace, std::string_view name,
 }  // namespace
 
 QwenDFlashGpuSnapshot::~QwenDFlashGpuSnapshot() {
+  if (ready_ != nullptr) {
+    (void)hipEventSynchronize(ready_);
+    (void)hipEventDestroy(ready_);
+  }
   if (d_k_ != nullptr) {
     (void)hipFree(d_k_);
   }
@@ -325,6 +331,9 @@ std::size_t QwenDFlashGpuSnapshot::SerializePersistent(
   PutLittleEndian<std::uint64_t>(destination, 56, history_capacity_);
 
   if (bytes_per_kind != 0) {
+    if (ready_ != nullptr && hipEventSynchronize(ready_) != hipSuccess) {
+      throw std::runtime_error("DFlash GPU snapshot copy failed");
+    }
     SnapshotTransfer transfer;
     transfer.Copy(destination.data() + kDFlashGpuPersistentHeaderBytes, d_k_,
                   bytes_per_kind);
@@ -893,6 +902,26 @@ void QwenDFlashGpuExecutor::Free() noexcept {
   }
   if (d_target_features_ != nullptr)
     (void)hipFree(d_target_features_);
+  if (d_feature_stage_ != nullptr) {
+    (void)hipFree(d_feature_stage_);
+    d_feature_stage_ = nullptr;
+  }
+  {
+    const std::lock_guard<std::mutex> fill_lock(spare_fill_mutex_);
+    if (spare_fill_.valid()) {
+      spare_fill_.wait();
+    }
+  }
+  for (void** spare : {&spare_k_, &spare_v_}) {
+    if (*spare != nullptr) {
+      (void)hipFree(*spare);
+      *spare = nullptr;
+    }
+  }
+  if (stage_copied_ != nullptr) {
+    (void)hipEventDestroy(stage_copied_);
+    stage_copied_ = nullptr;
+  }
   if (d_fused_features_ != nullptr)
     (void)hipFree(d_fused_features_);
   if (d_block_hidden_ != nullptr)
@@ -1069,8 +1098,13 @@ std::unique_ptr<QwenDFlashGpuSnapshot> QwenDFlashGpuExecutor::SaveSnapshot()
   if (bytes == 0) {
     return snapshot;
   }
-  HIP_CHECK(hipMalloc(&snapshot->d_k_, bytes));
-  HIP_CHECK(hipMalloc(&snapshot->d_v_, bytes));
+  // A snapshot of at least half the window takes the spare full-window pair
+  // (the payload stays `bytes`; the buffers may be up to twice as large).
+  if (!(async_inject_ && 2 * bytes >= spare_bytes_ && bytes <= spare_bytes_ &&
+        TakeSpareSnapshotBuffers(&snapshot->d_k_, &snapshot->d_v_))) {
+    HIP_CHECK(hipMalloc(&snapshot->d_k_, bytes));
+    HIP_CHECK(hipMalloc(&snapshot->d_v_, bytes));
+  }
   auto* snapshot_k = static_cast<float*>(snapshot->d_k_);
   auto* snapshot_v = static_cast<float*>(snapshot->d_v_);
   for (std::size_t layer = 0; layer < snapshot->num_layers_; ++layer) {
@@ -1080,6 +1114,12 @@ std::unique_ptr<QwenDFlashGpuSnapshot> QwenDFlashGpuExecutor::SaveSnapshot()
     HIP_CHECK(hipMemcpyAsync(
         snapshot_v + layer * elements_per_layer, d_injected_v_[layer],
         elements_per_layer * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+  }
+  if (async_inject_) {
+    HIP_CHECK(
+        hipEventCreateWithFlags(&snapshot->ready_, hipEventDisableTiming));
+    HIP_CHECK(hipEventRecord(snapshot->ready_, stream_));
+    return snapshot;
   }
   HIP_CHECK(hipStreamSynchronize(stream_));
   return snapshot;
@@ -1109,6 +1149,9 @@ void QwenDFlashGpuExecutor::RestoreSnapshot(
   }
   const auto* snapshot_k = static_cast<const float*>(snapshot.d_k_);
   const auto* snapshot_v = static_cast<const float*>(snapshot.d_v_);
+  if (snapshot.ready_ != nullptr) {
+    HIP_CHECK(hipStreamWaitEvent(stream_, snapshot.ready_, 0));
+  }
   for (std::size_t layer = 0; layer < snapshot.num_layers_; ++layer) {
     if (snapshot.elements_per_layer_ == 0) {
       continue;
@@ -1262,6 +1305,36 @@ bool QwenDFlashGpuExecutor::InjectTargetContext(
       num_tokens > history_capacity_ ? num_tokens - history_capacity_ : 0U;
   const auto first_chunk =
       (expired / injection_capacity_) * injection_capacity_;
+  if (async_inject_ && !trace &&
+      num_tokens - first_chunk <= feature_stage_rows_) {
+    // One upload of every surviving row; the host waits for the upload only.
+    // The chunks below read the stage in stream order, with the same chunk
+    // boundaries and kernels as the synchronous path.
+    const std::size_t rows = num_tokens - first_chunk;
+    HIP_CHECK(hipMemcpyAsync(
+        d_feature_stage_,
+        target_features.data() + static_cast<std::size_t>(first_chunk) * width,
+        rows * width * sizeof(float), hipMemcpyHostToDevice, stream_));
+    HIP_CHECK(hipEventRecord(stage_copied_, stream_));
+    // The caller's rows must stay untouched until the upload is done, on
+    // every exit path (a chunk can throw).
+    struct UploadWait {
+      hipEvent_t event;
+      ~UploadWait() { (void)hipEventSynchronize(event); }
+    } upload_wait{stage_copied_};
+    bool ok = true;
+    for (std::uint32_t offset = first_chunk; ok && offset < num_tokens;) {
+      const auto count = std::min(injection_capacity_, num_tokens - offset);
+      ok = InjectTargetContextChunk(
+          target_features.subspan(static_cast<std::size_t>(offset) * width,
+                                  static_cast<std::size_t>(count) * width),
+          position + offset, count, trace,
+          d_feature_stage_ +
+              static_cast<std::size_t>(offset - first_chunk) * width);
+      offset += count;
+    }
+    return ok;
+  }
   for (std::uint32_t offset = first_chunk; offset < num_tokens;) {
     const auto count = std::min(injection_capacity_, num_tokens - offset);
     if (!InjectTargetContextChunk(
@@ -1277,7 +1350,8 @@ bool QwenDFlashGpuExecutor::InjectTargetContext(
 
 bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
     std::span<const float> target_features, std::uint32_t position,
-    std::uint32_t num_tokens, const DFlashTrace& trace) {
+    std::uint32_t num_tokens, const DFlashTrace& trace,
+    const float* device_features) {
   const auto& weights = model_->GetWeights();
   const auto& cfg = model_->GetConfig();
   const std::size_t hidden_size = cfg.hidden_size;
@@ -1290,18 +1364,22 @@ bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
     return false;
   }
 
-  // Upload target features
-  const std::size_t bytes = target_features.size() * sizeof(float);
-  const auto cpy_err =
-      hipMemcpyAsync(d_target_features_, target_features.data(), bytes,
-                     hipMemcpyHostToDevice, stream_);
-  if (cpy_err != hipSuccess) {
-    return false;
+  // Upload target features (the asynchronous path staged them already)
+  const float* features = device_features;
+  if (features == nullptr) {
+    const std::size_t bytes = target_features.size() * sizeof(float);
+    const auto cpy_err =
+        hipMemcpyAsync(d_target_features_, target_features.data(), bytes,
+                       hipMemcpyHostToDevice, stream_);
+    if (cpy_err != hipSuccess) {
+      return false;
+    }
+    features = d_target_features_;
   }
 
   // FC Projection & Norm
-  RunInjectGemm(weights.fc_projection, d_target_features_, d_fused_features_,
-                num_tokens, hidden_size, enc_in_dim, /*allow_batched=*/true);
+  RunInjectGemm(weights.fc_projection, features, d_fused_features_, num_tokens,
+                hidden_size, enc_in_dim, /*allow_batched=*/true);
 
   LaunchBatchedRMSNorm(d_fused_features_,
                        static_cast<const float*>(weights.fc_norm.data),
@@ -1359,8 +1437,82 @@ bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
 
   injected_context_len_ =
       std::max(injected_context_len_, position + num_tokens);
-  (void)hipStreamSynchronize(stream_);
+  if (device_features == nullptr) {
+    (void)hipStreamSynchronize(stream_);
+  }
   return true;
+}
+
+void QwenDFlashGpuExecutor::EnableAsyncInjection() {
+  if (async_inject_) {
+    return;
+  }
+  // Rows one injection can upload: the window plus the partial chunk that
+  // keeps the original chunk boundaries.
+  const std::size_t rows =
+      static_cast<std::size_t>(history_capacity_) + injection_capacity_;
+  HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&d_feature_stage_),
+                      rows * GetTargetFeaturesSize() * sizeof(float)));
+  HIP_CHECK(hipEventCreateWithFlags(&stage_copied_, hipEventDisableTiming));
+  // Readers of this executor's work wait on its stream or its events, never
+  // on the legacy default stream: move to a non-blocking stream.
+  hipStream_t stream = nullptr;
+  HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  HIP_CHECK(hipStreamSynchronize(stream_));
+  HIPBLAS_CHECK(hipblasSetStream(hipblas_handle_, stream));
+  (void)hipStreamDestroy(stream_);
+  stream_ = stream;
+  feature_stage_rows_ = rows;
+  spare_bytes_ =
+      static_cast<std::size_t>(model_->GetDFlashConfig().num_layers) *
+      history_capacity_ * model_->GetConfig().num_key_value_heads *
+      model_->GetConfig().head_dim * sizeof(float);
+  HIP_CHECK(hipMalloc(&spare_k_, spare_bytes_));
+  HIP_CHECK(hipMalloc(&spare_v_, spare_bytes_));
+  async_inject_ = true;
+}
+
+bool QwenDFlashGpuExecutor::TakeSpareSnapshotBuffers(void** k, void** v) const {
+  {
+    const std::lock_guard<std::mutex> lock(spare_mutex_);
+    if (spare_k_ == nullptr || spare_v_ == nullptr) {
+      return false;
+    }
+    *k = std::exchange(spare_k_, nullptr);
+    *v = std::exchange(spare_v_, nullptr);
+  }
+  RefillSpareSnapshotBuffers();
+  return true;
+}
+
+void QwenDFlashGpuExecutor::RefillSpareSnapshotBuffers() const {
+  const std::lock_guard<std::mutex> fill_lock(spare_fill_mutex_);
+  if (spare_fill_.valid()) {
+    spare_fill_.wait();
+  }
+  int device = 0;
+  HIP_CHECK(hipGetDevice(&device));
+  spare_fill_ = std::async(std::launch::async, [this, device] {
+    void* k = nullptr;
+    void* v = nullptr;
+    if (hipSetDevice(device) != hipSuccess ||
+        hipMalloc(&k, spare_bytes_) != hipSuccess ||
+        hipMalloc(&v, spare_bytes_) != hipSuccess) {
+      if (k != nullptr) {
+        (void)hipFree(k);
+      }
+      return;  // the next snapshot allocates on the request path
+    }
+    const std::lock_guard<std::mutex> lock(spare_mutex_);
+    spare_k_ = k;
+    spare_v_ = v;
+  });
+}
+
+void QwenDFlashGpuExecutor::Settle() const {
+  if (async_inject_) {
+    HIP_CHECK(hipStreamSynchronize(stream_));
+  }
 }
 
 std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
