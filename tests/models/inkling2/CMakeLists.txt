@@ -384,7 +384,8 @@ if (ENGINE_ENABLE_HIP)
   # Transposed prompt attention vs the served kernel at the real shapes
   # (synthetic inputs, no model file); "time" prints us per call.
   add_executable(inkling2_attn_t_test
-    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_attn_t_test.cpp)
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_attn_t_test.cpp
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_attn_t_ref.hip)
   target_link_libraries(inkling2_attn_t_test PRIVATE superroc_core hip::host)
   add_test(NAME inkling2_attn_t_test COMMAND inkling2_attn_t_test)
   set_tests_properties(inkling2_attn_t_test PROPERTIES

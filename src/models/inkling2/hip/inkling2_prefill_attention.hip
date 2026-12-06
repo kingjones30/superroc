@@ -2081,8 +2081,8 @@ __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
     return;
   }
 
-  __shared__ __half ks[kTKeys * kTKStride];
-  __shared__ __half vt[kWmmaHeadDim * kTVtStride];
+  __shared__ __align__(16) __half ks[kTKeys * kTKStride];
+  __shared__ __align__(16) __half vt[kWmmaHeadDim * kTVtStride];
   __shared__ float gl[kTWaves][kTGTiles * 16][16];
 
   const std::uint32_t wq0 = t0 + (wave % kTWavesPerHead) * kTQ;
@@ -2218,19 +2218,11 @@ __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
       continue;
     }
 
-    inkling2_wmma_v8f s_acc[2] = {};
-#pragma unroll
-    for (std::uint32_t c = 0; c < kWmmaKSteps; ++c) {
-#pragma unroll
-      for (std::uint32_t j = 0; j < 2; ++j) {
-        const inkling2_wmma_v16h kf = Inkling2LoadFrag(
-            &ks[(j * 16 + sub) * kTKStride + c * 16]);
-        s_acc[j] = Inkling2Wmma(kf, qf[c], s_acc[j]);
-      }
-    }
-
     // Band: distance of (query sub, key l) is wp_lo + sub - kt - l; its row
-    // in the wave's G table is sub + 31 - l (distance dmin + row).
+    // in the wave's G table is sub + 31 - l (distance dmin + row). It is
+    // formed before the score WMMAs (it does not depend on them): with the
+    // band after them, some compilers sink the score WMMAs past the band's
+    // branches while their K fragments stay loaded, and the kernel spills.
     const bool band_on = static_cast<std::uint64_t>(kt) + kTKeys + extent >
                          static_cast<std::uint64_t>(wp_lo) + 1;
     if (band_on) {
@@ -2256,10 +2248,28 @@ __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
     }
 
+    inkling2_wmma_v8f s_acc[2] = {};
+#pragma unroll
+    for (std::uint32_t c = 0; c < kWmmaKSteps; ++c) {
+#pragma unroll
+      for (std::uint32_t j = 0; j < 2; ++j) {
+        const inkling2_wmma_v16h kf = Inkling2LoadFrag(
+            &ks[(j * 16 + sub) * kTKStride + c * 16]);
+        s_acc[j] = Inkling2Wmma(kf, qf[c], s_acc[j]);
+      }
+    }
+
     float x[2][8];
     float tile_max = -INFINITY;
 #pragma unroll
     for (std::uint32_t j = 0; j < 2; ++j) {
+      // The band value is read for every key (its row is 0..46, inside the
+      // wave's table; on a tile without the band it is stale or never
+      // written and the select drops it) and added by a select instead of a
+      // branch. Contraction is off so the scale and the band add stay two
+      // roundings: the branch kept them in separate blocks, where the
+      // default contraction cannot fuse them.
+#pragma clang fp contract(off)
 #pragma unroll
       for (std::uint32_t i = 0; i < 8; ++i) {
         const std::uint32_t l = j * 16 + 2 * i + half_id;
@@ -2267,9 +2277,8 @@ __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
         const bool valid =
             live && key <= p && key < context_end && key >= wb;
         float s = s_acc[j][i] * kTScoreScale;
-        if (band_on && valid && p - key < extent) {
-          s += gl[wave][sub + (kTKeys - 1) - l][sub];
-        }
+        const float gv = gl[wave][sub + (kTKeys - 1) - l][sub];
+        s = (band_on && valid && p - key < extent) ? s + gv : s;
         // A non-finite score takes weight 0, as in the default kernel.
         x[j][i] = (valid && isfinite(s)) ? s * kTLog2e : -INFINITY;
         tile_max = fmaxf(tile_max, x[j][i]);

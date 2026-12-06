@@ -8,7 +8,13 @@
 // averages of V rows of rms ~1 and both kernels round P to f16 (one f16
 // rounding of a weight is 4.9e-4 relative). With the argument "time" it
 // also prints us per call (5 timed launches after one warm-up) for the
-// 4096-row cases. Exit 0 pass, 1 fail, 77 no HIP device.
+// 4096-row cases.
+// Exactness: every case also runs a frozen copy of the kernel as it was
+// before its register fit (inkling2_attn_t_ref.hip, built into this test by
+// the same compiler) and requires the engine kernel's output to be equal bit
+// for bit; a sweep of short passes, pass starts, ring wrap and non-finite /
+// signed-zero inputs is compared the same way. Exit 0 pass, 1 fail, 77 no
+// HIP device.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +35,14 @@ int main() {
 #else
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+
+namespace inkling2_attn_t_ref {
+void Run(const float* q, const __half* k_planes, const __half* v_planes,
+         const float* r, const float* bias, const float* sinks, float* out,
+         __half* bias16, std::uint32_t extent, std::uint32_t T,
+         std::uint32_t pos0, std::uint32_t plane_rows, std::uint32_t ring,
+         std::uint32_t window, hipStream_t stream);
+}  // namespace inkling2_attn_t_ref
 
 namespace {
 
@@ -92,6 +106,144 @@ float RunOnce(int mode, const Case& c, const float* q, const __half* k,
   return ms;
 }
 
+// Device buffers of one case, filled with fixed-seed inputs.
+struct Bufs {
+  std::size_t qn = 0;
+  float* q = nullptr;
+  float* r = nullptr;
+  float* bias = nullptr;
+  float* sinks = nullptr;
+  __half* k = nullptr;
+  __half* v = nullptr;
+  float* out = nullptr;
+  float* ref = nullptr;
+  __half* bias16 = nullptr;
+};
+
+// special = 1 plants non-finite values and signed zeros in the inputs (a
+// few K rows with +-inf, a few q / r entries with -0.0, +-inf, r entries
+// that overflow f16, and band-table entries with +-inf, NaN and -0.0), so
+// the non-finite score paths and the band's overflow run in both kernels.
+Bufs MakeBufs(std::mt19937& rng, std::uint32_t T, std::uint32_t plane_rows,
+              int special) {
+  std::normal_distribution<float> nd(0.0F, 1.0F);
+  std::uniform_real_distribution<float> ud(-1.0F, 1.0F);
+  Bufs b;
+  b.qn = static_cast<std::size_t>(T) * kHeads * kDim;
+  const std::size_t rn = static_cast<std::size_t>(T) * kHeads * kRel;
+  const std::size_t kvn = static_cast<std::size_t>(kKv) * plane_rows * kDim;
+  std::vector<float> q(b.qn);
+  std::vector<float> r(rn);
+  std::vector<float> bias(1024U * kRel);
+  std::vector<float> sinks(static_cast<std::size_t>(T) * kHeads);
+  std::vector<__half> k(kvn);
+  std::vector<__half> v(kvn);
+  for (auto& x : q)
+    x = 1.3F * nd(rng);
+  for (auto& x : r)
+    x = 2.0F * ud(rng);
+  for (auto& x : bias)
+    x = 0.3F * nd(rng);
+  for (auto& x : sinks)
+    x = 2.0F * nd(rng);
+  for (auto& x : k)
+    x = __float2half(1.3F * nd(rng));
+  for (auto& x : v)
+    x = __float2half(nd(rng));
+  if (special != 0) {
+    const float inf = INFINITY;
+    for (std::size_t i = 0; i < q.size(); i += 997)
+      q[i] = (i % 3 == 0) ? -0.0F : 0.0F;
+    for (std::size_t i = 5; i < q.size(); i += 15013)
+      q[i] = (i % 2 == 0) ? inf : -inf;
+    for (std::size_t i = 3; i < r.size(); i += 389)
+      r[i] = (i % 2 == 0) ? 1.0e6F : -0.0F;
+    for (std::size_t row = 7; row < kvn / kDim; row += 211) {
+      k[row * kDim + (row % kDim)] = __float2half(row % 2 == 0 ? inf : -inf);
+    }
+    for (std::size_t i = 11; i < v.size(); i += 401)
+      v[i] = __float2half(-0.0F);
+    for (std::size_t i = 2; i < bias.size(); i += 331)
+      bias[i] = (i % 3 == 0) ? inf : ((i % 3 == 1) ? NAN : -0.0F);
+    bias[17] = -inf;
+  }
+  Check(hipMalloc(&b.q, b.qn * 4), "m");
+  Check(hipMalloc(&b.r, rn * 4), "m");
+  Check(hipMalloc(&b.bias, bias.size() * 4), "m");
+  Check(hipMalloc(&b.sinks, sinks.size() * 4), "m");
+  Check(hipMalloc(&b.k, kvn * 2), "m");
+  Check(hipMalloc(&b.v, kvn * 2), "m");
+  Check(hipMalloc(&b.out, b.qn * 4), "m");
+  Check(hipMalloc(&b.ref, b.qn * 4), "m");
+  Check(hipMalloc(&b.bias16, 1024U * kRel * 2), "m");
+  Check(hipMemcpy(b.q, q.data(), b.qn * 4, hipMemcpyHostToDevice), "c");
+  Check(hipMemcpy(b.r, r.data(), rn * 4, hipMemcpyHostToDevice), "c");
+  Check(hipMemcpy(b.bias, bias.data(), bias.size() * 4, hipMemcpyHostToDevice),
+        "c");
+  Check(
+      hipMemcpy(b.sinks, sinks.data(), sinks.size() * 4, hipMemcpyHostToDevice),
+      "c");
+  Check(hipMemcpy(b.k, k.data(), kvn * 2, hipMemcpyHostToDevice), "c");
+  Check(hipMemcpy(b.v, v.data(), kvn * 2, hipMemcpyHostToDevice), "c");
+  return b;
+}
+
+void FreeBufs(Bufs& b) {
+  for (void* p : {static_cast<void*>(b.q), static_cast<void*>(b.r),
+                  static_cast<void*>(b.bias), static_cast<void*>(b.sinks),
+                  static_cast<void*>(b.k), static_cast<void*>(b.v),
+                  static_cast<void*>(b.out), static_cast<void*>(b.ref),
+                  static_cast<void*>(b.bias16)}) {
+    (void)hipFree(p);
+  }
+}
+
+// Engine kernel vs the frozen reference on the same buffers: equal bytes.
+bool ExactVsRef(const char* name, const Bufs& b, bool window,
+                std::uint32_t pos0, std::uint32_t T, std::uint32_t plane_rows) {
+  const std::uint32_t ring = window ? 1U : 0U;
+  const std::uint32_t win = window ? kWindow : 0U;
+  // Different fill bytes in the two outputs before every comparison, so a
+  // row neither kernel writes cannot match by accident.
+  Check(hipMemset(b.out, 0x5A, b.qn * 4), "s");
+  Check(hipMemset(b.ref, 0xA5, b.qn * 4), "s");
+  superroc::hip::Inkling2PrefillAttentionT(b.q, b.k, b.v, b.r, b.bias, b.sinks,
+                                           b.out, kExtent, T, pos0, plane_rows,
+                                           ring, win, nullptr);
+  inkling2_attn_t_ref::Run(b.q, b.k, b.v, b.r, b.bias, b.sinks, b.ref, b.bias16,
+                           kExtent, T, pos0, plane_rows, ring, win, nullptr);
+  Check(hipDeviceSynchronize(), "sync");
+  std::vector<std::uint32_t> o(b.qn), e(b.qn);
+  Check(hipMemcpy(o.data(), b.out, b.qn * 4, hipMemcpyDeviceToHost), "c");
+  Check(hipMemcpy(e.data(), b.ref, b.qn * 4, hipMemcpyDeviceToHost), "c");
+  std::size_t diff = 0;
+  std::size_t nonfinite = 0;
+  std::size_t first = b.qn;
+  for (std::size_t i = 0; i < b.qn; ++i) {
+    if (o[i] != e[i]) {
+      ++diff;
+      first = first == b.qn ? i : first;
+    }
+    if ((o[i] & 0x7F800000U) == 0x7F800000U)
+      ++nonfinite;
+  }
+  std::uint64_t h = 1469598103934665603ULL;
+  for (std::uint32_t w : o) {
+    h = (h ^ w) * 1099511628211ULL;
+  }
+  const bool pass = diff == 0;
+  std::printf(
+      "%s %s: bit-exact vs reference, %zu of %zu words differ "
+      "(nonfinite %zu, fnv %016llx)",
+      pass ? "PASS" : "FAIL", name, diff, b.qn, nonfinite,
+      static_cast<unsigned long long>(h));
+  if (!pass) {
+    std::printf(" first at %zu: %08x vs %08x", first, o[first], e[first]);
+  }
+  std::printf("\n");
+  return pass;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -103,8 +255,6 @@ int main(int argc, char** argv) {
   const bool timing = argc > 1 && std::string(argv[1]) == "time";
   setenv("SUPERROC_INK_ATTN_FASTEDGE", "1", 1);
   std::mt19937 rng(20261206U);
-  std::normal_distribution<float> nd(0.0F, 1.0F);
-  std::uniform_real_distribution<float> ud(-1.0F, 1.0F);
   const Case cases[] = {
       {"window pos0 0 T 4096", true, 0, 4096},
       {"window pos0 8192 T 4096", true, 8192, 4096},
@@ -117,45 +267,16 @@ int main(int argc, char** argv) {
   };
   for (const Case& c : cases) {
     const std::uint32_t plane_rows = c.window ? kWindow + 4096U : c.pos0 + c.T;
-    const std::size_t qn = static_cast<std::size_t>(c.T) * kHeads * kDim;
-    const std::size_t rn = static_cast<std::size_t>(c.T) * kHeads * kRel;
-    const std::size_t kvn = static_cast<std::size_t>(kKv) * plane_rows * kDim;
-    std::vector<float> q(qn);
-    std::vector<float> r(rn);
-    std::vector<float> bias(1024U * kRel);
-    std::vector<float> sinks(static_cast<std::size_t>(c.T) * kHeads);
-    std::vector<__half> k(kvn);
-    std::vector<__half> v(kvn);
-    for (auto& x : q)
-      x = 1.3F * nd(rng);
-    for (auto& x : r)
-      x = 2.0F * ud(rng);
-    for (auto& x : bias)
-      x = 0.3F * nd(rng);
-    for (auto& x : sinks)
-      x = 2.0F * nd(rng);
-    for (auto& x : k)
-      x = __float2half(1.3F * nd(rng));
-    for (auto& x : v)
-      x = __float2half(nd(rng));
-    float *dq, *dr, *db, *ds, *d0, *d1;
-    __half *dk, *dv;
-    Check(hipMalloc(&dq, qn * 4), "m");
-    Check(hipMalloc(&dr, rn * 4), "m");
-    Check(hipMalloc(&db, bias.size() * 4), "m");
-    Check(hipMalloc(&ds, sinks.size() * 4), "m");
-    Check(hipMalloc(&dk, kvn * 2), "m");
-    Check(hipMalloc(&dv, kvn * 2), "m");
-    Check(hipMalloc(&d0, qn * 4), "m");
-    Check(hipMalloc(&d1, qn * 4), "m");
-    Check(hipMemcpy(dq, q.data(), qn * 4, hipMemcpyHostToDevice), "c");
-    Check(hipMemcpy(dr, r.data(), rn * 4, hipMemcpyHostToDevice), "c");
-    Check(hipMemcpy(db, bias.data(), bias.size() * 4, hipMemcpyHostToDevice),
-          "c");
-    Check(hipMemcpy(ds, sinks.data(), sinks.size() * 4, hipMemcpyHostToDevice),
-          "c");
-    Check(hipMemcpy(dk, k.data(), kvn * 2, hipMemcpyHostToDevice), "c");
-    Check(hipMemcpy(dv, v.data(), kvn * 2, hipMemcpyHostToDevice), "c");
+    Bufs bb = MakeBufs(rng, c.T, plane_rows, 0);
+    const std::size_t qn = bb.qn;
+    float* dq = bb.q;
+    float* dr = bb.r;
+    float* db = bb.bias;
+    float* ds = bb.sinks;
+    __half* dk = bb.k;
+    __half* dv = bb.v;
+    float* d0 = bb.ref;
+    float* d1 = bb.out;
     const int reps = (timing && c.T == 4096) ? 5 : 0;
     // mode 0: the served kernel (the test sets FASTEDGE=1), 1: transposed.
     const float t0 =
@@ -211,12 +332,40 @@ int main(int argc, char** argv) {
                   routed ? "PASS" : "FAIL", c.name);
       g_fail |= routed ? 0 : 1;
     }
-    for (void* p : {static_cast<void*>(dq), static_cast<void*>(dr),
-                    static_cast<void*>(db), static_cast<void*>(ds),
-                    static_cast<void*>(dk), static_cast<void*>(dv),
-                    static_cast<void*>(d0), static_cast<void*>(d1)}) {
-      (void)hipFree(p);
+    g_fail |= ExactVsRef(c.name, bb, c.window, c.pos0, c.T, plane_rows) ? 0 : 1;
+    FreeBufs(bb);
+  }
+  // Exactness sweep: short and odd passes, pass starts around tile and
+  // band edges, ring wrap (the window slots use a 3,072-row ring, the
+  // window plus a 2,048-row pass), dead rows, and non-finite / signed-zero
+  // inputs.
+  {
+    const std::uint32_t ts[] = {1, 15, 16, 17, 63, 64, 65, 129, 1024};
+    const std::uint32_t p0s[] = {0, 1, 31, 63, 1000, 1024, 3001, 5119};
+    int n = 0;
+    for (int special = 0; special < 2; ++special) {
+      for (const bool window : {true, false}) {
+        for (const std::uint32_t t : ts) {
+          for (const std::uint32_t p0 : p0s) {
+            // Keep the sweep short: every combination of the edge sets for
+            // T <= 129, the 1024-row pass at three starts.
+            if (t == 1024 && p0 != 0 && p0 != 1000 && p0 != 5119) {
+              continue;
+            }
+            const std::uint32_t plane = window ? kWindow + 2048U : p0 + t;
+            Bufs sb = MakeBufs(rng, t, plane, special);
+            char name[96];
+            std::snprintf(name, sizeof(name), "sweep %s%s pos0 %u T %u",
+                          window ? "window" : "full",
+                          special != 0 ? " special" : "", p0, t);
+            g_fail |= ExactVsRef(name, sb, window, p0, t, plane) ? 0 : 1;
+            FreeBufs(sb);
+            ++n;
+          }
+        }
+      }
     }
+    std::printf("exactness sweep cases %d\n", n);
   }
   std::cout << "transposed launches " << superroc::hip::Inkling2AttnTLaunches()
             << "\n"
