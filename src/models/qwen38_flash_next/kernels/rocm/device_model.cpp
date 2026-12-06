@@ -621,8 +621,12 @@ struct Uploader {
     // combines apply them like Flash-Next's F32 inject (exact widening).
     if (!m.inject.empty() && m.inject.type != core::GgmlType::kF32 &&
         (m.inject.type == core::GgmlType::kBF16 ||
-         m.inject.type == core::GgmlType::kQ8_0) &&
-        !Measuring()) {
+         m.inject.type == core::GgmlType::kQ8_0)) {
+      // The expanded rows get their own allocation in the real pass, so the
+      // measure pass plans no pool bytes for them.
+      if (Measuring()) {
+        return d;
+      }
       std::vector<float> rows;
       if (!HostF32Rows(m.inject, &rows)) {
         Fail("inject expansion failed for " + std::string(m.inject.name));
@@ -746,11 +750,6 @@ struct Uploader {
     // exactly as before — and by shape (K a multiple of 256), else the old
     // F32 expand runs as a fallback. The Q8_0 head path is untouched.
     const auto copy_embedding = [&](const TensorRef& t, bool is_head) {
-      // The measure pass only counts bytes, so it copies the tensor
-      // untouched; the real pass expands embeddings to host F32.
-      if (Measuring()) {
-        return Copy(t);
-      }
       if (LfxKeepQ6KHead(t.type, t.cols, is_head, LfxQ6KHead())) {
         return Copy(t);
       }
@@ -761,6 +760,11 @@ struct Uploader {
                        t.type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
       if (t.type == core::GgmlType::kQ4_K || t.type == core::GgmlType::kQ5_K ||
           t.type == core::GgmlType::kQ6_K || fp4_embedding) {
+        // The real pass expands the table to host F32 and uploads it into
+        // its own allocation: the measure pass plans no pool bytes for it.
+        if (Measuring()) {
+          return DeviceTensor{};
+        }
         if (!HostF32Rows(t, &host_rows)) {
           Fail("host dequantisation failed for " + std::string(t.name));
           return DeviceTensor{};
@@ -922,6 +926,12 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   }
   if (!up.ok || !stager->Finish(error_msg)) {
     return nullptr;
+  }
+  if (up.requested != measured) {
+    std::fprintf(stderr,
+                 "weight pool plan: measured %llu B, requested %llu B\n",
+                 static_cast<unsigned long long>(measured),
+                 static_cast<unsigned long long>(up.requested));
   }
   assert(up.requested == measured);
   // The draft block quantizes hc_count rows per token (its hidden-stream
