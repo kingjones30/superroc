@@ -187,29 +187,45 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
         RocmFp4ShapeOk(kv, hidden) &&
         PrepareRocmFp4Act(scratch.decode.normed.data(), hidden,
                           SUPERROC_FP4_Q8_SLOT_ATTN_NORM, arena.stream);
-    if (!shared_qkv ||
-        !TryLaunchRocmFp4GemvSlot(layer.attn_q.type, layer.attn_q.data,
-                                  SUPERROC_FP4_Q8_SLOT_ATTN_NORM,
-                                  scratch.attention.q.data(), attn, hidden,
-                                  arena.stream)) {
+    // Q8_0 q, k and v read the same normed vector: one launch, same outputs.
+    const void* const qkv_a[3] = {layer.attn_q.data, layer.attn_k.data,
+                                  layer.attn_v.data};
+    const core::GgmlType qkv_t[3] = {layer.attn_q.type, layer.attn_k.type,
+                                     layer.attn_v.type};
+    float* const qkv_y[3] = {scratch.attention.q.data(),
+                             scratch.attention.k.data(),
+                             scratch.attention.v.data()};
+    const std::size_t qkv_m[3] = {attn, kv, kv};
+    const bool qkv_one =
+        !shared_qkv && FlintQkvOneEnabled() &&
+        TryLaunchQ8_0Gemv3(qkv_a, qkv_t, qkv_y, qkv_m,
+                           scratch.decode.normed.data(), hidden, arena.stream);
+    if (!qkv_one &&
+        (!shared_qkv ||
+         !TryLaunchRocmFp4GemvSlot(layer.attn_q.type, layer.attn_q.data,
+                                   SUPERROC_FP4_Q8_SLOT_ATTN_NORM,
+                                   scratch.attention.q.data(), attn, hidden,
+                                   arena.stream))) {
       LaunchGEMV(layer.attn_q.data, layer.attn_q.type,
                  scratch.decode.normed.data(), scratch.attention.q.data(),
                  attn, hidden, arena.stream);
     }
-    if (!shared_qkv ||
-        !TryLaunchRocmFp4GemvSlot(layer.attn_k.type, layer.attn_k.data,
-                                  SUPERROC_FP4_Q8_SLOT_ATTN_NORM,
-                                  scratch.attention.k.data(), kv, hidden,
-                                  arena.stream)) {
+    if (!qkv_one &&
+        (!shared_qkv ||
+         !TryLaunchRocmFp4GemvSlot(layer.attn_k.type, layer.attn_k.data,
+                                   SUPERROC_FP4_Q8_SLOT_ATTN_NORM,
+                                   scratch.attention.k.data(), kv, hidden,
+                                   arena.stream))) {
       LaunchGEMV(layer.attn_k.data, layer.attn_k.type,
                  scratch.decode.normed.data(), scratch.attention.k.data(),
                  kv, hidden, arena.stream);
     }
-    if (!shared_qkv ||
-        !TryLaunchRocmFp4GemvSlot(layer.attn_v.type, layer.attn_v.data,
-                                  SUPERROC_FP4_Q8_SLOT_ATTN_NORM,
-                                  scratch.attention.v.data(), kv, hidden,
-                                  arena.stream)) {
+    if (!qkv_one &&
+        (!shared_qkv ||
+         !TryLaunchRocmFp4GemvSlot(layer.attn_v.type, layer.attn_v.data,
+                                   SUPERROC_FP4_Q8_SLOT_ATTN_NORM,
+                                   scratch.attention.v.data(), kv, hidden,
+                                   arena.stream))) {
       LaunchGEMV(layer.attn_v.data, layer.attn_v.type,
                  scratch.decode.normed.data(), scratch.attention.v.data(),
                  kv, hidden, arena.stream);

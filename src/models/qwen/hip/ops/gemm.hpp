@@ -104,6 +104,15 @@ void LaunchQ8KBlockGEMV(const void* A, core::GgmlType type, const float* x,
                         float* y, std::size_t M, std::size_t K,
                         hipStream_t stream = nullptr);
 
+/// Three Q8_0 GEMVs over the same input x (y_i = A_i * x), one launch, with
+/// the same per-output arithmetic as LaunchQ8KBlockGEMV for an even M.
+/// Returns false (nothing launched) unless every type is Q8_0, every M is
+/// even and K % 32 == 0.
+bool TryLaunchQ8_0Gemv3(const void* const a[3], const core::GgmlType type[3],
+                        float* const y[3], const std::size_t m[3],
+                        const float* x, std::size_t K,
+                        hipStream_t stream = nullptr);
+
 /// Dequantizes a block_q8_K weight region ({ float d; int8_t qs[256]; int16_t
 /// bsums[16]; }, QK=256) into a BF16 scratch buffer for the prefill hipblas
 /// GEMM path (opt-c162-q8k-prefill-dequant). hipBLAS cannot consume Q8_K

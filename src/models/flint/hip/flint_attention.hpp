@@ -124,6 +124,18 @@ inline bool FlintAttnWideEnabled() {
   return enabled;
 }
 
+// SUPERROC_FLINT_QKV_ONE=1 runs the q, k and v projections of a decode step
+// as one launch when all three are Q8_0 (TryLaunchQ8_0Gemv3: the same
+// per-output arithmetic as three separate GEMV launches). Read once; default
+// off.
+inline bool FlintQkvOneEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_QKV_ONE");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return enabled;
+}
+
 // SUPERROC_FLINT_SWA_WIDEV=1 (with SUPERROC_FLINT_ATTN_SWAWIN=1) gives the
 // window kernel wide V reads: for a full tile every V quad is loaded before
 // the first update. Bit-identical partials. Read once; default off.

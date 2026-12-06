@@ -935,6 +935,7 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_ATTN_SWAWIN", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_ATTN_WIDE", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_SWA_WIDEV", "1", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_QKV_ONE", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_DENSE_TILE", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_FUSE_QKROPE", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_FUSE_QUANT", "1", kExact}},

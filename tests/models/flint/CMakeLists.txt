@@ -48,4 +48,8 @@ if (ENGINE_ENABLE_HIP)
   add_flint_hip_test(flint_wide_split_test
     tests/models/flint/hip/flint_wide_split_test.cpp
     "hip;gpu;kernels;flint")
+
+  add_flint_hip_test(flint_qkv_one_test
+    tests/models/flint/hip/flint_qkv_one_test.cpp
+    "hip;gpu;kernels;flint")
 endif()
