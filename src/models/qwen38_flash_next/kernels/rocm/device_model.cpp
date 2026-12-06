@@ -923,13 +923,6 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   if (!up.ok || !stager->Finish(error_msg)) {
     return nullptr;
   }
-  if (up.requested != measured) {
-    std::fprintf(stderr,
-                 "weight pool plan mismatch: measured %llu B, requested "
-                 "%llu B\n",
-                 static_cast<unsigned long long>(measured),
-                 static_cast<unsigned long long>(up.requested));
-  }
   assert(up.requested == measured);
   // The draft block quantizes hc_count rows per token (its hidden-stream
   // projection) through the same batched Q8 staging. Flash-Next's Q8_0
