@@ -948,9 +948,13 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kFlint, {"SUPERROC_MOE_F16_EXPERTS", "1", kTuned}},
     {ModelFamilyId::kFlint, {"SUPERROC_MOE_F16_SHIFT", "4", kTuned}},
     // Qwen4 and Qwen3.8-Flash-Next (qwen4exp): the fused small-batch FP4
-    // expert route and the n-gram reads started during drafting.
+    // expert route, the n-gram reads started during drafting, the MoE
+    // epilogue folded into the following combine and the Q/K/V attention
+    // prep in one launch.
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_XPERT_FUSE", "1", kExact}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_ROUND_OVERLAP", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_FUSE_MOE_COMBINE", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_FUSE_ATTN_PREP", "1", kExact}},
     // Ling 3 (bailingmoe3).
     {ModelFamilyId::kBailingMoe3, {"SUPERROC_LING3_DECODE_FUSE", "1", kExact}},
     {ModelFamilyId::kBailingMoe3,
@@ -1055,6 +1059,8 @@ constexpr CheckedLayoutRow kCheckedLayouts[] = {
      "Ling-3.2-air-Q4_0-ROCmFP4-STRIX-imatrix-headQ6K.gguf"},
     {::superroc::core::ModelFamilyId::kQwen4Exp, 0xba22017383402cffULL,
      "Qwen4-35B-A3B-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf"},
+    {::superroc::core::ModelFamilyId::kQwen4Exp, 0x31bb41d035763276ULL,
+     "Qwen3.8-Flash-Next-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf"},
     {::superroc::core::ModelFamilyId::kLfm2, 0xe6219e06c901793bULL,
      "LFM2.5-1.2B-Instruct-Q4_0_ROCMFP4_LEAN.gguf"},
     {::superroc::core::ModelFamilyId::kLfm2Moe, 0x7f5b78389e524d66ULL,

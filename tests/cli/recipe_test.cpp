@@ -1380,26 +1380,35 @@ void TestCheckedLayouts() {
             std::find(flint_ids.begin(), flint_ids.end(),
                       0x73fa828d5ef3b240ULL) != flint_ids.end(),
         "Flint's checked layouts are Flint-M7 and the PAS layout");
-  // qwen4exp: exact only, checked on the Qwen4 ROCmFP4 file alone, so a
-  // Flash-Next or Q4_K_M file of the family holds them by default.
+  // qwen4exp: exact only, checked on the Qwen4 and Flash-Next ROCmFP4
+  // files, so a Q4_K_M file of the family holds them by default.
   const std::vector<std::uint64_t> qwen4_ids =
       cli::FamilyCheckedLayouts("qwen4exp");
-  Check(qwen4_ids.size() == 1 && qwen4_ids.front() == 0xba22017383402cffULL,
-        "qwen4exp's checked layout is the Qwen4 ROCmFP4 file");
+  Check(qwen4_ids.size() == 2 &&
+            std::find(qwen4_ids.begin(), qwen4_ids.end(),
+                      0xba22017383402cffULL) != qwen4_ids.end() &&
+            std::find(qwen4_ids.begin(), qwen4_ids.end(),
+                      0x31bb41d035763276ULL) != qwen4_ids.end(),
+        "qwen4exp's checked layouts are the Qwen4 and Flash-Next ROCmFP4 "
+        "files");
   {
     bool fuse = false;
     bool overlap = false;
+    bool combine = false;
+    bool prep = false;
     bool tuned = false;
     for (const cli::FamilySwitch& sw : cli::FamilySwitches("qwen4exp")) {
-      fuse = fuse || (sw.key == "SUPERROC_FN_XPERT_FUSE" && sw.value == "1" &&
-                      sw.tier == cli::FamilyTier::kExact);
-      overlap =
-          overlap || (sw.key == "SUPERROC_FN_ROUND_OVERLAP" &&
-                      sw.value == "1" && sw.tier == cli::FamilyTier::kExact);
+      const bool exact_on =
+          sw.value == "1" && sw.tier == cli::FamilyTier::kExact;
+      fuse = fuse || (sw.key == "SUPERROC_FN_XPERT_FUSE" && exact_on);
+      overlap = overlap || (sw.key == "SUPERROC_FN_ROUND_OVERLAP" && exact_on);
+      combine =
+          combine || (sw.key == "SUPERROC_FN_FUSE_MOE_COMBINE" && exact_on);
+      prep = prep || (sw.key == "SUPERROC_FN_FUSE_ATTN_PREP" && exact_on);
       tuned = tuned || sw.tier == cli::FamilyTier::kTuned;
     }
-    Check(fuse && overlap && !tuned,
-          "qwen4exp has the two exact switches and no tuned tier");
+    Check(fuse && overlap && combine && prep && !tuned,
+          "qwen4exp has the four exact switches and no tuned tier");
   }
   const fs::path qfn = dir / "qfn.gguf";
   WriteTinyGguf(qfn, "qwen4exp", {0, 2});

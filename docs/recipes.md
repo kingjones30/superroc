@@ -130,14 +130,16 @@ tier only. The
 other families run their fastest exact paths without switches. The exact
 switches were checked on these storage layouts so far: the Inkling 2 Mini
 `A4H8X` file, `Flint-M7` and the PAS layout of Flint and Flint 1.1, the
-Ling-3.0-flash ROCmFP4 file, the Qwen4-35B-A3B ROCmFP4 file and the LFM2.5
-1.2B, 8B-A1B and 24B-A2B ROCmFP4 files. LFM2's exact switch
+Ling-3.0-flash ROCmFP4 file, the Qwen4-35B-A3B and Qwen3.8-Flash-Next ROCmFP4
+files and the LFM2.5 1.2B, 8B-A1B and 24B-A2B ROCmFP4 files. LFM2's exact switch
 (`SUPERROC_ATTN_LFM2_WIDE`) changes how one-token attention reads the key /
 value cache; it matters at long context (about +11 % decode at 16K tokens and
 +17 % at 32K on the 1.2B file) and leaves every token unchanged. The `qwen4exp`
-switches (`SUPERROC_FN_XPERT_FUSE`, `SUPERROC_FN_ROUND_OVERLAP`) speed up only
-the MTP verify of ROCmFP4 experts; a Qwen4 Q4_K_M or a Qwen3.8-Flash-Next file
-holds them by default, since they gain nothing measurable there.
+switches (`SUPERROC_FN_XPERT_FUSE`, `SUPERROC_FN_ROUND_OVERLAP`,
+`SUPERROC_FN_FUSE_MOE_COMBINE`, `SUPERROC_FN_FUSE_ATTN_PREP`) speed up only the
+MTP verify steps of generation (about +1 % on the Flash-Next ROCmFP4 file); a
+Qwen4 Q4_K_M file holds them by default, since they gain nothing measurable
+there.
 
 ## Recipe files
 
