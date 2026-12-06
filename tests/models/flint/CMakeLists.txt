@@ -56,4 +56,8 @@ if (ENGINE_ENABLE_HIP)
   add_flint_hip_test(flint_ffn_fuse_test
     tests/models/flint/hip/flint_ffn_fuse_test.cpp
     "hip;gpu;kernels;flint")
+
+  add_flint_hip_test(flint_router_vote_test
+    tests/models/flint/hip/flint_router_vote_test.cpp
+    "hip;gpu;kernels;flint")
 endif()

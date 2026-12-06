@@ -1653,6 +1653,9 @@ __global__ void FlintFusedQkRopeKernel(
 // next layer and runs the verbatim pick over the logits with its 256 threads.
 // The counter is device-global and the decode step is single-stream, so the
 // reset-in-kernel covers graph replay and back-to-back layers.
+// The counter is shared by every launch of this kernel in the process, so two
+// launches of the same kernel must never overlap (one decode stream per
+// process).
 __device__ unsigned int flint_fuse_router_counter = 0U;
 
 __global__ void FlintFusedRouterF16Kernel(
@@ -1706,6 +1709,7 @@ __global__ void FlintFusedRouterF16Kernel(
   if (is_last_sh == 0) {
     return;
   }
+  __threadfence();
   // Verbatim Lfm2MoePickKernel body for a single token (t = 0): same sigmoid,
   // same bias add, the same n_used rounds of the block argmax (larger sel
   // wins, equal sel -> lower id, NaN sel never wins) and the same normalization.
@@ -1718,7 +1722,8 @@ __global__ void FlintFusedRouterF16Kernel(
   constexpr double kMoeWeightFloor = 6.103515625e-5;
   float sel = -INFINITY;
   if (te < n_expert) {
-    const float logit = logits[te];
+    const float logit = __hip_atomic_load(logits + te, __ATOMIC_RELAXED,
+                                          __HIP_MEMORY_SCOPE_AGENT);
     const float p = 1.0F / (1.0F + expf(-logit));
     p_sh[te] = p;
     sel = p + bias[te];
@@ -1774,6 +1779,9 @@ __global__ void FlintFusedRouterF16Kernel(
 // Wave32FusedQuantSwiGLUGEMVKernel_2Rows verbatim, one row pair per wave
 // (pair = shexp block * 8 + wave), so every logit, id, weight and activation
 // is bit-identical to the two launches.
+// The counter is shared by every launch of this kernel in the process, so two
+// launches of the same kernel must never overlap (one decode stream per
+// process).
 __device__ unsigned int flint_ffn_head_counter = 0U;
 
 constexpr std::uint32_t kFfnHeadWaves = kFlintFuseThreads / 32U;
@@ -1910,6 +1918,7 @@ __launch_bounds__(kFlintFuseThreads, 2) __global__ void FlintFfnHeadKernel(
   if (is_last_sh == 0) {
     return;
   }
+  __threadfence();
   const std::uint32_t te = threadIdx.x;
   __shared__ float p_sh[kFlintFuseThreads];
   __shared__ float red_v[kFlintFuseThreads];
@@ -1976,6 +1985,9 @@ __launch_bounds__(kFlintFuseThreads, 2) __global__ void FlintFfnHeadKernel(
 // the counter and runs Lfm2AddRMSNormQ8Kernel's body verbatim with its 256
 // threads, reading the projection back at device scope. Same y, hidden, out,
 // qs and ds as the two launches.
+// The counter is shared by every launch of this kernel in the process, so two
+// launches of the same kernel must never overlap (one decode stream per
+// process).
 __device__ unsigned int flint_oproj_norm_counter = 0U;
 
 __launch_bounds__(kFlintFuseThreads, 2) __global__ void FlintOprojNormQ8Kernel(
@@ -2141,7 +2153,7 @@ FlintLaunchStatus LaunchFlintFusedRouterF16(
   if (x == nullptr || gate_inp_f16 == nullptr || bias == nullptr ||
       logits == nullptr || ids == nullptr || weights == nullptr ||
       n_expert == 0 || n_expert > kFlintFuseThreads || n_used == 0 ||
-      n_used > 8U) {
+      n_used > 8U || n_used > n_expert) {
     return Bad("flint fused router refused by host audit");
   }
   if (k == 0 || (k % 8U) != 0U) {
@@ -2162,8 +2174,9 @@ FlintLaunchStatus LaunchFlintFfnHead(
   if (x == nullptr || gate_inp_f16 == nullptr || bias == nullptr ||
       logits == nullptr || ids == nullptr || weights == nullptr ||
       n_expert == 0 || n_expert > kFlintFuseThreads || n_used == 0 ||
-      n_used > 8U || shexp_gate_q8_0 == nullptr || shexp_up_q8_0 == nullptr ||
-      shexp_out == nullptr || shexp_ff < 2U || (shexp_ff % 2U) != 0U) {
+      n_used > 8U || n_used > n_expert || shexp_gate_q8_0 == nullptr ||
+      shexp_up_q8_0 == nullptr || shexp_out == nullptr || shexp_ff < 2U ||
+      (shexp_ff % 2U) != 0U) {
     return Bad("flint ffn head refused by host audit");
   }
   if (k == 0 || (k % 32U) != 0U) {
