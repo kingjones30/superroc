@@ -1364,8 +1364,12 @@ static bool RunF1Wide(QwenGpuArena& arena,
   const std::size_t rb_ff = superroc_fp4_row_bytes(qtype, 1152);
   if (models::inkling2::Inkling2MoePlanEnabled()) {
     // The union plan first (one thread per pair), then a gate + up that
-    // reads it for 1..3 rows (from 4 rows the self-planning kernel is
-    // faster). Outputs equal the default order's byte for byte.
+    // reads it, for every row count: equal at 4..5 rows and faster from 6
+    // (at 8 rows the pair-table form of the self-planning kernel holds 2
+    // blocks per WGP; its lean form is still slower than this one).
+    // SUPERROC_INK_MOE_GATE_PLAN_ROWS=1..8 keeps the plan-fed kernel up to
+    // that many rows and the self-planning one above. Outputs equal the
+    // default order's byte for byte.
     if (superroc_ink_moe_wide_plan(
             wide_ids, static_cast<int>(nrows), static_cast<int>(n_exec),
             static_cast<int>(n_expert), g_ink_wide_plan, g_ink_wide_rc,
@@ -1373,8 +1377,15 @@ static bool RunF1Wide(QwenGpuArena& arena,
       Inkling2RowsFallbackOnce(9, "wide-plan-first");
       return false;
     }
+    static const std::uint32_t plan_rows = [] {
+      const char* e = std::getenv("SUPERROC_INK_MOE_GATE_PLAN_ROWS");
+      if (e == nullptr || e[0] < '1' || e[0] > '8' || e[1] != '\0') {
+        return 8U;
+      }
+      return static_cast<std::uint32_t>(e[0] - '0');
+    }();
     const int gate_rc =
-        nrows <= 3
+        nrows <= plan_rows
             ? superroc_ink_moe_wide_gate_plan(
                   layer.ffn_gate_up_exps.data, rb_k, g_ink_wide_plan,
                   static_cast<int>(nrows), wide_xq, wide_xd, g_ink_wide_hq,
@@ -1394,7 +1405,10 @@ static bool RunF1Wide(QwenGpuArena& arena,
     static bool said = false;
     if (!said) {
       said = true;
-      std::fprintf(stderr, "inkling2: plan-fed routed experts on\n");
+      std::fprintf(stderr,
+                   "inkling2: plan-fed routed experts on (plan-fed gate up "
+                   "to %u rows)\n",
+                   static_cast<unsigned>(plan_rows));
     }
   } else {
     if (superroc_ink_moe_wide_gate(

@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
@@ -140,7 +141,7 @@ __device__ __forceinline__ void dotb_row(int2 v0, int2 v1, int2 v2, int2 v3,
 // block reads the pass's R * n_used expert ids and builds the distinct list
 // itself; the grid is R * 8 * 6 and blocks beyond the distinct count return at
 // once. 4 waves x 16 steps x 3 outputs = 192 outputs per block.
-template <int R, bool MASKED>
+template <int R, bool MASKED, bool LEAN = false>
 __global__ void InkMoeWideGate(const uint8_t* gate_up, size_t rb_k,
                                const int* ids_d, const int8_t* xq,
                                const float* xd, int8_t* hq, float* hd, int n_ff,
@@ -158,13 +159,47 @@ __global__ void InkMoeWideGate(const uint8_t* gate_up, size_t rb_k,
   const int e_idx = (int)blockIdx.x / BPE;
   const int jb = (int)blockIdx.x - e_idx * BPE;
 
+  // LEAN keeps no pair table: thread 0 lists the block's own expert's pairs
+  // by one ascending scan of the ids, which is the table's row for that
+  // expert (pairs ascending), so s_f and every sum are the same; the block
+  // drops 16 KB of LDS (more blocks per WGP from 4 rows on).
   __shared__ int s_distinct[64];
   __shared__ int s_counts[64];
-  __shared__ int s_pairs[64 * 64];
+  __shared__ int s_pairs[LEAN ? 1 : 64 * 64];
   __shared__ int s_D;
+  __shared__ int s_f[64];
   if (tid == 0) {
-    s_D = InkMoeBuildDistinct(ids_d, R, n_used, n_expert, s_distinct,
-                              s_counts, s_pairs);
+    if (LEAN) {
+      int D = 0;
+      const int npairs = R * n_used;
+      for (int f = 0; f < npairs; ++f) {
+        const int id = ids_d[f];
+        if (id < 0 || id >= n_expert) {
+          D = -1;
+          break;
+        }
+        int d = -1;
+        for (int i = 0; i < D; ++i) {
+          if (s_distinct[i] == id) {
+            d = i;
+            break;
+          }
+        }
+        if (d < 0) {
+          d = D++;
+          s_distinct[d] = id;
+          s_counts[d] = 0;
+        }
+        if (d == e_idx) {
+          s_f[s_counts[d]] = f;
+        }
+        s_counts[d] += 1;
+      }
+      s_D = D;
+    } else {
+      s_D = InkMoeBuildDistinct(ids_d, R, n_used, n_expert, s_distinct,
+                                s_counts, s_pairs);
+    }
     if (s_D < 0) {
       *rc = -1;
     }
@@ -181,10 +216,11 @@ __global__ void InkMoeWideGate(const uint8_t* gate_up, size_t rb_k,
   __shared__ int8_t sx[R][2304];
   __shared__ float sd[R][72];
   __shared__ float sh[R][W * UN * 3];
-  __shared__ int s_f[64];
 
-  for (int i = tid; i < P; i += 32 * W) {
-    s_f[i] = s_pairs[e_idx * 64 + i];
+  if (!LEAN) {
+    for (int i = tid; i < P; i += 32 * W) {
+      s_f[i] = s_pairs[e_idx * 64 + i];
+    }
   }
   for (int i = tid; i < R * 576; i += 32 * W) {
     ((int*)sx)[i] = ((const int*)xq)[i];
@@ -686,11 +722,21 @@ int superroc_ink_moe_wide_gate(const void* gate_up, size_t rb_k,
     return SUPERROC_FP4_ERR_ARG;
   }
   const int grid = rows * 8 * 6;
-#define INK_WIDE_GATE(RR)                                                  \
-  case RR:                                                                 \
-    InkMoeWideGate<RR, (RR > 2)><<<grid, 128, 0, stream>>>(                \
-        (const uint8_t*)gate_up, rb_k, ids_d, xq, xd, hq, hd, n_ff, n_used, \
-        n_expert, rc_d, beta, lb);                                         \
+  static const bool lean = [] {
+    const char* e = std::getenv("SUPERROC_INK_MOE_GATE_LEAN");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
+#define INK_WIDE_GATE(RR)                                                    \
+  case RR:                                                                   \
+    if (lean) {                                                              \
+      InkMoeWideGate<RR, (RR > 2), true><<<grid, 128, 0, stream>>>(          \
+          (const uint8_t*)gate_up, rb_k, ids_d, xq, xd, hq, hd, n_ff,        \
+          n_used, n_expert, rc_d, beta, lb);                                 \
+    } else {                                                                 \
+      InkMoeWideGate<RR, (RR > 2)><<<grid, 128, 0, stream>>>(                \
+          (const uint8_t*)gate_up, rb_k, ids_d, xq, xd, hq, hd, n_ff,        \
+          n_used, n_expert, rc_d, beta, lb);                                 \
+    }                                                                        \
     break
   switch (rows) {
     INK_WIDE_GATE(1);

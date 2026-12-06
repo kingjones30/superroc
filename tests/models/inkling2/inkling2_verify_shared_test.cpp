@@ -2,9 +2,12 @@
 // fixed-seed synthetic data (no model file):
 //  - the plan-fed routed gate + up (superroc_ink_moe_wide_plan then
 //    superroc_ink_moe_wide_gate_plan) against the self-planning gate + up
-//    (superroc_ink_moe_wide_gate): hq and hd bytes, 1..4 rows, distinct
+//    (superroc_ink_moe_wide_gate): hq and hd bytes, 1..8 rows, distinct
 //    experts per row, an expert repeated across rows, and every row on
-//    the same expert set;
+//    the same expert set; the self-planning kernel in its default form
+//    (no pair table) and with SUPERROC_INK_MOE_GATE_LEAN=0 (a second CTest
+//    entry), so both forms equal the plan-fed kernel and each other; eight
+//    rows over 64 experts: 64 distinct, 64 pairs on one expert, drawn ids;
 //  - the shared-tile rows attention (S2 and V6 forms) against one
 //    LaunchInkling2DecodeAttentionV2 call per row at pos0 + r: out bytes,
 //    2..4 rows, local (ring) and full-context visits, with and without the
@@ -107,7 +110,8 @@ constexpr float kBeta = 4.0F;
 constexpr float kLinearBeta = 25.0F;
 
 void GateCase(std::mt19937& rng, const std::string& name, int rows,
-              const std::vector<int>& ids, const std::uint8_t* d_w) {
+              const std::vector<int>& ids, const std::uint8_t* d_w,
+              int n_experts = kExperts) {
   std::uniform_int_distribution<int> qdist(-127, 127);
   std::uniform_real_distribution<float> sdist(0.001F, 0.02F);
   std::vector<std::int8_t> xq(static_cast<std::size_t>(rows) * kHidden);
@@ -135,8 +139,8 @@ void GateCase(std::mt19937& rng, const std::string& name, int rows,
   if (ok) {
     rc_a = superroc_ink_moe_wide_gate(
         d_w, kRowBytes, d_ids, rows, d_xq, d_xd, d_hq_a, d_hd_a, kFf, kUsed,
-        kExperts, kHidden, kBeta, kLinearBeta, d_rc, nullptr);
-    rc_p = superroc_ink_moe_wide_plan(d_ids, rows, kUsed, kExperts, d_plan,
+        n_experts, kHidden, kBeta, kLinearBeta, d_rc, nullptr);
+    rc_p = superroc_ink_moe_wide_plan(d_ids, rows, kUsed, n_experts, d_plan,
                                       d_rc, nullptr);
     rc_b = superroc_ink_moe_wide_gate_plan(
         d_w, kRowBytes, d_plan, rows, d_xq, d_xd, d_hq_b, d_hd_b, kFf, kUsed,
@@ -176,7 +180,7 @@ void GateCases(std::mt19937& rng) {
   if (d_w == nullptr || !ToDev(w, d_w)) {
     return;
   }
-  for (int rows = 1; rows <= 4; ++rows) {
+  for (int rows = 1; rows <= 8; ++rows) {
     // Distinct experts within each row, chosen at random.
     std::vector<int> ids;
     for (int r = 0; r < rows; ++r) {
@@ -207,6 +211,28 @@ void GateCases(std::mt19937& rng) {
     }
   }
   (void)hipFree(d_w);
+  // Eight rows over 64 experts: every pair on its own expert (64 distinct),
+  // all 64 pairs on one expert, and ids drawn with replacement.
+  constexpr int kWide = 64;
+  const std::size_t w64_bytes =
+      static_cast<std::size_t>(kWide) * 2 * kFf * kRowBytes;
+  std::vector<std::uint8_t> w64(w64_bytes);
+  for (auto& b : w64)
+    b = static_cast<std::uint8_t>(bdist(rng));
+  std::uint8_t* d_w64 = DevAlloc<std::uint8_t>(w64_bytes);
+  if (d_w64 == nullptr || !ToDev(w64, d_w64)) {
+    return;
+  }
+  std::vector<int> disjoint(8 * kUsed), one(8 * kUsed, 3), drawn(8 * kUsed);
+  std::uniform_int_distribution<int> edist(0, kWide - 1);
+  for (int f = 0; f < 8 * kUsed; ++f) {
+    disjoint[f] = (f * 37) % kWide;
+    drawn[f] = edist(rng);
+  }
+  GateCase(rng, "64-distinct", 8, disjoint, d_w64, kWide);
+  GateCase(rng, "64-pairs-one-expert", 8, one, d_w64, kWide);
+  GateCase(rng, "drawn-with-replacement", 8, drawn, d_w64, kWide);
+  (void)hipFree(d_w64);
 }
 
 // ---- shared-tile rows attention -----------------------------------------

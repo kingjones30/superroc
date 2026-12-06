@@ -407,6 +407,13 @@ if (ENGINE_ENABLE_HIP)
   set_tests_properties(inkling2_verify_shared_test PROPERTIES
     LABELS "hip;gpu;models;inkling2"
     SKIP_RETURN_CODE 77)
+  # The same checks with the self-planning gate + up in its pair-table form.
+  add_test(NAME inkling2_verify_shared_table_test
+    COMMAND inkling2_verify_shared_test)
+  set_tests_properties(inkling2_verify_shared_table_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    ENVIRONMENT "SUPERROC_INK_MOE_GATE_LEAN=0"
+    SKIP_RETURN_CODE 77)
   # F16 routed gate/up hook vs today's W8A8 gate/up inside the MoE
   # (no model file; random type-100 stacks). Needs the inkling2 prefill TU
   # (InkMoeGateUpF16) and the Flash-Next routed kernels (LANGUAGE HIP).
