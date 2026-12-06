@@ -1455,7 +1455,7 @@ struct TextRunnerPool::Request::Impl {
       // Cold long prompts still retain the last grid point for late edits.
       // A grid point just before the prompt end saves little on an edit but
       // would split the final prefill pass and store another snapshot.
-      constexpr std::size_t interval = 2048;
+      const std::size_t interval = runner->PromptCheckpointInterval();
       constexpr std::size_t tail = 128;
       const auto grid_points = (prompt.size() - 1) / interval;
       const auto count = std::min(grid_points, CacheGridCheckpoints());

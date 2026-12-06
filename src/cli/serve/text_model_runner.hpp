@@ -504,6 +504,12 @@ public:
   [[nodiscard]] virtual bool SkipsIntermediatePromptCheckpoints() const {
     return false;
   }
+  /// Spacing of the interior grid checkpoints a cold prefill plans. Each
+  /// one ends a prompt pass, so a runner whose passes hold more rows than
+  /// this would run shorter passes than it can. Default 2048 rows.
+  [[nodiscard]] virtual std::size_t PromptCheckpointInterval() const {
+    return 2048;
+  }
   [[nodiscard]] virtual std::unique_ptr<ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger&, std::size_t) const;
   [[nodiscard]] virtual std::unique_ptr<TextRunnerState> BindComponentState(

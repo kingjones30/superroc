@@ -1551,6 +1551,14 @@ private:
 
 class QwenTextRunner final : public HipTextModelRunner {
 public:
+  // Inkling 2: the grid follows the prompt-pass width, so a pass of
+  // SUPERROC_INK_PREFILL_CHUNK rows is not cut at every 2048 rows. A cut
+  // point never changes a value (each pass continues the same state).
+  [[nodiscard]] std::size_t PromptCheckpointInterval() const override {
+    return model_->GetConfig().inkling2
+               ? models::inkling2::Inkling2PrefillChunk()
+               : HipTextModelRunner::PromptCheckpointInterval();
+  }
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     // Flint's template teaches <tool_call>NAME<arg_key>K</arg_key>...
     return model_->GetConfig().flint

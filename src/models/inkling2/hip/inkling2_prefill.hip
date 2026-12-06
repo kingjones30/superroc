@@ -66,9 +66,9 @@ namespace {
 
 // One batched prompt pass holds at most one chunk (SUPERROC_INK_PREFILL_CHUNK,
 // read once: 2048 default, 4096 opt-in). The local rings are sized from the
-// same value via KvLocalPlaneRows.
-const std::uint32_t kPrefillMaxTokens =
-    models::inkling2::Inkling2PrefillChunk();
+// same value via KvLocalPlaneRows. Read at first use, never during static
+// initialisation: a namespace-scope copy was taken before main, ahead of the
+// recipe's environment, and pinned every served pass to 2048 rows.
 constexpr float kControlRmsEps = 1e-6F;
 constexpr float kExpertNormEps = 1e-20F;
 
@@ -3956,7 +3956,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                         std::uint32_t n_img,
                         float* row_conv_out,
                         float* tap_host_out, std::uint32_t tap_first_row) {
-  if (n == 0 || n > kPrefillMaxTokens) {
+  if (n == 0 || n > models::inkling2::Inkling2PrefillChunk()) {
     throw std::runtime_error("inkling2 prefill: token count out of range");
   }
   if (n_img > n ||
