@@ -1137,7 +1137,14 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
       } catch (...) {
         if (!impl_->resources->adapter->Invalidate(request.slot.Execution()))
           throw;
+        // The slot is cold again, so the restore must read as if it never
+        // happened: the entry has no history now, and a lease that still
+        // reported the restore would let the first capture dereference it.
         clean = true;
+        restored = false;
+        request.disk_hit = false;
+        request.cached = 0;
+        request.source = {};
         request.restored = 0;
       }
     }

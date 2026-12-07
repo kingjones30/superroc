@@ -331,6 +331,166 @@ void FailedRestoreResetsOnce() {
   assert(runner->adapter->RecurrentHash(cold.slot) ==
          runner->adapter->RecurrentHash(state.slot));
 }
+
+void FailedPostRestoreStepKeepsTheLeaseCold() {
+  // A disk restore can succeed and then fail to build the restored history:
+  // RestoredUnshared reserves metadata, and a refused reservation leaves the
+  // restore flag set while the slot is invalidated. The lease must come back
+  // cold - or the caller receives a "restored" lease whose entry has no
+  // history and its first capture dereferences null.
+  // The adapter forwards to the fixture and arms the ledger fault at the end
+  // of a successful restore (Validate): the next reservation along the same
+  // path is the one that builds the restored history, so the fault lands
+  // after the restore has already reported success.
+  class RestoreHookAdapter final : public cache::Adapter {
+  public:
+    explicit RestoreHookAdapter(std::unique_ptr<FakeAdapter> inner)
+        : inner_(std::move(inner)) {}
+
+    void Arm(cache::ResourceLedger& ledger) {
+      ledger_ = &ledger;
+      armed_.store(true, std::memory_order_release);
+    }
+
+    [[nodiscard]] FakeAdapter& fake() const noexcept { return *inner_; }
+    [[nodiscard]] cache::Capabilities GetCapabilities() const override {
+      return inner_->GetCapabilities();
+    }
+    [[nodiscard]] std::span<const cache::ComponentDescriptor> Components()
+        const override {
+      return inner_->Components();
+    }
+    [[nodiscard]] cache::Identity CompatibilityIdentity() const override {
+      return inner_->CompatibilityIdentity();
+    }
+    [[nodiscard]] std::unique_ptr<cache::Slot> CreateSlot(
+        cache::MutationGuard& guard) override {
+      return inner_->CreateSlot(guard);
+    }
+    [[nodiscard]] std::vector<cache::ComponentPosition> Positions(
+        const cache::Slot& slot) const override {
+      return inner_->Positions(slot);
+    }
+    [[nodiscard]] std::vector<cache::Rows> PlanPrefill(
+        const cache::Slot& slot, cache::Rows first,
+        cache::Rows end) const override {
+      return inner_->PlanPrefill(slot, first, end);
+    }
+    [[nodiscard]] std::vector<cache::ComponentPosition>
+    PrefillCheckpointPositions(const cache::Slot& slot,
+                               cache::Rows boundary) const override {
+      return inner_->PrefillCheckpointPositions(slot, boundary);
+    }
+    void BeginRestore(
+        cache::Slot& slot,
+        std::span<const cache::ComponentPosition> positions) override {
+      inner_->BeginRestore(slot, positions);
+    }
+    [[nodiscard]] cache::Completion CapturePrivate(
+        const cache::Slot& slot, cache::ComponentId id,
+        std::span<std::byte> bytes, cache::Stream& stream) override {
+      return inner_->CapturePrivate(slot, id, bytes, stream);
+    }
+    [[nodiscard]] cache::Completion CopyRowsOut(
+        const cache::Slot& slot, cache::ComponentId id, cache::Rows first,
+        cache::Rows end, std::span<std::byte> bytes,
+        cache::Stream& stream) override {
+      return inner_->CopyRowsOut(slot, id, first, end, bytes, stream);
+    }
+    [[nodiscard]] std::span<const std::byte> BorrowRowsView(
+        const cache::Slot& slot, cache::ComponentId id, cache::Rows first,
+        cache::Rows end) const override {
+      return inner_->BorrowRowsView(slot, id, first, end);
+    }
+    [[nodiscard]] cache::Completion CopyRowsIn(cache::Slot& slot,
+                                               cache::ComponentId id,
+                                               cache::Rows first,
+                                               cache::Rows end,
+                                               std::span<const std::byte> bytes,
+                                               cache::Stream& stream) override {
+      return inner_->CopyRowsIn(slot, id, first, end, bytes, stream);
+    }
+    [[nodiscard]] cache::Completion LoadPrivate(
+        cache::Slot& slot, cache::ComponentId id,
+        std::span<const std::byte> bytes, cache::Stream& stream) override {
+      return inner_->LoadPrivate(slot, id, bytes, stream);
+    }
+    [[nodiscard]] cache::Completion CapturePrivatePiece(
+        const cache::Slot& slot, cache::ComponentId id, std::size_t offset,
+        std::span<std::byte> bytes, cache::Stream& stream) override {
+      return inner_->CapturePrivatePiece(slot, id, offset, bytes, stream);
+    }
+    [[nodiscard]] cache::Completion LoadPrivatePiece(
+        cache::Slot& slot, cache::ComponentId id, std::size_t offset,
+        std::span<const std::byte> bytes, cache::Stream& stream) override {
+      return inner_->LoadPrivatePiece(slot, id, offset, bytes, stream);
+    }
+    [[nodiscard]] bool Validate(
+        cache::Slot& slot,
+        std::span<const cache::ComponentPosition> positions) override {
+      const bool ok = inner_->Validate(slot, positions);
+      if (ok && armed_.exchange(false) && ledger_ != nullptr)
+        ledger_->FailAfter(cache::LedgerStep::kReserve, 0);
+      return ok;
+    }
+    [[nodiscard]] bool Invalidate(cache::Slot& slot) noexcept override {
+      return inner_->Invalidate(slot);
+    }
+
+  private:
+    std::unique_ptr<FakeAdapter> inner_;
+    cache::ResourceLedger* ledger_{};
+    std::atomic<bool> armed_{false};
+  };
+  class HookRunner final : public Runner {
+  public:
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger, std::size_t ram) const override {
+      auto resources = Runner::CreateComponentCacheResources(ledger, ram);
+      auto inner = std::unique_ptr<FakeAdapter>(
+          dynamic_cast<FakeAdapter*>(resources->adapter.release()));
+      auto hook = std::make_unique<RestoreHookAdapter>(std::move(inner));
+      hook->Arm(ledger);
+      resources->adapter = std::move(hook);
+      return resources;
+    }
+    std::unique_ptr<TextRunnerState> BindComponentState(
+        cache::Adapter& adapter, cache::Slot& slot) const override {
+      auto& hook = dynamic_cast<RestoreHookAdapter&>(adapter);
+      return std::make_unique<State>(hook.fake(), slot);
+    }
+  };
+  char pattern[] = "/tmp/superroc-component-restore-flag-test-XXXXXX";
+  const std::filesystem::path directory = mkdtemp(pattern);
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 1 << 20,
+                                        .staging_capacity_bytes = 8,
+                                        .min_checkpoint_step_tokens = 1};
+  std::vector<TextRunnerToken> seed(600);
+  std::iota(seed.begin(), seed.end(), 10);
+  {
+    auto runner = std::make_shared<Runner>();
+    TextRunnerPool pool(runner, 1, disk);
+    auto first = pool.Acquire(seed);
+    Prefill(first);
+    (void)Generate(first);
+    (void)first.Commit();
+  }
+  {
+    auto runner = std::make_shared<HookRunner>();
+    TextRunnerPool pool(runner, 1, disk);
+    auto restored = pool.Acquire(seed);
+    assert(!restored.cache_hit() && !restored.cache_disk_hit());
+    assert(restored.cached_prompt_tokens() == 0);
+    // The lease is cold: the whole prompt is new payload, and the captures
+    // of a normal serve work on it. A lease that still reported the restore
+    // would dereference the entry's null history at the first capture.
+    Prefill(restored);
+    (void)Generate(restored);
+    (void)restored.Commit();
+  }
+  std::filesystem::remove_all(directory);
+}
 void RestoreFromBusyBorrowedSource() {
   auto runner = std::make_shared<Runner>();
   ComponentTextCache cache(runner, 2, 1 << 22, {});
@@ -1657,6 +1817,7 @@ int main() {
   InPassCapturePreservesBoundaryAndLiveTail();
   ColdAcquireResetsOnce();
   FailedRestoreResetsOnce();
+  FailedPostRestoreStepKeepsTheLeaseCold();
   RestoreFromBusyBorrowedSource();
   ImageAfterCachedTextPrefixCaptures();
   ColdAssignmentPrefersPreservedSlot();
