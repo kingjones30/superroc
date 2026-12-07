@@ -1826,6 +1826,33 @@ void TestHistoryEditsRestoreIntermediateCheckpoints() {
   Expect(tail_stats->prefill_spans == std::vector<std::size_t>{2048, 252},
          "a grid point farther from the prompt end is still retained");
   past_tail.Invalidate();
+
+  // The cut rows are a function of the prompt: a repeat of a prompt whose
+  // grid snapshot is already stored is cut at the same rows (a pass cut at
+  // a row and one that is not compute different roundings), and the stored
+  // point is not copied again. Reuse off, as with cache_prompt false.
+  auto repeat_stats = std::make_shared<FakeStats>();
+  TextRunnerPool repeat_pool(
+      std::make_shared<LongSnapshotRunner>(repeat_stats, 64, 256, 4096), 1);
+  const std::vector<TextRunnerToken> repeat_prompt(2300, 3);
+  std::vector<std::vector<std::size_t>> repeat_spans;
+  std::vector<std::size_t> repeat_captures;
+  for (int serve = 0; serve < 2; ++serve) {
+    repeat_stats->prefill_spans.clear();
+    const auto captures = repeat_stats->snapshot_captures;
+    auto repeat = repeat_pool.Acquire(repeat_prompt, {}, {}, {}, false);
+    Expect(!repeat.cache_hit(), "a request without reuse is a miss");
+    while (!repeat.prefill_complete())
+      (void)repeat.Prefill(32768);
+    repeat.Commit();
+    repeat_spans.push_back(repeat_stats->prefill_spans);
+    repeat_captures.push_back(repeat_stats->snapshot_captures - captures);
+  }
+  Expect(repeat_spans[0] == std::vector<std::size_t>{2048, 252} &&
+             repeat_spans[1] == repeat_spans[0],
+         "a repeat serve cuts the prompt pass at the first serve's rows");
+  Expect(repeat_captures[1] < repeat_captures[0],
+         "a stored grid point is cut again but not copied again");
 }
 
 /// A client that rewrites the assistant turn, as one that drops reasoning

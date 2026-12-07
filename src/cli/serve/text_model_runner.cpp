@@ -1456,6 +1456,14 @@ struct TextRunnerPool::Request::Impl {
       // Cold long prompts still retain the last grid point for late edits.
       // A grid point just before the prompt end saves little on an edit but
       // would split the final prefill pass and store another snapshot.
+      // The cuts are a function of the prompt and the reused frontier only,
+      // never of what the store already holds: a prompt pass cut at a row
+      // and one that is not are different computations (other GEMM tiles,
+      // other attention launches), so skipping a point whose snapshot exists
+      // gave a repeat of the same prompt, even with cache_prompt false, a
+      // different reply from its first serve. A point that is already
+      // stored is still cut; the capture at it sees the snapshot and copies
+      // nothing (CaptureBoundarySnapshotNow).
       const std::size_t interval = runner->PromptCheckpointInterval();
       constexpr std::size_t tail = 128;
       const auto grid_points = (prompt.size() - 1) / interval;
@@ -1466,9 +1474,7 @@ struct TextRunnerPool::Request::Impl {
             position - prefill_offset >= interval &&
             prompt.size() - position > tail &&
             position != snapshot_tokens.size() &&
-            position != stable_prefix_position &&
-            !lease.HasSnapshotFor(
-                std::span<const TextRunnerToken>(prompt).first(position)))
+            position != stable_prefix_position)
           checkpoints.push_back(position);
       }
       // Optional late point before a short closing tail (see
@@ -1479,9 +1485,7 @@ struct TextRunnerPool::Request::Impl {
         if (position > prefill_offset && position - prefill_offset >= 512 &&
             position != snapshot_tokens.size() &&
             position != stable_prefix_position &&
-            std::ranges::find(checkpoints, position) == checkpoints.end() &&
-            !lease.HasSnapshotFor(
-                std::span<const TextRunnerToken>(prompt).first(position))) {
+            std::ranges::find(checkpoints, position) == checkpoints.end()) {
           checkpoints.push_back(position);
           std::ranges::sort(checkpoints);
         }
