@@ -3221,7 +3221,7 @@ public:
       bool recognize_tools, ToolMarkerSet markers, ToolCloserSet closers,
       std::span<const tokenization::ChatTool> tools, bool muse_channels = false,
       std::optional<sampling::JsonConstraint::ToolFormat> format = {},
-      bool inkling = false)
+      bool inkling = false, bool start_in_tools = false)
       : emit_piece_(std::move(emit_piece)),
         raw_content_(structured || tool_only),
         tool_only_(tool_only),
@@ -3235,7 +3235,17 @@ public:
         extract_reasoning_(
             initial_output_state ==
             TextGenerationBackend::InitialOutputState::kReasoning) {
-    if (inkling_) {
+    if (start_in_tools) {
+      // The prompt already carries the tool opener the markers match (an
+      // LFM2 required call is rendered prefilled with it), so the generated
+      // text starts inside the call block. Hold every byte until the final
+      // parse decides: a parsed call is dropped (Finish sees
+      // hide_tool_markup), a failed one is emitted as content together with
+      // the restored opener, exactly as the buffered parse reports it.
+      state_ = State::kContent;
+      tool_mode_ = true;
+      hidden_.assign(kLfm2CallStart);
+    } else if (inkling_) {
       // The block tags decide the channel; the prompt's output state is
       // irrelevant, exactly as for the Muse channels.
       state_ = State::kInklingHeader;
@@ -4501,6 +4511,9 @@ HttpResponse StreamingResponse(
           [request, generation = std::move(generation), id, created, model,
            initial_output_state, muse = backend.muse_channel_parse(),
            lfm2 = backend.lfm2_pythonic_tools(),
+           lfm2_required =
+               lfm2_tools_offered &&
+               request.chat.tool_choice == ChatRequest::ToolChoice::kRequired,
            inkling = backend.inkling_block_parse(), markers, closers, format,
            stream_log](const HttpResponse::BodyWriter& writer) {
             bool connected = true;
@@ -4549,7 +4562,8 @@ HttpResponse StreamingResponse(
                 request.chat.constrained_tools && !request.chat.response_format,
                 !request.chat.tools.empty() &&
                     request.chat.tool_choice != ChatRequest::ToolChoice::kNone,
-                markers, closers, request.chat.tools, muse, format, inkling);
+                markers, closers, request.chat.tools, muse, format, inkling,
+                /*start_in_tools=*/lfm2_required);
             StreamingToolCalls tools([&](const ToolDelta& call) {
               // Completion without additional arguments needs no Chat delta.
               if (call.id.empty() && call.arguments.empty())
@@ -5357,6 +5371,9 @@ HttpResponse CreateCompatibilityResponse(
                     structured = chat_local.response_format != nullptr,
                     muse = backend.muse_channel_parse(),
                     lfm2 = backend.lfm2_pythonic_tools(),
+                    lfm2_required = lfm2_tools_offered &&
+                                    chat_local.tool_choice ==
+                                        ChatRequest::ToolChoice::kRequired,
                     inkling = backend.inkling_block_parse(),
                     model = backend.model_id(), format, stream_log,
                     timing](const HttpResponse::BodyWriter& writer) {
@@ -5385,7 +5402,8 @@ HttpResponse CreateCompatibilityResponse(
         structured, chat_local.constrained_tools && !chat_local.response_format,
         !chat_local.tools.empty() &&
             chat_local.tool_choice != ChatRequest::ToolChoice::kNone,
-        markers, closers, chat_local.tools, muse, format, inkling);
+        markers, closers, chat_local.tools, muse, format, inkling,
+        /*start_in_tools=*/lfm2_required);
     StreamingToolCalls tools([&](const ToolDelta& call) {
       if (output.Tool(call))
         return true;

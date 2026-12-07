@@ -250,6 +250,8 @@ public:
   bool native_tools{false};  // Ling3
   [[nodiscard]] bool inkling_block_parse() const override { return inkling; }
   bool inkling{false};  // Inkling 2 block stream
+  [[nodiscard]] bool lfm2_pythonic_tools() const override { return lfm2; }
+  bool lfm2{false};  // LFM2.5 pythonic tools
 
   bool WaitForFirstPiece() {
     std::unique_lock<std::mutex> lock(mutex);
@@ -2906,6 +2908,136 @@ void TestFlintStructuredToolCalls() {
            "the Flint tool name is preserved");
     Expect(arguments.member_str("cmd") == "echo \"hi",
            "the Flint raw string argument is preserved");
+  }
+}
+
+void TestLfm2RequiredCallNeverLeaksAsContent() {
+  // The required-call render prefills <|tool_call_start|> into the prompt,
+  // so the model writes only the pythonic body: "[get_weather(...)]" plus
+  // <|tool_call_end|>, with no opener in the output. Every transport must
+  // serve that as a tool call and no content, exactly as the buffered Chat
+  // parse (which restores the prefix) already does.
+  FakeBackend backend;
+  backend.lfm2 = true;
+  backend.pieces = {"[get_weather(city='Paris')]", "<|tool_call_end|>"};
+  const std::string body = R"({
+      "model":"test-model",
+      "messages":[{"role":"user","content":"weather in Paris?"}],
+      "tool_choice":"required",
+      "tools":[{"type":"function","function":{
+        "name":"get_weather",
+        "description":"Current weather",
+        "parameters":{"type":"object",
+          "properties":{"city":{"type":"string"}},
+          "required":["city"]}}}]
+    })";
+  for (const bool stream : {false, true}) {
+    auto request = superroc::json::parse(body);
+    request["stream"] = stream;
+    const auto response =
+        superroc::server::HandleOpenAiChat(Request(request.dump()), backend);
+    Expect(response.status == 200, "the LFM2 required call is accepted");
+    std::string content;
+    std::string finish;
+    std::vector<superroc::json::Value> calls;
+    if (!stream) {
+      const auto output = superroc::json::parse(response.body);
+      const auto& choice = output.find("choices")->items()[0];
+      finish = choice.member_str("finish_reason");
+      const auto& message = *choice.find("message");
+      if (const auto* text = message.find("content"); text && text->is_string())
+        content = text->str();
+      if (const auto* found = message.find("tool_calls"))
+        calls.assign(found->items().begin(), found->items().end());
+    } else {
+      std::string output;
+      response.streaming_body([&](std::string_view part) {
+        output += part;
+        return true;
+      });
+      std::size_t cursor = 0;
+      while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+        const auto begin = cursor + 6;
+        cursor = output.find('\n', begin);
+        const auto payload = output.substr(begin, cursor - begin);
+        if (payload == "[DONE]")
+          break;
+        const auto event = superroc::json::parse(payload);
+        const auto* choices = event.find("choices");
+        if (!choices || choices->empty())
+          continue;
+        const auto& choice = choices->items()[0];
+        if (!choice.member_str("finish_reason").empty())
+          finish = choice.member_str("finish_reason");
+        const auto* delta = choice.find("delta");
+        if (!delta)
+          continue;
+        content += delta->member_str("content");
+        if (const auto* found = delta->find("tool_calls"))
+          AppendToolDeltas(calls, *found, stream);
+      }
+    }
+    Expect(finish == "tool_calls",
+           "a required LFM2 call finishes as tool_calls");
+    Expect(content.find("[get_weather") == std::string::npos &&
+               content.find("<|tool_call_end|>") == std::string::npos,
+           "the pythonic call text never reaches Chat content");
+    Expect(calls.size() == 1, "the LFM2 required call is emitted once");
+    if (calls.size() == 1) {
+      const auto& function = *calls[0].find("function");
+      Expect(function.member_str("name") == "get_weather",
+             "the LFM2 call keeps its name");
+      const auto arguments =
+          superroc::json::parse(function.member_str("arguments"));
+      Expect(arguments.member_str("city") == "Paris",
+             "the LFM2 call keeps its argument");
+    }
+  }
+
+  // Responses builds its items from the same filter, so a buffered reply
+  // must not gain an assistant message carrying the raw call either.
+  for (const bool stream : {false, true}) {
+    auto request = superroc::json::parse(body);
+    request["stream"] = stream;
+    superroc::server::ChatRequest chat;
+    Expect(!superroc::server::ParseOpenAiResponseControls(request, &chat),
+           "the LFM2 Responses request parses");
+    const auto response = superroc::server::CreateOpenAiResponse(
+        Request(request.dump()), backend, chat, 256, {}, stream);
+    Expect(response.status == 200, "the LFM2 Responses request is accepted");
+    std::string message_text;
+    std::size_t function_calls = 0;
+    const auto collect = [&](const superroc::json::Value& completed) {
+      for (const auto& item : completed.find("output")->items()) {
+        if (item.member_str("type") == "function_call")
+          ++function_calls;
+        if (item.member_str("type") != "message")
+          continue;
+        for (const auto& part : item.find("content")->items())
+          message_text += part.member_str("text");
+      }
+    };
+    if (!stream) {
+      collect(superroc::json::parse(response.body));
+    } else {
+      response.streaming_body([&](std::string_view chunk) {
+        auto pos = chunk.find("data: ");
+        if (pos == std::string_view::npos ||
+            chunk.substr(pos + 6).starts_with("[DONE]"))
+          return true;
+        auto event = superroc::json::parse(chunk.substr(pos + 6));
+        if (event.member_str("type") == "response.output_text.delta")
+          message_text += event.member_str("delta");
+        if (event.member_str("type") == "response.completed")
+          collect(*event.find("response"));
+        return true;
+      });
+    }
+    Expect(function_calls == 1,
+           "the Responses adapter reports the required call");
+    Expect(message_text.find("[get_weather") == std::string::npos &&
+               message_text.find("<|tool_call_end|>") == std::string::npos,
+           "the Responses message never carries the pythonic call text");
   }
 }
 
@@ -7833,6 +7965,7 @@ int main() {
   TestDeepSeekRepeatedToolParameters();
   TestDeepSeekSchemaCheckedArguments();
   TestFlintStructuredToolCalls();
+  TestLfm2RequiredCallNeverLeaksAsContent();
   TestStreamingStopsAtRejectedParameter();
   TestWrongModelIsRejected();
   TestAnyModelNameAcceptedWhenAllowed();
