@@ -896,6 +896,10 @@ constexpr FamilyTier kTuned = FamilyTier::kTuned;
 // which needs the F16 dense route) does nothing without it.
 constexpr FamilyRow kFamilyRows[] = {
     // Inkling 2 Mini.
+    // Prompt pass, MMA control down (SUPERROC_INK_CTRL_MMA, tuned tier):
+    // read the two inputs once (the row sums of squares come from the
+    // staged values in the same order). No effect without that switch.
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_CTRL_ONEREAD", "1", kExact}},
     {ModelFamilyId::kInkling2Loop,
      {"SUPERROC_INK_DATTN_COMBINE_WIDE", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DATTN_SWZ", "1", kExact}},

@@ -183,6 +183,12 @@ void LaunchPrefillControlDownMma(const float* cur, const float* msg,
                                  const void* down_f16, float* gate_ranked,
                                  std::uint32_t n, std::uint32_t hidden,
                                  hipStream_t stream);
+// Test hook: the matrix-unit control down in a chosen form, two reads of
+// cur / msg (one_read false) or one (SUPERROC_INK_CTRL_ONEREAD); hidden 2304.
+void LaunchPrefillControlDownMmaForm(const float* cur, const float* msg,
+                                     const void* down_f16, float* gate_ranked,
+                                     std::uint32_t n, bool one_read,
+                                     hipStream_t stream);
 const void* Inkling2CtrlWeightF16(const void* f32_dev, std::size_t n,
                                   hipStream_t stream);
 

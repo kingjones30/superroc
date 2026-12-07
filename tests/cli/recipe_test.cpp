@@ -1138,6 +1138,14 @@ void TestFamilyTable() {
     }
     Check(verify_exact == 2,
           "inkling2 carries the two exact verify-pass switches");
+    bool oneread_exact = false;
+    for (const FamilySwitch& sw : ink_rows) {
+      if (sw.key == "SUPERROC_INK_CTRL_ONEREAD") {
+        oneread_exact = sw.value == "1" && sw.tier == FamilyTier::kExact;
+      }
+    }
+    Check(oneread_exact,
+          "inkling2 lists the one-read MMA control down in the exact tier");
     int prompt_tuned = 0;
     for (const FamilySwitch& sw : ink_rows) {
       if ((sw.key == "SUPERROC_INK_ATTN_T" ||

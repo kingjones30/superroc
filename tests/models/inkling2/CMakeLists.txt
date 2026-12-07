@@ -370,6 +370,17 @@ if (ENGINE_ENABLE_HIP)
   set_tests_properties(inkling2_ctrl_mma_test PROPERTIES
     LABELS "hip;gpu;models;inkling2"
     SKIP_RETURN_CODE 77)
+  # One-read control down vs the two-read kernel, word for word (no model
+  # file needed: fixed-seed random inputs at the real shapes).
+  add_executable(inkling2_ctrl_oneread_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_ctrl_oneread_test.cpp)
+  target_link_libraries(inkling2_ctrl_oneread_test PRIVATE
+    superroc_core superroc_qwen38_flash_next hip::host roc::hipblas roc::rocblas)
+  add_test(NAME inkling2_ctrl_oneread_test
+    COMMAND inkling2_ctrl_oneread_test)
+  set_tests_properties(inkling2_ctrl_oneread_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    SKIP_RETURN_CODE 77)
   # Fused attention prologue vs the six launches, bit for bit (no
   # model file needed: fixed-seed random inputs at the real shapes).
   add_executable(inkling2_prologue_exact_test

@@ -2301,8 +2301,8 @@ __global__ void PrefillControlDownMmaKernel(const float* cur, const float* msg,
       const float* cr = cur + static_cast<std::size_t>(t) * kHidden;
       const float* mr = msg + static_cast<std::size_t>(t) * kHidden;
       for (std::uint32_t k = s; k < kHidden; k += 8u) {
-        acc_c += cr[k] * cr[k];
-        acc_m += mr[k] * mr[k];
+        acc_c = fmaf(cr[k], cr[k], acc_c);
+        acc_m = fmaf(mr[k], mr[k], acc_m);
       }
     }
     s_part[r][s] = acc_c;
@@ -2370,6 +2370,149 @@ __global__ void PrefillControlDownMmaKernel(const float* cur, const float* msg,
           s_inv_c[rr] * acc_c[i] + s_inv_m[rr] * acc_m[i];
     }
   }
+}
+
+// PrefillControlDownMmaKernel with one read of cur / msg instead of two
+// (SUPERROC_INK_CTRL_ONEREAD=1, exact). Same grid, block, LDS tile, WMMA
+// chunks and epilogue. Thread (r = tid / 8, s = tid % 8) stages columns
+// s, s + 8, .., s + 56 of each 64-column chunk instead of 8s .. 8s + 7, so
+// over the 36 chunks of cur (then of msg) it holds k = s, s + 8, s + 16, ..
+// in ascending order: the sequence the old kernel's norm loop summed. The
+// sums of squares are taken from the staged F32 values (same expression,
+// same order, same live-row guard) and reduced after the K loop exactly as
+// before, so gate_ranked is bit-identical. Every s_a element gets the same
+// F16 value as before; only which thread writes it changes. The next
+// chunk's loads are issued before the current chunk's matrix work.
+__global__ void PrefillControlDownMma1Kernel(const float* cur,
+                                            const float* msg,
+                                            const __half* down_f16,
+                                            float* gate_ranked,
+                                            std::uint32_t n) {
+  constexpr std::uint32_t kHidden = 2304u;
+  constexpr std::uint32_t kRank = 64u;
+  constexpr std::uint32_t kK2 = 2u * kHidden;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31u;
+  const std::uint32_t wave = tid >> 5u;
+  const std::uint32_t sub = lane & 15u;
+  const std::uint32_t half_id = lane >> 4u;
+  const std::uint32_t t0 = blockIdx.x * 16u;
+  const std::uint32_t r = tid >> 3u;
+  const std::uint32_t s = tid & 7u;
+  const std::uint32_t t = t0 + r;
+  const bool live = t < n;
+
+  __shared__ float s_part[16][8];
+  __shared__ float s_inv_c[16];
+  __shared__ float s_inv_m[16];
+  __shared__ __half s_a[16][64];
+
+  const float* cr = cur + static_cast<std::size_t>(live ? t : 0u) * kHidden;
+  const float* mr = msg + static_cast<std::size_t>(live ? t : 0u) * kHidden;
+  float sq_c = 0.0F;
+  float sq_m = 0.0F;
+  float v[8];
+  float nv[8];
+#pragma unroll
+  for (std::uint32_t u = 0; u < 8u; ++u) {
+    v[u] = live ? cr[s + 8u * u] : 0.0F;
+  }
+  inkling2_ctrl_wmma_v8f acc_c = {};
+  inkling2_ctrl_wmma_v8f acc_m = {};
+  const std::uint32_t wave_r = wave * 16u;
+  for (std::uint32_t ck = 0; ck < kK2; ck += 64u) {
+    const bool lower = ck < kHidden;
+    const std::uint32_t nk = ck + 64u;
+    if (nk < kK2) {
+      const float* src = nk < kHidden ? cr + nk : mr + (nk - kHidden);
+#pragma unroll
+      for (std::uint32_t u = 0; u < 8u; ++u) {
+        nv[u] = live ? src[s + 8u * u] : 0.0F;
+      }
+    }
+    // The old norm loop's sum compiles to one fused multiply-add per term
+    // (acc + x * x, a single rounding); fmaf states that here, where the
+    // shared products would otherwise be rounded before the add.
+    if (live) {
+      if (lower) {
+#pragma unroll
+        for (std::uint32_t u = 0; u < 8u; ++u) {
+          sq_c = fmaf(v[u], v[u], sq_c);
+        }
+      } else {
+#pragma unroll
+        for (std::uint32_t u = 0; u < 8u; ++u) {
+          sq_m = fmaf(v[u], v[u], sq_m);
+        }
+      }
+    }
+#pragma unroll
+    for (std::uint32_t u = 0; u < 8u; ++u) {
+      s_a[r][s + 8u * u] = static_cast<__half>(v[u]);
+    }
+    __syncthreads();
+    for (std::uint32_t st = 0; st < 4u; ++st) {
+      const inkling2_ctrl_wmma_v16h a =
+          Inkling2CtrlLoadFrag(&s_a[sub][st * 16u]);
+      const inkling2_ctrl_wmma_v16h b = Inkling2CtrlLoadFrag(
+          down_f16 + static_cast<std::size_t>(wave_r + sub) * kK2 + ck +
+          st * 16u);
+      if (lower) {
+        acc_c = Inkling2CtrlWmma(a, b, acc_c);
+      } else {
+        acc_m = Inkling2CtrlWmma(a, b, acc_m);
+      }
+    }
+    __syncthreads();
+    if (nk < kK2) {
+#pragma unroll
+      for (std::uint32_t u = 0; u < 8u; ++u) {
+        v[u] = nv[u];
+      }
+    }
+  }
+
+  s_part[r][s] = sq_c;
+  __syncthreads();
+  if (s == 0) {
+    float tot = 0.0F;
+    for (std::uint32_t q = 0; q < 8u; ++q) {
+      tot += s_part[r][q];
+    }
+    s_inv_c[r] = rsqrtf(tot / static_cast<float>(kHidden) + kControlRmsEps);
+  }
+  __syncthreads();
+  s_part[r][s] = sq_m;
+  __syncthreads();
+  if (s == 0) {
+    float tot = 0.0F;
+    for (std::uint32_t q = 0; q < 8u; ++q) {
+      tot += s_part[r][q];
+    }
+    s_inv_m[r] = rsqrtf(tot / static_cast<float>(kHidden) + kControlRmsEps);
+  }
+  __syncthreads();
+
+  for (std::uint32_t i = 0; i < 8u; ++i) {
+    const std::uint32_t rr = 2u * i + half_id;
+    const std::uint32_t tt = t0 + rr;
+    if (tt < n) {
+      gate_ranked[static_cast<std::size_t>(tt) * kRank + wave_r + sub] =
+          s_inv_c[rr] * acc_c[i] + s_inv_m[rr] * acc_m[i];
+    }
+  }
+}
+
+bool InkControlOneReadOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_CTRL_ONEREAD");
+    const bool v = e != nullptr && std::strcmp(e, "1") == 0;
+    if (v) {
+      std::fprintf(stderr, "[ink] one-read control down in use\n");
+    }
+    return v;
+  }();
+  return on;
 }
 
 // Default = fused kernels; SUPERROC_INK_PF_CONTROL=gemm keeps the old path.
@@ -2661,8 +2804,34 @@ void LaunchPrefillControlDownMma(const float* cur, const float* msg,
     throw std::runtime_error("inkling2 control MMA: null down_f16");
   }
   const std::uint32_t blocks = (n + 15u) / 16u;
-  PrefillControlDownMmaKernel<<<blocks, 128, 0, stream>>>(
-      cur, msg, static_cast<const __half*>(down_f16), gate_ranked, n);
+  if (InkControlOneReadOn()) {
+    PrefillControlDownMma1Kernel<<<blocks, 128, 0, stream>>>(
+        cur, msg, static_cast<const __half*>(down_f16), gate_ranked, n);
+  } else {
+    PrefillControlDownMmaKernel<<<blocks, 128, 0, stream>>>(
+        cur, msg, static_cast<const __half*>(down_f16), gate_ranked, n);
+  }
+  HIP_CHECK(hipGetLastError());
+}
+
+void LaunchPrefillControlDownMmaForm(const float* cur, const float* msg,
+                                     const void* down_f16, float* gate_ranked,
+                                     std::uint32_t n, bool one_read,
+                                     hipStream_t stream) {
+  if (n == 0) {
+    return;
+  }
+  if (down_f16 == nullptr) {
+    throw std::runtime_error("inkling2 control MMA: null down_f16");
+  }
+  const std::uint32_t blocks = (n + 15u) / 16u;
+  if (one_read) {
+    PrefillControlDownMma1Kernel<<<blocks, 128, 0, stream>>>(
+        cur, msg, static_cast<const __half*>(down_f16), gate_ranked, n);
+  } else {
+    PrefillControlDownMmaKernel<<<blocks, 128, 0, stream>>>(
+        cur, msg, static_cast<const __half*>(down_f16), gate_ranked, n);
+  }
   HIP_CHECK(hipGetLastError());
 }
 
