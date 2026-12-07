@@ -1433,9 +1433,13 @@ struct TextGenerationScheduler::Impl {
                                              : TextRequestPhase::kPrefilling,
                            std::memory_order_release);
     } catch (...) {
-      const auto failure = std::current_exception();
+      // Classify before the stop check: a request that is also cancelled or
+      // past its deadline would otherwise reach Cancel() or a deadline error
+      // on the context that just failed, and the DeviceUsable probe in
+      // ClassifyFailure is the only place that notices the loss.
+      const auto failure = ClassifyFailure(std::current_exception());
       if (!CompleteIfStopped(request)) {
-        CompleteFailure(request, failure);
+        CompleteFailure(request, failure, true);
       }
     }
   }
@@ -1645,9 +1649,10 @@ struct TextGenerationScheduler::Impl {
       request->runner_request.Advance();
       FinishAdvanced(request, *decode_start);
     } catch (...) {
-      const auto failure = std::current_exception();
+      // Classify before the stop check (see StepPrefill's catch).
+      const auto failure = ClassifyFailure(std::current_exception());
       if (!CompleteIfStopped(request)) {
-        CompleteFailure(request, failure);
+        CompleteFailure(request, failure, true);
       }
     }
   }
@@ -1701,9 +1706,10 @@ struct TextGenerationScheduler::Impl {
         CompleteSuccess(request, TextGenerationBackend::FinishReason::kLength);
       }
     } catch (...) {
-      const auto failure = std::current_exception();
+      // Classify before the stop check (see StepPrefill's catch).
+      const auto failure = ClassifyFailure(std::current_exception());
       if (!CompleteIfStopped(request)) {
-        CompleteFailure(request, failure);
+        CompleteFailure(request, failure, true);
       }
     }
   }
@@ -1833,10 +1839,12 @@ struct TextGenerationScheduler::Impl {
     try {
       failures = runner_pool->AdvanceBatch(runner_requests, plan);
     } catch (...) {
-      const auto failure = std::current_exception();
+      // Classify once before the stop checks, as the per-lane path does: a
+      // stopped lane would otherwise cancel on the context that just failed.
+      const auto failure = ClassifyFailure(std::current_exception());
       for (const auto& item : prepared) {
         if (!CompleteIfStopped(item.request))
-          CompleteFailure(item.request, failure);
+          CompleteFailure(item.request, failure, true);
       }
       return;
     }
@@ -1946,10 +1954,11 @@ struct TextGenerationScheduler::Impl {
     try {
       steps = runner_pool->DecodeBatch(runner_requests, max_tokens, plan);
     } catch (...) {
-      const auto failure = std::current_exception();
+      // Classify once before the stop checks (see the AdvanceBatch catch).
+      const auto failure = ClassifyFailure(std::current_exception());
       for (const auto& item : prepared) {
         if (!CompleteIfStopped(item.request))
-          CompleteFailure(item.request, failure);
+          CompleteFailure(item.request, failure, true);
       }
       return;
     }

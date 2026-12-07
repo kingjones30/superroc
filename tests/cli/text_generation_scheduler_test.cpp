@@ -195,6 +195,9 @@ struct FakeControl {
   std::optional<TextRunnerToken> block_advance_label;
   std::optional<TextRunnerToken> block_prefill_label;
   std::optional<TextRunnerToken> throw_advance_label;
+  // Set while the injected runner failure is in flight, so a test's
+  // cancellation check can observe exactly the failing step.
+  std::atomic<bool> advance_threw{false};
   // Makes the cache commit at completion fail for this request: the
   // checkpoint position read throws once the request has decoded.
   std::optional<TextRunnerToken> throw_commit_label;
@@ -541,6 +544,7 @@ public:
         }
       }
       if (control_->throw_advance_label == fake.label) {
+        control_->advance_threw.store(true, std::memory_order_release);
         throw std::runtime_error("injected scheduler runner failure");
       }
       control_->events.push_back({
@@ -1327,6 +1331,31 @@ void TestBatchDeviceLossFailsSuccessfulPeers() {
     Expect(control->device_probes == 1 && scheduler->device_lost(),
            "batch loss probes once and remains sticky");
   }
+}
+
+void TestSingleFailureIsClassifiedBeforeTheStopCheck() {
+  // A decode that throws while its client has just cancelled must probe the
+  // device before the cancellation path runs: Cancel() resets state on the
+  // context that just failed, and the device-loss probe in ClassifyFailure
+  // is the only thing that can notice the loss.
+  auto control = std::make_shared<FakeControl>();
+  control->throw_advance_label = 1;
+  control->device_usable = false;
+  auto scheduler = MakeScheduler(control, 1);
+  auto request = scheduler->Submit({1}, 3, 0.0F, [&control] {
+    return control->advance_threw.load(std::memory_order_acquire);
+  });
+  bool loss_reported = false;
+  try {
+    (void)request.Wait();
+  } catch (const TextGenerationError& error) {
+    loss_reported = error.code() == TextGenerationErrorCode::kDeviceLost;
+  }
+  Expect(loss_reported,
+         "a decode that failed on an unusable device reports device loss");
+  Expect(control->device_probes.load(std::memory_order_relaxed) >= 1 &&
+             scheduler->device_lost(),
+         "the failing decode probes the device and marks the loss");
 }
 
 void TestModelOwnedBatchMetrics() {
@@ -3608,6 +3637,7 @@ int main() {
   TestBatchFailureIsolation();
   TestBatchedCompletionFailureIsIsolated();
   TestBatchDeviceLossFailsSuccessfulPeers();
+  TestSingleFailureIsClassifiedBeforeTheStopCheck();
   TestMultiResidentPrefillUsesBoundedWorkUnits();
   TestArrivalDoesNotWaitForAnotherLongChunk();
   TestLongPrefillsKeepWideFairTurns();
