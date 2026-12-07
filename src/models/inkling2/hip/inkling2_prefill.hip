@@ -4175,6 +4175,22 @@ int InkMoeDownF16(void* ctx, const float* hs, const float* slot_w,
   return SUPERROC_FP4_OK;
 }
 
+// SUPERROC_INK_MOE_DOWN_REG=1 (read once): the F16 pipeline's row-major
+// down GEMM runs as the packed path does, register-resident weights and
+// 256-row blocks, at 128-row tiles of FP4 weights. Tiling only: the K order
+// of every output is unchanged.
+bool InkMoeDownRegOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_MOE_DOWN_REG");
+    const bool v = e != nullptr && std::strcmp(e, "1") == 0;
+    if (v) {
+      std::fprintf(stderr, "[ink] register-weight down GEMM in use\n");
+    }
+    return v;
+  }();
+  return on;
+}
+
 bool InkMoeF16PipeOn() {
   static const bool on = [] {
     // The grouper-free F16 pipeline is the default;
@@ -4324,6 +4340,10 @@ int InkMoeF16Pipeline(
   // F16 partials reuse the F32 partial buffer (half its bytes).
   const bool down16 = InkMoeDown16On() && k % 2 == 0;
   float* down_f32 = down16 ? nullptr : s.down_slot;
+  const bool down_reg =
+      InkMoeDownRegOn() && tr == 128 &&
+      (type == f16::WeightType::kQ4_0_ROCMFP4 ||
+       type == f16::WeightType::kQ4_0_ROCMFP4_FAST);
   __half* down_h16 = down16 ? reinterpret_cast<__half*>(s.down_slot) : nullptr;
   const bool down_ok =
       packed != nullptr
@@ -4332,11 +4352,19 @@ int InkMoeF16Pipeline(
                 s.pad_bounds, s.rows_slot, s.rows_slot, nullptr, down_f32,
                 down_h16, static_cast<std::size_t>(k),
                 static_cast<std::size_t>(n_ff), stream, 256)
-          : f16::RoutedF16Gemm(down, type, s.h16, s.tiles, n_tiles, tr,
-                                s.pad_bounds, s.rows_slot, s.rows_slot,
-                                nullptr, down_f32, down_h16,
-                                static_cast<std::size_t>(k),
-                                static_cast<std::size_t>(n_ff), stream, 1);
+          : down_reg
+                ? f16::RoutedF16Gemm(down, type, s.h16, s.tiles, n_tiles, tr,
+                                     s.pad_bounds, s.rows_slot, s.rows_slot,
+                                     nullptr, down_f32, down_h16,
+                                     static_cast<std::size_t>(k),
+                                     static_cast<std::size_t>(n_ff), stream,
+                                     1, 256, true)
+                : f16::RoutedF16Gemm(down, type, s.h16, s.tiles, n_tiles, tr,
+                                     s.pad_bounds, s.rows_slot, s.rows_slot,
+                                     nullptr, down_f32, down_h16,
+                                     static_cast<std::size_t>(k),
+                                     static_cast<std::size_t>(n_ff), stream,
+                                     1);
   if (!down_ok) {
     return SUPERROC_FP4_ERR_ARG;
   }

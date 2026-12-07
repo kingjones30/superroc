@@ -1146,6 +1146,14 @@ void TestFamilyTable() {
     }
     Check(oneread_exact,
           "inkling2 lists the one-read MMA control down in the exact tier");
+    bool down_reg_exact = false;
+    for (const FamilySwitch& sw : ink_rows) {
+      if (sw.key == "SUPERROC_INK_MOE_DOWN_REG") {
+        down_reg_exact = sw.value == "1" && sw.tier == FamilyTier::kExact;
+      }
+    }
+    Check(down_reg_exact,
+          "inkling2 lists the register-weight down GEMM in the exact tier");
     int prompt_tuned = 0;
     for (const FamilySwitch& sw : ink_rows) {
       if ((sw.key == "SUPERROC_INK_ATTN_T" ||

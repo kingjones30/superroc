@@ -18,6 +18,10 @@
 //            the compaction, 6 as 0 plus a check of the compaction itself,
 //            7 / 8 the compaction's kernels compiled here with / without a
 //            sync between them
+//   inkdown  the Inkling prompt pass's down GEMM over 128-row tiles: the
+//            256-row register-weight form (SUPERROC_INK_MOE_DOWN_REG) must
+//            equal the default 128-row form word for word, both repeating,
+//            two input sets alternating
 //   order    the gated GEMM with the bucket rows in other orders, against
 //            a CPU reference (`launches` = number of orders)
 //   handoff / handoffsync / storeatomic  data written by one kernel and
@@ -1282,6 +1286,97 @@ void RunHog(const std::string& mode, int seconds) {
 
 #endif  // defined(ENGINE_ENABLE_HIP)
 
+// The host tile map of the Inkling F16 pipeline: expert ascending, then j.
+std::vector<std::int32_t> HostTiles(const std::vector<std::uint32_t>& counts,
+                                    std::uint32_t tile_rows) {
+  std::vector<std::int32_t> tiles;
+  for (std::uint32_t e = 0; e < counts.size(); ++e) {
+    for (std::uint32_t j = 0; j < (counts[e] + tile_rows - 1) / tile_rows;
+         ++j) {
+      tiles.push_back(static_cast<std::int32_t>(e) |
+                      (static_cast<std::int32_t>(j) << 16));
+    }
+  }
+  return tiles;
+}
+
+int RunInkDown(int tokens, int launches, int& printed) {
+  constexpr std::uint32_t kTr = 128;
+  const auto down =
+      Fp4Tensor(static_cast<std::size_t>(kExperts) * kHidden, kFf, 13);
+  auto* d_down = Upload(down);
+  hipStream_t stream = nullptr;
+  HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  const std::size_t slots = static_cast<std::size_t>(tokens) * kUsed;
+  const auto wt = fn_rocm::WeightType::kQ4_0_ROCMFP4;
+  struct Set {
+    RoutedSetup s;
+    std::int32_t* tiles = nullptr;
+    std::uint32_t n_tiles = 0;
+    __half* h16 = nullptr;
+  };
+  Set sets[2];
+  for (int i = 0; i < 2; ++i) {
+    const Inputs in = MakeInputs(tokens, kUsed, kExperts, kHidden, 21 + i);
+    sets[i].s = SetUpRouted(in, tokens, stream);
+    const auto tl = HostTiles(Download(sets[i].s.counts, kExperts), kTr);
+    sets[i].tiles = Upload(tl);
+    sets[i].n_tiles = static_cast<std::uint32_t>(tl.size());
+    // A fixed F16 input per set: the slot rows of a deterministic pattern.
+    std::vector<__half> h(slots * kFf);
+    Stream random{static_cast<std::uint64_t>(31 + i)};
+    for (auto& v : h) {
+      v = __float2half((static_cast<float>(random.Next() % 2001) - 1000.0F) *
+                       1e-3F);
+    }
+    sets[i].h16 = Upload(h);
+  }
+  __half* out = nullptr;
+  HIP_CHECK(hipMalloc(&out, slots * kHidden * sizeof(__half)));
+  const std::size_t count = slots * kHidden;
+  auto run = [&](const Set& st, bool reg) {
+    HIP_CHECK(hipMemsetAsync(out, 0xFF, count * sizeof(__half), stream));
+    Expect(fn_rocm::RoutedF16Gemm(d_down, wt, st.h16, st.tiles, st.n_tiles, kTr,
+                                  st.s.bounds, st.s.rows_slot, st.s.rows_slot,
+                                  nullptr, nullptr, out, kHidden, kFf, stream,
+                                  1, reg ? 256 : 128, reg),
+           "down launch");
+    std::vector<__half> got(count);
+    HIP_CHECK(hipMemcpyAsync(got.data(), out, count * sizeof(__half),
+                             hipMemcpyDeviceToHost, stream));
+    HIP_CHECK(hipStreamSynchronize(stream));
+    return got;
+  };
+  int mismatches = 0;
+  std::vector<__half> ref[2];
+  for (int i = 0; i < 2; ++i) {
+    ref[i] = run(sets[i], false);
+    const auto reg = run(sets[i], true);
+    const bool same =
+        std::memcmp(ref[i].data(), reg.data(), count * sizeof(__half)) == 0;
+    std::cout << "inkdown set=" << i << " tiles=" << sets[i].n_tiles
+              << " 256-row register form " << (same ? "equal" : "DIFFERENT")
+              << "\n";
+    if (!same) {
+      ++mismatches;
+      Report("inkdown-form", 0, ref[i], reg, kHidden, nullptr, nullptr,
+             printed);
+    }
+  }
+  for (int launch = 0; launch < launches; ++launch) {
+    const int i = launch & 1;
+    const auto got = run(sets[i], (launch >> 1) & 1);
+    if (std::memcmp(ref[i].data(), got.data(), count * sizeof(__half)) != 0) {
+      ++mismatches;
+      Report("inkdown", launch, ref[i], got, kHidden, nullptr, nullptr,
+             printed);
+    }
+  }
+  HIP_CHECK(hipFree(out));
+  HIP_CHECK(hipStreamDestroy(stream));
+  return mismatches;
+}
+
 int main(int argc, char** argv) {
 #if defined(ENGINE_ENABLE_HIP)
   // The serving recipe's shift for these experts; read once per process.
@@ -1319,6 +1414,8 @@ int main(int argc, char** argv) {
       mismatches = RunStoreAtomic(launches, printed);
     else if (mode == "order")
       mismatches = RunOrder(tokens, launches, printed);
+    else if (mode == "inkdown")
+      mismatches = RunInkDown(tokens, launches, printed);
     else if (mode == "handoff" || mode == "handoffsync")
       mismatches = RunHandoff(launches, mode == "handoffsync", printed);
     else
