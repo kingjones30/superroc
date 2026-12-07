@@ -1659,6 +1659,16 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
 
   // Read before Reset drops the lineage.
   const bool holds_rows = restore_skip_ && HoldsSnapshotRows(snapshot);
+  // HoldsSnapshotRows walks the full layers' chain only. A window-compact
+  // state's window rows are intact only for its lineage tail at that tail's
+  // own row count: an earlier non-held compact restore cleared the window
+  // rows below (valid - window), which an ancestor's windows may need.
+  const bool holds_windows = [&] {
+    if (!holds_rows || CacheSkipRowsOnly()) return false;
+    if (!snapshot.compact_chain_) return true;
+    return kv_lineage_.lock().get() == snapshot.kv_.get() &&
+           kv_lineage_rows_ == snapshot.valid_context_;
+  }();
   Reset();
   const std::size_t kv_f32_bytes = CheckedMultiply(
       CheckedMultiply(snapshot.kv_elements_per_plane_, 2), sizeof(float));
@@ -1704,7 +1714,7 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
     }
     // A held state keeps its windows too; the rows before them are never
     // read again, so they need no clearing either.
-    const bool windows_held = holds_rows && !CacheSkipRowsOnly();
+    const bool windows_held = holds_windows;
     std::size_t window_plane_bytes = 0;
     for (std::uint32_t layer = 0; layer < attention_layers && !windows_held;
          ++layer)
@@ -1816,9 +1826,8 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
   // plane with every fp32 row it writes (prompt passes cast their rows,
   // decode writes both) or casts the whole prefix before a prompt pass reads
   // it, so a held state's plane already is the cast of its held rows.
-  const bool fp16_plane_held = holds_rows && config_.flint &&
-                               FlintPromptPassWritesFp16Plane() &&
-                               !CacheSkipRowsOnly();
+  const bool fp16_plane_held =
+      holds_windows && config_.flint && FlintPromptPassWritesFp16Plane();
   if (fp16_plane_held && d_glimmer_kv_f16 != nullptr) {
     glimmer_kv_f16_valid_rows_ = snapshot.valid_context_;
   } else if (d_glimmer_kv_f16 != nullptr && d_kv_cache != nullptr) {

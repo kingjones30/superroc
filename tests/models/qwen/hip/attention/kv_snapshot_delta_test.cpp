@@ -423,6 +423,53 @@ void TestCompact() {
          "compact skipped restore differs from a copying one");
   Expect(Recurrent(live) == Recurrent(expected),
          "compact skipped restore recurrent state differs");
+
+  // A copying restore of a later snapshot clears the window rows below its
+  // own windows. A held restore of an earlier snapshot on that state must
+  // still copy the earlier snapshot's windows.
+  {
+    QwenGpuArena source(config, kContext, policy);
+    QwenGpuArena other(config, kContext, policy);
+    source.SetIncrementalSnapshots(true);
+    other.SetIncrementalSnapshots(true);
+    other.SetRestoreSkip(true);
+    const auto source_planes = PlanesOf(source, storage);
+    const auto other_planes = PlanesOf(other, storage);
+    stamp(0, kContext, 160);
+    Upload(image, source_planes);
+    SetRecurrent(source, 6.0F);
+    const auto early = source.SaveSnapshot(12);
+    stamp(12, 40, 190);
+    Upload(image, source_planes);
+    SetRecurrent(source, 7.0F);
+    const auto late = source.SaveSnapshot(40);
+    Expect(late->KvSharedRows() == 12, "compact later snapshot chains");
+    HostImage noise{std::vector<std::uint8_t>(planes.row_bytes, 0x55), {}};
+    Upload(noise, other_planes);
+    other.RestoreSnapshot(*late);
+    Expect(other.HoldsSnapshotRows(*early),
+           "a restored later snapshot holds the earlier one's full rows");
+    other.RestoreSnapshot(*early);
+    Upload(noise, PlanesOf(expected, storage));
+    expected.RestoreSnapshot(*early);
+    Expect(SameReadRows(Download(other_planes).rows,
+                        Download(PlanesOf(expected, storage)).rows, config,
+                        main, 12),
+           "held restore of an earlier snapshot lost its window rows");
+    Expect(Recurrent(other) == Recurrent(expected),
+           "held restore of an earlier snapshot recurrent state differs");
+    // Back to the later snapshot: its full rows past the earlier one are
+    // not held, so it copies again.
+    Expect(!other.HoldsSnapshotRows(*late),
+           "the earlier snapshot's state does not hold the later one");
+    other.RestoreSnapshot(*late);
+    Upload(noise, PlanesOf(expected, storage));
+    expected.RestoreSnapshot(*late);
+    Expect(SameReadRows(Download(other_planes).rows,
+                        Download(PlanesOf(expected, storage)).rows, config,
+                        main, 40),
+           "restore of the later snapshot after the earlier one differs");
+  }
 }
 
 }  // namespace
