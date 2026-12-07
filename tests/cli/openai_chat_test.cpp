@@ -252,6 +252,8 @@ public:
   bool inkling{false};  // Inkling 2 block stream
   [[nodiscard]] bool lfm2_pythonic_tools() const override { return lfm2; }
   bool lfm2{false};  // LFM2.5 pythonic tools
+  [[nodiscard]] bool muse_channel_parse() const override { return muse; }
+  bool muse{false};  // Muse channels
 
   bool WaitForFirstPiece() {
     std::unique_lock<std::mutex> lock(mutex);
@@ -3039,6 +3041,67 @@ void TestLfm2RequiredCallNeverLeaksAsContent() {
                message_text.find("<|tool_call_end|>") == std::string::npos,
            "the Responses message never carries the pythonic call text");
   }
+}
+
+void TestMuseToolRecipientMatchesBothTransports() {
+  // With tools off, a tool-recipient channel body is content in the buffered
+  // parse. The stream must keep the same bytes: the Muse filter routes by
+  // recipient alone, so it dropped the body up to <|eom|> instead.
+  FakeBackend backend;
+  backend.muse = true;
+  backend.pieces = {
+      "<|start|>assistant to=functions.lookup<|message|>{\"q\":1}<|eom|>",
+      "<|start|>assistant<|message|>Answer<|eot|>"};
+  const std::string body = R"({
+      "model":"test-model",
+      "messages":[{"role":"user","content":"look it up"}],
+      "tools":[{"type":"function","function":{
+        "name":"lookup",
+        "description":"Lookup",
+        "parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}],
+      "tool_choice":"none"
+    })";
+  auto serve = [&](bool stream) {
+    auto request = superroc::json::parse(body);
+    request["stream"] = stream;
+    const auto response =
+        superroc::server::HandleOpenAiChat(Request(request.dump()), backend);
+    Expect(response.status == 200, "the Muse request is accepted");
+    std::string content;
+    if (!stream) {
+      const auto output = superroc::json::parse(response.body);
+      content = output.find("choices")->items()[0].find("message")->member_str(
+          "content");
+    } else {
+      std::string output;
+      response.streaming_body([&](std::string_view part) {
+        output += part;
+        return true;
+      });
+      std::size_t cursor = 0;
+      while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+        const auto begin = cursor + 6;
+        cursor = output.find('\n', begin);
+        const auto payload = output.substr(begin, cursor - begin);
+        if (payload == "[DONE]")
+          break;
+        const auto event = superroc::json::parse(payload);
+        const auto* choices = event.find("choices");
+        if (!choices || choices->empty())
+          continue;
+        const auto* delta = choices->items()[0].find("delta");
+        if (delta)
+          content += delta->member_str("content");
+      }
+    }
+    return content;
+  };
+  const auto buffered = serve(false);
+  const auto streamed = serve(true);
+  Expect(buffered == "{\"q\":1}Answer",
+         "a tool-recipient body is content when tools are off");
+  Expect(streamed == buffered,
+         "the Muse stream keeps the bytes the buffered parse keeps");
 }
 
 void TestBackendSamplingDefaults() {
@@ -7966,6 +8029,7 @@ int main() {
   TestDeepSeekSchemaCheckedArguments();
   TestFlintStructuredToolCalls();
   TestLfm2RequiredCallNeverLeaksAsContent();
+  TestMuseToolRecipientMatchesBothTransports();
   TestStreamingStopsAtRejectedParameter();
   TestWrongModelIsRejected();
   TestAnyModelNameAcceptedWhenAllowed();

@@ -3639,7 +3639,9 @@ private:
         const bool user = recipient.empty() || recipient == "user";
         if (self && extract_reasoning_) {
           state_ = State::kMuseReasoning;
-        } else if (self || user) {
+        } else if (self || user || !recognize_tools_) {
+          // No tool recognition: the buffered parse keeps a tool-recipient
+          // body as content, so the stream does too.
           state_ = State::kMuseContent;
         } else {
           state_ = State::kMuseTool;
