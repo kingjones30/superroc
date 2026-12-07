@@ -604,6 +604,7 @@ class InPassRunner final : public SnapshotRunner {
 public:
   using SnapshotRunner::SnapshotRunner;
   bool fail_after_prefill{false};
+  mutable std::size_t through_calls{0};
   TextRunnerDescriptor Descriptor() const override {
     auto descriptor = SnapshotRunner::Descriptor();
     descriptor.capabilities.in_pass_checkpoint = true;
@@ -624,8 +625,11 @@ public:
       std::unique_ptr<TextRunnerSnapshot>* checkpoint,
       const std::function<std::unique_ptr<TextRunnerSnapshot>()>&)
       const override {
-    ++stats_->snapshot_captures;
-    *checkpoint = std::make_unique<FakeSnapshot>(boundary, 0, 90);
+    ++through_calls;
+    if (checkpoint != nullptr) {
+      ++stats_->snapshot_captures;
+      *checkpoint = std::make_unique<FakeSnapshot>(boundary, 0, 90);
+    }
     auto step = FakeRunner::Prefill(state, prompt, offset, budget);
     if (fail_after_prefill) {
       auto& fake = RequireFakeState(state);
@@ -661,6 +665,36 @@ void TestInPassStableCheckpoint() {
   Expect(third.cached_prompt_tokens() == 6,
          "the stable checkpoint advances on warm turns");
   third.Invalidate();
+}
+
+// A refused reservation drops the in-pass copy, never the pass shape: the
+// prompt runs as the same one pass a kept capture uses, and the drop is
+// counted.
+void TestInPassRefusalKeepsThePassShape() {
+  const std::vector<TextRunnerToken> prompt{1, 2, 3, 40, 41};
+  auto kept_stats = std::make_shared<FakeStats>();
+  auto kept_runner = std::make_shared<InPassRunner>(kept_stats);
+  TextRunnerPool kept(kept_runner, 1);
+  auto first = kept.Acquire(prompt, {}, {}, {}, true, 3);
+  (void)first.Prefill(64);
+  const auto kept_commit = first.Commit();
+  auto refused_stats = std::make_shared<FakeStats>();
+  auto refused_runner = std::make_shared<InPassRunner>(
+      refused_stats, 64, 256, sizeof(FakeSnapshot) - 1);
+  TextRunnerPool refused(refused_runner, 1);
+  auto second = refused.Acquire(prompt, {}, {}, {}, true, 3);
+  const auto step = second.Prefill(64);
+  const auto refused_commit = second.Commit();
+  Expect(kept_stats->prefill_spans == std::vector<std::size_t>{5} &&
+             refused_stats->prefill_spans == kept_stats->prefill_spans &&
+             step.consumed_tokens == 5 && step.decode_ready,
+         "a refused stable reservation runs the kept capture's one pass");
+  Expect(kept_runner->through_calls == 1 && refused_runner->through_calls == 1,
+         "both passes run through the stable boundary");
+  Expect(kept_commit.dropped_in_pass_captures == 0 &&
+             refused_commit.dropped_in_pass_captures == 1 &&
+             refused_stats->snapshot_captures == 0,
+         "the refused copy is dropped, counted and never taken");
 }
 
 struct ComponentFakeState final : TextRunnerState {
@@ -3412,6 +3446,7 @@ int main(int argc, char** argv) {
   // [cache]" text captured from a redirected sink; a TTY stderr tints it.
   ::setenv("NO_COLOR", "1", 1);
   TestInPassStableCheckpoint();
+  TestInPassRefusalKeepsThePassShape();
   TestInPassFailureRetainsOnlyCompletedCheckpoints();
   TestInPassPairPlumbing();
   TestNewImageGetsAStableCheckpoint();

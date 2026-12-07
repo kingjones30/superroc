@@ -2043,7 +2043,7 @@ tokenization::TokenId SpeculativeVerifier::PromptThrough(
     const std::function<tokenization::TokenId()>& save_target,
     std::unique_ptr<SpeculativeVerifierSnapshot>* snapshot) {
   if (tokens.empty() || boundary <= position ||
-      boundary >= position + tokens.size() || snapshot == nullptr) {
+      boundary >= position + tokens.size()) {
     throw std::invalid_argument("prompt checkpoint is outside the pass");
   }
   if (position == 0) {
@@ -2117,7 +2117,8 @@ tokenization::TokenId SpeculativeVerifier::PromptThrough(
   if (capture) {
     feed(head, position, head_skip, boundary_frontier);
   }
-  *snapshot = Snapshot();
+  if (snapshot != nullptr)
+    *snapshot = Snapshot();
   if (capture) {
     feed(tail, boundary, tail_skip, next);
   }

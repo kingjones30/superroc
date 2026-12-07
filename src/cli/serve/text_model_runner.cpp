@@ -1546,6 +1546,19 @@ struct TextRunnerPool::Request::Impl {
     }
   }
 
+  // An in-pass capture whose reservation was refused: the pass still runs
+  // through its row; only the copy is dropped. Counted and logged once.
+  void DropInPassCapture(const char* kind, std::size_t position,
+                         const char* reason) noexcept {
+    ++snapshot_metrics.dropped_in_pass_captures;
+    try {
+      Logger::Info("cache", std::string("event=in_pass_capture_dropped kind=") +
+                                kind + " position=" + std::to_string(position) +
+                                " reason=" + reason);
+    } catch (...) {
+    }
+  }
+
   void AdvancePromptTarget() noexcept {
     // With a cut rule there is no prompt target to move (see the
     // constructor); the planned cuts are captured as boundary snapshots.
@@ -2293,10 +2306,13 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   // Canonical restore point: when it is the only planned cut left and this
   // step covers the rest of the prompt, freeze it inside the pass instead
   // of ending a pass there. The last 16-79 rows prefill with the rest of the
-  // prompt as one pass. A runner that refuses, or admission that rejects the
-  // reservation, keeps today's split capture at the cut.
+  // prompt as one pass. A runner that refuses keeps the split capture at
+  // the cut. Once the runner accepts, the pass runs through the boundary
+  // whether the copy is kept or not: a stored boundary or a refused
+  // reservation only skips the copy, so the pass shape never depends on
+  // the store or on free memory.
   bool boundary_in_pass = false;
-  bool boundary_stored = false;
+  bool boundary_keep = false;
   std::size_t boundary_position = 0;
   std::optional<std::size_t> boundary_bytes;
   std::vector<TextRunnerToken> boundary_tokens;
@@ -2314,33 +2330,30 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
     const auto bytes = impl_->runner->PrefillCheckpointBoundaryBytes(
         state, impl_->prompt, impl_->prefill_offset, max_input_tokens,
         position);
-    const auto stored_prefix =
+    const auto prefix =
         std::span<const TextRunnerToken>(impl_->prompt).first(position);
-    if (bytes && impl_->lease.HasSnapshotFor(stored_prefix)) {
-      // Already stored: run the same pass through the boundary as the
-      // serve that froze it, and copy nothing. A cut here, or a plain pass,
-      // would change the pass shape and so the reply.
+    if (bytes) {
       boundary_in_pass = true;
-      boundary_stored = true;
       boundary_position = position;
       impl_->checkpoints.clear();
-    } else if (bytes) {
+    }
+    // Already stored: copy nothing.
+    if (bytes && !impl_->lease.HasSnapshotFor(prefix)) {
       // The plan's own byte math is authoritative, exactly as a dual
       // capture's P: the runner's claim only gates support.
       const std::size_t proposed = impl_->lease.CaptureBytes(position);
       if (FloorRefusesSnapshotBytes(impl_->floor_bytes, proposed)) {
         impl_->lease.SkipSnapshot(SnapshotEventReason::kHostFloor, proposed,
                                   position);
-      } else if (impl_->lease.TryReserveSnapshot(
-                     proposed, position, true, SnapshotPurpose::kHistory,
-                     std::span<const TextRunnerToken>(impl_->prompt)
-                         .first(position))) {
-        boundary_in_pass = true;
-        boundary_position = position;
+        impl_->DropInPassCapture("boundary", position, "host_floor");
+      } else if (impl_->lease.TryReserveSnapshot(proposed, position, true,
+                                                 SnapshotPurpose::kHistory,
+                                                 prefix)) {
+        boundary_keep = true;
         boundary_bytes = proposed;
-        boundary_tokens.assign(impl_->prompt.begin(),
-                               impl_->prompt.begin() + position);
-        impl_->checkpoints.clear();
+        boundary_tokens.assign(prefix.begin(), prefix.end());
+      } else {
+        impl_->DropInPassCapture("boundary", position, "reservation");
       }
     }
   }
@@ -2369,7 +2382,13 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
     max_input_tokens = std::min(
         max_input_tokens, impl_->checkpoints.front() - impl_->prefill_offset);
 
+  // The runner's claim (a function of the prompt, the offset and the step
+  // budget) decides the pass shape; the reservations below decide only
+  // whether each copy is kept. A refused one is dropped and counted, and
+  // the pass still runs through its row.
   bool in_pass = false;
+  bool stable_keep = false;
+  bool pair_keep = false;
   if (!impl_->disk_store && !impl_->prompt_snapshot_attempted &&
       impl_->prefill_offset < snapshot_position &&
       snapshot_position < impl_->prompt.size() &&
@@ -2378,40 +2397,52 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
         state, impl_->prompt, impl_->prefill_offset, max_input_tokens,
         snapshot_position);
     if (bytes) {
+      in_pass = true;
       if (impl_->lease.component())
         bytes = impl_->lease.CaptureBytes(snapshot_position);
-      in_pass = impl_->lease.TryReserveSnapshot(
+      stable_keep = impl_->lease.TryReserveSnapshot(
           *bytes, snapshot_position,
           impl_->retain_fallback && impl_->fallback_position == 0,
           SnapshotPurpose::kContinuation, impl_->snapshot_tokens);
-      if (in_pass && FloorRefusesSnapshotBytes(impl_->floor_bytes, *bytes)) {
+      const char* dropped = stable_keep ? nullptr : "reservation";
+      if (stable_keep &&
+          FloorRefusesSnapshotBytes(impl_->floor_bytes, *bytes)) {
         impl_->lease.SkipSnapshot(SnapshotEventReason::kHostFloor, *bytes,
                                   snapshot_position);
-        in_pass = false;
+        stable_keep = false;
+        dropped = "host_floor";
       }
-      if (in_pass) {
+      // This pass handles the stable boundary whether or not it keeps it.
+      impl_->prompt_snapshot_attempted = true;
+      impl_->retain_snapshot = stable_keep;
+      if (stable_keep)
         impl_->snapshot_bytes = *bytes;
-        impl_->retain_snapshot = true;
-        impl_->prompt_snapshot_attempted = true;
-        if (pair_point) {
-          // Reserve order: S above, then P. A
-          // refused P leaves the stable boundary exactly as today; a
-          // reserved P publishes as history.
-          const std::size_t bytes_first =
-              impl_->lease.CaptureBytes(*pair_point);
-          if (FloorRefusesSnapshotBytes(impl_->floor_bytes, bytes_first)) {
-            impl_->lease.SkipSnapshot(SnapshotEventReason::kHostFloor,
-                                      bytes_first, *pair_point);
-          } else if (impl_->lease.TryReserveSecondSnapshot(
-                         bytes_first, *pair_point, SnapshotPurpose::kHistory,
-                         std::span<const TextRunnerToken>(impl_->prompt)
-                             .first(*pair_point))) {
-            pair_in_pass = true;
-            impl_->pair_bytes = bytes_first;
-            impl_->pair_position = *pair_point;
-            impl_->pair_tokens.assign(impl_->prompt.begin(),
-                                      impl_->prompt.begin() + *pair_point);
-          }
+      else
+        impl_->DropInPassCapture("stable", snapshot_position, dropped);
+      if (pair_point && pair_erased) {
+        // Reserve order: S above, then P. P is reserved only beside a kept
+        // S; a dropped P leaves the stable boundary exactly as kept. A
+        // reserved P publishes as history.
+        pair_in_pass = true;
+        impl_->pair_position = *pair_point;
+        const std::size_t bytes_first =
+            stable_keep ? impl_->lease.CaptureBytes(*pair_point) : 0;
+        if (!stable_keep) {
+          impl_->DropInPassCapture("pair", *pair_point, "stable_dropped");
+        } else if (FloorRefusesSnapshotBytes(impl_->floor_bytes, bytes_first)) {
+          impl_->lease.SkipSnapshot(SnapshotEventReason::kHostFloor,
+                                    bytes_first, *pair_point);
+          impl_->DropInPassCapture("pair", *pair_point, "host_floor");
+        } else if (impl_->lease.TryReserveSecondSnapshot(
+                       bytes_first, *pair_point, SnapshotPurpose::kHistory,
+                       std::span<const TextRunnerToken>(impl_->prompt)
+                           .first(*pair_point))) {
+          pair_keep = true;
+          impl_->pair_bytes = bytes_first;
+          impl_->pair_tokens.assign(impl_->prompt.begin(),
+                                    impl_->prompt.begin() + *pair_point);
+        } else {
+          impl_->DropInPassCapture("pair", *pair_point, "reservation");
         }
       }
     }
@@ -2450,12 +2481,16 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   const std::function<std::unique_ptr<TextRunnerSnapshot>()> capture =
       in_pass && impl_->lease.component()
           ? std::function<std::unique_ptr<TextRunnerSnapshot>()>(
-                [&] { return impl_->lease.Capture(); })
+                [&]() -> std::unique_ptr<TextRunnerSnapshot> {
+                  if (!stable_keep)
+                    return nullptr;
+                  return impl_->lease.Capture();
+                })
           : std::function<std::unique_ptr<TextRunnerSnapshot>()>{};
   const std::function<std::unique_ptr<TextRunnerSnapshot>()> capture_boundary =
       boundary_in_pass ? std::function<std::unique_ptr<TextRunnerSnapshot>()>(
                              [&]() -> std::unique_ptr<TextRunnerSnapshot> {
-                               if (boundary_stored)
+                               if (!boundary_keep)
                                  return nullptr;
                                return impl_->lease.Capture();
                              })
@@ -2464,10 +2499,12 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
       capture_pair =
           pair_in_pass
               ? std::function<std::unique_ptr<TextRunnerSnapshot>(std::size_t)>(
-                    [&](std::size_t boundary) {
-                      return boundary == impl_->pair_position
-                                 ? impl_->lease.CaptureSecond()
-                                 : impl_->lease.Capture();
+                    [&](std::size_t boundary)
+                        -> std::unique_ptr<TextRunnerSnapshot> {
+                      if (boundary == impl_->pair_position)
+                        return pair_keep ? impl_->lease.CaptureSecond()
+                                         : nullptr;
+                      return stable_keep ? impl_->lease.Capture() : nullptr;
                     })
               : std::function<std::unique_ptr<TextRunnerSnapshot>(
                     std::size_t)>{};
@@ -2526,7 +2563,9 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
       : in_pass
           ? impl_->runner->PrefillThrough(
                 state, model_prompt, impl_->prefill_offset, max_input_tokens,
-                snapshot_position, &captured, capture)
+                snapshot_position,
+                stable_keep || impl_->lease.component() ? &captured : nullptr,
+                capture)
           : impl_->runner->Prefill(state, model_prompt, impl_->prefill_offset,
                                    max_input_tokens);
   core::CacheTimeline(
@@ -2557,10 +2596,12 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
     // single-capture path keeps today's exact equality.
     const bool payload_over_budget =
         captured && captured->PayloadBytes() > impl_->snapshot_bytes;
-    if (!captured || impl_->prefill_offset <= snapshot_position ||
-        payload_over_budget ||
-        (!pair_in_pass && captured &&
-         captured->PayloadBytes() != impl_->snapshot_bytes)) {
+    if (!stable_keep) {
+      // Dropped before the pass: nothing was reserved or copied.
+    } else if (!captured || impl_->prefill_offset <= snapshot_position ||
+               payload_over_budget ||
+               (!pair_keep && captured &&
+                captured->PayloadBytes() != impl_->snapshot_bytes)) {
       impl_->lease.SkipSnapshot(SnapshotEventReason::kReservationMismatch,
                                 captured ? captured->PayloadBytes() : 0,
                                 snapshot_position);
@@ -2568,20 +2609,23 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
     } else {
       impl_->prompt_snapshot = std::move(captured);
     }
-    if (pair_in_pass &&
-        (!captured_pair || impl_->prefill_offset <= impl_->pair_position ||
-         captured_pair->PayloadBytes() != impl_->pair_bytes)) {
+    if (!pair_keep) {
+      // A dropped P was neither reserved nor copied.
+    } else if (pair_in_pass &&
+               (!captured_pair ||
+                impl_->prefill_offset <= impl_->pair_position ||
+                captured_pair->PayloadBytes() != impl_->pair_bytes)) {
       // A mismatched P skips only the P snapshot.
       impl_->lease.SkipSnapshot(
           SnapshotEventReason::kReservationMismatch,
           captured_pair ? captured_pair->PayloadBytes() : 0,
           impl_->pair_position);
-    } else if (pair_in_pass) {
+    } else {
       impl_->pair_snapshot = std::move(captured_pair);
     }
     impl_->AdvancePromptTarget();
   }
-  if (boundary_in_pass && !boundary_stored) {
+  if (boundary_in_pass && boundary_keep) {
     // The canonical boundary checkpoint publishes like a captured cut;
     // canonical mode never advances a prompt target, so this is the only
     // publication of the in-pass view.

@@ -892,10 +892,14 @@ public:
       hip::QwenGpuExecutor& executor;
       ~Disarm() { executor.DisarmPromptCheckpoint(); }
     } disarm{*executor_};
+    // A null `target` keeps nothing: the pass and the armed row are the
+    // same, only the copies are skipped.
     const auto save_target = [&]() -> tokenization::TokenId {
-      *target = executor_->SavePromptCheckpoint();
-      *boundary_frontier = executor_->PromptCheckpointFrontier();
-      *boundary_logits = executor_->TakePromptCheckpointLogits();
+      if (target != nullptr) {
+        *target = executor_->SavePromptCheckpoint();
+        *boundary_frontier = executor_->PromptCheckpointFrontier();
+        *boundary_logits = executor_->TakePromptCheckpointLogits();
+      }
       return executor_->PromptCheckpointFrontier();
     };
     if (verifier_ != nullptr) {
@@ -2500,7 +2504,7 @@ public:
       const std::function<std::unique_ptr<TextRunnerSnapshot>()>&)
       const override {
     auto& qwen = RequireQwenState(state);
-    if (checkpoint == nullptr || offset != qwen.position()) {
+    if (offset != qwen.position()) {
       throw std::logic_error("invalid Qwen in-pass checkpoint request");
     }
     qwen.executor().ClipSnapshotLineage(static_cast<std::uint32_t>(offset));
@@ -2510,13 +2514,17 @@ public:
     std::optional<TextRunnerToken> frontier;
     std::vector<float> logits;
     std::unique_ptr<speculative::SpeculativeVerifierSnapshot> verifier;
+    // A null checkpoint runs the very same pass (same armed row, same
+    // drafter feed split) and keeps no copy.
     qwen.PrefillThroughCheckpoint(
         prompt.subspan(offset, consumed), static_cast<std::uint32_t>(boundary),
         static_cast<std::uint32_t>(prompt.size()), state.prompt_logits_hook(),
-        &target, &frontier, &logits, &verifier);
-    *checkpoint = std::make_unique<QwenTextRunnerSnapshot>(
-        model_, std::move(target), boundary, frontier, std::move(logits),
-        std::vector<TextRunnerToken>{}, std::move(verifier));
+        checkpoint != nullptr ? &target : nullptr, &frontier, &logits,
+        checkpoint != nullptr ? &verifier : nullptr);
+    if (checkpoint != nullptr)
+      *checkpoint = std::make_unique<QwenTextRunnerSnapshot>(
+          model_, std::move(target), boundary, frontier, std::move(logits),
+          std::vector<TextRunnerToken>{}, std::move(verifier));
     return {
         .consumed_tokens = consumed,
         .decode_ready = offset + consumed == prompt.size(),

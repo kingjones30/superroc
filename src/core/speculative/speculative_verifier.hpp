@@ -334,7 +334,7 @@ public:
   /// One target pass over the rest of the prompt, which holds a cache boundary.
   /// `save_target` runs when the first token is out and returns the target's
   /// frontier at the boundary. The drafter is fed up to the boundary, captured
-  /// into `snapshot`, then fed the rest.
+  /// into `snapshot` (null: not captured, same feeds), then fed the rest.
   [[nodiscard]] tokenization::TokenId PromptThrough(
       std::span<const tokenization::TokenId> tokens, std::uint32_t position,
       std::uint32_t boundary, std::uint32_t total_prompt_tokens,

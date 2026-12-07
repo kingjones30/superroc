@@ -557,8 +557,11 @@ public:
     return std::nullopt;
   }
   /// Component runners invoke the consumer synchronously while the coherent
-  /// boundary is readable. It must drain captures before execution resumes.
-  /// Native snapshot runners leave the consumer empty.
+  /// boundary is readable. It must drain captures before execution resumes;
+  /// a consumer may return null to keep nothing. Native snapshot runners
+  /// leave the consumer empty; a null `checkpoint` asks them to run the very
+  /// same pass and keep nothing (a refused reservation drops the capture,
+  /// never the pass shape).
   [[nodiscard]] virtual TextPrefillStep PrefillThrough(
       TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
       std::size_t, std::size_t, std::unique_ptr<TextRunnerSnapshot>*,
@@ -729,6 +732,9 @@ public:
       std::size_t shared_prefix_bytes{0};
       std::size_t shared_prefix_failures{0};
       double shared_prefix_ms{0.0};
+      /// In-pass captures dropped because their reservation was refused;
+      /// the pass still ran through the planned row.
+      std::size_t dropped_in_pass_captures{0};
     };
 
     Request();
