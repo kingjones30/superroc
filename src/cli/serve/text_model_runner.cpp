@@ -3286,7 +3286,13 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
     }
   }
   std::vector<std::size_t> boundaries;
-  if (reuse_prompt && impl_->disk_store != nullptr &&
+  // The disk tier's shared-prefix boundaries are a function of what the
+  // store holds (and of the writer's timing), not of the prompt. A runner
+  // whose prefill rounding depends on the pass shape is cut only on its own
+  // plan, so it never takes one.
+  const bool fixed_cuts =
+      impl_->validated.descriptor.capabilities.deterministic_prefill_cuts;
+  if (!fixed_cuts && reuse_prompt && impl_->disk_store != nullptr &&
       !(is_cancelled && is_cancelled())) {
     try {
       boundaries = impl_->disk_store->SharedPrefixBoundaries(

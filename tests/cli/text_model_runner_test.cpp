@@ -6,6 +6,7 @@
 #include <array>
 #include <cassert>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1980,6 +1981,82 @@ void TestDeterministicCutsIgnoreSharedPrefixes() {
          "peers do not change a deterministic-cuts runner's passes");
 }
 
+/// The disk tier must not add a cut either: its shared-prefix boundaries are
+/// a function of what the store holds (and of whether the writer was busy at
+/// admission), not of the prompt, so a runner whose prefill rounding depends
+/// on the pass shape would serve the same prompt with different passes -
+/// different bits - depending on other conversations on the disk.
+void TestDeterministicCutsIgnoreDiskSharedPrefixes() {
+  class DiskLongRunner : public PersistentSnapshotRunner {
+  public:
+    using PersistentSnapshotRunner::PersistentSnapshotRunner;
+    TextRunnerDescriptor Descriptor() const override {
+      auto descriptor = PersistentSnapshotRunner::Descriptor();
+      descriptor.max_context = 32768;
+      return descriptor;
+    }
+  };
+  class DeterministicCutsRunner final : public DiskLongRunner {
+  public:
+    using DiskLongRunner::DiskLongRunner;
+    TextRunnerDescriptor Descriptor() const override {
+      auto descriptor = DiskLongRunner::Descriptor();
+      descriptor.capabilities.deterministic_prefill_cuts = true;
+      return descriptor;
+    }
+  };
+  // X: 3000 rows of 1, then 2000 rows of 2. Y shares X's first 3000 rows and
+  // then diverges, so the store that holds Y records a boundary at 3000.
+  std::vector<TextRunnerToken> x(3000, 1);
+  x.resize(5000, 2);
+  std::vector<TextRunnerToken> y(3000, 1);
+  y.resize(3600, 5);
+  const auto options = [](const std::filesystem::path& directory) {
+    return TextRunnerDiskCacheOptions{.directory = directory,
+                                      .capacity_bytes = 1 << 20,
+                                      .staging_capacity_bytes = 1 << 16};
+  };
+  const auto serve_x = [&](bool deterministic,
+                           const TemporaryDirectory& directory) {
+    auto stats = std::make_shared<FakeStats>();
+    std::shared_ptr<TextModelRunner> runner =
+        deterministic
+            ? std::shared_ptr<TextModelRunner>(
+                  std::make_shared<DeterministicCutsRunner>(stats, "disk-cuts",
+                                                            4096, 32768))
+            : std::shared_ptr<TextModelRunner>(std::make_shared<DiskLongRunner>(
+                  stats, "disk-cuts", 4096, 32768));
+    TextRunnerPool pool(runner, 1, options(directory.path()));
+    auto request = pool.Acquire(x);
+    while (!request.prefill_complete())
+      (void)request.Prefill(32768);
+    request.Invalidate();
+    return stats->prefill_spans;
+  };
+
+  TemporaryDirectory seeded;
+  {
+    auto stats = std::make_shared<FakeStats>();
+    TextRunnerPool pool(
+        std::make_shared<DiskLongRunner>(stats, "disk-cuts", 4096, 32768), 1,
+        options(seeded.path()));
+    auto store = pool.Acquire(y);
+    while (!store.prefill_complete())
+      (void)store.Prefill(32768);
+    store.Commit();
+  }
+  TemporaryDirectory empty;
+  const auto seeded_spans = serve_x(true, seeded);
+  const auto empty_spans = serve_x(true, empty);
+  Expect(seeded_spans == empty_spans,
+         "a deterministic-cuts runner is not cut at a stored prompt's "
+         "divergence row");
+  const auto plain_seeded = serve_x(false, seeded);
+  const auto plain_empty = serve_x(false, empty);
+  Expect(plain_seeded != plain_empty,
+         "other runners still stop at the stored divergence row to retain it");
+}
+
 /// A client that rewrites the assistant turn, as one that drops reasoning
 /// does, diverges after the previous turn's stable boundary. Each warm turn
 /// must therefore checkpoint its own boundary: if only the reused frontier is
@@ -3551,6 +3628,7 @@ int main(int argc, char** argv) {
   TestWarmHitAdvancesTheStableCheckpoint();
   TestHistoryEditsRestoreIntermediateCheckpoints();
   TestDeterministicCutsIgnoreSharedPrefixes();
+  TestDeterministicCutsIgnoreDiskSharedPrefixes();
   TestChatFallbackSurvivesSnapshotBudgetPressure();
   TestFullChatCheckpointRestoresWithoutSuffixPrefill();
   TestDiskOnlyCaptureReservesBudgetBeforeCommit();
