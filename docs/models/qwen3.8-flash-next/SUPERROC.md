@@ -2,6 +2,10 @@
 
 Qwen3.8-Flash-Next is a 176.9B mixture-of-experts model. This card covers two file sets: an uncensored ROCmFP4 STRIX_LEAN build with importance-matrix weighting (`hc_attn` / `hc_ffn` down and up matrices at Q8_0, `hc` inject and SSM alpha/beta at F32, three shards) and the stock Unsloth UD-Q4_K_XL file in four shards. Both setups draft with a Q8_0 MTP head and run with thinking on at low effort.
 
+Use release 0.22.6 or later when anything else uses the GPU at the same time: earlier releases could compute a few
+token rows of a prompt pass with the wrong expert in that case. How to run the model, every setting, its memory and the
+0.22.6 measurements of the stock UD-Q4_K_XL file are in the [usage guide](README.md).
+
 | | |
 |---|---|
 | Base model | [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next); Uncensored variant [orcarouter/Qwen3.8-Flash-Next-Uncensored](https://huggingface.co/orcarouter/Qwen3.8-Flash-Next-Uncensored) |
@@ -31,6 +35,13 @@ superroc serve --host 127.0.0.1 --port 8080 llm -m /path/to/Qwen3.8-Flash-Next-U
 superroc serve --host 127.0.0.1 --port 8080 llm -m /path/to/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf --served-model-name qwen3.8-flash-next --context 32768 --think on --reasoning-effort low --speculative mtp --mtp-model /path/to/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf
 ```
 
+The Uncensored ROCmFP4 build has the storage layout the family's exact switches were checked on (`31bb41d035763276`,
+read from the single-file form of the build), so
+since 0.22.4 the server applies them by default: `SUPERROC_FN_XPERT_FUSE`, `SUPERROC_FN_ROUND_OVERLAP`,
+`SUPERROC_FN_FUSE_MOE_COMBINE` and `SUPERROC_FN_FUSE_ATTN_PREP`, which leave every value unchanged. The stock UD-Q4_K_XL file's
+layout (`0c3a663962f4c3cc`) was not checked, so the server holds them for it; `--recipe family` applies them
+([settings](README.md#settings)). For a prompt of 32K tokens raise `--context` above 32768.
+
 ## Speed settings
 
 For the Uncensored ROCmFP4 file above: a tensor overlay and six routed experts per token (the
@@ -53,12 +64,15 @@ superroc serve --host 127.0.0.1 --port 8080 llm -m /path/to/Qwen3.8-Flash-Next-U
 
 AMD Ryzen AI Max+ 395, 128 GB, ROCm 7.2.4; one build, the two settings in alternating runs, temperature 0, the serve command
 above. The overlay belongs to this model file. The engine replaces tensors by name and shape, so an overlay used
-with another Flash-Next file still loads and changes that model.
+with another Flash-Next file still loads and changes that model. The repository's file list (read 2026-12-07) does not
+hold the overlay file yet, so these two variables cannot be used as written until it is published.
 
 ## Measured on Super Roc
 
-Both tables come from the card measurements of 2026-10-23, before release 0.20.0; release 0.22.5 has no measurement
-on these files yet. Changes to this model in 0.22.x are in the [changelog](../../../CHANGELOG.md).
+Earlier measurements: both tables come from the card measurements of 2026-10-23, before release 0.20.0. The stock
+UD-Q4_K_XL file was measured again on release 0.22.6 (2026-12-07), with a 65,536-token context and new prompts of about 2K, 8K and
+32K tokens: see [Speed on release 0.22.6](README.md#speed-on-release-0226). The Uncensored file has no measurement on a
+0.22.x release. Changes to this model in 0.22.x are in the [changelog](../../../CHANGELOG.md).
 
 ### Uncensored ROCmFP4 STRIX_LEAN imatrix, hc tensors Q8_0, SSM alpha/beta F32 (3 shards)
 
@@ -96,4 +110,8 @@ file it was built from (3.4 % lower). No quality measurement for the stock Unslo
 - `--draft-tokens 3` is the measured setting for the ROCmFP4 setup; depth 1 was slower and depth 7 no better.
 - With thinking on, the model writes its reasoning before the answer; a small token budget can leave the answer empty.
 - Without the vision projector the model serves text only.
-- Copy-heavy edits (opt-in, one session at a time): `SUPERROC_FN_COPY_VERIFY_ROWS=128` lets prompt lookup check up to 128 copied tokens in one pass instead of 8. On two edit prompts that re-emit a code file and a JSON document with small changes, generation went from 122 to 393 tok/s with output identical to plain decoding; ten general prompt kinds stayed at 68.1 tok/s. Measured with the ROCmFP4 STRIX_LEAN imatrix file, its MTP drafter and prompt lookup on; the wide check uses about 119 MiB more device memory.
+- The drafter also proposes copies of earlier text of the session; no option is needed
+  ([copies from the context](README.md#copies-from-the-context)).
+- Copy-heavy edits (opt-in, one session at a time): `SUPERROC_FN_COPY_VERIFY_ROWS=128` lets prompt lookup check up to 128 copied tokens in one pass instead of 8. On two edit prompts that re-emit a code file and a JSON document with small changes, generation went from 122 to 393 tok/s with output identical to plain decoding; ten general prompt kinds stayed at 68.1 tok/s. Measured with the ROCmFP4 STRIX_LEAN imatrix file, its MTP drafter and prompt lookup on; the wide check uses about 119 MiB more device memory. Measured for release 0.21.1 (2026-11-30), when the switch was added.
+  `SUPERROC_FN_COPY_VERIFY_ADAPT=1` with it starts each request at 8 rows and widens only after a long accepted copy
+  run.

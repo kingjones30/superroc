@@ -194,7 +194,11 @@ each model.
   in the combine kernel, and let a verify batch of 2 to 8 rows read each K/V
   tile once. All three give the same logits bit for bit. Together on a
   Radeon 8060S with the shared MTP head and 5 draft tokens: 1.4 % more
-  decode tokens per second, 1.1 % without a drafter.
+  decode tokens per second (measured for release 0.20.0). Since 0.22.4 the first two (the attention prep also
+  as `SUPERROC_FN_FUSE_ATTN_PREP`) are family switches: set by default for a
+  file of a checked storage layout, and by `--recipe family` for any
+  Flash-Next file ([Model recipes](recipes.md)). Every Flash-Next variable
+  is listed in the [Flash-Next guide](models/qwen3.8-flash-next/README.md#settings).
 - `SUPERROC_FN_MIX_FP4Q8=1`, `SUPERROC_FN_GDN_FP4Q8=1` — Qwen3.8 Flash-Next
   decode: the mixer (or linear-attention) epilogue also writes the Q8_1 rows
   the following FP4 projections read. Fewer launches, but the logits change

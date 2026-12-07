@@ -136,10 +136,15 @@ files and the LFM2.5 1.2B, 8B-A1B and 24B-A2B ROCmFP4 files. LFM2's exact switch
 value cache; it matters at long context (about +11 % decode at 16K tokens and
 +17 % at 32K on the 1.2B file) and leaves every token unchanged. The `qwen4exp`
 switches (`SUPERROC_FN_XPERT_FUSE`, `SUPERROC_FN_ROUND_OVERLAP`,
-`SUPERROC_FN_FUSE_MOE_COMBINE`, `SUPERROC_FN_FUSE_ATTN_PREP`) speed up only the
-MTP verify steps of generation (about +1 % on the Flash-Next ROCmFP4 file); a
+`SUPERROC_FN_FUSE_MOE_COMBINE`, `SUPERROC_FN_FUSE_ATTN_PREP`) act only in the
+token-by-token steps of generation, not in the prompt pass
+(`SUPERROC_FN_ROUND_OVERLAP` only while the MTP drafter drafts); a
 Qwen4 Q4_K_M file holds them by default, since they gain nothing measurable
-there.
+there. The Flash-Next stock UD-Q4_K_XL file (layout `0c3a663962f4c3cc`) is
+not a checked layout either, so it holds them unless `--recipe family` is given; on release 0.22.6 that gave the
+same replies and a generation rate within one run's variation (52.5 / 53.1 / 50.2 against 52.4 / 52.2 / 49.5 tok/s
+after about 2K, 8K and 32K prompt tokens, MTP drafter;
+[Flash-Next settings](models/qwen3.8-flash-next/README.md#settings)).
 
 ## Recipe files
 

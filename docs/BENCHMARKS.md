@@ -160,6 +160,30 @@ The same requests without `--recipe tuned` (`--context 40960`), generation witho
 Without the tuned recipe the drafter is slower than plain serving after a 32K prompt on both files; use it with
 `--recipe tuned`.
 
+## Release 0.22.6 measurements (Strix Halo)
+
+### Qwen3.8-Flash-Next, release 0.22.6
+
+Measured 2026-12-07 on one AMD Ryzen AI Max+ 395 (gfx1151), 128 GB, ROCm 7.2.4, with the released 0.22.6 package
+through the HTTP server, nothing else on the GPU: one request at a time, temperature 0, streaming, rates from the
+client's own timing (the engine's prefill rate in brackets). File: the Unsloth UD-Q4_K_XL shards of
+unsloth/Qwen3.8-Flash-Next-GGUF at revision `38bb39ee`; drafter `MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf` at its
+default draft limit; `--context 65536 --think on --reasoning-effort low`; no `--recipe` (the family switches are held for
+this file's layout). Three new prompts per size, each a different slice of a long mixed technical text (this
+repository's documentation and C++ source) with a request for a detailed summary, 256 generated tokens; medians of
+the three. The same requests ran on one server with the drafter and one without.
+
+| Prompt tokens | Prompt, MTP drafter loaded | Prompt, no drafter | Generation, MTP drafter | Generation, no drafter |
+| --- | ---: | ---: | ---: | ---: |
+| 1,626 / 2,045 / 2,484 | 1,469.6 (1,585.8) | 1,560.2 (1,616.0) | 52.4 | 28.5 |
+| 7,181 / 7,264 / 8,308 | 1,633.1 (1,636.1) | 1,672.6 (1,675.6) | 52.2 | 28.4 |
+| 27,461 / 32,692 / 34,728 | 1,556.6 (1,558.1) | 1,646.0 (1,647.6) | 49.5 | 28.3 |
+
+All 18 replies of each server were HTTP 200 with text (the seven short turn requests ended inside the reasoning), and
+byte for byte the same with and without the drafter;
+an identical repeat request gave the same reply from the prompt cache. Follow-up turns, memory after load and the
+serve command are in the [Flash-Next guide](models/qwen3.8-flash-next/README.md#speed-on-release-0226).
+
 ## Model benchmark driver
 
 `tools/bench/model-bench.py` measures the tables of a model's `BENCHMARKS.md`

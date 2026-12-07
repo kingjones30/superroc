@@ -132,8 +132,20 @@ tok/s without the drafter (3 to 8 % lower with it loaded).
 
 ### Qwen3.8-Flash-Next
 
-Not re-measured on 0.22.5; its 0.22.x changes are in the [changelog](CHANGELOG.md). The figures below and in
-[Models](#models) carry their own release and date.
+Release 0.22.6, 2026-12-07, on one Ryzen AI Max+ 395 (128 GB), ROCm 7.2.4: the stock UD-Q4_K_XL file (revision `38bb39ee`) with the shared MTP
+Q8_0 drafter, `--context 65536`, thinking on at `low` effort, 256 generated tokens per request. Medians of three new
+prompts per size (a long mixed technical text, asked for a summary); prompt tok/s with the drafter loaded. The replies
+are the same with and without the drafter.
+
+| Prompt tokens | Prompt tok/s | Generation, no drafter | Generation, MTP drafter |
+|---:|---:|---:|---:|
+| 1,626 to 2,484 | 1,470 | 28.5 | 52.4 |
+| 7,181 to 8,308 | 1,633 | 28.4 | 52.2 |
+| 27,461 to 34,728 | 1,557 | 28.3 | 49.5 |
+
+Commands, settings, memory and follow-up turn times are in the [Flash-Next guide](docs/models/qwen3.8-flash-next/README.md).
+The ROCmFP4 builds have no 0.22.x measurement yet; the figures below and in [Models](#models) carry their own release
+and date.
 
 ### Earlier: through Lemonade's benchmark (release 0.20.0)
 
@@ -169,7 +181,7 @@ became 0.20.0. Every scenario and setup of both runs, including the tests where 
 Measured with this repository's code on Ryzen AI Max+ 395 systems (128 GB, ROCm 7.2.4 or 7.13.0, named in each card):
 one request at a time, temperature 0, cold prompt cache, drafter as in the card's serve command. *Prompt* is prompt
 processing on a document question of 1,517 to 1,641 tokens (depending on the tokenizer); *Generation* is the speed of the answer to that prompt (up to
-256 tokens); *Code* is the mean generation speed over six coding prompts (up to 256 tokens each). Rows marked ¹ and ²
+256 tokens); *Code* is the mean generation speed over six coding prompts (up to 256 tokens each). Rows marked ¹, ² and ³
 were measured differently (see the notes under the table). Each card has the
 exact files, the serve command, more measurements, quality numbers where they exist, and known limits.
 
@@ -182,7 +194,7 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | BTL-4 | MoE (qwen35moe) | [STRIX_LEAN](https://huggingface.co/kingjones777/BTL-4-ROCmFP4-STRIX_LEAN-GGUF) | none | 1,771.0 | 80.6 | 81.4 | [card](docs/models/btl-4/README.md) |
 | Nex-N2.5-mini | MoE (qwen35moe) | [STRIX_LEAN](https://huggingface.co/kingjones777/Nex-N2.5-mini-ROCmFP4-GGUF) | none | 1,753.1 | 77.1 | 78.0 | [card](docs/models/nex-n2.5-mini/README.md) |
 | Qwen3.8-Flash-Next Uncensored | 177B MoE | [STRIX_LEAN imatrix, hc tensors Q8_0](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-Uncensored-ROCmFP4-STRIX_LEAN-imatrix-GGUF) | MTP head Q8_0 | 1,261.2 | 56.1 | 56.8 | [card](docs/models/qwen3.8-flash-next/SUPERROC.md) |
-| Qwen3.8-Flash-Next | 177B MoE | [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | shared MTP Q8_0 | 1,369.1 | 47.6 | 59.9 | [card](docs/models/qwen3.8-flash-next/SUPERROC.md) |
+| Qwen3.8-Flash-Next | 177B MoE | [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | shared MTP Q8_0 | 1,469.6 ³ | 52.4 ³ | — | [guide](docs/models/qwen3.8-flash-next/README.md) |
 | Qwen3.8-27B | 27B dense | [STRIX imatrix, head/embedding Q6_K](https://huggingface.co/kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF) | DFlash2 | 513.6 | 27.6 | 50.6 | [card](docs/models/qwen3.8-27b/SUPERROC.md) |
 | Qwen3.8-27B | 27B dense | [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | DFlash2 | 545.6 | 27.2 | 44.3 | [card](docs/models/qwen3.8-27b/SUPERROC.md) |
 | Qwen3.8-27B Uncensored | 27B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Qwen3.8-27B-Uncensored-ROCmFP4-STRIX-MTP-GGUF) | MTP Q4_0 | 509.6 | 26.3 | 43.9 | [card](docs/models/qwen3.8-27b-uncensored/README.md) |
@@ -212,7 +224,12 @@ Inkling; Inkling's prompt rate is the one measured with the drafter loaded. No *
 
 ² Release 0.21.2, 2026-12-01: a 1,617-token prompt, 256 generated tokens, the DSpark serve command in the card.
 
-Rows without a mark were measured on the 2026-10-25 build (the two Qwen3.8-Flash-Next rows on 2026-10-23). Earlier speed settings, each measured on the card's file
+³ Release 0.22.6, 2026-12-07: median of three new prompts of 1,626 to 2,484 tokens, 256 generated tokens, prompt rate
+with the drafter loaded, `--context 65536`; the serve command in the [guide](docs/models/qwen3.8-flash-next/README.md).
+The earlier figures of this file (2026-10-23, 1,594-token prompt: 1,369.1 / 47.6 / 59.9) are on the
+[card](docs/models/qwen3.8-flash-next/SUPERROC.md#measured-on-super-roc).
+
+Rows without a mark were measured on the 2026-10-25 build (the Qwen3.8-Flash-Next Uncensored row on 2026-10-23). Earlier speed settings, each measured on the card's file
 with the setting off and on in alternating runs on one build (method and serve command in each card):
 
 | Model | Setting | Prompt tok/s | Generation tok/s | Perplexity |
@@ -224,9 +241,9 @@ with the setting off and on in alternating runs on one build (method and serve c
 Also supported, with the upstream project's guides (its measurements, not re-measured here):
 [DeepSeek V4 Flash](docs/models/deepseek-v4-flash/README.md), [Qwen3-ASR 1.7B](docs/models/qwen3-asr/README.md),
 [Qwen3-TTS 1.7B](docs/models/qwen3-tts/README.md), [Qwen-Image-2.1](docs/models/qwen-image-2.1/README.md) and
-[MiniMax H3](docs/models/minimax-h3/README.md). The upstream usage guides for
-[Qwen3.8 27B](docs/models/qwen3.8-27b/README.md) and [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next/README.md)
-are kept next to the Super Roc cards for those models.
+[MiniMax H3](docs/models/minimax-h3/README.md). The upstream usage guide for
+[Qwen3.8 27B](docs/models/qwen3.8-27b/README.md) is kept next to the Super Roc card for that model; the
+[Qwen3.8 Flash-Next guide](docs/models/qwen3.8-flash-next/README.md) covers running that model with this release.
 
 ## New in 0.22
 
@@ -243,6 +260,12 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Inkling 2 Mini, DFlash2 drafting** (0.22.5): `--speculative dflash2 --dflash-model <file> -d 7` with the public
   [Inkling DFlash2 drafter](https://huggingface.co/loom-fun/Inkling-2-Mini-inco-dflash2-GGUF). Greedy replies are
   identical to `--speculative off`; sampled requests run without drafting.
+- **Qwen3.8-Flash-Next** (0.22.3 to 0.22.6): the n-gram table is held in host memory only when at least 24 GiB of host
+  memory stay free after the table and one full-context session are counted; otherwise it is read from the model file
+  per prompt (`SUPERROC_FN_PLE_RESIDENT`); the ROCmFP4 STRIX_LEAN
+  imatrix layout gets the family's exact switches by default (0.22.4), and the weight pool reserves 290 to 350 MB less
+  device memory. Settings, memory and 0.22.6 speed of the stock UD-Q4_K_XL file are in the [Flash-Next
+  guide](docs/models/qwen3.8-flash-next/README.md).
 - **Use 0.22.6 or later** when anything else shares the GPU with a mixture-of-experts model (a second model server,
   another GPU job, a desktop session): earlier releases could compute a few token rows of a prompt pass with the wrong
   expert in that case. Results of a single process are bit-identical to 0.22.5, so the 0.22.5 figures on this page stand.
