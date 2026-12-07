@@ -926,12 +926,27 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
             plane_layers));
       }
       const auto ws = arena_.GetScratchView(arena_.GetMaxBatch()).ffn;
-      wmma_ok = LaunchQwenWmmaAttention(
-          arena_.d_q, nullptr, nullptr, nullptr, nullptr, nullptr, k_f16,
-          v_f16, arena_.d_ssm_out, l, start_pos, batch, max_ctx, heads,
-          kv_heads, head_dim, arena_.stream, nullptr, 0,
-          /*skip_kv_write=*/true, ws.gate, ws.up, config.LayerSwaWindow(l),
-          static_cast<const float*>(layer.attn_sinks.data));
+      const std::uint32_t pf_window = config.LayerSwaWindow(l);
+      if (batch >= 256 && ((pf_window == 0U && FlintPfAttnEnabled()) ||
+                           (pf_window != 0U && FlintPfSwaEnabled()))) {
+        // Same bytes as the shared kernel below (fast-edge arithmetic),
+        // scheduled for this geometry; a refusal falls through to it.
+        wmma_ok =
+            LaunchFlintFullAttnPrefill(
+                arena_.d_q, k_f16, v_f16, arena_.d_ssm_out, l, start_pos,
+                static_cast<std::uint32_t>(batch), max_ctx, heads, kv_heads,
+                head_dim, pf_window,
+                static_cast<const float*>(layer.attn_sinks.data), arena_.stream)
+                .ok;
+      }
+      if (!wmma_ok) {
+        wmma_ok = LaunchQwenWmmaAttention(
+            arena_.d_q, nullptr, nullptr, nullptr, nullptr, nullptr, k_f16,
+            v_f16, arena_.d_ssm_out, l, start_pos, batch, max_ctx, heads,
+            kv_heads, head_dim, arena_.stream, nullptr, 0,
+            /*skip_kv_write=*/true, ws.gate, ws.up, config.LayerSwaWindow(l),
+            static_cast<const float*>(layer.attn_sinks.data));
+      }
       if (!wmma_ok) {
         static bool logged = false;
         if (!logged) {

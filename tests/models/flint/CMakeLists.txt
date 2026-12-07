@@ -52,6 +52,14 @@ if (ENGINE_ENABLE_HIP)
     tests/models/flint/hip/flint_wide_split_test.cpp
     "hip;gpu;kernels;flint")
 
+  add_flint_hip_test(flint_decode_pf_test
+    tests/models/flint/hip/flint_decode_pf_test.cpp
+    "hip;gpu;kernels;flint")
+
+  add_flint_hip_test(flint_pf_attn_test
+    tests/models/flint/hip/flint_pf_attn_test.cpp
+    "hip;gpu;kernels;flint")
+
   add_flint_hip_test(flint_rows_attention_test
     tests/models/flint/hip/flint_rows_attention_test.cpp
     "hip;gpu;kernels;flint")

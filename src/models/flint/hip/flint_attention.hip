@@ -264,6 +264,95 @@ __device__ __forceinline__ void FlintCombineBodyB(
       den == 0.0F ? 0.0F : num / den;
 }
 
+// Prefetching combine (SUPERROC_FLINT_COMBINE_PF=1). Same outputs as
+// FlintCombineBodyB bit for bit: the same max over the splits in split order,
+// the same per-split weight expression, the same `num += w * v` and
+// `den += w * l` in split order. Only the loads change: the splits' m and l
+// values are staged into LDS once per block (instead of every thread walking
+// them serially), each split's weight is computed once and shared, and each
+// thread issues its value loads sixteen splits at a time before it uses them,
+// so a deep context (64 or 128 splits) no longer waits on one dependent
+// global load per split.
+constexpr std::uint32_t kCombinePfBatch = 16U;
+
+__device__ __forceinline__ void FlintCombineBodyPf(
+    const float* __restrict__ partial, float* __restrict__ out,
+    const float* __restrict__ sinks, std::uint32_t num_heads,
+    std::uint32_t head_dim, std::uint32_t n_splits, std::uint32_t h) {
+  __shared__ float sm_m[kMaxSplits];
+  __shared__ float sm_l[kMaxSplits];
+  __shared__ float sm_w[kMaxSplits];
+  if (h >= num_heads || n_splits > kMaxSplits) {
+    return;  // uniform over the block
+  }
+  const std::uint32_t d = threadIdx.x;
+  const std::size_t row = static_cast<std::size_t>(head_dim) + 2U;
+  const float* p = partial + static_cast<std::size_t>(h) * n_splits * row;
+  for (std::uint32_t sp = d; sp < n_splits; sp += blockDim.x) {
+    sm_m[sp] = p[static_cast<std::size_t>(sp) * row];
+    sm_l[sp] = p[static_cast<std::size_t>(sp) * row + 1U];
+  }
+  __syncthreads();
+  float gmax = sinks != nullptr ? sinks[h] : -INFINITY;
+  for (std::uint32_t sp = 0; sp < n_splits; ++sp) {
+    const float m = sm_m[sp];
+    if (m > gmax) {
+      gmax = m;
+    }
+  }
+  for (std::uint32_t sp = d; sp < n_splits; sp += blockDim.x) {
+    sm_w[sp] = gmax == -INFINITY ? 0.0F : expf(sm_m[sp] - gmax);
+  }
+  __syncthreads();
+  if (d >= head_dim) {
+    return;
+  }
+  float num = 0.0F;
+  float den = sinks != nullptr ? expf(sinks[h] - gmax) : 0.0F;
+  for (std::uint32_t sp0 = 0; sp0 < n_splits; sp0 += kCombinePfBatch) {
+    float v[kCombinePfBatch];
+#pragma unroll
+    for (std::uint32_t i = 0; i < kCombinePfBatch; ++i) {
+      v[i] = sp0 + i < n_splits
+                 ? p[static_cast<std::size_t>(sp0 + i) * row + 2U + d]
+                 : 0.0F;
+    }
+#pragma unroll
+    for (std::uint32_t i = 0; i < kCombinePfBatch; ++i) {
+      if (sp0 + i < n_splits) {
+        const float w = sm_w[sp0 + i];
+        num += w * v[i];
+        den += w * sm_l[sp0 + i];
+      }
+    }
+  }
+  out[static_cast<std::size_t>(h) * head_dim + d] =
+      den == 0.0F ? 0.0F : num / den;
+}
+
+__global__ void __launch_bounds__(kCombineBlock)
+    FlintCombineKernelPf(const float* __restrict__ partial,
+                         float* __restrict__ out,
+                         const float* __restrict__ sinks,
+                         std::uint32_t num_heads, std::uint32_t head_dim,
+                         std::uint32_t n_splits) {
+  FlintCombineBodyPf(partial, out, sinks, num_heads, head_dim, n_splits,
+                     blockIdx.x);
+}
+
+// Rows form (blockIdx.z = row) of the prefetching combine.
+__global__ void __launch_bounds__(kCombineBlock)
+    FlintCombineKernelPfRows(const float* __restrict__ partial,
+                             float* __restrict__ out,
+                             const float* __restrict__ sinks,
+                             std::uint32_t num_heads, std::uint32_t head_dim,
+                             std::uint32_t n_splits) {
+  const std::size_t r = blockIdx.z;
+  FlintCombineBodyPf(partial + r * num_heads * n_splits * (head_dim + 2U),
+                     out + r * num_heads * head_dim, sinks, num_heads, head_dim,
+                     n_splits, blockIdx.x);
+}
+
 __global__ void FlintCombineKernelB(const float* __restrict__ partial,
                                     float* __restrict__ out,
                                     const float* __restrict__ sinks,
@@ -2585,8 +2674,13 @@ FlintLaunchStatus LaunchFlintDecodeAttentionF16(
   if (!split.ok) {
     return split;
   }
-  FlintCombineKernelB<<<num_heads, kCombineBlock, 0, stream>>>(
-      partial, out, sinks, num_heads, head_dim, n_splits);
+  if (FlintCombinePfEnabled()) {
+    FlintCombineKernelPf<<<num_heads, kCombineBlock, 0, stream>>>(
+        partial, out, sinks, num_heads, head_dim, n_splits);
+  } else {
+    FlintCombineKernelB<<<num_heads, kCombineBlock, 0, stream>>>(
+        partial, out, sinks, num_heads, head_dim, n_splits);
+  }
   return CheckLaunch("flint combine launch failed");
 }
 
@@ -2641,9 +2735,15 @@ FlintLaunchStatus LaunchFlintDecodeAttentionF16Rows(
   if (!split.ok) {
     return split;
   }
-  FlintCombineKernelBRows<<<dim3(num_heads, 1, rows), kCombineBlock, 0,
-                            stream>>>(partial, out, sinks, num_heads, head_dim,
-                                      n_splits);
+  if (FlintCombinePfEnabled()) {
+    FlintCombineKernelPfRows<<<dim3(num_heads, 1, rows), kCombineBlock, 0,
+                               stream>>>(partial, out, sinks, num_heads,
+                                         head_dim, n_splits);
+  } else {
+    FlintCombineKernelBRows<<<dim3(num_heads, 1, rows), kCombineBlock, 0,
+                              stream>>>(partial, out, sinks, num_heads,
+                                        head_dim, n_splits);
+  }
   return CheckLaunch("flint rows combine launch failed");
 }
 
@@ -2758,6 +2858,369 @@ FlintLaunchStatus LaunchFlintDecodeAttentionI8(
   FlintCombineKernelB<<<num_heads, kCombineBlock, 0, stream>>>(
       partial, out, sinks, num_heads, head_dim, n_splits);
   return CheckLaunch("flint combine launch failed");
+}
+
+// ---------------------------------------------------------------------------
+// Prompt-pass attention (SUPERROC_FLINT_PF_ATTN=1 full layers,
+// SUPERROC_FLINT_PF_SWA=1 window layers; both need SUPERROC_ATTN_FASTEDGE=1):
+// the same arithmetic as the shared WMMA prefill kernel's instantiations for
+// this model (WmmaCausalAttention, 32 query rows per block, 16-key tiles,
+// head_dim 128, skip_tail = true, i.e. the straddling-tile recompute off, and
+// win_interior = false), per output element and in the same order, so the
+// output bytes are identical. If the shared kernel's fast-edge path ever does
+// more than skip that recompute, this kernel must follow. Only the schedule
+// changes:
+//  - one wave owns 16 query rows of one head and the whole head dim. Its S
+//    tile is the same two WMMA chains (dims 0..63 and 64..127, each from
+//    zero) whose results are scaled by sqrt(2) separately and then added; its
+//    softmax reproduces the shared kernel's four lanes per row (each sums its
+//    four keys in key order from 0.0F, then (seg0 + seg1) + (seg2 + seg3))
+//    with shuffles inside the wave; P is rounded to half, the accumulator is
+//    scaled by the prior factor and then the PV WMMA runs per 16-dim tile.
+//  - a block is 32 query rows x 4 heads of one KV head (8 waves); K and V^T
+//    for 32 keys are staged into LDS once per two 16-key tiles (two barriers
+//    per 32 keys instead of six to eight), each staged byte feeds four heads,
+//    and the keys are read straight from the position-major F16 cache (no
+//    repack).
+//  - the key sweep of every block ends where the shared kernel's 32-row
+//    block ends it (min(context end, first row position + 32)).
+namespace {
+
+using PfV16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+using PfV8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+
+constexpr std::uint32_t kPfHq = 32U;
+constexpr std::uint32_t kPfHkv = 4U;
+constexpr std::uint32_t kPfHd = 128U;
+constexpr std::uint32_t kPfRows =
+    32U;  // query rows per block (as the shared kernel)
+constexpr std::uint32_t kPfHeads = 4U;  // query heads per block
+constexpr std::uint32_t kPfKeys = 32U;  // keys per LDS stage
+constexpr std::uint32_t kPfKStride = kPfHd + 8U;
+constexpr std::uint32_t kPfVtStride = kPfKeys + 8U;
+constexpr std::uint32_t kPfPStride = 24U;
+constexpr std::uint32_t kPfWaves = 8U;  // 2 row blocks x 4 heads
+constexpr std::uint32_t kPfThreads = kPfWaves * 32U;
+constexpr float kPfQScale = 0.0625F;
+constexpr float kPfScoreScale = 1.4142135623730951F;
+
+__device__ __forceinline__ PfV8f PfWmma(PfV16h a, PfV16h b, PfV8f c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+__device__ __forceinline__ PfV16h PfLoadFrag(const __half* p) {
+  union {
+    PfV16h f;
+    uint4 u[2];
+  } cvt;
+  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
+  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
+  return cvt.f;
+}
+
+// kWin: a sliding-window layer (window > 0): the sweep starts at the first
+// row's window begin aligned down to a 16-key tile and every row masks keys
+// before its own window begin, as the shared kernel's windowed
+// instantiation does (interior-tile shortcut off, edge recompute off).
+template<bool kWin>
+__launch_bounds__(kPfThreads, 2) __global__
+    void FlintFullAttnPrefillKernel(const float* __restrict__ q,
+                                    const __half* __restrict__ k_layer,
+                                    const __half* __restrict__ v_layer,
+                                    float* __restrict__ out,
+                                    std::uint32_t start_pos,
+                                    std::uint32_t batch, std::uint32_t window,
+                                    const float* __restrict__ sinks) {
+  constexpr std::uint32_t kAttnWidth = kPfHq * kPfHd;
+  constexpr std::uint32_t kKvWidth = kPfHkv * kPfHd;
+  __shared__ __align__(16) __half k_lds[kPfKeys * kPfKStride];
+  __shared__ __align__(16) __half vt_lds[kPfHd * kPfVtStride];
+  // Per wave: the S tile (16 x 16 floats) and, after the row phase has read
+  // it, the P tile (16 rows x kPfPStride halves) in the same bytes.
+  __shared__ __align__(16) float sp_lds[kPfWaves][16 * 16];
+  __shared__ float sc_lds[kPfWaves][16];
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wave = tid >> 5U;
+  const std::uint32_t sub = lane & 15U;
+  const std::uint32_t half_id = lane >> 4U;
+  const std::uint32_t query_start = blockIdx.x * kPfRows;
+  const std::uint32_t kv_head = blockIdx.y / 2U;
+  const std::uint32_t head =
+      kv_head * (kPfHq / kPfHkv) + (blockIdx.y % 2U) * kPfHeads + (wave % 4U);
+  const std::uint32_t row_off = (wave / 4U) * 16U;
+  static_assert(16U * kPfPStride * sizeof(__half) <= 16U * 16U * sizeof(float),
+                "the P tile fits in the S tile's bytes");
+  __half* pw = reinterpret_cast<__half*>(sp_lds[wave]);
+
+  PfV16h q_frag[8];
+  {
+    const std::uint32_t local_query = query_start + row_off + sub;
+    const bool live = local_query < batch;
+    const float* q_row = q +
+                         static_cast<std::size_t>(local_query) * kAttnWidth +
+                         static_cast<std::size_t>(head) * kPfHd;
+#pragma unroll
+    for (std::uint32_t ks = 0; ks < 8U; ++ks) {
+      const auto* qp = reinterpret_cast<const float4*>(q_row + ks * 16U);
+#pragma unroll
+      for (std::uint32_t v = 0; v < 4U; ++v) {
+        const float4 f = live ? qp[v] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        q_frag[ks][(v * 4U) + 0U] = static_cast<_Float16>(f.x * kPfQScale);
+        q_frag[ks][(v * 4U) + 1U] = static_cast<_Float16>(f.y * kPfQScale);
+        q_frag[ks][(v * 4U) + 2U] = static_cast<_Float16>(f.z * kPfQScale);
+        q_frag[ks][(v * 4U) + 3U] = static_cast<_Float16>(f.w * kPfQScale);
+      }
+      __builtin_amdgcn_sched_barrier(0);  // one 16-dim slice of q in flight
+    }
+  }
+
+  PfV8f o_acc[8] = {};
+  // Softmax state lives in row layout: lane l owns row l / 2 of the wave's
+  // 16 rows and keys (l % 2) * 8 .. + 7 of each 16-key tile (the shared
+  // kernel's four 4-key segments, two per lane).
+  const std::uint32_t srow = lane / 2U;
+  const std::uint32_t spart = lane % 2U;
+  const std::uint32_t s_local = query_start + row_off + srow;
+  const bool s_live = s_local < batch;
+  const std::uint32_t s_abs = start_pos + s_local;
+  float run_max = -INFINITY;
+  float run_sum = 0.0F;
+  float* sw = sp_lds[wave];
+  float* scw = sc_lds[wave];
+  const std::uint32_t context_end = start_pos + batch;
+  const std::uint32_t max_visible =
+      min(context_end, start_pos + query_start + kPfRows);
+  std::uint32_t loop_begin = 0U;
+  std::uint32_t s_begin = 0U;  // this lane's row's window begin
+  if constexpr (kWin) {
+    const std::uint32_t rows_begin = start_pos + query_start;
+    loop_begin = (rows_begin + 1U <= window) ? 0U : rows_begin + 1U - window;
+    loop_begin &= ~15U;
+    s_begin = (s_abs + 1U <= window) ? 0U : s_abs + 1U - window;
+  } else {
+    (void)window;
+  }
+
+  for (std::uint32_t kb0 = loop_begin; kb0 < max_visible; kb0 += kPfKeys) {
+    __syncthreads();
+    // K: 32 keys x 16 chunks of 8 dims, two 16-byte loads per thread.
+#pragma unroll
+    for (std::uint32_t n = 0; n < 2U; ++n) {
+      const std::uint32_t idx = tid + n * kPfThreads;
+      const std::uint32_t key = idx / 16U;
+      const std::uint32_t d8 = (idx % 16U) * 8U;
+      const std::uint32_t kp = kb0 + key;
+      uint4 val = make_uint4(0U, 0U, 0U, 0U);
+      if (kp < context_end) {
+        val = *reinterpret_cast<const uint4*>(
+            k_layer + static_cast<std::size_t>(kp) * kKvWidth +
+            static_cast<std::size_t>(kv_head) * kPfHd + d8);
+      }
+      *reinterpret_cast<uint4*>(&k_lds[key * kPfKStride + d8]) = val;
+      __builtin_amdgcn_sched_barrier(0);
+    }
+    // V^T: key = thread % 32, each thread a 16-dim slice (8 slices).
+    {
+      const std::uint32_t key = tid % kPfKeys;
+      const std::uint32_t dslice = (tid / kPfKeys) * 16U;
+      const std::uint32_t kp = kb0 + key;
+      uint4 v0 = make_uint4(0U, 0U, 0U, 0U);
+      uint4 v1 = make_uint4(0U, 0U, 0U, 0U);
+      if (kp < context_end) {
+        const __half* src = v_layer + static_cast<std::size_t>(kp) * kKvWidth +
+                            static_cast<std::size_t>(kv_head) * kPfHd + dslice;
+        v0 = *reinterpret_cast<const uint4*>(src);
+        v1 = *reinterpret_cast<const uint4*>(src + 8);
+      }
+      const __half* h0 = reinterpret_cast<const __half*>(&v0);
+      const __half* h1 = reinterpret_cast<const __half*>(&v1);
+#pragma unroll
+      for (std::uint32_t j = 0; j < 8U; ++j) {
+        vt_lds[(dslice + j) * kPfVtStride + key] = h0[j];
+        vt_lds[(dslice + 8U + j) * kPfVtStride + key] = h1[j];
+      }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (std::uint32_t st = 0; st < kPfKeys / 16U; ++st) {
+      const std::uint32_t key_start = kb0 + st * 16U;
+      if (key_start >= max_visible) {
+        break;  // uniform over the block
+      }
+      // The two half-dimension chains, each in its own k-step order; their
+      // steps interleave so only two K fragments are live at a time.
+      PfV8f s0 = {};
+      PfV8f s1 = {};
+#pragma unroll
+      for (std::uint32_t ks = 0; ks < 4U; ++ks) {
+        const PfV16h k_lo =
+            PfLoadFrag(&k_lds[(st * 16U + sub) * kPfKStride + ks * 16U]);
+        s0 = PfWmma(q_frag[ks], k_lo, s0);
+        __builtin_amdgcn_sched_barrier(0);
+        const PfV16h k_hi =
+            PfLoadFrag(&k_lds[(st * 16U + sub) * kPfKStride + (ks + 4U) * 16U]);
+        s1 = PfWmma(q_frag[ks + 4U], k_hi, s1);
+        __builtin_amdgcn_sched_barrier(0);
+      }
+#pragma unroll
+      for (std::uint32_t i = 0; i < 8U; ++i) {
+        // Each half is scaled on its own and rounded (the shared kernel
+        // stores each to LDS), then the halves add: no fused multiply-add.
+        float s_sum;
+        {
+#pragma clang fp contract(off)
+          const float lo = s0[i] * kPfScoreScale;
+          const float hi = s1[i] * kPfScoreScale;
+          s_sum = lo + hi;
+        }
+        sw[(2U * i + half_id) * 16U + sub] = s_sum;
+      }
+      __builtin_amdgcn_wave_barrier();
+      // Row phase: the shared kernel's softmax for one row, two lanes per
+      // row, each with two of its four 4-key segments.
+      float vals[8];
+      {
+        const float4 a =
+            *reinterpret_cast<const float4*>(&sw[srow * 16U + spart * 8U]);
+        const float4 b =
+            *reinterpret_cast<const float4*>(&sw[srow * 16U + spart * 8U + 4U]);
+        vals[0] = a.x;
+        vals[1] = a.y;
+        vals[2] = a.z;
+        vals[3] = a.w;
+        vals[4] = b.x;
+        vals[5] = b.y;
+        vals[6] = b.z;
+        vals[7] = b.w;
+      }
+      float part_max = -INFINITY;
+#pragma unroll
+      for (std::uint32_t m = 0; m < 8U; ++m) {
+        const std::uint32_t key_position = key_start + spart * 8U + m;
+        bool valid =
+            s_live && key_position <= s_abs && key_position < context_end;
+        if constexpr (kWin) {
+          valid = valid && key_position >= s_begin;
+        }
+        vals[m] = valid ? vals[m] : -INFINITY;
+        part_max = fmaxf(part_max, vals[m]);
+      }
+      part_max = fmaxf(part_max, __shfl_xor(part_max, 1, 32));
+      const float prev_max = run_max;
+      const float next_max = fmaxf(prev_max, part_max);
+      const float prior_scale =
+          isfinite(prev_max) ? __expf(prev_max - next_max) : 0.0F;
+      float seg_a = 0.0F;
+      float seg_b = 0.0F;
+      union {
+        uint4 u;
+        __half h[8];
+      } pk;
+#pragma unroll
+      for (std::uint32_t m = 0; m < 8U; ++m) {
+        const float w = isfinite(vals[m]) ? __expf(vals[m] - next_max) : 0.0F;
+        if (m < 4U) {
+          seg_a += w;
+        } else {
+          seg_b += w;
+        }
+        pk.h[m] = static_cast<__half>(w);
+      }
+      // (seg0 + seg1) on part 0 and (seg2 + seg3) on part 1, then their sum.
+      float part_sum = seg_a + seg_b;
+      part_sum += __shfl_xor(part_sum, 1, 32);
+      run_max = next_max;
+      run_sum = (run_sum * prior_scale) + part_sum;
+      *reinterpret_cast<uint4*>(&pw[srow * kPfPStride + spart * 8U]) = pk.u;
+      if (spart == 0U) {
+        scw[srow] = prior_scale;
+      }
+      __builtin_amdgcn_wave_barrier();
+      // Every accumulator row times its prior factor (one factor live at a
+      // time), then the PV WMMA per 16-dim tile.
+#pragma unroll
+      for (std::uint32_t i = 0; i < 8U; ++i) {
+        const float sc = scw[2U * i + half_id];
+#pragma unroll
+        for (std::uint32_t t = 0; t < 8U; ++t) {
+          o_acc[t][i] *= sc;
+        }
+      }
+      const PfV16h p_frag = PfLoadFrag(&pw[sub * kPfPStride]);
+#pragma unroll
+      for (std::uint32_t t = 0; t < 8U; ++t) {
+        const PfV16h v_frag =
+            PfLoadFrag(&vt_lds[(t * 16U + sub) * kPfVtStride + st * 16U]);
+        o_acc[t] = PfWmma(p_frag, v_frag, o_acc[t]);
+        __builtin_amdgcn_sched_barrier(0);  // one V fragment in flight
+      }
+      __builtin_amdgcn_wave_barrier();
+    }
+  }
+
+  // Each row's final max and sum back to the accumulator layout.
+  if (spart == 0U) {
+    sw[srow] = run_max;
+    sw[16U + srow] = run_sum;
+  }
+  __builtin_amdgcn_wave_barrier();
+#pragma unroll
+  for (std::uint32_t i = 0; i < 8U; ++i) {
+    const std::uint32_t row = 2U * i + half_id;
+    const std::uint32_t local_query = query_start + row_off + row;
+    if (local_query >= batch) {
+      continue;
+    }
+    const float rmax = sw[row];
+    const float rsum = sw[16U + row];
+    const float denominator = rsum + ((sinks != nullptr && isfinite(rmax))
+                                          ? __expf(sinks[head] - rmax)
+                                          : 0.0F);
+#pragma unroll
+    for (std::uint32_t t = 0; t < 8U; ++t) {
+      const std::size_t offset =
+          static_cast<std::size_t>(local_query) * kAttnWidth +
+          static_cast<std::size_t>(head) * kPfHd + t * 16U + sub;
+      out[offset] = (denominator > 0.0F) ? (o_acc[t][i] / denominator) : 0.0F;
+    }
+  }
+}
+
+}  // namespace
+
+FlintLaunchStatus LaunchFlintFullAttnPrefill(
+    const float* q, const void* k_f16, const void* v_f16, float* out,
+    std::uint32_t layer, std::uint32_t start_pos, std::uint32_t batch,
+    std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t window,
+    const float* sinks, hipStream_t stream) {
+  if (q == nullptr || k_f16 == nullptr || v_f16 == nullptr || out == nullptr) {
+    return Bad("flint prefill attention refused: null pointer");
+  }
+  if (num_heads != kPfHq || num_kv_heads != kPfHkv || head_dim != kPfHd) {
+    return Bad("flint prefill attention refused: head geometry");
+  }
+  if (batch < 256U || max_context == 0U ||
+      static_cast<std::size_t>(start_pos) + batch > max_context) {
+    return Bad("flint prefill attention refused: shape");
+  }
+  const std::size_t layer_offset =
+      static_cast<std::size_t>(layer) * max_context * num_kv_heads * head_dim;
+  const auto* kh = static_cast<const __half*>(k_f16) + layer_offset;
+  const auto* vh = static_cast<const __half*>(v_f16) + layer_offset;
+  const dim3 grid((batch + kPfRows - 1U) / kPfRows,
+                  kPfHkv * ((kPfHq / kPfHkv) / kPfHeads));
+  if (window != 0U) {
+    FlintFullAttnPrefillKernel<true><<<grid, kPfThreads, 0, stream>>>(
+        q, kh, vh, out, start_pos, batch, window, sinks);
+  } else {
+    FlintFullAttnPrefillKernel<false><<<grid, kPfThreads, 0, stream>>>(
+        q, kh, vh, out, start_pos, batch, 0U, sinks);
+  }
+  return CheckLaunch("flint prefill attention launch failed");
 }
 
 }  // namespace superroc::hip

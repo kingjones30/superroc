@@ -195,6 +195,53 @@ inline bool FlintSwaWideVEnabled() {
   return enabled;
 }
 
+// SUPERROC_FLINT_COMBINE_PF=1 runs the split-K combine of the F16 decode
+// attention with prefetched loads (m/l staged in LDS, value loads issued
+// sixteen splits at a time). Bit-identical outputs. Read once; default off.
+inline bool FlintCombinePfEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_COMBINE_PF");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return enabled;
+}
+
+// SUPERROC_FLINT_PF_ATTN=1 runs the full-attention layers of the prompt pass
+// through LaunchFlintFullAttnPrefill (same bytes as the shared WMMA kernel
+// with the causal-tail recompute off). It acts only together with
+// SUPERROC_ATTN_FASTEDGE=1, whose arithmetic it reproduces. Read once;
+// default off.
+inline bool FlintPfAttnEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_PF_ATTN");
+    const char* edge = std::getenv("SUPERROC_ATTN_FASTEDGE");
+    return env != nullptr && env[0] == '1' && env[1] == '\0' &&
+           edge != nullptr && edge[0] == '1' && edge[1] == '\0';
+  }();
+  return enabled;
+}
+
+// SUPERROC_FLINT_PF_SWA=1 runs the sliding-window layers of the prompt pass
+// through LaunchFlintFullAttnPrefill as well (same bytes as the shared
+// windowed WMMA kernel with SUPERROC_ATTN_FASTEDGE=1 and
+// SUPERROC_ATTN_WIN_INTERIOR / SUPERROC_ATTN_WIN_HEADS unset, which this
+// switch checks). Read once; default off.
+inline bool FlintPfSwaEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_PF_SWA");
+    const char* edge = std::getenv("SUPERROC_ATTN_FASTEDGE");
+    const char* interior = std::getenv("SUPERROC_ATTN_WIN_INTERIOR");
+    const char* heads = std::getenv("SUPERROC_ATTN_WIN_HEADS");
+    const bool interior_on =
+        interior != nullptr && interior[0] == '1' && interior[1] == '\0';
+    const bool heads4 = heads != nullptr && heads[0] == '4' && heads[1] == '\0';
+    return env != nullptr && env[0] == '1' && env[1] == '\0' &&
+           edge != nullptr && edge[0] == '1' && edge[1] == '\0' &&
+           !interior_on && !heads4;
+  }();
+  return enabled;
+}
+
 // SUPERROC_FLINT_SPLITS_FULL selects the split-K split count for full
 // (unwindowed) Flint decode layers; unset (or unparseable) = today's 32.
 // Read once. K3 sweep range: 32 / 64 / 128.
@@ -505,6 +552,20 @@ inline constexpr std::uint32_t kFlintAttnPartialSplits = 128U * 8U;
     std::uint32_t k, std::uint32_t n_expert, std::uint32_t n_used,
     std::uint32_t rows, float* logits, int* ids, float* weights,
     hipStream_t stream);
+
+// Prompt-pass attention for a layer with 32 query heads, 4 KV heads and
+// head_dim 128 (window 0 = full attention, else a sliding window of that many
+// positions), reading the position-major F16 cache planes (layer `layer`,
+// [position][kv_head][128]). Writes the same bytes as LaunchQwenWmmaAttention
+// for these layers with SUPERROC_ATTN_FASTEDGE=1 and the window interior
+// shortcut off (no gate, the per-head sink, no log-sum-exp). Refused (nothing
+// launched) for another geometry or for batch < 256.
+[[nodiscard]] FlintLaunchStatus LaunchFlintFullAttnPrefill(
+    const float* q, const void* k_f16, const void* v_f16, float* out,
+    std::uint32_t layer, std::uint32_t start_pos, std::uint32_t batch,
+    std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t window,
+    const float* sinks, hipStream_t stream);
 
 }  // namespace superroc::hip
 
