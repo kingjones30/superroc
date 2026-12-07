@@ -155,6 +155,16 @@ private:
       closing_fence_ = false;
       first_nonblank_ = std::string_view::npos;
     } else if (byte != ' ' && byte != '\t' && byte != '\r') {
+      // A model sometimes ends a code block and opens a tag on the same line
+      // ("```<tool_call>"). The closing run ends the block right there:
+      // otherwise the block would never close, the example inside it would
+      // stop counting as quoted, and the tag after it would be read as part
+      // of an unfinished block.
+      if (byte == '<' && fence_size_ > 0 && closing_fence_) {
+        spans_.push_back({fence_begin_, close_begin_});
+        fence_size_ = 0;
+        fence_char_ = 0;
+      }
       closing_fence_ = false;
     }
   }

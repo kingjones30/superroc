@@ -896,6 +896,10 @@ public:
         state.inline_quote = 0;
       state.closing_fence = state.nonblank = 0;
     } else if (byte != ' ' && byte != '\t' && byte != '\r') {
+      // The reply parser's quote tracking ends a code block at its closing
+      // run when a tag follows on the same line; the grammar must agree.
+      if (byte == '<' && state.fence && state.closing_fence)
+        state.fence = state.fence_char = 0;
       state.closing_fence = 0;
     }
     const auto advance = [&](std::uint32_t prefix, std::string_view marker,

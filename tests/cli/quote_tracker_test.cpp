@@ -44,6 +44,10 @@ void TestCompletedSpans() {
            {"```\n</think>\n`<marker>`", false},
            {"`literal` and <marker>", false},
            {"```\nexample\n```\n<marker>", false},
+           // A tag on the line of the closing run ends the block there.
+           {"```\nexample\n```<marker>", false},
+           {"```\n<marker>\n```<tag>", true},
+           {"```\n<marker>\n``` <tag>", true},
        }) {
     QuoteTracker snapshot;
     snapshot.Reset(item.text);

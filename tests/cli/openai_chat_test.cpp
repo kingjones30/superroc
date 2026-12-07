@@ -6140,6 +6140,12 @@ void TestToolClosingFraming() {
       {"```xml\n" + call + "\n```", 0, "", "```xml\n" + call + "\n```"},
       {"```xml\n" + call + "\n```\n" + call, 1, R"({"text":"42"})",
        "```xml\n" + call + "\n```\n"},
+      // A tag glued to the closing run ends the block: the call after it is
+      // real, and the example inside the block stays quoted text.
+      {"```python\nprint(1)\n```" + call, 1, R"({"text":"42"})",
+       "```python\nprint(1)\n```"},
+      {"```xml\n" + call + "\n```" + call, 1, R"({"text":"42"})",
+       "```xml\n" + call + "\n```"},
       {"`" + inline_call + "`", 0, "", "`" + inline_call + "`"},
       {"``" + inline_call + "``", 0, "", "``" + inline_call + "``"},
       {"```xml\n<tool_call><function=unknown></function></tool_call>", 0, "",
