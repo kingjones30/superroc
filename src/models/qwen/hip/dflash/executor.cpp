@@ -1042,7 +1042,13 @@ QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
                2U * std::max<std::uint32_t>(draft.selector_top_k, 1U) + 3U) +
       kernels::DFlashAttentionSplitScratchElements(
           static_cast<std::uint32_t>(block), config.num_attention_heads,
-          config.head_dim);
+          config.head_dim) +
+      // The top-1 gate's (max, sum-of-exp) pairs per row and scanned block
+      // (Allocate: d_selector_lse_max_, d_selector_lse_sum_).
+      2U * block *
+          (static_cast<std::size_t>(kernels::DFlashSelectorPartialBlocks(
+               config.vocab_size, 0U, 0U)) +
+           1U);
   QwenGpuMemoryUsage usage{
       .request_state_bytes =
           2U * draft.num_layers *
@@ -1062,7 +1068,34 @@ QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
   if (max_batch_width > 1 && config.head_dim <= 256)
     usage.temporary_scratch_bytes += BatchScratchBytes(
         model, max_batch_width * std::min<std::size_t>(block, max_context));
+  if (UsesAsyncInjection(model))
+    usage.temporary_scratch_bytes += AsyncInjectionBytes(model, max_context);
   return usage;
+}
+
+bool QwenDFlashGpuExecutor::UsesAsyncInjection(
+    const QwenDFlashGpuModel& model) noexcept {
+  if (!model.HasTargetModel() || !model.GetTargetModel().GetConfig().flint)
+    return false;
+  const char* async = ::superroc::core::GetEnv("SUPERROC_FLINT_DRAFT_ASYNC");
+  return async == nullptr || std::string_view(async) != "0";
+}
+
+std::size_t QwenDFlashGpuExecutor::AsyncInjectionBytes(
+    const QwenDFlashGpuModel& model, std::uint32_t max_context) noexcept {
+  const auto& config = model.GetConfig();
+  const auto& draft = model.GetDFlashConfig();
+  const std::size_t history =
+      std::min(max_context,
+               draft.sliding_window == 0 ? max_context : draft.sliding_window);
+  const std::size_t injection = std::min(max_context, std::uint32_t{256});
+  const std::size_t stage = (history + injection) *
+                            draft.EncoderInputWidth(config.hidden_size) *
+                            sizeof(float);
+  const std::size_t spare = static_cast<std::size_t>(draft.num_layers) *
+                            history * config.num_key_value_heads *
+                            config.head_dim * sizeof(float);
+  return stage + 2U * spare;
 }
 
 std::size_t QwenDFlashGpuExecutor::SnapshotPayloadBytes() const noexcept {
@@ -1475,6 +1508,9 @@ void QwenDFlashGpuExecutor::EnableAsyncInjection() {
       model_->GetConfig().head_dim * sizeof(float);
   HIP_CHECK(hipMalloc(&spare_k_, spare_bytes_));
   HIP_CHECK(hipMalloc(&spare_v_, spare_bytes_));
+  // The stage and the spare pair are session scratch; the claim counts the
+  // same bytes (EstimateMemoryUsage, AsyncInjectionBytes).
+  scratch_bytes_ += AsyncInjectionBytes(*model_, max_context_);
   async_inject_ = true;
 }
 

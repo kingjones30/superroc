@@ -328,8 +328,8 @@ std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
     }
     // Context injection and drafter snapshots run without host waits;
     // SUPERROC_FLINT_DRAFT_ASYNC=0 keeps the waits.
-    const char* async = ::superroc::core::GetEnv("SUPERROC_FLINT_DRAFT_ASYNC");
-    if (async == nullptr || std::string_view(async) != "0") {
+    if (QwenDFlashGpuExecutor::UsesAsyncInjection(
+            backend->executor_->GetModel())) {
       backend->executor_->EnableAsyncInjection();
     }
   }

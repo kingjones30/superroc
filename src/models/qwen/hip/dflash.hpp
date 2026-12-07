@@ -261,6 +261,16 @@ public:
   [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
       const QwenDFlashGpuModel& model, std::uint32_t max_context,
       std::size_t max_batch_width = 1);
+  /// True when a drafter of this model queues its context injection and
+  /// snapshots without host waits (a Flint target, unless
+  /// SUPERROC_FLINT_DRAFT_ASYNC=0); its backend enables it at creation.
+  [[nodiscard]] static bool UsesAsyncInjection(
+      const QwenDFlashGpuModel& model) noexcept;
+  /// Device bytes the asynchronous injection adds per session: the feature
+  /// stage (window plus one injection chunk) and the spare full-window
+  /// snapshot pair. Counted in the scratch claim and in measured scratch.
+  [[nodiscard]] static std::size_t AsyncInjectionBytes(
+      const QwenDFlashGpuModel& model, std::uint32_t max_context) noexcept;
 
   [[nodiscard]] std::size_t GetHiddenSize() const noexcept {
     return model_->GetConfig().hidden_size;

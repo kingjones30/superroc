@@ -303,10 +303,23 @@ void TestConcurrentBlocks(
     executors[index] = QwenDFlashGpuExecutor::Create(draft_model, 128, &error);
     Expect(executors[index] != nullptr, error);
     const auto memory = executors[index]->GetMemoryUsage();
+    if (index == 0) {
+      std::cout << "draft memory: allocated state "
+                << memory.request_state_bytes << " scratch "
+                << memory.temporary_scratch_bytes << ", estimate state "
+                << serial_memory.request_state_bytes << " scratch "
+                << serial_memory.temporary_scratch_bytes << "\n";
+    }
     Expect(memory.request_state_bytes == serial_memory.request_state_bytes &&
                memory.temporary_scratch_bytes ==
                    serial_memory.temporary_scratch_bytes,
-           "draft memory estimate matches allocated state and scalar scratch");
+           "draft memory estimate matches allocated state and scalar scratch"
+           " (state " +
+               std::to_string(memory.request_state_bytes) + " vs " +
+               std::to_string(serial_memory.request_state_bytes) +
+               ", scratch " + std::to_string(memory.temporary_scratch_bytes) +
+               " vs " + std::to_string(serial_memory.temporary_scratch_bytes) +
+               ")");
     positions[index] = 3U * static_cast<std::uint32_t>(index + 1U);
     Expect(
         executors[index]->InjectTargetContext(
