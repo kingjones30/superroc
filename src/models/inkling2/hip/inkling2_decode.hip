@@ -1367,9 +1367,10 @@ static bool RunF1Wide(QwenGpuArena& arena,
     // reads it, for every row count: equal at 4..5 rows and faster from 6
     // (at 8 rows the pair-table form of the self-planning kernel holds 2
     // blocks per WGP; its lean form is still slower than this one).
-    // SUPERROC_INK_MOE_GATE_PLAN_ROWS=1..8 keeps the plan-fed kernel up to
-    // that many rows and the self-planning one above. Outputs equal the
-    // default order's byte for byte.
+    // SUPERROC_INK_MOE_GATE_PLAN_ROWS=0..8 keeps the plan-fed kernel up to
+    // that many rows and the self-planning one above (0: the self-planning
+    // gate for every row count; above 8 means 8). Outputs equal the default
+    // order's byte for byte.
     if (superroc_ink_moe_wide_plan(
             wide_ids, static_cast<int>(nrows), static_cast<int>(n_exec),
             static_cast<int>(n_expert), g_ink_wide_plan, g_ink_wide_rc,
@@ -1379,10 +1380,16 @@ static bool RunF1Wide(QwenGpuArena& arena,
     }
     static const std::uint32_t plan_rows = [] {
       const char* e = std::getenv("SUPERROC_INK_MOE_GATE_PLAN_ROWS");
-      if (e == nullptr || e[0] < '1' || e[0] > '8' || e[1] != '\0') {
+      if (e == nullptr || e[0] == '\0') {
         return 8U;
       }
-      return static_cast<std::uint32_t>(e[0] - '0');
+      // Not a whole number, or negative: the default.
+      char* end = nullptr;
+      const long v = std::strtol(e, &end, 10);
+      if (end == e || *end != '\0' || v < 0) {
+        return 8U;
+      }
+      return v > 8 ? 8U : static_cast<std::uint32_t>(v);
     }();
     const int gate_rc =
         nrows <= plan_rows
