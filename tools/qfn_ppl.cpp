@@ -17,10 +17,13 @@
 // By default the scored half is fed token by token (decode arithmetic);
 // `prefill` feeds it as prompt passes of up to 1024 tokens and scores every
 // row of each pass (prompt arithmetic, Session::PrefillLogits).
+// QFN_PPL_NLL=FILE writes one line per scored token (chunk, index, token,
+// nll) for token-level comparisons between two builds.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -143,6 +146,12 @@ int main(int argc, char** argv) {
     std::size_t count = 0;
     std::size_t argmax_hits = 0;
     std::size_t vocab = 0;
+    std::FILE* nll_out = nullptr;
+    if (const char* path = std::getenv("QFN_PPL_NLL")) {
+      nll_out = std::fopen(path, "w");
+      if (nll_out == nullptr)
+        throw std::runtime_error(std::string("cannot write ") + path);
+    }
     for (std::size_t chunk = 0; chunk < n_chunk; ++chunk) {
       const std::size_t start = chunk * n_ctx;
       // Forward sees BOS at position 0 when add_bos; scoring uses the
@@ -165,6 +174,9 @@ int main(int argc, char** argv) {
       auto take_view = [&](std::span<const float> view, std::int32_t target) {
         vocab = view.size();
         const double one = ScoreToken(view, target, &chunk_hits);
+        if (nll_out != nullptr)
+          std::fprintf(nll_out, "%zu %zu %d %.17g\n", chunk, chunk_scored,
+                       static_cast<int>(target), one);
         ppl_ref.Add(view, one);
         chunk_nll += one;
         ++chunk_scored;
@@ -223,6 +235,8 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
     }
     std::printf("\n");
+    if (nll_out != nullptr)
+      std::fclose(nll_out);
     ppl_ref.Report();
     const double ppl = std::exp(nll / static_cast<double>(count));
     std::printf("Final estimate: PPL = %.4f\n", ppl);
