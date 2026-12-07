@@ -27,6 +27,7 @@
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/trace.hpp"
+#include "src/core/cache_timeline.hpp"
 #include "src/core/env.hpp"
 
 namespace superroc::server {
@@ -1518,6 +1519,8 @@ struct TextGenerationScheduler::Impl {
       request->result.ttft_ms = std::chrono::duration<double, std::milli>(
                                     now - request->request_start)
                                     .count();
+      core::CacheTimeline("event=first_token ttft_ms=%.3f",
+                          request->result.ttft_ms);
     } else {
       const auto inter_token = now - *request->previous_token;
       request->inter_token_total += inter_token;

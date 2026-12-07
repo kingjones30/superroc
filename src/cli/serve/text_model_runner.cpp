@@ -18,6 +18,7 @@
 #include "src/cli/serve/component_text_cache.hpp"
 #include "src/cli/serve/continuation_disk_store.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/core/cache_timeline.hpp"
 #include "src/core/canonical.hpp"
 #include "src/core/env.hpp"
 #include "src/core/json.hpp"
@@ -1710,13 +1711,21 @@ struct TextRunnerPool::Request::Impl {
       snapshot_future = std::async(
           wait ? std::launch::deferred : std::launch::async,
           [this, owner = runner, state, persist = bool(disk_store),
-           floor = floor_bytes, bytes = snapshot_bytes] {
+           floor = floor_bytes, bytes = snapshot_bytes, wait,
+           tokens = snapshot_tokens.size()] {
             if (FloorRefusesSnapshotBytes(floor, bytes))
               return CheckedSnapshot{.snapshot = nullptr,
                                      .floor_refused = true};
             if (lease.component())
               return CheckedSnapshot{.snapshot = lease.Capture()};
-            return TakeSnapshotChecked(*owner, *state, floor, bytes, persist);
+            const auto started = std::chrono::steady_clock::now();
+            auto checked =
+                TakeSnapshotChecked(*owner, *state, floor, bytes, persist);
+            core::CacheTimeline(
+                "event=prompt_capture tokens=%zu bytes=%zu wait=%d ms=%.3f",
+                tokens, bytes, wait ? 1 : 0,
+                core::CacheTimelineSinceMs(started));
+            return checked;
           });
     } catch (...) {
       disk_capture.reset();
@@ -1892,6 +1901,8 @@ struct TextRunnerPool::Request::Impl {
       if (!lease.component())
         checked = TakeSnapshotChecked(*runner, state, floor_bytes, bytes,
                                       persistence != nullptr);
+      core::CacheTimeline("event=boundary_capture tokens=%zu bytes=%zu ms=%.3f",
+                          position, bytes, core::CacheTimelineSinceMs(started));
       if (checked.floor_refused) {
         if (reserved) {
           lease.SkipSnapshot(SnapshotEventReason::kHostFloor, bytes, position);
@@ -2217,7 +2228,11 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
 
   // Stop exactly on the next shared-prefix boundary so it can be persisted.
   // Direct callers join any capture before mutating its borrowed state.
+  const auto timeline_join = std::chrono::steady_clock::now();
   impl_->CapturePromptSnapshot();
+  core::CacheTimeline("event=prefill_join offset=%zu ms=%.3f",
+                      impl_->prefill_offset,
+                      core::CacheTimelineSinceMs(timeline_join));
   const auto snapshot_position = impl_->snapshot_tokens.size();
   while (!impl_->boundaries.empty() &&
          impl_->boundaries.front() <= impl_->prefill_offset) {
@@ -2478,6 +2493,7 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
       frontier == impl_->prompt.size() ? &impl_->prompt_logits_hook : nullptr);
   state.SetPrefillLookahead(std::span<const TextRunnerToken>(impl_->prompt)
                                 .subspan(frontier, lookahead_end - frontier));
+  const auto timeline_step = std::chrono::steady_clock::now();
   auto step =
       boundary_in_pass
           ? impl_->runner->PrefillThroughBoundary(
@@ -2494,6 +2510,11 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
                 snapshot_position, &captured, capture)
           : impl_->runner->Prefill(state, model_prompt, impl_->prefill_offset,
                                    max_input_tokens);
+  core::CacheTimeline(
+      "event=prefill_step offset=%zu consumed=%zu in_pass=%d prompt=%zu "
+      "ms=%.3f",
+      impl_->prefill_offset, step.consumed_tokens, in_pass ? 1 : 0,
+      impl_->prompt.size(), core::CacheTimelineSinceMs(timeline_step));
   const std::size_t maximum_consumed = std::min(remaining, max_input_tokens);
   if (step.consumed_tokens == 0 || step.consumed_tokens > maximum_consumed) {
     throw std::runtime_error(
@@ -3073,6 +3094,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
   const auto lookup_start = admit_trace
                                 ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
+  const auto timeline_acquire = std::chrono::steady_clock::now();
   ServingCacheLease lease = impl_->cache->Acquire(
       prompt, is_cancelled, identity,
       [&](ContinuationState& state) {
@@ -3087,6 +3109,12 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
   if (!lease) {
     return {};
   }
+  core::CacheTimeline(
+      "event=acquire prompt=%zu hit=%d cached=%zu restore_bytes=%zu "
+      "restore_ms=%.3f ms=%.3f",
+      prompt.size(), lease.cache_hit() ? 1 : 0, lease.cached_tokens(),
+      lease.restored_snapshot_bytes(), lease.restore_ms(),
+      core::CacheTimelineSinceMs(timeline_acquire));
   // A live frontier can contain generated tokens beyond the prompt snapshot.
   // Freeze it before the first branch mutates it, so peers restore the same
   // decode history instead of feeding generated output through prefill.
