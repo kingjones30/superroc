@@ -2625,9 +2625,11 @@ ParsedGeneration ParseLfm2Generation(
 // Validates one Inkling 2 tool block body (the bytes between <|message_model|>
 // and <|end_message|>). Returns true for NAME<|content_invoke_tool_json|> with
 // a {"name":string,"args":object} payload and a non-empty name, filling in
-// the call name (the header name, as the template renders it) and arguments
-// with string/non-string values split the way ArgumentsJson re-serializes
-// them. Shared by the buffered parse and the streaming filter so both
+// the call name and arguments with string/non-string values split the way
+// ArgumentsJson re-serializes them. The payload names the call: the template
+// renders the same name in the header, but a model sometimes writes another
+// verb there ("read" before {"name":"edit"}), and the payload is the call it
+// committed to. Shared by the buffered parse and the streaming filter so both
 // transports accept exactly the same blocks.
 bool ParseInklingToolBlock(
     std::string_view body, std::string* call_name,
@@ -2647,7 +2649,7 @@ bool ParseInklingToolBlock(
       obj_name->str().empty() || !args || !args->is_object()) {
     return false;
   }
-  *call_name = name;
+  *call_name = obj_name->get_str();
   arguments->clear();
   for (const auto& [key, value] : args->members()) {
     if (value.is_string()) {

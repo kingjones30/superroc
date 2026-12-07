@@ -1468,6 +1468,49 @@ void TestInklingBlockStreamServing() {
              "a length cut inside a tool block's name drops whole");
     }
   }
+  // The payload names the call. A header that carries another verb than the
+  // payload's "name" still calls the tool the payload names, on both
+  // transports; a payload naming an undeclared tool is no call, whatever the
+  // header says.
+  for (const bool stream : {false, true}) {
+    FakeBackend backend;
+    backend.inkling = true;
+    const std::string block =
+        "<|message_model|>lookup<|content_invoke_tool_json|>"
+        "{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\"}}"
+        "<|end_message|>";
+    backend.pieces =
+        stream ? std::vector<std::string>{block.substr(0, 30), block.substr(30)}
+               : std::vector<std::string>{block};
+    const auto response = superroc::server::HandleOpenAiChat(
+        Request(tool_body("auto", stream)), backend);
+    Expect(response.status == 200, "Inkling renamed-header call is accepted");
+    const auto parsed = collect(response, stream);
+    Expect(parsed.finish == "tool_calls" && parsed.calls.size() == 1 &&
+               parsed.content.empty(),
+           "a header with another verb still yields the payload's call");
+    if (parsed.calls.size() == 1) {
+      const auto& function = *parsed.calls[0].find("function");
+      Expect(function.member_str("name") == "get_weather" &&
+                 superroc::json::parse(function.member_str("arguments"))
+                         .member_str("city") == "Oslo",
+             "the call is named by its payload, with its arguments");
+    }
+  }
+  for (const bool stream : {false, true}) {
+    FakeBackend backend;
+    backend.inkling = true;
+    backend.pieces = {
+        "<|message_model|>get_weather"
+        "<|content_invoke_tool_json|>"
+        "{\"name\":\"lookup\",\"args\":{\"city\":\"Oslo\"}}"
+        "<|end_message|>"};
+    const auto response = superroc::server::HandleOpenAiChat(
+        Request(tool_body("auto", stream)), backend);
+    const auto parsed = collect(response, stream);
+    Expect(parsed.calls.empty(),
+           "a payload naming an undeclared tool is not a call");
+  }
   // A cut-off block of an unknown kind that is not a tool name still
   // fail-closes to content, as a closed one does.
   for (const bool stream : {false, true}) {
