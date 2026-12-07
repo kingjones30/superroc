@@ -2350,9 +2350,14 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
         impl_->lease.SkipSnapshot(SnapshotEventReason::kHostFloor, proposed,
                                   position);
         impl_->DropInPassCapture("boundary", position, "host_floor");
-      } else if (impl_->lease.TryReserveSnapshot(proposed, position, true,
-                                                 SnapshotPurpose::kHistory,
-                                                 prefix)) {
+      } else if (impl_->lease.TryReserveSnapshot(
+                     proposed, position, true,
+                     // Peers restore a shared boundary, as at a split cut.
+                     std::ranges::find(impl_->shared_checkpoints, position) !=
+                             impl_->shared_checkpoints.end()
+                         ? SnapshotPurpose::kBranchPoint
+                         : SnapshotPurpose::kHistory,
+                     prefix)) {
         boundary_keep = true;
         boundary_bytes = proposed;
         boundary_tokens.assign(prefix.begin(), prefix.end());
