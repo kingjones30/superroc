@@ -32,6 +32,20 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 - The chat and prompt commands use each model's own chat template (Flint,
   Muse Glimmer, LFM2, Inkling 2).
 - The benchmark allocates enough context for long generation runs.
+- LFM2 with `tool_choice: "required"`: a streamed reply, and every Responses
+  and Messages reply, no longer repeats the raw call text as content.
+- A step that fails on a device that no longer answers is reported as device
+  loss even when the request is cancelled or past its deadline at that moment.
+- A failure right after a prompt-cache restore from disk no longer leaves the
+  request on a half-restored state; it is served cold.
+- Channel-format models with tools off: a message addressed to a tool is
+  content in the stream too, as it already was in the buffered reply.
+- Flint and Ling-3 tool calls: a string argument keeps its leading and
+  trailing newline.
+- With the disk cache on, another stored conversation no longer changes
+  where a Flint prompt pass is cut.
+- A request body over the size limit, and a connection over the limit, now
+  get their error reply instead of a reset connection.
 
 ### Changed
 
