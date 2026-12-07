@@ -35,6 +35,10 @@ struct BenchOptions {
 void PrintBenchHelp(std::string_view program_name);
 std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
                                               std::string* error_msg = nullptr);
+/// GPU context the Qwen-chassis benchmark (Qwen, Flint, Glimmer, LFM2,
+/// llama) must allocate for `opt`; nullopt when it exceeds 32-bit positions.
+[[nodiscard]] std::optional<std::size_t> QwenBenchRequiredContext(
+    const BenchOptions& opt);
 int RunBench(std::span<const char* const> args);
 
 }  // namespace superroc::cli

@@ -1238,6 +1238,33 @@ std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
   return opt;
 }
 
+std::optional<std::size_t> QwenBenchRequiredContext(const BenchOptions& opt) {
+  const auto max_or_zero = [](const std::vector<std::size_t>& values) {
+    return values.empty() ? std::size_t{0}
+                          : *std::max_element(values.begin(), values.end());
+  };
+  const std::size_t max_depth = max_or_zero(opt.n_depths);
+  const std::size_t max_prompt = max_or_zero(opt.n_prompts);
+  const std::size_t max_gen = max_or_zero(opt.n_gens);
+  // A depth-0 generation run first primes 16 prompt tokens, so its decode
+  // positions run from 16 (or the depth) up to that start plus the length.
+  const std::size_t gen_start = std::max<std::size_t>(max_depth, 16);
+  // A speculative step verifies up to draft_tokens + 1 rows past the cursor.
+  const std::size_t spec_pad =
+      opt.speculative_backend.empty()
+          ? std::size_t{0}
+          : static_cast<std::size_t>(opt.draft_tokens) + 1;
+  constexpr std::size_t kLimit = std::numeric_limits<std::uint32_t>::max();
+  if (max_depth > kLimit || max_prompt > kLimit - max_depth ||
+      max_gen > kLimit - gen_start || spec_pad > kLimit - gen_start - max_gen ||
+      opt.validate_prefill_tokens > kLimit) {
+    return std::nullopt;
+  }
+  return std::max({std::size_t{4096}, max_depth + max_prompt,
+                   gen_start + max_gen + spec_pad,
+                   opt.validate_prefill_tokens});
+}
+
 int RunBench(std::span<const char* const> args) {
   std::string parse_err;
   const auto opt_res = ParseBenchOptions(args, &parse_err);
@@ -1313,22 +1340,13 @@ int RunBench(std::span<const char* const> args) {
               << ", VRAM: " << static_cast<std::size_t>(total_vram_mib)
               << " MiB\n";
 
-    const auto max_or_zero = [](const std::vector<std::size_t>& values) {
-      return values.empty() ? std::size_t{0}
-                            : *std::max_element(values.begin(), values.end());
-    };
-    const std::size_t max_depth = max_or_zero(opt.n_depths);
-    const std::size_t max_test_tokens =
-        std::max({max_or_zero(opt.n_prompts), max_or_zero(opt.n_gens),
-                  opt.validate_prefill_tokens});
-    if (max_depth >
-        std::numeric_limits<std::uint32_t>::max() - max_test_tokens) {
+    const auto required_context_res = QwenBenchRequiredContext(opt);
+    if (!required_context_res.has_value()) {
       std::cerr << "Error: requested benchmark context is too large.\n";
       PrintModelLoadTime(model_load_start, false);
       return 1;
     }
-    const std::size_t required_context =
-        std::max<std::size_t>(4096, max_depth + max_test_tokens);
+    const std::size_t required_context = *required_context_res;
 
     // The KV policy serve picks for this model's family (Flint, Glimmer and
     // llama need the fp32 KV cache; LFM2 its own KV), then the executor's

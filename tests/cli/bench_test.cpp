@@ -157,6 +157,34 @@ void TestInvalidWorkload() {
          "zero still disables an individual workload");
 }
 
+void TestQwenRequiredContext() {
+  superroc::cli::BenchOptions options;
+  options.n_prompts = {512};
+  options.n_gens = {4096};
+  options.n_depths = {0};
+  auto context = superroc::cli::QwenBenchRequiredContext(options);
+  Expect(context && *context >= 16 + 4096,
+         "depth-0 generation counts the 16 primed tokens");
+  options.speculative_backend = "dflash2";
+  options.draft_tokens = 7;
+  context = superroc::cli::QwenBenchRequiredContext(options);
+  Expect(context && *context >= 16 + 4096 + 8,
+         "speculative generation counts the verify rows");
+  options.speculative_backend.clear();
+  options.n_gens = {128};
+  options.n_depths = {8192};
+  context = superroc::cli::QwenBenchRequiredContext(options);
+  Expect(context && *context >= 8192 + 512 && *context >= 8192 + 128,
+         "depth runs keep depth plus workload");
+  options.n_depths = {0};
+  options.n_gens = {128};
+  context = superroc::cli::QwenBenchRequiredContext(options);
+  Expect(context && *context == 4096, "small runs keep the 4096 floor");
+  options.n_depths = {std::size_t{0xffffffffu}};
+  Expect(!superroc::cli::QwenBenchRequiredContext(options).has_value(),
+         "oversized context is refused");
+}
+
 }  // namespace
 
 int main() {
@@ -166,6 +194,7 @@ int main() {
   TestDepthOptions();
   TestInvalidDepth();
   TestInvalidWorkload();
+  TestQwenRequiredContext();
   std::cout << "All benchmark CLI tests passed.\n";
   return 0;
 }
