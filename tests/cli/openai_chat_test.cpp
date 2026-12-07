@@ -1428,6 +1428,60 @@ void TestInklingBlockStreamServing() {
              "trailing partial tag drops, prose stands");
     }
   }
+  // A length cut that lands on a bare block header (the thinking block is
+  // closed and the next block has only its header) is cut-off framing too:
+  // nothing lands in content, on both transports.
+  for (const bool stream : {false, true}) {
+    FakeBackend backend;
+    backend.inkling = true;
+    backend.pieces = stream
+                         ? std::vector<std::string>{kThinkOpen + "Hi" + kEnd,
+                                                    "<|message_model|>"}
+                         : std::vector<std::string>{kThinkOpen + "Hi" + kEnd +
+                                                    "<|message_model|>"};
+    const auto response = superroc::server::HandleOpenAiChat(
+        Request(plain_body(stream)), backend);
+    Expect(response.status == 200, "Inkling bare-header tail is accepted");
+    const auto parsed = collect(response, stream);
+    Expect(parsed.calls.empty() && parsed.content.empty() &&
+               parsed.reasoning == "Hi",
+           "a bare block header at a length cut drops, prose stands");
+  }
+  // The same cut inside a tool block's name, before its payload tag: no call
+  // and nothing in content.
+  for (const std::string tail :
+       {std::string("<|message_model|>get_wea"),
+        std::string("<|message_model|>get_weather"),
+        std::string("<|message_model|>get_weather<|content_invoke_tool_js")}) {
+    for (const bool stream : {false, true}) {
+      FakeBackend backend;
+      backend.inkling = true;
+      backend.pieces =
+          stream ? std::vector<std::string>{kThinkOpen + "Hi" + kEnd, tail}
+                 : std::vector<std::string>{kThinkOpen + "Hi" + kEnd + tail};
+      const auto response = superroc::server::HandleOpenAiChat(
+          Request(tool_body("auto", stream)), backend);
+      Expect(response.status == 200, "Inkling tool-name tail is accepted");
+      const auto parsed = collect(response, stream);
+      Expect(parsed.calls.empty() && parsed.content.empty() &&
+                 parsed.reasoning == "Hi",
+             "a length cut inside a tool block's name drops whole");
+    }
+  }
+  // A cut-off block of an unknown kind that is not a tool name still
+  // fail-closes to content, as a closed one does.
+  for (const bool stream : {false, true}) {
+    FakeBackend backend;
+    backend.inkling = true;
+    backend.pieces = {kThinkOpen + "Hi" + kEnd + "<|message_model|>Sure, it"};
+    const auto response = superroc::server::HandleOpenAiChat(
+        Request(tool_body("auto", stream)), backend);
+    const auto parsed = collect(response, stream);
+    Expect(parsed.calls.empty() &&
+               parsed.content == "<|message_model|>Sure, it" &&
+               parsed.reasoning == "Hi",
+           "a cut-off block of unknown kind still fail-closes to content");
+  }
 }
 
 void TestGlmCallRenamesTheOneUnknownKeyToTheMissingRequiredField() {

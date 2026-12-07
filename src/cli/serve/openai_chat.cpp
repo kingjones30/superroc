@@ -2464,6 +2464,15 @@ std::string_view StripInklingPartialTag(std::string_view text) {
   return text.substr(0, text.size() - InklingPartialTagHeld(text));
 }
 
+// True when `body` is the whole or the start of an offered tool's name: a
+// tool block that was cut before its payload tag.
+bool IsInklingToolNameStart(std::string_view body,
+                            std::span<const tokenization::ChatTool> tools) {
+  return !body.empty() && std::ranges::any_of(tools, [&](const auto& tool) {
+    return std::string_view(tool.name).starts_with(body);
+  });
+}
+
 // To=self -> reasoning_content when reasoning is on, else content.
 // The final to=user (or bare) message is content. Other recipients are tools.
 ParsedGeneration ParseMuseGeneration(
@@ -2751,6 +2760,12 @@ ParsedGeneration ParseInklingGeneration(
         parsed.tool_calls.push_back(std::move(call));
         tool_seen = true;
       }
+    } else if (block_to_end &&
+               (body.empty() ||
+                (tools_offered && IsInklingToolNameStart(body, tools)))) {
+      // Length cut on a bare block header, or inside a tool block's name
+      // before its payload tag: cut-off framing with no payload, so no call
+      // is emitted and nothing lands in content.
     } else {
       // Unknown block kind (or tool syntax with no tools offered): content.
       // A trailing partial tag of a length cut is still cut-off framing.
@@ -3638,6 +3653,18 @@ private:
               return true;
             }
             const std::size_t next = view.find(kInklingHeader);
+            if (next == std::string_view::npos) {
+              // The block runs to the end of the generation. A bare header,
+              // or a tool name cut before its payload tag, is cut-off
+              // framing, as in the buffered parse: nothing is emitted.
+              const std::string_view body = StripInklingPartialTag(view);
+              if (body.empty() ||
+                  (recognize_tools_ && IsInklingToolNameStart(body, tools_))) {
+                pending_.clear();
+                state_ = State::kInklingHeader;
+                return true;
+              }
+            }
             std::string raw_block = std::string(kInklingHeader) +
                                     std::string(next == std::string_view::npos
                                                     ? view
