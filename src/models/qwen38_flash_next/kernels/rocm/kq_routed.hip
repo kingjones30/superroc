@@ -927,8 +927,9 @@ void LaunchDenseTile(const std::uint8_t* wb, const __half* x, float* out,
 /// Token tile of a dense launch. Every tile gives the same bits (each
 /// output's K order is fixed); smaller tiles decode each weight more often
 /// but fill the GPU when a projection has few row blocks or few tokens.
-/// The tile comes from the sweep of the model's dense launch shapes (three
-/// timed rounds per tile and token count): the fastest tile per row
+/// The tile comes from the sweep of the model's dense launch shapes (two
+/// timed rounds per tile and token count, 64- and 128-token tiles on the
+/// superblock loop): the fastest tile per row
 /// blocks, K columns, quantization and token band, the larger tile when
 /// two are within 2 % of each other. Bands of one shape go from the
 /// smallest token count up; 0 as quantization means both. A launch shape
@@ -942,19 +943,36 @@ int DenseTile(std::size_t n, std::size_t m, std::size_t k, int qtype) {
     int qtype, tile;
   };
   constexpr Band kBands[] = {
-      {96, 2048, SIZE_MAX, 0, 256},   // 12288 x 2048 gate/up: 256 at every
-      {64, 2048, SIZE_MAX, 0, 256},   // 8192 x 2048 q: width measured
-      {16, 512, SIZE_MAX, 0, 256},    // 2048 x 512 short expert down
-      {16, 4096, 960, 0, 256},        // 2048 x 4096 out: 256, then 128
+      // 12288 x 2048 gate/up: Q4_K 256; Q6_K 128 past 256 tokens.
+      {96, 2048, 256, 0, 256},
+      {96, 2048, SIZE_MAX, kQ4K, 256},
+      {96, 2048, SIZE_MAX, kQ6K, 128},
+      // 8192 x 2048 q: Q4_K 128 up to 256 tokens, then 256; Q6_K 128.
+      {64, 2048, 256, kQ4K, 128},
+      {64, 2048, SIZE_MAX, kQ4K, 256},
+      {64, 2048, SIZE_MAX, kQ6K, 128},
+      // 2048 x 4096 out: Q4_K 256 up to 2048 tokens, then 128; Q6_K 128
+      // but 256 at 512 tokens.
       {16, 4096, 2048, kQ4K, 256},
-      {16, 4096, 2048, kQ6K, 128},
-      {16, 4096, SIZE_MAX, 0, 128},
-      {4, 2048, 256, 0, 64},          // 512 x 2048 kv and gate/up: 64,
-      {4, 2048, 512, 0, 128},         // 128, the wide tile at 2048, 128
-      {4, 2048, 960, kQ4K, 64},       // again past it
-      {4, 2048, 960, kQ6K, 256},
+      {16, 4096, SIZE_MAX, kQ4K, 128},
+      {16, 4096, 256, kQ6K, 128},
+      {16, 4096, 512, kQ6K, 256},
+      {16, 4096, SIZE_MAX, kQ6K, 128},
+      // 512 x 2048 kv and shared gate/up: 64, the wide tile at 2048, then
+      // 64 (Q4_K) or 128 (Q6_K).
+      {4, 2048, 960, 0, 64},
       {4, 2048, 2048, 0, 256},
-      {4, 2048, SIZE_MAX, 0, 128},
+      {4, 2048, SIZE_MAX, kQ4K, 64},
+      {4, 2048, SIZE_MAX, kQ6K, 128},
+      // 2048 x 512 shared down: 256 / 64 / 256 (Q4_K), 64 / 256 / 64 / 128
+      // (Q6_K) over the token bands.
+      {16, 512, 512, kQ4K, 256},
+      {16, 512, 960, kQ4K, 64},
+      {16, 512, SIZE_MAX, kQ4K, 256},
+      {16, 512, 256, kQ6K, 64},
+      {16, 512, 512, kQ6K, 256},
+      {16, 512, 960, kQ6K, 64},
+      {16, 512, SIZE_MAX, kQ6K, 128},
   };
   const std::size_t row_blocks = m / kBM;
   for (const Band& b : kBands) {
