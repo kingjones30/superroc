@@ -60,6 +60,15 @@ public:
     v.type_ = Type::kArray;
     return v;
   }
+  /// A number that is written back as `text` instead of being spelled from
+  /// the double. The parser uses it for integers a double cannot hold
+  /// (9007199254740993) and, in parse_as_written, for every number. The text
+  /// lives in the string member, which only strings expose.
+  static Value number(double v, std::string text) {
+    Value value(v);
+    value.str_ = std::move(text);
+    return value;
+  }
 
   Type type() const noexcept { return type_; }
   bool is_null() const noexcept { return type_ == Type::kNull; }
@@ -201,6 +210,11 @@ private:
         if (!std::isfinite(num_)) {
           throw std::invalid_argument("JSON numbers must be finite");
         }
+        // A number that carries its own text is written as that text.
+        if (!str_.empty()) {
+          os << str_;
+          break;
+        }
         // Integers keep their decimal spelling, as Python's json.dumps and
         // chat templates write them. The shortest round-trip form would spell
         // 100000 as 1e+05: clients that declared an integer get a float, and
@@ -295,9 +309,29 @@ private:
 };
 
 namespace detail {
+// True when `token` is an integer literal that its nearest double `parsed`
+// does not hold exactly, such as 9007199254740993 (2^53 + 1). Up to 15 digits
+// always fit.
+inline bool IntegerBeyondDouble(std::string_view token, double parsed) {
+  const auto digits = token.substr(token.starts_with('-') ? 1 : 0);
+  if (digits.size() <= 15 ||
+      digits.find_first_not_of("0123456789") != std::string_view::npos) {
+    return false;
+  }
+  char exact[512];  // The largest double has 309 digits.
+  const auto [end, error] =
+      std::to_chars(exact, exact + sizeof(exact), std::fabs(parsed),
+                    std::chars_format::fixed, 0);
+  return error != std::errc{} ||
+         std::string_view(exact, static_cast<std::size_t>(end - exact)) !=
+             digits;
+}
+
 struct Parser {
   std::string_view s;
   std::size_t i = 0;
+  // Keep the text of every number, not only of integers beyond a double.
+  bool numbers_as_written = false;
 
   [[noreturn]] void fail(const char* msg) const {
     throw std::runtime_error(std::string("JSON parse error: ") + msg);
@@ -568,15 +602,34 @@ struct Parser {
         !std::isfinite(value)) {
       fail("bad number");
     }
+    if (numbers_as_written || IntegerBeyondDouble(tok, value))
+      return Value::number(value, tok);
     return Value(value);
   }
 };
 }  // namespace detail
 
 /// Parses `text` into a Value. Throws std::runtime_error on malformed input.
+/// Numbers are written back from their double, in one spelling whatever the
+/// input was (1.0, 1e0 and 1 all dump as 1), except an integer a double
+/// cannot hold exactly, which keeps its digits.
 [[nodiscard]] inline Value parse(std::string_view text) {
   detail::Parser p;
   p.s = text;
+  Value value = p.parse_value();
+  p.skip_ws();
+  if (p.i != text.size())
+    p.fail("trailing input");
+  return value;
+}
+
+/// As parse, but every number is written back exactly as `text` spells it
+/// (1.0 stays 1.0, 1e5 stays 1e5). For text that is handed on to its reader
+/// unchanged, such as the arguments of a generated tool call.
+[[nodiscard]] inline Value parse_as_written(std::string_view text) {
+  detail::Parser p;
+  p.s = text;
+  p.numbers_as_written = true;
   Value value = p.parse_value();
   p.skip_ws();
   if (p.i != text.size())

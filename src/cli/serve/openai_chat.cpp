@@ -1271,9 +1271,12 @@ std::string PythonLiteralsToJson(std::string_view value) {
   return out;
 }
 
+// JSON the model generated. Its numbers keep the model's spelling, so a call
+// reaches the client with the digits that were generated: written from the
+// double, 9007199254740993 came back as ...992 and 1.0 as 1.
 std::optional<json::Value> TryParseJson(std::string_view value) noexcept {
   try {
-    return json::parse(value);
+    return json::parse_as_written(value);
   } catch (...) {
     return std::nullopt;
   }
@@ -1525,7 +1528,7 @@ std::string ArgumentsJson(
       continue;
     }
     try {
-      object[argument.name] = json::parse(argument.value);
+      object[argument.name] = json::parse_as_written(argument.value);
     } catch (...) {
       object[argument.name] = argument.value;
     }
@@ -1950,8 +1953,11 @@ void ParseQwenCalls(
         try {
           const auto grammar = sampling::JsonConstraint::Compile(
               json::parse(tool->parameters_json), false);
+          // The schema is checked on values, so on the one spelling a
+          // default parse writes: 1.0 satisfies an integer as before.
           auto state = grammar->Start();
-          for (const unsigned char byte : ArgumentsJson(call.arguments))
+          for (const unsigned char byte :
+               json::parse(ArgumentsJson(call.arguments)).dump())
             state = grammar->Advance(state, byte);
           complete = grammar->Complete(state);
         } catch (const std::exception&) {
@@ -5045,7 +5051,7 @@ public:
     if (tool_.is_null())
       return connected_;
     if (complete) {
-      tool_["input"] = json::parse(tool_arguments_);
+      tool_["input"] = json::parse_as_written(tool_arguments_);
       tool_use_ = true;
     }
     message_["content"].push_back(std::move(tool_));

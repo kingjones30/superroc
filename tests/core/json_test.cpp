@@ -84,6 +84,64 @@ void TestNumbers() {
   assert(serialized == "1.25");
 }
 
+// A default parse writes numbers back from the double, in one spelling,
+// except an integer the double cannot hold: that one keeps its digits.
+// parse_as_written keeps every number as its text spelled it.
+void TestNumberText() {
+  using superroc::json::parse_as_written;
+  // Integers a double cannot hold exactly keep every digit.
+  for (const auto* input :
+       {"9007199254740993", "-9007199254740993", "12345678901234567890",
+        "123456789012345678901234567890"}) {
+    assert(parse(input).dump() == input);
+    assert(parse(input).tojson() == input);
+    assert(parse(input).is_number() && !parse(input).is_string());
+  }
+  assert(
+      parse(R"({"id":9007199254740993,"n":[1.0,9007199254740995]})").dump() ==
+      R"({"id":9007199254740993,"n":[1,9007199254740995]})");
+  // Integers the double holds, and every other number, keep the spelling a
+  // double gets (TestNumbers has the table).
+  for (const auto& [input, expected] :
+       std::initializer_list<std::pair<const char*, const char*>>{
+           {"9007199254740992", "9007199254740992"},
+           {"9007199254740994", "9007199254740994"},
+           {"10000000000000000000", "1e+19"},
+           {"1.0", "1"},
+           {"1e5", "100000"},
+           {"0.10", "0.1"},
+           {"-0", "-0"},
+           {"9007199254740993.0", "9007199254740992"}}) {
+    assert(parse(input).dump() == expected);
+    assert(parse(input).tojson() == expected);
+  }
+  // As written: every number is returned as its text.
+  for (const auto* input : {"9007199254740993", "1.0", "1e5", "-0", "0.10",
+                            "1E+05", "-2.50e-3", "10000000000000000000"}) {
+    assert(parse_as_written(input).dump() == input);
+    assert(parse_as_written(input).tojson() == input);
+  }
+  assert(parse_as_written(R"({"id":9007199254740993,"r":[1.0,1e5,{"z":0.10}]})")
+             .dump() == R"({"id":9007199254740993,"r":[1.0,1e5,{"z":0.10}]})");
+  assert(parse_as_written(R"({"id":1.0,"r":[1.0,-0]})").tojson() ==
+         R"({"id": 1.0, "r": [1.0, -0]})");
+  // The value is unchanged, and a number with text is not a string.
+  const auto written = parse_as_written("1.0");
+  assert(written.is_number() && !written.is_string());
+  assert(written.as_double() == 1.0);
+  assert(written.str().empty() && written.get_str("none") == "none");
+  assert(parse_as_written(R"({"n":1.0})").member_str("n", "none") == "none");
+  assert(parse_as_written(R"({"n":1.0})").member_double("n") == 1.0);
+  // A copy keeps the text; a C++ number assigned over it has none.
+  assert(Value(written).dump() == "1.0");
+  auto object = parse_as_written(R"({"n":1.0})");
+  object["n"] = 1.0;
+  assert(object.dump() == R"({"n":1})");
+  // A second default parse of as-written output gives the default spelling.
+  assert(parse(parse_as_written(R"({"a":1.0,"b":1e5})").dump()).dump() ==
+         R"({"a":1,"b":100000})");
+}
+
 void TestStructures() {
   for (char c = 0; c < 0x20; ++c)
     ExpectInvalid(std::string{'"', c, '"'});
@@ -134,6 +192,7 @@ void TestStructures() {
 
 int main() {
   TestNumbers();
+  TestNumberText();
   TestStructures();
   std::cout << "Shared JSON checks passed.\n";
 }

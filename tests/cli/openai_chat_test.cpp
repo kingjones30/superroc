@@ -959,6 +959,160 @@ void TestToolCallsAreStructured() {
          "Required tool choice reaches the model backend");
 }
 
+// Numeric tool arguments reach the client exactly as the model wrote them.
+// Written from a double, 9007199254740993 came back as 9007199254740992 and
+// 1.0 as 1.
+void TestToolArgumentNumbersKeepTheirSpelling() {
+  const auto request_body = [](bool stream) {
+    auto request = superroc::json::parse(R"({
+        "model":"test-model",
+        "messages":[{"role":"user","content":"look it up"}],
+        "tools":[{
+          "type":"function",
+          "function":{
+            "name":"lookup",
+            "parameters":{
+              "type":"object",
+              "properties":{
+                "id":{"type":"integer"},
+                "ratio":{"type":"number"},
+                "scale":{"type":"number"}
+              },
+              "required":["id","ratio","scale"]
+            }
+          }
+        }],
+        "tool_choice":"required"
+      })");
+    request["stream"] = stream;
+    return request;
+  };
+  const std::vector<std::string> pieces = {
+      "<tool_call>\n<function=lookup>\n<parameter=id>\n9007199254740993\n"
+      "</parameter>\n<parameter=ratio>\n1.0\n</parameter>\n<parameter=scale>\n"
+      "1e5\n</parameter>\n</function>\n</tool_call>",
+  };
+  const std::string_view expected =
+      R"({"id":9007199254740993,"ratio":1.0,"scale":1e5})";
+  for (const bool stream : {false, true}) {
+    FakeBackend backend;
+    backend.pieces = pieces;
+    auto response = superroc::server::HandleOpenAiChat(
+        Request(request_body(stream).dump()), backend);
+    Expect(response.status == 200, "numeric tool request is accepted");
+    std::vector<superroc::json::Value> calls;
+    if (!stream) {
+      const auto body = ParseBody(response);
+      const auto& message = *body.find("choices")->items()[0].find("message");
+      if (const auto* found = message.find("tool_calls"))
+        calls.assign(found->items().begin(), found->items().end());
+    } else {
+      for (const auto& chunk : CollectChunks(response))
+        if (const auto* choices = chunk.find("choices"))
+          for (const auto& choice : choices->items())
+            if (const auto* delta = choice.find("delta"))
+              if (const auto* found = delta->find("tool_calls"))
+                AppendToolDeltas(calls, *found, true);
+    }
+    Expect(calls.size() == 1, "one numeric tool call is returned");
+    if (calls.size() != 1)
+      continue;
+    const auto* function = calls[0].find("function");
+    Expect(function && function->member_str("name") == "lookup",
+           "numeric tool call keeps its name");
+    const auto arguments =
+        function ? function->member_str("arguments") : std::string();
+    Expect(arguments == expected,
+           stream ? "streamed tool arguments keep the model's numbers"
+                  : "buffered tool arguments keep the model's numbers");
+  }
+  // Messages returns the arguments as an object inside the reply body.
+  FakeBackend backend;
+  backend.pieces = pieces;
+  superroc::server::ChatRequest chat;
+  Expect(!superroc::server::ParseOpenAiResponseControls(request_body(false),
+                                                        &chat),
+         "numeric tool controls parse");
+  const auto message = superroc::server::CreateAnthropicMessage(
+      Request("{}"), backend, chat, 4096, {}, false);
+  Expect(message.status == 200 &&
+             message.body.find("\"input\":" + std::string(expected)) !=
+                 std::string::npos,
+         "Messages tool input keeps the model's numbers");
+}
+
+// Numbers in what the client sends are rendered into the prompt in one
+// spelling whatever the client wrote (1.0, 1e5 and 0.10 as 1, 100000 and 0.1),
+// so the same request always renders the same prompt. The one exception is an
+// integer a double cannot hold: it keeps its digits instead of turning into
+// its neighbour.
+void TestPromptNumbersKeepTheirRendering() {
+  // The body is built as text, so the numbers reach the server exactly as a
+  // client would spell them.
+  const auto run = [](std::string_view schema, std::string_view arguments,
+                      FakeBackend* backend) {
+    backend->pieces = {"ok"};
+    const std::string body =
+        R"({"model":"test-model","messages":[)"
+        R"({"role":"user","content":"set it"},)"
+        R"({"role":"assistant","content":null,"tool_calls":[{"id":"call_1",)"
+        R"("type":"function","function":{"name":"set","arguments":)" +
+        superroc::json::Value(std::string(arguments)).dump() +
+        R"(}}]},{"role":"tool","tool_call_id":"call_1","content":"done"},)"
+        R"({"role":"user","content":"again"}],"tools":[{"type":"function",)"
+        R"("function":{"name":"set","parameters":)" +
+        std::string(schema) + "}}]}";
+    return superroc::server::HandleOpenAiChat(Request(body), *backend);
+  };
+  {
+    FakeBackend backend;
+    const auto response = run(
+        R"({"type":"object","properties":{"ratio":{"type":"number","minimum":1.0,"maximum":1e5,"multipleOf":0.10}}})",
+        R"({"ratio":1.0,"limit":1e5,"step":0.10})", &backend);
+    Expect(response.status == 200, "prompt number request is accepted");
+    const auto& request = backend.last_request;
+    Expect(
+        request.tools.size() == 1 &&
+            request.tools[0].parameters_json ==
+                R"({"type":"object","properties":{"ratio":{"type":"number","minimum":1,"maximum":100000,"multipleOf":0.1}}})",
+        "tool definition numbers render in the one spelling");
+    Expect(
+        request.tools.size() == 1 &&
+            request.tools[0].definition_json ==
+                R"({"type":"function","function":{"name":"set","parameters":{"type":"object","properties":{"ratio":{"type":"number","minimum":1,"maximum":100000,"multipleOf":0.1}}}}})",
+        "tool definition text renders in the one spelling");
+    Expect(
+        request.messages.size() == 4 &&
+            request.messages[1].tool_calls.size() == 1 &&
+            request.messages[1].tool_calls[0].arguments.size() == 3 &&
+            request.messages[1].tool_calls[0].arguments[0].value == "1" &&
+            request.messages[1].tool_calls[0].arguments[1].value == "100000" &&
+            request.messages[1].tool_calls[0].arguments[2].value == "0.1",
+        "replayed argument numbers render in the one spelling");
+  }
+  {
+    FakeBackend backend;
+    const auto response = run(
+        R"({"type":"object","properties":{"id":{"type":"integer","maximum":9007199254740993}}})",
+        R"({"id":9007199254740993,"ids":[9007199254740993,7]})", &backend);
+    Expect(response.status == 200, "large integer request is accepted");
+    const auto& request = backend.last_request;
+    Expect(
+        request.tools.size() == 1 &&
+            request.tools[0].parameters_json ==
+                R"({"type":"object","properties":{"id":{"type":"integer","maximum":9007199254740993}}})",
+        "tool definition keeps an integer a double cannot hold");
+    Expect(request.messages.size() == 4 &&
+               request.messages[1].tool_calls.size() == 1 &&
+               request.messages[1].tool_calls[0].arguments.size() == 2 &&
+               request.messages[1].tool_calls[0].arguments[0].value ==
+                   "9007199254740993" &&
+               request.messages[1].tool_calls[0].arguments[1].value ==
+                   "[9007199254740993, 7]",
+           "replayed arguments keep an integer a double cannot hold");
+  }
+}
+
 void TestLing3NativeToolCallsParseWithoutGrammar() {
   // Ling3: Ling-3.0 writes GLM-style calls with zero-width spaces inside the
   // tags (<U+200B tool_call>NAME <arg_key>K</arg_key>
@@ -7460,6 +7614,8 @@ int main() {
   TestReasoningAnswerSeparator();
   TestConflictingReasoningControlsAreRejected();
   TestToolCallsAreStructured();
+  TestPromptNumbersKeepTheirRendering();
+  TestToolArgumentNumbersKeepTheirSpelling();
   TestToolParameterCompatibility();
   TestInvalidToolsFailBeforeGeneration();
   TestResponsesToolStrictness();
