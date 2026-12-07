@@ -2202,9 +2202,13 @@ std::size_t TextRunnerPool::Request::ShareCheckpoint(
   for (const auto position : impl_->checkpoints)
     consider(position);
   auto& checkpoints = impl_->checkpoints;
-  const auto position =
-      planned != 0 && target - planned <= kSharedCheckpointSlack ? planned
-                                                                 : target;
+  const bool near_plan =
+      planned != 0 && target - planned <= kSharedCheckpointSlack;
+  // A runner whose prefill rounding depends on the pass shape is cut only on
+  // its own plan: a peer or a store entry never adds a row.
+  if (capabilities.deterministic_prefill_cuts && !near_plan)
+    return 0;
+  const auto position = near_plan ? planned : target;
   if (position == target && !std::ranges::binary_search(checkpoints, target))
     checkpoints.insert(std::ranges::upper_bound(checkpoints, target), target);
   // Prompt snapshots are retained as continuation boundaries already.

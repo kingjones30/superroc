@@ -779,7 +779,9 @@ public:
     /// Returns the position, at most common_tokens, where this request will
     /// publish a RAM checkpoint before prefilling past it, reusing a planned
     /// checkpoint within kSharedCheckpointSlack tokens. Zero when the runner
-    /// cannot snapshot or this request is no longer before that position.
+    /// cannot snapshot or this request is no longer before that position, and
+    /// when the runner has deterministic prefill cuts and no planned
+    /// checkpoint lies that close.
     /// Other requests depend on it, waiting now or arriving later, so it is
     /// retained with continuation priority rather than as an optional copy.
     [[nodiscard]] std::size_t ShareCheckpoint(std::size_t common_tokens);

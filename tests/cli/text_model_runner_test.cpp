@@ -1889,6 +1889,97 @@ void TestHistoryEditsRestoreIntermediateCheckpoints() {
          "a stored grid point is cut again but not copied again");
 }
 
+/// A runner with deterministic prefill cuts (Flint) is cut only on its own
+/// plan. A different prompt in the store that shares rows past the reused
+/// frontier, or a peer waiting for a shared prefix, must not add a cut: a
+/// pass cut at a row and one that is not compute different roundings, so the
+/// same prompt with the same frontier would get a different reply.
+void TestDeterministicCutsIgnoreSharedPrefixes() {
+  class LongSnapshotRunner : public SnapshotRunner {
+  public:
+    using SnapshotRunner::SnapshotRunner;
+    TextRunnerDescriptor Descriptor() const override {
+      auto descriptor = SnapshotRunner::Descriptor();
+      descriptor.max_context = 32768;
+      return descriptor;
+    }
+  };
+  class DeterministicCutsRunner final : public LongSnapshotRunner {
+  public:
+    using LongSnapshotRunner::LongSnapshotRunner;
+    TextRunnerDescriptor Descriptor() const override {
+      auto descriptor = LongSnapshotRunner::Descriptor();
+      descriptor.capabilities.deterministic_prefill_cuts = true;
+      return descriptor;
+    }
+  };
+  // X: 3000 rows of 1, then 2000 rows of 2. Y shares its first `shared`
+  // rows with X and then diverges. Both Y prompts leave the same grid
+  // checkpoint at 2048, so X restores the same frontier after either.
+  std::vector<TextRunnerToken> x(3000, 1);
+  x.resize(5000, 2);
+  const auto serve_after = [&](bool deterministic, std::size_t shared) {
+    auto stats = std::make_shared<FakeStats>();
+    std::shared_ptr<TextModelRunner> runner;
+    if (deterministic)
+      runner = std::make_shared<DeterministicCutsRunner>(stats, 64, 256, 4096);
+    else
+      runner = std::make_shared<LongSnapshotRunner>(stats, 64, 256, 4096);
+    TextRunnerPool pool(runner, 1);
+    std::vector<TextRunnerToken> y(shared, 1);
+    y.resize(3600, 5);
+    auto root = pool.Acquire(y);
+    while (!root.prefill_complete())
+      (void)root.Prefill(32768);
+    root.Commit();
+    stats->prefill_spans.clear();
+    auto request = pool.Acquire(x);
+    const auto cached = request.cached_prompt_tokens();
+    while (!request.prefill_complete())
+      (void)request.Prefill(32768);
+    request.Invalidate();
+    return std::pair{cached, stats->prefill_spans};
+  };
+  const auto [short_cached, short_spans] = serve_after(true, 2100);
+  const auto [long_cached, long_spans] = serve_after(true, 3000);
+  Expect(
+      short_cached == long_cached && long_cached != 0 &&
+          long_cached + TextRunnerPool::Request::kSharedPrefixMinTokens <= 3000,
+      "both serves restore the same frontier, well before the shared rows");
+  Expect(long_spans == short_spans,
+         "a deterministic-cuts runner is not cut at a stored prompt's "
+         "divergence row");
+  const auto [plain_short_cached, plain_short_spans] = serve_after(false, 2100);
+  const auto [plain_long_cached, plain_long_spans] = serve_after(false, 3000);
+  Expect(plain_short_cached == plain_long_cached &&
+             plain_long_spans != plain_short_spans,
+         "other runners still stop at the divergence row to retain it");
+
+  // A waiting peer is offered only a row of the runner's own plan.
+  const auto serve_alone = [&](const std::vector<std::size_t>& shares,
+                               std::vector<std::size_t>* positions) {
+    auto stats = std::make_shared<FakeStats>();
+    TextRunnerPool pool(
+        std::make_shared<DeterministicCutsRunner>(stats, 64, 256, 4096), 1);
+    auto request = pool.Acquire(x, {}, {}, {}, false);
+    for (const auto common : shares)
+      positions->push_back(request.ShareCheckpoint(common));
+    while (!request.prefill_complete())
+      (void)request.Prefill(32768);
+    request.Invalidate();
+    return stats->prefill_spans;
+  };
+  std::vector<std::size_t> none;
+  const auto alone = serve_alone({}, &none);
+  std::vector<std::size_t> offered;
+  const auto with_peers = serve_alone({3000, 4100}, &offered);
+  Expect(offered == std::vector<std::size_t>({0, 4096}),
+         "no row is added for a peer; a planned row within the slack is "
+         "shared");
+  Expect(with_peers == alone,
+         "peers do not change a deterministic-cuts runner's passes");
+}
+
 /// A client that rewrites the assistant turn, as one that drops reasoning
 /// does, diverges after the previous turn's stable boundary. Each warm turn
 /// must therefore checkpoint its own boundary: if only the reused frontier is
@@ -3459,6 +3550,7 @@ int main(int argc, char** argv) {
   TestWarmChatCheckpointsStopAtTheStableBoundary();
   TestWarmHitAdvancesTheStableCheckpoint();
   TestHistoryEditsRestoreIntermediateCheckpoints();
+  TestDeterministicCutsIgnoreSharedPrefixes();
   TestChatFallbackSurvivesSnapshotBudgetPressure();
   TestFullChatCheckpointRestoresWithoutSuffixPrefill();
   TestDiskOnlyCaptureReservesBudgetBeforeCommit();
