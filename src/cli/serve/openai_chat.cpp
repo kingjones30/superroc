@@ -2503,9 +2503,11 @@ std::string_view StripInklingPartialTag(std::string_view text) {
 }
 
 // True when `body` is the whole or the start of an offered tool's name: a
-// tool block that was cut before its payload tag.
+// tool block that was cut before its payload tag. The name is trimmed the
+// way ParseInklingToolBlock trims it.
 bool IsInklingToolNameStart(std::string_view body,
                             std::span<const tokenization::ChatTool> tools) {
+  body = Trim(body);
   return !body.empty() && std::ranges::any_of(tools, [&](const auto& tool) {
     return std::string_view(tool.name).starts_with(body);
   });
@@ -2789,12 +2791,14 @@ ParsedGeneration ParseInklingGeneration(
     const std::string_view block = raw.substr(header, block_end - header);
     if (body.starts_with(kInklingThinking)) {
       if (tool_seen) {
-        break;  // The turn ended where llama.cpp's grammar stops.
+        pos = raw.size();  // The rest is dropped, never re-read as the tail.
+        break;             // The turn ended where llama.cpp's grammar stops.
       }
       parsed.reasoning_content.append(body.substr(kInklingThinking.size()));
     } else if (body.starts_with(kInklingText)) {
       if (tool_seen) {
-        break;  // The turn ended where llama.cpp's grammar stops.
+        pos = raw.size();  // The rest is dropped, never re-read as the tail.
+        break;             // The turn ended where llama.cpp's grammar stops.
       }
       parsed.text.append(body.substr(kInklingText.size()));
     } else if (tools_offered &&
@@ -2819,7 +2823,7 @@ ParsedGeneration ParseInklingGeneration(
         tool_seen = true;
       }
     } else if (block_to_end &&
-               (body.empty() ||
+               (Trim(body).empty() ||
                 (tools_offered && IsInklingToolNameStart(body, tools)))) {
       // Length cut on a bare block header, or inside a tool block's name
       // before its payload tag: cut-off framing with no payload, so no call
@@ -2832,11 +2836,12 @@ ParsedGeneration ParseInklingGeneration(
     pos = block_end;
   }
   if (pos < raw.size() && !partial) {
-    // Trailing text after the last block: prose is content, but a '<'-led
-    // scrap is truncated framing from a length cut, never client prose. A
-    // trailing partial special tag is cut-off framing either way.
+    // Trailing text after the last block is prose, and prose is content, as
+    // the streaming filter emits it. A trailing partial special tag is
+    // cut-off framing. (A block that ended the turn after a tool call has
+    // already moved pos to the end, so its remainder is never read here.)
     const std::string_view tail = StripInklingPartialTag(raw.substr(pos));
-    if (!tail.empty() && tail.front() != '<') {
+    if (!tail.empty()) {
       parsed.text.append(tail);
     }
   }
@@ -3715,11 +3720,9 @@ private:
             return true;
           }
           // No header at the end of the turn: prose is content, as in the
-          // buffered parse; a '<'-led scrap is truncated framing, and a
-          // trailing partial tag is cut-off framing either way.
+          // buffered parse; a trailing partial tag is cut-off framing.
           const std::string_view stripped = StripInklingPartialTag(view);
-          if (!stripped.empty() && stripped.front() != '<' &&
-              !Emit(stripped, false)) {
+          if (!stripped.empty() && !Emit(stripped, false)) {
             return false;
           }
           pending_.clear();
@@ -3768,7 +3771,7 @@ private:
               // or a tool name cut before its payload tag, is cut-off
               // framing, as in the buffered parse: nothing is emitted.
               const std::string_view body = StripInklingPartialTag(view);
-              if (body.empty() ||
+              if (Trim(body).empty() ||
                   (recognize_tools_ && IsInklingToolNameStart(body, tools_))) {
                 pending_.clear();
                 state_ = State::kInklingHeader;
@@ -3852,23 +3855,9 @@ private:
       }
       if (state_ == State::kInklingDrop) {
         // Past the first tool block a thinking/text block ends the turn:
-        // consume through its END and emit nothing.
-        const std::string_view view = std::string_view(pending_);
-        const std::size_t end = view.find(kInklingEnd);
-        if (end != std::string_view::npos) {
-          pending_.erase(0, end + kInklingEnd.size());
-          state_ = State::kInklingHeader;
-          continue;
-        }
-        if (final) {
-          pending_.clear();
-          state_ = State::kInklingHeader;
-          return true;
-        }
-        const std::size_t held = HeldLiteralPrefix(view, kInklingEnd);
-        if (pending_.size() > held) {
-          pending_.erase(0, pending_.size() - held);
-        }
+        // everything from its header on is dropped, exactly where the
+        // buffered parse stops. The state is terminal.
+        pending_.clear();
         return true;
       }
       // State::kInklingTool: wait for the block END. Validating only at END
@@ -3916,11 +3905,13 @@ private:
           // text, never client prose, so nothing lands in content either
           // (the buffered parse drops it too).
         } else {
-          // Fail-closed to content, byte-exact with the buffered parse.
+          // Fail-closed to content, byte-exact with the buffered parse: a
+          // closed block keeps its END tag, as the buffered parse emits it.
           pending_.NoteEmitted(body_end - pending_off);
-          if (!Emit(raw_.substr(inkling_block_start_,
-                                body_end - inkling_block_start_),
-                    false)) {
+          const std::size_t block_bytes =
+              body_end - inkling_block_start_ +
+              (end == std::string_view::npos ? 0 : kInklingEnd.size());
+          if (!Emit(raw_.substr(inkling_block_start_, block_bytes), false)) {
             return false;
           }
         }

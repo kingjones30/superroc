@@ -1680,6 +1680,152 @@ void TestInklingBlockStreamServing() {
                parsed.reasoning == "Hi",
            "a cut-off block of unknown kind still fail-closes to content");
   }
+  // A cut tool name with whitespace around it, or a whitespace-only header,
+  // is trimmed the way a complete tool block's name is: no call and nothing
+  // in content.
+  for (const std::string tail : {std::string("<|message_model|>\nget_wea"),
+                                 std::string("<|message_model|>get_weather "),
+                                 std::string("<|message_model|>\n")}) {
+    for (const bool stream : {false, true}) {
+      FakeBackend backend;
+      backend.inkling = true;
+      backend.pieces =
+          stream ? std::vector<std::string>{kThinkOpen + "Hi" + kEnd, tail}
+                 : std::vector<std::string>{kThinkOpen + "Hi" + kEnd + tail};
+      const auto response = superroc::server::HandleOpenAiChat(
+          Request(tool_body("auto", stream)), backend);
+      Expect(response.status == 200,
+             "Inkling spaced tool-name tail is accepted");
+      const auto parsed = collect(response, stream);
+      Expect(parsed.calls.empty() && parsed.content.empty() &&
+                 parsed.reasoning == "Hi",
+             "a cut tool name is trimmed before the name check");
+    }
+  }
+  // After a valid tool block, a thinking or text block ends the turn and
+  // everything from its header on is dropped. Prose before that header is
+  // content once, and the call stands, on both transports.
+  const std::string kOneCall =
+      "<|message_model|>get_weather<|content_invoke_tool_json|>"
+      "{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\"}}"
+      "<|end_message|>";
+  struct AfterTool {
+    std::string tail;
+    std::string content;
+  };
+  for (const AfterTool& after_tool :
+       {AfterTool{kThinkOpen + "x" + kEnd + "<|message_model|>Sure", ""},
+        AfterTool{kThinkOpen + "x" + kEnd + "tail prose", ""},
+        AfterTool{"Q" + kTextOpen + "T\xC3\xABxt", "Q"},
+        AfterTool{"Q" + kTextOpen + "Text" + kEnd + "more", "Q"}}) {
+    for (const bool stream : {false, true}) {
+      FakeBackend backend;
+      backend.inkling = true;
+      backend.pieces =
+          stream ? std::vector<std::string>{kOneCall, after_tool.tail}
+                 : std::vector<std::string>{kOneCall + after_tool.tail};
+      const auto response = superroc::server::HandleOpenAiChat(
+          Request(tool_body("auto", stream)), backend);
+      Expect(response.status == 200, "Inkling post-tool tail is accepted");
+      const auto parsed = collect(response, stream);
+      Expect(parsed.finish == "tool_calls" && parsed.calls.size() == 1 &&
+                 parsed.content == after_tool.content &&
+                 parsed.reasoning.empty(),
+             "a block after a tool call ends the turn on both transports");
+    }
+  }
+  // Prose outside blocks is content even when it starts with '<'.
+  for (const std::string raw :
+       {std::string("<i>x</i>"),
+        kTextOpen + std::string("hi") + kEnd + "<b>bold</b>"}) {
+    const std::string want = raw == "<i>x</i>" ? raw : "hi<b>bold</b>";
+    for (const bool stream : {false, true}) {
+      FakeBackend backend;
+      backend.inkling = true;
+      backend.pieces = {raw};
+      const auto response = superroc::server::HandleOpenAiChat(
+          Request(plain_body(stream)), backend);
+      Expect(response.status == 200, "Inkling '<'-led prose is accepted");
+      const auto parsed = collect(response, stream);
+      Expect(parsed.calls.empty() && parsed.content == want &&
+                 parsed.reasoning.empty(),
+             "'<'-led prose outside blocks is content on both transports");
+    }
+  }
+  // The buffered parse and the streaming filter report the same reply for the
+  // same generated text, whatever the chunking: content, reasoning and calls
+  // (name and arguments) are equal for pieces of 1, 2, 3 and 7 bytes, on a
+  // reply that ended by itself and on one the token limit cut.
+  const std::vector<std::string> kGenerations = {
+      kTurn,
+      kTurn + "Q" + kTextOpen + "Text" + kEnd,
+      kOneCall + "Q" + kTextOpen + "T\xC3\xABxt",
+      kOneCall + kThinkOpen + "x" + kEnd + "tail prose",
+      kOneCall + "between" + kOneCall,
+      kThinkOpen + "Hi" + kEnd + "<i>x</i>",
+      kTextOpen + "hi" + kEnd + "<b>bold</b> and more",
+      kThinkOpen + "Hi" + kEnd + "<|message_model|>\nget_wea",
+      kThinkOpen + "Hi" + kEnd + "<|message_model|>get_weather ",
+      kThinkOpen + "Hi" + kEnd + "<|message_model|>\n",
+      kThinkOpen + "Hi" + kEnd + "<|message_model|><|content_te",
+      kTextOpen + "cut in the m\xC3\xAB",
+      kMalformedCall + "after",
+      "<|message_model|>note<|end_message|>plain prose",
+      "prose first " + kTextOpen + "Sure" + kEnd,
+      kTextOpen + "unterminated" + kTextOpen + "second" + kEnd};
+  for (const std::string& generated : kGenerations) {
+    for (const bool tools : {true, false}) {
+      for (const auto finish :
+           {superroc::server::TextGenerationBackend::FinishReason::kStop,
+            superroc::server::TextGenerationBackend::FinishReason::kLength}) {
+        const auto run = [&](std::size_t chunk) {
+          FakeBackend backend;
+          backend.inkling = true;
+          backend.finish_reason = finish;
+          if (chunk == 0) {
+            backend.pieces = {generated};
+          } else {
+            for (std::size_t at = 0; at < generated.size(); at += chunk)
+              backend.pieces.push_back(generated.substr(at, chunk));
+          }
+          const bool stream = chunk != 0;
+          const auto response = superroc::server::HandleOpenAiChat(
+              Request(tools ? tool_body("auto", stream) : plain_body(stream)),
+              backend);
+          Expect(response.status == 200, "Inkling chunked reply is accepted");
+          return collect(response, stream);
+        };
+        const auto calls_of = [](const Parsed& parsed) {
+          std::vector<std::pair<std::string, std::string>> calls;
+          for (const auto& call : parsed.calls) {
+            const auto& function = *call.find("function");
+            calls.emplace_back(function.member_str("name"),
+                               function.member_str("arguments"));
+          }
+          return calls;
+        };
+        const auto buffered = run(0);
+        for (const std::size_t chunk : {1U, 2U, 3U, 7U}) {
+          const auto streamed = run(chunk);
+          if (streamed.content != buffered.content ||
+              streamed.reasoning != buffered.reasoning ||
+              calls_of(streamed) != calls_of(buffered))
+            std::cerr << "generated=" << generated << " tools=" << tools
+                      << " chunk=" << chunk << "\n buffered content=["
+                      << buffered.content << "] reasoning=["
+                      << buffered.reasoning
+                      << "] calls=" << buffered.calls.size()
+                      << "\n streamed content=[" << streamed.content
+                      << "] reasoning=[" << streamed.reasoning
+                      << "] calls=" << streamed.calls.size() << "\n";
+          Expect(streamed.content == buffered.content &&
+                     streamed.reasoning == buffered.reasoning &&
+                     calls_of(streamed) == calls_of(buffered),
+                 "buffered and chunked streamed Inkling replies agree");
+        }
+      }
+    }
+  }
 }
 
 void TestGlmCallRenamesTheOneUnknownKeyToTheMissingRequiredField() {
