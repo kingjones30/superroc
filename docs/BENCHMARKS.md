@@ -58,6 +58,107 @@ Super Roc's decode lead comes from the recipe with the DFlash2 draft. Prefill is
 200 questions, chat template, thinking on, temperature 0, lm-evaluation-harness through Lemonade): Super Roc 0.810 with and
 without speculation, llama.cpp 0.805.
 
+## Release 0.22.5 measurements (Strix Halo)
+
+From the 0.22.5 release checks of 2026-12-06 on one AMD Ryzen AI Max+ 395 (gfx1151), 128 GB, ROCm 7.2.4, through the HTTP
+server: one request at a time, temperature 0, cold prompt cache, prompt and generation rates from the client's own timing.
+Tokens per second.
+
+### Qwen4-35B-A3B, release 0.22.5
+
+MTP drafter `mtp-Qwen4-35B-A3B-Q8_0.gguf`, `--draft-tokens 2`, `--context 65536`, thinking off, 256 generated tokens per
+request, mean of 2 runs. The ROCmFP4 file runs with its shared-expert overlay (`SUPERROC_TENSOR_OVERLAY`). The 2,119- and
+36,068-token rows are a different request on the same document files as the 2,112- and 36,061-token rows.
+
+| Prompt tokens | Official Q4_K_M: prompt | generation | ROCmFP4 file + overlay: prompt | generation |
+| ---: | ---: | ---: | ---: | ---: |
+| 942 | 2,084.9 | 88.5 | 2,525.8 | 88.7 |
+| 2,112 | 2,350.0 | 83.2 | 2,708.3 | 85.5 |
+| 2,119 | 2,195.3 | 79.6 | 2,504.1 | 79.5 |
+| 9,141 | 2,278.5 | 88.1 | 2,524.6 | 88.4 |
+| 36,061 | 2,259.9 | 87.2 | 2,462.2 | 92.4 |
+| 36,068 | 2,229.7 | 77.7 | 2,440.8 | 79.5 |
+
+### Qwen4-35B-A3B against other engines
+
+**AMD HRX Loom 0.3.0 and Super Roc 0.22.2, 2026-12-05.** Same machine, same day, client timing, thinking off, 256
+generated tokens, median of 3 runs. Loom on the official Q4_K_M with its own MTP head at draft depth 3; Super Roc with the
+MTP drafter at `--draft-tokens 2`. Release 0.22.3 later changed the official file's prompt pass (see the
+[changelog](../CHANGELOG.md)); this comparison has not been repeated on 0.22.5.
+
+| Prompt tokens | Loom, official file: prompt / generation | Super Roc, official file | Super Roc, ROCmFP4 file |
+| --- | --- | --- | --- |
+| 958 to 963 | 2,517.1 / 81.5 | 1,567.4 / 75.5 | 2,516.7 / 87.4 |
+| 2,127 to 2,133 | 2,085.6 / 81.2 | 1,384.9 / 69.2 | 2,053.5 / 84.2 |
+| 9,156 to 9,159 | 2,550.6 / 79.0 | 1,364.4 / 78.9 | 2,163.1 / 87.7 |
+| 36,075 to 36,081 | 2,207.7 / 65.0 | 1,474.1 / 76.3 | 2,452.8 / 88.6 |
+
+The same day without a drafter (one run per engine and size; Loom with its package preset at draft depth 0, the second
+of two runs because the first still drafted):
+
+| Prompt tokens | Loom, official file: prompt / generation | Super Roc, official file | Super Roc, ROCmFP4 file |
+| --- | --- | --- | --- |
+| 2,133 to 2,140 | 2,340.1 / 56.3 | 1,603.1 / 51.2 | 2,552.4 / 58.0 |
+| 9,157 to 9,162 | 2,524.9 / 54.2 | 1,350.4 / 51.4 | 2,120.4 / 58.3 |
+| 36,083 to 36,089 | 2,277.2 / 42.4 | 1,523.6 / 51.1 | 2,604.1 / 57.9 |
+
+**llama.cpp `1579b02` and Super Roc 0.22.0, 2026-12-04**, before the 0.22.5 checks. `bench`, no drafter, 128 generated
+tokens, 2 repetitions:
+
+| Engine, file | pp512 | pp2048 | pp8192 | tg128 | tg128 at 8K context | tg128 at 32K context |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Super Roc 0.22.0, ROCmFP4 file + overlay | 2,575.7 | 2,873.3 | 2,804.3 | 59.89 | 58.31 | 57.97 |
+| Super Roc 0.22.0, official Q4\_K\_M (first upload) | 1,517.5 | 1,669.0 | 1,607.7 | 53.14 | 51.57 | 51.41 |
+| llama.cpp `1579b02` Vulkan, official Q4\_K\_M (first upload) | 1,005.7 | 1,014.3 | 965.4 | 53.07 | 49.74 | 47.26 |
+| llama.cpp `1579b02` ROCm, official Q4\_K\_M (first upload) | 1,254.3 | 1,268.0 | 1,206.4 | 45.27 | 42.48 | 37.56 |
+
+### Inkling 2 Mini, release 0.22.5
+
+ROCmFP4 A4H8X file, `--recipe tuned`, `--context 65536`, reasoning strength `none`, greedy. Drafters at `-d 7`: DSpark
+Q8_0, and DFlash2 Q8_0 (`dflash2-inco-Q8_0.gguf`). Generation, mean of 3 runs per request:
+
+| Prompts | No drafter | DSpark | DFlash2 |
+| --- | ---: | ---: | ---: |
+| nine short prompts, 25 to 32 tokens, up to 512 generated (mean over the nine) | 46.8 | 56.0 | 62.7 |
+| summary, prose and code requests on 2,153 to 2,182 tokens, 256 generated | 43.8 | 51.2 | 52.2 |
+| the same three on 9,670 to 9,699 tokens, 256 generated | 41.8 | 47.3 | 48.2 |
+
+Greedy replies were identical with either drafter and without one (15 of 15 requests). Without `--recipe tuned`, one
+run on the nine short prompts: 46.8 to 60.3 tok/s per prompt with the DFlash2 drafter against 45.3 to 45.7 without it.
+
+Prompt processing with the DSpark drafter loaded, one request per size, 256 generated tokens, mean of 2 runs: 1,878.5 at
+2,166 tokens, 1,863.6 at 9,683 and 1,638.5 at 38,543 (release 0.22.4 on the same requests: 1,701.7, 1,689.0 and 1,472.8).
+
+### Flint 1.1 and Flint, release 0.22.5
+
+ROCmFP4 COHERENT-PAS files, `--context 65536 --recipe tuned`. DFlash2: `--speculative dflash2 --dflash-model
+Flint-DFlash2-Q8_0.gguf --draft-policy fixed -d 3 --prompt-lookup`. A summary, a prose and a code request per size, 256
+generated tokens, 2 runs each; per-size means.
+
+| File | Prompt tokens | Prompt, no drafter | Prompt, DFlash2 | Generation, no drafter | Generation, DFlash2 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Flint 1.1 | 832 to 857 | 2,567 | 2,401 | 70.6 | 83.1 |
+| Flint 1.1 | 1,859 to 1,884 | 2,834 | 2,655 | 70.0 | 81.8 |
+| Flint 1.1 | 8,213 to 8,238 | 2,676 | 2,531 | 64.5 | 64.1 |
+| Flint 1.1 | 32,601 to 32,626 | 1,584 | 1,537 | 51.4 | 60.1 |
+| Flint | 832 to 857 | 2,554 | 2,375 | 69.9 | 79.9 |
+| Flint | 1,859 to 1,884 | 2,821 | 2,651 | 69.3 | 75.0 |
+| Flint | 8,213 to 8,238 | 2,674 | 2,456 | 63.9 | 67.3 |
+| Flint | 32,601 to 32,626 | 1,584 | 1,537 | 51.1 | 57.2 |
+
+Greedy replies were identical with and without the drafter (12 of 12 requests per file). Single requests range from
+7.6 % slower (Flint 1.1, summary after 8K) to 36.2 % faster (Flint 1.1, summary after 2K).
+
+The same requests without `--recipe tuned` (`--context 40960`), generation without / with the drafter:
+
+| File | 832 to 857 | 1,859 to 1,884 | 8,213 to 8,238 | 32,601 to 32,626 |
+| --- | --- | --- | --- | --- |
+| Flint 1.1 | 66.4 / 72.5 | 64.4 / 68.1 | 53.7 / 50.2 | 35.5 / 30.4 |
+| Flint | 65.7 / 71.9 | 63.8 / 70.2 | 53.1 / 57.4 | 35.1 / 30.4 |
+
+Without the tuned recipe the drafter is slower than plain serving after a 32K prompt on both files; use it with
+`--recipe tuned`.
+
 ## Model benchmark driver
 
 `tools/bench/model-bench.py` measures the tables of a model's `BENCHMARKS.md`

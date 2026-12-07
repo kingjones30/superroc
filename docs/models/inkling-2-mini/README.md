@@ -15,6 +15,7 @@ Inkling 2 Mini is a 26.4B mixture-of-experts model (about 3.4B active) with a lo
 | `Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf` | model | [kingjones777/Inkling-2-Mini-ROCmFP4-GGUF](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) |
 | `mmproj-F16.gguf` | vision projector | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) |
 | `dspark-Inkling-2-Mini-Q8_0_Old.gguf` | DSpark drafter (the 402 MB file) | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) |
+| `dflash2-inco-Q8_0.gguf` | DFlash2 drafter (0.22.5 and later) | [loom-fun/Inkling-2-Mini-inco-dflash2-GGUF](https://huggingface.co/loom-fun/Inkling-2-Mini-inco-dflash2-GGUF) |
 
 ## Serve
 
@@ -31,9 +32,38 @@ superroc serve --host 127.0.0.1 --port 8080 llm -m /path/to/Inkling-2-Mini-Q4_0-
 
 The DSpark drafter drafts for greedy requests (temperature 0). Sampled requests run the plain decode step.
 
+With release 0.22.5, the measured setup: the tuned recipe in place of the switches above, and either drafter
+(replace the last line with `--speculative dspark --dspark-model /path/to/dspark-Inkling-2-Mini-Q8_0_Old.gguf -d 7` for
+DSpark):
+
+```sh
+GPU_MAX_HW_QUEUES=2 superroc serve --host 127.0.0.1 --port 8080 llm --recipe tuned -m /path/to/Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf \
+  --served-model-name inkling-2-mini --context 65536 \
+  -t 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 --chat-template-kwargs '{"reasoning_strength":"none"}' \
+  --speculative dflash2 --dflash-model /path/to/dflash2-inco-Q8_0.gguf -d 7 --min-draft-tokens 1 --draft-policy fixed
+```
+
+Add `--mmproj /path/to/mmproj-F16.gguf` for image input; the 0.22.5 release checks passed the image check with the
+tuned recipe and a drafter loaded. Greedy replies are identical with either drafter and without one; sampled requests run
+without drafting. `--prompt-lookup` is refused at load for this model.
+
 ## Measured on Super Roc
 
-AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache, the template's default reasoning strength, drafter as in the serve command.
+AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache.
+
+Release 0.22.5 (2026-12-06), the second serve command (`--recipe tuned`, reasoning strength `none`), greedy. Generation
+tok/s, mean of 3 runs per request:
+
+| Prompts | No drafter | DSpark | DFlash2 |
+|---|---:|---:|---:|
+| nine short prompts, 25 to 32 tokens, up to 512 generated (mean over the nine) | 46.8 | 56.0 | 62.7 |
+| summary, prose and code requests on 2,153 to 2,182 tokens, 256 generated | 43.8 | 51.2 | 52.2 |
+| the same three on 9,670 to 9,699 tokens, 256 generated | 41.8 | 47.3 | 48.2 |
+
+Prompt processing with the DSpark drafter loaded, one request per size, mean of 2: 1,878.5 tok/s at 2,166 tokens,
+1,863.6 at 9,683 and 1,638.5 at 38,543.
+
+Release 0.21.2 (2026-12-01), the first serve command, the template's default reasoning strength:
 
 | Measurement | Result |
 |---|---:|

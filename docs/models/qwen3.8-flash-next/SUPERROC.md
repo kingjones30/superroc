@@ -33,7 +33,7 @@ superroc serve --host 127.0.0.1 --port 8080 llm -m /path/to/UD-Q4_K_XL/Qwen3.8-F
 
 ## Speed settings
 
-New in this release, for the Uncensored ROCmFP4 file above: a tensor overlay and six routed experts per token (the
+For the Uncensored ROCmFP4 file above: a tensor overlay and six routed experts per token (the
 file routes ten). Download the overlay next to the model shards and add two variables to its serve command.
 
 | File | Role | Repository |
@@ -56,6 +56,9 @@ above. The overlay belongs to this model file. The engine replaces tensors by na
 with another Flash-Next file still loads and changes that model.
 
 ## Measured on Super Roc
+
+Both tables come from the card measurements of 2026-10-23, before release 0.20.0; release 0.22.5 has no measurement
+on these files yet. Changes to this model in 0.22.x are in the [changelog](../../../CHANGELOG.md).
 
 ### Uncensored ROCmFP4 STRIX_LEAN imatrix, hc tensors Q8_0, SSM alpha/beta F32 (3 shards)
 

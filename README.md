@@ -61,7 +61,7 @@ Without Lemonade, build it ([Build from source](#build-from-source)) and serve a
   (Flint 40B-A2.5B and Flint 1.1: sliding-window and position-free attention layers with attention sinks), `llama`
   (Nanbeige4.3-33B-Base, serve-only: [limits](docs/models/llama/README.md)) and Muse Glimmer.
 - **Drafting**: embedded and sidecar MTP heads with a per-request draft depth and exact verification, the DSpark
-  drafter, and prompt-cache snapshots that keep working while a drafter is on.
+  and DFlash2 drafters, and prompt-cache snapshots that keep working while a drafter is on.
 - **Stock MoE GGUFs**: `qwen35moe` files with Q4_K, Q5_K, Q6_K or Q8_0 routed experts, such as common Q4_K_XL
   builds and ROCmFPX Q8 files, run on the mixture-of-experts kernels with the expert choice kept on the GPU.
 - **Speed settings**: a 4-bit prefill route for dense ROCmFP4 files, a tensor overlay and a routed-expert count for
@@ -72,6 +72,70 @@ Without Lemonade, build it ([Build from source](#build-from-source)) and serve a
   launches, and validation in the GGUF reader, configuration and weight binders.
 
 ## Top performers
+
+Release 0.22.5 figures for Qwen4-35B-A3B, Inkling 2 Mini, Flint 1.1 and Flint, from the 0.22.5 release checks of
+2026-12-06 on a Ryzen AI Max+ 395 with 128 GB and ROCm 7.2.4: one request at a time, temperature 0, cold prompt cache, prompt and
+generation rates from the client's own timing. Each table names its prompt sizes, drafter and recipe. Older comparisons
+keep their own release and date. Rows where another engine is faster stay in.
+
+### Qwen4-35B-A3B
+
+MTP drafter `mtp-Qwen4-35B-A3B-Q8_0.gguf` with `--draft-tokens 2`, thinking off, 256 generated tokens, mean of 2 runs.
+
+| Prompt tokens | Official Q4_K_M: prompt tok/s | generation tok/s | ROCmFP4 file + overlay: prompt tok/s | generation tok/s |
+|---:|---:|---:|---:|---:|
+| 942 | 2,084.9 | 88.5 | 2,525.8 | 88.7 |
+| 2,112 | 2,350.0 | 83.2 | 2,708.3 | 85.5 |
+| 9,141 | 2,278.5 | 88.1 | 2,524.6 | 88.4 |
+| 36,061 | 2,259.9 | 87.2 | 2,462.2 | 92.4 |
+
+Same model against AMD's HRX Loom 0.3.0 on 2026-12-05, before release 0.22.3 sped up the official file's prompt pass
+(same machine, same day, client timing, thinking off, 256 generated tokens, median of 3; Loom on the official Q4_K_M with
+its own MTP head at draft depth 3, Super Roc 0.22.2 with the MTP drafter at `--draft-tokens 2`).
+
+| Prompt tokens | Loom 0.3.0, official file: prompt / generation | Super Roc 0.22.2, official file | Super Roc 0.22.2, ROCmFP4 file |
+|---:|---:|---:|---:|
+| about 960 | **2,517.1** / 81.5 | 1,567.4 / 75.5 | 2,516.7 / **87.4** |
+| about 2,130 | **2,085.6** / 81.2 | 1,384.9 / 69.2 | 2,053.5 / **84.2** |
+| about 9,160 | **2,550.6** / 79.0 | 1,364.4 / 78.9 | 2,163.1 / **87.7** |
+| about 36,080 | 2,207.7 / 65.0 | 1,474.1 / 76.3 | **2,452.8** / **88.6** |
+
+On the official file Loom processed prompts faster at every size and generated faster up to about 9K tokens; Super Roc
+generated faster after the 36K prompt. The no-drafter runs and an earlier synthetic comparison with llama.cpp are in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md#qwen4-35b-a3b-against-other-engines).
+
+### Inkling 2 Mini
+
+ROCmFP4 A4H8X file, `--recipe tuned`, reasoning strength `none`, greedy, mean of 3 runs. Generation tok/s:
+
+| Prompts | No drafter | DSpark drafter | DFlash2 drafter |
+|---|---:|---:|---:|
+| nine short prompts (25 to 32 tokens, up to 512 generated) | 46.8 | 56.0 | 62.7 |
+| three prompts of 2,153 to 2,182 tokens (256 generated) | 43.8 | 51.2 | 52.2 |
+| three prompts of 9,670 to 9,699 tokens (256 generated) | 41.8 | 47.3 | 48.2 |
+
+Prompt processing with the DSpark drafter loaded (one prompt per size, mean of 2): 1,878.5 tok/s at 2,166 tokens,
+1,863.6 at 9,683 and 1,638.5 at 38,543.
+
+### Flint 1.1 and Flint
+
+ROCmFP4 COHERENT-PAS files, `--recipe tuned`; *DFlash2* is the published Flint DFlash2 drafter at `-d 3` with
+`--prompt-lookup`. Means over a summary, a prose and a code request per size, 256 generated tokens, 2 runs each; prompt
+tok/s without the drafter (3 to 8 % lower with it loaded).
+
+| Prompt tokens | Flint 1.1: prompt tok/s | generation, no drafter | generation, DFlash2 | Flint: prompt tok/s | generation, no drafter | generation, DFlash2 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 832 to 857 | 2,567 | 70.6 | 83.1 | 2,554 | 69.9 | 79.9 |
+| 1,859 to 1,884 | 2,834 | 70.0 | 81.8 | 2,821 | 69.3 | 75.0 |
+| 8,213 to 8,238 | 2,676 | 64.5 | 64.1 | 2,674 | 63.9 | 67.3 |
+| 32,601 to 32,626 | 1,584 | 51.4 | 60.1 | 1,584 | 51.1 | 57.2 |
+
+### Qwen3.8-Flash-Next
+
+Not re-measured on 0.22.5; its 0.22.x changes are in the [changelog](CHANGELOG.md). The figures below and in
+[Models](#models) carry their own release and date.
+
+### Earlier: through Lemonade's benchmark (release 0.20.0)
 
 Models where Super Roc measured fastest among the engines we ran on the same machine. Measured with `lemonade bench`, the public
 benchmark harness of AMD's [Lemonade](https://github.com/lemonade-sdk/lemonade), which drives every engine through Lemonade with
@@ -103,7 +167,8 @@ became 0.20.0. Every scenario and setup of both runs, including the tests where 
 Measured with this repository's code on Ryzen AI Max+ 395 systems (128 GB, ROCm 7.2.4 or 7.13.0, named in each card):
 one request at a time, temperature 0, cold prompt cache, drafter as in the card's serve command. *Prompt* is prompt
 processing on a document question of 1,517 to 1,641 tokens (depending on the tokenizer); *Generation* is the speed of the answer to that prompt (up to
-256 tokens); *Code* is the mean generation speed over six coding prompts (up to 256 tokens each). Each card has the
+256 tokens); *Code* is the mean generation speed over six coding prompts (up to 256 tokens each). Rows marked ¹ and ²
+were measured differently (see the notes under the table). Each card has the
 exact files, the serve command, more measurements, quality numbers where they exist, and known limits.
 
 | Model | Size | File (Hugging Face) | Drafter | Prompt tok/s | Generation tok/s | Code tok/s | Card |
@@ -129,12 +194,23 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | LFM2.5-8B-A1B | 8B-A1B MoE | [LEAN](https://huggingface.co/kingjones777/LFM2.5-8B-A1B-ROCmFP4-LEAN-GGUF) | none | 4,037.2 | 153.4 | 158.5 | [card](docs/models/lfm2.5/README.md) |
 | LFM2.5-2.6B | 2.6B dense | [LEAN](https://huggingface.co/kingjones777/LFM2.5-2.6B-ROCmFP4-LEAN-GGUF) | none | 3,317.9 | 104.9 | 108.6 | [card](docs/models/lfm2.5/README.md) |
 | LFM2.5-1.2B-Instruct | 1.2B dense | [LEAN](https://huggingface.co/kingjones777/LFM2.5-1.2B-Instruct-ROCmFP4-GGUF) | none | 6,992.6 | 210.7 | 223.3 | [card](docs/models/lfm2.5/README.md) |
-| Flint 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF) | none | 1,119 ¹ | 58.9 ¹ | — | [card](docs/models/flint/README.md) |
-| Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 | 1,592.2 | 42.0 | 49.2 | [card](docs/models/inkling-2-mini/README.md) |
+| Qwen4-35B-A3B | 35B-A3B MoE, vision | [ROCmFP4 STRIX_LEAN imatrix + shared-expert overlay](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | MTP Q8_0, 2 draft tokens | 2,708.3 ¹ | 85.5 ¹ | — | [Hugging Face card](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) |
+| Qwen4-35B-A3B | 35B-A3B MoE, vision | [official Q4_K_M](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) | MTP Q8_0, 2 draft tokens | 2,350.0 ¹ | 83.2 ¹ | — | [Hugging Face card](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) |
+| Flint 1.1 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,834 ¹ | 70.0 ¹ | — | [card](docs/models/flint/README.md) |
+| Flint 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,821 ¹ | 69.3 ¹ | — | [card](docs/models/flint/README.md) |
+| Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DFlash2 Q8_0 (`--recipe tuned`) | 1,942 ¹ | 52.2 ¹ | — | [card](docs/models/inkling-2-mini/README.md) |
+| Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 (`--recipe tuned`) | 1,952 ¹ | 51.2 ¹ | — | [card](docs/models/inkling-2-mini/README.md) |
+| Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 | 1,592.2 ² | 42.0 ² | 49.2 ² | [card](docs/models/inkling-2-mini/README.md) |
 
-¹ Flint was measured with its own method: a 512-token prompt and 128 generated tokens. Its card has the 4K and 16K numbers.
+¹ Release 0.22.5, 2026-12-06, the release checks: *Prompt* and *Generation* on prompts of 2,112 tokens (Qwen4),
+1,859 to 1,884 tokens (Flint, mean of a summary, a prose and a code request) and 2,153 to 2,182 tokens (Inkling, the same
+three kinds), 256 generated tokens, mean of 2 runs (3 for Inkling); thinking off for Qwen4, reasoning strength `none` for
+Inkling; Inkling's prompt rate is the one measured with the drafter loaded. No *Code* measurement on this release.
+[Top performers](#top-performers) has the other prompt sizes.
 
-The table was measured on the 2026-10-25 build. Speed settings new in this release, each measured on the card's file
+² Release 0.21.2, 2026-12-01: a 1,617-token prompt, 256 generated tokens, the DSpark serve command in the card.
+
+Rows without a mark were measured on the 2026-10-25 build (the two Qwen3.8-Flash-Next rows on 2026-10-23). Earlier speed settings, each measured on the card's file
 with the setting off and on in alternating runs on one build (method and serve command in each card):
 
 | Model | Setting | Prompt tok/s | Generation tok/s | Perplexity |
@@ -149,6 +225,24 @@ Also supported, with the upstream project's guides (its measurements, not re-mea
 [MiniMax H3](docs/models/minimax-h3/README.md). The upstream usage guides for
 [Qwen3.8 27B](docs/models/qwen3.8-27b/README.md) and [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next/README.md)
 are kept next to the Super Roc cards for those models.
+
+## New in 0.22
+
+Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); the short version:
+
+- **Qwen4-35B-A3B** (`qwen4exp`, 0.22.0 and later): the official GGUF files and ROCmFP4 builds with the MTP sidecar
+  (`--speculative mtp --mtp-model FILE`) and the vision projector. `--draft-tokens 2` is the measured best setting for
+  this model (the default is 7).
+- **Flint and Flint 1.1, DFlash2 drafting** (0.22.5): `--speculative dflash2 --dflash-model Flint-DFlash2-Q8_0.gguf -d 3`,
+  with or without `--prompt-lookup`. The published
+  [Flint DFlash2 drafter](https://huggingface.co/incoai/Flint-DFlash2-GGUF) works with both files, and greedy replies are
+  identical to plain serving. Use it with `--recipe tuned`: without the tuned recipe the drafter is slower than plain
+  serving after a 32K prompt. `SUPERROC_DRAFT_CONTEXT_LIMIT=N` stops drafting from position N.
+- **Inkling 2 Mini, DFlash2 drafting** (0.22.5): `--speculative dflash2 --dflash-model <file> -d 7` with the public
+  [Inkling DFlash2 drafter](https://huggingface.co/loom-fun/Inkling-2-Mini-inco-dflash2-GGUF). Greedy replies are
+  identical to `--speculative off`; sampled requests run without drafting.
+- **Prebuilt package**: `superroc-0.22.5-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.22.5 release](https://github.com/kingjones30/superroc/releases/tag/v0.22.5) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## Build from source
 
@@ -288,6 +382,9 @@ troubleshooting: [docs/LEMONADE.md](docs/LEMONADE.md).
 - Muse Glimmer loads, but its DFlash drafter does not yet, and without it Super Roc generates more slowly than
   llama.cpp (ROCmFPX build) on that model.
 - Several GPU tests and tools read a model file; they take its path from an environment variable and fail without it.
+- Inkling 2 Mini refuses `--prompt-lookup` at load (`inkling2_loop does not support --prompt-lookup yet`).
+- The Flint DFlash2 drafter without `--recipe tuned` gains 6 to 10 % up to 2K tokens of prompt but is 13 to 14 % slower
+  than plain serving after a 32K prompt on both Flint files (and 6 % slower after 8K on Flint 1.1).
 
 ## Lineage and credits
 
