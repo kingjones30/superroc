@@ -25,6 +25,13 @@
 //   inkgate  the Inkling gate/up + SITU GEMM over a merged gate/up stack and
 //            128-row tiles: the 256-row form (SUPERROC_INK_MOE_GATE256)
 //            must equal the 128-row form word for word, both repeating
+//   selectmark  the sparse-attention block selection marks (SelectBlocks at
+//            64 rows and at 2 rows, SelectBlocksBounded at 4 rows): every
+//            launch's visibility mask must equal the first, on a mask
+//            poisoned before each launch; the marks are stored plainly and
+//            then set with atomics by other waves. Each shape runs on random
+//            queries and on zero queries (every score ties, so every mark
+//            past the clear ones goes through the atomic tie path)
 //   order    the gated GEMM with the bucket rows in other orders, against
 //            a CPU reference (`launches` = number of orders)
 //   handoff / handoffsync / storeatomic  data written by one kernel and
@@ -1451,6 +1458,126 @@ int RunInkGate(int tokens, int launches, int& printed) {
   return mismatches;
 }
 
+// The block selection marks: each query row's mask words are stored plainly
+// by one thread and later set with atomicOr by others in the same block.
+int RunSelectMark(int launches, int& printed) {
+  constexpr std::uint32_t kHeads = 4, kDim = 128, kRatio = 4;
+  constexpr std::uint32_t kBudget = 2048 / kRatio, kStart = 16384;
+  hipStream_t stream = nullptr;
+  HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  int mismatches = 0;
+  for (const std::uint32_t shape : {0U, 1U, 2U, 3U, 4U, 5U}) {
+    const std::uint32_t n_tokens = shape % 3 == 0   ? 64U
+                                   : shape % 3 == 1 ? 2U
+                                                    : 4U;
+    const bool bounded = n_tokens == 4;
+    const bool ties = shape >= 3;
+    const std::uint32_t blocks_needed = (kStart + n_tokens + 64) / kRatio;
+    const std::uint32_t mask_words = (blocks_needed + 31) / 32;
+    const std::uint32_t max_blocks = blocks_needed;
+    Stream random{0x5e1ec7ULL + n_tokens};
+    const auto value = [&] {
+      return static_cast<float>(static_cast<int>(random.Next() & 0xFFFFU) -
+                                32768) /
+             32768.0F;
+    };
+    std::vector<float> q(static_cast<std::size_t>(n_tokens) * kHeads * kDim);
+    for (auto& v : q)
+      v = ties ? 0.0F : value();
+    std::vector<__half> blocks(static_cast<std::size_t>(max_blocks) * kDim);
+    for (auto& v : blocks)
+      v = __float2half_rn(value());
+    auto* d_q = Upload(q);
+    auto* d_blocks = Upload(blocks);
+    auto* d_pos = Upload(std::vector<std::uint32_t>{kStart});
+    const std::size_t words = std::size_t{n_tokens} * mask_words;
+    std::uint32_t* d_mask = nullptr;
+    float* d_scores = nullptr;
+    HIP_CHECK(hipMalloc(&d_mask, words * sizeof(std::uint32_t)));
+    HIP_CHECK(hipMalloc(&d_scores,
+                        std::size_t{n_tokens} * max_blocks * sizeof(float)));
+    std::int8_t* d_shadow = nullptr;
+    float* d_meta = nullptr;
+    __half* d_upper = nullptr;
+    std::uint32_t* d_hist = nullptr;
+    float* d_tau = nullptr;
+    std::uint32_t* d_counts = nullptr;
+    uint2* d_list = nullptr;
+    int* d_q8 = nullptr;
+    float* d_qmeta = nullptr;
+    if (bounded) {
+      HIP_CHECK(hipMalloc(&d_q8, 4 * 128 * sizeof(int)));
+      HIP_CHECK(hipMalloc(&d_qmeta, 4 * 12 * sizeof(float)));
+      HIP_CHECK(hipMalloc(&d_shadow, std::size_t{max_blocks} * kDim));
+      HIP_CHECK(hipMalloc(&d_meta, std::size_t{max_blocks} * 3 * 4));
+      HIP_CHECK(hipMalloc(&d_upper, std::size_t{n_tokens} * max_blocks * 2));
+      HIP_CHECK(hipMalloc(&d_list,
+                          std::size_t{n_tokens} * max_blocks * sizeof(uint2)));
+      HIP_CHECK(hipMalloc(&d_hist, std::size_t{n_tokens} * 4096 * 4));
+      HIP_CHECK(hipMalloc(&d_tau, std::size_t{n_tokens} * sizeof(float)));
+      HIP_CHECK(hipMalloc(&d_counts, 4 * sizeof(std::uint32_t)));
+      HIP_CHECK(hipMemset(d_counts, 0, 4 * 4));
+      HIP_CHECK(hipMemset(d_hist, 0, std::size_t{n_tokens} * 4096 * 4));
+      fn_rocm::ShadowBlocks(d_blocks, d_shadow, d_meta, nullptr, nullptr, 0,
+                            kRatio, blocks_needed, 0, blocks_needed, stream);
+    }
+    auto run = [&] {
+      HIP_CHECK(hipMemsetAsync(d_mask, 0xA5, words * 4, stream));
+      if (bounded)
+        Expect(
+            fn_rocm::SelectBlocksBounded(
+                d_q, d_blocks, d_shadow, d_meta, d_mask, d_q8, d_qmeta, d_upper,
+                d_hist, d_tau, d_counts, d_list, nullptr, n_tokens, d_pos, 0,
+                kHeads, kDim, kRatio, kBudget, mask_words, max_blocks, stream),
+            "bounded selection launch");
+      else
+        fn_rocm::SelectBlocks(d_q, d_blocks, d_mask, d_scores, n_tokens, d_pos,
+                              0, kHeads, kDim, kRatio, kBudget, mask_words,
+                              max_blocks, stream);
+      std::vector<std::uint32_t> got(words);
+      HIP_CHECK(hipMemcpyAsync(got.data(), d_mask, words * 4,
+                               hipMemcpyDeviceToHost, stream));
+      HIP_CHECK(hipStreamSynchronize(stream));
+      return got;
+    };
+    const auto ref = run();
+    int bad = 0;
+    for (int launch = 0; launch < launches; ++launch) {
+      const auto got = run();
+      if (got != ref) {
+        ++bad;
+        if (printed < 20) {
+          ++printed;
+          std::size_t first = 0;
+          while (got[first] == ref[first])
+            ++first;
+          std::cout << "mismatch mode=selectmark rows=" << n_tokens
+                    << (bounded ? " bounded" : "") << (ties ? " ties" : "")
+                    << " launch=" << launch << " word=" << first << " (row "
+                    << first / mask_words << ") ref=" << std::hex << ref[first]
+                    << " got=" << got[first] << std::dec << "\n";
+        }
+      }
+    }
+    std::cout << "selectmark rows=" << n_tokens << (bounded ? " bounded" : "")
+              << (ties ? " ties" : "") << " launches=" << launches
+              << " differing masks=" << bad << "\n";
+    mismatches += bad;
+    for (void* ptr :
+         {static_cast<void*>(d_q), static_cast<void*>(d_blocks),
+          static_cast<void*>(d_pos), static_cast<void*>(d_mask),
+          static_cast<void*>(d_scores), static_cast<void*>(d_shadow),
+          static_cast<void*>(d_meta), static_cast<void*>(d_upper),
+          static_cast<void*>(d_hist), static_cast<void*>(d_tau),
+          static_cast<void*>(d_counts), static_cast<void*>(d_list),
+          static_cast<void*>(d_q8), static_cast<void*>(d_qmeta)})
+      if (ptr != nullptr)
+        HIP_CHECK(hipFree(ptr));
+  }
+  HIP_CHECK(hipStreamDestroy(stream));
+  return mismatches;
+}
+
 int main(int argc, char** argv) {
 #if defined(ENGINE_ENABLE_HIP)
   // The serving recipe's shift for these experts; read once per process.
@@ -1486,6 +1613,8 @@ int main(int argc, char** argv) {
       mismatches = RunTrivial(launches, printed);
     else if (mode == "storeatomic")
       mismatches = RunStoreAtomic(launches, printed);
+    else if (mode == "selectmark")
+      mismatches = RunSelectMark(launches, printed);
     else if (mode == "order")
       mismatches = RunOrder(tokens, launches, printed);
     else if (mode == "inkdown")
@@ -1501,7 +1630,7 @@ int main(int argc, char** argv) {
               << " mismatching outputs=" << mismatches << std::endl;
     failed += mismatches;
     if (mode == "trivial" || mode.rfind("handoff", 0) == 0 ||
-        mode == "storeatomic")
+        mode == "storeatomic" || mode == "selectmark")
       break;
   }
   Expect(failed == 0,
