@@ -195,6 +195,9 @@ struct FakeControl {
   std::optional<TextRunnerToken> block_advance_label;
   std::optional<TextRunnerToken> block_prefill_label;
   std::optional<TextRunnerToken> throw_advance_label;
+  // Makes the cache commit at completion fail for this request: the
+  // checkpoint position read throws once the request has decoded.
+  std::optional<TextRunnerToken> throw_commit_label;
   std::atomic<bool> device_usable{true};
   std::atomic<std::size_t> device_probes{0};
   std::atomic<std::size_t> idle_probes{0};
@@ -616,7 +619,10 @@ public:
 
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
-    return RequireFakeState(state).position;
+    const auto& fake = RequireFakeState(state);
+    if (control_->throw_commit_label == fake.label && fake.decode_count > 0)
+      throw std::runtime_error("injected scheduler commit failure");
+    return fake.position;
   }
 
   [[nodiscard]] DeviceProbeStatus PollDevice() const override {
@@ -1248,6 +1254,45 @@ void TestBatchFailureIsolation() {
     Expect(result.tokens == ExpectedTokens(2, 12),
            "a failing batch member must not fail or corrupt a healthy peer");
   }
+}
+
+void TestBatchedCompletionFailureIsIsolated() {
+  auto control = std::make_shared<FakeControl>();
+  control->supports_batched_advance = true;
+  control->block_prefill_label = 1;
+  control->throw_commit_label = 1;
+  auto scheduler = MakeScheduler(control, 2);
+  // The first request ends while its longer peer is still decoding, so its
+  // completion (and the failing commit) runs inside a batched decode step.
+  auto failed = scheduler->Submit({1}, 3, 0.0F);
+  control->WaitForPrefill(1);
+  auto healthy = scheduler->Submit({2}, 8, 0.0F);
+  control->ReleasePrefill();
+  bool threw = false;
+  try {
+    (void)failed.Wait();
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  Expect(threw, "a batched request whose completion fails reports it");
+  const auto result = healthy.Wait();
+  Expect(result.tokens == ExpectedTokens(2, 8),
+         "a peer finishes normally after a batched completion failure");
+
+  bool batched = false;
+  for (const auto& labels : control->AdvanceBatches()) {
+    batched = batched || labels == std::vector<TextRunnerToken>({1, 2}) ||
+              labels == std::vector<TextRunnerToken>({2, 1});
+  }
+  Expect(batched, "both requests decoded together in one batched step");
+
+  auto next = std::async(std::launch::async, [&] {
+    return scheduler->Submit({3}, 4, 0.0F).Wait();
+  });
+  Expect(next.wait_for(kTestTimeout) == std::future_status::ready,
+         "the scheduler keeps serving after a batched completion failure");
+  Expect(next.get().tokens == ExpectedTokens(3, 4),
+         "a later request completes with its full token count");
 }
 
 void TestBatchDeviceLossFailsSuccessfulPeers() {
@@ -3561,6 +3606,7 @@ int main() {
   TestMultiTokenRunnerCanSwitchToBatchedExecution();
   TestModelOwnedBatchMetrics();
   TestBatchFailureIsolation();
+  TestBatchedCompletionFailureIsIsolated();
   TestBatchDeviceLossFailsSuccessfulPeers();
   TestMultiResidentPrefillUsesBoundedWorkUnits();
   TestArrivalDoesNotWaitForAnotherLongChunk();

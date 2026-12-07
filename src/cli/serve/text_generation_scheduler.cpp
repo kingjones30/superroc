@@ -1861,10 +1861,19 @@ struct TextGenerationScheduler::Impl {
           CompleteFailure(item.request, failures[i], true);
         continue;
       }
-      item.request->result.physical_execution_width = std::max(
-          item.request->result.physical_execution_width, plan.physical_width);
-      item.request->result.execution_plan = execution_plan;
-      FinishAdvanced(item.request, item.decode_start);
+      // Completing one request can throw (a cache commit or the stop
+      // filter's tail). Fail only that request, as the single-request path
+      // does; its peers in this batch still finish.
+      try {
+        item.request->result.physical_execution_width = std::max(
+            item.request->result.physical_execution_width, plan.physical_width);
+        item.request->result.execution_plan = execution_plan;
+        FinishAdvanced(item.request, item.decode_start);
+      } catch (...) {
+        const auto failure = std::current_exception();
+        if (!CompleteIfStopped(item.request))
+          CompleteFailure(item.request, failure);
+      }
     }
   }
 
@@ -1989,13 +1998,21 @@ struct TextGenerationScheduler::Impl {
         CompleteFailure(item.request, std::current_exception());
         continue;
       }
-      for (const auto& selection : step.selections) {
-        if (!PublishDecodedSelection(item.request, selection)) {
-          published = false;
-          break;
+      // Publishing a token can throw for this request alone; fail only it.
+      try {
+        for (const auto& selection : step.selections) {
+          if (!PublishDecodedSelection(item.request, selection)) {
+            published = false;
+            break;
+          }
+          if (item.request->stop_filter.stopped())
+            break;
         }
-        if (item.request->stop_filter.stopped())
-          break;
+      } catch (...) {
+        const auto failure = std::current_exception();
+        if (!CompleteIfStopped(item.request))
+          CompleteFailure(item.request, failure);
+        continue;
       }
       NoteLoopGuardFired(item.request);
       item.request->result.decode_ms +=
