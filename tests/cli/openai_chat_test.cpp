@@ -3104,6 +3104,88 @@ void TestMuseToolRecipientMatchesBothTransports() {
          "the Muse stream keeps the bytes the buffered parse keeps");
 }
 
+void TestFlintArgValueKeepsDataNewlines() {
+  // Flint frames a parameter as <arg_key>K</arg_key><arg_value>V</arg_value>
+  // with no newline framing, so a value that begins and ends with a newline
+  // is data: a file write must not lose its leading blank line or its final
+  // newline.
+  const std::vector<std::string> pieces = {
+      "<tool_call>write<arg_key>text</arg_key><arg_value>", "\nhi\n",
+      "</arg_value></tool_call>"};
+  const std::string body = R"({
+      "model":"test-model",
+      "messages":[{"role":"user","content":"write hi"}],
+      "tools":[{"type":"function","function":{
+        "name":"write",
+        "description":"Write a file",
+        "parameters":{"type":"object",
+          "properties":{"text":{"type":"string"}},
+          "required":["text"]}}}]
+    })";
+  for (const bool stream : {false, true}) {
+    FakeBackend backend;
+    backend.tool_format =
+        superroc::sampling::JsonConstraint::ToolFormat::kFlint;
+    backend.native_tools = false;
+    backend.initial_output_state_override =
+        FakeBackend::InitialOutputState::kAuto;
+    backend.pieces = pieces;
+    auto request = superroc::json::parse(body);
+    request["stream"] = stream;
+    const auto response =
+        superroc::server::HandleOpenAiChat(Request(request.dump()), backend);
+    Expect(response.status == 200, "the Flint write request is accepted");
+    std::string finish, content;
+    std::vector<superroc::json::Value> calls;
+    if (!stream) {
+      const auto output = superroc::json::parse(response.body);
+      const auto& choice = output.find("choices")->items()[0];
+      finish = choice.member_str("finish_reason");
+      const auto& message = *choice.find("message");
+      if (const auto* text = message.find("content"); text && text->is_string())
+        content = text->str();
+      if (const auto* found = message.find("tool_calls"))
+        calls.assign(found->items().begin(), found->items().end());
+    } else {
+      std::string output;
+      response.streaming_body([&](std::string_view part) {
+        output += part;
+        return true;
+      });
+      std::size_t cursor = 0;
+      while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+        const auto begin = cursor + 6;
+        cursor = output.find('\n', begin);
+        const auto payload = output.substr(begin, cursor - begin);
+        if (payload == "[DONE]")
+          break;
+        const auto event = superroc::json::parse(payload);
+        const auto* choices = event.find("choices");
+        if (!choices || choices->empty())
+          continue;
+        const auto& choice = choices->items()[0];
+        if (!choice.member_str("finish_reason").empty())
+          finish = choice.member_str("finish_reason");
+        const auto* delta = choice.find("delta");
+        if (!delta)
+          continue;
+        content += delta->member_str("content");
+        if (const auto* found = delta->find("tool_calls"))
+          AppendToolDeltas(calls, *found, stream);
+      }
+    }
+    Expect(finish == "tool_calls", "the Flint write finishes as tool_calls");
+    Expect(content.empty(), "the Flint call markup never reaches content");
+    Expect(calls.size() == 1, "the Flint write is parsed once");
+    if (calls.size() != 1)
+      continue;
+    const auto arguments = superroc::json::parse(
+        calls[0].find("function")->member_str("arguments"));
+    Expect(arguments.member_str("text") == "\nhi\n",
+           "an <arg_value> keeps the newlines it is written with");
+  }
+}
+
 void TestBackendSamplingDefaults() {
   FakeBackend backend;
   backend.defaults = {
@@ -8030,6 +8112,7 @@ int main() {
   TestFlintStructuredToolCalls();
   TestLfm2RequiredCallNeverLeaksAsContent();
   TestMuseToolRecipientMatchesBothTransports();
+  TestFlintArgValueKeepsDataNewlines();
   TestStreamingStopsAtRejectedParameter();
   TestWrongModelIsRejected();
   TestAnyModelNameAcceptedWhenAllowed();

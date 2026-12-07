@@ -1875,7 +1875,10 @@ void ParseQwenCalls(
           valid = false;
           break;
         }
-        const auto value = StripFramingNewlines(body.substr(0, close));
+        // The Flint and Ling templates frame a value with no newline
+        // (<arg_key>K</arg_key><arg_value>V</arg_value>), so a value that
+        // begins or ends with one is data, not framing.
+        const auto value = body.substr(0, close);
         const auto* properties = schema ? schema->find("properties") : nullptr;
         const auto* property = properties ? properties->find(name) : nullptr;
         const bool is_string =
