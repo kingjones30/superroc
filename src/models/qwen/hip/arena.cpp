@@ -1286,7 +1286,9 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
   // shares the rows before it, or all rows. Payload bytes stay the full
   // logical size either way.
   const KvPlaneGeometry kv_geometry = ChassisKvGeometry(config_, policy_);
-  const KvPlaneGeometry scale_geometry = ChassisScaleGeometry(config_);
+  const KvPlaneGeometry scale_geometry = policy_.UsesInt8AttentionKv()
+                                             ? ChassisScaleGeometry(config_)
+                                             : KvPlaneGeometry{};
 
   std::shared_ptr<QwenGpuKvSegment> new_segment;
   std::shared_ptr<QwenGpuKvSegment> window_segment;

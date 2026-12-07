@@ -348,6 +348,33 @@ void TestStorage(QwenKvCacheStorage storage) {
   Expect(!live.HoldsSnapshotRows(*clipped), "a reset ends the lineage");
 }
 
+// The int8 scale layout needs a KV width that is a multiple of 32. f32 and
+// f16 snapshots do not use it, so a narrower width must still snapshot.
+void TestKvWidthNotMultipleOf32(QwenKvCacheStorage storage) {
+  auto config = superroc::models::qwen::make_small_qwen_config();
+  config.num_key_value_heads = 1;
+  config.head_dim = 40;
+  const auto policy = PolicyFor(storage);
+  QwenGpuArena live(config, kContext, policy);
+  QwenGpuArena target(config, kContext, policy);
+  live.SetIncrementalSnapshots(true);
+  HIP_CHECK(hipStreamSynchronize(live.stream));
+  const auto planes = PlanesOf(live, storage);
+  const auto main = MainLayout(live, storage);
+  HostImage image{std::vector<std::uint8_t>(planes.row_bytes), {}};
+  Stamp(image.rows, main, 0, kContext, 9);
+  Upload(image, planes);
+  SetRecurrent(live, 2.0F);
+  const auto first = live.SaveSnapshot(8);
+  const auto second = live.SaveSnapshot(20);
+  Expect(first->KvSharedRows() == 0, "the first narrow KV snapshot is full");
+  Expect(second->KvSharedRows() == 8, "narrow KV increment copies 8..20");
+  target.RestoreSnapshot(*second);
+  Expect(SamePrefix(Download(PlanesOf(target, storage)).rows, image.rows, main,
+                    20),
+         "narrow KV restore differs");
+}
+
 // Window-compact snapshots (SUPERROC_SNAPSHOT_SWA_COMPACT=1, f32 KV): an
 // incremental one must restore exactly what a full compact one restores.
 void TestCompact() {
@@ -494,6 +521,9 @@ int main(int argc, char** argv) {
          {QwenKvCacheStorage::kFp32, QwenKvCacheStorage::kFp16,
           QwenKvCacheStorage::kInt8})
       TestStorage(storage);
+    for (const auto storage :
+         {QwenKvCacheStorage::kFp32, QwenKvCacheStorage::kFp16})
+      TestKvWidthNotMultipleOf32(storage);
   }
   std::cout << "Qwen incremental snapshot tests passed"
             << (compact ? " (window-compact)" : "") << ".\n";
