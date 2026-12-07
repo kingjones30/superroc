@@ -2296,6 +2296,7 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   // prompt as one pass. A runner that refuses, or admission that rejects the
   // reservation, keeps today's split capture at the cut.
   bool boundary_in_pass = false;
+  bool boundary_stored = false;
   std::size_t boundary_position = 0;
   std::optional<std::size_t> boundary_bytes;
   std::vector<TextRunnerToken> boundary_tokens;
@@ -2313,7 +2314,17 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
     const auto bytes = impl_->runner->PrefillCheckpointBoundaryBytes(
         state, impl_->prompt, impl_->prefill_offset, max_input_tokens,
         position);
-    if (bytes) {
+    const auto stored_prefix =
+        std::span<const TextRunnerToken>(impl_->prompt).first(position);
+    if (bytes && impl_->lease.HasSnapshotFor(stored_prefix)) {
+      // Already stored: run the same pass through the boundary as the
+      // serve that froze it, and copy nothing. A cut here, or a plain pass,
+      // would change the pass shape and so the reply.
+      boundary_in_pass = true;
+      boundary_stored = true;
+      boundary_position = position;
+      impl_->checkpoints.clear();
+    } else if (bytes) {
       // The plan's own byte math is authoritative, exactly as a dual
       // capture's P: the runner's claim only gates support.
       const std::size_t proposed = impl_->lease.CaptureBytes(position);
@@ -2443,7 +2454,11 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
           : std::function<std::unique_ptr<TextRunnerSnapshot>()>{};
   const std::function<std::unique_ptr<TextRunnerSnapshot>()> capture_boundary =
       boundary_in_pass ? std::function<std::unique_ptr<TextRunnerSnapshot>()>(
-                             [&] { return impl_->lease.Capture(); })
+                             [&]() -> std::unique_ptr<TextRunnerSnapshot> {
+                               if (boundary_stored)
+                                 return nullptr;
+                               return impl_->lease.Capture();
+                             })
                        : std::function<std::unique_ptr<TextRunnerSnapshot>()>{};
   const std::function<std::unique_ptr<TextRunnerSnapshot>(std::size_t)>
       capture_pair =
@@ -2566,7 +2581,7 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
     }
     impl_->AdvancePromptTarget();
   }
-  if (boundary_in_pass) {
+  if (boundary_in_pass && !boundary_stored) {
     // The canonical boundary checkpoint publishes like a captured cut;
     // canonical mode never advances a prompt target, so this is the only
     // publication of the in-pass view.

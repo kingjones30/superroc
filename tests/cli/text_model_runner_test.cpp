@@ -3240,6 +3240,17 @@ void TestCanonicalCacheCutsOnAllowedRows() {
            "the planned far cut is the one in-pass checkpoint");
     request.Commit();
   }
+  {
+    // The same prompt again, lookup off: the stored cut is not dropped from
+    // the plan. The repeat runs the same pass through the boundary as the
+    // first serve, so it computes the same state, and copies nothing.
+    auto repeat = pool.Acquire(prompt, {}, {}, {}, false, 1016);
+    Expect(steps(repeat) == std::vector<std::size_t>{1024} &&
+               runner->boundary_through_calls == 2 &&
+               runner->boundary_positions == std::vector<std::size_t>{768, 768},
+           "a repeat runs the first serve's pass through the stored cut");
+    repeat.Invalidate();
+  }
   for (const std::size_t tokens : {std::size_t{1016}, std::size_t{1024}}) {
     auto again = pool.Acquire(
         std::vector<TextRunnerToken>(prompt.begin(), prompt.begin() + tokens),

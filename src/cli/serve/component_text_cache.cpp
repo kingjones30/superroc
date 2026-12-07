@@ -1680,11 +1680,14 @@ std::vector<std::size_t> ComponentTextCache::Lease::PlannedCaptures(
        cache::GridLimit(impl_->cache->ledger.Limits().ram_bytes, private_bytes),
        SuperrocTailCaptureTokens(),
        canonical_min_pass});
+  // A planned point is kept even when its snapshot is already stored: the
+  // cuts must not depend on what the store holds, or a repeat of the same
+  // prompt runs a different pass shape (other GEMM tiles, other attention
+  // launches) and gives a different reply. The capture at a stored point
+  // copies nothing (CaptureBoundarySnapshotNow).
   std::vector<std::size_t> boundaries;
   for (const auto& capture : plan)
-    if (!capture.required &&
-        !HasSnapshotFor(std::span<const cache::Token>(impl_->prompt)
-                            .first(capture.boundary)))
+    if (!capture.required)
       boundaries.push_back(capture.boundary);
   return boundaries;
 }
