@@ -60,6 +60,12 @@ void PrintChatHelp(std::string_view program_name);
 /// Executes the interactive multi-turn terminal chat workflow.
 [[nodiscard]] int RunChat(std::span<const char* const> args);
 
+/// The chat template `prompt` and `chat` render for a GGUF
+/// `general.architecture` value (the HTTP server picks the same family).
+enum class ChatTemplateFamily { kQwen, kMuseGlimmer, kLfm2, kFlint, kInkling2 };
+[[nodiscard]] ChatTemplateFamily ChatTemplateFamilyForArchitecture(
+    std::string_view architecture);
+
 }  // namespace superroc::cli
 
 #endif  // SUPERROC_CLI_PROMPT_HPP_

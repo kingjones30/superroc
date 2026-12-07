@@ -24,6 +24,7 @@
 #include "src/models/deepseek_v4_flash/engine.hpp"
 #include "src/models/flint/flint_chat.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
+#include "src/models/inkling2/inkling2_chat.hpp"
 #include "src/models/lfm2/lfm2_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/generator.hpp"
@@ -1015,6 +1016,114 @@ std::optional<PromptOptions> ParsePromptOptions(
   return ParseTextOptions(args, error_msg, "prompt");
 }
 
+ChatTemplateFamily ChatTemplateFamilyForArchitecture(
+    std::string_view architecture) {
+  if (superroc::core::IsModelFamily(
+          architecture, superroc::core::ModelFamilyId::kMuseGlimmer)) {
+    return ChatTemplateFamily::kMuseGlimmer;
+  }
+  if (superroc::core::IsLfm2Family(architecture)) {
+    return ChatTemplateFamily::kLfm2;
+  }
+  if (superroc::core::IsModelFamily(architecture,
+                                    superroc::core::ModelFamilyId::kFlint)) {
+    return ChatTemplateFamily::kFlint;
+  }
+  if (superroc::core::IsModelFamily(
+          architecture, superroc::core::ModelFamilyId::kInkling2Loop)) {
+    return ChatTemplateFamily::kInkling2;
+  }
+  return ChatTemplateFamily::kQwen;
+}
+
+namespace {
+
+// One chat render for `prompt` and `chat`: the static Qwen renderer emits
+// ChatML; Muse Glimmer, LFM2, Flint and Inkling 2 use their own renderers, as
+// serve does.
+// Prints the error and returns nullopt on failure.
+std::optional<std::string> RenderChatForModel(
+    const superroc::core::GgufReader& reader,
+    const tokenization::QwenTokenizer* tokenizer,
+    const std::vector<tokenization::ChatMessage>& messages,
+    const ReasoningOptions& reasoning,
+    const tokenization::ChatTemplateOptions& chat_options,
+    std::vector<tokenization::ContentSpan>* content_spans) {
+  const auto span = std::span<const tokenization::ChatMessage>(messages.data(),
+                                                               messages.size());
+  std::string chat_error;
+  switch (ChatTemplateFamilyForArchitecture(
+      reader.GetMetadataString("general.architecture").value_or(""))) {
+    case ChatTemplateFamily::kMuseGlimmer: {
+      std::unique_ptr<tokenization::QwenTokenizer> owned;
+      if (tokenizer == nullptr) {
+        owned =
+            tokenization::QwenTokenizer::CreateFromGguf(reader, &chat_error);
+        if (owned == nullptr) {
+          std::cerr << "Error loading muse-glimmer tokenizer: " << chat_error
+                    << "\n";
+          return std::nullopt;
+        }
+        tokenizer = owned.get();
+      }
+      auto rendered = tokenization::GlimmerRender(  // audit J1
+          *tokenizer, span, {}, chat_options, &chat_error, content_spans);
+      if (!rendered.has_value()) {
+        std::cerr << "Error formatting muse-glimmer chat template: "
+                  << chat_error << "\n";
+      }
+      return rendered;
+    }
+    case ChatTemplateFamily::kLfm2: {
+      const tokenization::Lfm2TemplateVariant* lfm2_variant =
+          tokenization::Lfm2TemplateVariantForGguf(reader);
+      if (lfm2_variant == nullptr) {
+        std::cerr
+            << "Error formatting lfm2 chat template: unsupported template\n";
+        return std::nullopt;
+      }
+      auto rendered = tokenization::Lfm2Render(
+          span, {}, chat_options, &chat_error, content_spans, *lfm2_variant);
+      if (!rendered.has_value()) {
+        std::cerr << "Error formatting lfm2moe chat template: " << chat_error
+                  << "\n";
+      }
+      return rendered;
+    }
+    case ChatTemplateFamily::kFlint: {
+      auto rendered = tokenization::FlintRender(span, {}, chat_options,
+                                                &chat_error, content_spans);
+      if (!rendered.has_value()) {
+        std::cerr << "Error formatting flint chat template: " << chat_error
+                  << "\n";
+      }
+      return rendered;
+    }
+    case ChatTemplateFamily::kInkling2: {
+      // As serve: the thinking switches map to the template's effort line.
+      auto options = chat_options;
+      tokenization::Inkling2ApplyReasoning(reasoning, &options);
+      auto rendered = tokenization::Inkling2Render(span, {}, options,
+                                                   &chat_error, content_spans);
+      if (!rendered.has_value()) {
+        std::cerr << "Error formatting inkling2 chat template: " << chat_error
+                  << "\n";
+      }
+      return rendered;
+    }
+    case ChatTemplateFamily::kQwen:
+      break;
+  }
+  auto rendered = tokenization::QwenChatTemplate::Render(
+      messages, {}, chat_options, nullptr, nullptr, nullptr, content_spans);
+  if (!rendered.has_value()) {
+    std::cerr << "Error formatting chat template.\n";
+  }
+  return rendered;
+}
+
+}  // namespace
+
 int RunPrompt(std::span<const char* const> args) {
   std::string parse_err;
   const auto opt_res = ParsePromptOptions(args, &parse_err);
@@ -1101,75 +1210,12 @@ int RunPrompt(std::span<const char* const> args) {
     const auto reasoning = PromptReasoningOptions(opt);
     const auto chat_options =
         tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id);
-    // The static Qwen renderer emits ChatML; Muse Glimmer uses its own
-    // renderer.
-    std::optional<std::string> rendered;
-    if (superroc::core::IsModelFamily(
-            reader->GetMetadataString("general.architecture").value_or(""),
-            superroc::core::ModelFamilyId::kMuseGlimmer)) {
-      std::string chat_error;
-      auto muse_tokenizer =
-          tokenization::QwenTokenizer::CreateFromGguf(*reader, &chat_error);
-      if (muse_tokenizer == nullptr) {
-        std::cerr << "Error loading muse-glimmer tokenizer: " << chat_error
-                  << "\n";
-        return 1;
-      }
-      rendered = tokenization::GlimmerRender(  // audit J1
-          *muse_tokenizer,
-          std::span<const tokenization::ChatMessage>(messages.data(),
-                                                     messages.size()),
-          {}, chat_options, &chat_error, &content_spans);
-      if (!rendered.has_value()) {
-        std::cerr << "Error formatting muse-glimmer chat template: "
-                  << chat_error << "\n";
-        return 1;
-      }
-    } else if (superroc::core::IsLfm2Family(
-                   reader->GetMetadataString("general.architecture")
-                       .value_or(""))) {
-      std::string chat_error;
-      const tokenization::Lfm2TemplateVariant* lfm2_variant =
-          tokenization::Lfm2TemplateVariantForGguf(*reader);
-      if (lfm2_variant == nullptr) {
-        std::cerr
-            << "Error formatting lfm2 chat template: unsupported template\n";
-        return 1;
-      }
-      rendered = tokenization::Lfm2Render(
-          std::span<const tokenization::ChatMessage>(messages.data(),
-                                                     messages.size()),
-          {}, chat_options, &chat_error, &content_spans, *lfm2_variant);
-      if (!rendered.has_value()) {
-        std::cerr << "Error formatting lfm2moe chat template: " << chat_error
-                  << "\n";
-        return 1;
-      }
-    } else if (superroc::core::IsModelFamily(
-                   reader->GetMetadataString("general.architecture")
-                       .value_or(""),
-                   superroc::core::ModelFamilyId::kFlint)) {
-      std::string chat_error;
-      rendered = tokenization::FlintRender(
-          std::span<const tokenization::ChatMessage>(messages.data(),
-                                                     messages.size()),
-          {}, chat_options, &chat_error, &content_spans);
-      if (!rendered.has_value()) {
-        std::cerr << "Error formatting flint chat template: " << chat_error
-                  << "\n";
-        return 1;
-      }
-    } else {
-      rendered = tokenization::QwenChatTemplate::Render(
-          messages, {}, chat_options, nullptr, nullptr, nullptr,
-          &content_spans);
-    }
-    if (rendered.has_value()) {
-      rendered_prompt = *rendered;
-    } else {
-      std::cerr << "Error formatting chat template.\n";
+    const auto rendered = RenderChatForModel(
+        *reader, nullptr, messages, reasoning, chat_options, &content_spans);
+    if (!rendered.has_value()) {
       return 1;
     }
+    rendered_prompt = *rendered;
   }
 
   const auto encode_prompt = [&](const tokenization::QwenTokenizer& tokenizer) {
@@ -1506,12 +1552,12 @@ int RunChat(std::span<const char* const> args) {
     history.push_back({tokenization::ChatRole::kUser, user_input, "", ""});
     const auto reasoning = PromptReasoningOptions(opt);
     std::vector<tokenization::ContentSpan> content_spans;
-    const auto rendered_prompt = tokenization::QwenChatTemplate::Render(
-        history, {},
+    // Same family dispatch as `prompt` (Flint, Muse Glimmer, LFM2, Inkling 2).
+    const auto rendered_prompt = RenderChatForModel(
+        *reader, tokenizer, history, reasoning,
         tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id),
-        nullptr, nullptr, nullptr, &content_spans);
+        &content_spans);
     if (!rendered_prompt.has_value()) {
-      std::cerr << "Error formatting chat template.\n";
       return 1;
     }
 

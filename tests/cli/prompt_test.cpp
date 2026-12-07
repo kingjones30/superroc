@@ -212,6 +212,24 @@ void TestSamplingAndReasoningFlags() {
   assert(opt->prompt_text == "Explicit prompt text");
 }
 
+void TestChatTemplateFamily() {
+  using superroc::cli::ChatTemplateFamily;
+  using superroc::cli::ChatTemplateFamilyForArchitecture;
+  assert(ChatTemplateFamilyForArchitecture("flint") ==
+         ChatTemplateFamily::kFlint);
+  assert(ChatTemplateFamilyForArchitecture("muse-glimmer") ==
+         ChatTemplateFamily::kMuseGlimmer);
+  assert(ChatTemplateFamilyForArchitecture("lfm2") ==
+         ChatTemplateFamily::kLfm2);
+  assert(ChatTemplateFamilyForArchitecture("lfm2moe") ==
+         ChatTemplateFamily::kLfm2);
+  assert(ChatTemplateFamilyForArchitecture("inkling2_loop") ==
+         ChatTemplateFamily::kInkling2);
+  assert(ChatTemplateFamilyForArchitecture("qwen35") ==
+         ChatTemplateFamily::kQwen);
+  assert(ChatTemplateFamilyForArchitecture("") == ChatTemplateFamily::kQwen);
+}
+
 int main() {
   TestDefaultOptions();
   TestExplicitFlags();
@@ -219,6 +237,7 @@ int main() {
   TestFlashMtpFlags();
   TestImageFlags();
   TestInvalidFlags();
+  TestChatTemplateFamily();
   std::cout << "All prompt CLI tests passed.\n";
   return 0;
 }
