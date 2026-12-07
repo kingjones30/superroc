@@ -10,14 +10,49 @@ Inkling 2 Mini is a 26.4B mixture-of-experts model (about 3.4B active) with a lo
 
 ## Files
 
-| File | Role | Repository |
-|---|---|---|
-| `Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf` | model | [kingjones777/Inkling-2-Mini-ROCmFP4-GGUF](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) |
-| `mmproj-F16.gguf` | vision projector | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) |
-| `dspark-Inkling-2-Mini-Q8_0_Old.gguf` | DSpark drafter (the 402 MB file) | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) |
-| `dflash2-inco-Q8_0.gguf` | DFlash2 drafter (0.22.5 and later) | [loom-fun/Inkling-2-Mini-inco-dflash2-GGUF](https://huggingface.co/loom-fun/Inkling-2-Mini-inco-dflash2-GGUF) |
+| File | Role | Size | Repository |
+|---|---|---:|---|
+| `Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf` | model | 15.26 GB | [kingjones777/Inkling-2-Mini-ROCmFP4-GGUF](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) |
+| `mmproj-F16.gguf` | vision projector | 639,348,160 bytes | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) |
+| `dspark-Inkling-2-Mini-Q8_0_Old.gguf` | DSpark drafter (the 402 MB file) | 402,278,560 bytes | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) |
+| `dflash2-inco-Q8_0.gguf` | DFlash2 drafter (0.22.5 and later) | 537,695,136 bytes | [the published Inkling 2 Mini DFlash2 drafter](https://huggingface.co/loom-fun/Inkling-2-Mini-inco-dflash2-GGUF) |
+
+Model sha256 `a0e30fb56ca742a32413832316c53497676018ff4cd9e6463f365d4c0fee66e4`. Use release 0.22.6 or later: earlier
+releases could compute part of a prompt wrongly when another program used the GPU at the same time. 0.22.6 changes no
+figure on this page.
 
 ## Serve
+
+The measured setup of release 0.22.5: the tuned recipe and a drafter. For the DSpark drafter, replace the last line with
+`--speculative dspark --dspark-model /path/to/dspark-Inkling-2-Mini-Q8_0_Old.gguf -d 7`.
+
+```sh
+GPU_MAX_HW_QUEUES=2 superroc serve --host 127.0.0.1 --port 8080 llm --recipe tuned -m /path/to/Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf \
+  --served-model-name inkling-2-mini --context 65536 \
+  -t 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 --chat-template-kwargs '{"reasoning_strength":"none"}' \
+  --speculative dflash2 --dflash-model /path/to/dflash2-inco-Q8_0.gguf -d 7 --min-draft-tokens 1 --draft-policy fixed
+```
+
+Add `--mmproj /path/to/mmproj-F16.gguf` for image input; the 0.22.5 release checks passed the image check with the
+tuned recipe and a drafter loaded.
+
+- Both drafters draft for greedy requests (temperature 0) only; sampled requests, and requests with a penalty or a
+  grammar constraint, run the plain decode step. The command
+  above sets `-t 1.0` as the server default, so a request that does not send `"temperature": 0` runs without drafting.
+  Greedy replies are identical with either drafter and without one (15 of 15 greedy requests with each drafter in the
+  0.22.5 release checks).
+- Inkling 2 Mini accepts `--speculative dspark` and `--speculative dflash2`; any other drafter is refused at load
+  (`inkling2_loop has no speculative decoding yet`), and so is `--prompt-lookup` (`inkling2_loop does not support
+  --prompt-lookup yet`).
+- With the DFlash2 drafter the number of drafted slots kept per round follows the drafter's confidence;
+  `SUPERROC_INK_DFLASH_WIDTH=fixed` keeps every slot.
+- With `--recipe tuned`, release 0.22.5 changed rounding in the prompt pass, so replies can differ from 0.22.4
+  (perplexity ratio 0.9997 and 1.0004 on two 4K test texts).
+- `GPU_MAX_HW_QUEUES=2` is the value `serve llm` sets by itself ([queue budget](../../SERVER.md#hardware-compute-queues)); the measured command
+  sets it explicitly, which keeps it there.
+
+Before the tuned recipe existed (release 0.21.2), the serve command set each switch by hand. It is kept here because the
+0.21.2 figures below were measured with it:
 
 ```sh
 SUPERROC_INK_CTRL_MMA=1 SUPERROC_INK_ATTN_FASTEDGE=1 SUPERROC_INK_DATTN_QKPAR=1 SUPERROC_INK_MOE_SITU_FUSED=1 \
@@ -30,28 +65,15 @@ superroc serve --host 127.0.0.1 --port 8080 llm -m /path/to/Inkling-2-Mini-Q4_0-
   --speculative dspark --dspark-model /path/to/dspark-Inkling-2-Mini-Q8_0_Old.gguf -d 7
 ```
 
-The DSpark drafter drafts for greedy requests (temperature 0). Sampled requests run the plain decode step.
-
-With release 0.22.5, the measured setup: the tuned recipe in place of the switches above, and either drafter
-(replace the last line with `--speculative dspark --dspark-model /path/to/dspark-Inkling-2-Mini-Q8_0_Old.gguf -d 7` for
-DSpark):
-
-```sh
-GPU_MAX_HW_QUEUES=2 superroc serve --host 127.0.0.1 --port 8080 llm --recipe tuned -m /path/to/Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf \
-  --served-model-name inkling-2-mini --context 65536 \
-  -t 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 --chat-template-kwargs '{"reasoning_strength":"none"}' \
-  --speculative dflash2 --dflash-model /path/to/dflash2-inco-Q8_0.gguf -d 7 --min-draft-tokens 1 --draft-policy fixed
-```
-
-Add `--mmproj /path/to/mmproj-F16.gguf` for image input; the 0.22.5 release checks passed the image check with the
-tuned recipe and a drafter loaded. Greedy replies are identical with either drafter and without one; sampled requests run
-without drafting. `--prompt-lookup` is refused at load for this model.
+It is not the same as `--recipe tuned`: the tuned recipe also sets `SUPERROC_INK_ATTN_T`, `SUPERROC_INK_MOE_DOWN16`,
+`SUPERROC_INK_DSPARK_SHORTLIST`, `SUPERROC_INK_ROWS2=13` and `SUPERROC_DSPARK_WIDTH=value`, and does not set
+`SUPERROC_DSPARK_GOVERN` (the `value` width rule makes its own decision when to pause drafting).
 
 ## Measured on Super Roc
 
 AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache.
 
-Release 0.22.5 (2026-12-06), the second serve command (`--recipe tuned`, reasoning strength `none`), greedy. Generation
+Release 0.22.5 (2026-12-06), the first serve command (`--recipe tuned`, reasoning strength `none`), greedy. Generation
 tok/s, mean of 3 runs per request:
 
 | Prompts | No drafter | DSpark | DFlash2 |
@@ -61,9 +83,9 @@ tok/s, mean of 3 runs per request:
 | the same three on 9,670 to 9,699 tokens, 256 generated | 41.8 | 47.3 | 48.2 |
 
 Prompt processing with the DSpark drafter loaded, one request per size, mean of 2: 1,878.5 tok/s at 2,166 tokens,
-1,863.6 at 9,683 and 1,638.5 at 38,543.
+1,863.6 at 9,683 and 1,638.5 at 38,543 (release 0.22.4 on the same requests: 1,701.7, 1,689.0 and 1,472.8).
 
-Release 0.21.2 (2026-12-01), the first serve command, the template's default reasoning strength:
+Release 0.21.2 (2026-12-01), the second serve command, the template's default reasoning strength:
 
 | Measurement | Result |
 |---|---:|
@@ -83,9 +105,28 @@ Release 0.21.2 (2026-12-01), the first serve command, the template's default rea
 |---|---:|---:|---:|
 | perplexity, the same 8 × 512-token chunks of English text, positions 256-510 scored | 7.745 | 7.654 | 7.662 |
 
+## Switches
+
+The Inkling 2 family's built-in switches ([Model recipes](../../recipes.md)) change speed only and are on by default for
+this file's storage layout: `SUPERROC_INK_CTRL_ONEREAD`, `SUPERROC_INK_DATTN_COMBINE_WIDE`, `SUPERROC_INK_DATTN_SWZ`,
+`SUPERROC_INK_DEAD_F32`, `SUPERROC_INK_DECODE_KFAST`, `SUPERROC_INK_LOOP_FUSE`, `SUPERROC_INK_LOOP_FUSE2`,
+`SUPERROC_INK_MOE_DOWN_REG`, `SUPERROC_INK_MOE_F16_TR=128`, `SUPERROC_INK_MOE_GATE256`, `SUPERROC_INK_MOE_PLAN`,
+`SUPERROC_INK_PF_PROLOGUE_WAVE`, `SUPERROC_INK_PREFILL_CHUNK=4096`, `SUPERROC_INK_QFOLD_ATTN`, `SUPERROC_INK_QFOLD_MOE`,
+`SUPERROC_INK_QFOLD_USE` and `SUPERROC_INK_VATTN_SHARED`. Set one to `0` to turn it off. `SUPERROC_INK_CTRL_ONEREAD` acts
+only with the tuned `SUPERROC_INK_CTRL_MMA`, and `SUPERROC_INK_MOE_GATE256` only with the tuned
+`SUPERROC_INK_MOE_SITU_FUSED`.
+
+`--recipe tuned` adds the switches that move logits inside the family's quality gate (`SUPERROC_INK_ATTN_FASTEDGE`,
+`SUPERROC_INK_ATTN_T`, `SUPERROC_INK_MOE_DOWN16`, `SUPERROC_INK_CTRL_MMA`, `SUPERROC_INK_DATTN_QKPAR`,
+`SUPERROC_INK_MOE_SITU_FUSED`, `SUPERROC_INK_ROWS2=13`) and the drafting policy: `SUPERROC_INK_DSPARK_RESUME`,
+`SUPERROC_INK_DSPARK_SHORTLIST`, `SUPERROC_DSPARK_P_MIN=0.8`, `SUPERROC_DSPARK_PRIME_BATCH=2`, `SUPERROC_DSPARK_RING` and
+`SUPERROC_DSPARK_WIDTH=value` (the draft width is chosen by expected gain per round, learned per request, and drafting
+pauses while recent gains are low).
+
 ## Notes
 
 - The chat template is embedded. The reasoning strength is one of `none`, `minimal`, `low`, `medium`, `high` (the default), `xhigh` and `max`, or a number from 0.0 to 0.99; `--chat-template-kwargs '{"reasoning_strength":"none"}'` sets the server default.
-- Every `SUPERROC_*` switch in the serve command is opt-in; the command above is the measured setup.
-- Follow-up turns: `SUPERROC_INK_DSPARK_RESUME=1` (in the command above) keeps the drafter running after a prompt-cache restore; on a two-turn chat the second turn's generation went from 44.9 to 51.7 tok/s with the same text.
+- Follow-up turns: `SUPERROC_INK_DSPARK_RESUME=1` (part of the tuned recipe) keeps the drafter running after a prompt-cache restore; on a two-turn chat the second turn's generation went from 44.9 to 51.7 tok/s with the same text.
 - Image input with the drafter loaded needs 0.21.2 or later. Earlier releases read images correctly only without `--speculative`.
+- The DSpark drafter of this model runs under `superroc serve` only: `superroc prompt --speculative dspark` stops with
+  `Unknown speculative backend: dspark`.

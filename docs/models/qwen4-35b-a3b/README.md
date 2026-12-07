@@ -1,0 +1,151 @@
+# Qwen4-35B-A3B, ROCmFP4 STRIX_LEAN imatrix
+
+Qwen4-35B-A3B is a 35B mixture-of-experts model (about 3B active) with vision and tool calling. Super Roc serves it on the
+Flash-Next engine (`qwen4exp`), with its MTP drafter and vision projector, from release 0.22.0 on. This page covers the
+ROCmFP4 build and the official Q4_K_M file; both run with the same drafter and command. The numbers below were measured
+with the code in this repository.
+
+| | |
+|---|---|
+| Base model | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) |
+| License | apache-2.0 |
+| Architecture | `qwen4exp`, 35B total / about 3B active, MoE with hyper-connection tensors and a per-layer token embedding table, vision through `--mmproj`, MTP drafter in a separate file |
+
+## Files
+
+| File | Role | Size | Repository |
+|---|---|---:|---|
+| `Qwen4-35B-A3B-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf` | model: ROCmFP4 experts, attention and shared experts, hyper-connection tensors Q8_0, SSM mixing F32, output head Q6_K | 34.51 GB | [kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) |
+| `Qwen4-35B-A3B-overlay-shared-experts-Q8_0.gguf` | optional tensor overlay: shared experts, router and shared-expert gate at Q8_0 | 0.16 GB | [kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) |
+| `mmproj-Qwen4-35B-A3B-BF16.gguf` | vision projector, BF16 | 0.90 GB | [kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) |
+| `mtp-Qwen4-35B-A3B-Q8_0.gguf` | MTP drafter | 2,006,806,176 bytes | [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) |
+| `Qwen4-35B-A3B-Q4_K_M.gguf` | the official Q4_K_M (first upload, one 36.0 GB file) | 36.0 GB | [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) |
+
+sha256: model `7084cbf2393915860ee3149834d7af58b53b40060444fe24c1229187c1bfeea4`, overlay
+`4434448f196b4971f0abfc789dc6f862e43a711bb427ec7ea32fef59e5b16bcb`, projector
+`1beaf1fe78ba5a6adfbcf3dd58e40997562f015bb1c126253d55fd11f4d186ab`.
+
+- The official repository was re-converted later on 2026-12-04 (split files, another tensor mix); its new files are not
+  measured here. It now carries only a Q8_0 projector (`mmproj-Qwen4-35B-A3B-Q8_0.gguf`): 0.22.1 and later load it, 0.22.0
+  refuses it. The BF16 projector above works on every release.
+- The 0.22.5 figures were measured with that repository's first MTP upload (2,018,664,448 bytes, no longer published); on
+  2026-12-04 (release 0.22.0, the 3,231-token request, one run each) the current file gave 94.8 tok/s and the first upload
+  96.5 tok/s.
+
+Use release 0.22.6 or later: earlier releases could compute part of a prompt wrongly when another program used the GPU at
+the same time. 0.22.6 changes no figure on this page.
+
+## Serve
+
+```sh
+SUPERROC_TENSOR_OVERLAY=/path/to/Qwen4-35B-A3B-overlay-shared-experts-Q8_0.gguf \
+superroc serve --host 127.0.0.1 --port 8080 llm \
+  -m /path/to/Qwen4-35B-A3B-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf \
+  --mmproj /path/to/mmproj-Qwen4-35B-A3B-BF16.gguf --served-model-name qwen4-35b-a3b \
+  --speculative mtp --mtp-model /path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf --draft-tokens 2 \
+  --context 65536
+```
+
+- `--draft-tokens 2` is the measured best setting on this hardware (table below); the default is 7. Every drafted token is
+  checked against the model's own next token before it is kept.
+- The overlay is optional (quality table below). For the official Q4_K_M file leave out the overlay line. Leave out
+  `--mmproj` for text-only use and the `--speculative` line to run without a drafter.
+- `qwen4exp` accepts only the MTP drafter: any other `--speculative` value is refused at load (`Qwen3.8-Flash-Next HTTP
+  models support only MTP speculative decoding (--speculative mtp --mtp-model)`), `--mtp-model` is required with it, at
+  most 7 draft tokens are allowed and `--min-draft-tokens` must stay 1. `--prompt-lookup` is accepted and has no effect:
+  the engine has its own copy drafting.
+- Thinking effort follows the Qwen4 chat template: `xhigh`, `high` (default), `low`, `off` (per request
+  `reasoning_effort`, or `--think` / `--reasoning-effort` on the server). At the default effort a short creative prompt can
+  spend more than 900 tokens thinking; give sampled requests room.
+- Checked with this command on 0.22.5 (release checks, 2026-12-06): a follow-up turn reused 3,231 of 3,295 prompt tokens
+  (98 %), tool calls (required and auto) and image input with a follow-up question passed with the drafter loaded.
+
+## Memory
+
+The model reads rows of a per-layer n-gram table for every prompt. From 0.22.3 on the server holds that table in host
+memory when there is room (it adds about 15 s to the load), so prompts of new text run at the rates below; 0.22.1 and 0.22.2
+read the rows from the file for every prompt. The rule: the table is held when the memory available after loading, minus
+one session of the full `--context` and minus the table, stays at or above a floor of 24 GiB
+(`SUPERROC_FN_PLE_RESIDENT_FLOOR_GB`). The server logs the decision (`SUPERROC_FN_PLE_RESIDENT auto: ...`).
+`SUPERROC_FN_PLE_RESIDENT=1` always holds it, `=0` never does; replies are the same either way.
+
+## Measured on Super Roc
+
+AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache.
+
+Release 0.22.5 (2026-12-06), the release checks, the command above, thinking off, 256 generated tokens, mean of 2 runs, on
+prompts of new text:
+
+| prompt tokens | ROCmFP4 file + overlay: prompt | generation | official Q4_K_M: prompt | generation |
+|---:|---:|---:|---:|---:|
+| 942 | 2,525.8 tok/s | 88.7 tok/s | 2,084.9 tok/s | 88.5 tok/s |
+| 2,112 | 2,708.3 tok/s | 85.5 tok/s | 2,350.0 tok/s | 83.2 tok/s |
+| 9,141 | 2,524.6 tok/s | 88.4 tok/s | 2,278.5 tok/s | 88.1 tok/s |
+| 36,061 | 2,462.2 tok/s | 92.4 tok/s | 2,259.9 tok/s | 87.2 tok/s |
+
+On a 3,231-token prompt that repeats one paragraph (a short reply: 63 tokens on the ROCmFP4 file, 88 on the official file),
+mean of 2 runs: ROCmFP4 file + overlay 2,798 tok/s prompt and 101.3 tok/s generation; official Q4_K_M 2,485 and 87.2.
+Replies of both files were identical in 0.22.4 and 0.22.5.
+
+Draft length, release 0.22.1 package (2026-12-04), the command above without the overlay, a 3,231-token document question
+(median of 2 rounds) and ten mixed prompts of 256 tokens each, generation tok/s:
+
+| `--draft-tokens` | document question | ten mixed prompts |
+|---:|---:|---:|
+| 7 (default) | 83.6 | 83.8 |
+| 1 | 87.2 | 85.0 |
+| **2** | **95.6** | **86.2** |
+| 3 | 86.8 | 85.0 |
+
+Greedy texts were identical in every row (22 of 22). Comparisons with other engines on this model are in
+[BENCHMARKS.md](../../BENCHMARKS.md#qwen4-35b-a3b-against-other-engines).
+
+## Quality
+
+Perplexity, token-by-token decode path, second half of each window scored, same tool for every row, release 0.22.0:
+
+| file | long mixed technical text (2 × 4,096 tokens) | WikiText-2 test (3 × 2,048 tokens) |
+|---|---:|---:|
+| official Q4_K_M (first upload) | 5.0827 | 7.3517 |
+| ROCmFP4 file | 5.1338 (1.010 ×) | 7.3001 (0.993 ×) |
+| ROCmFP4 file + overlay | 5.1121 (1.006 ×) | 7.3155 (0.995 ×) |
+
+On the 0.22.5 release build (2026-12-06) the same long-text windows score 5.0927 for the official Q4_K_M (its kernels
+changed in 0.22.3) and 5.1121 for the ROCmFP4 file + overlay (unchanged).
+
+## Switches
+
+The `qwen4exp` family's exact switches ([Model recipes](../../recipes.md)) change speed only and are on by default for the
+ROCmFP4 file's storage layout: the fused small-batch FP4 expert route (`SUPERROC_FN_XPERT_FUSE`), the n-gram reads started
+during drafting (`SUPERROC_FN_ROUND_OVERLAP`), the MoE epilogue folded into the following combine
+(`SUPERROC_FN_FUSE_MOE_COMBINE`) and the Q/K/V attention prep in one launch (`SUPERROC_FN_FUSE_ATTN_PREP`). They act in
+the token-by-token steps, not in the prompt pass: `SUPERROC_FN_ROUND_OVERLAP` only while the MTP drafter drafts, the
+other three also in plain one-token decode. A Q4_K_M file gets none of them by default (`--recipe family` applies them); the family has no tuned
+tier.
+
+On a stock K-quant file such as the official Q4_K_M, wide batches run three routes by default that are not
+exact against the slower reference routes and were checked for quality instead: routed experts and dense projections on the
+F16 matrix-core K-quant kernels (`SUPERROC_FN_KQ_EXPERTS`, `SUPERROC_FN_KQ_DENSE`), and BF16 hyper-connection mixer
+projections converted to Q8_0 at load (`SUPERROC_FN_HC_Q8`). Set one to `0` to use the reference route.
+
+## Recipe
+
+`superroc-quant` STRIX_LEAN from the BF16 GGUF with the importance matrix, both as first published in
+[ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF):
+
+- routed experts, shared experts, attention projections, SSM output, indexer and per-layer embedding key/value
+  projections: ROCmFP4 (types 100 / 101);
+- hyper-connection tensors (`hc_*_down_inject`, `hc_*_up`, `output_hc_*`): Q8_0; `ssm_beta_alpha`, router and `ssm_conv1d`:
+  F32; `ple_conv1d`: BF16;
+- output head Q6_K, token embedding Q5_K, per-layer token embedding table Q5_1.
+
+```sh
+superroc-quant --imatrix imatrix-Qwen4-35B-A3B.gguf --output-tensor-type Q6_K \
+  --tensor-type 'blk.*.hc_attn_down_inject.weight=Q8_0' --tensor-type 'blk.*.hc_ffn_down_inject.weight=Q8_0' \
+  --tensor-type 'blk.*.hc_attn_up.weight=Q8_0' --tensor-type 'blk.*.hc_ffn_up.weight=Q8_0' \
+  --tensor-type '=output_hc_down.weight=Q8_0' --tensor-type '=output_hc_up.weight=Q8_0' \
+  --tensor-type 'blk.*.ssm_beta_alpha.weight=F32' --tensor-type 'blk.*.attn_qkv_gate.weight=Q4_0_ROCMFP4' \
+  --tensor-type '=per_layer_token_embd.weight=Q5_1' --tensor-type 'blk.*.ffn_gate_inp.weight=F32' \
+  --tensor-type 'blk.*.ple_conv1d.weight=BF16' \
+  Qwen4-35B-A3B-BF16.gguf Qwen4-35B-A3B-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf STRIX_LEAN 32
+```

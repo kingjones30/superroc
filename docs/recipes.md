@@ -30,7 +30,10 @@ bit for bit and a served A/B on the family's reference file returned
 byte-identical greedy texts with and without it. A variable that is already
 set, by the command line, the environment or a recipe file, is left alone
 whatever its value, so `SUPERROC_INK_LOOP_FUSE=0 superroc serve ...` still
-turns that one off (each built-in switch is on only for its listed value).
+turns that one off. `0` turns off the on/off switches; a switch with a
+numeric value takes the values its reader accepts, and any other value gives
+the engine default (for example `SUPERROC_INK_MOE_F16_TR` takes 16, 48 or 128
+rows per tile, and any other value gives the default of 64).
 
 Without `--recipe` (and without `SUPERROC_RECIPE`) the exact switches are set
 only for a file whose storage layout they were checked with. The layout is
@@ -74,7 +77,13 @@ the card's bound, coherent texts), so greedy output can differ from the
 default; use it for a new model of the family after checking its quality.
 
 `superroc recipe model.gguf` prints what applies to a file, as one JSON
-object on one line (wrapped below), without loading it:
+object on one line (wrapped below), without loading it. The sample below is
+for the Inkling 2 Mini file; the `exact` and `tuned` lists are the family's
+rows in this release (`kFamilyRows` in `src/cli/serve/recipe.cpp`), and the
+tensor counts are from an earlier print of the same file.
+`SUPERROC_DSPARK_WIDTH=value` chooses each round's draft width by expected
+gain, from accept rates learned per request, and pauses drafting while recent
+gains are low.
 
 ```sh
 superroc recipe /path/to/Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf
@@ -99,14 +108,19 @@ superroc recipe /path/to/Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf
  "checked_layouts": ["eecb8f7b4751b64e"],
  "default_applies_exact": true,
  "exact": {
-  "SUPERROC_INK_DATTN_COMBINE_WIDE": "1", "SUPERROC_INK_DATTN_SWZ": "1",
+  "SUPERROC_INK_CTRL_ONEREAD": "1", "SUPERROC_INK_DATTN_COMBINE_WIDE": "1",
+  "SUPERROC_INK_DATTN_SWZ": "1", "SUPERROC_INK_DEAD_F32": "1",
   "SUPERROC_INK_DECODE_KFAST": "1", "SUPERROC_INK_LOOP_FUSE": "1",
-  "SUPERROC_INK_MOE_F16_TR": "128", "SUPERROC_INK_PREFILL_CHUNK": "4096",
-  "SUPERROC_INK_QFOLD_ATTN": "1", "SUPERROC_INK_QFOLD_MOE": "1",
-  "SUPERROC_INK_QFOLD_USE": "1"
+  "SUPERROC_INK_LOOP_FUSE2": "1", "SUPERROC_INK_MOE_DOWN_REG": "1",
+  "SUPERROC_INK_MOE_F16_TR": "128", "SUPERROC_INK_MOE_GATE256": "1",
+  "SUPERROC_INK_MOE_PLAN": "1", "SUPERROC_INK_PF_PROLOGUE_WAVE": "1",
+  "SUPERROC_INK_PREFILL_CHUNK": "4096", "SUPERROC_INK_QFOLD_ATTN": "1",
+  "SUPERROC_INK_QFOLD_MOE": "1", "SUPERROC_INK_QFOLD_USE": "1",
+  "SUPERROC_INK_VATTN_SHARED": "1"
  },
  "tuned": {
-  "SUPERROC_INK_ATTN_FASTEDGE": "1", "SUPERROC_INK_CTRL_MMA": "1",
+  "SUPERROC_INK_ATTN_FASTEDGE": "1", "SUPERROC_INK_ATTN_T": "1",
+  "SUPERROC_INK_MOE_DOWN16": "1", "SUPERROC_INK_CTRL_MMA": "1",
   "SUPERROC_INK_DATTN_QKPAR": "1", "SUPERROC_INK_MOE_SITU_FUSED": "1",
   "SUPERROC_INK_DSPARK_RESUME": "1", "SUPERROC_INK_DSPARK_SHORTLIST": "1",
   "SUPERROC_INK_ROWS2": "13", "SUPERROC_DSPARK_P_MIN": "0.8",
@@ -130,7 +144,7 @@ tier only. The
 other families run their fastest exact paths without switches. The exact
 switches were checked on these storage layouts so far: the Inkling 2 Mini
 `A4H8X` file, `Flint-M7` and the PAS layout of Flint and Flint 1.1, the
-Ling-3.0-flash ROCmFP4 file, the Qwen4-35B-A3B and Qwen3.8-Flash-Next ROCmFP4
+Ling-3.0-flash and Ling-3.2-air ROCmFP4 files, the Qwen4-35B-A3B and Qwen3.8-Flash-Next ROCmFP4
 files and the LFM2.5 1.2B, 8B-A1B and 24B-A2B ROCmFP4 files. LFM2's exact switch
 (`SUPERROC_ATTN_LFM2_WIDE`) changes how one-token attention reads the key /
 value cache; it matters at long context (about +11 % decode at 16K tokens and

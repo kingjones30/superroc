@@ -660,7 +660,20 @@ and on llama-family models. It does not cover:
   but their prompt routes can depend on the pass size. A runner without
   prompt snapshots (Ling-3) is unchanged, and the server logs
   `event=canonical_cache_not_applied`.
+- Qwen4-35B-A3B and Inkling 2 Mini: not measured with the switch.
 - Sampling above temperature 0 without a fixed `seed`.
+
+Up to release 0.22.6 Flint showed the pass-size effect without the switch.
+The first serving of a prompt longer than 2,048 tokens cut the prompt pass
+at checkpoint rows (multiples of 2,048 tokens) so that checkpoints could be
+stored there; a repeat that found them stored read the prompt without those
+cuts. The two shapes round differently (token scores differ by about 1e-4),
+so the first reply could differ from later ones; both are valid. Later
+releases cut a repeat at the same rows as its first serving.
+`SUPERROC_CACHE_GRID_CHECKPOINTS=N`, read by the text model runner, sets how
+many such mid-prompt checkpoints a long prompt gets (0 to 4, default 4); `0`
+serves the prompt without them. Qwen4-35B-A3B, Qwen3.8-Flash-Next and
+Inkling 2 Mini were tested and are not affected.
 
 [Reproducibility](REPRODUCIBILITY.md) has the two tools that run the
 36-turn and growing-prompt checks against any OpenAI-compatible server.

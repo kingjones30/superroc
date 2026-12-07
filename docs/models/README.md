@@ -11,6 +11,7 @@ Strix Halo, quality numbers where they exist, and known limits.
 | Qwen3.8-27B Uncensored, ROCmFP4 STRIX_LEAN with MTP | [card](qwen3.8-27b-uncensored/README.md) |
 | Qwen3.8-27B TURBO Fable Cold Fusion Heretic, ROCmFP4 FAST imatrix with MTP | [card](qwen3.8-27b-fable-heretic/README.md) |
 | Qwen3.8-Flash-Next on Super Roc (Uncensored ROCmFP4 and stock 4-bit, MTP drafter) | [card](qwen3.8-flash-next/SUPERROC.md) |
+| Qwen4-35B-A3B, ROCmFP4 STRIX_LEAN imatrix and the official Q4_K_M, MTP drafter and vision | [card](qwen4-35b-a3b/README.md) |
 | KAT-Coder-V2.5-Dev Abliterated, ROCmFP4 STRIX_LEAN with an 8-bit MTP head | [card](kat-coder-v2.5/README.md) |
 | Agents-A1 Abliterated, ROCmFP4 STRIX_LEAN | [card](agents-a1/README.md) |
 | Agnes-3.0-Flash-Preview, ROCmFP4 STRIX_LEAN with a Q8_0 MTP sidecar | [card](agnes-3.0-flash/README.md) |
@@ -24,7 +25,8 @@ Strix Halo, quality numbers where they exist, and known limits.
 | MiniCPM-V-4.7-35B-A3B, ROCmFP4 LEAN with Q6_K trunk | [card](minicpm-v-4.7-35b-a3b/README.md) |
 | LFM2.5 (24B-A2B, 8B-A1B, 2.6B, 1.2B-Instruct), ROCmFP4 LEAN | [card](lfm2.5/README.md) |
 | Flint 40B-A2.5B, ROCmFP4 COHERENT-PAS | [card](flint/README.md) |
-| Inkling 2 Mini, ROCmFP4 A4H8X with the DSpark drafter and vision | [card](inkling-2-mini/README.md) |
+| Flint 1.1 40B-A2.5B, ROCmFP4 COHERENT-PAS with the Flint DFlash2 drafter | [card](flint-1.1/README.md) |
+| Inkling 2 Mini, ROCmFP4 A4H8X with the DSpark or DFlash2 drafter and vision | [card](inkling-2-mini/README.md) |
 | Nanbeige4.3-33B-Base, Q4_K_M (`llama`, serve-only) | [card](llama/README.md) |
 
 ## Models from the upstream project

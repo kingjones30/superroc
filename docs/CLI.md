@@ -23,6 +23,12 @@ The supported modalities are LLM, image, video, and audio (TTS, ASR).
 
 **Model identity**
 
+- `mmproj` (`--mmproj FILE`) — the vision projector of a model that reads
+  images (Qwen, Qwen4-35B-A3B, Inkling 2 Mini, Ling-VL). A model without
+  vision input refuses it at load (for example `flint does not support
+  vision`).
+- `acceptAnyModelName` (`--accept-any-model-name`) — accept any `model`
+  value in text requests, for launchers that forward their own model name.
 - `servedModelName` — the name the server reports to clients (for example in
   `/v1/models`). In practice: what your client's "model" field should say.
   Purely cosmetic, it does not change which weights are loaded.
@@ -77,6 +83,13 @@ The supported modalities are LLM, image, video, and audio (TTS, ASR).
   `"xhigh"`, `"max"`) — model instructions controlling reasoning depth,
   not a token limit. Auto selects Qwen `xhigh` or DeepSeek `high`; more effort
   can increase response time and generated tokens.
+- `chatTemplateKwargs` (`--chat-template-kwargs JSON`) — default chat
+  template arguments, a JSON object. The server reads `reasoning_strength`
+  (a non-empty string) from it: Inkling 2 Mini takes `none`, `minimal`,
+  `low`, `medium`, `high` (its default), `xhigh`, `max` or a number from 0.0
+  to 0.99, and Muse Glimmer reads it too.
+- `reasoningBudget` (`--reasoning-budget N`) — reasoning tokens before the
+  end of reasoning is forced: -1 (default) no limit, 0 none.
 - `preserveThinking` (`"on"` / `"off"` / `"auto"`) — whether earlier turns'
   thinking is kept in the conversation history. In practice: keeping it can
   help follow-up questions that build on the previous reasoning, at the cost
@@ -84,6 +97,11 @@ The supported modalities are LLM, image, video, and audio (TTS, ASR).
 
 **Disk cache**
 
+- `cacheRamBytes` (`--cache-ram-bytes N`) — RAM budget of the prompt cache.
+  The default (0) is half of free RAM, at most 32 GiB.
+- `cacheFloorBytes` (`--cache-floor-bytes N`) — host RAM the RAM cache always
+  leaves free. The default is the smaller of 20 GiB and a sixth of the
+  machine's memory; 0 turns the floor off.
 - `cacheDisk` — enable an on-disk cache of computed prompt state, reused
   across requests and restarts. In practice: repeated or shared prompts get
   much faster; costs disk space. Give each Flash-Next server its own
@@ -104,13 +122,17 @@ must reproduce the target's tokens; sampled decoding must preserve the target's
 distribution, but need not match an autoregressive run's sequence for the same
 seed. Speed depends on acceptance and verification cost.
 
-- `speculative` — `dflash2` for Qwen3.8-27B, `dspark` for DeepSeek V4 Flash,
-  `mtp` for models with a supported MTP head, or `off`. HTTP serving
-  supports `dflash2`, `dspark`, and `mtp`. With no value, a dense Qwen model
-  file that carries its own MTP block is served with `mtp`; every other model
-  is served without a drafter.
+- `speculative` — `dflash2`, `dspark`, `mtp` or `off`. HTTP serving
+  supports all three; each family accepts only some and refuses the others
+  at load: `dflash2` for Qwen3.8-27B, Flint, Inkling 2, LFM2 and llama-family
+  files; `dspark` for DeepSeek V4 Flash and Inkling 2; `mtp` for models with a
+  supported MTP head, and for Qwen4-35B-A3B and Qwen3.8-Flash-Next only `mtp`
+  with `--mtp-model`. With no value, a dense Qwen model file that carries its
+  own MTP block is served with `mtp`, and a server given `--dspark-model` uses
+  `dspark`; every other model is served without a drafter.
 - `dflashModel` — path to the DFlash2 companion draft.
-- `dsparkModel` — path to the DSpark support GGUF.
+- `dsparkModel` — path to the DSpark support GGUF (DeepSeek V4 Flash) or the
+  Inkling 2 Mini DSpark drafter.
 - `mtpModel` — path to the MTP draft model. Not needed when the model file
   carries the MTP block itself. Ling 3 models draft only with the MTP block
   inside the model file: `--speculative mtp` turns it on (the same as
@@ -122,10 +144,15 @@ seed. Speed depends on acceptance and verification cost.
   given. MTP on the Qwen family takes at most 7.
 - `draftPolicy` (`"fixed"` / `"adaptive"`) — DFlash2 block-length policy;
   defaults to adaptive.
-- `minDraftTokens` — minimum draft length where supported. DFlash2, DSpark,
-  and Flash-Next MTP require the default of one.
+- `minDraftTokens` — minimum draft length where supported. DFlash2, the
+  DeepSeek DSpark drafter and the MTP drafter of Qwen4-35B-A3B and Flash-Next
+  require the default of one.
 - `promptLookup` (`--prompt-lookup`) — copy draft tokens from the session's
-  own text when it repeats (Qwen sessions), with or without a draft model.
+  own text when it repeats (Qwen-chassis sessions such as Qwen3.8-27B and
+  Flint), with or without a draft model. Inkling 2 Mini refuses it at load;
+  Qwen4-35B-A3B and Flash-Next accept it and use their own copy drafting
+  instead. `serve llm --help` does not list this flag; `prompt`, `chat` and
+  `bench` do not take it.
 
 **Recipe**
 
@@ -255,6 +282,9 @@ each model.
   then delete the file, because it holds whole conversations. See
   [content trace](SERVER.md#content-trace).
 
+- `logProgress` (`--log-progress`) — log live prompt and generation progress;
+  needs `--log-level` `info` or `debug`.
+
 **Hardware**
 
 - `cpu` — CPU reference execution for supported models in `prompt` and
@@ -309,6 +339,8 @@ These apply to every modality, before or after the subcommand:
 - `host` / `port` — where to listen (`-i` / `-p`). In practice: set
   `--host 0.0.0.0` if you serve from inside a container, or the published
   port will not answer. Use `--host ::` to listen on IPv6 and IPv4 together.
+  Without the flags the server reads `HOST` or `SUPERROC_HOST` and `PORT` or
+  `SUPERROC_PORT`, then uses `127.0.0.1` and 8080.
 - `sessions` (`-j`) — preallocated GPU request sessions. In practice: more
   sessions means more requests can compute at once, at the cost of memory
   per session. This option applies to LLM serving; image and speech servers
@@ -320,6 +352,10 @@ These apply to every modality, before or after the subcommand:
   32 MiB).
 - `apiKey` — if set, requests require `Authorization: Bearer <key>`, including
   health checks. Browser CORS preflight (`OPTIONS`) remains unauthenticated.
+  `--api-key-file PATH` reads the key from the first line of a file instead
+  (not together with `--api-key`).
+- `corsOrigin` (`--cors-origin ORIGIN`) — send CORS headers that allow
+  ORIGIN (`*` for any origin); by default none are sent.
 - `logLevel` (`--log-level <error|warn|info|debug>`, default `info`) — how much
   the server logs. In practice: `debug` is the level that explains a stalled
   client, because it also shows health polls, admission refusals with the limit
@@ -355,8 +391,12 @@ non-interactive system and hardware diagnostics, and `recipe MODEL.gguf` prints
 a model file's family, tensor types and built-in switches (see
 [Model recipes](recipes.md)).
 
-All commands support `--help` and `--version`. Unknown options and invalid
-combinations return an error instead of being ignored.
+All commands support `--help`; `superroc --version` (or `-v` as the first
+argument) prints the version. Inside `serve llm`, `-v` means `--verbose`.
+Unknown options and invalid combinations return an error instead of being
+ignored. `prompt`, `chat` and `bench` take no `--recipe`, `--context` or
+`--prompt-lookup`; they apply the exact family switches, or the mode set by
+`SUPERROC_RECIPE`.
 
 ### Server mode
 

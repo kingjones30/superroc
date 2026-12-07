@@ -42,6 +42,11 @@ Comparable runs use the same:
 - GPU route and dispatch configuration.
 - Driver, firmware, ROCm, power mode, and memory configuration.
 - Warmup policy and repetition count.
+- Engine switches: the family's built-in switches and recipe tier
+  (`--recipe`, or `SUPERROC_RECIPE` for `bench`, `prompt` and `chat`, which
+  apply the exact switches by default). `GET /props` reports what a running
+  server applied under `recipe.family`. Use `SUPERROC_RECIPE=off` for the
+  baseline of a switch A/B; see [Model recipes](recipes.md).
 
 Alternate baseline and candidate runs on the same machine. Report medians and
 tail values rather than the best sample. Record the starting state for

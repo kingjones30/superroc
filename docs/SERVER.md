@@ -176,13 +176,28 @@ plain session (or the reverse).
 
 Flint targets accept DFlash2 drafting through the same route
 (`--speculative dflash2 --dflash-model <Flint-DFlash2.gguf> -d 3`), with or
-without `--prompt-lookup`. The verify pass checks up to eight rows and is
-exact, so greedy output is token-identical to drafter-off serving. Inkling 2
+without `--prompt-lookup`, and refuse every other drafter at load (`flint
+supports only --speculative dflash2 (--dflash-model); it has no MTP head`).
+The verify pass checks up to eight rows and is exact, so greedy output is
+token-identical to drafter-off serving; sampled requests draft too. Inkling 2
 Mini accepts its DSpark drafter (`--speculative dspark --dspark-model <file>
 -d 7`) and a DFlash2 drafter (`--speculative dflash2 --dflash-model <file>
--d 7`); greedy output is token-identical to drafter-off serving and sampled
-requests run without drafting. Inkling 2 Mini refuses `--prompt-lookup` at
-load (`inkling2_loop does not support --prompt-lookup yet`).
+-d 7`) and refuses any other (`inkling2_loop has no speculative decoding
+yet`); greedy output is token-identical to drafter-off serving, and sampled,
+penalized and constrained requests run without drafting, so a request needs `temperature` 0 to draft
+when the server default is sampled. Inkling 2 Mini refuses `--prompt-lookup` at
+load (`inkling2_loop does not support --prompt-lookup yet`). On the DFlash2
+route `SUPERROC_DRAFT_CONTEXT_LIMIT=N` stops drafting from position N, and the
+number of drafted slots kept per round follows the drafter's confidence
+(`SUPERROC_FLINT_DFLASH_WIDTH=fixed` or `SUPERROC_INK_DFLASH_WIDTH=fixed`
+keeps every slot).
+
+Qwen4-35B-A3B (`qwen4exp`) runs on the Flash-Next engine and drafts only with
+its MTP sidecar: `--speculative mtp --mtp-model <file>`, at most 7 draft
+tokens (`--draft-tokens 2` is its measured best), `--min-draft-tokens` 1. Any
+other drafter is refused at load, and `--prompt-lookup` is accepted but has no
+effect (the engine has its own copy drafting). See its
+[model card](models/qwen4-35b-a3b/README.md).
 
 After a text model loads, the server runs one short greedy generation through
 the normal request path before it starts listening (`event=warmup` in the
