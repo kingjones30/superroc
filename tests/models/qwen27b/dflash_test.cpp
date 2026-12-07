@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "src/core/env.hpp"
@@ -742,6 +743,73 @@ void CaptureAcceptanceTrace(
   Expect(file.good(), "write acceptance trace");
 }
 
+// Prints the drafter's memory claim beside the device memory it takes, for
+// one session at an 8K context, and for snapshots of several sizes the
+// device bytes they hold beside their payload (async injection on where the
+// backend turns it on). Report only: no expectation.
+void ReportDrafterMemory(
+    const std::shared_ptr<const superroc::hip::QwenDFlashGpuModel>&
+        draft_model) {
+  using superroc::hip::QwenDFlashGpuExecutor;
+  constexpr std::uint32_t kContext = 8192;
+  const auto free_bytes = [] {
+    (void)hipDeviceSynchronize();
+    std::size_t free = 0;
+    std::size_t total = 0;
+    (void)hipMemGetInfo(&free, &total);
+    return static_cast<long long>(free);
+  };
+  const bool async = QwenDFlashGpuExecutor::UsesAsyncInjection(*draft_model);
+  const auto estimate =
+      QwenDFlashGpuExecutor::EstimateMemoryUsage(*draft_model, kContext);
+  std::string error;
+  const auto before = free_bytes();
+  auto executor = QwenDFlashGpuExecutor::Create(draft_model, kContext, &error);
+  Expect(executor != nullptr, error);
+  if (async)
+    executor->EnableAsyncInjection();
+  const auto after = free_bytes();
+  const auto usage = executor->GetMemoryUsage();
+  std::cout << "memory-report async=" << async << " context=" << kContext
+            << " estimate_state=" << estimate.request_state_bytes
+            << " estimate_scratch=" << estimate.temporary_scratch_bytes
+            << " estimate_total="
+            << estimate.request_state_bytes + estimate.temporary_scratch_bytes
+            << " measured_state=" << usage.request_state_bytes
+            << " measured_scratch=" << usage.temporary_scratch_bytes
+            << " device_taken=" << before - after << "\n";
+  const auto width = executor->GetTargetFeaturesSize();
+  const auto window = draft_model->GetDFlashConfig().sliding_window;
+  executor.reset();
+  for (const std::uint32_t rows :
+       {window / 4, window / 2, window / 2 + 512, window - 1, window}) {
+    auto session = QwenDFlashGpuExecutor::Create(draft_model, kContext, &error);
+    Expect(session != nullptr, error);
+    if (async)
+      session->EnableAsyncInjection();
+    const std::vector<float> features(static_cast<std::size_t>(rows) * width,
+                                      0.01F);
+    for (std::uint32_t at = 0; at < rows; at += 256) {
+      const auto count = std::min<std::uint32_t>(256, rows - at);
+      Expect(session->InjectTargetContext(
+                 std::span(features).subspan(
+                     static_cast<std::size_t>(at) * width,
+                     static_cast<std::size_t>(count) * width),
+                 at, count),
+             "memory report injection");
+    }
+    const auto pre = free_bytes();
+    auto snapshot = session->SaveSnapshot();
+    (void)free_bytes();
+    // The spare pair is refilled from a background thread.
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    const auto post = free_bytes();
+    std::cout << "memory-report snapshot rows=" << rows
+              << " payload=" << snapshot->PayloadBytes()
+              << " device_taken=" << pre - post << "\n";
+  }
+}
+
 }  // namespace
 
 int main(int argc, const char* const* argv) {
@@ -784,6 +852,10 @@ int main(int argc, const char* const* argv) {
     }
     if (argc == 6 && std::string_view(argv[3]) == "--acceptance-trace") {
       CaptureAcceptanceTrace(target_model, dflash_model, argv[4], argv[5]);
+      return 0;
+    }
+    if (argc == 4 && std::string_view(argv[3]) == "--memory-report") {
+      ReportDrafterMemory(dflash_model);
       return 0;
     }
     TestConcurrentBlocks(target_model, dflash_model);

@@ -1137,9 +1137,9 @@ std::unique_ptr<QwenDFlashGpuSnapshot> QwenDFlashGpuExecutor::SaveSnapshot()
   if (bytes == 0) {
     return snapshot;
   }
-  // A snapshot of at least half the window takes the spare full-window pair
-  // (the payload stays `bytes`; the buffers may be up to twice as large).
-  if (!(async_inject_ && 2 * bytes >= spare_bytes_ && bytes <= spare_bytes_ &&
+  // Only a full-window snapshot takes the spare full-window pair, so the
+  // payload size is the size of the buffers the snapshot holds.
+  if (!(async_inject_ && bytes == spare_bytes_ &&
         TakeSpareSnapshotBuffers(&snapshot->d_k_, &snapshot->d_v_))) {
     HIP_CHECK(hipMalloc(&snapshot->d_k_, bytes));
     HIP_CHECK(hipMalloc(&snapshot->d_v_, bytes));
