@@ -1070,6 +1070,24 @@ int main(int argc, const char* const* argv) {
                                   &replay_confidences) == wrapped_proposal &&
                confidences == replay_confidences,
            "persistent ring restore preserves proposals and confidence");
+    // Asking for a whole block of drafts yields at most block_size - 1: the
+    // last slot would land on the first confidence.
+    const auto block_size = dflash_model->GetDFlashConfig().block_size;
+    std::vector<float> capped_confidences;
+    const auto capped = executor->ForwardBlock(4, context_tokens, block_size,
+                                               0.0F, {}, &capped_confidences);
+    Expect(capped.size() < block_size &&
+               capped_confidences.size() == capped.size() &&
+               std::all_of(capped_confidences.begin(), capped_confidences.end(),
+                           [&](float value) {
+                             // A greedy pick has at least 1 / vocab mass.
+                             return std::isfinite(value) &&
+                                    value * static_cast<float>(
+                                                draft_config.vocab_size) >=
+                                        1.0F;
+                           }),
+           "a full-block request drafts at most block_size - 1 tokens with "
+           "intact confidences");
     Expect(!executor->InjectTargetContext({}, capacity + 1, 0),
            "reject out-of-range injection");
     std::cout << "draft context=" << capacity

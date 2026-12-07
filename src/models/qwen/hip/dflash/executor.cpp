@@ -1579,10 +1579,10 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
   const std::size_t dynamic_size = df_cfg.DynamicCoefficientCount(hidden_size);
 
   const bool dspark_anchor = DsparkAnchorLayout(df_cfg);
+  // d_out_token_[1, block_size) holds the drafts and d_confidences_ starts at
+  // d_out_token_[block_size], so no layout may draft more than block_size - 1.
   const std::uint32_t draft_cap =
-      df_cfg.block_size == 0
-          ? 0U
-          : (dspark_anchor ? df_cfg.block_size : df_cfg.block_size - 1U);
+      df_cfg.block_size == 0 ? 0U : df_cfg.block_size - 1U;
   draft_count = std::min(draft_count, draft_cap);
   if (anchor_token >= vocab_size || df_cfg.mask_token_id >= vocab_size ||
       current_pos != injected_context_len_ || current_pos >= max_context_) {
