@@ -548,7 +548,7 @@ private:
   /// Reads the routing of the current batch back and derives the tile
   /// hints for its expert GEMMs (tiled batches only).
   bool RouteHints(std::uint32_t n_tokens, bool fp4_mapped,
-                  std::string* error_msg) const;
+                  std::string* error_msg, bool kq_down = false) const;
   /// Routed gate/up projections followed by SwiGLU.
   bool GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                     const float* x, const std::int32_t* ids, float* out,
@@ -983,6 +983,14 @@ private:
   mutable std::uint32_t routed_64_tiles_{0};  ///< wide batches' down tiles
   mutable std::uint32_t routed_pair_offset_{0};
   mutable std::uint32_t routed_pair_tiles_{0};
+  /// K-quant down experts of a wide batch: experts of up to 64 rows on
+  /// the register-weight kernel (one 64-token tile each), the others on
+  /// 128-token tiles (SUPERROC_FN_KQ_DOWN_REG).
+  mutable std::uint32_t routed_kqd_light_offset_{0};
+  mutable std::uint32_t routed_kqd_light_tiles_{0};
+  mutable std::uint32_t routed_kqd_heavy_offset_{0};
+  mutable std::uint32_t routed_kqd_heavy_tiles_{0};
+  mutable bool routed_kqd_split_{false};
   /// Block lists of a wide FP4 layer, full and short tiles interleaved.
   mutable bool routed_mixed_{false};
   mutable std::uint32_t routed_pair_blocks_{0};

@@ -129,6 +129,16 @@ bool KqDense() {
 bool IsKqDown(GgmlType t) {
   return t == GgmlType::kQ4_K || t == GgmlType::kQ6_K;
 }
+/// SUPERROC_FN_KQ_DOWN_REG (default on; =0 keeps every K-quant down expert
+/// on 128-token tiles): on wide batches an expert of at most 64 rows runs
+/// its down projection on the register-weight kernel. The same bits.
+bool KqDownReg() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FN_KQ_DOWN_REG");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
 /// SUPERROC_FN_XPERT_FUSE=1: verify batches of 1..3 rows run their FP4
 /// routed experts on the two-launch xpert_moe route (gate/up with the Q8_1
 /// of its output folded in; down two slots per wave where an expert row is
@@ -3279,7 +3289,7 @@ void Executor::RoutedHints(const DeviceTensor& w,
 }
 
 bool Executor::RouteHints(std::uint32_t n_tokens, bool fp4_mapped,
-                          std::string* error_msg) const {
+                          std::string* error_msg, bool kq_down) const {
   // Every column tile past an expert's bucket still costs a dispatch and a
   // full shared-memory reservation, so the grid is cut to the real largest
   // bucket. Counts are downloaded before the shared expert; wait only for
@@ -3290,6 +3300,7 @@ bool Executor::RouteHints(std::uint32_t n_tokens, bool fp4_mapped,
   routed_64_tiles_ = 0;
   routed_pair_tiles_ = 0;
   routed_pair_offset_ = 0;
+  routed_kqd_split_ = false;
   if (!ExpertMatrixRows(n_tokens)) {
     return true;
   }
@@ -3413,6 +3424,29 @@ bool Executor::RouteHints(std::uint32_t n_tokens, bool fp4_mapped,
     routed_pair_offset_ = n_tiles;
     append(128);
     routed_pair_tiles_ = n_tiles - routed_pair_offset_;
+    if (kq_down && KqDownReg()) {
+      // K-quant down: experts of up to 64 rows, one 64-token tile each,
+      // then the 128-token tiles of the larger experts.
+      constexpr std::uint32_t kLight = 64;
+      routed_kqd_light_offset_ = n_tiles;
+      for (std::uint32_t e = 0; e < c.num_experts; ++e) {
+        if (counts_host_[e] != 0 && counts_host_[e] <= kLight) {
+          tiles_host_[n_tiles++] = static_cast<std::int32_t>(e);
+        }
+      }
+      routed_kqd_light_tiles_ = n_tiles - routed_kqd_light_offset_;
+      routed_kqd_heavy_offset_ = n_tiles;
+      for (std::uint32_t e = 0; e < c.num_experts; ++e) {
+        if (counts_host_[e] <= kLight) {
+          continue;
+        }
+        for (std::uint32_t j = 0; j < (counts_host_[e] + 127) / 128; ++j) {
+          tiles_host_[n_tiles++] = static_cast<std::int32_t>(e | (j << 16));
+        }
+      }
+      routed_kqd_heavy_tiles_ = n_tiles - routed_kqd_heavy_offset_;
+      routed_kqd_split_ = true;
+    }
   } else {
     append(routed_tile_rows_);
     routed_n_tiles_ = n_tiles;
@@ -4708,7 +4742,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   // type only. The other FP4 type keeps the wide-tile plan.
   const bool fp4_mapped =
       fp4_routed && l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST;
-  if (!RouteHints(n_tokens, fp4_mapped, error_msg)) {
+  const bool kq_down_route = KqExperts() &&
+                             l.ffn_gate_exps.type == GgmlType::kQ4_K &&
+                             IsKqDown(l.ffn_down_exps.type);
+  if (!RouteHints(n_tokens, fp4_mapped, error_msg, kq_down_route)) {
     return false;
   }
   // FLASHNEXT: routed FP4 experts on the superroc_fp4 grouped kernel
@@ -4935,20 +4972,44 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       // Wide batches take the 128-token tiles of the gate/up pair: each
       // expert's weights are decoded half as often as on 64-token tiles.
       const bool kq_wide = routed_pair_tiles_ != 0;
-      if (superroc_kq_routed_f16(
-              static_cast<int>(l.ffn_down_exps.type), l.ffn_down_exps.data,
-              up_half,
-              s_.routed_tiles +
-                  (kq_wide ? routed_pair_offset_ : down_heavy_offset),
-              kq_wide     ? routed_pair_tiles_
-              : wide_down ? down_heavy_tiles
-                          : routed_n_tiles_,
-              kq_wide     ? 128U
-              : wide_down ? 64U
-                          : routed_tile_rows_,
-              s_.routed_bounds, s_.rows_slot, s_.rows_slot,
-              reinterpret_cast<__half*>(s_.down_e), c.hidden_size, c.expert_ff,
-              stream_) != 0) {
+      if (kq_wide && routed_kqd_split_) {
+        static bool said_reg = false;
+        if (!said_reg) {
+          said_reg = true;
+          std::fprintf(stderr,
+                       "SUPERROC_FN_KQ_DOWN_REG on (K-quant down experts of up "
+                       "to 64 rows on the register-weight kernel; =0 keeps "
+                       "128-token tiles)\n");
+        }
+        if (superroc_kq_routed_reg_f16(
+                static_cast<int>(l.ffn_down_exps.type), l.ffn_down_exps.data,
+                up_half, s_.routed_tiles + routed_kqd_light_offset_,
+                routed_kqd_light_tiles_, 64U, s_.routed_bounds, s_.rows_slot,
+                s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
+                c.hidden_size, c.expert_ff, stream_) != 0 ||
+            superroc_kq_routed_f16(
+                static_cast<int>(l.ffn_down_exps.type), l.ffn_down_exps.data,
+                up_half, s_.routed_tiles + routed_kqd_heavy_offset_,
+                routed_kqd_heavy_tiles_, 128U, s_.routed_bounds, s_.rows_slot,
+                s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
+                c.hidden_size, c.expert_ff, stream_) != 0) {
+          AssignError(error_msg, "routed K-quant down GEMM failed");
+          return false;
+        }
+      } else if (superroc_kq_routed_f16(
+                     static_cast<int>(l.ffn_down_exps.type),
+                     l.ffn_down_exps.data, up_half,
+                     s_.routed_tiles +
+                         (kq_wide ? routed_pair_offset_ : down_heavy_offset),
+                     kq_wide     ? routed_pair_tiles_
+                     : wide_down ? down_heavy_tiles
+                                 : routed_n_tiles_,
+                     kq_wide     ? 128U
+                     : wide_down ? 64U
+                                 : routed_tile_rows_,
+                     s_.routed_bounds, s_.rows_slot, s_.rows_slot,
+                     reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
+                     c.expert_ff, stream_) != 0) {
         AssignError(error_msg, "routed K-quant down GEMM failed");
         return false;
       }

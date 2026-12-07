@@ -30,6 +30,19 @@ int superroc_kq_routed_f16(int qtype, const void* w, const __half* x,
                            const std::int32_t* rows_out, __half* out,
                            std::size_t m, std::size_t k, hipStream_t stream);
 
+/// superroc_kq_routed_f16 with the weights decoded into registers (no
+/// weight LDS): tile_rows 32 or 64, every expert's tiles of that height.
+/// The same bits as superroc_kq_routed_f16. Returns 0, or 1 when the shape
+/// is not served (nothing queued).
+int superroc_kq_routed_reg_f16(int qtype, const void* w, const __half* x,
+                               const std::int32_t* tiles, std::uint32_t n_tiles,
+                               std::uint32_t tile_rows,
+                               const std::int32_t* pad_bounds,
+                               const std::int32_t* rows_in,
+                               const std::int32_t* rows_out, __half* out,
+                               std::size_t m, std::size_t k,
+                               hipStream_t stream);
+
 /// Dense rows: out[t][0..m) = W x[t] (F32 out) for t < n, x F16 [n][k].
 /// Returns 0, or 1 when the shape is not served (nothing queued).
 int superroc_kq_dense_f16(int qtype, const void* w, const __half* x, float* out,

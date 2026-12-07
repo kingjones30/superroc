@@ -793,6 +793,228 @@ __launch_bounds__(kThreads) __global__
   }
 }
 
+/// All bytes of one superblock a lane needs for its half of every
+/// sub-block: Q4_K the header (s) and the four code chunks (q); Q6_K the
+/// low bits (q: half superblock 0 even, 0 odd, 1 even, 1 odd sub-blocks),
+/// the high bits of both half superblocks (h), the scales (s) and d.
+struct RawSB {
+  uint4 q[4];
+  uint4 h[2];
+  uint4 s;
+  std::uint32_t d;
+};
+
+template<int kQ>
+__device__ inline void FetchSB(const std::uint8_t* blk, int part,
+                               RawSB& r) {
+  if constexpr (kQ == kQ4K) {
+    r.s = *reinterpret_cast<const uint4*>(blk);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      r.q[i] = *reinterpret_cast<const uint4*>(blk + 16 + i * 32 + part * 16);
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      __builtin_memcpy(&r.q[i], blk + (i / 2) * 64 + (i % 2) * 32 + part * 16,
+                       16);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      __builtin_memcpy(&r.h[i], blk + 128 + i * 32 + part * 16, 16);
+    }
+    __builtin_memcpy(&r.s, blk + 192, 16);
+    r.d = Load16(blk + 208);
+  }
+}
+
+/// DecodeRawJ on the bytes FetchSB keeps: the same arithmetic.
+template<int kQ, int J>
+__device__ inline void DecodeSB(const RawSB& c, int part, float& hd,
+                                float& hm, float* v) {
+  if constexpr (kQ == kQ4K) {
+    const Raw r{c.s, c.q[J / 2], 0u};
+    DecodeRawJ<kQ, J>(r, hd, hm, v);
+  } else {
+    constexpr int n = J / 4;
+    constexpr int quad = J % 4;
+    constexpr int kIdx = n * 8 + 2 * quad;
+    const std::uint32_t sw = kIdx / 4 == 0   ? c.s.x
+                             : kIdx / 4 == 1 ? c.s.y
+                             : kIdx / 4 == 2 ? c.s.z
+                                             : c.s.w;
+    const std::uint32_t sc = (sw >> (8 * ((kIdx % 4) + part))) & 0xFF;
+    const Raw r{c.q[n * 2 + (quad & 1)], c.h[n],
+                sc | (J == 0 ? (c.d << 16) : 0u)};
+    DecodeRawJ<kQ, J>(r, hd, hm, v);
+  }
+}
+
+/// Routed down projection with the weights in registers: each wave owns 16
+/// weight rows, lane half h decodes K16 fragment h of every sub-block of
+/// its row and the two halves swap fragments across the wave, so no weight
+/// passes through LDS. The tile's activations are staged one superblock
+/// (256 K values) at a time. Each output takes the same matrix-core steps
+/// in the same K order as KqRoutedF16Kernel, and rows past the tile's live
+/// tokens take none.
+template<int kQ, int BN>
+__launch_bounds__(kThreads) __global__
+    void KqDownRegKernel(const std::uint8_t* __restrict__ w,
+                         const __half* __restrict__ x,
+                         const std::int32_t* __restrict__ tiles,
+                         const std::int32_t* __restrict__ pad_bounds,
+                         const std::int32_t* __restrict__ rows_in,
+                         const std::int32_t* __restrict__ rows_out,
+                         __half* __restrict__ out, std::size_t m,
+                         std::size_t k) {
+  constexpr int kTF = BN / 16;
+  constexpr int kAS = 256 + kPad;  // halves per token row of a stage
+  constexpr int kActPer = BN * 32 / kThreads;
+  constexpr int kOutStride = kBM + kPad;
+  static_assert(BN % 16 == 0 && kActPer >= 1, "tile");
+  static_assert(BN * kOutStride <= BN * kAS, "epilogue fits the stage");
+  __shared__ __attribute__((aligned(16))) _Float16 s_act[BN * kAS];
+
+  const std::int32_t tile = tiles[blockIdx.y];
+  const int expert = tile & 0xFFFF;
+  const int t_local = (tile >> 16) * BN;
+  const int bucket_begin = pad_bounds[expert];
+  const int bucket_rows = pad_bounds[expert + 1] - bucket_begin;
+  const int live_rows = bucket_rows - t_local;
+  const int row0 = static_cast<int>(blockIdx.x) * kBM;
+  const std::size_t row_bytes = (k / 256) * BlockBytes<kQ>();
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int sub = lane & 15;
+  const int half = lane >> 4;
+  const std::uint8_t* row_base =
+      w + static_cast<std::size_t>(expert) * m * row_bytes +
+      static_cast<std::size_t>(row0 + wave * 16 + sub) * row_bytes;
+
+  // Activation stage: BN tokens x 256 halves in 16-byte chunks, 32 per
+  // token; chunk c is token c / 32, piece c % 32.
+  const std::uint16_t* act_src[kActPer];
+#pragma unroll
+  for (int i = 0; i < kActPer; ++i) {
+    const int c = tid + i * kThreads;
+    const int t = c >> 5;
+    const std::int32_t src =
+        t < live_rows ? rows_in[bucket_begin + t_local + t] : -1;
+    act_src[i] = src >= 0 ? reinterpret_cast<const std::uint16_t*>(x) +
+                                static_cast<std::size_t>(src) * k +
+                                (c & 31) * 8
+                          : nullptr;
+  }
+  const auto fetch_x = [&](int sb, uint4* a) {
+#pragma unroll
+    for (int i = 0; i < kActPer; ++i) {
+      a[i] = act_src[i] != nullptr
+                 ? *reinterpret_cast<const uint4*>(
+                       act_src[i] + static_cast<std::size_t>(sb) * 256)
+                 : make_uint4(0u, 0u, 0u, 0u);
+    }
+  };
+
+  v8f acc[kTF];
+#pragma unroll
+  for (int j = 0; j < kTF; ++j) {
+    acc[j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+  }
+  const int num_sb = static_cast<int>(k / 256);
+  RawSB cur{};
+  RawSB nxt{};
+  FetchSB<kQ>(row_base, half, cur);
+  uint4 act[kActPer];
+  fetch_x(0, act);
+  float hd = 0.0F;
+  float hm = 0.0F;
+  const auto step = [&]<int J>() {
+    float v[16];
+    DecodeSB<kQ, J>(cur, half, hd, hm, v);
+    v16h own;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) own[i] = static_cast<_Float16>(v[i]);
+    // Fragment 0 of the sub-block is half 0's, fragment 1 half 1's; each
+    // half takes the other's from across the wave.
+    using v8u = __attribute__((__vector_size__(8 * sizeof(std::uint32_t))))
+    std::uint32_t;
+    const v8u ou = __builtin_bit_cast(v8u, own);
+    v8u xu;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      xu[i] = static_cast<std::uint32_t>(__builtin_amdgcn_permlanex16(
+          static_cast<int>(ou[i]), static_cast<int>(ou[i]), 0x76543210,
+          static_cast<int>(0xFEDCBA98U), false, false));
+    }
+    const v16h other = __builtin_bit_cast(v16h, xu);
+#pragma unroll
+    for (int hk = 0; hk < 2; ++hk) {
+      const v16h a = (hk == half) ? own : other;
+#pragma unroll
+      for (int j = 0; j < kTF; ++j) {
+        if (j * 16 >= live_rows) {
+          continue;
+        }
+        const v16h b = *reinterpret_cast<const v16h*>(
+            &s_act[(j * 16 + sub) * kAS + J * 32 + hk * 16]);
+        acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[j]);
+      }
+    }
+  };
+  for (int sb = 0; sb < num_sb; ++sb) {
+#pragma unroll
+    for (int i = 0; i < kActPer; ++i) {
+      const int c = tid + i * kThreads;
+      *reinterpret_cast<uint4*>(&s_act[(c >> 5) * kAS + (c & 31) * 8]) =
+          act[i];
+    }
+    __syncthreads();
+    if (sb + 1 < num_sb) {
+      FetchSB<kQ>(row_base + static_cast<std::size_t>(sb + 1) *
+                                 BlockBytes<kQ>(),
+                  half, nxt);
+      fetch_x(sb + 1, act);
+    }
+    step.template operator()<0>();
+    step.template operator()<1>();
+    step.template operator()<2>();
+    step.template operator()<3>();
+    step.template operator()<4>();
+    step.template operator()<5>();
+    step.template operator()<6>();
+    step.template operator()<7>();
+    __syncthreads();
+    if (sb + 1 < num_sb) {
+      cur = nxt;
+    }
+  }
+
+  // Lane (sub, half) holds rows 2l + half of the wave's 16 rows for token
+  // j * 16 + sub; the block's outputs go through LDS so each token's 128
+  // values leave as 16-byte chunks.
+  auto* const s_o = s_act;
+#pragma unroll
+  for (int j = 0; j < kTF; ++j) {
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+      s_o[(j * 16 + sub) * kOutStride + wave * 16 + 2 * l + half] =
+          static_cast<_Float16>(acc[j][l]);
+    }
+  }
+  __syncthreads();
+  for (int c = tid; c < BN * (kBM / 8); c += kThreads) {
+    const int t = c / (kBM / 8);
+    const int q = c % (kBM / 8);
+    if (t >= live_rows) continue;
+    const std::int32_t dst = rows_out[bucket_begin + t_local + t];
+    if (dst < 0) continue;
+    *reinterpret_cast<uint4*>(out + static_cast<std::size_t>(dst) * m + row0 +
+                              q * 8) =
+        *reinterpret_cast<const uint4*>(&s_o[t * kOutStride + q * 8]);
+  }
+}
+
 template<int kQ, int BN>
 void LaunchTile(dim3 grid, const std::uint8_t* wb, const __half* x,
                 const std::int32_t* tiles, const std::int32_t* pad_bounds,
@@ -1044,6 +1266,48 @@ extern "C" int superroc_kq_routed_f16(int qtype, const void* w,
           : Launch<kQ6K>(w, x, tiles, n_tiles, tile_rows, pad_bounds, rows_in,
                          rows_out, out, m, k, stream);
   return ok ? 0 : 1;
+}
+
+extern "C" int superroc_kq_routed_reg_f16(int qtype, const void* w,
+                                          const __half* x,
+                                          const std::int32_t* tiles,
+                                          std::uint32_t n_tiles,
+                                          std::uint32_t tile_rows,
+                                          const std::int32_t* pad_bounds,
+                                          const std::int32_t* rows_in,
+                                          const std::int32_t* rows_out,
+                                          __half* out, std::size_t m,
+                                          std::size_t k, hipStream_t stream) {
+  if (n_tiles == 0) {
+    return 0;
+  }
+  // Whole 128-row blocks and superblocks: the kernel has no row or K tail.
+  if ((qtype != kQ4K && qtype != kQ6K) ||
+      (tile_rows != 32 && tile_rows != 64) || m == 0 || m % kBM != 0 ||
+      k == 0 || k % 256 != 0) {
+    return 1;
+  }
+  const dim3 grid(static_cast<unsigned int>(m / kBM), n_tiles);
+  const auto* wb = static_cast<const std::uint8_t*>(w);
+#define KQ_REG_LAUNCH(Q, B)                                                  \
+  hipLaunchKernelGGL((KqDownRegKernel<Q, B>), grid, dim3(kThreads), 0,       \
+                     stream, wb, x, tiles, pad_bounds, rows_in, rows_out, out, \
+                     m, k)
+  if (qtype == kQ4K) {
+    if (tile_rows == 32) {
+      KQ_REG_LAUNCH(kQ4K, 32);
+    } else {
+      KQ_REG_LAUNCH(kQ4K, 64);
+    }
+  } else {
+    if (tile_rows == 32) {
+      KQ_REG_LAUNCH(kQ6K, 32);
+    } else {
+      KQ_REG_LAUNCH(kQ6K, 64);
+    }
+  }
+#undef KQ_REG_LAUNCH
+  return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 
 extern "C" int superroc_kq_dense_f16(int qtype, const void* w,
