@@ -235,8 +235,11 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
     }
     std::printf("\n");
-    if (nll_out != nullptr)
-      std::fclose(nll_out);
+    if (nll_out != nullptr) {
+      const bool write_error = std::ferror(nll_out) != 0;
+      if (std::fclose(nll_out) != 0 || write_error)
+        throw std::runtime_error("write failed: QFN_PPL_NLL");
+    }
     ppl_ref.Report();
     const double ppl = std::exp(nll / static_cast<double>(count));
     std::printf("Final estimate: PPL = %.4f\n", ppl);
