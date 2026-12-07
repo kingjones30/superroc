@@ -9582,14 +9582,10 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         std::size_t m, std::size_t k, hipStream_t stream,
                         int row_group, int bn, bool ink_situ, float situ_beta,
                         float situ_lb, std::size_t w_expert_rows, int bm) {
-  // The stock K-quant contract (k % 256) stays as in main; only the FP4 types
-  // (32-element blocks) relax to 64.
-  const std::size_t block_elems = (type == WeightType::kQ4_0_ROCMFP4 ||
-                                   type == WeightType::kQ4_0_ROCMFP4_FAST)
-                                      ? 64
-                                      : 256;
-  if (m == 0 || k == 0 || k % block_elems != 0 || n_tiles == 0 ||
-      out == nullptr) {
+  // Every launch here is the paired kernel. Its K loop runs four 2-block
+  // stages per 8 K blocks (256 elements) with no tail, so k % 256 holds for
+  // every type, FP4 included.
+  if (m == 0 || k == 0 || k % 256 != 0 || n_tiles == 0 || out == nullptr) {
     return false;
   }
   if (!ink_situ) {
@@ -9859,8 +9855,9 @@ bool RoutedGatedF16GemmPacked(const void* packed_gate, const void* packed_up,
                               std::size_t m, std::size_t k, hipStream_t stream,
                               int bn, bool ink_situ, float situ_beta,
                               float situ_lb, int bm) {
+  // The paired K loop has no tail: k % 256 (see RoutedGatedF16Gemm).
   if (packed_gate == nullptr || packed_up == nullptr || m == 0 || k == 0 ||
-      k % 64 != 0 || n_tiles == 0 || out == nullptr ||
+      k % 256 != 0 || n_tiles == 0 || out == nullptr ||
       (bm != 128 && bm != 256)) {
     return false;
   }

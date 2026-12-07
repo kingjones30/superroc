@@ -967,6 +967,48 @@ void CheckPairedMmq() {
     throw std::runtime_error("paired MMQ differs from separate projections");
 }
 
+/// The paired gate/up K loop runs 256 K elements per pass with no tail, so
+/// both paired entry points refuse FP4 at k % 64 == 0 but k % 256 != 0 (the
+/// loop would add the last K pair again) and still take k % 256 == 0. Empty
+/// buckets keep any accepted launch from touching rows.
+void CheckPairedK256Contract() {
+  constexpr std::size_t m = 128;
+  auto* d_buf = Upload(std::vector<std::uint8_t>(1 << 20, 0));
+  auto* d_ids = Upload(std::vector<std::int32_t>(1024, 0));
+  auto* d_out = Upload(std::vector<__half>(m * 128, __float2half(0.0F)));
+  const auto* x = reinterpret_cast<const __half*>(d_buf);
+  for (auto type :
+       {q::WeightType::kQ4_0_ROCMFP4, q::WeightType::kQ4_0_ROCMFP4_FAST}) {
+    for (std::size_t k : {320U, 384U, 448U, 2880U}) {
+      if (q::RoutedGatedF16Gemm(d_buf, d_buf, type, x, d_ids, 1, d_ids, d_ids,
+                                d_ids, d_out, m, k, nullptr) ||
+          q::RoutedGatedF16Gemm(d_buf, d_buf, type, x, d_ids, 1, d_ids, d_ids,
+                                d_ids, d_out, m, k, nullptr, 1, 128, true, 0.0F,
+                                0.0F, 0, 128) ||
+          q::RoutedGatedF16GemmPacked(d_buf, d_buf, type, x, d_ids, 1, d_ids,
+                                      d_ids, d_ids, d_out, m, k, nullptr, 128,
+                                      false, 0.0F, 0.0F) ||
+          q::RoutedGatedF16GemmPacked(d_buf, d_buf, type, x, d_ids, 1, d_ids,
+                                      d_ids, d_ids, d_out, m, k, nullptr, 64,
+                                      true, 0.0F, 0.0F, 256)) {
+        throw std::runtime_error("paired FP4 accepted k=" + std::to_string(k) +
+                                 " (k % 256 != 0)");
+      }
+    }
+    if (!q::RoutedGatedF16Gemm(d_buf, d_buf, type, x, d_ids, 1, d_ids, d_ids,
+                               d_ids, d_out, m, 256, nullptr) ||
+        !q::RoutedGatedF16GemmPacked(d_buf, d_buf, type, x, d_ids, 1, d_ids,
+                                     d_ids, d_ids, d_out, m, 256, nullptr, 128,
+                                     false, 0.0F, 0.0F)) {
+      throw std::runtime_error("paired FP4 refused k=256");
+    }
+  }
+  CheckHip(hipDeviceSynchronize(), "paired K contract");
+  for (void* ptr : {static_cast<void*>(d_buf), static_cast<void*>(d_ids),
+                    static_cast<void*>(d_out)})
+    CheckHip(hipFree(ptr), "paired K contract free");
+}
+
 /// Q6_K MoE coverage at the 35B-A3B expert shapes: gate/up M=512 K=2048 and
 /// down M=2048 K=512. moe_vec and moe_gated_vec at tokens 1,4,8 (same
 /// bit-exact harness as Q4_K/Q5_K in CheckVectorGrouping: scalar vs batched,
@@ -1748,6 +1790,7 @@ int main() {
     CheckVectorGrouping();
     CheckVectorGrouping(true);
     CheckPairedMmq();
+    CheckPairedK256Contract();
     CheckQ6KMoE();
     bool ok = true;
     // Gate/up view: 64 experts, top-10, 640 x 2560 Q4_K.
