@@ -89,18 +89,18 @@ MTP drafter `mtp-Qwen4-35B-A3B-Q8_0.gguf` with `--draft-tokens 2`, thinking off,
 | 9,141 | 2,278.5 | 88.1 | 2,524.6 | 88.4 |
 | 36,061 | 2,259.9 | 87.2 | 2,462.2 | 92.4 |
 
-Same model against AMD's HRX Loom 0.3.0 on 2026-12-05, before release 0.22.3 sped up the official file's prompt pass
-(same machine, same day, client timing, thinking off, 256 generated tokens, median of 3; Loom on the official Q4_K_M with
+Same model against another engine for this chip on 2026-12-05, before release 0.22.3 sped up the official file's prompt pass
+(same machine, same day, client timing, thinking off, 256 generated tokens, median of 3; the other engine on the official Q4_K_M with
 its own MTP head at draft depth 3, Super Roc 0.22.2 with the MTP drafter at `--draft-tokens 2`).
 
-| Prompt tokens | Loom 0.3.0, official file: prompt / generation | Super Roc 0.22.2, official file | Super Roc 0.22.2, ROCmFP4 file |
+| Prompt tokens | Other engine, official file: prompt / generation | Super Roc 0.22.2, official file | Super Roc 0.22.2, ROCmFP4 file |
 |---:|---:|---:|---:|
 | about 960 | **2,517.1** / 81.5 | 1,567.4 / 75.5 | 2,516.7 / **87.4** |
 | about 2,130 | **2,085.6** / 81.2 | 1,384.9 / 69.2 | 2,053.5 / **84.2** |
 | about 9,160 | **2,550.6** / 79.0 | 1,364.4 / 78.9 | 2,163.1 / **87.7** |
 | about 36,080 | 2,207.7 / 65.0 | 1,474.1 / 76.3 | **2,452.8** / **88.6** |
 
-On the official file Loom processed prompts faster at every size and generated faster up to about 9K tokens; Super Roc
+On the official file the other engine processed prompts faster at every size and generated faster up to about 9K tokens; Super Roc
 generated faster after the 36K prompt. The no-drafter runs and an earlier synthetic comparison with llama.cpp are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#qwen4-35b-a3b-against-other-engines).
 

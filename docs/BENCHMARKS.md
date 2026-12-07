@@ -82,22 +82,22 @@ request, mean of 2 runs. The ROCmFP4 file runs with its shared-expert overlay (`
 
 ### Qwen4-35B-A3B against other engines
 
-**AMD HRX Loom 0.3.0 and Super Roc 0.22.2, 2026-12-05.** Same machine, same day, client timing, thinking off, 256
-generated tokens, median of 3 runs. Loom on the official Q4_K_M with its own MTP head at draft depth 3; Super Roc with the
+**Another engine for this chip and Super Roc 0.22.2, 2026-12-05.** Same machine, same day, client timing, thinking off, 256
+generated tokens, median of 3 runs. The other engine on the official Q4_K_M with its own MTP head at draft depth 3; Super Roc with the
 MTP drafter at `--draft-tokens 2`. Release 0.22.3 later changed the official file's prompt pass (see the
 [changelog](../CHANGELOG.md)); this comparison has not been repeated on 0.22.5.
 
-| Prompt tokens | Loom, official file: prompt / generation | Super Roc, official file | Super Roc, ROCmFP4 file |
+| Prompt tokens | Other engine, official file: prompt / generation | Super Roc, official file | Super Roc, ROCmFP4 file |
 | --- | --- | --- | --- |
 | 958 to 963 | 2,517.1 / 81.5 | 1,567.4 / 75.5 | 2,516.7 / 87.4 |
 | 2,127 to 2,133 | 2,085.6 / 81.2 | 1,384.9 / 69.2 | 2,053.5 / 84.2 |
 | 9,156 to 9,159 | 2,550.6 / 79.0 | 1,364.4 / 78.9 | 2,163.1 / 87.7 |
 | 36,075 to 36,081 | 2,207.7 / 65.0 | 1,474.1 / 76.3 | 2,452.8 / 88.6 |
 
-The same day without a drafter (one run per engine and size; Loom with its package preset at draft depth 0, the second
+The same day without a drafter (one run per engine and size; the other engine with its package preset at draft depth 0, the second
 of two runs because the first still drafted):
 
-| Prompt tokens | Loom, official file: prompt / generation | Super Roc, official file | Super Roc, ROCmFP4 file |
+| Prompt tokens | Other engine, official file: prompt / generation | Super Roc, official file | Super Roc, ROCmFP4 file |
 | --- | --- | --- | --- |
 | 2,133 to 2,140 | 2,340.1 / 56.3 | 1,603.1 / 51.2 | 2,552.4 / 58.0 |
 | 9,157 to 9,162 | 2,524.9 / 54.2 | 1,350.4 / 51.4 | 2,120.4 / 58.3 |
