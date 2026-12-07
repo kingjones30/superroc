@@ -5326,11 +5326,12 @@ void TestNativeToolTextOutsideEnvelopes() {
        {"fixture.txt"},
        true,
        false},
-      // A partial marker is legal ordinary text in auto mode. Required tools
-      // instead hold it back when a length limit or explicit stop interrupts.
+      // The token limit cut the opener of a second call block: its first
+      // bytes are framing, not prose, whatever the tool choice. Required
+      // tools also hold them back at an explicit stop.
       {.format = Format::kDeepSeek,
        .raw = first + "\nBetween.\n<｜DSML｜tool_calls",
-       .text = "\nBetween.\n<｜DSML｜tool_calls",
+       .text = "\nBetween.\n",
        .paths = {"fixture.txt"},
        .finish = Finish::kLength},
       {.format = Format::kDeepSeek,

@@ -608,6 +608,19 @@ if (BUILD_TESTING)
   set_tests_properties(openai_chat_test PROPERTIES
     LABELS "cpu;server;api;openai;streaming;tools")
 
+  add_executable(openai_chat_cut_test
+    tests/cli/openai_chat_cut_test.cpp
+    src/cli/serve/logging.cpp
+    src/cli/serve/openai_chat.cpp
+    src/cli/serve/lfm2_tool_parse.cpp
+    src/models/deepseek_v4_flash/chat_template.cpp
+    src/models/deepseek_v4_flash/tool_calls.cpp
+  )
+  target_link_libraries(openai_chat_cut_test PRIVATE superroc_core)
+  add_test(NAME openai_chat_cut_test COMMAND openai_chat_cut_test)
+  set_tests_properties(openai_chat_cut_test PROPERTIES
+    LABELS "cpu;server;api;openai;streaming;tools")
+
   add_executable(quote_tracker_test tests/cli/quote_tracker_test.cpp)
   target_link_libraries(quote_tracker_test PRIVATE superroc_core)
   add_test(NAME quote_tracker_test COMMAND quote_tracker_test)

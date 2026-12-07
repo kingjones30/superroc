@@ -18,7 +18,7 @@ set(superroc_pr_targets
   heap_placement_test
   logit_sampler_test ggml_dequant_test
   quote_tracker_test
-  openai_chat_test http_server_test trace_test audio_websocket_test
+  openai_chat_test openai_chat_cut_test http_server_test trace_test audio_websocket_test
   text_generation_scheduler_test
   component_text_cache_test text_model_runner_test continuation_disk_store_test
   bench_cli_test prompt_cli_test eval_http_client_test

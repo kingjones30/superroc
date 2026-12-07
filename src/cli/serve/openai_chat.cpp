@@ -2464,6 +2464,20 @@ std::size_t HeldLiteralPrefix(std::string_view text, std::string_view literal) {
   return 0;
 }
 
+// A reply the token limit cut after a call can end in the first bytes of the
+// next call's marker or of a closer. The parser recognises whole tags only,
+// so it reports those bytes as prose; they are framing. Drops them.
+void DropCutCallFraming(std::string* text,
+                        std::span<const std::string_view> markers,
+                        std::span<const std::string_view> closers) {
+  std::size_t bytes = 0;
+  for (const auto marker : markers)
+    bytes = std::max(bytes, HeldLiteralPrefix(*text, marker));
+  for (const auto closer : closers)
+    bytes = std::max(bytes, HeldLiteralPrefix(*text, closer));
+  text->resize(text->size() - bytes);
+}
+
 // Every <|...|> tag the Inkling template parser knows. At the end of a
 // generation that stops for length, a trailing fragment of any of these is a
 // cut-off tag, never client prose: the end-of-generation flush drops it,
@@ -2556,6 +2570,24 @@ ParsedGeneration ParseMuseGeneration(
   return parsed;
 }
 
+constexpr std::string_view kLfm2CallStart = "<|tool_call_start|>";
+constexpr std::string_view kLfm2CallEnd = "<|tool_call_end|>";
+
+// LFM2: the token limit ended the reply inside a call block. The parser
+// returns an unclosed block as prose, which is right for a reply that ended
+// by itself or at a stop sequence; at a token-limit cut it is an unfinished
+// call, neither call nor prose. Drops it and the separator before it.
+void DropCutLfm2Block(ParsedGeneration* generated) {
+  const auto open = generated->text.rfind(kLfm2CallStart);
+  if (open == std::string::npos ||
+      generated->text.find(kLfm2CallEnd, open) != std::string::npos) {
+    return;
+  }
+  generated->text.resize(
+      TrimTrailing(std::string_view(generated->text).substr(0, open)).size());
+  generated->hide_tool_markup = true;
+}
+
 // LFM2: pythonic tool calls from the pinned LFM2.5 template
 // (<|tool_call_start|>[f(a='x')]<|tool_call_end|>). Runs the stock content /
 // reasoning split with no tool recognition, then converts each well-formed
@@ -2568,8 +2600,8 @@ ParsedGeneration ParseLfm2Generation(
     ChatRequest::ToolChoice choice, bool enforce_required,
     ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
     bool partial) {
-  constexpr std::string_view kStart = "<|tool_call_start|>";
-  constexpr std::string_view kEnd = "<|tool_call_end|>";
+  constexpr std::string_view kStart = kLfm2CallStart;
+  constexpr std::string_view kEnd = kLfm2CallEnd;
   std::string prefixed;
   std::string_view text = raw;
   if (choice == ChatRequest::ToolChoice::kRequired && !tools.empty()) {
@@ -3214,9 +3246,31 @@ public:
     }
   }
 
+  /// The token limit ended the generation. Outside reasoning, what the filter
+  /// still holds back as the possible start of a framing tag is then cut-off
+  /// framing, never prose: the last Push does not flush it and Finish drops
+  /// it. Reasoning keeps its last bytes as written, and the block stream
+  /// has its own rule for a cut block. Set before the last Push, which
+  /// carries no bytes.
+  void SetCut(bool cut) noexcept { cut_ = cut && !inkling_; }
+
+  /// For a cut generation that did not end inside a call: the bytes of
+  /// content Finish drops (see SetCut). A buffered reply strips the same
+  /// bytes, so both transports agree.
+  [[nodiscard]] std::string CutFraming() const {
+    if (tool_mode_ || inkling_)
+      return {};
+    const std::string_view held = pending_;
+    return std::string(held.substr(held.size() - CutFramingBytes()));
+  }
+
   bool Push(std::string_view bytes, bool final = false,
             std::optional<TextGenerationBackend::TokenMeta> meta = {}) {
-    const auto piece = tag_normalizer_.Push(decoder_.Push(bytes, final), final);
+    // At a cut outside reasoning, a character the limit split and the start
+    // of a tool tag spelling stay behind: they never reach the reply.
+    const bool flush = final && !(cut_ && state_ != State::kThinking &&
+                                  state_ != State::kMuseReasoning);
+    const auto piece = tag_normalizer_.Push(decoder_.Push(bytes, flush), flush);
     raw_.append(piece);
     quotes_.Append(piece);
     if (tool_mode_) {
@@ -3415,14 +3469,18 @@ public:
       return true;
     }
     if (!tool_mode_) {
-      if (!pending_.empty()) {
+      // The start of a framing tag at a token-limit cut is not prose.
+      const std::size_t cut_bytes = CutFramingBytes();
+      if (pending_.size() > cut_bytes) {
         // With tools declared, the closing tags the model repeats after a call
         // are markup; a client must never store them as assistant prose (#383).
         const auto offset = pending_offset();
-        const auto text = recognize_tools_ && state_ == State::kContent
-                              ? ContentBefore(raw_, offset, raw_.size(),
-                                              closers_, quotes_, tools_)
-                              : std::string_view(pending_);
+        const auto text =
+            recognize_tools_ && state_ == State::kContent
+                ? ContentBefore(raw_, offset, raw_.size() - cut_bytes, closers_,
+                                quotes_, tools_)
+                : std::string_view(pending_).substr(
+                      0, pending_.size() - cut_bytes);
         const bool is_reasoning =
             state_ == State::kThinking || state_ == State::kMuseReasoning;
         pending_.NoteEmitted(pending_.size());
@@ -3432,6 +3490,7 @@ public:
           return false;
         }
       }
+      pending_.clear();
       return true;
     }
     if (!hide_tool_markup && !hidden_.empty()) {
@@ -3454,6 +3513,31 @@ public:
   }
 
 private:
+  // How many bytes at the end of pending_ are the cut-off start of a framing
+  // tag: none unless the token limit ended the generation. pending_ holds
+  // only what the filter kept back as possible framing, so a tail of it that
+  // starts a tag and stops is framing the limit cut. A channel header that
+  // never completed is framing as a whole.
+  [[nodiscard]] std::size_t CutFramingBytes() const {
+    if (!cut_ || state_ == State::kThinking || state_ == State::kMuseReasoning)
+      return 0;
+    if (state_ == State::kMuseHeader)
+      return pending_.size();
+    std::size_t bytes = std::max(HeldLiteralPrefix(pending_, kThinkStart),
+                                 HeldLiteralPrefix(pending_, kThinkEnd));
+    if (recognize_tools_) {
+      for (const auto marker : markers_)
+        bytes = std::max(bytes, HeldLiteralPrefix(pending_, marker));
+      for (const auto closer : closers_)
+        bytes = std::max(bytes, HeldLiteralPrefix(pending_, closer));
+    }
+    if (muse_channels_) {
+      for (const auto tag : {kMuseStart, kMuseEom, kMuseEot, kAtemMarker})
+        bytes = std::max(bytes, HeldLiteralPrefix(pending_, tag));
+    }
+    return bytes;
+  }
+
   bool Emit(std::string_view piece, bool reasoning) {
     if (!emit_piece_(piece, reasoning))
       return false;
@@ -3527,7 +3611,7 @@ private:
       }
       if (state_ == State::kMuseHeader) {
         const auto header = ClassifyMuseHeader(pending_);
-        if (header.need_more && !final) {
+        if (header.need_more && (!final || cut_)) {
           return true;
         }
         if (header.need_more || header.not_header || header.consumed == 0) {
@@ -3905,6 +3989,7 @@ private:
   std::size_t emitted_reasoning_bytes_{0};
   bool trim_reasoning_separator_{false};
   bool reasoning_start_{false};
+  bool cut_{false};
 };
 
 struct ToolDelta {
@@ -4286,12 +4371,35 @@ HttpResponse NonStreamingResponse(
       request.chat.tool_choice != ChatRequest::ToolChoice::kNone;
   const ToolMarkerSet markers =
       lfm2_tools_offered ? ToolMarkerSet(kLfm2ToolStart) : base_markers;
-  core::Utf8Decoder decoder;
-  const auto decoded = NormalizeToolTags(decoder.Push(result.text, true));
   const bool muse = backend.muse_channel_parse();
   const bool inkling = backend.inkling_block_parse();
+  // The token limit can end a reply inside a framing tag. The streamed reply
+  // never shows those bytes (StreamingTextFilter::SetCut): run the same
+  // filter over the text, parse what it kept and drop what it would drop, so
+  // both transports report the same reply.
+  const bool cut =
+      result.finish_reason == TextGenerationBackend::FinishReason::kLength &&
+      !inkling;
+  std::optional<StreamingTextFilter> probe;
+  std::string decoded;
+  if (cut) {
+    probe.emplace(
+        initial_output_state, [](std::string_view, bool) { return true; },
+        request.chat.response_format != nullptr,
+        request.chat.constrained_tools && !request.chat.response_format,
+        !request.chat.tools.empty() &&
+            request.chat.tool_choice != ChatRequest::ToolChoice::kNone,
+        markers, closers, request.chat.tools, muse, format, inkling);
+    probe->Push(result.text);
+    probe->SetCut(true);
+    probe->Push({}, true);
+    decoded = std::string(probe->raw());
+  } else {
+    core::Utf8Decoder decoder;
+    decoded = NormalizeToolTags(decoder.Push(result.text, true));
+  }
   QuoteTracker quotes;
-  const ParsedGeneration generated =
+  ParsedGeneration generated =
       request.chat.response_format || request.chat.constrained_tools
           ? ParseStructuredGeneration(
                 decoded, initial_output_state, request.chat.tools,
@@ -4306,6 +4414,15 @@ HttpResponse NonStreamingResponse(
                                 TextGenerationBackend::FinishReason::kStop,
                             markers, closers, quotes, false, muse, lfm2,
                             inkling);
+  if (cut) {
+    const auto tail = probe->CutFraming();
+    if (!tail.empty() && generated.text.ends_with(tail))
+      generated.text.resize(generated.text.size() - tail.size());
+    if (probe->in_tools())
+      DropCutCallFraming(&generated.text, markers, closers);
+    if (lfm2_tools_offered)
+      DropCutLfm2Block(&generated);
+  }
 
   json::Value response = json::Value::object();
   response["id"] = RandomId("chatcmpl-");
@@ -4507,15 +4624,26 @@ HttpResponse StreamingResponse(
               }
               if (!begin())
                 return;
+              filter.SetCut(result.finish_reason ==
+                            TextGenerationBackend::FinishReason::kLength);
               if (!filter.Push({}, true))
                 return;
 
               const bool interrupted =
                   result.finish_reason !=
                   TextGenerationBackend::FinishReason::kStop;
-              const auto generated = StreamingGeneration(
+              auto generated = StreamingGeneration(
                   filter, request.chat, initial_output_state, markers, closers,
                   quotes, !interrupted, false, muse, lfm2, inkling, format);
+              if (result.finish_reason ==
+                      TextGenerationBackend::FinishReason::kLength &&
+                  !inkling && filter.in_tools())
+                DropCutCallFraming(&generated.text, markers, closers);
+              if (lfm2 && !request.chat.tools.empty() &&
+                  request.chat.tool_choice != ChatRequest::ToolChoice::kNone &&
+                  result.finish_reason ==
+                      TextGenerationBackend::FinishReason::kLength)
+                DropCutLfm2Block(&generated);
               if (!tools.Finish(generated.tool_calls, interrupted))
                 return;
               if (!filter.Finish(generated.hide_tool_markup, generated.text,
@@ -5310,6 +5438,8 @@ HttpResponse CreateCompatibilityResponse(
         return json::Value();
       if (!begin())
         return json::Value();
+      filter.SetCut(result.finish_reason ==
+                    TextGenerationBackend::FinishReason::kLength);
       if (!writer)
         filter.Push(result.text);
       if (!filter.Push({}, true)) {
@@ -5318,9 +5448,17 @@ HttpResponse CreateCompatibilityResponse(
       }
       const bool interrupted =
           result.finish_reason != TextGenerationBackend::FinishReason::kStop;
-      const auto generated = StreamingGeneration(
-          filter, chat_local, initial, markers, closers, quotes, !interrupted,
-          false, muse, lfm2, inkling, format);
+      auto generated = StreamingGeneration(filter, chat_local, initial, markers,
+                                           closers, quotes, !interrupted, false,
+                                           muse, lfm2, inkling, format);
+      if (result.finish_reason ==
+              TextGenerationBackend::FinishReason::kLength &&
+          !inkling && filter.in_tools())
+        DropCutCallFraming(&generated.text, markers, closers);
+      if (lfm2 && !chat_local.tools.empty() &&
+          chat_local.tool_choice != ChatRequest::ToolChoice::kNone &&
+          result.finish_reason == TextGenerationBackend::FinishReason::kLength)
+        DropCutLfm2Block(&generated);
       if (!tools.Finish(generated.tool_calls, interrupted)) {
         generation->Cancel();
         return json::Value();
