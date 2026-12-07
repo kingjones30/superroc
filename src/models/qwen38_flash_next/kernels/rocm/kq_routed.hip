@@ -187,7 +187,202 @@ __device__ inline void DecodeRaw(const Raw& r, int j, float* v) {
       const int hi = (qh[i] >> (2 * quad)) & 3;
       const int q = (nib | (hi << 4)) - 32;
       v[i] = MulRn(ds, static_cast<float>(q));
+      // The F16 rounding comes after the F32 product (see DecodeRawJ).
+      asm volatile("" : "+v"(v[i]));
     }
+  }
+}
+
+/// FetchRaw for a compile-time sub-block J of the superblock: the Q4_K header
+/// is loaded with the first sub-blocks only (the decode keeps d and dmin of
+/// the superblock), the Q6_K scale byte without the superblock's d.
+template<int kQ, int J, int kPD = 1>
+__device__ inline void FetchRawJ(const std::uint8_t* blk, int part, Raw& r) {
+  if constexpr (kQ == kQ4K) {
+    // With kPD stages in flight each of the kPD register sets carries the
+    // header: sub-blocks 0 .. kPD-1 load it.
+    if constexpr (J < kPD) {
+      r.a = *reinterpret_cast<const uint4*>(blk);
+    }
+    r.b = *reinterpret_cast<const uint4*>(blk + 16 + (J / 2) * 32 + part * 16);
+  } else {
+    constexpr int n = J / 4;
+    constexpr int quad = J % 4;
+    __builtin_memcpy(&r.a, blk + n * 64 + ((quad & 1) ? 32 : 0) + part * 16,
+                     16);
+    __builtin_memcpy(&r.b, blk + 128 + n * 32 + part * 16, 16);
+    const std::uint32_t sc = blk[192 + n * 8 + part + 2 * quad];
+    if constexpr (J == 0) {
+      r.c = sc | (static_cast<std::uint32_t>(Load16(blk + 208)) << 16);
+    } else {
+      r.c = sc;
+    }
+  }
+}
+
+/// DecodeRaw for a compile-time sub-block J: the same arithmetic. Sub-block
+/// 0 converts the superblock's d (and Q4_K's dmin) into `hd` / `hm`; the
+/// later sub-blocks reuse them.
+template<int kQ, int J>
+__device__ inline void DecodeRawJ(const Raw& r, float& hd, float& hm,
+                                  float* v) {
+  if constexpr (kQ == kQ4K) {
+    if constexpr (J == 0) {
+      hd = HalfBitsToFloat(static_cast<std::uint16_t>(r.a.x));
+      hm = HalfBitsToFloat(static_cast<std::uint16_t>(r.a.x >> 16));
+    }
+    constexpr int lo = J & 3;
+    const int b4 = static_cast<int>((r.a.y >> (8 * lo)) & 0xFF);   // sc[lo]
+    const int b8 = static_cast<int>((r.a.z >> (8 * lo)) & 0xFF);   // sc[lo+4]
+    const int b12 = static_cast<int>((r.a.w >> (8 * lo)) & 0xFF);  // sc[lo+8]
+    int sv = 0;
+    int mn = 0;
+    if constexpr (J < 4) {
+      sv = b4 & 63;
+      mn = b8 & 63;
+    } else {
+      sv = (b12 & 0xF) | ((b4 >> 6) << 4);
+      mn = (b12 >> 4) | ((b8 >> 6) << 4);
+    }
+    const float d1 = MulRn(hd, static_cast<float>(sv));
+    const float m1 = MulRn(hm, static_cast<float>(mn));
+    constexpr int shift = (J % 2) * 4;
+    const std::uint32_t qw[4] = {r.b.x, r.b.y, r.b.z, r.b.w};
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int q =
+          static_cast<int>((qw[i / 4] >> (8 * (i % 4) + shift)) & 0xF);
+      v[i] = SubRn(MulRn(d1, static_cast<float>(q)), m1);
+    }
+  } else {
+    if constexpr (J == 0) {
+      hd = HalfBitsToFloat(static_cast<std::uint16_t>(r.c >> 16));
+    }
+    constexpr int quad = J % 4;
+    const std::uint32_t ql[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+    const std::uint32_t qh[4] = {r.b.x, r.b.y, r.b.z, r.b.w};
+    const auto scale = static_cast<std::int8_t>(r.c & 0xFF);
+    const float ds = MulRn(hd, static_cast<float>(scale));
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const std::uint32_t lb = (ql[i / 4] >> (8 * (i % 4))) & 0xFF;
+      const int nib = static_cast<int>(quad >= 2 ? (lb >> 4) : (lb & 0xF));
+      const int hi =
+          static_cast<int>((qh[i / 4] >> (8 * (i % 4) + 2 * quad)) & 3);
+      const int q = (nib | (hi << 4)) - 32;
+      v[i] = MulRn(ds, static_cast<float>(q));
+      // Keep the F32 product: the F16 rounding must come after it, as in
+      // DecodeRaw (a fused multiply-convert would round once).
+      asm volatile("" : "+v"(v[i]));
+    }
+  }
+}
+
+/// A superblock's bytes for one thread, each loaded once: Q4_K keeps the
+/// header and the 16 code bytes two sub-blocks share; Q6_K the 16 low-bit
+/// bytes of the even and of the odd sub-blocks of a half superblock, its
+/// 16 high-bit bytes, the 16 scale bytes and d.
+struct RawC {
+  uint4 a;  // Q4_K: header; Q6_K: low bits of the even sub-blocks
+  uint4 b;  // Q4_K: codes; Q6_K: low bits of the odd sub-blocks
+  uint4 h;  // Q6_K: high bits
+  uint4 s;  // Q6_K: scales
+  std::uint32_t d;  // Q6_K: d bits
+};
+
+/// Loads what sub-block J needs and the earlier sub-blocks did not: Q4_K
+/// sub-block 0 the header and codes, 2, 4, 6 the next codes; Q6_K sub-block
+/// 0 (and 4) the even low bits and the high bits (0 also scales and d),
+/// 1 and 5 the odd low bits.
+template<int kQ, int J>
+__device__ inline void FetchC(const std::uint8_t* blk, int part, RawC& r) {
+  if constexpr (kQ == kQ4K) {
+    if constexpr (J == 0) {
+      r.a = *reinterpret_cast<const uint4*>(blk);
+    }
+    if constexpr (J % 2 == 0) {
+      r.b =
+          *reinterpret_cast<const uint4*>(blk + 16 + (J / 2) * 32 + part * 16);
+    }
+  } else {
+    constexpr int n = J / 4;
+    if constexpr (J % 4 == 0) {
+      __builtin_memcpy(&r.a, blk + n * 64 + part * 16, 16);
+      __builtin_memcpy(&r.h, blk + 128 + n * 32 + part * 16, 16);
+    }
+    if constexpr (J % 4 == 1) {
+      __builtin_memcpy(&r.b, blk + n * 64 + 32 + part * 16, 16);
+    }
+    if constexpr (J == 0) {
+      __builtin_memcpy(&r.s, blk + 192, 16);
+      r.d = Load16(blk + 208);
+    }
+  }
+}
+
+/// DecodeRawJ on the bytes FetchC keeps: the same arithmetic.
+template<int kQ, int J>
+__device__ inline void DecodeC(const RawC& c, int part, float& hd, float& hm,
+                               float* v) {
+  if constexpr (kQ == kQ4K) {
+    const Raw r{c.a, c.b, 0u};
+    DecodeRawJ<kQ, J>(r, hd, hm, v);
+  } else {
+    constexpr int n = J / 4;
+    constexpr int quad = J % 4;
+    // Scale byte n * 8 + 2 * quad + part of the 16 (word and byte in it).
+    constexpr int kIdx = n * 8 + 2 * quad;
+    const std::uint32_t sw = kIdx / 4 == 0   ? c.s.x
+                             : kIdx / 4 == 1 ? c.s.y
+                             : kIdx / 4 == 2 ? c.s.z
+                                             : c.s.w;
+    const std::uint32_t sc = (sw >> (8 * ((kIdx % 4) + part))) & 0xFF;
+    const Raw r{(J % 2) == 0 ? c.a : c.b, c.h,
+                sc | (J == 0 ? (c.d << 16) : 0u)};
+    DecodeRawJ<kQ, J>(r, hd, hm, v);
+  }
+}
+
+/// FetchC with the sub-block index at run time (j is the same in the
+/// whole block, so the branches are uniform).
+template<int kQ>
+__device__ inline void FetchCR(const std::uint8_t* blk, int j, int part,
+                               RawC& r) {
+  if constexpr (kQ == kQ4K) {
+    if (j == 0) {
+      r.a = *reinterpret_cast<const uint4*>(blk);
+    }
+    if ((j & 1) == 0) {
+      r.b = *reinterpret_cast<const uint4*>(blk + 16 + (j / 2) * 32 +
+                                            part * 16);
+    }
+  } else {
+    const int n = j / 4;
+    if ((j & 3) == 0) {
+      __builtin_memcpy(&r.a, blk + n * 64 + part * 16, 16);
+      __builtin_memcpy(&r.h, blk + 128 + n * 32 + part * 16, 16);
+    }
+    if ((j & 3) == 1) {
+      __builtin_memcpy(&r.b, blk + n * 64 + 32 + part * 16, 16);
+    }
+    if (j == 0) {
+      __builtin_memcpy(&r.s, blk + 192, 16);
+      r.d = Load16(blk + 208);
+    }
+  }
+}
+
+/// The Raw that FetchRaw would have loaded for sub-block j, from RawC.
+template<int kQ>
+__device__ inline Raw RawFromC(const RawC& c, int j, int part) {
+  if constexpr (kQ == kQ4K) {
+    return Raw{c.a, c.b, 0u};
+  } else {
+    const int idx = (j / 4) * 8 + 2 * (j % 4) + part;
+    const std::uint32_t w4 = idx < 8 ? (idx < 4 ? c.s.x : c.s.y)
+                                     : (idx < 12 ? c.s.z : c.s.w);
+    const std::uint32_t sc = (w4 >> (8 * (idx & 3))) & 0xFF;
+    return Raw{(j & 1) == 0 ? c.a : c.b, c.h, sc | (c.d << 16)};
   }
 }
 
@@ -210,8 +405,23 @@ constexpr int LayoutRows(int bn) {
 bool g_reference_layout = false;
 /// Tests and benches: the dense token tile (64, 128 or 256); 0 = automatic.
 int g_dense_tile = 0;
+/// Tests and benches: 0 runs the default layout without the dead-token skip
+/// (every fragment of the tile multiplied, as before the skip existed).
+bool g_skip_dead = true;
+/// Tests and benches: 0 runs the default layout with the K loop per stage
+/// (the sub-block index at run time), 1 the superblock-unrolled loop.
+bool g_superblock = true;
+/// Tests and benches: how the superblock loop fetches weight bytes: 1 one
+/// stage ahead, 2 two stages ahead, 3 one stage ahead with each byte of a
+/// superblock loaded once (the default).
+int g_fetch_mode = 3;
 
-template<int kQ, int BN, bool kDense, int WR, bool kUnion>
+
+/// kSkip: token fragments past the tile's live rows take no matrix-core step
+/// and no fragment read. The live rows' outputs keep the same steps in the
+/// same K order, so no stored value changes; the dead rows are never stored.
+template<int kQ, int BN, bool kDense, int WR, bool kUnion, bool kSkip,
+         bool kSB = false, int kPD = 1>
 __launch_bounds__(kThreads) __global__
     void KqRoutedF16Kernel(const std::uint8_t* __restrict__ w,
                            const __half* __restrict__ x,
@@ -257,6 +467,8 @@ __launch_bounds__(kThreads) __global__
   const int bucket_begin = kDense ? 0 : pad_bounds[expert];
   const int bucket_rows =
       kDense ? n_dense : pad_bounds[expert + 1] - bucket_begin;
+  // Rows of this tile that hold a token (block-uniform).
+  const int live_rows = bucket_rows - t_local;
   const int row0 = static_cast<int>(blockIdx.x) * kBM;
   const int m_i = static_cast<int>(m);
   const std::size_t row_bytes = (k / 256) * BlockBytes<kQ>();
@@ -321,13 +533,150 @@ __launch_bounds__(kThreads) __global__
                  : make_uint4(0u, 0u, 0u, 0u);
     }
   };
-  Raw raw = fetch_w(0);
+  if constexpr (kSB) {
+    // The K loop unrolled over each superblock's eight sub-blocks: the
+    // sub-block index is a constant, the Q4_K header is loaded once per
+    // superblock and d (and dmin) converted once. kPD stages of weight
+    // bytes and activations are in flight (register set J % kPD). Same
+    // decode, same steps.
+    // kPD 3: one stage ahead, each byte of a superblock loaded once (RawC).
+    static_assert(kPD >= 1 && kPD <= 3, "one or two stages ahead, or 3");
+    constexpr int kSets = kPD == 2 ? 2 : 1;
+    constexpr int kAhead = kPD == 2 ? 2 : 1;
+    RawC rc{};
+    const std::uint8_t* row_base =
+        w_row < m_i ? w_expert + static_cast<std::size_t>(w_row) * row_bytes
+                    : nullptr;
+    Raw raw[kSets];
+    uint4 act[kSets][kActPer];
+#pragma unroll
+    for (int s0 = 0; s0 < kSets; ++s0) {
+      raw[s0] = Raw{make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u),
+                    0u};
+    }
+    if (row_base != nullptr) {
+      if constexpr (kPD == 3) {
+        FetchC<kQ, 0>(row_base, part, rc);
+      } else {
+        FetchRawJ<kQ, 0, kPD>(row_base, part, raw[0]);
+      }
+      if constexpr (kPD == 2) {
+        FetchRawJ<kQ, 1, kPD>(row_base, part, raw[1]);
+      }
+    }
+    fetch_x(0, act[0]);
+    if constexpr (kPD == 2) {
+      fetch_x(1, act[1]);
+    }
+    float hd = 0.0F;
+    float hm = 0.0F;
+    const auto stage = [&]<int J>(int sb) {
+      constexpr int kSet = J % kSets;
+      const int kb = sb * 8 + J;
+      {
+        float v[16];
+        if (row_base != nullptr) {
+          if constexpr (kPD == 3) {
+            DecodeC<kQ, J>(rc, part, hd, hm, v);
+          } else {
+            DecodeRawJ<kQ, J>(raw[kSet], hd, hm, v);
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < 16; ++i) v[i] = 0.0F;
+        }
+        v16h h;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) h[i] = static_cast<_Float16>(v[i]);
+        *reinterpret_cast<v16h*>(&s_w[wr * kStride + part * 16]) = h;
+      }
+#pragma unroll
+      for (int i = 0; i < kActPer; ++i) {
+        const int c = tid + i * kThreads;
+        if (c < BN * 4) {
+          *reinterpret_cast<uint4*>(&s_x[(c >> 2) * kStride + (c & 3) * 8]) =
+              act[kSet][i];
+        }
+      }
+      __syncthreads();
+      if (kb + kAhead < num_steps) {
+        constexpr int kNext = (J + kAhead) % 8;
+        constexpr int kSbAdd = (J + kAhead) / 8;
+        if (row_base != nullptr) {
+          const std::uint8_t* nb =
+              row_base +
+              static_cast<std::size_t>(sb + kSbAdd) * BlockBytes<kQ>();
+          if constexpr (kPD == 3) {
+            FetchC<kQ, kNext>(nb, part, rc);
+          } else {
+            FetchRawJ<kQ, kNext, kPD>(nb, part, raw[kSet]);
+          }
+        }
+        fetch_x(kb + kAhead, act[kSet]);
+      }
+#pragma unroll
+      for (int hk = 0; hk < 2; ++hk) {
+        if (kSkip && wave_tok >= live_rows) {
+          break;
+        }
+        v16h a[kRF];
+#pragma unroll
+        for (int i = 0; i < kRF; ++i) {
+          a[i] = *reinterpret_cast<const v16h*>(
+              &s_w[(wave_row + i * 16 + sub) * kStride + hk * 16]);
+        }
+#pragma unroll
+        for (int j = 0; j < kTF; ++j) {
+          if (kSkip && wave_tok + j * 16 >= live_rows) {
+            continue;
+          }
+          const v16h b = *reinterpret_cast<const v16h*>(
+              &s_x[(wave_tok + j * 16 + sub) * kStride + hk * 16]);
+#pragma unroll
+          for (int i = 0; i < kRF; ++i) {
+            acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], b,
+                                                                  acc[i][j]);
+          }
+        }
+      }
+      __syncthreads();
+      // No scheduling across stages: keeps each stage's registers its own.
+      __builtin_amdgcn_sched_barrier(0);
+    };
+    const int num_sb = num_steps / 8;
+    for (int sb = 0; sb < num_sb; ++sb) {
+      stage.template operator()<0>(sb);
+      stage.template operator()<1>(sb);
+      stage.template operator()<2>(sb);
+      stage.template operator()<3>(sb);
+      stage.template operator()<4>(sb);
+      stage.template operator()<5>(sb);
+      stage.template operator()<6>(sb);
+      stage.template operator()<7>(sb);
+    }
+  } else {
+  // kPD 3 here: each byte of a superblock loaded once (RawC), the sub-block
+  // index at run time.
+  RawC rcr{};
+  const std::uint8_t* row_c =
+      w_expert + static_cast<std::size_t>(w_row) * row_bytes;
+  Raw raw{make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u), 0u};
+  if constexpr (kPD == 3) {
+    if (w_row < m_i) {
+      FetchCR<kQ>(row_c, 0, part, rcr);
+    }
+  } else {
+    raw = fetch_w(0);
+  }
   uint4 act[kActPer];
   fetch_x(0, act);
   for (int kb = 0; kb < num_steps; ++kb) {
     {
       float v[16];
       if (w_row < m_i) {
+        if constexpr (kPD == 3) {
+          raw = RawFromC<kQ>(rcr, kb % 8, part);
+        }
         DecodeRaw<kQ>(raw, kb % 8, v);
       } else {
 #pragma unroll
@@ -348,13 +697,25 @@ __launch_bounds__(kThreads) __global__
     }
     __syncthreads();
     if (kb + 1 < num_steps) {
-      raw = fetch_w(kb + 1);
+      if constexpr (kPD == 3) {
+        if (w_row < m_i) {
+          FetchCR<kQ>(row_c + static_cast<std::size_t>((kb + 1) / 8) *
+                                  BlockBytes<kQ>(),
+                      (kb + 1) % 8, part, rcr);
+        }
+      } else {
+        raw = fetch_w(kb + 1);
+      }
       fetch_x(kb + 1, act);
     }
     // K values 0..15 of the stage for every output of the wave, then
     // 16..31: each output's chain is the same two steps in the same order.
+    // A wave whose tokens are all past the live rows only decodes.
 #pragma unroll
     for (int hk = 0; hk < 2; ++hk) {
+      if (kSkip && wave_tok >= live_rows) {
+        break;
+      }
       v16h a[kRF];
 #pragma unroll
       for (int i = 0; i < kRF; ++i) {
@@ -363,6 +724,9 @@ __launch_bounds__(kThreads) __global__
       }
 #pragma unroll
       for (int j = 0; j < kTF; ++j) {
+        if (kSkip && wave_tok + j * 16 >= live_rows) {
+          continue;
+        }
         const v16h b = *reinterpret_cast<const v16h*>(
             &s_x[(wave_tok + j * 16 + sub) * kStride + hk * 16]);
 #pragma unroll
@@ -373,6 +737,7 @@ __launch_bounds__(kThreads) __global__
       }
     }
     __syncthreads();
+  }
   }
 
   // Lane (sub, half) holds rows 2l + half of each 16-row fragment i, token
@@ -434,12 +799,34 @@ void LaunchTile(dim3 grid, const std::uint8_t* wb, const __half* x,
                 const std::int32_t* rows_in, const std::int32_t* rows_out,
                 __half* out, std::size_t m, std::size_t k, hipStream_t stream) {
   if (g_reference_layout) {
-    hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, BN, false, 8, false>), grid,
-                       dim3(kThreads), 0, stream, wb, x, tiles, pad_bounds,
-                       rows_in, rows_out, out, m, k);
+    hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, BN, false, 8, false, false>),
+                       grid, dim3(kThreads), 0, stream, wb, x, tiles,
+                       pad_bounds, rows_in, rows_out, out, m, k);
+  } else if (!g_skip_dead) {
+    hipLaunchKernelGGL(
+        (KqRoutedF16Kernel<kQ, BN, false, LayoutRows(BN), true, false>), grid,
+        dim3(kThreads), 0, stream, wb, x, tiles, pad_bounds, rows_in,
+        rows_out, out, m, k);
+  } else if (g_superblock && g_fetch_mode == 3) {
+    hipLaunchKernelGGL(
+        (KqRoutedF16Kernel<kQ, BN, false, LayoutRows(BN), true, true, true,
+                           3>),
+        grid, dim3(kThreads), 0, stream, wb, x, tiles, pad_bounds, rows_in,
+        rows_out, out, m, k);
+  } else if (g_superblock && g_fetch_mode == 2) {
+    hipLaunchKernelGGL(
+        (KqRoutedF16Kernel<kQ, BN, false, LayoutRows(BN), true, true, true,
+                           2>),
+        grid, dim3(kThreads), 0, stream, wb, x, tiles, pad_bounds, rows_in,
+        rows_out, out, m, k);
+  } else if (g_superblock) {
+    hipLaunchKernelGGL(
+        (KqRoutedF16Kernel<kQ, BN, false, LayoutRows(BN), true, true, true>),
+        grid, dim3(kThreads), 0, stream, wb, x, tiles, pad_bounds, rows_in,
+        rows_out, out, m, k);
   } else {
     hipLaunchKernelGGL(
-        (KqRoutedF16Kernel<kQ, BN, false, LayoutRows(BN), true>), grid,
+        (KqRoutedF16Kernel<kQ, BN, false, LayoutRows(BN), true, true>), grid,
         dim3(kThreads), 0, stream, wb, x, tiles, pad_bounds, rows_in,
         rows_out, out, m, k);
   }
@@ -481,14 +868,57 @@ void LaunchDenseTile(const std::uint8_t* wb, const __half* x, float* out,
                      hipStream_t stream) {
   const dim3 grid(static_cast<unsigned int>(m / kBM),
                   static_cast<unsigned int>((n + BN - 1) / BN));
+  // The superblock loop with each byte loaded once fits the registers of
+  // the 128-token tile and of Q4_K's 64-token tile.
+  constexpr bool kSbBytes = BN == 128 || (BN == 64 && kQ == kQ4K);
+  if constexpr (kSbBytes) {
+    if (!g_reference_layout && g_superblock && g_fetch_mode == 3) {
+      hipLaunchKernelGGL(
+          (KqRoutedF16Kernel<kQ, BN, true, LayoutRows(BN), true, false, true,
+                             3>),
+          grid, dim3(kThreads), 0, stream, wb, x, nullptr, nullptr, nullptr,
+          nullptr, nullptr, m, k, out, static_cast<int>(n));
+      return;
+    }
+  }
+  // Q4_K's 256-token tile runs out of registers with the loop unrolled: it
+  // takes the per-stage loop that still loads each byte once. (Q6_K's
+  // per-stage loop would need scratch for it; its 256-token tile keeps the
+  // loads per stage.)
+  if constexpr (!kSbBytes && kQ == kQ4K) {
+    if (!g_reference_layout && g_superblock && g_fetch_mode == 3) {
+      hipLaunchKernelGGL(
+          (KqRoutedF16Kernel<kQ, BN, true, LayoutRows(BN), true, false,
+                             false, 3>),
+          grid, dim3(kThreads), 0, stream, wb, x, nullptr, nullptr, nullptr,
+          nullptr, nullptr, m, k, out, static_cast<int>(n));
+      return;
+    }
+  }
   if (g_reference_layout) {
-    hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, BN, true, 8, false>), grid,
-                       dim3(kThreads), 0, stream, wb, x, nullptr, nullptr,
-                       nullptr, nullptr, nullptr, m, k, out,
+    hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, BN, true, 8, false, false>),
+                       grid, dim3(kThreads), 0, stream, wb, x, nullptr,
+                       nullptr, nullptr, nullptr, nullptr, m, k, out,
                        static_cast<int>(n));
-  } else {
+  } else if (g_superblock && g_fetch_mode == 2 && BN <= 128) {
     hipLaunchKernelGGL(
-        (KqRoutedF16Kernel<kQ, BN, true, LayoutRows(BN), true>), grid,
+        (KqRoutedF16Kernel<kQ, BN, true, LayoutRows(BN), true, false,
+                           BN <= 128, 2>),
+        grid, dim3(kThreads), 0, stream, wb, x, nullptr, nullptr, nullptr,
+        nullptr, nullptr, m, k, out, static_cast<int>(n));
+  } else if (g_superblock && BN <= 128) {
+    // The 256-token tile keeps the per-stage loop: unrolled over a
+    // superblock it runs out of registers.
+    hipLaunchKernelGGL(
+        (KqRoutedF16Kernel<kQ, BN, true, LayoutRows(BN), true, false,
+                           BN <= 128>),
+        grid, dim3(kThreads), 0, stream, wb, x, nullptr, nullptr, nullptr,
+        nullptr, nullptr, m, k, out, static_cast<int>(n));
+  } else {
+    // Dense tiles are full but for the last one: no dead-row skip (its
+    // branches slow the full tiles down).
+    hipLaunchKernelGGL(
+        (KqRoutedF16Kernel<kQ, BN, true, LayoutRows(BN), true, false>), grid,
         dim3(kThreads), 0, stream, wb, x, nullptr, nullptr, nullptr, nullptr,
         nullptr, m, k, out, static_cast<int>(n));
   }
@@ -636,6 +1066,14 @@ extern "C" void superroc_kq_decode_row_host(int qtype, const void* row,
 
 extern "C" void superroc_kq_reference_layout(int on) {
   g_reference_layout = on != 0;
+}
+
+extern "C" void superroc_kq_skip_dead(int on) { g_skip_dead = on != 0; }
+
+extern "C" void superroc_kq_superblock(int on) { g_superblock = on != 0; }
+
+extern "C" void superroc_kq_fetch_mode(int mode) {
+  g_fetch_mode = mode >= 1 && mode <= 3 ? mode : 3;
 }
 
 extern "C" void superroc_kq_dense_tile(int tile) {

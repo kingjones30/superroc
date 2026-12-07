@@ -49,6 +49,19 @@ void superroc_kq_decode_row_host(int qtype, const void* row, std::size_t k,
 /// (the first version), which must give the same bits; 0 the default.
 void superroc_kq_reference_layout(int on);
 
+/// Tests and benches: 0 multiplies every token fragment of a tile (the
+/// behaviour before the dead-row skip), 1 the default skip.
+void superroc_kq_skip_dead(int on);
+
+/// Tests and benches: 0 runs the K loop one stage at a time (sub-block
+/// index at run time), 1 the default superblock-unrolled loop.
+void superroc_kq_superblock(int on);
+
+/// Tests and benches: how the superblock loop fetches weight bytes: 1 one
+/// stage ahead, 2 two stages ahead, 3 (default) one stage ahead with each
+/// byte of a superblock loaded once.
+void superroc_kq_fetch_mode(int mode);
+
 /// Tests and benches: force the dense token tile (64, 128 or 256); any other
 /// value restores the automatic choice.
 void superroc_kq_dense_tile(int tile);
