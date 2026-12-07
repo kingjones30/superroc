@@ -4023,6 +4023,10 @@ __launch_bounds__(kBlock) __global__
   for (std::uint32_t w = threadIdx.x; w < mask_words; w += blockDim.x) {
     words[w] = complete <= budget ? 0xFFFFFFFFu : 0u;
   }
+  // Other waves set bits in these words with atomicOr further down. The
+  // barriers in between wait for LDS only, not for global stores, so
+  // finish this initialisation before them.
+  __threadfence_block();
   if (complete <= budget) {
     return;
   }
@@ -4509,6 +4513,10 @@ __launch_bounds__(1024) __global__
   std::uint32_t* words = mask + static_cast<std::size_t>(t) * mask_words;
   for (std::uint32_t w = threadIdx.x; w < mask_words; w += blockDim.x)
     words[w] = complete <= budget ? 0xFFFFFFFFu : 0u;
+  // Other waves set bits in these words with atomicOr further down. The
+  // barriers in between wait for LDS only, not for global stores, so
+  // finish this initialisation before them.
+  __threadfence_block();
   if (complete <= budget)
     return;
   const std::uint32_t n = counts[t];
