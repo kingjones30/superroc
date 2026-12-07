@@ -641,6 +641,47 @@ void ColdAssignmentKeepsLiveFrontiers() {
     assert(turn(conversation) == frontier);
   }
 }
+void FailedLiveFrontierIndexKeepsReplyAndSlot() {
+  // Indexing the live frontier reserves metadata. When that reservation
+  // fails the finished reply must still commit, and the session must stay
+  // usable: the next turn starts without a live frontier.
+  class LedgerRunner final : public Runner {
+  public:
+    mutable cache::ResourceLedger* cache_ledger{};
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger, std::size_t ram) const override {
+      cache_ledger = &ledger;
+      return Runner::CreateComponentCacheResources(ledger, ram);
+    }
+  };
+  auto runner = std::make_shared<LedgerRunner>();
+  ComponentTextCache cache(runner, 1, 1 << 22, {});
+  std::vector<TextRunnerToken> conversation(12, 7);
+  auto first = cache.Acquire(conversation, {}, {}, true, 0, true);
+  auto& state = dynamic_cast<State&>(first->state());
+  runner->adapter->Append(state.slot, conversation, conversation);
+  assert(runner->cache_ledger);
+  runner->cache_ledger->FailAfter(cache::LedgerStep::kReserve, 0);
+  bool committed = false;
+  try {
+    (void)first->Commit({}, {}, conversation);
+    committed = true;
+  } catch (...) {
+  }
+  runner->cache_ledger->ClearFaults();
+  assert(committed && "a failed live frontier index failed the reply");
+  conversation.push_back(8);
+  std::unique_ptr<ComponentTextCache::Lease> second;
+  try {
+    second = cache.Acquire(conversation, {}, {}, true, 0, true);
+  } catch (const cache::SlotBusy&) {
+  }
+  assert(second && "a failed live frontier index left the session busy");
+  assert(!second->cache_hit());
+  auto& resumed = dynamic_cast<State&>(second->state());
+  runner->adapter->Append(resumed.slot, conversation, conversation);
+  (void)second->Commit({}, {}, conversation);
+}
 void ColdSideRequestsKeepPreservedDeepFrontier() {
   auto runner = std::make_shared<Runner>();
   runner->defer_idle = true;
@@ -1620,6 +1661,7 @@ int main() {
   ImageAfterCachedTextPrefixCaptures();
   ColdAssignmentPrefersPreservedSlot();
   ColdAssignmentKeepsLiveFrontiers();
+  FailedLiveFrontierIndexKeepsReplyAndSlot();
   ColdSideRequestsKeepPreservedDeepFrontier();
   ReuseAndBranches();
   EditBoundariesSurviveActualBackingPressure();

@@ -1592,16 +1592,29 @@ std::size_t ComponentTextCache::Lease::Commit(
       impl_->cache->resources->adapter->Positions(impl_->slot.Execution());
   const auto location = impl_->slot.Location();
   impl_->slot.Commit();
+  std::optional<std::string> dropped;
   {
     const std::lock_guard lock(impl_->cache->mutex);
     impl_->entry->live_tokens = live;
     impl_->entry->live_input = At(impl_->input, impl_->prompt.size());
-    impl_->entry->live = impl_->cache->index.Insert(cache::LiveFrontier{
-        location, std::move(live), impl_->cache->identity,
-        At(impl_->input, impl_->prompt.size()), std::move(positions)});
+    try {
+      impl_->entry->live = impl_->cache->index.Insert(cache::LiveFrontier{
+          location, std::move(live), impl_->cache->identity,
+          At(impl_->input, impl_->prompt.size()), std::move(positions)});
+    } catch (const std::exception& error) {
+      // The reply is complete; only its reuse is lost. Leave the entry free
+      // with no live frontier, as acquisition leaves it, so the next request
+      // resumes from a checkpoint or from zero. The committed slot needs no
+      // release: cold acquisition resets it.
+      impl_->entry->live.reset();
+      impl_->entry->live_tokens.clear();
+      dropped = error.what();
+    }
     impl_->entry->busy = false;
   }
   impl_->active = false;
+  if (dropped)
+    Logger::Info("cache", "event=live_frontier_dropped reason=" + *dropped);
   return bytes;
 }
 void ComponentTextCache::Lease::Invalidate() noexcept {
