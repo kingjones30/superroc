@@ -964,13 +964,15 @@ std::shared_ptr<const QwenGpuKvSegment> QwenGpuArena::SnapshotBase(
   const std::uint32_t rows = std::min(kv_lineage_rows_, valid_context);
   if (base == nullptr || rows == 0 || base->depth >= kMaxKvSegmentDepth)
     return nullptr;
-  // Segments that start at or past the first row to copy serve none of the
-  // new snapshot's rows.
-  while (base != nullptr && base->begin >= rows)
+  // A segment that ends past the first row to copy holds rows the new
+  // snapshot never reads (a clip rewrote them, or the snapshot is earlier
+  // than the lineage). Chaining on it would keep those rows alive with no
+  // charge, so chain on the segment before it and copy from that one's end.
+  while (base != nullptr && base->end > rows)
     base = base->previous;
   if (base == nullptr)
     return nullptr;
-  *begin = rows;
+  *begin = base->end;
   return base;
 }
 
@@ -1666,8 +1668,10 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
   // own row count: an earlier non-held compact restore cleared the window
   // rows below (valid - window), which an ancestor's windows may need.
   const bool holds_windows = [&] {
-    if (!holds_rows || CacheSkipRowsOnly()) return false;
-    if (!snapshot.compact_chain_) return true;
+    if (!holds_rows || CacheSkipRowsOnly())
+      return false;
+    if (!snapshot.compact_chain_)
+      return true;
     return kv_lineage_.lock().get() == snapshot.kv_.get() &&
            kv_lineage_rows_ == snapshot.valid_context_;
   }();

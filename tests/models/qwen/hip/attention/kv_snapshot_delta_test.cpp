@@ -274,19 +274,22 @@ void TestStorage(QwenKvCacheStorage storage) {
   check(*first, 8, 8.0F, "first snapshot after increments");
 
   // Rows past a lower position are rewritten: the next snapshot must copy
-  // them again, not borrow the older rows.
+  // them again, not borrow the older rows. A clip inside the last segment
+  // chains on the segment before it, so the clipped rows are not kept.
   live.ClipSnapshotLineage(25);
   stamp(25, 40, 120);
   Upload(image, planes);
   SetRecurrent(live, 41.0F);
   const auto clipped = live.SaveSnapshot(40);
-  Expect(clipped->KvSharedRows() == 25, "a clip copies from the clip on");
+  Expect(clipped->KvSharedRows() == 20,
+         "a clip inside the last segment copies from that segment's start");
   check(*clipped, 40, 41.0F, "after a clip");
 
   // A snapshot at the lineage's own position shares its rows.
   SetRecurrent(live, 41.0F);
   const auto same = live.SaveSnapshot(40);
-  Expect(same->KvSharedRows() == 25, "same position shares the segment");
+  Expect(same->KvSharedRows() == clipped->KvSharedRows(),
+         "same position shares the segment");
   check(*same, 40, 41.0F, "same position");
 
   // A long chain of one-row increments: past the depth cap a snapshot is a
@@ -311,6 +314,8 @@ void TestStorage(QwenKvCacheStorage storage) {
     const auto past = chain.SaveSnapshot(41);
     chain.ClipSnapshotLineage(40);
     const auto back = chain.SaveSnapshot(40);
+    Expect(back->KvSharedRows() == snapshots[39]->KvSharedRows(),
+           "a clip at a segment's end still shares that segment");
     check(*back, 40, 41.0F, "snapshot after a clip to an earlier end");
     check(*past, 41, 41.0F, "snapshot past the clip");
   }
@@ -430,7 +435,8 @@ void TestCompact() {
   stamp(20, 41, 90);
   SetRecurrent(live, 5.0F);
   const auto third = live.SaveSnapshot(41);
-  Expect(third->KvSharedRows() == 20, "compact clip copies 20..41");
+  Expect(third->KvSharedRows() == 12,
+         "compact clip inside the last segment copies from its start");
   check(*third, 41, 5.0F, "compact after a clip");
   check(*first, 12, 3.0F, "compact first after increments");
   // A skipped restore leaves the full layers and restores the windows the
