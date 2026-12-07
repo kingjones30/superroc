@@ -183,6 +183,17 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(qwen_attention_kv_storage_ops_test
     tests/models/qwen/hip/attention/kv_storage_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;decode;long-context;snapshot;opt-c0133-fp16-kv")
+  add_qwen_hip_test(qwen_moe_routed_f16_repeat_test
+    tests/models/qwen/hip/moe_routed_f16_repeat_test.cpp
+    "hip;gpu;qwen;moe;kernels;determinism")
+  # Its debug modes launch small kernels of their own.
+  set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/tests/models/qwen/hip/moe_routed_f16_repeat_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  # Alone on the GPU it must be exact; run two copies at once by hand to
+  # check the shared-GPU case.
+  set_tests_properties(qwen_moe_routed_f16_repeat_test
+    PROPERTIES RUN_SERIAL TRUE)
   add_qwen_hip_test(qwen_attention_fusion_ops_test
     tests/models/qwen/hip/attention/qk_rope_kv_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;fusion;opt-c010-qk-rope-kv")

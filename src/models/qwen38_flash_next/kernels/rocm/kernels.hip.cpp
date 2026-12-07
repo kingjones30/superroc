@@ -8309,6 +8309,12 @@ __global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
                                       std::int32_t* __restrict__ rows_slot,
                                       std::uint32_t n_experts) {
   __shared__ std::int32_t padded[1024];
+  // The bucket starts, for the clear below. The barrier in this file orders
+  // LDS only (no global store wait, no L0 invalidate), so the clear must not
+  // read back the pad_bounds stores of thread 0: a wave can load before
+  // those stores land, or (WGP mode) from the other compute unit's stale
+  // cache, and see the previous call's bounds.
+  __shared__ std::int32_t starts[1024];
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
     padded[e] = static_cast<std::int32_t>((counts[e] + 15u) / 16u * 16u);
     cursors[e] = 0;
@@ -8318,6 +8324,7 @@ __global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
     std::int32_t running = 0;
     for (std::uint32_t e = 0; e < n_experts; ++e) {
       pad_bounds[e] = running;
+      starts[e] = running;
       running += padded[e];
     }
     pad_bounds[n_experts] = running;
@@ -8328,7 +8335,7 @@ __global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
     for (std::uint32_t row = counts[e];
          row < static_cast<std::uint32_t>(padded[e]); ++row) {
-      const auto at = pad_bounds[e] + row;
+      const auto at = starts[e] + row;
       rows_token[at] = -1;
       rows_slot[at] = -1;
     }
