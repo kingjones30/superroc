@@ -969,6 +969,13 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_FUSE_ROUTER", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_SIDE", "attn", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_SNAPSHOT_SWA_COMPACT", "1", kExact}},
+    // Long context: the decode combine with prefetched split loads, and the
+    // prompt-pass attention scheduled for this geometry (full and window
+    // layers; same bytes as the shared kernel with SUPERROC_ATTN_FASTEDGE,
+    // which the two prompt switches need to act).
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_COMBINE_PF", "1", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_PF_ATTN", "1", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_PF_SWA", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_ATTN_FASTEDGE", "1", kTuned}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_F16_DENSE", "1", kTuned}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_KV16_DECODE", "1", kTuned}},
