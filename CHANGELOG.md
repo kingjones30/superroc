@@ -6,6 +6,45 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+### Fixed
+
+- A held restore of an earlier snapshot keeps the right sliding-window rows
+  when delta snapshots and restore skipping are on.
+- Snapshots no longer fail for a KV width that is not a multiple of 32 when
+  the KV cache is not int8.
+- On Flint, a prompt is cut only on its own checkpoint plan, so another
+  prompt in the cache or a waiting request no longer changes how it is
+  computed.
+- Inkling 2 replies are the same streamed and not streamed after a tool
+  call, for text starting with '<', for cut tool names and for malformed
+  tool calls.
+- The perplexity tool fails when it cannot write its per-token loss file.
+- The paired gate/up kernels refuse a K size their loop cannot handle.
+- The drafter never writes more drafts than its buffer holds.
+- With the canonical cache, a boundary shared with a waiting request is
+  kept as a branch point.
+- `SUPERROC_INK_MOE_GATE_PLAN_ROWS=0` turns the plan-fed gate off, and
+  values above 8 mean 8.
+- With delta snapshots, a snapshot after a rollback no longer keeps unused
+  rows alive.
+- A drafter snapshot shorter than its window holds only the memory it
+  reports.
+- The chat and prompt commands use each model's own chat template (Flint,
+  Muse Glimmer, LFM2, Inkling 2).
+- The benchmark allocates enough context for long generation runs.
+
+### Changed
+
+- Flint: long prompts compute faster and replies are identical. The
+  prompt-pass attention of the full-attention and sliding-window layers and
+  the decode split-K combine read the key/value cache in their own forms
+  (`SUPERROC_FLINT_PF_ATTN`, `SUPERROC_FLINT_PF_SWA`,
+  `SUPERROC_FLINT_COMBINE_PF`, on in the exact recipe tier; per-token losses
+  are identical). Measured on one Ryzen AI Max+ 395, alternating sessions:
+  prompts of 32,533 tokens go from 2,058 to 2,286 tok/s and prompts of
+  57,542 tokens from 1,550 to 1,765 tok/s; generation after those prompts
+  goes from 52.74 to 54.01 and from 44.50 to 46.37 tok/s.
+
 ## [0.22.7] - 2026-12-07
 
 ### Added
