@@ -668,8 +668,8 @@ The first serving of a prompt longer than 2,048 tokens cut the prompt pass
 at checkpoint rows (multiples of 2,048 tokens) so that checkpoints could be
 stored there; a repeat that found them stored read the prompt without those
 cuts. The two shapes round differently (token scores differ by about 1e-4),
-so the first reply could differ from later ones; both are valid. Later
-releases cut a repeat at the same rows as its first serving.
+so the first reply could differ from later ones; both are valid. Release
+0.22.7 and later cut a repeat at the same rows as its first serving.
 `SUPERROC_CACHE_GRID_CHECKPOINTS=N`, read by the text model runner, sets how
 many such mid-prompt checkpoints a long prompt gets (0 to 4, default 4); `0`
 serves the prompt without them. Qwen4-35B-A3B, Qwen3.8-Flash-Next and

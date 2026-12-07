@@ -6,6 +6,116 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.22.7] - 2026-12-07
+
+### Added
+
+- Incremental session snapshots, off by default. With `SUPERROC_CACHE_DELTA=1`
+  a snapshot of a chat copies only the key / value rows written since the last
+  snapshot and shares the older rows; with `SUPERROC_CACHE_RESTORE_SKIP=1` a
+  restore skips the rows the cache still holds. A later turn of a long chat
+  then costs time in proportion to its new tokens instead of the whole
+  conversation. The cache still counts every snapshot at its full size, and
+  snapshot files on disk are unchanged. Flint 1.1 with `--recipe tuned`, a
+  three-turn chat on a 26,496-token document: the first token of turns 2 and 3
+  arrives after 0.555 / 0.562 s without the switches and 0.216 / 0.220 s with
+  both; replies and cached token counts are identical.
+- `SUPERROC_CACHE_TIMELINE=1` logs one line per cache event of a request
+  (restore, prompt step, snapshot) with a monotonic time stamp in milliseconds,
+  to place each event inside the request's time to first token. No change in
+  behaviour.
+- `qfn_ppl` (Qwen4 and Qwen3.8-Flash-Next) writes the loss of every scored
+  token to a file with `QFN_PPL_NLL=FILE`, so two builds can be compared token
+  by token.
+
+### Changed
+
+- Qwen4-35B-A3B on the official Q4_K_M file: a faster prompt pass, replies
+  identical. The routed K-quant down pass skips the matrix steps past an
+  expert's last token and loads each weight byte once, experts of 64 rows or
+  fewer keep their weights in registers (`SUPERROC_FN_KQ_DOWN_REG`, on by
+  default; `=0` turns it off), and each dense projection takes its token tile
+  from a measured table. On a Ryzen AI Max+ 395 with the MTP drafter at
+  `--draft-tokens 2`, thinking off, 0.22.6 against 0.22.7 in alternating runs:
+  new prompts of 942 / 2,112 / 9,141 / 36,061 tokens go from 2,080.9 / 2,341.5 /
+  2,276.8 / 2,255.0 to 2,368.9 / 2,576.4 / 2,449.3 / 2,403.2 tok/s; generation is
+  unchanged (within 0.2 %). Replies are identical on every request and the
+  per-token losses of a perplexity run are byte-identical (5.0927). The ROCmFP4
+  file with its overlay is not affected (prompt and generation within 1 %).
+- Inkling 2 Mini: a faster prompt pass, replies identical. Four exact changes
+  join the family's exact tier: the expert down GEMM runs on 256-row blocks
+  with its weights in registers (`SUPERROC_INK_MOE_DOWN_REG`), the fused expert
+  gate / up GEMM runs on 256-row blocks (`SUPERROC_INK_MOE_GATE256`; it acts
+  where the tuned recipe's `SUPERROC_INK_MOE_SITU_FUSED` is on), the matrix-unit
+  control down reads its inputs once (`SUPERROC_INK_CTRL_ONEREAD`; it acts where
+  the tuned recipe's `SUPERROC_INK_CTRL_MMA` is on), and the norms and the
+  attention gate store only the F16 copy that the next step reads
+  (`SUPERROC_INK_DEAD_F32`). Per-token losses are byte-identical to 0.22.6 (18
+  of 18 loss files). With `--recipe tuned` and the DSpark drafter loaded, 0.22.6
+  against 0.22.7 in alternating runs: new prompts of 2,166 / 9,683 / 38,543
+  tokens go from 1,911.6 / 1,900.8 / 1,708.5 to 1,997.4 / 2,016.9 / 1,804.7
+  tok/s, and the first token of prompts of 981 to 38,543 tokens arrives 3.0 to
+  6.0 % sooner. Without `--recipe tuned` (same drafter) the prompt pass is
+  0.1 % slower to 4.7 % faster on the same prompts.
+- Inkling 2 Mini, drafting: the verify pass uses the plan-fed expert gate / up
+  kernel for every number of drafted rows; before, rows four to eight took a
+  self-planning kernel that cost more per row
+  (`SUPERROC_INK_MOE_GATE_PLAN_ROWS=1..8` sets the last row count that uses the
+  plan-fed kernel; `SUPERROC_INK_MOE_GATE_LEAN=0` keeps the self-planning
+  kernel's pair table). Replies are identical on every request, and the
+  DFlash2 drafter's drafted and accepted token counts match 0.22.6's (the
+  DSpark drafter's counts vary from session to session on both builds). With
+  `--recipe tuned` and the DFlash2 drafter at `-d 7`: 63.6 tok/s on nine short
+  prompts, 52.7 after 2K and 48.7 after 8K tokens, against 62.7 / 52.2 / 48.2
+  measured the same way on 0.22.5 (DSpark drafter: 56.4 / 51.6 / 47.5 against
+  56.0 / 51.2 / 47.3).
+- Flint and Flint 1.1 with the DFlash2 drafter: the drafter's prompt work
+  holds up the first token less. The rows the drafter reads go to the GPU in
+  one upload, snapshot copies are queued instead of waited for, the drafter
+  runs on its own non-blocking stream, a spare pair of snapshot buffers is
+  refilled off the request path, and later passes of a long prompt copy only
+  the rows the drafter reads. `SUPERROC_FLINT_DRAFT_ASYNC=0` keeps the old
+  waits. Replies and draft counts are identical. With `--recipe tuned`,
+  `-d 3` and `--prompt-lookup`, 0.22.6 against 0.22.7 in alternating runs
+  (mean of 3) on prompts of 845 / 1,872 / 8,226 / 32,614 tokens: the first
+  token arrives 4.4 / 4.2 / 1.9 % sooner on Flint 1.1 (unchanged at 32,614)
+  and 4.0 / 4.3 / 1.1 / 0.9 % sooner on Flint; without the drafter both files
+  are unchanged (within 2 %). The prompt pass with the drafter loaded is still
+  1 to 9 % slower than without it.
+
+### Fixed
+
+- Flint 1.0 and 1.1, any recipe: a repeat of a prompt longer than 2,048 tokens
+  now gives the same reply as its first serving; this lifts the known limit of
+  0.22.6. The prompt pass is cut at the same rows whether or not the cache
+  already holds a checkpoint there. On every model, a checkpoint that cannot be
+  stored for lack of memory no longer changes the shape of the prompt pass:
+  the copy is dropped and the drop is logged once
+  (`event=in_pass_capture_dropped`). In the release checks the same prompt of
+  3K, 5K and 8K tokens served twice gave the same tokens and log
+  probabilities on both Flint files, with and without `--recipe tuned`; Flint
+  1.1 with `--recipe tuned`, prompts of 924 to 7,446 tokens each served twice
+  gave 32 of 32 identical replies (0.22.6: 15 of 32), and a second run with
+  prompts of 927 to 7,451 tokens gave 24 of 24 (0.22.6: 8 of 24).
+  `SUPERROC_CACHE_GRID_CHECKPOINTS=0` is no longer needed for this.
+- Inkling 2 Mini: when the token limit cut a reply exactly on the header of
+  the next block, or inside the name of a tool block, the bare header went
+  into the reply's content. Cut-off framing with no payload now emits nothing,
+  on the buffered and on the streamed path. Every Inkling 2 release so far was
+  affected.
+- Qwen3.8-Flash-Next: the two kernels that build the attention selection
+  masks fence their initial stores before other waves set bits in the same
+  words. No failure of this kind was seen; it closes the pattern behind the
+  routed-bucket fix of 0.22.6. The release checks ran both kernels 4,000 times
+  per copy, alone and as two and four copies at once, with no changed mask.
+
+### Known limits
+
+- Flint 1.0 and 1.1: a turn that continues from a cached prefix is not
+  bit-equal to a cold serving of the whole conversation. The reused prefix
+  moves where the prompt pass is cut, and the two shapes round differently;
+  both replies are valid results. A repeat of the same prompt is identical.
+
 ## [0.22.6] - 2026-12-07
 
 ### Fixed

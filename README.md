@@ -269,8 +269,16 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Use 0.22.6 or later** when anything else shares the GPU with a mixture-of-experts model (a second model server,
   another GPU job, a desktop session): earlier releases could compute a few token rows of a prompt pass with the wrong
   expert in that case. Results of a single process are bit-identical to 0.22.5, so the 0.22.5 figures on this page stand.
-- **Prebuilt package**: `superroc-0.22.6-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.22.6 release](https://github.com/kingjones30/superroc/releases/tag/v0.22.6) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Faster prompt passes, replies identical** (0.22.7): Qwen4-35B-A3B on the official Q4_K_M file 6 to 14 % faster
+  on new prompts of 942 to 36,068 tokens, Inkling 2 Mini 4 to 6 % faster on 2,166 to 38,543 tokens with
+  `--recipe tuned`; with the DFlash2 drafter, Flint's first token arrives up to 4.4 % sooner.
+- **Flint, first serving equals repeat** (0.22.7): a repeat of a prompt longer than 2,048 tokens gives the same reply as
+  its first serving, on both files and every recipe.
+- **Incremental session snapshots** (0.22.7, off by default): `SUPERROC_CACHE_DELTA=1 SUPERROC_CACHE_RESTORE_SKIP=1`
+  make a later turn of a long chat cost time in proportion to its new tokens (Flint 1.1, 26,496-token chat: first token
+  of turns 2 and 3 after 0.22 s instead of 0.56 s).
+- **Prebuilt package**: `superroc-0.22.7-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.22.7 release](https://github.com/kingjones30/superroc/releases/tag/v0.22.7) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## Build from source
 
@@ -413,9 +421,9 @@ troubleshooting: [docs/LEMONADE.md](docs/LEMONADE.md).
 - Inkling 2 Mini refuses `--prompt-lookup` at load (`inkling2_loop does not support --prompt-lookup yet`).
 - The Flint DFlash2 drafter without `--recipe tuned` gains 6 to 10 % up to 2K tokens of prompt but is 13 to 14 % slower
   than plain serving after a 32K prompt on both Flint files (and 6 % slower after 8K on Flint 1.1).
-- Flint 1.0 and 1.1: the first serving of a prompt longer than 2,048 tokens can give a different reply than later servings of
-  the same prompt (two prompt passes against one; both valid, token scores differ by about 1e-4). A fix follows in the
-  next release; `SUPERROC_CACHE_GRID_CHECKPOINTS=0` avoids it now.
+- Flint 1.0 and 1.1: since 0.22.7 a repeat of a prompt gives the same reply as its first serving, but a turn that
+  continues from a cached prefix is still not bit-equal to a cold serving of the whole conversation (the reused prefix
+  moves where the prompt pass is cut; both replies are valid).
 
 ## Lineage and credits
 

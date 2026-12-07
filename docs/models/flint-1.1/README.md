@@ -114,7 +114,7 @@ raw prose with a high perplexity at every precision; through the chat template t
 - Up to release 0.22.6 the first serving of a prompt longer than 2,048 tokens could give a different reply than later
   servings of the same prompt: the first serving cut the prompt pass at checkpoint rows (multiples of 2,048 tokens), a
   repeat that found the checkpoints stored did not, and the two round differently (token scores differ by about 1e-4);
-  both replies are valid. Later releases cut a repeat at the same rows as its first serving. On 0.22.6 and earlier,
+  both replies are valid. Release 0.22.7 and later cut a repeat at the same rows as its first serving. On 0.22.6 and earlier,
   `SUPERROC_CACHE_GRID_CHECKPOINTS=0` gives the same reply on every serving, without the mid-prompt checkpoints.
 - The engine switches are the Flint family's: see [the Flint card](../flint/README.md#switches).
 

@@ -160,6 +160,18 @@ same replies and a generation rate within one run's variation (52.5 / 53.1 / 50.
 after about 2K, 8K and 32K prompt tokens, MTP drafter;
 [Flash-Next settings](models/qwen3.8-flash-next/README.md#settings)).
 
+Release 0.22.7 adds four Inkling 2 prompt-pass switches to the exact tier:
+`SUPERROC_INK_MOE_DOWN_REG` (the expert down GEMM on 256-row blocks with its
+weights in registers), `SUPERROC_INK_MOE_GATE256` (the fused expert gate / up
+GEMM on 256-row blocks), `SUPERROC_INK_CTRL_ONEREAD` (the matrix-unit control
+down reads its inputs once) and `SUPERROC_INK_DEAD_F32` (norms and the
+attention gate store only the F16 copy the next step reads). Each keeps every
+sum in the same order; per-token losses are byte-identical with and without
+them. `SUPERROC_INK_MOE_GATE256` and `SUPERROC_INK_CTRL_ONEREAD` act only where
+the tuned tier's `SUPERROC_INK_MOE_SITU_FUSED` and `SUPERROC_INK_CTRL_MMA` are
+on, so without `--recipe tuned` (or those switches set by hand) they change
+nothing.
+
 ## Recipe files
 
 ## Use

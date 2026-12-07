@@ -111,7 +111,7 @@ been measured on these files. An F16 routed-expert call that overflows runs agai
 - Up to release 0.22.6 the first serving of a prompt longer than 2,048 tokens could give a different reply than later
   servings of the same prompt: the first serving cut the prompt pass at checkpoint rows (multiples of 2,048 tokens), a
   repeat that found the checkpoints stored did not, and the two round differently (token scores differ by about 1e-4);
-  both replies are valid. Later releases cut a repeat at the same rows as its first serving. On 0.22.6 and earlier,
+  both replies are valid. Release 0.22.7 and later cut a repeat at the same rows as its first serving. On 0.22.6 and earlier,
   `SUPERROC_CACHE_GRID_CHECKPOINTS=0` gives the same reply on every serving, without the mid-prompt checkpoints.
 - Earlier opt-in measurements, now part of the default switches: the four decode fusions raised decode from 69.1 to 72.6
   tok/s and `SUPERROC_FLINT_ATTN_SWAWIN=1` from 72.9 to 74.1 tok/s after a 1.5K-token prompt, outputs byte-identical.

@@ -59,6 +59,83 @@ Super Roc's decode lead comes from the recipe with the DFlash2 draft. Prefill is
 200 questions, chat template, thinking on, temperature 0, lm-evaluation-harness through Lemonade): Super Roc 0.810 with and
 without speculation, llama.cpp 0.805.
 
+## Release 0.22.7 measurements (Strix Halo)
+
+From the 0.22.7 release checks of 2026-12-07 on one AMD Ryzen AI Max+ 395 (gfx1151), 128 GB, ROCm 7.2.4, through the HTTP
+server: one request at a time, temperature 0, cold prompt cache, prompt and generation rates from the client's own timing.
+Tokens per second. The requests, files and serve commands are those of the 0.22.5 measurements below, so the two
+releases can be compared row by row; the 0.22.5 rows that were not repeated stay in that section.
+
+### Qwen4-35B-A3B, release 0.22.7
+
+MTP drafter `mtp-Qwen4-35B-A3B-Q8_0.gguf`, `--draft-tokens 2`, `--context 65536`, thinking off, 256 generated tokens per
+request, mean of 2 runs. The ROCmFP4 file runs with its shared-expert overlay (`SUPERROC_TENSOR_OVERLAY`). The 2,119- and
+36,068-token rows are a different request on the same document files as the 2,112- and 36,061-token rows.
+
+| Prompt tokens | Official Q4_K_M: prompt | generation | ROCmFP4 file + overlay: prompt | generation |
+| ---: | ---: | ---: | ---: | ---: |
+| 942 | 2,368.9 | 87.3 | 2,514.5 | 89.6 |
+| 2,112 | 2,576.4 | 84.4 | 2,694.9 | 82.1 |
+| 2,119 | 2,385.3 | 78.5 | 2,480.3 | 80.6 |
+| 9,141 | 2,449.3 | 84.3 | 2,511.1 | 86.4 |
+| 36,061 | 2,403.2 | 87.6 | 2,445.2 | 87.3 |
+| 36,068 | 2,371.7 | 79.3 | 2,416.0 | 77.9 |
+
+Release 0.22.6 ran the same requests in alternating runs on the same day. Official file, prompt: 2,080.9, 2,341.5,
+2,192.9, 2,276.8, 2,255.0 and 2,234.8 (0.22.7 is 6 to 14 % faster); generation within 0.2 %. ROCmFP4 file: prompt and
+generation within 1 % of 0.22.7. Replies were identical on every request.
+
+### Inkling 2 Mini, release 0.22.7
+
+ROCmFP4 A4H8X file, `--recipe tuned`, `--context 65536`, reasoning strength `none`, greedy. Drafters at `-d 7`: DSpark
+Q8_0, and DFlash2 Q8_0 (`dflash2-inco-Q8_0.gguf`). Generation, mean of 3 runs per request:
+
+| Prompts | No drafter | DSpark | DFlash2 |
+| --- | ---: | ---: | ---: |
+| nine short prompts, 25 to 32 tokens, up to 512 generated (mean over the nine) | 46.8 | 56.4 | 63.6 |
+| summary, prose and code requests on 2,153 to 2,182 tokens, 256 generated | 43.8 | 51.6 | 52.7 |
+| the same three on 9,670 to 9,699 tokens, 256 generated | 42.0 | 47.5 | 48.7 |
+
+Greedy replies were identical with either drafter and without one (15 of 15 requests).
+
+Prompt processing with the DSpark drafter loaded, one request per size, 256 generated tokens, mean of 2 runs: 1,997.4 at
+2,166 tokens, 2,016.9 at 9,683 and 1,804.7 at 38,543 (release 0.22.6 in alternating runs on the same requests: 1,911.6,
+1,900.8 and 1,708.5).
+
+### Flint 1.1 and Flint, release 0.22.7
+
+ROCmFP4 COHERENT-PAS files, `--context 65536 --recipe tuned`. DFlash2: `--speculative dflash2 --dflash-model
+Flint-DFlash2-Q8_0.gguf --draft-policy fixed -d 3 --prompt-lookup`. A summary, a prose and a code request per size, 256
+generated tokens, 2 runs each; per-size means.
+
+| File | Prompt tokens | Prompt, no drafter | Prompt, DFlash2 | Generation, no drafter | Generation, DFlash2 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Flint 1.1 | 832 to 857 | 2,549 | 2,480 | 70.5 | 83.3 |
+| Flint 1.1 | 1,859 to 1,884 | 2,825 | 2,723 | 69.9 | 81.3 |
+| Flint 1.1 | 8,213 to 8,238 | 2,661 | 2,444 | 64.4 | 63.5 |
+| Flint 1.1 | 32,601 to 32,626 | 1,570 | 1,470 | 51.5 | 60.0 |
+| Flint | 832 to 857 | 2,470 | 2,474 | 69.8 | 79.8 |
+| Flint | 1,859 to 1,884 | 2,753 | 2,763 | 69.2 | 75.1 |
+| Flint | 8,213 to 8,238 | 2,600 | 2,567 | 63.9 | 67.3 |
+| Flint | 32,601 to 32,626 | 1,540 | 1,399 | 51.0 | 55.9 |
+
+Greedy replies were identical with and without the drafter (12 of 12 requests per file). Single requests range from
+8.7 % slower (Flint 1.1, summary after 8K) to 36.0 % faster (Flint 1.1, summary after 2K).
+
+### Incremental session snapshots, release 0.22.7
+
+Flint 1.1, `--recipe tuned`, `--context 65536`: a three-turn chat on a document of 26,496 tokens (turns of 26,496,
+26,508 and 26,522 prompt tokens, the earlier turns cached). Time to first token in seconds, one run per server, the
+default server run before and after the one with the switches:
+
+| Server | Turn 1 | Turn 2 | Turn 3 |
+| --- | ---: | ---: | ---: |
+| default | 11.79 | 0.555 | 0.562 |
+| `SUPERROC_CACHE_DELTA=1 SUPERROC_CACHE_RESTORE_SKIP=1` | 11.63 | 0.216 | 0.220 |
+| default, second run | 11.94 | 0.548 | 0.550 |
+
+Replies and cached token counts were identical on all three servers.
+
 ## Release 0.22.5 measurements (Strix Halo)
 
 From the 0.22.5 release checks of 2026-12-06 on one AMD Ryzen AI Max+ 395 (gfx1151), 128 GB, ROCm 7.2.4, through the HTTP
