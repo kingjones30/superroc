@@ -285,6 +285,46 @@ bool SendAll(int fd, std::string_view data) {
   return true;
 }
 
+// An early error answer (a refused body, a refused connection) is written
+// while request bytes are still unread. Closing such a socket makes the
+// kernel reset it, and the reset discards the reply the client has not read
+// yet, so a size problem is indistinguishable from a crash. Shut the write
+// side down and drain what arrives, bounded, so the answer reaches its
+// reader before the socket is closed.
+void DrainRequestBytes(int fd) {
+  (void)::shutdown(fd, SHUT_WR);
+  char sink[4096];
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  while (std::chrono::steady_clock::now() < deadline) {
+    pollfd descriptor{.fd = fd, .events = POLLIN, .revents = 0};
+    const int ready = ::poll(&descriptor, 1, 50);
+    if (ready < 0) {
+      if (errno == EINTR)
+        continue;
+      break;
+    }
+    if (ready == 0)
+      continue;
+    if ((descriptor.revents & (POLLERR | POLLNVAL)) != 0)
+      break;
+    const auto received = ::recv(fd, sink, sizeof(sink), MSG_DONTWAIT);
+    if (received == 0)
+      break;  // The peer stopped sending; nothing more will queue.
+    if (received < 0) {
+      // An empty queue is not an end: a writing client refills it.
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        continue;
+      break;
+    }
+  }
+}
+
+void CloseAfterReply(int fd) {
+  DrainRequestBytes(fd);
+  ::close(fd);
+}
+
 bool SendChunk(int fd, std::string_view data, std::string_view prefix = {}) {
   if (data.empty())
     return prefix.empty() || SendAll(fd, prefix);
@@ -2392,7 +2432,9 @@ void HttpServer::run(bool handle_signals) {
               "server_error", "overloaded");
       response.headers.emplace_back("Retry-After", "1");
       (void)SendAll(client_fd, BuildResponse(response, options_.cors_origin));
-      ::close(client_fd);
+      // The request line and whatever followed are still unread: a bare
+      // close would reset the connection and take the 503 with it.
+      CloseAfterReply(client_fd);
     }
   }
   reap_workers();
@@ -2581,6 +2623,9 @@ void HttpServer::handle_connection(int client_fd) {
   bool response_started = false;
   bool http11 = false;
   int response_status = 0;
+  // Set when the reply answers a request whose declared body was never
+  // read: the bytes are still queued, and closing would reset them away.
+  bool unread_request_bytes = false;
   const auto elapsed_ms = [&] {
     return std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now() - start_time)
@@ -2742,9 +2787,13 @@ void HttpServer::handle_connection(int client_fd) {
 
     HttpResponse resp;
     if (payload_too_large) {
+      // The declared body was never read; drain it before the worker closes.
+      unread_request_bytes = true;
       resp = Err(413, "Payload Too Large", "request body is too large",
                  "invalid_request_error", "payload_too_large");
     } else if (!ok) {
+      // Invalid framing may leave request bytes queued as well.
+      unread_request_bytes = true;
       resp = Err(400, "Bad Request", "malformed request",
                  "invalid_request_error", "bad_request");
     } else if (req.method == "OPTIONS") {
@@ -2853,6 +2902,8 @@ void HttpServer::handle_connection(int client_fd) {
       const auto payload = BuildResponse(resp, options_.cors_origin);
       response_started = true;
       connected = SendAll(client_fd, payload);
+      if (unread_request_bytes)
+        DrainRequestBytes(client_fd);
     }
     std::string outcome = connected ? "completed" : "disconnected";
     if (resp.stream_log) {

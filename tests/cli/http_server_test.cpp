@@ -3566,6 +3566,81 @@ void TestRawCompletionPromptProgress() {
                400);
 }
 
+// An early error answer is written while request bytes are still queued: a
+// bare close would reset the connection and the client would never read the
+// reply, so a size or load problem looks like a crash.
+void TestEarlyErrorReplySurvivesUnreadRequestBytes() {
+  {
+    // A body over the limit is answered 413 without being read; a client
+    // that keeps writing (no Expect: 100-continue) must still read it.
+    RunningServer server({.max_request_body_bytes = 1024});
+    const int fd = server.Connect();
+    // A body far past the limit and past the socket buffers, so the writer
+    // is still writing when the server answers: a bare close resets the
+    // connection mid-write and the writer sees a broken pipe instead of the
+    // size error.
+    const std::string head =
+        "POST /echo HTTP/1.1\r\nContent-Length: 16777216\r\n\r\n";
+    std::string packet = head;
+    packet.resize(packet.size() + 16 * 1024 * 1024, 'x');
+    std::size_t sent = 0;
+    bool write_failed = false;
+    while (sent < packet.size()) {
+      const auto count =
+          ::send(fd, packet.data() + sent, packet.size() - sent, MSG_NOSIGNAL);
+      if (count <= 0) {
+        write_failed = true;
+        break;
+      }
+      sent += static_cast<std::size_t>(count);
+    }
+    (void)::shutdown(fd, SHUT_WR);
+    std::string response;
+    char buffer[4096];
+    while (response.size() < 8192) {
+      const auto count = ::recv(fd, buffer, sizeof(buffer), 0);
+      if (count <= 0)
+        break;
+      response.append(buffer, static_cast<std::size_t>(count));
+      if (response.find("\r\n\r\n") != std::string::npos)
+        break;
+    }
+    ::close(fd);
+    Expect(!write_failed,
+           "a writer whose body was refused is not reset mid-write");
+    Expect(response.starts_with("HTTP/1.1 413 "),
+           "a refused body still reports the 413 to its writer");
+  }
+  {
+    // The connection-limit answer is written before the request line is
+    // read, on a socket the server then closes.
+    RunningServer server({.max_connections = 1});
+    const int held = server.Connect();
+    const int refused = server.Connect();
+    const std::string request = "GET /health HTTP/1.1\r\n\r\n";
+    (void)::send(refused, request.data(), request.size(), MSG_NOSIGNAL);
+    std::string response;
+    char buffer[4096];
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      pollfd descriptor{.fd = refused, .events = POLLIN, .revents = 0};
+      if (::poll(&descriptor, 1, 100) <= 0)
+        continue;
+      const auto count = ::recv(refused, buffer, sizeof(buffer), 0);
+      if (count <= 0)
+        break;
+      response.append(buffer, static_cast<std::size_t>(count));
+      if (response.find("\r\n\r\n") != std::string::npos)
+        break;
+    }
+    ::close(refused);
+    ::close(held);
+    Expect(response.starts_with("HTTP/1.1 503 "),
+           "a refused connection still reports the 503");
+  }
+}
+
 int main() {
   // The log assertions below match "[LEVEL] [component]" text written to a
   // redirected stderr sink, so the real stderr's TTY state must not add ANSI
@@ -3604,6 +3679,7 @@ int main() {
   TestDeviceLoss();
   TestDeviceLossWhileWriterBlocked();
   TestRawCompletionPromptProgress();
+  TestEarlyErrorReplySurvivesUnreadRequestBytes();
   TestRawCompletionCachePrompt();
   TestCompatibilityStopSequences();
   TestCompatibilityThinkingDefaults();
