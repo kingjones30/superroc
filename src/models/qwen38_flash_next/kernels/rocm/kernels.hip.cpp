@@ -9532,6 +9532,40 @@ bool LaunchRoutedGatedF16(const void* gate, const void* up, WeightType type,
   }
 }
 
+// The FP4 InkSitu pair at 256-row blocks (128 output rows per block):
+// tiling only, the K order of every output is the BM 128 launch's.
+template<int BN>
+bool LaunchRoutedGatedF16InkSitu256(
+    const void* gate, const void* up, WeightType type, const __half* x,
+    const std::int32_t* tiles, std::uint32_t n_tiles,
+    const std::int32_t* pad_bounds, const std::int32_t* rows_in,
+    const std::int32_t* rows_out, __half* out, std::size_t m, std::size_t k,
+    hipStream_t stream, int row_group, float situ_beta, float situ_lb,
+    std::size_t w_expert_rows) {
+  constexpr int kBK = 2;
+  const dim3 grid(static_cast<unsigned int>((m + 127) / 128), n_tiles);
+  switch (type) {
+    case WeightType::kQ4_0_ROCMFP4:
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4, 256, BN, kBK, true,
+                               false, false, RoutedF16Epilogue::InkSitu>),
+          grid, dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
+          rows_out, nullptr, nullptr, out, m, k, up, row_group, situ_beta,
+          situ_lb, w_expert_rows);
+      return true;
+    case WeightType::kQ4_0_ROCMFP4_FAST:
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 256, BN, kBK,
+                               true, false, false, RoutedF16Epilogue::InkSitu>),
+          grid, dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
+          rows_out, nullptr, nullptr, out, m, k, up, row_group, situ_beta,
+          situ_lb, w_expert_rows);
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const __half* x, const std::int32_t* tiles,
                         std::uint32_t n_tiles, const std::int32_t* pad_bounds,
@@ -9539,7 +9573,7 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const std::int32_t* rows_out, __half* out,
                         std::size_t m, std::size_t k, hipStream_t stream,
                         int row_group, int bn, bool ink_situ, float situ_beta,
-                        float situ_lb, std::size_t w_expert_rows) {
+                        float situ_lb, std::size_t w_expert_rows, int bm) {
   // The stock K-quant contract (k % 256) stays as in main; only the FP4 types
   // (32-element blocks) relax to 64.
   const std::size_t block_elems = (type == WeightType::kQ4_0_ROCMFP4 ||
@@ -9561,6 +9595,16 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
   // The Inkling SITU epilogue runs at the caller's tile width; FP4 only.
   if (type != WeightType::kQ4_0_ROCMFP4 &&
       type != WeightType::kQ4_0_ROCMFP4_FAST) {
+    return false;
+  }
+  // 256-row blocks only at 128-wide tiles over whole 128-row groups of
+  // each projection; any other shape runs the 128-row form (same sums).
+  if (bm == 256 && bn == 128 && m % 128 == 0) {
+    return LaunchRoutedGatedF16InkSitu256<128>(
+        gate, up, type, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out,
+        m, k, stream, row_group, situ_beta, situ_lb, w_expert_rows);
+  }
+  if (bm != 128 && bm != 256) {
     return false;
   }
   switch (bn) {

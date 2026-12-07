@@ -22,6 +22,9 @@
 //            256-row register-weight form (SUPERROC_INK_MOE_DOWN_REG) must
 //            equal the default 128-row form word for word, both repeating,
 //            two input sets alternating
+//   inkgate  the Inkling gate/up + SITU GEMM over a merged gate/up stack and
+//            128-row tiles: the 256-row form (SUPERROC_INK_MOE_GATE256)
+//            must equal the 128-row form word for word, both repeating
 //   order    the gated GEMM with the bucket rows in other orders, against
 //            a CPU reference (`launches` = number of orders)
 //   handoff / handoffsync / storeatomic  data written by one kernel and
@@ -1377,6 +1380,77 @@ int RunInkDown(int tokens, int launches, int& printed) {
   return mismatches;
 }
 
+int RunInkGate(int tokens, int launches, int& printed) {
+  constexpr std::uint32_t kTr = 128;
+  // Merged stack: per expert kFf gate rows then kFf up rows.
+  const auto stack =
+      Fp4Tensor(static_cast<std::size_t>(kExperts) * 2 * kFf, kHidden, 11);
+  auto* d_stack = Upload(stack);
+  const std::size_t rb = static_cast<std::size_t>(kHidden) / 32 * 18;
+  const void* d_up =
+      static_cast<const std::uint8_t*>(static_cast<const void*>(d_stack)) +
+      static_cast<std::size_t>(kFf) * rb;
+  hipStream_t stream = nullptr;
+  HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  const std::size_t slots = static_cast<std::size_t>(tokens) * kUsed;
+  const auto wt = fn_rocm::WeightType::kQ4_0_ROCMFP4;
+  struct Set {
+    RoutedSetup s;
+    std::int32_t* tiles = nullptr;
+    std::uint32_t n_tiles = 0;
+  };
+  Set sets[2];
+  for (int i = 0; i < 2; ++i) {
+    const Inputs in = MakeInputs(tokens, kUsed, kExperts, kHidden, 21 + i);
+    sets[i].s = SetUpRouted(in, tokens, stream);
+    const auto tl = HostTiles(Download(sets[i].s.counts, kExperts), kTr);
+    sets[i].tiles = Upload(tl);
+    sets[i].n_tiles = static_cast<std::uint32_t>(tl.size());
+  }
+  __half* out = nullptr;
+  const std::size_t count = slots * kFf;
+  HIP_CHECK(hipMalloc(&out, count * sizeof(__half)));
+  auto run = [&](const Set& st, int bm) {
+    HIP_CHECK(hipMemsetAsync(out, 0xFF, count * sizeof(__half), stream));
+    Expect(fn_rocm::RoutedGatedF16Gemm(
+               d_stack, d_up, wt, st.s.x_half, st.tiles, st.n_tiles,
+               st.s.bounds, st.s.rows_token, st.s.rows_slot, out, kFf, kHidden,
+               stream, 1, static_cast<int>(kTr), true, 1.25F, 0.5F,
+               2 * static_cast<std::size_t>(kFf), bm),
+           "gate/up launch");
+    std::vector<__half> got(count);
+    HIP_CHECK(hipMemcpyAsync(got.data(), out, count * sizeof(__half),
+                             hipMemcpyDeviceToHost, stream));
+    HIP_CHECK(hipStreamSynchronize(stream));
+    return got;
+  };
+  int mismatches = 0;
+  std::vector<__half> ref[2];
+  for (int i = 0; i < 2; ++i) {
+    ref[i] = run(sets[i], 128);
+    const auto wide = run(sets[i], 256);
+    const bool same =
+        std::memcmp(ref[i].data(), wide.data(), count * sizeof(__half)) == 0;
+    std::cout << "inkgate set=" << i << " tiles=" << sets[i].n_tiles
+              << " 256-row form " << (same ? "equal" : "DIFFERENT") << "\n";
+    if (!same) {
+      ++mismatches;
+      Report("inkgate-form", 0, ref[i], wide, kFf, nullptr, nullptr, printed);
+    }
+  }
+  for (int launch = 0; launch < launches; ++launch) {
+    const int i = launch & 1;
+    const auto got = run(sets[i], (launch >> 1) & 1 ? 256 : 128);
+    if (std::memcmp(ref[i].data(), got.data(), count * sizeof(__half)) != 0) {
+      ++mismatches;
+      Report("inkgate", launch, ref[i], got, kFf, nullptr, nullptr, printed);
+    }
+  }
+  HIP_CHECK(hipFree(out));
+  HIP_CHECK(hipStreamDestroy(stream));
+  return mismatches;
+}
+
 int main(int argc, char** argv) {
 #if defined(ENGINE_ENABLE_HIP)
   // The serving recipe's shift for these experts; read once per process.
@@ -1416,6 +1490,8 @@ int main(int argc, char** argv) {
       mismatches = RunOrder(tokens, launches, printed);
     else if (mode == "inkdown")
       mismatches = RunInkDown(tokens, launches, printed);
+    else if (mode == "inkgate")
+      mismatches = RunInkGate(tokens, launches, printed);
     else if (mode == "handoff" || mode == "handoffsync")
       mismatches = RunHandoff(launches, mode == "handoffsync", printed);
     else

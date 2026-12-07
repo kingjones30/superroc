@@ -4191,6 +4191,21 @@ bool InkMoeDownRegOn() {
   return on;
 }
 
+// SUPERROC_INK_MOE_GATE256=1 (read once): the F16 pipeline's row-major
+// gate/up + SITU GEMM at 256-row blocks over 128-row tiles of FP4 weights.
+// Tiling only: the K order of every output is unchanged.
+bool InkMoeGate256On() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_MOE_GATE256");
+    const bool v = e != nullptr && std::strcmp(e, "1") == 0;
+    if (v) {
+      std::fprintf(stderr, "[ink] 256-row gate/up GEMM in use\n");
+    }
+    return v;
+  }();
+  return on;
+}
+
 bool InkMoeF16PipeOn() {
   static const bool on = [] {
     // The grouper-free F16 pipeline is the default;
@@ -4312,7 +4327,8 @@ int InkMoeF16Pipeline(
             s.rows_token, s.rows_slot, s.h16,
             static_cast<std::size_t>(n_ff), static_cast<std::size_t>(k),
             stream, 1, static_cast<int>(tr), true, beta, lb,
-            2 * static_cast<std::size_t>(n_ff))) {
+            2 * static_cast<std::size_t>(n_ff),
+            InkMoeGate256On() && tr == 128 ? 256 : 128)) {
       return SUPERROC_FP4_ERR_ARG;
     }
   } else {

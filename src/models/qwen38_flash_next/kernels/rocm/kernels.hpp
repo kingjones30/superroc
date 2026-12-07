@@ -367,7 +367,7 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         std::size_t m, std::size_t k, hipStream_t stream,
                         int row_group = 1, int bn = 128, bool ink_situ = false,
                         float situ_beta = 0.0f, float situ_lb = 0.0f,
-                        std::size_t w_expert_rows = 0);
+                        std::size_t w_expert_rows = 0, int bm = 128);
 
 /// exact gate/up+SITU fusion: the non-paired routed GEMM over the merged
 /// gate/up stack (gate rows 0..m-1 then up rows m..w_expert_rows-1 per expert)

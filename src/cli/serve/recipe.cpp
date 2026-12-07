@@ -913,6 +913,10 @@ constexpr FamilyRow kFamilyRows[] = {
     // same order; no effect on other tile sizes.
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_MOE_DOWN_REG", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_MOE_F16_TR", "128", kExact}},
+    // Prompt pass, fused gate/up + SITU GEMM (SUPERROC_INK_MOE_SITU_FUSED,
+    // tuned tier) on 128-row tiles: 256-row blocks. Same sums in the same
+    // order. No effect without that switch or on other tile sizes.
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_MOE_GATE256", "1", kExact}},
     // Multi-row verify pass: the routed experts read one union plan, and
     // rows that share a split count share one attention launch. Both give
     // the default kernels' results bit for bit.
