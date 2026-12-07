@@ -1,0 +1,458 @@
+// Incremental snapshots (QwenGpuArena::SetIncrementalSnapshots) and restores
+// that skip rows the arena still holds (SetRestoreSkip) must reproduce what a
+// full snapshot reproduces, byte for byte: the restored attention rows and
+// recurrent state, and the compact disk payload.
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#if defined(ENGINE_ENABLE_HIP)
+#include <hip/hip_runtime.h>
+
+#include "src/core/hip/hip_utils.hpp"
+#include "src/models/qwen/hip/executor.hpp"
+#include "tests/models/qwen/hip/support/device.hpp"
+#include "tests/models/qwen/support/synthetic_weights.hpp"
+#include "tests/testing/test_common.hpp"
+
+namespace {
+
+using superroc::hip::QwenExecutionPolicy;
+using superroc::hip::QwenGpuArena;
+using superroc::hip::QwenGpuSnapshot;
+using superroc::hip::QwenKvCacheStorage;
+
+constexpr std::uint32_t kContext = 64;
+
+void Expect(bool condition, std::string_view message) {
+  if (!condition)
+    throw std::runtime_error(std::string(message));
+}
+
+QwenExecutionPolicy PolicyFor(QwenKvCacheStorage storage) {
+  auto policy = QwenExecutionPolicy::Production();
+  policy.kv_cache_storage = storage;
+  return policy;
+}
+
+// The live attention planes of one arena: main rows, then int8 scales.
+struct LivePlanes {
+  void* rows{nullptr};
+  std::size_t row_bytes{0};
+  void* scales{nullptr};
+  std::size_t scale_bytes{0};
+};
+
+LivePlanes PlanesOf(const QwenGpuArena& arena, QwenKvCacheStorage storage) {
+  const auto& config = arena.Config();
+  const std::size_t elements = 2U * config.FullAttentionLayerCount() *
+                               kContext * config.num_key_value_heads *
+                               config.head_dim;
+  switch (storage) {
+    case QwenKvCacheStorage::kFp32:
+      return {arena.d_kv_cache, elements * sizeof(float), nullptr, 0};
+    case QwenKvCacheStorage::kFp16:
+      return {arena.d_attention_kv_f16, elements * sizeof(std::uint16_t),
+              nullptr, 0};
+    case QwenKvCacheStorage::kInt8:
+      return {arena.d_attention_kv_i8, elements, arena.d_attention_kv_scale,
+              elements / 32 * sizeof(std::uint16_t)};
+  }
+  return {};
+}
+
+// Bytes per position of one plane row and the rows of one plane, as the
+// arena lays them out (f32 head-major, f16 / int8 token-major).
+struct RowLayout {
+  std::size_t rows;
+  std::size_t bytes_per_position;
+};
+
+RowLayout MainLayout(const QwenGpuArena& arena, QwenKvCacheStorage storage) {
+  const auto& config = arena.Config();
+  const std::size_t width =
+      static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;
+  if (storage == QwenKvCacheStorage::kFp32)
+    return {static_cast<std::size_t>(config.FullAttentionLayerCount()) *
+                config.num_key_value_heads,
+            config.head_dim * sizeof(float)};
+  return {config.FullAttentionLayerCount(),
+          width * (storage == QwenKvCacheStorage::kFp16 ? 2U : 1U)};
+}
+
+RowLayout ScaleLayout(const QwenGpuArena& arena) {
+  const auto& config = arena.Config();
+  return {config.FullAttentionLayerCount(),
+          static_cast<std::size_t>(config.num_key_value_heads) *
+              config.head_dim / 32 * sizeof(std::uint16_t)};
+}
+
+// Writes `seed`-derived bytes into positions [from, to) of every row of both
+// planes, on the host image `image` of a plane set laid out per `layout`.
+void Stamp(std::vector<std::uint8_t>& image, const RowLayout& layout,
+           std::uint32_t from, std::uint32_t to, std::uint8_t seed) {
+  const std::size_t pitch = kContext * layout.bytes_per_position;
+  for (std::size_t plane = 0; plane < 2; ++plane)
+    for (std::size_t row = 0; row < layout.rows; ++row)
+      for (std::size_t position = from; position < to; ++position)
+        for (std::size_t b = 0; b < layout.bytes_per_position; ++b)
+          image[plane * layout.rows * pitch + row * pitch +
+                position * layout.bytes_per_position + b] =
+              static_cast<std::uint8_t>(seed + 7U * row + 13U * position + b +
+                                        101U * plane);
+}
+
+struct HostImage {
+  std::vector<std::uint8_t> rows;
+  std::vector<std::uint8_t> scales;
+};
+
+void Upload(const HostImage& image, const LivePlanes& planes) {
+  HIP_CHECK(hipMemcpy(planes.rows, image.rows.data(), image.rows.size(),
+                      hipMemcpyHostToDevice));
+  if (planes.scales != nullptr)
+    HIP_CHECK(hipMemcpy(planes.scales, image.scales.data(), image.scales.size(),
+                        hipMemcpyHostToDevice));
+  HIP_CHECK(hipDeviceSynchronize());
+}
+
+HostImage Download(const LivePlanes& planes) {
+  HostImage image{std::vector<std::uint8_t>(planes.row_bytes),
+                  std::vector<std::uint8_t>(planes.scale_bytes)};
+  HIP_CHECK(hipDeviceSynchronize());
+  HIP_CHECK(hipMemcpy(image.rows.data(), planes.rows, planes.row_bytes,
+                      hipMemcpyDeviceToHost));
+  if (planes.scales != nullptr)
+    HIP_CHECK(hipMemcpy(image.scales.data(), planes.scales, planes.scale_bytes,
+                        hipMemcpyDeviceToHost));
+  return image;
+}
+
+// Positions [0, valid) of every row of both planes are equal.
+bool SamePrefix(const std::vector<std::uint8_t>& left,
+                const std::vector<std::uint8_t>& right, const RowLayout& layout,
+                std::uint32_t valid) {
+  const std::size_t pitch = kContext * layout.bytes_per_position;
+  for (std::size_t plane = 0; plane < 2; ++plane)
+    for (std::size_t row = 0; row < layout.rows; ++row) {
+      const std::size_t offset = plane * layout.rows * pitch + row * pitch;
+      if (std::memcmp(left.data() + offset, right.data() + offset,
+                      valid * layout.bytes_per_position) != 0)
+        return false;
+    }
+  return true;
+}
+
+// Like SamePrefix, but a sliding-window layer compares only the positions
+// its window can still read: [valid - window, valid). f32 head-major planes.
+bool SameReadRows(const std::vector<std::uint8_t>& left,
+                  const std::vector<std::uint8_t>& right,
+                  const superroc::core::ModelConfig& config,
+                  const RowLayout& layout, std::uint32_t valid) {
+  const std::size_t pitch = kContext * layout.bytes_per_position;
+  const std::size_t heads = config.num_key_value_heads;
+  for (std::size_t plane = 0; plane < 2; ++plane)
+    for (std::size_t row = 0; row < layout.rows; ++row) {
+      const auto layer = static_cast<std::uint32_t>(row / heads);
+      const std::uint32_t window = config.LayerSwaWindow(layer);
+      const std::uint32_t from =
+          window != 0 && valid > window ? valid - window : 0;
+      const std::size_t offset = plane * layout.rows * pitch + row * pitch +
+                                 from * layout.bytes_per_position;
+      if (std::memcmp(left.data() + offset, right.data() + offset,
+                      (valid - from) * layout.bytes_per_position) != 0)
+        return false;
+    }
+  return true;
+}
+
+std::vector<std::uint8_t> Serialize(const QwenGpuSnapshot& snapshot) {
+  std::vector<std::uint8_t> payload(snapshot.CompactPayloadBytes(), 0xA5);
+  Expect(snapshot.SerializeCompact(payload) == payload.size(),
+         "compact serializer byte count");
+  return payload;
+}
+
+void SetRecurrent(QwenGpuArena& arena, float base) {
+  const auto& config = arena.Config();
+  const std::size_t conv = static_cast<std::size_t>(config.SsmLayerCount()) *
+                           config.SsmQkvSize() * config.ssm_conv_kernel;
+  std::vector<float> values(conv);
+  for (std::size_t i = 0; i < values.size(); ++i)
+    values[i] = base + static_cast<float>(i) * 0.5F;
+  if (conv != 0)
+    HIP_CHECK(hipMemcpy(arena.d_ssm_conv_state, values.data(),
+                        values.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_CHECK(hipDeviceSynchronize());
+}
+
+std::vector<float> Recurrent(const QwenGpuArena& arena) {
+  const auto& config = arena.Config();
+  const std::size_t conv = static_cast<std::size_t>(config.SsmLayerCount()) *
+                           config.SsmQkvSize() * config.ssm_conv_kernel;
+  std::vector<float> values(conv);
+  HIP_CHECK(hipDeviceSynchronize());
+  if (conv != 0)
+    HIP_CHECK(hipMemcpy(values.data(), arena.d_ssm_conv_state,
+                        values.size() * sizeof(float), hipMemcpyDeviceToHost));
+  return values;
+}
+
+void TestStorage(QwenKvCacheStorage storage) {
+  const auto config = superroc::models::qwen::make_small_qwen_config();
+  const auto policy = PolicyFor(storage);
+  QwenGpuArena live(config, kContext, policy);
+  QwenGpuArena reference(config, kContext, policy);
+  QwenGpuArena target(config, kContext, policy);
+  live.SetIncrementalSnapshots(true);
+  reference.SetIncrementalSnapshots(false);
+  HIP_CHECK(hipStreamSynchronize(live.stream));
+  const auto planes = PlanesOf(live, storage);
+  const auto main = MainLayout(live, storage);
+  const auto scale = ScaleLayout(live);
+  HostImage image{std::vector<std::uint8_t>(planes.row_bytes),
+                  std::vector<std::uint8_t>(planes.scale_bytes)};
+  const auto stamp = [&](std::uint32_t from, std::uint32_t to,
+                         std::uint8_t seed) {
+    Stamp(image.rows, main, from, to, seed);
+    if (planes.scales != nullptr)
+      Stamp(image.scales, scale, from, to, seed + 3U);
+  };
+  // Capture and compare one position: the incremental snapshot restored into
+  // a fresh arena and serialized must equal a full snapshot of the same rows.
+  const auto check = [&](const QwenGpuSnapshot& snapshot, std::uint32_t valid,
+                         float recurrent, std::string_view what) {
+    Upload(image, PlanesOf(reference, storage));
+    SetRecurrent(reference, recurrent);
+    const auto full = reference.SaveSnapshot(valid);
+    Expect(snapshot.PayloadBytes() == full->PayloadBytes(),
+           std::string(what) + ": payload bytes must be the full size");
+    Expect(Serialize(snapshot) == Serialize(*full),
+           std::string(what) + ": compact payload differs from a full one");
+    HostImage noise{std::vector<std::uint8_t>(planes.row_bytes, 0xEE),
+                    std::vector<std::uint8_t>(planes.scale_bytes, 0xEE)};
+    const auto target_planes = PlanesOf(target, storage);
+    Upload(noise, target_planes);
+    target.RestoreSnapshot(snapshot);
+    const auto restored = Download(target_planes);
+    Expect(SamePrefix(restored.rows, image.rows, main, valid),
+           std::string(what) + ": restored rows differ");
+    if (planes.scales != nullptr)
+      Expect(SamePrefix(restored.scales, image.scales, scale, valid),
+             std::string(what) + ": restored scales differ");
+    Expect(Recurrent(target) == Recurrent(reference),
+           std::string(what) + ": restored recurrent state differs");
+  };
+
+  // A full first snapshot, then two increments.
+  stamp(0, kContext, 1);
+  Upload(image, planes);
+  SetRecurrent(live, 8.0F);
+  const auto first = live.SaveSnapshot(8);
+  check(*first, 8, 8.0F, "first snapshot");
+  stamp(8, 20, 40);
+  Upload(image, planes);
+  SetRecurrent(live, 21.0F);
+  const auto second = live.SaveSnapshot(20);
+  Expect(first->KvSharedRows() == 0, "the first snapshot is full");
+  Expect(second->KvSharedRows() == 8, "the increment copies rows 8..20");
+  check(*second, 20, 21.0F, "increment");
+  stamp(20, 33, 70);
+  Upload(image, planes);
+  SetRecurrent(live, 34.0F);
+  const auto third = live.SaveSnapshot(33);
+  Expect(third->KvSharedRows() == 20, "the increment copies rows 20..33");
+  check(*third, 33, 34.0F, "second increment");
+  // The earlier snapshots still restore their own rows.
+  check(*first, 8, 8.0F, "first snapshot after increments");
+
+  // Rows past a lower position are rewritten: the next snapshot must copy
+  // them again, not borrow the older rows.
+  live.ClipSnapshotLineage(25);
+  stamp(25, 40, 120);
+  Upload(image, planes);
+  SetRecurrent(live, 41.0F);
+  const auto clipped = live.SaveSnapshot(40);
+  Expect(clipped->KvSharedRows() == 25, "a clip copies from the clip on");
+  check(*clipped, 40, 41.0F, "after a clip");
+
+  // A snapshot at the lineage's own position shares its rows.
+  SetRecurrent(live, 41.0F);
+  const auto same = live.SaveSnapshot(40);
+  Expect(same->KvSharedRows() == 25, "same position shares the segment");
+  check(*same, 40, 41.0F, "same position");
+
+  // A long chain of one-row increments: past the depth cap a snapshot is a
+  // full copy again, and every one still restores its own rows.
+  {
+    QwenGpuArena chain(config, kContext, policy);
+    chain.SetIncrementalSnapshots(true);
+    Upload(image, PlanesOf(chain, storage));
+    SetRecurrent(chain, 41.0F);
+    std::vector<std::unique_ptr<QwenGpuSnapshot>> snapshots;
+    bool restarted = false;
+    for (std::uint32_t valid = 1; valid <= 40; ++valid) {
+      snapshots.push_back(chain.SaveSnapshot(valid));
+      if (valid > 1 && snapshots.back()->KvSharedRows() == 0)
+        restarted = true;
+    }
+    Expect(restarted, "a chain past the depth cap starts a full copy");
+    for (const std::uint32_t valid : {1U, 17U, 32U, 33U, 34U, 40U})
+      check(*snapshots[valid - 1], valid, 41.0F, "long chain");
+    // A snapshot one row past, a clip back, and a snapshot at the clip: the
+    // segment past the clip serves none of its rows.
+    const auto past = chain.SaveSnapshot(41);
+    chain.ClipSnapshotLineage(40);
+    const auto back = chain.SaveSnapshot(40);
+    check(*back, 40, 41.0F, "snapshot after a clip to an earlier end");
+    check(*past, 41, 41.0F, "snapshot past the clip");
+  }
+
+  // Restore skip: an arena that holds the rows only restores the rest.
+  live.SetRestoreSkip(true);
+  Expect(live.HoldsSnapshotRows(*clipped), "lineage must hold its rows");
+  Expect(live.HoldsSnapshotRows(*third) == false,
+         "rows rewritten after a clip are not held");
+  stamp(40, 50, 200);  // rows past the snapshot: never read after restore
+  Upload(image, planes);
+  live.RestoreSnapshot(*clipped);
+  Expect(SamePrefix(Download(planes).rows, image.rows, main, 40),
+         "a skipped restore must leave the held rows");
+  {
+    // Compare the recurrent state with a copying restore of the same
+    // snapshot.
+    QwenGpuArena copy(config, kContext, policy);
+    copy.RestoreSnapshot(*clipped);
+    Expect(Recurrent(live) == Recurrent(copy),
+           "a skipped restore must restore the recurrent state");
+  }
+  // After rows below the snapshot change, the restore copies again.
+  live.ClipSnapshotLineage(10);
+  Expect(!live.HoldsSnapshotRows(*clipped),
+         "a clip below the snapshot must end the skip");
+  HostImage noise{std::vector<std::uint8_t>(planes.row_bytes, 0x33),
+                  std::vector<std::uint8_t>(planes.scale_bytes, 0x33)};
+  Upload(noise, planes);
+  live.RestoreSnapshot(*clipped);
+  Expect(SamePrefix(Download(planes).rows, image.rows, main, 40),
+         "a copying restore after a clip must restore every row");
+  // A reset drops the lineage.
+  live.Reset();
+  Expect(!live.HoldsSnapshotRows(*clipped), "a reset ends the lineage");
+}
+
+// Window-compact snapshots (SUPERROC_SNAPSHOT_SWA_COMPACT=1, f32 KV): an
+// incremental one must restore exactly what a full compact one restores.
+void TestCompact() {
+  auto config = superroc::models::qwen::make_small_qwen_config();
+  config.full_attention_interval = 1;
+  config.use_rope = {1, 0, 1, 0};
+  config.swa_window = 8;
+  const auto storage = QwenKvCacheStorage::kFp32;
+  const auto policy = PolicyFor(storage);
+  QwenGpuArena live(config, kContext, policy);
+  QwenGpuArena reference(config, kContext, policy);
+  QwenGpuArena target(config, kContext, policy);
+  QwenGpuArena expected(config, kContext, policy);
+  live.SetIncrementalSnapshots(true);
+  reference.SetIncrementalSnapshots(false);
+  HIP_CHECK(hipStreamSynchronize(live.stream));
+  const auto planes = PlanesOf(live, storage);
+  const auto main = MainLayout(live, storage);
+  HostImage image{std::vector<std::uint8_t>(planes.row_bytes), {}};
+  const auto check = [&](const QwenGpuSnapshot& snapshot, std::uint32_t valid,
+                         float recurrent, std::string_view what) {
+    Upload(image, PlanesOf(reference, storage));
+    SetRecurrent(reference, recurrent);
+    const auto full = reference.SaveSnapshot(valid);
+    Expect(snapshot.PayloadBytes() == full->PayloadBytes(),
+           std::string(what) + ": payload bytes must be the full size");
+    HostImage noise{std::vector<std::uint8_t>(planes.row_bytes, 0xEE), {}};
+    Upload(noise, PlanesOf(target, storage));
+    Upload(noise, PlanesOf(expected, storage));
+    target.RestoreSnapshot(snapshot);
+    expected.RestoreSnapshot(*full);
+    Expect(SamePrefix(Download(PlanesOf(target, storage)).rows,
+                      Download(PlanesOf(expected, storage)).rows, main, valid),
+           std::string(what) + ": restore differs from a full compact one");
+    Expect(Recurrent(target) == Recurrent(expected),
+           std::string(what) + ": recurrent state differs");
+  };
+  const auto stamp = [&](std::uint32_t from, std::uint32_t to,
+                         std::uint8_t seed) {
+    Stamp(image.rows, main, from, to, seed);
+    Upload(image, planes);
+  };
+  stamp(0, kContext, 5);
+  SetRecurrent(live, 3.0F);
+  const auto first = live.SaveSnapshot(12);
+  check(*first, 12, 3.0F, "compact first");
+  stamp(12, 30, 50);
+  SetRecurrent(live, 4.0F);
+  const auto second = live.SaveSnapshot(30);
+  Expect(second->KvSharedRows() == 12, "compact increment copies 12..30");
+  check(*second, 30, 4.0F, "compact increment");
+  live.ClipSnapshotLineage(20);
+  stamp(20, 41, 90);
+  SetRecurrent(live, 5.0F);
+  const auto third = live.SaveSnapshot(41);
+  Expect(third->KvSharedRows() == 20, "compact clip copies 20..41");
+  check(*third, 41, 5.0F, "compact after a clip");
+  check(*first, 12, 3.0F, "compact first after increments");
+  // A skipped restore leaves the full layers and restores the windows the
+  // way a copying restore does.
+  live.SetRestoreSkip(true);
+  Expect(live.HoldsSnapshotRows(*third), "compact lineage holds its rows");
+  stamp(41, 50, 130);
+  live.RestoreSnapshot(*third);
+  HostImage noise{std::vector<std::uint8_t>(planes.row_bytes, 0x44), {}};
+  Upload(noise, PlanesOf(expected, storage));
+  Upload(image, PlanesOf(reference, storage));
+  SetRecurrent(reference, 5.0F);
+  expected.RestoreSnapshot(*reference.SaveSnapshot(41));
+  Expect(SameReadRows(Download(planes).rows,
+                      Download(PlanesOf(expected, storage)).rows, config, main,
+                      41),
+         "compact skipped restore differs from a copying one");
+  Expect(Recurrent(live) == Recurrent(expected),
+         "compact skipped restore recurrent state differs");
+}
+
+}  // namespace
+
+#endif  // defined(ENGINE_ENABLE_HIP)
+
+int main(int argc, char** argv) {
+#if defined(ENGINE_ENABLE_HIP)
+  // The window-compact switch is read once per process.
+  const bool compact = argc > 1 && std::string_view(argv[1]) == "compact";
+  if (compact)
+    setenv("SUPERROC_SNAPSHOT_SWA_COMPACT", "1", 1);
+  const int device_status = superroc::test::GateHipDevice(
+      superroc::test::HipDeviceRequirement::kOptional,
+      "Qwen incremental snapshot test");
+  if (device_status != 0)
+    return device_status;
+  if (compact) {
+    TestCompact();
+  } else {
+    for (const auto storage :
+         {QwenKvCacheStorage::kFp32, QwenKvCacheStorage::kFp16,
+          QwenKvCacheStorage::kInt8})
+      TestStorage(storage);
+  }
+  std::cout << "Qwen incremental snapshot tests passed"
+            << (compact ? " (window-compact)" : "") << ".\n";
+#else
+  (void)argc;
+  (void)argv;
+#endif
+  return 0;
+}

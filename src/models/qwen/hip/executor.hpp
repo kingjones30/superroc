@@ -1,6 +1,7 @@
 #ifndef SUPERROC_MODELS_QWEN_HIP_EXECUTOR_HPP_
 #define SUPERROC_MODELS_QWEN_HIP_EXECUTOR_HPP_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -266,6 +267,26 @@ private:
   std::shared_ptr<models::qwen::vision::Encoder> vision_;
 };
 
+/// Attention rows [begin, end) of one snapshot at a pitch of `end - begin`
+/// positions: the K block then the V block of every attention plane row (for
+/// Inkling 2 the full slots' rows), plus the int8 scale planes. `previous`
+/// holds the rows before `begin`, so snapshots of one state share the rows
+/// that did not change between them. Immutable once built.
+struct QwenGpuKvSegment {
+  QwenGpuKvSegment() = default;
+  ~QwenGpuKvSegment();
+  QwenGpuKvSegment(const QwenGpuKvSegment&) = delete;
+  QwenGpuKvSegment& operator=(const QwenGpuKvSegment&) = delete;
+
+  std::uint32_t begin{0};
+  std::uint32_t end{0};
+  /// Segments on the chain through `previous`, this one included.
+  std::uint32_t depth{1};
+  void* rows{nullptr};
+  void* scales{nullptr};
+  std::shared_ptr<const QwenGpuKvSegment> previous;
+};
+
 class QwenGpuSnapshot final {
 public:
   ~QwenGpuSnapshot();
@@ -285,6 +306,11 @@ public:
   [[nodiscard]] QwenKvCacheStorage KvStorage() const noexcept {
     return kv_storage_;
   }
+  /// First attention row this snapshot's own segment holds; the rows before
+  /// it are shared with an earlier snapshot. Zero for a full snapshot.
+  [[nodiscard]] std::uint32_t KvSharedRows() const noexcept {
+    return kv_ != nullptr ? kv_->begin : 0;
+  }
   [[nodiscard]] QwenRecurrentStateStorage RecurrentStateStorage()
       const noexcept {
     return recurrent_state_storage_;
@@ -298,21 +324,28 @@ public:
 private:
   QwenGpuSnapshot() = default;
 
-  void* d_kv_f32_{nullptr};
-  void* d_kv_f16_{nullptr};
-  // Q8_0-block KV snapshot planes, live only when kv_storage_ is kInt8: the
-  // int8 plane (1 byte per element, K then V) and the fp16 scale plane (one
-  // value per 32 elements, K then V).
-  void* d_kv_i8_{nullptr};
-  void* d_kv_scale_{nullptr};
+  // The attention rows [0, valid_context_): f32 head-major, f16 or int8
+  // token-major in the arena's storage (kv_storage_), K then V, and for int8
+  // the fp16 scale planes (one value per 32 elements, K then V). A window
+  // compact snapshot (compact_swa_) keeps its own layout in one segment.
+  // Null when the model has no attention rows.
+  std::shared_ptr<const QwenGpuKvSegment> kv_;
+  // Incremental window-compact snapshot (compact_chain_): kv_ chains only
+  // the full-attention layers' rows (one block of KV-head rows per full
+  // layer, layers in order) and kv_window_ holds every sliding-window
+  // layer's kept rows, K planes then V planes, layers in order.
+  std::shared_ptr<const QwenGpuKvSegment> kv_window_;
+  bool compact_chain_{false};
+  // kv_'s plane geometry: rows per plane and bytes per position of a row.
+  std::size_t kv_plane_rows_{0};
+  std::size_t kv_position_bytes_{0};
   void* d_ssm_conv_{nullptr};
   void* d_ssm_deltanet_{nullptr};
-  // INKLING2 snapshot stores: the full slots' rows [0, valid) as a K block
-  // then a V block (F16 halves, matching the loop's planes); the local
+  // INKLING2 snapshot stores: the full slots' rows [0, valid) in kv_ (a K
+  // block then a V block, F16 halves, matching the loop's planes); the local
   // slots' last min(valid, window) ring rows per slot in position order as
   // a K block then a V block (F16, restored onto the same ring rows); the
-  // per-slot conv state (F32). The chassis fields above stay null.
-  void* d_inkling_full_{nullptr};
+  // per-slot conv state (F32). The chassis recurrent fields stay null.
   void* d_inkling_ring_{nullptr};
   void* d_inkling_conv_{nullptr};
   bool is_inkling_{false};
@@ -326,7 +359,7 @@ private:
   std::size_t deltanet_elements_{0};
   std::size_t conv_elements_per_layer_{0};
   std::size_t deltanet_elements_per_layer_{0};
-  // Window-compact device snapshot. When true, d_kv_f32_ holds per layer
+  // Window-compact device snapshot. When true, kv_->rows holds per layer
   // only the kept window (swa_windows_[l] recent positions, 0 = full layer)
   // at swa_plane_offsets_[l] bytes into each plane; swa_plane_bytes_ is one
   // plane's size. kv_elements_per_plane_ keeps full-layout semantics for the
@@ -637,6 +670,30 @@ public:
   void RestoreSnapshot(const QwenGpuSnapshot& snapshot);
   void RestoreCompactSnapshot(std::span<const std::uint8_t> payload,
                               std::uint32_t expected_valid_context);
+  /// Incremental snapshots (SUPERROC_CACHE_DELTA=1 at construction): a
+  /// snapshot copies only the attention rows past the rows this arena last
+  /// captured or restored (its lineage) and shares the rows before them.
+  /// Attention rows are written at or past the position, so the lineage
+  /// holds until the position moves below it: callers report that through
+  /// ClipSnapshotLineage; Reset drops the lineage.
+  void SetIncrementalSnapshots(bool enabled) noexcept {
+    incremental_snapshots_ = enabled;
+  }
+  [[nodiscard]] bool IncrementalSnapshots() const noexcept {
+    return incremental_snapshots_;
+  }
+  /// A restore whose attention rows this arena still holds copies only the
+  /// recurrent, ring and conv state (SUPERROC_CACHE_RESTORE_SKIP=1).
+  void SetRestoreSkip(bool enabled) noexcept { restore_skip_ = enabled; }
+  [[nodiscard]] bool RestoreSkip() const noexcept { return restore_skip_; }
+  /// The live attention rows at and past `rows` may be rewritten.
+  void ClipSnapshotLineage(std::uint32_t rows) noexcept {
+    kv_lineage_rows_ = std::min(kv_lineage_rows_, rows);
+  }
+  /// True when the live attention rows [0, snapshot.ValidContext()) are the
+  /// snapshot's own rows (its segments are on this arena's lineage).
+  [[nodiscard]] bool HoldsSnapshotRows(
+      const QwenGpuSnapshot& snapshot) const noexcept;
   [[nodiscard]] QwenGpuScratchView GetScratchView(
       std::size_t batch_size = 1) noexcept;
   void SetTargetLayerCapture(std::span<const std::uint32_t> target_layer_ids);
@@ -659,6 +716,10 @@ public:
   }
 
 private:
+  /// The segment a new snapshot at `valid_context` extends, with the row it
+  /// starts at; null for a full copy.
+  [[nodiscard]] std::shared_ptr<const QwenGpuKvSegment> SnapshotBase(
+      std::uint32_t valid_context, std::uint32_t* begin) const;
   void FreeAll() noexcept;
   void AllocateRecurrentSnapshot();
   void SyncLivePointers() noexcept;
@@ -671,6 +732,12 @@ private:
   models::inkling2::KvGeometry inkling_kv_{};
   std::uint32_t inkling_window_{0};
   std::vector<std::uint32_t> target_layer_ids_;
+  bool incremental_snapshots_{false};
+  bool restore_skip_{false};
+  // The last snapshot segment this arena captured or restored and how many
+  // of its leading rows the live attention rows still equal.
+  std::weak_ptr<const QwenGpuKvSegment> kv_lineage_;
+  std::uint32_t kv_lineage_rows_{0};
   // Buffer 0 comes from the constructor; buffer 1 is allocated by the first
   // SaveState. `live_recurrent_` holds the current state, `saved_recurrent_`
   // the pinned one (meaningful while has_saved_state_), `source_recurrent_`
@@ -1030,6 +1097,16 @@ public:
   void RestoreSnapshot(const QwenGpuSnapshot& snapshot);
   void RestoreCompactSnapshot(std::span<const std::uint8_t> payload,
                               std::uint32_t expected_valid_context);
+  /// The session's position moved to `rows`: attention rows from there on
+  /// may be rewritten, so later snapshots copy them again.
+  void ClipSnapshotLineage(std::uint32_t rows) noexcept {
+    arena_.ClipSnapshotLineage(rows);
+  }
+  /// A restore of `snapshot` would find its attention rows already in place.
+  [[nodiscard]] bool HoldsSnapshotRows(
+      const QwenGpuSnapshot& snapshot) const noexcept {
+    return arena_.RestoreSkip() && arena_.HoldsSnapshotRows(snapshot);
+  }
 
   /// Resets GPU state. Any reset failure is retained and rethrown by the next
   /// fallible operation; invalidation/cleanup itself remains noexcept.

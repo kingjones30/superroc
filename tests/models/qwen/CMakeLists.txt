@@ -194,6 +194,13 @@ if (ENGINE_ENABLE_HIP)
   # check the shared-GPU case.
   set_tests_properties(qwen_moe_routed_f16_repeat_test
     PROPERTIES RUN_SERIAL TRUE)
+  add_qwen_hip_test(qwen_attention_kv_snapshot_delta_test
+    tests/models/qwen/hip/attention/kv_snapshot_delta_test.cpp
+    "hip;gpu;qwen;attention;snapshot")
+  add_test(NAME qwen_attention_kv_snapshot_delta_compact_test
+    COMMAND qwen_attention_kv_snapshot_delta_test compact)
+  set_tests_properties(qwen_attention_kv_snapshot_delta_compact_test
+    PROPERTIES LABELS "hip;gpu;qwen;attention;snapshot" SKIP_RETURN_CODE 77)
   add_qwen_hip_test(qwen_attention_fusion_ops_test
     tests/models/qwen/hip/attention/qk_rope_kv_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;fusion;opt-c010-qk-rope-kv")

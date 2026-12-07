@@ -1154,6 +1154,8 @@ public:
           static_cast<std::uint32_t>(*rollback_position_));
     }
     executor_->RestoreState();
+    executor_->ClipSnapshotLineage(
+        static_cast<std::uint32_t>(*rollback_position_));
     position_ = *rollback_position_;
     sequence_.resize(position_);
     frontier_logits_ = std::move(rollback_logits_);
@@ -1274,7 +1276,12 @@ public:
   };
 
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
-  void set_position(std::size_t position) noexcept { position_ = position; }
+  void set_position(std::size_t position) noexcept {
+    // Attention rows at and past a lower position will be written again.
+    if (position < position_)
+      executor_->ClipSnapshotLineage(static_cast<std::uint32_t>(position));
+    position_ = position;
+  }
   [[nodiscard]] const std::optional<TextRunnerToken>& frontier()
       const noexcept {
     return frontier_;
@@ -1449,6 +1456,11 @@ public:
         pending_tokens(std::move(pending_tokens)),
         verifier_snapshot(std::move(verifier_snapshot)) {}
 
+  /// A state that still holds this snapshot's attention rows restores it
+  /// without copying them (SUPERROC_CACHE_RESTORE_SKIP=1).
+  [[nodiscard]] bool PrefersState(
+      const ContinuationState& state) const noexcept override;
+
   [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
     return (snapshot != nullptr ? snapshot->PayloadBytes() : 0) +
            frontier_logits.size() * sizeof(float) +
@@ -1480,6 +1492,13 @@ const QwenTextRunnerState& RequireQwenState(const TextRunnerState& state) {
     throw std::logic_error("text runner state is not Qwen");
   }
   return *qwen;
+}
+
+bool QwenTextRunnerSnapshot::PrefersState(
+    const ContinuationState& state) const noexcept {
+  const auto* qwen = dynamic_cast<const QwenTextRunnerState*>(&state);
+  return qwen != nullptr && snapshot != nullptr &&
+         qwen->executor().HoldsSnapshotRows(*snapshot);
 }
 
 // Owns a four-byte device buffer and a private stream from load, so probing
@@ -2378,6 +2397,8 @@ public:
       throw std::logic_error(
           "Qwen prefill offset does not match retained state");
     }
+    // Every prompt pass writes rows from `offset` on.
+    qwen.executor().ClipSnapshotLineage(static_cast<std::uint32_t>(offset));
     if (offset >= prompt.size()) {
       throw std::logic_error("Qwen prefill has no remaining input");
     }
@@ -2482,6 +2503,7 @@ public:
     if (checkpoint == nullptr || offset != qwen.position()) {
       throw std::logic_error("invalid Qwen in-pass checkpoint request");
     }
+    qwen.executor().ClipSnapshotLineage(static_cast<std::uint32_t>(offset));
     const std::size_t consumed = std::min<std::size_t>(
         {budget, prompt.size() - offset, qwen.executor().GetMaxPromptBatch()});
     std::unique_ptr<hip::QwenGpuSnapshot> target;
