@@ -6,7 +6,9 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
@@ -2399,6 +2401,44 @@ void TestNativeToolSchemaMatrix() {
   assert(checked >= roots.size() * properties.size() * 2 * 2);
 }
 
+// A definition that refers to itself through several allOf branches fans
+// out at every level. Compiling a tool grammar for it must stay bounded: it
+// either succeeds or fails with a plain schema error, within seconds. Each
+// compile runs on a worker thread so a hang fails the test instead of
+// stalling it.
+void TestSelfReferencingToolSchemaCompileIsBounded() {
+  using Format = JsonConstraint::ToolFormat;
+  for (const unsigned width : {3U, 16U}) {
+    auto schema = parse(R"({
+      "type":"object","properties":{"v":{"$ref":"#/$defs/a"}},
+      "required":["v"],"$defs":{"a":{"allOf":[]}}})");
+    for (unsigned i = 0; i < width; ++i)
+      schema["$defs"]["a"]["allOf"].push_back(parse(R"({"$ref":"#/$defs/a"})"));
+    for (const auto format :
+         {Format::kJson, Format::kQwen, Format::kDeepSeek, Format::kFlint}) {
+      for (const bool strict : {false, true}) {
+        auto run = std::async(std::launch::async, [&schema, format, strict] {
+          try {
+            (void)JsonConstraint::ToolParameters(schema, strict, format);
+          } catch (const std::invalid_argument&) {
+            // A plain schema error is an acceptable bounded answer.
+          }
+        });
+        if (run.wait_for(std::chrono::seconds(5)) !=
+            std::future_status::ready) {
+          // The stuck worker would block a normal exit; leave at once.
+          std::cerr << "Assertion failed: a self-referencing tool schema "
+                       "compiles within 5 seconds (width="
+                    << width << " format=" << static_cast<int>(format)
+                    << " strict=" << strict << ")\n";
+          std::_Exit(1);
+        }
+        run.get();
+      }
+    }
+  }
+}
+
 // Verdicts of llama.cpp's own Qwen3-Coder and DeepSeek tool grammars (GBNF
 // engine, tool_choice required) for 86 schemas x 4 outputs. Every difference
 // is recorded with its reason. tools/llama_parity regenerates the fixture.
@@ -2495,6 +2535,7 @@ int main(int argc, char** argv) {
   TestMixedBestEffortToolRoutes();
   TestToolSchemaSafety();
   TestNativeToolSchemaMatrix();
+  TestSelfReferencingToolSchemaCompileIsBounded();
   TestLlamaCppToolGrammarGoldens();
   std::cout << "JSON constraints: language, schema, Unicode and sampler checks "
                "passed\n";

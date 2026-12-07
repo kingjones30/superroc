@@ -1560,8 +1560,21 @@ const json::Value* ResolveToolSchema(const json::Value& root,
   return target;
 }
 
+// A definition that refers to itself through several allOf or anyOf branches
+// fans out at every level, so the depth caps alone still allow 3^depth
+// visits. One count of visited schema nodes is shared by a whole check.
+constexpr std::size_t kSchemaVisitBudget = 4096;
+
 bool SchemaAccepts(const json::Value& root, const json::Value& original,
-                   const json::Value& value, std::size_t depth = 0) {
+                   const json::Value& value, std::size_t depth = 0,
+                   std::size_t* budget = nullptr) {
+  std::size_t visits = kSchemaVisitBudget;
+  if (!budget)
+    budget = &visits;
+  // An exhausted budget is undecided, as the depth cap: retain the text.
+  if (*budget == 0)
+    return true;
+  --*budget;
   const auto* resolved = ResolveToolSchema(root, original);
   if (!resolved || depth > 16)
     return true;  // Retain text for unknown non-strict argument types.
@@ -1602,7 +1615,7 @@ bool SchemaAccepts(const json::Value& root, const json::Value& original,
   for (const auto* name : {"anyOf", "oneOf"}) {
     if (const auto* choices = schema.find(name); choices && choices->is_array())
       return std::ranges::any_of(choices->items(), [&](const auto& item) {
-        return SchemaAccepts(root, item, value, depth + 1);
+        return SchemaAccepts(root, item, value, depth + 1, budget);
       });
   }
   if (schema.contains("properties") ||
@@ -1612,7 +1625,7 @@ bool SchemaAccepts(const json::Value& root, const json::Value& original,
     return value.is_object();
   if (const auto* parts = schema.find("allOf"); parts && parts->is_array())
     return std::ranges::all_of(parts->items(), [&](const auto& item) {
-      return SchemaAccepts(root, item, value, depth + 1);
+      return SchemaAccepts(root, item, value, depth + 1, budget);
     });
   if (schema.contains("items") || schema.contains("prefixItems"))
     return value.is_array();
@@ -1623,14 +1636,19 @@ bool SchemaAccepts(const json::Value& root, const json::Value& original,
 }
 
 bool StringOnly(const json::Value& root, const json::Value& schema,
-                unsigned depth = 0) {
-  if (depth > 32)
+                unsigned depth = 0, std::size_t* budget = nullptr) {
+  std::size_t visits = kSchemaVisitBudget;
+  if (!budget)
+    budget = &visits;
+  // An exhausted budget answers as the depth cap: not known to be text.
+  if (depth > 32 || *budget == 0)
     return false;
+  --*budget;
   const auto* resolved = ResolveToolSchema(root, schema);
   if (!resolved)
     return false;
   if (resolved != &schema)
-    return StringOnly(root, *resolved, depth + 1);
+    return StringOnly(root, *resolved, depth + 1, budget);
   if (const auto* type = schema.find("type"); type && type->is_string())
     return type->get_str() == "string";
   if (const auto* value = schema.find("const"))
@@ -1644,7 +1662,7 @@ bool StringOnly(const json::Value& root, const json::Value& schema,
     if (const auto* values = schema.find(key); values && values->is_array())
       return !values->items().empty() &&
              std::ranges::all_of(values->items(), [&](const auto& value) {
-               return StringOnly(root, value, depth + 1);
+               return StringOnly(root, value, depth + 1, budget);
              });
   return false;
 }

@@ -879,7 +879,26 @@ private:
   // value_types() computes them: unions add, untyped schemas admit all.
   static constexpr std::size_t kStringType = 0;
   using ValueTypeSet = std::bitset<6>;
+  // A definition that refers to itself through several allOf or anyOf
+  // branches fans out at every level; without a memo the depth cap alone
+  // allows 3^16 visits. The result depends only on the node and its depth,
+  // so one memo per top-level call keeps every answer and bounds the work.
+  using ValueTypeMemo =
+      std::map<std::pair<const json::Value*, std::size_t>, ValueTypeSet>;
   ValueTypeSet ValueTypes(const json::Value& schema, std::size_t depth) const {
+    ValueTypeMemo memo;
+    return ValueTypes(schema, depth, memo);
+  }
+  ValueTypeSet ValueTypes(const json::Value& schema, std::size_t depth,
+                          ValueTypeMemo& memo) const {
+    const auto child_types = [&](const json::Value& child) -> ValueTypeSet {
+      const auto key = std::pair(&child, depth + 1);
+      if (const auto found = memo.find(key); found != memo.end())
+        return found->second;
+      const auto types = ValueTypes(child, depth + 1, memo);
+      memo.emplace(key, types);
+      return types;
+    };
     static constexpr std::array<std::string_view, 6> kNames{
         "string", "number", "boolean", "null", "array", "object"};
     const auto of = [&](const json::Value& value) {
@@ -899,7 +918,7 @@ private:
     if (const auto* reference = schema.find("$ref")) {
       try {
         if (const auto* target = Reference(*reference))
-          return ValueTypes(*target, depth + 1);
+          return child_types(*target);
       } catch (const std::invalid_argument&) {
       }
       return ValueTypeSet().set();
@@ -934,7 +953,7 @@ private:
           choices && choices->is_array()) {
         ValueTypeSet types;
         for (const auto& choice : choices->items())
-          types |= ValueTypes(choice, depth + 1);
+          types |= child_types(choice);
         return types;
       }
     }
@@ -946,7 +965,7 @@ private:
     if (const auto* parts = schema.find("allOf"); parts && parts->is_array()) {
       auto types = ValueTypeSet().set();
       for (const auto& part : parts->items())
-        types &= ValueTypes(part, depth + 1);
+        types &= child_types(part);
       return types;
     }
     if (schema.contains("items") || schema.contains("prefixItems"))

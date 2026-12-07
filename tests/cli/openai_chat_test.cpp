@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -5606,6 +5607,58 @@ void TestNativeReferencedArgumentTypes() {
     }
 }
 
+// A definition that refers to itself through several allOf branches fans
+// out at every level. Typing the native argument, on every re-parse of a
+// streamed call, and compiling its grammar must stay bounded rather than visit
+// width^depth schema nodes. The handler runs on a worker thread so a hang
+// fails the test instead of stalling it.
+void TestSelfReferencingToolSchemaIsBounded() {
+  for (const unsigned width : {3U, 16U})
+    for (const bool stream : {false, true}) {
+      auto parameters = superroc::json::parse(R"({
+        "type":"object","properties":{"v":{"$ref":"#/$defs/a"}},
+        "required":["v"],"$defs":{"a":{"allOf":[]}}})");
+      for (unsigned i = 0; i < width; ++i)
+        parameters["$defs"]["a"]["allOf"].push_back(
+            superroc::json::parse(R"({"$ref":"#/$defs/a"})"));
+      auto body = superroc::json::parse(R"({"model":"test-model",
+        "messages":[{"role":"user","content":"call record"}],
+        "tools":[],"tool_choice":"required"})");
+      auto tool = superroc::json::Value::object();
+      tool["type"] = "function";
+      tool["function"]["name"] = "record";
+      tool["function"]["parameters"] = parameters;
+      body["tools"].push_back(std::move(tool));
+      body["stream"] = stream;
+      auto run = std::async(std::launch::async, [text = body.dump(), stream] {
+        FakeBackend backend;
+        backend.tool_format =
+            superroc::sampling::JsonConstraint::ToolFormat::kQwen;
+        const std::string raw =
+            "<tool_call>\n<function=record>\n<parameter=v>\n5\n"
+            "</parameter>\n</function>\n</tool_call>";
+        if (stream)
+          for (const char byte : raw)
+            backend.pieces.emplace_back(1, byte);
+        else
+          backend.pieces = {raw};
+        const auto response =
+            superroc::server::HandleOpenAiChat(Request(text), backend);
+        if (response.streaming_body)
+          response.streaming_body([](std::string_view) { return true; });
+        return response.status;
+      });
+      if (run.wait_for(5s) != std::future_status::ready) {
+        // The stuck worker would block a normal exit; leave at once.
+        std::cerr << "Assertion failed: a self-referencing tool schema is "
+                     "handled within 5 seconds (width="
+                  << width << " stream=" << stream << ")\n";
+        std::_Exit(1);
+      }
+      (void)run.get();
+    }
+}
+
 // Schemas that used to force a JSON envelope now stay native (#438). Their raw
 // values are typed as llama.cpp's qwen3-coder parser types them: a schema that
 // admits other JSON types tries them first, an exact string stays text.
@@ -7581,6 +7634,7 @@ int main() {
   TestNativeToolDialectSelection();
   TestNativeToolTextOutsideEnvelopes();
   TestNativeReferencedArgumentTypes();
+  TestSelfReferencingToolSchemaIsBounded();
   TestWildcardToolTypes();
   TestNativeUnionToolTypes();
   TestNativeArgumentTypingMatrix();
