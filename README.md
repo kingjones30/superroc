@@ -155,8 +155,10 @@ measured fastest are listed.
 
 ² With the DFlash2 drafter and prompt lookup; with the defaults, 30.3 vs 29.4.
 
-³ Super Roc on the [ROCmFP4 STRIX_LEAN file](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF)
-with 7 routed experts and its shared MTP head; the other engines on their own files for this model.
+³ Super Roc on a later ROCmFP4 STRIX_LEAN build of this model (imatrix, 8-bit hyper-connection tensors; not published
+yet) with 7 routed experts and its shared MTP head; the public
+[STRIX_LEAN repository](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF) holds the earlier
+three-part build, which has no Super Roc measurement. The other engines on their own files for this model.
 
 Qwen3.8-27B was measured with the 0.20.0 release on 2026-11-23, Qwen3.8-Flash-Next with the build of 2026-11-20 that
 became 0.20.0. Every scenario and setup of both runs, including the tests where another engine is faster, is in
@@ -241,8 +243,11 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Inkling 2 Mini, DFlash2 drafting** (0.22.5): `--speculative dflash2 --dflash-model <file> -d 7` with the public
   [Inkling DFlash2 drafter](https://huggingface.co/loom-fun/Inkling-2-Mini-inco-dflash2-GGUF). Greedy replies are
   identical to `--speculative off`; sampled requests run without drafting.
-- **Prebuilt package**: `superroc-0.22.5-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.22.5 release](https://github.com/kingjones30/superroc/releases/tag/v0.22.5) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Use 0.22.6 or later** when anything else shares the GPU with a mixture-of-experts model (a second model server,
+  another GPU job, a desktop session): earlier releases could compute a few token rows of a prompt pass with the wrong
+  expert in that case. Results of a single process are bit-identical to 0.22.5, so the 0.22.5 figures on this page stand.
+- **Prebuilt package**: `superroc-0.22.6-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.22.6 release](https://github.com/kingjones30/superroc/releases/tag/v0.22.6) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## Build from source
 
@@ -385,6 +390,9 @@ troubleshooting: [docs/LEMONADE.md](docs/LEMONADE.md).
 - Inkling 2 Mini refuses `--prompt-lookup` at load (`inkling2_loop does not support --prompt-lookup yet`).
 - The Flint DFlash2 drafter without `--recipe tuned` gains 6 to 10 % up to 2K tokens of prompt but is 13 to 14 % slower
   than plain serving after a 32K prompt on both Flint files (and 6 % slower after 8K on Flint 1.1).
+- Flint 1.0 and 1.1: the first serving of a prompt longer than 2,048 tokens can give a different reply than later servings of
+  the same prompt (two prompt passes against one; both valid, token scores differ by about 1e-4). A fix follows in the
+  next release; `SUPERROC_CACHE_GRID_CHECKPOINTS=0` avoids it now.
 
 ## Lineage and credits
 

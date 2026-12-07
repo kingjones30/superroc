@@ -28,8 +28,9 @@ one Ryzen AI Max+ 395 (128 GB) for every row; each engine through Lemonade with 
 
 ### Qwen3.8-Flash-Next, each engine on its own files (build of 2026-11-20 that became 0.20.0)
 
-Super Roc on `Qwen3.8-Flash-Next-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf`
-(kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF) with 7 routed experts and the shared Q8_0 MTP head; the other
+Super Roc on `Qwen3.8-Flash-Next-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf` (a later build of the STRIX_LEAN
+recipe that is not published yet; kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF holds the earlier three-part
+build) with 7 routed experts and the shared Q8_0 MTP head; the other
 engine through its own Lemonade entry for this model. Same machine, same command, mean of 2 runs.
 
 | Engine and setup | Decode chat / 4K / 32K | Prefill 4K / 32K |

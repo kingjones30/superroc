@@ -6,6 +6,43 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.22.6] - 2026-12-07
+
+### Fixed
+
+- Mixture-of-experts models, prompt processing: when another program moved
+  data through GPU memory at the same moment (a second model server, another
+  GPU job, a desktop session on the same GPU), a few token rows of a prompt
+  pass could be computed with the wrong expert, and the reply could change
+  from run to run. The kernel that sorts tokens into per-expert buckets read
+  its bucket starts back from global memory before the write had landed; it
+  now keeps them in local memory. Affected before this release: Qwen4-35B-A3B,
+  Qwen3.8-Flash-Next and Inkling 2 Mini by default, Flint and KAT with
+  `--recipe tuned`, LFM2-MoE with `--recipe tuned` at large batches. One model
+  server alone on a GPU was not affected, and one-token generation never was.
+  Results of a single process are bit-identical to 0.22.5, so every published
+  speed and quality figure stands. A new test launches the routed path on
+  fixed inputs and is run as several copies at once. The release gate
+  reproduces the fault on 0.22.5 (11 of 64 replies changed with two model
+  servers working at once; Qwen3.8-Flash-Next changed 9 of 12 replies under
+  a memory-copy load on the same GPU) and sees no changed reply on this
+  release.
+
+### Known limits
+
+- Flint 1.0 and 1.1, any recipe: the first serving of a prompt longer than
+  2,048 tokens
+  can give a different reply than later servings of the same prompt. The first
+  serving processes the prompt in two passes so that it can store a checkpoint
+  at 2,048 tokens; a repeat finds the checkpoint stored and uses one pass, and
+  the two shapes round differently (token scores differ by about 1e-4, the size
+  of the difference between the default and tuned recipes). Both replies are
+  valid results. This is not the fault fixed above, and every release so far
+  behaves this way. Qwen4-35B-A3B, Qwen3.8-Flash-Next and Inkling 2 Mini were
+  tested and are not affected. `SUPERROC_CACHE_GRID_CHECKPOINTS=0` gives the
+  same reply on every serving, without the mid-prompt checkpoint. A fix
+  follows in the next release.
+
 ## [0.22.5] - 2026-12-06
 
 ### Added
