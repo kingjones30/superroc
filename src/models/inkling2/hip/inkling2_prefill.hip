@@ -1095,30 +1095,37 @@ __global__ void PrefillScaleByTauKernel(float* x, const float* taus,
 // value into out_f16 (null = today's behavior exactly).
 __global__ void PrefillSigmoidMulKernel(float* x, const float* g,
                                         std::size_t total,
-                                        __half* out_f16_or_null) {
+                                        __half* out_f16_or_null,
+                                        bool store_f32) {
   const std::size_t idx =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total) {
     return;
   }
   const float gate = g[idx];
-  x[idx] *= 1.0F / (1.0F + expf(-gate));
+  const float v = x[idx] * (1.0F / (1.0F + expf(-gate)));
+  if (store_f32) {
+    x[idx] = v;
+  }
   if (out_f16_or_null != nullptr) {
-    out_f16_or_null[idx] = __float2half_rn(x[idx]);
+    out_f16_or_null[idx] = __float2half_rn(v);
   }
 }
 
+// store_f32 = false leaves x as it was: only the F16 copy is written (the
+// caller knows no reader takes the F32 product).
 void LaunchPrefillSigmoidMul(float* x, const float* g, std::size_t total,
                              hipStream_t stream,
-                             __half* out_f16_or_null = nullptr) {
+                             __half* out_f16_or_null = nullptr,
+                             bool store_f32 = true) {
   if (total == 0) {
     return;
   }
   const std::uint32_t threads = 256;
   const std::uint32_t blocks =
       static_cast<std::uint32_t>((total + threads - 1) / threads);
-  PrefillSigmoidMulKernel<<<blocks, threads, 0, stream>>>(x, g, total,
-                                                          out_f16_or_null);
+  PrefillSigmoidMulKernel<<<blocks, threads, 0, stream>>>(
+      x, g, total, out_f16_or_null, store_f32 || out_f16_or_null == nullptr);
   HIP_CHECK(hipGetLastError());
 }
 
@@ -1890,6 +1897,22 @@ void InkFp4ProjDeclinedOnce(std::uint32_t m, std::uint32_t k) {
     std::fprintf(stderr, "INKPF fp4proj declined m=%u k=%u\n", m, k);
   }
 }
+// SUPERROC_INK_DEAD_F32=1 (read once): the prompt pass's norms and the
+// attention-gate product write only their F16 copies where every reader of
+// the F32 buffer takes the F16 copy. Stores only: every value is computed as
+// before.
+bool InkDeadF32On() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_DEAD_F32");
+    const bool v = e != nullptr && std::strcmp(e, "1") == 0;
+    if (v) {
+      std::fprintf(stderr, "[ink] F16-only stores for dead F32 outputs\n");
+    }
+    return v;
+  }();
+  return on;
+}
+
 void PrefillDenseGemm(const models::QwenTensorRef& w, const float* x,
                       float* y, std::uint32_t n, std::uint32_t m,
                       std::uint32_t k, hipStream_t stream,
@@ -5108,14 +5131,34 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       // d_hidden, output d_in_j). Same kernel, same arithmetic.
       // mix + norm: a fused visit's norm already ran inside its mix kernel above.
       const float* d4_norm_in = (d4_no_input_copy && !loop) ? d_hidden : nullptr;
+      // dead F32 norm outputs (SUPERROC_INK_DEAD_F32=1): d_in0 feeds q / rel /
+      // sink / gate, d_in1 k (+ its conv-tap projection outside swa), d_in2
+      // v (+ its conv-tap projection); in a fused swa && !loop visit k and v
+      // read d_in0 too. When every reader takes F16 the F32 store is skipped.
+      const bool dead_ok = InkDeadF32On() && dual_norm && !op_armed && !dump;
+      const bool q_f16 = proj_takes_f16(layer.attn_q) &&
+                         proj_takes_f16(layer.attn_rel) &&
+                         proj_takes_f16(layer.attn_sink_proj) &&
+                         proj_takes_f16(layer.attn_gate);
+      const bool k_f16 =
+          proj_takes_f16(layer.attn_k) &&
+          (swa || proj_takes_f16(layer.attn_k_conv_proj));
+      const bool v_f16 =
+          proj_takes_f16(layer.attn_v) &&
+          (swa || proj_takes_f16(layer.attn_v_conv_proj));
+      const bool dead0 = dead_ok && q_f16;
+      const bool dead1 = dead_ok && k_f16;
+      const bool dead2 = dead_ok && v_f16;
       if (f4_attn_done) {
         // nothing to launch (the F16 copies were stored by the fused mix)
       } else if (swa && !loop) {
         const float* norm_in = (d4_norm_in != nullptr) ? d4_norm_in : d_in0;
         if (dual_norm) {
+          const bool dead_all =
+              dead0 && (use_pf_fusecast ? (k_f16 && v_f16) : true);
           LaunchBatchedRMSNormF16Store(
-              norm_in, static_cast<const float*>(layer.attn_norm.data), d_in0,
-              d_f16_in0, n, hidden, eps, stream);
+              norm_in, static_cast<const float*>(layer.attn_norm.data),
+              dead_all ? nullptr : d_in0, d_f16_in0, n, hidden, eps, stream);
         } else {
           LaunchBatchedRMSNorm(norm_in,
                                static_cast<const float*>(layer.attn_norm.data),
@@ -5137,9 +5180,10 @@ void Inkling2PromptPass(QwenGpuArena& arena,
           void* cur_f16 =
               j == 0 ? d_f16_in0 : (j == 1 ? d_f16_in1 : d_f16_in2);
           if (dual_norm) {
+            const bool dead_j = j == 0 ? dead0 : (j == 1 ? dead1 : dead2);
             LaunchBatchedRMSNormF16Store(
                 cur_in, static_cast<const float*>(layer.attn_norm.data),
-                cur_in, cur_f16, n, hidden, eps, stream);
+                dead_j ? nullptr : cur_in, cur_f16, n, hidden, eps, stream);
           } else {
             LaunchBatchedRMSNorm(cur_in,
                                  static_cast<const float*>(layer.attn_norm.data),
@@ -5158,13 +5202,13 @@ void Inkling2PromptPass(QwenGpuArena& arena,
         if (dual_norm) {
           LaunchBatchedRMSNormF16Store(
               nin0, static_cast<const float*>(layer.attn_q_inp_norm.data),
-              d_in0, d_f16_in0, n, hidden, eps, stream);
+              dead0 ? nullptr : d_in0, d_f16_in0, n, hidden, eps, stream);
           LaunchBatchedRMSNormF16Store(
               nin1, static_cast<const float*>(layer.attn_k_inp_norm.data),
-              d_in1, d_f16_in1, n, hidden, eps, stream);
+              dead1 ? nullptr : d_in1, d_f16_in1, n, hidden, eps, stream);
           LaunchBatchedRMSNormF16Store(
               nin2, static_cast<const float*>(layer.attn_v_inp_norm.data),
-              d_in2, d_f16_in2, n, hidden, eps, stream);
+              dead2 ? nullptr : d_in2, d_f16_in2, n, hidden, eps, stream);
         } else {
           LaunchBatchedRMSNorm(nin0,
                                static_cast<const float*>(layer.attn_q_inp_norm.data),
@@ -5439,9 +5483,21 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       // away when fused. FUSECAST=0 keeps today's two launches exactly.
       const void* f16_attn = nullptr;
       if (use_fp16_proj && use_pf_fusecast) {
+        // the F32 product is dead when the output projection takes F16
+        // (SUPERROC_INK_DEAD_F32=1); armed op dumps read it (stage 18).
+        // Its K is attn: the F16 routes need attn % 32 (FP4) or % 256
+        // (Q8_0), else the F32 GEMM reads d_attn.
+        const bool attn_k_ok =
+            layer.attn_output.type == core::GgmlType::kQ8_0
+                ? attn % 256 == 0
+                : attn % 32 == 0;
+        const bool attn_f32_dead = InkDeadF32On() && !op_armed && !dump &&
+                                   proj_takes_f16(layer.attn_output) &&
+                                   attn_k_ok;
         LaunchPrefillSigmoidMul(d_attn, d_gate,
                                 static_cast<std::size_t>(n) * attn, stream,
-                                static_cast<__half*>(d_f16_wide));
+                                static_cast<__half*>(d_f16_wide),
+                                !attn_f32_dead);
         f16_attn = d_f16_wide;
       } else {
         LaunchPrefillSigmoidMul(d_attn, d_gate,

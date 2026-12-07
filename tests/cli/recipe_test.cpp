@@ -1146,6 +1146,14 @@ void TestFamilyTable() {
     }
     Check(oneread_exact,
           "inkling2 lists the one-read MMA control down in the exact tier");
+    bool dead_f32_exact = false;
+    for (const FamilySwitch& sw : ink_rows) {
+      if (sw.key == "SUPERROC_INK_DEAD_F32") {
+        dead_f32_exact = sw.value == "1" && sw.tier == FamilyTier::kExact;
+      }
+    }
+    Check(dead_f32_exact,
+          "inkling2 lists the F16-only stores in the exact tier");
     int routed_exact = 0;
     for (const FamilySwitch& sw : ink_rows) {
       if ((sw.key == "SUPERROC_INK_MOE_DOWN_REG" ||

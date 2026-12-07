@@ -903,6 +903,9 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kInkling2Loop,
      {"SUPERROC_INK_DATTN_COMBINE_WIDE", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DATTN_SWZ", "1", kExact}},
+    // Prompt pass: norms and the attention gate store only the F16 copy
+    // when every reader of the F32 output takes F16 (the same F16 bytes).
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DEAD_F32", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DECODE_KFAST", "1", kExact}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_LOOP_FUSE", "1", kExact}},
     // Prompt pass: the multi-query depth mixes and the K / V conv epilogue
