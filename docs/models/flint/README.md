@@ -13,7 +13,7 @@ Flint is a 40B mixture-of-experts coding-agent model (about 2.5B active) with 25
 | File | Role | Repository |
 |---|---|---|
 | `Flint-40B-A2.5B-Q4_0-ROCmFP4-COHERENT-PAS.gguf` | model | [kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF](https://huggingface.co/kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF) |
-| `Flint-1.1-40B-A2.5B-Q4_0-ROCmFP4-COHERENT-PAS.gguf` | model (Flint 1.1) | [kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF](https://huggingface.co/kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF) |
+| `Flint-1.1-40B-A2.5B-Q4_0-ROCmFP4-COHERENT-PAS.gguf` | model (Flint 1.1) | [kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) |
 | `Flint-DFlash2-Q8_0.gguf` | DFlash2 drafter for both files (0.22.5 and later) | [incoai/Flint-DFlash2-GGUF](https://huggingface.co/incoai/Flint-DFlash2-GGUF) |
 
 ## Serve
