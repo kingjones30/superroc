@@ -11630,6 +11630,13 @@ void MaskDraftLogits(float* logits, const std::int32_t* table, std::uint32_t n,
                      stream, logits, table, n);
 }
 
+// This kernel loads from global memory that other threads of the block then
+// overwrite, so it needs the full barrier. The light one of this file waits
+// for LDS traffic only: a wave could pass it with its load still in flight,
+// and that load could then return a value a neighbour had already stored
+// (seen as wrong rows when other work kept the memory system busy).
+#pragma push_macro("__syncthreads")
+#undef __syncthreads
 __global__ void GatherDraftLogitsKernel(float* logits,
                                         const std::int32_t* table,
                                         std::uint32_t prefix, std::uint32_t n) {
@@ -11643,6 +11650,7 @@ __global__ void GatherDraftLogitsKernel(float* logits,
   if (i < n)
     logits[prefix + i] = value;
 }
+#pragma pop_macro("__syncthreads")
 
 void GatherDraftLogits(float* logits, const std::int32_t* table,
                        std::uint32_t prefix, std::uint32_t n,

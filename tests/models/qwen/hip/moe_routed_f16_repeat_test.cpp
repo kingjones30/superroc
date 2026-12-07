@@ -32,6 +32,12 @@
 //            then set with atomics by other waves. Each shape runs on random
 //            queries and on zero queries (every score ties, so every mark
 //            past the clear ones goes through the atomic tie path)
+//   gather   the draft logits gather (GatherDraftLogits) rewrites rows of a
+//            logits buffer in place, row prefix + i from row table[i]; here
+//            every table entry names a row that another thread rewrites, so
+//            a load that runs after a neighbour's store reads the new value.
+//            Each launch runs on a restored buffer and is compared with the
+//            answer computed on the host
 //   order    the gated GEMM with the bucket rows in other orders, against
 //            a CPU reference (`launches` = number of orders)
 //   handoff / handoffsync / storeatomic  data written by one kernel and
@@ -1578,6 +1584,62 @@ int RunSelectMark(int launches, int& printed) {
   return mismatches;
 }
 
+// The draft logits gather, in place, with every source row inside the
+// rewritten range (see the mode list at the top).
+int RunGather(int launches, int& printed) {
+  constexpr std::uint32_t kPrefix = 8192, kRows = 1024;
+  std::vector<float> fresh(kPrefix + kRows);
+  for (std::size_t i = 0; i < fresh.size(); ++i)
+    fresh[i] = static_cast<float>(i) * 0.5F - 1000.0F;
+  // 389 is odd, so this is a permutation of the rewritten rows, and it
+  // sends most rows to a source that another wave rewrites.
+  std::vector<std::int32_t> table(kRows);
+  for (std::uint32_t i = 0; i < kRows; ++i)
+    table[i] = static_cast<std::int32_t>(kPrefix + (i * 389U + 7U) % kRows);
+  std::vector<float> want = fresh;
+  for (std::uint32_t i = 0; i < kRows; ++i)
+    want[kPrefix + i] = fresh[static_cast<std::size_t>(table[i])];
+  float* d_fresh = Upload(fresh);
+  std::int32_t* d_table = Upload(table);
+  float* d_logits = nullptr;
+  const std::size_t bytes = fresh.size() * sizeof(float);
+  HIP_CHECK(hipMalloc(&d_logits, bytes));
+  hipStream_t stream = nullptr;
+  HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  std::vector<float> got(fresh.size());
+  int mismatches = 0;
+  for (int launch = 0; launch < launches; ++launch) {
+    HIP_CHECK(hipMemcpyAsync(d_logits, d_fresh, bytes, hipMemcpyDeviceToDevice,
+                             stream));
+    fn_rocm::GatherDraftLogits(d_logits, d_table, kPrefix, kRows, stream);
+    HIP_CHECK(hipMemcpyAsync(got.data(), d_logits, bytes, hipMemcpyDeviceToHost,
+                             stream));
+    HIP_CHECK(hipStreamSynchronize(stream));
+    if (std::memcmp(got.data(), want.data(), bytes) == 0)
+      continue;
+    ++mismatches;
+    if (printed < 20) {
+      ++printed;
+      std::size_t first = 0, count = 0;
+      for (std::size_t i = fresh.size(); i-- > 0;)
+        if (std::memcmp(&got[i], &want[i], sizeof(float)) != 0) {
+          first = i;
+          ++count;
+        }
+      std::cout << "mismatch mode=gather launch=" << launch
+                << " rows differing=" << count << " first row=" << first
+                << " want=" << want[first] << " got=" << got[first] << "\n";
+    }
+  }
+  std::cout << "gather launches=" << launches
+            << " differing buffers=" << mismatches << "\n";
+  HIP_CHECK(hipFree(d_fresh));
+  HIP_CHECK(hipFree(d_table));
+  HIP_CHECK(hipFree(d_logits));
+  HIP_CHECK(hipStreamDestroy(stream));
+  return mismatches;
+}
+
 int main(int argc, char** argv) {
 #if defined(ENGINE_ENABLE_HIP)
   // The serving recipe's shift for these experts; read once per process.
@@ -1615,6 +1677,8 @@ int main(int argc, char** argv) {
       mismatches = RunStoreAtomic(launches, printed);
     else if (mode == "selectmark")
       mismatches = RunSelectMark(launches, printed);
+    else if (mode == "gather")
+      mismatches = RunGather(launches, printed);
     else if (mode == "order")
       mismatches = RunOrder(tokens, launches, printed);
     else if (mode == "inkdown")
@@ -1630,7 +1694,7 @@ int main(int argc, char** argv) {
               << " mismatching outputs=" << mismatches << std::endl;
     failed += mismatches;
     if (mode == "trivial" || mode.rfind("handoff", 0) == 0 ||
-        mode == "storeatomic" || mode == "selectmark")
+        mode == "storeatomic" || mode == "selectmark" || mode == "gather")
       break;
   }
   Expect(failed == 0,
