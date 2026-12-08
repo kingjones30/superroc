@@ -1670,6 +1670,18 @@ void TestCompatibilityRequests() {
       assert(buffered.find("text/event-stream") == std::string::npos);
       response_body(buffered);
     }
+    // Clients that serialize unset options send null; it means absent.
+    for (const auto field :
+         {"stream", "echo", "store", "background", "n", "best_of"}) {
+      auto unset = body;
+      unset[field] = superroc::json::Value();
+      response_body(server.Post(endpoint.path, unset.dump()));
+    }
+    auto echoed = body;
+    echoed["echo"] = true;
+    const auto refused = server.Post(endpoint.path, echoed.dump());
+    ExpectStatus(refused, 400);
+    assert(refused.find("'echo' must be false") != std::string::npos);
   }
   const int calls = server.backend->calls;
   ExpectStatus(server.Post("/v1/completions", R"({"prompt":["one","two"]})"),
@@ -1747,6 +1759,11 @@ void TestCompatibilityRequests() {
   assert(server.backend->counted_messages == 2 &&
          server.backend->counted_tools == 1);
   assert(server.backend->calls == calls);
+  // count_tokens shares the Messages validation, so null is unset there too.
+  response_body(server.Post("/v1/messages/count_tokens",
+                            R"({"echo":null,"store":null,"background":null,
+                            "n":null,"best_of":null,
+                            "messages":[{"role":"user","content":"hi"}]})"));
   for (const auto* invalid :
        {R"({"stream":true,"messages":[{"role":"user","content":"hi"}]})",
         R"({"messages":[]})",

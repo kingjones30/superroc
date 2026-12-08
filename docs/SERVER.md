@@ -728,8 +728,8 @@ with
 no native effect are accepted and ignored so conforming clients interoperate
 (for example Codex): `include`, `reasoning.summary`, `text.verbosity`,
 `client_metadata` and `prompt_cache_key`.
-`store` and `background` must be false when present; server-side conversations
-and `previous_response_id` remain unsupported.
+`store` and `background` must be false or null when present; server-side
+conversations and `previous_response_id` remain unsupported.
 
 Function-call output accepts either a text string or an array of `input_text`
 and `input_image` parts. Images stay inside the corresponding tool result;

@@ -138,7 +138,7 @@ const ServerEnvironment& CachedServerEnvironment() {
 std::vector<std::string_view> CompletionsAcceptedFields() {
   // Note: stream_options is only accepted together with stream:true; the
   // parser-acceptance test probes them jointly. echo, store and background
-  // are accepted only as false, n and best_of only as 1.
+  // are accepted only as false or null, n and best_of only as 1 or null.
   return {"model",           "prompt",         "max_tokens",
           "stream",          "stream_options", "echo",
           "store",           "background",     "n",
@@ -947,7 +947,8 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
   }
   for (const std::string field : {"stream", "echo", "store", "background"}) {
     const auto* value = body.find(field);
-    if (value == nullptr)
+    // Clients that serialize unset options send null; it means absent.
+    if (value == nullptr || value->is_null())
       continue;
     if (field == "stream" && allowances.stream) {
       // As on Chat Completions, null leaves streaming off.
@@ -960,7 +961,7 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
   }
   for (const std::string field : {"n", "best_of"}) {
     if (const auto* value = body.find(field);
-        value != nullptr &&
+        value != nullptr && !value->is_null() &&
         (!value->is_number() || value->as_double() != 1.0)) {
       return InvalidCompatibilityRequest("only '" + field + "=1' is supported");
     }
