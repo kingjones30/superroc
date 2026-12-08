@@ -154,7 +154,8 @@ int main() {
   float* d_sinks_head = nullptr;
   const std::size_t ws1_floats =
       static_cast<std::size_t>(kMaxCtx + 16U) * kHd / 2U;
-  const std::size_t ws2_floats = static_cast<std::size_t>(256U + 16U) * kHd / 2U;
+  const std::size_t ws2_floats =
+      static_cast<std::size_t>(256U + 16U) * kHd / 2U;
   std::vector<float> h_sinks_head(kHeads);
   for (std::uint32_t h = 0; h < kHeads; ++h) {
     h_sinks_head[h] = 0.5F * static_cast<float>(h);
@@ -235,8 +236,8 @@ int main() {
   // into two-head and one-head launches, full and window layers.
   fail |= run_case({0, 256, true, true}, ws_k2, ws_v2, d_sinks_head);
   fail |= run_case({12288, 4096, true, true}, ws_k1, ws_v1, d_sinks_head);
-  fail |= run_case({30000, 2533, true, true, 513, 1}, ws_k1, ws_v1,
-                   d_sinks_head);
+  fail |=
+      run_case({30000, 2533, true, true, 513, 1}, ws_k1, ws_v1, d_sinks_head);
   std::cout << (fail == 0 ? "ALL FLINT_PF_ATTN OK" : "FLINT_PF_ATTN FAILED")
             << " cases=" << cases.size() << "\n";
   return fail;

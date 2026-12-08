@@ -202,8 +202,10 @@ void PartialBlockGeometryIsRefused() {
   float *d_kv = nullptr, *d_src = nullptr, *d_scales = nullptr;
   std::uint32_t* d_pos = nullptr;
   std::int8_t* d_i8 = nullptr;
-  if (!HipOk(hipMalloc(&d_kv, h_kv.size() * sizeof(float)), "malloc narrow kv") ||
-      !HipOk(hipMalloc(&d_src, h_src.size() * sizeof(float)), "malloc narrow src") ||
+  if (!HipOk(hipMalloc(&d_kv, h_kv.size() * sizeof(float)),
+             "malloc narrow kv") ||
+      !HipOk(hipMalloc(&d_src, h_src.size() * sizeof(float)),
+             "malloc narrow src") ||
       !HipOk(hipMalloc(&d_i8, 2 * plane), "malloc narrow i8") ||
       !HipOk(hipMalloc(&d_scales, 2 * scale_plane * sizeof(float)),
              "malloc narrow scales") ||
@@ -225,9 +227,10 @@ void PartialBlockGeometryIsRefused() {
   (void)HipOk(hipDeviceSynchronize(), "sync narrow probe");
   const bool pass = !devpos.ok;
   std::cout << (pass ? "PASS " : "FAIL ")
-            << "narrow-geometry-refused head_dim=" << kNarrow << " ok="
-            << (devpos.ok ? 1 : 0) << " error="
-            << (devpos.error != nullptr ? devpos.error : "none") << "\n";
+            << "narrow-geometry-refused head_dim=" << kNarrow
+            << " ok=" << (devpos.ok ? 1 : 0)
+            << " error=" << (devpos.error != nullptr ? devpos.error : "none")
+            << "\n";
   if (!pass) {
     g_fail = 1;
   }

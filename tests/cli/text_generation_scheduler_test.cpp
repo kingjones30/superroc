@@ -2852,8 +2852,8 @@ void TestPreviewStopSequenceFinishesLikeASoloRun() {
     control->preview_first_token = true;
     control->call_prompt_logits_hook = true;
     control->final_token_advance_required = final_advance_required;
-    control->output_pieces = {"<STOP>tail", "later", "last", "more", "end",
-                              "six", "seven", "eight", "nine"};
+    control->output_pieces = {"<STOP>tail", "later", "last",  "more", "end",
+                              "six",        "seven", "eight", "nine"};
     return control;
   };
   TextGenerationScheduler::RequestMetadata metadata;

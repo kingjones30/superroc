@@ -918,8 +918,8 @@ SpeculativeVerifier::ProcessVerificationChunk(
     if (armed) {
       const auto row = target_row_span(local_row);
       if (!row.empty()) {
-        logged = row_sampler.CaptureLogprobs(row, emitted,
-                                             prepared.logprobs_top_n);
+        logged =
+            row_sampler.CaptureLogprobs(row, emitted, prepared.logprobs_top_n);
       }
     }
     prepared.row_logprobs.push_back(std::move(logged));

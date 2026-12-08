@@ -1540,7 +1540,8 @@ void TestAcceptedDraftDisarmsTheWordBan() {
   // AdvanceBan runs per token; drafting must stay lossless against it.
   const auto make_step = [](bool drafted, SamplerState& sampler) {
     BannedBonusTargetExecutor target;
-    auto backend = std::make_unique<MockDraftBackend>(std::vector<TokenId>{1, 2});
+    auto backend =
+        std::make_unique<MockDraftBackend>(std::vector<TokenId>{1, 2});
     SpeculativeOptions options;
     options.use_batched_verification = true;
     options.max_draft_tokens = options.initial_draft_tokens = drafted ? 2 : 0;
@@ -1602,8 +1603,8 @@ void TestAcceptedDraftDisarmsTheWordBan() {
   };
   Expect(step == expected,
          "drafting must match undrafted decoding when a draft ends the ban: "
-         "undrafted {" + tokens(expected) + "} drafted {" + tokens(step) +
-             "}");
+         "undrafted {" +
+             tokens(expected) + "} drafted {" + tokens(step) + "}");
 }
 
 void TestBatchedTargetOnlyHonorsTheWordBan() {
@@ -1678,9 +1679,8 @@ void TestBatchedTargetOnlyHonorsTheWordBan() {
       SpeculativeOptions options;
       options.use_batched_verification = true;
       verifiers.push_back(std::make_unique<SpeculativeVerifier>(
-          *targets.back(), std::make_unique<MockDraftBackend>(
-                               std::vector<TokenId>{}),
-          options));
+          *targets.back(),
+          std::make_unique<MockDraftBackend>(std::vector<TokenId>{}), options));
       Expect(verifiers.back()->Prime(prompt) == 0, "the target-only prime");
       samplers.emplace_back(config, prompt);
       requests.push_back({*verifiers.back(), sequence, 1, sequence.back(), 99,
@@ -1704,7 +1704,8 @@ void TestBatchedTargetOnlyHonorsTheWordBan() {
   const auto batched = step_tokens(2);
   Expect(batched == std::vector<TokenId>(batched.size(), alone.front()),
          "every batched target-only step must match the single request: "
-         "alone {" + std::to_string(alone.front()) + "} batched {" +
+         "alone {" +
+             std::to_string(alone.front()) + "} batched {" +
              std::to_string(batched.front()) + "}");
 
   // Sequential verification keeps a one-token budget in its no-draft early
@@ -1715,8 +1716,8 @@ void TestBatchedTargetOnlyHonorsTheWordBan() {
     SpeculativeOptions options;
     options.use_batched_verification = false;
     SpeculativeVerifier verifier(
-        target,
-        std::make_unique<MockDraftBackend>(std::vector<TokenId>{}), options);
+        target, std::make_unique<MockDraftBackend>(std::vector<TokenId>{}),
+        options);
     const std::vector<TokenId> prompt{0};
     const std::vector<TokenId> sequence{0, 0};
     Expect(verifier.Prime(prompt) == 0, "the sequential target-only prime");
