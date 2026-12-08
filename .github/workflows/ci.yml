@@ -30,6 +30,9 @@ jobs:
       - name: Lemonade launcher and setup script
         run: python3 -m unittest discover -s tests/lemonade -t . -v
 
+      - name: Release gate tool arithmetic
+        run: python3 -m unittest discover -s tools/release-gate/tests -v
+
       - name: Compute CMake compiler cache key
         id: ccache-key
         shell: bash

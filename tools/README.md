@@ -11,6 +11,7 @@ benchmark/tuning executables; Python tools run from this source tree.
 | `bench/` | Kernel microbenchmarks, hipBLASLt tuning, and direct speculative-corpus checks; `model-bench.py` drives per-model BENCHMARKS.md tables against each model's reference |
 | `prof/` | rocprofv3 capture, stage summaries, and ISA inspection |
 | `serving/` | HTTP serving benchmarks |
+| `release-gate/` | Black-box release checks against one or two running servers: repeatability, A/B reply equality, prompt cache, streaming, concurrency, sampling seeds, length cuts, error replies and speed with a measured noise band |
 | `ds4/` | DeepSeek-specific validation and experiments |
 | `qwen27b/` | Qwen27B/DFlash2 kernels, reference checks, and vision validation |
 | `qwen-flash/` | Flash-Next projection and MoE microbenchmarks |
@@ -31,6 +32,26 @@ and [benchmark methodology](../docs/BENCHMARKS.md).
 Functional and regression tests live in [tests/functional/](../tests/functional/README.md),
 including the OpenAI SDK suites and interrupted-chat/disk replay. Use its runner
 for API changes.
+
+## Release gate
+
+`release-gate/release_gate.py` sends requests to a running server (`--a`) and, for the `ab` and `speed` stages, to a
+second one (`--b`), and writes one JSON report. It needs only the Python standard library and never starts or stops a
+server. Every stage prints one `STAGE <name>: PASS|FAIL compared=<n> different=<n>` line and fails when it compared
+nothing, so a server that answers every request with an error cannot pass.
+
+```bash
+python3 tools/release-gate/release_gate.py --a http://127.0.0.1:8080 --b http://127.0.0.1:8081 \
+  --model my-model --prompts prompts.jsonl --tags tags.txt --bad bad.jsonl --report gate.json
+```
+
+- `--prompts`: one JSON object per line with an `id` and either `messages` (Chat Completions) or `prompt` (Completions).
+- `--tags`: one control tag per line; the `cut` stage fails when a reply cut by `max_tokens` ends inside one.
+- `--bad`: one malformed request per line: `id`, `expected_status`, `body` or `raw_body`, and optionally `path`.
+- `--stages`: a comma-separated subset of `repeat,ab,cache,stream,concurrency,sampled,cut,errors,speed`.
+
+The `speed` stage first measures server A against itself in the same interleaved order, and reports B as slower only
+beyond that band. Unit tests: `python3 -m unittest discover -s tools/release-gate/tests -v`.
 
 ## Qwen27B
 
