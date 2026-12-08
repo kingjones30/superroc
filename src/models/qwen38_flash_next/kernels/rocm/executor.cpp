@@ -31,6 +31,7 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/lfn_launch.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/xpert_moe.hpp"
 #include "src/models/qwen38_flash_next/mtp_defaults.hpp"
+#include "src/models/qwen38_flash_next/ssm_out_route.hpp"
 // FLASHNEXT: Ling's activation-quantised ROCmFP4 GEMV for narrow decode
 // (types 100/101). The kernels live in superroc_core (lqw cmake); call only.
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
@@ -4178,16 +4179,15 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   // Keep the same activation precision across prefill chunk boundaries.
   // The F16 epilogue reuses the F32 output allocation. Switching this
   // projection to Q8 for a short tail changes every subsequent layer.
-  // FP4 ssm_out takes the tiled-int8 path (bisection (d)
-  // verdict: the F16-output arm cost +1.2% chunk-2 and was removed):
-  // GatedDeltaNet stages Q8 into s_.x_q8t and the int8 kernel reads it (no
-  // extra passes, no new bytes). Anything the int8 leg declines keeps the
-  // superroc_fp4 leg. LFN_FP4_PREFILL=w8a8 keeps the superroc_fp4 route.
+  // The int8 leg takes the single-scale 4-bit type only; the two-scale
+  // type keeps the float output of the state epilogue and the plain
+  // projection. LFN_FP4_PREFILL=w8a8 keeps the superroc_fp4 route.
   const bool ssm_out_fp4 = l.ssm_out.type == GgmlType::kQ4_0_ROCMFP4 ||
                            l.ssm_out.type == GgmlType::kQ4_0_ROCMFP4_FAST;
   const bool tiled =
       MatrixRows(n_tokens) &&
-      (l.ssm_out.type == GgmlType::kQ8_0 || (ssm_out_fp4 && Fp4PrefillF16())) &&
+      SsmOutTakesTiledQ8(l.ssm_out.type, l.ssm_out.cols, model_->max_q8_cols(),
+                         Fp4PrefillF16()) &&
       n_tokens <= options_.max_batch;
   // The F16-output arm stays Q8_0-only (FP4 ssm_out takes tiled-int8).
   const bool half_output = tiled && l.ssm_out.rows == 2560 &&
@@ -4237,7 +4237,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     q8t_src_ = nullptr;
     if (ssm_out_fp4) {
       // The int8 kernel on GatedDeltaNet's staged Q8 (no extra passes).
-      // Anything it declines (capacity, type 100) keeps the superroc_fp4 leg.
+      // SsmOutTakesTiledQ8 admits only what this kernel accepts, and the
+      // float rows were not written on this route, so a decline is an error.
       if (l.ssm_out.cols <= model_->max_q8_cols() &&
           Fp4Int8Gemm(l.ssm_out.data, s_.x_q8t, out, n_tokens, l.ssm_out.rows,
                       l.ssm_out.cols,
@@ -4245,7 +4246,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                       stream_)) {
         return true;
       }
-      return Dense(l.ssm_out, s_.gdn_out, out, n_tokens, error_msg);
+      AssignError(error_msg, "SSM output int8 GEMM declined its input");
+      return false;
     }
     if (!W8A8Gemm(l.ssm_out.data, s_.x_q8t, out, n_tokens, l.ssm_out.rows,
                   l.ssm_out.cols, stream_)) {

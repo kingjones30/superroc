@@ -8,6 +8,11 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Fixed
 
+- Qwen4 and Flash-Next prompt passes on a file whose linear-attention output
+  weights are stored in the two-scale 4-bit type computed that projection
+  from a buffer the pass had not written; they now take the float route.
+  Published files store those weights in the single-scale type and were not
+  affected.
 - A held restore of an earlier snapshot keeps the right sliding-window rows
   when delta snapshots and restore skipping are on.
 - Snapshots no longer fail for a KV width that is not a multiple of 32 when

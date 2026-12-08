@@ -18,6 +18,7 @@ add_qwen38_flash_next_test(continuation_layout superroc_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(ngram superroc_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(mtp_sampling superroc_core "cpu")
 add_qwen38_flash_next_test(mtp_defaults superroc_core "cpu")
+add_qwen38_flash_next_test(ssm_out_route superroc_core "cpu")
 add_qwen38_flash_next_test(draft_vocab superroc_core "cpu")
 add_qwen38_flash_next_test(prompt_lookup superroc_core "cpu")
 
