@@ -105,7 +105,7 @@ __attribute__((optnone)) __device__ float InkExpRef(float x) {
     return __builtin_bit_cast(float, 0x7F800000u);
   float t = kLog2eHi * x;
   float nf = rintf(t);
-  float r1 = __ocml_fma_f32(kLog2eHi, x, -nf);
+  float r1 = __ocml_fma_f32(kLog2eHi, x, -t);
   float r = __ocml_fma_f32(x, kLog2eLo, r1);
   int e = static_cast<int>(nf);
   float d = t - nf;
