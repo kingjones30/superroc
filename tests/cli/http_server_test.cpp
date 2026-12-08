@@ -3140,6 +3140,49 @@ void TestPeerDisconnect() {
   assert(server.backend->disconnected);
 }
 
+// A client that closes only its sending side counts as gone, so the server
+// cancels its generation. It still reads, and must get an error rather than
+// a cut-short reply that looks complete.
+void TestHalfClosedBufferedReplyGetsCancelledError() {
+  RunningServer server;
+  server.backend->wait_for_disconnect = true;
+  struct Endpoint {
+    const char *path, *body;
+  };
+  for (const auto& endpoint : {
+           Endpoint{"/v1/completions", R"({"prompt":"hi"})"},
+           Endpoint{"/completion", R"({"prompt":"hi"})"},
+           Endpoint{"/v1/chat/completions",
+                    R"({"model":"test","messages":[{"role":"user",)"
+                    R"("content":"hi"}]})"},
+           Endpoint{"/v1/responses", R"({"input":"hi"})"},
+           Endpoint{"/v1/messages",
+                    R"({"messages":[{"role":"user","content":"hi"}]})"},
+       }) {
+    const std::string body = endpoint.body;
+    const auto response = server.Send(
+        "POST " + std::string(endpoint.path) + " HTTP/1.1\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body,
+        true);
+    const std::string path = endpoint.path;
+    Expect(response.starts_with("HTTP/1.1 499 "),
+           path + " answers a cancelled buffered reply with 499");
+    assert(server.backend->entered.try_acquire_for(std::chrono::seconds(2)));
+    assert(server.backend->finished.try_acquire_for(std::chrono::seconds(2)));
+    assert(server.backend->disconnected);
+    const auto output =
+        superroc::json::parse(response.substr(response.find("\r\n\r\n") + 4));
+    const auto* error = output.find("error");
+    Expect(error != nullptr &&
+               error->member_str("code", "") == "request_cancelled" &&
+               error->member_str("type", "") == "server_error",
+           path + " reports code request_cancelled");
+    if (path == "/v1/messages")
+      Expect(output.member_str("type", "") == "error",
+             "/v1/messages keeps the Messages error shape");
+  }
+}
+
 void TestCompatibilityStopSequences() {
   RunningServer server;
   server.backend->forced_stop_sequence = "END";
@@ -3717,6 +3760,7 @@ int main() {
   TestResponseSamplingDefaults();
   TestCompatibilityUtf8();
   TestPeerDisconnect();
+  TestHalfClosedBufferedReplyGetsCancelledError();
   TestStreamingFraming();
   TestSseHeartbeat();
   TestSseHeartbeatShutdown();

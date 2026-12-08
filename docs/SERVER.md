@@ -1109,7 +1109,8 @@ Use appropriate HTTP status codes:
 - `409` incompatible session state
 - `413` request or prompt too large
 - `429` admission queue full or rate limit exceeded
-- `499` internally recorded client cancellation
+- `499` client cancellation (`request_cancelled`): the recorded internal
+  cancellation, and a buffered generation cancelled before it finished
 - `500` internal failure
 - `503` model or backend unavailable, or GPU context lost (`device_lost`)
 

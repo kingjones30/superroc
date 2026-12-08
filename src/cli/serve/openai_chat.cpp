@@ -390,6 +390,23 @@ HttpResponse GenerationError(const TextGenerationError& exception) {
   return output;
 }
 
+// A cancelled generation stopped early, so its text is cut short. Buffered
+// replies answer with this error instead of a success that looks complete.
+// `typed` adds the top-level "type":"error" of the Messages error shape.
+HttpResponse CancelledError(bool typed = false) {
+  json::Value response = json::Value::object();
+  if (typed)
+    response["type"] = "error";
+  json::Value error = json::Value::object();
+  error["message"] = "request cancelled";
+  error["type"] = "server_error";
+  error["code"] = "request_cancelled";
+  response["error"] = std::move(error);
+  return {.status = 499,
+          .reason = "Client Closed Request",
+          .body = response.dump()};
+}
+
 bool IsKnownRole(std::string_view role) {
   return role == "system" || role == "developer" || role == "user" ||
          role == "assistant" || role == "tool";
@@ -4107,6 +4124,8 @@ ParsedGeneration StreamingGeneration(
 // Build the same output items for streaming and buffered responses.
 class ResponsesOutput {
 public:
+  static constexpr bool kTypedErrors = false;
+
   ResponsesOutput(std::string model, HttpResponse::BodyWriter writer,
                   const ChatRequest& chat)
       : writer_(std::move(writer)), namespaces_(chat.tool_namespaces) {
@@ -4368,6 +4387,12 @@ HttpResponse NonStreamingResponse(
     const std::shared_ptr<TextGenerationBackend::GenerationRequest>& generation,
     TextGenerationBackend::InitialOutputState initial_output_state) {
   const auto result = generation->Wait();
+  if (result.cancelled) {
+    RecordServerMetrics(result);
+    auto cancelled = CancelledError();
+    cancelled.log_details = GenerationLogDetails(result);
+    return cancelled;
+  }
   const auto format = generation->ToolFormat();
   const ToolMarkerSet base_markers = ToolMarkers(format);  // LFM2: see below
   const auto closers = ToolClosers(format);
@@ -5116,6 +5141,9 @@ namespace {
 /// message_start, content_block_start/delta/stop and message_delta/stop.
 class AnthropicOutput {
 public:
+  /// Messages errors carry a top-level "type":"error".
+  static constexpr bool kTypedErrors = true;
+
   AnthropicOutput(std::string model, HttpResponse::BodyWriter writer,
                   const ChatRequest&)
       : writer_(std::move(writer)) {
@@ -5377,6 +5405,9 @@ HttpResponse CreateCompatibilityResponse(
       lfm2_tools_offered ? ToolMarkerSet(kLfm2ToolStart) : base_markers;
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   auto timing = std::make_shared<std::string>();
+  // Set when the generation was cancelled, so a buffered reply can answer
+  // with an error instead of a null body.
+  auto cancelled = std::make_shared<bool>(false);
   const auto run = [generation, initial, chat_local, markers, closers,
                     structured = chat_local.response_format != nullptr,
                     muse = backend.muse_channel_parse(),
@@ -5385,8 +5416,8 @@ HttpResponse CreateCompatibilityResponse(
                                     chat_local.tool_choice ==
                                         ChatRequest::ToolChoice::kRequired,
                     inkling = backend.inkling_block_parse(),
-                    model = backend.model_id(), format, stream_log,
-                    timing](const HttpResponse::BodyWriter& writer) {
+                    model = backend.model_id(), format, stream_log, timing,
+                    cancelled](const HttpResponse::BodyWriter& writer) {
     Output output(model, writer, chat_local);
     bool started = false;
     const auto begin = [&] {
@@ -5453,8 +5484,10 @@ HttpResponse CreateCompatibilityResponse(
               << ", max_inter_token;dur=" << result.max_inter_token_ms;
         *timing = value.str();
       }
-      if (result.cancelled)
+      if (result.cancelled) {
+        *cancelled = true;
         return json::Value();
+      }
       if (!begin())
         return json::Value();
       filter.SetCut(result.finish_reason ==
@@ -5518,6 +5551,11 @@ HttpResponse CreateCompatibilityResponse(
             .defer_stream_headers = !chat_local.return_progress};
   }
   auto response = run({});
+  if (*cancelled) {
+    auto error = CancelledError(Output::kTypedErrors);
+    error.log_details = stream_log->details;
+    return error;
+  }
   return {.status = 200,
           .reason = "OK",
           .body = response.dump(),

@@ -1404,6 +1404,12 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
   }
 
   const auto res = generation->Wait();
+  // A cancelled generation stopped early, so its text is cut short. Answer
+  // with an error instead of a success that looks complete.
+  if (res.cancelled)
+    return WithTiming(Err(499, "Client Closed Request", "request cancelled",
+                          "server_error", "request_cancelled"),
+                      res);
 
   json::Value resp = json::Value::object();
   resp["id"] = id;
@@ -1713,6 +1719,12 @@ HttpResponse LlamaCompletion(const HttpRequest& req,
   const auto res =
       b.complete(prompt, max_tokens, sampling_config, req.is_cancelled, {},
                  req.client_id, stop_sequences, cache_prompt);
+  // A cancelled generation stopped early, so its text is cut short. Answer
+  // with an error instead of a success that looks complete.
+  if (res.cancelled)
+    return WithTiming(Err(499, "Client Closed Request", "request cancelled",
+                          "server_error", "request_cancelled"),
+                      res);
 
   json::Value resp = json::Value::object();
   resp["content"] = core::Utf8Decoder{}.Push(res.text, true);

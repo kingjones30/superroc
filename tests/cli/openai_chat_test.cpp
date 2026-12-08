@@ -6724,6 +6724,44 @@ void TestResponsesLiveAndCancellation() {
          "Responses disconnect cancels generation without a completed event");
 }
 
+// A buffered reply whose generation was cancelled (the client went away or
+// the server shut down) must not look like a complete answer: the text is
+// cut short, so each route answers 499 with code request_cancelled.
+void TestCancelledBufferedReplyIsAnError() {
+  const auto cancelled_error =
+      [](const superroc::server::HttpResponse& response) {
+        if (response.status != 499)
+          return false;
+        const auto body = superroc::json::parse(response.body);
+        const auto* error = body.find("error");
+        return error != nullptr &&
+               error->member_str("code", "") == "request_cancelled" &&
+               error->member_str("type", "") == "server_error" &&
+               error->member_str("message", "") == "request cancelled";
+      };
+
+  FakeBackend chat_backend;
+  chat_backend.pieces = {"Hello", " world"};
+  auto chat_request = Request(
+      R"({"model":"test-model","messages":[{"role":"user","content":"hi"}]})");
+  chat_request.is_cancelled = [] { return true; };
+  const auto chat =
+      superroc::server::HandleOpenAiChat(chat_request, chat_backend);
+  Expect(cancelled_error(chat),
+         "cancelled buffered Chat Completions answers 499 request_cancelled");
+  Expect(chat.body.find("finish_reason") == std::string::npos,
+         "cancelled buffered Chat Completions sends no success body");
+
+  FakeBackend responses_backend;
+  responses_backend.pieces = {"Hello", " world"};
+  auto responses_request = Request("{}");
+  responses_request.is_cancelled = [] { return true; };
+  const auto responses = superroc::server::CreateOpenAiResponse(
+      responses_request, responses_backend, {}, 0, {}, false);
+  Expect(cancelled_error(responses),
+         "cancelled buffered Responses answers 499, not a null body");
+}
+
 }  // namespace
 
 void TestStreamingPromptProgress() {
@@ -8187,6 +8225,7 @@ int main() {
   TestNativeArgumentTypingMatrix();
   TestToolMetadataAndFraming();
   TestResponsesLiveAndCancellation();
+  TestCancelledBufferedReplyIsAnError();
   TestCachePromptOption();
   TestToolChoiceEnforcement();
   TestStreamingIsLive();
