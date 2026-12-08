@@ -220,6 +220,12 @@ private:
   /// bounded selection prefilter and the drafter selection reuse.
   bool select_bound_{false};
   bool mtp_reuse_{false};
+  /// SUPERROC_FN_MTP_REUSE_SELECT: this session's last drafter selection row
+  /// (allocated when reuse starts) and the drafter position it selected for;
+  /// kNoMtpMask when the row holds no selection a chain step may reuse.
+  static constexpr std::uint32_t kNoMtpMask = 0xFFFFFFFFU;
+  std::uint32_t* mtp_mask_{nullptr};
+  std::uint32_t mtp_mask_at_{kNoMtpMask};
   /// Storage of the int8 block copies, allocated when the prefilter first
   /// starts: one {copy, meta} pair per layer, then one for the drafter.
   std::vector<std::pair<std::int8_t*, float*>> shadow_storage_;
@@ -941,11 +947,24 @@ private:
   bool AllocateSelectBound(Session& session) const;
   /// A prefilter allocation failed once: the default selector stays on.
   mutable bool bound_unavailable_{false};
-  /// SUPERROC_FN_MTP_REUSE_SELECT: the drafter's last selection row, whether
-  /// the current Attention call is the drafter's, and whether it reuses it.
+  /// SUPERROC_FN_MTP_REUSE_SELECT: the drafting session's selection row
+  /// (Session::mtp_mask_), whether the current Attention call is the
+  /// drafter's, and whether it reuses that row.
   mutable std::uint32_t* mtp_mask_{nullptr};
   mutable bool mtp_attention_{false};
   mutable bool mtp_reuse_now_{false};
+  /// Draft-head hidden norm groups (hc_count per stream, or 1 pooled) and
+  /// whether a drafter pass ending at `end` attends sparsely: the single and
+  /// batched drafter paths share both choices.
+  [[nodiscard]] std::uint32_t MtpHnormGroups() const;
+  [[nodiscard]] bool MtpSparse(std::uint32_t end) const;
+  /// Whether a drafter pass of `session` with these rows reuses its kept
+  /// selection row, and whether it writes that row.
+  [[nodiscard]] bool MtpReuseNow(const Session& session,
+                                 std::int32_t hidden_row, std::uint32_t n,
+                                 bool sparse) const;
+  [[nodiscard]] bool MtpWritesMask(const Session& session, bool sparse,
+                                   bool cache_only) const;
   std::vector<void*> allocations_;
   /// Coherent pinned storage, read directly by the GPU through s_.ple_emb.
   /// Reused only after the preceding forward has drained its stream.

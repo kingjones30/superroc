@@ -222,6 +222,30 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     const auto& item = items.front();
     return MtpForward(*item.session, item.tokens, item.hidden_row, {}, error);
   }
+  if (c.num_experts_used != c.num_experts_file) {
+    // The draft head routes the file's expert count (ActiveExperts) while
+    // the batched MoE and its row scratch stride by the trunk's count. Run
+    // each session alone so a reduced trunk count leaves drafts unchanged.
+    for (const auto& item : items) {
+      if (!item.session->Cancelled() &&
+          !MtpForward(*item.session, item.tokens, item.hidden_row, {}, error))
+        return false;
+    }
+    return true;
+  }
+  // Each session's drafter selection row (SUPERROC_FN_MTP_REUSE_SELECT)
+  // follows the single-session rule: a chain step reuses the row its own
+  // previous drafter pass wrote, and every sparse pass writes it.
+  std::array<bool, kBatchSessions> reuse_now{};
+  std::array<bool, kBatchSessions> writes_mask{};
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    auto& session = *items[i].session;
+    const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
+    const bool sparse = MtpSparse(session.mtp_.position + n);
+    reuse_now[i] = MtpReuseNow(session, items[i].hidden_row, n, sparse);
+    writes_mask[i] = MtpWritesMask(session, sparse, false);
+    session.mtp_mask_at_ = Session::kNoMtpMask;
+  }
   for (const auto& item : items) {
     auto& session = *item.session;
     if (!session.Cancelled() && session.continuation_hooks_) {
@@ -279,8 +303,9 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       MtpHidden(session.mtp_.target_hidden, session.mtp_.h,
                 &session.control_->hidden_row, s_.mtp_h, n, c.HcDim(), stream_);
     }
-    RmsNormRows(base.mtp_h, l.nextn_hnorm.f32(), base.mtp_h, rows, c.HcDim(), 1,
-                c.rms_eps, stream_);
+    // The same per-stream or pooled norm as the single-session drafter.
+    RmsNormRows(base.mtp_h, l.nextn_hnorm.f32(), base.mtp_h, rows, c.HcDim(),
+                MtpHnormGroups(), c.rms_eps, stream_);
     UseScratch(base);
     // Persistent draft KV uses the same projections for every prompt split,
     // catch-up length and number of independent sessions.
@@ -328,9 +353,20 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       attention.block_k = session.mtp_.block_k;
       attention.block_k8 = session.mtp_.block_k8;
       attention.block_meta = session.mtp_.block_meta;
-      const bool sparse = session.mtp_.position + n > c.indexer_top_k;
+      const bool sparse = MtpSparse(session.mtp_.position + n);
       const auto complete = (session.mtp_.position + n) / c.compress_ratio;
       const auto pool = sparse ? complete - session.mtp_.blocks : 0;
+      struct MtpAttentionScope {
+        const Executor* e;
+        ~MtpAttentionScope() {
+          e->mtp_attention_ = false;
+          e->mtp_reuse_now_ = false;
+          e->mtp_mask_ = nullptr;
+        }
+      } mtp_scope{this};
+      mtp_attention_ = session.mtp_reuse_;
+      mtp_reuse_now_ = reuse_now[i];
+      mtp_mask_ = session.mtp_mask_;
       if (!Attention(l, attention, s_.mixed, s_.block_out, n,
                      &session.control_->mtp_position,
                      &session.control_->mtp_blocks, session.mtp_.position, pool,
@@ -400,12 +436,16 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
   UseScratch(base);
   if (!ok || !Check(status, error))
     return false;
-  for (const auto& item : items) {
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    const auto& item = items[i];
     if (item.session->Cancelled())
       continue;
+    if (writes_mask[i])
+      item.session->mtp_mask_at_ = static_cast<std::uint32_t>(
+          item.session->mtp_.position + item.tokens.size() - 1);
     item.session->mtp_.position += item.tokens.size();
     item.session->mtp_.residual_valid = true;
-    if (item.session->mtp_.position > c.indexer_top_k)
+    if (MtpSparse(item.session->mtp_.position))
       item.session->mtp_.blocks =
           item.session->mtp_.position / c.compress_ratio;
   }
@@ -748,9 +788,12 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     }
     ~NoMoeFuse() { self->moe_fuse_allowed_ = previous; }
   } no_moe_fuse(this);
+  const auto& c = config();
+  // The wide route and RowScratch stride by the trunk's routed count.
+  if (ActiveExperts() != c.num_experts_used)
+    return Fail(error, "batched MoE needs the trunk's routed expert count");
   if (rows <= kDecodeRows)
     return Moe(l, x, out, rows, error);
-  const auto& c = config();
   const Scratch base = s_;
   if (!DenseBatch(l.router, x, base.router, rows, error))
     return false;

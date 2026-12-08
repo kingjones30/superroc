@@ -8,6 +8,11 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Fixed
 
+- With two or more requests decoding at once, the draft head now normalizes
+  its hidden rows with the same groups as a single request (per stream on
+  Flash-Next), honours `LFN_MTP_DENSE`, and keeps each request's own
+  selection row for chain steps past the depth gate. A reduced routed
+  expert count (`SUPERROC_ROUTED_EXPERTS`) no longer changes batched drafts.
 - A mixer whose inject weights are kept as a projection no longer lets the
   next combine write its partial sums over rows that other tokens still
   read. Published files are not affected.

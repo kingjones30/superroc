@@ -85,6 +85,11 @@ if (ENGINE_ENABLE_HIP)
     split_probe.cpp)
   target_link_libraries(qwen38_flash_next_split_probe PRIVATE
     superroc_qwen38_flash_next)
+  # Serial against batched decode of one cohort (drafts, tokens, state).
+  add_executable(qwen38_flash_next_batch_parity_probe EXCLUDE_FROM_ALL
+    batch_parity_probe.cpp)
+  target_link_libraries(qwen38_flash_next_batch_parity_probe PRIVATE
+    superroc_qwen38_flash_next)
   add_custom_target(qwen38_flash_next_model_tests
     DEPENDS qwen38_flash_next_session_test qwen38_flash_next_snapshot_test
       qwen38_flash_next_continuation_adapter_test)

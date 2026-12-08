@@ -1286,6 +1286,7 @@ void Session::Reset(bool reuse_mtp) {
   mtp_.position = 0;
   mtp_.residual_valid = false;
   mtp_.blocks = 0;
+  mtp_mask_at_ = kNoMtpMask;
   const Config& c = owner_->config();
   const auto zero = [&](void* pointer, std::size_t bytes) {
     const auto result = hipMemsetAsync(pointer, 0, bytes, owner_->stream());
@@ -1402,7 +1403,6 @@ Executor::~Executor() {
     (void)ngram_->WaitRead();
   }
   (void)hipFree(moe_ones_);  // FLASHNEXT: ones buffer (nullptr-safe)
-  (void)hipFree(mtp_mask_);
   (void)hipFree(bound_hist_);
   (void)hipFree(bound_tau_);
   (void)hipFree(bound_counts_);
@@ -5324,15 +5324,20 @@ bool Executor::UpdateDepthGate(Session& session, std::string* error_msg) const {
     }
     session.graphs_.clear();
     session.warmed_.clear();
-    // The kept row starts empty: a chain step only follows a drafter
-    // selection that wrote it.
-    if (reuse && mtp_mask_ == nullptr &&
-        (hipMalloc(&mtp_mask_, std::size_t{mask_words_} * 4) != hipSuccess ||
-         hipMemset(mtp_mask_, 0, std::size_t{mask_words_} * 4) != hipSuccess)) {
-      (void)hipFree(mtp_mask_);
-      mtp_mask_ = nullptr;
-      reuse = false;
+    // Each session keeps its own row: a chain step only follows a drafter
+    // selection of the same session that wrote it (MtpReuseNow).
+    if (reuse && session.mtp_mask_ == nullptr) {
+      std::string alloc_error;
+      session.mtp_mask_ =
+          Alloc<std::uint32_t>(session.allocations_, mask_words_, &alloc_error,
+                               &session.allocated_bytes_);
+      if (session.mtp_mask_ == nullptr ||
+          hipMemset(session.mtp_mask_, 0, std::size_t{mask_words_} * 4) !=
+              hipSuccess) {
+        reuse = false;
+      }
     }
+    session.mtp_mask_at_ = Session::kNoMtpMask;
     session.mtp_reuse_ = reuse;
   }
   if (bound != session.select_bound_) {
@@ -6698,6 +6703,7 @@ bool Executor::RestoreSnapshot(Session& session,
   session.mtp_.position = h.mtp_position;
   session.mtp_.blocks = h.mtp_blocks;
   session.mtp_.residual_valid = h.mtp_residual_valid != 0;
+  session.mtp_mask_at_ = Session::kNoMtpMask;
   session.snapshot_lineage_ = std::move(restored_lineage);
   if (borrowed)
     for (auto& region : deferred->regions_)
@@ -6821,6 +6827,27 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
   return copied && completed;
 }
 
+std::uint32_t Executor::MtpHnormGroups() const {
+  return LfnMtpHnormGrouped(config().hidden_size) ? config().hc_count : 1u;
+}
+
+bool Executor::MtpSparse(std::uint32_t end) const {
+  return !LfnMtpForceDense() && end > config().indexer_top_k;
+}
+
+bool Executor::MtpReuseNow(const Session& session, std::int32_t hidden_row,
+                           std::uint32_t n, bool sparse) const {
+  return session.mtp_reuse_ && session.mtp_mask_ != nullptr && hidden_row < 0 &&
+         n == 1 && sparse && session.mtp_mask_at_ != Session::kNoMtpMask &&
+         session.mtp_mask_at_ + 1 == session.mtp_.position;
+}
+
+bool Executor::MtpWritesMask(const Session& session, bool sparse,
+                             bool cache_only) const {
+  return session.mtp_reuse_ && session.mtp_mask_ != nullptr && sparse &&
+         !cache_only;
+}
+
 bool Executor::MtpForward(Session& session,
                           std::span<const std::int32_t> tokens,
                           std::int32_t hidden_row, MtpOutput output,
@@ -6883,13 +6910,23 @@ bool Executor::MtpForward(Session& session,
   const auto& c = config();
   // The fork draft attention is always dense. SuperROC goes QSA-sparse once
   // the MTP position passes indexer_top_k. The flag forces the fork's choice.
-  const bool sparse = !LfnMtpForceDense() && pos + n > c.indexer_top_k;
+  const bool sparse = MtpSparse(pos + n);
   const auto complete = (pos + n) / c.compress_ratio;
   const auto pool = sparse ? complete - session.mtp_.blocks : 0;
   const auto graph_pool = n / c.compress_ratio + 1;
   const bool graph = output.trace == nullptr && hidden_source == nullptr &&
                      n <= kVecBatch && pool <= graph_pool &&
                      pos + 1 >= session.VisionLayout().PrefixLength();
+  // A chain step (one row continuing the previous drafter row) of a session
+  // past the depth gate reuses that row's selection, kept per session. Reuse
+  // only a row this session's previous drafter pass wrote (the cache-only
+  // catch-up and dense passes write none); the choice is in the graph key.
+  if (!UpdateDepthGate(session, error_msg)) {
+    return false;
+  }
+  const bool reuse_now = MtpReuseNow(session, hidden_row, n, sparse);
+  const bool writes_mask = MtpWritesMask(
+      session, sparse, output.kv_only && !model_->mtp().attn_qkv.empty());
   // Captured graphs bake in the head; key on the one this draft reads.
   const bool subset = UseDraftSubset(session, output.draft_subset) &&
                       (output.token != nullptr || output.candidates != nullptr);
@@ -6900,25 +6937,24 @@ bool Executor::MtpForward(Session& session,
       (std::uint64_t{output.token != nullptr} << 41) |
       (std::uint64_t{output.candidates != nullptr} << 43) |
       (std::uint64_t{sparse} << 44) | (std::uint64_t{output.kv_only} << 45) |
-      (std::uint64_t{subset} << 46);
+      (std::uint64_t{subset} << 46) | (std::uint64_t{reuse_now} << 47);
   const auto body = [&] {
     return MtpBody(session, n, pos, output.token != nullptr,
                    output.candidates != nullptr, error_msg,
                    graph ? graph_pool : pool, hidden_source, output.trace,
                    output.kv_only, subset);
   };
-  // A chain step (one row continuing the previous drafter row) of a session
-  // past the depth gate reuses that row's selection; fixed per graph key,
-  // since a change of the gate drops the session's graphs.
-  if (!UpdateDepthGate(session, error_msg)) {
+  struct ReuseScope {
+    const Executor* e;
+    ~ReuseScope() { e->mtp_reuse_now_ = false; }
+  } reuse_scope{this};
+  mtp_reuse_now_ = reuse_now;
+  session.mtp_mask_at_ = Session::kNoMtpMask;
+  if (!Run(session, key, graph, body, error_msg)) {
     return false;
   }
-  mtp_reuse_now_ = session.mtp_reuse_ && hidden_row < 0 && n == 1 && sparse;
-  const bool ran = Run(session, key, graph, body, error_msg);
-  mtp_reuse_now_ = false;
-  if (!ran) {
-    return false;
-  }
+  if (writes_mask)
+    session.mtp_mask_at_ = pos + n - 1;
   if (output.token != nullptr) {
     *output.token = *mtp_token_host_;
   }
@@ -6985,8 +7021,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   // full hnorm vector. groups=hc_count does both, the same call the HC
   // mixers use. LFN_MTP_HNORM_GROUPED=1 selects it; =0 is the pooled
   // whole-row norm; unset takes the profile's default (mtp_defaults.hpp).
-  const std::uint32_t hnorm_groups =
-      LfnMtpHnormGrouped(c.hidden_size) ? c.hc_count : 1u;
+  const std::uint32_t hnorm_groups = MtpHnormGroups();
   RmsNormRows(hidden, l.nextn_hnorm.f32(), s_.mtp_h, n, hc_dim, hnorm_groups,
               c.rms_eps, stream_);
   if (trace && !copy_trace(s_.mtp_h + final_row, trace->normalized_hidden))
@@ -7057,7 +7092,9 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
       return false;
     StoreRows(s_.ik, attn.index_k, n, c.indexer_head_dim,
               &session.control_->mtp_position, capacity, stream_);
-    if (pos + n > c.indexer_top_k) {
+    // Pool only when MtpForward advances the pooled block count: a forced
+    // dense drafter never reads the pooled keys and keeps its count.
+    if (MtpSparse(pos + n)) {
       PoolIndexerBlocks(attn.index_k, l.indexer_k_norm.f32(), attn.block_k,
                         &session.control_->mtp_blocks,
                         &session.control_->mtp_position, n, pool_grid,
@@ -7082,14 +7119,17 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   }
   struct MtpAttentionScope {
     const Executor* e;
-    ~MtpAttentionScope() { e->mtp_attention_ = false; }
+    ~MtpAttentionScope() {
+      e->mtp_attention_ = false;
+      e->mtp_mask_ = nullptr;
+    }
   } mtp_scope{this};
   mtp_attention_ = session.mtp_reuse_;
+  mtp_mask_ = session.mtp_mask_;
   if (!Attention(l, attn, s_.mixed, s_.block_out, n,
                  &session.control_->mtp_position, &session.control_->mtp_blocks,
-                 pos, pool_grid, session.max_context_,
-                 !LfnMtpForceDense() && pos + n > c.indexer_top_k, error_msg,
-                 last_only, true, skipped == 0)) {
+                 pos, pool_grid, session.max_context_, MtpSparse(pos + n),
+                 error_msg, last_only, true, skipped == 0)) {
     return false;
   }
   struct RestoreScratch {
@@ -7140,13 +7180,15 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   }
   // The discarded padding row shares the final row's routed experts, so
   // preserving multi-row arithmetic does not reread another expert set.
+  struct DraftHeadScope {
+    const Executor* e;
+    ~DraftHeadScope() { e->in_draft_head_ = false; }
+  } draft_head{this};
   in_draft_head_ = true;
-  const bool head_routed =
-      Moe(l, s_.mixed, s_.block_out, tail_rows, error_msg, last_only);
-  in_draft_head_ = false;
-  if (!head_routed) {
+  if (!Moe(l, s_.mixed, s_.block_out, tail_rows, error_msg, last_only)) {
     return false;
   }
+  in_draft_head_ = false;
   Combine(s_.mtp_res, nullptr, tail_rows);
   if (trace &&
       !copy_trace(s_.block_out +
