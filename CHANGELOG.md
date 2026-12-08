@@ -8,6 +8,8 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Fixed
 
+- A cycle of copied tokens without a neural draft no longer trains the draft
+  length controller.
 - On a server with several sessions, a greedy request decoding alone drafts
   through the small draft head, as on a one-session server.
 - Requests decoded together apply the draft proposal gate

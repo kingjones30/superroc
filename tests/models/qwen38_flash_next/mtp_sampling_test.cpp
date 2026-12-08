@@ -93,6 +93,28 @@ void CheckLengthController() {
           "conditional acceptance by depth was collapsed to one probability");
 }
 
+void CheckCycleObservation() {
+  // A copy-only cycle made no neural draft: nothing to observe.
+  Require(!qfn::ObserveDraftCycle(0, 0, false), "empty copy cycle observed");
+  Require(!qfn::ObserveDraftCycle(0, 5, false),
+          "accepted copies credited without a neural draft");
+  Require(!qfn::ObserveDraftCycle(0, 3, true), "stopped copy cycle observed");
+  // Neural part rejected at depth 1 of 2: one success, one failure.
+  auto o = qfn::ObserveDraftCycle(2, 1, false);
+  Require(o && o->accepted == 1 && o->drafted == 2, "neural rejection lost");
+  // Fully accepted neural part followed by accepted copies: all count.
+  o = qfn::ObserveDraftCycle(2, 5, false);
+  Require(o && o->accepted == 5 && o->drafted == 5,
+          "copies after a full neural chain were not credited");
+  // A copy rejected after a full neural chain is not a head failure.
+  o = qfn::ObserveDraftCycle(2, 3, false);
+  Require(o && o->accepted == 3 && o->drafted == 3,
+          "rejected copy counted as a head failure");
+  // A stop censors the tail.
+  o = qfn::ObserveDraftCycle(2, 0, true);
+  Require(o && o->accepted == 0 && o->drafted == 0, "stop not censored");
+}
+
 void CheckOccupancyOverride() {
   // About half of the first drafts are accepted: one draft pays for itself at
   // the C1 cost row but not at C8, where a lone request would fall back to AR.
@@ -402,6 +424,7 @@ int main() {
   try {
     CheckVerificationBoundaries();
     CheckLengthController();
+    CheckCycleObservation();
     CheckOccupancyOverride();
     CheckCalibratedCosts();
     CheckBatchProfitability();

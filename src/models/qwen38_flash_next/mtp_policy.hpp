@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <span>
 
 #include "src/models/qwen38_flash_next/mtp_costs.hpp"
@@ -22,6 +23,27 @@ inline constexpr float kMtpRowPriceAlone = 0.5F;
 /// Plain tokens a request in a shared batch decodes after its drafts stop
 /// paying.
 inline constexpr std::uint32_t kMtpSharedRetryTokens = 16;
+
+/// What one verified cycle tells the length controller (accepted, drafted).
+/// `mtp_drafts` neural drafts come first, then copied ones; `accepted` counts
+/// every kept proposal. After a fully accepted neural part, accepted copies
+/// count as accepted drafts: a copy that ended drafting early would otherwise
+/// make a perfect chain look short. A cycle without a neural draft says
+/// nothing about the draft head. A target stop ends the request; it does not
+/// classify the remaining proposals as failed predictions.
+struct MtpObservation {
+  std::uint32_t accepted;
+  std::uint32_t drafted;
+};
+[[nodiscard]] constexpr std::optional<MtpObservation> ObserveDraftCycle(
+    std::uint32_t mtp_drafts, std::uint32_t accepted, bool stop) noexcept {
+  if (mtp_drafts == 0)
+    return std::nullopt;
+  const std::uint32_t mtp_accepted = std::min(accepted, mtp_drafts);
+  const bool mtp_all = mtp_accepted == mtp_drafts;
+  const std::uint32_t observed = mtp_all ? accepted : mtp_accepted;
+  return MtpObservation{observed, stop || mtp_all ? observed : mtp_drafts};
+}
 
 struct MtpLengthState {
   std::array<float, kMaxMtpDraftTokens> successes;

@@ -1962,13 +1962,12 @@ bool Session::FinishDecode(const DecodeRequest& request,
       copy_trace_stepped_ = true;
     }
   }
-  const bool mtp_all = mtp_accepted == mtp_drafts;
-  const std::uint32_t observed = mtp_all ? keep - 1 : mtp_accepted;
-  // A target stop ends the request; it does not classify the remaining
-  // proposals as failed predictions.
-  draft_length_.Observe(observed,
-                        result->stop || mtp_all ? observed : mtp_drafts, base,
-                        pending.policy_concurrency);
+  // A copy-only cycle made no neural draft and observes nothing.
+  if (const auto observation =
+          ObserveDraftCycle(mtp_drafts, keep - 1, result->stop)) {
+    draft_length_.Observe(observation->accepted, observation->drafted, base,
+                          pending.policy_concurrency);
+  }
   LfnMtpTrace(base, mtp_drafts, mtp_accepted, pending.lookup);
 
   // The next call knows the next sampled anchor. Defer draft catch-up until
