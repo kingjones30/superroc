@@ -4023,6 +4023,10 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   // the full mixed row available for the following projection in that case.
   half_only =
       half_only && (inject == nullptr || m.inject.empty() || fused_inject);
+  // The same projection also replaces the staged copies the F16 router and
+  // the Q8_0 router or shared expert would read, so they fall back to the
+  // F32 rows: write them.
+  no_f32 = no_f32 && (inject == nullptr || m.inject.empty() || fused_inject);
   const float* xn = s_.xn;
   const bool vectorized =
       xn_half_ ||
