@@ -277,11 +277,13 @@ bool Fp4Int8Gemm(const void* w, const void* x_tiled, float* out,
                  std::size_t batch, std::size_t m, std::size_t k, bool fast,
                  hipStream_t stream);
 
-/// The mixer down projection [320,10240] over FP4 FAST weights with the
-/// epilogue of HcDownF16Gemm: SiLU(x / 4), then F16 output. Supports at
-/// least 96 tokens.
+/// The mixer down projection [rows,cols] over FP4 FAST weights with the
+/// epilogue of HcDownF16Gemm: SiLU(x / 4), then F16 output. Takes the two
+/// mixer shapes, [320,10240] and [256,8192], and at least 96 tokens;
+/// anything else launches nothing and returns false.
 bool Fp4HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
-                      std::uint32_t n_tokens, hipStream_t stream);
+                      std::uint32_t n_tokens, hipStream_t stream,
+                      std::uint32_t rows, std::uint32_t cols);
 
 /// F16 activation rows [batch][k], ROCmFP4 weights (type 100 when fast is
 /// false, 101 when true) dequantized to F16 in LDS, F32 accumulation.

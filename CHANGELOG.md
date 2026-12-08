@@ -20,11 +20,11 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   written: a pass that saves a checkpoint takes the separate projections,
   as the 2048-wide profile already did, so a later request resumed from
   that checkpoint starts from the right history.
-- A 2048-wide file whose mixer down weights are 4-bit no longer takes the
-  fused mixer projection in prompt passes: that kernel is built for the
-  2560-wide shape and would have read past the 2048-wide weights. Such a
-  file keeps the int8 route; published files store these weights in 8 bits
-  and were not affected.
+- A 2048-wide file whose mixer down weights are in the single-scale 4-bit
+  type would have run the fused mixer projection with the 2560-wide shape
+  built in and read past its weights. The kernel now takes the tensor's
+  own shape, 320 by 10240 or 256 by 8192, and refuses any other. Published
+  files store these weights in 8 bits and were not affected.
 - Qwen4 and Flash-Next prompt passes on a file whose linear-attention output
   weights are stored in the two-scale 4-bit type computed that projection
   from a buffer the pass had not written; they now take the float route.

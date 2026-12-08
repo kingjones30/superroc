@@ -1334,18 +1334,24 @@ bool Fp4Int8Gemm(const void* w, const void* x_tiled, float* out,
 }
 
 bool Fp4HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
-                      std::uint32_t n_tokens, hipStream_t stream) {
-  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr) {
+                      std::uint32_t n_tokens, hipStream_t stream,
+                      std::uint32_t rows, std::uint32_t cols) {
+  // Written and tested for 320 rows over K = 10240 and 256 rows over K = 8192,
+  // the two mixer shapes (HcDownF16Gemm takes the same two).
+  const bool known =
+      (rows == 320 && cols == 10240) || (rows == 256 && cols == 8192);
+  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr ||
+      !known) {
     return false;
   }
-  // The narrow tile plan of Fp4Int8Gemm; the kernel covers a partial last
-  // token tile itself.
-  constexpr std::size_t kRows = 320;
-  constexpr std::size_t kCols = 10240;
+  // The narrow tile plan of Fp4Int8Gemm (64-row tiles); the kernel covers a
+  // partial last token tile itself.
   hipLaunchKernelGGL((Fp4Int8GemmKernel<64, 128, 4, 2, 4, true, true>),
-                     dim3((n_tokens + 127) / 128, 5), dim3(kThreads), 0, stream,
-                     w, x_tiled, out, static_cast<std::size_t>(n_tokens), kRows,
-                     kCols);
+                     dim3((n_tokens + 127) / 128, rows / 64), dim3(kThreads),
+                     0, stream, w, x_tiled, out,
+                     static_cast<std::size_t>(n_tokens),
+                     static_cast<std::size_t>(rows),
+                     static_cast<std::size_t>(cols));
   return true;
 }
 

@@ -484,8 +484,9 @@ float HalfBitsToFloat(std::uint16_t h) {
   return static_cast<float>(sign != 0 ? -v : v);
 }
 
-std::vector<std::uint8_t> MakeHcDownFp4() {
-  auto w = MakeFp4(320, 10240, true);
+std::vector<std::uint8_t> MakeHcDownFp4(std::size_t m = 320,
+                                        std::size_t k = 10240) {
+  auto w = MakeFp4(m, k, true);
   // Realistic scales (exp <= 3), as in Int8GemmCase.
   for (std::size_t i = 16; i < w.size(); i += 17) {
     w[i] &= 0x1F;
@@ -495,13 +496,15 @@ std::vector<std::uint8_t> MakeHcDownFp4() {
 
 // The fused mixer down projection (FP4 FAST weights, SiLU(x / 4), F16 out)
 // against the separate kernel's F32 result, twice for determinism, and the
-// first 96 rows of the batch against a 96-row launch.
-void HcDownFusedCase(std::size_t batch) {
+// first 96 rows of the batch against a 96-row launch. Both mixer shapes:
+// 320 x 10240 (hidden 2560) and 256 x 8192 (hidden 2048).
+void HcDownFusedCase(std::size_t batch, std::size_t m = 320,
+                     std::size_t k = 10240) {
   g_hip_case = __func__;
-  constexpr std::size_t m = 320;
-  constexpr std::size_t k = 10240;
   constexpr std::uint32_t small = 96;
-  const auto w = MakeHcDownFp4();
+  const auto w = MakeHcDownFp4(m, k);
+  const auto m32 = static_cast<std::uint32_t>(m);
+  const auto k32 = static_cast<std::uint32_t>(k);
   std::vector<float> xf(batch * k);
   for (float& v : xf) {
     v = static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f;
@@ -522,13 +525,13 @@ void HcDownFusedCase(std::size_t batch) {
   LFP_LAUNCHED();
   const auto n32 = static_cast<std::uint32_t>(batch);
   const bool ok_1 = rocm::Fp4HcDownF16Gemm(
-      d_w.p, d_q.p, static_cast<__half*>(d_h1.p), n32, st);
+      d_w.p, d_q.p, static_cast<__half*>(d_h1.p), n32, st, m32, k32);
   LFP_LAUNCHED();
   const bool ok_2 = rocm::Fp4HcDownF16Gemm(
-      d_w.p, d_q.p, static_cast<__half*>(d_h2.p), n32, st);
+      d_w.p, d_q.p, static_cast<__half*>(d_h2.p), n32, st, m32, k32);
   LFP_LAUNCHED();
   const bool ok_s = rocm::Fp4HcDownF16Gemm(
-      d_w.p, d_q.p, static_cast<__half*>(d_hs.p), small, st);
+      d_w.p, d_q.p, static_cast<__half*>(d_hs.p), small, st, m32, k32);
   LFP_LAUNCHED();
   LFP_HIP_CHECK(hipStreamSynchronize(st));
   Check(ok_f && ok_1 && ok_2 && ok_s,
@@ -559,12 +562,17 @@ void HcDownFusedCase(std::size_t batch) {
         max_err, std::fabs(got - ref) / std::max(std::fabs(ref), 1.0 / 1024.0));
     max_ref = std::max(max_ref, std::fabs(ref));
   }
-  std::printf("6c batch=%4zu fused mixer down rel=%.2e max_ref=%.3f\n", batch,
-              max_err, max_ref);
+  std::printf(
+      "6c batch=%4zu m=%zu k=%zu fused mixer down rel=%.2e "
+      "max_ref=%.3f\n",
+      batch, m, k, max_err, max_ref);
   Check(max_err < 1.5e-3 && max_ref > 0.01, "fused mixer down error");
   Check(!rocm::Fp4HcDownF16Gemm(d_w.p, d_q.p, static_cast<__half*>(d_h1.p), 95,
-                                st),
+                                st, m32, k32),
         "fused mixer down accepted fewer than 96 rows");
+  Check(!rocm::Fp4HcDownF16Gemm(d_w.p, d_q.p, static_cast<__half*>(d_h1.p), n32,
+                                st, m32, k32 / 2),
+        "fused mixer down accepted a shape it was not written for");
   LFP_HIP_CHECK(hipStreamDestroy(st));
 }
 
@@ -1130,6 +1138,9 @@ int main() {
   HcDownFusedCase(96);
   HcDownFusedCase(224);
   HcDownFusedCase(2048);
+  HcDownFusedCase(96, 256, 8192);
+  HcDownFusedCase(1161, 256, 8192);
+  HcDownFusedCase(2048, 256, 8192);
   Check(qfn_mmq_init(0) == 0, "decode kernel setup failed");
   HcDownVecCase();
   MixerEquiv();

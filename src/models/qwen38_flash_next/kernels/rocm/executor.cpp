@@ -3757,12 +3757,10 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       xn_half_ && n_tokens >= 96 && extras && c.hc_count == 4 &&
       ((c.hidden_size == 2560 && c.hc_low_rank == 320) ||
        (PfHcMix2048() && c.hidden_size == 2048 && c.hc_low_rank == 256)) &&
-      // The fused down kernels read Q8_0 blocks of either mixer shape; the
-      // 4-bit one is built for the 2560-wide shape only, so a 2048-wide
-      // 4-bit down projection keeps the int8 route below.
+      // The fused down kernels read Q8_0 or FP4 FAST blocks of either
+      // mixer shape.
       (m.down.type == GgmlType::kQ8_0 ||
-       (m.down.type == GgmlType::kQ4_0_ROCMFP4_FAST && c.hidden_size == 2560 &&
-        c.hc_low_rank == 320)) &&
+       m.down.type == GgmlType::kQ4_0_ROCMFP4_FAST) &&
       m.up.type == GgmlType::kQ8_0 && m.up.rows == c.HcDim() &&
       m.up.cols == c.hc_low_rank;
   if (fused_projection) {
@@ -3772,7 +3770,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
               ? HcDownF16Gemm(m.down.data, s_.xn_q8t, gate_half, n_tokens,
                               stream_, m.down.rows, m.down.cols)
               : Fp4HcDownF16Gemm(m.down.data, s_.xn_q8t, gate_half, n_tokens,
-                                 stream_))) {
+                                 stream_, m.down.rows, m.down.cols))) {
       AssignError(error_msg, "fused HC down projection failed");
       return false;
     }
