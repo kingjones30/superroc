@@ -141,21 +141,53 @@ int main() {
   const std::span<float> ws_k(d_ws_k, ws_floats);
   const std::span<float> ws_v(d_ws_v, ws_floats);
   const std::span<float> none;
+  // Two narrower workspaces: one head at the longest chunk, and one head at
+  // a 256-row chunk. The shared launcher's grouped path sizes each launch
+  // from the workspace, so these split the four KV heads into groups and
+  // every launch after the first must read its own heads' sinks. With
+  // per-head sinks these chunks are the byte-equivalence cases the
+  // all-heads workspace above cannot see.
+  float* d_ws_k1 = nullptr;
+  float* d_ws_v1 = nullptr;
+  float* d_ws_k2 = nullptr;
+  float* d_ws_v2 = nullptr;
+  float* d_sinks_head = nullptr;
+  const std::size_t ws1_floats =
+      static_cast<std::size_t>(kMaxCtx + 16U) * kHd / 2U;
+  const std::size_t ws2_floats = static_cast<std::size_t>(256U + 16U) * kHd / 2U;
+  std::vector<float> h_sinks_head(kHeads);
+  for (std::uint32_t h = 0; h < kHeads; ++h) {
+    h_sinks_head[h] = 0.5F * static_cast<float>(h);
+  }
+  if (!HipOk(hipMalloc(&d_ws_k1, ws1_floats * 4U), "malloc ws k one head") ||
+      !HipOk(hipMalloc(&d_ws_v1, ws1_floats * 4U), "malloc ws v one head") ||
+      !HipOk(hipMalloc(&d_ws_k2, ws2_floats * 4U), "malloc ws k short") ||
+      !HipOk(hipMalloc(&d_ws_v2, ws2_floats * 4U), "malloc ws v short") ||
+      !HipOk(hipMalloc(&d_sinks_head, kHeads * 4U), "malloc sinks one head") ||
+      !HipOk(hipMemcpy(d_sinks_head, h_sinks_head.data(), kHeads * 4U,
+                       hipMemcpyHostToDevice),
+             "copy sinks one head")) {
+    return 1;
+  }
+  const std::span<float> ws_k1(d_ws_k1, ws1_floats);
+  const std::span<float> ws_v1(d_ws_v1, ws1_floats);
+  const std::span<float> ws_k2(d_ws_k2, ws2_floats);
+  const std::span<float> ws_v2(d_ws_v2, ws2_floats);
   int fail = 0;
   std::vector<float> a(q_floats);
   std::vector<float> b(q_floats);
-  for (const Case& c : cases) {
+  const auto run_case = [&](const Case& c, std::span<float> wk,
+                            std::span<float> wv, const float* sinks) {
     const std::size_t n = static_cast<std::size_t>(c.batch) * kHeads * kHd;
     if (!HipOk(hipMemset(d_out_a, 0xFF, n * 4U), "clear a") ||
         !HipOk(hipMemset(d_out_b, 0xAB, n * 4U), "clear b")) {
       return 1;
     }
-    const float* sinks = c.sinks ? d_sinks : nullptr;
     const bool shared = superroc::hip::LaunchQwenWmmaAttention(
         d_q, nullptr, nullptr, nullptr, nullptr, nullptr, d_kv, d_kv + plane,
         d_out_a, c.layer, c.start, c.batch, kMaxCtx, kHeads, kKv, kHd, nullptr,
-        nullptr, 0, /*skip_kv_write=*/true, c.packed ? ws_k : none,
-        c.packed ? ws_v : none, c.window, sinks);
+        nullptr, 0, /*skip_kv_write=*/true, c.packed ? wk : none,
+        c.packed ? wv : none, c.window, sinks);
     const auto st = superroc::hip::LaunchFlintFullAttnPrefill(
         d_q, d_kv, d_kv + plane, d_out_b, c.layer, c.start, c.batch, kMaxCtx,
         kHeads, kKv, kHd, c.window, sinks, nullptr);
@@ -191,8 +223,20 @@ int main() {
                 << " flint=" << b[first];
     }
     std::cout << "\n";
-    fail |= diff != 0 ? 1 : 0;
+    return diff != 0 ? 1 : 0;
+  };
+  for (const Case& c : cases) {
+    fail |= run_case(c, c.packed ? ws_k : none, c.packed ? ws_v : none,
+                     c.sinks ? d_sinks : nullptr);
   }
+  // The grouped path: split workspaces keep the same chunks byte-equal
+  // between the two prompt passes when every head's sink is its own. The
+  // 256-row chunk splits into four one-head launches, the two long chunks
+  // into two-head and one-head launches, full and window layers.
+  fail |= run_case({0, 256, true, true}, ws_k2, ws_v2, d_sinks_head);
+  fail |= run_case({12288, 4096, true, true}, ws_k1, ws_v1, d_sinks_head);
+  fail |= run_case({30000, 2533, true, true, 513, 1}, ws_k1, ws_v1,
+                   d_sinks_head);
   std::cout << (fail == 0 ? "ALL FLINT_PF_ATTN OK" : "FLINT_PF_ATTN FAILED")
             << " cases=" << cases.size() << "\n";
   return fail;

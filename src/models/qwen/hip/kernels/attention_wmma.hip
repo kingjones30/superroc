@@ -1334,6 +1334,9 @@ bool LaunchQwenWmmaAttentionImpl(
                     packed_k, packed_v, length);
             if (::superroc::hip_check::LaunchFailed()) return false;
             const dim3 group_grid4(grid4.x, heads * (kGqa / kHeads4));
+            // The query, gate, output and lse pointers above advance to this
+            // group's heads; the sinks index heads from zero inside the
+            // launch, so the sink pointer advances the same way.
             WmmaCausalAttention<kQueryRowsT, kWmmaKeys, true, kHq, kHkv,
                                 kHeadDimT, true, kHeads4>
                 <<<group_grid4, block_size, 0, stream>>>(
@@ -1341,8 +1344,9 @@ bool LaunchQwenWmmaAttentionImpl(
                     packed_k, packed_v, out_context + query_offset, start_pos,
                     batch_size,
                     lse_out ? lse_out + first * kGqa * batch_size : nullptr,
-                    key_begin, window, sinks, key_limit, splits, fixed_chunk,
-                    fast_edge, win_interior);
+                    key_begin, window,
+                    sinks ? sinks + first * kGqa : nullptr, key_limit, splits,
+                    fixed_chunk, fast_edge, win_interior);
             if (::superroc::hip_check::LaunchFailed()) return false;
           }
           return true;
@@ -1387,14 +1391,17 @@ bool LaunchQwenWmmaAttentionImpl(
       }
       if (::superroc::hip_check::LaunchFailed()) return false;
       const dim3 group_grid(grid.x, heads * (kGqa / kHeadsPerBlock));
+      // The query, gate, output and lse pointers above advance to this
+      // group's heads; the sinks index heads from zero inside the launch, so
+      // the sink pointer advances the same way.
       WmmaCausalAttention<kQueryRowsT, kWmmaKeys, true, kHq, kHkv, kHeadDimT,
                           kWindowed, kHeadsPerBlock>
           <<<group_grid, block_size, 0, stream>>>(
               q + query_offset, gate ? gate + query_offset : nullptr, packed_k,
               packed_v, out_context + query_offset, start_pos, batch_size,
               lse_out ? lse_out + first * kGqa * batch_size : nullptr,
-              key_begin, window, sinks, key_limit, splits, fixed_chunk,
-              fast_edge, win_interior);
+              key_begin, window, sinks ? sinks + first * kGqa : nullptr,
+              key_limit, splits, fixed_chunk, fast_edge, win_interior);
       if (::superroc::hip_check::LaunchFailed()) return false;
     }
     return true;
