@@ -522,6 +522,8 @@ void ContinuationAdapter::BeginRestore(
   state.session->session_->PreserveSnapshots(0, 0);
   // The restore rewrites the pooled keys; their int8 copies are rebuilt.
   state.session->session_->shadow_stale_ = true;
+  // The drafter's kept selection row belongs to the replaced context.
+  state.session->session_->mtp_mask_at_ = rocm::Session::kNoMtpMask;
   state.expected = std::move(ordered);
   state.coverage = std::move(coverage);
   state.metadata.fill(std::byte{});

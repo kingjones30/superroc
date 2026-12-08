@@ -8,6 +8,8 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Fixed
 
+- A prompt-cache restore into a session forgets the drafter's kept selection
+  row of the replaced context.
 - The second recurrent state buffer stays 16-byte aligned for any head
   count; published files were not affected.
 - A cycle of copied tokens without a neural draft no longer trains the draft
