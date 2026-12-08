@@ -1169,6 +1169,16 @@ SpeculativeVerifier::ProcessVerificationChunk(
   if (accepted_count == num_draft) {
     if (!prepared.sampled) {
       correction_token = verification.predictions[correction_row_index];
+      // The bonus row keeps the draft rows' rule above and the sequential
+      // path's: a banned raw argmax is never emitted; the masked selection
+      // of this one row replaces it.
+      if (working_sampler.IsBanned(correction_token)) {
+        const auto host_row = target_row_span(correction_row_index);
+        if (host_row.empty())
+          throw std::runtime_error(
+              "target executor did not retain a banned verification row");
+        correction_token = working_sampler.Sample(host_row);
+      }
     } else {
       correction_token = select_row(correction_row_index);
     }

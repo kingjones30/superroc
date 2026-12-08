@@ -454,6 +454,50 @@ private:
   std::vector<std::vector<float>> recorded_rows_;
 };
 
+// Verification rows whose target argmaxes accept the whole proposal and then
+// name a banned token as the bonus argmax. CopyVerificationLogits serves the
+// same rows host-side, the way a device-resident executor does, so a banned
+// argmax can be replaced by the row's masked selection.
+class BannedBonusTargetExecutor final : public SampledTargetExecutor {
+public:
+  static const std::vector<std::vector<float>>& Rows() {
+    static const std::vector<std::vector<float>> rows{
+        {0.0F, 5.0F, 0.0F, 0.0F, 0.0F},
+        {0.0F, 0.0F, 5.0F, 0.0F, 0.0F},
+        {0.0F, 0.0F, 0.0F, 5.0F, 4.0F},
+    };
+    return rows;
+  }
+
+  BannedBonusTargetExecutor()
+      : SampledTargetExecutor(std::vector<float>(Rows().front().size(), 0.0F),
+                              true) {}
+
+  void Reset() noexcept override {
+    SampledTargetExecutor::Reset();
+    next_row_ = 0;
+  }
+
+  TokenId ForwardToken(TokenId token_id, std::uint32_t pos,
+                       bool compute_logits) override {
+    (void)SampledTargetExecutor::ForwardToken(token_id, pos, compute_logits);
+    const auto& row = Rows()[std::min(next_row_, Rows().size() - 1)];
+    ++next_row_;
+    return static_cast<TokenId>(std::max_element(row.begin(), row.end()) -
+                                row.begin());
+  }
+
+  std::span<const float> CopyVerificationLogits(std::size_t row) override {
+    const auto& logits = Rows()[std::min(row, Rows().size() - 1)];
+    return {logits.data(), logits.size()};
+  }
+
+  bool SupportsDeviceResidentSampling() const noexcept override { return true; }
+
+private:
+  std::size_t next_row_{0};
+};
+
 class FixedSampledDraftBackend final
     : public superroc::speculative::IDraftBackend {
 public:
@@ -1450,6 +1494,43 @@ void TestConstrainedGreedyVerification() {
   }
 }
 
+void TestGreedyBonusRowHonorsTheWordBan() {
+  using namespace superroc::speculative;
+  using namespace superroc::sampling;
+  // A greedy request with an armed word ban: every draft row is accepted, so
+  // the bonus token is the last verification row's raw device argmax, which
+  // is banned here and must come out as the row's masked argmax instead.
+  BannedBonusTargetExecutor target;
+  auto backend = std::make_unique<MockDraftBackend>(std::vector<TokenId>{1, 2});
+  SpeculativeOptions options;
+  options.use_batched_verification = true;
+  options.max_draft_tokens = options.initial_draft_tokens = 2;
+  options.enable_adaptive_draft_length = false;
+  SpeculativeVerifier verifier(target, std::move(backend), options);
+  const std::vector<TokenId> prompt{0};
+  const auto primed = verifier.Prime(prompt);
+  Expect(primed == 0, "the primed target repeats the fixture's first token");
+
+  auto ban = std::make_shared<ReasoningWordBan>();
+  ban->banned = {false, false, false, true, false};
+  ban->ends = {99};
+  SamplingConfig config;
+  config.reasoning_word_ban = std::move(ban);
+  SamplerState sampler(config, prompt);
+
+  const std::vector<TokenId> sequence{0, primed};
+  const auto step = verifier.VerifyStep(sequence, 1, primed, 99, 3, sampler);
+
+  Expect(step.accepted_count == 2, "the fixture accepts the whole proposal");
+  Expect(step.emitted_tokens.size() == 3,
+         "the accepted drafts and the bonus token are all emitted");
+  for (const auto token : step.emitted_tokens) {
+    Expect(!sampler.IsBanned(token), "no emitted token may be banned");
+  }
+  Expect(step.emitted_tokens == std::vector<TokenId>({1, 2, 4}),
+         "a banned bonus argmax is replaced by the row's masked argmax");
+}
+
 void TestConcurrentVerificationChunks() {
   using namespace superroc::speculative;
   class Draft final : public IDraftBackend {
@@ -1858,6 +1939,7 @@ int main() {
   TestStopAndBudgetKeepExactFrontier();
   TestConcurrentTargetOnlySteps();
   TestConstrainedGreedyVerification();
+  TestGreedyBonusRowHonorsTheWordBan();
   TestConcurrentVerificationChunks();
   TestPersistentVerifierSnapshotRoundTrip();
   TestSnapshotPayloadBytesAtNamesVerifierOverhead();
