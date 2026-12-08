@@ -1879,6 +1879,89 @@ void CheckServingSampling(const std::shared_ptr<qfn::Model>& model) {
   }
 }
 
+// The anchor a greedy step leaves on the device belongs to its request: a
+// request that reaches decoding on unchanged tokens (an aborted request sent
+// again) samples its first anchor with its own penalties.
+void CheckFrontierAnchorSampler(const std::shared_ptr<qfn::Model>& model) {
+  std::string error;
+  const auto prompt =
+      model->Tokenize("Continue the list: red, blue, red, blue, red, blue,");
+  auto session = model->CreateSession(
+      superroc::core::SessionMode::kSpeculative,
+      static_cast<std::uint32_t>(prompt.size() + 256), &error);
+  Require(session != nullptr, error);
+  Require(session->Sync(prompt, &error), error);
+  sampling::SamplerState plain(
+      {}, std::vector<sampling::TokenId>(prompt.begin(), prompt.end()));
+  for (int step = 0; step < 6; ++step) {
+    qfn::Session::DecodeResult result;
+    // A large budget: the request does not end, as when a client aborts.
+    Require(session->DecodeStep(200, plain, &result, &error, false), error);
+  }
+  const auto tokens = session->Tokens();
+  const std::vector<std::int32_t> again(tokens.begin(), tokens.end());
+  Require(session->Sync(again, &error), error);
+  sampling::SamplerState penalized(
+      {.repeat_penalty = 4.0F, .presence_penalty = 4.0F},
+      std::vector<sampling::TokenId>(again.begin(), again.end()));
+  auto reference = penalized;
+  const auto expected =
+      static_cast<std::int32_t>(reference.Sample(session->Logits()));
+  qfn::Session::DecodeResult first;
+  Require(session->DecodeStep(1, penalized, &first, &error, false), error);
+  Require(!first.tokens.empty() && first.tokens.front() == expected,
+          "a new request reused the previous request's frontier anchor");
+  std::cout << "a new request samples its own first anchor\n";
+}
+
+// Full acceptance swaps the recurrent buffers. Snapshots taken at both
+// assignments replay exactly after a restore into the same session, after a
+// reset (which returns the buffers to their allocations) and into a new one.
+void CheckSwappedStateSnapshots(const std::shared_ptr<qfn::Model>& model) {
+  std::string error;
+  const auto prompt = model->Tokenize(
+      "Write a long numbered list of short facts about the planets of the "
+      "solar system, one per line.");
+  const auto context = static_cast<std::uint32_t>(prompt.size() + 1024);
+  const auto mode = superroc::core::SessionMode::kSpeculative;
+  auto session = model->CreateSession(mode, context, &error);
+  auto other = model->CreateSession(mode, context, &error);
+  Require(session != nullptr && other != nullptr, error);
+  Require(session->Sync(prompt, &error), error);
+  sampling::SamplerState sampler(
+      {}, std::vector<sampling::TokenId>(prompt.begin(), prompt.end()));
+  const auto run = [&](qfn::Session& s, sampling::SamplerState sampler_copy) {
+    std::vector<std::int32_t> out;
+    for (int step = 0; step < 8; ++step) {
+      qfn::Session::DecodeResult result;
+      Require(s.DecodeStep(400, sampler_copy, &result, &error, false), error);
+      out.insert(out.end(), result.tokens.begin(), result.tokens.end());
+    }
+    return out;
+  };
+  for (int point = 0; point < 2; ++point) {
+    for (int step = 0; step < 11 + point; ++step) {
+      qfn::Session::DecodeResult result;
+      Require(session->DecodeStep(400, sampler, &result, &error, false), error);
+    }
+    const auto snapshot = session->SaveSnapshot(&error);
+    Require(snapshot != nullptr, error);
+    const auto expected = run(*session, sampler);
+    Require(session->RestoreSnapshot(*snapshot, &error), error);
+    Require(run(*session, sampler) == expected,
+            "restore into the same session changed the continuation");
+    session->Reset();
+    Require(session->RestoreSnapshot(*snapshot, &error), error);
+    Require(run(*session, sampler) == expected,
+            "restore after a reset changed the continuation");
+    Require(other->RestoreSnapshot(*snapshot, &error), error);
+    Require(run(*other, sampler) == expected,
+            "restore into another session changed the continuation");
+    Require(session->RestoreSnapshot(*snapshot, &error), error);
+  }
+  std::cout << "swapped recurrent buffers save, restore and reset exactly\n";
+}
+
 int main(int argc, char** argv) {
   const bool lookup_only =
       argc == 6 && std::string_view(argv[5]) == "--lookup-only";
@@ -1894,14 +1977,17 @@ int main(int argc, char** argv) {
   const bool cache_only =
       argc == 6 && std::string_view(argv[5]) == "--cache-only";
   const bool eos_only = argc == 6 && std::string_view(argv[5]) == "--eos-only";
+  const bool frontier_only =
+      argc == 6 && std::string_view(argv[5]) == "--frontier-only";
   if ((argc != 5 && !batch_only && !prefill_only && !sampling_only &&
-       !cache_only && !eos_only && !execution_only && !lookup_only) ||
+       !cache_only && !eos_only && !execution_only && !lookup_only &&
+       !frontier_only) ||
       std::string_view(argv[1]) != "--model" ||
       std::string_view(argv[3]) != "--mtp-model") {
     std::cerr << "Usage: session_test --model FIRST.gguf --mtp-model MTP.gguf "
                  "[--batch-only | --prefill-only | --sampling-only | "
                  "--cache-only | --eos-only | --lookup-only | "
-                 "--execution-only TOKENS]\n";
+                 "--frontier-only | --execution-only TOKENS]\n";
     return 77;
   }
   if (execution_only) {
@@ -1936,6 +2022,11 @@ int main(int argc, char** argv) {
       CheckServingEos(model);
       return 0;
     }
+    if (frontier_only) {
+      CheckFrontierAnchorSampler(model);
+      CheckSwappedStateSnapshots(model);
+      return 0;
+    }
     if (cache_only) {
       CheckMtpCacheReplay(model);
       CheckDraftPolicySnapshots(model);
@@ -1963,6 +2054,8 @@ int main(int argc, char** argv) {
     }
     CheckFailureRecovery(model);
     CheckRollbackReuse(model);
+    CheckFrontierAnchorSampler(model);
+    CheckSwappedStateSnapshots(model);
     CheckImageSnapshotAttachment(model);
     CheckBatchFailureIsolation(model);
     CheckBatchedSessions(model);

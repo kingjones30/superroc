@@ -420,7 +420,10 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
         return 1;
       }
     }
-    if (kTokens <= 8) {
+    if (kTokens <= q::kMaxCopyVerifyRows) {
+      // The batched kernels take at most 8 rows; longer (copy-verify) batches
+      // check the single-request path only.
+      const bool batchable = kTokens <= 8;
       // Every rollback prefix must match a fresh forward of that prefix.
       // The final token's update is never needed, so no row is written for
       // it. Rollback replays the saved updates onto the state before the
@@ -502,20 +505,24 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           std::memcmp(final_out.data(), outs[0].data(), kOut * sizeof(float))) {
         throw std::runtime_error("GDN snapshots changed the full forward");
       }
-      forward(kTokens, state_snaps.get(), conv_snaps.get(), true);
       const auto exact = [](const auto& a, const auto& b) {
         return a.size() == b.size() &&
                std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
       };
-      if (!exact(Download(&current_state, kStateCount), final_state) ||
-          !exact(Download(&current_out, kOut), final_out) ||
-          !exact(Download(&state_snaps, state_storage), saved_states) ||
-          !exact(Download(&conv_snaps, saved * kConvState + kGuard),
-                 saved_convs))
+      if (batchable)
+        forward(kTokens, state_snaps.get(), conv_snaps.get(), true);
+      if (batchable &&
+          (!exact(Download(&current_state, kStateCount), final_state) ||
+           !exact(Download(&current_out, kOut), final_out) ||
+           !exact(Download(&state_snaps, state_storage), saved_states) ||
+           !exact(Download(&conv_snaps, saved * kConvState + kGuard),
+                  saved_convs)))
         throw std::runtime_error("GDN batch changed output or rollback state");
       // The second state buffer: same final state, rows and output, and the
       // state before the batch stays where it was, alone and batched.
       for (const bool batch : {false, true}) {
+        if (batch && !batchable)
+          continue;
         Upload(&next_state, std::vector<float>(kStateCount, kSentinel));
         forward(kTokens, state_snaps.get(), conv_snaps.get(), batch,
                 next_state.get());
@@ -540,8 +547,15 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           if (saved_states[end + i] != kSentinel)
             throw std::runtime_error("GDN overwrote a compact rollback row");
       }
-      for (std::uint32_t keep = 1; keep < kTokens; ++keep) {
-        forward(keep, nullptr, nullptr, true);
+      // Every prefix of a short batch; four prefixes of a long one (the host
+      // oracle is quadratic in the prefix).
+      std::vector<std::uint32_t> keeps;
+      for (std::uint32_t keep = 1; keep < kTokens; ++keep)
+        if (batchable || keep <= 2 || keep == kTokens / 2 ||
+            keep == kTokens - 1)
+          keeps.push_back(keep);
+      for (const std::uint32_t keep : keeps) {
+        forward(keep, nullptr, nullptr, batchable);
         const auto expected_state = Download(&current_state, kStateCount);
         const auto expected_conv = Download(&current_conv, kConvState);
         // An independent host FMA oracle fixes the rounded-product contract.
@@ -744,9 +758,10 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
 
 int main() {
   try {
-    // Short batches cover every rollback prefix and the no-snapshot case.
+    // Short batches cover every rollback prefix and the no-snapshot case;
+    // 128 rows is the widest copy verify.
     // Longer batches exercise full and ragged recurrence windows.
-    for (std::uint32_t n : {1u, 8u, 37u, 99u}) {
+    for (std::uint32_t n : {1u, 8u, 37u, 99u, 128u}) {
       std::cout << "n=" << n << '\n';
       if (RunCase(n) != 0) {
         return 1;
