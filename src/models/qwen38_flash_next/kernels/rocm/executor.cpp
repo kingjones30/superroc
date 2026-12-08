@@ -5896,6 +5896,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            PrefillCheckpoint* checkpoint2,
                            bool embeddings_ready) const {
   const Config& c = config();
+  // Hand-offs between the two combines of a layer. A pass that returned an
+  // error between them left them set; every pass starts without them.
+  defer_residual_ = false;
+  res_deferred_ = false;
+  moe_pending_ = false;
+  moe_fuse_pending_ = false;
+  shexp_half_ready_ = false;
+  inject_fused_ = nullptr;
   const bool mark = decode_prof_ && n == 1 && !speculative && !prefill_phase;
   if (first_layer == 0) {
     if (mark) {
