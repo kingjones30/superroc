@@ -103,6 +103,10 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Changed
 
+- Qwen4-35B-A3B: the drafter proposes with a whole-row hidden-state norm and
+  skips drafts below a top probability of 0.5 by default (generation about
+  5 % faster, replies unchanged); `LFN_MTP_HNORM_GROUPED=1` and
+  `LFN_MTP_P_MIN=off` give the old behaviour.
 - Flint: long prompts compute faster and replies are identical. The
   prompt-pass attention of the full-attention and sliding-window layers and
   the decode split-K combine read the key/value cache in their own forms

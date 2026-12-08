@@ -91,7 +91,7 @@ Environment variables, each read once per process (at load or at its first use):
 | `SUPERROC_FN_SELECT_BOUND`, `SUPERROC_FN_MTP_REUSE_SELECT` | automatic from 500,000 tokens of context | An exact two-stage block selection for decode and verify steps of 1 to 4 rows, and drafter steps that reuse the previous step's selection (drafts only). `0` never, `1` always. |
 | `SUPERROC_FN_WMMA_LONG_UNION=1` | off | Sparse prompt passes past 262,144 tokens stay on the matrix tiles. Values change. |
 | `LFN_PREFILL_CHUNK=N` | 4096 | Rows per prompt pass, 1024 to 65536. Prompt results do not depend on it. |
-| `LFN_MTP_P_MIN=P` | unset | Skips a draft whose top token has a probability below P (0 to 1), computed as a softmax over the draft head's 10 highest logits. |
+| `LFN_MTP_P_MIN=P` | unset on Qwen3.8-Flash-Next, 0.5 on Qwen4-35B-A3B | Skips a draft whose top token has a probability below P (0 to 1), computed as a softmax over the draft head's 10 highest logits. |
 | `LFN_MTP_P_CHAIN=P` | unset | With `LFN_MTP_P_MIN`: a draft chain also ends when the product of its drafts' top probabilities falls below P. |
 | `LFN_MTP_SUBSET_PENALTIES=0` | on | Greedy requests with a presence, frequency or repeat penalty draft over the full head again instead of the smaller one. |
 | `SUPERROC_FN_DRAFT_HEAD=sidecar` | the model's head | Drafts read the MTP file's own output head when it has one. The model's head is the faster choice; replies do not change. |
@@ -102,7 +102,8 @@ Environment variables, each read once per process (at load or at its first use):
 | `LFN_MOE_R=N` | 2 | Row grouping of the ROCmFP4 routed experts, set up at load (1 keeps them row-major). |
 | `LFN_SSM_FUSED_FAST=0` | on | Keeps the linear-attention qkv and gate projections separate for files whose qkv tensor is stored as FAST. |
 | `SUPERROC_FN_XPERT_GU_ROWS=N` | 2 | Rows per wave of the fused gate/up kernel, 1, 2 or 4. Speed only. |
-| `LFN_MTP_HNORM_GROUPED=0`, `LFN_MTP_DENSE=1`, `SUPERROC_FN_LAST_ONLY_ROWS=0`, `LFN_FP4_PREFILL_W8A8=0` | | Older or reference forms of the draft-head norm, the draft attention, the last-only attention fallback and the W8A8 GEMM, for diagnosis. |
+| `LFN_MTP_HNORM_GROUPED=0` | one RMS per stream on Qwen3.8-Flash-Next, the whole row on Qwen4-35B-A3B | Draft-head hidden-state norm: `=0` pools it over the whole row, `=1` takes one RMS per hyper-connection stream. |
+| `LFN_MTP_DENSE=1`, `SUPERROC_FN_LAST_ONLY_ROWS=0`, `LFN_FP4_PREFILL_W8A8=0` | | Older or reference forms of the draft attention, the last-only attention fallback and the W8A8 GEMM, for diagnosis. |
 | `LFN_MTP_TRACE`, `LFN_MTP_DRAFT_TRACE`, `LFN_MTP_DUMP`, `LFN_PROMPT_DUMP`, `LFN_ROUTE_TRACE`, `LFN_DECODE_PROFILE`, `LFN_MOE_R_CHECK`, `SUPERROC_FN_COPY_TRACE` | off | Diagnostic output on stderr. |
 
 The general cache and speed variables (`SUPERROC_TAIL_CAPTURE`, `SUPERROC_CANONICAL_CACHE`, `SUPERROC_INT4_WEIGHTS`)

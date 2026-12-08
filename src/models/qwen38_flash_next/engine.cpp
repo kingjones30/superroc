@@ -19,6 +19,7 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/mtp_defaults.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
@@ -63,26 +64,21 @@ constexpr std::uint32_t kCopyVerifyAdaptStartRows = 8;
 /// the wide expert route for at most a handful of tokens).
 constexpr std::uint64_t kCopyVerifyAdaptWideRun = 17;
 
-/// Negative when LFN_MTP_P_MIN is unset: the draft path is unchanged.
-/// A set value in [0, 1] skips a draft whose top-10 softmax is below it,
-/// matching the fork's `--spec-draft-p-min` check.
-float LfnMtpPMin() {
-  static const float value = [] {
+/// LFN_MTP_P_MIN: a set value in [0, 1] skips a draft whose top-10 softmax is
+/// below it, matching the fork's `--spec-draft-p-min` check; a non-number
+/// (such as "off") turns the gate off. Unset picks the profile's default from
+/// mtp_defaults.hpp: the 2048-wide profile gates at 0.5, the others run
+/// without a gate.
+float LfnMtpPMin(std::uint32_t hidden_size) {
+  static const float value = [hidden_size] {
     const char* env = std::getenv("LFN_MTP_P_MIN");
-    if (env == nullptr || env[0] == '\0') {
-      return -1.f;
+    const bool default_pick = env == nullptr || env[0] == '\0';
+    const float gate = MtpProposalGate(env, hidden_size);
+    if (gate >= 0.f) {
+      std::fprintf(stderr, "LFN_MTP_P_MIN %.4f (fork top-10 softmax%s)\n", gate,
+                   default_pick ? " (default for this model)" : "");
     }
-    char* end = nullptr;
-    const float parsed = std::strtof(env, &end);
-    if (end == env || !std::isfinite(parsed)) {
-      return -1.f;
-    }
-    const float clamped = std::min(1.f, std::max(0.f, parsed));
-    std::fprintf(stderr,
-                 "LFN_MTP_P_MIN %.4f (fork top-10 softmax; unset leaves "
-                 "drafting unchanged)\n",
-                 clamped);
-    return clamped;
+    return gate;
   }();
   return value;
 }
@@ -1034,10 +1030,12 @@ bool Session::DraftCatchUp(std::int32_t next_token, bool propose,
   auto& exec = *model_->executor_;
   if (!exec.MtpForward(
           *session_, replay, hidden_row,
-          {.token = propose && (candidates == nullptr || LfnMtpPMin() >= 0.f ||
-                                LfnMtpDump())
-                        ? &draft_token_
-                        : nullptr,
+          {.token =
+               propose && (candidates == nullptr ||
+                           LfnMtpPMin(model_->config().hidden_size) >= 0.f ||
+                           LfnMtpDump())
+                   ? &draft_token_
+                   : nullptr,
            .candidates = candidates,
            .draft_subset = draft_subset},
           error_msg)) {
@@ -1626,7 +1624,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   const bool sampled = sampler.config().uses_random_sampling();
   const bool gpu_greedy = sampler.config().temperature == 0.0F;
   const bool gpu_verification = gpu_greedy;
-  const float pmin = LfnMtpPMin();
+  const float pmin = LfnMtpPMin(model_->config().hidden_size);
   const bool gate = pmin >= 0.f && !defer_head;
   const bool dump = LfnMtpDump() && !defer_head;
   // A cycle-local proposal stream needs no pending RNG state in snapshots.

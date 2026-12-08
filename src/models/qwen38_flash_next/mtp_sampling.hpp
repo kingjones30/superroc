@@ -152,7 +152,8 @@ DraftDecision VerifyDraft(std::span<const float> logits, std::int32_t draft,
 /// Fork MTP (`sample_draft_top_k`, MTP_DRAFT_TOP_K = 10) reports
 /// `cur_p->data[0].p` as the softmax over the top-k draft logits and skips
 /// the draft when that value is below p_min. `candidates` is already sorted
-/// by descending logit. Unset `LFN_MTP_P_MIN` never calls this.
+/// by descending logit. With the gate off (unset on a profile whose default
+/// has no gate, or a non-number) this is never called.
 inline float ForkDraftTopProbability(const MtpCandidateLogits& candidates,
                                      std::size_t top_k = 10) {
   if (candidates.size == 0 || top_k == 0) {

@@ -30,6 +30,7 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/kq_routed.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/lfn_launch.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/xpert_moe.hpp"
+#include "src/models/qwen38_flash_next/mtp_defaults.hpp"
 // FLASHNEXT: Ling's activation-quantised ROCmFP4 GEMV for narrow decode
 // (types 100/101). The kernels live in superroc_core (lqw cmake); call only.
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
@@ -51,30 +52,34 @@ namespace {
 using core::GgmlType;
 
 /// measurements. Process-lifetime: a captured MTP graph bakes the
-/// hnorm grouping and the sparse bit. Hnorm defaults to per hc stream,
-/// which is the fork graph_mtp behavior. LFN_MTP_HNORM_GROUPED=0 restores
-/// the pooled row. LFN_MTP_DENSE stays off unless set to 1.
+/// hnorm grouping and the sparse bit. The hnorm default is per profile
+/// (mtp_defaults.hpp): per hc stream except the 2048-wide profile, which
+/// drafts better with the pooled row; LFN_MTP_HNORM_GROUPED=1 or =0 picks it
+/// explicitly. LFN_MTP_DENSE stays off unless set to 1.
 bool LfnEnvExact1(const char* name) {
   const char* env = ::superroc::core::GetEnv(name);
   return env != nullptr && env[0] == '1' && env[1] == '\0';
 }
 
-bool LfnMtpHnormGrouped() {
-  static const bool on = [] {
-    // Per-stream RMS is the fork graph_mtp behavior. Measured on the ROC
-    // seat prompts: p4k accepted drafts 9/22 -> 24/39, p1k stays 25/39,
-    // p8k stays 31. Unset selects that. LFN_MTP_HNORM_GROUPED=0 is the
-    // old pooled whole-row norm.
+bool LfnMtpHnormGrouped(std::uint32_t hidden_size) {
+  static const bool grouped = [hidden_size] {
+    // LFN_MTP_HNORM_GROUPED=1 is one RMS per hyper-connection stream (the
+    // fork graph_mtp behavior); =0 is the pooled whole-row norm. Unset picks
+    // the profile's default from mtp_defaults.hpp. The per-stream norm was
+    // measured on the 2560-wide profile (p4k accepted drafts 9/22 -> 24/39,
+    // p1k stays 25/39, p8k stays 31); on the 2048-wide profile the pooled
+    // norm gets more second drafts accepted.
     const char* env = std::getenv("LFN_MTP_HNORM_GROUPED");
-    const bool set =
-        env == nullptr || env[0] == '\0' || (env[0] == '1' && env[1] == '\0');
-    std::fprintf(stderr, "LFN_MTP_HNORM_GROUPED %d (hnorm RMS %s)\n",
-                 set ? 1 : 0,
-                 set ? "per hc stream, groups=hc_count"
-                     : "pooled across the HC*H row, groups=1");
-    return set;
+    const bool default_pick = env == nullptr || env[0] == '\0';
+    const bool on = MtpHnormPerStream(env, hidden_size);
+    std::fprintf(stderr, "LFN_MTP_HNORM_GROUPED %d (hnorm RMS %s%s)\n",
+                 on ? 1 : 0,
+                 on ? "per hc stream, groups=hc_count"
+                    : "pooled across the HC*H row, groups=1",
+                 default_pick ? " (default for this model)" : "");
+    return on;
   }();
-  return on;
+  return grouped;
 }
 
 bool LfnMtpForceDense() {
@@ -6876,9 +6881,10 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   }
   // Fork graph_mtp RMS-normalizes each hc stream, then multiplies by the
   // full hnorm vector. groups=hc_count does both, the same call the HC
-  // mixers use. Unset and LFN_MTP_HNORM_GROUPED=1 select it. =0 is the
-  // pooled whole-row norm.
-  const std::uint32_t hnorm_groups = LfnMtpHnormGrouped() ? c.hc_count : 1u;
+  // mixers use. LFN_MTP_HNORM_GROUPED=1 selects it; =0 is the pooled
+  // whole-row norm; unset takes the profile's default (mtp_defaults.hpp).
+  const std::uint32_t hnorm_groups =
+      LfnMtpHnormGrouped(c.hidden_size) ? c.hc_count : 1u;
   RmsNormRows(hidden, l.nextn_hnorm.f32(), s_.mtp_h, n, hc_dim, hnorm_groups,
               c.rms_eps, stream_);
   if (trace && !copy_trace(s_.mtp_h + final_row, trace->normalized_hidden))
