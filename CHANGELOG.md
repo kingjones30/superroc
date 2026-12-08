@@ -8,6 +8,8 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Fixed
 
+- The second recurrent state buffer stays 16-byte aligned for any head
+  count; published files were not affected.
 - A cycle of copied tokens without a neural draft no longer trains the draft
   length controller.
 - On a server with several sessions, a greedy request decoding alone drafts

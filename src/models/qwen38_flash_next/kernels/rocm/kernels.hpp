@@ -35,12 +35,14 @@ struct RollbackRows {
 // Recurrent rollback keeps exact FP32 keys/decays/betas/errors of each
 // token but the last of a speculative batch. The batch reads the state
 // before it and writes its final state to a second buffer, so the earlier
-// state survives without a copy. No inverse or quantization.
+// state survives without a copy. No inverse or quantization. Rows round up
+// to 16 bytes: the second state buffer follows them in one allocation and
+// the row-split kernel reads the state with float4 loads.
 constexpr std::size_t GdnRollbackRowFloats(std::uint32_t /*row*/,
                                            std::uint32_t k_heads,
                                            std::uint32_t v_heads,
                                            std::uint32_t dim) {
-  return std::size_t{k_heads} * dim + v_heads * (dim + 2);
+  return (std::size_t{k_heads} * dim + v_heads * (dim + 2) + 3) / 4 * 4;
 }
 /// Replays the first `keep` saved token updates onto `state`, the state
 /// before the speculative batch, in place.
