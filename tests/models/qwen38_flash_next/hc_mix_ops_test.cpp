@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
 namespace q = superroc::models::qwen38_flash_next::rocm;
@@ -188,8 +189,163 @@ void CheckFusedProjection(std::uint32_t tokens, std::size_t hidden,
 
 }  // namespace
 
+// Compares FP4-form codes and scales from the producers' lane quantizer
+// with superroc_fp4_k_q8_1_quant over the same values. A block may differ
+// only by a sign on every code and its scale (a magnitude tie picks the
+// other maximum), which leaves every product unchanged; `allow_sign` says
+// whether the values can hold such ties. Returns the number of sign flips.
+std::size_t CompareFp4Forms(const float* d_x, std::size_t n, bool allow_sign,
+                            const std::string& what) {
+  HipBuffer<std::uint8_t> d_q1(n), d_q2(n);
+  HipBuffer<float> d_d1(n / 32), d_d2(n / 32);
+  q::QuantizeFp4Q8Rows(d_x, n, reinterpret_cast<std::int8_t*>(d_q1.get()),
+                       d_d1.get(), nullptr);
+  if (superroc_fp4_quant_to(d_x, 1, static_cast<int>(n),
+                            reinterpret_cast<std::int8_t*>(d_q2.get()),
+                            d_d2.get(), nullptr) != 0) {
+    throw std::runtime_error("stand-alone FP4 quantization failed");
+  }
+  CheckHip(hipDeviceSynchronize(), "FP4 form synchronization");
+  std::vector<std::int8_t> q1(n), q2(n);
+  std::vector<float> d1(n / 32), d2(n / 32);
+  CheckHip(hipMemcpy(q1.data(), d_q1.get(), n, hipMemcpyDeviceToHost), "q");
+  CheckHip(hipMemcpy(q2.data(), d_q2.get(), n, hipMemcpyDeviceToHost), "q");
+  CheckHip(hipMemcpy(d1.data(), d_d1.get(), d1.size() * sizeof(float),
+                     hipMemcpyDeviceToHost),
+           "d");
+  CheckHip(hipMemcpy(d2.data(), d_d2.get(), d2.size() * sizeof(float),
+                     hipMemcpyDeviceToHost),
+           "d");
+  std::size_t flips = 0;
+  for (std::size_t b = 0; b < d1.size(); ++b) {
+    const bool same = std::memcmp(&d1[b], &d2[b], sizeof(float)) == 0 &&
+                      std::memcmp(&q1[b * 32], &q2[b * 32], 32) == 0;
+    if (same) {
+      continue;
+    }
+    bool negated = allow_sign && d1[b] == -d2[b];
+    for (std::size_t i = 0; negated && i < 32; ++i) {
+      negated = q1[b * 32 + i] == -q2[b * 32 + i];
+    }
+    if (!negated) {
+      std::uint32_t b1, b2;
+      std::memcpy(&b1, &d1[b], 4);
+      std::memcpy(&b2, &d2[b], 4);
+      std::string codes;
+      for (std::size_t i = 0; i < 32; ++i) {
+        if (q1[b * 32 + i] != q2[b * 32 + i]) {
+          codes += " [" + std::to_string(i) + "] " +
+                   std::to_string(int(q1[b * 32 + i])) + "/" +
+                   std::to_string(int(q2[b * 32 + i]));
+        }
+      }
+      throw std::runtime_error("FP4 lane quantization differs (" + what +
+                               ") at block " + std::to_string(b) +
+                               " scale bits " + std::to_string(b1) + "/" +
+                               std::to_string(b2) + " codes" + codes);
+    }
+    ++flips;
+  }
+  return flips;
+}
+
+// Every float mantissa as a block maximum, in four binades and both signs;
+// the other 31 values are fixed fractions below it, so codes vary too.
+void CheckFp4LaneQuantExhaustive() {
+  constexpr std::size_t kChunkBlocks = std::size_t{1} << 20;
+  constexpr std::size_t kChunk = kChunkBlocks * 32;
+  std::vector<float> x(kChunk);
+  HipBuffer<float> d_x(kChunk);
+  float frac[32];
+  for (int i = 0; i < 32; ++i) {
+    frac[i] = static_cast<float>((i * 37) % 63 - 31) / 32.0F;
+  }
+  for (const int exponent : {0, -40, 40, -100}) {
+    for (const std::uint32_t sign : {0U, 0x80000000U}) {
+      for (std::uint32_t m0 = 0; m0 < (1U << 23); m0 += kChunkBlocks) {
+        for (std::size_t b = 0; b < kChunkBlocks; ++b) {
+          const std::uint32_t bits =
+              sign | (static_cast<std::uint32_t>(exponent + 127) << 23) |
+              (m0 + static_cast<std::uint32_t>(b));
+          float top;
+          std::memcpy(&top, &bits, sizeof(top));
+          const std::size_t at = b % 32;
+          for (std::size_t i = 0; i < 32; ++i) {
+            x[b * 32 + i] = i == at ? top : top * frac[(i + 32 - at) % 32];
+          }
+        }
+        Upload(&d_x, x);
+        (void)CompareFp4Forms(d_x.get(), kChunk, false,
+                              "exponent " + std::to_string(exponent));
+      }
+    }
+  }
+  // Magnitude ties: the maximum also appears negated, or twice.
+  std::uint32_t seed = 0x7E57F00DU;
+  std::vector<float> ties = MakeValues(kChunk, seed, 3.0F);
+  for (std::size_t b = 0; b < kChunkBlocks; ++b) {
+    float* blk = ties.data() + b * 32;
+    float big = 0.0F;
+    for (int i = 0; i < 32; ++i) {
+      big = std::max(big, std::abs(blk[i]));
+    }
+    blk[b % 32] = big * 2.0F;
+    blk[(b * 7 + 3) % 32] = (b % 3 == 0 ? 2.0F : -2.0F) * big;
+  }
+  Upload(&d_x, ties);
+  const std::size_t flips = CompareFp4Forms(d_x.get(), kChunk, true, "ties");
+  std::cerr << "FP4 lane quantization: every mantissa equal; ties flipped "
+            << flips << " of " << kChunkBlocks << '\n';
+}
+
+// The mix epilogue's FP4-form rows against the stand-alone quantization of
+// the rows it stored.
+void CheckMixFp4Rows(std::uint32_t tokens, std::uint32_t hidden,
+                     std::uint32_t seed) {
+  const std::size_t rows = std::size_t(tokens) * hidden * kStreams;
+  const std::size_t mixed_n = std::size_t(tokens) * hidden;
+  const auto xn = MakeValues(rows, seed, 0.5F);
+  const auto gate = MakeValues(rows, seed ^ 0x55AA55AAU, 2.0F);
+  HipBuffer<float> d_xn(rows), d_gate(rows), d_mixed(mixed_n);
+  HipBuffer<float> d_d1(mixed_n / 32), d_d2(mixed_n / 32);
+  HipBuffer<std::uint8_t> d_q1(mixed_n), d_q2(mixed_n);
+  Upload(&d_xn, xn);
+  Upload(&d_gate, gate);
+  q::HcMixEpilogue(d_xn.get(), d_gate.get(), nullptr, d_mixed.get(), nullptr,
+                   tokens, hidden, kStreams, nullptr, nullptr,
+                   reinterpret_cast<std::int8_t*>(d_q1.get()), d_d1.get());
+  if (superroc_fp4_quant_to(d_mixed.get(), 1, static_cast<int>(mixed_n),
+                            reinterpret_cast<std::int8_t*>(d_q2.get()),
+                            d_d2.get(), nullptr) != 0) {
+    throw std::runtime_error("stand-alone FP4 quantization failed");
+  }
+  CheckHip(hipDeviceSynchronize(), "mix FP4 synchronization");
+  std::vector<std::uint8_t> q1(mixed_n), q2(mixed_n);
+  std::vector<float> d1(mixed_n / 32), d2(mixed_n / 32);
+  CheckHip(hipMemcpy(q1.data(), d_q1.get(), mixed_n, hipMemcpyDeviceToHost),
+           "q");
+  CheckHip(hipMemcpy(q2.data(), d_q2.get(), mixed_n, hipMemcpyDeviceToHost),
+           "q");
+  CheckHip(hipMemcpy(d1.data(), d_d1.get(), d1.size() * sizeof(float),
+                     hipMemcpyDeviceToHost),
+           "d");
+  CheckHip(hipMemcpy(d2.data(), d_d2.get(), d2.size() * sizeof(float),
+                     hipMemcpyDeviceToHost),
+           "d");
+  if (q1 != q2 ||
+      std::memcmp(d1.data(), d2.data(), d1.size() * sizeof(float)) != 0) {
+    throw std::runtime_error("mix epilogue FP4 rows differ: hidden " +
+                             std::to_string(hidden));
+  }
+}
+
 int main() {
   try {
+    CheckFp4LaneQuantExhaustive();
+    // Qwen4 (2048 wide, a three-row verify) and the 2560-wide profile.
+    CheckMixFp4Rows(3, 2048, 0x11U);
+    CheckMixFp4Rows(1, 2048, 0x22U);
+    CheckMixFp4Rows(19, 2560, 0x33U);
     CheckFusedProjection(96, kHidden, 320);
     CheckFusedProjection(2049, kHidden, 320);
     // Qwen4's hidden 2048 / rank 256 takes the same fused route; the switch

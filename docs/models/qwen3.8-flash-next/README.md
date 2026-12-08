@@ -90,7 +90,7 @@ Environment variables, each read once per process (at load or at its first use):
 | `SUPERROC_FN_KQ_EXPERTS`, `SUPERROC_FN_KQ_DENSE` | on | Stock K-quant files (such as UD-Q4_K_XL): prompt passes run Q4_K and Q6_K experts and dense projections through F16 matrix kernels. Values change slightly against the older route (quality-checked); `=0` turns each off. |
 | `SUPERROC_FN_KQ_DOWN_REG` | on | Small K-quant down projections in prompt passes run on the register-weight kernel. Same values; `=0` turns it off. |
 | `SUPERROC_FN_HC_Q8` | on | Hyper-connection mixers stored as BF16 are converted to Q8_0 at load. Values change slightly (quality-checked); `=0` keeps BF16. |
-| `SUPERROC_FN_MIX_FP4Q8=1`, `SUPERROC_FN_GDN_FP4Q8=1` | off | ROCmFP4 files: fewer launches, but values change slightly; check quality before use. |
+| `SUPERROC_FN_MIX_FP4Q8`, `SUPERROC_FN_GDN_FP4Q8` | on | ROCmFP4 files, decode: the epilogues write the 4-bit projections' input rows (fewer launches); same values. `=0` turns each off. |
 | `SUPERROC_FN_SELECT_BOUND`, `SUPERROC_FN_MTP_REUSE_SELECT` | automatic from 500,000 tokens of context | An exact two-stage block selection for decode and verify steps of 1 to 4 rows, and drafter steps that reuse the previous step's selection (drafts only). `0` never, `1` always. |
 | `SUPERROC_FN_WMMA_LONG_UNION=1` | off | Sparse prompt passes past 262,144 tokens stay on the matrix tiles. Values change. |
 | `LFN_PREFILL_CHUNK=N` | 4096 | Rows per prompt pass, 1024 to 65536. Prompt results do not depend on it. |

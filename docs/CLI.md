@@ -226,11 +226,11 @@ each model.
   file of a checked storage layout, and by `--recipe family` for any
   Flash-Next file ([Model recipes](recipes.md)). Every Flash-Next variable
   is listed in the [Flash-Next guide](models/qwen3.8-flash-next/README.md#settings).
-- `SUPERROC_FN_MIX_FP4Q8=1`, `SUPERROC_FN_GDN_FP4Q8=1` — Qwen3.8 Flash-Next
-  decode: the mixer (or linear-attention) epilogue also writes the Q8_1 rows
-  the following FP4 projections read. Fewer launches, but the logits change
-  slightly and replies are not byte-identical to the default; check quality
-  before use.
+- `SUPERROC_FN_MIX_FP4Q8=0`, `SUPERROC_FN_GDN_FP4Q8=0` — Qwen3.8 Flash-Next
+  decode: the mixer (or linear-attention) epilogue writes the Q8_1 rows the
+  following FP4 projections read, with the same rounding as the stand-alone
+  quantizer (on by default, logits unchanged); `=0` turns each fold off and
+  quantizes in a separate launch.
 - `LFN_MTP_SUBSET_PENALTIES=0` — Qwen3.8 Flash-Next: greedy requests with a
   presence, frequency or repeat penalty draft through the full draft head
   again (by default they use the small one, like other greedy requests).

@@ -87,13 +87,19 @@ std::uint32_t HcInjectPartsVec4(std::uint32_t hidden);
 /// small-batch projections' Q8_1 rows, byte-identical to
 /// qfn_mmq_quantize_q8_1. Non-null `mixed_fp4_q`/`mixed_fp4_d` also receive
 /// mixed in the FP4 GEMV's Q8_1 form (int8 codes, one float scale per 32),
-/// byte-identical to superroc_fp4_k_q8_1_quant up to a sign that cancels.
+/// byte-identical to superroc_fp4_k_q8_1_quant up to a sign that cancels
+/// (QuantizeFp4Q8Rows).
 void HcMixEpilogue(const float* xn, const float* gate, const float* inject_w,
                    float* mixed, float* inject, std::uint32_t n_tokens,
                    std::uint32_t hidden, std::uint32_t streams,
                    hipStream_t stream, void* mixed_q8 = nullptr,
                    std::int8_t* mixed_fp4_q = nullptr,
                    float* mixed_fp4_d = nullptr);
+/// The producers' FP4-form quantization (HcMixEpilogue, the GDN epilogue)
+/// over n contiguous values (n % 32 == 0): the same codes and scales as
+/// superroc_fp4_k_q8_1_quant, up to a sign that cancels on a magnitude tie.
+void QuantizeFp4Q8Rows(const float* x, std::size_t n, std::int8_t* qs,
+                       float* ds, hipStream_t stream);
 /// Four adjacent hidden lanes per thread. The model's four-stream geometry
 /// emits HcInjectPartsVec4(hidden) partial sums per inject logit.
 void HcMixEpilogueVec4(const float* xn, const float* gate,

@@ -149,6 +149,11 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Changed
 
+- Qwen3.8 Flash-Next and Qwen4-35B-A3B decode: the mixer and
+  linear-attention epilogues write the 8-bit rows the following 4-bit
+  projections read, now with the same rounding as the stand-alone quantizer,
+  so `SUPERROC_FN_MIX_FP4Q8` and `SUPERROC_FN_GDN_FP4Q8` are exact and on by
+  default (`=0` turns each off): 120 fewer launches per decode pass.
 - Qwen4-35B-A3B decode: one-row 8-bit projections over long rows (the mixer
   down projection, the router) load four steps of their blocks ahead;
   results are unchanged.

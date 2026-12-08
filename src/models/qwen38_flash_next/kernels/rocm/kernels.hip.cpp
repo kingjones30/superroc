@@ -230,6 +230,29 @@ __device__ __forceinline__ void QuantizeQ8_1Lane(float v, void* y,
   }
 }
 
+/// a / b correctly rounded in a fast-math build: the scaled reciprocal,
+/// Newton and fused-multiply-add correction steps the compiler emits for an
+/// IEEE float division on gfx11, each kept opaque so that fast math cannot
+/// rewrite it.
+__device__ __forceinline__ float DivideRn(float a, float b) {
+  bool den_flag = false;
+  bool num_flag = false;
+  const float den =
+      Materialize(__builtin_amdgcn_div_scalef(a, b, false, &den_flag));
+  const float num =
+      Materialize(__builtin_amdgcn_div_scalef(a, b, true, &num_flag));
+  float r = Materialize(__builtin_amdgcn_rcpf(den));
+  const float e = Materialize(__builtin_fmaf(-den, r, 1.0f));
+  r = Materialize(__builtin_fmaf(e, r, r));
+  float q = Materialize(num * r);
+  float rem = Materialize(__builtin_fmaf(-den, q, num));
+  q = Materialize(__builtin_fmaf(rem, r, q));
+  rem = Materialize(__builtin_fmaf(-den, q, num));
+  const float fmas =
+      Materialize(__builtin_amdgcn_div_fmasf(rem, r, q, num_flag));
+  return Materialize(__builtin_amdgcn_div_fixupf(fmas, b, a));
+}
+
 /// superroc_fp4_k_q8_1_quant for element `i` of contiguous rows (row width
 /// a multiple of 32): codes in qs[i], one float scale per 32 in ds[i / 32].
 /// The scale is the block's signed maximum over 127, as in that kernel.
@@ -254,12 +277,13 @@ __device__ __forceinline__ void QuantizeFp4Q8Lane(float v, std::int8_t* qs,
       best = other;
     }
   }
-  // This file is built with -ffast-math, which would turn these divisions
-  // into reciprocal multiplies; the reference quantizer is not, so spell
-  // out round-to-nearest division and multiplication.
-  const float d = __fdiv_rn(best, 127.0f);
-  const float id = d != 0.0f ? __fdiv_rn(1.0f, d) : 0.0f;
-  qs[i] = static_cast<std::int8_t>(roundf(__fmul_rn(xi, id)));
+  // The reference quantizer is built without fast math, so its two
+  // divisions are correctly rounded; here they would be reciprocal
+  // multiplies (also through __fdiv_rn), so DivideRn spells out the
+  // compiler's correctly rounded sequence.
+  const float d = DivideRn(best, 127.0f);
+  const float id = d != 0.0f ? DivideRn(1.0f, d) : 0.0f;
+  qs[i] = static_cast<std::int8_t>(roundf(Materialize(xi * id)));
   if (i % 32 == 0) {
     ds[i / 32] = d;
   }
@@ -8717,6 +8741,29 @@ std::uint32_t HcInjectParts(std::uint32_t hidden) {
 
 std::uint32_t HcInjectPartsVec4(std::uint32_t hidden) {
   return Blocks((hidden + 3) / 4);
+}
+
+namespace {
+__global__ void QuantizeFp4Q8RowsKernel(const float* x, std::size_t n,
+                                        std::int8_t* qs, float* ds) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  // n % 32 == 0: whole 32-lane groups are live or not together.
+  if (i < n) {
+    QuantizeFp4Q8Lane(x[i], qs, ds, i);
+  }
+}
+}  // namespace
+
+void QuantizeFp4Q8Rows(const float* x, std::size_t n, std::int8_t* qs,
+                       float* ds, hipStream_t stream) {
+  if (n == 0 || n % 32 != 0) {
+    return;
+  }
+  hipLaunchKernelGGL(
+      QuantizeFp4Q8RowsKernel,
+      dim3(static_cast<std::uint32_t>((n + kThreads - 1) / kThreads)),
+      dim3(kThreads), 0, stream, x, n, qs, ds);
 }
 
 void HcMixEpilogue(const float* xn, const float* gate, const float* inject_w,

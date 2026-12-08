@@ -98,17 +98,22 @@ bool LfnMtpForceDense() {
 /// Opt-in decode fusions, each default off. The combine forms the decode
 /// MoE epilogue's result instead of reading it back, and split Q/K/V
 /// projections prepare attention in one launch: both bit-identical when on.
-/// The mix epilogue (or GDN epilogue) also writes its rows in the FP4 GEMV's
-/// Q8_1 form so the FP4 projections that follow skip their quantization
-/// launches: those two change the logits (the Q8_1 rows are quantized from a
-/// different intermediate), so they are not exact. Process-lifetime, like the
-/// switches above (captured graphs bake the choice).
+/// SUPERROC_FN_MIX_FP4Q8 and SUPERROC_FN_GDN_FP4Q8 (default on; =0 turns
+/// each off): the mix epilogue (or GDN epilogue) also writes its rows in the
+/// FP4 GEMV's Q8_1 form, with the stand-alone quantizer's codes and scales,
+/// so the FP4 projections that follow skip their quantization launches.
+/// Process-lifetime, like the switches above (captured graphs bake the
+/// choice).
+bool LfnEnvDefaultOn(const char* name) {
+  const char* env = ::superroc::core::GetEnv(name);
+  return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+}
 bool MixFp4Q8() {
-  static const bool on = LfnEnvExact1("SUPERROC_FN_MIX_FP4Q8");
+  static const bool on = LfnEnvDefaultOn("SUPERROC_FN_MIX_FP4Q8");
   return on;
 }
 bool GdnFp4Q8() {
-  static const bool on = LfnEnvExact1("SUPERROC_FN_GDN_FP4Q8");
+  static const bool on = LfnEnvDefaultOn("SUPERROC_FN_GDN_FP4Q8");
   return on;
 }
 /// SUPERROC_FN_KQ_EXPERTS (default on; =0 turns it off): wide batches of a
