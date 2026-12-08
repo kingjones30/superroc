@@ -9261,17 +9261,36 @@ void LaunchW8A8Tail(const void* w, const void* x_tiled,
 
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                    std::uint32_t n_tokens, hipStream_t stream,
-                   std::uint32_t rows, std::uint32_t cols) {
+                   std::uint32_t rows, std::uint32_t cols,
+                   std::uint32_t row_group) {
   // Written and tested for 320 rows over K = 10240 and 256 rows over K = 8192.
   const bool known =
       (rows == 320 && cols == 10240) || (rows == 256 && cols == 8192);
   if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr ||
       !known)
     return false;
+  // At 320 rows all five row tiles of a token tile run as neighbouring
+  // blocks by default (0.899 -> 0.884 ms at 4,096 rows); the 256-row shape
+  // keeps the plain order (no gain on its whole pass).
+  const std::uint32_t group =
+      row_group != 0 ? row_group : (rows == 320 ? rows / 64 : 1);
+  if (group != 1 && group != rows / 64)
+    return false;
   const std::size_t tiled = W8A8TailSplit(n_tokens, cols);
-  hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true>),
-                     dim3((tiled + 127) / 128, rows / 64), dim3(kThreads), 0,
-                     stream, w, x_tiled, out, tiled, rows, cols);
+  const dim3 grid((tiled + 127) / 128, rows / 64);
+  if (group == 1) {
+    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true>),
+                       grid, dim3(kThreads), 0, stream, w, x_tiled, out, tiled,
+                       rows, cols);
+  } else if (rows == 320) {
+    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true, 5>),
+                       grid, dim3(kThreads), 0, stream, w, x_tiled, out, tiled,
+                       rows, cols);
+  } else {
+    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true, 4>),
+                       grid, dim3(kThreads), 0, stream, w, x_tiled, out, tiled,
+                       rows, cols);
+  }
   LaunchW8A8Tail<true>(w, x_tiled, out, tiled, n_tokens, rows, cols, stream);
   return true;
 }
@@ -10996,7 +11015,7 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank,
-                  hipStream_t stream) {
+                  hipStream_t stream, std::uint32_t row_group) {
   if (n_tokens < 96 ||
       !((hidden == 2560 && rank == 320) || (hidden == 2048 && rank == 256)) ||
       up == nullptr || low_rank == nullptr || xn == nullptr ||
@@ -11005,18 +11024,34 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
     return false;
   }
   const dim3 grid((n_tokens + 127) / 128, 4 * hidden / 256);
-  // Consecutive blocks take all 32 row tiles (the whole 2048-wide hidden
-  // row) of one token tile when the grid has exactly 32: each token's norm
-  // rows are then read, and its mixed rows written, as whole rows by
-  // neighbouring blocks. Every tile's arithmetic is unchanged.
-  if (grid.y == 32) {
-    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 32, true>), grid,
-                       dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-                       4 * hidden, rank, xn, mixed_half, mixed_q8);
-  } else {
-    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
-                       dim3(kThreads), 0, stream, up, low_rank, mixed,
-                       n_tokens, 4 * hidden, rank, xn, mixed_half, mixed_q8);
+  // Consecutive blocks take all row tiles (the whole hidden row) of one
+  // token tile by default: each token's norm rows are then read, and its
+  // mixed rows written, as whole rows by neighbouring blocks. Every tile's
+  // arithmetic is unchanged.
+  const std::uint32_t group = row_group == 0 ? grid.y : row_group;
+  if (grid.y % group != 0)
+    return false;
+  const auto launch = [&](auto kernel) {
+    hipLaunchKernelGGL(kernel, grid, dim3(kThreads), 0, stream, up, low_rank,
+                       mixed, n_tokens, 4 * hidden, rank, xn, mixed_half,
+                       mixed_q8, nullptr, nullptr, AttentionProjectionOutput{},
+                       0U, std::size_t{0});
+  };
+  switch (group) {
+    case 8:
+      launch(DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>);
+      break;
+    case 20:
+      launch(DenseF16GEMMKernel<256, 128, 1, 4, 2, 20, true>);
+      break;
+    case 32:
+      launch(DenseF16GEMMKernel<256, 128, 1, 4, 2, 32, true>);
+      break;
+    case 40:
+      launch(DenseF16GEMMKernel<256, 128, 1, 4, 2, 40, true>);
+      break;
+    default:
+      return false;
   }
   if (inject_w != nullptr) {
     const dim3 inject_grid(HcInjectPartsVec4(hidden), n_tokens);
@@ -11147,21 +11182,81 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
   return true;
 }
 
+// Microbench hook: DenseF16Gemm's wide launch line (256 x 128 tiles) with a
+// chosen row-tile group. Additive; DenseF16Gemm routing is unchanged.
+bool DenseF16GemmWideGroupProbe(const void* w, const __half* x, float* out,
+                                std::size_t batch, std::size_t m,
+                                std::size_t k, std::uint32_t group,
+                                hipStream_t stream) {
+  if (batch < kF16WideRows || m % 256 != 0 || k % 32 != 0 || w == nullptr ||
+      x == nullptr || out == nullptr || (m / 256) % group != 0)
+    return false;
+  const dim3 grid((batch + 127) / 128, m / 256);
+  switch (group) {
+    case 1:
+      hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2>), grid,
+                         dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+      return true;
+    case 2:
+      hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 2>), grid,
+                         dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+      return true;
+    case 5:
+      hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 5>), grid,
+                         dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+      return true;
+    case 8:
+      hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8>), grid,
+                         dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+      return true;
+    case 10:
+      hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 10>), grid,
+                         dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      const float* history, float* qkvz, float* convolved,
                      std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
                      std::uint32_t channels, std::uint32_t kernel,
-                     hipStream_t stream, std::uint32_t checkpoint_tokens) {
+                     hipStream_t stream, std::uint32_t checkpoint_tokens,
+                     std::uint32_t row_group) {
   if (n_tokens < kF16WideRows || m != 16384 || k != 2560 || channels != 10240 ||
       kernel != kSsmConvTaps) {
     return false;
   }
-  // Row-tile pairs per token tile in launch order (-0.9 %).
-  hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 2, 8, 1, 2, false, true>),
-                     dim3((n_tokens + 127) / 128, m / 256), dim3(kThreads), 0,
-                     stream, w, x, qkvz, n_tokens, m, k, nullptr, nullptr,
-                     nullptr, conv_w, convolved, AttentionProjectionOutput{},
-                     checkpoint_tokens);
+  // Eight row tiles per token tile in launch order by default (pairs were
+  // -0.9 % against the plain order; eight: 9.52 -> 9.36 ms at 4,096 rows).
+  const auto launch = [&](auto kernel_fn) {
+    hipLaunchKernelGGL(kernel_fn, dim3((n_tokens + 127) / 128, m / 256),
+                       dim3(kThreads), 0, stream, w, x, qkvz,
+                       std::size_t{n_tokens}, std::size_t{m}, std::size_t{k},
+                       nullptr, nullptr, nullptr, conv_w, convolved,
+                       AttentionProjectionOutput{}, checkpoint_tokens,
+                       std::size_t{0});
+  };
+  switch (row_group == 0 ? 8 : row_group) {
+    case 2:
+      launch(DenseF16GEMMKernel<256, 128, 2, 8, 1, 2, false, true>);
+      break;
+    case 8:
+      launch(DenseF16GEMMKernel<256, 128, 2, 8, 1, 8, false, true>);
+      break;
+    case 16:
+      launch(DenseF16GEMMKernel<256, 128, 2, 8, 1, 16, false, true>);
+      break;
+    case 32:
+      launch(DenseF16GEMMKernel<256, 128, 2, 8, 1, 32, false, true>);
+      break;
+    case 64:
+      launch(DenseF16GEMMKernel<256, 128, 2, 8, 1, 64, false, true>);
+      break;
+    default:
+      return false;
+  }
   hipLaunchKernelGGL(
       SsmConvBoundaryKernel,
       dim3(Blocks(channels / 4), (n_tokens + kSsmProjectionTileTokens - 1) /

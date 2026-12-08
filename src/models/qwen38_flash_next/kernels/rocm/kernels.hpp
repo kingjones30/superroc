@@ -264,9 +264,14 @@ void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
 /// Matches the separate operators' rounding. Supports at least 96 tokens.
 /// Flash-Next's 320 x 10240 mixer down projection only: any other `rows` x
 /// `cols` (Qwen4's 256 x 8192) returns false and launches nothing.
+/// `row_group` (0 = the default order: rows / 64 at 320 rows, else 1) sets
+/// how many of the row tiles of a token tile run as neighbouring blocks: 1
+/// or rows / 64. Launch order only;
+/// any accepted value gives the same bits. Others return false.
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                    std::uint32_t n_tokens, hipStream_t stream,
-                   std::uint32_t rows = 320, std::uint32_t cols = 10240);
+                   std::uint32_t rows = 320, std::uint32_t cols = 10240,
+                   std::uint32_t row_group = 0);
 
 /// Stacked Q8_0 QKV projection [13312,2560], head normalization and RoPE.
 /// Writes Q/gates in F32 and K/V caches in F16, preserving separate rounding.
@@ -284,10 +289,16 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
 /// Exact Q8_0 HC up projection and F16-input mixer for the Flash Next
 /// 2560-hidden, rank-320 geometry. Returns false below 96 tokens or for other
 /// shapes. low_rank must not overlap mixed_half; side outputs are optional.
+/// `row_group` (0 = the default order) sets how many row tiles of a token
+/// tile run as neighbouring blocks: 8, 20, 32 or 40, a divisor of the row
+/// tile count (32 at 2048 wide, 40 at 2560; the default is all of them).
+/// Launch order only; any accepted value gives the same bits. Others return
+/// false.
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
-                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream);
+                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
+                  std::uint32_t row_group = 0);
 
 /// F16 activation rows [batch][k], Q8_0 weights dequantized to F16 in LDS,
 /// F32 accumulation. out is [batch][m]. Unsupported shapes launch nothing.
@@ -309,6 +320,13 @@ bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
                    std::size_t m, std::size_t k, hipStream_t stream,
                    bool fixed_order = false);
 
+/// Microbench hook: DenseF16Gemm's wide launch line with a chosen row-tile
+/// group (1, 2, 5, 8 or 10, dividing m / 256). Routing is unchanged.
+bool DenseF16GemmWideGroupProbe(const void* w, const __half* x, float* out,
+                                std::size_t batch, std::size_t m,
+                                std::size_t k, std::uint32_t group,
+                                hipStream_t stream);
+
 /// SSM Q8_0 projection fused with its four-tap convolution. Supports
 /// [m=16384,k=2560,channels=10240] and at least 1024 tokens. qkvz retains
 /// every Z row plus the QKV rows required for tile boundaries and rolling
@@ -320,7 +338,11 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      const float* history, float* qkvz, float* convolved,
                      std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
                      std::uint32_t channels, std::uint32_t kernel,
-                     hipStream_t stream, std::uint32_t checkpoint_tokens = 0);
+                     hipStream_t stream, std::uint32_t checkpoint_tokens = 0,
+                     std::uint32_t row_group = 0);
+/// DenseF16SsmGemm's `row_group` (0 = the default, 8): 2, 8, 16, 32 or 64
+/// of the 64 row tiles of a token tile as neighbouring blocks. Launch order
+/// only; any accepted value gives the same bits. Others return false.
 
 /// Routed expert GEMMs. RoutedCompact sorts the (token, slot) assignments
 /// by expert into `rows_token`/`rows_slot` (RoutedCompactRows(slots,

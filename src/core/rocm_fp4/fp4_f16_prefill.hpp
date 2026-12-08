@@ -281,9 +281,13 @@ bool Fp4Int8Gemm(const void* w, const void* x_tiled, float* out,
 /// epilogue of HcDownF16Gemm: SiLU(x / 4), then F16 output. Takes the two
 /// mixer shapes, [320,10240] and [256,8192], and at least 96 tokens;
 /// anything else launches nothing and returns false.
+/// `row_group` (0 = the default order, all row tiles): 1 or all (rows / 64)
+/// row tiles of a token tile as neighbouring blocks. Launch order only; same
+/// bits.
 bool Fp4HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                       std::uint32_t n_tokens, hipStream_t stream,
-                      std::uint32_t rows, std::uint32_t cols);
+                      std::uint32_t rows, std::uint32_t cols,
+                      std::uint32_t row_group = 0);
 
 /// F16 activation rows [batch][k], ROCmFP4 weights (type 100 when fast is
 /// false, 101 when true) dequantized to F16 in LDS, F32 accumulation.
@@ -318,7 +322,12 @@ bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
                    float* convolved, std::uint32_t n_tokens, std::uint32_t m,
                    std::uint32_t k, std::uint32_t channels,
                    std::uint32_t kernel, hipStream_t stream,
-                   bool fast_qkv = false, bool fast_gate = true);
+                   bool fast_qkv = false, bool fast_gate = true,
+                   std::uint32_t row_group = 0);
+/// Fp4SsmF16Gemm's `row_group` (0 = the default order): at 2048 wide 1 or 48
+/// (default 48) of the 48 row tiles of a token tile as neighbouring blocks;
+/// at 2560 wide 1, 8, 16, 32 or 64 (default 64) of 64. Launch order only; any
+/// accepted value gives the same bits. Others return false.
 
 // Occupancy proof hook: every ported
 // instantiation must hold >= 2 waves/SIMD. Returns the minimum

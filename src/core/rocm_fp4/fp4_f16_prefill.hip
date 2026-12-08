@@ -1335,17 +1335,37 @@ bool Fp4Int8Gemm(const void* w, const void* x_tiled, float* out,
 
 bool Fp4HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                       std::uint32_t n_tokens, hipStream_t stream,
-                      std::uint32_t rows, std::uint32_t cols) {
+                      std::uint32_t rows, std::uint32_t cols,
+                      std::uint32_t row_group) {
   // Written and tested for 320 rows over K = 10240 and 256 rows over K = 8192,
   // the two mixer shapes (HcDownF16Gemm takes the same two).
   const bool known =
       (rows == 320 && cols == 10240) || (rows == 256 && cols == 8192);
   if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr ||
-      !known) {
+      !known || (row_group > 1 && row_group != rows / 64)) {
     return false;
   }
   // The narrow tile plan of Fp4Int8Gemm (64-row tiles); the kernel covers a
-  // partial last token tile itself.
+  // partial last token tile itself. By default all row tiles of a token tile
+  // run as neighbouring blocks (320 rows: 0.908 -> 0.892 ms at 4,096 rows).
+  // Launch order only.
+  if (row_group != 1) {
+    const dim3 grid((n_tokens + 127) / 128, rows / 64);
+    if (rows == 320) {
+      hipLaunchKernelGGL((Fp4Int8GemmKernel<64, 128, 4, 2, 4, true, true, 5>),
+                         grid, dim3(kThreads), 0, stream, w, x_tiled, out,
+                         static_cast<std::size_t>(n_tokens),
+                         static_cast<std::size_t>(rows),
+                         static_cast<std::size_t>(cols));
+    } else {
+      hipLaunchKernelGGL((Fp4Int8GemmKernel<64, 128, 4, 2, 4, true, true, 4>),
+                         grid, dim3(kThreads), 0, stream, w, x_tiled, out,
+                         static_cast<std::size_t>(n_tokens),
+                         static_cast<std::size_t>(rows),
+                         static_cast<std::size_t>(cols));
+    }
+    return true;
+  }
   hipLaunchKernelGGL((Fp4Int8GemmKernel<64, 128, 4, 2, 4, true, true>),
                      dim3((n_tokens + 127) / 128, rows / 64), dim3(kThreads),
                      0, stream, w, x_tiled, out,
@@ -1485,7 +1505,7 @@ bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
                    float* convolved, std::uint32_t n_tokens, std::uint32_t m,
                    std::uint32_t k, std::uint32_t channels,
                    std::uint32_t kernel, hipStream_t stream, bool fast_qkv,
-                   bool fast_gate) {
+                   bool fast_gate, std::uint32_t row_group) {
   const bool wide2560 = m == 16384 && k == 2560 && channels == 10240;
   const bool wide2048 = m == 12288 && k == 2048 && channels == 8192;
   if (n_tokens < kF16WideRows || (!wide2560 && !wide2048) ||
@@ -1500,23 +1520,59 @@ bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
     // of one token tile: the token tile's F16 input rows stay in cache for
     // all of them and the projected rows are written as whole rows. Launch
     // order only; every tile's arithmetic is unchanged.
-    hipLaunchKernelGGL(
-        (Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 48, 8192,
-                             8192>),
-        dim3((n_tokens + 127) / 128, m / 256), dim3(kThreads), 0, stream, w0,
-        w1, x, qkvz, n_tokens, m, k, conv_w, convolved);
+    if (row_group != 0 && row_group != 48 && row_group != 1) {
+      return false;
+    }
+    if (row_group == 1) {
+      hipLaunchKernelGGL(
+          (Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 1, 8192,
+                               8192>),
+          dim3((n_tokens + 127) / 128, m / 256), dim3(kThreads), 0, stream,
+          w0, w1, x, qkvz, n_tokens, m, k, conv_w, convolved);
+    } else {
+      hipLaunchKernelGGL(
+          (Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 48, 8192,
+                               8192>),
+          dim3((n_tokens + 127) / 128, m / 256), dim3(kThreads), 0, stream,
+          w0, w1, x, qkvz, n_tokens, m, k, conv_w, convolved);
+    }
   } else if (!fast_gate) {
     return false;  // the 16384-row geometry keeps its type-101 gate
-  } else if (fast_qkv) {
-    hipLaunchKernelGGL(
-        (Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, true, true>),
-        dim3((n_tokens + 127) / 128, m / 256), dim3(kThreads), 0, stream, w0,
-        w1, x, qkvz, n_tokens, m, k, conv_w, convolved);
   } else {
-    hipLaunchKernelGGL(
-        (Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, true>),
-        dim3((n_tokens + 127) / 128, m / 256), dim3(kThreads), 0, stream, w0,
-        w1, x, qkvz, n_tokens, m, k, conv_w, convolved);
+    // 64 row tiles: by default neighbouring blocks take all of them for one
+    // token tile (8.91 -> 8.77 ms with a type-100 qkv, 9.04 -> 8.82 ms with
+    // type 101, at 4,096 rows). Launch order only.
+    const dim3 grid((n_tokens + 127) / 128, m / 256);
+    const auto launch = [&](auto kernel_fn) {
+      hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w0, w1, x,
+                         qkvz, std::size_t{n_tokens}, std::size_t{m},
+                         std::size_t{k}, conv_w, convolved);
+    };
+    const auto pick = [&](auto fq) -> bool {
+      constexpr bool kFq = decltype(fq)::value;
+      switch (row_group == 0 ? 64 : row_group) {
+        case 1:
+          launch(Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, kFq, true>);
+          return true;
+        case 8:
+          launch(Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, kFq, true, 8>);
+          return true;
+        case 16:
+          launch(Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, kFq, true, 16>);
+          return true;
+        case 32:
+          launch(Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, kFq, true, 32>);
+          return true;
+        case 64:
+          launch(Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, kFq, true, 64>);
+          return true;
+        default:
+          return false;
+      }
+    };
+    if (!(fast_qkv ? pick(std::true_type{}) : pick(std::false_type{}))) {
+      return false;
+    }
   }
   hipLaunchKernelGGL(
       SsmConvBoundaryKernel,
