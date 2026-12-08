@@ -2758,8 +2758,8 @@ FlintLaunchStatus LaunchFlintWriteKvI8DevPos(
     hipStream_t stream) {
   if (k == nullptr || v == nullptr || kv_i8 == nullptr ||
       kv_scales == nullptr || d_pos == nullptr || num_kv_heads == 0 ||
-      head_dim == 0 || head_dim > kCombineBlock || max_context == 0 ||
-      plane == 0 || scale_plane == 0) {
+      head_dim != kCombineBlock || max_context == 0 || plane == 0 ||
+      scale_plane == 0) {
     return Bad("flint kv8 write (device pos) refused by host audit");
   }
   FlintWriteKvI8DevPosKernel<<<num_kv_heads, kCombineBlock, 0, stream>>>(
@@ -2774,8 +2774,8 @@ FlintLaunchStatus LaunchFlintWriteKvI8(
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t plane,
     std::size_t scale_plane, hipStream_t stream) {
   if (k == nullptr || v == nullptr || kv_i8 == nullptr ||
-      kv_scales == nullptr || num_kv_heads == 0 || head_dim == 0 ||
-      head_dim > kCombineBlock || max_context == 0 || plane == 0 ||
+      kv_scales == nullptr || num_kv_heads == 0 ||
+      head_dim != kCombineBlock || max_context == 0 || plane == 0 ||
       scale_plane == 0 || pos >= max_context) {
     return Bad("flint kv8 write refused by host audit");
   }
@@ -2794,8 +2794,8 @@ FlintLaunchStatus LaunchFlintKv8QuantRange(
     return {true, nullptr};
   }
   if (src == nullptr || dst_i8 == nullptr || dst_scales == nullptr ||
-      layers == 0 || max_context == 0 || num_kv_heads == 0 || head_dim == 0 ||
-      head_dim > kCombineBlock || row_begin > valid_rows ||
+      layers == 0 || max_context == 0 || num_kv_heads == 0 ||
+      head_dim != kCombineBlock || row_begin > valid_rows ||
       valid_rows > max_context) {
     return Bad("flint kv8 quant range refused by host audit");
   }

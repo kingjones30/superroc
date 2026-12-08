@@ -179,6 +179,65 @@ long RepeatKv8Rows(int launches) {
   return wrong_write + wrong_range;
 }
 
+// The row quantizer always launches kCombineBlock threads while each kernel's
+// per-thread guard sends every thread with threadIdx.x >= head_dim back
+// before the quantizer's barriers, and the reduction reads the whole
+// kCombineBlock-wide shared array. Only the shipped 128-wide geometry keeps
+// every launched thread inside the barriers, so the host audit must refuse
+// every other width: launching one leaves threads waiting at a barrier part
+// of the block never reaches, with an indeterminate scale behind it. The
+// device-position writer is probed with the position at max_context, where
+// every thread leaves before the first barrier: the audit verdict is
+// observed without running the divergent barrier the narrow geometry would
+// otherwise execute.
+void PartialBlockGeometryIsRefused() {
+  constexpr std::uint32_t kNarrow = kHeadDim / 2;
+  constexpr std::uint32_t kRepeatKv = 2;
+  constexpr std::uint32_t kRows = 4;
+  const std::size_t plane =
+      static_cast<std::size_t>(kRepeatKv) * kRows * kNarrow;
+  const std::size_t scale_plane = static_cast<std::size_t>(kRepeatKv) * kRows;
+  std::vector<float> h_kv(2 * static_cast<std::size_t>(kRepeatKv) * kNarrow);
+  std::vector<float> h_src(2 * plane, 0.0F);
+  float *d_kv = nullptr, *d_src = nullptr, *d_scales = nullptr;
+  std::uint32_t* d_pos = nullptr;
+  std::int8_t* d_i8 = nullptr;
+  if (!HipOk(hipMalloc(&d_kv, h_kv.size() * sizeof(float)), "malloc narrow kv") ||
+      !HipOk(hipMalloc(&d_src, h_src.size() * sizeof(float)), "malloc narrow src") ||
+      !HipOk(hipMalloc(&d_i8, 2 * plane), "malloc narrow i8") ||
+      !HipOk(hipMalloc(&d_scales, 2 * scale_plane * sizeof(float)),
+             "malloc narrow scales") ||
+      !HipOk(hipMalloc(&d_pos, sizeof(std::uint32_t)), "malloc narrow pos") ||
+      !HipOk(hipMemcpy(d_src, h_src.data(), h_src.size() * sizeof(float),
+                       hipMemcpyHostToDevice),
+             "copy narrow src") ||
+      !HipOk(hipMemcpy(d_pos, &kRows, sizeof(kRows), hipMemcpyHostToDevice),
+             "copy narrow pos")) {
+    return;
+  }
+  // Every buffer is sized and aligned for head_dim 64 and the position is
+  // past max_context, so the only rule the narrow width can break is the
+  // block-geometry rule itself.
+  const auto devpos = superroc::hip::LaunchFlintWriteKvI8DevPos(
+      d_kv, d_kv + static_cast<std::size_t>(kRepeatKv) * kNarrow, d_i8,
+      d_scales, /*layer=*/0, d_pos, /*max_context=*/kRows, kRepeatKv, kNarrow,
+      plane, scale_plane, nullptr);
+  (void)HipOk(hipDeviceSynchronize(), "sync narrow probe");
+  const bool pass = !devpos.ok;
+  std::cout << (pass ? "PASS " : "FAIL ")
+            << "narrow-geometry-refused head_dim=" << kNarrow << " ok="
+            << (devpos.ok ? 1 : 0) << " error="
+            << (devpos.error != nullptr ? devpos.error : "none") << "\n";
+  if (!pass) {
+    g_fail = 1;
+  }
+  hipFree(d_kv);
+  hipFree(d_src);
+  hipFree(d_i8);
+  hipFree(d_scales);
+  hipFree(d_pos);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -357,6 +416,7 @@ int main(int argc, char** argv) {
   if (RepeatKv8Rows(launches) != 0) {
     g_fail = 1;
   }
+  PartialBlockGeometryIsRefused();
 
   hipFree(d_q);
   hipFree(d_kv);
