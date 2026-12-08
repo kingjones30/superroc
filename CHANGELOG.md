@@ -89,6 +89,17 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   bonus token after a fully accepted draft.
 - The loading responder's listener is nonblocking, so a probe connection that
   vanishes cannot hold up startup.
+- Flint with more than 98,304 tokens of context: prompt attention read the
+  first head group's sink values for the later heads. Shorter contexts were
+  not affected.
+- A drafted greedy reply with a reasoning word ban: a draft that ends
+  reasoning now lifts the ban for the rest of the step, as undrafted
+  decoding does, and a banned token is no longer emitted from a step that
+  has no draft.
+- A first token that completes a stop sequence ends the request even when
+  it decodes together with another request; before, one more token could
+  follow or the reply finished as a length stop.
+- The int8 key/value writers refuse a head width other than 128.
 
 ### Changed
 
