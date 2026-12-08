@@ -942,6 +942,86 @@ void SsmFusedCase(std::size_t batch, bool fast_qkv = false,
   LFP_HIP_CHECK(hipStreamDestroy(st));
 }
 
+// A prompt-cache checkpoint copies the three raw qkv rows before its
+// boundary (HistoryPrefix). Over the fused projection's output those rows
+// exist only at boundaries 0..3 past a 32-row tile and at the chunk end; at
+// any other boundary the copy reads rows the kernel never stored, which is
+// why the executor keeps the separate projections for a chunk that captures
+// (SsmFusedProjectionApplies). The unwritten rows are NaN-filled here.
+void SsmFusedCheckpointRows() {
+  g_hip_case = __func__;
+  constexpr std::size_t kBatch = 256, k = 2560, qkv = 10240, gate = 6144;
+  constexpr std::size_t m = qkv + gate;
+  auto wq = MakeFp4(qkv, k, false);
+  auto wg = MakeFp4(gate, k, true);
+  std::vector<__half> xh(kBatch * k);
+  for (__half& v : xh) {
+    v = __float2half(static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f);
+  }
+  std::vector<float> convw(qkv * 4), hist(3 * qkv);
+  for (float& v : convw) {
+    v = static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f;
+  }
+  for (float& v : hist) {
+    v = static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f;
+  }
+  Dev d_wq(wq.size()), d_wg(wg.size()), d_x(xh.size() * 2),
+      d_cw(convw.size() * 4), d_hi(hist.size() * 4), d_qkvz(kBatch * m * 4),
+      d_conv(kBatch * qkv * 4), d_raw(kBatch * qkv * 4),
+      d_fused_hist(3 * qkv * 4), d_raw_hist(3 * qkv * 4);
+  LFP_HIP_CHECK(hipMemcpy(d_wq.p, wq.data(), wq.size(), hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(hipMemcpy(d_wg.p, wg.data(), wg.size(), hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(
+      hipMemcpy(d_x.p, xh.data(), xh.size() * 2, hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(
+      hipMemcpy(d_cw.p, convw.data(), convw.size() * 4, hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(
+      hipMemcpy(d_hi.p, hist.data(), hist.size() * 4, hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(hipMemset(d_qkvz.p, 0xFF, kBatch * m * 4));  // NaN rows
+  hipStream_t st = nullptr;
+  LFP_HIP_CHECK(hipStreamCreate(&st));
+  const auto* x = static_cast<const __half*>(d_x.p);
+  const auto* history = static_cast<const float*>(d_hi.p);
+  const auto* conv_w = static_cast<const float*>(d_cw.p);
+  Check(rocm::Fp4SsmF16Gemm(d_wq.p, d_wg.p, x, conv_w, history,
+                            static_cast<float*>(d_qkvz.p),
+                            static_cast<float*>(d_conv.p), kBatch, m, k, qkv, 4,
+                            st, false, true),
+        "checkpoint rows: ssm launcher returned false");
+  LFP_LAUNCHED();
+  Check(rocm::Fp4DenseF16Gemm(d_wq.p, x, static_cast<float*>(d_raw.p), kBatch,
+                              qkv, k, false, st),
+        "checkpoint rows: reference launcher returned false");
+  LFP_LAUNCHED();
+  struct Boundary {
+    std::uint32_t tokens;
+    bool stored;  ///< the fused output holds the three rows before it
+  };
+  for (const Boundary b :
+       {Boundary{64, true}, Boundary{33, true}, Boundary{256, true},
+        Boundary{40, false}, Boundary{200, false}}) {
+    rocm::HistoryPrefix(static_cast<const float*>(d_qkvz.p), m, history,
+                        static_cast<float*>(d_fused_hist.p), b.tokens, qkv, 3,
+                        st);
+    rocm::HistoryPrefix(static_cast<const float*>(d_raw.p), qkv, history,
+                        static_cast<float*>(d_raw_hist.p), b.tokens, qkv, 3,
+                        st);
+    LFP_LAUNCHED();
+    LFP_HIP_CHECK(hipStreamSynchronize(st));
+    std::vector<float> fused(3 * qkv), raw(3 * qkv);
+    LFP_HIP_CHECK(hipMemcpy(fused.data(), d_fused_hist.p, fused.size() * 4,
+                            hipMemcpyDeviceToHost));
+    LFP_HIP_CHECK(hipMemcpy(raw.data(), d_raw_hist.p, raw.size() * 4,
+                            hipMemcpyDeviceToHost));
+    const bool same =
+        std::memcmp(fused.data(), raw.data(), raw.size() * 4) == 0;
+    std::printf("ssm checkpoint rows boundary=%3u stored=%d same=%d\n",
+                b.tokens, b.stored ? 1 : 0, same ? 1 : 0);
+    Check(same == b.stored, "fused projection checkpoint rows");
+  }
+  LFP_HIP_CHECK(hipStreamDestroy(st));
+}
+
 // Fp4SplitF16Gemm vs Fp4DenseF16Gemm + UnpackQGate.
 // Same tile and K order feed the same scatter, so q|gate must be
 // BITWISE identical to the two-kernel reference (heads x d256; the
@@ -1059,6 +1139,7 @@ int main() {
   SsmFusedCase(2048, true);
   SsmFusedCase(1024, false, false, 2048, 8192, 4096);
   SsmFusedCase(1161, false, false, 2048, 8192, 4096);
+  SsmFusedCheckpointRows();
   Check(!rocm::Fp4SsmF16Gemm(nullptr, nullptr, nullptr, nullptr, nullptr,
                              nullptr, nullptr, 1024, 12288, 2048, 8192, 4,
                              nullptr, false, true),

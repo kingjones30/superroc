@@ -31,6 +31,7 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/lfn_launch.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/xpert_moe.hpp"
 #include "src/models/qwen38_flash_next/mtp_defaults.hpp"
+#include "src/models/qwen38_flash_next/ssm_fused_route.hpp"
 #include "src/models/qwen38_flash_next/ssm_out_route.hpp"
 // FLASHNEXT: Ling's activation-quantised ROCmFP4 GEMV for narrow decode
 // (types 100/101). The kernels live in superroc_core (lqw cmake); call only.
@@ -4183,25 +4184,18 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     // activation pass, no SsmConv4Kernel): 10240|6144 rows at hidden 2560,
     // and 8192|4096 rows at hidden 2048 under SUPERROC_FN_PF_SSM_2048.
     // Exact geometry + wide batch only; decode, short batches, speculative
-    // re-entry and the kill switch keep the two separate projections. The
-    // 2048 arm also steps aside for a chunk that captures a prefix: the
-    // fused kernel writes no checkpoint rows.
+    // re-entry and the kill switch keep the two separate projections. Both
+    // arms also step aside for a chunk that captures a prefix: the fused
+    // kernel writes no checkpoint rows (SsmFusedProjectionApplies).
     bool ssm_fused = false;
-    const bool ssm_2560 = (l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4 ||
-                           (l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
-                            SsmFusedFastQkv())) &&
-                          l.ssm_gate.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
-                          l.ssm_qkv.rows == 10240 && l.ssm_gate.rows == 6144;
-    const bool ssm_2048 = PfSsm2048() && checkpoint.history == nullptr &&
-                          checkpoint2.history == nullptr &&
-                          c.hidden_size <= model_->max_half_cols() &&
-                          l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4 &&
-                          l.ssm_gate.type == GgmlType::kQ4_0_ROCMFP4 &&
-                          l.ssm_qkv.rows == 8192 && l.ssm_gate.rows == 4096;
+    const bool ssm_geometry = SsmFusedProjectionApplies(
+        l.ssm_qkv.type, l.ssm_gate.type, l.ssm_qkv.rows, l.ssm_gate.rows,
+        c.hidden_size, model_->max_half_cols(), SsmFusedFastQkv(), PfSsm2048(),
+        checkpoint.history != nullptr || checkpoint2.history != nullptr);
     if (!speculative && n_tokens >= kWidePrefillRows &&
         n_tokens <= options_.max_batch && Fp4PrefillF16() &&
         !FnInt4Applies(l.ssm_qkv, n_tokens) &&
-        !FnInt4Applies(l.ssm_gate, n_tokens) && (ssm_2560 || ssm_2048) &&
+        !FnInt4Applies(l.ssm_gate, n_tokens) && ssm_geometry &&
         l.ssm_qkv.cols == c.hidden_size && l.ssm_gate.cols == c.hidden_size) {
       PrepareHalfInput(x, n_tokens, c.hidden_size);
       ssm_fused = Fp4SsmF16Gemm(

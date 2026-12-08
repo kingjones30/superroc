@@ -8,6 +8,11 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Fixed
 
+- Flash-Next prompt passes on its 4-bit file no longer save a prompt-cache
+  checkpoint with linear-attention input rows the fused projection had not
+  written: a pass that saves a checkpoint takes the separate projections,
+  as the 2048-wide profile already did, so a later request resumed from
+  that checkpoint starts from the right history.
 - A 2048-wide file whose mixer down weights are 4-bit no longer takes the
   fused mixer projection in prompt passes: that kernel is built for the
   2560-wide shape and would have read past the 2048-wide weights. Such a
