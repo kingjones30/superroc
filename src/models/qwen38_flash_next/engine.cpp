@@ -28,18 +28,22 @@
 namespace superroc::models::qwen38_flash_next {
 namespace {
 
-// gfx1151, served repository prompts: 4096-token chunks prefill 24K-102K
-// tokens 6-11% faster than 2048 (pp4096 +5% at d0, +6% at d32K). Each
-// chunk's n-gram gather doubles; next-chunk prefetch overlaps that read.
-// Prefill logits do not depend on the chunk size
-// (pre-budget queries always take the dense attention tiles).
+// gfx1151, 2048-wide profile, prompt GEMMs in token-group launch order
+// (GridTile), prompt tokens/s of 16,384-row against 4096-row chunks: 3432
+// against 3216 at 16,384 tokens, 3285 against 3153 at 24,800 and 3218
+// against 3106 at 32,768 (8192-row chunks: 3271 at 24,800). Scratch grows
+// by about 0.3 MB per row. Each chunk's n-gram gather grows with it;
+// next-chunk prefetch overlaps that read.
+// Prefill logits do not depend on the chunk size while every chunk is a
+// multiple of 128 rows (pre-budget queries always take the dense attention
+// tiles; the last layer's row skip leaves the same tail rows).
 std::uint32_t PrefillChunkTokens() {
   static const std::uint32_t value = [] {
     const char* env = std::getenv("LFN_PREFILL_CHUNK");
     const long parsed = env != nullptr ? std::strtol(env, nullptr, 10) : 0;
     const std::uint32_t chunk = parsed >= 1024 && parsed <= 65536
                                     ? static_cast<std::uint32_t>(parsed)
-                                    : std::uint32_t{4096};
+                                    : std::uint32_t{16384};
     // Canonical cache: a pass may only end on a multiple of 64 rows.
     return ::superroc::core::CanonicalCacheOn() ? chunk / 64 * 64 : chunk;
   }();

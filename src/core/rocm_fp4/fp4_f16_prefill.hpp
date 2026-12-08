@@ -16,6 +16,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/core/rocm_fp4/grid_tile.hpp"
+
 // FP4 weight decode to F16 for the Flash-Next F16 WMMA GEMMs.
 // Shared by the dense FP4 kernel and the routed FP4 kernel.
 //
@@ -270,24 +272,27 @@ __device__ __forceinline__ void Fp4NibblesToInt8(std::uint32_t nib,
 
 namespace superroc::models::qwen38_flash_next::rocm {
 
+/// `order` of the launchers below is the launch order (grid_tile.hpp:
+/// kTokGroupDefault = the launcher's measured order, 0 = the grid order,
+/// n [| kTokGroupUpward] = groups of n token tiles that walk every row tile).
+/// Every order gives the same bits.
+///
 /// W8A8 WMMA GEMM over FP4 FAST weights: the same
 /// tiled-Q8 activation side as W8A8Gemm; weights decode to int8 codes plus
 /// the ue4m3 block scale. FAST only (fast == false returns false).
 bool Fp4Int8Gemm(const void* w, const void* x_tiled, float* out,
                  std::size_t batch, std::size_t m, std::size_t k, bool fast,
-                 hipStream_t stream);
+                 hipStream_t stream,
+                 std::uint32_t order = kTokGroupDefault);
 
 /// The mixer down projection [rows,cols] over FP4 FAST weights with the
 /// epilogue of HcDownF16Gemm: SiLU(x / 4), then F16 output. Takes the two
 /// mixer shapes, [320,10240] and [256,8192], and at least 96 tokens;
 /// anything else launches nothing and returns false.
-/// `row_group` (0 = the default order, all row tiles): 1 or all (rows / 64)
-/// row tiles of a token tile as neighbouring blocks. Launch order only; same
-/// bits.
 bool Fp4HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                       std::uint32_t n_tokens, hipStream_t stream,
                       std::uint32_t rows, std::uint32_t cols,
-                      std::uint32_t row_group = 0);
+                      std::uint32_t order = kTokGroupDefault);
 
 /// F16 activation rows [batch][k], ROCmFP4 weights (type 100 when fast is
 /// false, 101 when true) dequantized to F16 in LDS, F32 accumulation.
@@ -295,7 +300,8 @@ bool Fp4HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
 /// Unsupported shapes launch nothing.
 bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
                      std::size_t batch, std::size_t m, std::size_t k, bool fast,
-                     hipStream_t stream);
+                     hipStream_t stream,
+                     std::uint32_t order = kTokGroupDefault);
 
 /// microbench hook: run one Fp4DenseF16 tile directly (0 = <256,128,2,8,1>,
 /// 1 = <256,128,1,4,2>, 2 = <64,128,2,2,4>, 3 = <128,64,4,4,2>). Returns false
@@ -315,7 +321,8 @@ bool Fp4DenseF16GemmTile(int tile, const void* w, const __half* x, float* out,
 /// k == 2560) and wide batches only; anything else returns false.
 bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
                      std::size_t batch, std::size_t m, std::size_t k, bool fast,
-                     hipStream_t stream);
+                     hipStream_t stream,
+                     std::uint32_t order = kTokGroupDefault);
 
 bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
                    const float* conv_w, const float* history, float* qkvz,
@@ -323,11 +330,9 @@ bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
                    std::uint32_t k, std::uint32_t channels,
                    std::uint32_t kernel, hipStream_t stream,
                    bool fast_qkv = false, bool fast_gate = true,
-                   std::uint32_t row_group = 0);
-/// Fp4SsmF16Gemm's `row_group` (0 = the default order): at 2048 wide 1 or 48
-/// (default 48) of the 48 row tiles of a token tile as neighbouring blocks;
-/// at 2560 wide 1, 8, 16, 32 or 64 (default 64) of 64. Launch order only; any
-/// accepted value gives the same bits. Others return false.
+                   std::uint32_t checkpoint_tokens = 0,
+                   std::uint32_t checkpoint2_tokens = 0,
+                   std::uint32_t order = kTokGroupDefault);
 
 // Occupancy proof hook: every ported
 // instantiation must hold >= 2 waves/SIMD. Returns the minimum

@@ -1,7 +1,8 @@
-// Launch order of the row-tile grouped projections: every accepted
-// `row_group` of a launcher must give the default order's bytes, at the
-// 2560-wide (Flash-Next) and 2048-wide (Qwen4) shapes, for full and partial
-// token tiles. Synthetic weights and activations.
+// Launch order of the prompt-pass projections: every `tok_group` of a
+// launcher (0 = the grid order, n = groups of n token tiles walking every
+// row tile) must give the default order's bytes, at the 2560-wide
+// (Flash-Next) and 2048-wide (Qwen4) shapes, for full and partial token
+// tiles. Synthetic weights and activations.
 //
 // launch_order_ops_test            the bit-identity checks (ctest)
 // launch_order_ops_test --bench    4,096 rows, each form timed against the
@@ -112,7 +113,7 @@ std::vector<float> Floats(std::size_t n, std::uint32_t seed, float scale) {
 // clear() resets to the same pattern (rows a form leaves unwritten keep it).
 struct Form {
   std::string name;
-  std::vector<std::uint32_t> groups;  // groups[0] = the default order (0)
+  std::vector<std::uint32_t> groups;  // groups[0] = the default order
   std::function<bool(std::uint32_t)> run;
   std::function<void()> clear;
   std::function<std::vector<std::vector<std::uint8_t>>()> outputs;
@@ -205,8 +206,7 @@ void RunAll(std::uint32_t rows, bool bench) {
     mix_keep.push_back(b);
     Form f;
     f.name = "HcMixF16Gemm " + std::to_string(hidden);
-    f.groups = hidden == 2560 ? std::vector<std::uint32_t>{0, 8, 20, 40}
-                              : std::vector<std::uint32_t>{0, 8, 32};
+    f.groups = {rocm::kTokGroupDefault, 0, 1, 2, 4, 8, 0x101, 0x102, 0x104};
     const std::uint32_t h = hidden;
     const std::uint32_t r = rank;
     f.run = [b, h, r, rows](std::uint32_t g) {
@@ -255,7 +255,7 @@ void RunAll(std::uint32_t rows, bool bench) {
     Form f;
     f.name = std::string(fp4 ? "Fp4HcDownF16Gemm " : "HcDownF16Gemm ") +
              std::to_string(m) + "x" + std::to_string(k);
-    f.groups = {0, 1, m / 64};
+    f.groups = {rocm::kTokGroupDefault, 0, 1, 2, 4, 8, 0x101, 0x102, 0x104};
     const std::uint32_t mm = m;
     const std::uint32_t kk = k;
     if (fp4) {
@@ -323,12 +323,7 @@ void RunAll(std::uint32_t rows, bool bench) {
       ssm_keep.push_back(b);
       Form f;
       f.name = sh.name;
-      if (sh.kind == 2)
-        f.groups = {0, 1, 48};
-      else if (sh.kind == 3)
-        f.groups = {0, 2, 8, 16, 32, 64};
-      else
-        f.groups = {0, 1, 8, 16, 32, 64};
+      f.groups = {rocm::kTokGroupDefault, 0, 1, 2, 4, 8, 0x101, 0x102, 0x104};
       const SsmShape s = sh;
       f.run = [b, s, m, rows](std::uint32_t g) {
         if (s.kind == 3)
@@ -343,7 +338,8 @@ void RunAll(std::uint32_t rows, bool bench) {
             static_cast<const float*>(b->conv_w->p),
             static_cast<const float*>(b->hist->p),
             static_cast<float*>(b->qkvz->p), static_cast<float*>(b->conv->p),
-            rows, m, s.k, s.channels, 4, nullptr, s.kind == 1, s.kind != 2, g);
+            rows, m, s.k, s.channels, 4, nullptr, s.kind == 1, s.kind != 2, 0,
+            0, g);
       };
       f.clear = [b] {
         b->qkvz->Clear();
@@ -357,17 +353,15 @@ void RunAll(std::uint32_t rows, bool bench) {
     }
   }
 
-  // Timing only: the shared-expert down projection's wide launch line at
-  // 2560 x 640 (and 2048 x 512) with chosen row groups.
+  // The shared-expert down projections (2560 x 640, 2048 x 512) and the
+  // fused shared-expert gate|up|SwiGLU (512 x 2048).
   struct ShBufs {
     std::unique_ptr<Dev> w, x, out;
   };
   std::vector<std::shared_ptr<ShBufs>> sh_keep;
-  if (bench) {
-    for (const auto [m, k, groups] :
-         {std::tuple<std::uint32_t, std::uint32_t, std::vector<std::uint32_t>>{
-              2560, 640, {2, 1, 5, 10}},
-          {2048, 512, {8, 1, 2}}}) {
+  {
+    for (const auto [m, k] :
+         {std::pair<std::uint32_t, std::uint32_t>{2560, 640}, {2048, 512}}) {
       auto b = std::make_shared<ShBufs>();
       const auto w = Q8Weights(m, k, ++seed);
       b->w = std::make_unique<Dev>(w.size());
@@ -379,13 +373,13 @@ void RunAll(std::uint32_t rows, bool bench) {
       sh_keep.push_back(b);
       Form f;
       f.name = "SharedDown " + std::to_string(m) + "x" + std::to_string(k);
-      f.groups = groups;
+      f.groups = {rocm::kTokGroupDefault, 0, 1, 2, 4, 8, 0x101, 0x102, 0x104};
       const std::uint32_t mm = m;
       const std::uint32_t kk = k;
       f.run = [b, mm, kk, rows](std::uint32_t g) {
-        return rocm::DenseF16GemmWideGroupProbe(
-            b->w->p, static_cast<const __half*>(b->x->p),
-            static_cast<float*>(b->out->p), rows, mm, kk, g, nullptr);
+        return rocm::DenseF16Gemm(b->w->p, static_cast<const __half*>(b->x->p),
+                                  static_cast<float*>(b->out->p), rows, mm, kk,
+                                  nullptr, 0, g);
       };
       f.clear = [b] { b->out->Clear(); };
       f.outputs = [b] {
@@ -393,6 +387,44 @@ void RunAll(std::uint32_t rows, bool bench) {
       };
       forms.push_back(f);
     }
+  }
+
+  struct SwigluBufs {
+    std::unique_ptr<Dev> wg, wu, x, out;
+  };
+  std::vector<std::shared_ptr<SwigluBufs>> swiglu_keep;
+  if (rows >= 96) {
+    constexpr std::uint32_t m = 512;
+    constexpr std::uint32_t k = 2048;
+    auto b = std::make_shared<SwigluBufs>();
+    const auto wg = Q8Weights(m, k, ++seed);
+    const auto wu = Q8Weights(m, k, ++seed);
+    b->wg = std::make_unique<Dev>(wg.size());
+    b->wg->Up(wg.data());
+    b->wu = std::make_unique<Dev>(wu.size());
+    b->wu->Up(wu.data());
+    const auto xf = Floats(std::size_t{rows} * k, ++seed, 1.0F);
+    Dev xfd(xf.size() * 4);
+    xfd.Up(xf.data());
+    b->x = std::make_unique<Dev>(rocm::Q8TiledBytes(rows, k));
+    rocm::QuantizeQ8Tiled(static_cast<const float*>(xfd.p), b->x->p, rows, k,
+                          nullptr);
+    Check(hipDeviceSynchronize(), "quantize");
+    b->out = std::make_unique<Dev>(std::size_t{rows} * m * 2);
+    swiglu_keep.push_back(b);
+    Form f;
+    f.name = "W8A8SwigluHalfGemm 512x2048";
+    f.groups = {rocm::kTokGroupDefault, 0, 1, 2, 4, 8, 0x101, 0x102, 0x104};
+    f.run = [b, rows](std::uint32_t g) {
+      return rocm::W8A8SwigluHalfGemm(b->wg->p, b->wu->p, b->x->p,
+                                      static_cast<__half*>(b->out->p), rows,
+                                      m, k, nullptr, g);
+    };
+    f.clear = [b] { b->out->Clear(); };
+    f.outputs = [b] {
+      return std::vector<std::vector<std::uint8_t>>{b->out->Down()};
+    };
+    forms.push_back(f);
   }
 
   for (const Form& f : forms) {
@@ -408,7 +440,8 @@ int main(int argc, char** argv) {
   try {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     if (bench) {
-      RunAll(4096, true);
+      RunAll(argc > 2 ? static_cast<std::uint32_t>(std::stoul(argv[2])) : 4096,
+             true);
       return 0;
     }
     for (const std::uint32_t rows : {96U, 1161U, 2049U, 4096U})

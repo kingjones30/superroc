@@ -247,7 +247,30 @@ bool PfQSplit2048() {
 bool PfHcMix2048() {
   static const bool on = [] {
     const char* e = std::getenv("SUPERROC_FN_PF_HCMIX_2048");
-    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    // A canonical-cache resume leaves a last pass of 16 to 79 rows, below
+    // the 96 rows of the fused mixer, while the cold pass covered the same
+    // rows with it: the canonical cache keeps the separate projections.
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0') &&
+           !::superroc::core::CanonicalCacheOn();
+  }();
+  return on;
+}
+/// SUPERROC_FN_PF_RES_BF16=1: the wide prompt pass keeps the four-stream
+/// residual in BF16 between combines (F32 inside each combine, rounded to
+/// nearest even only on store; BF16 keeps the F32 exponent range). Outside
+/// the layer loop everything reads F32 rows that hold exactly the BF16
+/// values. Not exact; quality gated. 2048-wide profile only.
+bool PfResBf16() {
+  static const bool on = [] {
+    // Off with the canonical cache, like the fused mixer route above.
+    const bool set = LfnEnvExact1("SUPERROC_FN_PF_RES_BF16") &&
+                     !::superroc::core::CanonicalCacheOn();
+    if (set) {
+      std::fprintf(stderr,
+                   "SUPERROC_FN_PF_RES_BF16 1 (prompt pass: residual stored "
+                   "in BF16 between combines)\n");
+    }
+    return set;
   }();
   return on;
 }
@@ -1792,6 +1815,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.x_q8t =
       Alloc<std::uint8_t>(a, Q8TiledBytes(T, model.max_q8_cols()), error_msg);
   s.res = f32(T * hc_dim);
+  s.res16 = PfResBf16() ? Alloc<std::uint16_t>(a, T * hc_dim, error_msg)
+                        : nullptr;
   s.xn = f32(T * hc_dim);
   s.xn_half = Alloc<__half>(a, T * hc_dim, error_msg);
   s.xn_q8t = Alloc<std::uint8_t>(a, Q8TiledBytes(T, hc_dim), error_msg);
@@ -3685,6 +3710,32 @@ const float* InjectWeights(const DeviceMixer& m) {
 
 }  // namespace
 
+void* Executor::Res16(const float* res, std::uint32_t n_tokens) const {
+  if (!res16_on_ || res < res16_base_ || !MatrixRows(n_tokens)) {
+    return nullptr;
+  }
+  const Config& c = config();
+  const auto row = static_cast<std::size_t>(res - res16_base_) / c.HcDim();
+  if (row + n_tokens > res16_rows_) {
+    return nullptr;
+  }
+  const std::size_t count = std::size_t{res16_rows_} * c.HcDim();
+  if (!res16_live_) {
+    NarrowResidual(res16_base_, s_.res16, count, stream_);
+    res16_live_ = true;
+  }
+  return static_cast<std::uint16_t*>(s_.res16) + (row * c.HcDim());
+}
+
+void Executor::SettleRes16() const {
+  if (!res16_live_) {
+    return;
+  }
+  res16_live_ = false;
+  WidenResidual(s_.res16, res16_base_,
+                std::size_t{res16_rows_} * config().HcDim(), stream_);
+}
+
 void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        const float* inject_w) const {
   const Config& c = config();
@@ -3717,45 +3768,86 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     moe_pending_ = false;
     const auto* down = reinterpret_cast<const __half*>(s_.down_e);
     const float* fused_w = deferred ? fused_inject : nullptr;
-    if (wide_mixer_ && MatrixRows(n_tokens) &&
-        HcCombineMoeF16(
-            res, down, s_.weights, s_.shexp_out, s_.router + c.num_experts,
-            c.num_experts + 1, ActiveExperts(), s_.inject, inject_parts_, gamma,
-            s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
-            c.rms_eps, stream_, deferred ? s_.block_out : nullptr,
-            deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w)) {
+    void* const res16 =
+        wide_mixer_ && MatrixRows(n_tokens) ? Res16(res, n_tokens) : nullptr;
+    if (res16 != nullptr
+            ? HcCombineMoeF16Res(
+                  res16, down, s_.weights, s_.shexp_out,
+                  s_.router + c.num_experts, c.num_experts + 1,
+                  ActiveExperts(), s_.inject, inject_parts_, gamma, s_.xn_half,
+                  s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count, c.rms_eps,
+                  stream_, deferred ? s_.block_out : nullptr,
+                  deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w)
+            : wide_mixer_ && MatrixRows(n_tokens) &&
+                  HcCombineMoeF16(
+                      res, down, s_.weights, s_.shexp_out,
+                      s_.router + c.num_experts, c.num_experts + 1,
+                      ActiveExperts(), s_.inject, inject_parts_, gamma,
+                      s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size,
+                      c.hc_count, c.rms_eps, stream_,
+                      deferred ? s_.block_out : nullptr,
+                      deferred ? s_.hc_defer_w : nullptr, s_.inject,
+                      fused_w)) {
       inject_fused_ = fused_w;
       return;
     }
     if (deferred) {
-      HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens, c.hidden_size,
-                      stream_);
+      if (res16 != nullptr) {
+        HcApplyDeferredRes(res16, s_.block_out, s_.hc_defer_w, n_tokens,
+                           c.hidden_size, stream_);
+      } else {
+        HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens,
+                        c.hidden_size, stream_);
+      }
     }
     MoeEpilogueVec4F16(down, s_.weights, s_.shexp_out,
                        s_.router + c.num_experts, c.num_experts + 1,
                        s_.block_out, n_tokens, ActiveExperts(), c.hidden_size,
                        stream_);
   }
+  // The BF16 residual, when this combine keeps it (wide routes only).
+  void* const res16 = xn_half_ || (wide_mixer_ && deferred &&
+                                   MatrixRows(n_tokens))
+                          ? Res16(res, n_tokens)
+                          : nullptr;
   if (deferred) {
     // Only a fused MoE combine follows a deferring one; settle the update
     // before anything else reads the residual.
-    HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens, c.hidden_size,
-                    stream_);
+    if (res16 != nullptr) {
+      HcApplyDeferredRes(res16, s_.block_out, s_.hc_defer_w, n_tokens,
+                         c.hidden_size, stream_);
+    } else {
+      SettleRes16();
+      HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens,
+                      c.hidden_size, stream_);
+    }
   }
   if (xn_half_) {
     // The FFN combine that follows rereads this block output (42 MB at
     // 4,096 tokens) instead of this combine writing the residual and the
     // next reading it back (168 MB each).
     const bool defer_now = defer && c.hc_count == 4;
-    res_deferred_ =
-        HcCombineF16(res, s_.block_out, s_.inject, inject_parts_, gamma,
-                     s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
-                     c.rms_eps, stream_, defer_now ? s_.hc_defer_w : nullptr,
-                     s_.inject, defer_now ? fused_inject : nullptr);
+    if (res16 != nullptr &&
+        HcCombineF16Res(res16, s_.block_out, s_.inject, inject_parts_, gamma,
+                        s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size,
+                        c.hc_count, c.rms_eps, stream_,
+                        defer_now ? s_.hc_defer_w : nullptr, s_.inject,
+                        defer_now ? fused_inject : nullptr)) {
+      res_deferred_ = defer_now;
+    } else {
+      SettleRes16();
+      res_deferred_ = HcCombineF16(
+          res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn_half,
+          s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count, c.rms_eps, stream_,
+          defer_now ? s_.hc_defer_w : nullptr, s_.inject,
+          defer_now ? fused_inject : nullptr);
+    }
     if (res_deferred_)
       inject_fused_ = fused_inject;
     return;
   }
+  // The routes below read and write the F32 rows.
+  SettleRes16();
   if (fuse_moe) {
     // The decode MoE epilogue left for this combine
     // (SUPERROC_FN_FUSE_MOE_COMBINE): form its result from the routed
@@ -3797,19 +3889,30 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   if (!normed) {
     xn_half_ = false;
     xn_q8_ready_ = {};
+    SettleRes16();  // the norm reads the F32 rows
     RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                 c.rms_eps, stream_);
   }
   // A deferring combine left `res` without the block output's update (its
   // norm is staged). A leg below that normalizes `res` again applies that
-  // update first, in the expression the next combine would use; the next
-  // combine then has nothing to apply.
+  // update first, in the expression the next combine would use, to the live
+  // residual (the 16-bit copy under SUPERROC_FN_PF_RES_BF16 while it holds
+  // the rows), then reads the F32 rows; the next combine then has nothing to
+  // apply.
   const auto settle_residual = [&] {
     if (res_deferred_) {
-      HcApplyDeferred(const_cast<float*>(res), s_.block_out, s_.hc_defer_w,
-                      n_tokens, c.hidden_size, stream_);
+      void* const res16 = res16_live_ ? Res16(res, n_tokens) : nullptr;
+      if (res16 != nullptr) {
+        HcApplyDeferredRes(res16, s_.block_out, s_.hc_defer_w, n_tokens,
+                           c.hidden_size, stream_);
+      } else {
+        SettleRes16();
+        HcApplyDeferred(const_cast<float*>(res), s_.block_out, s_.hc_defer_w,
+                        n_tokens, c.hidden_size, stream_);
+      }
       res_deferred_ = false;
     }
+    SettleRes16();  // the norm reads the F32 rows
   };
   const bool extras = n_tokens <= options_.max_batch &&
                       c.hidden_size <= model_->max_half_cols();
@@ -4269,14 +4372,12 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     // activation pass, no SsmConv4Kernel): 10240|6144 rows at hidden 2560,
     // and 8192|4096 rows at hidden 2048 under SUPERROC_FN_PF_SSM_2048.
     // Exact geometry + wide batch only; decode, short batches, speculative
-    // re-entry and the kill switch keep the two separate projections. Both
-    // arms also step aside for a chunk that captures a prefix: the fused
-    // kernel writes no checkpoint rows (SsmFusedProjectionApplies).
+    // re-entry and the kill switch keep the two separate projections. The
+    // fused kernel keeps the raw rows each checkpoint's history reads.
     bool ssm_fused = false;
     const bool ssm_geometry = SsmFusedProjectionApplies(
         l.ssm_qkv.type, l.ssm_gate.type, l.ssm_qkv.rows, l.ssm_gate.rows,
-        c.hidden_size, model_->max_half_cols(), SsmFusedFastQkv(), PfSsm2048(),
-        checkpoint.history != nullptr || checkpoint2.history != nullptr);
+        c.hidden_size, model_->max_half_cols(), SsmFusedFastQkv(), PfSsm2048());
     if (!speculative && n_tokens >= kWidePrefillRows &&
         n_tokens <= options_.max_batch && Fp4PrefillF16() &&
         !FnInt4Applies(l.ssm_qkv, n_tokens) &&
@@ -4290,7 +4391,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
           l.ssm_qkv.rows + l.ssm_gate.rows, c.hidden_size, channels,
           c.ssm_conv_kernel, stream_,
           l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4_FAST,
-          l.ssm_gate.type == GgmlType::kQ4_0_ROCMFP4_FAST);
+          l.ssm_gate.type == GgmlType::kQ4_0_ROCMFP4_FAST, checkpoint.tokens,
+          checkpoint2.tokens);
     }
     if (ssm_fused) {
       convolved = true;
@@ -5796,6 +5898,22 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
   }
   const auto& layers = model_->layers();
+  // The BF16 residual lives only inside this loop: the F32 rows are
+  // current again before anything else reads them (Ple, the head, the
+  // checkpoint and draft rows, a later layer range).
+  struct Res16Pass {
+    const Executor* e;
+    ~Res16Pass() {
+      e->res16_on_ = false;
+      e->res16_live_ = false;
+    }
+  } res16_pass{this};
+  res16_on_ = PfResBf16() && s_.res16 != nullptr && prefill_phase &&
+              n >= kWidePrefillRows && n <= options_.max_batch &&
+              wide_mixer_ && c.hc_count == 4 && c.hidden_size == 2048;
+  res16_live_ = false;
+  res16_base_ = s_.res;
+  res16_rows_ = n;
   bool normed = false;  ///< xn holds the next mixer's grouped norm of res
   for (std::uint32_t il = first_layer; il < end_layer; ++il) {
     if (!session.CheckCancellation(error_msg))
@@ -5805,9 +5923,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       prof_il_ = static_cast<int>(il);
       ProfMark(static_cast<int>(il), 0);
     }
-    if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, speculative, error_msg,
-                                 embeddings_ready, checkpoint, checkpoint2)) {
-      return false;
+    if (c.IsPleLayer(il)) {
+      SettleRes16();
+      if (!Ple(l, session, n, s_.res, speculative, error_msg, embeddings_ready,
+               checkpoint, checkpoint2)) {
+        return false;
+      }
     }
     // Both stacked SSM projections consume the same F16 input. Avoid writing
     // unused F32/Q8 copies when the wide mixer can supply that input directly.
@@ -5926,6 +6047,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
     normed = next_norm != nullptr;
   }
+  SettleRes16();
+  res16_on_ = false;
   if (end_layer < c.num_layers) {
     return true;
   }

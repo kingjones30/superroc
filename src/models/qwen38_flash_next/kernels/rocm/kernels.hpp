@@ -187,6 +187,41 @@ bool HcCombineMoeF16(
     const float* prior_out = nullptr, const float* prior_w = nullptr,
     float* inject_out = nullptr, const float* inject_w = nullptr);
 
+/// The BF16 residual of the wide prompt pass (SUPERROC_FN_PF_RES_BF16): the
+/// combines below keep it in BF16 between layers ([tokens][streams * hidden]
+/// upper halves of the F32 bit patterns), accumulate in F32 and round to
+/// nearest even only on store.
+/// dst = src narrowed to BF16, `count` elements (a multiple of four).
+void NarrowResidual(const float* src, void* dst, std::size_t count,
+                    hipStream_t stream);
+/// dst = src widened to F32, `count` elements (a multiple of four).
+void WidenResidual(const void* src, float* dst, std::size_t count,
+                   hipStream_t stream);
+/// HcCombineF16 over a BF16 residual. Returns false, launching nothing,
+/// unless streams == 4, hidden % 128 == 0 and hidden <= 2560; otherwise
+/// true, with the update deferred exactly when `defer_w` is non-null.
+bool HcCombineF16Res(void* res, const float* block_out, const float* inject,
+                     std::uint32_t inject_parts, const float* gamma,
+                     __half* xn, void* xn_q8, std::uint32_t n_tokens,
+                     std::uint32_t hidden, std::uint32_t streams, float eps,
+                     hipStream_t stream, float* defer_w = nullptr,
+                     float* inject_out = nullptr,
+                     const float* inject_w = nullptr);
+/// HcApplyDeferred over a BF16 residual.
+void HcApplyDeferredRes(void* res, const float* block_out, const float* w,
+                        std::uint32_t n_tokens, std::uint32_t hidden,
+                        hipStream_t stream);
+/// HcCombineMoeF16 over a BF16 residual; a deferred update applied through
+/// `prior_out` is rounded as its own store would have been.
+bool HcCombineMoeF16Res(
+    void* res, const __half* expert_out, const float* weights,
+    const float* shared_out, const float* gate, std::uint32_t gate_stride,
+    std::uint32_t used, const float* inject, std::uint32_t inject_parts,
+    const float* gamma, __half* xn, void* xn_q8, std::uint32_t n_tokens,
+    std::uint32_t hidden, std::uint32_t streams, float eps, hipStream_t stream,
+    const float* prior_out = nullptr, const float* prior_w = nullptr,
+    float* inject_out = nullptr, const float* inject_w = nullptr);
+
 /// x[i] = silu(x[i] * scale), in place over `count` floats.
 void SiluScale(float* x, float scale, std::size_t count, hipStream_t stream);
 /// Decode (1-8 rows) hyper-connection mixer projections over BF16 weights
@@ -242,7 +277,8 @@ std::size_t Q8TiledBytes(std::size_t batch, std::size_t k);
 void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
                      std::size_t k, hipStream_t stream);
 bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
-              std::size_t m, std::size_t k, hipStream_t stream);
+              std::size_t m, std::size_t k, hipStream_t stream,
+              std::uint32_t order = kTokGroupDefault);
 
 /// Gate and up projections over two Q8_0 tensors of shape [m][k] from one
 /// tiled activation (as W8A8Gemm reads), with SwiGLU in the epilogue:
@@ -251,7 +287,8 @@ bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
 /// false, launching nothing, otherwise.
 bool W8A8SwigluHalfGemm(const void* w_gate, const void* w_up,
                         const void* x_tiled, __half* out, std::size_t batch,
-                        std::size_t m, std::size_t k, hipStream_t stream);
+                        std::size_t m, std::size_t k, hipStream_t stream,
+                        std::uint32_t order = kTokGroupDefault);
 
 /// Native wave64 launch, selected by W8A8Gemm for wide output projections.
 /// Resolve the kernel before serving, without executing a projection.
@@ -264,14 +301,12 @@ void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
 /// Matches the separate operators' rounding. Supports at least 96 tokens.
 /// Flash-Next's 320 x 10240 mixer down projection only: any other `rows` x
 /// `cols` (Qwen4's 256 x 8192) returns false and launches nothing.
-/// `row_group` (0 = the default order: rows / 64 at 320 rows, else 1) sets
-/// how many of the row tiles of a token tile run as neighbouring blocks: 1
-/// or rows / 64. Launch order only;
-/// any accepted value gives the same bits. Others return false.
+/// `order`: the launch order (grid_tile.hpp); every order gives the same
+/// bits.
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                    std::uint32_t n_tokens, hipStream_t stream,
                    std::uint32_t rows = 320, std::uint32_t cols = 10240,
-                   std::uint32_t row_group = 0);
+                   std::uint32_t order = kTokGroupDefault);
 
 /// Stacked Q8_0 QKV projection [13312,2560], head normalization and RoPE.
 /// Writes Q/gates in F32 and K/V caches in F16, preserving separate rounding.
@@ -289,16 +324,13 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
 /// Exact Q8_0 HC up projection and F16-input mixer for the Flash Next
 /// 2560-hidden, rank-320 geometry. Returns false below 96 tokens or for other
 /// shapes. low_rank must not overlap mixed_half; side outputs are optional.
-/// `row_group` (0 = the default order) sets how many row tiles of a token
-/// tile run as neighbouring blocks: 8, 20, 32 or 40, a divisor of the row
-/// tile count (32 at 2048 wide, 40 at 2560; the default is all of them).
-/// Launch order only; any accepted value gives the same bits. Others return
-/// false.
+/// `order`: the launch order (grid_tile.hpp); every order gives the same
+/// bits.
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
-                  std::uint32_t row_group = 0);
+                  std::uint32_t order = kTokGroupDefault);
 
 /// F16 activation rows [batch][k], Q8_0 weights dequantized to F16 in LDS,
 /// F32 accumulation. out is [batch][m]. Unsupported shapes launch nothing.
@@ -307,9 +339,12 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
                         hipStream_t stream);
 /// input_stride is in half elements; zero means k. Padded rows are supported
 /// by the wide SSM output projection (batch >= 1024, m=2560, k=6144).
+/// `order`: the launch order (grid_tile.hpp); every order gives the same
+/// bits.
 bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
                   std::size_t m, std::size_t k, hipStream_t stream,
-                  std::size_t input_stride = 0);
+                  std::size_t input_stride = 0,
+                  std::uint32_t order = kTokGroupDefault);
 /// BF16 weight rows [m][k] times BF16 activation rows [batch][k] with one
 /// F32 K16 chain per output. Token t's chain starts ((t / 32) % 4) * 128
 /// elements into K and wraps: hipBLASLt's MT32x32x64 order (BlasLt::Gemm).
@@ -319,13 +354,6 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
 bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
                    std::size_t m, std::size_t k, hipStream_t stream,
                    bool fixed_order = false);
-
-/// Microbench hook: DenseF16Gemm's wide launch line with a chosen row-tile
-/// group (1, 2, 5, 8 or 10, dividing m / 256). Routing is unchanged.
-bool DenseF16GemmWideGroupProbe(const void* w, const __half* x, float* out,
-                                std::size_t batch, std::size_t m,
-                                std::size_t k, std::uint32_t group,
-                                hipStream_t stream);
 
 /// SSM Q8_0 projection fused with its four-tap convolution. Supports
 /// [m=16384,k=2560,channels=10240] and at least 1024 tokens. qkvz retains
@@ -339,10 +367,7 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
                      std::uint32_t channels, std::uint32_t kernel,
                      hipStream_t stream, std::uint32_t checkpoint_tokens = 0,
-                     std::uint32_t row_group = 0);
-/// DenseF16SsmGemm's `row_group` (0 = the default, 8): 2, 8, 16, 32 or 64
-/// of the 64 row tiles of a token tile as neighbouring blocks. Launch order
-/// only; any accepted value gives the same bits. Others return false.
+                     std::uint32_t order = kTokGroupDefault);
 
 /// Routed expert GEMMs. RoutedCompact sorts the (token, slot) assignments
 /// by expert into `rows_token`/`rows_slot` (RoutedCompactRows(slots,

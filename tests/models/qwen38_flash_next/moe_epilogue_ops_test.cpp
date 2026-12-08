@@ -145,6 +145,98 @@ std::vector<float> InjectReference(const std::vector<__half>& norm,
   return reference;
 }
 
+// The deferred-inject combine's eight-expert form loads every expert row
+// before the sum; it must keep the generic loop's bytes. The generic loop
+// runs with a ninth expert of weight zero (a fused multiply-add of zero
+// leaves the sum unchanged), on the same eight rows. Both hidden widths.
+void EightExpertForm(std::uint32_t hidden) {
+  constexpr std::uint32_t kTok = 37;
+  const std::size_t dim = std::size_t{4} * hidden;
+  const auto parts = q::HcInjectPartsVec4(hidden);
+  const auto residual = MakeValues(kTok * dim, 0x1357U, 1.0F);
+  const auto rows8 = MakeValues(std::size_t{kTok} * 8 * hidden, 0x2468U, 1.0F);
+  const auto w8 = MakeValues(std::size_t{kTok} * 8, 0x3579U, 0.5F, 0.5F);
+  std::vector<float> rows9(std::size_t{kTok} * 9 * hidden);
+  std::vector<float> w9(std::size_t{kTok} * 9, 0.0F);
+  const auto extra = MakeValues(hidden, 0x4680U, 1.0F);
+  for (std::size_t t = 0; t < kTok; ++t) {
+    for (std::size_t k = 0; k < 9; ++k) {
+      for (std::size_t i = 0; i < hidden; ++i) {
+        rows9[(t * 9 + k) * hidden + i] =
+            k < 8 ? rows8[(t * 8 + k) * hidden + i] : extra[i];
+      }
+      if (k < 8)
+        w9[t * 9 + k] = w8[t * 8 + k];
+    }
+  }
+  HipBuffer<float> d_rows8(rows8.size()), d_rows9(rows9.size());
+  HipBuffer<__half> d_h8(rows8.size()), d_h9(rows9.size());
+  HipBuffer<float> d_w8(w8.size()), d_w9(w9.size());
+  HipBuffer<float> d_shared(std::size_t{kTok} * hidden);
+  HipBuffer<float> d_gate(std::size_t{kTok} * kGateStride);
+  HipBuffer<float> d_inject(std::size_t{kTok} * 4 * parts);
+  HipBuffer<float> d_gamma(dim);
+  HipBuffer<float> d_prior(std::size_t{kTok} * hidden);
+  HipBuffer<float> d_prior_w(std::size_t{kTok} * 4);
+  HipBuffer<float> d_inject_w(4 * dim);
+  Upload(&d_rows8, rows8);
+  Upload(&d_rows9, rows9);
+  Upload(&d_w8, w8);
+  Upload(&d_w9, w9);
+  Upload(&d_shared, MakeValues(std::size_t{kTok} * hidden, 0x5791U, 1.0F));
+  Upload(&d_gate, MakeValues(std::size_t{kTok} * kGateStride, 0x6802U, 2.0F));
+  Upload(&d_inject, MakeValues(std::size_t{kTok} * 4 * parts, 0x7913U, 0.5F));
+  Upload(&d_gamma, MakeValues(dim, 0x8024U, 0.5F, 1.0F));
+  Upload(&d_prior, MakeValues(std::size_t{kTok} * hidden, 0x9135U, 1.0F));
+  Upload(&d_prior_w, MakeValues(std::size_t{kTok} * 4, 0xA246U, 0.5F, 1.0F));
+  Upload(&d_inject_w, MakeValues(4 * dim, 0xB357U, 0.05F));
+  q::NarrowActivations(d_rows8.get(), d_h8.get(), false, rows8.size(),
+                       nullptr);
+  q::NarrowActivations(d_rows9.get(), d_h9.get(), false, rows9.size(),
+                       nullptr);
+  struct Out {
+    HipBuffer<float> res;
+    HipBuffer<__half> norm;
+    HipBuffer<std::uint8_t> q8;
+    HipBuffer<float> inject;
+  };
+  const auto run = [&](std::uint32_t used, Out* o) {
+    Upload(&o->res, residual);
+    if (!q::HcCombineMoeF16(
+            o->res.get(), used == 8 ? d_h8.get() : d_h9.get(),
+            used == 8 ? d_w8.get() : d_w9.get(), d_shared.get(), d_gate.get(),
+            kGateStride, used, d_inject.get(), parts, d_gamma.get(),
+            o->norm.get(), o->q8.get(), kTok, hidden, 4, 1e-6F, nullptr,
+            d_prior.get(), d_prior_w.get(), o->inject.get(),
+            d_inject_w.get())) {
+      throw std::runtime_error("eight-expert combine rejected");
+    }
+  };
+  Out a{HipBuffer<float>(kTok * dim), HipBuffer<__half>(kTok * dim),
+        HipBuffer<std::uint8_t>(q::Q8TiledBytes(kTok, dim)),
+        HipBuffer<float>(std::size_t{kTok} * 4 * parts)};
+  Out b{HipBuffer<float>(kTok * dim), HipBuffer<__half>(kTok * dim),
+        HipBuffer<std::uint8_t>(q::Q8TiledBytes(kTok, dim)),
+        HipBuffer<float>(std::size_t{kTok} * 4 * parts)};
+  run(8, &a);
+  run(9, &b);
+  CheckHip(hipDeviceSynchronize(), "eight-expert combine");
+  const auto bytes_equal = [](auto* x, auto* y, std::size_t count) {
+    const auto hx = Download(x, count);
+    const auto hy = Download(y, count);
+    return std::memcmp(hx.data(), hy.data(), x->bytes()) == 0;
+  };
+  const bool same = bytes_equal(&a.res, &b.res, kTok * dim) &&
+                    bytes_equal(&a.norm, &b.norm, kTok * dim) &&
+                    bytes_equal(&a.q8, &b.q8, q::Q8TiledBytes(kTok, dim)) &&
+                    bytes_equal(&a.inject, &b.inject,
+                                std::size_t{kTok} * 4 * parts);
+  std::cout << "eight-expert combine form, hidden " << hidden
+            << ": byte-identical " << (same ? 1 : 0) << '\n';
+  if (!same)
+    throw std::runtime_error("the eight-expert form changed the combine");
+}
+
 }  // namespace
 
 int main() {
@@ -306,6 +398,8 @@ int main() {
         }
       }
     }
+    EightExpertForm(2560);
+    EightExpertForm(2048);
     return worst == 0.0 ? 0 : 1;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

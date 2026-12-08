@@ -32,6 +32,12 @@ A raw prompt that grows by 1 to 12 tokens per request, each reply compared
 with a fresh server's: 21 of 21 steps agree on all six files with the switch.
 KAT-Coder-V2.5-Dev without the switch: 14 of 21.
 
+On the Qwen4-35B-A3B profile the switch also turns off the fused
+hyper-connection mixer route (`SUPERROC_FN_PF_HCMIX_2048`) and the 16-bit
+residual (`SUPERROC_FN_PF_RES_BF16`): the fused route needs at least 96 rows,
+so the short last pass of a resumed prompt would compute those rows another
+way than the cold pass does.
+
 ## How to check it yourself
 
 Two tools live in the tree:

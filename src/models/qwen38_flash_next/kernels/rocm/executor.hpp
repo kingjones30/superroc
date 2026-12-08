@@ -597,6 +597,12 @@ private:
   /// partials in s_.inject (inject_fused_).
   void Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                const float* inject_w = nullptr) const;
+  /// The BF16 row of `res` when the combine over it keeps the residual in
+  /// BF16 (narrowing the pass's rows first if they are F32); null when the
+  /// F32 rows are to be used.
+  void* Res16(const float* res, std::uint32_t n_tokens) const;
+  /// Widens the BF16 residual back into the F32 rows if it is current.
+  void SettleRes16() const;
   /// Hashes the batch's n-gram rows and starts reading them from disk, so
   /// the read overlaps the layers before the PLE one.
   bool PleFetch(Session& s, std::span<const std::int32_t> tokens,
@@ -731,6 +737,10 @@ private:
     void* fp4_q8_e;    ///< routed gate/up activations (group tile order)
     void* fp4_q8_h;    ///< routed SwiGLU rows for the down projection
     float* res;
+    /// res in BF16 on the wide prompt pass (SUPERROC_FN_PF_RES_BF16;
+    /// null otherwise). Indexed from the pass's first row: RowScratch does
+    /// not move it.
+    void* res16;
     float* xn;
     __half* xn_half;  ///< xn as F16 on the F16 mixer input route
     void* xn_q8t;     ///< xn as tiled Q8 for the W8A8 mixer down projection
@@ -1052,6 +1062,14 @@ private:
   /// one (res_deferred_), which reads s_.block_out and s_.hc_defer_w.
   mutable bool defer_residual_{false};
   mutable bool res_deferred_{false};
+  /// The BF16 residual of one wide prompt pass (SUPERROC_FN_PF_RES_BF16):
+  /// on while ForwardBody runs one, with the F32 rows it mirrors (from
+  /// res16_base_, res16_rows_ rows). `res16_live_` says s_.res16 holds the
+  /// current residual and the F32 rows are stale.
+  mutable bool res16_on_{false};
+  mutable bool res16_live_{false};
+  mutable float* res16_base_{nullptr};
+  mutable std::uint32_t res16_rows_{0};
   /// Set by GatedDense when s_.shexp_half holds the SwiGLU rows its F16
   /// down projection reads.
   mutable bool shexp_half_ready_{false};

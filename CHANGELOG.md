@@ -41,9 +41,14 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   not affected.
 - Flash-Next prompt passes on its 4-bit file no longer save a prompt-cache
   checkpoint with linear-attention input rows the fused projection had not
-  written: a pass that saves a checkpoint takes the separate projections,
-  as the 2048-wide profile already did, so a later request resumed from
-  that checkpoint starts from the right history.
+  written: the fused projection now also writes the three rows before each
+  checkpoint the pass saves, on both widths, so a later request resumed
+  from that checkpoint starts from the right history.
+- With `SUPERROC_CANONICAL_CACHE=1`, Qwen4-35B-A3B prompt passes take the
+  separate hyper-connection mixer projections and the F32 residual: the
+  fused mixer route needs at least 96 rows, and the short last pass of a
+  resumed prompt took the other route, so a reply resumed from the cache
+  could differ from the cold one.
 - A 2048-wide file whose mixer down weights are in the single-scale 4-bit
   type would have run the fused mixer projection with the 2560-wide shape
   built in and read past its weights. The kernel now takes the tensor's
@@ -149,6 +154,14 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Changed
 
+- Qwen4-35B-A3B and Qwen3.8-Flash-Next prompt passes take 16,384 rows by
+  default (was 4,096) and their dense prompt GEMMs share one launch order,
+  in which a group of token tiles walks every row tile; results are
+  unchanged. Measured on one Strix Halo box against the previous build:
+  Qwen4-35B-A3B 3,148 -> 3,446 tok/s at 3,200 tokens and 2,952 -> 3,345 at
+  24,800 tokens; Flash-Next 2,103 -> 2,139 and 1,985 -> 2,038.
+- `SUPERROC_FN_PF_RES_BF16=1` (off by default) keeps the Qwen4-35B-A3B
+  prompt-pass residual in BF16 between combines; values change slightly.
 - Qwen3.8 Flash-Next and Qwen4-35B-A3B decode: the mixer and
   linear-attention epilogues write the 8-bit rows the following 4-bit
   projections read, now with the same rounding as the stand-alone quantizer,

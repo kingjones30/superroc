@@ -13,20 +13,15 @@ namespace superroc::models::qwen38_flash_next {
 /// type) and, under `fused_2048`, the 2048-wide one (8192 and 4096 rows,
 /// both of the two-scale type, hidden at most `max_half_cols`).
 ///
-/// The fused kernel stores only the raw qkv rows that the convolution and
-/// the rolling history need: the first and last three rows of each 32-row
-/// tile and the chunk's last three rows. A chunk that captures a prompt-cache
-/// checkpoint copies the three raw rows before its boundary into the
-/// checkpoint's history, and those rows may be interior rows the kernel left
-/// unwritten, so such a chunk (`captures_prefix`) keeps the separate
-/// projections, which store every raw row.
+/// The fused kernel stores the raw qkv rows that the convolution, the rolling
+/// history and the chunk's prompt-cache checkpoints read: the first and last
+/// three rows of each 32-row tile, the chunk's last three rows and the three
+/// rows before each checkpoint boundary (Fp4SsmF16Gemm's checkpoint
+/// arguments), so a capturing chunk takes it too.
 [[nodiscard]] inline bool SsmFusedProjectionApplies(
     core::GgmlType qkv_type, core::GgmlType gate_type, std::size_t qkv_rows,
     std::size_t gate_rows, std::size_t hidden, std::size_t max_half_cols,
-    bool fast_qkv_fused, bool fused_2048, bool captures_prefix) noexcept {
-  if (captures_prefix) {
-    return false;
-  }
+    bool fast_qkv_fused, bool fused_2048) noexcept {
   using T = core::GgmlType;
   const bool wide_2560 =
       (qkv_type == T::kQ4_0_ROCMFP4 ||
