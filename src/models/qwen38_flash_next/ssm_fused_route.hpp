@@ -11,7 +11,8 @@ namespace superroc::models::qwen38_flash_next {
 /// It takes the 2560-wide geometry (qkv 10240 rows of either 4-bit type,
 /// the FAST one only while `fast_qkv_fused`, gate 6144 rows of the FAST
 /// type) and, under `fused_2048`, the 2048-wide one (8192 and 4096 rows,
-/// both of the two-scale type, hidden at most `max_half_cols`).
+/// both of the two-scale type). Both need hidden at most `max_half_cols`:
+/// the caller stages the input in the half buffer before the launch.
 ///
 /// The fused kernel stores the raw qkv rows that the convolution, the rolling
 /// history and the chunk's prompt-cache checkpoints read: the first and last
@@ -27,7 +28,7 @@ namespace superroc::models::qwen38_flash_next {
       (qkv_type == T::kQ4_0_ROCMFP4 ||
        (qkv_type == T::kQ4_0_ROCMFP4_FAST && fast_qkv_fused)) &&
       gate_type == T::kQ4_0_ROCMFP4_FAST && qkv_rows == 10240 &&
-      gate_rows == 6144;
+      gate_rows == 6144 && hidden <= max_half_cols;
   const bool wide_2048 =
       fused_2048 && hidden <= max_half_cols && qkv_type == T::kQ4_0_ROCMFP4 &&
       gate_type == T::kQ4_0_ROCMFP4 && qkv_rows == 8192 && gate_rows == 4096;

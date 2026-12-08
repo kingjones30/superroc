@@ -33,6 +33,10 @@ int main() {
     Require(!SsmFusedProjectionApplies(kSingleScale, kSingleScale, 10240, 6144,
                                        2560, 2560, false, false),
             "a single-scale qkv took the fused projection with it off");
+    Require(!SsmFusedProjectionApplies(kTwoScale, kSingleScale, 10240, 6144,
+                                       2560, 1024, true, false),
+            "the 2560-wide geometry took the fused projection past the half "
+            "buffer");
     Require(!SsmFusedProjectionApplies(kTwoScale, kTwoScale, 10240, 6144, 2560,
                                        2560, true, false),
             "a two-scale gate took the 2560-wide fused projection");

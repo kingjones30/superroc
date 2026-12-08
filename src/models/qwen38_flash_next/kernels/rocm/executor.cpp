@@ -4588,6 +4588,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
          l.attn_q.type == GgmlType::kQ4_0_ROCMFP4_FAST) &&
         c.head_dim == 256 && l.attn_q.rows == 2 * c.AttentionQDim() &&
         l.attn_q.cols == c.hidden_size &&
+        c.hidden_size <= model_->max_half_cols() &&
         (c.hidden_size == 2560 || PfQSplit2048())) {
       PrepareHalfInput(x, n_tokens, c.hidden_size);
       attn_split = Fp4SplitF16Gemm(
