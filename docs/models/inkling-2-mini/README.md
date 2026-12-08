@@ -23,7 +23,7 @@ figure on this page.
 
 ## Serve
 
-The measured setup of release 0.22.5: the tuned recipe and a drafter. For the DSpark drafter, replace the last line with
+The measured setup of release 0.22.7: the tuned recipe and a drafter. For the DSpark drafter, replace the last line with
 `--speculative dspark --dspark-model /path/to/dspark-Inkling-2-Mini-Q8_0_Old.gguf -d 7`.
 
 ```sh
@@ -73,17 +73,18 @@ It is not the same as `--recipe tuned`: the tuned recipe also sets `SUPERROC_INK
 
 AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache.
 
-Release 0.22.5 (2026-12-06), the first serve command (`--recipe tuned`, reasoning strength `none`), greedy. Generation
+Release 0.22.7 (2026-12-07), the first serve command (`--recipe tuned`, reasoning strength `none`), greedy. Generation
 tok/s, mean of 3 runs per request:
 
 | Prompts | No drafter | DSpark | DFlash2 |
 |---|---:|---:|---:|
-| nine short prompts, 25 to 32 tokens, up to 512 generated (mean over the nine) | 46.8 | 56.0 | 62.7 |
-| summary, prose and code requests on 2,153 to 2,182 tokens, 256 generated | 43.8 | 51.2 | 52.2 |
-| the same three on 9,670 to 9,699 tokens, 256 generated | 41.8 | 47.3 | 48.2 |
+| nine short prompts, 25 to 32 tokens, up to 512 generated (mean over the nine) | 46.8 | 56.4 | 63.6 |
+| summary, prose and code requests on 2,153 to 2,182 tokens, 256 generated | 43.8 | 51.6 | 52.7 |
+| the same three on 9,670 to 9,699 tokens, 256 generated | 42.0 | 47.5 | 48.7 |
 
-Prompt processing with the DSpark drafter loaded, one request per size, mean of 2: 1,878.5 tok/s at 2,166 tokens,
-1,863.6 at 9,683 and 1,638.5 at 38,543 (release 0.22.4 on the same requests: 1,701.7, 1,689.0 and 1,472.8).
+Prompt processing with the DSpark drafter loaded, one request per size, mean of 2: 1,997.4 tok/s at 2,166 tokens,
+2,016.9 at 9,683 and 1,804.7 at 38,543 (release 0.22.6 in alternating runs on the same requests: 1,911.6, 1,900.8 and
+1,708.5).
 
 Release 0.21.2 (2026-12-01), the second serve command, the template's default reasoning strength:
 

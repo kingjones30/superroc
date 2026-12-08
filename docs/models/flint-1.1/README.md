@@ -27,7 +27,7 @@ program used the GPU at the same time. 0.22.6 changes no figure on this page.
 
 ## Serve
 
-The measured setup of release 0.22.5: the tuned recipe, and the DFlash2 drafter with prompt lookup.
+The measured setup of release 0.22.7: the tuned recipe, and the DFlash2 drafter with prompt lookup.
 
 ```sh
 GPU_MAX_HW_QUEUES=2 superroc serve --host 127.0.0.1 --port 8080 llm \
@@ -48,21 +48,20 @@ GPU_MAX_HW_QUEUES=2 superroc serve --host 127.0.0.1 --port 8080 llm \
 
 AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache.
 
-Release 0.22.5 (2026-12-06), the release checks, the command above (*DFlash2* = the drafter with `--prompt-lookup`). A
-summary, a prose and a code request per size, 256 generated tokens, 2 runs each, per-size means. Release 0.22.6 changes no
-figure in this table. All rates in tok/s.
+Release 0.22.7 (2026-12-07), the release checks, the command above (*DFlash2* = the drafter with `--prompt-lookup`). A
+summary, a prose and a code request per size, 256 generated tokens, 2 runs each, per-size means. All rates in tok/s.
 
 | prompt tokens | prompt, no drafter | prompt, DFlash2 | generation, no drafter | generation, DFlash2 |
 |---:|---:|---:|---:|---:|
-| 832 to 857 | 2,567 | 2,401 | 70.6 | 83.1 |
-| 1,859 to 1,884 | 2,834 | 2,655 | 70.0 | 81.8 |
-| 8,213 to 8,238 | 2,676 | 2,531 | 64.5 | 64.1 |
-| 32,601 to 32,626 | 1,584 | 1,537 | 51.4 | 60.1 |
+| 832 to 857 | 2,549 | 2,480 | 70.5 | 83.3 |
+| 1,859 to 1,884 | 2,825 | 2,723 | 69.9 | 81.3 |
+| 8,213 to 8,238 | 2,661 | 2,444 | 64.4 | 63.5 |
+| 32,601 to 32,626 | 1,570 | 1,470 | 51.5 | 60.0 |
 
-With the drafter, single requests range from 7.6 % slower (the summary after 8K) to 36.2 % faster (the summary after 2K).
+With the drafter, single requests range from 8.7 % slower (the summary after 8K) to 36.0 % faster (the summary after 2K).
 
 The same requests with the default recipe (no `--recipe tuned`, `--context 40960`), generation tok/s without / with the
-drafter:
+drafter (release 0.22.5, 2026-12-06; not re-measured on 0.22.7):
 
 | 832 to 857 | 1,859 to 1,884 | 8,213 to 8,238 | 32,601 to 32,626 |
 |---:|---:|---:|---:|
