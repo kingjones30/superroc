@@ -60,15 +60,15 @@ if (ENGINE_ENABLE_HIP)
     add_qwen38_flash_next_test(${name} superroc_qwen38_flash_next "hip;gpu;gfx1151")
   endforeach()
 
+  # The serve text sources and their model libraries come from the shared
+  # lists of the top-level CMakeLists.txt (inference_backend.cpp reaches the
+  # other runners), the same way the other serving tests link.
   add_executable(qwen38_flash_next_session_test EXCLUDE_FROM_ALL session_test.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_cache.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_disk_store.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/text_model_runner.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/text_generation_scheduler.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/inference_backend.cpp)
+    ${SUPERROC_SERVE_TEXT_SOURCES})
   target_link_libraries(qwen38_flash_next_session_test PRIVATE superroc_logging
-    superroc_qwen38_flash_next superroc_deepseek_v4_flash superroc_cache_hip hip::host)
+    superroc_qwen38_flash_next superroc_deepseek_v4_flash superroc_cache_hip hip::host
+    ${SUPERROC_SERVE_TEXT_LIBRARIES})
   add_executable(qwen38_flash_next_snapshot_test EXCLUDE_FROM_ALL snapshot_test.cpp
     device_headroom_fault.cpp)
   target_link_libraries(qwen38_flash_next_snapshot_test PRIVATE
