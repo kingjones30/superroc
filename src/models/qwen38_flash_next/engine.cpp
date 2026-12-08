@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <optional>
 #include <type_traits>
 
@@ -629,9 +630,36 @@ bool Session::SyncDraftVocab(std::string* error_msg) {
 }
 
 Session::~Session() {
+  // The device may still be copying a frontier row into logits_.
+  (void)WaitLogits();
   // Report the last request if it ended without an in-step end signal and no
   // later request has started since.
   EmitCopyTrace(/*force=*/false);
+}
+
+float* PinnedFloatAllocator::allocate(std::size_t n) {
+  void* p = nullptr;
+  if (hipHostMalloc(&p, std::max<std::size_t>(n, 1) * sizeof(float),
+                    hipHostMallocDefault) != hipSuccess)
+    throw std::bad_alloc();
+  return static_cast<float*>(p);
+}
+
+void PinnedFloatAllocator::deallocate(float* p, std::size_t) noexcept {
+  (void)hipHostFree(p);
+}
+
+bool Session::WaitLogits() const noexcept {
+  if (!logits_pending_)
+    return true;
+  logits_pending_ = false;
+  return hipStreamSynchronize(model_->executor_->stream()) == hipSuccess;
+}
+
+std::span<const float> Session::Logits() const noexcept {
+  if (!valid_ || !WaitLogits())
+    return {};
+  return std::span<const float>(logits_);
 }
 
 std::uint32_t Session::CurrentCopyWidth() const noexcept {
@@ -738,6 +766,7 @@ void Session::ResetImpl(bool reuse_mtp) {
   valid_ = false;
   session_->Reset(reuse_mtp);
   tokens_.clear();
+  frontier_token_ = -1;
   ForgetDraftVocab();
   lookup_.Clear();
   hidden_base_ = 0;
@@ -808,6 +837,10 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
   }
   if (!session_->CheckCancellation(error_msg))
     return nullptr;
+  if (!WaitLogits()) {
+    AssignError(error_msg, "frontier logits download failed");
+    return nullptr;
+  }
   return SaveSnapshotImpl(*session_, tokens_, logits_, KeptHiddenRows(),
                           error_msg, mode);
 }
@@ -956,9 +989,11 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
     return false;
   }
   tokens_ = std::move(tokens);
+  frontier_token_ = -1;
   ForgetDraftVocab();
   lookup_.Restore(header.lookup);
-  logits_ = std::move(logits);
+  (void)WaitLogits();
+  logits_.assign(logits.begin(), logits.end());
   hidden_base_ = info.position - info.hidden_rows;
   draft_token_ = 0;
   draft_length_ = restored_policy;
@@ -1598,7 +1633,27 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // A deferred residual draw belongs to the previous step's target
   // distribution, so the next step must not recompute it from these logits.
   const auto deferred = sampler.pending_sample();
-  const auto anchor = static_cast<std::int32_t>(sampler.Sample(logits_));
+  std::int32_t anchor_token = 0;
+  {
+    // A greedy step leaves the device argmax of its frontier row; it is the
+    // anchor while the session is unchanged and the sampler would take that
+    // (penalized) argmax. Otherwise sample the downloaded row.
+    const std::int32_t device = std::exchange(frontier_token_, -1);
+    if (device >= 0 && frontier_epoch_ == session_->MutationEpoch() &&
+        frontier_size_ == tokens_.size() && !sampler.logprobs_enabled() &&
+        !sampler.config().constraint &&
+        sampler.CanSelectArgmax(static_cast<sampling::TokenId>(device),
+                                /*penalties_applied=*/true)) {
+      anchor_token = device;
+    } else {
+      if (!WaitLogits()) {
+        AssignError(error_msg, "frontier logits download failed");
+        return false;
+      }
+      anchor_token = static_cast<std::int32_t>(sampler.Sample(logits_));
+    }
+  }
+  const auto anchor = anchor_token;
   if (sampler.logprobs_enabled()) {
     if (deferred && deferred->logprobs &&
         deferred->token == static_cast<sampling::TokenId>(anchor)) {
@@ -1786,9 +1841,13 @@ bool Session::FinishDecode(const DecodeRequest& request,
   sampler.Accept(static_cast<sampling::TokenId>(anchor));
   // A wide copy verify serves up to kMaxCopyVerifyRows rows (k-1 proposals).
   std::array<rocm::ArgmaxCandidate, rocm::kMaxCopyVerifyRows> greedy{};
-  if (gpu_greedy &&
-      !exec.GreedyMtpPredictions(std::span(greedy).first(k - 1), sampler,
-                                 std::span(chain).subspan(1), error_msg)) {
+  // A single greedy request also takes the frontier row's argmax (with the
+  // same penalties) on the device and lets the row download finish alone.
+  const bool device_frontier = gpu_greedy && !armed && !pending.deferred &&
+                               k <= rocm::kMaxCopyVerifyRows;
+  if (gpu_greedy && !exec.GreedyMtpPredictions(
+                        std::span(greedy).first(device_frontier ? k : k - 1),
+                        sampler, std::span(chain).subspan(1), error_msg)) {
     return false;
   }
   std::uint32_t keep = 1;
@@ -1879,11 +1938,13 @@ bool Session::FinishDecode(const DecodeRequest& request,
     }
     ++keep;
   }
-  if (!exec.Rollback(
-          *session_, keep, error_msg,
-          gpu_verification && !cpu_rows ? logits_.data() : nullptr)) {
+  if (!exec.Rollback(*session_, keep, error_msg,
+                     gpu_verification && !cpu_rows ? logits_.data() : nullptr,
+                     device_frontier && !cpu_rows)) {
     return false;
   }
+  if (device_frontier && !cpu_rows)
+    logits_pending_ = true;
   if (!gpu_verification || cpu_rows) {
     std::copy_n(verify_logits_.data() + (keep - 1) * vocab, vocab,
                 logits_.begin());
@@ -1973,6 +2034,12 @@ bool Session::FinishDecode(const DecodeRequest& request,
   // The next call knows the next sampled anchor. Defer draft catch-up until
   // then, retaining this session's target hidden rows across interleaving.
   exec.MtpRewind(*session_, base);
+  if (device_frontier && !cpu_rows && std::isfinite(greedy[keep - 1].value) &&
+      greedy[keep - 1].index >= 0) {
+    frontier_token_ = greedy[keep - 1].index;
+    frontier_epoch_ = session_->MutationEpoch();
+    frontier_size_ = tokens_.size();
+  }
   if (correction) {
     // Evaluate the residual as the next cycle's anchor, avoiding a separate
     // target pass. Preserve the actual draw: resampling p would be biased.
@@ -2031,6 +2098,13 @@ bool Session::DecodeStep(std::size_t max_tokens,
   }
   const bool ok = FinishDecode(request, pending, error_msg);
   valid_ = ok;
+  // A finished request leaves settled logits for whatever reads them next.
+  if (ok && (result->stop || result->tokens.size() >= max_tokens) &&
+      !WaitLogits()) {
+    AssignError(error_msg, "frontier logits download failed");
+    valid_ = false;
+    return false;
+  }
   // The request ends on a stop or once this step fills the remaining budget;
   // emit its one SUPERROC_FN_COPY_TRACE line then.
   if (ok && copy_trace_ &&

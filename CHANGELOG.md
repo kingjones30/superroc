@@ -139,6 +139,8 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Changed
 
+- A single greedy request takes its next anchor token from the device and
+  no longer waits for rollback; replies are unchanged.
 - Speculative verification writes the recurrent state to a second buffer
   and swaps on full acceptance instead of saving a full copy; replies are
   unchanged.

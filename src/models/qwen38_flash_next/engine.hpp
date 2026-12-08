@@ -33,6 +33,23 @@ struct MtpWeights;
 struct MtpCandidateLogits;
 class ContinuationAdapter;
 class ContinuationHooks;
+
+/// Page-locked host floats: the device copies a frontier logit row straight
+/// into them without a staging copy or a wait.
+struct PinnedFloatAllocator {
+  using value_type = float;
+  template<class U>
+  struct rebind {
+    using other = PinnedFloatAllocator;
+  };
+  PinnedFloatAllocator() = default;
+  [[nodiscard]] float* allocate(std::size_t n);
+  void deallocate(float* p, std::size_t n) noexcept;
+  friend bool operator==(const PinnedFloatAllocator&,
+                         const PinnedFloatAllocator&) noexcept {
+    return true;
+  }
+};
 namespace rocm {
 class DeviceModel;
 class Executor;
@@ -241,9 +258,7 @@ public:
   [[nodiscard]] static bool EvaluateBatch(
       std::span<const AdvanceRequest> requests,
       std::string* error_msg = nullptr);
-  [[nodiscard]] std::span<const float> Logits() const noexcept {
-    return valid_ ? std::span<const float>(logits_) : std::span<const float>{};
-  }
+  [[nodiscard]] std::span<const float> Logits() const noexcept;
   /// Runs inside the next Sync when its final logits are readable, before the
   /// draft catch-up and any checkpoint of that step. Logits() is valid during
   /// the call; the session must not be used otherwise.
@@ -398,7 +413,16 @@ private:
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
   std::vector<std::int32_t> tokens_;
-  std::vector<float> logits_;
+  std::vector<float, PinnedFloatAllocator> logits_;
+  /// A greedy step's frontier row is still being copied into logits_.
+  mutable bool logits_pending_{false};
+  /// Waits for that copy; false when the device reports an error.
+  bool WaitLogits() const noexcept;
+  /// The device argmax of that row: the next greedy anchor while the session
+  /// is unchanged (same mutation epoch and token count), else -1.
+  std::int32_t frontier_token_{-1};
+  std::uint64_t frontier_epoch_{0};
+  std::size_t frontier_size_{0};
   std::int32_t draft_token_{0};
   std::vector<float> verify_logits_;
   std::uint32_t hidden_base_{0};  ///< first position whose hidden row is kept

@@ -513,6 +513,7 @@ void ContinuationAdapter::BeginRestore(
     throw std::invalid_argument("inconsistent Flash-Next component frontiers");
   // Allocate host capacity and coverage first; any refusal leaves execution
   // valid. Guard all ranges while the original state is still readable.
+  (void)state.session->WaitLogits();
   state.session->tokens_.reserve(target);
   state.session->logits_.reserve(model_->VocabSize());
   std::vector<Coverage> coverage(descriptors_.size());
@@ -529,6 +530,7 @@ void ContinuationAdapter::BeginRestore(
   // The restore rewrites the tokens in place, not through RestoreSnapshot.
   state.session->lookup_.Clear();
   state.session->tokens_.resize(target);
+  state.session->frontier_token_ = -1;
   state.session->ForgetDraftVocab();
   state.session->logits_.resize(model_->VocabSize());
 }
@@ -575,6 +577,8 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
   const auto bytes = component.descriptor.state_bytes;
   switch (component.part) {
     case ContinuationPart::kLogits:
+      if (!state.Checkpoint() && !session.WaitLogits())
+        throw std::runtime_error("frontier logits download failed");
       add(state.Checkpoint()
               ? const_cast<float*>(state.Checkpoint()->logits.data())
               : session.logits_.data(),

@@ -353,10 +353,12 @@ public:
 
   /// Keeps the first `keep` (1..n) tokens of the last speculative batch and
   /// discards the rest. If `logits` is supplied, copies the kept frontier
-  /// into it using the same synchronization as rollback.
+  /// into it using the same synchronization as rollback. With `defer`,
+  /// `logits` must be pinned host memory: the row is copied straight into it
+  /// and nothing waits; the caller synchronizes stream() before reading it.
   [[nodiscard]] bool Rollback(Session& session, std::uint32_t keep,
-                              std::string* error_msg,
-                              float* logits = nullptr) const;
+                              std::string* error_msg, float* logits = nullptr,
+                              bool defer = false) const;
 
   /// Runs the draft block over `tokens` (at most max_batch) at the session's
   /// MTP position. The hidden input of token i is the trunk residual of row
@@ -418,6 +420,8 @@ public:
                                      std::string* error_msg) const;
 
   /// Greedy verification keeps full logit rows on the GPU, including penalties.
+  /// One more prediction than drafts also takes the (penalized) argmax of the
+  /// last verified row, the frontier of a fully accepted batch.
   [[nodiscard]] bool GreedyMtpPredictions(
       std::span<ArgmaxCandidate> predictions,
       const sampling::SamplerState& sampler,

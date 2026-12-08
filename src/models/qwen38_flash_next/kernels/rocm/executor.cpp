@@ -6000,7 +6000,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
 }
 
 bool Executor::Rollback(Session& session, std::uint32_t keep,
-                        std::string* error_msg, float* logits) const {
+                        std::string* error_msg, float* logits,
+                        bool defer) const {
   const Config& c = config();
   const std::uint32_t n = session.spec_tokens_;
   if (n == 0 || keep == 0 || keep > n) {
@@ -6027,14 +6028,14 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
   }
   if (logits != nullptr &&
       !Check(hipMemcpyAsync(
-                 logits_host_,
+                 defer ? logits : logits_host_,
                  VerificationLogits() +
                      static_cast<std::size_t>(keep - 1) * c.vocab_size,
                  c.vocab_size * sizeof(float), hipMemcpyDeviceToHost, stream_),
              "frontier download", error_msg)) {
     return false;
   }
-  if (keep == n && logits == nullptr) {
+  if (keep == n && (logits == nullptr || defer)) {
     return true;
   }
   if (keep < n) {
@@ -6074,6 +6075,11 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
         c.compress_ratio == 0
             ? 0
             : std::min(session.blocks_, session.position_ / c.compress_ratio);
+  }
+  // The restore and the frontier copy run ahead of the next launch on the
+  // same stream.
+  if (defer) {
+    return true;
   }
   if (!Check(hipStreamSynchronize(stream_), "rollback", error_msg)) {
     return false;
@@ -6789,9 +6795,12 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
   const auto rows = predictions.size();
   // a wide copy verify serves up to kMaxCopyVerifyRows rows; the argmax
   // scratch and result buffer (s_.mtp_argmax) hold kArgmaxParts candidates.
+  // One more row than drafts: the last row's penalty history holds every
+  // draft (the loop below reads drafts[row] only for row + 1 < rows).
+  const bool frontier = drafts.size() + 1 == rows;
   if (rows == 0 || rows > options_.max_logit_rows ||
       rows > kMaxCopyVerifyRows || rows > kArgmaxParts ||
-      drafts.size() != rows || s_.mtp_ids == nullptr) {
+      (drafts.size() != rows && !frontier) || s_.mtp_ids == nullptr) {
     AssignError(error_msg, "invalid greedy MTP verification request");
     return false;
   }
