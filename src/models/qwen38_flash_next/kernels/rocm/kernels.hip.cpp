@@ -1235,7 +1235,8 @@ __global__ void HcCombineVec4Kernel(
 /// their weights and the gated shared expert (MoeEpilogueVec4Kernel), so the
 /// block output never round-trips memory. Threads own hidden lanes (up to
 /// three float4 each) across the four streams.
-template<bool kNormalize, bool kPrior = false, bool kInject = false>
+template<bool kNormalize, bool kPrior = false, bool kInject = false,
+         bool kUsed8 = false>
 __global__ void HcCombineMoeF16Kernel(
     float* res, const __half* expert_out, const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
@@ -1277,13 +1278,35 @@ __global__ void HcCombineMoeF16Kernel(
     }
     float4 b{0.0F, 0.0F, 0.0F, 0.0F};
     if (i < hidden) {
-      for (std::uint32_t k = 0; k < used; ++k) {
-        const float wk = weights[t * used + k];
-        const float4 e = Load4(rows + static_cast<std::size_t>(k) * hidden + i);
-        b.x += wk * e.x;
-        b.y += wk * e.y;
-        b.z += wk * e.z;
-        b.w += wk * e.w;
+      if constexpr (kUsed8) {
+        // Eight experts: every row load is issued before the sum, instead
+        // of one load and one full memory wait per expert. The sum keeps
+        // the loop's compiled order and rounding: one fused multiply-add
+        // per expert, in expert order.
+        float wk8[8];
+        float4 e8[8];
+#pragma unroll
+        for (std::uint32_t k = 0; k < 8; ++k) {
+          wk8[k] = weights[t * 8 + k];
+          e8[k] = Load4(rows + static_cast<std::size_t>(k) * hidden + i);
+        }
+#pragma unroll
+        for (std::uint32_t k = 0; k < 8; ++k) {
+          b.x = __fmaf_rn(wk8[k], e8[k].x, b.x);
+          b.y = __fmaf_rn(wk8[k], e8[k].y, b.y);
+          b.z = __fmaf_rn(wk8[k], e8[k].z, b.z);
+          b.w = __fmaf_rn(wk8[k], e8[k].w, b.w);
+        }
+      } else {
+        for (std::uint32_t k = 0; k < used; ++k) {
+          const float wk = weights[t * used + k];
+          const float4 e =
+              Load4(rows + static_cast<std::size_t>(k) * hidden + i);
+          b.x += wk * e.x;
+          b.y += wk * e.y;
+          b.z += wk * e.z;
+          b.w += wk * e.w;
+        }
       }
       const float4 sh = *reinterpret_cast<const float4*>(
           shared_out + static_cast<std::size_t>(t) * hidden + i);
@@ -8888,7 +8911,9 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
     return false;
   }
   const auto combine =
-      inject_w != nullptr    ? HcCombineMoeF16Kernel<true, true, true>
+      inject_w != nullptr && used == 8
+          ? HcCombineMoeF16Kernel<true, true, true, true>
+      : inject_w != nullptr  ? HcCombineMoeF16Kernel<true, true, true>
       : prior_out != nullptr ? (gamma ? HcCombineMoeF16Kernel<true, true>
                                       : HcCombineMoeF16Kernel<false, true>)
                              : (gamma ? HcCombineMoeF16Kernel<true>
@@ -10721,10 +10746,35 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     static_assert(4 * kPlane * sizeof(float) <= sizeof(s_lds));
     float* gates = reinterpret_cast<float*>(s_lds);
     const std::size_t hidden = m / 4;
+    // A half-wave writes all 64 hidden values of one token per step; the
+    // norm rows of the next step are loaded while this step's gates cross
+    // LDS, so each step does not wait on a full memory round trip.
+    const unsigned token_in_tile = tid / (kHiddenTile / 4);
+    const unsigned h_local = (tid % (kHiddenTile / 4)) * 4;
+    const std::size_t h = r_block / 4 + h_local;
+    const auto token_at = [&](int j, int token_group) {
+      return t_block + (token_group * kWaveTokTiles + j) * 16 + token_in_tile;
+    };
+    float4 xn_rows[2][4];
+    const auto load_xn = [&](int j, int token_group, float4 (&rows)[4]) {
+      const std::size_t token = token_at(j, token_group);
+      if (token < batch) {
+#pragma unroll
+        for (unsigned stream = 0; stream < 4; ++stream)
+          rows[stream] = Load4(xn + token * m + stream * hidden + h);
+      }
+    };
+    load_xn(0, 0, xn_rows[0]);
 #pragma unroll
     for (int j = 0; j < kWaveTokTiles; ++j) {
 #pragma unroll
       for (int token_group = 0; token_group < WN; ++token_group) {
+        const int step = j * WN + token_group;
+        if (step + 1 < kWaveTokTiles * WN) {
+          const int next = step + 1;
+          load_xn(next / WN, next % WN, xn_rows[next % 2]);
+        }
+        const float4(&rows)[4] = xn_rows[step % 2];
         if (wave_tok == token_group) {
 #pragma unroll
           for (int i = 0; i < kWaveRowTiles; ++i) {
@@ -10738,20 +10788,16 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           }
         }
         __syncthreads();
-        // A half-wave writes all 64 hidden values of one token. The stream
-        // planes are padded to avoid the gate transpose's LDS bank conflicts.
-        const unsigned token_in_tile = tid / (kHiddenTile / 4);
-        const unsigned h_local = (tid % (kHiddenTile / 4)) * 4;
-        const std::size_t token =
-            t_block + (token_group * kWaveTokTiles + j) * 16 + token_in_tile;
-        const std::size_t h = r_block / 4 + h_local;
+        // The stream planes are padded to avoid the gate transpose's LDS
+        // bank conflicts.
+        const std::size_t token = token_at(j, token_group);
         if (token < batch) {
           float4 value{0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
           for (unsigned stream = 0; stream < 4; ++stream) {
             const float* g = gates + stream * kPlane +
                              token_in_tile * kStreamStride + h_local;
-            const float4 v = Load4(xn + token * m + stream * hidden + h);
+            const float4 v = rows[stream];
             // Preserve the separate mixer's F32 FMA rounding.
             value.x = __fmaf_rn(v.x, SigmoidF(g[0]), value.x);
             value.y = __fmaf_rn(v.y, SigmoidF(g[1]), value.y);
@@ -10959,9 +11005,19 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
     return false;
   }
   const dim3 grid((n_tokens + 127) / 128, 4 * hidden / 256);
-  hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
-                     dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-                     4 * hidden, rank, xn, mixed_half, mixed_q8);
+  // Consecutive blocks take all 32 row tiles (the whole 2048-wide hidden
+  // row) of one token tile when the grid has exactly 32: each token's norm
+  // rows are then read, and its mixed rows written, as whole rows by
+  // neighbouring blocks. Every tile's arithmetic is unchanged.
+  if (grid.y == 32) {
+    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 32, true>), grid,
+                       dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+                       4 * hidden, rank, xn, mixed_half, mixed_q8);
+  } else {
+    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
+                       dim3(kThreads), 0, stream, up, low_rank, mixed,
+                       n_tokens, 4 * hidden, rank, xn, mixed_half, mixed_q8);
+  }
   if (inject_w != nullptr) {
     const dim3 inject_grid(HcInjectPartsVec4(hidden), n_tokens);
     hipLaunchKernelGGL((HcMixEpilogueF16Kernel<false>), inject_grid,

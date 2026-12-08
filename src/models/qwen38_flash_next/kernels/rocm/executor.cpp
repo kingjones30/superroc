@@ -5879,10 +5879,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const auto finish = [&](std::uint32_t rows) {
       defer_residual_ = WmmaExperts(l, rows);
       // The wide FFN reads the mix only through its F16 rows (router, routed
-      // experts) and tiled Q8 rows (shared expert).
+      // experts) and tiled Q8 rows (shared expert). A Q8_0 router reads
+      // either of them too: the F16 rows on the F16 route, else the tiled Q8
+      // rows the mixer leaves for this same input.
       const bool no_f32 = prefill_phase && defer_residual_ &&
                           rows <= options_.max_batch &&
-                          l.router.type == GgmlType::kF16 &&
+                          (l.router.type == GgmlType::kF16 ||
+                           (l.router.type == GgmlType::kQ8_0 &&
+                            !FnInt4Applies(l.router, rows))) &&
                           l.shexp_gate.type == GgmlType::kQ8_0 &&
                           l.shexp_up.type == GgmlType::kQ8_0;
       const bool ffn_half_only = prefill_phase && Fp4FfnHalfOnly(l, rows);

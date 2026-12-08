@@ -1496,8 +1496,13 @@ bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
     if (fast_qkv || fast_gate) {
       return false;  // the 12288-row geometry is type 100 on both halves
     }
+    // Consecutive blocks take all 48 row tiles (every projected channel)
+    // of one token tile: the token tile's F16 input rows stay in cache for
+    // all of them and the projected rows are written as whole rows. Launch
+    // order only; every tile's arithmetic is unchanged.
     hipLaunchKernelGGL(
-        (Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 1, 8192, 8192>),
+        (Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 48, 8192,
+                             8192>),
         dim3((n_tokens + 127) / 128, m / 256), dim3(kThreads), 0, stream, w0,
         w1, x, qkvz, n_tokens, m, k, conv_w, convolved);
   } else if (!fast_gate) {
