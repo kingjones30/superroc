@@ -8,6 +8,11 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Fixed
 
+- A 2048-wide file whose mixer down weights are 4-bit no longer takes the
+  fused mixer projection in prompt passes: that kernel is built for the
+  2560-wide shape and would have read past the 2048-wide weights. Such a
+  file keeps the int8 route; published files store these weights in 8 bits
+  and were not affected.
 - Qwen4 and Flash-Next prompt passes on a file whose linear-attention output
   weights are stored in the two-scale 4-bit type computed that projection
   from a buffer the pass had not written; they now take the float route.
