@@ -2591,6 +2591,29 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
       return true;
     }
   }
+  // Q8_0 gate and up of a wide batch whose down projection reads F16 rows:
+  // one launch forms both projections and SwiGLU, writing the F16 rows the
+  // separate projections and SwigluHalf would (same K order and rounding).
+  if (down != nullptr && down->cols == up.rows && MatrixRows(n_tokens) &&
+      n_tokens >= 96 && n_tokens <= options_.max_batch &&
+      gate.type == GgmlType::kQ8_0 && up.type == GgmlType::kQ8_0 &&
+      gate.rows == up.rows && gate.cols == up.cols && gate.experts == 1 &&
+      up.experts == 1 && up.rows % 64 == 0 && up.cols % 32 == 0 &&
+      !DenseF16Route(gate, n_tokens) && !DenseF16Route(up, n_tokens) &&
+      !FnInt4Applies(gate, n_tokens) && !FnInt4Applies(up, n_tokens) &&
+      DenseF16Route(*down, n_tokens)) {
+    if (!(q8t_src_ == x && q8t_rows_ == n_tokens && q8t_cols_ == up.cols)) {
+      QuantizeQ8Tiled(x, s_.x_q8t, n_tokens, up.cols, stream_);
+      q8t_src_ = x;
+      q8t_rows_ = n_tokens;
+      q8t_cols_ = up.cols;
+    }
+    if (W8A8SwigluHalfGemm(gate.data, up.data, s_.x_q8t, s_.shexp_half,
+                           n_tokens, up.rows, up.cols, stream_)) {
+      shexp_half_ready_ = true;
+      return true;
+    }
+  }
   // Swiglu is in place over its first operand.
   if (!Dense(gate, x, out, n_tokens, error_msg) ||
       !Dense(up, x, s_.shexp_gate, n_tokens, error_msg)) {

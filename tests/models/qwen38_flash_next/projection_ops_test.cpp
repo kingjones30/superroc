@@ -429,6 +429,76 @@ void CheckW8A8Tail(std::size_t m, std::size_t k, std::uint32_t seed) {
   (void)hipFree(d_short);
 }
 
+// The fused shared-expert gate|up projection with SwiGLU must equal two
+// W8A8 projections and SwigluHalf bit for bit, and write nothing past its
+// batch (full tiles, a short tail, a tail kept tiled, the first batch).
+void CheckSharedSwiglu(std::size_t m, std::size_t k, std::uint32_t seed) {
+  constexpr std::size_t kMax = 4096;
+  const Q8Weights wg = MakeWeights(m, k, seed, false);
+  const Q8Weights wu = MakeWeights(m, k, seed ^ 0x5EEDU, false);
+  std::vector<float> x(kMax * k);
+  std::uint32_t state = seed ^ 0x5A1FU;
+  for (float& v : x) {
+    v = Uniform(&state, 3.0F);
+  }
+  void* d_wg = nullptr;
+  void* d_wu = nullptr;
+  float* d_x = nullptr;
+  void* d_tiled = nullptr;
+  float* d_g = nullptr;
+  float* d_u = nullptr;
+  __half* d_ref = nullptr;
+  __half* d_got = nullptr;
+  CheckHip(hipMalloc(&d_wg, wg.blocks.size() + 4096), "swiglu gate");
+  CheckHip(hipMalloc(&d_wu, wu.blocks.size() + 4096), "swiglu up");
+  CheckHip(hipMalloc(&d_x, x.size() * 4), "swiglu input");
+  CheckHip(hipMalloc(&d_tiled, q::Q8TiledBytes(kMax, k)), "swiglu tiles");
+  CheckHip(hipMalloc(&d_g, kMax * m * 4), "swiglu gate rows");
+  CheckHip(hipMalloc(&d_u, kMax * m * 4), "swiglu up rows");
+  CheckHip(hipMalloc(&d_ref, kMax * m * 2), "swiglu reference");
+  CheckHip(hipMalloc(&d_got, kMax * m * 2), "swiglu fused");
+  CheckHip(hipMemcpy(d_wg, wg.blocks.data(), wg.blocks.size(),
+                     hipMemcpyHostToDevice),
+           "swiglu gate upload");
+  CheckHip(hipMemcpy(d_wu, wu.blocks.data(), wu.blocks.size(),
+                     hipMemcpyHostToDevice),
+           "swiglu up upload");
+  CheckHip(hipMemcpy(d_x, x.data(), x.size() * 4, hipMemcpyHostToDevice),
+           "swiglu input upload");
+  for (const std::size_t batch : {96U, 1000U, 2051U, 2091U, 4096U}) {
+    q::QuantizeQ8Tiled(d_x, d_tiled, batch, k, nullptr);
+    if (!q::W8A8Gemm(d_wg, d_tiled, d_g, batch, m, k, nullptr) ||
+        !q::W8A8Gemm(d_wu, d_tiled, d_u, batch, m, k, nullptr))
+      throw std::runtime_error("shared swiglu reference rejected");
+    q::SwigluHalf(d_g, d_u, d_ref, batch * m, nullptr);
+    CheckHip(hipMemset(d_got, 0x7F, kMax * m * 2), "swiglu guards");
+    if (!q::W8A8SwigluHalfGemm(d_wg, d_wu, d_tiled, d_got, batch, m, k,
+                               nullptr))
+      throw std::runtime_error("shared swiglu shape rejected");
+    std::vector<std::uint16_t> a(kMax * m);
+    std::vector<std::uint16_t> b(kMax * m);
+    CheckHip(hipMemcpy(a.data(), d_ref, a.size() * 2, hipMemcpyDeviceToHost),
+             "swiglu reference download");
+    CheckHip(hipMemcpy(b.data(), d_got, b.size() * 2, hipMemcpyDeviceToHost),
+             "swiglu fused download");
+    if (std::memcmp(a.data(), b.data(), batch * m * 2) != 0)
+      throw std::runtime_error("shared swiglu rows differ from the reference");
+    for (std::size_t i = batch * m; i < b.size(); ++i) {
+      if (b[i] != 0x7F7FU)
+        throw std::runtime_error("shared swiglu wrote past its batch");
+    }
+  }
+  std::cout << "shared swiglu m=" << m << " k=" << k << ": exact\n";
+  (void)hipFree(d_wg);
+  (void)hipFree(d_wu);
+  (void)hipFree(d_x);
+  (void)hipFree(d_tiled);
+  (void)hipFree(d_g);
+  (void)hipFree(d_u);
+  (void)hipFree(d_ref);
+  (void)hipFree(d_got);
+}
+
 void CheckRoutedQ8Placement() {
   constexpr int rows = 64, cols = 512, tokens = 65, experts = 2;
   const auto weights = MakeWeights(rows * experts, cols, 31415, false);
@@ -955,6 +1025,8 @@ int main() {
     CheckMtpOutputHead(0.0001F);
     CheckW8A8Tail(320, 10240, 0x7A1320U);
     CheckW8A8Tail(640, 2560, 0x7A1640U);
+    CheckSharedSwiglu(512, 2048, 0x5A12048U);
+    CheckSharedSwiglu(640, 2560, 0x5A12560U);
     bool ok = true;
     // Ragged batch and rows against the 128-wide macro tiles, the 64-token
     // tile below 96, and the model's ssm_out / shexp_down widths.

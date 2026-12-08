@@ -233,6 +233,15 @@ void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
 bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
               std::size_t m, std::size_t k, hipStream_t stream);
 
+/// Gate and up projections over two Q8_0 tensors of shape [m][k] from one
+/// tiled activation (as W8A8Gemm reads), with SwiGLU in the epilogue:
+/// out[t][r] = F16(silu(gate) * up), bit-identical to two W8A8Gemm calls
+/// followed by SwigluHalf. Needs batch >= 96, k % 32 == 0 and m % 64 == 0;
+/// false, launching nothing, otherwise.
+bool W8A8SwigluHalfGemm(const void* w_gate, const void* w_up,
+                        const void* x_tiled, __half* out, std::size_t batch,
+                        std::size_t m, std::size_t k, hipStream_t stream);
+
 /// Native wave64 launch, selected by W8A8Gemm for wide output projections.
 /// Resolve the kernel before serving, without executing a projection.
 hipError_t PrepareW8A8GemmWave64();

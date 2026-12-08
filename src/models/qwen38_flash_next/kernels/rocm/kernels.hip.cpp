@@ -7081,6 +7081,270 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
   }
 }
 
+/// Gate and up projections of a gated FFN over two Q8_0 tensors of the same
+/// shape, with SwiGLU in the epilogue: y[t][r] = F16(silu(g) * u). Each block
+/// stages BM / 2 rows of each tensor; a wave holds its gate row tiles and the
+/// up row tiles of the same rows, so the product is formed in registers.
+/// Every output element runs the K loop, scale order and FMA of
+/// W8A8BlockedWmmaGEMMKernel, and the epilogue repeats SwigluHalfKernel's
+/// arithmetic, so the result equals W8A8Gemm twice plus SwigluHalf bit for
+/// bit. y is [batch][m] F16.
+template<int BM, int BN, int BK, int WM, int WN>
+__launch_bounds__(256) __global__
+    void W8A8SwigluWmmaGEMMKernel(const void* __restrict__ w_gate,
+                                  const void* __restrict__ w_up,
+                                  const void* __restrict__ x_blocks,
+                                  __half* __restrict__ y, std::size_t batch,
+                                  std::size_t m, std::size_t k) {
+  static_assert(WM * WN == 8, "256 threads is 8 waves");
+  static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
+  static_assert(BN / 16 <= 8,
+                "the activation stage assigns one wave per token subtile");
+  constexpr int kRowTiles = BM / 16;
+  constexpr int kTokTiles = BN / 16;
+  constexpr int kWaveRowTiles = kRowTiles / WM;
+  constexpr int kWaveTokTiles = kTokTiles / WN;
+  // A wave's first half of row tiles are gate rows, the second half the up
+  // rows of the same output rows.
+  constexpr int kPairTiles = kWaveRowTiles / 2;
+  static_assert(kWaveRowTiles % 2 == 0, "gate and up tiles come in pairs");
+  constexpr int kOutRows = BM / 2;
+
+  constexpr int kABytes = BK * kRowTiles * 32 * 16;
+  constexpr int kDwBytes = BK * kRowTiles * 16 * 4;
+  constexpr int kBBytes = BK * kTokTiles * 32 * 16;
+  constexpr int kDxBytes = BK * kTokTiles * 16 * 4;
+  constexpr int kLdsBytes = kABytes + kDwBytes + kBBytes + kDxBytes;
+  // The epilogue stages 16 tokens x (16 * kPairTiles) F16 results per wave.
+  constexpr int kOutStride = (16 * kPairTiles) + 8;
+  static_assert(8 * 16 * kOutStride * 2 <= kLdsBytes);
+  __shared__ __attribute__((aligned(16))) std::uint8_t lds[kLdsBytes];
+  auto* s_a = reinterpret_cast<int32x4_t(*)[kRowTiles][32]>(lds);
+  auto* s_dw = reinterpret_cast<float (*)[kRowTiles][16]>(lds + kABytes);
+  auto* s_b =
+      reinterpret_cast<int32x4_t(*)[kTokTiles][32]>(lds + kABytes + kDwBytes);
+  auto* s_dx = reinterpret_cast<float (*)[kTokTiles][16]>(lds + kABytes +
+                                                          kDwBytes + kBBytes);
+
+  const std::size_t num_blocks = k / 32;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave_id = tid >> 5;
+  const int lane_id = tid & 31;
+  const int sub_lane = lane_id & 15;
+  const int half_id = lane_id >> 4;
+  const int wave_row = wave_id / WN;
+  const int wave_tok = wave_id % WN;
+
+  const std::size_t r_block = static_cast<std::size_t>(blockIdx.y) * kOutRows;
+  const std::size_t t_block = static_cast<std::size_t>(blockIdx.x) * BN;
+  const std::size_t tt_block = t_block / kQ8ActTileTokens;
+
+  float acc[kWaveRowTiles][kWaveTokTiles][8];
+#pragma unroll
+  for (int i = 0; i < kWaveRowTiles; ++i) {
+#pragma unroll
+    for (int j = 0; j < kWaveTokTiles; ++j) {
+#pragma unroll
+      for (int l = 0; l < 8; ++l) {
+        acc[i][j][l] = 0.0F;
+      }
+    }
+  }
+
+  constexpr int kPrefetch = (BM * BK) / 256;
+  int32x4_t r_q0[kPrefetch];
+  int32x4_t r_q1[kPrefetch];
+  std::uint32_t r_d[kPrefetch];
+  float r_d_live[kPrefetch];
+  int32x4_t r_b[BK];
+  float r_dx[BK];
+  float r_dx_live[BK];
+  const int b_tile = wave_id;  // one wave per token subtile
+
+  const int num_kb = static_cast<int>(num_blocks);
+  const int m_i = static_cast<int>(m);
+  const Q8_0Block* w_row[kPrefetch];
+  float row_live[kPrefetch];
+#pragma unroll
+  for (int p = 0; p < kPrefetch; ++p) {
+    // Staged row rr is row tile rr / 16 of the block; tile i of wave row wr
+    // holds gate (i < kPairTiles) or up rows of output tile wr, i % pairs.
+    const int rr = ((p * 256) + tid) / BK;
+    const int vt = rr / 16;
+    const int wr = vt / kWaveRowTiles;
+    const int i = vt % kWaveRowTiles;
+    const int r = static_cast<int>(r_block) +
+                  (((wr * kPairTiles) + (i % kPairTiles)) * 16) + (rr % 16);
+    const int r_clamped = (r < m_i) ? r : (m_i - 1);
+    const auto* base =
+        static_cast<const Q8_0Block*>(i < kPairTiles ? w_gate : w_up);
+    w_row[p] = base + (static_cast<std::size_t>(r_clamped) * num_blocks);
+    row_live[p] = (r < m_i) ? 1.0F : 0.0F;
+  }
+  const auto* b_base = static_cast<const std::int8_t*>(x_blocks) +
+                       ((tt_block + static_cast<std::size_t>(b_tile)) *
+                        num_blocks * kQ8ActTileBytes);
+  const bool b_live = b_tile < kTokTiles;
+
+  const auto fetch_stage = [&](int kb0) {
+#pragma unroll
+    for (int p = 0; p < kPrefetch; ++p) {
+      const int kb = kb0 + (((p * 256) + tid) % BK);
+      const int kb_clamped = (kb < num_kb) ? kb : (num_kb - 1);
+      const Q8_0Block& blk = w_row[p][kb_clamped];
+      __builtin_memcpy(&r_q0[p], blk.qs + 0, 16);
+      __builtin_memcpy(&r_q1[p], blk.qs + 16, 16);
+      __builtin_memcpy(&r_d[p], &blk, 4);
+      r_d_live[p] = (kb < num_kb) ? row_live[p] : 0.0F;
+    }
+    if (b_live) {
+#pragma unroll
+      for (int i = 0; i < BK; ++i) {
+        const int kb = kb0 + i;
+        const int kb_clamped = (kb < num_kb) ? kb : (num_kb - 1);
+        const auto* tile =
+            b_base + (static_cast<std::size_t>(kb_clamped) * kQ8ActTileBytes);
+        r_b[i] = reinterpret_cast<const int32x4_t*>(tile)[lane_id];
+        r_dx[i] = reinterpret_cast<const float*>(
+            tile + kQ8ActScaleOffset)[lane_id & 15];
+        r_dx_live[i] = (kb < num_kb) ? 1.0F : 0.0F;
+      }
+    }
+  };
+
+  const auto commit_stage = [&]() {
+#pragma unroll
+    for (int p = 0; p < kPrefetch; ++p) {
+      const int idx = (p * 256) + tid;
+      const int rr = idx / BK;
+      const int kk = idx % BK;
+      const int rs = rr / 16;
+      const int rl = rr % 16;
+      s_a[kk][rs][rl] = r_q0[p];
+      s_a[kk][rs][16 + rl] = r_q1[p];
+      const auto d =
+          __builtin_bit_cast(__half, static_cast<std::uint16_t>(r_d[p]));
+      s_dw[kk][rs][(rl % 2 == 0) ? (rl / 2) : (8 + (rl / 2))] =
+          __half2float(d) * r_d_live[p];
+    }
+    if (b_live) {
+#pragma unroll
+      for (int i = 0; i < BK; ++i) {
+        s_b[i][b_tile][lane_id] = r_b[i];
+        if (lane_id < 16) {
+          s_dx[i][b_tile][lane_id] = r_dx_live[i] * r_dx[i];
+        }
+      }
+    }
+  };
+
+  fetch_stage(0);
+  for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
+    commit_stage();
+    __syncthreads();
+    if (kb0 + BK < num_kb) {
+      fetch_stage(kb0 + BK);
+    }
+
+#pragma unroll
+    for (int kb = 0; kb < BK; ++kb) {
+      int32x4_t a0[kWaveRowTiles];
+      int32x4_t a1[kWaveRowTiles];
+      float dw[kWaveRowTiles][8];
+#pragma unroll
+      for (int i = 0; i < kWaveRowTiles; ++i) {
+        const int rs = (wave_row * kWaveRowTiles) + i;
+        a0[i] = s_a[kb][rs][sub_lane];
+        a1[i] = s_a[kb][rs][16 + sub_lane];
+        const float4 lo =
+            *reinterpret_cast<const float4*>(&s_dw[kb][rs][half_id * 8]);
+        const float4 up =
+            *reinterpret_cast<const float4*>(&s_dw[kb][rs][(half_id * 8) + 4]);
+        dw[i][0] = lo.x;
+        dw[i][1] = lo.y;
+        dw[i][2] = lo.z;
+        dw[i][3] = lo.w;
+        dw[i][4] = up.x;
+        dw[i][5] = up.y;
+        dw[i][6] = up.z;
+        dw[i][7] = up.w;
+      }
+#pragma unroll
+      for (int j = 0; j < kWaveTokTiles; ++j) {
+        const int ts = (wave_tok * kWaveTokTiles) + j;
+        const int32x4_t b0 = s_b[kb][ts][sub_lane];
+        const int32x4_t b1 = s_b[kb][ts][16 + sub_lane];
+        const float dx = s_dx[kb][ts][sub_lane];
+#pragma unroll
+        for (int i = 0; i < kWaveRowTiles; ++i) {
+          int32x8_t c = {0, 0, 0, 0, 0, 0, 0, 0};
+          c = WmmaI8(a0[i], b0, c);
+          c = WmmaI8(a1[i], b1, c);
+#pragma unroll
+          for (int l = 0; l < 8; ++l) {
+            // The same (dx * c), then one FMA, as the plain kernel.
+            acc[i][j][l] = __fmaf_rn(__fmul_rn(dx, static_cast<float>(c[l])),
+                                     dw[i][l], acc[i][j][l]);
+          }
+        }
+      }
+#if __clang_major__ >= 23
+      __builtin_amdgcn_sched_barrier(0);
+#endif
+    }
+    __syncthreads();
+  }
+
+  // SwiGLU per element, rounded to F16, then a transpose through LDS so a
+  // lane pair stores one token's 16 * kPairTiles consecutive outputs.
+  __syncthreads();
+  auto* tile_scratch =
+      reinterpret_cast<__half*>(lds) + wave_id * 16 * kOutStride;
+#pragma unroll
+  for (int j = 0; j < kWaveTokTiles; ++j) {
+#pragma unroll
+    for (int p = 0; p < kPairTiles; ++p) {
+#pragma unroll
+      for (int l = 0; l < 8; ++l) {
+        const float g = acc[p][j][l];
+        const float u = acc[kPairTiles + p][j][l];
+        tile_scratch[(sub_lane * kOutStride) + (p * 16) + (2 * l) + half_id] =
+            __float2half_rn(SiluF(g) * u);
+      }
+    }
+    __builtin_amdgcn_wave_barrier();
+    const std::size_t r0 =
+        r_block + static_cast<std::size_t>(wave_row * kPairTiles * 16);
+    const std::size_t t0 =
+        t_block +
+        static_cast<std::size_t>((((wave_tok * kWaveTokTiles) + j) * 16));
+    const int tok_l = lane_id >> 1;
+    constexpr int kLaneRows = 8 * kPairTiles;
+    const int row_l = (lane_id & 1) * kLaneRows;
+    const std::size_t tok = t0 + static_cast<std::size_t>(tok_l);
+    const __half* src = tile_scratch + (tok_l * kOutStride) + row_l;
+    if (tok < batch && r0 + (16 * kPairTiles) <= m &&
+        ((tok * m + r0) % 8) == 0) {
+      auto* dst = reinterpret_cast<uint4*>(y + (tok * m) + r0 +
+                                           static_cast<std::size_t>(row_l));
+#pragma unroll
+      for (int q = 0; q < kLaneRows / 8; ++q) {
+        dst[q] = reinterpret_cast<const uint4*>(src)[q];
+      }
+    } else if (tok < batch) {
+#pragma unroll
+      for (int q = 0; q < kLaneRows; ++q) {
+        const std::size_t r = r0 + static_cast<std::size_t>(row_l + q);
+        if (r < m) {
+          y[(tok * m) + r] = src[q];
+        }
+      }
+    }
+    __builtin_amdgcn_wave_barrier();
+  }
+}
+
 // Routed expert GEMMs: assignment rows are compacted by expert with every
 // bucket padded to a 16-row tile (`pad_bounds`), so a token tile never
 // straddles experts; `rows_out` maps a compact row to its (token, slot)
@@ -8989,6 +9253,24 @@ bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
     hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kBM, kBN, 4, 4, 2>), grid,
                        dim3(kThreads), 0, stream, w, x_tiled, out, batch, m, k);
   }
+  return true;
+}
+
+bool W8A8SwigluHalfGemm(const void* w_gate, const void* w_up,
+                        const void* x_tiled, __half* out, std::size_t batch,
+                        std::size_t m, std::size_t k, hipStream_t stream) {
+  if (m == 0 || k == 0 || batch < 96 || k % 32 != 0 || m % 64 != 0) {
+    return false;
+  }
+  // 64 rows of each tensor per block, four K blocks per stage: 0.54 ms
+  // against 0.72 ms for the separate launches at 512 x 2048 and 4,096
+  // tokens.
+  constexpr int kBM = 128;
+  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
+                  static_cast<unsigned int>(m / (kBM / 2)));
+  hipLaunchKernelGGL((W8A8SwigluWmmaGEMMKernel<kBM, 128, 4, 2, 4>), grid,
+                     dim3(kThreads), 0, stream, w_gate, w_up, x_tiled, out,
+                     batch, m, k);
   return true;
 }
 
