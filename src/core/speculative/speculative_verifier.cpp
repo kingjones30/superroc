@@ -878,6 +878,17 @@ SpeculativeVerifier::ProcessVerificationChunk(
   const std::size_t chunk_end = chunk_begin + chunk_rows;
   auto& working_sampler =
       prepared.sampled ? *prepared.working_sampler : sampler;
+  // A greedy word ban is stateful: an accepted draft that ends reasoning must
+  // disarm the ban before the following rows are examined, exactly as
+  // undrafted decoding does when the runner accepts each published token. The
+  // caller accepts this step's emitted tokens afterwards, so the state
+  // advances on a private copy and never on the caller's sampler. Greedy
+  // sampling draws no random numbers, so the copy keeps the caller's RNG.
+  std::optional<sampling::SamplerState> greedy_ban_sampler;
+  if (!prepared.sampled && sampler.config().reasoning_word_ban != nullptr)
+    greedy_ban_sampler.emplace(sampler);
+  auto& row_sampler =
+      greedy_ban_sampler.has_value() ? *greedy_ban_sampler : working_sampler;
   const bool armed = prepared.logprobs;
   // One examined target row, whatever the forward downloaded or the device
   // still stages. Consumed synchronously: the device span aliases executor
@@ -907,8 +918,8 @@ SpeculativeVerifier::ProcessVerificationChunk(
     if (armed) {
       const auto row = target_row_span(local_row);
       if (!row.empty()) {
-        logged = working_sampler.CaptureLogprobs(row, emitted,
-                                                 prepared.logprobs_top_n);
+        logged = row_sampler.CaptureLogprobs(row, emitted,
+                                             prepared.logprobs_top_n);
       }
     }
     prepared.row_logprobs.push_back(std::move(logged));
@@ -1053,13 +1064,13 @@ SpeculativeVerifier::ProcessVerificationChunk(
       // A drafted token equal to a banned target argmax is rejected: the
       // correction is the masked argmax of this row. Downloads one row, and
       // only for a banned step.
-      if (working_sampler.IsBanned(correction_token)) {
+      if (row_sampler.IsBanned(correction_token)) {
         const auto host_row =
             target_executor_->CopyVerificationLogits(local_row);
         if (host_row.empty())
           throw std::runtime_error(
               "target executor did not retain a banned verification row");
-        correction_token = working_sampler.Sample(host_row);
+        correction_token = row_sampler.Sample(host_row);
       }
       if (correction_token != proposal.tokens[accepted_count] ||
           IsStopToken(correction_token, eos_id)) {
@@ -1067,6 +1078,10 @@ SpeculativeVerifier::ProcessVerificationChunk(
       }
       if (armed)
         capture_emitted(local_row, proposal.tokens[accepted_count]);
+      // Only the private copy advances: without a word ban the caller's
+      // sampler stays untouched, exactly as before.
+      if (greedy_ban_sampler.has_value())
+        greedy_ban_sampler->Accept(proposal.tokens[accepted_count]);
       continue;
     }
     if (!random_sampling) {
@@ -1171,13 +1186,14 @@ SpeculativeVerifier::ProcessVerificationChunk(
       correction_token = verification.predictions[correction_row_index];
       // The bonus row keeps the draft rows' rule above and the sequential
       // path's: a banned raw argmax is never emitted; the masked selection
-      // of this one row replaces it.
-      if (working_sampler.IsBanned(correction_token)) {
+      // of this one row replaces it. The stateful greedy ban above has
+      // already advanced across the accepted drafts.
+      if (row_sampler.IsBanned(correction_token)) {
         const auto host_row = target_row_span(correction_row_index);
         if (host_row.empty())
           throw std::runtime_error(
               "target executor did not retain a banned verification row");
-        correction_token = working_sampler.Sample(host_row);
+        correction_token = row_sampler.Sample(host_row);
       }
     } else {
       correction_token = select_row(correction_row_index);

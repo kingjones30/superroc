@@ -1531,6 +1531,81 @@ void TestGreedyBonusRowHonorsTheWordBan() {
          "a banned bonus argmax is replaced by the row's masked argmax");
 }
 
+void TestAcceptedDraftDisarmsTheWordBan() {
+  using namespace superroc::speculative;
+  using namespace superroc::sampling;
+  // The same fixture, but the ban ends at draft token 2: accepting it must
+  // disarm the ban before the bonus row is examined. Undrafted decoding does
+  // exactly that, because the runner accepts every published token and
+  // AdvanceBan runs per token; drafting must stay lossless against it.
+  const auto make_step = [](bool drafted, SamplerState& sampler) {
+    BannedBonusTargetExecutor target;
+    auto backend = std::make_unique<MockDraftBackend>(std::vector<TokenId>{1, 2});
+    SpeculativeOptions options;
+    options.use_batched_verification = true;
+    options.max_draft_tokens = options.initial_draft_tokens = drafted ? 2 : 0;
+    options.enable_adaptive_draft_length = false;
+    SpeculativeVerifier verifier(target, std::move(backend), options);
+    const std::vector<TokenId> prompt{0};
+    const auto primed = verifier.Prime(prompt);
+    Expect(primed == 0, "the primed target repeats the fixture's first token");
+    std::vector<TokenId> emitted;
+    std::vector<TokenId> sequence{0, primed};
+    auto position = static_cast<std::uint32_t>(1);
+    auto current = primed;
+    for (int round = 0; round < 3; ++round) {
+      // Undrafted steps publish one token per step, exactly like the plain
+      // decode path; the runner accepts each selection before the next step.
+      const auto budget = drafted ? 3 : 1;
+      const auto step =
+          verifier.VerifyStep(sequence, position, current, 99, budget, sampler);
+      Expect(!step.emitted_tokens.empty(), "every step emits a token");
+      for (const auto token : step.emitted_tokens) {
+        emitted.push_back(token);
+        sampler.Accept(token);
+        sequence.push_back(token);
+        ++position;
+        current = token;
+        if (emitted.size() == 3)
+          return emitted;
+      }
+    }
+    return emitted;
+  };
+
+  const auto build_config = []() {
+    auto ban = std::make_shared<ReasoningWordBan>();
+    ban->banned = {false, false, false, true, false};
+    ban->ends = {2};
+    SamplingConfig config;
+    config.reasoning_word_ban = std::move(ban);
+    return config;
+  };
+
+  // Reference: undrafted one-token steps see the ban disarm after token 2.
+  SamplerState undrafted(build_config(), std::vector<TokenId>{0});
+  const auto expected = make_step(false, undrafted);
+  Expect(expected == std::vector<TokenId>({1, 2, 3}),
+         "undrafted decoding emits the answer token after the ban ends");
+
+  // Drafted: both draft tokens are accepted inside one step, so the bonus
+  // row is examined while token 2 has already ended reasoning.
+  SamplerState drafted(build_config(), std::vector<TokenId>{0});
+  const auto step = make_step(true, drafted);
+  const auto tokens = [](const std::vector<TokenId>& list) {
+    std::string text;
+    for (const auto token : list) {
+      text += (text.empty() ? "" : ",");
+      text += std::to_string(token);
+    }
+    return text;
+  };
+  Expect(step == expected,
+         "drafting must match undrafted decoding when a draft ends the ban: "
+         "undrafted {" + tokens(expected) + "} drafted {" + tokens(step) +
+             "}");
+}
+
 void TestConcurrentVerificationChunks() {
   using namespace superroc::speculative;
   class Draft final : public IDraftBackend {
@@ -1940,6 +2015,7 @@ int main() {
   TestConcurrentTargetOnlySteps();
   TestConstrainedGreedyVerification();
   TestGreedyBonusRowHonorsTheWordBan();
+  TestAcceptedDraftDisarmsTheWordBan();
   TestConcurrentVerificationChunks();
   TestPersistentVerifierSnapshotRoundTrip();
   TestSnapshotPayloadBytesAtNamesVerifierOverhead();
