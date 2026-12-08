@@ -2222,6 +2222,15 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
   }
   if (!DraftCatchUpBatch(catchup, error_msg))
     return false;
+  // The proposal gate of DecodeStep (LFN_MTP_P_MIN, LFN_MTP_P_CHAIN): a
+  // draft whose top probability, or the chain's product, falls below the
+  // bound ends the request's chain; a request left with no draft decodes
+  // one token, as it would alone.
+  const float pmin =
+      LfnMtpPMin(requests.front().session->model_->config().hidden_size);
+  const bool gate = pmin >= 0.f;
+  const float pchain = gate ? LfnMtpPChain() : 0.f;
+  std::vector<float> chain_p(requests.size(), 1.f);
   // Each round shares predictor projections across ready sessions.
   // Attention state, proposal distributions and RNG streams stay private.
   for (;;) {
@@ -2231,10 +2240,11 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       auto& p = pending[i];
       if (!requests[i].session->session_->Cancelled() && p.speculative &&
           p.chain.size() < p.width) {
-        heads.push_back({requests[i].session->session_.get(),
-                         {.token = p.sampled ? nullptr : &p.draft,
-                          .candidates = p.sampled ? &p.candidates : nullptr,
-                          .draft_subset = p.draft_subset}});
+        heads.push_back(
+            {requests[i].session->session_.get(),
+             {.token = p.sampled ? nullptr : &p.draft,
+              .candidates = p.sampled || gate ? &p.candidates : nullptr,
+              .draft_subset = p.draft_subset}});
       }
     }
     if (heads.empty())
@@ -2246,6 +2256,14 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       if (requests[i].session->session_->Cancelled() || !p.speculative ||
           p.chain.size() >= p.width)
         continue;
+      if (gate) {
+        const float top = ForkDraftTopProbability(p.candidates, 10);
+        chain_p[i] *= top;
+        if (top < pmin || chain_p[i] < pchain) {
+          p.width = p.chain.size();
+          continue;
+        }
+      }
       AppendDraft(p);
       auto& session = *requests[i].session;
       if (requests[i].stop_at_eos &&
@@ -2261,6 +2279,10 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     }
     if (!bodies.empty() && !exec.MtpForwardBatch(bodies, error_msg))
       return false;
+  }
+  for (auto& p : pending) {
+    if (gate && p.speculative && p.chain.size() == 1)
+      p.speculative = false;
   }
   // In an all-greedy cohort, full copies can widen verification far beyond
   // the neural planner's chosen shape and delay peers producing new text.

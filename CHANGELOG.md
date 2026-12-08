@@ -8,6 +8,8 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Fixed
 
+- Requests decoded together apply the draft proposal gate
+  (`LFN_MTP_P_MIN`, `LFN_MTP_P_CHAIN`) as a request decoded alone does.
 - Qwen4 and Flash-Next: greedy replies of requests decoded together are now
   the same tokens as each request decoded alone; small float projections of
   a batch past eight rows used a kernel with another summation order.
