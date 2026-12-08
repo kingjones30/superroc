@@ -46,6 +46,37 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   where a Flint prompt pass is cut.
 - A request body over the size limit, and a connection over the limit, now
   get their error reply instead of a reset connection.
+- Coding clients that send the sampler fields they do not use (`mirostat`,
+  `typical_p`, `dry_multiplier` and their tuning fields) with their off
+  values are no longer refused; a value that switches a sampler on still
+  is, and a wrong-typed value returns `invalid_sampling`.
+- Image parts accept `detail` `"low"`, `"high"` and `"original"` beside
+  `"auto"`; an unknown value is refused with the accepted values named.
+- Compatibility fields sent as `null` (`stream`, `echo`, `store`,
+  `background`, `n`, `best_of`) mean unset on every text endpoint,
+  Messages and `count_tokens` included.
+- A buffered generation that was cancelled, because the client went away
+  or the server shut down, now answers 499 `request_cancelled` instead of
+  a cut-short 200 reply.
+- A decoder that skipped a decode step for its prompt capture decodes as
+  soon as the capture finishes, instead of waiting for another request's
+  chunk.
+- Tool schemas that carry annotation keywords (`$schema`, `$comment`,
+  `default`, `examples`, `deprecated`, `readOnly`, `writeOnly`) keep
+  their grammar in strict mode.
+- Requests with more than 128 function tools are accepted; duplicate
+  names are still refused.
+- Speculative sampling (temperature above 0 with a drafter) no longer
+  returns a wrong token or acceptance under GPU load: the draft weights no longer overwrite the shared
+  slot that holds the block maximum before every wave has read it (141
+  wrong results in 40,000 launches under load before, 0 in 120,000
+  after; the kernel uses 1,024 bytes more shared memory).
+- Eleven kernels that reuse a reduced shared slot before every wave has
+  read it - the layer norms of the Inkling 2 prompt path, the Qwen3-TTS
+  decoder and the Ling-3 vision tower, the MiniMax H3 video encoder
+  softmax, the Qwen attention fallbacks and the Flint int8 cache rows -
+  now wait for their readers, so a wrong maximum or norm under load is
+  gone.
 
 ### Changed
 
