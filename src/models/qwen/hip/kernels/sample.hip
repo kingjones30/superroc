@@ -333,6 +333,7 @@ __global__ void LinearSpeculativeSamplingKernel(
   __shared__ float shared_max[kSamplingThreads];
   __shared__ float segment_sums[kSamplingThreads];
   __shared__ float segment_prefix[kSamplingThreads];
+  __shared__ float draft_weights[kSamplingThreads];
   __shared__ float target_total;
   __shared__ float draft_target_probability;
   __shared__ bool accepted;
@@ -381,7 +382,10 @@ __global__ void LinearSpeculativeSamplingKernel(
     }
   }
   segment_sums[tid] = local_sum;
-  shared_max[tid] = local_draft_weight;
+  // Not into shared_max: its slot 0 is the block maximum, and no barrier
+  // lies between the read of it above and this store. A wave that got here
+  // first would hand the other waves thread 0's draft weight as the maximum.
+  draft_weights[tid] = local_draft_weight;
   __syncthreads();
 
   if (tid == 0) {
@@ -389,7 +393,7 @@ __global__ void LinearSpeculativeSamplingKernel(
     draft_target_probability = 0.0F;
     for (std::size_t segment = 0; segment < blockDim.x; ++segment) {
       target_total += segment_sums[segment];
-      draft_target_probability += shared_max[segment];
+      draft_target_probability += draft_weights[segment];
     }
     draft_target_probability /= target_total;
     accepted =

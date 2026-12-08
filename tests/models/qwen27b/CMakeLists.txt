@@ -25,6 +25,12 @@ if (ENGINE_ENABLE_HIP)
   add_qwen27b_test(qwen_sampling_hip_test sampling_test.hip
     "hip;gpu;sampling;correctness")
   target_link_libraries(qwen_sampling_hip_test PRIVATE hip::host)
+  # Alone on the GPU; run a second copy beside it by hand to check the
+  # shared-GPU case.
+  add_qwen27b_test(qwen_sampling_repeat_test sampling_repeat_test.hip
+    "hip;gpu;sampling;determinism")
+  target_link_libraries(qwen_sampling_repeat_test PRIVATE hip::host)
+  set_tests_properties(qwen_sampling_repeat_test PROPERTIES RUN_SERIAL TRUE)
   add_test(NAME qwen27b.cli-options COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/cli_test.py $<TARGET_FILE:superroc> --scope options)
   set_tests_properties(qwen27b.cli-options PROPERTIES LABELS "qwen27b;cpu;cli")

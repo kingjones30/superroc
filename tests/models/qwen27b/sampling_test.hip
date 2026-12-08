@@ -736,27 +736,35 @@ void TestBatchedArgmaxTiles() {
 
 }  // namespace
 
-int main() {
+// An optional count repeats the GPU checks inside this one process. A fault
+// that shows only in a newly started process is then told apart from one of
+// the launches themselves.
+int main(int argc, char** argv) {
+  const int rounds = argc > 1 ? std::max(1, std::atoi(argv[1])) : 1;
   TestInvalidTargetRows();
   TestFullGenerationPenalties();
   int device_count = 0;
   if (hipGetDeviceCount(&device_count) != hipSuccess || device_count == 0) {
     return 77;
   }
-  TestGreedySparsePenalty();
-  TestLinearTemperatureAndMinP();
-  TestOrderedFilterChain();
-  TestTemperedFilterExpectations();
-  TestTopKOneIsDeterministic();
-  TestTopKOneRespectsMinimumKeep();
-  TestFilterCombinations();
-  TestSpeculativeResidualSampling();
-  TestDuplicateDraftCandidates();
-  TestFilteredSpeculativeResidualSampling();
-  TestSamplingBoundaryValues();
-  TestExactNucleusBoundaryAndGreedyTies();
-  TestFullVocabularyQuantiles();
-  TestBatchedArgmaxTiles();
+  for (int round = 0; round < rounds; ++round) {
+    if (rounds > 1)
+      std::cerr << "round " << round << "\n";
+    TestGreedySparsePenalty();
+    TestLinearTemperatureAndMinP();
+    TestOrderedFilterChain();
+    TestTemperedFilterExpectations();
+    TestTopKOneIsDeterministic();
+    TestTopKOneRespectsMinimumKeep();
+    TestFilterCombinations();
+    TestSpeculativeResidualSampling();
+    TestDuplicateDraftCandidates();
+    TestFilteredSpeculativeResidualSampling();
+    TestSamplingBoundaryValues();
+    TestExactNucleusBoundaryAndGreedyTies();
+    TestFullVocabularyQuantiles();
+    TestBatchedArgmaxTiles();
+  }
   std::cout << "All Qwen GPU sampling tests passed.\n";
   return 0;
 }
