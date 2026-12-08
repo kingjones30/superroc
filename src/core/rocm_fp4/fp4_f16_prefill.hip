@@ -990,15 +990,17 @@ __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
   }
 }
 
-/// Fused SSM projection over split FP4 weights: rows
-/// [0,10240) read the qkv tensor, rows [10240,16384) the gate tensor — one
-/// activation pass, like the stacked Q8_0 ssm_in — with the SsmConv epilogue
-/// copied from DenseF16GEMMKernel, so the separate SsmConv4Kernel
-/// disappears. Otherwise the same block/grid plan, LDS layout, swizzle,
-/// K16 product order as Fp4DenseF16GEMMKernel. y is [batch][m] (raw rows),
-/// conv_out is [batch][10240] (convolved qkv). (8,1) tile only.
+/// Fused SSM projection over split FP4 weights: rows [0,kSplitT) read
+/// the qkv tensor, rows [kSplitT,m) the gate tensor — one activation
+/// pass, like the stacked Q8_0 ssm_in — with the SsmConv epilogue copied
+/// from DenseF16GEMMKernel, so the separate SsmConv4Kernel disappears.
+/// Same block/grid plan, LDS layout, swizzle, K16 product order as
+/// Fp4DenseF16GEMMKernel. y is [batch][m] (raw), conv_out is
+/// [batch][kChannelsT]. kFastQkv/kFastGate: 17-byte (101) vs 18-byte
+/// (100) blocks. (8,1) tile only; defaults are the 2560 geometry.
 template<int BM, int BN, int BK, int WM, int WN, bool kFastQkv,
-         bool kFastGate, int kRowGroup = 1>
+         bool kFastGate, int kRowGroup = 1, int kSplitT = 10240,
+         int kChannelsT = 10240>
 __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
     const void* __restrict__ w0, const void* __restrict__ w1,
     const __half* __restrict__ x, float* __restrict__ y, std::size_t batch,
@@ -1032,7 +1034,7 @@ __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
 
   static_assert(BM == 256 && BN == 128 && BK == 2 && WM == 8 && WN == 1,
                 "the SSM fusion instantiates the (8,1) tile only");
-  constexpr std::size_t kSplit = 10240;  // qkv rows; gate follows
+  constexpr std::size_t kSplit = static_cast<std::size_t>(kSplitT);
   constexpr std::size_t kTszQkv = kFastQkv ? 17 : 18;
   constexpr std::size_t kTszGate = kFastGate ? 17 : 18;
   const int num_kb = static_cast<int>(k / 32);
@@ -1250,7 +1252,8 @@ __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
         const std::size_t tok = t0 + static_cast<std::size_t>(tok_l);
         const auto* src = reinterpret_cast<const float4*>(
             tile_scratch + (tok_l * kOutputStride) + row_l);
-        constexpr std::uint32_t channels = 10240;
+        constexpr std::uint32_t channels =
+            static_cast<std::uint32_t>(kChannelsT);
         if (tok < batch) {
 #pragma unroll
           for (int v = 0; v < 4; ++v) {
@@ -1456,7 +1459,7 @@ bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
 bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
                      std::size_t batch, std::size_t m, std::size_t k,
                      bool fast, hipStream_t stream) {
-  if (batch < 96 || m != 12288 || k != 2560) {
+  if (batch < 96 || !((m == 12288 && k == 2560) || (m == 8192 && k == 2048))) {
     return false;
   }
   const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
@@ -1475,12 +1478,25 @@ bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
                    const float* conv_w, const float* history, float* qkvz,
                    float* convolved, std::uint32_t n_tokens, std::uint32_t m,
                    std::uint32_t k, std::uint32_t channels,
-                   std::uint32_t kernel, hipStream_t stream, bool fast_qkv) {
-  if (n_tokens < kF16WideRows || m != 16384 || k != 2560 || channels != 10240 ||
+                   std::uint32_t kernel, hipStream_t stream, bool fast_qkv,
+                   bool fast_gate) {
+  const bool wide2560 = m == 16384 && k == 2560 && channels == 10240;
+  const bool wide2048 = m == 12288 && k == 2048 && channels == 8192;
+  if (n_tokens < kF16WideRows || (!wide2560 && !wide2048) ||
       kernel != kSsmConvTaps) {
     return false;
   }
-  if (fast_qkv) {
+  if (wide2048) {
+    if (fast_qkv || fast_gate) {
+      return false;  // the 12288-row geometry is type 100 on both halves
+    }
+    hipLaunchKernelGGL(
+        (Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 1, 8192, 8192>),
+        dim3((n_tokens + 127) / 128, m / 256), dim3(kThreads), 0, stream, w0,
+        w1, x, qkvz, n_tokens, m, k, conv_w, convolved);
+  } else if (!fast_gate) {
+    return false;  // the 16384-row geometry keeps its type-101 gate
+  } else if (fast_qkv) {
     hipLaunchKernelGGL(
         (Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, true, true>),
         dim3((n_tokens + 127) / 128, m / 256), dim3(kThreads), 0, stream, w0,
@@ -1527,6 +1543,7 @@ int Fp4F16PrefillMinWavesPerSimd(char* report, std::size_t report_bytes) {
       {"split<256,128,2,8,1,t>", (const void*)Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, true>},
       {"ssm<256,128,2,8,1,f,t>", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, true>},
       {"ssm<256,128,2,8,1,t,t>", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, true, true>},
+      {"ssm<256,128,2,8,1,f,f,8192>", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 1, 8192, 8192>},
       {"ssm-boundary", (const void*)SsmConvBoundaryKernel},
       {"int8<64,128,4,2,4>", (const void*)Fp4Int8GemmKernel<64, 128, 4, 2, 4, true>},
       {"int8<64,128,4,2,4,hc>", (const void*)Fp4Int8GemmKernel<64, 128, 4, 2, 4, true, true>},

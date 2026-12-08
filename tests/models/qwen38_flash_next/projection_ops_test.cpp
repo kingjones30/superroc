@@ -298,8 +298,9 @@ void CheckAttentionProjection(const void* weights, const __half* input,
 }
 
 void CheckHcDownProjection(const void* w, const void* tiled,
-                           const float* projected, std::uint32_t batch) {
-  const std::size_t count = std::size_t(batch) * 320;
+                           const float* projected, std::uint32_t batch,
+                           std::uint32_t rows, std::uint32_t cols) {
+  const std::size_t count = std::size_t(batch) * rows;
   float* activated = nullptr;
   __half* reference = nullptr;
   __half* output = nullptr;
@@ -324,7 +325,7 @@ void CheckHcDownProjection(const void* w, const void* tiled,
   CheckHip(hipStreamCreate(&stream), "HC stream");
   CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal),
            "HC capture");
-  if (!q::HcDownF16Gemm(w, tiled, output + 8, batch, stream))
+  if (!q::HcDownF16Gemm(w, tiled, output + 8, batch, stream, rows, cols))
     throw std::runtime_error("fused HC down rejected the model shape");
   CheckHip(hipStreamEndCapture(stream, &graph), "HC capture end");
   CheckHip(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0),
@@ -344,7 +345,7 @@ void CheckHcDownProjection(const void* w, const void* tiled,
       throw std::runtime_error(
           "fused HC down changed rounding, guards or replay");
   }
-  if (q::HcDownF16Gemm(w, tiled, output + 8, 95, nullptr))
+  if (q::HcDownF16Gemm(w, tiled, output + 8, 95, nullptr, rows, cols))
     throw std::runtime_error("fused HC down accepted a short batch");
   CheckHip(hipGraphExecDestroy(replay), "HC graph free");
   CheckHip(hipGraphDestroy(graph), "HC graph definition free");
@@ -649,9 +650,10 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
     CheckSsmProjection(d_w, d_x_half, d_f16, f16,
                        static_cast<std::uint32_t>(batch));
   }
-  if (m == 320 && k == 10240 && batch >= 96) {
-    CheckHcDownProjection(d_w, d_tiled, d_w8,
-                          static_cast<std::uint32_t>(batch));
+  if (((m == 320 && k == 10240) || (m == 256 && k == 8192)) && batch >= 96) {
+    CheckHcDownProjection(d_w, d_tiled, d_w8, static_cast<std::uint32_t>(batch),
+                          static_cast<std::uint32_t>(m),
+                          static_cast<std::uint32_t>(k));
   }
   if (m == 13312 && k == 2560 && batch >= 128) {
     CheckAttentionProjection(d_w, d_x_half, d_f16,
@@ -969,6 +971,10 @@ int main() {
     // HC down fusion: its first supported batch and a partial final tile.
     ok = Run(96, 320, 10240, 0x320A96U, 2) < 1e-2 && ok;
     ok = Run(2049, 320, 10240, 0x320A2049U, 2) < 1e-2 && ok;
+    // Qwen4's HC down fusion: the same two batch widths at 256 rows over
+    // K = 8192.
+    ok = Run(96, 256, 8192, 0x8192A96U, 2) < 1e-2 && ok;
+    ok = Run(2049, 256, 8192, 0x81922049U, 2) < 1e-2 && ok;
     // The wide routes from their first row count, and ragged sizes under a
     // tile.
     for (const std::size_t rows : {128U, 129U, 255U, 1023U}) {

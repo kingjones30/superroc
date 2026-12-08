@@ -91,15 +91,15 @@ std::vector<float> Download(HipBuffer<float>* source, std::size_t count) {
 
 // Fusing the projection must preserve every downstream representation,
 // including the inject partials' reduction order and quantization ties.
-void CheckFusedProjection(std::uint32_t tokens) {
-  constexpr std::size_t kRank = 320;
-  constexpr std::size_t kDim = kStreams * kHidden;
-  const std::size_t mixed_count = static_cast<std::size_t>(tokens) * kHidden;
+void CheckFusedProjection(std::uint32_t tokens, std::size_t hidden,
+                          std::size_t rank) {
+  const std::size_t kDim = kStreams * hidden;
+  const std::size_t mixed_count = static_cast<std::size_t>(tokens) * hidden;
   const std::size_t inject_count = static_cast<std::size_t>(tokens) * kStreams *
-                                   q::HcInjectPartsVec4(kHidden);
-  const std::size_t q8_bytes = q::Q8TiledBytes(tokens, kHidden);
+                                   q::HcInjectPartsVec4(hidden);
+  const std::size_t q8_bytes = q::Q8TiledBytes(tokens, hidden);
   const auto low =
-      MakeValues(static_cast<std::size_t>(tokens) * kRank, 0x12345678U, 1.0F);
+      MakeValues(static_cast<std::size_t>(tokens) * rank, 0x12345678U, 1.0F);
   const auto norm =
       MakeValues(static_cast<std::size_t>(tokens) * kDim, 0x87654321U, 0.5F);
   std::vector<__half> low_half(low.size()), norm_half(norm.size());
@@ -107,7 +107,7 @@ void CheckFusedProjection(std::uint32_t tokens) {
                  [](float v) { return __float2half_rn(v); });
   std::transform(norm.begin(), norm.end(), norm_half.begin(),
                  [](float v) { return __float2half_rn(v); });
-  std::vector<std::uint8_t> weights(kDim * (kRank / 32) * 34);
+  std::vector<std::uint8_t> weights(kDim * (rank / 32) * 34);
   std::uint32_t seed = 0xABCD0123U;
   for (std::size_t block = 0; block < weights.size() / 34; ++block) {
     const __half scale = __float2half_rn(
@@ -138,12 +138,12 @@ void CheckFusedProjection(std::uint32_t tokens) {
   CheckHip(hipMemset(d_ref_q8.get(), 0, q8_bytes), "clear reference Q8");
   CheckHip(hipMemset(d_out_q8.get(), 0, q8_bytes), "clear fused Q8");
   if (!q::DenseF16Gemm(d_up.get(), d_low.get(), d_gate.get(), tokens, kDim,
-                       kRank, nullptr)) {
+                       rank, nullptr)) {
     throw std::runtime_error("HC reference projection rejected");
   }
   q::HcMixEpilogueVec4F16(d_norm.get(), d_gate.get(), d_inject_w.get(),
                           d_ref.get(), d_ref_half.get(), d_ref_q8.get(),
-                          d_ref_inject.get(), tokens, kHidden, nullptr);
+                          d_ref_inject.get(), tokens, hidden, nullptr);
   const auto exact = [](auto& reference, auto& actual, const char* name) {
     std::vector<std::uint8_t> a(reference.bytes()), b(actual.bytes());
     CheckHip(
@@ -166,7 +166,7 @@ void CheckFusedProjection(std::uint32_t tokens) {
                          outputs & 1 ? d_out_half.get() : nullptr,
                          outputs & 2 ? d_out_q8.get() : nullptr,
                          outputs & 4 ? d_out_inject.get() : nullptr, tokens,
-                         kHidden, kRank, nullptr)) {
+                         hidden, rank, nullptr)) {
       throw std::runtime_error("HC fused projection rejected");
     }
     exact(d_ref, d_out, "F32 mixed row");
@@ -179,7 +179,7 @@ void CheckFusedProjection(std::uint32_t tokens) {
   }
   if (!q::HcMixF16Gemm(d_up.get(), d_low.get(), d_norm.get(), d_inject_w.get(),
                        nullptr, d_out_half.get(), nullptr, d_out_inject.get(),
-                       tokens, kHidden, kRank, nullptr))
+                       tokens, hidden, rank, nullptr))
     throw std::runtime_error("HC F16-only projection rejected");
   exact(d_ref_half, d_out_half, "F16-only mixed row");
   exact(d_ref_inject, d_out_inject, "F16-only inject partials");
@@ -190,8 +190,12 @@ void CheckFusedProjection(std::uint32_t tokens) {
 
 int main() {
   try {
-    CheckFusedProjection(96);
-    CheckFusedProjection(2049);
+    CheckFusedProjection(96, kHidden, 320);
+    CheckFusedProjection(2049, kHidden, 320);
+    // Qwen4's hidden 2048 / rank 256 takes the same fused route; the switch
+    // does not affect this direct operator call.
+    CheckFusedProjection(96, 2048, 256);
+    CheckFusedProjection(2049, 2048, 256);
     constexpr std::size_t kHcDim = static_cast<std::size_t>(kHidden) * kStreams;
     constexpr std::size_t kRows = static_cast<std::size_t>(kTokens) * kHcDim;
     constexpr std::size_t kMixed = static_cast<std::size_t>(kTokens) * kHidden;

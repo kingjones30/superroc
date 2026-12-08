@@ -108,6 +108,14 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Changed
 
+- Qwen4-35B-A3B prompt passes are about 10 % faster: the linear-attention
+  projection runs fused with its convolution and one split projection
+  writes the attention query and gate (two exact family switches,
+  `SUPERROC_FN_PF_SSM_2048` and `SUPERROC_FN_PF_QSPLIT_2048`, replies
+  unchanged), and the hyper-connection mixer projections run on the fused
+  half-precision kernels (`SUPERROC_FN_PF_HCMIX_2048`, on by default; values
+  change slightly, so a reply to a long prompt can differ; `=0` gives the
+  separate projections).
 - Qwen4-35B-A3B: the drafter proposes with a whole-row hidden-state norm and
   skips drafts below a top probability of 0.5 by default (generation about
   5 % faster, replies unchanged); `LFN_MTP_HNORM_GROUPED=1` and

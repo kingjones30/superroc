@@ -813,16 +813,19 @@ float HostSsmConv(const float* w, float x0, float x1, float x2, float x3) {
   return acc / (1.0f + std::exp(-acc));
 }
 
-// Fp4SsmF16Gemm vs two separate Fp4DenseF16Gemm runs
-// (raw rows must be BITWISE identical: same tile, same K order) and the
-// convolved rows vs a host 4-tap reference (silu/exp to ~1ulp). fast_qkv
-// runs the qkv tensor in the FAST (17-byte block) layout, which the fused
-// kernel takes through its own instantiation.
-void SsmFusedCase(std::size_t batch, bool fast_qkv = false) {
+// Fp4SsmF16Gemm vs two separate Fp4DenseF16Gemm runs (raw rows must be
+// BITWISE identical: same K order) and the convolved rows vs a host
+// 4-tap reference (silu/exp to ~1ulp). fast_qkv/fast_gate select the
+// FAST (17-byte) layout per tensor. The (2048,8192,4096) both-type-100
+// case mirrors production's Dense -> Fp4DenseF16Gemm x2 + SsmConv4Kernel
+// (in GatedDeltaNet); HostSsmConv is that kernel's host twin.
+void SsmFusedCase(std::size_t batch, bool fast_qkv = false,
+                  bool fast_gate = true, std::size_t k = 2560,
+                  std::size_t qkv = 10240, std::size_t gate = 6144) {
   g_hip_case = __func__;
-  const std::size_t k = 2560, qkv = 10240, gate = 6144, m = 16384;
+  const std::size_t m = qkv + gate;
   auto wq = MakeFp4(qkv, k, fast_qkv);
-  auto wg = MakeFp4(gate, k, true);
+  auto wg = MakeFp4(gate, k, fast_gate);
   std::vector<__half> xh(batch * k);
   for (__half& v : xh) {
     v = __float2half(static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f);
@@ -855,7 +858,7 @@ void SsmFusedCase(std::size_t batch, bool fast_qkv = false) {
       static_cast<float*>(d_qkvz.p), static_cast<float*>(d_conv.p),
       static_cast<std::uint32_t>(batch), static_cast<std::uint32_t>(m),
       static_cast<std::uint32_t>(k), static_cast<std::uint32_t>(qkv), 4, st,
-      fast_qkv);
+      fast_qkv, fast_gate);
   LFP_LAUNCHED();
   Check(ok, "ssm launcher returned false");
   const bool ok1 = rocm::Fp4DenseF16Gemm(
@@ -864,7 +867,7 @@ void SsmFusedCase(std::size_t batch, bool fast_qkv = false) {
   LFP_LAUNCHED();
   const bool ok2 = rocm::Fp4DenseF16Gemm(
       d_wg.p, static_cast<const __half*>(d_x.p), static_cast<float*>(d_raw2.p),
-      batch, gate, k, true, st);
+      batch, gate, k, fast_gate, st);
   LFP_LAUNCHED();
   Check(ok1 && ok2, "ssm ref launchers returned false");
   const bool okr = rocm::Fp4SsmF16Gemm(
@@ -873,7 +876,7 @@ void SsmFusedCase(std::size_t batch, bool fast_qkv = false) {
       static_cast<float*>(d_qkvz2.p), static_cast<float*>(d_conv2.p),
       static_cast<std::uint32_t>(batch), static_cast<std::uint32_t>(m),
       static_cast<std::uint32_t>(k), static_cast<std::uint32_t>(qkv), 4, st,
-      fast_qkv);
+      fast_qkv, fast_gate);
   LFP_LAUNCHED();
   Check(okr, "ssm replay failed");
   LFP_HIP_CHECK(hipStreamSynchronize(st));
@@ -941,10 +944,13 @@ void SsmFusedCase(std::size_t batch, bool fast_qkv = false) {
 
 // Fp4SplitF16Gemm vs Fp4DenseF16Gemm + UnpackQGate.
 // Same tile and K order feed the same scatter, so q|gate must be
-// BITWISE identical to the two-kernel reference (24 heads x d256).
-void SplitCase(std::size_t batch) {
+// BITWISE identical to the two-kernel reference (heads x d256; the
+// 24-head x d256 = 12288-row geometry and the 16-head x d256 =
+// 8192-row one both take the launcher).
+void SplitCase(std::size_t batch, std::size_t heads, std::size_t m,
+               std::size_t k) {
   g_hip_case = __func__;
-  const std::size_t m = 12288, k = 2560, width = m / 2;
+  const std::size_t width = m / 2;
   auto w = MakeFp4(m, k, true);
   std::vector<__half> xh(batch * k);
   for (__half& v : xh) {
@@ -971,7 +977,8 @@ void SplitCase(std::size_t batch) {
   rocm::UnpackQGate(static_cast<const float*>(d_qg.p),
                     static_cast<std::uint32_t>(m), static_cast<float*>(d_qr.p),
                     static_cast<float*>(d_gr.p), nullptr, nullptr,
-                    static_cast<std::uint32_t>(batch), 24, 256, 0, st);
+                    static_cast<std::uint32_t>(batch),
+                    static_cast<std::uint32_t>(heads), 256, 0, st);
   LFP_LAUNCHED();
   const bool ok2 = rocm::Fp4SplitF16Gemm(
       d_w.p, static_cast<const __half*>(d_x.p), static_cast<float*>(d_q2.p),
@@ -999,8 +1006,10 @@ void SplitCase(std::size_t batch) {
         "nondeterministic split gate");
   const bool q_ok = std::memcmp(q.data(), qr.data(), q.size() * 4) == 0;
   const bool g_ok = std::memcmp(g.data(), gr.data(), g.size() * 4) == 0;
-  std::printf("split batch=%4zu q_bitwise=%d gate_bitwise=%d\n", batch, q_ok,
-              g_ok);
+  std::printf(
+      "split batch=%4zu heads=%2zu m=%5zu k=%4zu q_bitwise=%d "
+      "gate_bitwise=%d\n",
+      batch, heads, m, k, q_ok, g_ok);
   Check(q_ok && g_ok, "split mismatch");
   LFP_HIP_CHECK(hipStreamDestroy(st));
 }
@@ -1048,14 +1057,25 @@ int main() {
   SsmFusedCase(2048);
   SsmFusedCase(1024, true);
   SsmFusedCase(2048, true);
+  SsmFusedCase(1024, false, false, 2048, 8192, 4096);
+  SsmFusedCase(1161, false, false, 2048, 8192, 4096);
+  Check(!rocm::Fp4SsmF16Gemm(nullptr, nullptr, nullptr, nullptr, nullptr,
+                             nullptr, nullptr, 1024, 12288, 2048, 8192, 4,
+                             nullptr, false, true),
+        "ssm 2048 gate-type guard missing");
   Check(!rocm::Fp4SplitF16Gemm(nullptr, nullptr, nullptr, nullptr, 95, 12288,
                                2560, true, nullptr),
         "split batch guard missing");
   Check(!rocm::Fp4SplitF16Gemm(nullptr, nullptr, nullptr, nullptr, 96, 12287,
                                2560, true, nullptr),
         "split geometry guard missing");
-  SplitCase(2048);
-  SplitCase(96);
+  SplitCase(2048, 24, 12288, 2560);
+  SplitCase(96, 24, 12288, 2560);
+  // The hidden-2048 attention query: 16 heads x d256, m = 8192, k = 2048,
+  // the second geometry the launcher takes (SUPERROC_FN_PF_QSPLIT_2048 in
+  // the executor). A ragged batch (1161) covers the token-tile tail.
+  SplitCase(1024, 16, 8192, 2048);
+  SplitCase(1161, 16, 8192, 2048);
   if (failures == 0) {
     std::puts("FP4_F16_TEST PASS");
   } else {

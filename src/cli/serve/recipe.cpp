@@ -991,6 +991,12 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_ROUND_OVERLAP", "1", kExact}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_FUSE_MOE_COMBINE", "1", kExact}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_FUSE_ATTN_PREP", "1", kExact}},
+    // Prompt pass on the 2048-wide profile (Qwen4): the linear-attention
+    // projection fused with its convolution, and the attention query and
+    // gate written by one split projection. Both reproduce the separate
+    // kernels bit for bit; the 2560-wide profile always runs them.
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_PF_SSM_2048", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_PF_QSPLIT_2048", "1", kExact}},
     // Ling 3 (bailingmoe3).
     {ModelFamilyId::kBailingMoe3, {"SUPERROC_LING3_DECODE_FUSE", "1", kExact}},
     {ModelFamilyId::kBailingMoe3,

@@ -8930,15 +8930,17 @@ void LaunchW8A8Tail(const void* w, const void* x_tiled,
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                    std::uint32_t n_tokens, hipStream_t stream,
                    std::uint32_t rows, std::uint32_t cols) {
-  // The grid and tail below are written for 320 rows over K = 10240.
+  // Written and tested for 320 rows over K = 10240 and 256 rows over K = 8192.
+  const bool known =
+      (rows == 320 && cols == 10240) || (rows == 256 && cols == 8192);
   if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr ||
-      rows != 320 || cols != 10240)
+      !known)
     return false;
-  const std::size_t tiled = W8A8TailSplit(n_tokens, 10240);
+  const std::size_t tiled = W8A8TailSplit(n_tokens, cols);
   hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true>),
-                     dim3((tiled + 127) / 128, 5), dim3(kThreads), 0, stream, w,
-                     x_tiled, out, tiled, 320, 10240);
-  LaunchW8A8Tail<true>(w, x_tiled, out, tiled, n_tokens, 320, 10240, stream);
+                     dim3((tiled + 127) / 128, rows / 64), dim3(kThreads), 0,
+                     stream, w, x_tiled, out, tiled, rows, cols);
+  LaunchW8A8Tail<true>(w, x_tiled, out, tiled, n_tokens, rows, cols, stream);
   return true;
 }
 
@@ -10624,8 +10626,9 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank,
                   hipStream_t stream) {
-  if (n_tokens < 96 || hidden != 2560 || rank != 320 || up == nullptr ||
-      low_rank == nullptr || xn == nullptr ||
+  if (n_tokens < 96 ||
+      !((hidden == 2560 && rank == 320) || (hidden == 2048 && rank == 256)) ||
+      up == nullptr || low_rank == nullptr || xn == nullptr ||
       (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
       (inject_w != nullptr && inject == nullptr)) {
     return false;

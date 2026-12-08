@@ -152,9 +152,11 @@ value cache; it matters at long context (about +11 % decode at 16K tokens and
 switches (`SUPERROC_FN_XPERT_FUSE`, `SUPERROC_FN_ROUND_OVERLAP`,
 `SUPERROC_FN_FUSE_MOE_COMBINE`, `SUPERROC_FN_FUSE_ATTN_PREP`) act only in the
 token-by-token steps of generation, not in the prompt pass
-(`SUPERROC_FN_ROUND_OVERLAP` only while the MTP drafter drafts); a
-Qwen4 Q4_K_M file holds them by default, since they gain nothing measurable
-there. The Flash-Next stock UD-Q4_K_XL file (layout `0c3a663962f4c3cc`) is
+(`SUPERROC_FN_ROUND_OVERLAP` only while the MTP drafter drafts); two more
+(`SUPERROC_FN_PF_SSM_2048`, `SUPERROC_FN_PF_QSPLIT_2048`) act in the prompt
+pass of Qwen4's 2048-wide layers and do nothing on Flash-Next. A
+Qwen4 Q4_K_M file holds all of them by default, since they gain nothing
+measurable there. The Flash-Next stock UD-Q4_K_XL file (layout `0c3a663962f4c3cc`) is
 not a checked layout either, so it holds them unless `--recipe family` is given; on release 0.22.6 that gave the
 same replies and a generation rate within one run's variation (52.5 / 53.1 / 50.2 against 52.4 / 52.2 / 49.5 tok/s
 after about 2K, 8K and 32K prompt tokens, MTP drafter;

@@ -118,10 +118,16 @@ changed in 0.22.3) and 5.1121 for the ROCmFP4 file + overlay (unchanged).
 The `qwen4exp` family's exact switches ([Model recipes](../../recipes.md)) change speed only and are on by default for the
 ROCmFP4 file's storage layout: the fused small-batch FP4 expert route (`SUPERROC_FN_XPERT_FUSE`), the n-gram reads started
 during drafting (`SUPERROC_FN_ROUND_OVERLAP`), the MoE epilogue folded into the following combine
-(`SUPERROC_FN_FUSE_MOE_COMBINE`) and the Q/K/V attention prep in one launch (`SUPERROC_FN_FUSE_ATTN_PREP`). They act in
+(`SUPERROC_FN_FUSE_MOE_COMBINE`) and the Q/K/V attention prep in one launch (`SUPERROC_FN_FUSE_ATTN_PREP`). These four act in
 the token-by-token steps, not in the prompt pass: `SUPERROC_FN_ROUND_OVERLAP` only while the MTP drafter drafts, the
-other three also in plain one-token decode. A Q4_K_M file gets none of them by default (`--recipe family` applies them); the family has no tuned
-tier.
+other three also in plain one-token decode. Two more act in the prompt pass of this model's 2048-wide layers: the
+linear-attention projection fused with its convolution (`SUPERROC_FN_PF_SSM_2048`) and the attention query and gate written
+by one split projection (`SUPERROC_FN_PF_QSPLIT_2048`). A Q4_K_M file gets none of the six by default (`--recipe family`
+applies them); the family has no tuned tier.
+
+Prompt passes also run the hyper-connection mixer projections on the fused half-precision kernels by default
+(`SUPERROC_FN_PF_HCMIX_2048`). That route is not exact against the separate projections and was checked for quality
+instead; set it to `0` to use the separate projections.
 
 On a stock K-quant file such as the official Q4_K_M, wide batches run three routes by default that are not
 exact against the slower reference routes and were checked for quality instead: routed experts and dense projections on the

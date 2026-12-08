@@ -61,9 +61,10 @@ Command-line options that matter for this model:
 | `--think on` or `off`, `--reasoning-effort LEVEL` | the template's: thinking on, `xhigh` | Thinking and its effort; see [reasoning controls](../../SERVER.md#reasoning-controls). |
 | `--mmproj FILE` | `mmproj-BF16.gguf` in the model's folder or the folder above it | Image input. |
 
-**The family recipe.** Flash-Next and Qwen4 share the `qwen4exp` family. It has an exact tier only: four switches that
+**The family recipe.** Flash-Next and Qwen4 share the `qwen4exp` family. It has an exact tier only: switches that
 change speed and leave every value bit for bit the same (`SUPERROC_FN_XPERT_FUSE`, `SUPERROC_FN_ROUND_OVERLAP`,
-`SUPERROC_FN_FUSE_MOE_COMBINE`, `SUPERROC_FN_FUSE_ATTN_PREP`). Without `--recipe` they are set only for a file whose
+`SUPERROC_FN_FUSE_MOE_COMBINE`, `SUPERROC_FN_FUSE_ATTN_PREP`, and two that act only on Qwen4's 2048-wide layers,
+`SUPERROC_FN_PF_SSM_2048` and `SUPERROC_FN_PF_QSPLIT_2048`). Without `--recipe` they are set only for a file whose
 storage layout they were checked on; for Flash-Next that is the ROCmFP4 STRIX_LEAN imatrix layout `31bb41d035763276`,
 which the Uncensored ROCmFP4 build has (read from its single-file form). The UD-Q4_K_XL file has layout `0c3a663962f4c3cc`, so the server holds
 them (`GET /props` reports `"tier": "held"`) and `--recipe family` applies them. On release 0.22.6 with the MTP drafter,
@@ -83,6 +84,8 @@ Environment variables, each read once per process (at load or at its first use):
 | `SUPERROC_FN_ROUND_OVERLAP=1` | family switch | Starts reading the n-gram rows of the verify rows while the drafts are computed. Same values. |
 | `SUPERROC_FN_FUSE_MOE_COMBINE=1` | family switch | Forms the MoE epilogue's result in the following combine kernel. Same values. |
 | `SUPERROC_FN_FUSE_ATTN_PREP=1` | family switch | Prepares attention from split Q/K/V projections in one launch (also read as `SUPERROC_FN_PREP_ATTN_SPLIT=1`). Same values. |
+| `SUPERROC_FN_PF_SSM_2048=1`, `SUPERROC_FN_PF_QSPLIT_2048=1` | family switch | Qwen4 prompt passes: the linear-attention projection runs fused with its convolution, and one split projection writes the attention query and gate. Same values. No effect on Flash-Next, whose prompt pass always runs both. |
+| `SUPERROC_FN_PF_HCMIX_2048` | on | Qwen4 prompt passes: the hyper-connection mixer projections run on the fused half-precision kernels Flash-Next always uses. Values change slightly against the separate projections (quality-checked); `=0` turns it off. |
 | `LFN_VERIFY_ATTN_SHARED=1` | off | A verify batch of 2 to 8 rows reads each key/value tile once. Same values. |
 | `SUPERROC_FN_KQ_EXPERTS`, `SUPERROC_FN_KQ_DENSE` | on | Stock K-quant files (such as UD-Q4_K_XL): prompt passes run Q4_K and Q6_K experts and dense projections through F16 matrix kernels. Values change slightly against the older route (quality-checked); `=0` turns each off. |
 | `SUPERROC_FN_KQ_DOWN_REG` | on | Small K-quant down projections in prompt passes run on the register-weight kernel. Same values; `=0` turns it off. |

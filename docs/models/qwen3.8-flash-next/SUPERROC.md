@@ -38,7 +38,8 @@ superroc serve --host 127.0.0.1 --port 8080 llm -m /path/to/UD-Q4_K_XL/Qwen3.8-F
 The Uncensored ROCmFP4 build has the storage layout the family's exact switches were checked on (`31bb41d035763276`,
 read from the single-file form of the build), so
 since 0.22.4 the server applies them by default: `SUPERROC_FN_XPERT_FUSE`, `SUPERROC_FN_ROUND_OVERLAP`,
-`SUPERROC_FN_FUSE_MOE_COMBINE` and `SUPERROC_FN_FUSE_ATTN_PREP`, which leave every value unchanged. The stock UD-Q4_K_XL file's
+`SUPERROC_FN_FUSE_MOE_COMBINE` and `SUPERROC_FN_FUSE_ATTN_PREP`, which leave every value unchanged (the family's two
+prompt-pass switches for 2048-wide layers are set as well and do nothing on this model). The stock UD-Q4_K_XL file's
 layout (`0c3a663962f4c3cc`) was not checked, so the server holds them for it; `--recipe family` applies them
 ([settings](README.md#settings)). For a prompt of 32K tokens raise `--context` above 32768.
 

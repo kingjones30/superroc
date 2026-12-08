@@ -203,6 +203,48 @@ bool FuseMoeCombine() {
   }();
   return on;
 }
+/// SUPERROC_FN_PF_SSM_2048=1: on the 2048-wide profile the prompt pass runs
+/// the linear-attention qkv|gate projection (8192|4096 rows) and its
+/// convolution as one kernel, the route the 2560-wide profile always takes.
+/// Same bytes as the separate projections and convolution.
+bool PfSsm2048() {
+  static const bool on = [] {
+    const bool set = LfnEnvExact1("SUPERROC_FN_PF_SSM_2048");
+    if (set) {
+      std::fprintf(stderr,
+                   "SUPERROC_FN_PF_SSM_2048 1 (prompt pass: linear-attention "
+                   "projection fused with its convolution)\n");
+    }
+    return set;
+  }();
+  return on;
+}
+/// SUPERROC_FN_PF_QSPLIT_2048=1: on the 2048-wide profile the prompt pass
+/// writes the attention query and gate halves from one split projection, as
+/// the 2560-wide profile always does. Same bytes as the two-kernel form.
+bool PfQSplit2048() {
+  static const bool on = [] {
+    const bool set = LfnEnvExact1("SUPERROC_FN_PF_QSPLIT_2048");
+    if (set) {
+      std::fprintf(stderr,
+                   "SUPERROC_FN_PF_QSPLIT_2048 1 (prompt pass: attention "
+                   "query and gate from one split projection)\n");
+    }
+    return set;
+  }();
+  return on;
+}
+/// SUPERROC_FN_PF_HCMIX_2048 (default on; =0 turns it off): on the 2048-wide
+/// profile (mixer rank 256) the prompt pass takes the fused half-precision
+/// mixer projections the 2560-wide profile always runs. Not exact against
+/// the separate projections; quality gated.
+bool PfHcMix2048() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FN_PF_HCMIX_2048");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
 /// The attention-prep fusion answers to either its original name
 /// (SUPERROC_FN_PREP_ATTN_SPLIT) or SUPERROC_FN_FUSE_ATTN_PREP; both enable
 /// the same bit-identical PrepareAttentionSplit path.
@@ -3693,7 +3735,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                       c.hidden_size <= model_->max_half_cols();
   const bool fused_projection =
       xn_half_ && n_tokens >= 96 && extras && c.hc_count == 4 &&
-      c.hidden_size == 2560 && c.hc_low_rank == 320 &&
+      ((c.hidden_size == 2560 && c.hc_low_rank == 320) ||
+       (PfHcMix2048() && c.hidden_size == 2048 && c.hc_low_rank == 256)) &&
       // The fused down kernels read Q8_0 or FP4 FAST blocks.
       (m.down.type == GgmlType::kQ8_0 ||
        m.down.type == GgmlType::kQ4_0_ROCMFP4_FAST) &&
@@ -4133,34 +4176,45 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     z = s_.qkvz + channels;
     qkv_stride = z_stride = l.ssm_in.rows;
   } else if (!projections_ready) {
-    // The fused 16384-row qkv|gate projection with the
-    // SsmConv epilogue (one activation pass, no SsmConv4Kernel). Exact
-    // geometry + wide batch only; decode, short batches, speculative
-    // re-entry and the kill switch keep the two separate projections.
+    // The fused qkv|gate projection with the SsmConv epilogue (one
+    // activation pass, no SsmConv4Kernel): 10240|6144 rows at hidden 2560,
+    // and 8192|4096 rows at hidden 2048 under SUPERROC_FN_PF_SSM_2048.
+    // Exact geometry + wide batch only; decode, short batches, speculative
+    // re-entry and the kill switch keep the two separate projections. The
+    // 2048 arm also steps aside for a chunk that captures a prefix: the
+    // fused kernel writes no checkpoint rows.
     bool ssm_fused = false;
+    const bool ssm_2560 = (l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4 ||
+                           (l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
+                            SsmFusedFastQkv())) &&
+                          l.ssm_gate.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
+                          l.ssm_qkv.rows == 10240 && l.ssm_gate.rows == 6144;
+    const bool ssm_2048 = PfSsm2048() && checkpoint.history == nullptr &&
+                          checkpoint2.history == nullptr &&
+                          c.hidden_size <= model_->max_half_cols() &&
+                          l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4 &&
+                          l.ssm_gate.type == GgmlType::kQ4_0_ROCMFP4 &&
+                          l.ssm_qkv.rows == 8192 && l.ssm_gate.rows == 4096;
     if (!speculative && n_tokens >= kWidePrefillRows &&
         n_tokens <= options_.max_batch && Fp4PrefillF16() &&
         !FnInt4Applies(l.ssm_qkv, n_tokens) &&
-        !FnInt4Applies(l.ssm_gate, n_tokens) &&
-        (l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4 ||
-         (l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
-          SsmFusedFastQkv())) &&
-        l.ssm_gate.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
-        l.ssm_qkv.rows == 10240 && l.ssm_gate.rows == 6144 &&
+        !FnInt4Applies(l.ssm_gate, n_tokens) && (ssm_2560 || ssm_2048) &&
         l.ssm_qkv.cols == c.hidden_size && l.ssm_gate.cols == c.hidden_size) {
       PrepareHalfInput(x, n_tokens, c.hidden_size);
-      ssm_fused = Fp4SsmF16Gemm(l.ssm_qkv.data, l.ssm_gate.data,
-                                static_cast<const __half*>(s_.x_half),
-                                l.ssm_conv1d.f32(), s.conv_state, s_.qkvz,
-                                s_.conv_scratch, n_tokens, 16384, c.hidden_size,
-                                channels, c.ssm_conv_kernel, stream_,
-                                l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4_FAST);
+      ssm_fused = Fp4SsmF16Gemm(
+          l.ssm_qkv.data, l.ssm_gate.data,
+          static_cast<const __half*>(s_.x_half), l.ssm_conv1d.f32(),
+          s.conv_state, s_.qkvz, s_.conv_scratch, n_tokens,
+          l.ssm_qkv.rows + l.ssm_gate.rows, c.hidden_size, channels,
+          c.ssm_conv_kernel, stream_,
+          l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4_FAST,
+          l.ssm_gate.type == GgmlType::kQ4_0_ROCMFP4_FAST);
     }
     if (ssm_fused) {
       convolved = true;
       qkv = s_.qkvz;
       z = s_.qkvz + channels;
-      qkv_stride = z_stride = 16384;
+      qkv_stride = z_stride = l.ssm_qkv.rows + l.ssm_gate.rows;
     } else {
       Q8Input xq;
       const bool ssm_fp4 = IsFp4(l.ssm_qkv.type) && IsFp4(l.ssm_gate.type);
@@ -4329,7 +4383,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         (l.attn_q.type == GgmlType::kQ4_0_ROCMFP4 ||
          l.attn_q.type == GgmlType::kQ4_0_ROCMFP4_FAST) &&
         c.head_dim == 256 && l.attn_q.rows == 2 * c.AttentionQDim() &&
-        l.attn_q.cols == c.hidden_size) {
+        l.attn_q.cols == c.hidden_size &&
+        (c.hidden_size == 2560 || PfQSplit2048())) {
       PrepareHalfInput(x, n_tokens, c.hidden_size);
       attn_split = Fp4SplitF16Gemm(
           l.attn_q.data, static_cast<const __half*>(s_.x_half), s_.q,

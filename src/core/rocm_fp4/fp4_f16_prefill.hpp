@@ -298,11 +298,11 @@ bool Fp4DenseF16GemmTile(int tile, const void* w, const __half* x, float* out,
                          std::size_t batch, std::size_t m, std::size_t k,
                          bool fast, hipStream_t stream);
 
-/// Fused FP4 SSM projection: rows [0,10240) from the
-/// type-100 qkv tensor, rows [10240,16384) from the type-101 gate tensor,
-/// one activation pass, with the SsmConv epilogue (raw rows to `qkvz`,
-/// convolved qkv to `convolved`, tile edges via SsmConvBoundaryKernel).
-/// Wide batches only (n_tokens >= 1024); anything else returns false.
+/// Fused FP4 SSM projection over split qkv|gate tensors (raw rows to
+/// `qkvz`, convolved qkv to `convolved`, tile edges via
+/// SsmConvBoundaryKernel). Geometries: (16384,2560,10240) gate type 101,
+/// or (12288,2048,8192) both type 100. Wide batches only; else false.
+/// fast_qkv/fast_gate: type 101 (17 B) vs type 100 (18 B) per tensor.
 /// Split-output FP4 GEMM: rows [h*512, h*512+256)
 /// to `q`, rows [h*512+256, h*512+512) to `gate` (the 24-head x d256
 /// interleave); q/gate are [batch][m/2]. Exact geometry (m == 12288,
@@ -316,7 +316,7 @@ bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
                    float* convolved, std::uint32_t n_tokens, std::uint32_t m,
                    std::uint32_t k, std::uint32_t channels,
                    std::uint32_t kernel, hipStream_t stream,
-                   bool fast_qkv = false);
+                   bool fast_qkv = false, bool fast_gate = true);
 
 // Occupancy proof hook: every ported
 // instantiation must hold >= 2 waves/SIMD. Returns the minimum

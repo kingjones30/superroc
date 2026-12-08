@@ -1434,6 +1434,8 @@ void TestCheckedLayouts() {
     bool overlap = false;
     bool combine = false;
     bool prep = false;
+    bool ssm = false;
+    bool qsplit = false;
     bool tuned = false;
     for (const cli::FamilySwitch& sw : cli::FamilySwitches("qwen4exp")) {
       const bool exact_on =
@@ -1443,10 +1445,12 @@ void TestCheckedLayouts() {
       combine =
           combine || (sw.key == "SUPERROC_FN_FUSE_MOE_COMBINE" && exact_on);
       prep = prep || (sw.key == "SUPERROC_FN_FUSE_ATTN_PREP" && exact_on);
+      ssm = ssm || (sw.key == "SUPERROC_FN_PF_SSM_2048" && exact_on);
+      qsplit = qsplit || (sw.key == "SUPERROC_FN_PF_QSPLIT_2048" && exact_on);
       tuned = tuned || sw.tier == cli::FamilyTier::kTuned;
     }
-    Check(fuse && overlap && combine && prep && !tuned,
-          "qwen4exp has the four exact switches and no tuned tier");
+    Check(fuse && overlap && combine && prep && ssm && qsplit && !tuned,
+          "qwen4exp has the six exact switches and no tuned tier");
   }
   const fs::path qfn = dir / "qfn.gguf";
   WriteTinyGguf(qfn, "qwen4exp", {0, 2});
