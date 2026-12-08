@@ -8,6 +8,10 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Fixed
 
+- Prompt passes on a file whose mixer down weights are not all 8-bit
+  apply the block update to the residual before they normalize it again,
+  and only 8-bit down weights take the 8-bit kernel. Published files are
+  not affected.
 - Flash-Next prompt passes on its 4-bit file no longer save a prompt-cache
   checkpoint with linear-attention input rows the fused projection had not
   written: a pass that saves a checkpoint takes the separate projections,

@@ -3732,6 +3732,17 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                 c.rms_eps, stream_);
   }
+  // A deferring combine left `res` without the block output's update (its
+  // norm is staged). A leg below that normalizes `res` again applies that
+  // update first, in the expression the next combine would use; the next
+  // combine then has nothing to apply.
+  const auto settle_residual = [&] {
+    if (res_deferred_) {
+      HcApplyDeferred(const_cast<float*>(res), s_.block_out, s_.hc_defer_w,
+                      n_tokens, c.hidden_size, stream_);
+      res_deferred_ = false;
+    }
+  };
   const bool extras = n_tokens <= options_.max_batch &&
                       c.hidden_size <= model_->max_half_cols();
   const bool fused_projection =
@@ -3781,6 +3792,10 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       // falls back to a norm plus the generic Dense leg.
       const bool down_fp4 = m.down.type == GgmlType::kQ4_0_ROCMFP4 ||
                             m.down.type == GgmlType::kQ4_0_ROCMFP4_FAST;
+      // The wide route is chosen from the first layer's mixer, so another
+      // mixer's down projection can be of any type: only Q8_0 reads the
+      // staged Q8 norm through W8A8Gemm.
+      const bool down_q8 = m.down.type == GgmlType::kQ8_0;
       // The int8 leg reads the combine-staged Q8 norm: attempt it only when
       // the norm is staged (xn_half_); a decline or an unstaged norm
       // (normed=false head/layer-0/tail: the base reads fresh s_.xn there)
@@ -3792,14 +3807,17 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
             m.down.data, s_.xn_q8t, s_.lo, n_tokens, m.down.rows, m.down.cols,
             m.down.type == GgmlType::kQ4_0_ROCMFP4_FAST, stream_);
       }
-      if (!down_int8_ok && down_fp4) {
+      if (!down_int8_ok && !down_q8) {
+        // An FP4 type the int8 kernel declines, or a type no wide leg
+        // reads: a fresh F32 norm and the generic projection.
+        settle_residual();
         RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                     c.rms_eps, stream_);
         if (!Dense(m.down, s_.xn, s_.lo, n_tokens, error_msg)) {
           return false;
         }
-      } else if (!down_fp4 && !W8A8Gemm(m.down.data, s_.xn_q8t, s_.lo, n_tokens,
-                                        m.down.rows, m.down.cols, stream_)) {
+      } else if (down_q8 && !W8A8Gemm(m.down.data, s_.xn_q8t, s_.lo, n_tokens,
+                                      m.down.rows, m.down.cols, stream_)) {
         AssignError(error_msg, "W8A8 mixer down projection failed");
         return false;
       }
@@ -3925,6 +3943,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     if (!inject_fast) {
       if (xn_half_) {
         xn_q8_ready_ = {};
+        settle_residual();
         RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                     c.rms_eps, stream_);
       }
