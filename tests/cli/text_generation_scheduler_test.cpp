@@ -2836,6 +2836,64 @@ void TestDecodeBatchKeepsEachFirstTokenPreviewOnce() {
          "a request that joins a decode batch keeps its preview once");
 }
 
+void TestPreviewStopSequenceFinishesLikeASoloRun() {
+  using Finish = superroc::server::TextGenerationBackend::FinishReason;
+  // The prompt-logits hook publishes a first token whose piece already
+  // completes the stop sequence. The multi-token first-snapshot path then
+  // finishes the request as a stop sequence; a request whose first decode
+  // step shares a decode batch with a peer must finish exactly the same way,
+  // with the same tokens and text.
+  const auto make_control = [](bool final_advance_required) {
+    auto control = std::make_shared<FakeControl>();
+    control->incremental_text_is_exact = true;
+    control->multi_token_decode = true;
+    control->batched_multi_token_decode = false;
+    control->supports_batched_advance = true;
+    control->preview_first_token = true;
+    control->call_prompt_logits_hook = true;
+    control->final_token_advance_required = final_advance_required;
+    control->output_pieces = {"<STOP>tail", "later", "last", "more", "end",
+                              "six", "seven", "eight", "nine"};
+    return control;
+  };
+  TextGenerationScheduler::RequestMetadata metadata;
+  metadata.stop_sequences = {"<STOP>"};
+
+  // The peer keeps decoding so the stopped request joins its decode batch:
+  // hold the peer inside its first model advance, prefill the stopped
+  // request during the hold, and let both meet at one decode boundary.
+  const auto batched_request = [&](std::size_t limit) {
+    auto control = make_control(limit == 1);
+    control->block_advance_label = 1;
+    auto scheduler = MakeScheduler(control, 2);
+    auto peer = scheduler->Submit({1}, 8, 0.0F);
+    control->WaitForAdvance(1);
+    auto request = scheduler->Submit({2}, limit, 0.0F, {}, true, metadata);
+    control->ReleaseAdvance();
+    auto result = request.Wait();
+    Expect(!peer.Wait().cancelled, "the peer decodes to its own end");
+    return result;
+  };
+
+  for (const std::size_t limit : {8U, 1U}) {
+    const auto solo = MakeScheduler(make_control(limit == 1), 1)
+                          ->Submit({2}, limit, 0.0F, {}, true, metadata)
+                          .Wait();
+    Expect(solo.finish_reason == Finish::kStopSequence &&
+               solo.stop_sequence == "<STOP>" && solo.tokens.size() == 1,
+           "the solo run stops on the preview's own stop sequence");
+    const auto batched = batched_request(limit);
+    Expect(batched.finish_reason == solo.finish_reason &&
+               batched.tokens == solo.tokens &&
+               batched.stop_sequence == solo.stop_sequence &&
+               batched.text == solo.text,
+           "the batched request stops exactly as the same request alone, got "
+           "finish " +
+               std::to_string(static_cast<int>(batched.finish_reason)) +
+               " with " + std::to_string(batched.tokens.size()) + " tokens");
+  }
+}
+
 void TestSnapshotDoesNotBlockOtherRequests() {
   for (const auto [multi, history] :
        {std::pair{false, false}, {true, false}, {false, true}, {true, true}}) {
@@ -3722,6 +3780,7 @@ int main() {
   TestSnapshotDoesNotBlockOtherRequests();
   TestFirstTokenPrecedesSnapshotAndPreservesBudget();
   TestDecodeBatchKeepsEachFirstTokenPreviewOnce();
+  TestPreviewStopSequenceFinishesLikeASoloRun();
   TestIdlePrefillUsesBulkWorkUnit();
   TestConcurrentSharedPrefixesPrefillOnce();
   TestLeaderCancelledBeforeFollowerIsAdmitted();

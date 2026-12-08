@@ -1465,6 +1465,19 @@ struct TextGenerationScheduler::Impl {
     request->phase.store(TextRequestPhase::kDecoding,
                          std::memory_order_release);
     const auto decode_start = Clock::now();
+    // The prompt-logits hook may have published a first token whose piece
+    // already completed a stop sequence. The multi-token first-snapshot path
+    // finishes the request right there, and a request that shares a decode
+    // batch with a peer must finish the same way, before any further
+    // selection or advance.
+    if (request->preview_token && request->stop_filter.stopped()) {
+      request->result.decode_ms +=
+          std::chrono::duration<double, std::milli>(Clock::now() - decode_start)
+              .count();
+      CompleteSuccess(request,
+                      TextGenerationBackend::FinishReason::kStopSequence);
+      return std::nullopt;
+    }
     const auto selection = request->runner_request.SelectNext();
     if (selection.stop) {
       request->result.decode_ms +=
