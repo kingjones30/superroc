@@ -745,8 +745,10 @@ void Session::ResetDraftPolicy() {
   // A fully reused prompt can start decoding without SyncImpl. It still
   // starts a new request: do not inherit a copy cursor or widen its first step.
   lookup_.BeginRequest();
-  // A new request starts its adaptive copy width, run and trace over at 8.
+  // A new request starts its adaptive copy width, run and trace over at 8,
+  // and samples its own first anchor.
   BeginCopyRequest();
+  frontier_token_ = -1;
 }
 
 std::uint32_t Session::Position() const noexcept {
@@ -1414,8 +1416,11 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
   }
   lookup_.BeginRequest();
   // A new prompt is a new request: restart the adaptive copy width, run and
-  // trace (flushing a previous request's pending trace line).
+  // trace (flushing a previous request's pending trace line). Its sampler may
+  // differ from the one that chose the cached frontier anchor (an aborted
+  // request leaves one behind), even when the tokens are unchanged.
   BeginCopyRequest();
+  frontier_token_ = -1;
   if (!valid_)
     Reset();
   // Recurrent state cannot be rewound, so any divergence restarts the
@@ -2076,9 +2081,11 @@ bool Session::DecodeStep(std::size_t max_tokens,
     return false;
   }
   if (pending.chain.empty()) {
-    valid_ = true;
     // A stop sampled at the anchor (or an exhausted row cap) ends the
-    // request here; report its copy trace.
+    // request here, and the next request samples its own anchor.
+    frontier_token_ = -1;
+    valid_ = true;
+    // Report the request's copy trace.
     if (copy_trace_ && (result->stop || result->tokens.size() >= max_tokens)) {
       EmitCopyTrace(/*force=*/true);
     }
@@ -2098,12 +2105,15 @@ bool Session::DecodeStep(std::size_t max_tokens,
   }
   const bool ok = FinishDecode(request, pending, error_msg);
   valid_ = ok;
-  // A finished request leaves settled logits for whatever reads them next.
-  if (ok && (result->stop || result->tokens.size() >= max_tokens) &&
-      !WaitLogits()) {
-    AssignError(error_msg, "frontier logits download failed");
-    valid_ = false;
-    return false;
+  // A finished request leaves settled logits for whatever reads them next,
+  // and no cached anchor: the next request may sample differently.
+  if (ok && (result->stop || result->tokens.size() >= max_tokens)) {
+    frontier_token_ = -1;
+    if (!WaitLogits()) {
+      AssignError(error_msg, "frontier logits download failed");
+      valid_ = false;
+      return false;
+    }
   }
   // The request ends on a stop or once this step fills the remaining budget;
   // emit its one SUPERROC_FN_COPY_TRACE line then.

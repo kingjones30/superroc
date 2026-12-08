@@ -8,6 +8,9 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Fixed
 
+- A new request on a session whose tokens did not change samples its first
+  token with its own penalties instead of an anchor chosen for the previous
+  request.
 - A prompt-cache restore into a session forgets the drafter's kept selection
   row of the replaced context.
 - The second recurrent state buffer stays 16-byte aligned for any head
