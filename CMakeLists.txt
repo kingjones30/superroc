@@ -1451,6 +1451,17 @@ if (BUILD_TESTING)
     set_tests_properties(qwen3_tts_speech_decoder_hip_test PROPERTIES
       LABELS "hip;gpu;gfx1151;models;qwen3-tts;speech-decoder;audio;quality;external-model;slow;opt-qwen3-tts-device-copy"
       SKIP_RETURN_CODE 77)
+    add_executable(qwen3_tts_layer_norm_repeat_hip_test
+      tests/models/qwen3_tts/layer_norm_repeat_hip_test.cpp)
+    target_compile_definitions(qwen3_tts_layer_norm_repeat_hip_test PRIVATE
+      ENGINE_ENABLE_HIP=1)
+    target_link_libraries(qwen3_tts_layer_norm_repeat_hip_test PRIVATE
+      superroc_qwen3_tts hip::host)
+    add_test(NAME qwen3_tts_layer_norm_repeat_hip_test
+      COMMAND qwen3_tts_layer_norm_repeat_hip_test)
+    set_tests_properties(qwen3_tts_layer_norm_repeat_hip_test PROPERTIES
+      LABELS "hip;gpu;gfx1151;models;qwen3-tts;speech-decoder"
+      SKIP_RETURN_CODE 77)
     add_executable(qwen3_tts_talker_hip_prefill_test
       tests/models/qwen3_tts/talker_hip_prefill_test.cpp)
     target_link_libraries(qwen3_tts_talker_hip_prefill_test PRIVATE

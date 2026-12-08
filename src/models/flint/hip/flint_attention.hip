@@ -1597,6 +1597,9 @@ __device__ __forceinline__ void FlintKv8QuantRow(
     __syncthreads();
   }
   const float mx = smax[0];
+  // The next row (the V row, the next position) starts with thread 0
+  // storing into slot 0; every wave must have read this maximum first.
+  __syncthreads();
   const float scale = mx == 0.0F ? 1.0F : mx / 127.0F;
   if (threadIdx.x == 0) {
     *dst_scale = scale;

@@ -1972,6 +1972,9 @@ __global__ void PrefillControlNormKernel(const float* cur, const float* msg,
   }
   s_red[tid] = acc;
   const float tot_c = PrefillBlockSum(s_red, tid, 256);
+  // Thread 0 stores its next partial into slot 0 below; every wave must have
+  // read this total first.
+  __syncthreads();
   const float inv_c = rsqrtf(tot_c / static_cast<float>(dim) + eps);
   const float* mr = msg + static_cast<std::size_t>(t) * dim;
   float acc2 = 0.0F;

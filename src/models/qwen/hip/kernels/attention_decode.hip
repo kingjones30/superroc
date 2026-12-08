@@ -272,6 +272,9 @@ __global__ void AttentionHalfKernel(
     __syncthreads();
   }
   const float max_score = scratch[0];
+  // Thread 0 stores its partial sum into slot 0 below; every wave must have
+  // read the maximum first.
+  __syncthreads();
 
   float local_sum = 0.0F;
   for (std::size_t position = tid; position < sequence_length;

@@ -261,6 +261,69 @@ void CheckAttentionKernel() {
   }
 }
 
+// One process, many launches of both causal attention kernels (8 query heads
+// per KV head takes the grouped 64-thread kernel, 16 the 128-thread one).
+// Each reduces the row maximum into a shared array, reads slot 0 in every
+// thread, then stores the partial sum of logical lane 0 into slot 0. The
+// query is zero, so every score and the maximum are 0, and logical lane 0
+// (keys 0, 128, 256, ...) has a partial sum of 1 to 4. A wave that read slot
+// 0 after that store would weight its keys by exp(-1) to exp(-4). Only keys
+// whose index modulo 128 is below 32 (the first wave's lanes) carry a value
+// of 1, so the exact output of query row q is their share of keys 0..q and a
+// down-weighted later wave raises it. Returns the number of wrong launches.
+long RepeatAttentionSlot(int launches) {
+  constexpr std::uint32_t kSequence = 512;
+  constexpr std::uint32_t kHeadDimension = 128;
+  long wrong_total = 0;
+  for (const std::uint32_t query_heads : {8U, 16U}) {
+    const std::size_t query_count =
+        static_cast<std::size_t>(kSequence) * query_heads * kHeadDimension;
+    const std::size_t kv_count =
+        static_cast<std::size_t>(kSequence) * kHeadDimension;
+    std::vector<std::uint16_t> query(query_count, ToBf16(0.0F));
+    std::vector<std::uint16_t> key(kv_count, ToBf16(0.0F));
+    std::vector<std::uint16_t> value(kv_count);
+    for (std::size_t row = 0; row < kSequence; ++row) {
+      for (std::size_t d = 0; d < kHeadDimension; ++d) {
+        value[row * kHeadDimension + d] = ToBf16(row % 128 < 32 ? 1.0F : 0.0F);
+      }
+    }
+    std::vector<float> want(kSequence);
+    std::size_t ones = 0;
+    for (std::size_t row = 0; row < kSequence; ++row) {
+      ones += row % 128 < 32 ? 1U : 0U;
+      want[row] = static_cast<float>(ones) / static_cast<float>(row + 1);
+    }
+    DeviceArray<std::uint16_t> d_query(query_count);
+    DeviceArray<std::uint16_t> d_key(kv_count);
+    DeviceArray<std::uint16_t> d_value(kv_count);
+    DeviceArray<std::uint16_t> d_output(query_count);
+    CHECK(d_query.CopyFrom(query));
+    CHECK(d_key.CopyFrom(key));
+    CHECK(d_value.CopyFrom(value));
+    std::vector<std::uint16_t> got(query_count);
+    long wrong = 0;
+    for (int launch = 0; launch < launches; ++launch) {
+      h3ops::LaunchCausalGqa(d_query.get(), d_key.get(), d_value.get(),
+                             d_output.get(), kSequence, query_heads, 1,
+                             kHeadDimension, 1.0F, nullptr);
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      CHECK(d_output.CopyTo(got));
+      bool ok = true;
+      for (std::size_t index = 0; index < query_count && ok; ++index) {
+        const std::size_t row = index / (query_heads * kHeadDimension);
+        ok = std::abs(ToFloat(got[index]) - want[row]) <= 0.01F;
+      }
+      wrong += ok ? 0 : 1;
+    }
+    std::cout << "attention slot repeat query_heads=" << query_heads
+              << " launches=" << launches << " wrong=" << wrong << '\n';
+    CHECK(wrong == 0);
+    wrong_total += wrong;
+  }
+  return wrong_total;
+}
+
 bool CheckAnalytic() {
   int device = 0;
   hipDeviceProp_t properties{};
@@ -426,9 +489,13 @@ int CheckReal() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2 || (std::string_view(argv[1]) != "--analytic" &&
-                    std::string_view(argv[1]) != "--real")) {
-    std::cerr << "usage: " << argv[0] << " --analytic|--real\n";
+  // --analytic takes an optional number of launches for the attention slot
+  // repeat check.
+  const bool analytic = argc >= 2 && std::string_view(argv[1]) == "--analytic";
+  const int launches = analytic && argc == 3 ? std::atoi(argv[2]) : 200;
+  if (argc < 2 || argc > 3 || launches <= 0 ||
+      (!analytic && (argc != 2 || std::string_view(argv[1]) != "--real"))) {
+    std::cerr << "usage: " << argv[0] << " --analytic [launches]|--real\n";
     return 2;
   }
   if (std::string_view(argv[1]) == "--real") {
@@ -437,6 +504,7 @@ int main(int argc, char** argv) {
   if (!CheckAnalytic()) {
     return 77;
   }
+  RepeatAttentionSlot(launches);
   if (failures != 0) {
     std::cerr << failures << " H3 prompt encoder analytic checks failed\n";
     return 1;

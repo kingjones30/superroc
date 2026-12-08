@@ -967,6 +967,45 @@ void CheckNativeAttention(std::uint32_t rows, float query_scale = 1.7F,
   CHECK(relative_max < 0.01);
 }
 
+// One process, many launches of the two block softmax kernels behind
+// LaunchSoftmaxScoresToBf16 (641..2048 keys take the 128-thread cached
+// kernel, more keys the shared-memory one). Each reduces the row maximum into
+// a shared array, reads slot 0 in every thread, then stores a partial sum
+// into slot 0 (the first wave's sum, or lane 0's). Every score is 0, so the
+// maximum is 0 and every probability is 1 / keys; the partial sums are 256
+// (32 lanes of 8 keys) and 17 (keys 0, 128, ..., 2048). A wave that read slot
+// 0 after that store would scale its probabilities by exp(-256) or exp(-17),
+// far below 1 / keys. Returns the number of wrong launches.
+long RepeatSoftmaxSlot(int launches) {
+  long wrong_total = 0;
+  for (const std::uint32_t keys : {1024U, 2049U}) {
+    const std::size_t count = static_cast<std::size_t>(keys) * keys;
+    const std::vector<float> scores(count, 0.0F);
+    DeviceArray<float> d_scores(count);
+    DeviceArray<std::uint16_t> d_probabilities(count);
+    CHECK(d_scores.CopyFrom(scores));
+    std::vector<std::uint16_t> got(count);
+    const float want = 1.0F / static_cast<float>(keys);
+    long wrong = 0;
+    for (int launch = 0; launch < launches; ++launch) {
+      ops::LaunchSoftmaxScoresToBf16(d_scores.get(), d_probabilities.get(),
+                                     keys, 1, nullptr);
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      CHECK(d_probabilities.CopyTo(got));
+      bool ok = true;
+      for (std::size_t index = 0; index < count && ok; ++index) {
+        ok = std::abs(ToFloat(got[index]) - want) <= 0.01F * want;
+      }
+      wrong += ok ? 0 : 1;
+    }
+    std::cout << "softmax slot repeat keys=" << keys << " launches=" << launches
+              << " wrong=" << wrong << '\n';
+    CHECK(wrong == 0);
+    wrong_total += wrong;
+  }
+  return wrong_total;
+}
+
 bool HasGfx1151() {
   int device = 0;
   hipDeviceProp_t properties{};
@@ -976,7 +1015,7 @@ bool HasGfx1151() {
          properties.integrated != 0;
 }
 
-int CheckAnalytic() {
+int CheckAnalytic(int launches) {
   if (!HasGfx1151()) {
     std::cout << "SKIP: integrated gfx1151 is unavailable\n";
     return 77;
@@ -999,6 +1038,7 @@ int CheckAnalytic() {
   CheckNativeAttention(65, 6.0F);
   CheckNativeAttention(129, 1.7F, true);
   CheckNativeAttention(4097, 1.7F, true);
+  RepeatSoftmaxSlot(launches);
   if (failures != 0) {
     std::cerr << failures << " MiniMax H3 DiT analytic checks failed\n";
     return 1;
@@ -1323,6 +1363,16 @@ int ProfileBlock(std::size_t rows, bool row_parallel) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // --analytic takes an optional number of launches for the softmax slot
+  // repeat check.
+  if (argc == 3 && std::string_view(argv[1]) == "--analytic") {
+    const int launches = std::atoi(argv[2]);
+    if (launches <= 0) {
+      std::cerr << "usage: " << argv[0] << " --analytic [launches]\n";
+      return 2;
+    }
+    return CheckAnalytic(launches);
+  }
   if (argc != 2 || (std::string_view(argv[1]) != "--analytic" &&
                     std::string_view(argv[1]) != "--ops" &&
                     std::string_view(argv[1]) != "--real" &&
@@ -1354,5 +1404,5 @@ int main(int argc, char** argv) {
   if (std::string_view(argv[1]) == "--profile-37716-fused") {
     return ProfileBlock(37716, true);
   }
-  return CheckAnalytic();
+  return CheckAnalytic(200);
 }

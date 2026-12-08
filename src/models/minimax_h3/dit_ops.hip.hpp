@@ -1417,6 +1417,9 @@ static __global__ void SoftmaxScoresToBf16SharedKernel(
     __syncthreads();
   }
   const float maximum = reduction[0];
+  // Lane 0 stores its partial sum into slot 0 below; every wave must have
+  // read the maximum first.
+  __syncthreads();
   float local_sum = 0.0F;
   for (std::uint32_t key_row = lane; key_row < sequence;
        key_row += blockDim.x) {
@@ -1560,6 +1563,9 @@ static __global__ void SoftmaxScoresToBf16Cached128Kernel(
   local_maximum = fmaxf(local_maximum, score3.w);
   __shared__ float wave_values[4];
   const float maximum = SoftmaxBlockReduceMax<4>(local_maximum, wave_values);
+  // The sum below starts with wave 0 storing into wave_values[0]; every wave
+  // must have read the maximum first.
+  __syncthreads();
   score0.x = __expf(score0.x - maximum);
   score0.y = __expf(score0.y - maximum);
   score0.z = __expf(score0.z - maximum);

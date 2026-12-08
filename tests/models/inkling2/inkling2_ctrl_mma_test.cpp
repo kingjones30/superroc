@@ -234,9 +234,66 @@ void RunCase(KeepAlive& keep, std::mt19937& rng, std::uint32_t n) {
   CheckVec("c2mma n=" + std::to_string(n), ref_cur, got_cur);
 }
 
+// One process, many launches of the (a) row norms. The kernel reduces the
+// cur row's sum of squares into shared slot 0, every thread reads that total,
+// then thread 0 stores the msg row's partial sum into the same slot. A wave
+// that read the slot late would normalize its cur columns with 900 (thread
+// 0's nine msg squares of 10 * 10) instead of 2304 (all cur squares of 1),
+// so those gate_pair values would be 1.6 instead of 1. Every launch is
+// compared with the exact answer. Returns the number of wrong launches.
+long RepeatControlNorm(KeepAlive& keep, int launches) {
+  constexpr std::uint32_t kRows = 64;
+  constexpr float kEps = 1.0e-6F;
+  const std::size_t cur_elems = static_cast<std::size_t>(kRows) * kHidden;
+  const std::size_t pair_elems = static_cast<std::size_t>(kRows) * kK2;
+  const std::vector<float> cur(cur_elems, 1.0F);
+  const std::vector<float> msg(cur_elems, 10.0F);
+  float* d_cur = static_cast<float*>(
+      DevAlloc(keep, cur_elems * sizeof(float), "malloc repeat cur"));
+  float* d_msg = static_cast<float*>(
+      DevAlloc(keep, cur_elems * sizeof(float), "malloc repeat msg"));
+  float* d_pair = static_cast<float*>(
+      DevAlloc(keep, pair_elems * sizeof(float), "malloc repeat pair"));
+  if (d_cur == nullptr || d_msg == nullptr || d_pair == nullptr ||
+      !DevCopyTo(d_cur, cur.data(), cur_elems * sizeof(float),
+                 "copy repeat cur") ||
+      !DevCopyTo(d_msg, msg.data(), cur_elems * sizeof(float),
+                 "copy repeat msg")) {
+    return 1;
+  }
+  const float want_cur = 1.0F / std::sqrt(1.0F + kEps);
+  const float want_msg = 10.0F / std::sqrt(100.0F + kEps);
+  std::vector<float> pair(pair_elems);
+  long wrong = 0;
+  for (int launch = 0; launch < launches; ++launch) {
+    try {
+      superroc::hip::LaunchPrefillControlNorm(d_cur, d_msg, d_pair, kHidden,
+                                              kRows, nullptr);
+    } catch (const std::exception& e) {
+      std::cerr << "FAIL repeat norm threw: " << e.what() << "\n";
+      return 1;
+    }
+    if (!HipOk(hipDeviceSynchronize(), "sync repeat") ||
+        !DevCopyFrom(pair.data(), d_pair, pair_elems * sizeof(float),
+                     "copy repeat pair")) {
+      return 1;
+    }
+    bool ok = true;
+    for (std::size_t i = 0; i < pair_elems && ok; ++i) {
+      const float want = (i % kK2) < kHidden ? want_cur : want_msg;
+      ok = std::fabs(pair[i] - want) <= 1.0e-4F;
+    }
+    wrong += ok ? 0 : 1;
+  }
+  Report("ctrl-norm-repeat", wrong == 0,
+         "launches=" + std::to_string(launches) +
+             " wrong=" + std::to_string(wrong));
+  return wrong;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   int device_count = 0;
   const hipError_t status = hipGetDeviceCount(&device_count);
   if (status != hipSuccess || device_count == 0) {
@@ -248,6 +305,13 @@ int main() {
   for (std::uint32_t n : {1U, 37U, 2048U}) {
     RunCase(keep, rng, n);
   }
+  // Optional argument: the number of launches of the norm repeat check.
+  const int launches = argc > 1 ? std::atoi(argv[1]) : 200;
+  if (launches <= 0) {
+    std::cerr << "usage: " << argv[0] << " [launches]\n";
+    return 1;
+  }
+  RepeatControlNorm(keep, launches);
   if (g_fail == 0) {
     std::cout << "inkling2_ctrl_mma_test ALL PASS\n";
   }

@@ -218,6 +218,9 @@ __global__ void LnKernel(const float* x, const float* w, const float* b, float* 
   float sum = 0.f;
   for (int i = threadIdx.x; i < d; i += blockDim.x) sum += row[i];
   const float mean = BlockSum(sum) / static_cast<float>(d);
+  // The second BlockSum stores into the same shared array (thread 0 into
+  // slot 0 first); every wave must have read the first total.
+  __syncthreads();
   float var = 0.f;
   for (int i = threadIdx.x; i < d; i += blockDim.x) {
     const float v = row[i] - mean;
@@ -323,6 +326,9 @@ __global__ void SoftmaxKernel(float* scores, int n_pos) {
     __syncthreads();
   }
   m = sm[0];
+  // Thread 0 stores its partial sum into slot 0 below; every wave must have
+  // read the maximum first.
+  __syncthreads();
   float sum = 0.f;
   for (int j = threadIdx.x; j < n_pos; j += blockDim.x) {
     const float e = expf(row[j] - m);

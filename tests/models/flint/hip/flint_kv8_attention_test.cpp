@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <random>
 #include <string>
@@ -56,9 +57,131 @@ void Report(const std::string& cas, float gap) {
   }
 }
 
+// Two kinds of int8 row whose quantization is exact in any float mode. A
+// "unit" row holds integers in [-127, 127] with 127 at lane 100: scale 1, the
+// int8 values are the inputs. A "wide" row holds multiples of 8 with 1016 at
+// lane 0: scale 8, values input / 8. The quantizer reduces |x| into a shared
+// array, every thread reads slot 0 (the row maximum) and the next row starts
+// with thread 0 storing its own |x| into slot 0. A wave that read slot 0 late
+// would see the other row's lane 0 (1016 after a unit row, a small value
+// after a wide row) and quantize its lanes with that scale instead: round(x
+// / 8) for a unit row, clipped values for a wide row.
+float RowValue(bool wide, std::uint32_t row, std::uint32_t i) {
+  if (wide) {
+    return i == 0 ? 1016.0F
+                  : 8.0F * static_cast<float>(
+                               static_cast<int>((i * 53U + row * 7U) % 255U) -
+                               127);
+  }
+  if (i == 100) {
+    return 127.0F;
+  }
+  return static_cast<float>(static_cast<int>((i * 37U + row * 11U) % 255U) -
+                            127);
+}
+
+std::int8_t RowInt8(bool wide, std::uint32_t row, std::uint32_t i) {
+  const float x = RowValue(wide, row, i);
+  return static_cast<std::int8_t>(wide ? x / 8.0F : x);
+}
+
+// One process, many launches of the KV int8 writers on rows built so that a
+// late read of slot 0 changes the stored values; every launch is compared
+// with the exact answer. Returns the number of wrong launches.
+long RepeatKv8Rows(int launches) {
+  constexpr std::uint32_t kRows = 16;
+  constexpr std::uint32_t kRepeatKv = 64;
+  const std::size_t plane =
+      static_cast<std::size_t>(kRepeatKv) * kRows * kHeadDim;
+  const std::size_t scale_plane = static_cast<std::size_t>(kRepeatKv) * kRows;
+  // Write path: K head h is a unit row, V head h a wide row (K then V).
+  std::vector<float> h_kv(2 * static_cast<std::size_t>(kRepeatKv) * kHeadDim);
+  // Range path, head-major: unit and wide rows alternate along positions.
+  std::vector<float> h_src(2 * plane);
+  for (std::uint32_t h = 0; h < kRepeatKv; ++h) {
+    for (std::uint32_t i = 0; i < kHeadDim; ++i) {
+      h_kv[h * kHeadDim + i] = RowValue(false, h, i);
+      h_kv[(kRepeatKv + h) * kHeadDim + i] = RowValue(true, h, i);
+      for (std::uint32_t half = 0; half < 2; ++half) {
+        for (std::uint32_t p = 0; p < kRows; ++p) {
+          h_src[half * plane + (h * kRows + p) * kHeadDim + i] =
+              RowValue((p + half) % 2 != 0, h * kRows + p, i);
+        }
+      }
+    }
+  }
+  float *d_kv = nullptr, *d_src = nullptr, *d_scales = nullptr;
+  std::int8_t* d_i8 = nullptr;
+  if (!HipOk(hipMalloc(&d_kv, h_kv.size() * sizeof(float)), "malloc rows") ||
+      !HipOk(hipMalloc(&d_src, h_src.size() * sizeof(float)), "malloc src") ||
+      !HipOk(hipMalloc(&d_i8, 2 * plane), "malloc rows i8") ||
+      !HipOk(hipMalloc(&d_scales, 2 * scale_plane * sizeof(float)),
+             "malloc rows scales") ||
+      !HipOk(hipMemcpy(d_kv, h_kv.data(), h_kv.size() * sizeof(float),
+                       hipMemcpyHostToDevice),
+             "copy rows") ||
+      !HipOk(hipMemcpy(d_src, h_src.data(), h_src.size() * sizeof(float),
+                       hipMemcpyHostToDevice),
+             "copy src")) {
+    return 1;
+  }
+  std::vector<std::int8_t> vals(2 * plane);
+  std::vector<float> scales(2 * scale_plane);
+  long wrong_write = 0;
+  long wrong_range = 0;
+  for (int launch = 0; launch < launches; ++launch) {
+    const bool range = (launch % 2) != 0;
+    const auto status =
+        range ? superroc::hip::LaunchFlintKv8QuantRange(
+                    d_src, d_i8, d_scales, /*layers=*/1, kRows, kRepeatKv,
+                    kHeadDim, /*row_begin=*/0, /*valid_rows=*/kRows, nullptr)
+              : superroc::hip::LaunchFlintWriteKvI8(
+                    d_kv, d_kv + static_cast<std::size_t>(kRepeatKv) * kHeadDim,
+                    d_i8, d_scales, /*layer=*/0, /*pos=*/0, kRows, kRepeatKv,
+                    kHeadDim, plane, scale_plane, nullptr);
+    if (!status.ok || !HipOk(hipDeviceSynchronize(), "sync rows") ||
+        !HipOk(hipMemcpy(vals.data(), d_i8, vals.size(), hipMemcpyDeviceToHost),
+               "copy rows i8") ||
+        !HipOk(hipMemcpy(scales.data(), d_scales, scales.size() * sizeof(float),
+                         hipMemcpyDeviceToHost),
+               "copy rows scales")) {
+      return 1;
+    }
+    bool ok = true;
+    for (std::uint32_t half = 0; half < 2 && ok; ++half) {
+      for (std::uint32_t h = 0; h < kRepeatKv && ok; ++h) {
+        for (std::uint32_t p = 0; p < (range ? kRows : 1U) && ok; ++p) {
+          const bool wide = range ? (p + half) % 2 != 0 : half != 0;
+          const std::uint32_t row = range ? h * kRows + p : h;
+          const std::size_t token = static_cast<std::size_t>(p) * kRepeatKv + h;
+          const float want = wide ? 8.0F : 1.0F;
+          ok = std::fabs(scales[half * scale_plane + token] - want) <=
+               1e-5F * want;
+          for (std::uint32_t i = 0; i < kHeadDim && ok; ++i) {
+            ok = vals[half * plane + token * kHeadDim + i] ==
+                 RowInt8(wide, row, i);
+          }
+        }
+      }
+    }
+    if (!ok) {
+      ++(range ? wrong_range : wrong_write);
+    }
+  }
+  hipFree(d_kv);
+  hipFree(d_src);
+  hipFree(d_i8);
+  hipFree(d_scales);
+  std::cout << ((wrong_write + wrong_range) == 0 ? "PASS " : "FAIL ")
+            << "kv8-row-repeat launches=" << launches
+            << " wrong_write=" << wrong_write << " wrong_range=" << wrong_range
+            << "\n";
+  return wrong_write + wrong_range;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   const int gate = superroc::test::GateHipDevice(
       superroc::test::HipDeviceRequirement::kOptional,
       "flint_kv8_attention_test");
@@ -223,6 +346,16 @@ int main() {
                MaxAbs(got.data(), ref.data(), q_elems));
       }
     }
+  }
+
+  // Optional argument: the number of launches of the row repeat check.
+  const int launches = argc > 1 ? std::atoi(argv[1]) : 200;
+  if (launches <= 0) {
+    std::cerr << "usage: " << argv[0] << " [launches]\n";
+    return 1;
+  }
+  if (RepeatKv8Rows(launches) != 0) {
+    g_fail = 1;
   }
 
   hipFree(d_q);

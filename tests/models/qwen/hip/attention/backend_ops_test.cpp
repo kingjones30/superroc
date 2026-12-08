@@ -355,9 +355,126 @@ void TestAttentionBackendEquivalence() {
   HIP_CHECK(hipFree(d_out_wmma));
 }
 
+// One process, many launches of the two block softmax kernels that reduce
+// the maximum into a shared array, read slot 0 in every thread, then let
+// thread 0 store its partial sum into slot 0: the GEMM route's causal
+// softmax and the FP16 scalar decode (head_dim 32 is neither split-K nor
+// online). q is zero, so every score is 0 and the maximum is 0; with 1024
+// keys and 256 threads thread 0 owns keys 0, 256, 512 and 768, so its partial
+// sum is 4. A wave that read slot 0 after that store would use 4 as the
+// maximum and weight its keys by exp(-4) instead of 1. Only keys whose index
+// modulo 256 is below 32 (the first wave's lanes) carry a value of 1, so a
+// down-weighted later wave raises the output above the exact mean.
+void TestSoftmaxSlotRepeat(int launches) {
+  constexpr std::uint32_t head_dim = 32;
+  constexpr std::uint32_t max_context = 1024;
+  constexpr std::uint32_t start_pos = 1016;
+  constexpr std::size_t batch = 8;
+  const auto value_of = [](std::size_t position) {
+    return (position % 256) < 32 ? 1.0F : 0.0F;
+  };
+  const std::size_t cache_size =
+      static_cast<std::size_t>(max_context) * head_dim;
+  std::vector<float> h_v_cache(cache_size);
+  std::vector<std::uint16_t> h_v_half(cache_size);
+  for (std::size_t position = 0; position < max_context; ++position) {
+    for (std::size_t d = 0; d < head_dim; ++d) {
+      h_v_cache[position * head_dim + d] = value_of(position);
+      h_v_half[position * head_dim + d] =
+          value_of(position) != 0.0F ? 0x3C00U : 0U;
+    }
+  }
+  std::vector<float> h_v_new(batch * head_dim);
+  for (std::size_t t = 0; t < batch; ++t) {
+    for (std::size_t d = 0; d < head_dim; ++d) {
+      h_v_new[t * head_dim + d] = value_of(start_pos + t);
+    }
+  }
+  const auto want_for = [&](std::size_t visible) {
+    double sum = 0.0;
+    for (std::size_t position = 0; position < visible; ++position) {
+      sum += value_of(position);
+    }
+    return sum / (static_cast<double>(visible) + 1e-9);
+  };
+
+  float *d_zero = nullptr, *d_v_new = nullptr, *d_k_cache = nullptr,
+        *d_v_cache = nullptr, *d_scores = nullptr, *d_out = nullptr;
+  std::uint16_t *d_k_half = nullptr, *d_v_half = nullptr;
+  hipblasHandle_t hipblas_handle = nullptr;
+  HIPBLAS_CHECK(hipblasCreate(&hipblas_handle));
+  HIP_CHECK(hipMalloc(&d_zero, batch * head_dim * sizeof(float)));
+  HIP_CHECK(hipMalloc(&d_v_new, batch * head_dim * sizeof(float)));
+  HIP_CHECK(hipMalloc(&d_k_cache, cache_size * sizeof(float)));
+  HIP_CHECK(hipMalloc(&d_v_cache, cache_size * sizeof(float)));
+  HIP_CHECK(hipMalloc(&d_scores, batch * max_context * sizeof(float)));
+  HIP_CHECK(hipMalloc(&d_out, batch * head_dim * sizeof(float)));
+  HIP_CHECK(hipMalloc(&d_k_half, cache_size * sizeof(std::uint16_t)));
+  HIP_CHECK(hipMalloc(&d_v_half, cache_size * sizeof(std::uint16_t)));
+  HIP_CHECK(hipMemset(d_zero, 0, batch * head_dim * sizeof(float)));
+  HIP_CHECK(hipMemset(d_k_cache, 0, cache_size * sizeof(float)));
+  HIP_CHECK(hipMemset(d_k_half, 0, cache_size * sizeof(std::uint16_t)));
+  HIP_CHECK(hipMemcpy(d_v_new, h_v_new.data(), batch * head_dim * sizeof(float),
+                      hipMemcpyHostToDevice));
+  HIP_CHECK(hipMemcpy(d_v_cache, h_v_cache.data(), cache_size * sizeof(float),
+                      hipMemcpyHostToDevice));
+  HIP_CHECK(hipMemcpy(d_v_half, h_v_half.data(),
+                      cache_size * sizeof(std::uint16_t),
+                      hipMemcpyHostToDevice));
+
+  std::vector<float> got(batch * head_dim);
+  long wrong_gemm = 0;
+  long wrong_half = 0;
+  for (int launch = 0; launch < launches; ++launch) {
+    const bool half = (launch % 2) != 0;
+    if (half) {
+      superroc::hip::LaunchAttention(
+          d_zero, d_zero, d_v_new + (batch - 1) * head_dim, nullptr, nullptr,
+          nullptr, d_k_half, d_v_half, d_out, 0, max_context - 1, max_context,
+          1, 1, head_dim);
+    } else {
+      superroc::hip::LaunchBatchedAttentionGemm(
+          hipblas_handle, d_zero, d_zero, d_v_new, nullptr, d_k_cache,
+          d_v_cache, nullptr, nullptr, d_scores, d_out, 0, start_pos, batch,
+          max_context, 1, 1, head_dim);
+    }
+    HIP_CHECK(hipDeviceSynchronize());
+    HIP_CHECK(hipMemcpy(got.data(), d_out, got.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    bool ok = true;
+    const std::size_t rows = half ? 1 : batch;
+    for (std::size_t t = 0; t < rows && ok; ++t) {
+      const double want = want_for(half ? max_context : start_pos + t + 1);
+      for (std::size_t d = 0; d < head_dim && ok; ++d) {
+        ok = std::abs(got[t * head_dim + d] - want) < 1e-4;
+      }
+    }
+    if (!ok) {
+      ++(half ? wrong_half : wrong_gemm);
+    }
+  }
+  std::cout << "Softmax shared-slot repeat: launches=" << launches
+            << " wrong_gemm=" << wrong_gemm << " wrong_half=" << wrong_half
+            << "\n";
+
+  HIPBLAS_CHECK(hipblasDestroy(hipblas_handle));
+  HIP_CHECK(hipFree(d_zero));
+  HIP_CHECK(hipFree(d_v_new));
+  HIP_CHECK(hipFree(d_k_cache));
+  HIP_CHECK(hipFree(d_v_cache));
+  HIP_CHECK(hipFree(d_scores));
+  HIP_CHECK(hipFree(d_out));
+  HIP_CHECK(hipFree(d_k_half));
+  HIP_CHECK(hipFree(d_v_half));
+  if (wrong_gemm != 0 || wrong_half != 0) {
+    std::cerr << "Softmax shared-slot repeat mismatch\n";
+    std::abort();
+  }
+}
+
 #endif  // defined(ENGINE_ENABLE_HIP)
 
-int main() {
+int main(int argc, char** argv) {
 #if defined(ENGINE_ENABLE_HIP)
   const int device_status = superroc::test::GateHipDevice(
       superroc::test::HipDeviceRequirement::kOptional,
@@ -368,9 +485,18 @@ int main() {
 
   TestBatchedAttentionEquivalence();
   TestAttentionBackendEquivalence();
+  // Optional argument: the number of launches of the softmax repeat check.
+  const int launches = argc > 1 ? std::atoi(argv[1]) : 200;
+  if (launches <= 0) {
+    std::cerr << "usage: " << argv[0] << " [launches]\n";
+    return 1;
+  }
+  TestSoftmaxSlotRepeat(launches);
   std::cout << "Qwen attention backend ops test passed on gfx1151.\n";
   return 0;
 #else
+  (void)argc;
+  (void)argv;
   std::cout << "HIP disabled, skipping Qwen attention backend ops test.\n";
   return 77;
 #endif
