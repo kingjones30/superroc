@@ -2056,6 +2056,16 @@ struct TextGenerationScheduler::Impl {
                        [](const auto& request) { return request->decode_due; });
   }
 
+  /// Counts the tokens the model has advanced through. A published token
+  /// still waiting for its advance, or a first-token preview, is not yet
+  /// decode progress. The offset keeps the count from going below zero.
+  [[nodiscard]] static std::size_t DecodedTokens(
+      const ScheduledRequest& request) {
+    return request.result.tokens.size() + 2 -
+           (request.advance_pending ? 1 : 0) -
+           (request.preview_token.has_value() ? 1 : 0);
+  }
+
   static void MarkAllDecodersDue(
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding) {
     for (const auto& request : decoding) {
@@ -2240,19 +2250,29 @@ struct TextGenerationScheduler::Impl {
                 ? std::min(candidate_count, plan.physical_width)
                 : 1;
         std::vector<std::shared_ptr<ScheduledRequest>> batch;
+        std::vector<std::size_t> decoded_before;
         batch.reserve(batch_size);
+        decoded_before.reserve(batch_size);
         for (std::size_t index = 0; index < batch_size; ++index) {
           auto request = PopDecoder(decoding, due_decoder);
           request->decode_due = false;
+          decoded_before.push_back(DecodedTokens(*request));
           batch.push_back(std::move(request));
         }
         StepDecodeBatch(batch);
-        for (auto& request : batch) {
+        for (std::size_t index = 0; index < batch.size(); ++index) {
+          auto& request = batch[index];
           if (!IsTerminal(request)) {
-            if (request->runner_request.SnapshotPending())
+            if (request->runner_request.SnapshotPending()) {
               capturing.push_back(std::move(request));
-            else
+            } else {
+              // A decoder skipped because its prompt capture was pending
+              // has not had its step. If the capture finished during the
+              // step, it is still due before another peer chunk.
+              if (DecodedTokens(*request) == decoded_before[index])
+                request->decode_due = true;
               decoding.push_back(std::move(request));
+            }
           }
         }
         continue;

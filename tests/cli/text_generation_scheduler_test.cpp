@@ -241,6 +241,9 @@ struct FakeControl {
   std::optional<std::size_t> stop_after;
   std::optional<std::size_t> eos_after;
   std::function<void()> snapshot_callback;
+  // Runs at the start of every advance, before the fake records it, so a
+  // test can act while a decode step is in flight.
+  std::function<void(TextRunnerToken)> advance_callback;
 };
 
 class FakeState final : public TextRunnerState {
@@ -529,6 +532,8 @@ public:
     if (!fake.frontier.has_value() || token != *fake.frontier) {
       throw std::logic_error("scheduler fake frontier mismatch");
     }
+    if (control_->advance_callback)
+      control_->advance_callback(fake.label);
 
     {
       std::unique_lock<std::mutex> lock(control_->mutex);
@@ -2888,6 +2893,69 @@ void TestCapturedDecoderResumesBeforeMorePrefill() {
       "a request leaving capture decodes before another peer chunk");
 }
 
+void TestSkippedDecoderStaysDueWhenCaptureFinishesDuringStep() {
+  // The multi-token path also publishes a first-token preview in the step
+  // that skips the request: that token is not decode progress either.
+  for (const bool multi : {false, true}) {
+    auto control = std::make_shared<FakeControl>();
+    control->max_context = 4096;
+    control->supports_batched_advance = true;
+    control->multi_token_decode = multi;
+    control->batched_multi_token_decode = multi;
+    control->preview_first_token = multi;
+    control->block_advance_label = 3;
+    const auto first_prefilled = [&] {
+      const std::lock_guard<std::mutex> lock(control->mutex);
+      return EventIndex(control->events, EventKind::kPrefill, 1) !=
+             control->events.size();
+    };
+    std::binary_semaphore entered(0), release(0), finished(0);
+    std::atomic<bool> capture_blocked{false};
+    std::atomic<bool> capture_released{false};
+    std::atomic<bool> finished_during_step{false};
+    // Block only the first request's prompt capture: it starts in that
+    // request's first decode step, so the step skips it.
+    control->snapshot_callback = [&] {
+      if (first_prefilled() && !capture_blocked.exchange(true)) {
+        entered.release();
+        (void)release.try_acquire_for(kTestTimeout);
+        finished.release();
+      }
+    };
+    // The running decoder advances in that same step. Finish the capture
+    // there, so the skipped request leaves the step with it ready.
+    control->advance_callback = [&](TextRunnerToken label) {
+      if (label != 3 || !first_prefilled() || capture_released.exchange(true))
+        return;
+      const bool started = entered.try_acquire_for(kTestTimeout);
+      release.release();
+      const bool done = finished.try_acquire_for(kTestTimeout);
+      // Let the capture worker publish its result after the callback.
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      finished_during_step.store(started && done);
+    };
+    auto scheduler = MakeScheduler(control, 3, {.decode_active_tokens = 2});
+    auto running = scheduler->Submit({3}, 40, 0.0F);
+    control->WaitForAdvance(3);
+    auto first = scheduler->Submit({1, 10}, 3, 0.0F);
+    auto second =
+        scheduler->Submit({2, 20, 21, 22, 23, 24, 25, 26, 27}, 1, 0.0F);
+    control->ReleaseAdvance();
+    Expect(first.Wait().tokens == ExpectedTokens(1, 3),
+           "skipped request resumes exactly");
+    Expect(second.Wait().tokens == ExpectedTokens(2, 1),
+           "peer prefill completes");
+    Expect(running.Wait().tokens == ExpectedTokens(3, 40),
+           "running decoder keeps its trajectory");
+    Expect(finished_during_step.load(),
+           "the capture finishes inside the step that skipped the request");
+    const auto events = control->Events();
+    Expect(EventIndex(events, EventKind::kAdvance, 1) <
+               EventIndex(events, EventKind::kPrefill, 2),
+           "a decoder skipped for its capture advances before a peer chunk");
+  }
+}
+
 void TestCapturesAtCapacityAllowQueuedProgress() {
   for (const auto [multi, history] :
        {std::pair{false, false}, {true, false}, {false, true}, {true, true}}) {
@@ -3614,6 +3682,7 @@ int main() {
     }
   }
   TestCapturedDecoderResumesBeforeMorePrefill();
+  TestSkippedDecoderStaysDueWhenCaptureFinishesDuringStep();
   TestCapturesAtCapacityAllowQueuedProgress();
   TestShutdownCancelsRunnerAcquisition();
   TestSnapshotDoesNotBlockOtherRequests();
