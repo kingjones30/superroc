@@ -2030,6 +2030,34 @@ void TestInvalidToolsFailBeforeGeneration() {
   }
 }
 
+// Agent clients with large tool sets send more than 128 functions. There is no
+// fixed cap on the count; duplicate names are still refused.
+void TestManyFunctionToolsAreAccepted() {
+  auto body = superroc::json::parse(R"({
+    "model":"test-model","messages":[{"role":"user","content":"use tools"}],
+    "tools":[]
+  })");
+  for (int i = 0; i < 200; ++i)
+    body["tools"].push_back(superroc::json::parse(
+        R"({"type":"function","function":{"name":"tool_)" + std::to_string(i) +
+        R"(","parameters":{"type":"object"}}})"));
+  FakeBackend backend;
+  const auto accepted =
+      superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+  Expect(accepted.status == 200 && backend.chat_calls == 1,
+         "A request with 200 distinct function tools is accepted");
+  body["tools"].push_back(superroc::json::parse(
+      R"({"type":"function","function":{"name":"tool_7","parameters":{}}})"));
+  FakeBackend duplicate_backend;
+  const auto duplicate = superroc::server::HandleOpenAiChat(
+      Request(body.dump()), duplicate_backend);
+  Expect(duplicate.status == 400 &&
+             duplicate.body.find("function names must be unique") !=
+                 std::string::npos &&
+             duplicate_backend.chat_calls == 0,
+         "A duplicated function name among 201 tools is refused");
+}
+
 void TestResponsesToolStrictness() {
   // llama.cpp retains the parameter schema for omitted/null strictness. Pi
   // omits strict, so optional arguments must remain optional on that path too.
@@ -2138,8 +2166,8 @@ void TestResponsesClientCompatTolerances() {
            "A namespace without a tools array is rejected");
   }
   {
-    // The shared 128-function cap counts flattened functions at append time,
-    // so both orderings around a full namespace reject the 129th function.
+    // There is no cap on the number of functions: 128 functions flattened
+    // from a namespace plus one outside it are accepted in either order.
     std::string nested = R"({"type":"namespace","name":"crm","tools":[)";
     for (int i = 0; i < 128; ++i) {
       if (i != 0)
@@ -2159,10 +2187,24 @@ void TestResponsesClientCompatTolerances() {
                             ? R"({"tools":[)" + outside + "," + nested + "]}"
                             : R"({"tools":[)" + nested + "," + outside + "]}";
       superroc::server::ChatRequest overflow;
-      Expect(superroc::server::ParseOpenAiResponseControls(
-                 superroc::json::parse(body), &overflow)
-                 .has_value(),
-             "Both boundary orderings reject the 129th flattened function");
+      Expect(!superroc::server::ParseOpenAiResponseControls(
+                  superroc::json::parse(body), &overflow)
+                     .has_value() &&
+                 overflow.tools.size() == 129,
+             "Both orderings accept a 129th flattened function");
+      // The name set spans the namespace, so a name repeated across its
+      // boundary is still refused in either order.
+      const std::string repeated = R"({"type":"function","name":"f5"})";
+      const auto clash = outside_first
+                             ? R"({"tools":[)" + repeated + "," + nested + "]}"
+                             : R"({"tools":[)" + nested + "," + repeated + "]}";
+      superroc::server::ChatRequest duplicate;
+      const auto refused = superroc::server::ParseOpenAiResponseControls(
+          superroc::json::parse(clash), &duplicate);
+      Expect(refused.has_value() &&
+                 refused->body.find("function names must be unique") !=
+                     std::string::npos,
+             "A name repeated across a namespace boundary is refused");
     }
   }
   {
@@ -8259,6 +8301,7 @@ int main() {
   TestToolArgumentNumbersKeepTheirSpelling();
   TestToolParameterCompatibility();
   TestInvalidToolsFailBeforeGeneration();
+  TestManyFunctionToolsAreAccepted();
   TestResponsesToolStrictness();
   TestResponsesClientCompatTolerances();
   TestMidConversationSystemMessagesKeepOrder();

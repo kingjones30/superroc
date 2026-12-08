@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -629,13 +630,22 @@ bool ParseMessage(const json::Value& value, tokenization::ChatMessage* message,
 
 bool ParseTools(const json::Value* tools,
                 std::vector<tokenization::ChatTool>* output, std::string* error,
-                bool allow_non_function = false) {
+                bool allow_non_function = false,
+                std::unordered_set<std::string>* names = nullptr) {
   if (tools == nullptr || tools->is_null()) {
     return true;
   }
   if (!tools->is_array()) {
     *error = "'tools' must be an array";
     return false;
+  }
+  // The outermost call owns the set of names seen so far; namespace recursion
+  // shares it, so the uniqueness check stays one lookup per function.
+  std::unordered_set<std::string> seen;
+  if (names == nullptr) {
+    for (const auto& previous : *output)
+      seen.insert(previous.name);
+    names = &seen;
   }
   for (const auto& item : tools->items()) {
     if (!item.is_object()) {
@@ -652,7 +662,7 @@ bool ParseTools(const json::Value* tools,
         *error = "namespace tools require a tools array";
         return false;
       }
-      if (!ParseTools(nested, output, error, allow_non_function))
+      if (!ParseTools(nested, output, error, allow_non_function, names))
         return false;
       continue;
     }
@@ -691,9 +701,7 @@ bool ParseTools(const json::Value* tools,
       *error = std::string(kToolNameRule);
       return false;
     }
-    if (std::ranges::any_of(*output, [&](const auto& previous) {
-          return previous.name == tool.name;
-        })) {
+    if (!names->insert(tool.name).second) {
       *error = "function names must be unique";
       return false;
     }
@@ -735,12 +743,6 @@ bool ParseTools(const json::Value* tools,
     definition["type"] = "function";
     definition["function"] = std::move(function_obj);
     tool.definition_json = definition.dump();
-    // Counted per flattened function, so namespace recursion cannot exceed
-    // the cap by ordering hosted-adjacent entries around a full namespace.
-    if (output->size() >= 128) {
-      *error = "'tools' supports at most 128 functions";
-      return false;
-    }
     output->push_back(std::move(tool));
   }
   return true;
