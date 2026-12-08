@@ -1553,11 +1553,14 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   const std::size_t room = ContextSize() - tokens_.size();
   const std::size_t cap =
       std::min<std::size_t>({max_tokens, room, exec.max_speculative()});
-  const auto concurrency = model_->DecodeConcurrency();
   // Head eligibility is MtpDraftSubsetAllowed. Sampled cohorts are never
   // jointly planned (DecodeBatchImpl), so a sampled request decides the same
   // way alone and in any batch. Every request keeps the established length
   // controller and AR backoff.
+  // A greedy request counts the requests decoding with it now (`occupancy`),
+  // not the configured session count: a request decoding alone on a server
+  // with several sessions drafts through the small head like on a
+  // one-session server. Greedy text does not depend on the head.
   // Greedy requests with penalties draft through the small head too: the
   // target verifies every draft with the same penalties
   // (GreedyMtpPredictions), so only proposals change, never text.
@@ -1572,7 +1575,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
       !sampler.config().constraint;
   const bool allow_subset =
       MtpDraftSubsetAllowed(sampler.config().uses_random_sampling(), unmodified,
-                            concurrency, batch_drafts.has_value());
+                            occupancy, batch_drafts.has_value());
   // Unplanned greedy cycles are priced at the requests decoding now. Sampled
   // ones keep the configured concurrency so a seeded request replays the same
   // widths, and a planned batch keeps the row its plan used.
