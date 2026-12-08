@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"
@@ -151,6 +152,21 @@ void DiffStats(const float* d_ref, const float* d_cand, std::size_t n,
   *rel = static_cast<float>(std::sqrt(num / std::max(den, 1e-30)));
 }
 
+/// True when a weight blob holds at least the m_out x k_in matrix its type
+/// encodes. The dense launchers read that whole matrix: a tensor the file
+/// does not bind (no data, zero bytes) or binds smaller must not reach the
+/// GPU, where the kernel would read from address zero or past the blob and
+/// fault the device. A type without a known encoded size only needs data.
+bool BlobCoversShape(superroc::core::GgmlType type, const void* w_data,
+                     std::size_t w_bytes, std::size_t m_out, std::size_t k_in) {
+  if (w_data == nullptr || w_bytes == 0 || m_out == 0 || k_in == 0) {
+    return false;
+  }
+  const std::size_t need =
+      superroc::quant::EncodedSizeBytes(type, m_out * k_in);
+  return need == 0 || w_bytes >= need;
+}
+
 void BenchShape(const std::string& tag, const char* proj,
                 superroc::core::GgmlType type, const void* w_data,
                 std::size_t w_bytes, std::size_t m_out, std::size_t k_in) {
@@ -174,6 +190,13 @@ void BenchShape(const std::string& tag, const char* proj,
     return;
   }
   const int iters = (flops > 4e10) ? 3 : 10;
+  if (!BlobCoversShape(type, w_data, w_bytes, m_out, k_in)) {
+    std::cout << "proj " << tag << " " << proj
+              << " type=" << superroc::core::ToString(type) << " N=" << m_out
+              << " K=" << k_in << " SKIP (tensor not bound for this shape:"
+              << " bytes=" << w_bytes << ")\n";
+    return;
+  }
 
   float* d_x =
       static_cast<float*>(DevAlloc(static_cast<std::size_t>(n) * k_in * 4));
@@ -385,6 +408,20 @@ int main(int argc, const char* const* argv) {
   const char* fp4_env =
       argc > 2 ? argv[2] : std::getenv("SUPERROC_INK_GGUF_FP4");
   try {
+    // The guard itself, before any device work: an unbound tensor, a blob
+    // four bytes short and a blob of the exact size.
+    {
+      using superroc::core::GgmlType;
+      const float probe = 0.0F;
+      const std::size_t exact = std::size_t{64} * 4608 * sizeof(float);
+      if (BlobCoversShape(GgmlType::kF32, nullptr, exact, 64, 4608) ||
+          BlobCoversShape(GgmlType::kF32, &probe, 0, 64, 4608) ||
+          BlobCoversShape(GgmlType::kF32, &probe, exact - 4, 64, 4608) ||
+          !BlobCoversShape(GgmlType::kF32, &probe, exact, 64, 4608)) {
+        std::cerr << "FAIL inkling2_proj_bench_test: blob guard\n";
+        return 1;
+      }
+    }
     if (q8_env == nullptr || q8_env[0] == '\0') {
       std::cout << "SKIP inkling2_proj_bench_test: SUPERROC_INK_GGUF unset\n";
       return 77;
