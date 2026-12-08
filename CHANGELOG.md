@@ -8,6 +8,9 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Fixed
 
+- Reset, snapshot restore, prompt-cache capture and the end of a request
+  wait for the rollback a greedy step left queued, so none of them reads or
+  frees state that is still being restored.
 - A new request on a session whose tokens did not change samples its first
   token with its own penalties instead of an anchor chosen for the previous
   request.

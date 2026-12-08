@@ -652,8 +652,12 @@ void PinnedFloatAllocator::deallocate(float* p, std::size_t) noexcept {
 bool Session::WaitLogits() const noexcept {
   if (!logits_pending_)
     return true;
+  // A failed wait leaves the row (and any queued rollback) unsettled: keep
+  // the flag so no later reader takes the row as valid.
+  if (hipStreamSynchronize(model_->executor_->stream()) != hipSuccess)
+    return false;
   logits_pending_ = false;
-  return hipStreamSynchronize(model_->executor_->stream()) == hipSuccess;
+  return true;
 }
 
 std::span<const float> Session::Logits() const noexcept {
@@ -766,6 +770,12 @@ void Session::ResetImpl(bool reuse_mtp) {
   if (continuation_hooks_)
     continuation_hooks_->BeforeReset();
   valid_ = false;
+  // A greedy step may still be copying its frontier row and restoring the
+  // recurrent state from the rollback rows that the reset frees. The reset
+  // discards the row either way.
+  if (!WaitLogits())
+    (void)hipDeviceSynchronize();
+  logits_pending_ = false;
   session_->Reset(reuse_mtp);
   tokens_.clear();
   frontier_token_ = -1;
@@ -919,6 +929,12 @@ bool Session::RestoreSnapshot(std::span<const std::uint8_t> payload,
 bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
                                   const rocm::SnapshotState* deferred,
                                   std::string* error_msg) {
+  // Queued rollback work of the last greedy step writes the state and reads
+  // the rollback rows the restore overwrites or frees.
+  if (!WaitLogits()) {
+    AssignError(error_msg, "frontier logits download failed");
+    return false;
+  }
   SessionSnapshotHeader header{};
   if (payload.size() < sizeof(header)) {
     AssignError(error_msg, "session snapshot is truncated");
@@ -994,7 +1010,6 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   frontier_token_ = -1;
   ForgetDraftVocab();
   lookup_.Restore(header.lookup);
-  (void)WaitLogits();
   logits_.assign(logits.begin(), logits.end());
   hidden_base_ = info.position - info.hidden_rows;
   draft_token_ = 0;
@@ -1187,6 +1202,9 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
                       hooked ? &logits_ready : nullptr)) {
       return false;
     }
+    // The pass waited for the stream, so an earlier row copy has landed; the
+    // pass wrote the row now in logits_.
+    logits_pending_ = false;
     const auto kept = capture && capture->tokens < n ? n - capture->tokens : n;
     hidden_base_ = static_cast<std::uint32_t>(
         tokens_.size() + n -
@@ -1943,13 +1961,15 @@ bool Session::FinishDecode(const DecodeRequest& request,
     }
     ++keep;
   }
+  // Set before the call: a failure inside Rollback can leave the row copy
+  // and the restore queued, and every later reader must still wait.
+  if (device_frontier && !cpu_rows)
+    logits_pending_ = true;
   if (!exec.Rollback(*session_, keep, error_msg,
                      gpu_verification && !cpu_rows ? logits_.data() : nullptr,
                      device_frontier && !cpu_rows)) {
     return false;
   }
-  if (device_frontier && !cpu_rows)
-    logits_pending_ = true;
   if (!gpu_verification || cpu_rows) {
     std::copy_n(verify_logits_.data() + (keep - 1) * vocab, vocab,
                 logits_.begin());
@@ -2082,7 +2102,12 @@ bool Session::DecodeStep(std::size_t max_tokens,
   }
   if (pending.chain.empty()) {
     // A stop sampled at the anchor (or an exhausted row cap) ends the
-    // request here, and the next request samples its own anchor.
+    // request here. The anchor may have come from the device, with the last
+    // step's row copy and restore still queued: settle them.
+    if (!WaitLogits()) {
+      AssignError(error_msg, "frontier logits download failed");
+      return false;
+    }
     frontier_token_ = -1;
     valid_ = true;
     // Report the request's copy trace.
@@ -2103,6 +2128,8 @@ bool Session::DecodeStep(std::size_t max_tokens,
           error_msg)) {
     return false;
   }
+  // The pass waited for the stream: the last step's row copy has landed.
+  logits_pending_ = false;
   const bool ok = FinishDecode(request, pending, error_msg);
   valid_ = ok;
   // A finished request leaves settled logits for whatever reads them next,
@@ -2402,6 +2429,10 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
   }
   if (!items.empty() && !exec.ForwardBatch(items, error_msg))
     return false;
+  // The batch waited for the shared stream: earlier row copies have landed.
+  if (!items.empty())
+    for (const auto& r : requests)
+      r.session->logits_pending_ = false;
   std::uint32_t offset = 0;
   for (std::size_t i = 0; i < requests.size(); ++i) {
     const auto& p = pending[i];
@@ -2468,6 +2499,9 @@ bool Session::EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
   if (!exec.ForwardBatch(items, error_msg)) {
     return false;
   }
+  // The batch waited for the shared stream: earlier row copies have landed.
+  for (const auto& r : requests)
+    r.session->logits_pending_ = false;
   for (std::size_t i = 0; i < requests.size(); ++i) {
     auto& session = *requests[i].session;
     auto& outcome = *requests[i].outcome;
