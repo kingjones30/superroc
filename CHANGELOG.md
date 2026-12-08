@@ -81,6 +81,14 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   recipe sets) computed its gate exponential from a doubled reduced
   argument; its output is now byte-identical to the two-step path. Replies
   with the default and tuned recipes were not affected.
+- A request that shared a decode batch with another one, on a model that
+  publishes its first token early and decodes one token per step, no longer
+  fails with "first-token preview disagrees with decoding": the first token
+  is consumed once.
+- A greedy speculative request no longer emits a word-banned token as the
+  bonus token after a fully accepted draft.
+- The loading responder's listener is nonblocking, so a probe connection that
+  vanishes cannot hold up startup.
 
 ### Changed
 
