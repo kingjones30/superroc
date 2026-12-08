@@ -77,6 +77,10 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   softmax, the Qwen attention fallbacks and the Flint int8 cache rows -
   now wait for their readers, so a wrong maximum or norm under load is
   gone.
+- The Inkling 2 SITU remap kernel (`SUPERROC_INK_MOE_SITU_FUSED=2`, which no
+  recipe sets) computed its gate exponential from a doubled reduced
+  argument; its output is now byte-identical to the two-step path. Replies
+  with the default and tuned recipes were not affected.
 
 ### Changed
 
