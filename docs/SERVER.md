@@ -182,8 +182,9 @@ The verify pass checks up to eight rows and is exact, so greedy output is
 token-identical to drafter-off serving; sampled requests draft too. Inkling 2
 Mini accepts its DSpark drafter (`--speculative dspark --dspark-model <file>
 -d 7`) and a DFlash2 drafter (`--speculative dflash2 --dflash-model <file>
--d 7`) and refuses any other (`inkling2_loop has no speculative decoding
-yet`); greedy output is token-identical to drafter-off serving, and sampled,
+-d 7`); any other backend keeps the family's old refusal text
+(`inkling2_loop has no speculative decoding yet`); greedy output is
+token-identical to drafter-off serving, and sampled,
 penalized and constrained requests run without drafting, so a request needs `temperature` 0 to draft
 when the server default is sampled. Inkling 2 Mini refuses `--prompt-lookup` at
 load (`inkling2_loop does not support --prompt-lookup yet`). On the DFlash2
@@ -260,7 +261,9 @@ belong to a conversation.
 Qwen3.8-Flash-Next pins pages for up to about 89% of its budget as captures
 need them, about 1 GiB at a time, and keeps them; the rest covers cache metadata as
 it grows. The first step runs at startup and later ones on a background thread
-ahead of need. Each takes about 200 ms while the host has free pages and longer
+ahead of need. If a capture outruns the reserve, that step still grows on the
+scheduler thread and concurrent requests pause; see [the KV cache](KV-CACHE.md).
+Each takes about 200 ms while the host has free pages and longer
 when the kernel must reclaim page cache. Segments use ordinary pages that are
 registered with HIP: `hipHostMalloc` asks for high-order pages, and compacting
 host memory for them stalled decode for seconds when most RAM belonged to the GPU.
@@ -503,8 +506,8 @@ streaming Chat Completions responses. Per-model effort mappings and history
 policies are documented in the model cards under `docs/models/`.
 
 The server uses compiled model-specific formatters and validates recognized
-artifact template hashes during model loading. It does not accept custom Jinja
-or claim to enforce a reasoning-token budget.
+artifact template hashes during model loading. It does not accept custom Jinja;
+the reasoning-token budget is enforced as described under Reasoning controls above.
 
 Diagnostic telemetry is limited to status, token counts, timing, and
 cancellation state. It must not contain prompt text, model paths, machine
@@ -967,8 +970,9 @@ call with `status: "incomplete"`; clients must execute only completed calls.
 With no tools or `tool_choice:"none"`, tool markers are ordinary text and do
 not interrupt reasoning or delay streaming.
 
-Stop sequences match accepted output bytes, including reasoning and tool
-markup, before streaming or response parsing. Partial prefixes are buffered;
+Stop sequences match accepted output bytes, including tool markup,
+before streaming or response parsing. A match inside an unfinished reasoning
+span does not stop the reply; `stop` behaves as described above. Partial prefixes are buffered;
 matched sequences and subsequent text are excluded. OpenAI reports
 `finish_reason: "stop"`; Messages reports `stop_reason: "stop_sequence"` and
 the matched `stop_sequence`. EOS and length limits flush unmatched prefixes.

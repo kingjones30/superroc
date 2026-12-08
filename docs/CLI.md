@@ -150,8 +150,8 @@ seed. Speed depends on acceptance and verification cost.
 - `promptLookup` (`--prompt-lookup`) — copy draft tokens from the session's
   own text when it repeats (Qwen-chassis sessions such as Qwen3.8-27B and
   Flint), with or without a draft model. Inkling 2 Mini refuses it at load;
-  Qwen4-35B-A3B and Flash-Next accept it and use their own copy drafting
-  instead. `serve llm --help` does not list this flag; `prompt`, `chat` and
+  Qwen4-35B-A3B and Flash-Next accept it but it has no effect; their engine
+  always uses its own copy drafting. `serve llm --help` does not list this flag; `prompt`, `chat` and
   `bench` do not take it.
 
 **Recipe**

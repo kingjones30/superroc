@@ -114,8 +114,9 @@ edits; a skip caused by a missing model or device is not a quality pass.
   `WarningsAsErrors: '*'`. Whole-tree static analysis is the explicit
   `static-analysis` check, not part of hosted CI.
 - One canonical long option and backend name per behavior; no aliases.
-- Successful optimizations become the default path, without extra switches, and
-  production paths retain quality.
+- An optimization that changes no value becomes an exact family switch that the
+  family recipe sets by default for a checked file layout; one that changes
+  values goes to the tuned tier or stays an opt-in; see [model recipes](recipes.md).
 
 ## Adding code
 

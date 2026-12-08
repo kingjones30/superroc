@@ -421,7 +421,7 @@ troubleshooting: [docs/LEMONADE.md](docs/LEMONADE.md).
 
 - Muse Glimmer loads, but its DFlash drafter does not yet, and without it Super Roc generates more slowly than
   llama.cpp (ROCmFPX build) on that model.
-- Several GPU tests and tools read a model file; they take its path from an environment variable and fail without it.
+- Several GPU tests and tools read a model file; they take its path from an environment variable, and the tests skip (exit 77) without it.
 - Inkling 2 Mini refuses `--prompt-lookup` at load (`inkling2_loop does not support --prompt-lookup yet`).
 - The Flint DFlash2 drafter without `--recipe tuned` gains 6 to 10 % up to 2K tokens of prompt but is 13 to 14 % slower
   than plain serving after a 32K prompt on both Flint files (and 6 % slower after 8K on Flint 1.1).
