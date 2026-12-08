@@ -1253,6 +1253,28 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
       ++it;
     }
   }
+  if (depth == 0) {
+    // Row 0 holds the second state buffers. Every caller overwrites the live
+    // state right after (Reset, RestoreSnapshot) or destroys the session, so
+    // each layer only returns to its own allocation, without a copy, and the
+    // graphs recorded for either assignment that read row 0 go.
+    for (auto it = graphs_.begin(); it != graphs_.end();) {
+      if ((it->first & kStateSwappedKey) != 0 ||
+          ((it->first & (std::uint64_t{1} << 32)) != 0 &&
+           (it->first & (std::uint64_t{1} << 40)) == 0)) {
+        (void)hipGraphExecDestroy(it->second);
+        it = graphs_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto& layer : linear_) {
+      if (state_swapped_)
+        std::swap(layer.state, layer.state_next);
+      layer.state_next = nullptr;
+    }
+    state_swapped_ = false;
+  }
   for (auto row = depth; row < rollback_depth_; ++row) {
     (void)hipFree(rollback_allocations_[row]);
     for (auto& layer : linear_) {
@@ -2268,10 +2290,15 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   session.rollback_allocations_.reserve(depth);
   session.ngram_snapshots_.resize(depth);
+  const std::size_t full_state =
+      std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
   for (auto row = session.rollback_depth_; row < depth; ++row) {
     const auto state = GdnRollbackRowFloats(row, c.ssm_num_k_heads,
                                             c.ssm_num_v_heads, c.ssm_head_dim);
-    const auto bytes = (linear * (conv + state) + ple) * sizeof(float);
+    // Row 0 also holds each layer's second full state buffer.
+    const auto bytes =
+        (linear * (conv + state + (row == 0 ? full_state : 0)) + ple) *
+        sizeof(float);
     float* allocation = nullptr;
     if (!Check(hip::AllocateDevice(&allocation, bytes), "rollback allocation",
                error_msg))
@@ -2286,6 +2313,10 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
       next += conv;
       session.linear_[il].state_snapshots.rows[row] = next;
       next += state;
+      if (row == 0) {
+        session.linear_[il].state_next = next;
+        next += full_state;
+      }
     }
     if (ple != 0) {
       session.ple_snapshots_.rows[row] = next;
@@ -2314,12 +2345,13 @@ std::size_t Executor::SessionBytes(
           c.indexer_head_dim * sizeof(float) +
       std::size_t{max_context / c.compress_ratio + 1} * c.indexer_head_dim *
           sizeof(__half);
+  // The second state buffer plus one compact row per rollback depth.
   const auto rollback_state =
       rollback_depth == 0
           ? 0
-          : state + (rollback_depth - 1) *
-                        GdnRollbackRowFloats(1, c.ssm_num_k_heads,
-                                             c.ssm_num_v_heads, c.ssm_head_dim);
+          : state + rollback_depth * GdnRollbackRowFloats(1, c.ssm_num_k_heads,
+                                                          c.ssm_num_v_heads,
+                                                          c.ssm_head_dim);
   return ((linear * conv + ple) * (rollback_depth + 1) +
           linear * (state + rollback_state)) *
              sizeof(float) +
@@ -4309,18 +4341,18 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   const bool out_fp4 = project_output && !tiled && !MatrixRows(n_tokens) &&
                        c.ssm_head_dim == 128 && ssm_out_fp4 &&
                        l.ssm_out.cols == value_dim && GdnFp4Q8();
-  GatedDeltaNet(qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
-                l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
-                s_.conv_scratch, s_.qn, s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
-                tiled && !half_output ? s_.x_q8t : nullptr,
-                speculative ? s.state_snapshots : RollbackRows{},
-                speculative ? s.conv_snapshots : RollbackRows{}, n_tokens,
-                c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
-                c.ssm_conv_kernel, MatrixRows(n_tokens) && !speculative,
-                convolved, c.rms_eps, stream_, out_half, checkpoint,
-                half_stride, out_q8_1 ? s_.gdn_q8_1 : nullptr, checkpoint2,
-                out_fp4 ? s_.gdn_fp4_q : nullptr,
-                out_fp4 ? s_.gdn_fp4_d : nullptr);
+  GatedDeltaNet(
+      qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
+      l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
+      s_.conv_scratch, s_.qn, s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
+      tiled && !half_output ? s_.x_q8t : nullptr,
+      speculative ? s.state_snapshots : RollbackRows{},
+      speculative ? s.conv_snapshots : RollbackRows{}, n_tokens,
+      c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim, c.ssm_conv_kernel,
+      MatrixRows(n_tokens) && !speculative, convolved, c.rms_eps, stream_,
+      out_half, checkpoint, half_stride, out_q8_1 ? s_.gdn_q8_1 : nullptr,
+      checkpoint2, out_fp4 ? s_.gdn_fp4_q : nullptr,
+      out_fp4 ? s_.gdn_fp4_d : nullptr, speculative ? s.state_next : nullptr);
   if (!project_output) {
     return true;
   }
@@ -5617,7 +5649,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                             (static_cast<std::uint64_t>(n_logits) << 16) |
                             (static_cast<std::uint64_t>(speculative) << 32) |
                             (static_cast<std::uint64_t>(sparse) << 33) |
-                            (std::uint64_t{logits != nullptr} << 34);
+                            (std::uint64_t{logits != nullptr} << 34) |
+                            (session.state_swapped_ ? kStateSwappedKey : 0);
   // PLE first consumes the disk rows at its injection layer. Queue the
   // preceding layers before waiting, including on captured graph replay.
   // Both pieces use the same stream and arithmetic as the unsplit graph.
@@ -5981,6 +6014,17 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
         std::min(session.blocks_, end / c.compress_ratio), session.blocks_);
   }
   session.spec_tokens_ = 0;
+  if (keep == n) {
+    // The batch wrote its final state to the second buffers.
+    bool swapped = false;
+    for (auto& l : session.linear_) {
+      if (l.state != nullptr && l.state_next != nullptr) {
+        std::swap(l.state, l.state_next);
+        swapped = true;
+      }
+    }
+    session.state_swapped_ ^= swapped;
+  }
   if (logits != nullptr &&
       !Check(hipMemcpyAsync(
                  logits_host_,
@@ -6001,6 +6045,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
       if (l.state == nullptr) {
         continue;
       }
+      // `state` still holds the state before the batch.
       RestoreGdnState(l.state, l.state_snapshots, keep, c.ssm_num_k_heads,
                       c.ssm_num_v_heads, stream_);
       if (!Check(hipGetLastError(), "state rollback", error_msg) ||

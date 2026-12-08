@@ -2657,7 +2657,7 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
                           std::uint32_t n_tokens, std::uint32_t k_heads,
                           std::uint32_t v_heads, const GdnBatchItem* batch,
                           std::uint32_t active, GdnCheckpoint checkpoint,
-                          GdnCheckpoint checkpoint2) {
+                          GdnCheckpoint checkpoint2, float* state_out) {
   if constexpr (kBatch) {
     if ((active & (1U << blockIdx.z)) == 0)
       return;
@@ -2667,6 +2667,7 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
     kn = item.kn;
     alpha_beta = item.alpha_beta;
     state = item.state;
+    state_out = item.state_out;
     raw = item.raw;
     n_tokens = item.n_tokens;
   }
@@ -2751,27 +2752,22 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
         t + 1 < n_tokens) {
       float* snap = kBatch ? batch[blockIdx.z].state_snapshots.rows[t]
                            : snapshots.rows[t];
-      if (t == 0) {
-        snap += static_cast<std::size_t>(h) * d * d + j * d + i0;
+      if (j == 0 && h < k_heads) {
 #pragma unroll
         for (std::uint32_t i = 0; i < slice; ++i)
-          snap[i] = row[i];
-      } else {
-        if (j == 0 && h < k_heads) {
-#pragma unroll
-          for (std::uint32_t i = 0; i < slice; ++i)
-            snap[h * d + i0 + i] = kr[i];
+          snap[h * d + i0 + i] = kr[i];
+      }
+      if (lane == 0) {
+        if (j == 0) {
+          snap[k_heads * d + h] = decay;
+          snap[k_heads * d + v_heads + h] = b;
         }
-        if (lane == 0) {
-          if (j == 0) {
-            snap[k_heads * d + h] = decay;
-            snap[k_heads * d + v_heads + h] = b;
-          }
-          snap[k_heads * d + 2 * v_heads + h * d + j] = error;
-        }
+        snap[k_heads * d + 2 * v_heads + h * d + j] = error;
       }
     }
   }
+  if (state_out != nullptr)
+    S = state_out + static_cast<std::size_t>(h) * d * d + j * d + i0;
 #pragma unroll
   for (std::uint32_t i = 0; i < slice; ++i) {
     S[i] = row[i];
@@ -2788,8 +2784,8 @@ __global__ void RestoreGdnStateKernel(float* state, RollbackRows snapshots,
   const auto h = i / (d * d);
   const auto j = (i / d) % d;
   const auto k = i % d;
-  float value = snapshots.rows[0][i];
-  for (std::uint32_t t = 1; t < keep; ++t) {
+  float value = state[i];
+  for (std::uint32_t t = 0; t < keep; ++t) {
     const auto* update = snapshots.rows[t];
     const float key = update[(h % k_heads) * d + k];
     const float decay = update[k_heads * d + h];
@@ -11256,7 +11252,7 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    __half* out_half, GdnCheckpoint checkpoint,
                    std::uint32_t out_half_stride, void* out_q8_1,
                    GdnCheckpoint checkpoint2, std::int8_t* out_fp4_q,
-                   float* out_fp4_d) {
+                   float* out_fp4_d, float* state_out) {
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
   const std::size_t count = static_cast<std::size_t>(n_tokens) * channels;
   const bool saved_history = !convolved && kernel == kSsmConvTaps &&
@@ -11305,7 +11301,8 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                        stream, conv_scratch + count, conv_state, hist_count);
   }
   const unsigned waves = kThreads / 32;
-  if (row_split && d == kGdnDim && state_snapshots.rows[0] == nullptr) {
+  if (row_split && d == kGdnDim && state_snapshots.rows[0] == nullptr &&
+      state_out == nullptr) {
     hipLaunchKernelGGL(GdnPrepKqKernel, dim3(k_heads, n_tokens), dim3(32), 0,
                        stream, conv_scratch, qn, n_tokens, k_heads, channels,
                        eps);
@@ -11327,7 +11324,7 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
         GdnKernel<false>, dim3(v_heads, kGdnDim / kGdnRowsPerBlock),
         dim3(kGdnRowsPerBlock * kGdnLanes), 0, stream, conv_scratch, qn, kn,
         alpha_beta, a, dt, state, raw, state_snapshots, n_tokens, k_heads,
-        v_heads, nullptr, 0, checkpoint, checkpoint2);
+        v_heads, nullptr, 0, checkpoint, checkpoint2, state_out);
   }
   hipLaunchKernelGGL(
       GdnEpilogueKernel<false>, dim3((n_tokens * v_heads + waves - 1) / waves),
@@ -11366,7 +11363,7 @@ bool GatedDeltaNetBatch(const GdnBatchItem* items, std::uint32_t count,
       GdnKernel<true>, dim3(v_heads, kGdnDim / kGdnRowsPerBlock, count),
       dim3(kGdnRowsPerBlock * kGdnLanes), 0, stream, nullptr, nullptr, nullptr,
       nullptr, a, dt, nullptr, nullptr, RollbackRows{}, max_tokens, k_heads,
-      v_heads, items, active, GdnCheckpoint{}, GdnCheckpoint{});
+      v_heads, items, active, GdnCheckpoint{}, GdnCheckpoint{}, nullptr);
   hipLaunchKernelGGL(GdnEpilogueKernel<true>,
                      dim3((max_tokens * v_heads + waves - 1) / waves, 1, count),
                      dim3(kThreads), 0, stream, nullptr, nullptr, z_stride,

@@ -422,7 +422,9 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
     }
     if (kTokens <= 8) {
       // Every rollback prefix must match a fresh forward of that prefix.
-      // The final state stays live; no snapshot may be written for it.
+      // The final token's update is never needed, so no row is written for
+      // it. Rollback replays the saved updates onto the state before the
+      // batch; a separate final-state buffer leaves that state unchanged.
       constexpr std::size_t kGuard = 32;
       constexpr float kSentinel = 12345.0F;
       const std::size_t saved = kTokens - 1;
@@ -439,10 +441,10 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
       Upload(&conv_snaps,
              std::vector<float>(saved * kConvState + kGuard, kSentinel));
       HipBuffer<float> current_state(kStateCount), current_conv(kConvState);
-      HipBuffer<float> current_out(kOut);
+      HipBuffer<float> current_out(kOut), next_state(kStateCount);
       HipBuffer<q::GdnBatchItem> batch_items(3);
       auto forward = [&](std::uint32_t n, float* ss, float* cs,
-                         bool batch = false) {
+                         bool batch = false, float* state_out = nullptr) {
         q::RollbackRows states, convs;
         // Reverse the physical rows to prove that the kernel honors independent
         // prefix addresses rather than relying on a contiguous allocation.
@@ -468,7 +470,8 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
                       current_out.get(),
                       states,
                       convs,
-                      n};
+                      n,
+                      state_out};
           CheckHip(hipMemcpy(batch_items.get(), items.data(),
                              batch_items.bytes(), hipMemcpyHostToDevice),
                    "batch descriptors");
@@ -485,7 +488,8 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
                          d_scratch.get(), d_qn.get(), d_kn.get(), d_raw.get(),
                          current_state.get(), current_out.get(), nullptr,
                          states, convs, n, kKHeads, kVHeads, kDim, kKernel,
-                         false, false, kEps, nullptr);
+                         false, false, kEps, nullptr, nullptr, {}, 0, nullptr,
+                         {}, nullptr, nullptr, state_out);
       };
       forward(kTokens, state_snaps.get(), conv_snaps.get());
       const auto saved_states = Download(&state_snaps, state_storage);
@@ -509,6 +513,20 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           !exact(Download(&conv_snaps, saved * kConvState + kGuard),
                  saved_convs))
         throw std::runtime_error("GDN batch changed output or rollback state");
+      // The second state buffer: same final state, rows and output, and the
+      // state before the batch stays where it was, alone and batched.
+      for (const bool batch : {false, true}) {
+        Upload(&next_state, std::vector<float>(kStateCount, kSentinel));
+        forward(kTokens, state_snaps.get(), conv_snaps.get(), batch,
+                next_state.get());
+        if (!exact(Download(&next_state, kStateCount), final_state) ||
+            !exact(Download(&current_state, kStateCount), state) ||
+            !exact(Download(&current_out, kOut), final_out) ||
+            !exact(Download(&state_snaps, state_storage), saved_states) ||
+            !exact(Download(&conv_snaps, saved * kConvState + kGuard),
+                   saved_convs))
+          throw std::runtime_error("GDN second state buffer changed results");
+      }
       for (std::size_t i = 0; i < kGuard; ++i) {
         if (saved_states[i] != kSentinel ||
             saved_convs[saved * kConvState + i] != kSentinel) {
@@ -536,8 +554,8 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           const auto h = index / (kDim * kDim);
           const auto j = (index / kDim) % kDim;
           const auto k = index % kDim;
-          float value = saved_states[state_offsets[0] + index];
-          for (std::uint32_t t = 1; t < keep; ++t) {
+          float value = state[index];
+          for (std::uint32_t t = 0; t < keep; ++t) {
             const auto* update = saved_states.data() + state_offsets[t];
             const float key = update[(h % kKHeads) * kDim + k];
             const float decay = update[kKHeads * kDim + h];
@@ -556,6 +574,7 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
         q::RollbackRows replay;
         for (std::size_t i = 0; i < saved; ++i)
           replay.rows[i] = state_snaps.get() + state_offsets[i];
+        Upload(&current_state, state);
         q::RestoreGdnState(current_state.get(), replay, keep, kKHeads, kVHeads,
                            nullptr);
         const auto restored_state = Download(&current_state, kStateCount);

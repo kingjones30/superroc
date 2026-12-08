@@ -139,6 +139,9 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Changed
 
+- Speculative verification writes the recurrent state to a second buffer
+  and swaps on full acceptance instead of saving a full copy; replies are
+  unchanged.
 - Qwen4-35B-A3B prompt passes run the shared expert's down projection in
   eight-row-group order; results are unchanged.
 - Qwen4-35B-A3B prompt passes run the shared expert's gate and up

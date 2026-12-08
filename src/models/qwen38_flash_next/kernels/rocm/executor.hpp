@@ -146,10 +146,14 @@ private:
   Session() = default;
 
   struct LinearState {
-    float* conv_state{nullptr};    ///< [kernel-1][channels]
-    float* state{nullptr};         ///< [v_heads][d][d]
+    float* conv_state{nullptr};  ///< [kernel-1][channels]
+    float* state{nullptr};       ///< [v_heads][d][d]
+    /// [v_heads][d][d]: a speculative batch writes its final state here and
+    /// leaves `state` unchanged; full acceptance swaps the two. Lives in the
+    /// first rollback row; null without one.
+    float* state_next{nullptr};
     RollbackRows conv_snapshots;   ///< [max_spec-1][kernel-1][channels]
-    RollbackRows state_snapshots;  ///< [max_spec-1][v_heads][d][d]
+    RollbackRows state_snapshots;  ///< [max_spec-1] GdnRollbackRowFloats
   };
   struct AttentionState {
     const qwen::vision::DeviceRope* rope{nullptr};
@@ -239,6 +243,10 @@ private:
   std::function<bool()> is_cancelled_;
   std::vector<float*> rollback_allocations_;
   std::uint32_t rollback_depth_{0};
+  /// Every linear layer's `state` is its rollback-row buffer and
+  /// `state_next` its own allocation (an odd number of swaps). Captured
+  /// graphs key on it: they bake in both addresses.
+  bool state_swapped_{false};
   void TrimRollback(std::uint32_t depth) noexcept;
   mutable std::shared_ptr<SnapshotRegistry> snapshots_;
   mutable std::shared_ptr<const SnapshotLineage> snapshot_lineage_;
@@ -262,6 +270,9 @@ struct PrefillCheckpoint {
 // The tier's tiled kernels compute whole column tiles; below this width the
 // matrix-vector kernels read each weight once per row and win outright.
 constexpr std::uint32_t kVecBatch = 8;
+// Graph-key bit of a session whose linear layers read their swapped state
+// buffers (Session::state_swapped_).
+inline constexpr std::uint64_t kStateSwappedKey = std::uint64_t{1} << 38;
 // Widest late in-pass checkpoint (SUPERROC_TAIL_CAPTURE dual capture): the
 // earlier P view's boundary may trail the pass end by up to this many rows;
 // its boundary logits and kept hidden rows stay in the widened final-layer

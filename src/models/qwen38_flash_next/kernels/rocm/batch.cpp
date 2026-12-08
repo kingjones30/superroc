@@ -1086,7 +1086,8 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
                     std::size_t{offsets[i]} * c.SsmConvChannels(),
                 view.qn, view.kn, view.gdn_raw, state.state, view.gdn_out,
                 item.speculative ? state.state_snapshots : RollbackRows{},
-                item.speculative ? state.conv_snapshots : RollbackRows{}, n};
+                item.speculative ? state.conv_snapshots : RollbackRows{}, n,
+                item.speculative ? state.state_next : nullptr};
             gdn_active |= 1U << i;
           } else if (!LinearAttention(l, session.linear_[il], s_.mixed,
                                       s_.block_out, n, item.speculative, error,

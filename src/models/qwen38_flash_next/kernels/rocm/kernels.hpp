@@ -32,15 +32,18 @@ struct RollbackRows {
   float* rows[kMaxCopyVerifyRows]{};
 };
 
-// Recurrent rollback keeps the state after the first token, then exact
-// FP32 keys/decays/betas/errors for later tokens. No inverse or quantization.
-constexpr std::size_t GdnRollbackRowFloats(std::uint32_t row,
+// Recurrent rollback keeps exact FP32 keys/decays/betas/errors of each
+// token but the last of a speculative batch. The batch reads the state
+// before it and writes its final state to a second buffer, so the earlier
+// state survives without a copy. No inverse or quantization.
+constexpr std::size_t GdnRollbackRowFloats(std::uint32_t /*row*/,
                                            std::uint32_t k_heads,
                                            std::uint32_t v_heads,
                                            std::uint32_t dim) {
-  return row == 0 ? std::size_t{v_heads} * dim * dim
-                  : std::size_t{k_heads} * dim + v_heads * (dim + 2);
+  return std::size_t{k_heads} * dim + v_heads * (dim + 2);
 }
+/// Replays the first `keep` saved token updates onto `state`, the state
+/// before the speculative batch, in place.
 void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
                      std::uint32_t k_heads, std::uint32_t v_heads,
                      hipStream_t stream);
@@ -490,9 +493,11 @@ struct GdnCheckpoint {
 /// [t][alpha(v_heads) | beta(v_heads)]. Outputs the normalized,
 /// sigmoid-gated attention rows [tokens][v_heads*d] ready for the output
 /// projection.
-/// `state_snapshots` ([n_tokens-1][v_heads*d*d]) and `conv_snapshots`
-/// ([n_tokens-1][(kernel-1)*channels]), when populated, receive the state after
-/// each proper prefix. The live state already holds the full batch.
+/// `state_snapshots` ([n_tokens-1] rows of GdnRollbackRowFloats) receive the
+/// update of each token but the last, and `conv_snapshots`
+/// ([n_tokens-1][(kernel-1)*channels]) the history after each proper prefix.
+/// A non-null `state_out` receives the final state and `state` keeps the
+/// state before the batch; otherwise `state` is updated in place.
 /// Scratch: `conv_scratch` ((n_tokens + kernel) * channels), `qn`/`kn`
 /// (n_tokens * k_heads * d), `raw` (n_tokens * v_heads * d).
 /// `qkv` rows are `qkv_stride` floats apart and `z` rows `z_stride`, so a
@@ -521,8 +526,8 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    __half* out_half = nullptr, GdnCheckpoint checkpoint = {},
                    std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
                    GdnCheckpoint checkpoint2 = {},
-                   std::int8_t* out_fp4_q = nullptr,
-                   float* out_fp4_d = nullptr);
+                   std::int8_t* out_fp4_q = nullptr, float* out_fp4_d = nullptr,
+                   float* state_out = nullptr);
 
 /// Private rows for one request in a decode batch. Scratch regions and all
 /// recurrent/history/rollback buffers must be disjoint between requests.
@@ -540,6 +545,8 @@ struct GdnBatchItem {
   RollbackRows state_snapshots;
   RollbackRows conv_snapshots;
   std::uint32_t n_tokens;
+  /// Final state of a speculative batch; null updates `state` in place.
+  float* state_out{nullptr};
 };
 
 /// Runs the decode arithmetic for 1–8 independent requests of 1–8 rows,
