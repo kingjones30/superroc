@@ -4039,12 +4039,76 @@ void TestImagePartsRetainOrderAndIdentity() {
   for (
       const auto* body :
       {R"({"messages":[{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}]}]})",
-       R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID","detail":"low"}}]}]})",
+       R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID","detail":"ultra"}}]}]})",
        R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"file:///tmp/image.png"}}]}]})"}) {
     Expect(superroc::server::HandleOpenAiChat(Request(body), backend).status ==
                400,
            "unsupported image role, policy and URL are rejected");
   }
+}
+
+void TestImageDetailAcceptsStandardValues() {
+  // Every standard detail value maps to the model's one resolution policy;
+  // a coding client always sends "high".
+  for (const auto* detail : {"auto", "low", "high", "original"}) {
+    FakeBackend backend;
+    backend.pieces = {"ok"};
+    const auto body =
+        std::string(R"({"model":"test-model","messages":[{"role":"user",)"
+                    R"("content":[{"type":"image_url","image_url":{"url":)"
+                    R"("data:image/png;base64,AQID","detail":")") +
+        detail + R"("}}]}]})";
+    const auto response =
+        superroc::server::HandleOpenAiChat(Request(body), backend);
+    Expect(response.status == 200 &&
+               backend.last_request.messages.size() == 1 &&
+               backend.last_request.messages.front().images.size() == 1 &&
+               *backend.last_request.messages.front().images[0].bytes ==
+                   std::vector<std::uint8_t>({1, 2, 3}),
+           std::string("image detail '") + detail + "' reaches the backend");
+  }
+  for (const auto* detail : {R"("ultra")", "1"}) {
+    FakeBackend backend;
+    backend.pieces = {"ok"};
+    const auto body =
+        std::string(R"({"model":"test-model","messages":[{"role":"user",)"
+                    R"("content":[{"type":"image_url","image_url":{"url":)"
+                    R"("data:image/png;base64,AQID","detail":)") +
+        detail + R"(}}]}]})";
+    const auto response =
+        superroc::server::HandleOpenAiChat(Request(body), backend);
+    Expect(response.status == 400 &&
+               response.body.find("'original'") != std::string::npos,
+           std::string("image detail ") + detail +
+               " is refused with the accepted values");
+  }
+  // Responses copies an input_image detail into the same image part, both in
+  // user messages and in tool outputs.
+  for (const auto* text :
+       {R"({"role":"user","content":[{"type":"input_image",)"
+        R"("image_url":"data:image/png;base64,AQID","detail":"high"}]})",
+        R"({"type":"function_call_output","call_id":"call_picture",)"
+        R"("output":[{"type":"input_image",)"
+        R"("image_url":"data:image/png;base64,AQID","detail":"original"}]})"}) {
+    superroc::core::ImageReadBudget budget;
+    superroc::tokenization::ChatMessage message;
+    std::string error;
+    Expect(superroc::server::ParseOpenAiResponseMessage(
+               superroc::json::parse(text), &message, budget, &error) &&
+               message.images.size() == 1,
+           "Responses image detail reaches the backend: " + error);
+  }
+  superroc::core::ImageReadBudget budget;
+  superroc::tokenization::ChatMessage message;
+  std::string error;
+  Expect(!superroc::server::ParseOpenAiResponseMessage(
+             superroc::json::parse(
+                 R"({"role":"user","content":[{"type":"input_image",)"
+                 R"("image_url":"data:image/png;base64,AQID",)"
+                 R"("detail":"ultra"}]})"),
+             &message, budget, &error) &&
+             error.find("'original'") != std::string::npos,
+         "Responses refuses an unknown image detail with the accepted values");
 }
 
 void TestTextOnlyBackendRefusesImagesBeforeReading() {
@@ -4197,7 +4261,7 @@ void TestToolImagesRetainOrderAndIdentity() {
   }
   for (const auto* image :
        {R"({"url":17})",
-        R"({"url":"data:image/png;base64,AQID","detail":"high"})",
+        R"({"url":"data:image/png;base64,AQID","detail":"ultra"})",
         R"({"url":"file:///tmp/image.png"})",
         R"({"url":"data:image/png;base64,A==="})"}) {
     auto part = parse(R"({"type":"image_url"})");
@@ -8179,6 +8243,7 @@ int main() {
   TestClientIdentityReachesBackend();
   TestStreamingOverloadIsRejectedBeforeHeaders();
   TestImagePartsRetainOrderAndIdentity();
+  TestImageDetailAcceptsStandardValues();
   TestTextOnlyBackendRefusesImagesBeforeReading();
   TestImageCountAndByteBudget();
   TestToolImagesRetainOrderAndIdentity();

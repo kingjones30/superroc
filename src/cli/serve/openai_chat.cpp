@@ -443,12 +443,17 @@ bool ParseContent(const json::Value* content,
         *error = "image_url requires a user or tool message and a string URL";
         return false;
       }
-      // Resolution is model-owned; accept only the automatic policy rather
-      // than silently ignoring a requested low/high preprocessing policy.
+      // Resolution is model-owned, so every standard detail value means the
+      // model's one policy; clients send low/high/original routinely. Other
+      // values are refused rather than silently ignored.
       const auto* detail = image->find("detail");
       if (detail != nullptr &&
-          (!detail->is_string() || detail->get_str() != "auto")) {
-        *error = "image_url.detail supports only 'auto'";
+          (!detail->is_string() ||
+           (detail->get_str() != "auto" && detail->get_str() != "low" &&
+            detail->get_str() != "high" && detail->get_str() != "original"))) {
+        *error =
+            "image_url.detail supports only 'auto', 'low', 'high' or "
+            "'original'";
         return false;
       }
       try {
