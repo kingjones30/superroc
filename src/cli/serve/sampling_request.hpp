@@ -81,6 +81,61 @@ inline std::optional<SamplingRequestError> ReadSamplingInteger(
   return std::nullopt;
 }
 
+/// How a sampler field this server does not implement is judged:
+/// not such a field, a value that leaves the sampler off, a value that turns
+/// it on, or a value of the wrong type.
+enum class OffSampler { kOther, kOff, kOn, kWrongType };
+
+/// Clients send these fields with their "off" value on every request, so an
+/// off value (or null) is accepted and ignored; only an on value is refused.
+/// Each sampler is switched by one field and the others only tune it, so
+/// every field is judged alone, whatever its place in the body.
+inline OffSampler CheckOffSampler(std::string_view field,
+                                  const json::Value& value) {
+  if (field == "dry_sequence_breakers") {
+    if (value.is_null()) {
+      return OffSampler::kOff;
+    }
+    if (!value.is_array()) {
+      return OffSampler::kWrongType;
+    }
+    for (const json::Value& item : value.items()) {
+      if (!item.is_string()) {
+        return OffSampler::kWrongType;
+      }
+    }
+    return OffSampler::kOff;
+  }
+  // A sampler is off when its switch is not positive, or (typical, tail
+  // free) when it is 1 or more. DRY is off only at 0: a negative multiplier
+  // would still change the distribution.
+  const bool off_unless_positive =
+      field == "mirostat" || field == "dynatemp_range" ||
+      field == "top_n_sigma" || field == "xtc_probability";
+  const bool off_from_one = field == "typical_p" || field == "tfs_z";
+  const bool off_at_zero = field == "dry_multiplier";
+  const bool any_number = field == "mirostat_eta" || field == "mirostat_tau" ||
+                          field == "dynatemp_exponent" ||
+                          field == "xtc_threshold" || field == "dry_base" ||
+                          field == "dry_allowed_length" ||
+                          field == "dry_penalty_last_n";
+  if (!off_unless_positive && !off_from_one && !off_at_zero && !any_number) {
+    return OffSampler::kOther;
+  }
+  if (value.is_null()) {
+    return OffSampler::kOff;
+  }
+  if (!value.is_number()) {
+    return OffSampler::kWrongType;
+  }
+  const double number = value.as_double();
+  if ((off_unless_positive && number > 0.0) || (off_from_one && number < 1.0) ||
+      (off_at_zero && number != 0.0)) {
+    return OffSampler::kOn;
+  }
+  return OffSampler::kOff;
+}
+
 }  // namespace detail
 
 /// Reads all shared sampling controls, using defaults for omitted fields.
@@ -101,6 +156,19 @@ inline std::optional<SamplingRequestError> ParseSamplingConfig(
     if (field == "logit_bias" &&
         (value.is_null() || (value.is_object() && value.empty())))
       continue;
+    const detail::OffSampler off_sampler =
+        detail::CheckOffSampler(field, value);
+    if (off_sampler == detail::OffSampler::kOff) {
+      continue;
+    }
+    if (off_sampler == detail::OffSampler::kWrongType) {
+      return SamplingRequestError{
+          .message = "'" + field + "' must be " +
+                     (field == "dry_sequence_breakers" ? "an array of strings"
+                                                       : "a number"),
+          .code = "invalid_sampling",
+      };
+    }
     const bool draft_control = field.starts_with("draft_") ||
                                field.ends_with("_draft") || field == "draft" ||
                                field == "speculative";

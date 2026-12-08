@@ -980,6 +980,11 @@ labelled executed model state. Stops must be nonempty, at most 4 KiB each and
 Nullable Chat Completions defaults retain server settings, including sampling
 and token limits. `logprobs: false`, empty `logit_bias`,
 `response_format: {"type":"text"}` and `modalities: ["text"]` are accepted.
+Every text endpoint accepts and ignores the extra sampler fields some clients
+send (`mirostat*`, `typical_p`, `tfs_z`, `dynatemp_*`, `top_n_sigma`, `xtc_*`,
+`dry_*`) when they are null or off: `mirostat`, `dynatemp_range`,
+`top_n_sigma` and `xtc_probability` <= 0, `typical_p` and `tfs_z` >= 1,
+`dry_multiplier` 0. A value that turns one on returns `unsupported_sampling`.
 Token biases and audio output remain unsupported and return explicit errors.
 
 ### Structured output

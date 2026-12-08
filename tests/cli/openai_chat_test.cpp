@@ -3529,18 +3529,13 @@ void TestUnsupportedSamplingControlsAreRejected() {
     Expect(superroc::server::HandleOpenAiChat(request, backend).status == 400,
            "n must be exactly one, without truncation or overflow");
   }
-  for (const auto* field : {"draft_temperature",  "temperature_draft",
-                            "draft_top_k",        "draft_top_p",
-                            "draft_min_p",        "draft_seed",
-                            "draft_policy",       "samplers",
-                            "typical_p",          "tfs_z",
-                            "mirostat",           "mirostat_eta",
-                            "mirostat_tau",       "dynatemp_range",
-                            "dynatemp_exponent",  "xtc_probability",
-                            "xtc_threshold",      "dry_multiplier",
-                            "dry_base",           "dry_allowed_length",
-                            "dry_penalty_last_n", "dry_sequence_breakers",
-                            "top_n_sigma",        "logit_bias"}) {
+  // 0.8 turns each of these sampler switches on; tuning fields that only
+  // matter when a switch is on are covered by the neutral-value test.
+  for (const auto* field :
+       {"draft_temperature", "temperature_draft", "draft_top_k", "draft_top_p",
+        "draft_min_p", "draft_seed", "draft_policy", "samplers", "typical_p",
+        "tfs_z", "mirostat", "dynatemp_range", "xtc_probability",
+        "dry_multiplier", "top_n_sigma", "logit_bias"}) {
     auto request = Request(
         R"({"model":"test-model","messages":[{"role":"user","content":"hello"}]})");
     auto body = superroc::json::parse(request.body);
@@ -3550,6 +3545,70 @@ void TestUnsupportedSamplingControlsAreRejected() {
     Expect(response.status == 400 &&
                response.body.find("unsupported_sampling") != std::string::npos,
            "unsupported sampling must not be silently ignored");
+  }
+}
+
+void TestNeutralSamplerFieldsAreAccepted() {
+  // Some clients send these sampler fields with their "off" value
+  // on every request; nothing unsupported is asked for, so they pass.
+  FakeBackend backend;
+  backend.pieces = {"ok"};
+  const auto send = [&backend](const std::string& fields) {
+    return superroc::server::HandleOpenAiChat(
+        Request(R"({"model":"test-model",)"
+                R"("messages":[{"role":"user","content":"hello"}],)" +
+                fields + "}"),
+        backend);
+  };
+  for (const auto* fields :
+       {R"("mirostat":0)",
+        R"("mirostat":null)",
+        R"("typical_p":1)",
+        R"("typical_p":1.5)",
+        R"("tfs_z":1)",
+        R"("dynatemp_range":0)",
+        R"("top_n_sigma":-1)",
+        R"("top_n_sigma":0)",
+        R"("xtc_probability":0)",
+        R"("xtc_threshold":0.1)",
+        R"("xtc_threshold":0.1,"xtc_probability":0)",
+        R"("dry_multiplier":0)",
+        R"("dry_base":1.75)",
+        R"("dry_allowed_length":2)",
+        R"("dry_penalty_last_n":-1)",
+        R"("dry_sequence_breakers":["\n",":","\"","*"])",
+        R"("dry_sequence_breakers":[])",
+        R"("mirostat_eta":0.1)",
+        R"("mirostat_tau":5)",
+        R"("dynatemp_exponent":1)",
+        R"("mirostat":0,"mirostat_eta":0.1,"mirostat_tau":5,)"
+        R"("typical_p":1,"tfs_z":1,"dynatemp_range":0,)"
+        R"("dynatemp_exponent":1,"top_n_sigma":-1,)"
+        R"("xtc_probability":0,"xtc_threshold":0.1,)"
+        R"("dry_multiplier":0,"dry_base":1.75,"dry_allowed_length":2,)"
+        R"("dry_penalty_last_n":-1,"dry_sequence_breakers":["\n"])"}) {
+    const auto response = send(fields);
+    Expect(response.status == 200,
+           std::string("neutral sampler value is accepted: ") + fields);
+  }
+  for (const auto* fields :
+       {R"("mirostat":1)", R"("typical_p":0.5)", R"("xtc_probability":0.5)",
+        R"("xtc_threshold":0.1,"xtc_probability":0.5)",
+        R"("dry_multiplier":0.8)", R"("dry_multiplier":-0.5)",
+        R"("dynatemp_range":0.5)", R"("top_n_sigma":1.5)"}) {
+    const auto response = send(fields);
+    Expect(response.status == 400 &&
+               response.body.find("unsupported_sampling") != std::string::npos,
+           std::string("sampler switched on is refused: ") + fields);
+  }
+  for (const auto* fields :
+       {R"("mirostat":"x")", R"("xtc_threshold":"x")",
+        R"("dry_sequence_breakers":"x")", R"("dry_sequence_breakers":[1])"}) {
+    const auto response = send(fields);
+    Expect(
+        response.status == 400 &&
+            response.body.find("invalid_sampling") != std::string::npos,
+        std::string("sampler field of the wrong type is refused: ") + fields);
   }
 }
 
@@ -8083,6 +8142,7 @@ int main() {
   TestFlatToolFieldsReachTemplate();
   TestAllSamplingControlsReachBackend();
   TestUnsupportedSamplingControlsAreRejected();
+  TestNeutralSamplerFieldsAreAccepted();
   TestSamplingRanges();
   TestAssistantReasoningContentReachesBackend();
   TestPiReasoningControlsAndOutputFraming();

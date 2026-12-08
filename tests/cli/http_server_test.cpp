@@ -1603,6 +1603,20 @@ void TestCompatibilityRequests() {
       assert(output.find("choices")->items()[0].member_str("finish_reason") ==
              "length");
     }
+    {
+      // Clients send these sampler fields with their off values on every
+      // request; every endpoint accepts them, and still refuses an on value.
+      auto neutral = body;
+      neutral["mirostat"] = 0;
+      neutral["typical_p"] = 1;
+      neutral["dry_multiplier"] = 0;
+      neutral["dry_sequence_breakers"] = parse(R"(["\n"])");
+      ExpectStatus(server.Post(endpoint.path, neutral.dump()), 200);
+      neutral["mirostat"] = 1;
+      const auto refused = server.Post(endpoint.path, neutral.dump());
+      ExpectStatus(refused, 400);
+      assert(refused.find("unsupported_sampling") != std::string::npos);
+    }
     const int calls = server.backend->calls;
     for (const auto& [field, value] :
          {std::pair{"temperature", 2.01}, std::pair{"presence_penalty", 2.01},
