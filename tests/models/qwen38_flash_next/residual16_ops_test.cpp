@@ -197,8 +197,7 @@ void ExpectNearQ8(HipBuffer<std::uint8_t>* actual,
     throw std::runtime_error(what + " differs in " +
                              std::to_string(a.size() - equal) + " bytes");
   }
-  std::cout << what << ": " << equal << " of " << a.size()
-            << " bytes equal\n";
+  std::cout << what << ": " << equal << " of " << a.size() << " bytes equal\n";
 }
 
 /// Host BF16 round to nearest even, as the kernels store it.
@@ -240,8 +239,8 @@ void CheckBf16() {
   HipBuffer<float> d_gamma(std::size_t{kStreams} * kHidden);
   HipBuffer<float> d_inject_w(std::size_t{kHidden} * kStreams * kStreams);
   Upload(&d_block, MakeValues(kOut, 0xB10C0U, 2.0F));
-  Upload(&d_inject, MakeValues(std::size_t{kTokens} * kStreams * parts,
-                               0x24680U, 0.5F));
+  Upload(&d_inject,
+         MakeValues(std::size_t{kTokens} * kStreams * parts, 0x24680U, 0.5F));
   Upload(&d_gamma,
          MakeValues(std::size_t{kStreams} * kHidden, 0x98765U, 0.5F, 1.0F));
   Upload(&d_inject_w,
@@ -275,20 +274,19 @@ void CheckBf16() {
   for (unsigned mode = 0; mode < 3; ++mode) {
     const bool defer = mode != 0;
     const bool inject_next = mode == 2;
-    const std::string what = std::string(name) + " combine mode " +
-                             std::to_string(mode);
+    const std::string what =
+        std::string(name) + " combine mode " + std::to_string(mode);
     clear();
     Copy(&d_ref, &d_wide);
     Copy(&d_act16, &d_res16);
     q::HcCombineF16(d_ref.get(), d_block.get(), d_inject.get(), parts,
                     d_gamma.get(), xn_ref, d_q8_ref.get(), kTokens, kHidden,
-                    kStreams, kEps, nullptr,
-                    defer ? d_w_ref.get() : nullptr,
+                    kStreams, kEps, nullptr, defer ? d_w_ref.get() : nullptr,
                     inject_next ? d_inj_ref.get() : nullptr,
                     inject_next ? d_inject_w.get() : nullptr);
-    if (!q::HcCombineF16Res(d_act16.get(), d_block.get(), d_inject.get(),
-                            parts, d_gamma.get(), xn_act, d_q8_act.get(),
-                            kTokens, kHidden, kStreams, kEps, nullptr,
+    if (!q::HcCombineF16Res(d_act16.get(), d_block.get(), d_inject.get(), parts,
+                            d_gamma.get(), xn_act, d_q8_act.get(), kTokens,
+                            kHidden, kStreams, kEps, nullptr,
                             defer ? d_w_act.get() : nullptr,
                             inject_next ? d_inj_act.get() : nullptr,
                             inject_next ? d_inject_w.get() : nullptr)) {
@@ -347,8 +345,8 @@ void CheckBf16() {
     const bool normalize = mode == 1 || mode >= 3;
     const bool prior = mode >= 2;
     const bool inject_next = mode == 4;
-    const std::string what = std::string(name) + " MoE combine mode " +
-                             std::to_string(mode);
+    const std::string what =
+        std::string(name) + " MoE combine mode " + std::to_string(mode);
     clear();
     Copy(&d_ref, &d_wide);
     Copy(&d_act16, &d_res16);
@@ -362,8 +360,7 @@ void CheckBf16() {
     if (!q::HcCombineMoeF16(
             d_ref.get(), d_half.get(), d_weights.get(), d_shared.get(),
             d_gate.get(), kGateStride, kSlots, d_inject.get(), parts,
-            normalize ? d_gamma.get() : nullptr,
-            normalize ? xn_ref : nullptr,
+            normalize ? d_gamma.get() : nullptr, normalize ? xn_ref : nullptr,
             normalize ? d_q8_ref.get() : nullptr, kTokens, kHidden, kStreams,
             kEps, nullptr, prior ? d_zero_out.get() : nullptr,
             prior ? d_zero_w.get() : nullptr,
@@ -372,10 +369,9 @@ void CheckBf16() {
       throw std::runtime_error(what + " reference rejected");
     }
     if (!q::HcCombineMoeF16Res(
-            d_act16.get(), d_half.get(), d_weights.get(),
-            d_shared.get(), d_gate.get(), kGateStride, kSlots, d_inject.get(),
-            parts, normalize ? d_gamma.get() : nullptr,
-            normalize ? xn_act : nullptr,
+            d_act16.get(), d_half.get(), d_weights.get(), d_shared.get(),
+            d_gate.get(), kGateStride, kSlots, d_inject.get(), parts,
+            normalize ? d_gamma.get() : nullptr, normalize ? xn_act : nullptr,
             normalize ? d_q8_act.get() : nullptr, kTokens, kHidden, kStreams,
             kEps, nullptr, prior ? d_prior.get() : nullptr,
             prior ? d_prior_w.get() : nullptr,
@@ -388,7 +384,7 @@ void CheckBf16() {
     if (normalize) {
       ExpectNear16(&d_xn_act, &d_xn_ref, Form::kF16, what + " F16 norm");
       ExpectNearQ8(&d_q8_act, &d_q8_ref, kTokens, kStreams * kHidden,
-                 what + " Q8 norm");
+                   what + " Q8 norm");
     }
     ExpectNearF32(&d_inj_act, &d_inj_ref, what + " inject partials");
   }
