@@ -3746,6 +3746,11 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // separate activation pass for the projection.
   xn_half_ = wide_mixer_ && MatrixRows(n_tokens) && gamma != nullptr;
   xn_q8_ready_ = {};  // s_.xn is rewritten (or left stale) below
+  // So are the staged copies an earlier projection of s_.xn left.
+  if (q8t_src_ == s_.xn)
+    q8t_src_ = nullptr;
+  if (half_src_ == s_.xn)
+    half_src_ = nullptr;
   // The next mixer's inject pass reads only the F16 norm written here. The
   // combine writes those partials in place over the logits it reads: each
   // token's block stays inside its own rows only while this mixer left as
@@ -3886,9 +3891,19 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   // Without `normed` this mixer's grouped norm of res is computed here (F32);
   // otherwise the previous combine produced it, as F16 plus tiled Q8 on the
   // wide route or as F32 in s_.xn (with its Q8_1 rows on a decode batch).
+  // The legs below that write s_.xn also drop the staged copies keyed on
+  // it (an earlier projection of s_.xn may have left them).
+  const auto xn_rewritten = [&] {
+    xn_q8_ready_ = {};
+    if (q8t_src_ == s_.xn)
+      q8t_src_ = nullptr;
+    if (half_src_ == s_.xn)
+      half_src_ = nullptr;
+  };
   if (!normed) {
     xn_half_ = false;
     xn_q8_ready_ = {};
+    xn_rewritten();
     SettleRes16();  // the norm reads the F32 rows
     RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                 c.rms_eps, stream_);
@@ -3980,6 +3995,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
         // An FP4 type the int8 kernel declines, or a type no wide leg
         // reads: a fresh F32 norm and the generic projection.
         settle_residual();
+        xn_rewritten();
         RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                     c.rms_eps, stream_);
         if (!Dense(m.down, s_.xn, s_.lo, n_tokens, error_msg)) {
@@ -4115,8 +4131,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                         m.inject.type == GgmlType::kQ4_0_ROCMFP4_FAST, stream_);
     if (!inject_fast) {
       if (xn_half_) {
-        xn_q8_ready_ = {};
         settle_residual();
+        xn_rewritten();
         RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                     c.rms_eps, stream_);
       }
