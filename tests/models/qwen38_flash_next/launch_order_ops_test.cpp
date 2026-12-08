@@ -104,8 +104,7 @@ std::vector<__half> Halves(std::size_t n, std::uint32_t seed) {
 std::vector<float> Floats(std::size_t n, std::uint32_t seed, float scale) {
   std::vector<float> h(n);
   for (auto& v : h)
-    v = scale *
-        (static_cast<float>(Next(&seed) & 0xFFFF) / 32768.0F - 1.0F);
+    v = scale * (static_cast<float>(Next(&seed) & 0xFFFF) / 32768.0F - 1.0F);
   return h;
 }
 
@@ -132,10 +131,9 @@ void CheckForm(const Form& f, std::uint32_t rows) {
                                std::to_string(f.groups[i]) + " rejected");
     Check(hipDeviceSynchronize(), "sync");
     if (f.outputs() != ref)
-      throw std::runtime_error(f.name + ": group " +
-                               std::to_string(f.groups[i]) +
-                               " changed the output at " +
-                               std::to_string(rows) + " rows");
+      throw std::runtime_error(
+          f.name + ": group " + std::to_string(f.groups[i]) +
+          " changed the output at " + std::to_string(rows) + " rows");
   }
   std::printf("%-28s rows %5u: groups", f.name.c_str(), rows);
   for (auto g : f.groups)
@@ -210,11 +208,11 @@ void RunAll(std::uint32_t rows, bool bench) {
     const std::uint32_t h = hidden;
     const std::uint32_t r = rank;
     f.run = [b, h, r, rows](std::uint32_t g) {
-      return rocm::HcMixF16Gemm(
-          b->up->p, static_cast<const __half*>(b->low->p),
-          static_cast<const __half*>(b->xn->p), nullptr,
-          static_cast<float*>(b->mixed->p), static_cast<__half*>(b->half->p),
-          b->q8->p, nullptr, rows, h, r, nullptr, g);
+      return rocm::HcMixF16Gemm(b->up->p, static_cast<const __half*>(b->low->p),
+                                static_cast<const __half*>(b->xn->p), nullptr,
+                                static_cast<float*>(b->mixed->p),
+                                static_cast<__half*>(b->half->p), b->q8->p,
+                                nullptr, rows, h, r, nullptr, g);
     };
     f.clear = [b] {
       b->mixed->Clear();
@@ -417,8 +415,8 @@ void RunAll(std::uint32_t rows, bool bench) {
     f.groups = {rocm::kTokGroupDefault, 0, 1, 2, 4, 8, 0x101, 0x102, 0x104};
     f.run = [b, rows](std::uint32_t g) {
       return rocm::W8A8SwigluHalfGemm(b->wg->p, b->wu->p, b->x->p,
-                                      static_cast<__half*>(b->out->p), rows,
-                                      m, k, nullptr, g);
+                                      static_cast<__half*>(b->out->p), rows, m,
+                                      k, nullptr, g);
     };
     f.clear = [b] { b->out->Clear(); };
     f.outputs = [b] {

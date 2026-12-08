@@ -282,8 +282,7 @@ namespace superroc::models::qwen38_flash_next::rocm {
 /// the ue4m3 block scale. FAST only (fast == false returns false).
 bool Fp4Int8Gemm(const void* w, const void* x_tiled, float* out,
                  std::size_t batch, std::size_t m, std::size_t k, bool fast,
-                 hipStream_t stream,
-                 std::uint32_t order = kTokGroupDefault);
+                 hipStream_t stream, std::uint32_t order = kTokGroupDefault);
 
 /// The mixer down projection [rows,cols] over FP4 FAST weights with the
 /// epilogue of HcDownF16Gemm: SiLU(x / 4), then F16 output. Takes the two

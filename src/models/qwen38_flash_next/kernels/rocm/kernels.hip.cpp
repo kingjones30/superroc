@@ -629,17 +629,15 @@ __device__ __forceinline__ float4 LoadRes4(const float* p) {
 __device__ __forceinline__ float4 LoadRes4(const Bf16Bits* p) {
   const uint2 w = *reinterpret_cast<const uint2*>(p);
   return float4{__uint_as_float(w.x << 16), __uint_as_float(w.x & 0xffff0000u),
-                __uint_as_float(w.y << 16),
-                __uint_as_float(w.y & 0xffff0000u)};
+                __uint_as_float(w.y << 16), __uint_as_float(w.y & 0xffff0000u)};
 }
 /// Stores four residual elements, rounding to nearest even for BF16.
 __device__ __forceinline__ void StoreRes4(float* p, float4 v) {
   *reinterpret_cast<float4*>(p) = v;
 }
 __device__ __forceinline__ void StoreRes4(Bf16Bits* p, float4 v) {
-  *reinterpret_cast<uint2*>(p) =
-      uint2{Bf16Round(v.x) | (Bf16Round(v.y) << 16),
-            Bf16Round(v.z) | (Bf16Round(v.w) << 16)};
+  *reinterpret_cast<uint2*>(p) = uint2{Bf16Round(v.x) | (Bf16Round(v.y) << 16),
+                                       Bf16Round(v.z) | (Bf16Round(v.w) << 16)};
 }
 /// The value a residual element holds after a store and a load.
 template<typename ResT>
@@ -1886,9 +1884,9 @@ template<typename ResT, bool kNarrow>
 __global__ void ResidualCastKernel(const void* src, void* dst,
                                    std::size_t count) {
   const std::size_t step = static_cast<std::size_t>(gridDim.x) * blockDim.x * 4;
-  for (std::size_t e = (blockIdx.x * static_cast<std::size_t>(blockDim.x) +
-                        threadIdx.x) *
-                       4;
+  for (std::size_t e =
+           (blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x) *
+           4;
        e < count; e += step) {
     if constexpr (kNarrow) {
       StoreRes4(static_cast<ResT*>(dst) + e,
@@ -7291,8 +7289,7 @@ template<int BM, int BN, int BK, int WM, int WN, bool kHcDown = false>
 __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
     const void* __restrict__ w, const void* __restrict__ x_blocks,
     std::conditional_t<kHcDown, __half, float>* __restrict__ y,
-    std::size_t batch, std::size_t m, std::size_t k,
-    std::uint32_t order = 0) {
+    std::size_t batch, std::size_t m, std::size_t k, std::uint32_t order = 0) {
   static_assert(WM * WN == 8, "256 threads is 8 waves");
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   static_assert(BN / 16 <= 8,
@@ -7581,7 +7578,7 @@ __launch_bounds__(256) __global__
                                   const void* __restrict__ x_blocks,
                                   __half* __restrict__ y, std::size_t batch,
                                   std::size_t m, std::size_t k,
-    std::uint32_t order = 0) {
+                                  std::uint32_t order = 0) {
   static_assert(WM * WN == 8, "256 threads is 8 waves");
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   static_assert(BN / 16 <= 8,
@@ -9445,11 +9442,10 @@ void HcApplyDeferredRes(void* res, const float* block_out, const float* w,
 }
 
 bool HcCombineF16Res(void* res, const float* block_out, const float* inject,
-                     std::uint32_t inject_parts, const float* gamma,
-                     __half* xn, void* xn_q8, std::uint32_t n_tokens,
-                     std::uint32_t hidden, std::uint32_t streams, float eps,
-                     hipStream_t stream, float* defer_w, float* inject_out,
-                     const float* inject_w) {
+                     std::uint32_t inject_parts, const float* gamma, __half* xn,
+                     void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
+                     std::uint32_t streams, float eps, hipStream_t stream,
+                     float* defer_w, float* inject_out, const float* inject_w) {
   if (streams != 4 || hidden % 128 != 0 || hidden > 2560) {
     return false;
   }
@@ -11314,7 +11310,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
       return t_block + (token_group * kWaveTokTiles + j) * 16 + token_in_tile;
     };
     float4 xn_rows[2][4];
-    const auto load_xn = [&](int j, int token_group, float4 (&rows)[4]) {
+    const auto load_xn = [&](int j, int token_group, float4(&rows)[4]) {
       const std::size_t token = token_at(j, token_group);
       if (token < batch) {
 #pragma unroll
@@ -11552,8 +11548,8 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
-                  std::uint32_t hidden, std::uint32_t rank,
-                  hipStream_t stream, std::uint32_t order) {
+                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
+                  std::uint32_t order) {
   if (n_tokens < 96 ||
       !((hidden == 2560 && rank == 320) || (hidden == 2048 && rank == 256)) ||
       up == nullptr || low_rank == nullptr || xn == nullptr ||
@@ -11610,17 +11606,18 @@ bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
   if (m == 0 || batch == 0 || k == 0 || k % 32 != 0)
     return false;
   if (fixed_order) {
-    hipLaunchKernelGGL((DenseF16GEMMKernel<64, 128, 2, 2, 4, false, false, false, false, true, false, true>),
+    hipLaunchKernelGGL((DenseF16GEMMKernel<64, 128, 2, 2, 4, false, false,
+                                           false, false, true, false, true>),
                        dim3(((batch + 511) / 512) * 4, (m + 63) / 64),
                        dim3(kThreads), 0, stream, w,
                        static_cast<const __half*>(x), out, batch, m, k);
     return true;
   }
   // Four blocks, one per K rotation class, cover each 512 tokens.
-  hipLaunchKernelGGL((DenseF16GEMMKernel<64, 128, 2, 2, 4, false, false, false, false, true>),
-                     dim3(((batch + 511) / 512) * 4, (m + 63) / 64),
-                     dim3(kThreads), 0, stream, w,
-                     static_cast<const __half*>(x), out, batch, m, k);
+  hipLaunchKernelGGL(
+      (DenseF16GEMMKernel<64, 128, 2, 2, 4, false, false, false, false, true>),
+      dim3(((batch + 511) / 512) * 4, (m + 63) / 64), dim3(kThreads), 0, stream,
+      w, static_cast<const __half*>(x), out, batch, m, k);
   return true;
 }
 
@@ -11644,8 +11641,7 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
                        dim3((batch + 127) / 128, (m + 255) / 256),
                        dim3(kThreads), 0, stream, w, x, out, batch, m, k,
                        nullptr, nullptr, nullptr, nullptr, nullptr,
-                       AttentionProjectionOutput{}, 0, input_stride,
-                       order);
+                       AttentionProjectionOutput{}, 0, input_stride, order);
     return true;
   }
   // The same tile plan as the W8A8 route: a 128-token macro tile for wide
@@ -11653,9 +11649,8 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
   constexpr int kBM = 128;
   const auto launch = [&](auto kernel_fn, dim3 grid) {
     hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w, x, out,
-                       batch, m, k, nullptr, nullptr, nullptr, nullptr,
-                       nullptr, AttentionProjectionOutput{}, 0U,
-                       std::size_t{0}, order);
+                       batch, m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
+                       AttentionProjectionOutput{}, 0U, std::size_t{0}, order);
   };
   if (m <= 512 && batch >= 96) {
     constexpr int kBN = 128;
@@ -11670,9 +11665,8 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
     constexpr int kBN = 128;
     const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
                     static_cast<unsigned int>((m + kWideBM - 1) / kWideBM));
-    if (batch >= kF16WideRows &&
-        ((m == 2560 && k == 6144) ||
-         ((m == 16384 || m == 13312) && k == 2560))) {
+    if (batch >= kF16WideRows && ((m == 2560 && k == 6144) ||
+                                  ((m == 16384 || m == 13312) && k == 2560))) {
       // Eight row-wave groups reuse each weight fragment across the token
       // tile and keep fewer weight fragments live. K accumulation is
       // unchanged.

@@ -201,11 +201,10 @@ void WidenResidual(const void* src, float* dst, std::size_t count,
 /// unless streams == 4, hidden % 128 == 0 and hidden <= 2560; otherwise
 /// true, with the update deferred exactly when `defer_w` is non-null.
 bool HcCombineF16Res(void* res, const float* block_out, const float* inject,
-                     std::uint32_t inject_parts, const float* gamma,
-                     __half* xn, void* xn_q8, std::uint32_t n_tokens,
-                     std::uint32_t hidden, std::uint32_t streams, float eps,
-                     hipStream_t stream, float* defer_w = nullptr,
-                     float* inject_out = nullptr,
+                     std::uint32_t inject_parts, const float* gamma, __half* xn,
+                     void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
+                     std::uint32_t streams, float eps, hipStream_t stream,
+                     float* defer_w = nullptr, float* inject_out = nullptr,
                      const float* inject_w = nullptr);
 /// HcApplyDeferred over a BF16 residual.
 void HcApplyDeferredRes(void* res, const float* block_out, const float* w,

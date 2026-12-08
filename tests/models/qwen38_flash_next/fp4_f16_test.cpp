@@ -1060,9 +1060,10 @@ void SsmFusedCheckpointRows(std::size_t kBatch, std::size_t k, std::size_t qkv,
   run_fused(0, 0);
   for (const CheckpointBoundary b : no_arg) {
     const bool same = same_at(b.tokens);
-    std::printf("ssm k=%zu batch=%zu checkpoint rows boundary=%4u no-arg "
-                "stored=%d same=%d\n",
-                k, kBatch, b.tokens, b.stored ? 1 : 0, same ? 1 : 0);
+    std::printf(
+        "ssm k=%zu batch=%zu checkpoint rows boundary=%4u no-arg "
+        "stored=%d same=%d\n",
+        k, kBatch, b.tokens, b.stored ? 1 : 0, same ? 1 : 0);
     Check(same == b.stored, "fused projection rows without a checkpoint");
   }
   // Passed as checkpoints: every boundary, one and two at a time, including
@@ -1075,9 +1076,10 @@ void SsmFusedCheckpointRows(std::size_t kBatch, std::size_t k, std::size_t qkv,
     const bool both = same_at(b) && same_at(101);
     run_fused(0, b);
     const bool second = same_at(b);
-    std::printf("ssm k=%zu batch=%zu checkpoint rows boundary=%4u same=%d "
-                "pair=%d second=%d\n",
-                k, kBatch, b, one ? 1 : 0, both ? 1 : 0, second ? 1 : 0);
+    std::printf(
+        "ssm k=%zu batch=%zu checkpoint rows boundary=%4u same=%d "
+        "pair=%d second=%d\n",
+        k, kBatch, b, one ? 1 : 0, both ? 1 : 0, second ? 1 : 0);
     Check(one && both && second, "fused projection checkpoint rows");
   }
   LFP_HIP_CHECK(hipStreamDestroy(st));
@@ -1164,8 +1166,8 @@ void OrderCase(int kind, std::size_t batch, std::size_t m, std::size_t k,
                bool fast) {
   g_hip_case = __func__;
   constexpr std::size_t kTile = 128;
-  auto w = kind == 1 || kind == 3 ? MakeQ80(m, k)
-                                  : MakeFp4(m, k, kind == 2 || fast);
+  auto w =
+      kind == 1 || kind == 3 ? MakeQ80(m, k) : MakeFp4(m, k, kind == 2 || fast);
   if (kind == 2) {
     const std::size_t nb = k / 32;
     for (std::size_t r = 0; r < m; ++r) {
@@ -1360,10 +1362,10 @@ int main() {
       {1, 2, 3, 4, 37, 40, 77, 129, 200, 253, 255});
   // A partial last tile: its last three rows are stored, the rows before
   // them on that tile only when passed as a checkpoint.
-  SsmFusedCheckpointRows(1161, 2048, 8192, 4096, false,
-                         {{1161, true}, {1153, true}, {1160, false},
-                          {1100, false}},
-                         {1100, 1157, 1160});
+  SsmFusedCheckpointRows(
+      1161, 2048, 8192, 4096, false,
+      {{1161, true}, {1153, true}, {1160, false}, {1100, false}},
+      {1100, 1157, 1160});
   Check(!rocm::Fp4SsmF16Gemm(nullptr, nullptr, nullptr, nullptr, nullptr,
                              nullptr, nullptr, 1024, 12288, 2048, 8192, 4,
                              nullptr, false, true),

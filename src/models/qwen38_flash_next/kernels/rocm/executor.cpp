@@ -1815,8 +1815,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.x_q8t =
       Alloc<std::uint8_t>(a, Q8TiledBytes(T, model.max_q8_cols()), error_msg);
   s.res = f32(T * hc_dim);
-  s.res16 = PfResBf16() ? Alloc<std::uint16_t>(a, T * hc_dim, error_msg)
-                        : nullptr;
+  s.res16 =
+      PfResBf16() ? Alloc<std::uint16_t>(a, T * hc_dim, error_msg) : nullptr;
   s.xn = f32(T * hc_dim);
   s.xn_half = Alloc<__half>(a, T * hc_dim, error_msg);
   s.xn_q8t = Alloc<std::uint8_t>(a, Q8TiledBytes(T, hc_dim), error_msg);
@@ -3778,21 +3778,20 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     if (res16 != nullptr
             ? HcCombineMoeF16Res(
                   res16, down, s_.weights, s_.shexp_out,
-                  s_.router + c.num_experts, c.num_experts + 1,
-                  ActiveExperts(), s_.inject, inject_parts_, gamma, s_.xn_half,
-                  s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count, c.rms_eps,
-                  stream_, deferred ? s_.block_out : nullptr,
+                  s_.router + c.num_experts, c.num_experts + 1, ActiveExperts(),
+                  s_.inject, inject_parts_, gamma, s_.xn_half, s_.xn_q8t,
+                  n_tokens, c.hidden_size, c.hc_count, c.rms_eps, stream_,
+                  deferred ? s_.block_out : nullptr,
                   deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w)
             : wide_mixer_ && MatrixRows(n_tokens) &&
-                  HcCombineMoeF16(
-                      res, down, s_.weights, s_.shexp_out,
-                      s_.router + c.num_experts, c.num_experts + 1,
-                      ActiveExperts(), s_.inject, inject_parts_, gamma,
-                      s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size,
-                      c.hc_count, c.rms_eps, stream_,
-                      deferred ? s_.block_out : nullptr,
-                      deferred ? s_.hc_defer_w : nullptr, s_.inject,
-                      fused_w)) {
+                  HcCombineMoeF16(res, down, s_.weights, s_.shexp_out,
+                                  s_.router + c.num_experts, c.num_experts + 1,
+                                  ActiveExperts(), s_.inject, inject_parts_,
+                                  gamma, s_.xn_half, s_.xn_q8t, n_tokens,
+                                  c.hidden_size, c.hc_count, c.rms_eps, stream_,
+                                  deferred ? s_.block_out : nullptr,
+                                  deferred ? s_.hc_defer_w : nullptr, s_.inject,
+                                  fused_w)) {
       inject_fused_ = fused_w;
       return;
     }
@@ -3811,10 +3810,10 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        stream_);
   }
   // The BF16 residual, when this combine keeps it (wide routes only).
-  void* const res16 = xn_half_ || (wide_mixer_ && deferred &&
-                                   MatrixRows(n_tokens))
-                          ? Res16(res, n_tokens)
-                          : nullptr;
+  void* const res16 =
+      xn_half_ || (wide_mixer_ && deferred && MatrixRows(n_tokens))
+          ? Res16(res, n_tokens)
+          : nullptr;
   if (deferred) {
     // Only a fused MoE combine follows a deferring one; settle the update
     // before anything else reads the residual.
@@ -3823,8 +3822,8 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                          c.hidden_size, stream_);
     } else {
       SettleRes16();
-      HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens,
-                      c.hidden_size, stream_);
+      HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens, c.hidden_size,
+                      stream_);
     }
   }
   if (xn_half_) {
@@ -4404,15 +4403,15 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
         !FnInt4Applies(l.ssm_gate, n_tokens) && ssm_geometry &&
         l.ssm_qkv.cols == c.hidden_size && l.ssm_gate.cols == c.hidden_size) {
       PrepareHalfInput(x, n_tokens, c.hidden_size);
-      ssm_fused = Fp4SsmF16Gemm(
-          l.ssm_qkv.data, l.ssm_gate.data,
-          static_cast<const __half*>(s_.x_half), l.ssm_conv1d.f32(),
-          s.conv_state, s_.qkvz, s_.conv_scratch, n_tokens,
-          l.ssm_qkv.rows + l.ssm_gate.rows, c.hidden_size, channels,
-          c.ssm_conv_kernel, stream_,
-          l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4_FAST,
-          l.ssm_gate.type == GgmlType::kQ4_0_ROCMFP4_FAST, checkpoint.tokens,
-          checkpoint2.tokens);
+      ssm_fused = Fp4SsmF16Gemm(l.ssm_qkv.data, l.ssm_gate.data,
+                                static_cast<const __half*>(s_.x_half),
+                                l.ssm_conv1d.f32(), s.conv_state, s_.qkvz,
+                                s_.conv_scratch, n_tokens,
+                                l.ssm_qkv.rows + l.ssm_gate.rows, c.hidden_size,
+                                channels, c.ssm_conv_kernel, stream_,
+                                l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4_FAST,
+                                l.ssm_gate.type == GgmlType::kQ4_0_ROCMFP4_FAST,
+                                checkpoint.tokens, checkpoint2.tokens);
     }
     if (ssm_fused) {
       convolved = true;
@@ -5938,8 +5937,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
   } res16_pass{this};
   res16_on_ = PfResBf16() && s_.res16 != nullptr && prefill_phase &&
-              n >= kWidePrefillRows && n <= options_.max_batch &&
-              wide_mixer_ && c.hc_count == 4 && c.hidden_size == 2048;
+              n >= kWidePrefillRows && n <= options_.max_batch && wide_mixer_ &&
+              c.hc_count == 4 && c.hidden_size == 2048;
   res16_live_ = false;
   res16_base_ = s_.res;
   res16_rows_ = n;
