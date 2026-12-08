@@ -1473,6 +1473,20 @@ struct TextGenerationScheduler::Impl {
       CompleteSuccess(request, TextGenerationBackend::FinishReason::kStop);
       return std::nullopt;
     }
+    if (request->preview_token) {
+      // The prompt-logits hook published this token when the prompt ended;
+      // the multi-token path consumes it instead of publishing again, and so
+      // does a request that shares a decode batch with a peer.
+      if (selection.token != *request->preview_token) {
+        throw std::runtime_error("first-token preview disagrees with decoding");
+      }
+      request->preview_token.reset();
+      request->advance_pending = true;
+      request->result.decode_ms +=
+          std::chrono::duration<double, std::milli>(Clock::now() - decode_start)
+              .count();
+      return PrepareDecode(request);
+    }
 
     if (!PublishSelection(request, selection)) {
       return std::nullopt;

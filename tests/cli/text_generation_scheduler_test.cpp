@@ -2802,6 +2802,40 @@ void TestFirstTokenPrecedesSnapshotAndPreservesBudget() {
   }
 }
 
+void TestDecodeBatchKeepsEachFirstTokenPreviewOnce() {
+  // A runner that publishes the first token from the prompt-logits hook and
+  // then decodes one token per step hands each request the same tokens as a
+  // solo run, also when a peer shares the decode batch.
+  auto control = std::make_shared<FakeControl>();
+  control->multi_token_decode = true;
+  control->batched_multi_token_decode = false;
+  control->supports_batched_advance = true;
+  control->preview_first_token = true;
+  control->call_prompt_logits_hook = true;
+  control->block_prefill_label = 1;
+  auto scheduler = MakeScheduler(control, 2);
+
+  auto first = scheduler->Submit({1, 10}, 4, 0.0F);
+  control->WaitForPrefill(1);
+  auto second = scheduler->Submit({2, 20}, 4, 0.0F);
+  control->ReleasePrefill();
+
+  TextGenerationScheduler::Result result_first, result_second;
+  std::string failure;
+  try {
+    result_first = first.Wait();
+    result_second = second.Wait();
+  } catch (const std::exception& error) {
+    failure = error.what();
+  }
+  Expect(failure.empty(),
+         "both requests complete without an error, got: " + failure);
+  Expect(result_first.tokens == ExpectedTokens(1, 4),
+         "a request that decoded ahead of its peer keeps its preview once");
+  Expect(result_second.tokens == ExpectedTokens(2, 4),
+         "a request that joins a decode batch keeps its preview once");
+}
+
 void TestSnapshotDoesNotBlockOtherRequests() {
   for (const auto [multi, history] :
        {std::pair{false, false}, {true, false}, {false, true}, {true, true}}) {
@@ -3687,6 +3721,7 @@ int main() {
   TestShutdownCancelsRunnerAcquisition();
   TestSnapshotDoesNotBlockOtherRequests();
   TestFirstTokenPrecedesSnapshotAndPreservesBudget();
+  TestDecodeBatchKeepsEachFirstTokenPreviewOnce();
   TestIdlePrefillUsesBulkWorkUnit();
   TestConcurrentSharedPrefixesPrefillOnce();
   TestLeaderCancelledBeforeFollowerIsAdmitted();
