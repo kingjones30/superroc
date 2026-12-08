@@ -11431,6 +11431,12 @@ bool WmmaCausalAttention(const float* q, const float* gate,
   // always-visible tail then fit the compact list, so the union never needs
   // the per-word fallback (which is bounded by the list's LDS).
   constexpr std::uint32_t kLongListCapacity = 4 * 512 + 4;
+  // The geometry check runs before the pass-block count divides by `ratio`,
+  // so a caller outside the pinned geometry cannot divide by zero here.
+  if (!WmmaCausalAttentionSupports(heads, kv_heads, d, ratio) ||
+      n_tokens == 0) {
+    return false;
+  }
   const std::uint64_t pass_blocks =
       (static_cast<std::uint64_t>(start_pos) + n_tokens + ratio - 1) / ratio;
   const bool past_capacity =
@@ -11441,8 +11447,7 @@ bool WmmaCausalAttention(const float* q, const float* gate,
       4ULL * row_budget + 2 <= kLongListCapacity &&
       pass_blocks <= static_cast<std::uint64_t>(mask_words) * 32 &&
       (past_capacity || force_long_union);
-  if (!WmmaCausalAttentionSupports(heads, kv_heads, d, ratio) ||
-      n_tokens == 0 || (past_capacity && !long_union)) {
+  if (past_capacity && !long_union) {
     return false;
   }
   const auto launch = [&](auto gqa) {
