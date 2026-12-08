@@ -2128,6 +2128,18 @@ LoadingResponder::LoadingResponder(const std::string& host, int port) {
     ::close(fd);
     return;
   }
+  // Nonblocking accept, like the main listener below: a connection that
+  // vanishes between poll and accept must not leave this thread blocked in
+  // accept, because stop() joins it before the socket is closed.
+  const int flags = ::fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+    const int error = errno;
+    Logger::Debug("server", "event=loading_listener_unavailable host=" + host +
+                                " port=" + std::to_string(port) +
+                                " errno=" + std::to_string(error));
+    ::close(fd);
+    return;
+  }
   listen_fd_ = fd;
   thread_ = std::thread([this] { serve(); });
 }
@@ -2160,8 +2172,12 @@ void LoadingResponder::serve() {
     if (::poll(&listener, 1, 100) <= 0)
       continue;
     const int client_fd = ::accept(listen_fd_, nullptr, nullptr);
-    if (client_fd < 0)
+    if (client_fd < 0) {
+      // The listener is nonblocking, so a vanished connection (ECONNABORTED)
+      // or a stop() race (EAGAIN / EINTR) only means the next poll decides
+      // again.
       continue;
+    }
     std::string head;
     const auto deadline = std::chrono::steady_clock::now() + kRequestWait;
     while (head.find("\r\n\r\n") == std::string::npos && head.size() < 8192 &&

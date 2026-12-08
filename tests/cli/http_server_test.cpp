@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -3079,6 +3080,51 @@ void TestLoadingResponder() {
   ExpectLoading(SendParts("::1", ipv6_port, {"GET /health HTTP/1.1\r\n\r\n"}));
 }
 
+// A connection reset between the listener's poll and its accept must not
+// block the responder's only thread: stop() still has to return.
+void TestLoadingResponderStopSurvivesConnectionResets() {
+  using superroc::server::LoadingResponder;
+  const int port = FreePort();
+  LoadingResponder loading("127.0.0.1", port);
+  assert(loading.listening());
+
+  sockaddr_storage address{};
+  socklen_t length = 0;
+  auto* ipv4 = reinterpret_cast<sockaddr_in*>(&address);
+  ipv4->sin_family = AF_INET;
+  ipv4->sin_port = htons(static_cast<std::uint16_t>(port));
+  assert(::inet_pton(AF_INET, "127.0.0.1", &ipv4->sin_addr) == 1);
+  length = sizeof(*ipv4);
+
+  const linger reset{.l_onoff = 1, .l_linger = 0};
+  // An idle client parks the responder in its bounded read loop while the
+  // resets queue up behind it, so the poll-to-accept window also runs with
+  // reset connections already waiting in the backlog.
+  const int idle = ::socket(AF_INET, SOCK_STREAM, 0);
+  assert(idle >= 0);
+  assert(::connect(idle, reinterpret_cast<const sockaddr*>(&address), length) ==
+         0);
+  std::size_t resets = 0;
+  while (resets < 200) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    assert(::setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&address), length) !=
+        0) {
+      ::close(fd);
+      break;
+    }
+    ::close(fd);
+    ++resets;
+  }
+  ::close(idle);
+  std::cout << "loading responder connection resets: " << resets << '\n';
+
+  auto stopped = std::async(std::launch::async, [&] { loading.stop(); });
+  Expect(stopped.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+         "stop() returns while reset connections race the listener accept");
+}
+
 void TestCompatibilityUtf8() {
   RunningServer server;
   server.backend->SetOutput("é中😀\xE2\x94!\xF0\x9F");
@@ -3728,6 +3774,7 @@ int main() {
   TestInvalidBindSettings();
   TestListenAddresses();
   TestLoadingResponder();
+  TestLoadingResponderStopSurvivesConnectionResets();
   TestQueryParameters();
   TestAuthorization();
   TestCorsAndInternalErrors();
