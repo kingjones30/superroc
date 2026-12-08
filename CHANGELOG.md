@@ -8,6 +8,9 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Fixed
 
+- Qwen4 and Flash-Next: greedy replies of requests decoded together are now
+  the same tokens as each request decoded alone; small float projections of
+  a batch past eight rows used a kernel with another summation order.
 - With two or more requests decoding at once, the draft head now normalizes
   its hidden rows with the same groups as a single request (per stream on
   Flash-Next), honours `LFN_MTP_DENSE`, and keeps each request's own

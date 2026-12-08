@@ -14,6 +14,8 @@
 // only the drafter catch-up, so the logits and the snapshots (which hold
 // the drafter's cache) isolate the catch-up path.
 // Exit 0 when every greedy comparison matches, 1 otherwise.
+// PROBE_MAX_DRAFT (1..7, default 7) caps the drafts per cycle; PROBE_MEMBERS
+// (2..4, default 4) sets the cohort size.
 //   batch_parity_probe --model FIRST.gguf --mtp-model MTP.gguf [CYCLES]
 //                      [DOC] [ar]
 #include <algorithm>
@@ -63,21 +65,28 @@ int main(int argc, char** argv) {
       doc = text.str();
       Require(doc.size() > 60000, "DOC must hold at least 60000 characters");
     }
+    std::uint32_t max_draft = 7;
+    if (const char* v = std::getenv("PROBE_MAX_DRAFT"))
+      max_draft = std::clamp<std::uint32_t>(
+          static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10)), 1, 7);
     std::string error;
     auto model = qfn::Model::Load(argv[2],
                                   {.max_context = 6145,
                                    .mtp_model_path = argv[4],
-                                   .max_draft_tokens = 7,
+                                   .max_draft_tokens = max_draft,
                                    .decode_concurrency = 8},
                                   &error);
     Require(model != nullptr, error);
     Require(model->HasMtp(), "the probe needs a drafter");
-    constexpr std::size_t kMembers = 4;
+    // PROBE_MEMBERS (2..4, default 4) keeps the first members of the cohort.
+    std::size_t members = 4;
+    if (const char* v = std::getenv("PROBE_MEMBERS"))
+      members = std::clamp<std::size_t>(std::strtoul(v, nullptr, 10), 2, 4);
     // Prompt lengths: two short, two past the 2048-token selection budget.
-    const std::size_t lengths[kMembers] = {0, 4095, 0, 2600};
+    const std::size_t lengths[4] = {0, 4095, 0, 2600};
     std::vector<std::unique_ptr<qfn::Session>> serial, batched;
     std::vector<sampling::SamplerState> serial_samplers, batch_samplers;
-    for (std::size_t i = 0; i < kMembers; ++i) {
+    for (std::size_t i = 0; i < members; ++i) {
       serial.push_back(model->CreateSession(
           superroc::core::SessionMode::kSpeculative, 6145, &error));
       batched.push_back(model->CreateSession(
@@ -123,7 +132,7 @@ int main(int argc, char** argv) {
       std::size_t logit_mismatch = 0;
       for (unsigned cycle = 0; cycle < cycles; ++cycle) {
         std::vector<qfn::Session::AdvanceRequest> advances;
-        for (std::size_t i = 0; i < kMembers; ++i) {
+        for (std::size_t i = 0; i < members; ++i) {
           const auto logits = serial[i]->Logits();
           const auto token = static_cast<std::int32_t>(
               std::max_element(logits.begin(), logits.end()) - logits.begin());
@@ -131,7 +140,7 @@ int main(int argc, char** argv) {
           advances.push_back({batched[i].get(), token});
         }
         Require(qfn::Session::EvaluateBatch(advances, &error), error);
-        for (std::size_t i = 0; i < kMembers; ++i) {
+        for (std::size_t i = 0; i < members; ++i) {
           const auto a = serial[i]->Logits();
           const auto b = batched[i]->Logits();
           if (a.size() != b.size() ||
@@ -140,7 +149,7 @@ int main(int argc, char** argv) {
         }
       }
       std::size_t snapshot_mismatch = 0;
-      for (std::size_t i = 0; i < kMembers; ++i) {
+      for (std::size_t i = 0; i < members; ++i) {
         const auto a = serial[i]->SaveSnapshot(&error);
         const auto b = batched[i]->SaveSnapshot(&error);
         Require(a && b, error);
@@ -150,34 +159,34 @@ int main(int argc, char** argv) {
         std::cout << "AR member=" << i << " position=" << serial[i]->Position()
                   << " snapshot_equal=" << (same ? 1 : 0) << "\n";
       }
-      std::cout << "ARPARITY members=" << kMembers << " cycles=" << cycles
+      std::cout << "ARPARITY members=" << members << " cycles=" << cycles
                 << " logit_mismatch=" << logit_mismatch
                 << " snapshot_mismatch=" << snapshot_mismatch << "\n";
       return logit_mismatch == 0 && snapshot_mismatch == 0 ? 0 : 1;
     }
     std::size_t token_mismatch = 0;
     std::size_t stat_mismatch = 0;
-    std::vector<bool> diverged(kMembers, false);
+    std::vector<bool> diverged(members, false);
     constexpr std::size_t kSampled = 2;
     std::uint64_t serial_drafted = 0, serial_accepted = 0;
     std::uint64_t batch_drafted = 0, batch_accepted = 0;
     for (unsigned cycle = 0; cycle < cycles; ++cycle) {
-      std::vector<qfn::Session::DecodeResult> expected(kMembers),
-          actual(kMembers);
+      std::vector<qfn::Session::DecodeResult> expected(members),
+          actual(members);
       std::vector<qfn::Session::DecodeRequest> requests;
       std::vector<qfn::Session::SpeculativeStats> serial_before, batch_before;
-      for (std::size_t i = 0; i < kMembers; ++i) {
+      for (std::size_t i = 0; i < members; ++i) {
         const std::size_t budget = 1 + (i * 3 + cycle * 5 + 7) % 8;
         serial_before.push_back(serial[i]->Statistics());
         batch_before.push_back(batched[i]->Statistics());
         Require(serial[i]->DecodeStep(budget, serial_samplers[i], &expected[i],
-                                      &error, false, kMembers),
+                                      &error, false, members),
                 error);
         requests.push_back(
             {batched[i].get(), budget, &batch_samplers[i], &actual[i], false});
       }
       Require(qfn::Session::DecodeBatch(requests, &error), error);
-      for (std::size_t i = 0; i < kMembers; ++i) {
+      for (std::size_t i = 0; i < members; ++i) {
         if (diverged[i])
           continue;
         const auto& a = serial[i]->Statistics();
@@ -215,7 +224,7 @@ int main(int argc, char** argv) {
       }
     }
     std::size_t snapshot_mismatch = 0;
-    for (std::size_t i = 0; i < kMembers; ++i) {
+    for (std::size_t i = 0; i < members; ++i) {
       if (i == kSampled || diverged[i])
         continue;
       const auto a = serial[i]->SaveSnapshot(&error);
@@ -225,7 +234,7 @@ int main(int argc, char** argv) {
                       b->bytes().end()))
         ++snapshot_mismatch;
     }
-    std::cout << "PARITY members=" << kMembers << " cycles=" << cycles
+    std::cout << "PARITY members=" << members << " cycles=" << cycles
               << " token_mismatch=" << token_mismatch
               << " stat_mismatch=" << stat_mismatch
               << " snapshot_mismatch=" << snapshot_mismatch

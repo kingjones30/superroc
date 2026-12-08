@@ -707,8 +707,17 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
     return true;
   }
   if (w.type != core::GgmlType::kQ8_0) {
-    SmallGemm(w.data, EmbeddingType(w.type), x, out, rows, w.rows, w.cols,
-              stream_);
+    // F32/F16/BF16 projections (Qwen4's beta|alpha) take the same <= 8-row
+    // pieces: past eight rows SmallGemm switches to its grouped kernel, whose
+    // accumulation order differs from the whole-pass kernel a single
+    // session's verify chain runs, so a row's values would depend on how
+    // many rows the other sessions add.
+    for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
+      const auto n = std::min(kDecodeRows, rows - r);
+      if (!Dense(w, x + static_cast<std::size_t>(r) * w.cols,
+                 out + static_cast<std::size_t>(r) * w.rows, n, error))
+        return false;
+    }
     return true;
   }
   if (!QuantizeBatch(x, rows, w.cols, error))
