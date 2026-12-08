@@ -125,6 +125,8 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Changed
 
+- Qwen4-35B-A3B prompt passes run the shared expert's down projection in
+  eight-row-group order; results are unchanged.
 - Qwen4-35B-A3B prompt passes run the shared expert's gate and up
   projections and their SwiGLU in one launch; results are unchanged.
 - Qwen4-35B-A3B prompt passes are about 10 % faster: the linear-attention

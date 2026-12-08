@@ -1047,6 +1047,10 @@ int main() {
     // K = 8192.
     ok = Run(96, 256, 8192, 0x8192A96U, 2) < 1e-2 && ok;
     ok = Run(2049, 256, 8192, 0x81922049U, 2) < 1e-2 && ok;
+    // Qwen4's shared-expert down (2048 x 512): the eight-row-group launch
+    // order from its first wide row count, and a partial final tile.
+    ok = Run(129, 2048, 512, 0x2048129U, 2) < 1e-2 && ok;
+    ok = Run(2049, 2048, 512, 0x20482049U, 2) < 1e-2 && ok;
     // The wide routes from their first row count, and ragged sizes under a
     // tile.
     for (const std::size_t rows : {128U, 129U, 255U, 1023U}) {
