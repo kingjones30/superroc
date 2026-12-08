@@ -262,6 +262,123 @@ void TestRejectedSchemas() {
   }
 }
 
+// Annotation keywords describe a value without constraining it. A schema that
+// carries them (some client libraries add "$schema" to every tool schema)
+// compiles to the same language as the schema without them.
+std::shared_ptr<const JsonConstraint> CompileAnnotated(std::string_view text,
+                                                       bool strict,
+                                                       bool open = false) {
+  try {
+    return JsonConstraint::Compile(parse(std::string(text)), strict, open);
+  } catch (const std::invalid_argument& error) {
+    std::cerr << "annotated schema refused: " << error.what() << "\n";
+    return nullptr;
+  }
+}
+
+void TestSchemaAnnotations() {
+  const auto plain = JsonConstraint::Compile(parse(R"({
+    "type":"object","properties":{"n":{"type":"integer","minimum":1}},
+    "required":["n"],"additionalProperties":false})"),
+                                             true);
+  constexpr std::string_view kAnnotated = R"({
+    "$schema":"http://json-schema.org/draft-07/schema#",
+    "$comment":"root","default":{"n":1},"examples":[{"n":2}],
+    "deprecated":false,"readOnly":false,"writeOnly":false,
+    "type":"object","properties":{"n":{"type":"integer","minimum":1,
+      "$schema":"http://json-schema.org/draft-07/schema#",
+      "$comment":"count","default":1,"examples":[3],"deprecated":true,
+      "readOnly":true,"writeOnly":false}},
+    "required":["n"],"additionalProperties":false})";
+  const auto annotated = CompileAnnotated(kAnnotated, true);
+  assert(annotated);
+  const std::initializer_list<const char*> texts{
+      R"({"n":1})",   R"({"n":42})", R"({"n":0})",
+      R"({"n":"1"})", "{}",          R"({"n":1,"x":2})"};
+  for (const char* text : texts)
+    assert(Accepts(*plain, text) == Accepts(*annotated, text));
+  assert(Accepts(*annotated, R"({"n":42})"));
+  assert(!Accepts(*annotated, R"({"n":0})"));
+  // Response formats that are not strict accept them as well.
+  const auto open = CompileAnnotated(kAnnotated, false, true);
+  assert(open);
+  assert(Accepts(*open, R"({"n":42})"));
+  assert(!Accepts(*open, R"({"n":0})"));
+
+  // Beside "$ref" and "anyOf" they are not constraints to intersect, also
+  // where both sides of an intersection give a different "default".
+  const auto siblings = CompileAnnotated(R"({
+    "type":"object","properties":{
+      "o":{"$ref":"#/$defs/O","$comment":"o","default":{"x":2},
+        "properties":{"x":{"type":"integer","maximum":5,"default":3}},
+        "required":["x"]},
+      "u":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,
+        "examples":[1],"readOnly":true}},
+    "required":["o","u"],"additionalProperties":false,
+    "$defs":{"O":{"type":"object","properties":{"x":{"type":"integer",
+      "minimum":1,"default":1,"deprecated":true}},"required":["x"],
+      "additionalProperties":false}}})",
+                                         true);
+  assert(siblings);
+  const auto unannotated = JsonConstraint::Compile(parse(R"({
+    "type":"object","properties":{
+      "o":{"$ref":"#/$defs/O",
+        "properties":{"x":{"type":"integer","maximum":5}},"required":["x"]},
+      "u":{"anyOf":[{"type":"integer"},{"type":"null"}]}},
+    "required":["o","u"],"additionalProperties":false,
+    "$defs":{"O":{"type":"object","properties":{"x":{"type":"integer",
+      "minimum":1}},"required":["x"],"additionalProperties":false}}})"),
+                                                   true);
+  for (const char* text :
+       {R"({"o":{"x":3},"u":null})", R"({"o":{"x":3},"u":7})",
+        R"({"o":{"x":6},"u":null})", R"({"o":{"x":0},"u":null})",
+        R"({"o":{},"u":null})", R"({"o":{"x":3},"u":"a"})"})
+    assert(Accepts(*unannotated, text) == Accepts(*siblings, text));
+  assert(Accepts(*siblings, R"({"o":{"x":3},"u":7})"));
+  assert(!Accepts(*siblings, R"({"o":{"x":6},"u":null})"));
+
+  // A strict native tool follows an annotated reference to its typed target
+  // instead of leaving the parameter as unconstrained text.
+  using Format = JsonConstraint::ToolFormat;
+  const auto tool = [](std::string_view annotations) {
+    return parse(R"({"type":"object","properties":{"s":{"$ref":"#/$defs/S")" +
+                 std::string(annotations) +
+                 R"(}},"required":["s"],"additionalProperties":false,
+      "$defs":{"S":{"type":"string","maxLength":2}}})");
+  };
+  const auto native_plain =
+      JsonConstraint::ToolParameters(tool(""), true, Format::kQwen);
+  std::shared_ptr<const JsonConstraint> native;
+  try {
+    native = JsonConstraint::ToolParameters(
+        tool(R"(,"$comment":"s","readOnly":true)"), true, Format::kQwen);
+  } catch (const std::invalid_argument& error) {
+    std::cerr << "annotated tool refused: " << error.what() << "\n";
+  }
+  assert(native_plain && native);
+  for (const char* value : {"ab", "abc"}) {
+    const auto text =
+        "<parameter=s>\n" + std::string(value) + "\n</parameter>\n";
+    assert(Accepts(*native_plain, text) == Accepts(*native, text));
+  }
+  assert(!Accepts(*native, "<parameter=s>\nabc\n</parameter>\n"));
+
+  // "$schema" and "$comment" must be strings, on the root and below it.
+  for (
+      const char* input :
+      {R"({"$schema":1,"type":"object","properties":{},"additionalProperties":false})",
+       R"({"$comment":true,"type":"object","properties":{},"additionalProperties":false})",
+       R"({"type":"object","properties":{"n":{"type":"integer","$comment":2}},"required":["n"],"additionalProperties":false})"}) {
+    std::string message;
+    try {
+      (void)JsonConstraint::Compile(parse(input), true);
+    } catch (const std::invalid_argument& error) {
+      message = error.what();
+    }
+    assert(message.find("must be a string") != std::string::npos);
+  }
+}
+
 void TestConjoinExpansionBudget() {
   // SEC-B-001: 9 levels of 10-way anyOf $refs would materialize ~10^9
   // nodes in Conjoin; the call budget must reject it fast instead.
@@ -2515,6 +2632,7 @@ int main(int argc, char** argv) {
   TestSchemaIntersections();
   TestMixedEnumValues();
   TestRejectedSchemas();
+  TestSchemaAnnotations();
   TestConjoinExpansionBudget();
   TestConjoinWideObjectBudget();
   TestOpenResponseObjects();

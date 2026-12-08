@@ -984,8 +984,7 @@ private:
       if (!seen.insert(schema).second)
         return nullptr;
       for (const auto& [key, value] : schema->members()) {
-        if (key == "$ref" || key == "$defs" || key == "title" ||
-            key == "description")
+        if (key == "$ref" || key == "$defs" || Annotation(key))
           continue;
         if (strict_)
           return nullptr;
@@ -1157,6 +1156,22 @@ private:
         result.append_member(key, value);
     return result;
   }
+  // Annotation keywords describe a value but never constrain it, so they are
+  // accepted in every schema and add nothing to the grammar.
+  static bool Annotation(std::string_view key) {
+    return key == "title" || key == "description" || key == "$schema" ||
+           key == "$comment" || key == "default" || key == "examples" ||
+           key == "deprecated" || key == "readOnly" || key == "writeOnly";
+  }
+  // The schema without `keys` and without any annotation keyword.
+  static json::Value Constraints(const json::Value& schema,
+                                 std::initializer_list<std::string_view> keys) {
+    auto result = json::Value::object();
+    for (const auto& [key, value] : schema.members())
+      if (!Annotation(key) && std::ranges::find(keys, key) == keys.end())
+        result.append_member(key, value);
+    return result;
+  }
   void ChargeWork(std::size_t units) {
     if (units > kMaxConjoinWork - conjoin_work_)
       Invalid("schema expansion exceeds its resource budget");
@@ -1224,7 +1239,7 @@ private:
     auto result = left;
     for (const auto& [key, value] : right.members()) {
       const auto* previous = left.find(key);
-      if (key == "title" || key == "description" || !previous) {
+      if (Annotation(key) || !previous) {
         result[key] = value;
         continue;
       }
@@ -1656,6 +1671,13 @@ private:
                                                     "$ref",
                                                     "title",
                                                     "description",
+                                                    "$schema",
+                                                    "$comment",
+                                                    "default",
+                                                    "examples",
+                                                    "deprecated",
+                                                    "readOnly",
+                                                    "writeOnly",
                                                     "minimum",
                                                     "maximum",
                                                     "exclusiveMinimum",
@@ -1669,6 +1691,11 @@ private:
       if (!allowed.contains(key) && !ignore_unknown_keys_)
         Invalid("unsupported keyword: " + key);
       if ((key == "title" || key == "description") && !value.is_string())
+        Invalid(key + " must be a string");
+      // Best-effort compiles ignore unknown keywords; a malformed annotation
+      // there is ignored too rather than discarding the typed grammar.
+      if ((key == "$schema" || key == "$comment") && !value.is_string() &&
+          !ignore_unknown_keys_)
         Invalid(key + " must be a string");
       if (key == "anyOf" && (!value.is_array() || value.empty()))
         Invalid("anyOf needs at least one branch");
@@ -1722,8 +1749,7 @@ private:
       }
     }
     if (const auto* ref = schema.find("$ref")) {
-      const auto siblings =
-          Without(schema, {"$ref", "$defs", "title", "description"});
+      const auto siblings = Constraints(schema, {"$ref", "$defs"});
       return siblings.empty()
                  ? Visit(*Reference(*ref), depth)
                  : Visit(Store(Conjoin(*Reference(*ref), siblings)), depth);
@@ -1731,8 +1757,7 @@ private:
     if (const auto* any = schema.find("anyOf")) {
       if (!any->is_array() || any->size() == 0)
         Invalid("anyOf needs at least one branch");
-      const auto siblings =
-          Without(schema, {"anyOf", "$defs", "title", "description"});
+      const auto siblings = Constraints(schema, {"anyOf", "$defs"});
       Sequence branches;
       for (const auto& value : any->items()) {
         try {
@@ -1747,9 +1772,7 @@ private:
     const auto* type = schema.find("type");
     // An unconstrained leaf is a valid JSON Schema, not a reason to discard
     // the requirements on its containing array/object.
-    if (!type && open_objects_ &&
-        Without(schema, {"title", "description", "default", "examples"})
-            .empty())
+    if (!type && open_objects_ && Constraints(schema, {}).empty())
       return GenericValue(kMaxDepth - depth);
     std::vector<std::string> types;
     if (type && type->is_string())

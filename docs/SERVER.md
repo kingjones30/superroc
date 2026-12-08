@@ -1026,6 +1026,9 @@ Supported: objects, arrays, nullable types, `enum`/`const`, `anyOf`, recursive l
 `$ref`/`$defs`, numeric bounds/`multipleOf`, string patterns/lengths/formats and
 array length bounds. Formats include date/time, duration, email, hostname,
 IP addresses and UUID.
+Annotation keywords (`title`, `description`, `$schema`, `$comment`,
+`default`, `examples`, `deprecated`, `readOnly`, `writeOnly`) are accepted and
+ignored; `title`, `description`, `$schema` and `$comment` must be strings.
 
 The root must resolve to an object. As in llama.cpp, an object that declares
 `properties` admits no other keys unless `additionalProperties` is `true` or a
