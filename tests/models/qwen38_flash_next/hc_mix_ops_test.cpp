@@ -189,6 +189,63 @@ void CheckFusedProjection(std::uint32_t tokens, std::size_t hidden,
 
 }  // namespace
 
+// The deferring combine that also writes the next mixer's inject partials
+// (HcCombineF16 with defer_w and inject_w) runs with them written in place
+// over the logits it reads. Each token's block reads and writes only its own
+// rows when both layouts hold the same number of partials, so the in-place
+// result must equal the result into a separate buffer bit for bit. The
+// executor fuses the next inject only then (Executor::Combine).
+void CheckInPlaceInjectPartials(std::uint32_t tokens, std::uint32_t hidden) {
+  const std::size_t hc_dim = static_cast<std::size_t>(hidden) * kStreams;
+  const std::uint32_t parts = q::HcInjectPartsVec4(hidden);
+  const std::size_t logits =
+      static_cast<std::size_t>(tokens) * kStreams * parts;
+  const auto res = MakeValues(tokens * hc_dim, 0x13579BDFU, 1.0F);
+  const auto block_out =
+      MakeValues(tokens * std::size_t{hidden}, 0x2468ACE0U, 1.0F);
+  const auto gamma = MakeValues(hc_dim, 0x0BADF00DU, 0.5F);
+  const auto inject = MakeValues(logits, 0x51EDB00FU, 0.5F);
+  const auto inject_w = MakeValues(kStreams * hc_dim, 0xFACEFEEDU, 0.05F);
+  HipBuffer<float> d_res(tokens * hc_dim);
+  HipBuffer<float> d_block(tokens * std::size_t{hidden});
+  HipBuffer<float> d_gamma(hc_dim);
+  HipBuffer<float> d_weight(kStreams * hc_dim);
+  HipBuffer<float> d_in_place(logits);
+  HipBuffer<float> d_logits(logits);
+  HipBuffer<float> d_separate(logits);
+  HipBuffer<float> d_defer(tokens * std::size_t{kStreams});
+  HipBuffer<__half> d_xn(tokens * hc_dim);
+  HipBuffer<std::uint8_t> d_xn_q8(q::Q8TiledBytes(tokens, hc_dim));
+  Upload(&d_block, block_out);
+  Upload(&d_gamma, gamma);
+  Upload(&d_weight, inject_w);
+  Upload(&d_res, res);
+  Upload(&d_logits, inject);
+  if (!q::HcCombineF16(d_res.get(), d_block.get(), d_logits.get(), parts,
+                       d_gamma.get(), d_xn.get(), d_xn_q8.get(), tokens, hidden,
+                       kStreams, 1e-6F, nullptr, d_defer.get(),
+                       d_separate.get(), d_weight.get())) {
+    throw std::runtime_error("deferring combine with inject declined");
+  }
+  Upload(&d_res, res);
+  Upload(&d_in_place, inject);
+  if (!q::HcCombineF16(d_res.get(), d_block.get(), d_in_place.get(), parts,
+                       d_gamma.get(), d_xn.get(), d_xn_q8.get(), tokens, hidden,
+                       kStreams, 1e-6F, nullptr, d_defer.get(),
+                       d_in_place.get(), d_weight.get())) {
+    throw std::runtime_error("deferring combine with inject declined");
+  }
+  CheckHip(hipDeviceSynchronize(), "in-place inject synchronization");
+  const auto separate = Download(&d_separate, logits);
+  const auto in_place = Download(&d_in_place, logits);
+  if (std::memcmp(separate.data(), in_place.data(), logits * sizeof(float)) !=
+      0) {
+    throw std::runtime_error("in-place inject partials differ");
+  }
+  std::cerr << "in-place inject partials: " << tokens << " tokens, hidden "
+            << hidden << ", " << parts << " parts, bit-identical\n";
+}
+
 // Compares FP4-form codes and scales from the producers' lane quantizer
 // with superroc_fp4_k_q8_1_quant over the same values. A block may differ
 // only by a sign on every code and its scale (a magnitude tie picks the
@@ -675,6 +732,9 @@ int main() {
                       kRows * sizeof(__half)) != 0)
         throw std::runtime_error("HC prefill depends on chunk width");
     }
+    CheckInPlaceInjectPartials(2049, 2560);
+    CheckInPlaceInjectPartials(2049, 2048);
+    CheckInPlaceInjectPartials(96, 2048);
     std::cout << "HC mixed outputs and short prefill chunks passed\n";
     return 0;
   } catch (const std::exception& error) {

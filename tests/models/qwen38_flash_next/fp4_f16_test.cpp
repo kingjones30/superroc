@@ -10,11 +10,13 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -511,9 +513,13 @@ void HcDownFusedCase(std::size_t batch, std::size_t m = 320,
     v = static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f;
   }
   const std::size_t qb = rocm::Q8TiledBytes(batch, k);
+  // d_h1 carries 4 KiB of guard bytes past batch x m half values: a partial
+  // token tile must not store past the last row.
+  constexpr std::size_t kGuard = 4096;
   Dev d_w(w.size()), d_x(xf.size() * 4), d_q(qb), d_f(batch * m * 4),
-      d_h1(batch * m * 2), d_h2(batch * m * 2),
+      d_h1(batch * m * 2 + kGuard), d_h2(batch * m * 2),
       d_hs(static_cast<std::size_t>(small) * m * 2);
+  LFP_HIP_CHECK(hipMemset(d_h1.p, 0xA5, batch * m * 2 + kGuard));
   LFP_HIP_CHECK(hipMemcpy(d_w.p, w.data(), w.size(), hipMemcpyHostToDevice));
   LFP_HIP_CHECK(
       hipMemcpy(d_x.p, xf.data(), xf.size() * 4, hipMemcpyHostToDevice));
@@ -574,6 +580,26 @@ void HcDownFusedCase(std::size_t batch, std::size_t m = 320,
   Check(!rocm::Fp4HcDownF16Gemm(d_w.p, d_q.p, static_cast<__half*>(d_h1.p), n32,
                                 st, m32, k32 / 2),
         "fused mixer down accepted a shape it was not written for");
+  // The two shapes crossed, and null operands.
+  Check(!rocm::Fp4HcDownF16Gemm(d_w.p, d_q.p, static_cast<__half*>(d_h1.p), n32,
+                                st, 320, 8192) &&
+            !rocm::Fp4HcDownF16Gemm(d_w.p, d_q.p, static_cast<__half*>(d_h1.p),
+                                    n32, st, 256, 10240),
+        "fused mixer down accepted a crossed shape");
+  Check(
+      !rocm::Fp4HcDownF16Gemm(nullptr, d_q.p, static_cast<__half*>(d_h1.p), n32,
+                              st, m32, k32) &&
+          !rocm::Fp4HcDownF16Gemm(d_w.p, nullptr, static_cast<__half*>(d_h1.p),
+                                  n32, st, m32, k32) &&
+          !rocm::Fp4HcDownF16Gemm(d_w.p, d_q.p, nullptr, n32, st, m32, k32),
+      "fused mixer down accepted a null operand");
+  std::vector<std::uint8_t> guard(kGuard);
+  LFP_HIP_CHECK(hipMemcpy(guard.data(),
+                          static_cast<std::uint8_t*>(d_h1.p) + batch * m * 2,
+                          kGuard, hipMemcpyDeviceToHost));
+  Check(std::all_of(guard.begin(), guard.end(),
+                    [](std::uint8_t b) { return b == 0xA5; }),
+        "fused mixer down stored past the last row");
   LFP_HIP_CHECK(hipStreamDestroy(st));
 }
 
@@ -960,11 +986,16 @@ void SsmFusedCase(std::size_t batch, bool fast_qkv = false,
 // checkpoint2_tokens it stores the three rows before each, so the copied
 // history equals the separate projection's at every boundary. Unwritten
 // rows are NaN-filled. 2560-wide (qkv type 100, gate 101) and 2048-wide
-// (both type 100) geometries.
-void SsmFusedCheckpointRows(std::size_t k, std::size_t qkv, std::size_t gate,
-                            bool fast_gate) {
+// (both type 100) geometries, on whole and partial 32-row tiles.
+struct CheckpointBoundary {
+  std::uint32_t tokens;
+  bool stored;  ///< stored without a checkpoint argument
+};
+void SsmFusedCheckpointRows(std::size_t kBatch, std::size_t k, std::size_t qkv,
+                            std::size_t gate, bool fast_gate,
+                            std::initializer_list<CheckpointBoundary> no_arg,
+                            std::initializer_list<std::uint32_t> passed) {
   g_hip_case = __func__;
-  constexpr std::size_t kBatch = 256;
   const std::size_t m = qkv + gate;
   auto wq = MakeFp4(qkv, k, false);
   auto wg = MakeFp4(gate, k, fast_gate);
@@ -1027,33 +1058,26 @@ void SsmFusedCheckpointRows(std::size_t k, std::size_t qkv, std::size_t gate,
   };
   // Without a checkpoint argument: only tile edges and the end are stored.
   run_fused(0, 0);
-  struct Boundary {
-    std::uint32_t tokens;
-    bool stored;
-  };
-  for (const Boundary b :
-       {Boundary{64, true}, Boundary{33, true}, Boundary{256, true},
-        Boundary{40, false}, Boundary{200, false}}) {
+  for (const CheckpointBoundary b : no_arg) {
     const bool same = same_at(b.tokens);
-    std::printf("ssm k=%zu checkpoint rows boundary=%3u no-arg stored=%d "
-                "same=%d\n",
-                k, b.tokens, b.stored ? 1 : 0, same ? 1 : 0);
+    std::printf("ssm k=%zu batch=%zu checkpoint rows boundary=%4u no-arg "
+                "stored=%d same=%d\n",
+                k, kBatch, b.tokens, b.stored ? 1 : 0, same ? 1 : 0);
     Check(same == b.stored, "fused projection rows without a checkpoint");
   }
   // Passed as checkpoints: every boundary, one and two at a time, including
   // boundaries 1-3 (history partly from the rolling state) and boundaries
   // that are not a multiple of 32.
-  for (const std::uint32_t b : {1u, 2u, 3u, 4u, 37u, 40u, 77u, 129u, 200u,
-                                253u, 255u}) {
+  for (const std::uint32_t b : passed) {
     run_fused(b, 0);
     const bool one = same_at(b);
     run_fused(b, 101);
     const bool both = same_at(b) && same_at(101);
     run_fused(0, b);
     const bool second = same_at(b);
-    std::printf("ssm k=%zu checkpoint rows boundary=%3u same=%d pair=%d "
-                "second=%d\n",
-                k, b, one ? 1 : 0, both ? 1 : 0, second ? 1 : 0);
+    std::printf("ssm k=%zu batch=%zu checkpoint rows boundary=%4u same=%d "
+                "pair=%d second=%d\n",
+                k, kBatch, b, one ? 1 : 0, both ? 1 : 0, second ? 1 : 0);
     Check(one && both && second, "fused projection checkpoint rows");
   }
   LFP_HIP_CHECK(hipStreamDestroy(st));
@@ -1326,8 +1350,20 @@ int main() {
   SsmFusedCase(1161, false, false, 2048, 8192, 4096, 1000);
   SsmFusedCase(1024, false, true, 2560, 10240, 6144, 517);
   SsmFusedCase(8192, false, false, 2048, 8192, 4096);
-  SsmFusedCheckpointRows(2560, 10240, 6144, true);
-  SsmFusedCheckpointRows(2048, 8192, 4096, false);
+  SsmFusedCheckpointRows(
+      256, 2560, 10240, 6144, true,
+      {{64, true}, {33, true}, {256, true}, {40, false}, {200, false}},
+      {1, 2, 3, 4, 37, 40, 77, 129, 200, 253, 255});
+  SsmFusedCheckpointRows(
+      256, 2048, 8192, 4096, false,
+      {{64, true}, {35, true}, {256, true}, {40, false}, {200, false}},
+      {1, 2, 3, 4, 37, 40, 77, 129, 200, 253, 255});
+  // A partial last tile: its last three rows are stored, the rows before
+  // them on that tile only when passed as a checkpoint.
+  SsmFusedCheckpointRows(1161, 2048, 8192, 4096, false,
+                         {{1161, true}, {1153, true}, {1160, false},
+                          {1100, false}},
+                         {1100, 1157, 1160});
   Check(!rocm::Fp4SsmF16Gemm(nullptr, nullptr, nullptr, nullptr, nullptr,
                              nullptr, nullptr, 1024, 12288, 2048, 8192, 4,
                              nullptr, false, true),
