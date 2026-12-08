@@ -8,6 +8,9 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Fixed
 
+- A mixer whose inject weights are kept as a projection no longer lets the
+  next combine write its partial sums over rows that other tokens still
+  read. Published files are not affected.
 - Prompt passes on a file whose mixer down weights are not all 8-bit
   apply the block update to the residual before they normalize it again,
   and only 8-bit down weights take the 8-bit kernel. Published files are

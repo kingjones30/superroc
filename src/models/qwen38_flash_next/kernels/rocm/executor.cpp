@@ -3635,8 +3635,16 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // separate activation pass for the projection.
   xn_half_ = wide_mixer_ && MatrixRows(n_tokens) && gamma != nullptr;
   xn_q8_ready_ = {};  // s_.xn is rewritten (or left stale) below
-  // The next mixer's inject pass reads only the F16 norm written here.
-  const float* fused_inject = xn_half_ && n_tokens >= 96 ? inject_w : nullptr;
+  // The next mixer's inject pass reads only the F16 norm written here. The
+  // combine writes those partials in place over the logits it reads: each
+  // token's block stays inside its own rows only while this mixer left as
+  // many partials per logit as the next one gets (a mixer whose inject is
+  // a projection leaves one).
+  const float* fused_inject =
+      xn_half_ && n_tokens >= 96 &&
+              inject_parts_ == HcInjectPartsVec4(c.hidden_size)
+          ? inject_w
+          : nullptr;
   const bool defer = defer_residual_;
   defer_residual_ = false;
   const bool deferred = res_deferred_;
