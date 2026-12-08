@@ -903,6 +903,25 @@ extern "C" int qfn_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
   return hipGetLastError() == hipSuccess ? 0 : -3;
 }
 
+extern "C" int qfn_mmq_q8_0_dense_vec_one_wave_preq(const void* W,
+                                                    const void* X_q8,
+                                                    float* out_f32, int M,
+                                                    int N, int K,
+                                                    hipStream_t stream) {
+  if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || N > 4 || K <= 0 ||
+      K % 32 != 0) {
+    fprintf(stderr,
+            "qfn_mmq_q8_0_dense_vec_one_wave_preq: bad arguments M=%d N=%d "
+            "K=%d\n",
+            M, N, K);
+    return -1;
+  }
+  const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
+  mul_mat_vec_q8_one_wave(W, static_cast<const block_q8_1*>(X_q8), out_f32, K,
+                          M, N, input_stride, stream);
+  return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
 // Dense K-quant GEMV over pre-quantized Q8_1 activations: the routed
 // vector kernel with every row on expert 0 (Q4_K/Q5_K), the dense Q6_K
 // GEMV for Q6_K.

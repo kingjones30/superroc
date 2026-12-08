@@ -918,6 +918,94 @@ void CheckDecodeGrouping(int rows, int cols, int grouped_tokens = 0) {
     CheckHip(hipFree(ptr), "decode test free");
 }
 
+// Shapes whose decode rows take the load-ahead Q8_0 kernel (K a multiple of
+// 2048, 128 to 1,024 rows, 1 to 4 inputs) must give the one-wave kernel's
+// bits. Inputs end at the allocation boundary to expose overreads.
+void CheckLoadAheadRows(int rows, int cols, std::uint32_t seed) {
+  constexpr int kTokens = 4;
+  const auto w = MakeWeights(rows, cols, seed, false);
+  std::vector<float> x(kTokens * cols);
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    // Mixed magnitudes, so products span several exponents.
+    x[i] = Uniform(&seed, (i / 32) % 7 == 0 ? 40.0F : 2.0F);
+  }
+  void* dw = nullptr;
+  float* dx = nullptr;
+  void* dq = nullptr;
+  float* out = nullptr;
+  float* ref = nullptr;
+  const std::size_t out_floats = std::size_t(rows) * kTokens + 64;
+  CheckHip(hipMalloc(&dw, w.blocks.size()), "ahead weights");
+  CheckHip(hipMalloc(&dx, x.size() * sizeof(float)), "ahead inputs");
+  CheckHip(hipMalloc(&dq, qfn_mmq_q8_1_bytes(kTokens, cols)), "ahead q8");
+  CheckHip(hipMalloc(&out, out_floats * sizeof(float)), "ahead output");
+  CheckHip(hipMalloc(&ref, out_floats * sizeof(float)), "ahead reference");
+  CheckHip(
+      hipMemcpy(dw, w.blocks.data(), w.blocks.size(), hipMemcpyHostToDevice),
+      "ahead weights upload");
+  CheckHip(
+      hipMemcpy(dx, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice),
+      "ahead input upload");
+  if (qfn_mmq_quantize_q8_1(dx, dq, kTokens, cols, nullptr))
+    throw std::runtime_error("ahead input quantization failed");
+  std::vector<float> got(out_floats), want(out_floats);
+  for (int n = 1; n <= kTokens; ++n) {
+    const auto* input = static_cast<const std::uint8_t*>(dq) +
+                        qfn_mmq_q8_1_bytes(kTokens - n, cols);
+    CheckHip(hipMemset(out, 0xA5, out_floats * sizeof(float)), "ahead guard");
+    CheckHip(hipMemset(ref, 0xA5, out_floats * sizeof(float)), "ahead guard");
+    if (qfn_mmq_q8_0_dense_vec_preq(dw, nullptr, input, out, rows, n, cols,
+                                    nullptr) ||
+        qfn_mmq_q8_0_dense_vec_one_wave_preq(dw, input, ref, rows, n, cols,
+                                             nullptr))
+      throw std::runtime_error("ahead projection launch failed");
+    CheckHip(hipMemcpy(got.data(), out, out_floats * sizeof(float),
+                       hipMemcpyDeviceToHost),
+             "ahead output");
+    CheckHip(hipMemcpy(want.data(), ref, out_floats * sizeof(float),
+                       hipMemcpyDeviceToHost),
+             "ahead reference output");
+    if (std::memcmp(got.data(), want.data(), out_floats * sizeof(float)) != 0)
+      throw std::runtime_error(
+          "load-ahead Q8 rows differ: M=" + std::to_string(rows) +
+          " K=" + std::to_string(cols) + " N=" + std::to_string(n));
+    for (std::size_t i = std::size_t(n) * rows; i < out_floats; ++i) {
+      if (std::bit_cast<std::uint32_t>(got[i]) != 0xA5A5A5A5U)
+        throw std::runtime_error("load-ahead Q8 rows overwrote their guard");
+    }
+    // Timing, printed for the record only.
+    hipEvent_t e0, e1;
+    CheckHip(hipEventCreate(&e0), "event");
+    CheckHip(hipEventCreate(&e1), "event");
+    float ms_new = 0.0F, ms_old = 0.0F;
+    for (int pass = 0; pass < 2; ++pass) {
+      for (const bool ahead : {true, false}) {
+        CheckHip(hipEventRecord(e0, nullptr), "event record");
+        for (int r = 0; r < 50; ++r) {
+          if (ahead)
+            (void)qfn_mmq_q8_0_dense_vec_preq(dw, nullptr, input, out, rows, n,
+                                              cols, nullptr);
+          else
+            (void)qfn_mmq_q8_0_dense_vec_one_wave_preq(dw, input, ref, rows, n,
+                                                       cols, nullptr);
+        }
+        CheckHip(hipEventRecord(e1, nullptr), "event record");
+        CheckHip(hipEventSynchronize(e1), "event sync");
+        CheckHip(hipEventElapsedTime(ahead ? &ms_new : &ms_old, e0, e1),
+                 "event time");
+      }
+    }
+    std::cout << "load-ahead Q8 M=" << rows << " K=" << cols << " N=" << n
+              << " us_ahead=" << ms_new * 20.0F
+              << " us_one_wave=" << ms_old * 20.0F << '\n';
+    CheckHip(hipEventDestroy(e0), "event");
+    CheckHip(hipEventDestroy(e1), "event");
+  }
+  for (void* ptr : {dw, static_cast<void*>(dx), dq, static_cast<void*>(out),
+                    static_cast<void*>(ref)})
+    CheckHip(hipFree(ptr), "ahead test free");
+}
+
 void CheckMtpOutputHead(float input_scale) {
   constexpr int rows = 65, cols = 2560, blocks = cols / 32;
   auto weights = MakeWeights(rows, cols, 73);
@@ -1020,6 +1108,13 @@ int main() {
     CheckDecodeGrouping(2561, 2560, 64);
     CheckDecodeGrouping(12289, 2560);
     CheckDecodeGrouping(65537, 2560);
+    // Qwen4 mixer down (256 x 8192) and router plus shared gate
+    // (257 x 2048), and the ends of the load-ahead row range.
+    CheckLoadAheadRows(256, 8192, 0xA8E4D256U);
+    CheckLoadAheadRows(257, 2048, 0xA8E4D257U);
+    CheckLoadAheadRows(128, 2048, 0xA8E4D128U);
+    CheckLoadAheadRows(1024, 8192, 0xA8E41024U);
+    CheckLoadAheadRows(300, 4096, 0xA8E4D300U);
     CheckMtpOutputHead(1.0F);
     // Small activations must retain products below F16's normal range.
     CheckMtpOutputHead(0.0001F);

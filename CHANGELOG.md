@@ -149,6 +149,9 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Changed
 
+- Qwen4-35B-A3B decode: one-row 8-bit projections over long rows (the mixer
+  down projection, the router) load four steps of their blocks ahead;
+  results are unchanged.
 - A single greedy request takes its next anchor token from the device and
   no longer waits for rollback; replies are unchanged.
 - Speculative verification writes the recurrent state to a second buffer

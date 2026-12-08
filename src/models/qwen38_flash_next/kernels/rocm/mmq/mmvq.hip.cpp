@@ -134,6 +134,81 @@ __launch_bounds__(32, 1) static __global__
     output[row] = sum;
 }
 
+// mul_mat_vec_q8 for one to four inputs over a few hundred rows whose lane
+// chains are long (K 2048 and 8192 at 128 to 1,024 rows): every lane loads
+// `steps` of its blocks for every input before the first product, so a wave
+// keeps that many loads in flight. Blocks, products, their order and the
+// reduction are the one-row kernel's, spelled out as mul_mat_vec_q8_ahead
+// spells them; several inputs reduce through the same butterfly as the
+// scatter form of mul_mat_vec_q8.
+template<int ncols_dst, int steps>
+__launch_bounds__(32, 1) static __global__
+    void mul_mat_vec_q8_ahead_n(const void* __restrict__ weights,
+                                const block_q8_1* __restrict__ input,
+                                float* __restrict__ output,
+                                const uint32_t ncols_x, const uint32_t nrows_x,
+                                const uint32_t stride_col_y) {
+  constexpr int qi = QI8_0;
+  constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+  const int lane = threadIdx.x;
+  const int row = blockIdx.x;
+  const int blocks_per_row = ncols_x / QK8_0;
+  const block_q8_0* bx =
+      static_cast<const block_q8_0*>(weights) + row * blocks_per_row;
+  const int kqs = vdr * (lane % (qi / vdr));
+  float sum[ncols_dst] = {};
+  for (int kb = lane / (qi / vdr); kb < blocks_per_row;
+       kb += steps * blocks_per_iter) {
+    int v[steps][vdr];
+    half d0[steps];
+    int u[ncols_dst][steps][vdr];
+    half d1[ncols_dst][steps];
+#pragma unroll
+    for (int s = 0; s < steps; ++s) {
+      const block_q8_0* w = bx + kb + s * blocks_per_iter;
+#pragma unroll
+      for (int i = 0; i < vdr; ++i)
+        v[s][i] = get_int_b2(w->qs, kqs + i);
+      d0[s] = w->d;
+#pragma unroll
+      for (int j = 0; j < ncols_dst; ++j) {
+        const block_q8_1* y =
+            input + j * stride_col_y + kb + s * blocks_per_iter;
+#pragma unroll
+        for (int i = 0; i < vdr; ++i)
+          u[j][s][i] = get_int_b4(y->qs, kqs + i);
+        d1[j][s] = __low2half(y->ds);
+      }
+    }
+#pragma unroll
+    for (int s = 0; s < steps; ++s) {
+#pragma unroll
+      for (int j = 0; j < ncols_dst; ++j) {
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < vdr; ++i)
+          sumi = ggml_hip_dp4a(v[s][i], u[j][s][i], sumi);
+        const float p =
+            Q8Materialize(__half2float(d0[s]) * static_cast<float>(sumi));
+        sum[j] =
+            Q8Materialize(__builtin_fmaf(p, __half2float(d1[j][s]), sum[j]));
+      }
+    }
+  }
+  if constexpr (ncols_dst == 1) {
+    const float value = warp_reduce_sum<32>(sum[0]);
+    if (lane == 0)
+      output[row] = value;
+  } else {
+    constexpr int shift = 5 - ScatterLevels(ncols_dst);
+    const float value = scatter_reduce_sum(sum, lane);
+    const int token = lane >> shift;
+    if ((lane & ((1 << shift) - 1)) == 0 && token < ncols_dst)
+      output[token * nrows_x + row] = value;
+  }
+}
+
 // Dense Q6_K GEMV for the ROC LM head (248320x2560). Same grid as
 // mul_mat_vec_q8 (one wave per weight row, up to eight inputs per wave).
 // Each Q6_K block spans QK_K/QK8_1 Q8_1 input blocks, so the input advances
@@ -679,6 +754,56 @@ static void launch_moe_grouped(const void* gate, const void* up,
 }
 
 template <int tokens>
+static void launch_q8_one_wave(const void* weights, const block_q8_1* input,
+                               float* output, int k, int rows,
+                               int input_stride, hipStream_t stream) {
+  if constexpr (tokens > 1) {
+    mul_mat_vec_q8<tokens, false, 1, false, true><<<rows, 32, 0, stream>>>(
+        weights, nullptr, input, output, k, rows, input_stride);
+  } else {
+    mul_mat_vec_q8<tokens, false><<<rows, 32, 0, stream>>>(
+        weights, nullptr, input, output, k, rows, input_stride);
+  }
+}
+
+void mul_mat_vec_q8_one_wave(const void* weights, const block_q8_1* input,
+                             float* output, int k, int rows, int tokens,
+                             int input_stride, hipStream_t stream) {
+  switch (tokens) {
+    case 1:
+      launch_q8_one_wave<1>(weights, input, output, k, rows, input_stride,
+                            stream);
+      break;
+    case 2:
+      launch_q8_one_wave<2>(weights, input, output, k, rows, input_stride,
+                            stream);
+      break;
+    case 3:
+      launch_q8_one_wave<3>(weights, input, output, k, rows, input_stride,
+                            stream);
+      break;
+    case 4:
+      launch_q8_one_wave<4>(weights, input, output, k, rows, input_stride,
+                            stream);
+      break;
+    default:
+      GGML_ABORT("invalid one-wave batch width");
+  }
+}
+
+template <int tokens>
+static void launch_q8_ahead_n(const void* weights, const block_q8_1* input,
+                              float* output, int k, int rows,
+                              int input_stride, hipStream_t stream) {
+  if constexpr (tokens <= 4) {
+    // Four steps ahead measured fastest on Qwen4's mixer and router rows
+    // (2, 8 and 16 steps were slower).
+    mul_mat_vec_q8_ahead_n<tokens, 4><<<rows, 32, 0, stream>>>(
+        weights, input, output, k, rows, input_stride);
+  }
+}
+
+template <int tokens>
 static void launch_q8(const void* weights, const void* gate, const block_q8_1* input,
                       float* output, int k, int rows, int input_stride, hipStream_t stream) {
     if (gate && tokens > 1) {
@@ -691,6 +816,11 @@ static void launch_q8(const void* weights, const void* gate, const block_q8_1* i
         // Few rows cannot hide a lane's load latency behind other waves.
         mul_mat_vec_q8_ahead<20><<<rows, 32, 0, stream>>>(weights, input,
                                                           output, k);
+    } else if (tokens <= 4 && rows >= 128 && rows <= 1024 &&
+               k % (32 * 8 * 8) == 0) {
+        // Few waves with long lane chains: issue each lane's loads early.
+        launch_q8_ahead_n<tokens>(weights, input, output, k, rows,
+                                  input_stride, stream);
     } else if (tokens > 1) {
         mul_mat_vec_q8<tokens, false, 1, false, true><<<rows, 32, 0, stream>>>(
             weights, nullptr, input, output, k, rows, input_stride);
