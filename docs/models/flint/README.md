@@ -27,7 +27,7 @@ program used the GPU at the same time. 0.22.6 changes no figure on this page.
 superroc serve --host 127.0.0.1 --port 8080 llm -m /path/to/Flint-40B-A2.5B-Q4_0-ROCmFP4-COHERENT-PAS.gguf --served-model-name flint --context 32768
 ```
 
-With release 0.22.5, the measured setup: the tuned recipe, and the DFlash2 drafter with prompt lookup:
+With release 0.22.7, the measured setup: the tuned recipe, and the DFlash2 drafter with prompt lookup:
 
 ```sh
 GPU_MAX_HW_QUEUES=2 superroc serve --host 127.0.0.1 --port 8080 llm -m /path/to/Flint-40B-A2.5B-Q4_0-ROCmFP4-COHERENT-PAS.gguf --served-model-name flint --context 65536 \
@@ -48,17 +48,18 @@ GPU_MAX_HW_QUEUES=2 superroc serve --host 127.0.0.1 --port 8080 llm -m /path/to/
 
 AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache.
 
-Release 0.22.5 (2026-12-06), `--recipe tuned`, a summary, a prose and a code request per size, 256 generated tokens, 2
+Release 0.22.7 (2026-12-07), `--recipe tuned`, a summary, a prose and a code request per size, 256 generated tokens, 2
 runs each, per-size means. DFlash2 as in the second serve command. All rates in tok/s.
 
 | prompt tokens | prompt, no drafter | prompt, DFlash2 | generation, no drafter | generation, DFlash2 |
 |---:|---:|---:|---:|---:|
-| 832 to 857 | 2,554 | 2,375 | 69.9 | 79.9 |
-| 1,859 to 1,884 | 2,821 | 2,651 | 69.3 | 75.0 |
-| 8,213 to 8,238 | 2,674 | 2,456 | 63.9 | 67.3 |
-| 32,601 to 32,626 | 1,584 | 1,537 | 51.1 | 57.2 |
+| 832 to 857 | 2,470 | 2,474 | 69.8 | 79.8 |
+| 1,859 to 1,884 | 2,753 | 2,763 | 69.2 | 75.1 |
+| 8,213 to 8,238 | 2,600 | 2,567 | 63.9 | 67.3 |
+| 32,601 to 32,626 | 1,540 | 1,399 | 51.0 | 55.9 |
 
-With the drafter, single requests range from 0.9 % to 33.3 % faster. The same requests with the default recipe (no
+With the drafter, single requests range from 0.9 % to 33.3 % faster. That range and the default-recipe runs below are
+release 0.22.5 figures (2026-12-06); 0.22.7 did not repeat them. The same requests with the default recipe (no
 `--recipe tuned`, `--context 40960`), generation without / with the drafter: 65.7 / 71.9, 63.8 / 70.2, 53.1 / 57.4 and
 35.1 / 30.4 tok/s. Flint 1.1's figures are on [its card](../flint-1.1/README.md); both files side by side are in
 [BENCHMARKS.md](../../BENCHMARKS.md#flint-11-and-flint-release-0225).

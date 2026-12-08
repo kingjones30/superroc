@@ -73,17 +73,17 @@ one session of the full `--context` and minus the table, stays at or above a flo
 
 AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache.
 
-Release 0.22.5 (2026-12-06), the release checks, the command above, thinking off, 256 generated tokens, mean of 2 runs, on
+Release 0.22.7 (2026-12-07), the release checks, the command above, thinking off, 256 generated tokens, mean of 2 runs, on
 prompts of new text:
 
 | prompt tokens | ROCmFP4 file + overlay: prompt | generation | official Q4_K_M: prompt | generation |
 |---:|---:|---:|---:|---:|
-| 942 | 2,525.8 tok/s | 88.7 tok/s | 2,084.9 tok/s | 88.5 tok/s |
-| 2,112 | 2,708.3 tok/s | 85.5 tok/s | 2,350.0 tok/s | 83.2 tok/s |
-| 9,141 | 2,524.6 tok/s | 88.4 tok/s | 2,278.5 tok/s | 88.1 tok/s |
-| 36,061 | 2,462.2 tok/s | 92.4 tok/s | 2,259.9 tok/s | 87.2 tok/s |
+| 942 | 2,514.5 tok/s | 89.6 tok/s | 2,368.9 tok/s | 87.3 tok/s |
+| 2,112 | 2,694.9 tok/s | 82.1 tok/s | 2,576.4 tok/s | 84.4 tok/s |
+| 9,141 | 2,511.1 tok/s | 86.4 tok/s | 2,449.3 tok/s | 84.3 tok/s |
+| 36,061 | 2,445.2 tok/s | 87.3 tok/s | 2,403.2 tok/s | 87.6 tok/s |
 
-On a 3,231-token prompt that repeats one paragraph (a short reply: 63 tokens on the ROCmFP4 file, 88 on the official file),
+In the 0.22.5 checks (2026-12-06), on a 3,231-token prompt that repeats one paragraph (a short reply: 63 tokens on the ROCmFP4 file, 88 on the official file),
 mean of 2 runs: ROCmFP4 file + overlay 2,798 tok/s prompt and 101.3 tok/s generation; official Q4_K_M 2,485 and 87.2.
 Replies of both files were identical in 0.22.4 and 0.22.5.
 
