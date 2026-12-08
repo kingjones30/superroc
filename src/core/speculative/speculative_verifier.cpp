@@ -1027,7 +1027,11 @@ SpeculativeVerifier::ProcessVerificationChunk(
       throw std::runtime_error("draft failed to append committed target token");
     }
     auto next = prediction;
-    if (prepared.sampled)
+    // A banned raw argmax is never emitted: sampled requests select through
+    // the sampler, and a greedy request's armed word ban takes the same
+    // masked selection of this row that the single-step target-only path
+    // applies to its raw argmax.
+    if (prepared.sampled || working_sampler.IsBanned(prediction))
       next = select_row(0);
     std::vector<float> logits;
     if (options_.retain_frontier_logits) {
@@ -1435,6 +1439,10 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
       // budget-1 tail keeps today's upkeep (same rule as the batch path).
       CostTimer cost_ar(g_cost.ar_ms);
       next = AdvanceCommittedToken(current_token, cur_pos);
+      // A banned raw argmax is never emitted: divert to the sampler the way
+      // the batched target-only step does for its raw argmax.
+      if (sampler.IsBanned(next))
+        next = target_executor_->SampleLastLogits(sampler);
     }
     if (g_cost.on) {
       ++g_cost.ar_steps;
@@ -1475,8 +1483,15 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
   if (proposal.tokens.empty()) {
     // A governor pause or cold start keeps the drafter warm for the next
     // round: this empty proposal still carries draft tokens in max_draft.
-    const auto next = AdvanceCommittedToken(current_token, cur_pos,
-                                            /*skip_draft_upkeep=*/false);
+    const auto next = [&]() {
+      const auto token = AdvanceCommittedToken(current_token, cur_pos,
+                                               /*skip_draft_upkeep=*/false);
+      // A banned raw argmax is never emitted: divert to the sampler the way
+      // the budget-1 early return above does.
+      if (sampler.IsBanned(token))
+        return target_executor_->SampleLastLogits(sampler);
+      return token;
+    }();
     std::vector<float> next_logits;
     if (options_.retain_frontier_logits) {
       const auto logits = target_executor_->CopyLastLogits();

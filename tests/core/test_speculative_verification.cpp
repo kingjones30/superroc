@@ -1606,6 +1606,134 @@ void TestAcceptedDraftDisarmsTheWordBan() {
              "}");
 }
 
+void TestBatchedTargetOnlyHonorsTheWordBan() {
+  using namespace superroc::speculative;
+  using namespace superroc::sampling;
+  // A target row whose raw argmax is banned while its runner-up is legal.
+  class BannedArgmaxTarget final : public ISpeculativeTargetExecutor {
+  public:
+    void Reset() noexcept override {
+      state_.clear();
+      saved_.clear();
+    }
+    TokenId ForwardPromptBatch(
+        std::span<const TokenId> prompt_tokens) override {
+      state_.assign(prompt_tokens.begin(), prompt_tokens.end());
+      return 0;
+    }
+    TokenId ForwardToken(TokenId, std::uint32_t pos, bool) override {
+      Expect(pos == state_.size(),
+             "target position must match committed state");
+      state_.push_back(0);
+      return 3;
+    }
+    void SaveState(std::uint32_t valid_context) override {
+      Expect(valid_context == state_.size(),
+             "snapshot length must match committed target state");
+      saved_ = state_;
+    }
+    void RestoreState() override { state_ = saved_; }
+    TokenId GetEosTokenId() const noexcept override { return 99; }
+    std::string_view DecodeToken(TokenId) const noexcept override {
+      return "token";
+    }
+    std::span<const float> CopyLastLogits() override { return row_; }
+    std::span<const float> CopyVerificationLogits(std::size_t) override {
+      return row_;
+    }
+    bool SupportsDeviceResidentSampling() const noexcept override {
+      return true;
+    }
+
+  private:
+    std::vector<TokenId> state_;
+    std::vector<TokenId> saved_;
+    std::vector<float> row_{0.0F, 0.0F, 0.0F, 5.0F, 4.0F};
+  };
+
+  auto ban = std::make_shared<ReasoningWordBan>();
+  ban->banned = {false, false, false, true, false};
+  ban->ends = {99};
+  SamplingConfig config;
+  config.reasoning_word_ban = std::move(ban);
+
+  // Two greedy requests with a one-token budget: no draft rows, so both run
+  // as target-only steps inside one verification batch. The same request
+  // alone leaves the batch and runs the single-step target-only path, which
+  // masks a banned argmax; the batched step must publish the same token.
+  const auto step_tokens = [&](std::size_t width) {
+    std::vector<std::unique_ptr<BannedArgmaxTarget>> targets;
+    std::vector<std::unique_ptr<SpeculativeVerifier>> verifiers;
+    std::vector<SamplerState> samplers;
+    std::vector<SpeculativeVerifier::StepRequest> requests;
+    // The requests hold sampler references: reserve before filling.
+    targets.reserve(width);
+    verifiers.reserve(width);
+    samplers.reserve(width);
+    requests.reserve(width);
+    const std::vector<TokenId> prompt{0};
+    const std::vector<TokenId> sequence{0, 0};
+    for (std::size_t index = 0; index < width; ++index) {
+      targets.push_back(std::make_unique<BannedArgmaxTarget>());
+      SpeculativeOptions options;
+      options.use_batched_verification = true;
+      verifiers.push_back(std::make_unique<SpeculativeVerifier>(
+          *targets.back(), std::make_unique<MockDraftBackend>(
+                               std::vector<TokenId>{}),
+          options));
+      Expect(verifiers.back()->Prime(prompt) == 0, "the target-only prime");
+      samplers.emplace_back(config, prompt);
+      requests.push_back({*verifiers.back(), sequence, 1, sequence.back(), 99,
+                          1, samplers.back()});
+    }
+    std::vector<TokenId> emitted;
+    for (const auto& result : SpeculativeVerifier::VerifyBatch(requests)) {
+      Expect(result.emitted_tokens.size() == 1,
+             "a one-token step emits exactly one token");
+      Expect(!samplers.front().IsBanned(result.emitted_tokens.front()),
+             "no emitted token may be banned, got " +
+                 std::to_string(result.emitted_tokens.front()));
+      emitted.push_back(result.emitted_tokens.front());
+    }
+    return emitted;
+  };
+
+  const auto alone = step_tokens(1);
+  Expect(alone == std::vector<TokenId>({4}),
+         "the single request replaces its banned argmax");
+  const auto batched = step_tokens(2);
+  Expect(batched == std::vector<TokenId>(batched.size(), alone.front()),
+         "every batched target-only step must match the single request: "
+         "alone {" + std::to_string(alone.front()) + "} batched {" +
+             std::to_string(batched.front()) + "}");
+
+  // Sequential verification keeps a one-token budget in its no-draft early
+  // return, and an empty proposal in a second one; both publish the raw
+  // argmax and must mask a banned one the same way.
+  const auto sequential_tokens = [&](std::uint32_t budget) {
+    BannedArgmaxTarget target;
+    SpeculativeOptions options;
+    options.use_batched_verification = false;
+    SpeculativeVerifier verifier(
+        target,
+        std::make_unique<MockDraftBackend>(std::vector<TokenId>{}), options);
+    const std::vector<TokenId> prompt{0};
+    const std::vector<TokenId> sequence{0, 0};
+    Expect(verifier.Prime(prompt) == 0, "the sequential target-only prime");
+    SamplerState sampler(config, prompt);
+    const auto step =
+        verifier.VerifyStep(sequence, 1, sequence.back(), 99, budget, sampler);
+    Expect(!sampler.IsBanned(step.emitted_tokens.front()),
+           "no sequential token may be banned, got " +
+               std::to_string(step.emitted_tokens.front()));
+    return step.emitted_tokens;
+  };
+  Expect(sequential_tokens(1) == std::vector<TokenId>({4}),
+         "the sequential budget-1 tail masks its banned argmax");
+  Expect(sequential_tokens(2) == std::vector<TokenId>({4}),
+         "the sequential empty-proposal return masks its banned argmax");
+}
+
 void TestConcurrentVerificationChunks() {
   using namespace superroc::speculative;
   class Draft final : public IDraftBackend {
@@ -2016,6 +2144,7 @@ int main() {
   TestConstrainedGreedyVerification();
   TestGreedyBonusRowHonorsTheWordBan();
   TestAcceptedDraftDisarmsTheWordBan();
+  TestBatchedTargetOnlyHonorsTheWordBan();
   TestConcurrentVerificationChunks();
   TestPersistentVerifierSnapshotRoundTrip();
   TestSnapshotPayloadBytesAtNamesVerifierOverhead();
