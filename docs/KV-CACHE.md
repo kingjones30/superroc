@@ -669,7 +669,15 @@ at checkpoint rows (multiples of 2,048 tokens) so that checkpoints could be
 stored there; a repeat that found them stored read the prompt without those
 cuts. The two shapes round differently (token scores differ by about 1e-4),
 so the first reply could differ from later ones; both are valid. Release
-0.22.7 and later cut a repeat at the same rows as its first serving.
+0.22.7 and later cut a repeat at the same rows as its first serving, and
+0.22.8 no longer adds a cut where a prompt meets a shorter stored prompt.
+A stored prefix keeps the pass sizes of the request that computed it, so a
+longer request that reuses it is still not bit-equal to its cold serving.
+That difference is larger than the repeat case above: a 32,601-token request
+reusing 6,144 tokens stored by an 8,213-token request gave generated-token
+scores 0.0103 (Flint) and 0.0018 (Flint 1.1) apart at the median from its
+cold serving. With the prefix stored by a request of the same size class the
+reply is bit-identical.
 `SUPERROC_CACHE_GRID_CHECKPOINTS=N`, read by the text model runner, sets how
 many such mid-prompt checkpoints a long prompt gets (0 to 4, default 4); `0`
 serves the prompt without them. Qwen4-35B-A3B, Qwen3.8-Flash-Next and

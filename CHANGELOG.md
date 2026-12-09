@@ -74,9 +74,19 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   when delta snapshots and restore skipping are on.
 - Snapshots no longer fail for a KV width that is not a multiple of 32 when
   the KV cache is not int8.
-- On Flint, a prompt is cut only on its own checkpoint plan, so another
-  prompt in the cache or a waiting request no longer changes how it is
-  computed.
+- Flint 1.0 and 1.1: a prompt no longer takes an extra prompt-pass cut
+  where it meets a shorter stored prompt or a waiting request, so a request
+  gives the same reply whether or not shorter prompts were stored before
+  it. In the release check, 6 of 8 replies that depended on earlier
+  requests in 0.22.7 now equal the reply of the request served alone. A
+  stored prefix keeps the pass sizes of the request that computed it, so a
+  longer request that reuses it can differ from its cold serving: a
+  32,601-token request reusing 6,144 tokens stored by an 8,213-token
+  request gave generated-token scores that differed from the cold serving
+  by 0.0103 (Flint) and 0.0018 (Flint 1.1) at the median, and its reply
+  diverged after 15 and 69 tokens. With the prefix stored by a request of
+  the same size class the reply is bit-identical to the cold serving. Both
+  replies are valid.
 - Inkling 2 replies are the same streamed and not streamed after a tool
   call, for text starting with '<', for cut tool names and for malformed
   tool calls.

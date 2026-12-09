@@ -439,8 +439,9 @@ troubleshooting: [docs/LEMONADE.md](docs/LEMONADE.md).
 - The Flint DFlash2 drafter without `--recipe tuned` gains 6 to 10 % up to 2K tokens of prompt but is 13 to 14 % slower
   than plain serving after a 32K prompt on both Flint files (and 6 % slower after 8K on Flint 1.1).
 - Flint 1.0 and 1.1: since 0.22.7 a repeat of a prompt gives the same reply as its first serving, but a turn that
-  continues from a cached prefix is still not bit-equal to a cold serving of the whole conversation (the reused prefix
-  moves where the prompt pass is cut; both replies are valid).
+  continues from a cached prefix is still not bit-equal to a cold serving of the whole conversation: the reused prefix
+  keeps the prompt-pass sizes of the request that computed it (0.22.8, a 32K-token request reusing 6,144 tokens stored by
+  an 8K-token request: generated-token scores differ by 0.002 to 0.010 at the median; both replies are valid).
 
 ## Lineage and credits
 
