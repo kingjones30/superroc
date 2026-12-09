@@ -27,6 +27,8 @@ enum class ModelFamilyId : std::uint8_t {
   kInkling2Loop,
   kLlama,  // plain Llama: dense GQA + SwiGLU, adjacent-pair RoPE, untied output
   kRaon1,  // Raon-1 mini: hyper-connections, RDA + absorbed MLA, sigmoid MoE
+  // Gemma 4: sliding/full hybrid, head 256/512, K=V full layers, GELU MoE
+  kGemma4,
 };
 
 struct ModelFamily {
@@ -40,7 +42,7 @@ struct ModelFamily {
   std::string_view speculative_refusal;
 };
 
-inline constexpr std::array<ModelFamily, 12> kModelFamilies{{
+inline constexpr std::array<ModelFamily, 13> kModelFamilies{{
     {ModelFamilyId::kQwen35Moe, "qwen35moe", false, "", ""},
     {ModelFamilyId::kQwen4Exp, "qwen4exp", false, "", ""},
     {ModelFamilyId::kDeepSeek4, "deepseek4", false, "", ""},
@@ -76,6 +78,12 @@ inline constexpr std::array<ModelFamily, 12> kModelFamilies{{
     // first; serving, vision and drafting are not wired yet).
     {ModelFamilyId::kRaon1, "raon1", false, "raon1 does not support vision",
      "raon1 has no speculative decoding yet"},
+    // Gemma 4: the package in src/models/gemma4 (config and weight binding
+    // first; the CPU reference, tokenizer mode and the state contract follow).
+    // Vision and drafting are refused until they are wired.
+    {ModelFamilyId::kGemma4, "gemma4", false,
+     "gemma4 does not support vision yet",
+     "gemma4 has no speculative decoding yet"},
     {ModelFamilyId::kQwen35, "qwen", true, "", ""},
 }};
 

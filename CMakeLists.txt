@@ -98,6 +98,9 @@ add_subdirectory(src/models/ling3)
 # Raon-1 mini (raon1) — model-private scalar CPU oracle and ROCm engine.
 add_subdirectory(src/models/raon1)
 
+# Gemma 4 (gemma4) — config and weight binding.
+add_subdirectory(src/models/gemma4)
+
 # Qwen3-TTS — CPU reference + HIP kernels (CustomVoice 12Hz).
 add_subdirectory(src/models/qwen3_tts)
 
@@ -462,6 +465,7 @@ if (BUILD_TESTING)
   add_subdirectory(tests/models/ling3)
   superroc_qwen3_asr_register_tests()
   superroc_qwen_image_21_register_tests()
+  superroc_gemma4_register_tests()
 
   add_test(NAME superroc_version COMMAND superroc --version)
   set_tests_properties(superroc_version PROPERTIES

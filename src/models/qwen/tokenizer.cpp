@@ -140,6 +140,25 @@ std::string UnescapeGpt2Bytes(std::string_view text) {
   return result;
 }
 
+/// Gemma 4 tokens spell a space as U+2581 (three bytes). Decode turns every
+/// occurrence back into an ASCII space; every other byte stays as stored.
+std::string UnescapeGemma4Spaces(std::string_view text) {
+  constexpr std::string_view kSpace = "\xE2\x96\x81";
+  std::string result;
+  result.reserve(text.size());
+  std::size_t i = 0;
+  while (i < text.size()) {
+    if (text.substr(i).starts_with(kSpace)) {
+      result.push_back(' ');
+      i += kSpace.size();
+    } else {
+      result.push_back(text[i]);
+      ++i;
+    }
+  }
+  return result;
+}
+
 struct Utf8CodePoint {
   UChar32 value{0};
   std::size_t length{1};
@@ -944,6 +963,12 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
     merges.emplace_back(mv);
   }
 
+  // Gemma 4 names its BPE in tokenizer.ggml.model (there is no
+  // tokenizer.ggml.pre entry in the artifact).
+  const auto tokenizer_model = reader.GetMetadataString("tokenizer.ggml.model");
+  const bool is_gemma4 =
+      tokenizer_model.has_value() && *tokenizer_model == "gemma4";
+
   std::unordered_map<std::string, TokenId> special_tokens;
   // Dynamic lookup of special tokens from GGUF vocabulary table
   for (std::size_t i = 0; i < tokens.size(); ++i) {
@@ -972,13 +997,32 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
   mark_id(reader.GetMetadataUint32("tokenizer.ggml.eos_token_id"));
   mark_id(reader.GetMetadataUint32("tokenizer.ggml.padding_token_id"));
 
+  // Gemma 4: the file's token_type array marks control (3), user-defined (4)
+  // and unknown (2) entries. They are matched before BPE, and the template's
+  // turn markers (<|turn>, <turn|>, <|channel>, ...) are exactly these.
+  if (is_gemma4) {
+    const auto token_types =
+        reader.GetMetadataUintArray("tokenizer.ggml.token_type");
+    for (std::size_t i = 0; i < token_types.size() && i < tokens.size(); ++i) {
+      const std::uint64_t type = token_types[i];
+      if (type == 2 || type == 3 || type == 4) {
+        special_tokens[tokens[i]] = static_cast<TokenId>(i);
+      }
+    }
+  }
+
   auto tokenizer =
       CreateFromVocabulary(tokens, merges, special_tokens, error_msg);
   if (tokenizer == nullptr) {
     return nullptr;
   }
-  if (reader.GetMetadataString("tokenizer.ggml.pre") ==
-      std::optional<std::string_view>{"qwen35"}) {
+  if (is_gemma4) {
+    tokenizer->pre_tokenizer_ = PreTokenizer::kGemma4;
+    // The first pass ran before the mode was known; rebuild the byte table
+    // from the file's `<0xXX>` spellings.
+    tokenizer->InitializeByteTokens(true);
+  } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
+             std::optional<std::string_view>{"qwen35"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
   } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
              std::optional<std::string_view>{"qwen4"}) {
@@ -1134,30 +1178,25 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromVocabulary(
 }
 
 void QwenTokenizer::InitializeByteTokens(bool eager_decoded_tokens) {
-  if (eager_decoded_tokens) {
-    id_to_decoded_token_.resize(id_to_token_.size());
-    for (std::size_t i = 0; i < id_to_token_.size(); ++i) {
-      if (is_special_token_.contains(static_cast<TokenId>(i))) {
-        id_to_decoded_token_[i] = id_to_token_[i];
-      } else {
-        const auto& tok = id_to_token_[i];
-        if (tok.size() == 6 && tok.starts_with("<0x") && tok.ends_with('>')) {
-          const int h1 = HexCharToInt(tok[3]);
-          const int h2 = HexCharToInt(tok[4]);
-          if (h1 >= 0 && h2 >= 0) {
-            const auto byte_val = static_cast<std::uint8_t>((h1 << 4) | h2);
-            id_to_decoded_token_[i] =
-                std::string(1, static_cast<char>(byte_val));
-            continue;
-          }
-        }
-        id_to_decoded_token_[i] = UnescapeGpt2Bytes(tok);
-      }
-    }
-  }
-
+  const bool gemma4 = pre_tokenizer_ == PreTokenizer::kGemma4;
+  byte_token_values_.clear();
   for (std::size_t b = 0; b < 256; ++b) {
     const auto byte_val = static_cast<std::uint8_t>(b);
+    if (gemma4) {
+      // Gemma 4 byte tokens are the SPM-style `<0xXX>` entries. A GPT-2
+      // byte-to-Unicode mapping would pick up real text tokens such as "Ā".
+      const auto hex_it = token_to_id_.find(FormatHexByteToken(byte_val));
+      if (hex_it != token_to_id_.end()) {
+        byte_tokens_[b] = hex_it->second;
+        byte_token_values_[hex_it->second] = byte_val;
+      } else {
+        const std::string direct_char(1, static_cast<char>(byte_val));
+        const auto direct_it = token_to_id_.find(direct_char);
+        byte_tokens_[b] = direct_it != token_to_id_.end() ? direct_it->second
+                                                          : kInvalidTokenId;
+      }
+      continue;
+    }
     const std::string gpt2_utf8 = ByteToGpt2Utf8(byte_val);
     auto it = token_to_id_.find(gpt2_utf8);
     if (it != token_to_id_.end()) {
@@ -1176,6 +1215,37 @@ void QwenTokenizer::InitializeByteTokens(bool eager_decoded_tokens) {
           byte_tokens_[b] = kInvalidTokenId;
         }
       }
+    }
+  }
+
+  if (eager_decoded_tokens) {
+    id_to_decoded_token_.resize(id_to_token_.size());
+    for (std::size_t i = 0; i < id_to_token_.size(); ++i) {
+      if (is_special_token_.contains(static_cast<TokenId>(i))) {
+        id_to_decoded_token_[i] = id_to_token_[i];
+        continue;
+      }
+      const auto& tok = id_to_token_[i];
+      if (gemma4) {
+        const auto byte_it = byte_token_values_.find(static_cast<TokenId>(i));
+        if (byte_it != byte_token_values_.end()) {
+          id_to_decoded_token_[i] =
+              std::string(1, static_cast<char>(byte_it->second));
+          continue;
+        }
+        id_to_decoded_token_[i] = UnescapeGemma4Spaces(tok);
+        continue;
+      }
+      if (tok.size() == 6 && tok.starts_with("<0x") && tok.ends_with('>')) {
+        const int h1 = HexCharToInt(tok[3]);
+        const int h2 = HexCharToInt(tok[4]);
+        if (h1 >= 0 && h2 >= 0) {
+          const auto byte_val = static_cast<std::uint8_t>((h1 << 4) | h2);
+          id_to_decoded_token_[i] = std::string(1, static_cast<char>(byte_val));
+          continue;
+        }
+      }
+      id_to_decoded_token_[i] = UnescapeGpt2Bytes(tok);
     }
   }
 }
@@ -1302,6 +1372,184 @@ std::vector<TokenId> QwenTokenizer::BpeMergeChunk(
   return merged;
 }
 
+std::vector<TokenId> QwenTokenizer::BpeMergeGemma4Piece(
+    std::string_view piece) const {
+  if (piece.empty()) {
+    return {};
+  }
+
+  struct Symbol {
+    std::size_t start;
+    std::size_t length;
+    TokenId id;
+  };
+  // Start from UTF-8 code points, not bytes: a Gemma 4 token may spell any
+  // whole code point, and its merges are keyed by such tokens. A code point
+  // the vocabulary lacks stays a symbol with no id and cannot merge; it is
+  // emitted as its `<0xXX>` bytes at the end (the file's byte fallback).
+  std::vector<Symbol> symbols;
+  symbols.reserve(piece.size());
+  for (std::size_t offset = 0; offset < piece.size();) {
+    const std::size_t length = DecodeUtf8(piece, offset).length;
+    const auto found =
+        token_to_id_.find(std::string(piece.substr(offset, length)));
+    symbols.push_back(
+        {offset, length,
+         found != token_to_id_.end() ? found->second : kInvalidTokenId});
+    offset += length;
+  }
+
+  const auto append_symbol = [&](const Symbol& symbol,
+                                 std::vector<TokenId>* out) {
+    if (symbol.id != kInvalidTokenId) {
+      out->push_back(symbol.id);
+      return;
+    }
+    for (std::size_t i = 0; i < symbol.length; ++i) {
+      const auto byte = static_cast<unsigned char>(piece[symbol.start + i]);
+      const TokenId byte_id = byte_tokens_[byte];
+      if (byte_id != kInvalidTokenId) {
+        out->push_back(byte_id);
+      }
+    }
+  };
+
+  const std::size_t count = symbols.size();
+  if (count <= 1) {
+    std::vector<TokenId> merged;
+    for (const Symbol& symbol : symbols) {
+      append_symbol(symbol, &merged);
+    }
+    return merged;
+  }
+
+  // Merge the lowest-ranked adjacent pair repeatedly, leftmost first on a
+  // tie. The heap and the stale-entry check are the same shape as
+  // BpeMergeChunk above. A pair with a symbol that has no vocabulary id is
+  // never offered.
+  constexpr std::size_t kNoSymbol = std::numeric_limits<std::size_t>::max();
+  std::vector<std::size_t> previous(count);
+  std::vector<std::size_t> following(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    previous[i] = i == 0 ? kNoSymbol : i - 1;
+    following[i] = i + 1 < count ? i + 1 : kNoSymbol;
+  }
+
+  struct Candidate {
+    std::uint32_t rank;
+    std::size_t index;
+    TokenId left;
+    TokenId right;
+  };
+  const auto later = [](const Candidate& a, const Candidate& b) {
+    return a.rank != b.rank ? a.rank > b.rank : a.index > b.index;
+  };
+  std::priority_queue<Candidate, std::vector<Candidate>, decltype(later)>
+      candidates(later);
+
+  const auto offer = [&](std::size_t index, std::size_t right) {
+    if (index == kNoSymbol || right == kNoSymbol) {
+      return;
+    }
+    if (symbols[index].id == kInvalidTokenId ||
+        symbols[right].id == kInvalidTokenId) {
+      return;
+    }
+    const auto merge =
+        merge_ranks_.find({symbols[index].id, symbols[right].id});
+    if (merge != merge_ranks_.end()) {
+      candidates.push({.rank = merge->second.rank,
+                       .index = index,
+                       .left = symbols[index].id,
+                       .right = symbols[right].id});
+    }
+  };
+
+  for (std::size_t i = 0; i + 1 < count; ++i) {
+    offer(i, i + 1);
+  }
+
+  while (!candidates.empty()) {
+    const Candidate best = candidates.top();
+    candidates.pop();
+    const std::size_t right = following[best.index];
+    if (symbols[best.index].id != best.left || right == kNoSymbol ||
+        symbols[right].id != best.right) {
+      continue;  // A neighbouring merge already replaced this pair.
+    }
+    const auto merge =
+        merge_ranks_.find({symbols[best.index].id, symbols[right].id});
+    if (merge == merge_ranks_.end() || merge->second.token == kInvalidTokenId) {
+      break;  // Ranked pair with no vocabulary entry: stop merging.
+    }
+
+    symbols[best.index].id = merge->second.token;
+    symbols[best.index].length = symbols[right].start + symbols[right].length -
+                                 symbols[best.index].start;
+    const std::size_t after = following[right];
+    following[best.index] = after;
+    if (after != kNoSymbol) {
+      previous[after] = best.index;
+    }
+    symbols[right].id = kInvalidTokenId;
+    symbols[right].length = 0;
+
+    if (previous[best.index] != kNoSymbol) {
+      offer(previous[best.index], best.index);
+    }
+    if (after != kNoSymbol) {
+      offer(best.index, after);
+    }
+  }
+
+  std::vector<TokenId> merged;
+  merged.reserve(count);
+  for (std::size_t i = 0; i != kNoSymbol; i = following[i]) {
+    append_symbol(symbols[i], &merged);
+  }
+  return merged;
+}
+
+std::vector<TokenId> QwenTokenizer::BpeEncodeGemma4(
+    std::string_view text) const {
+  // The normalizer escapes every ASCII space as U+2581 and leaves the rest
+  // as is. The pre-splitter is the reference's "[^\n]+|[\n]+".
+  std::string escaped;
+  escaped.reserve(text.size() + text.size() / 8);
+  for (const char c : text) {
+    if (c == ' ') {
+      escaped.append("\xE2\x96\x81");
+    } else {
+      escaped.push_back(c);
+    }
+  }
+
+  std::vector<TokenId> tokens;
+  std::size_t offset = 0;
+  while (offset < escaped.size()) {
+    const bool newline_run = escaped[offset] == '\n';
+    std::size_t end = offset;
+    while (end < escaped.size() && (escaped[end] == '\n') == newline_run) {
+      ++end;
+    }
+    const std::string_view piece(escaped.data() + offset, end - offset);
+    // A word made only of newlines is looked up whole before BPE (the
+    // artifact has multi-newline tokens, and no merge crosses them).
+    if (newline_run) {
+      const auto whole = token_to_id_.find(std::string(piece));
+      if (whole != token_to_id_.end()) {
+        tokens.push_back(whole->second);
+        offset = end;
+        continue;
+      }
+    }
+    const auto piece_tokens = BpeMergeGemma4Piece(piece);
+    tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
+    offset = end;
+  }
+  return tokens;
+}
+
 std::vector<std::string> QwenTokenizer::PreTokenizePieces(
     std::string_view text) const {
   std::vector<std::string> pieces;
@@ -1334,6 +1582,9 @@ std::vector<std::string> QwenTokenizer::PreTokenizePieces(
 }
 
 std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
+  if (pre_tokenizer_ == PreTokenizer::kGemma4) {
+    return BpeEncodeGemma4(text);
+  }
   // LFM2: LLAMA3 pieces, no NFC. With ignore_merges_ a piece that spells
   // one vocabulary token (byte-level spelling) is emitted as that one id.
   if (pre_tokenizer_ == PreTokenizer::kLlama3) {
@@ -1560,6 +1811,13 @@ std::string QwenTokenizer::DecodeTokenCopy(TokenId token_id) const {
     return id_to_token_[token_id];
   }
   const std::string& token = id_to_token_[token_id];
+  if (pre_tokenizer_ == PreTokenizer::kGemma4) {
+    const auto byte_it = byte_token_values_.find(token_id);
+    if (byte_it != byte_token_values_.end()) {
+      return std::string(1, static_cast<char>(byte_it->second));
+    }
+    return UnescapeGemma4Spaces(token);
+  }
   if (token.size() == 6 && token.starts_with("<0x") && token.ends_with('>')) {
     const int high = HexCharToInt(token[3]);
     const int low = HexCharToInt(token[4]);
