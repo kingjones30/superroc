@@ -1,0 +1,83 @@
+// gemma4_attention.hpp — attention operators of gemma4 (PHASE2-SPEC 3.4-3.6).
+//
+// Owner: the attention lane. The functions below are the contract the
+// executor calls; gemma4_attention.hip carries their implementations.
+//
+// Common rules: attention scale 1.0; online softmax in f32; query head h
+// reads KV head h / (q_heads / kv_heads); a sliding query at position p
+// reads keys max(0, p - window + 1) .. p and checks the key position, not
+// only the ring row; rows are row-major [row][head][head_dim] f32.
+
+#ifndef SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_ATTENTION_HPP_
+#define SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_ATTENTION_HPP_
+
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+#include "src/models/gemma4/hip/gemma4_kernels.hpp"
+
+namespace superroc::models::gemma4::gpu {
+
+/// Sliding block, rows pos0 .. pos0 + n_rows - 1 (3.6). In place on
+/// q [n][q_heads][256], k [n][kv_heads][256], v [n][kv_heads][256]:
+/// q = rope(rms(q) * q_norm), k = rope(rms(k) * k_norm), v = rms(v) (no
+/// weight, no rope); then k and v are written as F16 to ring rows
+/// (pos0 + r) % ring.rows. eps = 1e-6 from the config.
+Gemma4Status Gemma4QkNormRopeWriteSliding(
+    float* q, float* k, float* v, const float* q_norm, const float* k_norm,
+    float eps, const Gemma4RopeParams& rope, std::uint32_t pos0,
+    std::uint32_t n_rows, std::uint32_t q_heads, const Gemma4RingView& ring,
+    hipStream_t stream);
+
+/// Full block, rows pos0 .. pos0 + n_rows - 1 (3.6). In place on
+/// q [n][q_heads][512] (q = rope(rms(q) * q_norm) with the factors) and on
+/// p [n][kv_heads][512], the K projection: p becomes V-hat = rms(p) (no
+/// weight) and is written as F16 to plane rows pos0 + r. K is not stored.
+Gemma4Status Gemma4QkNormRopeWriteFull(float* q, float* p, const float* q_norm,
+                                       float eps, const Gemma4RopeParams& rope,
+                                       std::uint32_t pos0, std::uint32_t n_rows,
+                                       std::uint32_t q_heads,
+                                       const Gemma4FullPlaneView& plane,
+                                       hipStream_t stream);
+
+/// Scratch bytes the decode kernels need for a session of `max_context`.
+std::size_t Gemma4AttnDecodeScratchBytes(std::uint32_t max_context,
+                                         std::uint32_t q_heads);
+
+/// One query row at position `pos` over the ring (3.4). q [q_heads][256],
+/// out [q_heads][256].
+Gemma4Status Gemma4AttnSlidingDecode(const float* q, const Gemma4RingView& ring,
+                                     std::uint32_t pos, std::uint32_t q_heads,
+                                     float* out, void* scratch,
+                                     std::size_t scratch_bytes,
+                                     hipStream_t stream);
+
+/// n_rows query rows at positions pos0 .. (3.4). The chunk's K/V rows are
+/// already in the ring (written before the queries run). q, out
+/// [n][q_heads][256].
+Gemma4Status Gemma4AttnSlidingPrefill(const float* q,
+                                      const Gemma4RingView& ring,
+                                      std::uint32_t pos0, std::uint32_t n_rows,
+                                      std::uint32_t q_heads, float* out,
+                                      hipStream_t stream);
+
+/// One query row at position `pos` over plane rows 0 .. pos (3.5). For each
+/// key t: k = rope_t(f32(vhat_t) * k_norm) with `rope` (running-product
+/// angle, factors), score = q . k, value = f32(vhat_t). q, out
+/// [q_heads][512]; k_norm [512].
+Gemma4Status Gemma4AttnFullDecode(
+    const float* q, const Gemma4FullPlaneView& plane, const float* k_norm,
+    const Gemma4RopeParams& rope, std::uint32_t pos, std::uint32_t q_heads,
+    float* out, void* scratch, std::size_t scratch_bytes, hipStream_t stream);
+
+/// n_rows query rows at positions pos0 .., causal (3.5).
+Gemma4Status Gemma4AttnFullPrefill(
+    const float* q, const Gemma4FullPlaneView& plane, const float* k_norm,
+    const Gemma4RopeParams& rope, std::uint32_t pos0, std::uint32_t n_rows,
+    std::uint32_t q_heads, float* out, hipStream_t stream);
+
+}  // namespace superroc::models::gemma4::gpu
+
+#endif  // SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_ATTENTION_HPP_

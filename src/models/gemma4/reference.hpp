@@ -27,14 +27,59 @@ enum class Numerics : std::uint8_t {
   kFloat,
 };
 
+/// Weight classes whose activation rounding can be chosen separately.
+enum class WeightClass : std::uint8_t {
+  kAttention = 0,  ///< q, k, v, o projections
+  kDense = 1,      ///< the dense GELU branch (gate, up, down)
+  kExperts = 2,    ///< routed experts (gate|up, down)
+  kHead = 3,       ///< the tied output head
+  kRouter = 4,     ///< the F32 router: never rounded
+};
+inline constexpr std::size_t kWeightClassCount = 5;
+
+/// How an activation row is rounded before it multiplies a weight.
+enum class ActivationRounding : std::uint8_t {
+  kNone,    ///< f32 as computed
+  kHalf,    ///< every element rounded to half precision
+  kEngine,  ///< the reference engine's conversion for the weight type
+  /// This engine's GPU integer paths (ggml Q8_1 blocks): per 32 values the
+  /// signed value of largest magnitude sets d = max / 127 (f32, not rounded),
+  /// q = roundf(x * (1 / d)), value d * q.
+  kQ8_1,
+};
+
 struct ReferenceOptions {
+  /// The preset: kEngineMatch sets every class to kEngine and the half GELU
+  /// table on; kFloat sets every class to kNone and the exact GELU. A call
+  /// to ApplyPreset() fills `activation` and `gelu_half_table` from it.
   Numerics numerics{Numerics::kEngineMatch};
+  /// Per weight class (index WeightClass), after ApplyPreset() or set by hand.
+  ActivationRounding activation[kWeightClassCount]{
+      ActivationRounding::kEngine, ActivationRounding::kEngine,
+      ActivationRounding::kEngine, ActivationRounding::kEngine,
+      ActivationRounding::kNone};
+  /// The reference engine's half-precision GELU table (else the exact tanh
+  /// formula in f32).
+  bool gelu_half_table{true};
+  void ApplyPreset() {
+    const bool engine = numerics == Numerics::kEngineMatch;
+    for (std::size_t i = 0; i < kWeightClassCount; ++i) {
+      activation[i] =
+          engine && i != static_cast<std::size_t>(WeightClass::kRouter)
+              ? ActivationRounding::kEngine
+              : ActivationRounding::kNone;
+    }
+    gelu_half_table = engine;
+  }
+  /// Store the K and V history as the engine's session state does (CONTRACT
+  /// 2): sliding K and V rounded to F16; a full block keeps V-hat rounded to
+  /// F16 and forms K = rope(V-hat * k_norm) from the stored row.
+  bool kv_half{false};
   /// Positions the KV history can hold.
   std::uint32_t max_context{4096};
-  /// How many times a routed expert's output is multiplied by its
-  /// ffn_down_exps.scale entry before the routing weight. The model applies
-  /// the per-expert scale once; 2 reproduces a reference engine revision
-  /// that applies it inside its expert product and once more afterwards.
+  /// 1 (the model): the routing weight is multiplied by ffn_down_exps.scale
+  /// once, then the expert output by that weight. 2 reproduces a reference
+  /// engine revision that multiplies the expert output by the scale twice.
   std::uint32_t expert_scale_applications{1};
   /// Accumulate the matrix products in f32 instead of double: the same
   /// arithmetic rounded in another order. A sensitivity probe only: the
@@ -82,7 +127,33 @@ public:
   /// otherwise only the last position's (1 x vocab).
   [[nodiscard]] bool Forward(std::span<const std::int32_t> tokens,
                              bool all_logits, std::vector<float>& logits,
+                             std::string* error_msg = nullptr) {
+    return Forward(tokens, all_logits ? 0 : tokens.size() - 1, logits,
+                   error_msg);
+  }
+  /// The same, with logits for the batch rows first_logit_row .. n - 1 only.
+  [[nodiscard]] bool Forward(std::span<const std::int32_t> tokens,
+                             std::size_t first_logit_row,
+                             std::vector<float>& logits,
                              std::string* error_msg = nullptr);
+
+  /// Keep each block's input rows of the next Forward calls (for the
+  /// per-block GPU gate). Off by default.
+  void SetCaptureBlockInputs(bool on) { capture_inputs_ = on; }
+  /// Input rows [n][hidden] of block `b` of the last Forward (empty unless
+  /// capture is on).
+  [[nodiscard]] const std::vector<float>& BlockInput(std::uint32_t b) const {
+    return block_inputs_[b];
+  }
+  /// K and V history of block `b`, f32 [position][kv heads][head dim], valid
+  /// for positions 0 .. Position() - 1. On full blocks K is the roped,
+  /// normed key and V the weightless-normed projection (V-hat).
+  [[nodiscard]] const float* KHistory(std::uint32_t b) const {
+    return cache_[b].k.data();
+  }
+  [[nodiscard]] const float* VHistory(std::uint32_t b) const {
+    return cache_[b].v.data();
+  }
 
   /// One token at the next position; `logits` receives the vocabulary.
   [[nodiscard]] bool Step(std::int32_t token, std::vector<float>& logits,
@@ -102,8 +173,8 @@ private:
     std::vector<float> v;  ///< [max_context][kv heads][head dim]
   };
 
-  void MatMul(const TensorRef& t, std::uint64_t expert, const float* x,
-              std::size_t n, float* y) const;
+  void MatMul(const TensorRef& t, WeightClass cls, std::uint64_t expert,
+              const float* x, std::size_t n, float* y) const;
   void Gelu(const float* gate, const float* up, float* out,
             std::size_t n) const;
   void Attention(std::uint32_t layer, std::size_t n, std::uint32_t pos0);
@@ -117,6 +188,8 @@ private:
   std::uint32_t position_{0};
   Trace trace_;
   std::vector<LayerCache> cache_;
+  bool capture_inputs_{false};
+  std::vector<std::vector<float>> block_inputs_;
   /// The reference engine's GELU table: half(gelu(half value)) per code.
   std::vector<std::uint16_t> gelu_table_;
   /// rope_freqs, one factor per frequency of the full-attention head.

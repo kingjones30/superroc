@@ -209,6 +209,25 @@ int superroc_fp4_expert_ffn_dev_situ_xq(
     const int* ids_d, const float* weights_d, int n_used, int n_expert, int k,
     int n_ff, float beta, float lb, float* y, hipStream_t stream = nullptr);
 
+/// gemma4 expert FFN for ONE token: merged gate_up as in
+/// superroc_fp4_expert_ffn_dev_situ, h = gelu_tanh(g) * u in f32 (0.5*g*(1 +
+/// tanh(0.7978845608*g*(1 + 0.044715*g*g))) * u), y = sum over the n_used
+/// slots in slot order of weights_s * down_e(h_s). Types 100, 101 and Q8_0;
+/// WRITES y. One warp per (slot, row) gate/up kernel, then the same Q8_1 h
+/// slot and weighted-rows down kernel as the other entries.
+int superroc_fp4_expert_ffn_dev_gelu(int qtype, const void* gate_up,
+                                     const void* down, const float* x,
+                                     const int* ids_d, const float* weights_d,
+                                     int n_used, int n_expert, int k, int n_ff,
+                                     float* y, hipStream_t stream = nullptr);
+
+/// The same with separate gate and up tensors of n_ff rows per expert
+/// (gemma4's dense feed-forward: n_used = n_expert = 1, id 0, weight 1.0).
+int superroc_fp4_expert_ffn_dev_gelu_split(
+    int qtype, const void* gate, const void* up, const void* down,
+    const float* x, const int* ids_d, const float* weights_d, int n_used,
+    int n_expert, int k, int n_ff, float* y, hipStream_t stream = nullptr);
+
 // Arm per-kernel hipEvents around the single-token expert FFN. Flush prints
 // INK_EXPERT_SPLIT after the profiled step's stream has been synchronized.
 // No-ops unless SUPERROC_INK_EXPERT_SPLIT=1.

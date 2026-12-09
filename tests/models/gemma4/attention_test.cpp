@@ -1,0 +1,1153 @@
+// Synthetic-data checks of the gemma4 attention operators against a CPU
+// formula with double accumulation (no model file).
+//
+//   gemma4_attention_test            all checks; exit 0 when every one passes
+//   gemma4_attention_test --bench    decode timings at 4,096 and 32,768 keys
+//
+// The CPU formulas follow the reference forward: RMS norm with the square sum
+// in double, RoPE by the running product of base^(-2 / head_dim) in f32 with
+// every pair rotated (frequency factor 1e30 included), and for full blocks
+// K = rope(f32(V-hat) * k_norm). Scores, softmax and the value sum are in
+// double. A row passes when its largest absolute difference is at most
+// 1e-5 of the row's L2 norm.
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "src/core/quant/ggml_dequant.hpp"
+#include "src/models/gemma4/hip/gemma4_attention.hpp"
+
+namespace {
+
+namespace gpu = superroc::models::gemma4::gpu;
+using superroc::quant::FloatToFp16;
+using superroc::quant::Fp16ToFloat;
+
+constexpr std::uint32_t kQHeads = 16;
+constexpr std::uint32_t kFullKv = 2;
+constexpr std::uint32_t kFullDim = 512;
+constexpr std::uint32_t kSlidingKv = 8;
+constexpr std::uint32_t kSlidingDim = 256;
+constexpr std::uint32_t kWindow = 1024;
+constexpr std::uint32_t kRingRows = 3072;
+constexpr float kFullBase = 1e6F;
+constexpr float kSlidingBase = 1e4F;
+constexpr float kEps = 1e-6F;
+constexpr double kRowTolerance = 1e-5;
+constexpr std::uint16_t kHalfNan = 0x7E00;
+
+int g_failures = 0;
+int g_checks = 0;
+
+void Check(bool ok, const std::string& what) {
+  ++g_checks;
+  if (!ok) {
+    ++g_failures;
+    std::printf("FAIL %s\n", what.c_str());
+  }
+}
+
+bool HipOk(hipError_t e, const char* what) {
+  if (e != hipSuccess) {
+    std::printf("FAIL hip %s: %s\n", what, hipGetErrorString(e));
+    ++g_failures;
+    return false;
+  }
+  return true;
+}
+
+template<typename T>
+class DeviceBuffer {
+public:
+  explicit DeviceBuffer(std::size_t count) : count_(count) {
+    if (hipMalloc(&ptr_, std::max<std::size_t>(count, 1) * sizeof(T)) !=
+        hipSuccess) {
+      ptr_ = nullptr;
+    }
+  }
+  ~DeviceBuffer() {
+    if (ptr_ != nullptr) {
+      (void)hipFree(ptr_);
+    }
+  }
+  DeviceBuffer(const DeviceBuffer&) = delete;
+  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+  [[nodiscard]] T* get() const { return static_cast<T*>(ptr_); }
+  bool Upload(const std::vector<T>& h) {
+    return HipOk(
+        hipMemcpy(ptr_, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice),
+        "upload");
+  }
+  bool Download(std::vector<T>& h) {
+    h.resize(count_);
+    return HipOk(
+        hipMemcpy(h.data(), ptr_, count_ * sizeof(T), hipMemcpyDeviceToHost),
+        "download");
+  }
+
+private:
+  void* ptr_{nullptr};
+  std::size_t count_{0};
+};
+
+/// splitmix64 with normal samples by Box-Muller.
+class Rng {
+public:
+  explicit Rng(std::uint64_t seed) : s_(seed) {}
+  std::uint64_t Next() {
+    std::uint64_t z = (s_ += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+  }
+  double Uniform() {
+    return (static_cast<double>(Next() >> 11) + 0.5) * 0x1.0p-53;
+  }
+  float Normal() {
+    const double u = Uniform();
+    const double v = Uniform();
+    return static_cast<float>(std::sqrt(-2.0 * std::log(u)) *
+                              std::cos(6.283185307179586 * v));
+  }
+
+private:
+  std::uint64_t s_;
+};
+
+std::vector<float> Normals(std::uint64_t seed, std::size_t n, float scale,
+                           float offset = 0.0F) {
+  Rng r(seed);
+  std::vector<float> v(n);
+  for (auto& x : v) {
+    x = offset + scale * r.Normal();
+  }
+  return v;
+}
+
+/// The model's full-block factors: 64 x 1.0, then 192 x 1e30.
+std::vector<float> ModelFactors() {
+  std::vector<float> f(kFullDim / 2, 1e30F);
+  std::fill_n(f.begin(), 64, 1.0F);
+  return f;
+}
+
+// ----------------------------- CPU formulas --------------------------------
+
+void CpuRmsNorm(float* x, const float* w, std::size_t n, float eps) {
+  double sum = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    sum += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+  }
+  const float mean = static_cast<float>(sum / static_cast<double>(n));
+  const float scale = 1.0F / std::sqrt(mean + eps);
+  for (std::size_t i = 0; i < n; ++i) {
+    x[i] = x[i] * scale;
+  }
+  if (w != nullptr) {
+    for (std::size_t i = 0; i < n; ++i) {
+      x[i] = x[i] * w[i];
+    }
+  }
+}
+
+/// NEOX RoPE as the reference forward computes it: every pair rotated.
+void CpuRope(float* x, std::uint32_t dim, std::uint32_t pos, float base,
+             const float* factors) {
+  const float theta_scale = std::pow(base, -2.0F / static_cast<float>(dim));
+  const std::uint32_t half = dim / 2;
+  float theta = static_cast<float>(pos);
+  for (std::uint32_t i = 0; i < half; ++i) {
+    const float ff = factors != nullptr ? factors[i] : 1.0F;
+    const float angle = theta / ff;
+    const float cs = std::cos(angle);
+    const float sn = std::sin(angle);
+    const float x0 = x[i];
+    const float x1 = x[i + half];
+    const float a0 = x0 * cs;
+    const float a1 = x1 * sn;
+    const float b0 = x0 * sn;
+    const float b1 = x1 * cs;
+    x[i] = a0 - a1;
+    x[i + half] = b0 + b1;
+    theta *= theta_scale;
+  }
+}
+
+/// Worst |a - b| / ||b||_2 over rows of `width`.
+double WorstRowError(const std::vector<float>& a, const std::vector<float>& b,
+                     std::size_t width) {
+  double worst = 0.0;
+  for (std::size_t r = 0; r * width < b.size(); ++r) {
+    double norm = 0.0;
+    double err = 0.0;
+    for (std::size_t i = 0; i < width; ++i) {
+      const double ref = b[r * width + i];
+      norm += ref * ref;
+      err =
+          std::max(err, std::abs(static_cast<double>(a[r * width + i]) - ref));
+    }
+    norm = std::sqrt(norm);
+    const double rel = norm > 0.0 ? err / norm : err;
+    if (std::isnan(rel)) {
+      return rel;
+    }
+    worst = std::max(worst, rel);
+  }
+  return worst;
+}
+
+// ----------------------------- full decode ---------------------------------
+
+struct FullCase {
+  std::uint32_t n_keys;
+  float k_norm_scale;
+  bool model_factors;
+};
+
+/// CPU attention of the 16 query heads over plane rows 0 .. n_keys - 1.
+std::vector<float> CpuFullDecode(const std::vector<float>& q,
+                                 const std::vector<std::uint16_t>& plane,
+                                 const std::vector<float>& kn,
+                                 const float* factors, std::uint32_t n_keys) {
+  const std::uint32_t group = kQHeads / kFullKv;
+  std::vector<double> scores(static_cast<std::size_t>(kQHeads) * n_keys);
+  std::vector<float> k(kFullDim);
+  for (std::uint32_t t = 0; t < n_keys; ++t) {
+    for (std::uint32_t g = 0; g < kFullKv; ++g) {
+      const std::uint16_t* row =
+          plane.data() + (static_cast<std::size_t>(t) * kFullKv + g) * kFullDim;
+      for (std::uint32_t i = 0; i < kFullDim; ++i) {
+        k[i] = Fp16ToFloat(row[i]) * kn[i];
+      }
+      CpuRope(k.data(), kFullDim, t, kFullBase, factors);
+      for (std::uint32_t hh = 0; hh < group; ++hh) {
+        const std::uint32_t h = g * group + hh;
+        const float* qh = q.data() + static_cast<std::size_t>(h) * kFullDim;
+        double s = 0.0;
+        for (std::uint32_t i = 0; i < kFullDim; ++i) {
+          s += static_cast<double>(qh[i]) * static_cast<double>(k[i]);
+        }
+        scores[static_cast<std::size_t>(h) * n_keys + t] = s;
+      }
+    }
+  }
+  std::vector<float> out(static_cast<std::size_t>(kQHeads) * kFullDim);
+  std::vector<double> acc(kFullDim);
+  for (std::uint32_t h = 0; h < kQHeads; ++h) {
+    const std::uint32_t g = h / group;
+    double* sh = scores.data() + static_cast<std::size_t>(h) * n_keys;
+    double mx = -INFINITY;
+    for (std::uint32_t t = 0; t < n_keys; ++t) {
+      mx = std::max(mx, sh[t]);
+    }
+    double sum = 0.0;
+    for (std::uint32_t t = 0; t < n_keys; ++t) {
+      sh[t] = std::exp(sh[t] - mx);
+      sum += sh[t];
+    }
+    std::fill(acc.begin(), acc.end(), 0.0);
+    for (std::uint32_t t = 0; t < n_keys; ++t) {
+      const std::uint16_t* row =
+          plane.data() + (static_cast<std::size_t>(t) * kFullKv + g) * kFullDim;
+      const double p = sh[t] / sum;
+      for (std::uint32_t i = 0; i < kFullDim; ++i) {
+        acc[i] += p * static_cast<double>(Fp16ToFloat(row[i]));
+      }
+    }
+    for (std::uint32_t i = 0; i < kFullDim; ++i) {
+      out[static_cast<std::size_t>(h) * kFullDim + i] =
+          static_cast<float>(acc[i]);
+    }
+  }
+  return out;
+}
+
+std::vector<std::uint16_t> RandomPlane(std::uint64_t seed, std::size_t rows) {
+  Rng r(seed);
+  std::vector<std::uint16_t> p(rows * kFullKv * kFullDim);
+  for (auto& x : p) {
+    x = FloatToFp16(r.Normal());
+  }
+  return p;
+}
+
+void TestFullDecode(const FullCase& c, std::uint64_t seed) {
+  const std::vector<float> factors = ModelFactors();
+  const float* hf = c.model_factors ? factors.data() : nullptr;
+  const std::vector<float> q = Normals(seed, kQHeads * kFullDim, 1.0F);
+  const std::vector<float> kn =
+      Normals(seed + 1, kFullDim, 0.1F * c.k_norm_scale, c.k_norm_scale);
+  const std::vector<std::uint16_t> plane = RandomPlane(seed + 2, c.n_keys);
+
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<float> dkn(kn.size());
+  DeviceBuffer<float> dfac(factors.size());
+  DeviceBuffer<std::uint16_t> dplane(plane.size());
+  DeviceBuffer<float> dout(kQHeads * kFullDim);
+  const std::size_t scratch_bytes =
+      gpu::Gemma4AttnDecodeScratchBytes(c.n_keys, kQHeads);
+  DeviceBuffer<std::uint8_t> dscratch(scratch_bytes);
+  if (dq.get() == nullptr || dplane.get() == nullptr ||
+      dscratch.get() == nullptr || !dq.Upload(q) || !dkn.Upload(kn) ||
+      !dfac.Upload(factors) || !dplane.Upload(plane)) {
+    Check(false, "full decode buffers");
+    return;
+  }
+  gpu::Gemma4FullPlaneView view;
+  view.vhat = dplane.get();
+  view.capacity = c.n_keys;
+  view.kv_heads = kFullKv;
+  view.head_dim = kFullDim;
+  gpu::Gemma4RopeParams rope;
+  rope.base = kFullBase;
+  rope.factors = c.model_factors ? dfac.get() : nullptr;
+  rope.head_dim = kFullDim;
+  const gpu::Gemma4Status st = gpu::Gemma4AttnFullDecode(
+      dq.get(), view, dkn.get(), rope, c.n_keys - 1, kQHeads, dout.get(),
+      dscratch.get(), scratch_bytes, nullptr);
+  std::vector<float> got;
+  if (!HipOk(hipDeviceSynchronize(), "full decode") || !dout.Download(got)) {
+    Check(false, "full decode run");
+    return;
+  }
+  const std::vector<float> want = CpuFullDecode(q, plane, kn, hf, c.n_keys);
+  const double err = WorstRowError(got, want, kFullDim);
+  char name[160];
+  std::snprintf(name, sizeof(name),
+                "full_decode keys=%u k_norm=%.4g factors=%s: status %d, "
+                "worst row error %.3e",
+                c.n_keys, static_cast<double>(c.k_norm_scale),
+                c.model_factors ? "model" : "none", static_cast<int>(st), err);
+  std::printf(
+      "%s %s\n",
+      st == gpu::Gemma4Status::kOk && err <= kRowTolerance ? "PASS" : "FAIL",
+      name);
+  Check(st == gpu::Gemma4Status::kOk && err <= kRowTolerance, name);
+}
+
+// ----------------------------- sliding decode ------------------------------
+
+/// K and V rows of one position (8 heads x 256 each, F16).
+void SlidingRow(std::uint32_t pos, std::vector<std::uint16_t>& k,
+                std::vector<std::uint16_t>& v) {
+  Rng r(0xA5A5000000000000ULL ^ (static_cast<std::uint64_t>(pos) * 0x9E37ULL));
+  k.resize(kSlidingKv * kSlidingDim);
+  v.resize(kSlidingKv * kSlidingDim);
+  for (auto& x : k) {
+    x = FloatToFp16(r.Normal());
+  }
+  for (auto& x : v) {
+    x = FloatToFp16(r.Normal());
+  }
+}
+
+void TestSlidingDecode(std::uint32_t n_ctx, float q_scale, std::uint64_t seed) {
+  const std::uint32_t pos = n_ctx - 1;
+  const std::uint32_t lo = pos + 1 > kWindow ? pos + 1 - kWindow : 0;
+  const std::size_t row_elems = kSlidingKv * kSlidingDim;
+  // Ring: the window's positions in their rows, every other row NaN.
+  std::vector<std::uint16_t> ring_k(kRingRows * row_elems, kHalfNan);
+  std::vector<std::uint16_t> ring_v(kRingRows * row_elems, kHalfNan);
+  std::vector<std::uint16_t> rk;
+  std::vector<std::uint16_t> rv;
+  std::vector<std::vector<std::uint16_t>> keys;
+  std::vector<std::vector<std::uint16_t>> vals;
+  for (std::uint32_t p = lo; p <= pos; ++p) {
+    SlidingRow(p, rk, rv);
+    const std::size_t row = p % kRingRows;
+    std::copy(rk.begin(), rk.end(), ring_k.begin() + row * row_elems);
+    std::copy(rv.begin(), rv.end(), ring_v.begin() + row * row_elems);
+    keys.push_back(rk);
+    vals.push_back(rv);
+  }
+  const std::vector<float> q = Normals(seed, kQHeads * kSlidingDim, q_scale);
+
+  // CPU: query head h reads KV head h / 2.
+  std::vector<float> want(kQHeads * kSlidingDim);
+  const std::uint32_t n = pos + 1 - lo;
+  std::vector<double> sc(n);
+  for (std::uint32_t h = 0; h < kQHeads; ++h) {
+    const std::uint32_t g = h / (kQHeads / kSlidingKv);
+    double mx = -INFINITY;
+    for (std::uint32_t t = 0; t < n; ++t) {
+      double s = 0.0;
+      for (std::uint32_t i = 0; i < kSlidingDim; ++i) {
+        s += static_cast<double>(q[h * kSlidingDim + i]) *
+             static_cast<double>(Fp16ToFloat(keys[t][g * kSlidingDim + i]));
+      }
+      sc[t] = s;
+      mx = std::max(mx, s);
+    }
+    double sum = 0.0;
+    for (auto& s : sc) {
+      s = std::exp(s - mx);
+      sum += s;
+    }
+    for (std::uint32_t i = 0; i < kSlidingDim; ++i) {
+      double a = 0.0;
+      for (std::uint32_t t = 0; t < n; ++t) {
+        a += sc[t] / sum *
+             static_cast<double>(Fp16ToFloat(vals[t][g * kSlidingDim + i]));
+      }
+      want[h * kSlidingDim + i] = static_cast<float>(a);
+    }
+  }
+
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<std::uint16_t> dk(ring_k.size());
+  DeviceBuffer<std::uint16_t> dv(ring_v.size());
+  DeviceBuffer<float> dout(kQHeads * kSlidingDim);
+  const std::size_t scratch_bytes =
+      gpu::Gemma4AttnDecodeScratchBytes(kWindow, kQHeads);
+  DeviceBuffer<std::uint8_t> dscratch(scratch_bytes);
+  if (!dq.Upload(q) || !dk.Upload(ring_k) || !dv.Upload(ring_v)) {
+    Check(false, "sliding decode buffers");
+    return;
+  }
+  gpu::Gemma4RingView ring;
+  ring.k = dk.get();
+  ring.v = dv.get();
+  ring.rows = kRingRows;
+  ring.kv_heads = kSlidingKv;
+  ring.head_dim = kSlidingDim;
+  ring.window = kWindow;
+  const gpu::Gemma4Status st =
+      gpu::Gemma4AttnSlidingDecode(dq.get(), ring, pos, kQHeads, dout.get(),
+                                   dscratch.get(), scratch_bytes, nullptr);
+  std::vector<float> got;
+  if (!HipOk(hipDeviceSynchronize(), "sliding decode") || !dout.Download(got)) {
+    Check(false, "sliding decode run");
+    return;
+  }
+  const double err = WorstRowError(got, want, kSlidingDim);
+  char name[160];
+  std::snprintf(name, sizeof(name),
+                "sliding_decode ctx=%u q_scale=%.3g: status %d, worst row "
+                "error %.3e",
+                n_ctx, static_cast<double>(q_scale), static_cast<int>(st), err);
+  const bool ok = st == gpu::Gemma4Status::kOk && err <= kRowTolerance;
+  std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+  Check(ok, name);
+}
+
+// ----------------------------- prompt pass ---------------------------------
+
+/// Rows of a prompt chunk checked against the CPU formula: the first 8, the
+/// last 8 and every 97th.
+std::vector<std::uint32_t> SampleRows(std::uint32_t n_rows) {
+  std::vector<std::uint32_t> rows;
+  for (std::uint32_t r = 0; r < n_rows; ++r) {
+    if (r < 8 || r + 8 >= n_rows || r % 97 == 0) {
+      rows.push_back(r);
+    }
+  }
+  return rows;
+}
+
+/// Full-block K of keys 0 .. n_keys - 1, [key][kv head][512], as the
+/// reference forms it.
+std::vector<float> CpuFullKeys(const std::vector<std::uint16_t>& plane,
+                               const std::vector<float>& kn,
+                               const float* factors, std::uint32_t n_keys) {
+  std::vector<float> keys(static_cast<std::size_t>(n_keys) * kFullKv *
+                          kFullDim);
+  for (std::uint32_t t = 0; t < n_keys; ++t) {
+    for (std::uint32_t g = 0; g < kFullKv; ++g) {
+      const std::size_t o =
+          (static_cast<std::size_t>(t) * kFullKv + g) * kFullDim;
+      for (std::uint32_t i = 0; i < kFullDim; ++i) {
+        keys[o + i] = Fp16ToFloat(plane[o + i]) * kn[i];
+      }
+      CpuRope(keys.data() + o, kFullDim, t, kFullBase, factors);
+    }
+  }
+  return keys;
+}
+
+/// One query row (16 heads) over keys 0 .. n_keys - 1 with precomputed K.
+void CpuFullRow(const float* q, const std::vector<float>& keys,
+                const std::vector<std::uint16_t>& plane, std::uint32_t n_keys,
+                float* out) {
+  const std::uint32_t group = kQHeads / kFullKv;
+  std::vector<double> sc(n_keys);
+  for (std::uint32_t h = 0; h < kQHeads; ++h) {
+    const std::uint32_t g = h / group;
+    const float* qh = q + static_cast<std::size_t>(h) * kFullDim;
+    double mx = -INFINITY;
+    for (std::uint32_t t = 0; t < n_keys; ++t) {
+      const float* k =
+          keys.data() + (static_cast<std::size_t>(t) * kFullKv + g) * kFullDim;
+      double s = 0.0;
+      for (std::uint32_t i = 0; i < kFullDim; ++i) {
+        s += static_cast<double>(qh[i]) * static_cast<double>(k[i]);
+      }
+      sc[t] = s;
+      mx = std::max(mx, s);
+    }
+    double sum = 0.0;
+    for (auto& x : sc) {
+      x = std::exp(x - mx);
+      sum += x;
+    }
+    for (std::uint32_t i = 0; i < kFullDim; ++i) {
+      double a = 0.0;
+      for (std::uint32_t t = 0; t < n_keys; ++t) {
+        a += sc[t] / sum *
+             static_cast<double>(Fp16ToFloat(
+                 plane[(static_cast<std::size_t>(t) * kFullKv + g) * kFullDim +
+                       i]));
+      }
+      out[static_cast<std::size_t>(h) * kFullDim + i] = static_cast<float>(a);
+    }
+  }
+}
+
+void TestFullPrefill(std::uint32_t pos0, std::uint32_t n_rows,
+                     std::uint64_t seed) {
+  const std::vector<float> factors = ModelFactors();
+  const std::uint32_t n_keys = pos0 + n_rows;
+  const std::vector<float> q = Normals(
+      seed, static_cast<std::size_t>(n_rows) * kQHeads * kFullDim, 1.0F);
+  const std::vector<float> kn = Normals(seed + 1, kFullDim, 0.0125F, 0.125F);
+  const std::vector<std::uint16_t> plane = RandomPlane(seed + 2, n_keys);
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<float> dkn(kn.size());
+  DeviceBuffer<float> dfac(factors.size());
+  DeviceBuffer<std::uint16_t> dplane(plane.size());
+  DeviceBuffer<float> dout(q.size());
+  if (!dq.Upload(q) || !dkn.Upload(kn) || !dfac.Upload(factors) ||
+      !dplane.Upload(plane)) {
+    Check(false, "full prefill buffers");
+    return;
+  }
+  gpu::Gemma4FullPlaneView view;
+  view.vhat = dplane.get();
+  view.capacity = n_keys;
+  view.kv_heads = kFullKv;
+  view.head_dim = kFullDim;
+  gpu::Gemma4RopeParams rope;
+  rope.base = kFullBase;
+  rope.factors = dfac.get();
+  rope.head_dim = kFullDim;
+  const gpu::Gemma4Status st =
+      gpu::Gemma4AttnFullPrefill(dq.get(), view, dkn.get(), rope, pos0, n_rows,
+                                 kQHeads, dout.get(), nullptr);
+  std::vector<float> got;
+  if (!HipOk(hipDeviceSynchronize(), "full prefill") || !dout.Download(got)) {
+    Check(false, "full prefill run");
+    return;
+  }
+  const std::vector<float> keys =
+      CpuFullKeys(plane, kn, factors.data(), n_keys);
+  const std::size_t row = static_cast<std::size_t>(kQHeads) * kFullDim;
+  std::vector<float> g;
+  std::vector<float> w;
+  const std::vector<std::uint32_t> rows = SampleRows(n_rows);
+  for (const std::uint32_t r : rows) {
+    std::vector<float> o(row);
+    CpuFullRow(q.data() + r * row, keys, plane, pos0 + r + 1, o.data());
+    w.insert(w.end(), o.begin(), o.end());
+    g.insert(g.end(), got.begin() + r * row, got.begin() + (r + 1) * row);
+  }
+  const double err = WorstRowError(g, w, kFullDim);
+  char name[180];
+  std::snprintf(name, sizeof(name),
+                "full_prefill pos0=%u rows=%u (%zu rows checked): status %d, "
+                "worst row error %.3e",
+                pos0, n_rows, rows.size(), static_cast<int>(st), err);
+  const bool ok = st == gpu::Gemma4Status::kOk && err <= kRowTolerance;
+  std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+  Check(ok, name);
+}
+
+void TestSlidingPrefill(std::uint32_t pos0, std::uint32_t n_rows,
+                        std::uint64_t seed) {
+  const std::uint32_t first = pos0 + 1 > kWindow ? pos0 + 1 - kWindow : 0;
+  const std::uint32_t last = pos0 + n_rows - 1;
+  const std::size_t row_elems = kSlidingKv * kSlidingDim;
+  std::vector<std::uint16_t> ring_k(kRingRows * row_elems, kHalfNan);
+  std::vector<std::uint16_t> ring_v(kRingRows * row_elems, kHalfNan);
+  std::vector<std::vector<std::uint16_t>> keys(last - first + 1);
+  std::vector<std::vector<std::uint16_t>> vals(last - first + 1);
+  for (std::uint32_t p = first; p <= last; ++p) {
+    SlidingRow(p, keys[p - first], vals[p - first]);
+    const std::size_t row = p % kRingRows;
+    std::copy(keys[p - first].begin(), keys[p - first].end(),
+              ring_k.begin() + row * row_elems);
+    std::copy(vals[p - first].begin(), vals[p - first].end(),
+              ring_v.begin() + row * row_elems);
+  }
+  const std::size_t qrow = static_cast<std::size_t>(kQHeads) * kSlidingDim;
+  const std::vector<float> q = Normals(seed, n_rows * qrow, 1.0F);
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<std::uint16_t> dk(ring_k.size());
+  DeviceBuffer<std::uint16_t> dv(ring_v.size());
+  DeviceBuffer<float> dout(q.size());
+  if (!dq.Upload(q) || !dk.Upload(ring_k) || !dv.Upload(ring_v)) {
+    Check(false, "sliding prefill buffers");
+    return;
+  }
+  gpu::Gemma4RingView ring;
+  ring.k = dk.get();
+  ring.v = dv.get();
+  ring.rows = kRingRows;
+  ring.kv_heads = kSlidingKv;
+  ring.head_dim = kSlidingDim;
+  ring.window = kWindow;
+  const gpu::Gemma4Status st = gpu::Gemma4AttnSlidingPrefill(
+      dq.get(), ring, pos0, n_rows, kQHeads, dout.get(), nullptr);
+  std::vector<float> got;
+  if (!HipOk(hipDeviceSynchronize(), "sliding prefill") ||
+      !dout.Download(got)) {
+    Check(false, "sliding prefill run");
+    return;
+  }
+  std::vector<float> g;
+  std::vector<float> w;
+  const std::vector<std::uint32_t> rows = SampleRows(n_rows);
+  std::vector<double> sc;
+  for (const std::uint32_t r : rows) {
+    const std::uint32_t pos = pos0 + r;
+    const std::uint32_t lo = pos + 1 > kWindow ? pos + 1 - kWindow : 0;
+    sc.resize(pos + 1 - lo);
+    std::vector<float> o(qrow);
+    for (std::uint32_t h = 0; h < kQHeads; ++h) {
+      const std::uint32_t kvh = h / (kQHeads / kSlidingKv);
+      const float* qh = q.data() + r * qrow + h * kSlidingDim;
+      double mx = -INFINITY;
+      for (std::uint32_t t = lo; t <= pos; ++t) {
+        const std::uint16_t* kr = keys[t - first].data() + kvh * kSlidingDim;
+        double s = 0.0;
+        for (std::uint32_t i = 0; i < kSlidingDim; ++i) {
+          s += static_cast<double>(qh[i]) *
+               static_cast<double>(Fp16ToFloat(kr[i]));
+        }
+        sc[t - lo] = s;
+        mx = std::max(mx, s);
+      }
+      double sum = 0.0;
+      for (auto& x : sc) {
+        x = std::exp(x - mx);
+        sum += x;
+      }
+      for (std::uint32_t i = 0; i < kSlidingDim; ++i) {
+        double a = 0.0;
+        for (std::uint32_t t = lo; t <= pos; ++t) {
+          a += sc[t - lo] / sum *
+               static_cast<double>(
+                   Fp16ToFloat(vals[t - first][kvh * kSlidingDim + i]));
+        }
+        o[h * kSlidingDim + i] = static_cast<float>(a);
+      }
+    }
+    w.insert(w.end(), o.begin(), o.end());
+    g.insert(g.end(), got.begin() + r * qrow, got.begin() + (r + 1) * qrow);
+  }
+  const double err = WorstRowError(g, w, kSlidingDim);
+  char name[180];
+  std::snprintf(name, sizeof(name),
+                "sliding_prefill pos0=%u rows=%u (%zu rows checked): status "
+                "%d, worst row error %.3e",
+                pos0, n_rows, rows.size(), static_cast<int>(st), err);
+  const bool ok = st == gpu::Gemma4Status::kOk && err <= kRowTolerance;
+  std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+  Check(ok, name);
+}
+
+// ----------------------------- norm + rope + write -------------------------
+
+/// Sliding: n rows from pos0; the ring rows written must be the F16 of the
+/// kernel's own f32 output, every other row untouched.
+void TestNormRopeSliding(std::uint32_t pos0, std::uint32_t n_rows,
+                         std::uint64_t seed) {
+  const std::size_t qn =
+      static_cast<std::size_t>(n_rows) * kQHeads * kSlidingDim;
+  const std::size_t kvn =
+      static_cast<std::size_t>(n_rows) * kSlidingKv * kSlidingDim;
+  std::vector<float> q = Normals(seed, qn, 3.0F, 0.5F);
+  std::vector<float> k = Normals(seed + 1, kvn, 2.0F);
+  std::vector<float> v = Normals(seed + 2, kvn, 0.7F);
+  const std::vector<float> qw = Normals(seed + 3, kSlidingDim, 0.05F, 1.0F);
+  const std::vector<float> kw = Normals(seed + 4, kSlidingDim, 0.01F, 0.122F);
+  const std::size_t row_elems = kSlidingKv * kSlidingDim;
+  const std::uint16_t sentinel = 0x3C00;  // 1.0
+  std::vector<std::uint16_t> ring(kRingRows * row_elems, sentinel);
+
+  DeviceBuffer<float> dq(qn);
+  DeviceBuffer<float> dk(kvn);
+  DeviceBuffer<float> dv(kvn);
+  DeviceBuffer<float> dqw(kSlidingDim);
+  DeviceBuffer<float> dkw(kSlidingDim);
+  DeviceBuffer<std::uint16_t> drk(ring.size());
+  DeviceBuffer<std::uint16_t> drv(ring.size());
+  if (!dq.Upload(q) || !dk.Upload(k) || !dv.Upload(v) || !dqw.Upload(qw) ||
+      !dkw.Upload(kw) || !drk.Upload(ring) || !drv.Upload(ring)) {
+    Check(false, "norm rope sliding buffers");
+    return;
+  }
+  gpu::Gemma4RingView view;
+  view.k = drk.get();
+  view.v = drv.get();
+  view.rows = kRingRows;
+  view.kv_heads = kSlidingKv;
+  view.head_dim = kSlidingDim;
+  view.window = kWindow;
+  gpu::Gemma4RopeParams rope;
+  rope.base = kSlidingBase;
+  rope.factors = nullptr;
+  rope.head_dim = kSlidingDim;
+  const gpu::Gemma4Status st = gpu::Gemma4QkNormRopeWriteSliding(
+      dq.get(), dk.get(), dv.get(), dqw.get(), dkw.get(), kEps, rope, pos0,
+      n_rows, kQHeads, view, nullptr);
+  std::vector<float> gq;
+  std::vector<float> gk;
+  std::vector<float> gv;
+  std::vector<std::uint16_t> grk;
+  std::vector<std::uint16_t> grv;
+  if (!HipOk(hipDeviceSynchronize(), "norm rope sliding") || !dq.Download(gq) ||
+      !dk.Download(gk) || !dv.Download(gv) || !drk.Download(grk) ||
+      !drv.Download(grv)) {
+    Check(false, "norm rope sliding run");
+    return;
+  }
+  for (std::uint32_t r = 0; r < n_rows; ++r) {
+    for (std::uint32_t h = 0; h < kQHeads; ++h) {
+      float* x =
+          q.data() + (static_cast<std::size_t>(r) * kQHeads + h) * kSlidingDim;
+      CpuRmsNorm(x, qw.data(), kSlidingDim, kEps);
+      CpuRope(x, kSlidingDim, pos0 + r, kSlidingBase, nullptr);
+    }
+    for (std::uint32_t h = 0; h < kSlidingKv; ++h) {
+      const std::size_t o =
+          (static_cast<std::size_t>(r) * kSlidingKv + h) * kSlidingDim;
+      CpuRmsNorm(k.data() + o, kw.data(), kSlidingDim, kEps);
+      CpuRope(k.data() + o, kSlidingDim, pos0 + r, kSlidingBase, nullptr);
+      CpuRmsNorm(v.data() + o, nullptr, kSlidingDim, kEps);
+    }
+  }
+  const double eq = WorstRowError(gq, q, kSlidingDim);
+  const double ek = WorstRowError(gk, k, kSlidingDim);
+  const double ev = WorstRowError(gv, v, kSlidingDim);
+  std::size_t bad_rows = 0;
+  for (std::uint32_t row = 0; row < kRingRows; ++row) {
+    // Which chunk row (if any) owns this ring row.
+    std::int64_t owner = -1;
+    for (std::uint32_t r = 0; r < n_rows; ++r) {
+      if ((pos0 + r) % kRingRows == row) {
+        owner = r;
+      }
+    }
+    for (std::size_t i = 0; i < row_elems; ++i) {
+      const std::uint16_t want_k =
+          owner < 0 ? sentinel
+                    : FloatToFp16(
+                          gk[static_cast<std::size_t>(owner) * row_elems + i]);
+      const std::uint16_t want_v =
+          owner < 0 ? sentinel
+                    : FloatToFp16(
+                          gv[static_cast<std::size_t>(owner) * row_elems + i]);
+      if (grk[row * row_elems + i] != want_k ||
+          grv[row * row_elems + i] != want_v) {
+        ++bad_rows;
+        break;
+      }
+    }
+  }
+  char name[200];
+  std::snprintf(name, sizeof(name),
+                "norm_rope_sliding pos0=%u rows=%u: status %d, q %.3e k %.3e "
+                "v %.3e, ring rows wrong %zu",
+                pos0, n_rows, static_cast<int>(st), eq, ek, ev, bad_rows);
+  const bool ok = st == gpu::Gemma4Status::kOk && eq <= kRowTolerance &&
+                  ek <= kRowTolerance && ev <= kRowTolerance && bad_rows == 0;
+  std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+  Check(ok, name);
+}
+
+/// Full: q with the model's factors; p -> V-hat written to plane rows.
+/// `factor_value` replaces the 192 large factors (1e30 in the model).
+void TestNormRopeFull(std::uint32_t pos0, std::uint32_t n_rows,
+                      bool all_identity, std::uint64_t seed) {
+  const std::size_t qn = static_cast<std::size_t>(n_rows) * kQHeads * kFullDim;
+  const std::size_t pn = static_cast<std::size_t>(n_rows) * kFullKv * kFullDim;
+  std::vector<float> factors = ModelFactors();
+  if (all_identity) {
+    std::fill(factors.begin(), factors.end(), 1e30F);
+  }
+  std::vector<float> q = Normals(seed, qn, 2.0F, -0.3F);
+  std::vector<float> p = Normals(seed + 1, pn, 5.0F);
+  const std::vector<float> qw = Normals(seed + 3, kFullDim, 0.05F, 1.0F);
+  const std::uint32_t capacity = pos0 + n_rows + 3;
+  const std::uint16_t sentinel = 0x3C00;
+  std::vector<std::uint16_t> plane(
+      static_cast<std::size_t>(capacity) * kFullKv * kFullDim, sentinel);
+
+  DeviceBuffer<float> dq(qn);
+  DeviceBuffer<float> dp(pn);
+  DeviceBuffer<float> dqw(kFullDim);
+  DeviceBuffer<float> dfac(factors.size());
+  DeviceBuffer<std::uint16_t> dplane(plane.size());
+  if (!dq.Upload(q) || !dp.Upload(p) || !dqw.Upload(qw) ||
+      !dfac.Upload(factors) || !dplane.Upload(plane)) {
+    Check(false, "norm rope full buffers");
+    return;
+  }
+  gpu::Gemma4FullPlaneView view;
+  view.vhat = dplane.get();
+  view.capacity = capacity;
+  view.kv_heads = kFullKv;
+  view.head_dim = kFullDim;
+  gpu::Gemma4RopeParams rope;
+  rope.base = kFullBase;
+  rope.factors = dfac.get();
+  rope.head_dim = kFullDim;
+  const gpu::Gemma4Status st =
+      gpu::Gemma4QkNormRopeWriteFull(dq.get(), dp.get(), dqw.get(), kEps, rope,
+                                     pos0, n_rows, kQHeads, view, nullptr);
+  std::vector<float> gq;
+  std::vector<float> gp;
+  std::vector<std::uint16_t> gplane;
+  if (!HipOk(hipDeviceSynchronize(), "norm rope full") || !dq.Download(gq) ||
+      !dp.Download(gp) || !dplane.Download(gplane)) {
+    Check(false, "norm rope full run");
+    return;
+  }
+  // The identity claim of the contract, on the CPU formula itself: rotating
+  // the pairs with factor 1e30 changes no value.
+  std::size_t identity_changes = 0;
+  for (std::uint32_t r = 0; r < n_rows; ++r) {
+    for (std::uint32_t h = 0; h < kQHeads; ++h) {
+      float* x =
+          q.data() + (static_cast<std::size_t>(r) * kQHeads + h) * kFullDim;
+      CpuRmsNorm(x, qw.data(), kFullDim, kEps);
+      std::vector<float> before(x, x + kFullDim);
+      CpuRope(x, kFullDim, pos0 + r, kFullBase, factors.data());
+      for (std::uint32_t i = 0; i < kFullDim / 2; ++i) {
+        if (factors[i] > 1e20F &&
+            (x[i] != before[i] ||
+             x[i + kFullDim / 2] != before[i + kFullDim / 2])) {
+          ++identity_changes;
+        }
+      }
+    }
+    for (std::uint32_t h = 0; h < kFullKv; ++h) {
+      CpuRmsNorm(
+          p.data() + (static_cast<std::size_t>(r) * kFullKv + h) * kFullDim,
+          nullptr, kFullDim, kEps);
+    }
+  }
+  const double eq = WorstRowError(gq, q, kFullDim);
+  const double ep = WorstRowError(gp, p, kFullDim);
+  std::size_t bad = 0;
+  const std::size_t row_elems = kFullKv * kFullDim;
+  for (std::uint32_t row = 0; row < capacity; ++row) {
+    const bool written = row >= pos0 && row < pos0 + n_rows;
+    for (std::size_t i = 0; i < row_elems; ++i) {
+      const std::uint16_t want =
+          written
+              ? FloatToFp16(
+                    gp[static_cast<std::size_t>(row - pos0) * row_elems + i])
+              : sentinel;
+      if (gplane[static_cast<std::size_t>(row) * row_elems + i] != want) {
+        ++bad;
+        break;
+      }
+    }
+  }
+  char name[220];
+  std::snprintf(name, sizeof(name),
+                "norm_rope_full pos0=%u rows=%u factors=%s: status %d, q "
+                "%.3e vhat %.3e, plane rows wrong %zu, identity changes %zu",
+                pos0, n_rows, all_identity ? "all-1e30" : "model",
+                static_cast<int>(st), eq, ep, bad, identity_changes);
+  const bool ok = st == gpu::Gemma4Status::kOk && eq <= kRowTolerance &&
+                  ep <= kRowTolerance && bad == 0 && identity_changes == 0;
+  std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+  Check(ok, name);
+}
+
+// ----------------------------- argument checks -----------------------------
+
+void TestArgumentChecks() {
+  const int before = g_failures;
+  DeviceBuffer<float> f(kQHeads * kFullDim * 4);
+  DeviceBuffer<std::uint16_t> h(kRingRows * kSlidingKv * kSlidingDim);
+  gpu::Gemma4RingView ring;
+  ring.k = h.get();
+  ring.v = h.get();
+  ring.rows = kRingRows;
+  ring.kv_heads = kSlidingKv;
+  ring.head_dim = kSlidingDim;
+  ring.window = kWindow;
+  gpu::Gemma4RopeParams rs;
+  rs.base = kSlidingBase;
+  rs.head_dim = kSlidingDim;
+  // A chunk larger than rows - window would overwrite rows its own first
+  // queries read.
+  Check(gpu::Gemma4QkNormRopeWriteSliding(
+            f.get(), f.get(), f.get(), f.get(), f.get(), kEps, rs, 0, 2049,
+            kQHeads, ring, nullptr) == gpu::Gemma4Status::kBadArgument,
+        "sliding write refuses n_rows + window > rows");
+  Check(gpu::Gemma4QkNormRopeWriteSliding(
+            nullptr, f.get(), f.get(), f.get(), f.get(), kEps, rs, 0, 1,
+            kQHeads, ring, nullptr) == gpu::Gemma4Status::kBadArgument,
+        "sliding write refuses a null q");
+  gpu::Gemma4FullPlaneView plane;
+  plane.vhat = h.get();
+  plane.capacity = 100;
+  plane.kv_heads = kFullKv;
+  plane.head_dim = kFullDim;
+  gpu::Gemma4RopeParams rf;
+  rf.base = kFullBase;
+  rf.head_dim = kFullDim;
+  Check(gpu::Gemma4QkNormRopeWriteFull(f.get(), f.get(), f.get(), kEps, rf, 99,
+                                       2, kQHeads, plane, nullptr) ==
+            gpu::Gemma4Status::kBadArgument,
+        "full write refuses rows past the capacity");
+  Check(gpu::Gemma4AttnFullDecode(f.get(), plane, f.get(), rf, 100, kQHeads,
+                                  f.get(), f.get(), 1 << 20,
+                                  nullptr) == gpu::Gemma4Status::kBadArgument,
+        "full decode refuses pos >= capacity");
+  plane.capacity = 4096;
+  Check(gpu::Gemma4AttnFullDecode(f.get(), plane, f.get(), rf, 4000, kQHeads,
+                                  f.get(), f.get(), 64,
+                                  nullptr) == gpu::Gemma4Status::kBadArgument,
+        "full decode refuses a scratch that is too small");
+  Check(gpu::Gemma4AttnSlidingDecode(f.get(), ring, 5000, 12, f.get(), f.get(),
+                                     1 << 20, nullptr) ==
+            gpu::Gemma4Status::kBadArgument,
+        "sliding decode refuses a query head count that is not 2 per KV head");
+  std::printf("%s argument checks\n", g_failures == before ? "PASS" : "FAIL");
+}
+
+// ----------------------------- bench ---------------------------------------
+
+double TimeMs(const std::function<void()>& fn, int iters) {
+  hipEvent_t a = nullptr;
+  hipEvent_t b = nullptr;
+  (void)hipEventCreate(&a);
+  (void)hipEventCreate(&b);
+  for (int i = 0; i < 5; ++i) {
+    fn();
+  }
+  (void)hipEventRecord(a, nullptr);
+  for (int i = 0; i < iters; ++i) {
+    fn();
+  }
+  (void)hipEventRecord(b, nullptr);
+  (void)hipEventSynchronize(b);
+  float ms = 0.0F;
+  (void)hipEventElapsedTime(&ms, a, b);
+  (void)hipEventDestroy(a);
+  (void)hipEventDestroy(b);
+  return static_cast<double>(ms) / iters;
+}
+
+int Bench() {
+  const std::vector<float> factors = ModelFactors();
+  constexpr std::uint32_t kMax = 32768;
+  const std::vector<float> q = Normals(11, kQHeads * kFullDim, 1.0F);
+  const std::vector<float> kn = Normals(12, kFullDim, 0.006F, 0.0625F);
+  const std::vector<std::uint16_t> plane = RandomPlane(13, kMax);
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<float> dkn(kn.size());
+  DeviceBuffer<float> dfac(factors.size());
+  DeviceBuffer<std::uint16_t> dplane(plane.size());
+  DeviceBuffer<float> dout(kQHeads * kFullDim);
+  const std::size_t scratch_bytes =
+      gpu::Gemma4AttnDecodeScratchBytes(kMax, kQHeads);
+  DeviceBuffer<std::uint8_t> dscratch(scratch_bytes);
+  if (!dq.Upload(q) || !dkn.Upload(kn) || !dfac.Upload(factors) ||
+      !dplane.Upload(plane)) {
+    return 1;
+  }
+  gpu::Gemma4FullPlaneView view;
+  view.vhat = dplane.get();
+  view.capacity = kMax;
+  view.kv_heads = kFullKv;
+  view.head_dim = kFullDim;
+  gpu::Gemma4RopeParams rope;
+  rope.base = kFullBase;
+  rope.factors = dfac.get();
+  rope.head_dim = kFullDim;
+  // Factor sets: the model's (64 rotating pairs), all 1e30 (no rotation,
+  // isolates the cost of the cos/sin table) and none (256 rotating pairs).
+  std::vector<float> identity(factors.size(), 1e30F);
+  DeviceBuffer<float> dident(identity.size());
+  if (!dident.Upload(identity)) {
+    return 1;
+  }
+  const struct {
+    const char* name;
+    const float* f;
+  } sets[] = {
+      {"model", dfac.get()}, {"all-1e30", dident.get()}, {"none", nullptr}};
+  for (const auto& fs : sets) {
+    rope.factors = fs.f;
+    for (std::uint32_t keys : {4096U, 32768U}) {
+      gpu::Gemma4Status st = gpu::Gemma4Status::kOk;
+      const double ms = TimeMs(
+          [&] {
+            st = gpu::Gemma4AttnFullDecode(
+                dq.get(), view, dkn.get(), rope, keys - 1, kQHeads, dout.get(),
+                dscratch.get(), scratch_bytes, nullptr);
+          },
+          200);
+      const double bytes = static_cast<double>(keys) * kFullKv * kFullDim * 2.0;
+      std::printf(
+          "BENCH full_decode L1 factors=%s keys=%u: %.1f us per block, "
+          "plane %.2f MB, %.1f GB/s; 5 full blocks %.3f ms per token "
+          "(status %d)\n",
+          fs.name, keys, ms * 1000.0, bytes / 1e6, bytes / (ms * 1e6), 5.0 * ms,
+          static_cast<int>(st));
+    }
+  }
+  rope.factors = dfac.get();
+
+  // Prompt pass: one 2,048-row chunk at the start and at 30,720.
+  {
+    const std::vector<float> qp =
+        Normals(14, static_cast<std::size_t>(2048) * kQHeads * kFullDim, 1.0F);
+    DeviceBuffer<float> dqp(qp.size());
+    DeviceBuffer<float> doutp(qp.size());
+    if (!dqp.Upload(qp)) {
+      return 1;
+    }
+    for (std::uint32_t pos0 : {0U, 30720U}) {
+      gpu::Gemma4Status st = gpu::Gemma4Status::kOk;
+      const double ms = TimeMs(
+          [&] {
+            st = gpu::Gemma4AttnFullPrefill(dqp.get(), view, dkn.get(), rope,
+                                            pos0, 2048, kQHeads, doutp.get(),
+                                            nullptr);
+          },
+          5);
+      std::printf(
+          "BENCH full_prefill rows=2048 pos0=%u: %.3f ms per block (status "
+          "%d)\n",
+          pos0, ms, static_cast<int>(st));
+    }
+  }
+
+  // Sliding decode with a full window.
+  const std::size_t row_elems = kSlidingKv * kSlidingDim;
+  std::vector<std::uint16_t> rk(kRingRows * row_elems);
+  Rng r(21);
+  for (auto& x : rk) {
+    x = FloatToFp16(r.Normal());
+  }
+  const std::vector<float> qs = Normals(22, kQHeads * kSlidingDim, 1.0F);
+  DeviceBuffer<float> dqs(qs.size());
+  DeviceBuffer<std::uint16_t> drk(rk.size());
+  DeviceBuffer<std::uint16_t> drv(rk.size());
+  if (!dqs.Upload(qs) || !drk.Upload(rk) || !drv.Upload(rk)) {
+    return 1;
+  }
+  gpu::Gemma4RingView ring;
+  ring.k = drk.get();
+  ring.v = drv.get();
+  ring.rows = kRingRows;
+  ring.kv_heads = kSlidingKv;
+  ring.head_dim = kSlidingDim;
+  ring.window = kWindow;
+  gpu::Gemma4Status st = gpu::Gemma4Status::kOk;
+  const double ms = TimeMs(
+      [&] {
+        st = gpu::Gemma4AttnSlidingDecode(dqs.get(), ring, 5000, kQHeads,
+                                          dout.get(), dscratch.get(),
+                                          scratch_bytes, nullptr);
+      },
+      200);
+  const double bytes = 1024.0 * row_elems * 2.0 * 2.0;
+  std::printf(
+      "BENCH sliding_decode window=1024: %.1f us per block, %.2f MB, %.1f "
+      "GB/s; 25 sliding blocks %.3f ms per token (status %d; one ring "
+      "reused, so it may sit in cache)\n",
+      ms * 1000.0, bytes / 1e6, bytes / (ms * 1e6), 25.0 * ms,
+      static_cast<int>(st));
+  {
+    const std::vector<float> qp = Normals(
+        23, static_cast<std::size_t>(2048) * kQHeads * kSlidingDim, 1.0F);
+    DeviceBuffer<float> dqp(qp.size());
+    DeviceBuffer<float> doutp(qp.size());
+    if (!dqp.Upload(qp)) {
+      return 1;
+    }
+    const double pms = TimeMs(
+        [&] {
+          st = gpu::Gemma4AttnSlidingPrefill(dqp.get(), ring, 2048, 2048,
+                                             kQHeads, doutp.get(), nullptr);
+        },
+        5);
+    std::printf(
+        "BENCH sliding_prefill rows=2048 pos0=2048: %.3f ms per block, 25 "
+        "sliding blocks %.1f ms per chunk (status %d)\n",
+        pms, 25.0 * pms, static_cast<int>(st));
+  }
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
+    std::printf("SKIP no HIP device\n");
+    return 77;
+  }
+  if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+    return Bench();
+  }
+
+  TestArgumentChecks();
+
+  // B1: norm + RoPE + cache write.
+  TestNormRopeSliding(0, 1, 101);
+  TestNormRopeSliding(3070, 5, 102);  // ring wrap inside the chunk
+  TestNormRopeSliding(99999, 2048, 103);
+  TestNormRopeFull(0, 1, false, 201);
+  TestNormRopeFull(32768, 7, false, 202);
+  TestNormRopeFull(262143, 2, false, 203);
+  TestNormRopeFull(100000, 3, true, 204);
+
+  // B0 / B2: full decode, layout L1.
+  const FullCase full[] = {
+      {1, 0.0625F, true},     {1023, 0.0625F, true},   {1024, 0.0625F, true},
+      {1025, 0.0625F, true},  {3072, 0.0625F, true},   {8192, 0.0625F, true},
+      {32769, 0.0625F, true}, {100000, 0.0625F, true}, {1025, 0.5F, true},
+      {32769, 0.5F, true},    {1025, 0.0625F, false},  {4097, 0.25F, false},
+  };
+  std::uint64_t seed = 300;
+  for (const FullCase& c : full) {
+    TestFullDecode(c, seed++);
+  }
+
+  // B2: sliding decode, window edges and ring wrap.
+  for (std::uint32_t ctx : {1U, 1023U, 1024U, 1025U, 3072U, 8192U, 100000U}) {
+    TestSlidingDecode(ctx, 1.0F, seed++);
+  }
+  TestSlidingDecode(3073, 4.0F, seed++);
+
+  // B3: prompt pass (chunks of 1 .. 2048 rows, consecutive chunks, windows
+  // across a chunk boundary, ring wrap).
+  TestFullPrefill(0, 1, seed++);
+  TestFullPrefill(0, 2048, seed++);
+  TestFullPrefill(2048, 2048, seed++);
+  TestFullPrefill(1000, 37, seed++);
+  TestSlidingPrefill(0, 1, seed++);
+  TestSlidingPrefill(0, 2048, seed++);
+  TestSlidingPrefill(2048, 2048, seed++);
+  TestSlidingPrefill(5000, 100, seed++);
+
+  std::printf("RESULT %d/%d passed\n", g_checks - g_failures, g_checks);
+  return g_failures == 0 ? 0 : 1;
+}

@@ -2410,7 +2410,70 @@ static int * ls1_route_rc_d = nullptr;
 // Activation shared by the swiglu and merged-gate_up-SITU single-token impls below.
 // kSitu reads gate and up from ONE merged pointer: gate row j of expert id is
 // matrix row id*expert_rows + j, up row j is id*expert_rows + n_ff + j.
-enum class MoeAct : int { kSwiglu = 0, kSitu = 1 };
+// kGelu (gemma4) reads gate row id*expert_rows + j from `gate` and up row
+// id*expert_rows + j from `up`: a merged tensor passes up = gate_up advanced
+// by n_ff rows and expert_rows = 2*n_ff, separate tensors expert_rows = n_ff.
+enum class MoeAct : int { kSwiglu = 0, kSitu = 1, kGelu = 2 };
+
+// GELU-tanh element (gemma4): 0.5*g*(1 + tanh(c*g*(1 + a*g*g))) * u, in f32,
+// in the order of the model's CPU reference.
+__device__ __forceinline__ float superroc_fp4_gelu_tanh_elem(float g, float u) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const float c = 0.79788456080286535587989211986876f;
+    const float a = 0.044715f;
+    const float t = tanhf(c * g * (1.0f + a * g * g));
+    return 0.5f * g * (1.0f + t) * u;
+}
+
+// Gate/up + GELU for ONE token (gemma4 expert and dense feed-forward): one
+// warp per (slot s, row j), lane l dots the 32-value blocks l, l+32, ... with
+// ls1_dot_fp4_blk32_q8 (types 100, 101 and Q8_0) in ascending order, then
+// ls1_warp_sum: one fixed order per shape. No CTA barrier, so a warp past
+// the last row returns on its own. A bad id dots row 0 and reports through
+// *rc. Index proof: gate/up rows id*expert_rows + j < n_expert*expert_rows of
+// their tensors (j < n_ff <= expert_rows), blocks qb < k/32 of rb_k bytes;
+// hs[s*n_ff + j] for s < n_used, j < n_ff.
+__global__ void superroc_fp4_k_moe_gate_up_gelu_rows(int qtype, const uint8_t * gate,
+                                    const uint8_t * up, size_t rb_k, const int * ids,
+                                    const int8_t * xq, const float * xd, float * hs,
+                                    int n_ff, int expert_rows, int n_used, int n_expert,
+                                    int k, int * rc) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int lane = (int) threadIdx.x & 31;
+    const int nwarps = (int) blockDim.x >> 5;
+    const int r = (int) blockIdx.x * nwarps + (int) (threadIdx.x >> 5);
+    if (r >= n_used * n_ff) {
+        return;
+    }
+    const int s = r / n_ff;
+    const int j = r - s * n_ff;
+    const int id = ids[s];
+    const bool ok = (id >= 0 && id < n_expert);
+    if (!ok && lane == 0) {
+        *rc = SUPERROC_FP4_ERR_ARG;
+    }
+    const size_t row = ok ? ((size_t) id * (size_t) expert_rows + (size_t) j) : 0;
+    const uint8_t * gw = gate + row * rb_k;
+    const uint8_t * uw = up + row * rb_k;
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k >> 5;
+    float g = 0.f;
+    float u = 0.f;
+    for (int qb = lane; qb < nblk; qb += 32) {
+        const size_t off = (size_t) qb * (size_t) tsz;
+        g += ls1_dot_fp4_blk32_q8(qtype, gw + off, xq + (size_t) qb * 32, xd[qb]);
+        u += ls1_dot_fp4_blk32_q8(qtype, uw + off, xq + (size_t) qb * 32, xd[qb]);
+    }
+    g = ls1_warp_sum(g);
+    u = ls1_warp_sum(u);
+    if (lane == 0) {
+        hs[(size_t) s * (size_t) n_ff + (size_t) j] = superroc_fp4_gelu_tanh_elem(g, u);
+    }
+}
 
 // Interleaved gate and up. Each thread still adds qb = threadIdx, threadIdx+64, ...
 // and both dots still go through ls1_block_sum, so the floats match
@@ -2541,6 +2604,9 @@ static int expert_ffn_dev_impl2(
     if (act == MoeAct::kSitu) {
         if (expert_rows != 2 * n_ff) return SUPERROC_FP4_ERR_ARG;
     }
+    if (act == MoeAct::kGelu) {
+        if (expert_rows != n_ff && expert_rows != 2 * n_ff) return SUPERROC_FP4_ERR_ARG;
+    }
 
     const int set = superroc_fp4_slots_for_stream_at(stream, __func__, (long) k, false);
     if (set < 0) return set;  // Refused: the caller declines, never waits.
@@ -2586,6 +2652,13 @@ static int expert_ffn_dev_impl2(
                                   beta, lb, n_ff, expert_rows, n_used, n_expert, k, moe_rc,
                                   fold_qs, fold_ds, &folded, stream);
         if (rc != SUPERROC_FP4_OK) return rc;
+    } else if (act == MoeAct::kGelu) {
+        const int gnw = 8;
+        superroc_fp4_k_moe_gate_up_gelu_rows<<<(unsigned) ls1_gemv_blocks((int) nn, gnw),
+                                               (unsigned) gnw * 32, 0, stream>>>(
+            qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k, ids_d, xq, xd,
+            moe_hs, n_ff, expert_rows, n_used, n_expert, k, moe_rc);
+        if ((rc = ls1_chk("moe gate/up gelu")) != SUPERROC_FP4_OK) return rc;
     } else if (fold_swiglu_hq && (nn % 32) == 0 &&
                nn / 32 <= (size_t) kLs1FoldGroups) {
         // The gate/up launch also writes the MOE_H Q8_1 copy of hs.
@@ -2784,6 +2857,34 @@ extern "C" int superroc_fp4_expert_ffn_dev_situ_xq(
     return expert_ffn_dev_impl2(qtype, gate_up, gate_up, down, x, ids_d, weights_d, n_used, n_expert,
                                 k, n_ff, 0.0f, y, stream, false,
                                 MoeAct::kSitu, 2 * n_ff, beta, lb);
+}
+
+// gemma4 GELU expert FFN for ONE token, merged gate_up (2*n_ff rows per
+// expert). Same slots, quantisation and down path as the situ entry; WRITES y.
+extern "C" int superroc_fp4_expert_ffn_dev_gelu(
+        int qtype, const void * gate_up, const void * down,
+        const float * x, const int * ids_d, const float * weights_d,
+        int n_used, int n_expert, int k, int n_ff, float * y,
+        hipStream_t stream) {
+    if (!gate_up) return SUPERROC_FP4_ERR_ARG;
+    const size_t rb_k = superroc_fp4_row_bytes(qtype, k);
+    if (rb_k == 0 || n_ff <= 0) return SUPERROC_FP4_ERR_ARG;
+    const uint8_t * up = (const uint8_t *) gate_up + (size_t) n_ff * rb_k;
+    return expert_ffn_dev_impl2(qtype, gate_up, up, down, x, ids_d, weights_d, n_used, n_expert,
+                                k, n_ff, 0.0f, y, stream, true,
+                                MoeAct::kGelu, 2 * n_ff, 0.0f, 0.0f);
+}
+
+// The same with separate gate and up tensors of n_ff rows per expert (the
+// gemma4 dense feed-forward passes n_used = n_expert = 1, id 0, weight 1).
+extern "C" int superroc_fp4_expert_ffn_dev_gelu_split(
+        int qtype, const void * gate, const void * up, const void * down,
+        const float * x, const int * ids_d, const float * weights_d,
+        int n_used, int n_expert, int k, int n_ff, float * y,
+        hipStream_t stream) {
+    return expert_ffn_dev_impl2(qtype, gate, up, down, x, ids_d, weights_d, n_used, n_expert,
+                                k, n_ff, 0.0f, y, stream, true,
+                                MoeAct::kGelu, n_ff, 0.0f, 0.0f);
 }
 
 // moebatch: buffers for superroc_fp4_expert_ffn_dev_batch only, one group per slot set. Separate from the Q8 slots on purpose: a captured decode graph holds

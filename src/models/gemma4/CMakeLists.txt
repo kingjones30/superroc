@@ -65,4 +65,68 @@ function(superroc_gemma4_register_tests)
   add_test(NAME gemma4_reference_test COMMAND gemma4_reference_test)
   set_tests_properties(gemma4_reference_test PROPERTIES
     LABELS "gemma4_model" SKIP_RETURN_CODE 77)
+
+  # gemma4_attention_test checks the attention, norm and RoPE operators on
+  # synthetic data against a CPU formula with double accumulation (no model
+  # file); --bench prints decode timings.
+  if(ENGINE_ENABLE_HIP)
+    add_executable(gemma4_attention_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tests/models/gemma4/attention_test.cpp)
+    target_link_libraries(gemma4_attention_test PRIVATE superroc_gemma4_gpu)
+    add_test(NAME gemma4_attention_test COMMAND gemma4_attention_test)
+    set_tests_properties(gemma4_attention_test PROPERTIES
+      LABELS "gemma4_unit" SKIP_RETURN_CODE 77)
+  endif()
+
+  # gemma4_moe_test checks the router and the GELU feed-forward operators of
+  # gemma4_moe.hpp against CPU formulas on synthetic data (no model file).
+  # gemma4_moe_shared_test is the same source with only the shared kernels'
+  # OLD entry points: it prints a hash of each output so that a build of the
+  # base tree and a build of this tree can be compared (bit identity).
+  if(TARGET superroc_gemma4_gpu)
+    set(_g4_moe_src ${PROJECT_SOURCE_DIR}/tests/models/gemma4/moe_test.cpp)
+    set_source_files_properties(${_g4_moe_src} PROPERTIES LANGUAGE HIP)
+    add_executable(gemma4_moe_test EXCLUDE_FROM_ALL ${_g4_moe_src})
+    target_link_libraries(gemma4_moe_test PRIVATE superroc_gemma4_gpu)
+    add_test(NAME gemma4_moe_test COMMAND gemma4_moe_test)
+    set_tests_properties(gemma4_moe_test PROPERTIES
+      LABELS "gemma4_unit" SKIP_RETURN_CODE 77)
+    add_executable(gemma4_moe_shared_test EXCLUDE_FROM_ALL ${_g4_moe_src})
+    target_compile_definitions(gemma4_moe_shared_test PRIVATE
+      GEMMA4_MOE_SHARED_ONLY=1)
+    target_link_libraries(gemma4_moe_shared_test PRIVATE superroc_core)
+    add_test(NAME gemma4_moe_shared_test COMMAND gemma4_moe_shared_test)
+    set_tests_properties(gemma4_moe_shared_test PROPERTIES
+      LABELS "gemma4_shared" SKIP_RETURN_CODE 77)
+  endif()
 endfunction()
+
+# ---------------------------------------------------------------------------
+# GPU operators of gemma4 (PHASE2-SPEC section 3). The attention lane owns
+# hip/gemma4_attention.*, the MoE lane hip/gemma4_moe.*; the executor wiring
+# (hip/gemma4_decode.*, gemma4_prefill.hip, gemma4_state.hpp) joins this
+# library as it lands. Built by name until the executor links it.
+# ---------------------------------------------------------------------------
+if(ENGINE_ENABLE_HIP)
+  add_library(superroc_gemma4_gpu STATIC EXCLUDE_FROM_ALL
+    hip/gemma4_attention.hip
+    hip/gemma4_moe.hip
+    hip/gemma4_ops.hip
+    hip/gemma4_engine.cpp)
+  set_source_files_properties(hip/gemma4_attention.hip hip/gemma4_moe.hip
+    hip/gemma4_ops.hip PROPERTIES LANGUAGE HIP)
+  target_include_directories(superroc_gemma4_gpu PUBLIC ${PROJECT_SOURCE_DIR})
+  set_target_properties(superroc_gemma4_gpu PROPERTIES HIP_STANDARD 20
+    HIP_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+  target_compile_options(superroc_gemma4_gpu PRIVATE
+    $<$<COMPILE_LANGUAGE:HIP>:-O3;-Wno-unused-command-line-argument>)
+  target_link_libraries(superroc_gemma4_gpu PUBLIC superroc_gemma4
+    superroc_core hip::host)
+
+  # The engine against the CPU reference: load, per-block gate, teacher-forced
+  # KL. Needs the artifact and a free GPU: built by name, label gemma4_model.
+  add_executable(gemma4_gpu_test EXCLUDE_FROM_ALL hip/gemma4_gpu_test.cpp)
+  set_source_files_properties(hip/gemma4_gpu_test.cpp
+    PROPERTIES COMPILE_OPTIONS "-O2")
+  target_link_libraries(gemma4_gpu_test PRIVATE superroc_gemma4_gpu)
+endif()

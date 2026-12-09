@@ -78,6 +78,33 @@ void QuantizeToQ8_0(const float* x, float* out, std::size_t n) {
   }
 }
 
+/// The GPU integer paths' activation block (ggml quantize_row_q8_1 as the
+/// engine's kernels run it): signed max, d = max / 127 in f32, q =
+/// roundf(x * (1 / d)), value d * q.
+void QuantizeToQ8_1(const float* x, float* out, std::size_t n) {
+  const std::size_t nb = n / 32;
+  for (std::size_t b = 0; b < nb; ++b) {
+    const float* blk = x + b * 32;
+    float amax = 0.0F;
+    float max = 0.0F;
+    for (std::size_t j = 0; j < 32; ++j) {
+      const float a = std::abs(blk[j]);
+      if (a > amax) {
+        amax = a;
+        max = blk[j];
+      }
+    }
+    const float d = max / 127.0F;
+    const float id = d != 0.0F ? 1.0F / d : 0.0F;
+    for (std::size_t j = 0; j < 32; ++j) {
+      out[b * 32 + j] = d * std::round(blk[j] * id);
+    }
+  }
+  for (std::size_t i = nb * 32; i < n; ++i) {
+    out[i] = x[i];
+  }
+}
+
 /// The reference engine's 256-wide activation block for K-quant dot
 /// products: the signed value of largest magnitude sets `iscale = -127/max`,
 /// `q = min(127, nearbyint(x * iscale))`, value `q / iscale` in f32.
@@ -113,12 +140,24 @@ void QuantizeToQ8K(const float* x, float* out, std::size_t n) {
 /// Converts `n` activation rows of `cols` floats to the precision the
 /// weight type multiplies them in (engine-match mode): 8-bit blocks for the
 /// block formats, half for F16 weights, unchanged for F32.
-void ConvertActivations(GgmlType type, Numerics numerics, const float* x,
-                        std::size_t n, std::size_t cols,
+void ConvertActivations(GgmlType type, ActivationRounding rounding,
+                        const float* x, std::size_t n, std::size_t cols,
                         std::vector<float>& out) {
   out.resize(n * cols);
-  if (numerics == Numerics::kFloat) {
+  if (rounding == ActivationRounding::kNone) {
     std::copy_n(x, n * cols, out.data());
+    return;
+  }
+  if (rounding == ActivationRounding::kQ8_1) {
+    for (std::size_t j = 0; j < n; ++j) {
+      QuantizeToQ8_1(x + j * cols, out.data() + j * cols, cols);
+    }
+    return;
+  }
+  if (rounding == ActivationRounding::kHalf) {
+    for (std::size_t i = 0; i < n * cols; ++i) {
+      out[i] = quant::Fp16ToFloat(quant::FloatToFp16(x[i]));
+    }
     return;
   }
   for (std::size_t j = 0; j < n; ++j) {
@@ -260,12 +299,14 @@ void ReferenceModel::Emit(std::int32_t block, const char* name,
 /// Each weight row is decoded once and applied to every activation row;
 /// every (j, r) dot keeps one sequential double accumulation, so the result
 /// does not depend on n. Parallel over weight rows only.
-void ReferenceModel::MatMul(const TensorRef& t, std::uint64_t expert,
-                            const float* x, std::size_t n, float* y) const {
+void ReferenceModel::MatMul(const TensorRef& t, WeightClass cls,
+                            std::uint64_t expert, const float* x, std::size_t n,
+                            float* y) const {
   const std::size_t cols = static_cast<std::size_t>(t.cols);
   const std::int64_t rows = static_cast<std::int64_t>(t.rows);
   static thread_local std::vector<float> xq;
-  ConvertActivations(t.type, opt_.numerics, x, n, cols, xq);
+  ConvertActivations(t.type, opt_.activation[static_cast<std::size_t>(cls)], x,
+                     n, cols, xq);
   const float* a = xq.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
@@ -325,7 +366,7 @@ void ReferenceModel::Gelu(const float* gate, const float* up, float* out,
   for (std::size_t i = 0; i < n; ++i) {
     const float x = gate[i];
     float g = 0.0F;
-    if (opt_.numerics == Numerics::kFloat) {
+    if (!opt_.gelu_half_table) {
       g = GeluTanh(x);
     } else if (x <= -10.0F) {
       g = 0.0F;
@@ -334,7 +375,7 @@ void ReferenceModel::Gelu(const float* gate, const float* up, float* out,
     } else {
       g = quant::Fp16ToFloat(gelu_table_[quant::FloatToFp16(x)]);
     }
-    if (opt_.numerics != Numerics::kFloat && x <= -10.0F) {
+    if (opt_.gelu_half_table && x <= -10.0F) {
       out[i] = 0.0F;  // the table path writes 0, not 0 * up
     } else {
       out[i] = g * up[i];
@@ -419,7 +460,8 @@ void ReferenceModel::Moe(const LayerWeights& l, std::uint32_t layer,
     }
   }
   probs_.resize(n * E);
-  MatMul(l.ffn_gate_inp, 0, router_.data(), n, probs_.data());
+  MatMul(l.ffn_gate_inp, WeightClass::kRouter, 0, router_.data(), n,
+         probs_.data());
   Emit(il, "ffn_moe_logits", probs_.data(), E, n);
 
   sel_.resize(n * K);
@@ -443,7 +485,21 @@ void ReferenceModel::Moe(const LayerWeights& l, std::uint32_t layer,
       sel_w_[j * K + s] = sel_w_[j * K + s] / total;
     }
   }
+  // The model applies the per-expert scale once, to the routing weight
+  // (weight * scale[e], then the expert output times that weight). The
+  // reference engine's revision instead multiplies the expert output by the
+  // scale twice; expert_scale_applications 2 reproduces that order below.
+  const float* dscale_w = VectorData(l.ffn_down_exps_scale);
+  if (opt_.expert_scale_applications == 1) {
+    for (std::size_t j = 0; j < n * K; ++j) {
+      sel_w_[j] = sel_w_[j] * dscale_w[sel_[j]];
+    }
+  }
   Emit(il, "ffn_moe_weights_norm", sel_w_.data(), K, n);
+  if (trace_) {
+    std::vector<float> ids(sel_.begin(), sel_.end());
+    Emit(il, "ffn_moe_ids", ids.data(), K, n);
+  }
 
   moe_in_.resize(n * H);
   const float* pre2 = VectorData(l.pre_ffw_norm_2);
@@ -474,22 +530,26 @@ void ReferenceModel::Moe(const LayerWeights& l, std::uint32_t layer,
       std::copy_n(moe_in_.data() + (u[i] / K) * H, H, in.data() + i * H);
     }
     gu.resize(m * 2 * EF);
-    MatMul(l.ffn_gate_up_exps, e, in.data(), m, gu.data());
+    MatMul(l.ffn_gate_up_exps, WeightClass::kExperts, e, in.data(), m,
+           gu.data());
     act.resize(m * EF);
     for (std::size_t i = 0; i < m; ++i) {
       const float* row = gu.data() + i * 2 * EF;
       Gelu(row, row + EF, act.data() + i * EF, EF);
     }
     out.resize(m * H);
-    MatMul(l.ffn_down_exps, e, act.data(), m, out.data());
+    MatMul(l.ffn_down_exps, WeightClass::kExperts, e, act.data(), m,
+           out.data());
     for (std::size_t i = 0; i < m; ++i) {
       float* dst = ex_out_.data() + u[i] * H;
       const float* src = out.data() + i * H;
       const float wgt = sel_w_[u[i]];
       for (std::size_t c = 0; c < H; ++c) {
         float v = src[c];
-        for (std::uint32_t a = 0; a < opt_.expert_scale_applications; ++a) {
-          v = v * dscale[e];
+        if (opt_.expert_scale_applications != 1) {
+          for (std::uint32_t a = 0; a < opt_.expert_scale_applications; ++a) {
+            v = v * dscale[e];
+          }
         }
         dst[c] = v * wgt;
       }
@@ -510,11 +570,12 @@ void ReferenceModel::Moe(const LayerWeights& l, std::uint32_t layer,
 }
 
 bool ReferenceModel::Forward(std::span<const std::int32_t> tokens,
-                             bool all_logits, std::vector<float>& logits,
+                             std::size_t first_logit_row,
+                             std::vector<float>& logits,
                              std::string* error_msg) {
   const std::size_t n = tokens.size();
   const std::uint32_t pos0 = position_;
-  if (n == 0 || pos0 + n > opt_.max_context) {
+  if (n == 0 || pos0 + n > opt_.max_context || first_logit_row >= n) {
     if (error_msg != nullptr) {
       *error_msg = "the batch does not fit the KV history";
     }
@@ -562,6 +623,10 @@ bool ReferenceModel::Forward(std::span<const std::int32_t> tokens,
     const std::size_t nkv = c_.HeadCountKv(il);
     const float base = full ? c_.rope_freq_base : c_.rope_freq_base_swa;
     const float* factors = full ? rope_factors_.data() : nullptr;
+    if (capture_inputs_) {
+      block_inputs_.resize(c_.block_count);
+      block_inputs_[il].assign(x_.begin(), x_.begin() + n * H);
+    }
 
     for (std::size_t j = 0; j < n; ++j) {
       RmsNorm(x_.data() + j * H, VectorData(l.attn_norm), H, eps,
@@ -571,7 +636,8 @@ bool ReferenceModel::Forward(std::span<const std::int32_t> tokens,
 
     // Q: projection, per-head norm with q_norm, RoPE.
     q_.resize(n * nq * d);
-    MatMul(l.attn_q, 0, h_.data(), n, q_.data());
+    MatMul(l.attn_q, WeightClass::kAttention, 0, h_.data(), n, q_.data());
+    Emit(b, "Qcur", q_.data(), nq * d, n);
     for (std::size_t j = 0; j < n; ++j) {
       for (std::size_t hh = 0; hh < nq; ++hh) {
         float* head = q_.data() + (j * nq + hh) * d;
@@ -586,11 +652,12 @@ bool ReferenceModel::Forward(std::span<const std::int32_t> tokens,
     // before the K norm and RoPE.
     k_.resize(n * nkv * d);
     v_.resize(n * nkv * d);
-    MatMul(l.attn_k, 0, h_.data(), n, k_.data());
+    MatMul(l.attn_k, WeightClass::kAttention, 0, h_.data(), n, k_.data());
+    Emit(b, "Kcur", k_.data(), nkv * d, n);
     if (full) {
       v_ = k_;
     } else {
-      MatMul(l.attn_v, 0, h_.data(), n, v_.data());
+      MatMul(l.attn_v, WeightClass::kAttention, 0, h_.data(), n, v_.data());
     }
     for (std::size_t j = 0; j < n; ++j) {
       for (std::size_t hh = 0; hh < nkv; ++hh) {
@@ -604,6 +671,29 @@ bool ReferenceModel::Forward(std::span<const std::int32_t> tokens,
     }
     Emit(b, "Kcur_pos", k_.data(), nkv * d, n);
     Emit(b, "Vcur_normed", v_.data(), nkv * d, n);
+    if (opt_.kv_half) {
+      for (auto& x : v_) {
+        x = quant::Fp16ToFloat(quant::FloatToFp16(x));
+      }
+      if (full) {
+        for (std::size_t j = 0; j < n; ++j) {
+          for (std::size_t hh = 0; hh < nkv; ++hh) {
+            const float* vh = v_.data() + (j * nkv + hh) * d;
+            float* kh = k_.data() + (j * nkv + hh) * d;
+            const float* kw = VectorData(l.attn_k_norm);
+            for (std::size_t i = 0; i < d; ++i) {
+              kh[i] = vh[i] * kw[i];
+            }
+            Rope(kh, static_cast<std::uint32_t>(d),
+                 pos0 + static_cast<std::uint32_t>(j), base, factors);
+          }
+        }
+      } else {
+        for (auto& x : k_) {
+          x = quant::Fp16ToFloat(quant::FloatToFp16(x));
+        }
+      }
+    }
     LayerCache& lc = cache_[il];
     std::copy_n(k_.data(), n * nkv * d, lc.k.data() + pos0 * nkv * d);
     std::copy_n(v_.data(), n * nkv * d, lc.v.data() + pos0 * nkv * d);
@@ -612,7 +702,8 @@ bool ReferenceModel::Forward(std::span<const std::int32_t> tokens,
     Attention(il, n, pos0);
     Emit(b, "kqv_out", attn_.data(), nq * d, n);
 
-    MatMul(l.attn_output, 0, attn_.data(), n, o_.data());
+    MatMul(l.attn_output, WeightClass::kAttention, 0, attn_.data(), n,
+           o_.data());
     for (std::size_t j = 0; j < n; ++j) {
       float* row = o_.data() + j * H;
       RmsNorm(row, VectorData(l.post_attention_norm), H, eps, row);
@@ -629,10 +720,10 @@ bool ReferenceModel::Forward(std::span<const std::int32_t> tokens,
               m_.data() + j * H);
     }
     Emit(b, "ffn_norm_1", m_.data(), H, n);
-    MatMul(l.ffn_up, 0, m_.data(), n, up_.data());
-    MatMul(l.ffn_gate, 0, m_.data(), n, gate_.data());
+    MatMul(l.ffn_up, WeightClass::kDense, 0, m_.data(), n, up_.data());
+    MatMul(l.ffn_gate, WeightClass::kDense, 0, m_.data(), n, gate_.data());
     Gelu(gate_.data(), up_.data(), act_.data(), n * F);
-    MatMul(l.ffn_down, 0, act_.data(), n, dense_.data());
+    MatMul(l.ffn_down, WeightClass::kDense, 0, act_.data(), n, dense_.data());
     for (std::size_t j = 0; j < n; ++j) {
       float* row = dense_.data() + j * H;
       RmsNorm(row, VectorData(l.post_ffw_norm_1), H, eps, row);
@@ -664,7 +755,7 @@ bool ReferenceModel::Forward(std::span<const std::int32_t> tokens,
   }
 
   // Output norm, tied head, soft cap.
-  const std::size_t first = all_logits ? 0 : n - 1;
+  const std::size_t first = first_logit_row;
   const std::size_t rows = n - first;
   for (std::size_t j = 0; j < rows; ++j) {
     RmsNorm(x_.data() + (first + j) * H, VectorData(w_.output_norm), H, eps,
@@ -672,7 +763,7 @@ bool ReferenceModel::Forward(std::span<const std::int32_t> tokens,
   }
   Emit(-1, "result_norm", h_.data(), H, rows);
   logits.resize(rows * V);
-  MatMul(w_.token_embd, 0, h_.data(), rows, logits.data());
+  MatMul(w_.token_embd, WeightClass::kHead, 0, h_.data(), rows, logits.data());
   const float cap = c_.final_logit_softcapping;
   const float inv_cap = 1.0F / cap;
   for (float& v : logits) {

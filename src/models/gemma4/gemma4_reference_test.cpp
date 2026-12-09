@@ -28,7 +28,17 @@
 // --save DIR writes this run's own record (prompt rows, then the rows of its
 // own continuation) in the same layout, so two settings of the reference can
 // be scored against each other. --f32-accumulation accumulates the matrix
-// products in f32 instead of double (a sensitivity probe).
+// products in f32 instead of double (a sensitivity probe). --kv-half stores
+// the K/V history as the engine's session state does (F16; a full block's K
+// formed from the stored V-hat).
+//
+// Numerics: --numerics engine|float sets the preset; --act CLASS=MODE
+// (CLASS attn|dense|experts|head|all, MODE none|half|engine|q81) and --gelu
+// exact|table override it per weight class.
+// --ppl IDS [--ctx N] [--chunks C]: perplexity over the int32 ids in IDS in
+// the reference engine's scoring (no records needed).
+// --export-blocks FILE: the first prompt's per-block inputs, K/V history and
+// traced tensors, the input of the per-block GPU gate.
 //
 // Exit 0 when every row's top-1 agrees, the mean KL is at most 1e-4 and
 // every continuation is identical; 1 otherwise; 77 without arguments (the
@@ -41,6 +51,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -227,6 +238,136 @@ double Seconds(std::chrono::steady_clock::time_point a,
   return std::chrono::duration<double>(b - a).count();
 }
 
+/// Every traced tensor of one Forward, whole: (block, name) -> rows x width.
+struct BlockTraces {
+  struct Tensor {
+    std::int32_t block;
+    std::string name;
+    std::size_t width;
+    std::size_t rows;
+    std::vector<float> data;
+  };
+  std::vector<Tensor> tensors;
+  void operator()(std::int32_t block, const char* name, const float* data,
+                  std::size_t width, std::size_t rows) {
+    tensors.push_back({block, name, width, rows,
+                       std::vector<float>(data, data + width * rows)});
+  }
+};
+
+/// The per-block gate's input file: magic "G4BK", blocks, rows (positions
+/// 0 .. rows-1), hidden; per block: its input rows [rows][hidden], its K and V
+/// history [rows][kv heads][head dim] (full blocks: V is V-hat), then its
+/// traced tensors (count, then per tensor: name length, name, width, rows,
+/// data). Tensors outside the blocks (block -1) follow last as block "-1".
+bool ExportBlocks(const std::string& path, const gemma4::ReferenceModel& model,
+                  const gemma4::Config& c, const BlockTraces& traces,
+                  std::uint32_t rows) {
+  std::unique_ptr<FILE, int (*)(FILE*)> f(std::fopen(path.c_str(), "wb"),
+                                          &std::fclose);
+  if (!f) {
+    return false;
+  }
+  const auto put32 = [&](std::uint32_t v) {
+    std::fwrite(&v, sizeof(v), 1, f.get());
+  };
+  const auto put_tensors = [&](std::int32_t block) {
+    std::uint32_t count = 0;
+    for (const auto& t : traces.tensors) {
+      count += t.block == block ? 1U : 0U;
+    }
+    put32(count);
+    for (const auto& t : traces.tensors) {
+      if (t.block != block) {
+        continue;
+      }
+      put32(static_cast<std::uint32_t>(t.name.size()));
+      std::fwrite(t.name.data(), 1, t.name.size(), f.get());
+      put32(static_cast<std::uint32_t>(t.width));
+      put32(static_cast<std::uint32_t>(t.rows));
+      std::fwrite(t.data.data(), sizeof(float), t.data.size(), f.get());
+    }
+  };
+  put32(0x4B423447U);
+  put32(c.block_count);
+  put32(rows);
+  put32(c.hidden_size);
+  for (std::uint32_t b = 0; b < c.block_count; ++b) {
+    const auto& in = model.BlockInput(b);
+    std::fwrite(in.data(), sizeof(float), in.size(), f.get());
+    const std::size_t kv =
+        static_cast<std::size_t>(rows) * c.HeadCountKv(b) * c.HeadDim(b);
+    std::fwrite(model.KHistory(b), sizeof(float), kv, f.get());
+    std::fwrite(model.VHistory(b), sizeof(float), kv, f.get());
+    put_tensors(static_cast<std::int32_t>(b));
+  }
+  put_tensors(-1);
+  return true;
+}
+
+/// Perplexity in the reference engine's scoring: chunks of `ctx` ids from the
+/// file (int32, little endian), the chunk's first id replaced by BOS, rows
+/// ctx/2 .. ctx-2 scored on the next id. Prints the per-chunk and the total
+/// negative log-likelihood and perplexity.
+int RunPerplexity(gemma4::ReferenceModel& model, const std::string& ids_path,
+                  std::uint32_t ctx, std::uint32_t chunks, std::size_t V) {
+  std::vector<std::int32_t> ids;
+  {
+    std::unique_ptr<FILE, int (*)(FILE*)> f(std::fopen(ids_path.c_str(), "rb"),
+                                            &std::fclose);
+    if (!f) {
+      std::fprintf(stderr, "gemma4_reference_test: cannot open %s\n",
+                   ids_path.c_str());
+      return 1;
+    }
+    std::int32_t v = 0;
+    while (std::fread(&v, sizeof(v), 1, f.get()) == 1) {
+      ids.push_back(v);
+    }
+  }
+  if (ids.size() < static_cast<std::size_t>(ctx) * chunks || ctx < 4) {
+    std::fprintf(stderr, "gemma4_reference_test: %zu ids, need %u x %u\n",
+                 ids.size(), ctx, chunks);
+    return 1;
+  }
+  const std::uint32_t first = ctx / 2;
+  double nll = 0.0;
+  std::size_t scored = 0;
+  std::size_t argmax_hits = 0;
+  std::string error;
+  std::vector<float> logits;
+  for (std::uint32_t c = 0; c < chunks; ++c) {
+    std::vector<std::int32_t> chunk(ids.begin() + c * ctx,
+                                    ids.begin() + (c + 1) * ctx);
+    chunk[0] = 2;  // BOS, as the scorer of the reference engine does
+    model.Reset();
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!model.Forward(chunk, static_cast<std::size_t>(first), logits,
+                       &error)) {
+      std::fprintf(stderr, "gemma4_reference_test: %s\n", error.c_str());
+      return 1;
+    }
+    double chunk_nll = 0.0;
+    for (std::uint32_t j = first; j + 1 < ctx; ++j) {
+      const float* row = logits.data() + (j - first) * V;
+      const double lse = LogSumExp(row, V);
+      chunk_nll += lse - static_cast<double>(row[chunk[j + 1]]);
+      argmax_hits += Argmax(row, V) == static_cast<std::size_t>(chunk[j + 1]);
+      ++scored;
+    }
+    nll += chunk_nll;
+    std::printf("CHUNK %u: scored %u, nll %.6f, ppl %.4f, %.1f s\n", c,
+                ctx - 1 - first, chunk_nll / (ctx - 1 - first),
+                std::exp(chunk_nll / (ctx - 1 - first)),
+                Seconds(t0, std::chrono::steady_clock::now()));
+  }
+  std::printf(
+      "RESULT PPL ctx %u chunks %u: scored %zu, mean nll %.6f, ppl "
+      "%.4f, argmax hits %zu\n",
+      ctx, chunks, scored, nll / scored, std::exp(nll / scored), argmax_hits);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -235,7 +376,7 @@ int main(int argc, char** argv) {
                  "usage: %s <model.gguf> --ref DIR --prompts NAME[,NAME...] "
                  "[--numerics engine|float] [--expert-scale-applications N] "
                  "[--max-context N] [--sums DIR] [--rows] [--save DIR] "
-                 "[--f32-accumulation]\n",
+                 "[--f32-accumulation] [--kv-half]\n",
                  argv[0]);
     return 77;
   }
@@ -245,6 +386,12 @@ int main(int argc, char** argv) {
   bool print_rows = false;
   std::string save_dir;
   std::vector<std::string> names;
+  std::vector<std::string> act_overrides;
+  std::string gelu_mode;
+  std::string ppl_ids;
+  std::string export_blocks;
+  std::uint32_t ppl_ctx = 2048;
+  std::uint32_t ppl_chunks = 2;
   gemma4::ReferenceOptions opt;
   opt.max_context = 2048;
   for (int i = 2; i < argc; ++i) {
@@ -265,8 +412,22 @@ int main(int argc, char** argv) {
       opt.max_context = static_cast<std::uint32_t>(std::atoi(argv[++i]));
     } else if (a == "--f32-accumulation") {
       opt.float_accumulation = true;
+    } else if (a == "--kv-half") {
+      opt.kv_half = true;
     } else if (a == "--save" && has) {
       save_dir = argv[++i];
+    } else if (a == "--act" && has) {
+      act_overrides.push_back(argv[++i]);
+    } else if (a == "--gelu" && has) {
+      gelu_mode = argv[++i];
+    } else if (a == "--ppl" && has) {
+      ppl_ids = argv[++i];
+    } else if (a == "--ctx" && has) {
+      ppl_ctx = static_cast<std::uint32_t>(std::atoi(argv[++i]));
+    } else if (a == "--chunks" && has) {
+      ppl_chunks = static_cast<std::uint32_t>(std::atoi(argv[++i]));
+    } else if (a == "--export-blocks" && has) {
+      export_blocks = argv[++i];
     } else if (a == "--rows") {
       print_rows = true;
     } else if (a == "--sums" && has) {
@@ -277,8 +438,49 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (ref_dir.empty() || names.empty()) {
-    std::fprintf(stderr, "gemma4_reference_test: --ref and --prompts needed\n");
+  opt.ApplyPreset();
+  for (const std::string& o : act_overrides) {
+    const std::size_t eq = o.find('=');
+    const std::string cls = o.substr(0, eq);
+    const std::string mode_name =
+        eq == std::string::npos ? "" : o.substr(eq + 1);
+    gemma4::ActivationRounding r = gemma4::ActivationRounding::kEngine;
+    if (mode_name == "none") {
+      r = gemma4::ActivationRounding::kNone;
+    } else if (mode_name == "half") {
+      r = gemma4::ActivationRounding::kHalf;
+    } else if (mode_name == "q81") {
+      r = gemma4::ActivationRounding::kQ8_1;
+    } else if (mode_name != "engine") {
+      std::fprintf(stderr, "gemma4_reference_test: bad --act %s\n", o.c_str());
+      return 2;
+    }
+    const std::pair<const char*, gemma4::WeightClass> classes[] = {
+        {"attn", gemma4::WeightClass::kAttention},
+        {"dense", gemma4::WeightClass::kDense},
+        {"experts", gemma4::WeightClass::kExperts},
+        {"head", gemma4::WeightClass::kHead}};
+    bool found = false;
+    for (const auto& [n, c] : classes) {
+      if (cls == n || cls == "all") {
+        opt.activation[static_cast<std::size_t>(c)] = r;
+        found = true;
+      }
+    }
+    if (!found) {
+      std::fprintf(stderr, "gemma4_reference_test: bad --act %s\n", o.c_str());
+      return 2;
+    }
+  }
+  if (gelu_mode == "exact") {
+    opt.gelu_half_table = false;
+  } else if (gelu_mode == "table") {
+    opt.gelu_half_table = true;
+  }
+  if (ppl_ids.empty() && (ref_dir.empty() || names.empty())) {
+    std::fprintf(
+        stderr,
+        "gemma4_reference_test: --ref and --prompts (or --ppl) needed\n");
     return 2;
   }
 
@@ -305,6 +507,19 @@ int main(int argc, char** argv) {
       opt.numerics == gemma4::Numerics::kFloat ? "float" : "engine";
   std::printf("model %s numerics %s expert-scale-applications %u\n",
               model_path.c_str(), mode, opt.expert_scale_applications);
+  {
+    static const char* kRound[] = {"none", "half", "engine", "q81"};
+    std::printf(
+        "activations: attn %s, dense %s, experts %s, head %s; gelu %s\n",
+        kRound[static_cast<int>(opt.activation[0])],
+        kRound[static_cast<int>(opt.activation[1])],
+        kRound[static_cast<int>(opt.activation[2])],
+        kRound[static_cast<int>(opt.activation[3])],
+        opt.gelu_half_table ? "half table" : "exact");
+  }
+  if (!ppl_ids.empty()) {
+    return RunPerplexity(model, ppl_ids, ppl_ctx, ppl_chunks, V);
+  }
   {
     // The per-expert scales, so a run can say whether applying them once or
     // twice matters at all.
@@ -354,6 +569,12 @@ int main(int argc, char** argv) {
       model.SetTrace(sums);
     }
     std::vector<float> logits;
+    const bool exporting = !export_blocks.empty() && &name == &names.front();
+    model.SetCaptureBlockInputs(exporting);
+    BlockTraces traces;
+    if (exporting) {
+      model.SetTrace(std::ref(traces));
+    }
     const auto t0 = std::chrono::steady_clock::now();
     if (!model.Forward(rec.prompt, true, logits, &error)) {
       std::fprintf(stderr, "gemma4_reference_test: %s\n", error.c_str());
@@ -365,6 +586,18 @@ int main(int argc, char** argv) {
     if (sums.out != nullptr) {
       std::fclose(sums.out);
       model.SetTrace(nullptr);
+    }
+    if (exporting) {
+      model.SetTrace(nullptr);
+      model.SetCaptureBlockInputs(false);
+      if (!ExportBlocks(export_blocks, model, *config, traces,
+                        static_cast<std::uint32_t>(rec.prompt.size()))) {
+        std::fprintf(stderr, "gemma4_reference_test: cannot write %s\n",
+                     export_blocks.c_str());
+        return 1;
+      }
+      std::printf("exported %u blocks of %zu rows to %s\n", config->block_count,
+                  rec.prompt.size(), export_blocks.c_str());
     }
     Score score;
     score.print_rows = print_rows;
