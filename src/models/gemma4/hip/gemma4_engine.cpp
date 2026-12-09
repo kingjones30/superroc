@@ -138,6 +138,15 @@ struct Engine::Impl {
   float* rope_factors{nullptr};
   std::vector<DevLayer> layers;
 
+  // Full-block prompt pass: the rotating pair count of the RoPE factors and
+  // the device scratch that holds the pre-formed rotated keys of a chunk.
+  std::uint32_t full_rot_pairs{0};
+  // kExpertOneIdWrong: the expert id the experts stage computes wrongly
+  // (the first row's top id, fixed on the first call).
+  std::int32_t inject_expert_id{-1};
+  void* full_prefill_scratch{nullptr};
+  std::size_t full_prefill_scratch_bytes{0};
+
   // State: rings of sliding blocks, V-hat planes of full blocks.
   std::vector<Gemma4RingView> rings;        // indexed by block (empty if full)
   std::vector<Gemma4FullPlaneView> planes;  // indexed by block (empty if not)
@@ -689,9 +698,12 @@ struct Engine::Impl {
       if (!Check(Gemma4QkNormRopeWriteFull(pq, pk, l.q_norm, eps, rope, pos0, n,
                                            nq32, planes[il], stream),
                  "Gemma4QkNormRopeWriteFull", error) ||
-          !Check(Gemma4AttnFullPrefill(pq, planes[il], l.k_norm, rope, pos0, n,
-                                       nq32, pattn, stream),
-                 "Gemma4AttnFullPrefill", error)) {
+          !Check(
+              Gemma4AttnFullPrefill(
+                  pq, planes[il], l.k_norm, rope, pos0, n, nq32, pattn,
+                  rope.factors == rope_factors ? full_prefill_scratch : nullptr,
+                  full_prefill_scratch_bytes, full_rot_pairs, stream),
+              "Gemma4AttnFullPrefill", error)) {
         return false;
       }
     } else {
@@ -929,6 +941,28 @@ struct Engine::Impl {
     Emit(b, "ffn_moe_weights_norm", route_w, K);
     EmitIds(b, route_ids, K);
     RecStage(il, kStRouter, true);
+    // Gate calibration: a fault between routing and the experts (the routed
+    // weights are traced unswapped, the experts consume them swapped).
+    if (options.inject == EngineInject::kExpertWeightSwap && K >= 2) {
+      if (hipStreamSynchronize(stream) != hipSuccess) {
+        if (error != nullptr) {
+          *error = HipError("expert weight swap");
+        }
+        return false;
+      }
+      float top[2] = {0.0F, 0.0F};
+      if (hipMemcpy(top, route_w, sizeof(top), hipMemcpyDeviceToHost) !=
+              hipSuccess ||
+          hipMemcpy(route_w, top + 1, sizeof(float), hipMemcpyHostToDevice) !=
+              hipSuccess ||
+          hipMemcpy(route_w + 1, top, sizeof(float), hipMemcpyHostToDevice) !=
+              hipSuccess) {
+        if (error != nullptr) {
+          *error = HipError("expert weight swap");
+        }
+        return false;
+      }
+    }
     RecStage(il, kStExperts, false);
     if (!Check(
             Gemma4ExpertGeluDecode(
@@ -1308,6 +1342,40 @@ std::unique_ptr<Engine> Engine::Load(const std::string& path,
       }
     }
   }
+  // The full blocks' prompt pass forms the rotated part of K once per chunk
+  // into a scratch sized for max_context keys (the rotating pairs are the
+  // leading pairs whose factor is not the identity marker).
+  for (std::uint32_t i = 0; i < config->block_count; ++i) {
+    if (!config->IsFull(i)) {
+      continue;
+    }
+    const std::size_t pairs = config->HeadDim(i) / 2;
+    std::vector<float> factors(pairs, 0.0F);
+    if (e.rope_factors == nullptr ||
+        hipMemcpy(factors.data(), e.rope_factors, pairs * sizeof(float),
+                  hipMemcpyDeviceToHost) != hipSuccess) {
+      return fail("RoPE factor read-back failed");
+    }
+    constexpr float kIdentity = 18446744073709551616.0F;
+    std::uint32_t rot = 0;
+    for (std::uint32_t j = 0; j < pairs; ++j) {
+      if (!(factors[j] > kIdentity)) {
+        rot = j + 1;
+      }
+    }
+    e.full_rot_pairs = rot;
+    if (rot >= 1 && rot <= 256) {
+      e.full_prefill_scratch_bytes =
+          Gemma4AttnFullPrefillScratchBytes(ctx, config->HeadCountKv(i), rot);
+      std::size_t unused = 0;
+      e.full_prefill_scratch = e.Alloc<std::uint16_t>(
+          e.full_prefill_scratch_bytes / sizeof(std::uint16_t), &unused);
+      if (e.full_prefill_scratch == nullptr) {
+        return fail("full prompt scratch allocation failed");
+      }
+    }
+    break;
+  }
   const std::size_t H = config->hidden_size;
   const std::size_t qw = static_cast<std::size_t>(config->num_heads) * 512;
   std::size_t* sb = &e.state_bytes;
@@ -1664,6 +1732,83 @@ bool Engine::RunRoute(std::uint32_t block, const float* logits_row,
       hipStreamSynchronize(e.stream) != hipSuccess) {
     if (error_msg != nullptr) {
       *error_msg = HipError("route stage");
+    }
+    return false;
+  }
+  return true;
+}
+
+bool Engine::RunExperts(std::uint32_t block, const float* moe_in_row,
+                        const std::int32_t* ids, const float* weights,
+                        float* out_row, std::string* error_msg) {
+  Impl& e = *impl_;
+  const Config& c = e.config;
+  if (block >= c.block_count || moe_in_row == nullptr || ids == nullptr ||
+      weights == nullptr || out_row == nullptr) {
+    if (error_msg != nullptr) {
+      *error_msg = "experts stage arguments";
+    }
+    return false;
+  }
+  const std::size_t H = c.hidden_size;
+  const std::size_t E = c.expert_count;
+  const std::size_t K = c.expert_used_count;
+  // Gate calibration: the experts consume the two highest weights swapped.
+  std::vector<float> swapped;
+  const float* route_w_host = weights;
+  if (e.options.inject == EngineInject::kExpertWeightSwap && K >= 2) {
+    swapped.assign(weights, weights + K);
+    std::swap(swapped[0], swapped[1]);
+    route_w_host = swapped.data();
+  }
+  // Gate calibration of the experts stage: wrong expert weights on a few
+  // rows or on the lowest-weight slot (the routed ids the gate compares stay
+  // the twin's; only the experts consume the changed ids).
+  std::vector<std::int32_t> moved;
+  const std::int32_t* ids_host = ids;
+  if (e.options.inject == EngineInject::kExpertEighthWrong && K >= 8) {
+    moved.assign(ids, ids + K);
+    moved[7] = static_cast<std::int32_t>((moved[7] + 1) % E);
+    ids_host = moved.data();
+  } else if (e.options.inject == EngineInject::kExpertOneIdWrong) {
+    if (e.inject_expert_id < 0) {
+      e.inject_expert_id = ids[0];
+    }
+    moved.assign(ids, ids + K);
+    for (std::size_t s = 0; s < K; ++s) {
+      if (moved[s] == e.inject_expert_id) {
+        moved[s] = static_cast<std::int32_t>((moved[s] + 1) % E);
+      }
+    }
+    ids_host = moved.data();
+  }
+  if (hipMemcpyAsync(e.moe_in, moe_in_row, H * sizeof(float),
+                     hipMemcpyHostToDevice, e.stream) != hipSuccess ||
+      hipMemcpyAsync(e.route_ids, ids_host, K * sizeof(std::int32_t),
+                     hipMemcpyHostToDevice, e.stream) != hipSuccess ||
+      hipMemcpyAsync(e.route_w, route_w_host, K * sizeof(float),
+                     hipMemcpyHostToDevice, e.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("experts stage upload");
+    }
+    return false;
+  }
+  const DevLayer& l = e.layers[block];
+  if (!e.Check(
+          Gemma4ExpertGeluDecode(
+              KernelType(l.gate_up_exps.type), l.gate_up_exps.p, l.down_exps.p,
+              e.moe_in, e.route_ids, e.route_w, static_cast<std::uint32_t>(K),
+              static_cast<std::uint32_t>(E), static_cast<std::uint32_t>(H),
+              static_cast<std::uint32_t>(c.expert_feed_forward_length), e.moe,
+              e.stream),
+          "experts stage", error_msg)) {
+    return false;
+  }
+  if (hipMemcpyAsync(out_row, e.moe, H * sizeof(float), hipMemcpyDeviceToHost,
+                     e.stream) != hipSuccess ||
+      hipStreamSynchronize(e.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("experts stage");
     }
     return false;
   }

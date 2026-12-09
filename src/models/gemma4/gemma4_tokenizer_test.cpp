@@ -14,6 +14,10 @@
 //   --renders-out DIR     write chat-render-off.txt / chat-render-on.txt here
 //   --messages-out FILE   write the rendered conversation as JSON for
 //                         /apply-template
+//   --encode LIST OUT     tokenize every file named in LIST (one path per
+//                         line, in order, no BOS) and write the ids as raw
+//                         little-endian int32 to OUT; prints the tokens per
+//                         file and the total, then exits (no checks)
 //
 // The model file is opened in the reader's metadata role: only the tokenizer
 // arrays are read. CPU only: no HIP, no GPU. Exit 0 when every requested
@@ -474,6 +478,8 @@ int main(int argc, char** argv) {
   std::string ref_on;
   std::string renders_dir;
   std::string messages_out;
+  std::string encode_list;
+  std::string encode_out;
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg = argv[i];
     const auto next = [&](std::string* out) {
@@ -495,6 +501,9 @@ int main(int argc, char** argv) {
       next(&renders_dir);
     } else if (arg == "--messages-out") {
       next(&messages_out);
+    } else if (arg == "--encode") {
+      next(&encode_list);
+      next(&encode_out);
     }
   }
 
@@ -517,6 +526,41 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::printf("FILE %s\nvocab %zu\n", model.c_str(), tokenizer->GetVocabSize());
+
+  if (!encode_list.empty()) {
+    std::ifstream list(encode_list);
+    std::ofstream out(encode_out, std::ios::binary);
+    if (!list || !out) {
+      std::printf("ENCODE_FAIL open %s / %s\n", encode_list.c_str(),
+                  encode_out.c_str());
+      return 1;
+    }
+    std::size_t total = 0;
+    std::string path;
+    while (std::getline(list, path)) {
+      if (path.empty()) {
+        continue;
+      }
+      std::ifstream in(path, std::ios::binary);
+      if (!in) {
+        std::printf("ENCODE_FAIL read %s\n", path.c_str());
+        return 1;
+      }
+      const std::string text((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+      const auto ids = tokenizer->Encode(text, kNoBos);
+      for (const auto id : ids) {
+        const auto v = static_cast<std::int32_t>(id);
+        out.write(reinterpret_cast<const char*>(&v), sizeof(v));
+      }
+      total += ids.size();
+      std::printf("ENCODE %zu tokens %zu bytes %s\n", ids.size(), text.size(),
+                  path.c_str());
+    }
+    out.close();
+    std::printf("ENCODE_TOTAL %zu tokens -> %s\n", total, encode_out.c_str());
+    return out ? 0 : 1;
+  }
 
   bool ok = true;
   CheckSpecials(*reader, *tokenizer, &ok);

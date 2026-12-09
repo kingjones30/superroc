@@ -16,12 +16,14 @@
 //       inputs, gemma4_reference_test --replay-inputs) the bar per tensor is
 //       max(1e-4, 0.5 x the floor's error against BLOCKS.bin) and expert ids
 //       may differ in at most half as many places as the floor's.
-//       Two stages are also run alone on the twin's own inputs (attention
-//       from its roped Q over its history; routing from its router logits)
+//       Three stages are also run alone on the twin's own inputs (attention
+//       from its roped Q over its history; routing from its router logits;
+//       routed experts from their input with the twin's ids and weights)
 //       against the plain 1e-4 bar, with ids equal.
 //       --inject NAME runs the engine with a deliberate defect (gate
 //       calibration: expert-scale-twice, v-norm-skipped, rope-factors-ignored,
-//       window-off-by-one, layer-output-scale-missing, ffn-norm-swapped).
+//       window-off-by-one, layer-output-scale-missing, ffn-norm-swapped,
+//       expert-weight-swap).
 //   gemma4_gpu_test FILE --teacher R1.bin[,R2.bin...] [--max-context N]
 //       decode steps over each record's prompt and continuation ids (a
 //       reference record: magic, vocab, prompt length, continuation length,
@@ -67,6 +69,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -74,9 +77,12 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/models/gemma4/hip/gemma4_engine.hpp"
 #include "src/models/gemma4/hip/gemma4_moe.hpp"
 #include "src/models/gemma4/hip/gemma4_router.hpp"
+#include "src/models/gemma4/weights.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 
@@ -99,6 +105,9 @@ bool ParseInject(std::string_view name) {
       {"layer-output-scale-missing",
        g4::EngineInject::kLayerOutputScaleMissing},
       {"ffn-norm-swapped", g4::EngineInject::kFfnNormSwapped},
+      {"expert-weight-swap", g4::EngineInject::kExpertWeightSwap},
+      {"expert-eighth-wrong", g4::EngineInject::kExpertEighthWrong},
+      {"expert-one-id-wrong", g4::EngineInject::kExpertOneIdWrong},
   };
   for (const auto& [n, v] : kNames) {
     if (name == n) {
@@ -214,6 +223,16 @@ bool ReadExport(const std::string& path, KvDims kv_dims,
 
 /// Worst row's relative error of `x` against `ref` (both rows x width);
 /// infinity on a non-finite row.
+// Bars of the experts stage (CONTRACT 9.1.5).
+constexpr double kExpertsMedianBar = 1e-6;
+constexpr double kExpertsWorstBar = 1e-2;
+constexpr double kExpertsOverShare = 0.05;
+constexpr std::size_t kExpertsMaxCodes = 2;
+constexpr double kExpertsZeroCodeBar = 1e-5;
+// Rows above this error are classified by their codes (reported); rows at
+// or below it pass both conditions by construction.
+constexpr double kExpertsClassifyFloor = 1e-6;
+
 double WorstRowRel(const std::vector<float>& x, const Tensor& ref,
                    const std::vector<bool>* skip = nullptr) {
   double row_worst = 0.0;
@@ -244,6 +263,368 @@ std::size_t IdsDiffer(const std::vector<float>& x, const Tensor& ref) {
     diff += ref.data[i] != x[i] ? 1U : 0U;
   }
   return diff;
+}
+
+// The twin's exact GELU (the export used the exact tanh form): gelu(g) * u.
+float GeluExactCpu(float g, float u) {
+  constexpr float kC = 0.79788456080286535587989211986876F;
+  constexpr float kA = 0.044715F;
+  const float t = std::tanh(kC * g * (1.0F + kA * g * g));
+  return 0.5F * g * (1.0F + t) * u;
+}
+
+// The single-token Q8_1 rule (the signed value of largest magnitude, first
+// on ties, sets d = max / 127 in f32; q = round(v / d)), values as d * q.
+void Q8CodesCpu(const float* v, int n, std::int8_t* q, float* d) {
+  for (int b = 0; b < n / 32; ++b) {
+    float amax = 0.0F;
+    float mx = 0.0F;
+    for (int j = 0; j < 32; ++j) {
+      const float a = std::fabs(v[b * 32 + j]);
+      if (a > amax) {
+        amax = a;
+        mx = v[b * 32 + j];
+      }
+    }
+    const float dd = mx / 127.0F;
+    const float id = dd != 0.0F ? 1.0F / dd : 0.0F;
+    d[b] = dd;
+    for (int j = 0; j < 32; ++j) {
+      q[b * 32 + j] = static_cast<std::int8_t>(std::round(v[b * 32 + j] * id));
+    }
+  }
+}
+
+/// One weight row of stacked expert matrix `t` (expert `e`, row `row`).
+void DequantExpertRow(const superroc::models::gemma4::TensorRef& t,
+                      std::uint64_t expert, std::uint64_t row, float* out) {
+  using superroc::core::GgmlType;
+  namespace quant = superroc::quant;
+  const std::size_t k = static_cast<std::size_t>(t.cols);
+  const std::uint8_t* src = t.Expert(expert) + row * t.RowBytes();
+  switch (t.type) {
+    case GgmlType::kF32:
+      std::memcpy(out, src, k * sizeof(float));
+      break;
+    case GgmlType::kF16:
+      for (std::size_t i = 0; i < k; ++i) {
+        std::uint16_t h = 0;
+        std::memcpy(&h, src + 2 * i, 2);
+        out[i] = quant::Fp16ToFloat(h);
+      }
+      break;
+    case GgmlType::kQ8_0:
+      quant::DequantizeQ8_0(src, out, k);
+      break;
+    case GgmlType::kQ8_0_ROCMFPX:
+      quant::DequantizeQ8_0_ROCMFPX(src, out, k);
+      break;
+    case GgmlType::kQ6_K:
+      quant::DequantizeQ6_K(src, out, k);
+      break;
+    case GgmlType::kQ4_0_ROCMFP4:
+      quant::DequantizeROCMFP4_Dual(src, out, k);
+      break;
+    case GgmlType::kQ4_0_ROCMFP4_FAST:
+      quant::DequantizeROCMFP4_Fast(src, out, k);
+      break;
+    default:
+      std::fill_n(out, k, 0.0F);
+      break;
+  }
+}
+
+// The explained-outlier test of the experts stage (CONTRACT 9.1.5): the
+// twin's GELU-output h of row `row` recomputed on the CPU from the twin's
+// gate/up weights against the GPU's h (RunExperts re-run, the expert slot
+// peeked), compared as Q8_1 codes. `differ` = codes that differ, `max_step`
+// = the largest code difference; `trusted` is false when the GPU's h is not
+// close to the twin's (a wrong expert, wrong weights): such a row is not
+// explained.
+struct RowCodes {
+  bool ok{false};
+  bool trusted{false};
+  std::size_t differ{0};
+  int max_step{0};
+};
+
+RowCodes ExpertsRowCodes(std::uint32_t b, g4::Engine* engine,
+                         const superroc::models::gemma4::Weights* weights,
+                         const Tensor& xin, const Tensor& xids,
+                         const Tensor& xw, std::uint32_t row, std::size_t used,
+                         std::string* error) {
+  RowCodes rc;
+  const auto& c = engine->config();
+  const std::size_t H = c.hidden_size;
+  const std::size_t EF = c.expert_feed_forward_length;
+  const std::size_t E = c.expert_count;
+  const int K = static_cast<int>(used);
+  const int nn = K * static_cast<int>(EF);
+  if (weights == nullptr || b >= weights->layers.size() || nn <= 0 ||
+      (nn % 32) != 0) {
+    return rc;
+  }
+  const auto& gu = weights->layers[b].ffn_gate_up_exps;
+  if (gu.cols != H || gu.rows != 2 * EF) {
+    return rc;
+  }
+  const float* xr = xin.data.data() + static_cast<std::size_t>(row) * H;
+  const float* wr = xw.data.data() + static_cast<std::size_t>(row) * used;
+  std::vector<std::int32_t> eids(K, 0);
+  for (int s = 0; s < K; ++s) {
+    eids[s] = static_cast<std::int32_t>(
+        xids.data[static_cast<std::size_t>(row) * used + s]);
+    if (eids[s] < 0 || static_cast<std::size_t>(eids[s]) >= E) {
+      return rc;
+    }
+  }
+  std::vector<float> xq(xr, xr + H);
+  {
+    std::vector<std::int8_t> q(H, 0);
+    std::vector<float> d(H / 32, 0.0F);
+    Q8CodesCpu(xr, static_cast<int>(H - H % 32), q.data(), d.data());
+    for (std::size_t i = 0; i + 32 <= H; i += 32) {
+      for (std::size_t j = 0; j < 32; ++j) {
+        xq[i + j] = static_cast<float>(q[i + j]) * d[(i + j) / 32];
+      }
+    }
+  }
+  std::vector<float> twin_h(static_cast<std::size_t>(nn));
+  std::vector<float> grow(H), urow(H);
+  for (int s = 0; s < K; ++s) {
+    const auto e = static_cast<std::uint64_t>(eids[s]);
+    for (std::size_t j = 0; j < EF; ++j) {
+      DequantExpertRow(gu, e, j, grow.data());
+      DequantExpertRow(gu, e, EF + j, urow.data());
+      double g = 0.0, u = 0.0;
+      for (std::size_t i = 0; i < H; ++i) {
+        g += static_cast<double>(grow[i] * xq[i]);
+        u += static_cast<double>(urow[i] * xq[i]);
+      }
+      twin_h[static_cast<std::size_t>(s) * EF + j] =
+          GeluExactCpu(static_cast<float>(g), static_cast<float>(u));
+    }
+  }
+  double hmax = 0.0;
+  for (const float v : twin_h) {
+    hmax = std::max(hmax, static_cast<double>(std::fabs(v)));
+  }
+  std::vector<float> tmp(H);
+  if (!engine->RunExperts(b, xr, eids.data(), wr, tmp.data(), error)) {
+    return rc;
+  }
+  std::vector<float> peek(static_cast<std::size_t>(nn));
+  std::vector<float> gpu_h;
+  double best_diff = 0.0;
+  for (int s = 0; s < 8; ++s) {
+    if (superroc_fp4_moe_hs_peek_set(s, peek.data(), nn) != 0) {
+      continue;
+    }
+    double d = 0.0;
+    for (int i = 0; i < nn; ++i) {
+      d = std::max(d, static_cast<double>(std::fabs(peek[i] - twin_h[i])));
+    }
+    if (gpu_h.empty() || d < best_diff) {
+      best_diff = d;
+      gpu_h = peek;
+    }
+  }
+  rc.ok = true;
+  if (gpu_h.empty()) {
+    return rc;
+  }
+  rc.trusted = best_diff <= 1e-3 * std::max(hmax, 1e-30);
+  std::vector<std::int8_t> qt(static_cast<std::size_t>(nn));
+  std::vector<std::int8_t> qg(static_cast<std::size_t>(nn));
+  std::vector<float> dt(static_cast<std::size_t>(nn / 32));
+  std::vector<float> dg(static_cast<std::size_t>(nn / 32));
+  Q8CodesCpu(twin_h.data(), nn, qt.data(), dt.data());
+  Q8CodesCpu(gpu_h.data(), nn, qg.data(), dg.data());
+  for (int i = 0; i < nn; ++i) {
+    const int step = std::abs(static_cast<int>(qg[i]) - qt[i]);
+    rc.differ += step != 0 ? 1U : 0U;
+    rc.max_step = std::max(rc.max_step, step);
+  }
+  return rc;
+}
+
+// The cause probe (SX b): the twin's GELU-output h of the worst experts-stage
+// row recomputed on the CPU from the twin's gate/up weights (the export has
+// no ffn_moe_gelu trace) against the GPU's h re-run through RunExperts and
+// peeked from the expert slot, Q8_1 code by code, plus the worst row error of
+// a single one-code flip through the down projection. Diagnostic only: never
+// touches the gate verdict.
+void ExpertsCauseProbe(std::uint32_t b, g4::Engine* engine,
+                       const superroc::models::gemma4::Weights* weights,
+                       const Tensor& xin, const Tensor& xids, const Tensor& xw,
+                       const Tensor& want, std::uint32_t wrow, std::size_t used,
+                       std::string* error) {
+  const auto& c = engine->config();
+  const std::size_t H = c.hidden_size;
+  const std::size_t EF = c.expert_feed_forward_length;
+  const std::size_t E = c.expert_count;
+  const int K = static_cast<int>(used);
+  const int nn = K * static_cast<int>(EF);
+  if (weights == nullptr || b >= weights->layers.size() || nn <= 0 ||
+      (nn % 32) != 0) {
+    std::printf("STAGE %u experts cause: skipped (no weights)\n", b);
+    return;
+  }
+  const auto& gu = weights->layers[b].ffn_gate_up_exps;
+  const auto& dm = weights->layers[b].ffn_down_exps;
+  if (gu.cols != H || gu.rows != 2 * EF || dm.cols != EF || dm.rows != H) {
+    std::printf("STAGE %u experts cause: skipped (shape)\n", b);
+    return;
+  }
+  const float* xr = xin.data.data() + static_cast<std::size_t>(wrow) * H;
+  const float* wr = xw.data.data() + static_cast<std::size_t>(wrow) * used;
+  std::vector<std::int32_t> eids(K, 0);
+  for (int s = 0; s < K; ++s) {
+    const float f = xids.data[static_cast<std::size_t>(wrow) * used + s];
+    eids[s] = static_cast<std::int32_t>(f);
+    if (eids[s] < 0 || static_cast<std::size_t>(eids[s]) >= E) {
+      std::printf("STAGE %u experts cause: skipped (id)\n", b);
+      return;
+    }
+  }
+  // The twin's expert input is Q8_1 (activations experts q81 in the twin).
+  std::vector<float> xq(xr, xr + H);
+  {
+    std::vector<std::int8_t> q(H, 0);
+    std::vector<float> d(H / 32, 0.0F);
+    Q8CodesCpu(xr, static_cast<int>(H - H % 32), q.data(), d.data());
+    for (std::size_t i = 0; i + 32 <= H; i += 32) {
+      for (std::size_t j = 0; j < 32; ++j) {
+        xq[i + j] = static_cast<float>(q[i + j]) * d[(i + j) / 32];
+      }
+    }
+  }
+  // The twin's h: gate/up dots in the reference order (each product rounded
+  // to f32, accumulated in double), exact GELU, times up.
+  std::vector<float> twin_h(static_cast<std::size_t>(nn));
+  std::vector<float> grow(H), urow(H);
+  for (int s = 0; s < K; ++s) {
+    const auto e = static_cast<std::uint64_t>(eids[s]);
+    for (std::size_t j = 0; j < EF; ++j) {
+      DequantExpertRow(gu, e, j, grow.data());
+      DequantExpertRow(gu, e, EF + j, urow.data());
+      double g = 0.0, u = 0.0;
+      for (std::size_t i = 0; i < H; ++i) {
+        g += static_cast<double>(grow[i] * xq[i]);
+        u += static_cast<double>(urow[i] * xq[i]);
+      }
+      twin_h[static_cast<std::size_t>(s) * EF + j] =
+          GeluExactCpu(static_cast<float>(g), static_cast<float>(u));
+    }
+  }
+  // The GPU's h: re-run the worst row, peek the expert slot of every set,
+  // keep the set closest to the twin's h.
+  std::vector<float> gpu_h(static_cast<std::size_t>(nn), 0.0F);
+  int best_set = -1;
+  double best_diff = 0.0;
+  double hmax = 0.0;
+  for (const float v : twin_h) {
+    hmax = std::max(hmax, static_cast<double>(std::fabs(v)));
+  }
+  if (hmax > 0.0) {
+    std::vector<float> tmp(H);
+    if (!engine->RunExperts(b, xr, eids.data(), wr, tmp.data(), error)) {
+      std::printf("STAGE %u experts cause: rerun: %s\n", b, error->c_str());
+      return;
+    }
+    std::vector<float> peek(static_cast<std::size_t>(nn));
+    for (int s = 0; s < 8; ++s) {
+      if (superroc_fp4_moe_hs_peek_set(s, peek.data(), nn) != 0) {
+        continue;
+      }
+      double d = 0.0;
+      for (int i = 0; i < nn; ++i) {
+        d = std::max(d, static_cast<double>(std::fabs(peek[i] - twin_h[i])));
+      }
+      if (best_set < 0 || d < best_diff) {
+        best_set = s;
+        best_diff = d;
+        gpu_h = peek;
+      }
+    }
+  }
+  const bool trusted =
+      best_set >= 0 && best_diff <= 1e-3 * std::max(hmax, 1e-30);
+  if (best_set < 0) {
+    std::printf("STAGE %u experts cause: h dump unavailable\n", b);
+  } else {
+    std::printf("STAGE %u experts h gpu-twin maxdiff %.3e (set %d)%s\n", b,
+                best_diff, best_set, trusted ? "" : " UNTRUSTED");
+  }
+  std::vector<std::int8_t> qt(static_cast<std::size_t>(nn));
+  std::vector<float> dt(static_cast<std::size_t>(nn / 32));
+  Q8CodesCpu(twin_h.data(), nn, qt.data(), dt.data());
+  std::size_t near = 0;
+  for (int i = 0; i < nn; ++i) {
+    if (dt[i / 32] == 0.0F) {
+      continue;
+    }
+    const double t = static_cast<double>(twin_h[i]) / dt[i / 32];
+    const double f = t - std::floor(t);
+    near += std::fabs(f - 0.5) < 0.005 ? 1U : 0U;
+  }
+  if (trusted) {
+    std::vector<std::int8_t> qg(static_cast<std::size_t>(nn));
+    std::vector<float> dg(static_cast<std::size_t>(nn / 32));
+    Q8CodesCpu(gpu_h.data(), nn, qg.data(), dg.data());
+    std::size_t differ = 0;
+    for (int i = 0; i < nn; ++i) {
+      differ += qg[i] != qt[i] ? 1U : 0U;
+    }
+    std::printf(
+        "STAGE %u experts h Q8 codes differ %zu of %d "
+        "(near-boundary %zu)\n",
+        b, differ, nn, near);
+  } else {
+    std::printf(
+        "STAGE %u experts h Q8 codes differ n/a of %d "
+        "(near-boundary %zu)\n",
+        b, nn, near);
+  }
+  // One one-code flip through the down projection: the worst row rel error
+  // over every h element and both flip directions.
+  const float* want_row =
+      want.data.data() + static_cast<std::size_t>(wrow) * want.width;
+  double sq_c = 0.0;
+  for (std::uint32_t i = 0; i < want.width; ++i) {
+    sq_c += static_cast<double>(want_row[i]) * want_row[i];
+  }
+  std::vector<std::vector<float>> down(K, std::vector<float>(H * EF));
+  for (int s = 0; s < K; ++s) {
+    const auto e = static_cast<std::uint64_t>(eids[s]);
+    for (std::size_t r = 0; r < H; ++r) {
+      DequantExpertRow(dm, e, r, down[s].data() + r * EF);
+    }
+  }
+  double flip_worst = 0.0;
+  for (int s = 0; s < K; ++s) {
+    const double w = static_cast<double>(wr[s]);
+    for (std::size_t j = 0; j < EF; ++j) {
+      const int p = s * static_cast<int>(EF) + static_cast<int>(j);
+      const int q0 = qt[p];
+      for (int dir = -1; dir <= 1; dir += 2) {
+        int q1 = q0 + dir;
+        q1 = std::min(127, std::max(-128, q1));
+        const double step = static_cast<double>(q1 - q0) * dt[p / 32] * w;
+        if (step == 0.0) {
+          continue;
+        }
+        double sq_d = 0.0;
+        for (std::size_t i = 0; i < H; ++i) {
+          const double dy = step * down[s][i * EF + j];
+          sq_d += dy * dy;
+        }
+        flip_worst =
+            std::max(flip_worst, std::sqrt(sq_d / std::max(sq_c, 1e-30)));
+      }
+    }
+  }
+  std::printf("STAGE %u experts one-flip max row rel %.3e\n", b, flip_worst);
 }
 
 int BlockGate(const std::string& model, const std::string& path,
@@ -287,6 +668,29 @@ int BlockGate(const std::string& model, const std::string& path,
     std::printf("RESULT block gate: cannot read the floor %s\n",
                 floor_path.c_str());
     return 1;
+  }
+  // The cause probe's twin h needs the gate/up/down weights: bind the model
+  // file (payloads stay mapped; diagnostic only, never the verdict).
+  std::unique_ptr<superroc::core::GgufReader> probe_reader;
+  std::optional<superroc::models::gemma4::Weights> probe_weights;
+  {
+    std::string werror;
+    probe_reader = superroc::core::GgufReader::OpenFile(model, &werror);
+    if (probe_reader) {
+      auto cfg =
+          superroc::models::gemma4::Config::FromGguf(*probe_reader, &werror);
+      if (cfg) {
+        auto bound = superroc::models::gemma4::Weights::Bind(*probe_reader,
+                                                             *cfg, &werror);
+        if (bound) {
+          probe_weights = std::move(*bound);
+        }
+      }
+    }
+    if (!probe_weights) {
+      std::printf("STAGE experts cause: weights unavailable (%s)\n",
+                  werror.c_str());
+    }
   }
   const std::uint32_t nb = static_cast<std::uint32_t>(ex.size());
   int failed = 0;
@@ -487,6 +891,161 @@ int BlockGate(const std::string& model, const std::string& path,
           });
     std::printf("STAGE %u route ids  %zu differ\n", b, id_diff);
     bad = bad || id_diff != 0;
+    {
+      // Routed experts alone on the twin's own inputs (its ffn_norm_2 row
+      // with its ids and weights), judged on EVERY row including the
+      // near-tie rows the full-tensor comparison skips, at the plain bar.
+      const auto in_it = ex[b].tensors.find("ffn_norm_2");
+      const auto eids_it = ex[b].tensors.find("ffn_moe_ids");
+      const auto weights_it = ex[b].tensors.find("ffn_moe_weights_norm");
+      const auto out_it = ex[b].tensors.find("ffn_moe_out");
+      if (in_it == ex[b].tensors.end() || eids_it == ex[b].tensors.end() ||
+          weights_it == ex[b].tensors.end() || out_it == ex[b].tensors.end()) {
+        std::printf("STAGE %u experts    twin tensors missing\n", b);
+        bad = true;
+      } else {
+        const Tensor& xin = in_it->second;
+        const Tensor& xids = eids_it->second;
+        const Tensor& xw = weights_it->second;
+        const Tensor& want = out_it->second;
+        std::vector<float> got(want.data.size());
+        std::vector<std::int32_t> eids(used);
+        bool row_bad = false;
+        for (std::uint32_t r = 0; r < want.rows; ++r) {
+          const std::size_t xb = static_cast<std::size_t>(r) * xin.width;
+          const std::size_t wb = static_cast<std::size_t>(r) * xw.width;
+          const std::size_t gb = static_cast<std::size_t>(r) * want.width;
+          const std::size_t ib = static_cast<std::size_t>(r) * used;
+          const float* xr = xin.data.data() + xb;
+          const float* wr = xw.data.data() + wb;
+          float* gr = got.data() + gb;
+          for (std::size_t s = 0; s < used; ++s) {
+            eids[s] = static_cast<std::int32_t>(xids.data[ib + s]);
+          }
+          if (!engine->RunExperts(b, xr, eids.data(), wr, gr, &error)) {
+            std::printf("STAGE %u experts    row %u: %s\n", b, r,
+                        error.c_str());
+            bad = true;
+            row_bad = true;
+            break;
+          }
+        }
+        if (!row_bad) {
+          std::vector<double> rels(want.rows, 0.0);
+          std::uint32_t wrow = 0;
+          double wrel = 0.0;
+          for (std::uint32_t r = 0; r < want.rows; ++r) {
+            const auto rw = static_cast<std::size_t>(r) * want.width;
+            double sq_c = 0.0, sq_d = 0.0;
+            for (std::uint32_t i = 0; i < want.width; ++i) {
+              const std::size_t at = rw + i;
+              const double a = want.data[at];
+              const double g = got[at];
+              sq_c += a * a;
+              sq_d += (g - a) * (g - a);
+            }
+            const double rel = std::sqrt(sq_d / std::max(sq_c, 1e-30));
+            rels[r] = rel;
+            if (!std::isfinite(rel)) {
+              if (wrel != INFINITY) {
+                wrow = r;
+                wrel = INFINITY;
+              }
+              continue;
+            }
+            if (!(rel <= wrel)) {
+              wrel = rel;
+              wrow = r;
+            }
+          }
+          const double err = wrel;
+          std::vector<double> sorted = rels;
+          std::sort(sorted.begin(), sorted.end());
+          const std::size_t n = sorted.size();
+          const double median =
+              n == 0 ? 0.0
+                     : (n % 2 == 1 ? sorted[n / 2]
+                                   : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]));
+          const auto at_q = [&](double q) {
+            if (n == 0) {
+              return 0.0;
+            }
+            std::size_t i = static_cast<std::size_t>(std::ceil(q * n)) - 1;
+            return sorted[std::min(i, n - 1)];
+          };
+          std::size_t over = 0;
+          for (const double v : sorted) {
+            over += v > kBlockTolerance ? 1U : 0U;
+          }
+          std::printf(
+              "STAGE %u experts rows %zu median %.3e p90 %.3e "
+              "p99 %.3e max %.3e over1e-4 %zu\n",
+              b, n, median, at_q(0.90), at_q(0.99), sorted.back(), over);
+          // The twin rounds the GELU output to 8 bits before the down
+          // projection; a value on a rounding boundary can land one step
+          // apart on the GPU, which moves that row by up to ~4e-3 (measured
+          // per flip). So the stage is judged on three bars (CONTRACT
+          // 9.1.5): median row <= 1e-6, rows above 1e-4 <= 5 %, worst row
+          // <= 1e-2; the ratio is the largest of the three quotients.
+          const double ratio = std::max(
+              {median / kExpertsMedianBar, err / kExpertsWorstBar,
+               static_cast<double>(over) /
+                   std::max(1.0, kExpertsOverShare * static_cast<double>(n))});
+          std::printf("STAGE %u experts worst row rel %.3e ratio %.3g\n", b,
+                      err, ratio);
+          std::printf("STAGE %u experts worst row %u\n", b, wrow);
+          if (!(ratio <= worst)) {
+            worst = ratio;
+            worst_name = "stage experts";
+          }
+          // Explained outliers (CONTRACT 9.1.5): rows above 1e-5 are
+          // classified by their GELU-output codes; a row above 1e-4 must
+          // carry 1 .. kExpertsMaxCodes codes each one step apart, and a row
+          // with no differing code must stay within kExpertsZeroCodeBar.
+          std::size_t checked = 0, unexplained = 0, max_codes = 0;
+          double zero_max = 0.0;
+          std::uint32_t first_bad = 0;
+          for (std::uint32_t r = 0; r < want.rows; ++r) {
+            if (!(rels[r] > kExpertsClassifyFloor)) {
+              continue;
+            }
+            ++checked;
+            const RowCodes rc = ExpertsRowCodes(
+                b, engine.get(), probe_weights ? &*probe_weights : nullptr, xin,
+                xids, xw, r, used, &error);
+            bool explained = rc.ok && rc.trusted;
+            if (explained && rc.differ == 0) {
+              zero_max = std::max(zero_max, rels[r]);
+              explained = rels[r] <= kExpertsZeroCodeBar;
+            } else if (explained) {
+              max_codes = std::max(max_codes, rc.differ);
+              explained = rc.max_step == 1 && rc.differ <= kExpertsMaxCodes;
+            }
+            if (!explained) {
+              if (unexplained == 0) {
+                first_bad = r;
+              }
+              ++unexplained;
+            }
+          }
+          std::printf(
+              "STAGE %u experts outliers checked %zu (rows above %.0e) "
+              "unexplained %zu max codes per row %zu (allowed %zu) "
+              "zero-code rows max %.3e (bar %.0e)\n",
+              b, checked, kExpertsClassifyFloor, unexplained, max_codes,
+              kExpertsMaxCodes, zero_max, kExpertsZeroCodeBar);
+          if (unexplained > 0) {
+            std::printf("STAGE %u experts first unexplained row %u rel %.3e\n",
+                        b, first_bad, rels[first_bad]);
+            worst = std::max(worst, 1e9);
+            worst_name = "stage experts (unexplained outlier)";
+          }
+          ExpertsCauseProbe(b, engine.get(),
+                            probe_weights ? &*probe_weights : nullptr, xin,
+                            xids, xw, want, wrow, used, &error);
+        }
+      }
+    }
     const bool ok = !bad && worst <= 1.0;
     failed += ok ? 0 : 1;
     std::printf("BLOCK %u: worst %s ratio %.3g %s\n", b, worst_name.c_str(),

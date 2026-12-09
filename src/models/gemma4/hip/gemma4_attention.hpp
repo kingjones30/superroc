@@ -72,8 +72,28 @@ Gemma4Status Gemma4AttnFullDecode(
     const Gemma4RopeParams& rope, std::uint32_t pos, std::uint32_t q_heads,
     float* out, void* scratch, std::size_t scratch_bytes, hipStream_t stream);
 
+/// Bytes of device scratch the full-block prompt pass needs to pre-form the
+/// rotated part of K for `n_keys` keys of `kv_heads` KV heads: both halves of
+/// each key's leading `rot_pairs` rotating pairs, widened to whole 16-dim
+/// k-steps. `rot_pairs` is the leading non-identity pair count of the RoPE
+/// factors (the same count the kernels derive from them), 1 .. 256.
+std::size_t Gemma4AttnFullPrefillScratchBytes(std::uint32_t n_keys,
+                                              std::uint32_t kv_heads,
+                                              std::uint32_t rot_pairs);
+
 /// n_rows query rows at positions pos0 .., causal (3.5). Runs on the matrix
-/// units; q_heads must be 8 per KV head.
+/// units; q_heads must be 8 per KV head. With 16-byte-aligned `scratch` of
+/// `scratch_bytes` bytes for pos0 + n_rows keys and 1 <= rot_pairs <= 256,
+/// the pass forms the rotated part of K once into the scratch first and reads
+/// the score operands directly from memory; otherwise it forms K during the
+/// pass, and the rows are the same either way.
+Gemma4Status Gemma4AttnFullPrefill(
+    const float* q, const Gemma4FullPlaneView& plane, const float* k_norm,
+    const Gemma4RopeParams& rope, std::uint32_t pos0, std::uint32_t n_rows,
+    std::uint32_t q_heads, float* out, void* scratch, std::size_t scratch_bytes,
+    std::uint32_t rot_pairs, hipStream_t stream);
+
+/// Same pass without pre-formed K (forms K on read).
 Gemma4Status Gemma4AttnFullPrefill(
     const float* q, const Gemma4FullPlaneView& plane, const float* k_norm,
     const Gemma4RopeParams& rope, std::uint32_t pos0, std::uint32_t n_rows,

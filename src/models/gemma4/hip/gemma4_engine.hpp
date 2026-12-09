@@ -31,6 +31,12 @@ enum class EngineInject : std::uint8_t {
   kWindowOffByOne,           ///< sliding attention over window + 1 keys
   kLayerOutputScaleMissing,  ///< block output not multiplied by its scale
   kFfnNormSwapped,           ///< dense FFN input normed with pre_ffw_norm_2
+  kExpertWeightSwap,         ///< swap the two highest routed weights
+  kExpertEighthWrong,        ///< experts stage: rank-8 expert's weights
+                             ///< taken from the next expert id
+  kExpertOneIdWrong,         ///< experts stage: one expert id (the first
+                             ///< row's top id) computed with the next id's
+                             ///< weights, only on the rows routed to it
 };
 
 struct EngineOptions {
@@ -156,6 +162,13 @@ public:
   [[nodiscard]] bool RunRoute(std::uint32_t block, const float* logits_row,
                               std::int32_t* ids, float* weights,
                               std::string* error_msg = nullptr);
+  /// Stage isolation: block `block`'s routed experts of one row of the
+  /// expert input (host, hidden) with the given ids and weights (host,
+  /// experts used) into `out_row` (host, hidden). Writes no state.
+  [[nodiscard]] bool RunExperts(std::uint32_t block, const float* moe_in_row,
+                                const std::int32_t* ids, const float* weights,
+                                float* out_row,
+                                std::string* error_msg = nullptr);
 
   void SetTrace(EngineTrace trace);
 

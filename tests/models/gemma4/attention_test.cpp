@@ -141,6 +141,20 @@ std::vector<float> ModelFactors() {
   return f;
 }
 
+/// The prompt pass's rotating-pair count: 1 + the last pair whose factor is
+/// not above the identity threshold (2^64, the value the pass uses). The
+/// model's factors give 64.
+std::uint32_t RotatingPairCount(const std::vector<float>& factors) {
+  constexpr float kIdentity = 18446744073709551616.0F;
+  std::uint32_t rot = 0;
+  for (std::uint32_t i = 0; i < factors.size(); ++i) {
+    if (!(factors[i] > kIdentity)) {
+      rot = i + 1;
+    }
+  }
+  return rot;
+}
+
 // ----------------------------- CPU formulas --------------------------------
 
 void CpuRmsNorm(float* x, const float* w, std::size_t n, float eps) {
@@ -544,9 +558,13 @@ void TestFullPrefill(std::uint32_t pos0, std::uint32_t n_rows,
   rope.base = kFullBase;
   rope.factors = dfac.get();
   rope.head_dim = kFullDim;
-  const gpu::Gemma4Status st =
-      gpu::Gemma4AttnFullPrefill(dq.get(), view, dkn.get(), rope, pos0, n_rows,
-                                 kQHeads, dout.get(), nullptr);
+  const std::uint32_t rot = RotatingPairCount(factors);
+  const std::size_t scratch_bytes =
+      gpu::Gemma4AttnFullPrefillScratchBytes(n_keys, kFullKv, rot);
+  DeviceBuffer<std::uint16_t> dscratch(scratch_bytes / sizeof(std::uint16_t));
+  const gpu::Gemma4Status st = gpu::Gemma4AttnFullPrefill(
+      dq.get(), view, dkn.get(), rope, pos0, n_rows, kQHeads, dout.get(),
+      dscratch.get(), scratch_bytes, rot, nullptr);
   std::vector<float> got;
   if (!HipOk(hipDeviceSynchronize(), "full prefill") || !dout.Download(got)) {
     Check(false, "full prefill run");
@@ -571,6 +589,70 @@ void TestFullPrefill(std::uint32_t pos0, std::uint32_t n_rows,
                 "worst row error %.3e",
                 pos0, n_rows, rows.size(), static_cast<int>(st), err);
   const bool ok = st == gpu::Gemma4Status::kOk && err <= kRowTolerance;
+  std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+  Check(ok, name);
+}
+
+/// The pre-formed-K pass and the form-on-read pass must produce the same
+/// output rows bit for bit.
+void TestFullPrefillScratchMatch(std::uint32_t pos0, std::uint32_t n_rows,
+                                 std::uint64_t seed) {
+  const std::vector<float> factors = ModelFactors();
+  const std::uint32_t n_keys = pos0 + n_rows;
+  const std::vector<float> q = Normals(
+      seed, static_cast<std::size_t>(n_rows) * kQHeads * kFullDim, 1.0F);
+  const std::vector<float> kn = Normals(seed + 1, kFullDim, 0.0125F, 0.125F);
+  const std::vector<std::uint16_t> plane = RandomPlane(seed + 2, n_keys);
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<float> dkn(kn.size());
+  DeviceBuffer<float> dfac(factors.size());
+  DeviceBuffer<std::uint16_t> dplane(plane.size());
+  DeviceBuffer<float> dfast(q.size());
+  DeviceBuffer<float> dref(q.size());
+  const std::uint32_t rot = RotatingPairCount(factors);
+  const std::size_t scratch_bytes =
+      gpu::Gemma4AttnFullPrefillScratchBytes(n_keys, kFullKv, rot);
+  DeviceBuffer<std::uint16_t> dscratch(scratch_bytes / sizeof(std::uint16_t));
+  if (!dq.Upload(q) || !dkn.Upload(kn) || !dfac.Upload(factors) ||
+      !dplane.Upload(plane)) {
+    Check(false, "full prefill scratch match buffers");
+    return;
+  }
+  gpu::Gemma4FullPlaneView view;
+  view.vhat = dplane.get();
+  view.capacity = n_keys;
+  view.kv_heads = kFullKv;
+  view.head_dim = kFullDim;
+  gpu::Gemma4RopeParams rope;
+  rope.base = kFullBase;
+  rope.factors = dfac.get();
+  rope.head_dim = kFullDim;
+  const gpu::Gemma4Status fast = gpu::Gemma4AttnFullPrefill(
+      dq.get(), view, dkn.get(), rope, pos0, n_rows, kQHeads, dfast.get(),
+      dscratch.get(), scratch_bytes, rot, nullptr);
+  const gpu::Gemma4Status ref =
+      gpu::Gemma4AttnFullPrefill(dq.get(), view, dkn.get(), rope, pos0, n_rows,
+                                 kQHeads, dref.get(), nullptr, 0, 0, nullptr);
+  std::vector<float> a;
+  std::vector<float> b;
+  if (!HipOk(hipDeviceSynchronize(), "full prefill scratch match") ||
+      !dfast.Download(a) || !dref.Download(b)) {
+    Check(false, "full prefill scratch match run");
+    return;
+  }
+  double max_diff = 0.0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    max_diff = std::max(max_diff, std::fabs(static_cast<double>(a[i]) -
+                                            static_cast<double>(b[i])));
+  }
+  char name[200];
+  std::snprintf(name, sizeof(name),
+                "full_prefill scratch match pos0=%u rows=%u: status %d/%d, "
+                "max diff %.3e",
+                pos0, n_rows, static_cast<int>(fast), static_cast<int>(ref),
+                max_diff);
+  const bool ok = fast == gpu::Gemma4Status::kOk &&
+                  ref == gpu::Gemma4Status::kOk && max_diff == 0.0;
   std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
   Check(ok, name);
 }
@@ -972,6 +1054,11 @@ int Bench() {
   const std::size_t scratch_bytes =
       gpu::Gemma4AttnDecodeScratchBytes(kMax, kQHeads);
   DeviceBuffer<std::uint8_t> dscratch(scratch_bytes);
+  const std::uint32_t prefill_rot = RotatingPairCount(factors);
+  const std::size_t prefill_scratch_bytes =
+      gpu::Gemma4AttnFullPrefillScratchBytes(kMax, kFullKv, prefill_rot);
+  DeviceBuffer<std::uint16_t> dprefill(prefill_scratch_bytes /
+                                       sizeof(std::uint16_t));
   if (!dq.Upload(q) || !dkn.Upload(kn) || !dfac.Upload(factors) ||
       !dplane.Upload(plane)) {
     return 1;
@@ -1032,9 +1119,10 @@ int Bench() {
       gpu::Gemma4Status st = gpu::Gemma4Status::kOk;
       const double ms = TimeMs(
           [&] {
-            st = gpu::Gemma4AttnFullPrefill(dqp.get(), view, dkn.get(), rope,
-                                            pos0, 2048, kQHeads, doutp.get(),
-                                            nullptr);
+            st = gpu::Gemma4AttnFullPrefill(
+                dqp.get(), view, dkn.get(), rope, pos0, 2048, kQHeads,
+                doutp.get(), dprefill.get(), prefill_scratch_bytes, prefill_rot,
+                nullptr);
           },
           5);
       std::printf(
@@ -1222,6 +1310,7 @@ int main(int argc, char** argv) {
     TestSlidingPrefill(1500, n, seed++);
   }
   TestFullPrefill(0, 33, seed++);
+  TestFullPrefillScratchMatch(1000, 37, seed++);
   TestSlidingPrefill(3070, 2048, seed++);
   TestSlidingPrefill(0, 1, seed++);
   TestSlidingPrefill(0, 2048, seed++);
