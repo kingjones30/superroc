@@ -88,6 +88,18 @@ public:
   [[nodiscard]] bool DecodeStep(std::int32_t token, float* logits,
                                 std::string* error_msg = nullptr);
 
+  /// Greedy decoding of `count` tokens from `token` at Position(): each step
+  /// takes its input token from the device and leaves the argmax there for
+  /// the next (one host synchronisation at the end). out[i] = the token
+  /// chosen after step i. Commits `count` positions.
+  [[nodiscard]] bool Generate(std::int32_t token, std::uint32_t count,
+                              std::int32_t* out,
+                              std::string* error_msg = nullptr);
+  /// Benchmarks only: moves Position() without computing the history (the
+  /// state rows keep whatever they hold); decode cost depends on the key
+  /// count, not on the values.
+  void SetPositionForBench(std::uint32_t position) noexcept;
+
   /// The prompt pass (PHASE2-SPEC 3.5): `count` tokens from Position() in
   /// chunks of up to 2048 rows (int8 WMMA GEMMs, the prompt attention and
   /// feed-forward kernels); writes the last row's softcapped logits to

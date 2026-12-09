@@ -149,6 +149,41 @@ struct Engine::Impl {
   std::size_t attn_scratch_bytes{0};
   hipStream_t stream{nullptr};
   EngineTrace trace;
+  // Greedy generation: input/output token ids on the device.
+  std::uint32_t* gen_tokens{nullptr};
+  std::uint32_t gen_capacity{0};
+
+  /// One decode step at `position` from the token at d_token (device) or
+  /// `token` (host, when d_token is null): embedding, blocks, head,
+  /// softcap into `logits` (device). Enqueue only: no host copy, no sync.
+  bool StepCore(const std::uint32_t* d_token, std::uint32_t token,
+                std::string* error) {
+    const std::size_t H = config.hidden_size;
+    if (d_token != nullptr) {
+      superroc::hip::LaunchEmbeddingLookup(embd.p, embd.type, d_token, x, H,
+                                           stream);
+    } else {
+      superroc::hip::LaunchEmbeddingLookup(embd.p, embd.type, token, x, H,
+                                           stream);
+    }
+    if (!Check(Gemma4Scale(x, H, std::sqrt(static_cast<float>(H)), stream),
+               "Gemma4Scale", error)) {
+      return false;
+    }
+    Emit(-1, "inp_scaled", x, H);
+    for (std::uint32_t il = 0; il < config.block_count; ++il) {
+      if (!Block(il, position, error)) {
+        return false;
+      }
+    }
+    superroc::hip::LaunchRMSNorm(x, output_norm, h, H, config.rms_eps, stream);
+    Emit(-1, "result_norm", h, H);
+    Gemv(embd, h, logits);
+    return Check(Gemma4Softcap(logits, config.vocab_size,
+                               config.final_logit_softcapping, stream),
+                 "Gemma4Softcap", error);
+  }
+
   // Gate calibration (EngineInject): lazily made device copies.
   std::vector<float*> inject_scale_sq;
   float* inject_ones{nullptr};
@@ -1119,26 +1154,7 @@ bool Engine::DecodeStep(std::int32_t token, float* logits,
     }
     return false;
   }
-  const std::size_t H = c.hidden_size;
-  superroc::hip::LaunchEmbeddingLookup(e.embd.p, e.embd.type,
-                                       static_cast<std::uint32_t>(token), e.x,
-                                       H, e.stream);
-  if (!e.Check(Gemma4Scale(e.x, H, std::sqrt(static_cast<float>(H)), e.stream),
-               "Gemma4Scale", error_msg)) {
-    return false;
-  }
-  e.Emit(-1, "inp_scaled", e.x, H);
-  for (std::uint32_t il = 0; il < c.block_count; ++il) {
-    if (!e.Block(il, e.position, error_msg)) {
-      return false;
-    }
-  }
-  superroc::hip::LaunchRMSNorm(e.x, e.output_norm, e.h, H, c.rms_eps, e.stream);
-  e.Emit(-1, "result_norm", e.h, H);
-  e.Gemv(e.embd, e.h, e.logits);
-  if (!e.Check(Gemma4Softcap(e.logits, c.vocab_size, c.final_logit_softcapping,
-                             e.stream),
-               "Gemma4Softcap", error_msg)) {
+  if (!e.StepCore(nullptr, static_cast<std::uint32_t>(token), error_msg)) {
     return false;
   }
   if (logits != nullptr) {
@@ -1158,6 +1174,67 @@ bool Engine::DecodeStep(std::int32_t token, float* logits,
   }
   ++e.position;
   return true;
+}
+
+bool Engine::Generate(std::int32_t token, std::uint32_t count,
+                      std::int32_t* out, std::string* error_msg) {
+  Impl& e = *impl_;
+  const Config& c = e.config;
+  if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size ||
+      count == 0 || out == nullptr ||
+      e.position + count > e.options.max_context) {
+    if (error_msg != nullptr) {
+      *error_msg = "generate arguments";
+    }
+    return false;
+  }
+  if (e.gen_capacity < count + 1) {
+    std::size_t unused = 0;
+    e.gen_tokens = e.Alloc<std::uint32_t>(count + 1, &unused);
+    if (e.gen_tokens == nullptr) {
+      if (error_msg != nullptr) {
+        *error_msg = "generate buffer";
+      }
+      return false;
+    }
+    e.gen_capacity = count + 1;
+  }
+  const auto first = static_cast<std::uint32_t>(token);
+  if (hipMemcpyAsync(e.gen_tokens, &first, sizeof(first), hipMemcpyHostToDevice,
+                     e.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("generate upload");
+    }
+    return false;
+  }
+  // Every step reads its token from the device and writes the next one
+  // there: no host round trip between steps.
+  for (std::uint32_t i = 0; i < count; ++i) {
+    if (!e.StepCore(e.gen_tokens + i, 0, error_msg)) {
+      return false;
+    }
+    superroc::hip::LaunchGPUArgmax(e.logits, e.gen_tokens + i + 1, c.vocab_size,
+                                   e.stream);
+    ++e.position;
+  }
+  std::vector<std::uint32_t> host(count);
+  if (hipMemcpyAsync(host.data(), e.gen_tokens + 1,
+                     count * sizeof(std::uint32_t), hipMemcpyDeviceToHost,
+                     e.stream) != hipSuccess ||
+      hipStreamSynchronize(e.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("generate");
+    }
+    return false;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    out[i] = static_cast<std::int32_t>(host[i]);
+  }
+  return true;
+}
+
+void Engine::SetPositionForBench(std::uint32_t position) noexcept {
+  impl_->position = std::min(position, impl_->options.max_context);
 }
 
 bool Engine::RunAttention(std::uint32_t block, std::uint32_t pos,

@@ -2,7 +2,7 @@
 # gemma4-gate.sh — the gemma4 merge gate (PHASE2-SPEC section 6).
 #
 # Usage: gemma4-gate.sh BUILD_DIR [item ...]
-#   items: 1 2 3 4 (default: 1 2 3 4). Further items join as their tools land.
+#   items: 1 2 3 4 5 (default: 1 2 3 4 5). Further items join as their tools land.
 # Environment:
 #   GEMMA4_FILE    the 4-bit 102 artifact (required for item 2)
 #   GEMMA4_TRACES  folder of cached CPU-reference exports and records (items
@@ -13,9 +13,11 @@
 #   GEMMA4_BLOCKS  blocks of item 2 (default "0 5 29"; nightly: all 30)
 #   GEMMA4_TWIN_FLAGS  CPU-twin numerics (CONTRACT 9.1)
 #   GEMMA4_INJECT  item 2 with a deliberate engine defect (calibration only)
-#   GEMMA4_TEACHER_PROMPTS  item 3's prompts (default p1_plain,p2_chat,p3_code)
-#   GEMMA4_PPL_IDS item 4's ids (int32; long6k as a model turn)
-#   GEMMA4_REF_PPL the reference engine's perplexity on those ids (25.0286)
+#   GEMMA4_TEACHER_PROMPTS  item 3's prompts (default p1_plain,p2_chat,
+#                  p3_code,p4_long,p5_window: the ruled five-prompt set)
+#   GEMMA4_PPL_IDS items 4 and 5: space-separated id files (int32), one
+#                  sequence each, >= 4, both card corpora as model turns
+#   GEMMA4_REF_PPL the reference engine's aggregate perplexity on those ids
 #   GEMMA4_PPL_CTX item 4's context (default 4096; rows ctx/2 .. ctx-2 scored)
 #
 # Run inside one GPU ticket. Model-file steps run one at a time (-j 1).
@@ -24,7 +26,7 @@
 set -u
 B=${1:?usage: gemma4-gate.sh BUILD_DIR [item ...]}
 shift
-items=${*:-1 2 3 4}
+items=${*:-1 2 3 4 5}
 fail=0
 say() { echo "GATE $*"; }
 
@@ -116,7 +118,7 @@ item3() {
   # (p1-p3), aggregate mean KL and top-1 against the bar = the CPU float
   # numerics teacher-forced over the same records (the floor).
   local file=${GEMMA4_FILE:-} traces=${GEMMA4_TRACES:-} prompts=${GEMMA4_PROMPTS:-}
-  local names=${GEMMA4_TEACHER_PROMPTS:-p1_plain,p2_chat,p3_code}
+  local names=${GEMMA4_TEACHER_PROMPTS:-p1_plain,p2_chat,p3_code,p4_long,p5_window}
   local gpu_test="$B/src/models/gemma4/gemma4_gpu_test"
   if [ -z "$file" ] || [ -z "$traces" ] || [ -z "$prompts" ]; then
     say "3 FAIL: GEMMA4_FILE, GEMMA4_TRACES and GEMMA4_PROMPTS are required"
@@ -167,50 +169,101 @@ item3() {
 }
 
 item4() {
-  # Perplexity (CONTRACT 9.1.1, the binding quality bar): GPU (prompt pass
-  # then decode steps, the serving path) within 0.5 % of the CPU twin, 1 % of
-  # the CPU float numerics, 2 % of the reference engine (GEMMA4_REF_PPL);
-  # prompt pass + steps against steps only within 0.5 %.
-  local file=${GEMMA4_FILE:-} traces=${GEMMA4_TRACES:-} ids=${GEMMA4_PPL_IDS:-}
+  # Perplexity (CONTRACT 9.1.3, the binding quality bar) over the sequences
+  # in GEMMA4_PPL_IDS (at least 4 of ctx tokens, rows ctx/2 .. ctx-2 scored,
+  # both card corpora), on the AGGREGATE (mean nll over all scored rows):
+  #  (a) both GPU paths (prompt pass then steps; steps only) inside the
+  #      envelope of the CPU variants (twin, float + F16 K/V, float f32 K/V)
+  #      widened by 0.25 % on each side; a miss is a finding, not noise;
+  #  (b) both GPU paths within 1 % of the reference engine (GEMMA4_REF_PPL,
+  #      its aggregate on the same ids);
+  #  (c) the two GPU paths within 0.5 % of each other, and the last-row KL of
+  #      the prompt pass against steps at 16 .. 2049 tokens <= 2e-2 with the
+  #      same top token at every length.
+  local file=${GEMMA4_FILE:-} traces=${GEMMA4_TRACES:-} seqs=${GEMMA4_PPL_IDS:-}
   local ref=${GEMMA4_REF_PPL:-} ctx=${GEMMA4_PPL_CTX:-4096}
   local gpu_test="$B/src/models/gemma4/gemma4_gpu_test"
-  if [ -z "$file" ] || [ -z "$traces" ] || [ ! -s "$ids" ] || [ -z "$ref" ]; then
+  if [ -z "$file" ] || [ -z "$traces" ] || [ -z "$seqs" ] || [ -z "$ref" ]; then
     say "4 FAIL: GEMMA4_FILE, GEMMA4_TRACES, GEMMA4_PPL_IDS and GEMMA4_REF_PPL are required"
     fail=1
     return
   fi
   mkdir -p "$traces"
-  local tag mode
-  for tag in twin float; do
-    if [ "$tag" = twin ]; then mode=$(twin_flags); else mode=$FLOAT_FLAGS; fi
-    if ! grep -q '^RESULT PPL' "$traces/ppl-$tag.log" 2>/dev/null; then
-      # shellcheck disable=SC2086
-      "$B/gemma4_reference_test" "$file" --ppl "$ids" --ctx "$ctx" --chunks 1 \
-        --max-context "$ctx" $mode --expert-scale-applications 1 \
-        >"$traces/ppl-$tag.log" 2>&1
-    fi
+  local n=0 ids tag mode name sums=""
+  for ids in $seqs; do
+    n=$((n + 1))
+    name=$(basename "$ids" .bin)
+    for tag in twin float floatf32; do
+      case $tag in
+        twin) mode=$(twin_flags) ;;
+        float) mode=$FLOAT_FLAGS ;;
+        floatf32) mode="--numerics float --gelu exact" ;;
+      esac
+      if ! grep -q '^RESULT PPL' "$traces/ppl-$tag-$name.log" 2>/dev/null; then
+        # shellcheck disable=SC2086
+        "$B/gemma4_reference_test" "$file" --ppl "$ids" --ctx "$ctx" --chunks 1 \
+          --max-context "$ctx" $mode --expert-scale-applications 1 \
+          >"$traces/ppl-$tag-$name.log" 2>&1
+      fi
+      sums="$sums $tag $(sed -nE 's/^RESULT PPL.* mean nll ([0-9.]+),.*/\1/p' "$traces/ppl-$tag-$name.log")"
+    done
+    "$gpu_test" "$file" --ppl "$ids" --ctx "$ctx" --chunks 1 >"$traces/ppl-gpu-$name.log" 2>&1
+    sums="$sums gpu $(sed -nE 's/.*prompt pass \+ steps ppl ([0-9.]+).*/\1/p' "$traces/ppl-gpu-$name.log")"
+    sums="$sums steps $(sed -nE 's/.*steps only ppl ([0-9.]+).*/\1/p' "$traces/ppl-gpu-$name.log")"
+    echo "PPL $name: $(grep -h '^RESULT PPL' "$traces"/ppl-*-"$name".log | sed -nE 's/.* ppl ([0-9.]+),.*/\1/p' | tr '\n' ' ')| $(grep '^RESULT ppl' "$traces/ppl-gpu-$name.log")"
   done
-  local out
-  out=$("$gpu_test" "$file" --ppl "$ids" --ctx "$ctx" --chunks 1 2>&1)
-  echo "$out" | grep -E '^RESULT' || true
-  local gpu steps twin flt
-  gpu=$(echo "$out" | sed -nE 's/.*prompt pass \+ steps ppl ([0-9.]+).*/\1/p')
-  steps=$(echo "$out" | sed -nE 's/.*steps only ppl ([0-9.]+).*/\1/p')
-  twin=$(sed -nE 's/^RESULT PPL.* ppl ([0-9.]+),.*/\1/p' "$traces/ppl-twin.log")
-  flt=$(sed -nE 's/^RESULT PPL.* ppl ([0-9.]+),.*/\1/p' "$traces/ppl-float.log")
-  if [ -z "$gpu" ] || [ -z "$steps" ] || [ -z "$twin" ] || [ -z "$flt" ]; then
-    say "4 FAIL: a perplexity is missing (gpu '$gpu' steps '$steps' twin '$twin' float '$flt')"
-    fail=1
-    return
-  fi
+  local first
+  first=$(echo "$seqs" | awk '{print $1}')
+  local pvs
+  pvs=$("$gpu_test" "$file" --prompt-vs-step "$first" --lens "16 64 256 1000 1024 1025 1100 2049" 2>&1)
+  echo "$pvs" | grep -E '^PVS' || true
   local verdict
-  verdict=$(awk -v g="$gpu" -v s="$steps" -v t="$twin" -v f="$flt" -v r="$ref" 'function d(a,b){x=(a/b-1)*100; return x<0?-x:x}
-    BEGIN { ok = d(g,t)<=0.5 && d(g,f)<=1 && d(g,r)<=2 && d(g,s)<=0.5;
-      printf "%s: GPU %.4f; vs twin %.4f %.3f %% (<=0.5), vs float %.4f %.3f %% (<=1), vs reference engine %.4f %.3f %% (<=2), prompt pass vs steps only %.4f %.3f %% (<=0.5)", ok?"PASS":"FAIL", g, t, d(g,t), f, d(g,f), r, d(g,r), s, d(g,s) }')
+  verdict=$( { echo "$sums"; echo "$pvs" | grep -E '^PVS'; } | awk -v n="$n" -v r="$ref" '
+    NR == 1 { for (i = 1; i < NF; i += 2) { k = $i; v = $(i + 1);
+                if (k == "gpu" || k == "steps") s[k] += log(v); else s[k] += v; c[k]++ } next }
+    /^PVS/ { kl = $7 + 0; if (kl > klmax) klmax = kl; if ($0 ~ /DIFFERS/) differ++; pv++ }
+    function d(a, b) { x = (a / b - 1) * 100; return x < 0 ? -x : x }
+    END {
+      if (c["twin"] != n || c["float"] != n || c["floatf32"] != n || c["gpu"] != n || c["steps"] != n || pv != 8) {
+        print "FAIL: missing results"; exit }
+      t = exp(s["twin"] / n); f = exp(s["float"] / n); f32 = exp(s["floatf32"] / n)
+      g = exp(s["gpu"] / n); st = exp(s["steps"] / n)
+      lo = t; if (f < lo) lo = f; if (f32 < lo) lo = f32
+      hi = t; if (f > hi) hi = f; if (f32 > hi) hi = f32
+      lo = lo * 0.9975; hi = hi * 1.0025
+      a = g >= lo && g <= hi && st >= lo && st <= hi
+      b = d(g, r) <= 1 && d(st, r) <= 1
+      cc = d(g, st) <= 0.5 && klmax <= 2e-2 && differ == 0
+      printf "%s: %d sequences; GPU %.4f, steps only %.4f; (a) envelope [%.4f, %.4f] (twin %.4f, float+F16 %.4f, float f32 %.4f) %s; (b) reference engine %.4f: %.3f %% / %.3f %% %s; (c) paths %.3f %%, last-row KL max %.2e, top-1 differs %d %s",
+        (a && b && cc) ? "PASS" : "FAIL", n, g, st, lo, hi, t, f, f32, a ? "ok" : "MISS (a finding)",
+        r, d(g, r), d(st, r), b ? "ok" : "MISS", d(g, st), klmax, differ, cc ? "ok" : "MISS" }')
   case $verdict in
     PASS*) say "4 $verdict" ;;
     *) say "4 $verdict"; fail=1 ;;
   esac
+}
+
+item5() {
+  # Session state (A6): snapshot, restore (cold and over a warm session) and
+  # rollback replay bit-identical logits; refusals fail closed.
+  local file=${GEMMA4_FILE:-} seqs=${GEMMA4_PPL_IDS:-}
+  local gpu_test="$B/src/models/gemma4/gemma4_gpu_test"
+  local first out rc
+  first=$(echo "$seqs" | awk '{print $1}')
+  if [ -z "$file" ] || [ ! -s "$first" ]; then
+    say "5 FAIL: GEMMA4_FILE and GEMMA4_PPL_IDS are required"
+    fail=1
+    return
+  fi
+  out=$("$gpu_test" "$file" --state "$first" --starts "300 1100 2100" 2>&1)
+  rc=$?
+  echo "$out" | grep -E '^STATE' || true
+  if [ $rc -ne 0 ]; then
+    say "5 FAIL: $(echo "$out" | grep -E '^RESULT' | tail -1)"
+    fail=1
+  else
+    say "5 PASS: $(echo "$out" | grep -E '^RESULT' | tail -1)"
+  fi
 }
 
 for i in $items; do
@@ -219,6 +272,7 @@ for i in $items; do
     2) item2 ;;
     3) item3 ;;
     4) item4 ;;
+    5) item5 ;;
     *) say "$i PENDING: not in the script yet" ;;
   esac
 done

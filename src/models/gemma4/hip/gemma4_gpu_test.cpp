@@ -35,6 +35,13 @@
 //   gemma4_gpu_test FILE --prompt-vs-step IDS.bin --lens "64 1024 2049"
 //       per length, the last row's logits of the prompt pass against the
 //       same ids through decode steps (KL, relative error, top-1).
+//   gemma4_gpu_test FILE --state IDS.bin [--starts "300 1100 2100"]
+//       snapshot, restore (cold and over a warm session) and rollback must
+//       replay bit-identical logits; refusals fail closed.
+//   gemma4_gpu_test FILE --bench IDS.bin [--contexts "512 4096 32768"]
+//                   [--steps 64]
+//       prompt-pass and greedy decode rates per context; the first
+//       context's device-argmax tokens must equal the host-argmax path's.
 //
 // Exit 0 on success, 1 on a failure or a gate miss, 77 without arguments.
 
@@ -698,6 +705,213 @@ int PromptVsStep(const std::string& model, const std::string& ids_path,
   return 0;
 }
 
+/// Session state (A6, CONTRACT section 3): for each start position P0,
+/// P0 decode steps, a snapshot, N more steps (reference logits); then a
+/// rollback of N/2 and the same tokens again, and a restore of the snapshot
+/// into a reset session and the same N tokens again: every logits row must
+/// be bit-identical. Also checks the refusals (rollback > 2048 or past the
+/// start; a truncated or foreign snapshot).
+int State(const std::string& model, const std::string& ids_path,
+          const std::vector<std::uint32_t>& starts) {
+  constexpr std::uint32_t kN = 24;
+  std::vector<std::int32_t> ids;
+  {
+    File f = Open(ids_path, "rb");
+    std::int32_t v = 0;
+    while (f && std::fread(&v, sizeof(v), 1, f.get()) == 1) {
+      ids.push_back(v);
+    }
+  }
+  std::uint32_t longest = 0;
+  for (const auto p : starts) {
+    longest = std::max(longest, p + kN);
+  }
+  if (starts.empty() || ids.size() < longest) {
+    std::printf("RESULT state: %zu ids, need %u\n", ids.size(), longest);
+    return 1;
+  }
+  ids[0] = 2;
+  std::string error;
+  g4::EngineOptions opt;
+  opt.max_context = std::max<std::uint32_t>(longest, 1024);
+  auto engine = g4::Engine::Load(model, opt, &error);
+  if (!engine) {
+    std::printf("RESULT state: load: %s\n", error.c_str());
+    return 1;
+  }
+  const std::size_t V = engine->config().vocab_size;
+  int failed = 0;
+  const auto steps = [&](std::uint32_t from, std::uint32_t to,
+                         std::vector<float>* out) {
+    std::vector<float> row(V);
+    for (std::uint32_t r = from; r < to; ++r) {
+      if (!engine->DecodeStep(ids[r], row.data(), &error)) {
+        return false;
+      }
+      if (out != nullptr) {
+        out->insert(out->end(), row.begin(), row.end());
+      }
+    }
+    return true;
+  };
+  const auto same = [&](const std::vector<float>& a, const float* b,
+                        std::size_t n) {
+    return a.size() >= n && std::memcmp(a.data(), b, n * sizeof(float)) == 0;
+  };
+  for (const auto p0 : starts) {
+    std::vector<float> ref, again, restored;
+    std::vector<std::uint8_t> snap;
+    engine->Reset();
+    bool ok = steps(0, p0, nullptr) && engine->SaveSnapshot(snap, &error) &&
+              steps(p0, p0 + kN, &ref);
+    if (!ok) {
+      std::printf("STATE P0 %u: run: %s: FAIL\n", p0, error.c_str());
+      ++failed;
+      continue;
+    }
+    // Rollback of the last N/2 positions, then the same tokens.
+    const bool rb = engine->Rollback(kN / 2) &&
+                    engine->Position() == p0 + kN / 2 &&
+                    steps(p0 + kN / 2, p0 + kN, &again);
+    const bool rb_same =
+        rb && same(again, ref.data() + (kN / 2) * V, (kN / 2) * V);
+    // Restore into a reset session, then the same N tokens.
+    engine->Reset();
+    const bool rs = engine->RestoreSnapshot(snap, &error) &&
+                    engine->Position() == p0 && steps(p0, p0 + kN, &restored);
+    const bool rs_same = rs && same(restored, ref.data(), kN * V);
+    // Restore over a session at another position (warm session).
+    engine->Reset();
+    const bool warm =
+        steps(0, 7, nullptr) && engine->RestoreSnapshot(snap, &error);
+    std::vector<float> warm_rows;
+    const bool warm_same = warm && steps(p0, p0 + 4, &warm_rows) &&
+                           same(warm_rows, ref.data(), 4 * V);
+    std::printf(
+        "STATE P0 %u: snapshot %zu B; rollback %u then replay %s; "
+        "restore then replay %s; restore over a warm session %s\n",
+        p0, snap.size(), kN / 2, rb_same ? "bit-identical" : "DIFFERS",
+        rs_same ? "bit-identical" : "DIFFERS",
+        warm_same ? "bit-identical" : "DIFFERS");
+    failed += (rb_same && rs_same && warm_same) ? 0 : 1;
+    // Refusals: they must fail and leave a usable session.
+    std::vector<std::uint8_t> cut(snap.begin(), snap.end() - 2);
+    std::vector<std::uint8_t> foreign = snap;
+    foreign[0] ^= 0xFF;
+    engine->Reset();
+    const bool refusals =
+        !engine->Rollback(1) && !engine->RestoreSnapshot(cut, nullptr) &&
+        !engine->RestoreSnapshot(foreign, nullptr) && steps(0, 3, nullptr) &&
+        !engine->Rollback(2049) && !engine->Rollback(4);
+    std::printf(
+        "STATE P0 %u: refusals (rollback past start or > 2048, "
+        "truncated or foreign snapshot) %s\n",
+        p0, refusals ? "ok" : "WRONG");
+    failed += refusals ? 0 : 1;
+  }
+  std::printf("RESULT state: %zu start positions, %d failed\n", starts.size(),
+              failed);
+  return failed == 0 ? 0 : 1;
+}
+
+/// Speed: for each context C, the prompt pass over C ids (ids repeated when
+/// the file is shorter), then greedy decoding (Generate: device argmax, no
+/// host copy per step) timed over `steps` tokens after 4 warm-up steps. The
+/// first context's tokens are also produced through DecodeStep with host
+/// argmax: the two token lists must be equal (replies unchanged).
+int Bench(const std::string& model, const std::string& ids_path,
+          const std::vector<std::uint32_t>& contexts, std::uint32_t steps) {
+  std::vector<std::int32_t> base;
+  {
+    File f = Open(ids_path, "rb");
+    std::int32_t v = 0;
+    while (f && std::fread(&v, sizeof(v), 1, f.get()) == 1) {
+      base.push_back(v);
+    }
+  }
+  std::uint32_t longest = 0;
+  for (const auto c : contexts) {
+    longest = std::max(longest, c);
+  }
+  if (base.size() < 2 || contexts.empty() || steps == 0) {
+    std::printf("RESULT bench: arguments\n");
+    return 1;
+  }
+  std::vector<std::int32_t> ids;
+  while (ids.size() < longest) {
+    ids.insert(ids.end(), base.begin(), base.end());
+  }
+  ids[0] = 2;
+  std::string error;
+  g4::EngineOptions opt;
+  opt.max_context = longest + steps + 8;
+  auto engine = g4::Engine::Load(model, opt, &error);
+  if (!engine) {
+    std::printf("RESULT bench: load: %s\n", error.c_str());
+    return 1;
+  }
+  const std::size_t V = engine->config().vocab_size;
+  const auto now = [] { return std::chrono::steady_clock::now(); };
+  const auto secs = [](auto a, auto b) {
+    return std::chrono::duration<double>(b - a).count();
+  };
+  int failed = 0;
+  for (std::size_t ci = 0; ci < contexts.size(); ++ci) {
+    const std::uint32_t ctx = contexts[ci];
+    engine->Reset();
+    std::vector<float> logits(V);
+    const auto t0 = now();
+    if (!engine->Prefill(ids.data(), ctx, logits.data(), &error)) {
+      std::printf("RESULT bench: prompt pass %u: %s\n", ctx, error.c_str());
+      return 1;
+    }
+    const double prompt_s = secs(t0, now());
+    const auto first = static_cast<std::int32_t>(Argmax(logits.data(), V));
+    std::vector<std::int32_t> warm(4), out(steps);
+    if (!engine->Generate(first, 4, warm.data(), &error)) {
+      std::printf("RESULT bench: generate: %s\n", error.c_str());
+      return 1;
+    }
+    const auto t1 = now();
+    if (!engine->Generate(warm.back(), steps, out.data(), &error)) {
+      std::printf("RESULT bench: generate: %s\n", error.c_str());
+      return 1;
+    }
+    const double dec_s = secs(t1, now());
+    std::printf(
+        "BENCH ctx %u: prompt pass %.3f s = %.1f tok/s; decode %u "
+        "tokens %.3f s = %.2f tok/s\n",
+        ctx, prompt_s, ctx / prompt_s, steps, dec_s, steps / dec_s);
+    if (ci == 0) {
+      // The same tokens through DecodeStep with host argmax.
+      engine->Reset();
+      if (!engine->Prefill(ids.data(), ctx, logits.data(), &error)) {
+        return 1;
+      }
+      std::int32_t tok = first;
+      std::vector<std::int32_t> host_path;
+      for (std::uint32_t i = 0; i < 4 + steps; ++i) {
+        if (!engine->DecodeStep(tok, logits.data(), &error)) {
+          std::printf("RESULT bench: step: %s\n", error.c_str());
+          return 1;
+        }
+        tok = static_cast<std::int32_t>(Argmax(logits.data(), V));
+        host_path.push_back(tok);
+      }
+      std::vector<std::int32_t> dev_path(warm);
+      dev_path.insert(dev_path.end(), out.begin(), out.end());
+      const bool equal = dev_path == host_path;
+      std::printf(
+          "BENCH ctx %u: device-argmax tokens vs host-argmax tokens "
+          "(%zu): %s\n",
+          ctx, dev_path.size(), equal ? "equal" : "DIFFER");
+      failed += equal ? 0 : 1;
+    }
+  }
+  std::printf("RESULT bench: %s\n", failed == 0 ? "PASS" : "FAIL");
+  return failed == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -715,7 +929,10 @@ int main(int argc, char** argv) {
   const std::string model = argv[1];
   std::string gate, floor_path, ppl_ids;
   std::uint32_t ppl_ctx = 4096, ppl_chunks = 1;
-  std::string pvs_ids;
+  std::string pvs_ids, state_ids, bench_ids;
+  std::vector<std::uint32_t> bench_contexts = {512, 4096, 32768};
+  std::uint32_t bench_steps = 64;
+  std::vector<std::uint32_t> state_starts = {300, 1100, 2100};
   std::vector<std::uint32_t> pvs_lens;
   std::vector<std::string> teachers;
   std::vector<std::uint32_t> blocks = {0, 5, 29};
@@ -744,6 +961,26 @@ int main(int argc, char** argv) {
       ppl_ids = argv[++i];
     } else if (a == "--prompt-vs-step" && has) {
       pvs_ids = argv[++i];
+    } else if (a == "--bench" && has) {
+      bench_ids = argv[++i];
+    } else if (a == "--contexts" && has) {
+      bench_contexts.clear();
+      std::istringstream list(argv[++i]);
+      std::uint32_t v = 0;
+      while (list >> v) {
+        bench_contexts.push_back(v);
+      }
+    } else if (a == "--steps" && has) {
+      bench_steps = static_cast<std::uint32_t>(std::atoi(argv[++i]));
+    } else if (a == "--state" && has) {
+      state_ids = argv[++i];
+    } else if (a == "--starts" && has) {
+      state_starts.clear();
+      std::istringstream list(argv[++i]);
+      std::uint32_t v = 0;
+      while (list >> v) {
+        state_starts.push_back(v);
+      }
     } else if (a == "--lens" && has) {
       std::istringstream list(argv[++i]);
       std::uint32_t l = 0;
@@ -776,6 +1013,12 @@ int main(int argc, char** argv) {
   }
   if (!gate.empty()) {
     return BlockGate(model, gate, floor_path, blocks);
+  }
+  if (!bench_ids.empty()) {
+    return Bench(model, bench_ids, bench_contexts, bench_steps);
+  }
+  if (!state_ids.empty()) {
+    return State(model, state_ids, state_starts);
   }
   if (!pvs_ids.empty()) {
     return PromptVsStep(model, pvs_ids, pvs_lens);
