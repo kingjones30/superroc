@@ -6,6 +6,17 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.22.8] - 2026-12-09
+
+### Added
+
+- `tools/release-gate/release_gate.py` checks one or two running servers
+  from outside and writes one JSON report: repeatability, reply equality
+  between two servers, prompt-cache reuse, streamed against buffered
+  replies, concurrent requests, sampling seeds, replies cut by
+  `max_tokens`, error replies, and speed against a noise band measured on
+  the same server. A stage that compared nothing fails.
+
 ### Fixed
 
 - Reset, snapshot restore, prompt-cache capture and the end of a request
@@ -118,10 +129,9 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 - Requests with more than 128 function tools are accepted; duplicate
   names are still refused.
 - Speculative sampling (temperature above 0 with a drafter) no longer
-  returns a wrong token or acceptance under GPU load: the draft weights no longer overwrite the shared
-  slot that holds the block maximum before every wave has read it (141
-  wrong results in 40,000 launches under load before, 0 in 120,000
-  after; the kernel uses 1,024 bytes more shared memory).
+  returns a wrong token or acceptance under GPU load: the draft weights no
+  longer overwrite the shared slot that holds the block maximum before every
+  wave has read it.
 - Eleven kernels that reuse a reduced shared slot before every wave has
   read it - the layer norms of the Inkling 2 prompt path, the Qwen3-TTS
   decoder and the Ling-3 vision tower, the MiniMax H3 video encoder
@@ -155,18 +165,18 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 ### Changed
 
 - Qwen4-35B-A3B and Qwen3.8-Flash-Next prompt passes take 16,384 rows by
-  default (was 4,096) and their dense prompt GEMMs share one launch order,
-  in which a group of token tiles walks every row tile; results are
-  unchanged. Measured on one Strix Halo box against the previous build:
-  Qwen4-35B-A3B 3,148 -> 3,446 tok/s at 3,200 tokens and 2,952 -> 3,345 at
-  24,800 tokens; Flash-Next 2,103 -> 2,139 and 1,985 -> 2,038.
+  default (was 4,096), and their dense prompt GEMMs share one launch order
+  in which a group of token tiles walks every row tile. Replies are
+  unchanged: the prompt results do not depend on the pass size while it is
+  a multiple of 128 rows. A longer pass holds more device memory for its
+  scratch rows; `LFN_PREFILL_CHUNK=4096` gives the old size.
 - `SUPERROC_FN_PF_RES_BF16=1` (off by default) keeps the Qwen4-35B-A3B
   prompt-pass residual in BF16 between combines; values change slightly.
 - Qwen3.8 Flash-Next and Qwen4-35B-A3B decode: the mixer and
   linear-attention epilogues write the 8-bit rows the following 4-bit
   projections read, now with the same rounding as the stand-alone quantizer,
   so `SUPERROC_FN_MIX_FP4Q8` and `SUPERROC_FN_GDN_FP4Q8` are exact and on by
-  default (`=0` turns each off): 120 fewer launches per decode pass.
+  default (`=0` turns each off), with fewer launches per decode pass.
 - Qwen4-35B-A3B decode: one-row 8-bit projections over long rows (the mixer
   down projection, the router) load four steps of their blocks ahead;
   results are unchanged.
@@ -179,27 +189,46 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   eight-row-group order; results are unchanged.
 - Qwen4-35B-A3B prompt passes run the shared expert's gate and up
   projections and their SwiGLU in one launch; results are unchanged.
-- Qwen4-35B-A3B prompt passes are about 10 % faster: the linear-attention
-  projection runs fused with its convolution and one split projection
-  writes the attention query and gate (two exact family switches,
-  `SUPERROC_FN_PF_SSM_2048` and `SUPERROC_FN_PF_QSPLIT_2048`, replies
-  unchanged), and the hyper-connection mixer projections run on the fused
-  half-precision kernels (`SUPERROC_FN_PF_HCMIX_2048`, on by default; values
-  change slightly, so a reply to a long prompt can differ; `=0` gives the
-  separate projections).
+- Qwen4-35B-A3B on the ROCmFP4 file: faster prompt passes and decode. The
+  linear-attention projection runs fused with its convolution and one split
+  projection writes the attention query and gate (two exact family
+  switches, `SUPERROC_FN_PF_SSM_2048` and `SUPERROC_FN_PF_QSPLIT_2048`,
+  replies unchanged). On a Ryzen AI Max+ 395 with the MTP drafter at
+  `--draft-tokens 2`, thinking off, 0.22.7 against 0.22.8 with its defaults
+  in alternating runs, new prompts of 942 / 2,112 / 9,141 / 36,061 tokens
+  go from 2,533.4 / 2,720.6 / 2,545.3 / 2,470.2 to 2,917.6 / 3,255.3 /
+  3,081.6 / 3,059.3 tok/s and generation after them from 88.4 / 82.8 /
+  91.1 / 86.7 to 95.5 / 93.8 / 93.7 / 100.4 tok/s. On the official Q4_K_M
+  file the same comparison gives 2,360.6 / 2,580.4 / 2,460.5 / 2,424.2 ->
+  2,545.5 / 2,797.6 / 2,699.0 / 2,664.1 tok/s for the prompts and 93.6 /
+  82.9 / 92.2 / 87.3 -> 98.3 / 88.5 / 100.9 / 92.2 tok/s for generation,
+  with replies identical to 0.22.7.
+- Qwen4-35B-A3B on the ROCmFP4 file: the hyper-connection mixer projections
+  of a prompt pass run on the fused half-precision kernels by default
+  (`SUPERROC_FN_PF_HCMIX_2048`; `=0` gives the separate projections).
+  Values change slightly, so replies can differ from earlier releases (all
+  six speed-check requests of 942 to 36,068 tokens did; each build gave the
+  same reply on every run).
+  Perplexity on the long6k corpus, prompt pass (4,096 tokens, 2 chunks):
+  5.1271 with the route, 5.1037 without, 5.0726 for the official Q4_K_M
+  file; on wikitext (2,048 tokens, 3 chunks) 7.3275, 7.3380 and 7.3113.
+  Scored one token at a time (long6k): 5.1191 with the route, 5.1121
+  without, 5.0927 for the official file. With `SUPERROC_CANONICAL_CACHE=1`
+  the route is off (see Fixed).
 - Qwen4-35B-A3B: the drafter proposes with a whole-row hidden-state norm and
-  skips drafts below a top probability of 0.5 by default (generation about
-  5 % faster, replies unchanged); `LFN_MTP_HNORM_GROUPED=1` and
-  `LFN_MTP_P_MIN=off` give the old behaviour.
+  skips drafts below a top probability of 0.5 by default; greedy replies
+  are unchanged. `LFN_MTP_HNORM_GROUPED=1` and `LFN_MTP_P_MIN=off` give the
+  old behaviour.
 - Flint: long prompts compute faster and replies are identical. The
   prompt-pass attention of the full-attention and sliding-window layers and
   the decode split-K combine read the key/value cache in their own forms
   (`SUPERROC_FLINT_PF_ATTN`, `SUPERROC_FLINT_PF_SWA`,
   `SUPERROC_FLINT_COMBINE_PF`, on in the exact recipe tier; per-token losses
-  are identical). Measured on one Ryzen AI Max+ 395, alternating sessions:
-  prompts of 32,533 tokens go from 2,058 to 2,286 tok/s and prompts of
-  57,542 tokens from 1,550 to 1,765 tok/s; generation after those prompts
-  goes from 52.74 to 54.01 and from 44.50 to 46.37 tok/s.
+  are identical). On a Ryzen AI Max+ 395 with `--recipe tuned`, 0.22.7
+  against 0.22.8 in alternating runs, a prompt of 32,614 tokens goes from
+  2,002.9 to 2,207.3 tok/s on Flint and from 2,030.2 to 2,220.3 tok/s on
+  Flint 1.1, and generation after it from 51.39 to 52.87 and from 51.47 to
+  53.09 tok/s; replies are identical.
 
 ## [0.22.7] - 2026-12-07
 
