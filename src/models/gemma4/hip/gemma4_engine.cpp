@@ -18,6 +18,8 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+#include "src/core/rocm_fp4/superroc_fp4_wmma.hpp"
 #include "src/models/gemma4/hip/gemma4_attention.hpp"
 #include "src/models/gemma4/hip/gemma4_kernels.hpp"
 #include "src/models/gemma4/hip/gemma4_moe.hpp"
@@ -100,6 +102,9 @@ struct DevLayer {
   float* layer_output_scale{nullptr};
 };
 
+/// Rows of one prompt-pass chunk (the ring holds window + chunk rows).
+constexpr std::uint32_t kPromptChunk = 2048;
+
 Gemma4WeightType KernelType(GgmlType t) {
   switch (t) {
     case GgmlType::kQ4_0_ROCMFP4:
@@ -110,6 +115,10 @@ Gemma4WeightType KernelType(GgmlType t) {
       return Gemma4WeightType::kQ8_0;
   }
 }
+
+bool RingCopy(std::uint8_t* ring, std::uint8_t* host, std::uint32_t first,
+              std::uint32_t count, std::uint32_t ring_rows,
+              std::size_t row_bytes, bool to_host);
 
 }  // namespace
 
@@ -140,6 +149,66 @@ struct Engine::Impl {
   std::size_t attn_scratch_bytes{0};
   hipStream_t stream{nullptr};
   EngineTrace trace;
+  // Gate calibration (EngineInject): lazily made device copies.
+  std::vector<float*> inject_scale_sq;
+  float* inject_ones{nullptr};
+
+  /// Block `il`'s ring as the sliding attention reads it.
+  Gemma4RingView SlidingRing(std::uint32_t il) const {
+    Gemma4RingView ring = rings[il];
+    if (options.inject == EngineInject::kWindowOffByOne) {
+      ring.window += 1;
+    }
+    return ring;
+  }
+  /// The per-expert scale block `il`'s router applies.
+  const float* ExpertScale(std::uint32_t il) {
+    return options.inject == EngineInject::kExpertScaleTwice
+               ? InjectScaleSquared(il)
+               : layers[il].down_exps_scale;
+  }
+  /// Block `il`'s RoPE (full blocks: the frequency factors).
+  Gemma4RopeParams FullRope(std::uint32_t il) {
+    const bool bad =
+        options.inject == EngineInject::kRopeFactorsIgnored && il == 5;
+    return {config.rope_freq_base, bad ? InjectOnes() : rope_factors,
+            static_cast<std::uint32_t>(layers[il].head_dim)};
+  }
+
+  /// A device copy of `n` host floats (kept until the engine is freed).
+  float* InjectUpload(const std::vector<float>& host) {
+    std::size_t unused = 0;
+    float* p = Alloc<float>(host.size(), &unused);
+    if (p != nullptr && hipMemcpy(p, host.data(), host.size() * sizeof(float),
+                                  hipMemcpyHostToDevice) != hipSuccess) {
+      return nullptr;
+    }
+    return p;
+  }
+  float* InjectOnes() {
+    if (inject_ones == nullptr) {
+      inject_ones = InjectUpload(std::vector<float>(512, 1.0F));
+    }
+    return inject_ones;
+  }
+  /// The square of block `il`'s per-expert scale.
+  float* InjectScaleSquared(std::uint32_t il) {
+    inject_scale_sq.resize(config.block_count, nullptr);
+    if (inject_scale_sq[il] == nullptr) {
+      std::vector<float> s(config.expert_count);
+      (void)hipStreamSynchronize(stream);
+      if (hipMemcpy(s.data(), layers[il].down_exps_scale,
+                    s.size() * sizeof(float),
+                    hipMemcpyDeviceToHost) != hipSuccess) {
+        return nullptr;
+      }
+      for (auto& x : s) {
+        x *= x;
+      }
+      inject_scale_sq[il] = InjectUpload(s);
+    }
+    return inject_scale_sq[il];
+  }
 
   ~Impl() {
     if (stream != nullptr) {
@@ -271,6 +340,229 @@ struct Engine::Impl {
     superroc::hip::LaunchGEMV(t.p, t.type, xin, y, t.rows, t.cols, stream);
   }
 
+  // Prompt-pass scratch (CONTRACT: chunk <= 2048 rows), made on first use.
+  std::uint32_t pf_rows{0};
+  float *px{}, *ph{}, *pq{}, *pk{}, *pv{}, *pattn{}, *po{}, *pattn_out{}, *pm{},
+      *pdense{}, *prouter_in{}, *prouter_logits{}, *proute_w{}, *pmoe_in{},
+      *pmoe{}, *pf{};
+  std::int32_t* proute_ids{nullptr};
+  void* pq8{nullptr};
+
+  static std::size_t Q8TileBytes(std::uint32_t rows, std::size_t k) {
+    return static_cast<std::size_t>((rows + 15) / 16) * (k / 32) * 576;
+  }
+
+  bool EnsurePrompt(std::string* error) {
+    if (pf_rows != 0) {
+      return true;
+    }
+    const std::uint32_t n = kPromptChunk;
+    const std::size_t H = config.hidden_size;
+    std::size_t qw = 0, kvw = 0;
+    for (std::uint32_t il = 0; il < config.block_count; ++il) {
+      qw = std::max(
+          qw, static_cast<std::size_t>(config.num_heads) * config.HeadDim(il));
+      kvw = std::max(kvw, static_cast<std::size_t>(config.HeadCountKv(il)) *
+                              config.HeadDim(il));
+    }
+    std::size_t sb = 0;
+    const auto rows = [&](std::size_t w) {
+      return Alloc<float>(static_cast<std::size_t>(n) * w, &sb);
+    };
+    px = rows(H);
+    ph = rows(H);
+    pq = rows(qw);
+    pk = rows(kvw);
+    pv = rows(kvw);
+    pattn = rows(qw);
+    po = rows(H);
+    pattn_out = rows(H);
+    pm = rows(H);
+    pdense = rows(H);
+    prouter_in = rows(H);
+    prouter_logits = rows(config.expert_count);
+    proute_w = rows(config.expert_used_count);
+    pmoe_in = rows(H);
+    pmoe = rows(H);
+    pf = rows(H);
+    proute_ids = Alloc<std::int32_t>(
+        static_cast<std::size_t>(n) * config.expert_used_count, &sb);
+    pq8 = Alloc<std::uint8_t>(Q8TileBytes(n, std::max(qw, H)), &sb);
+    for (void* ptr :
+         {static_cast<void*>(px), static_cast<void*>(ph),
+          static_cast<void*>(pq), static_cast<void*>(pk),
+          static_cast<void*>(pv), static_cast<void*>(pattn),
+          static_cast<void*>(po), static_cast<void*>(pattn_out),
+          static_cast<void*>(pm), static_cast<void*>(pdense),
+          static_cast<void*>(prouter_in), static_cast<void*>(prouter_logits),
+          static_cast<void*>(proute_w), static_cast<void*>(pmoe_in),
+          static_cast<void*>(pmoe), static_cast<void*>(pf),
+          static_cast<void*>(proute_ids), pq8}) {
+      if (ptr == nullptr) {
+        if (error != nullptr) {
+          *error = "prompt-pass scratch allocation failed";
+        }
+        return false;
+      }
+    }
+    pf_rows = n;
+    return true;
+  }
+
+  /// y [n][t.rows] = x [n][t.cols] through t: the int8 WMMA GEMM for the
+  /// 4-bit types (Q8_1 activations, the decode GEMV's numerics), else one
+  /// GEMV per row.
+  bool Rows(const DevTensor& t, const float* xin, std::uint32_t n, float* y,
+            std::string* error) {
+    if (t.type == GgmlType::kQ4_0_ROCMFP4 ||
+        t.type == GgmlType::kQ4_0_ROCMFP4_FAST) {
+      // The rocm_fp4 launchers use the null stream: drain ours first and
+      // wait for theirs after.
+      const int qt = t.type == GgmlType::kQ4_0_ROCMFP4
+                         ? SUPERROC_FP4_Q4_0_ROCMFP4
+                         : SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
+      int rc = hipStreamSynchronize(stream) == hipSuccess
+                   ? SUPERROC_FP4_OK
+                   : SUPERROC_FP4_ERR_HIP;
+      if (rc == SUPERROC_FP4_OK) {
+        rc = superroc_fp4_wmma_quant(xin, nullptr, nullptr, pq8,
+                                     static_cast<int>(n),
+                                     static_cast<int>(t.cols));
+      }
+      if (rc == SUPERROC_FP4_OK) {
+        rc = superroc_fp4_wmma_gemm_dense(
+            qt, t.p, pq8, y, static_cast<int>(t.cols), static_cast<int>(t.rows),
+            static_cast<int>(n));
+      }
+      if (rc == SUPERROC_FP4_OK &&
+          hipStreamSynchronize(nullptr) != hipSuccess) {
+        rc = SUPERROC_FP4_ERR_HIP;
+      }
+      if (rc != SUPERROC_FP4_OK) {
+        if (error != nullptr) {
+          *error = "prompt GEMM failed";
+        }
+        return false;
+      }
+      return true;
+    }
+    for (std::uint32_t r = 0; r < n; ++r) {
+      Gemv(t, xin + static_cast<std::size_t>(r) * t.cols,
+           y + static_cast<std::size_t>(r) * t.rows);
+    }
+    return true;
+  }
+
+  /// One block over n rows at positions pos0 .. pos0+n-1 (the prompt pass,
+  /// PHASE2-SPEC 3.5); px holds the input rows and receives the output rows.
+  bool BlockRows(std::uint32_t il, std::uint32_t pos0, std::uint32_t n,
+                 std::string* error) {
+    const DevLayer& l = layers[il];
+    const std::size_t H = config.hidden_size;
+    const std::size_t nq = config.num_heads;
+    const float eps = config.rms_eps;
+    const auto nq32 = static_cast<std::uint32_t>(nq);
+    superroc::hip::LaunchBatchedRMSNorm(px, l.attn_norm, ph, nullptr, n, H, eps,
+                                        stream);
+    if (!Rows(l.q, ph, n, pq, error) || !Rows(l.k, ph, n, pk, error)) {
+      return false;
+    }
+    if (l.full) {
+      const Gemma4RopeParams rope = FullRope(il);
+      if (!Check(Gemma4QkNormRopeWriteFull(pq, pk, l.q_norm, eps, rope, pos0, n,
+                                           nq32, planes[il], stream),
+                 "Gemma4QkNormRopeWriteFull", error) ||
+          !Check(Gemma4AttnFullPrefill(pq, planes[il], l.k_norm, rope, pos0, n,
+                                       nq32, pattn, stream),
+                 "Gemma4AttnFullPrefill", error)) {
+        return false;
+      }
+    } else {
+      if (!Rows(l.v, ph, n, pv, error)) {
+        return false;
+      }
+      const Gemma4RopeParams rope{config.rope_freq_base_swa, nullptr,
+                                  static_cast<std::uint32_t>(l.head_dim)};
+      if (!Check(Gemma4QkNormRopeWriteSliding(pq, pk, pv, l.q_norm, l.k_norm,
+                                              eps, rope, pos0, n, nq32,
+                                              rings[il], stream),
+                 "Gemma4QkNormRopeWriteSliding", error) ||
+          !Check(Gemma4AttnSlidingPrefill(pq, rings[il], pos0, n, nq32, pattn,
+                                          stream),
+                 "Gemma4AttnSlidingPrefill", error)) {
+        return false;
+      }
+    }
+    if (!Rows(l.o, pattn, n, po, error)) {
+      return false;
+    }
+    superroc::hip::LaunchBatchedRMSNorm(po, l.post_attention_norm, ph, nullptr,
+                                        n, H, eps, stream);
+    superroc::hip::LaunchBatchedResidualAdd(ph, px, pattn_out, n, H, stream);
+
+    superroc::hip::LaunchBatchedRMSNorm(pattn_out, l.ffn_norm, pm, nullptr, n,
+                                        H, eps, stream);
+    if (!Check(Gemma4DenseGeluPrefill(
+                   KernelType(l.gate.type), l.gate.p, l.up.p, l.down.p, pm, n,
+                   static_cast<std::uint32_t>(H),
+                   static_cast<std::uint32_t>(config.feed_forward_length),
+                   pdense, stream),
+               "Gemma4DenseGeluPrefill", error)) {
+      return false;
+    }
+    superroc::hip::LaunchBatchedRMSNorm(pdense, l.post_ffw_norm_1, pm, nullptr,
+                                        n, H, eps, stream);
+
+    const std::size_t E = config.expert_count;
+    const std::size_t K = config.expert_used_count;
+    if (!Check(Gemma4RouterInput(pattn_out, l.gate_inp_scale,
+                                 1.0F / std::sqrt(static_cast<float>(H)), eps,
+                                 H, n, prouter_in, stream),
+               "Gemma4RouterInput", error)) {
+      return false;
+    }
+    if (!Rows(l.gate_inp, prouter_in, n, prouter_logits, error)) {
+      return false;
+    }
+    if (!Check(Gemma4RouteRows(prouter_logits, l.down_exps_scale, n,
+                               static_cast<std::uint32_t>(E),
+                               static_cast<std::uint32_t>(K), proute_ids,
+                               proute_w, stream),
+               "Gemma4RouteRows", error)) {
+      return false;
+    }
+    superroc::hip::LaunchBatchedRMSNorm(pattn_out, l.pre_ffw_norm_2, pmoe_in,
+                                        nullptr, n, H, eps, stream);
+    if (!Check(
+            Gemma4ExpertGeluPrefill(
+                KernelType(l.gate_up_exps.type), l.gate_up_exps.p,
+                l.down_exps.p, pmoe_in, proute_ids, proute_w, n,
+                static_cast<std::uint32_t>(K), static_cast<std::uint32_t>(E),
+                static_cast<std::uint32_t>(H),
+                static_cast<std::uint32_t>(config.expert_feed_forward_length),
+                pmoe, stream),
+            "Gemma4ExpertGeluPrefill", error)) {
+      return false;
+    }
+    superroc::hip::LaunchBatchedRMSNorm(pmoe, l.post_ffw_norm_2, pmoe_in,
+                                        nullptr, n, H, eps, stream);
+    superroc::hip::LaunchBatchedResidualAdd(pm, pmoe_in, pf, n, H, stream);
+    superroc::hip::LaunchBatchedRMSNorm(pf, l.post_ffw_norm, ph, nullptr, n, H,
+                                        eps, stream);
+    if (!Check(Gemma4AddScale(ph, pattn_out, l.layer_output_scale, n * H, px,
+                              stream),
+               "Gemma4AddScale", error)) {
+      return false;
+    }
+    if (hipGetLastError() != hipSuccess) {
+      if (error != nullptr) {
+        *error = HipError("prompt block launch");
+      }
+      return false;
+    }
+    return true;
+  }
+
   /// One block for the row at position `pos`; x holds the block input and
   /// receives its output.
   bool Block(std::uint32_t il, std::uint32_t pos, std::string* error) {
@@ -288,8 +580,7 @@ struct Engine::Impl {
     Emit(b, "Qcur", q, nq * d);
     Emit(b, "Kcur", k, l.kv_heads * d);
     if (l.full) {
-      const Gemma4RopeParams rope{config.rope_freq_base, rope_factors,
-                                  static_cast<std::uint32_t>(d)};
+      const Gemma4RopeParams rope = FullRope(il);
       if (!Check(Gemma4QkNormRopeWriteFull(q, k, l.q_norm, eps, rope, pos, 1,
                                            static_cast<std::uint32_t>(nq),
                                            planes[il], stream),
@@ -308,17 +599,37 @@ struct Engine::Impl {
       Gemv(l.v, h, v);
       const Gemma4RopeParams rope{config.rope_freq_base_swa, nullptr,
                                   static_cast<std::uint32_t>(d)};
+      const std::size_t vw = l.kv_heads * d;
+      std::vector<float> raw_v;
+      if (options.inject == EngineInject::kVNormSkipped) {
+        raw_v.resize(vw);
+        (void)hipStreamSynchronize(stream);
+        (void)hipMemcpy(raw_v.data(), v, vw * sizeof(float),
+                        hipMemcpyDeviceToHost);
+      }
       if (!Check(Gemma4QkNormRopeWriteSliding(
                      q, k, v, l.q_norm, l.k_norm, eps, rope, pos, 1,
                      static_cast<std::uint32_t>(nq), rings[il], stream),
                  "Gemma4QkNormRopeWriteSliding", error)) {
         return false;
       }
+      if (!raw_v.empty()) {
+        // Overwrite this row's stored V with the un-normed projection.
+        std::vector<std::uint16_t> half(vw);
+        for (std::size_t i = 0; i < vw; ++i) {
+          half[i] = quant::FloatToFp16(raw_v[i]);
+        }
+        (void)hipStreamSynchronize(stream);
+        (void)RingCopy(reinterpret_cast<std::uint8_t*>(rings[il].v),
+                       reinterpret_cast<std::uint8_t*>(half.data()), pos, 1,
+                       rings[il].rows, vw * sizeof(std::uint16_t), false);
+      }
+      const Gemma4RingView ring = SlidingRing(il);
       Emit(b, "Qcur_pos", q, nq * d);
       Emit(b, "Kcur_pos", k, l.kv_heads * d);
       Emit(b, "Vcur_normed", v, l.kv_heads * d);
       if (!Check(Gemma4AttnSlidingDecode(
-                     q, rings[il], pos, static_cast<std::uint32_t>(nq), attn,
+                     q, ring, pos, static_cast<std::uint32_t>(nq), attn,
                      attn_scratch, attn_scratch_bytes, stream),
                  "Gemma4AttnSlidingDecode", error)) {
         return false;
@@ -334,7 +645,11 @@ struct Engine::Impl {
     Emit(b, "attn_out", attn_out, H);
 
     // Dense GELU branch.
-    superroc::hip::LaunchRMSNorm(attn_out, l.ffn_norm, m, H, eps, stream);
+    superroc::hip::LaunchRMSNorm(attn_out,
+                                 options.inject == EngineInject::kFfnNormSwapped
+                                     ? l.pre_ffw_norm_2
+                                     : l.ffn_norm,
+                                 m, H, eps, stream);
     Emit(b, "ffn_norm_1", m, H);
     if (!Check(Gemma4DenseGeluDecode(
                    KernelType(l.gate.type), l.gate.p, l.up.p, l.down.p, m,
@@ -358,7 +673,7 @@ struct Engine::Impl {
     }
     Gemv(l.gate_inp, router_in, router_logits);
     Emit(b, "ffn_moe_logits", router_logits, E);
-    if (!Check(Gemma4RouteRows(router_logits, l.down_exps_scale, 1,
+    if (!Check(Gemma4RouteRows(router_logits, ExpertScale(il), 1,
                                static_cast<std::uint32_t>(E),
                                static_cast<std::uint32_t>(K), route_ids,
                                route_w, stream),
@@ -389,7 +704,11 @@ struct Engine::Impl {
     Emit(b, "ffn_moe_combined", f, H);
     superroc::hip::LaunchRMSNorm(f, l.post_ffw_norm, h, H, eps, stream);
     Emit(b, "ffn_post_norm", h, H);
-    if (!Check(Gemma4AddScale(h, attn_out, l.layer_output_scale, H, x, stream),
+    const float* out_scale =
+        options.inject == EngineInject::kLayerOutputScaleMissing
+            ? InjectOnes()
+            : l.layer_output_scale;
+    if (!Check(Gemma4AddScale(h, attn_out, out_scale, H, x, stream),
                "Gemma4AddScale", error)) {
       return false;
     }
@@ -838,6 +1157,164 @@ bool Engine::DecodeStep(std::int32_t token, float* logits,
     return false;
   }
   ++e.position;
+  return true;
+}
+
+bool Engine::RunAttention(std::uint32_t block, std::uint32_t pos,
+                          const float* q_row, float* out_row,
+                          std::string* error_msg) {
+  Impl& e = *impl_;
+  const Config& c = e.config;
+  if (block >= c.block_count || pos >= e.options.max_context ||
+      q_row == nullptr || out_row == nullptr) {
+    if (error_msg != nullptr) {
+      *error_msg = "attention stage arguments";
+    }
+    return false;
+  }
+  const auto nq = static_cast<std::uint32_t>(c.num_heads);
+  const std::size_t width = static_cast<std::size_t>(nq) * c.HeadDim(block);
+  if (hipMemcpyAsync(e.q, q_row, width * sizeof(float), hipMemcpyHostToDevice,
+                     e.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("attention stage upload");
+    }
+    return false;
+  }
+  const Gemma4Status st =
+      c.IsFull(block)
+          ? Gemma4AttnFullDecode(e.q, e.planes[block], e.layers[block].k_norm,
+                                 e.FullRope(block), pos, nq, e.attn,
+                                 e.attn_scratch, e.attn_scratch_bytes, e.stream)
+          : Gemma4AttnSlidingDecode(e.q, e.SlidingRing(block), pos, nq, e.attn,
+                                    e.attn_scratch, e.attn_scratch_bytes,
+                                    e.stream);
+  if (!e.Check(st, "attention stage", error_msg)) {
+    return false;
+  }
+  if (hipMemcpyAsync(out_row, e.attn, width * sizeof(float),
+                     hipMemcpyDeviceToHost, e.stream) != hipSuccess ||
+      hipStreamSynchronize(e.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("attention stage");
+    }
+    return false;
+  }
+  return true;
+}
+
+bool Engine::RunRoute(std::uint32_t block, const float* logits_row,
+                      std::int32_t* ids, float* weights,
+                      std::string* error_msg) {
+  Impl& e = *impl_;
+  const Config& c = e.config;
+  if (block >= c.block_count || logits_row == nullptr || ids == nullptr ||
+      weights == nullptr) {
+    if (error_msg != nullptr) {
+      *error_msg = "route stage arguments";
+    }
+    return false;
+  }
+  const std::size_t E = c.expert_count;
+  const std::size_t K = c.expert_used_count;
+  if (hipMemcpyAsync(e.router_logits, logits_row, E * sizeof(float),
+                     hipMemcpyHostToDevice, e.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("route stage upload");
+    }
+    return false;
+  }
+  if (!e.Check(Gemma4RouteRows(e.router_logits, e.ExpertScale(block), 1,
+                               static_cast<std::uint32_t>(E),
+                               static_cast<std::uint32_t>(K), e.route_ids,
+                               e.route_w, e.stream),
+               "route stage", error_msg)) {
+    return false;
+  }
+  if (hipMemcpyAsync(ids, e.route_ids, K * sizeof(std::int32_t),
+                     hipMemcpyDeviceToHost, e.stream) != hipSuccess ||
+      hipMemcpyAsync(weights, e.route_w, K * sizeof(float),
+                     hipMemcpyDeviceToHost, e.stream) != hipSuccess ||
+      hipStreamSynchronize(e.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("route stage");
+    }
+    return false;
+  }
+  return true;
+}
+
+bool Engine::Prefill(const std::int32_t* tokens, std::size_t count,
+                     float* logits, std::string* error_msg) {
+  Impl& e = *impl_;
+  const Config& c = e.config;
+  if (tokens == nullptr || count == 0 ||
+      e.position + count > e.options.max_context) {
+    if (error_msg != nullptr) {
+      *error_msg = "prompt does not fit the session";
+    }
+    return false;
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    if (tokens[i] < 0 ||
+        static_cast<std::uint32_t>(tokens[i]) >= c.vocab_size) {
+      if (error_msg != nullptr) {
+        *error_msg = "token outside the vocabulary";
+      }
+      return false;
+    }
+  }
+  if (!e.EnsurePrompt(error_msg)) {
+    return false;
+  }
+  const std::size_t H = c.hidden_size;
+  std::size_t done = 0;
+  while (done < count) {
+    const auto n = static_cast<std::uint32_t>(
+        std::min<std::size_t>(count - done, kPromptChunk));
+    for (std::uint32_t r = 0; r < n; ++r) {
+      superroc::hip::LaunchEmbeddingLookup(
+          e.embd.p, e.embd.type, static_cast<std::uint32_t>(tokens[done + r]),
+          e.px + static_cast<std::size_t>(r) * H, H, e.stream);
+    }
+    if (!e.Check(Gemma4Scale(e.px, n * H, std::sqrt(static_cast<float>(H)),
+                             e.stream),
+                 "Gemma4Scale", error_msg)) {
+      return false;
+    }
+    for (std::uint32_t il = 0; il < c.block_count; ++il) {
+      if (!e.BlockRows(il, e.position, n, error_msg)) {
+        return false;
+      }
+    }
+    e.position += n;
+    done += n;
+    if (done == count) {
+      // The head on the last row only.
+      superroc::hip::LaunchRMSNorm(e.px + static_cast<std::size_t>(n - 1) * H,
+                                   e.output_norm, e.h, H, c.rms_eps, e.stream);
+      e.Gemv(e.embd, e.h, e.logits);
+      if (!e.Check(Gemma4Softcap(e.logits, c.vocab_size,
+                                 c.final_logit_softcapping, e.stream),
+                   "Gemma4Softcap", error_msg)) {
+        return false;
+      }
+      if (logits != nullptr &&
+          hipMemcpyAsync(logits, e.logits, c.vocab_size * sizeof(float),
+                         hipMemcpyDeviceToHost, e.stream) != hipSuccess) {
+        if (error_msg != nullptr) {
+          *error_msg = HipError("logits copy");
+        }
+        return false;
+      }
+    }
+    if (hipStreamSynchronize(e.stream) != hipSuccess) {
+      if (error_msg != nullptr) {
+        *error_msg = HipError("prompt pass");
+      }
+      return false;
+    }
+  }
   return true;
 }
 

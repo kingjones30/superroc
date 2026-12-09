@@ -623,6 +623,10 @@ bool ReferenceModel::Forward(std::span<const std::int32_t> tokens,
     const std::size_t nkv = c_.HeadCountKv(il);
     const float base = full ? c_.rope_freq_base : c_.rope_freq_base_swa;
     const float* factors = full ? rope_factors_.data() : nullptr;
+    if (replay_inputs_ != nullptr && il < replay_inputs_->size() &&
+        (*replay_inputs_)[il].size() == n * H) {
+      std::copy_n((*replay_inputs_)[il].data(), n * H, x_.data());
+    }
     if (capture_inputs_) {
       block_inputs_.resize(c_.block_count);
       block_inputs_[il].assign(x_.begin(), x_.begin() + n * H);

@@ -38,7 +38,13 @@
 // --ppl IDS [--ctx N] [--chunks C]: perplexity over the int32 ids in IDS in
 // the reference engine's scoring (no records needed).
 // --export-blocks FILE: the first prompt's per-block inputs, K/V history and
-// traced tensors, the input of the per-block GPU gate.
+// traced tensors, the input of the per-block GPU gate. --replay-inputs FILE
+// (with --export-blocks) runs every block on the block inputs of another
+// export of the same prompt: the gate's floor (other numerics, same inputs).
+// --export-only "0 5 29" keeps the traced tensors of those blocks only (the
+// inputs and K/V history of every block are always written).
+// --forced feeds the record's own continuation (teacher forcing) and scores
+// every row, the protocol of gemma4_gpu_test --teacher.
 //
 // Exit 0 when every row's top-1 agrees, the mean KL is at most 1e-4 and
 // every continuation is identical; 1 otherwise; 77 without arguments (the
@@ -54,6 +60,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -248,8 +255,14 @@ struct BlockTraces {
     std::vector<float> data;
   };
   std::vector<Tensor> tensors;
+  /// Blocks whose tensors are kept (empty: every block and block -1).
+  std::vector<std::int32_t> only;
   void operator()(std::int32_t block, const char* name, const float* data,
                   std::size_t width, std::size_t rows) {
+    if (!only.empty() &&
+        std::find(only.begin(), only.end(), block) == only.end()) {
+      return;
+    }
     tensors.push_back({block, name, width, rows,
                        std::vector<float>(data, data + width * rows)});
   }
@@ -302,6 +315,56 @@ bool ExportBlocks(const std::string& path, const gemma4::ReferenceModel& model,
     put_tensors(static_cast<std::int32_t>(b));
   }
   put_tensors(-1);
+  return true;
+}
+
+/// The per-block inputs of an --export-blocks file (the other parts skipped).
+bool ReadBlockInputs(const std::string& path, const gemma4::Config& c,
+                     std::vector<std::vector<float>>* inputs,
+                     std::uint32_t* rows_out) {
+  std::unique_ptr<FILE, int (*)(FILE*)> f(std::fopen(path.c_str(), "rb"),
+                                          &std::fclose);
+  if (!f) {
+    return false;
+  }
+  const auto get32 = [&](std::uint32_t* v) {
+    return std::fread(v, sizeof(*v), 1, f.get()) == 1;
+  };
+  std::uint32_t magic = 0, blocks = 0, rows = 0, hidden = 0;
+  if (!get32(&magic) || !get32(&blocks) || !get32(&rows) || !get32(&hidden) ||
+      magic != 0x4B423447U || blocks != c.block_count ||
+      hidden != c.hidden_size || rows == 0) {
+    return false;
+  }
+  inputs->assign(blocks, {});
+  for (std::uint32_t b = 0; b < blocks; ++b) {
+    auto& in = (*inputs)[b];
+    in.resize(static_cast<std::size_t>(rows) * hidden);
+    if (std::fread(in.data(), sizeof(float), in.size(), f.get()) != in.size()) {
+      return false;
+    }
+    const long kv = static_cast<long>(rows) * c.HeadCountKv(b) * c.HeadDim(b) *
+                    static_cast<long>(sizeof(float));
+    if (std::fseek(f.get(), 2 * kv, SEEK_CUR) != 0) {
+      return false;
+    }
+    std::uint32_t count = 0;
+    if (!get32(&count)) {
+      return false;
+    }
+    for (std::uint32_t t = 0; t < count; ++t) {
+      std::uint32_t len = 0, width = 0, trows = 0;
+      if (!get32(&len) || std::fseek(f.get(), len, SEEK_CUR) != 0 ||
+          !get32(&width) || !get32(&trows) ||
+          std::fseek(f.get(),
+                     static_cast<long>(width) * trows *
+                         static_cast<long>(sizeof(float)),
+                     SEEK_CUR) != 0) {
+        return false;
+      }
+    }
+  }
+  *rows_out = rows;
   return true;
 }
 
@@ -372,12 +435,14 @@ int RunPerplexity(gemma4::ReferenceModel& model, const std::string& ids_path,
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fprintf(stderr,
-                 "usage: %s <model.gguf> --ref DIR --prompts NAME[,NAME...] "
-                 "[--numerics engine|float] [--expert-scale-applications N] "
-                 "[--max-context N] [--sums DIR] [--rows] [--save DIR] "
-                 "[--f32-accumulation] [--kv-half]\n",
-                 argv[0]);
+    std::fprintf(
+        stderr,
+        "usage: %s <model.gguf> --ref DIR --prompts NAME[,NAME...] "
+        "[--numerics engine|float] [--expert-scale-applications N] "
+        "[--max-context N] [--sums DIR] [--rows] [--save DIR] "
+        "[--f32-accumulation] [--kv-half] [--forced] [--export-blocks FILE "
+        "[--replay-inputs FILE] [--export-only LIST]]\n",
+        argv[0]);
     return 77;
   }
   const std::string model_path = argv[1];
@@ -390,6 +455,9 @@ int main(int argc, char** argv) {
   std::string gelu_mode;
   std::string ppl_ids;
   std::string export_blocks;
+  std::string replay_inputs;
+  bool forced = false;
+  std::vector<std::int32_t> export_only;
   std::uint32_t ppl_ctx = 2048;
   std::uint32_t ppl_chunks = 2;
   gemma4::ReferenceOptions opt;
@@ -428,6 +496,16 @@ int main(int argc, char** argv) {
       ppl_chunks = static_cast<std::uint32_t>(std::atoi(argv[++i]));
     } else if (a == "--export-blocks" && has) {
       export_blocks = argv[++i];
+    } else if (a == "--export-only" && has) {
+      std::istringstream list(argv[++i]);
+      std::int32_t blk = 0;
+      while (list >> blk) {
+        export_only.push_back(blk);
+      }
+    } else if (a == "--forced") {
+      forced = true;
+    } else if (a == "--replay-inputs" && has) {
+      replay_inputs = argv[++i];
     } else if (a == "--rows") {
       print_rows = true;
     } else if (a == "--sums" && has) {
@@ -571,7 +649,21 @@ int main(int argc, char** argv) {
     std::vector<float> logits;
     const bool exporting = !export_blocks.empty() && &name == &names.front();
     model.SetCaptureBlockInputs(exporting);
+    std::vector<std::vector<float>> replay;
+    if (exporting && !replay_inputs.empty()) {
+      std::uint32_t replay_rows = 0;
+      if (!ReadBlockInputs(replay_inputs, *config, &replay, &replay_rows) ||
+          replay_rows != rec.prompt.size()) {
+        std::fprintf(stderr,
+                     "gemma4_reference_test: cannot replay %s (needs an "
+                     "export of this prompt)\n",
+                     replay_inputs.c_str());
+        return 1;
+      }
+      model.SetReplayBlockInputs(&replay);
+    }
     BlockTraces traces;
+    traces.only = export_only;
     if (exporting) {
       model.SetTrace(std::ref(traces));
     }
@@ -590,6 +682,7 @@ int main(int argc, char** argv) {
     if (exporting) {
       model.SetTrace(nullptr);
       model.SetCaptureBlockInputs(false);
+      model.SetReplayBlockInputs(nullptr);
       if (!ExportBlocks(export_blocks, model, *config, traces,
                         static_cast<std::uint32_t>(rec.prompt.size()))) {
         std::fprintf(stderr, "gemma4_reference_test: cannot write %s\n",
@@ -613,6 +706,9 @@ int main(int argc, char** argv) {
     std::vector<float> step;
     std::vector<float> saved;
     for (std::size_t g = 0; g < rec.gen.size(); ++g) {
+      if (forced) {
+        next = static_cast<std::size_t>(rec.gen[g]);
+      }
       ours.push_back(static_cast<std::int32_t>(next));
       same = same && ours.back() == rec.gen[g];
       equal += same ? 1U : 0U;
@@ -626,7 +722,7 @@ int main(int argc, char** argv) {
         saved.insert(saved.end(), step.begin(), step.end());
       }
       ++step_tokens;
-      if (same) {
+      if (same || forced) {
         score.Add(rec.rows.data() + (P + g) * V, step.data(), V);
       }
       next = Argmax(step.data(), V);

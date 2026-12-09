@@ -21,10 +21,24 @@
 
 namespace superroc::models::gemma4::gpu {
 
+/// A deliberate defect, for calibrating the per-block gate only (CONTRACT
+/// 9.1): each one is a bug the gate must catch. Never set outside a test.
+enum class EngineInject : std::uint8_t {
+  kNone = 0,
+  kExpertScaleTwice,         ///< routing weight x per-expert scale twice
+  kVNormSkipped,             ///< sliding V stored without its RMS norm
+  kRopeFactorsIgnored,       ///< block 5 rotates with every factor 1.0
+  kWindowOffByOne,           ///< sliding attention over window + 1 keys
+  kLayerOutputScaleMissing,  ///< block output not multiplied by its scale
+  kFfnNormSwapped,           ///< dense FFN input normed with pre_ffw_norm_2
+};
+
 struct EngineOptions {
   /// Positions one session can hold; the full-block planes are sized for it
   /// at session creation, which fails closed when it does not fit.
   std::uint32_t max_context{8192};
+  /// Gate calibration only.
+  EngineInject inject{EngineInject::kNone};
 };
 
 /// Called with (block, name, host data, width, rows) after each traced
@@ -74,6 +88,15 @@ public:
   [[nodiscard]] bool DecodeStep(std::int32_t token, float* logits,
                                 std::string* error_msg = nullptr);
 
+  /// The prompt pass (PHASE2-SPEC 3.5): `count` tokens from Position() in
+  /// chunks of up to 2048 rows (int8 WMMA GEMMs, the prompt attention and
+  /// feed-forward kernels); writes the last row's softcapped logits to
+  /// `logits` (host) when non-null and commits the positions. The position
+  /// does not move on failure of the first chunk; a later chunk's failure
+  /// leaves the earlier chunks committed.
+  [[nodiscard]] bool Prefill(const std::int32_t* tokens, std::size_t count,
+                             float* logits, std::string* error_msg = nullptr);
+
   /// Runs block `block` alone for one row at position `pos` from the given
   /// input row (host, hidden floats), writing the ring/plane row of `pos`
   /// (the per-block gate: CPU inputs, GPU block). Does not move Position().
@@ -88,6 +111,19 @@ public:
 
   [[nodiscard]] bool RunBlock(std::uint32_t block, std::uint32_t pos,
                               const float* input_row, float* output_row,
+                              std::string* error_msg = nullptr);
+
+  /// Stage isolation (the per-block gate): the attention of block `block`
+  /// for one row at `pos` from the given normed, roped query row (host,
+  /// heads x head dim) over the stored history (LoadKvHistory), into
+  /// `out_row` (host, same width). Writes no state.
+  [[nodiscard]] bool RunAttention(std::uint32_t block, std::uint32_t pos,
+                                  const float* q_row, float* out_row,
+                                  std::string* error_msg = nullptr);
+  /// Stage isolation: block `block`'s routing of one row of router logits
+  /// (host, expert count) into ids and weights (host, experts used).
+  [[nodiscard]] bool RunRoute(std::uint32_t block, const float* logits_row,
+                              std::int32_t* ids, float* weights,
                               std::string* error_msg = nullptr);
 
   void SetTrace(EngineTrace trace);

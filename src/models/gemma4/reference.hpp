@@ -140,6 +140,12 @@ public:
   /// Keep each block's input rows of the next Forward calls (for the
   /// per-block GPU gate). Off by default.
   void SetCaptureBlockInputs(bool on) { capture_inputs_ = on; }
+  /// Replace each block's input with `inputs`[b] (rows x hidden of the next
+  /// Forward; an empty entry keeps the computed input): runs every block on
+  /// another numerics' inputs (the per-block gate's floor). nullptr = off.
+  void SetReplayBlockInputs(const std::vector<std::vector<float>>* inputs) {
+    replay_inputs_ = inputs;
+  }
   /// Input rows [n][hidden] of block `b` of the last Forward (empty unless
   /// capture is on).
   [[nodiscard]] const std::vector<float>& BlockInput(std::uint32_t b) const {
@@ -189,6 +195,7 @@ private:
   Trace trace_;
   std::vector<LayerCache> cache_;
   bool capture_inputs_{false};
+  const std::vector<std::vector<float>>* replay_inputs_{nullptr};
   std::vector<std::vector<float>> block_inputs_;
   /// The reference engine's GELU table: half(gelu(half value)) per code.
   std::vector<std::uint16_t> gelu_table_;

@@ -4,23 +4,42 @@
 //   gemma4_gpu_test --load FILE [FILE ...]
 //       loads each file (bind, upload, warm-up, state), prints the device
 //       bytes and frees it.
-//   gemma4_gpu_test FILE --block-gate BLOCKS.bin [--blocks "0 5 29"]
+//   gemma4_gpu_test FILE --block-gate BLOCKS.bin [--floor FLOOR.bin]
+//                   [--blocks "0 5 29"]
 //       per-block isolation: each listed block runs alone on the GPU for every
 //       row of the CPU reference's export (gemma4_reference_test
 //       --export-blocks), fed the CPU block input of that row and the CPU's
 //       K/V history; every traced tensor is compared with the CPU's (worst
 //       row's relative error; NaN fails; expert ids must be equal; a tensor
 //       the CPU traces and the GPU does not fails, except full-block K).
-//   gemma4_gpu_test FILE --teacher RECORD.bin [--max-context N]
-//       decode steps over the record's prompt and continuation ids (a
+//       With --floor (an export of other numerics run on the same block
+//       inputs, gemma4_reference_test --replay-inputs) the bar per tensor is
+//       max(1e-4, 0.5 x the floor's error against BLOCKS.bin) and expert ids
+//       may differ in at most half as many places as the floor's.
+//       Two stages are also run alone on the twin's own inputs (attention
+//       from its roped Q over its history; routing from its router logits)
+//       against the plain 1e-4 bar, with ids equal.
+//       --inject NAME runs the engine with a deliberate defect (gate
+//       calibration: expert-scale-twice, v-norm-skipped, rope-factors-ignored,
+//       window-off-by-one, layer-output-scale-missing, ffn-norm-swapped).
+//   gemma4_gpu_test FILE --teacher R1.bin[,R2.bin...] [--max-context N]
+//       decode steps over each record's prompt and continuation ids (a
 //       reference record: magic, vocab, prompt length, continuation length,
 //       ids, then one logits row per id), KL(record || GPU) per row and
-//       top-1 agreement; fails above --max-kl (0.107) or below --min-top1
-//       (0.95).
+//       top-1 agreement, aggregated over the records; fails above --max-kl
+//       or below --min-top1 (the CPU float-vs-twin floor, CONTRACT 9.1).
+//   gemma4_gpu_test FILE --ppl IDS.bin [--ctx 4096] [--chunks 1]
+//       perplexity in the CPU reference's scoring, once with the prompt pass
+//       over the first half and once with decode steps only, plus the
+//       prompt-pass and decode rates.
+//   gemma4_gpu_test FILE --prompt-vs-step IDS.bin --lens "64 1024 2049"
+//       per length, the last row's logits of the prompt pass against the
+//       same ids through decode steps (KL, relative error, top-1).
 //
 // Exit 0 on success, 1 on a failure or a gate miss, 77 without arguments.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +50,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "src/models/gemma4/hip/gemma4_engine.hpp"
@@ -40,6 +60,29 @@ namespace g4 = superroc::models::gemma4::gpu;
 namespace {
 
 constexpr double kBlockTolerance = 1e-4;
+
+/// --inject NAME: a deliberate defect (gate calibration, CONTRACT 9.1).
+g4::EngineInject g_inject = g4::EngineInject::kNone;
+
+bool ParseInject(std::string_view name) {
+  static const std::pair<const char*, g4::EngineInject> kNames[] = {
+      {"none", g4::EngineInject::kNone},
+      {"expert-scale-twice", g4::EngineInject::kExpertScaleTwice},
+      {"v-norm-skipped", g4::EngineInject::kVNormSkipped},
+      {"rope-factors-ignored", g4::EngineInject::kRopeFactorsIgnored},
+      {"window-off-by-one", g4::EngineInject::kWindowOffByOne},
+      {"layer-output-scale-missing",
+       g4::EngineInject::kLayerOutputScaleMissing},
+      {"ffn-norm-swapped", g4::EngineInject::kFfnNormSwapped},
+  };
+  for (const auto& [n, v] : kNames) {
+    if (name == n) {
+      g_inject = v;
+      return true;
+    }
+  }
+  return false;
+}
 
 using File = std::unique_ptr<FILE, int (*)(FILE*)>;
 
@@ -112,33 +155,24 @@ bool ReadTensors(FILE* f, std::map<std::string, Tensor>* out) {
   return true;
 }
 
-int BlockGate(const std::string& model, const std::string& path,
-              const std::vector<std::uint32_t>& blocks) {
+/// Every block of an --export-blocks file; `kv_dims(b)` = kv heads x head dim.
+template<typename KvDims>
+bool ReadExport(const std::string& path, KvDims kv_dims,
+                std::vector<BlockExport>* ex, std::uint32_t* rows_out) {
   File f = Open(path, "rb");
   std::uint32_t magic = 0, nb = 0, rows = 0, hidden = 0;
   if (!f || !Get32(f.get(), &magic) || magic != 0x4B423447U ||
       !Get32(f.get(), &nb) || !Get32(f.get(), &rows) ||
       !Get32(f.get(), &hidden)) {
-    std::printf("RESULT block gate: cannot read %s\n", path.c_str());
-    return 1;
+    return false;
   }
-  std::string error;
-  g4::EngineOptions opt;
-  opt.max_context = std::max<std::uint32_t>(rows, 1024);
-  auto engine = g4::Engine::Load(model, opt, &error);
-  if (!engine) {
-    std::printf("RESULT block gate: load: %s\n", error.c_str());
-    return 1;
-  }
-  const auto& c = engine->config();
-  std::vector<BlockExport> ex(nb);
+  ex->assign(nb, {});
   for (std::uint32_t b = 0; b < nb; ++b) {
-    BlockExport& e = ex[b];
+    BlockExport& e = (*ex)[b];
     e.rows = rows;
     e.hidden = hidden;
     e.input.resize(static_cast<std::size_t>(rows) * hidden);
-    const std::size_t kv =
-        static_cast<std::size_t>(rows) * c.HeadCountKv(b) * c.HeadDim(b);
+    const std::size_t kv = static_cast<std::size_t>(rows) * kv_dims(b);
     e.k.resize(kv);
     e.v.resize(kv);
     if (std::fread(e.input.data(), sizeof(float), e.input.size(), f.get()) !=
@@ -146,10 +180,86 @@ int BlockGate(const std::string& model, const std::string& path,
         std::fread(e.k.data(), sizeof(float), kv, f.get()) != kv ||
         std::fread(e.v.data(), sizeof(float), kv, f.get()) != kv ||
         !ReadTensors(f.get(), &e.tensors)) {
-      std::printf("RESULT block gate: short export at block %u\n", b);
+      return false;
+    }
+  }
+  *rows_out = rows;
+  return true;
+}
+
+/// Worst row's relative error of `x` against `ref` (both rows x width);
+/// infinity on a non-finite row.
+double WorstRowRel(const std::vector<float>& x, const Tensor& ref) {
+  double row_worst = 0.0;
+  for (std::uint32_t r = 0; r < ref.rows; ++r) {
+    double sq_c = 0.0, sq_d = 0.0;
+    for (std::uint32_t i = 0; i < ref.width; ++i) {
+      const std::size_t at = static_cast<std::size_t>(r) * ref.width + i;
+      const double a = ref.data[at];
+      const double g = x[at];
+      sq_c += a * a;
+      sq_d += (g - a) * (g - a);
+    }
+    const double rel = std::sqrt(sq_d / std::max(sq_c, 1e-30));
+    if (!std::isfinite(rel)) {
+      return INFINITY;
+    }
+    row_worst = std::max(row_worst, rel);
+  }
+  return row_worst;
+}
+
+std::size_t IdsDiffer(const std::vector<float>& x, const Tensor& ref) {
+  std::size_t diff = 0;
+  for (std::size_t i = 0; i < ref.data.size(); ++i) {
+    diff += ref.data[i] != x[i] ? 1U : 0U;
+  }
+  return diff;
+}
+
+int BlockGate(const std::string& model, const std::string& path,
+              const std::string& floor_path,
+              const std::vector<std::uint32_t>& blocks) {
+  std::string error;
+  std::vector<BlockExport> ex;
+  std::vector<BlockExport> fl;
+  std::uint32_t rows = 0;
+  std::uint32_t floor_rows = 0;
+  std::unique_ptr<g4::Engine> engine;
+  {
+    // The row count sizes the engine; read the header first.
+    File f = Open(path, "rb");
+    std::uint32_t hdr[3] = {};
+    if (!f || std::fread(hdr, sizeof(std::uint32_t), 3, f.get()) != 3 ||
+        hdr[0] != 0x4B423447U) {
+      std::printf("RESULT block gate: cannot read %s\n", path.c_str());
+      return 1;
+    }
+    g4::EngineOptions opt;
+    opt.max_context = std::max<std::uint32_t>(hdr[2], 1024);
+    opt.inject = g_inject;
+    engine = g4::Engine::Load(model, opt, &error);
+    if (!engine) {
+      std::printf("RESULT block gate: load: %s\n", error.c_str());
       return 1;
     }
   }
+  const auto& c = engine->config();
+  const auto kv_dims = [&](std::uint32_t b) {
+    return static_cast<std::size_t>(c.HeadCountKv(b)) * c.HeadDim(b);
+  };
+  if (!ReadExport(path, kv_dims, &ex, &rows) || ex.size() != c.block_count) {
+    std::printf("RESULT block gate: cannot read %s\n", path.c_str());
+    return 1;
+  }
+  const bool with_floor = !floor_path.empty();
+  if (with_floor && (!ReadExport(floor_path, kv_dims, &fl, &floor_rows) ||
+                     floor_rows != rows || fl.size() != ex.size())) {
+    std::printf("RESULT block gate: cannot read the floor %s\n",
+                floor_path.c_str());
+    return 1;
+  }
+  const std::uint32_t nb = static_cast<std::uint32_t>(ex.size());
   int failed = 0;
   for (const std::uint32_t b : blocks) {
     if (b >= nb) {
@@ -174,23 +284,26 @@ int BlockGate(const std::string& model, const std::string& path,
         v.insert(v.end(), d, d + width);
       }
     });
-    std::vector<float> out(hidden);
+    std::vector<float> out(ex[b].hidden);
+    bool bad = false;
     for (std::uint32_t r = 0; r < rows; ++r) {
       if (!engine->RunBlock(
-              b, r, ex[b].input.data() + static_cast<std::size_t>(r) * hidden,
+              b, r,
+              ex[b].input.data() + static_cast<std::size_t>(r) * ex[b].hidden,
               out.data(), &error)) {
         std::printf("BLOCK %u: row %u: %s\n", b, r, error.c_str());
-        ++failed;
+        bad = true;
         break;
       }
     }
     engine->SetTrace(nullptr);
     // Names the GPU does not trace by design: full blocks keep no K plane.
     const bool full = c.IsFull(b);
+    // Ratio = GPU error / bar; the bar is 1e-4, or with a floor
+    // max(1e-4, 0.5 x the floor's error against the twin) per tensor.
     double worst = 0.0;
     std::string worst_name;
     std::size_t compared = 0;
-    bool bad = false;
     for (const auto& [name, cpu] : ex[b].tensors) {
       const auto it = gpu.find(name);
       if (it == gpu.end()) {
@@ -208,51 +321,118 @@ int BlockGate(const std::string& model, const std::string& path,
         bad = true;
         continue;
       }
+      const Tensor* fref = nullptr;
+      if (with_floor) {
+        const auto ft = fl[b].tensors.find(name);
+        if (ft == fl[b].tensors.end() ||
+            ft->second.data.size() != cpu.data.size()) {
+          std::printf("BLOCK %u %-24s missing in the floor\n", b, name.c_str());
+          bad = true;
+          continue;
+        }
+        fref = &ft->second;
+      }
       ++compared;
       if (name == "ffn_moe_ids") {
-        std::size_t diff = 0;
-        for (std::size_t i = 0; i < cpu.data.size(); ++i) {
-          diff += cpu.data[i] != it->second[i] ? 1U : 0U;
-        }
-        std::printf("BLOCK %u %-24s %zu of %zu ids differ\n", b, name.c_str(),
-                    diff, cpu.data.size());
-        bad = bad || diff != 0;
+        const std::size_t diff = IdsDiffer(it->second, cpu);
+        const std::size_t floor_diff =
+            fref != nullptr ? IdsDiffer(fref->data, cpu) : 0;
+        const std::size_t allowed = floor_diff / 2;
+        std::printf(
+            "BLOCK %u %-24s %zu of %zu ids differ (floor %zu, "
+            "allowed %zu)\n",
+            b, name.c_str(), diff, cpu.data.size(), floor_diff, allowed);
+        bad = bad || diff > allowed;
         continue;
       }
-      double row_worst = 0.0;
-      for (std::uint32_t r = 0; r < cpu.rows; ++r) {
-        double sq_c = 0.0, sq_d = 0.0;
-        for (std::uint32_t i = 0; i < cpu.width; ++i) {
-          const std::size_t at = static_cast<std::size_t>(r) * cpu.width + i;
-          const double a = cpu.data[at];
-          const double g = it->second[at];
-          sq_c += a * a;
-          sq_d += (g - a) * (g - a);
-        }
-        const double rel = std::sqrt(sq_d / std::max(sq_c, 1e-30));
-        if (!std::isfinite(rel)) {
-          row_worst = INFINITY;
-          break;
-        }
-        row_worst = std::max(row_worst, rel);
-      }
-      std::printf("BLOCK %u %-24s worst row rel %.3e\n", b, name.c_str(),
-                  row_worst);
-      if (!(row_worst <= worst)) {
-        worst = row_worst;
+      const double err = WorstRowRel(it->second, cpu);
+      const double floor_err =
+          fref != nullptr ? WorstRowRel(fref->data, cpu) : 0.0;
+      const double bar = std::max(kBlockTolerance, 0.5 * floor_err);
+      const double ratio = err / bar;
+      std::printf(
+          "BLOCK %u %-24s worst row rel %.3e floor %.3e bar %.3e "
+          "ratio %.3g\n",
+          b, name.c_str(), err, floor_err, bar, ratio);
+      if (!(ratio <= worst)) {
+        worst = ratio;
         worst_name = name;
       }
     }
     if (compared == 0) {
       bad = true;
     }
-    const bool ok = !bad && worst <= kBlockTolerance;
+    // Stage isolation: attention and routing fed the twin's own inputs
+    // (roped Q over the twin's history; the twin's router logits), so the
+    // plain 1e-4 bar holds there (CONTRACT 9.1).
+    const auto stage = [&](const char* what, const char* in_name,
+                           const char* out_name, auto run) {
+      const auto in_it = ex[b].tensors.find(in_name);
+      const auto out_it = ex[b].tensors.find(out_name);
+      if (in_it == ex[b].tensors.end() || out_it == ex[b].tensors.end()) {
+        std::printf("STAGE %u %-10s twin tensors missing\n", b, what);
+        bad = true;
+        return;
+      }
+      const Tensor& in = in_it->second;
+      const Tensor& want = out_it->second;
+      std::vector<float> got(want.data.size());
+      for (std::uint32_t r = 0; r < want.rows; ++r) {
+        if (!run(r, in.data.data() + static_cast<std::size_t>(r) * in.width,
+                 got.data() + static_cast<std::size_t>(r) * want.width)) {
+          std::printf("STAGE %u %-10s row %u: %s\n", b, what, r, error.c_str());
+          bad = true;
+          return;
+        }
+      }
+      const double err = WorstRowRel(got, want);
+      const double ratio = err / kBlockTolerance;
+      std::printf("STAGE %u %-10s worst row rel %.3e bar %.0e ratio %.3g\n", b,
+                  what, err, kBlockTolerance, ratio);
+      if (!(ratio <= worst)) {
+        worst = ratio;
+        worst_name = std::string("stage ") + what;
+      }
+    };
+    if (!engine->LoadKvHistory(b, rows, ex[b].k.data(), ex[b].v.data(),
+                               &error)) {
+      std::printf("STAGE %u history: %s\n", b, error.c_str());
+      bad = true;
+    } else {
+      stage("attention", "Qcur_pos", "kqv_out",
+            [&](std::uint32_t r, const float* q, float* out) {
+              return engine->RunAttention(b, r, q, out, &error);
+            });
+    }
+    const std::size_t used = c.expert_used_count;
+    std::size_t id_diff = 0;
+    const auto ids_it = ex[b].tensors.find("ffn_moe_ids");
+    stage("route", "ffn_moe_logits", "ffn_moe_weights_norm",
+          [&](std::uint32_t r, const float* logits, float* w) {
+            std::vector<std::int32_t> ids(used);
+            if (!engine->RunRoute(b, logits, ids.data(), w, &error)) {
+              return false;
+            }
+            if (ids_it != ex[b].tensors.end()) {
+              for (std::size_t s = 0; s < used; ++s) {
+                id_diff += ids_it->second.data[r * used + s] !=
+                                   static_cast<float>(ids[s])
+                               ? 1U
+                               : 0U;
+              }
+            }
+            return true;
+          });
+    std::printf("STAGE %u route ids  %zu differ\n", b, id_diff);
+    bad = bad || id_diff != 0;
+    const bool ok = !bad && worst <= 1.0;
     failed += ok ? 0 : 1;
-    std::printf("BLOCK %u: worst %s rel %.3e %s\n", b, worst_name.c_str(),
+    std::printf("BLOCK %u: worst %s ratio %.3g %s\n", b, worst_name.c_str(),
                 worst, ok ? "PASS" : "FAIL");
   }
-  std::printf("RESULT block gate: %zu blocks, %d failed (tolerance %.0e)\n",
-              blocks.size(), failed, kBlockTolerance);
+  std::printf("RESULT block gate: %zu blocks, %d failed (bar %s)\n",
+              blocks.size(), failed,
+              with_floor ? "max(1e-4, 0.5 x floor)" : "1e-4");
   return failed == 0 ? 0 : 1;
 }
 
@@ -278,91 +458,304 @@ std::size_t Argmax(const float* x, std::size_t n) {
   return b;
 }
 
-int Teacher(const std::string& model, const std::string& path,
+int Teacher(const std::string& model, const std::vector<std::string>& paths,
             std::uint32_t max_context, double max_kl, double min_top1) {
-  File f = Open(path, "rb");
-  std::int32_t hdr[4] = {};
-  if (!f || std::fread(hdr, 4, 4, f.get()) != 4 || hdr[0] != 0x47344c47) {
-    std::printf("RESULT teacher: cannot read %s\n", path.c_str());
-    return 1;
+  std::string error;
+  std::unique_ptr<g4::Engine> engine;
+  double kl_all = 0.0;
+  std::size_t top1_all = 0, rows_all = 0;
+  for (const auto& path : paths) {
+    File f = Open(path, "rb");
+    std::int32_t hdr[4] = {};
+    if (!f || std::fread(hdr, 4, 4, f.get()) != 4 || hdr[0] != 0x47344c47) {
+      std::printf("RESULT teacher: cannot read %s\n", path.c_str());
+      return 1;
+    }
+    const std::size_t V = static_cast<std::size_t>(hdr[1]);
+    const std::size_t n = static_cast<std::size_t>(hdr[2]) + hdr[3];
+    std::vector<std::int32_t> ids(n);
+    std::vector<float> rows(n * V);
+    if (std::fread(ids.data(), 4, n, f.get()) != n ||
+        std::fread(rows.data(), 4, rows.size(), f.get()) != rows.size()) {
+      std::printf("RESULT teacher: short record %s\n", path.c_str());
+      return 1;
+    }
+    if (!engine) {
+      g4::EngineOptions opt;
+      opt.max_context = std::max<std::uint32_t>(max_context, 1024);
+      opt.inject = g_inject;
+      engine = g4::Engine::Load(model, opt, &error);
+      if (!engine) {
+        std::printf("RESULT teacher: load: %s\n", error.c_str());
+        return 1;
+      }
+    }
+    if (n > max_context) {
+      std::printf("RESULT teacher: %s has %zu rows, over --max-context\n",
+                  path.c_str(), n);
+      return 1;
+    }
+    engine->Reset();
+    std::vector<float> logits(V);
+    double kl_sum = 0.0, kl_max = 0.0;
+    std::size_t top1 = 0;
+    for (std::size_t r = 0; r < n; ++r) {
+      if (!engine->DecodeStep(ids[r], logits.data(), &error)) {
+        std::printf("RESULT teacher: step %zu: %s\n", r, error.c_str());
+        return 1;
+      }
+      const float* ref = rows.data() + r * V;
+      const double lp = LogSumExp(ref, V), lq = LogSumExp(logits.data(), V);
+      double kl = 0.0;
+      for (std::size_t i = 0; i < V; ++i) {
+        const double a = ref[i] - lp;
+        kl += std::exp(a) * (a - (logits[i] - lq));
+      }
+      kl = std::max(kl, 0.0);
+      kl_sum += kl;
+      kl_max = std::max(kl_max, kl);
+      top1 += Argmax(ref, V) == Argmax(logits.data(), V) ? 1U : 0U;
+    }
+    std::printf(
+        "PROMPT %s: rows %zu, top1 %zu/%zu, mean KL %.3e, max KL "
+        "%.3e\n",
+        path.c_str(), n, top1, n, kl_sum / static_cast<double>(n), kl_max);
+    kl_all += kl_sum;
+    top1_all += top1;
+    rows_all += n;
   }
-  const std::size_t V = static_cast<std::size_t>(hdr[1]);
-  const std::size_t n = static_cast<std::size_t>(hdr[2]) + hdr[3];
-  std::vector<std::int32_t> ids(n);
-  std::vector<float> rows(n * V);
-  if (std::fread(ids.data(), 4, n, f.get()) != n ||
-      std::fread(rows.data(), 4, rows.size(), f.get()) != rows.size()) {
-    std::printf("RESULT teacher: short record\n");
+  const double mean_kl = kl_all / static_cast<double>(rows_all);
+  const double top1_rate =
+      static_cast<double>(top1_all) / static_cast<double>(rows_all);
+  const bool pass = mean_kl <= max_kl && top1_rate >= min_top1;
+  std::printf(
+      "RESULT teacher: %zu records, rows %zu, top1 %zu/%zu (%.4f), mean KL "
+      "%.4e (bars, aggregate: mean KL <= %.4g, top1 >= %.4f): %s\n",
+      paths.size(), rows_all, top1_all, rows_all, top1_rate, mean_kl, max_kl,
+      min_top1, pass ? "PASS" : "FAIL");
+  return pass ? 0 : 1;
+}
+
+/// Perplexity in the CPU reference's scoring (--ppl there): per chunk of
+/// `ctx` ids (first replaced by BOS 2), rows ctx/2 .. ctx-2 scored on the
+/// next id. Mode "prompt": the prompt pass over rows 0 .. ctx/2 (its last
+/// row scored), then decode steps; mode "steps": decode steps only. Prints
+/// both, their difference, and the prompt-pass and decode rates.
+int Perplexity(const std::string& model, const std::string& ids_path,
+               std::uint32_t ctx, std::uint32_t chunks) {
+  std::vector<std::int32_t> ids;
+  {
+    File f = Open(ids_path, "rb");
+    std::int32_t v = 0;
+    while (f && std::fread(&v, sizeof(v), 1, f.get()) == 1) {
+      ids.push_back(v);
+    }
+  }
+  if (ctx < 4 || ids.size() < static_cast<std::size_t>(ctx) * chunks) {
+    std::printf("RESULT ppl: %zu ids, need %u x %u\n", ids.size(), ctx, chunks);
     return 1;
   }
   std::string error;
   g4::EngineOptions opt;
-  opt.max_context =
-      std::max<std::uint32_t>(max_context, static_cast<std::uint32_t>(n));
+  opt.max_context = std::max<std::uint32_t>(ctx, 1024);
+  opt.inject = g_inject;
   auto engine = g4::Engine::Load(model, opt, &error);
   if (!engine) {
-    std::printf("RESULT teacher: load: %s\n", error.c_str());
+    std::printf("RESULT ppl: load: %s\n", error.c_str());
     return 1;
   }
+  const std::size_t V = engine->config().vocab_size;
+  const std::uint32_t first = ctx / 2;
   std::vector<float> logits(V);
-  double kl_sum = 0.0, kl_max = 0.0;
-  std::size_t top1 = 0;
-  for (std::size_t r = 0; r < n; ++r) {
-    if (!engine->DecodeStep(ids[r], logits.data(), &error)) {
-      std::printf("RESULT teacher: step %zu: %s\n", r, error.c_str());
+  double nll[2] = {0.0, 0.0};
+  std::size_t hits[2] = {0, 0};
+  std::size_t scored = 0;
+  double prompt_s = 0.0, step_s = 0.0;
+  std::size_t prompt_tokens = 0, steps = 0;
+  const auto now = [] { return std::chrono::steady_clock::now(); };
+  const auto secs = [](auto a, auto b) {
+    return std::chrono::duration<double>(b - a).count();
+  };
+  const auto add = [&](int mode, const std::vector<std::int32_t>& chunk,
+                       std::uint32_t row) {
+    const double lse = LogSumExp(logits.data(), V);
+    nll[mode] += lse - static_cast<double>(logits[chunk[row + 1]]);
+    hits[mode] +=
+        Argmax(logits.data(), V) == static_cast<std::size_t>(chunk[row + 1])
+            ? 1U
+            : 0U;
+  };
+  for (std::uint32_t c = 0; c < chunks; ++c) {
+    std::vector<std::int32_t> chunk(ids.begin() + c * ctx,
+                                    ids.begin() + (c + 1) * ctx);
+    chunk[0] = 2;
+    for (int mode = 0; mode < 2; ++mode) {
+      engine->Reset();
+      std::uint32_t row = 0;
+      if (mode == 0) {
+        const auto t0 = now();
+        if (!engine->Prefill(chunk.data(), first + 1, logits.data(), &error)) {
+          std::printf("RESULT ppl: prompt pass: %s\n", error.c_str());
+          return 1;
+        }
+        prompt_s += secs(t0, now());
+        prompt_tokens += first + 1;
+        add(0, chunk, first);
+        row = first + 1;
+      }
+      for (; row + 1 < ctx; ++row) {
+        const auto t0 = now();
+        if (!engine->DecodeStep(chunk[row], logits.data(), &error)) {
+          std::printf("RESULT ppl: step %u: %s\n", row, error.c_str());
+          return 1;
+        }
+        if (mode == 0) {
+          step_s += secs(t0, now());
+          ++steps;
+        }
+        if (row >= first) {
+          add(mode, chunk, row);
+        }
+      }
+    }
+    scored += ctx - 1 - first;
+  }
+  const double p0 = std::exp(nll[0] / static_cast<double>(scored));
+  const double p1 = std::exp(nll[1] / static_cast<double>(scored));
+  std::printf(
+      "RESULT ppl ctx %u chunks %u: scored %zu; prompt pass + steps ppl "
+      "%.4f (argmax hits %zu); steps only ppl %.4f (argmax hits %zu); "
+      "prompt vs steps %+.3f %%\n",
+      ctx, chunks, scored, p0, hits[0], p1, hits[1], 100.0 * (p0 / p1 - 1.0));
+  std::printf(
+      "RESULT speed: prompt pass %zu tokens in %.3f s = %.1f tok/s; decode "
+      "%zu steps in %.3f s = %.2f tok/s (host logits copy included)\n",
+      prompt_tokens, prompt_s, prompt_tokens / prompt_s, steps, step_s,
+      steps / step_s);
+  return 0;
+}
+
+/// Prompt pass against decode steps on the same ids: for each length L,
+/// the last row's logits of Prefill(L) and of L decode steps, KL and top-1.
+int PromptVsStep(const std::string& model, const std::string& ids_path,
+                 const std::vector<std::uint32_t>& lens) {
+  std::vector<std::int32_t> ids;
+  {
+    File f = Open(ids_path, "rb");
+    std::int32_t v = 0;
+    while (f && std::fread(&v, sizeof(v), 1, f.get()) == 1) {
+      ids.push_back(v);
+    }
+  }
+  std::uint32_t longest = 0;
+  for (const auto l : lens) {
+    longest = std::max(longest, l);
+  }
+  if (lens.empty() || ids.size() < longest || longest < 2) {
+    std::printf("RESULT prompt-vs-step: %zu ids, need %u\n", ids.size(),
+                longest);
+    return 1;
+  }
+  ids[0] = 2;
+  std::string error;
+  g4::EngineOptions opt;
+  opt.max_context = std::max<std::uint32_t>(longest, 1024);
+  opt.inject = g_inject;
+  auto engine = g4::Engine::Load(model, opt, &error);
+  if (!engine) {
+    std::printf("RESULT prompt-vs-step: load: %s\n", error.c_str());
+    return 1;
+  }
+  const std::size_t V = engine->config().vocab_size;
+  std::vector<float> a(V), b(V);
+  for (const auto len : lens) {
+    engine->Reset();
+    if (!engine->Prefill(ids.data(), len, a.data(), &error)) {
+      std::printf("RESULT prompt-vs-step: prompt pass: %s\n", error.c_str());
       return 1;
     }
-    const float* ref = rows.data() + r * V;
-    const double lp = LogSumExp(ref, V), lq = LogSumExp(logits.data(), V);
-    double kl = 0.0;
-    for (std::size_t i = 0; i < V; ++i) {
-      const double a = ref[i] - lp;
-      kl += std::exp(a) * (a - (logits[i] - lq));
+    engine->Reset();
+    for (std::uint32_t r = 0; r < len; ++r) {
+      if (!engine->DecodeStep(ids[r], b.data(), &error)) {
+        std::printf("RESULT prompt-vs-step: step: %s\n", error.c_str());
+        return 1;
+      }
     }
-    kl = std::max(kl, 0.0);
-    kl_sum += kl;
-    kl_max = std::max(kl_max, kl);
-    top1 += Argmax(ref, V) == Argmax(logits.data(), V) ? 1U : 0U;
+    const double la = LogSumExp(a.data(), V), lb = LogSumExp(b.data(), V);
+    double kl = 0.0, sq = 0.0, sd = 0.0;
+    for (std::size_t i = 0; i < V; ++i) {
+      const double pa = a[i] - la;
+      kl += std::exp(pa) * (pa - (b[i] - lb));
+      sq += static_cast<double>(b[i]) * b[i];
+      sd += static_cast<double>(a[i] - b[i]) * (a[i] - b[i]);
+    }
+    std::printf(
+        "PVS len %u: KL(prompt || steps) %.3e, logits rel %.3e, top1 "
+        "%s\n",
+        len, std::max(kl, 0.0), std::sqrt(sd / std::max(sq, 1e-30)),
+        Argmax(a.data(), V) == Argmax(b.data(), V) ? "same" : "DIFFERS");
   }
-  const double mean_kl = kl_sum / static_cast<double>(n);
-  const double top1_rate = static_cast<double>(top1) / static_cast<double>(n);
-  const bool pass = mean_kl <= max_kl && top1_rate >= min_top1;
-  std::printf(
-      "RESULT teacher %s: rows %zu, top1 %zu/%zu, mean KL %.3e, max "
-      "KL %.3e (bars: mean KL <= %.3g, top1 >= %.3g): %s\n",
-      path.c_str(), n, top1, n, mean_kl, kl_max, max_kl, min_top1,
-      pass ? "PASS" : "FAIL");
-  return pass ? 0 : 1;
+  return 0;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr,
-                 "usage: %s --load FILE... | FILE --block-gate BLOCKS.bin "
-                 "[--blocks LIST] | FILE --teacher RECORD.bin\n",
-                 argv[0]);
+    std::fprintf(
+        stderr,
+        "usage: %s --load FILE... | FILE --block-gate BLOCKS.bin "
+        "[--floor FLOOR.bin] [--blocks LIST] | FILE --teacher R1[,R2...]\n",
+        argv[0]);
     return 77;
   }
   if (std::string_view(argv[1]) == "--load") {
     return Load(argc, argv);
   }
   const std::string model = argv[1];
-  std::string gate, teacher;
+  std::string gate, floor_path, ppl_ids;
+  std::uint32_t ppl_ctx = 4096, ppl_chunks = 1;
+  std::string pvs_ids;
+  std::vector<std::uint32_t> pvs_lens;
+  std::vector<std::string> teachers;
   std::vector<std::uint32_t> blocks = {0, 5, 29};
   std::uint32_t max_context = 4096;
-  // CONTRACT section 8 item 3: 1.5 x the 8-bit-code floor (7.1e-2), top-1 at
-  // least 95 %.
-  double max_kl = 0.107;
-  double min_top1 = 0.95;
+  // CONTRACT 9.1: the gate passes the measured float-vs-twin floor here
+  // (aggregate over the records); these defaults are the floor of p1-p3.
+  double max_kl = 0.0847;
+  double min_top1 = 0.928;
   for (int i = 2; i < argc; ++i) {
     const std::string_view a = argv[i];
     const bool has = i + 1 < argc;
     if (a == "--block-gate" && has) {
       gate = argv[++i];
     } else if (a == "--teacher" && has) {
-      teacher = argv[++i];
+      std::istringstream list(argv[++i]);
+      std::string one;
+      while (std::getline(list, one, ',')) {
+        teachers.push_back(one);
+      }
+    } else if (a == "--inject" && has) {
+      if (!ParseInject(argv[++i])) {
+        std::fprintf(stderr, "gemma4_gpu_test: unknown --inject %s\n", argv[i]);
+        return 2;
+      }
+    } else if (a == "--ppl" && has) {
+      ppl_ids = argv[++i];
+    } else if (a == "--prompt-vs-step" && has) {
+      pvs_ids = argv[++i];
+    } else if (a == "--lens" && has) {
+      std::istringstream list(argv[++i]);
+      std::uint32_t l = 0;
+      while (list >> l) {
+        pvs_lens.push_back(l);
+      }
+    } else if (a == "--ctx" && has) {
+      ppl_ctx = static_cast<std::uint32_t>(std::atoi(argv[++i]));
+    } else if (a == "--chunks" && has) {
+      ppl_chunks = static_cast<std::uint32_t>(std::atoi(argv[++i]));
+    } else if (a == "--floor" && has) {
+      floor_path = argv[++i];
     } else if (a == "--max-kl" && has) {
       max_kl = std::atof(argv[++i]);
     } else if (a == "--min-top1" && has) {
@@ -382,10 +775,16 @@ int main(int argc, char** argv) {
     }
   }
   if (!gate.empty()) {
-    return BlockGate(model, gate, blocks);
+    return BlockGate(model, gate, floor_path, blocks);
   }
-  if (!teacher.empty()) {
-    return Teacher(model, teacher, max_context, max_kl, min_top1);
+  if (!pvs_ids.empty()) {
+    return PromptVsStep(model, pvs_ids, pvs_lens);
+  }
+  if (!ppl_ids.empty()) {
+    return Perplexity(model, ppl_ids, ppl_ctx, ppl_chunks);
+  }
+  if (!teachers.empty()) {
+    return Teacher(model, teachers, max_context, max_kl, min_top1);
   }
   return 2;
 }
