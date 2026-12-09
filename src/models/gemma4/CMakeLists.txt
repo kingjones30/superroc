@@ -5,6 +5,7 @@ add_library(superroc_gemma4 STATIC
   config.cpp
   weights.cpp
   chat_template.cpp
+  gemma4_lookup.cpp
   reasoning.cpp)
 
 target_include_directories(superroc_gemma4 PUBLIC ${PROJECT_SOURCE_DIR})
@@ -76,6 +77,16 @@ function(superroc_gemma4_register_tests)
     add_test(NAME gemma4_attention_test COMMAND gemma4_attention_test)
     set_tests_properties(gemma4_attention_test PROPERTIES
       LABELS "gemma4_unit" SKIP_RETURN_CODE 77)
+
+    # gemma4_ops_test checks the fused block tails of gemma4_ops.hpp against
+    # the unfused sequence bit for bit on synthetic data (no model file) and
+    # prints the cost of one block tail in each form.
+    add_executable(gemma4_ops_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tests/models/gemma4/ops_test.cpp)
+    target_link_libraries(gemma4_ops_test PRIVATE superroc_gemma4_gpu)
+    add_test(NAME gemma4_ops_test COMMAND gemma4_ops_test)
+    set_tests_properties(gemma4_ops_test PROPERTIES
+      LABELS "gemma4_unit" SKIP_RETURN_CODE 77)
   endif()
 
   # gemma4_moe_test checks the router and the GELU feed-forward operators of
@@ -99,6 +110,28 @@ function(superroc_gemma4_register_tests)
     set_tests_properties(gemma4_moe_shared_test PROPERTIES
       LABELS "gemma4_shared" SKIP_RETURN_CODE 77)
   endif()
+
+  # gemma4_lookup_test checks the prompt-lookup proposer on synthetic token
+  # sequences: the copied continuation, no match, the resume rule and
+  # determinism (CPU, no model file).
+  add_executable(gemma4_lookup_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tests/models/gemma4/lookup_test.cpp)
+  target_link_libraries(gemma4_lookup_test PRIVATE superroc_gemma4)
+  add_test(NAME gemma4_lookup_test COMMAND gemma4_lookup_test)
+  set_tests_properties(gemma4_lookup_test PROPERTIES
+    LABELS "gemma4_unit" SKIP_RETURN_CODE 77)
+
+  # gemma4_router_test checks the batched prompt-pass router logits against
+  # the per-row F32 GEMV on synthetic data (no model file) and times both
+  # forms at 2048 rows.
+  if(TARGET superroc_gemma4_gpu)
+    add_executable(gemma4_router_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tests/models/gemma4/router_test.cpp)
+    target_link_libraries(gemma4_router_test PRIVATE superroc_gemma4_gpu)
+    add_test(NAME gemma4_router_test COMMAND gemma4_router_test)
+    set_tests_properties(gemma4_router_test PROPERTIES
+      LABELS "gemma4_unit" SKIP_RETURN_CODE 77)
+  endif()
 endfunction()
 
 # ---------------------------------------------------------------------------
@@ -112,9 +145,10 @@ if(ENGINE_ENABLE_HIP)
     hip/gemma4_attention.hip
     hip/gemma4_moe.hip
     hip/gemma4_ops.hip
+    hip/gemma4_router.hip
     hip/gemma4_engine.cpp)
   set_source_files_properties(hip/gemma4_attention.hip hip/gemma4_moe.hip
-    hip/gemma4_ops.hip PROPERTIES LANGUAGE HIP)
+    hip/gemma4_ops.hip hip/gemma4_router.hip PROPERTIES LANGUAGE HIP)
   target_include_directories(superroc_gemma4_gpu PUBLIC ${PROJECT_SOURCE_DIR})
   set_target_properties(superroc_gemma4_gpu PROPERTIES HIP_STANDARD 20
     HIP_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)

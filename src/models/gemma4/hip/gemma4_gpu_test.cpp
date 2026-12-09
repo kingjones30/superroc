@@ -38,12 +38,25 @@
 //   gemma4_gpu_test FILE --state IDS.bin [--starts "300 1100 2100"]
 //       snapshot, restore (cold and over a warm session) and rollback must
 //       replay bit-identical logits; refusals fail closed.
+//   gemma4_gpu_test FILE --verify-check IDS.bin [--starts "300 1100 2100"]
+//       Verify of N = 1..5 rows against N single decode steps: rows
+//       bit-identical, argmax equal, rollback + re-verify equal.
+//   gemma4_gpu_test FILE --dump-hidden IDS1[,IDS2...] OUT.f32 [--rows 1024]
+//       final-norm hidden rows of decode steps over the ids (head study).
 //   gemma4_gpu_test FILE --bench IDS.bin [--contexts "512 4096 32768"]
 //                   [--steps 64]
 //       prompt-pass and greedy decode rates per context; the first
 //       context's device-argmax tokens must equal the host-argmax path's.
+//       GEMMA4_STAGE_TIMES=1 prints that generate's last step, summed over
+//       the blocks.
+//   gemma4_gpu_test --gemv-check
+//       synthetic rows, no weight file: shared-slot Q/K/V against one GEMV
+//       per matrix, the dense feed-forward's two entries against each
+//       other, and the F32 router GEMV against the T = 1 router product.
 //
 // Exit 0 on success, 1 on a failure or a gate miss, 77 without arguments.
+
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -60,7 +73,12 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/gguf_reader.hpp"
 #include "src/models/gemma4/hip/gemma4_engine.hpp"
+#include "src/models/gemma4/hip/gemma4_moe.hpp"
+#include "src/models/gemma4/hip/gemma4_router.hpp"
+#include "src/models/qwen/hip/fp4_launch.hpp"
+#include "src/models/qwen/hip/ops/gemm.hpp"
 
 namespace g4 = superroc::models::gemma4::gpu;
 
@@ -196,9 +214,13 @@ bool ReadExport(const std::string& path, KvDims kv_dims,
 
 /// Worst row's relative error of `x` against `ref` (both rows x width);
 /// infinity on a non-finite row.
-double WorstRowRel(const std::vector<float>& x, const Tensor& ref) {
+double WorstRowRel(const std::vector<float>& x, const Tensor& ref,
+                   const std::vector<bool>* skip = nullptr) {
   double row_worst = 0.0;
   for (std::uint32_t r = 0; r < ref.rows; ++r) {
+    if (skip != nullptr && r < skip->size() && (*skip)[r]) {
+      continue;
+    }
     double sq_c = 0.0, sq_d = 0.0;
     for (std::uint32_t i = 0; i < ref.width; ++i) {
       const std::size_t at = static_cast<std::size_t>(r) * ref.width + i;
@@ -311,6 +333,32 @@ int BlockGate(const std::string& model, const std::string& path,
     double worst = 0.0;
     std::string worst_name;
     std::size_t compared = 0;
+    // Rows whose routed expert ids differ between the GPU and the twin (a
+    // near-tie the ids rule allows) are judged by that rule alone: the
+    // tensors computed from the routed experts are not compared on them.
+    std::vector<bool> flipped(rows, false);
+    std::size_t flipped_rows = 0;
+    {
+      const auto ci = ex[b].tensors.find("ffn_moe_ids");
+      const auto gi = gpu.find("ffn_moe_ids");
+      if (ci != ex[b].tensors.end() && gi != gpu.end() &&
+          gi->second.size() == ci->second.data.size() && ci->second.rows > 0) {
+        const std::uint32_t w = ci->second.width;
+        for (std::uint32_t r = 0; r < ci->second.rows && r < rows; ++r) {
+          for (std::uint32_t i = 0; i < w; ++i) {
+            const std::size_t at = static_cast<std::size_t>(r) * w + i;
+            if (ci->second.data[at] != gi->second[at]) {
+              flipped[r] = true;
+            }
+          }
+          flipped_rows += flipped[r] ? 1U : 0U;
+        }
+      }
+    }
+    const auto after_routing = [](const std::string& n) {
+      return n == "ffn_moe_out" || n == "ffn_moe" || n == "ffn_moe_combined" ||
+             n == "ffn_post_norm" || n == "l_out";
+    };
     for (const auto& [name, cpu] : ex[b].tensors) {
       const auto it = gpu.find(name);
       if (it == gpu.end()) {
@@ -352,9 +400,10 @@ int BlockGate(const std::string& model, const std::string& path,
         bad = bad || diff > allowed;
         continue;
       }
-      const double err = WorstRowRel(it->second, cpu);
+      const std::vector<bool>* skip = after_routing(name) ? &flipped : nullptr;
+      const double err = WorstRowRel(it->second, cpu, skip);
       const double floor_err =
-          fref != nullptr ? WorstRowRel(fref->data, cpu) : 0.0;
+          fref != nullptr ? WorstRowRel(fref->data, cpu, skip) : 0.0;
       const double bar = std::max(kBlockTolerance, 0.5 * floor_err);
       const double ratio = err / bar;
       std::printf(
@@ -365,6 +414,12 @@ int BlockGate(const std::string& model, const std::string& path,
         worst = ratio;
         worst_name = name;
       }
+    }
+    if (flipped_rows > 0) {
+      std::printf(
+          "BLOCK %u rows with a routed-id near-tie (excluded from the "
+          "routed-expert tensors): %zu\n",
+          b, flipped_rows);
     }
     if (compared == 0) {
       bad = true;
@@ -901,6 +956,11 @@ int Bench(const std::string& model, const std::string& ids_path,
       std::vector<std::int32_t> dev_path(warm);
       dev_path.insert(dev_path.end(), out.begin(), out.end());
       const bool equal = dev_path == host_path;
+      std::string toks;
+      for (const auto t : dev_path) {
+        toks += std::to_string(t) + ' ';
+      }
+      std::printf("BENCH ctx %u: tokens %s\n", ctx, toks.c_str());
       std::printf(
           "BENCH ctx %u: device-argmax tokens vs host-argmax tokens "
           "(%zu): %s\n",
@@ -912,9 +972,547 @@ int Bench(const std::string& model, const std::string& ids_path,
   return failed == 0 ? 0 : 1;
 }
 
+/// The N-row verify entry against single decode steps: at each start P0,
+/// P0 steps, then Verify of N = 1..5 rows (logits to the host) against N
+/// DecodeSteps over the same ids from the same state: every row bit-identical
+/// (memcmp) and argmax equal; then Rollback(N) restores the state (the next
+/// verify still matches).
+int VerifyCheck(const std::string& model, const std::string& ids_path,
+                const std::vector<std::uint32_t>& starts) {
+  std::vector<std::int32_t> ids;
+  {
+    File f = Open(ids_path, "rb");
+    std::int32_t v = 0;
+    while (f && std::fread(&v, sizeof(v), 1, f.get()) == 1) {
+      ids.push_back(v);
+    }
+  }
+  std::uint32_t longest = 0;
+  for (const auto p : starts) {
+    longest = std::max(longest, p + 16);
+  }
+  if (starts.empty() || ids.size() < longest) {
+    std::printf("RESULT verify: %zu ids, need %u\n", ids.size(), longest);
+    return 1;
+  }
+  ids[0] = 2;
+  std::string error;
+  g4::EngineOptions opt;
+  opt.max_context = std::max<std::uint32_t>(longest, 1024);
+  auto engine = g4::Engine::Load(model, opt, &error);
+  if (!engine) {
+    std::printf("RESULT verify: load: %s\n", error.c_str());
+    return 1;
+  }
+  const std::size_t V = engine->config().vocab_size;
+  int failed = 0;
+  for (const auto p0 : starts) {
+    for (std::uint32_t n = 1; n <= 5; ++n) {
+      engine->Reset();
+      for (std::uint32_t r = 0; r < p0; ++r) {
+        if (!engine->DecodeStep(ids[r], nullptr, &error)) {
+          std::printf("RESULT verify: step: %s\n", error.c_str());
+          return 1;
+        }
+      }
+      std::vector<float> vl(n * V), sl(n * V), row(V);
+      std::vector<std::int32_t> am(n);
+      const bool v1 =
+          engine->Verify(ids.data() + p0, n, am.data(), vl.data(), &error) &&
+          engine->Rollback(n);
+      std::vector<std::int32_t> am2(n);
+      const bool v2 =
+          v1 &&
+          engine->Verify(ids.data() + p0, n, am2.data(), nullptr, &error) &&
+          engine->Rollback(n);
+      bool ok = v1 && v2 && am == am2;
+      for (std::uint32_t i = 0; ok && i < n; ++i) {
+        if (!engine->DecodeStep(ids[p0 + i], row.data(), &error)) {
+          ok = false;
+          break;
+        }
+        std::memcpy(sl.data() + static_cast<std::size_t>(i) * V, row.data(),
+                    V * sizeof(float));
+        ok = ok && am[i] == static_cast<std::int32_t>(Argmax(row.data(), V));
+      }
+      const bool bits = ok && std::memcmp(vl.data(), sl.data(),
+                                          vl.size() * sizeof(float)) == 0;
+      std::printf(
+          "VERIFY P0 %u N %u: rows bit-identical to single steps %s, "
+          "argmax equal %s, rollback + re-verify equal %s\n",
+          p0, n, bits ? "yes" : "NO", ok ? "yes" : "NO",
+          (v2 && am == am2) ? "yes" : "NO");
+      failed += bits ? 0 : 1;
+    }
+  }
+  std::printf("RESULT verify: %zu starts x N 1..5, %d failed\n", starts.size(),
+              failed);
+  return failed == 0 ? 0 : 1;
+}
+
+/// Writes the final-norm hidden rows (float32, hidden each) of decode steps
+/// over the ids of each file in `ids_list` (comma-separated, up to `rows`
+/// rows per file, BOS first) to `out`: the input of a head design study.
+int DumpHidden(const std::string& model, const std::string& ids_list,
+               std::uint32_t rows, const std::string& out) {
+  std::string error;
+  g4::EngineOptions opt;
+  opt.max_context = std::max<std::uint32_t>(rows, 1024);
+  auto engine = g4::Engine::Load(model, opt, &error);
+  if (!engine) {
+    std::printf("RESULT dump: load: %s\n", error.c_str());
+    return 1;
+  }
+  File o = Open(out, "wb");
+  if (!o) {
+    std::printf("RESULT dump: cannot write %s\n", out.c_str());
+    return 1;
+  }
+  const std::size_t H = engine->config().hidden_size;
+  std::vector<float> row(H);
+  std::size_t written = 0;
+  std::istringstream list(ids_list);
+  std::string path;
+  while (std::getline(list, path, ',')) {
+    std::vector<std::int32_t> ids;
+    File f = Open(path, "rb");
+    std::int32_t v = 0;
+    while (f && std::fread(&v, sizeof(v), 1, f.get()) == 1 &&
+           ids.size() < rows) {
+      ids.push_back(v);
+    }
+    if (ids.empty()) {
+      continue;
+    }
+    ids[0] = 2;
+    engine->Reset();
+    for (const auto id : ids) {
+      if (!engine->DecodeStep(id, nullptr, &error) ||
+          !engine->CopyFinalNormRow(row.data(), &error)) {
+        std::printf("RESULT dump: %s\n", error.c_str());
+        return 1;
+      }
+      std::fwrite(row.data(), sizeof(float), H, o.get());
+      ++written;
+    }
+  }
+  std::printf("RESULT dump: %zu rows x %zu floats to %s\n", written, H,
+              out.c_str());
+  return written > 0 ? 0 : 1;
+}
+
 }  // namespace
 
+namespace {
+
+struct Rng64 {
+  std::uint64_t s;
+  std::uint64_t Next() {
+    std::uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+  }
+  float Small() {
+    return static_cast<float>(static_cast<int>(Next() & 1023U) - 512) / 4096.0F;
+  }
+};
+
+struct DevMem {
+  void* p{nullptr};
+  explicit DevMem(std::size_t bytes) {
+    if (hipMalloc(&p, std::max<std::size_t>(bytes, 1)) != hipSuccess) {
+      p = nullptr;
+    }
+  }
+  ~DevMem() {
+    if (p != nullptr) {
+      (void)hipFree(p);
+    }
+  }
+  DevMem(const DevMem&) = delete;
+  DevMem& operator=(const DevMem&) = delete;
+};
+
+int Fp4Bytes(int qtype) {
+  return qtype == 101 ? 17 : 18;
+}
+
+std::size_t Fp4RowBytes(int qtype, int k) {
+  return static_cast<std::size_t>(k / 32) *
+         static_cast<std::size_t>(Fp4Bytes(qtype));
+}
+
+void FillFp4(std::vector<std::uint8_t>& bytes, int qtype, int rows, int k,
+             std::uint64_t seed) {
+  const int tsz = Fp4Bytes(qtype);
+  bytes.assign(static_cast<std::size_t>(rows) * Fp4RowBytes(qtype, k), 0);
+  Rng64 rng{seed};
+  static const std::uint8_t kUe[4] = {0x08, 0x10, 0x14, 0x18};
+  const std::size_t nblk = bytes.size() / static_cast<std::size_t>(tsz);
+  for (std::size_t b = 0; b < nblk; ++b) {
+    std::uint8_t* blk = bytes.data() + b * static_cast<std::size_t>(tsz);
+    const std::uint64_t r = rng.Next();
+    for (int i = 0; i < 16; ++i) {
+      blk[i] = static_cast<std::uint8_t>(rng.Next() & 0xFFU);
+    }
+    blk[16] = kUe[r & 3U];
+    if (tsz == 18) {
+      blk[17] = kUe[(r >> 2) & 3U];
+    }
+  }
+}
+
+bool Put(const void* d, const void* h, std::size_t bytes) {
+  return hipMemcpy(const_cast<void*>(d), h, bytes, hipMemcpyHostToDevice) ==
+         hipSuccess;
+}
+
+bool Get(void* h, const void* d, std::size_t bytes, hipStream_t stream) {
+  return hipMemcpyAsync(h, d, bytes, hipMemcpyDeviceToHost, stream) ==
+             hipSuccess &&
+         hipStreamSynchronize(stream) == hipSuccess;
+}
+
+bool ReportBits(const char* name, const std::vector<float>& a,
+                const std::vector<float>& b) {
+  std::size_t ndiff = 0;
+  double max_abs = 0.0;
+  const bool len = a.size() == b.size();
+  const std::size_t n = std::min(a.size(), b.size());
+  for (std::size_t i = 0; i < n; ++i) {
+    std::uint32_t ia = 0;
+    std::uint32_t ib = 0;
+    std::memcpy(&ia, &a[i], sizeof(ia));
+    std::memcpy(&ib, &b[i], sizeof(ib));
+    if (ia != ib) {
+      ++ndiff;
+      const double d = std::fabs(static_cast<double>(a[i]) - b[i]);
+      if (d > max_abs) {
+        max_abs = d;
+      }
+    }
+  }
+  const bool same = len && ndiff == 0;
+  std::printf("%s bits %s ndiff %zu max_abs %.3e\n", name,
+              same ? "identical" : "DIFFER", ndiff, max_abs);
+  return same;
+}
+
+template<typename F>
+double TimeUs(hipStream_t stream, int warm, int reps, F&& fn) {
+  for (int i = 0; i < warm; ++i) {
+    fn();
+  }
+  (void)hipStreamSynchronize(stream);
+  hipEvent_t a = nullptr;
+  hipEvent_t b = nullptr;
+  if (hipEventCreate(&a) != hipSuccess || hipEventCreate(&b) != hipSuccess) {
+    return -1.0;
+  }
+  (void)hipEventRecord(a, stream);
+  for (int i = 0; i < reps; ++i) {
+    fn();
+  }
+  (void)hipEventRecord(b, stream);
+  if (hipEventSynchronize(b) != hipSuccess) {
+    (void)hipEventDestroy(a);
+    (void)hipEventDestroy(b);
+    return -1.0;
+  }
+  float ms = 0.0F;
+  const hipError_t st = hipEventElapsedTime(&ms, a, b);
+  (void)hipEventDestroy(a);
+  (void)hipEventDestroy(b);
+  if (st != hipSuccess || !(ms >= 0.0F) || reps <= 0) {
+    return -1.0;
+  }
+  return static_cast<double>(ms) * 1000.0 / static_cast<double>(reps);
+}
+
+superroc::core::GgmlType AsGgml(int qtype) {
+  return qtype == 101 ? superroc::core::GgmlType::kQ4_0_ROCMFP4_FAST
+                      : superroc::core::GgmlType::kQ4_0_ROCMFP4;
+}
+
+g4::Gemma4WeightType AsG4(int qtype) {
+  return qtype == 101 ? g4::Gemma4WeightType::kQ4_0Rocmfp4Fast
+                      : g4::Gemma4WeightType::kQ4_0Rocmfp4;
+}
+
+/// Q, K and (when v_rows > 0) V from one quantisation, against one GEMV each.
+int CheckQkv(hipStream_t stream, const char* name, int q_rows, int k_rows,
+             int v_rows, int k) {
+  const int qtype = 100;
+  std::vector<std::uint8_t> wq, wk, wv;
+  FillFp4(wq, qtype, q_rows, k, 11);
+  FillFp4(wk, qtype, k_rows, k, 12);
+  if (v_rows > 0) {
+    FillFp4(wv, qtype, v_rows, k, 13);
+  }
+  Rng64 rng{21};
+  std::vector<float> x(static_cast<std::size_t>(k));
+  for (float& v : x) {
+    v = rng.Small();
+  }
+  DevMem dq(wq.size()), dk(wk.size()), dv(wv.size());
+  DevMem dx(x.size() * sizeof(float));
+  DevMem sq(static_cast<std::size_t>(q_rows) * sizeof(float));
+  DevMem sk(static_cast<std::size_t>(k_rows) * sizeof(float));
+  DevMem sv(static_cast<std::size_t>(std::max(v_rows, 1)) * sizeof(float));
+  DevMem gq(static_cast<std::size_t>(q_rows) * sizeof(float));
+  DevMem gk(static_cast<std::size_t>(k_rows) * sizeof(float));
+  DevMem gv(static_cast<std::size_t>(std::max(v_rows, 1)) * sizeof(float));
+  if (dq.p == nullptr || dk.p == nullptr || dx.p == nullptr ||
+      sq.p == nullptr || sk.p == nullptr || gq.p == nullptr ||
+      gk.p == nullptr ||
+      (v_rows > 0 && (dv.p == nullptr || sv.p == nullptr || gv.p == nullptr))) {
+    std::printf("%s alloc failed\n", name);
+    return 1;
+  }
+  if (!Put(dq.p, wq.data(), wq.size()) || !Put(dk.p, wk.data(), wk.size()) ||
+      !Put(dx.p, x.data(), x.size() * sizeof(float)) ||
+      (v_rows > 0 && !Put(dv.p, wv.data(), wv.size()))) {
+    std::printf("%s upload failed\n", name);
+    return 1;
+  }
+  const auto qt = AsGgml(qtype);
+  constexpr int slot = SUPERROC_FP4_Q8_SLOT_ATTN_NORM;
+  const auto slot_launch = [&] {
+    return superroc::hip::PrepareRocmFp4Act(static_cast<float*>(dx.p),
+                                            static_cast<std::size_t>(k), slot,
+                                            stream) &&
+           superroc::hip::TryLaunchRocmFp4GemvSlot(
+               qt, dq.p, slot, static_cast<float*>(sq.p),
+               static_cast<std::size_t>(q_rows), static_cast<std::size_t>(k),
+               stream) &&
+           superroc::hip::TryLaunchRocmFp4GemvSlot(
+               qt, dk.p, slot, static_cast<float*>(sk.p),
+               static_cast<std::size_t>(k_rows), static_cast<std::size_t>(k),
+               stream) &&
+           (v_rows == 0 || superroc::hip::TryLaunchRocmFp4GemvSlot(
+                               qt, dv.p, slot, static_cast<float*>(sv.p),
+                               static_cast<std::size_t>(v_rows),
+                               static_cast<std::size_t>(k), stream));
+  };
+  const auto gemv_launch = [&] {
+    superroc::hip::LaunchGEMV(
+        dq.p, qt, static_cast<float*>(dx.p), static_cast<float*>(gq.p),
+        static_cast<std::size_t>(q_rows), static_cast<std::size_t>(k), stream);
+    superroc::hip::LaunchGEMV(
+        dk.p, qt, static_cast<float*>(dx.p), static_cast<float*>(gk.p),
+        static_cast<std::size_t>(k_rows), static_cast<std::size_t>(k), stream);
+    if (v_rows > 0) {
+      superroc::hip::LaunchGEMV(dv.p, qt, static_cast<float*>(dx.p),
+                                static_cast<float*>(gv.p),
+                                static_cast<std::size_t>(v_rows),
+                                static_cast<std::size_t>(k), stream);
+    }
+  };
+  if (!slot_launch()) {
+    std::printf("%s slot launch refused\n", name);
+    return 1;
+  }
+  gemv_launch();
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    std::printf("%s sync failed\n", name);
+    return 1;
+  }
+  std::vector<float> hq(static_cast<std::size_t>(q_rows));
+  std::vector<float> hk(static_cast<std::size_t>(k_rows));
+  std::vector<float> hv(static_cast<std::size_t>(std::max(v_rows, 0)));
+  std::vector<float> fq(hq.size()), fk(hk.size()), fv(hv.size());
+  if (!Get(hq.data(), sq.p, hq.size() * sizeof(float), stream) ||
+      !Get(hk.data(), sk.p, hk.size() * sizeof(float), stream) ||
+      !Get(fq.data(), gq.p, fq.size() * sizeof(float), stream) ||
+      !Get(fk.data(), gk.p, fk.size() * sizeof(float), stream) ||
+      (v_rows > 0 &&
+       (!Get(hv.data(), sv.p, hv.size() * sizeof(float), stream) ||
+        !Get(fv.data(), gv.p, fv.size() * sizeof(float), stream)))) {
+    std::printf("%s copy failed\n", name);
+    return 1;
+  }
+  const bool same_q = ReportBits((std::string(name) + " Q").c_str(), hq, fq);
+  const bool same_k = ReportBits((std::string(name) + " K").c_str(), hk, fk);
+  const bool same_v =
+      v_rows == 0 || ReportBits((std::string(name) + " V").c_str(), hv, fv);
+  const bool same = same_q && same_k && same_v;
+  const double slot_us = TimeUs(stream, 5, 30, slot_launch);
+  const double gemv_us = TimeUs(stream, 5, 30, gemv_launch);
+  std::printf("%s slot_us %.2f gemv_us %.2f\n", name, slot_us, gemv_us);
+  return same && slot_us >= 0.0 && gemv_us >= 0.0 ? 0 : 1;
+}
+
+int CheckDense(hipStream_t stream, int qtype, int rows) {
+  constexpr int k = 2816;
+  constexpr int n_ff = 2112;
+  std::vector<std::uint8_t> wg, wu, wd;
+  FillFp4(wg, qtype, n_ff, k, 31 + static_cast<std::uint64_t>(qtype));
+  FillFp4(wu, qtype, n_ff, k, 32 + static_cast<std::uint64_t>(qtype));
+  FillFp4(wd, qtype, k, n_ff, 33 + static_cast<std::uint64_t>(qtype));
+  Rng64 rng{40 + static_cast<std::uint64_t>(qtype)};
+  std::vector<float> x(static_cast<std::size_t>(rows) * k);
+  for (float& v : x) {
+    v = rng.Small();
+  }
+  DevMem dg(wg.size()), du(wu.size()), dd(wd.size());
+  DevMem dx(x.size() * sizeof(float));
+  DevMem y0(static_cast<std::size_t>(k) * sizeof(float));
+  DevMem y1(static_cast<std::size_t>(k) * sizeof(float));
+  if (dg.p == nullptr || du.p == nullptr || dd.p == nullptr ||
+      dx.p == nullptr || y0.p == nullptr || y1.p == nullptr ||
+      !Put(dg.p, wg.data(), wg.size()) || !Put(du.p, wu.data(), wu.size()) ||
+      !Put(dd.p, wd.data(), wd.size()) ||
+      !Put(dx.p, x.data(), x.size() * sizeof(float))) {
+    std::printf("DENSE qtype %d alloc failed\n", qtype);
+    return 1;
+  }
+  const auto run = [&](const char* which, float* y, const float* row) {
+    if (setenv("GEMMA4_DENSE_PATH", which, 1) != 0) {
+      return false;
+    }
+    return g4::Gemma4DenseGeluDecode(AsG4(qtype), dg.p, du.p, dd.p, row, k,
+                                     n_ff, y, stream) == g4::Gemma4Status::kOk;
+  };
+  bool identical = true;
+  std::size_t ndiff = 0;
+  double max_abs = 0.0;
+  std::vector<float> a(static_cast<std::size_t>(k));
+  std::vector<float> b(static_cast<std::size_t>(k));
+  for (int r = 0; r < rows; ++r) {
+    const float* row =
+        static_cast<float*>(dx.p) + static_cast<std::size_t>(r) * k;
+    if (!run("expert", static_cast<float*>(y0.p), row) ||
+        !run("gemv", static_cast<float*>(y1.p), row) ||
+        !Get(a.data(), y0.p, a.size() * sizeof(float), stream) ||
+        !Get(b.data(), y1.p, b.size() * sizeof(float), stream)) {
+      std::printf("DENSE qtype %d launch failed\n", qtype);
+      (void)unsetenv("GEMMA4_DENSE_PATH");
+      return 1;
+    }
+    for (int i = 0; i < k; ++i) {
+      std::uint32_t ia = 0;
+      std::uint32_t ib = 0;
+      std::memcpy(&ia, &a[static_cast<std::size_t>(i)], sizeof(ia));
+      std::memcpy(&ib, &b[static_cast<std::size_t>(i)], sizeof(ib));
+      if (ia != ib) {
+        identical = false;
+        ++ndiff;
+        const double d =
+            std::fabs(static_cast<double>(a[static_cast<std::size_t>(i)]) -
+                      b[static_cast<std::size_t>(i)]);
+        if (d > max_abs) {
+          max_abs = d;
+        }
+      }
+    }
+  }
+  std::printf("DENSE qtype %d rows %d bits %s ndiff %zu max_abs %.3e\n", qtype,
+              rows, identical ? "identical" : "DIFFER", ndiff, max_abs);
+  const float* row0 = static_cast<float*>(dx.p);
+  (void)setenv("GEMMA4_DENSE_PATH", "expert", 1);
+  const double expert_us = TimeUs(stream, 5, 30, [&] {
+    (void)g4::Gemma4DenseGeluDecode(AsG4(qtype), dg.p, du.p, dd.p, row0, k,
+                                    n_ff, static_cast<float*>(y0.p), stream);
+  });
+  (void)setenv("GEMMA4_DENSE_PATH", "gemv", 1);
+  const double gemv_us = TimeUs(stream, 5, 30, [&] {
+    (void)g4::Gemma4DenseGeluDecode(AsG4(qtype), dg.p, du.p, dd.p, row0, k,
+                                    n_ff, static_cast<float*>(y1.p), stream);
+  });
+  (void)unsetenv("GEMMA4_DENSE_PATH");
+  std::printf("DENSE qtype %d expert_us %.2f gemv_us %.2f\n", qtype, expert_us,
+              gemv_us);
+  return expert_us >= 0.0 && gemv_us >= 0.0 ? 0 : 1;
+}
+
+int CheckRouter(hipStream_t stream) {
+  constexpr int k = 2816;
+  constexpr int e = 128;
+  Rng64 rng{70};
+  std::vector<float> x(static_cast<std::size_t>(k));
+  std::vector<float> gate(static_cast<std::size_t>(e) * k);
+  for (float& v : x) {
+    v = rng.Small();
+  }
+  for (float& v : gate) {
+    v = rng.Small();
+  }
+  DevMem dx(x.size() * sizeof(float));
+  DevMem dg(gate.size() * sizeof(float));
+  DevMem y0(static_cast<std::size_t>(e) * sizeof(float));
+  DevMem y1(static_cast<std::size_t>(e) * sizeof(float));
+  if (dx.p == nullptr || dg.p == nullptr || y0.p == nullptr ||
+      y1.p == nullptr || !Put(dx.p, x.data(), x.size() * sizeof(float)) ||
+      !Put(dg.p, gate.data(), gate.size() * sizeof(float))) {
+    std::printf("ROUTER alloc failed\n");
+    return 1;
+  }
+  superroc::hip::LaunchGEMV(dg.p, superroc::core::GgmlType::kF32,
+                            static_cast<float*>(dx.p),
+                            static_cast<float*>(y0.p), e, k, stream);
+  if (g4::Gemma4RouterLogitsRows(
+          static_cast<float*>(dx.p), static_cast<float*>(dg.p), k, e, 1,
+          static_cast<float*>(y1.p), stream) != g4::Gemma4Status::kOk) {
+    std::printf("ROUTER gemm launch failed\n");
+    return 1;
+  }
+  std::vector<float> a(static_cast<std::size_t>(e));
+  std::vector<float> b(static_cast<std::size_t>(e));
+  if (!Get(a.data(), y0.p, a.size() * sizeof(float), stream) ||
+      !Get(b.data(), y1.p, b.size() * sizeof(float), stream)) {
+    std::printf("ROUTER copy failed\n");
+    return 1;
+  }
+  ReportBits("ROUTER", a, b);
+  const double gemv_us = TimeUs(stream, 5, 30, [&] {
+    superroc::hip::LaunchGEMV(dg.p, superroc::core::GgmlType::kF32,
+                              static_cast<float*>(dx.p),
+                              static_cast<float*>(y0.p), e, k, stream);
+  });
+  const double gemm_us = TimeUs(stream, 5, 30, [&] {
+    (void)g4::Gemma4RouterLogitsRows(static_cast<float*>(dx.p),
+                                     static_cast<float*>(dg.p), k, e, 1,
+                                     static_cast<float*>(y1.p), stream);
+  });
+  std::printf("ROUTER gemv_us %.2f gemm_us %.2f\n", gemv_us, gemm_us);
+  return gemv_us >= 0.0 && gemm_us >= 0.0 ? 0 : 1;
+}
+
+}  // namespace
+
+int GemvCheck() {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices < 1) {
+    std::printf("SKIP no device\n");
+    return 77;
+  }
+  hipStream_t stream = nullptr;
+  if (hipStreamCreate(&stream) != hipSuccess) {
+    std::printf("RESULT gemv-check: stream\n");
+    return 1;
+  }
+  if (!superroc::hip::WarmupRocmFp4Slots(8192, stream)) {
+    std::printf("RESULT gemv-check: warmup\n");
+    (void)hipStreamDestroy(stream);
+    return 1;
+  }
+  // Full block: Q 16*512, K 2*512. Sliding block: Q 16*256, K and V 8*256.
+  int failed = 0;
+  failed += CheckQkv(stream, "QKV full", 8192, 1024, 0, 2816);
+  failed += CheckQkv(stream, "QKV sliding", 4096, 2048, 2048, 2816);
+  failed += CheckDense(stream, 100, 4);
+  failed += CheckDense(stream, 101, 2);
+  failed += CheckRouter(stream);
+  (void)hipStreamDestroy(stream);
+  std::printf("RESULT gemv-check: %s\n", failed == 0 ? "PASS" : "FAIL");
+  return failed == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+  if (argc >= 2 && std::string_view(argv[1]) == "--gemv-check") {
+    return GemvCheck();
+  }
   if (argc < 3) {
     std::fprintf(
         stderr,
@@ -929,7 +1527,8 @@ int main(int argc, char** argv) {
   const std::string model = argv[1];
   std::string gate, floor_path, ppl_ids;
   std::uint32_t ppl_ctx = 4096, ppl_chunks = 1;
-  std::string pvs_ids, state_ids, bench_ids;
+  std::string pvs_ids, state_ids, bench_ids, verify_ids, dump_ids, dump_out;
+  std::uint32_t dump_rows = 1024;
   std::vector<std::uint32_t> bench_contexts = {512, 4096, 32768};
   std::uint32_t bench_steps = 64;
   std::vector<std::uint32_t> state_starts = {300, 1100, 2100};
@@ -972,6 +1571,13 @@ int main(int argc, char** argv) {
       }
     } else if (a == "--steps" && has) {
       bench_steps = static_cast<std::uint32_t>(std::atoi(argv[++i]));
+    } else if (a == "--dump-hidden" && has && i + 2 < argc) {
+      dump_ids = argv[++i];
+      dump_out = argv[++i];
+    } else if (a == "--rows" && has) {
+      dump_rows = static_cast<std::uint32_t>(std::atoi(argv[++i]));
+    } else if (a == "--verify-check" && has) {
+      verify_ids = argv[++i];
     } else if (a == "--state" && has) {
       state_ids = argv[++i];
     } else if (a == "--starts" && has) {
@@ -1013,6 +1619,12 @@ int main(int argc, char** argv) {
   }
   if (!gate.empty()) {
     return BlockGate(model, gate, floor_path, blocks);
+  }
+  if (!dump_ids.empty()) {
+    return DumpHidden(model, dump_ids, dump_rows, dump_out);
+  }
+  if (!verify_ids.empty()) {
+    return VerifyCheck(model, verify_ids, state_starts);
   }
   if (!bench_ids.empty()) {
     return Bench(model, bench_ids, bench_contexts, bench_steps);

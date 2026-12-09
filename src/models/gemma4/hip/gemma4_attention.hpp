@@ -72,7 +72,8 @@ Gemma4Status Gemma4AttnFullDecode(
     const Gemma4RopeParams& rope, std::uint32_t pos, std::uint32_t q_heads,
     float* out, void* scratch, std::size_t scratch_bytes, hipStream_t stream);
 
-/// n_rows query rows at positions pos0 .., causal (3.5).
+/// n_rows query rows at positions pos0 .., causal (3.5). Runs on the matrix
+/// units; q_heads must be 8 per KV head.
 Gemma4Status Gemma4AttnFullPrefill(
     const float* q, const Gemma4FullPlaneView& plane, const float* k_norm,
     const Gemma4RopeParams& rope, std::uint32_t pos0, std::uint32_t n_rows,

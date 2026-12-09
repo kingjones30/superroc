@@ -95,6 +95,25 @@ public:
   [[nodiscard]] bool Generate(std::int32_t token, std::uint32_t count,
                               std::int32_t* out,
                               std::string* error_msg = nullptr);
+  /// The N-row verify entry (speculative decoding; CONTRACT 6): tokens[0..n)
+  /// at Position() .. Position()+n-1, each row exactly one decode step (the
+  /// same kernels and order as DecodeStep, so every row's logits are
+  /// bit-identical to the single step's). argmax[i] = the greedy token after
+  /// row i; logits (host, n x vocab) when non-null. Commits n positions: the
+  /// caller rolls back the rejected rows (Rollback). n <= 16.
+  [[nodiscard]] bool Verify(const std::int32_t* tokens, std::uint32_t n,
+                            std::int32_t* argmax, float* logits,
+                            std::string* error_msg = nullptr);
+  /// Device pointer to the pre-output-norm hidden row (block 29's output) of
+  /// verify row `row` of the last Verify, or null; valid until the next
+  /// DecodeStep / Generate / Verify / Rollback.
+  [[nodiscard]] const float* VerifyHidden(std::uint32_t row) const noexcept;
+
+  /// Copies the final-norm hidden row of the last DecodeStep (the head's
+  /// input, hidden floats) to `host`. Analysis use (head design).
+  [[nodiscard]] bool CopyFinalNormRow(float* host,
+                                      std::string* error_msg = nullptr) const;
+
   /// Benchmarks only: moves Position() without computing the history (the
   /// state rows keep whatever they hold); decode cost depends on the key
   /// count, not on the values.

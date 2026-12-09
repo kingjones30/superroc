@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
@@ -323,6 +324,94 @@ __global__ void Gemma4GeluSplitKernel(const float* __restrict__ gate,
   }
 }
 
+// GEMMA4_DENSE_PATH=gemv selects gate GEMV + up GEMV (one shared activation
+// slot) + GELU + down GEMV. Unset, or any other value, keeps the split
+// expert entry.
+bool DensePathGemv() {
+  const char* e = std::getenv("GEMMA4_DENSE_PATH");
+  return e != nullptr && e[0] == 'g' && e[1] == 'e' && e[2] == 'm' &&
+         e[3] == 'v' && e[4] == '\0';
+}
+
+// One-row gate, up and GELU scratch for the plain GEMV path. Grown on first
+// use and kept for the life of the process.
+struct GemvFfScratch {
+  std::mutex mu;
+  float* gate = nullptr;
+  float* up = nullptr;
+  float* h = nullptr;
+  std::uint32_t cap = 0;
+};
+
+GemvFfScratch& GemvFf() {
+  static GemvFfScratch s;
+  return s;
+}
+
+bool EnsureGemvFf(GemvFfScratch& s, std::uint32_t n_ff, hipStream_t stream) {
+  if (s.cap >= n_ff && s.gate != nullptr && s.up != nullptr && s.h != nullptr) {
+    return true;
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    return false;
+  }
+  (void)hipFree(s.gate);
+  (void)hipFree(s.up);
+  (void)hipFree(s.h);
+  s.gate = nullptr;
+  s.up = nullptr;
+  s.h = nullptr;
+  s.cap = 0;
+  const std::size_t bytes = static_cast<std::size_t>(n_ff) * sizeof(float);
+  if (hipMalloc(reinterpret_cast<void**>(&s.gate), bytes) != hipSuccess ||
+      hipMalloc(reinterpret_cast<void**>(&s.up), bytes) != hipSuccess ||
+      hipMalloc(reinterpret_cast<void**>(&s.h), bytes) != hipSuccess) {
+    return false;
+  }
+  s.cap = n_ff;
+  return true;
+}
+
+// Plain FP4 GEMV feed-forward of one row. The caller has already checked
+// the arguments. Types 100 and 101 only.
+Gemma4Status DenseGeluGemv(Gemma4WeightType type, const void* gate,
+                           const void* up, const void* down, const float* x,
+                           std::uint32_t k, std::uint32_t n_ff, float* y,
+                           hipStream_t stream) {
+  GemvFfScratch& s = GemvFf();
+  const std::lock_guard<std::mutex> lock(s.mu);
+  if (!EnsureGemvFf(s, n_ff, stream)) {
+    return Gemma4Status::kLaunchFailed;
+  }
+  const int qt = static_cast<int>(type);
+  const int ki = static_cast<int>(k);
+  const int fi = static_cast<int>(n_ff);
+  if (superroc_fp4_act_prepare(x, ki, SUPERROC_FP4_Q8_SLOT_FFN_X, stream) !=
+      SUPERROC_FP4_OK) {
+    return Gemma4Status::kLaunchFailed;
+  }
+  if (superroc_fp4_gemv_fp4_q8(qt, gate, SUPERROC_FP4_Q8_SLOT_FFN_X, s.gate, ki,
+                               fi, stream) != SUPERROC_FP4_OK ||
+      superroc_fp4_gemv_fp4_q8(qt, up, SUPERROC_FP4_Q8_SLOT_FFN_X, s.up, ki, fi,
+                               stream) != SUPERROC_FP4_OK) {
+    return Gemma4Status::kLaunchFailed;
+  }
+  const std::size_t n = n_ff;
+  const std::size_t blocks = (n + kElemThreads - 1) / kElemThreads;
+  Gemma4GeluSplitKernel<<<static_cast<unsigned>(blocks), kElemThreads, 0,
+                          stream>>>(s.gate, s.up, s.h, n);
+  if (hipGetLastError() != hipSuccess) {
+    return Gemma4Status::kLaunchFailed;
+  }
+  if (superroc_fp4_act_prepare(s.h, fi, SUPERROC_FP4_Q8_SLOT_FFN_H, stream) !=
+          SUPERROC_FP4_OK ||
+      superroc_fp4_gemv_fp4_q8(qt, down, SUPERROC_FP4_Q8_SLOT_FFN_H, y, fi, ki,
+                               stream) != SUPERROC_FP4_OK) {
+    return Gemma4Status::kLaunchFailed;
+  }
+  return Gemma4Status::kOk;
+}
+
 }  // namespace
 
 Gemma4Status Gemma4ExpertGeluDecode(Gemma4WeightType type, const void* gate_up,
@@ -381,6 +470,10 @@ Gemma4Status Gemma4DenseGeluDecode(Gemma4WeightType type, const void* gate,
   if (k == 0 || k > 16384 || (k % 32) != 0 || n_ff == 0 || n_ff > kMaxDenseFf ||
       (n_ff % 32) != 0) {
     return Gemma4Status::kBadArgument;
+  }
+  if (DensePathGemv() && (type == Gemma4WeightType::kQ4_0Rocmfp4 ||
+                          type == Gemma4WeightType::kQ4_0Rocmfp4Fast)) {
+    return DenseGeluGemv(type, gate, up, down, x, k, n_ff, y, stream);
   }
   const Gemma4Status st = EnsureRoute1();
   if (st != Gemma4Status::kOk) {

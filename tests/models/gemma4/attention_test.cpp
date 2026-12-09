@@ -2,7 +2,8 @@
 // formula with double accumulation (no model file).
 //
 //   gemma4_attention_test            all checks; exit 0 when every one passes
-//   gemma4_attention_test --bench    decode timings at 4,096 and 32,768 keys
+//   gemma4_attention_test --bench    decode timings at 4,096, 32,768 and
+//                                    102,400 keys
 //
 // The CPU formulas follow the reference forward: RMS norm with the square sum
 // in double, RoPE by the running product of base^(-2 / head_dim) in f32 with
@@ -286,7 +287,8 @@ void TestFullDecode(const FullCase& c, std::uint64_t seed) {
   const std::vector<float> q = Normals(seed, kQHeads * kFullDim, 1.0F);
   const std::vector<float> kn =
       Normals(seed + 1, kFullDim, 0.1F * c.k_norm_scale, c.k_norm_scale);
-  const std::vector<std::uint16_t> plane = RandomPlane(seed + 2, c.n_keys);
+  std::vector<std::uint16_t> plane = RandomPlane(seed + 2, c.n_keys);
+  plane.resize(plane.size() + 64 * kFullKv * kFullDim, kHalfNan);
 
   DeviceBuffer<float> dq(q.size());
   DeviceBuffer<float> dkn(kn.size());
@@ -304,7 +306,7 @@ void TestFullDecode(const FullCase& c, std::uint64_t seed) {
   }
   gpu::Gemma4FullPlaneView view;
   view.vhat = dplane.get();
-  view.capacity = c.n_keys;
+  view.capacity = c.n_keys + 64;
   view.kv_heads = kFullKv;
   view.head_dim = kFullDim;
   gpu::Gemma4RopeParams rope;
@@ -518,7 +520,11 @@ void TestFullPrefill(std::uint32_t pos0, std::uint32_t n_rows,
   const std::vector<float> q = Normals(
       seed, static_cast<std::size_t>(n_rows) * kQHeads * kFullDim, 1.0F);
   const std::vector<float> kn = Normals(seed + 1, kFullDim, 0.0125F, 0.125F);
-  const std::vector<std::uint16_t> plane = RandomPlane(seed + 2, n_keys);
+  std::vector<std::uint16_t> plane = RandomPlane(seed + 2, n_keys);
+  // Rows past the chunk's last position hold NaN: the causal rule must
+  // keep them out.
+  constexpr std::uint32_t kTail = 64;
+  plane.resize(plane.size() + kTail * kFullKv * kFullDim, kHalfNan);
   DeviceBuffer<float> dq(q.size());
   DeviceBuffer<float> dkn(kn.size());
   DeviceBuffer<float> dfac(factors.size());
@@ -531,7 +537,7 @@ void TestFullPrefill(std::uint32_t pos0, std::uint32_t n_rows,
   }
   gpu::Gemma4FullPlaneView view;
   view.vhat = dplane.get();
-  view.capacity = n_keys;
+  view.capacity = n_keys + kTail;
   view.kv_heads = kFullKv;
   view.head_dim = kFullDim;
   gpu::Gemma4RopeParams rope;
@@ -954,7 +960,7 @@ double TimeMs(const std::function<void()>& fn, int iters) {
 
 int Bench() {
   const std::vector<float> factors = ModelFactors();
-  constexpr std::uint32_t kMax = 32768;
+  constexpr std::uint32_t kMax = 102400;
   const std::vector<float> q = Normals(11, kQHeads * kFullDim, 1.0F);
   const std::vector<float> kn = Normals(12, kFullDim, 0.006F, 0.0625F);
   const std::vector<std::uint16_t> plane = RandomPlane(13, kMax);
@@ -993,7 +999,7 @@ int Bench() {
       {"model", dfac.get()}, {"all-1e30", dident.get()}, {"none", nullptr}};
   for (const auto& fs : sets) {
     rope.factors = fs.f;
-    for (std::uint32_t keys : {4096U, 32768U}) {
+    for (std::uint32_t keys : {4096U, 32768U, 102400U}) {
       gpu::Gemma4Status st = gpu::Gemma4Status::kOk;
       const double ms = TimeMs(
           [&] {
@@ -1013,7 +1019,7 @@ int Bench() {
   }
   rope.factors = dfac.get();
 
-  // Prompt pass: one 2,048-row chunk at the start and at 30,720.
+  // Prompt pass: one 2,048-row chunk at several positions.
   {
     const std::vector<float> qp =
         Normals(14, static_cast<std::size_t>(2048) * kQHeads * kFullDim, 1.0F);
@@ -1022,7 +1028,7 @@ int Bench() {
     if (!dqp.Upload(qp)) {
       return 1;
     }
-    for (std::uint32_t pos0 : {0U, 30720U}) {
+    for (std::uint32_t pos0 : {0U, 4096U, 30720U, 32768U, 100000U}) {
       gpu::Gemma4Status st = gpu::Gemma4Status::kOk;
       const double ms = TimeMs(
           [&] {
@@ -1032,9 +1038,10 @@ int Bench() {
           },
           5);
       std::printf(
-          "BENCH full_prefill rows=2048 pos0=%u: %.3f ms per block (status "
-          "%d)\n",
-          pos0, ms, static_cast<int>(st));
+          "BENCH full_prefill rows=2048 pos0=%u: %.3f ms per block, keys "
+          "read %.1f MB (status %d)\n",
+          pos0, ms, (pos0 + 2048.0) * kFullKv * kFullDim * 2.0 / 1e6,
+          static_cast<int>(st));
     }
   }
 
@@ -1082,18 +1089,76 @@ int Bench() {
     if (!dqp.Upload(qp)) {
       return 1;
     }
-    const double pms = TimeMs(
-        [&] {
-          st = gpu::Gemma4AttnSlidingPrefill(dqp.get(), ring, 2048, 2048,
-                                             kQHeads, doutp.get(), nullptr);
-        },
-        5);
-    std::printf(
-        "BENCH sliding_prefill rows=2048 pos0=2048: %.3f ms per block, 25 "
-        "sliding blocks %.1f ms per chunk (status %d)\n",
-        pms, 25.0 * pms, static_cast<int>(st));
+    for (std::uint32_t pos0 : {0U, 4096U, 32768U, 100000U}) {
+      const double pms = TimeMs(
+          [&] {
+            st = gpu::Gemma4AttnSlidingPrefill(dqp.get(), ring, pos0, 2048,
+                                               kQHeads, doutp.get(), nullptr);
+          },
+          5);
+      std::printf(
+          "BENCH sliding_prefill rows=2048 pos0=%u: %.3f ms per block, 25 "
+          "sliding blocks %.1f ms per chunk (status %d)\n",
+          pos0, pms, 25.0 * pms, static_cast<int>(st));
+    }
   }
   return 0;
+}
+
+/// One call of each prompt kernel (2,048 rows at pos0 4,096) and of the full
+/// decode (32,768 keys), for a profiler.
+int Profile() {
+  const std::vector<float> factors = ModelFactors();
+  constexpr std::uint32_t kKeys = 32768;
+  const std::vector<float> q =
+      Normals(31, static_cast<std::size_t>(2048) * kQHeads * kFullDim, 1.0F);
+  const std::vector<float> kn = Normals(32, kFullDim, 0.006F, 0.0625F);
+  const std::vector<std::uint16_t> plane = RandomPlane(33, kKeys);
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<float> dkn(kn.size());
+  DeviceBuffer<float> dfac(factors.size());
+  DeviceBuffer<std::uint16_t> dplane(plane.size());
+  DeviceBuffer<float> dout(q.size());
+  const std::size_t scratch_bytes =
+      gpu::Gemma4AttnDecodeScratchBytes(kKeys, kQHeads);
+  DeviceBuffer<std::uint8_t> dscratch(scratch_bytes);
+  const std::size_t row_elems = kSlidingKv * kSlidingDim;
+  std::vector<std::uint16_t> rk(kRingRows * row_elems);
+  Rng r(34);
+  for (auto& x : rk) {
+    x = FloatToFp16(r.Normal());
+  }
+  DeviceBuffer<std::uint16_t> drk(rk.size());
+  if (!dq.Upload(q) || !dkn.Upload(kn) || !dfac.Upload(factors) ||
+      !dplane.Upload(plane) || !drk.Upload(rk)) {
+    return 1;
+  }
+  gpu::Gemma4FullPlaneView view;
+  view.vhat = dplane.get();
+  view.capacity = kKeys;
+  view.kv_heads = kFullKv;
+  view.head_dim = kFullDim;
+  gpu::Gemma4RopeParams rope;
+  rope.base = kFullBase;
+  rope.factors = dfac.get();
+  rope.head_dim = kFullDim;
+  gpu::Gemma4RingView ring;
+  ring.k = drk.get();
+  ring.v = drk.get();
+  ring.rows = kRingRows;
+  ring.kv_heads = kSlidingKv;
+  ring.head_dim = kSlidingDim;
+  ring.window = kWindow;
+  const int a = static_cast<int>(
+      gpu::Gemma4AttnFullPrefill(dq.get(), view, dkn.get(), rope, 4096, 2048,
+                                 kQHeads, dout.get(), nullptr));
+  const int b = static_cast<int>(gpu::Gemma4AttnSlidingPrefill(
+      dq.get(), ring, 4096, 2048, kQHeads, dout.get(), nullptr));
+  const int c = static_cast<int>(gpu::Gemma4AttnFullDecode(
+      dq.get(), view, dkn.get(), rope, kKeys - 1, kQHeads, dout.get(),
+      dscratch.get(), scratch_bytes, nullptr));
+  std::printf("PROFILE status %d %d %d\n", a, b, c);
+  return HipOk(hipDeviceSynchronize(), "profile") ? 0 : 1;
 }
 
 }  // namespace
@@ -1106,6 +1171,9 @@ int main(int argc, char** argv) {
   }
   if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
     return Bench();
+  }
+  if (argc > 1 && std::strcmp(argv[1], "--profile") == 0) {
+    return Profile();
   }
 
   TestArgumentChecks();
@@ -1125,6 +1193,9 @@ int main(int argc, char** argv) {
       {1025, 0.0625F, true},  {3072, 0.0625F, true},   {8192, 0.0625F, true},
       {32769, 0.0625F, true}, {100000, 0.0625F, true}, {1025, 0.5F, true},
       {32769, 0.5F, true},    {1025, 0.0625F, false},  {4097, 0.25F, false},
+      {2, 0.0625F, true},     {7, 0.0625F, true},      {8, 0.0625F, true},
+      {9, 0.0625F, true},     {31, 0.0625F, true},     {33, 0.0625F, true},
+      {63, 0.0625F, true},    {65, 0.0625F, true},     {129, 0.0625F, true},
   };
   std::uint64_t seed = 300;
   for (const FullCase& c : full) {
@@ -1143,10 +1214,22 @@ int main(int argc, char** argv) {
   TestFullPrefill(0, 2048, seed++);
   TestFullPrefill(2048, 2048, seed++);
   TestFullPrefill(1000, 37, seed++);
+  TestFullPrefill(1024, 300, seed++);
+  TestFullPrefill(32768, 64, seed++);
+  TestFullPrefill(100000, 5, seed++);
+  for (std::uint32_t n = 2; n <= 9; ++n) {
+    TestFullPrefill(500, n, seed++);
+    TestSlidingPrefill(1500, n, seed++);
+  }
+  TestFullPrefill(0, 33, seed++);
+  TestSlidingPrefill(3070, 2048, seed++);
   TestSlidingPrefill(0, 1, seed++);
   TestSlidingPrefill(0, 2048, seed++);
   TestSlidingPrefill(2048, 2048, seed++);
   TestSlidingPrefill(5000, 100, seed++);
+  TestSlidingPrefill(1024, 2048, seed++);
+  TestSlidingPrefill(32768, 2048, seed++);
+  TestSlidingPrefill(100000, 17, seed++);
 
   std::printf("RESULT %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
