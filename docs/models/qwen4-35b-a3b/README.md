@@ -73,15 +73,19 @@ one session of the full `--context` and minus the table, stays at or above a flo
 
 AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache.
 
-Release 0.22.7 (2026-12-07), the release checks, the command above, thinking off, 256 generated tokens, mean of 2 runs, on
-prompts of new text:
+Release 0.22.8 (2026-12-09), the release checks, the command above, thinking off, 256 generated tokens, mean of 2 runs, on
+prompts of new text, with the 0.22.8 defaults:
 
 | prompt tokens | ROCmFP4 file + overlay: prompt | generation | official Q4_K_M: prompt | generation |
 |---:|---:|---:|---:|---:|
-| 942 | 2,514.5 tok/s | 89.6 tok/s | 2,368.9 tok/s | 87.3 tok/s |
-| 2,112 | 2,694.9 tok/s | 82.1 tok/s | 2,576.4 tok/s | 84.4 tok/s |
-| 9,141 | 2,511.1 tok/s | 86.4 tok/s | 2,449.3 tok/s | 84.3 tok/s |
-| 36,061 | 2,445.2 tok/s | 87.3 tok/s | 2,403.2 tok/s | 87.6 tok/s |
+| 942 | 2,917.6 tok/s | 95.5 tok/s | 2,545.5 tok/s | 98.3 tok/s |
+| 2,112 | 3,255.3 tok/s | 93.8 tok/s | 2,797.6 tok/s | 88.5 tok/s |
+| 9,141 | 3,081.6 tok/s | 93.7 tok/s | 2,699.0 tok/s | 100.9 tok/s |
+| 36,061 | 3,059.3 tok/s | 100.4 tok/s | 2,664.1 tok/s | 92.2 tok/s |
+
+Perplexity of the ROCmFP4 file + overlay on the long6k corpus with the fused mixer route (the 0.22.8 default) against
+`SUPERROC_FN_PF_HCMIX_2048=0`: 5.1271 against 5.1037 through the prompt pass, 5.1191 against 5.1121 scored one token at
+a time; the official Q4_K_M file 5.0726 and 5.0927.
 
 In the 0.22.5 checks (2026-12-06), on a 3,231-token prompt that repeats one paragraph (a short reply: 63 tokens on the ROCmFP4 file, 88 on the official file),
 mean of 2 runs: ROCmFP4 file + overlay 2,798 tok/s prompt and 101.3 tok/s generation; official Q4_K_M 2,485 and 87.2.

@@ -73,22 +73,22 @@ Without Lemonade, build it ([Build from source](#build-from-source)) and serve a
 
 ## Top performers
 
-Release 0.22.7 figures for Qwen4-35B-A3B, Inkling 2 Mini, Flint 1.1 and Flint, from the 0.22.7 release checks of
-2026-12-07 on a Ryzen AI Max+ 395 with 128 GB and ROCm 7.2.4: one request at a time, temperature 0, cold prompt cache, prompt and
+Release 0.22.8 figures for Qwen4-35B-A3B (release checks of 2026-12-09) and release 0.22.7 figures for Inkling 2 Mini,
+Flint 1.1 and Flint (release checks of 2026-12-07), on a Ryzen AI Max+ 395 with 128 GB and ROCm 7.2.4: one request at a time, temperature 0, cold prompt cache, prompt and
 generation rates from the client's own timing. Each table names its prompt sizes, drafter and recipe. Older comparisons
 keep their own release and date. Rows where another engine is faster stay in.
 
 ### Qwen4-35B-A3B
 
-MTP drafter `mtp-Qwen4-35B-A3B-Q8_0.gguf` with `--draft-tokens 2`, thinking off, 256 generated tokens, mean of 2 runs. From the 0.22.7
-release checks of 2026-12-07, on the requests of the 0.22.5 checks.
+MTP drafter `mtp-Qwen4-35B-A3B-Q8_0.gguf` with `--draft-tokens 2`, thinking off, 256 generated tokens, mean of 2 runs. From the 0.22.8
+release checks of 2026-12-09, on the requests of the 0.22.5 checks, with the 0.22.8 defaults.
 
 | Prompt tokens | Official Q4_K_M: prompt tok/s | generation tok/s | ROCmFP4 file + overlay: prompt tok/s | generation tok/s |
 |---:|---:|---:|---:|---:|
-| 942 | 2,368.9 | 87.3 | 2,514.5 | 89.6 |
-| 2,112 | 2,576.4 | 84.4 | 2,694.9 | 82.1 |
-| 9,141 | 2,449.3 | 84.3 | 2,511.1 | 86.4 |
-| 36,061 | 2,403.2 | 87.6 | 2,445.2 | 87.3 |
+| 942 | 2,545.5 | 98.3 | 2,917.6 | 95.5 |
+| 2,112 | 2,797.6 | 88.5 | 3,255.3 | 93.8 |
+| 9,141 | 2,699.0 | 100.9 | 3,081.6 | 93.7 |
+| 36,061 | 2,664.1 | 92.2 | 3,059.3 | 100.4 |
 
 Same model against another engine for this chip on 2026-12-05, before release 0.22.3 sped up the official file's prompt pass
 (same machine, same day, client timing, thinking off, 256 generated tokens, median of 3; the other engine on the official Q4_K_M with
@@ -210,8 +210,8 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | LFM2.5-8B-A1B | 8B-A1B MoE | [LEAN](https://huggingface.co/kingjones777/LFM2.5-8B-A1B-ROCmFP4-LEAN-GGUF) | none | 4,037.2 | 153.4 | 158.5 | [card](docs/models/lfm2.5/README.md) |
 | LFM2.5-2.6B | 2.6B dense | [LEAN](https://huggingface.co/kingjones777/LFM2.5-2.6B-ROCmFP4-LEAN-GGUF) | none | 3,317.9 | 104.9 | 108.6 | [card](docs/models/lfm2.5/README.md) |
 | LFM2.5-1.2B-Instruct | 1.2B dense | [LEAN](https://huggingface.co/kingjones777/LFM2.5-1.2B-Instruct-ROCmFP4-GGUF) | none | 6,992.6 | 210.7 | 223.3 | [card](docs/models/lfm2.5/README.md) |
-| Qwen4-35B-A3B | 35B-A3B MoE, vision | [ROCmFP4 STRIX_LEAN imatrix + shared-expert overlay](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | MTP Q8_0, 2 draft tokens | 2,694.9 ¹ | 82.1 ¹ | — | [card](docs/models/qwen4-35b-a3b/README.md) |
-| Qwen4-35B-A3B | 35B-A3B MoE, vision | [official Q4_K_M](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) | MTP Q8_0, 2 draft tokens | 2,576.4 ¹ | 84.4 ¹ | — | [card](docs/models/qwen4-35b-a3b/README.md) |
+| Qwen4-35B-A3B | 35B-A3B MoE, vision | [ROCmFP4 STRIX_LEAN imatrix + shared-expert overlay](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | MTP Q8_0, 2 draft tokens | 3,255.3 ⁴ | 93.8 ⁴ | — | [card](docs/models/qwen4-35b-a3b/README.md) |
+| Qwen4-35B-A3B | 35B-A3B MoE, vision | [official Q4_K_M](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) | MTP Q8_0, 2 draft tokens | 2,797.6 ⁴ | 88.5 ⁴ | — | [card](docs/models/qwen4-35b-a3b/README.md) |
 | Flint 1.1 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,825 ¹ | 69.9 ¹ | — | [card](docs/models/flint-1.1/README.md) |
 | Flint 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,753 ¹ | 69.2 ¹ | — | [card](docs/models/flint/README.md) |
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DFlash2 Q8_0 (`--recipe tuned`) | — | 52.7 ¹ | — | [card](docs/models/inkling-2-mini/README.md) |
@@ -219,12 +219,15 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 | 1,592.2 ² | 42.0 ² | 49.2 ² | [card](docs/models/inkling-2-mini/README.md) |
 
 ¹ Release 0.22.7, 2026-12-07, the release checks, on the requests of the 0.22.5 checks: *Prompt* and *Generation* on
-prompts of 2,112 tokens (Qwen4, mean of 2 runs) and 1,859 to 1,884 tokens (Flint, mean of a summary, a prose and a code
-request, 2 runs), and *Generation* on prompts of 2,153 to 2,182 tokens (Inkling, the same three kinds, mean of 3 runs),
-256 generated tokens; thinking off for Qwen4, reasoning strength `none` for Inkling. Inkling's *Prompt* rate is the one
+prompts of 1,859 to 1,884 tokens (Flint, mean of a summary, a prose and a code request, 2 runs), and *Generation* on
+prompts of 2,153 to 2,182 tokens (Inkling, the same three kinds, mean of 3 runs), 256 generated tokens; reasoning strength
+`none` for Inkling. Inkling's *Prompt* rate is the one
 measured with the DSpark drafter loaded on a request of 2,166 tokens (mean of 2 runs); this release did not measure
 prompt processing with the DFlash2 drafter loaded. No *Code* measurement on this release.
 [Top performers](#top-performers) has the other prompt sizes.
+
+⁴ Release 0.22.8, 2026-12-09, the release checks: *Prompt* and *Generation* on a prompt of 2,112 tokens (Qwen4), mean of
+2 runs, 256 generated tokens, thinking off, the 0.22.8 defaults.
 
 ² Release 0.21.2, 2026-12-01: a 1,617-token prompt, 256 generated tokens, the DSpark serve command in the card.
 
@@ -281,8 +284,18 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Incremental session snapshots** (0.22.7, off by default): `SUPERROC_CACHE_DELTA=1 SUPERROC_CACHE_RESTORE_SKIP=1`
   make a later turn of a long chat cost time in proportion to its new tokens (Flint 1.1, 26,496-token chat: first token
   of turns 2 and 3 after 0.22 s instead of 0.56 s).
-- **Prebuilt package**: `superroc-0.22.7-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.22.7 release](https://github.com/kingjones30/superroc/releases/tag/v0.22.7) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Qwen4-35B-A3B, faster prompt passes and decode** (0.22.8, defaults): the ROCmFP4 file is 15 to 24 % faster on new
+  prompts of 942 to 36,068 tokens and generates 1 to 16 % faster; the official Q4_K_M file 8 to 11 % and 3 to 9 %, with
+  replies identical to 0.22.7 on the official file.
+- **Qwen4-35B-A3B, three new defaults** (0.22.8): the fused hyper-connection mixer route in prompt passes on the ROCmFP4
+  file (values change slightly; `SUPERROC_FN_PF_HCMIX_2048=0` turns it off), prompt passes of 16,384 rows
+  (`LFN_PREFILL_CHUNK=4096` gives the old size and memory), and the drafter's whole-row norm with a 0.5 proposal gate
+  (`LFN_MTP_HNORM_GROUPED=1 LFN_MTP_P_MIN=off` give the old drafter). See [CHANGELOG.md](CHANGELOG.md) for the
+  perplexity figures.
+- **Requests decoded together** (0.22.8): Qwen4 and Flash-Next greedy replies of requests decoded at once are the same
+  tokens as each request decoded alone.
+- **Prebuilt package**: `superroc-0.22.8-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.22.8 release](https://github.com/kingjones30/superroc/releases/tag/v0.22.8) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## Build from source
 
