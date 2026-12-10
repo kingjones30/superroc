@@ -923,6 +923,154 @@ void TestPrefill(int qtype, const std::vector<int>& row_counts) {
   G4_HIP(hipStreamDestroy(stream));
 }
 
+// ---------------------------------------------------------------------------
+// GELU feed-forward, multi-row verify (the routed-expert union path)
+// ---------------------------------------------------------------------------
+
+void TestExpertVerify(int qtype, const std::vector<int>& row_counts) {
+  DeqCache cache;
+  Mat gu;
+  Mat dn;
+  gu.Fill(qtype, kExperts, 2 * kExpertFf, kHidden, 0xE300ULL + qtype);
+  dn.Fill(qtype, kExperts, kHidden, kExpertFf, 0xE400ULL + qtype);
+  Mat g;
+  Mat u;
+  Mat dd;
+  g.Fill(qtype, 1, kDenseFf, kHidden, 0xE500ULL + qtype);
+  u.Fill(qtype, 1, kDenseFf, kHidden, 0xE600ULL + qtype);
+  dd.Fill(qtype, 1, kHidden, kDenseFf, 0xE700ULL + qtype);
+  Dev<std::uint8_t> d_gu(gu.bytes.size());
+  Dev<std::uint8_t> d_dn(dn.bytes.size());
+  Dev<std::uint8_t> d_g(g.bytes.size());
+  Dev<std::uint8_t> d_u(u.bytes.size());
+  Dev<std::uint8_t> d_d(dd.bytes.size());
+  d_gu.Put(gu.bytes);
+  d_dn.Put(dn.bytes);
+  d_g.Put(g.bytes);
+  d_u.Put(u.bytes);
+  d_d.Put(dd.bytes);
+  const int id0 = 0;
+  const float w1 = 1.0F;
+  hipStream_t stream = nullptr;
+  G4_HIP(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  for (int n : row_counts) {
+    const std::vector<float> x =
+        ExactQ8Rows(n, kHidden, 0xE800ULL + qtype * 4096 + n);
+    Rng rng{0xE900ULL + qtype * 4096 + n};
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(n) * kTop);
+    std::vector<float> w(static_cast<std::size_t>(n) * kTop);
+    for (int r = 0; r < n; ++r) {
+      int got = 0;
+      while (got < kTop) {
+        // Row 0 draws over the whole range; the rest share a pool of 24,
+        // so the union is smaller than all pairs.
+        const int c = r == 0 ? static_cast<int>(rng.Next() % kExperts)
+                             : static_cast<int>(rng.Next() % 24);
+        bool dup = false;
+        for (int i = 0; i < got; ++i) {
+          dup = dup || ids[static_cast<std::size_t>(r) * kTop + i] == c;
+        }
+        if (!dup) {
+          ids[static_cast<std::size_t>(r) * kTop + got] = c;
+          w[static_cast<std::size_t>(r) * kTop + got] =
+              static_cast<float>(0.02 + 0.3 * rng.Unit());
+          ++got;
+        }
+      }
+    }
+    Dev<float> d_x(x.size());
+    Dev<std::int32_t> d_ids(ids.size());
+    Dev<float> d_w(w.size());
+    Dev<float> d_y(x.size());
+    Dev<float> d_yd(x.size());
+    d_x.Put(x);
+    d_ids.Put(ids);
+    d_w.Put(w);
+    g4::Gemma4Status st =
+        g4::Gemma4ExpertGeluVerify(WType(qtype), d_gu.p, d_dn.p, d_x.p, d_ids.p,
+                                   d_w.p, static_cast<std::uint32_t>(n), kTop,
+                                   kExperts, kHidden, kExpertFf, d_y.p, stream);
+    G4_CHECK(st == g4::Gemma4Status::kOk, "expert verify status %d",
+             static_cast<int>(st));
+    st = g4::Gemma4DenseGeluVerify(WType(qtype), d_g.p, d_u.p, d_d.p, d_x.p,
+                                   static_cast<std::uint32_t>(n), kHidden,
+                                   kDenseFf, d_yd.p, stream);
+    G4_CHECK(st == g4::Gemma4Status::kOk, "dense verify status %d",
+             static_cast<int>(st));
+    G4_HIP(hipStreamSynchronize(stream));
+    const std::vector<float> y1 = d_y.Get();
+    const std::vector<float> yd1 = d_yd.Get();
+    // A second run over the same inputs is bitwise identical.
+    G4_HIP(hipMemset(d_y.p, 0, d_y.n * sizeof(float)));
+    G4_HIP(hipMemset(d_yd.p, 0, d_yd.n * sizeof(float)));
+    st =
+        g4::Gemma4ExpertGeluVerify(WType(qtype), d_gu.p, d_dn.p, d_x.p, d_ids.p,
+                                   d_w.p, static_cast<std::uint32_t>(n), kTop,
+                                   kExperts, kHidden, kExpertFf, d_y.p, stream);
+    G4_CHECK(st == g4::Gemma4Status::kOk, "expert verify rerun status %d",
+             static_cast<int>(st));
+    st = g4::Gemma4DenseGeluVerify(WType(qtype), d_g.p, d_u.p, d_d.p, d_x.p,
+                                   static_cast<std::uint32_t>(n), kHidden,
+                                   kDenseFf, d_yd.p, stream);
+    G4_CHECK(st == g4::Gemma4Status::kOk, "dense verify rerun status %d",
+             static_cast<int>(st));
+    G4_HIP(hipStreamSynchronize(stream));
+    const std::vector<float> y2 = d_y.Get();
+    const std::vector<float> yd2 = d_yd.Get();
+    const bool same =
+        std::memcmp(y1.data(), y2.data(), y1.size() * sizeof(float)) == 0;
+    const bool same_d =
+        std::memcmp(yd1.data(), yd2.data(), yd1.size() * sizeof(float)) == 0;
+    double worst = 0.0;
+    double worst_d = 0.0;
+    double rel = 0.0;
+    double rel_d = 0.0;
+    int flagged = 0;
+    int flagged_d = 0;
+    for (int r = 0; r < n; ++r) {
+      const float* xr = x.data() + static_cast<std::size_t>(r) * kHidden;
+      g_rel_worst = 0.0;
+      worst = std::max(
+          worst,
+          CheckPrefillRow(
+              gu, nullptr, dn, cache, xr,
+              ids.data() + static_cast<std::size_t>(r) * kTop,
+              w.data() + static_cast<std::size_t>(r) * kTop, kTop, kExpertFf,
+              y1.data() + static_cast<std::size_t>(r) * kHidden, &flagged));
+      rel = std::max(rel, g_rel_worst);
+      g_rel_worst = 0.0;
+      worst_d = std::max(
+          worst_d,
+          CheckPrefillRow(g, &u, dd, cache, xr, &id0, &w1, 1, kDenseFf,
+                          yd1.data() + static_cast<std::size_t>(r) * kHidden,
+                          &flagged_d));
+      rel_d = std::max(rel_d, g_rel_worst);
+    }
+    std::printf(
+        "VERIFY type=%d rows=%d rerun_bits=%s/%s expert_y_err/tol=%.3f "
+        "(max |dy|/mag %.2e, flagged h %d) dense_y_err/tol=%.3f "
+        "(max |dy|/mag %.2e, flagged h %d)\n",
+        qtype, n, same ? "yes" : "NO", same_d ? "yes" : "NO", worst, rel,
+        flagged, worst_d, rel_d, flagged_d);
+    G4_CHECK(same && same_d, "rerun differs type %d rows %d", qtype, n);
+    G4_CHECK(worst <= 1.0, "expert verify type %d rows %d (%.3f)", qtype, n,
+             worst);
+    G4_CHECK(worst_d <= 1.0, "dense verify type %d rows %d (%.3f)", qtype, n,
+             worst_d);
+  }
+  // 17 rows are refused before any launch.
+  Dev<float> r_x(kHidden);
+  Dev<std::int32_t> r_ids(kTop);
+  Dev<float> r_w(kTop);
+  Dev<float> r_y(kHidden);
+  G4_CHECK(g4::Gemma4ExpertGeluVerify(WType(qtype), d_gu.p, d_dn.p, r_x.p,
+                                      r_ids.p, r_w.p, 17, kTop, kExperts,
+                                      kHidden, kExpertFf, r_y.p,
+                                      stream) == g4::Gemma4Status::kBadArgument,
+           "17 rows refused");
+  G4_HIP(hipStreamDestroy(stream));
+}
+
 #endif  // !defined(GEMMA4_MOE_SHARED_ONLY)
 
 // ---------------------------------------------------------------------------
@@ -1073,6 +1221,12 @@ int main() {
   TestPrefill(SUPERROC_FP4_Q4_0_ROCMFP4, {1, 7, 64, 513, 2048});
   TestPrefill(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, {64, 2048});
   TestPrefill(SUPERROC_FP4_Q8_0, {7, 2048});
+  TestExpertVerify(SUPERROC_FP4_Q4_0_ROCMFP4,
+                   {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
+  TestExpertVerify(SUPERROC_FP4_Q4_0_ROCMFP4_FAST,
+                   {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
+  TestExpertVerify(SUPERROC_FP4_Q8_0,
+                   {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
 #else
   HashLog log;
   TestShared(log);

@@ -71,6 +71,10 @@
 //                   [--depths "1 2 3 4"] [--tokens 200]
 //       the same comparison per prompt record (the --teacher format; its
 //       prompt ids prefill the session) and depth.
+//   gemma4_gpu_test FILE --draft-ids F1.ids[,F2.ids...] --drafter FILE
+//                   [--depths "1 2 3 4"] [--tokens 200]
+//       the same comparison per raw prompt-ids file (int32 LE ids, used as
+//       the prefill ids) and depth.
 //   gemma4_gpu_test FILE --chat TEXT --max-new N [--tokenizer-from FILE]
 //       one user turn, generation prompt on and thinking off. Greedy
 //       decoding stops on the tokenizer's stop tokens or after N kept
@@ -2112,6 +2116,19 @@ int DraftBench(const std::string& model, const std::string& ids_path,
   return failed == 0 ? 0 : 1;
 }
 
+/// The prompt ids of one raw ids file (int32 LE, the whole file).
+bool ReadRawIds(const std::string& path, std::vector<std::int32_t>* ids) {
+  File f = Open(path, "rb");
+  if (!f) {
+    return false;
+  }
+  std::int32_t v = 0;
+  while (std::fread(&v, sizeof(v), 1, f.get()) == 1) {
+    ids->push_back(v);
+  }
+  return !ids->empty();
+}
+
 /// Drafted against plain decoding per prompt record: the view check on
 /// the first prompt's ids, then per prompt the prompt pass over its ids,
 /// 4 warm-up steps, a snapshot, and DraftCompare over `tokens` tokens.
@@ -2181,6 +2198,77 @@ int DraftPrompts(const std::string& model,
     failed += r;
   }
   std::printf("RESULT draft-prompts: %s\n", failed == 0 ? "PASS" : "FAIL");
+  return failed == 0 ? 0 : 1;
+}
+
+/// Drafted against plain decoding per raw prompt-ids file: the same loop
+/// as DraftPrompts (the view check on the first file's ids, then per file
+/// the prompt pass over its ids, 4 warm-up steps, a snapshot, and
+/// DraftCompare over `tokens` tokens), with the same DRAFT-PROMPT lines.
+int DraftIds(const std::string& model, const std::vector<std::string>& paths,
+             const std::string& drafter_path,
+             const std::vector<std::uint32_t>& depths, std::uint32_t tokens) {
+  if (drafter_path.empty()) {
+    std::printf("RESULT draft-ids: --drafter FILE is required\n");
+    return 1;
+  }
+  std::vector<std::vector<std::int32_t>> prompts(paths.size());
+  std::uint32_t longest = 0;
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    if (!ReadRawIds(paths[i], &prompts[i]) || prompts[i].size() < 2) {
+      std::printf("RESULT draft-ids: cannot read %s\n", paths[i].c_str());
+      return 1;
+    }
+    longest = std::max(longest, static_cast<std::uint32_t>(prompts[i].size()));
+  }
+  if (paths.empty() || depths.empty() || tokens == 0) {
+    std::printf("RESULT draft-ids: arguments\n");
+    return 1;
+  }
+  std::string error;
+  g4::EngineOptions opt;
+  opt.max_context = longest + tokens + 8;
+  auto engine = g4::Engine::Load(model, opt, &error);
+  std::unique_ptr<g4::MtpGpu> drafter;
+  if (engine) {
+    drafter = g4::MtpGpu::Load(drafter_path, opt.max_context, &error);
+  }
+  if (!engine || !drafter) {
+    std::printf("RESULT draft-ids: load: %s\n", error.c_str());
+    return 1;
+  }
+  int failed = 0;
+  const std::uint32_t vn = std::min<std::uint32_t>(
+      128, static_cast<std::uint32_t>(prompts[0].size()));
+  failed += DraftViewCheck(*engine, *drafter, prompts[0], vn) ? 0 : 1;
+  const std::size_t V = engine->config().vocab_size;
+  std::vector<float> logits(V);
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    engine->Reset();
+    if (!engine->Prefill(prompts[i].data(), prompts[i].size(), logits.data(),
+                         &error)) {
+      std::printf("RESULT draft-ids: prompt pass %s: %s\n", paths[i].c_str(),
+                  error.c_str());
+      return 1;
+    }
+    const auto first = static_cast<std::int32_t>(Argmax(logits.data(), V));
+    std::vector<std::int32_t> warm(4);
+    std::vector<std::uint8_t> snap;
+    if (!engine->Generate(first, 4, warm.data(), &error) ||
+        !engine->SaveSnapshot(snap, &error)) {
+      std::printf("RESULT draft-ids: warm-up: %s\n", error.c_str());
+      return 1;
+    }
+    const std::string name = paths[i].substr(paths[i].find_last_of('/') + 1);
+    const int r = DraftCompare(
+        *engine, *drafter, snap, warm.back(), tokens, depths,
+        "DRAFT-PROMPT " + name + " len " + std::to_string(prompts[i].size()));
+    if (r < 0) {
+      return 1;
+    }
+    failed += r;
+  }
+  std::printf("RESULT draft-ids: %s\n", failed == 0 ? "PASS" : "FAIL");
   return failed == 0 ? 0 : 1;
 }
 
@@ -3110,6 +3198,7 @@ int main(int argc, char** argv) {
   bool have_max_new = false;
   std::uint32_t max_new = 0;
   std::vector<std::string> draft_prompt_paths;
+  std::vector<std::string> draft_id_paths;
   std::vector<std::uint32_t> draft_contexts = {512, 4096};
   std::vector<std::uint32_t> draft_depths = {1, 2, 3, 4};
   std::uint32_t draft_tokens = 200;
@@ -3165,6 +3254,12 @@ int main(int argc, char** argv) {
       std::string one;
       while (std::getline(list, one, ',')) {
         draft_prompt_paths.push_back(one);
+      }
+    } else if (a == "--draft-ids" && has) {
+      std::istringstream list(argv[++i]);
+      std::string one;
+      while (std::getline(list, one, ',')) {
+        draft_id_paths.push_back(one);
       }
     } else if (a == "--drafter" && has) {
       drafter_path = argv[++i];
@@ -3244,11 +3339,12 @@ int main(int argc, char** argv) {
     }
   }
   if (chat_mode || have_max_new || !tokenizer_from.empty()) {
-    const bool other =
-        !gate.empty() || !dump_ids.empty() || !verify_ids.empty() ||
-        !bench_ids.empty() || !draft_bench_ids.empty() ||
-        !draft_prompt_paths.empty() || !state_ids.empty() || !pvs_ids.empty() ||
-        !ppl_ids.empty() || !teachers.empty();
+    const bool other = !gate.empty() || !dump_ids.empty() ||
+                       !verify_ids.empty() || !bench_ids.empty() ||
+                       !draft_bench_ids.empty() ||
+                       !draft_prompt_paths.empty() || !draft_id_paths.empty() ||
+                       !state_ids.empty() || !pvs_ids.empty() ||
+                       !ppl_ids.empty() || !teachers.empty();
     if (other || !chat_mode || !have_max_new) {
       std::fprintf(stderr,
                    "gemma4_gpu_test: --chat TEXT --max-new N "
@@ -3279,6 +3375,10 @@ int main(int argc, char** argv) {
   if (!draft_prompt_paths.empty()) {
     return DraftPrompts(model, draft_prompt_paths, drafter_path, draft_depths,
                         draft_tokens);
+  }
+  if (!draft_id_paths.empty()) {
+    return DraftIds(model, draft_id_paths, drafter_path, draft_depths,
+                    draft_tokens);
   }
   if (!state_ids.empty()) {
     return State(model, state_ids, state_starts);

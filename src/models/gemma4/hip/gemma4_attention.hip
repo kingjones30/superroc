@@ -715,7 +715,8 @@ __global__ void __launch_bounds__(256)
       float part[kN];
 #pragma unroll
       for (int j = 0; j < kB; ++j) {
-        const std::uint32_t tt = min(kb + static_cast<std::uint32_t>(j), te - 1);
+        const std::uint32_t tt =
+            min(kb + static_cast<std::uint32_t>(j), te - 1);
         const std::uint16_t* row = plane + tt * row_stride;
         vlo[j] = *reinterpret_cast<const uint4*>(row + d0);
         vhi[j] = *reinterpret_cast<const uint4*>(row + kHalf + d0);
@@ -828,6 +829,340 @@ __global__ void __launch_bounds__(32)
   const std::uint32_t off[1] = {d0};
   WriteSplit<kH, 1>(acc, m, l, off, head0, a.q_heads, kSlidingDim, blockIdx.x,
                     gridDim.x, lane, a.out, a.part_acc, a.part_ml);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-row verify: several query rows in one pass, so a K/V row is read once
+// for all of them. A wave owns one (row, KV head / head group) exactly as in
+// the single-row kernels, but the rows of a block take their K/V from a block
+// shared tile in LDS that is filled from global memory once per key, and every
+// wave runs the single-row arithmetic for its row unchanged, so each row's
+// bits equal that row's single-row result. Sliding: the block's windows are a
+// few keys apart, so the tile is a kB-key batch widened by the rows' shift; it
+// rolls forward kB keys at a time and each position is loaded once per split.
+// An empty split (a row shorter than the block's split count) writes
+// max = -inf, sum = 0, acc = 0, which the combine drops exactly
+// (weight expf(-inf - M) = 0).
+// ---------------------------------------------------------------------------
+
+struct SlidingVerifyArgs {
+  const float* q;
+  const std::uint16_t* k;
+  const std::uint16_t* v;
+  float* out;
+  float* part_acc;  // n_rows regions, acc_stride floats apart
+  float* part_ml;   // n_rows regions, ml_stride floats apart
+  std::uint32_t pos0;
+  std::uint32_t n_rows;
+  std::uint32_t chunk;
+  std::uint32_t rows;
+  std::uint32_t q_heads;
+  std::uint32_t kv_heads;
+  std::uint32_t window;
+  std::uint32_t acc_stride;
+  std::uint32_t ml_stride;
+};
+
+/// One wave per (row, KV head) of a block; grid = splits x KV heads x groups.
+/// The block's K/V tile is a rolling kB-key batch widened by the rows' shift
+/// (kRows - 1 keys), so a ring row is loaded once per split for every row.
+template<int kRows>
+__global__ void __launch_bounds__(kRows* kWave)
+    SlidingVerifyKernel(const SlidingVerifyArgs a) {
+  constexpr int kH = kSlidingGroup;
+  constexpr int kB = kSlidingBatch;
+  constexpr int kN = kH * kB;
+  constexpr int kSlots = kB + kRows - 1;
+  __shared__ __attribute__((aligned(16)))
+      std::uint16_t s_k[kSlots * kSlidingDim];
+  __shared__ __attribute__((aligned(16)))
+      std::uint16_t s_v[kSlots * kSlidingDim];
+
+  const int lane = static_cast<int>(threadIdx.x) % kWave;
+  const std::uint32_t w = static_cast<std::uint32_t>(threadIdx.x) / kWave;
+  const std::uint32_t g = blockIdx.y;
+  const std::uint32_t head0 = g * kH;
+  const std::uint32_t d0 = static_cast<std::uint32_t>(lane) * 8;
+  const std::uint32_t row = blockIdx.z * kRows + w;
+  const bool active = row < a.n_rows;
+  // An idle wave follows the last live row and only joins the barriers.
+  const std::uint32_t rr = active ? row : a.n_rows - 1;
+  const std::uint32_t pos = a.pos0 + rr;
+  const std::uint32_t lo = pos + 1 > a.window ? pos + 1 - a.window : 0;
+  const std::uint32_t n_keys = pos + 1 - lo;
+
+  const float* qrow =
+      a.q + static_cast<std::size_t>(rr) * a.q_heads * kSlidingDim;
+  float q[kH][8];
+  LoadQ<kH, 8>(qrow, head0, kSlidingDim, d0, q);
+  float m[kH];
+  float l[kH];
+  float acc[kH][8];
+  InitState<kH, 8>(m, l, acc);
+
+  // The split is one range of key offsets ii for every row of the group: it
+  // ends where the group's last row (the most keys) ends, and its tile starts
+  // at the window of the first row that has keys in it.
+  const std::uint32_t i_begin = blockIdx.x * a.chunk;
+  const std::uint32_t g0 = blockIdx.z * kRows;
+  const std::uint32_t g_last = min(g0 + static_cast<std::uint32_t>(kRows),
+                                   a.n_rows) -
+                               1;
+  const std::uint32_t p_last = a.pos0 + g_last;
+  const std::uint32_t lo_last =
+      p_last + 1 > a.window ? p_last + 1 - a.window : 0;
+  const std::uint32_t i_end = min(i_begin + a.chunk, p_last + 1 - lo_last);
+  std::uint32_t g_first = g0;
+  while (g_first <= g_last) {
+    const std::uint32_t p = a.pos0 + g_first;
+    const std::uint32_t lp = p + 1 > a.window ? p + 1 - a.window : 0;
+    if (p + 1 - lp > i_begin) {
+      break;
+    }
+    ++g_first;
+  }
+  const std::uint32_t lo_first =
+      g_first <= g_last
+          ? (a.pos0 + g_first + 1 > a.window ? a.pos0 + g_first + 1 - a.window
+                                             : 0)
+          : 0;
+  const std::uint32_t row_end =
+      active ? min(i_begin + a.chunk, n_keys) : i_begin;
+  const std::uint32_t shift = lo - lo_first;
+
+  const std::size_t row_stride =
+      static_cast<std::size_t>(a.kv_heads) * kSlidingDim;
+  const std::size_t head_off = static_cast<std::size_t>(g) * kSlidingDim;
+  const std::uint32_t base = lo_first + i_begin;
+  if (i_end > i_begin) {
+    std::uint32_t loaded = 0;
+    for (std::uint32_t ib = i_begin; ib < i_end; ib += kB) {
+      const std::uint32_t u0 = ib - i_begin;
+      const std::uint32_t len =
+          min(static_cast<std::uint32_t>(kB), i_end - ib);
+      // Every key this batch needs: offsets u0 .. u0 + len - 1 + shift_last.
+      const std::uint32_t need = u0 + len + (lo_last - lo_first);
+      const std::uint32_t nload = need - loaded;
+      for (std::uint32_t t = threadIdx.x; t < nload * (kSlidingDim / 8);
+           t += blockDim.x) {
+        const std::uint32_t s = t / (kSlidingDim / 8);
+        const std::uint32_t c = t % (kSlidingDim / 8);
+        const std::uint32_t u = loaded + s;
+        const std::uint32_t ring_row = (base + u) % a.rows;
+        const std::size_t off =
+            static_cast<std::size_t>(ring_row) * row_stride + head_off + c * 8;
+        const std::uint32_t slot = u % kSlots;
+        *reinterpret_cast<uint4*>(s_k + slot * kSlidingDim + c * 8) =
+            *reinterpret_cast<const uint4*>(a.k + off);
+        *reinterpret_cast<uint4*>(s_v + slot * kSlidingDim + c * 8) =
+            *reinterpret_cast<const uint4*>(a.v + off);
+      }
+      loaded = need;
+      __syncthreads();
+      if (row_end > ib) {
+        float vf[kB][8];
+        float part[kN];
+        std::uint32_t slot = (shift + u0) % kSlots;
+#pragma unroll
+        for (int j = 0; j < kB; ++j) {
+          const std::uint32_t jj =
+              min(ib + static_cast<std::uint32_t>(j), row_end - 1);
+          float kf[8];
+          Unpack8(*reinterpret_cast<const uint4*>(s_k + slot * kSlidingDim + d0),
+                  kf);
+          Unpack8(*reinterpret_cast<const uint4*>(s_v + slot * kSlidingDim + d0),
+                  vf[j]);
+          PartialDots<kH, 8>(q, kf, part + j * kH);
+          // Keys past the row's last one repeat that key, so they keep its
+          // slot; only a key that moves on takes the next slot.
+          if (jj + 1 < row_end) {
+            slot = slot + 1 == kSlots ? 0 : slot + 1;
+          }
+        }
+        WaveScores<kN>(part, lane);
+#pragma unroll
+        for (int j = 0; j < kB; ++j) {
+          if (ib + j >= row_end) {
+#pragma unroll
+            for (int h = 0; h < kH; ++h) {
+              part[j * kH + h] = -INFINITY;
+            }
+          }
+        }
+        OnlineUpdate<kH, kB, 8>(part, vf, m, l, acc);
+      }
+      __syncthreads();
+    }
+  }
+
+  if (!active) {
+    return;
+  }
+  float* outrow = a.out + static_cast<std::size_t>(row) * a.q_heads * kSlidingDim;
+  float* pacc = a.part_acc + static_cast<std::size_t>(row) * a.acc_stride;
+  float* pml = a.part_ml + static_cast<std::size_t>(row) * a.ml_stride;
+  const std::uint32_t off[1] = {d0};
+  WriteSplit<kH, 1>(acc, m, l, off, head0, a.q_heads, kSlidingDim, blockIdx.x,
+                    gridDim.x, lane, outrow, pacc, pml);
+}
+
+struct FullVerifyArgs {
+  const float* q;
+  const std::uint16_t* vhat;
+  const float* k_norm;
+  const float* factors;
+  float* out;
+  float* part_acc;  // n_rows regions, acc_stride floats apart
+  float* part_ml;   // n_rows regions, ml_stride floats apart
+  float theta_scale;
+  std::uint32_t pos0;
+  std::uint32_t n_rows;
+  std::uint32_t n_keys_max;  // pos0 + n_rows
+  std::uint32_t chunk;
+  std::uint32_t q_heads;
+  std::uint32_t kv_heads;
+  std::uint32_t acc_stride;
+  std::uint32_t ml_stride;
+};
+
+/// A block owns one KV head (blockIdx.y) and kRows rows (blockIdx.z group);
+/// each row's group / 4 query heads run in hpr waves over one shared key
+/// split. The rows read the same plane rows, so the block stages a sub-tile
+/// of keys in LDS and loads each plane row once for all of them. Block =
+/// kRows rows x hpr head waves x kWave lanes; the launcher keeps hpr at most
+/// two, which is the bound below, so the register allocator sees the real
+/// block size (a larger bound would cap registers for waves that never run).
+template<int kRows>
+__global__ void __launch_bounds__(kRows * 2 * kWave)
+    FullVerifyKernel(const FullVerifyArgs a) {
+  constexpr int kH = kFullHeadsPerWave;
+  constexpr int kB = kFullBatch;
+  constexpr int kN = kH * kB;
+  constexpr std::uint32_t kHalf = kFullDim / 2;
+  constexpr std::uint32_t kStage = 8;  // keys staged per LDS sub-tile
+  __shared__ float2 table[kFullTableEntries];
+  __shared__ int s_rot;
+  __shared__ __attribute__((aligned(16)))
+      std::uint16_t s_vhat[kStage * kFullDim];
+
+  const int lane = static_cast<int>(threadIdx.x) % kWave;
+  const std::uint32_t wv = static_cast<std::uint32_t>(threadIdx.x) / kWave;
+  const std::uint32_t group = a.q_heads / a.kv_heads;
+  const std::uint32_t hpr = group / kFullHeadsPerWave;
+  const std::uint32_t row_in = wv / hpr;
+  const std::uint32_t head_wave = wv % hpr;
+  const std::uint32_t row = blockIdx.z * kRows + row_in;
+  const bool active = row < a.n_rows;
+  // Idle waves of the last group keep row = n_rows - 1 so every thread reaches
+  // the tile syncthreads; they write nothing.
+  const std::uint32_t rr = active ? row : a.n_rows - 1;
+  const std::uint32_t g = blockIdx.y;
+  const std::uint32_t head0 = g * group + head_wave * kH;
+  const std::uint32_t d0 = static_cast<std::uint32_t>(lane) * 8;
+
+  const std::uint32_t rot = RotatingPairs(a.factors, kHalf, &s_rot);
+  const std::uint32_t tk = TileKeys(rot);
+
+  const float* qrow = a.q + static_cast<std::size_t>(rr) * a.q_heads * kFullDim;
+  float q[kH][16];
+  LoadQ<kH, 16>(qrow, head0, kFullDim, d0, q);
+  float kn[16];
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    kn[e] = a.k_norm[d0 + e];
+    kn[8 + e] = a.k_norm[kHalf + d0 + e];
+  }
+  float m[kH];
+  float l[kH];
+  float acc[kH][16];
+  InitState<kH, 16>(m, l, acc);
+
+  const std::uint32_t n_keys_r = a.pos0 + rr + 1;
+  const std::uint32_t t_begin = blockIdx.x * a.chunk;
+  const std::uint32_t t_end = min(t_begin + a.chunk, a.n_keys_max);
+  const std::size_t row_stride =
+      static_cast<std::size_t>(a.kv_heads) * kFullDim;
+  const std::uint16_t* plane = a.vhat + static_cast<std::size_t>(g) * kFullDim;
+
+  for (std::uint32_t tb = t_begin; tb < t_end; tb += tk) {
+    const std::uint32_t te = min(tb + tk, t_end);
+    FillRopeTable(table, tb, te, tk, rot, a.factors, a.theta_scale);
+    for (std::uint32_t sb = tb; sb < te; sb += kStage) {
+      const std::uint32_t se = min(sb + kStage, te);
+      const std::uint32_t staged = se - sb;
+      for (std::uint32_t t = threadIdx.x; t < staged * (kFullDim / 8);
+           t += blockDim.x) {
+        const std::uint32_t s = t / (kFullDim / 8);
+        const std::uint32_t c = t % (kFullDim / 8);
+        const std::uint16_t* prow = plane + (sb + s) * row_stride;
+        *reinterpret_cast<uint4*>(s_vhat + s * kFullDim + c * 8) =
+            *reinterpret_cast<const uint4*>(prow + c * 8);
+      }
+      __syncthreads();
+
+      // Waves of a partial group have no row of their own: they join the
+      // barriers but skip every key, so the group costs what its live rows
+      // cost. All threads still reach the closing syncthreads.
+      if (active) {
+        for (std::uint32_t kb = sb; kb < se; kb += kB) {
+          uint4 vlo[kB];
+          uint4 vhi[kB];
+          float kl[kB][8];
+          float kh[kB][8];
+          float part[kN];
+#pragma unroll
+          for (int j = 0; j < kB; ++j) {
+            const std::uint32_t tt =
+                min(kb + static_cast<std::uint32_t>(j), se - 1);
+            const std::uint32_t sl = tt - sb;
+            vlo[j] =
+                *reinterpret_cast<const uint4*>(s_vhat + sl * kFullDim + d0);
+            vhi[j] = *reinterpret_cast<const uint4*>(s_vhat + sl * kFullDim +
+                                                     kHalf + d0);
+            UnpackFullKey(vlo[j], vhi[j], kn, kl[j], kh[j]);
+          }
+          if (d0 < rot) {
+#pragma unroll
+            for (int j = 0; j < kB; ++j) {
+              const std::uint32_t tt =
+                  min(kb + static_cast<std::uint32_t>(j), se - 1);
+              RotateFullKey(kl[j], kh[j], table + (tt - tb), tk + 1, d0, rot);
+            }
+          }
+#pragma unroll
+          for (int j = 0; j < kB; ++j) {
+            PartialDotsHalves<kH>(q, kl[j], kh[j], part + j * kH);
+          }
+          WaveScores<kN>(part, lane);
+          // This row sees keys up to its own position; later keys are masked
+          // as the single-row pass masks the keys past its last one.
+#pragma unroll
+          for (int j = 0; j < kB; ++j) {
+            if (kb + static_cast<std::uint32_t>(j) >= n_keys_r) {
+#pragma unroll
+              for (int h = 0; h < kH; ++h) {
+                part[j * kH + h] = -INFINITY;
+              }
+            }
+          }
+          float vf[kB][16];
+          UnpackValues<kB>(vlo, vhi, vf);
+          OnlineUpdate<kH, kB, 16>(part, vf, m, l, acc);
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  if (!active) {
+    return;
+  }
+  float* outrow = a.out + static_cast<std::size_t>(rr) * a.q_heads * kFullDim;
+  float* pacc = a.part_acc + static_cast<std::size_t>(rr) * a.acc_stride;
+  float* pml = a.part_ml + static_cast<std::size_t>(rr) * a.ml_stride;
+  const std::uint32_t off[2] = {d0, kHalf + d0};
+  WriteSplit<kH, 2>(acc, m, l, off, head0, a.q_heads, kFullDim, blockIdx.x,
+                    gridDim.x, lane, outrow, pacc, pml);
 }
 
 // ---------------------------------------------------------------------------
@@ -970,11 +1305,10 @@ __global__ void KrotFormKernel(const KrotFormArgs a) {
   const std::uint32_t rot_steps = (a.rot_pairs + 15) / 16;
   const std::uint32_t rot_dims = 32 * rot_steps;
   const std::uint32_t pair_limit = 16 * rot_steps;
-  const std::size_t row_stride =
-      static_cast<std::size_t>(a.kv_heads) * kDim;
-  const std::uint16_t* row =
-      a.vplane + static_cast<std::size_t>(key) * row_stride +
-      static_cast<std::size_t>(g) * kDim;
+  const std::size_t row_stride = static_cast<std::size_t>(a.kv_heads) * kDim;
+  const std::uint16_t* row = a.vplane +
+                             static_cast<std::size_t>(key) * row_stride +
+                             static_cast<std::size_t>(g) * kDim;
   std::uint16_t* hi =
       a.krot + (static_cast<std::size_t>(idx) * 2 + 0) * rot_dims;
   std::uint16_t* lo =
@@ -1012,8 +1346,8 @@ __global__ void KrotFormKernel(const KrotFormArgs a) {
 
 /// Scratch offset of stored k-step `ks` (low steps first, then the high
 /// steps).
-__device__ __forceinline__ std::uint32_t KrotStepOff(
-    std::uint32_t ks, std::uint32_t rot_steps) {
+__device__ __forceinline__ std::uint32_t KrotStepOff(std::uint32_t ks,
+                                                     std::uint32_t rot_steps) {
   return ks < 16 ? ks * 16 : 16 * rot_steps + (ks - 16) * 16;
 }
 
@@ -1037,8 +1371,7 @@ __device__ __forceinline__ void LoadRow16(const std::uint16_t* row,
                                           std::uint16_t (&out)[16]) {
   const uint4 u0 = *reinterpret_cast<const uint4*>(row);
   const uint4 u1 = *reinterpret_cast<const uint4*>(row + 8);
-  const std::uint32_t w[8] = {u0.x, u0.y, u0.z, u0.w,
-                              u1.x, u1.y, u1.z, u1.w};
+  const std::uint32_t w[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     out[2 * i] = static_cast<std::uint16_t>(w[i] & 0xFFFFU);
@@ -1236,8 +1569,7 @@ __global__ void __launch_bounds__(WmmaShape<kFull>::kThreads)
       const std::uint32_t i = tid + j * S::kThreads;
       StoreTransposed(vt, S::kVtStride, i % kWmmaKeys, i / kWmmaKeys, pv[j]);
       if constexpr (!kFull) {
-        StoreTransposed(kt, S::kVtStride, i % kWmmaKeys, i / kWmmaKeys,
-                        pk[j]);
+        StoreTransposed(kt, S::kVtStride, i % kWmmaKeys, i / kWmmaKeys, pk[j]);
       }
     }
     if (tb + kWmmaKeys < t_end) {
@@ -1310,8 +1642,7 @@ __global__ void __launch_bounds__(WmmaShape<kFull>::kThreads)
             // The key's V-hat row itself: the tile holds the same rows, so
             // the fragments are bit-identical to LoadColumn's from the tile,
             // without the 16 scalar LDS reads per fragment.
-            const std::uint16_t* krow = a.vplane +
-                                        (tb + key_l) * row_stride +
+            const std::uint16_t* krow = a.vplane + (tb + key_l) * row_stride +
                                         static_cast<std::size_t>(g) * kDim;
             LoadRow16(krow + ks_l * 16, bl_bits);
             LoadRow16(krow + ks_h * 16, bh_bits);
@@ -1830,6 +2161,204 @@ Gemma4Status Gemma4AttnFullDecode(
                        stream);
 }
 
+std::size_t Gemma4AttnVerifyScratchBytes(std::uint32_t max_context,
+                                         std::uint32_t q_heads,
+                                         std::uint32_t n_rows) {
+  // Full splits peak at 128 keys per split plan once the context reaches
+  // 8,192 keys; below that the peak is the split count at max_context itself.
+  const std::uint32_t peak_full =
+      max_context >= 8192 ? kFullMaxSplits
+                          : FullSplits(std::max(max_context, 1U)).splits;
+  const std::size_t full = static_cast<std::size_t>(n_rows) *
+                           PartialBytes(peak_full, q_heads, kFullDim);
+  const std::size_t sliding =
+      static_cast<std::size_t>(n_rows) *
+      PartialBytes(SlidingSplits(1024).splits, q_heads, kSlidingDim);
+  return std::max(full, sliding);
+}
+
+Gemma4Status Gemma4AttnSlidingVerify(const float* q, const Gemma4RingView& ring,
+                                     std::uint32_t pos0, std::uint32_t n_rows,
+                                     std::uint32_t q_heads, float* out,
+                                     void* scratch, std::size_t scratch_bytes,
+                                     hipStream_t stream) {
+  if (q == nullptr || out == nullptr || ring.k == nullptr ||
+      ring.v == nullptr || !Aligned16(q) || !Aligned16(out) ||
+      !Aligned16(ring.k) || !Aligned16(ring.v) ||
+      ring.head_dim != kSlidingDim || ring.kv_heads == 0 ||
+      q_heads != ring.kv_heads * kSlidingGroup || ring.window == 0 ||
+      ring.rows < ring.window || n_rows == 0 ||
+      static_cast<std::uint64_t>(pos0) + n_rows > 0x7FFFFFFFULL) {
+    return Gemma4Status::kBadArgument;
+  }
+  // A sliding row has at most `window` keys, so the group's last row (the most
+  // keys) fixes the splits for every row; the split boundaries sit at the same
+  // key offsets as the one-row pass, and a group with fewer keys leaves the
+  // extra splits empty (the combine drops them).
+  const std::uint32_t p_max = pos0 + n_rows - 1;
+  const std::uint32_t lo_max =
+      p_max + 1 > ring.window ? p_max + 1 - ring.window : 0;
+  const SplitPlan plan = SlidingSplits(p_max + 1 - lo_max);
+  const std::uint32_t acc_stride = plan.splits * q_heads * kSlidingDim;
+  const std::uint32_t ml_stride = plan.splits * q_heads * 2;
+  float* part_acc = nullptr;
+  float* part_ml = nullptr;
+  if (plan.splits > 1) {
+    if (scratch == nullptr || !Aligned16(scratch) ||
+        plan.splits > kMaxCombineSplits ||
+        static_cast<std::size_t>(n_rows) *
+                (static_cast<std::size_t>(acc_stride) + ml_stride) *
+                sizeof(float) >
+            scratch_bytes) {
+      return Gemma4Status::kBadArgument;
+    }
+    part_acc = static_cast<float*>(scratch);
+    part_ml = part_acc + static_cast<std::size_t>(n_rows) * acc_stride;
+  }
+  constexpr std::uint32_t kRows = 8;
+  SlidingVerifyArgs a{};
+  a.q = q;
+  a.k = ring.k;
+  a.v = ring.v;
+  a.out = out;
+  a.part_acc = part_acc;
+  a.part_ml = part_ml;
+  a.pos0 = pos0;
+  a.n_rows = n_rows;
+  a.chunk = plan.chunk;
+  a.rows = ring.rows;
+  a.q_heads = q_heads;
+  a.kv_heads = ring.kv_heads;
+  a.window = ring.window;
+  a.acc_stride = acc_stride;
+  a.ml_stride = ml_stride;
+  if (plan.splits == 0) {
+    return Gemma4Status::kOk;
+  }
+  const std::uint32_t groups = (n_rows + kRows - 1) / kRows;
+  hipLaunchKernelGGL((SlidingVerifyKernel<kRows>),
+                     dim3(plan.splits, ring.kv_heads, groups),
+                     dim3(kRows * kWave), 0, stream, a);
+  Gemma4Status st = LaunchStatus();
+  if (st != Gemma4Status::kOk || plan.splits == 1) {
+    return st;
+  }
+  for (std::uint32_t r = 0; r < n_rows; ++r) {
+    float* pacc = part_acc + static_cast<std::size_t>(r) * acc_stride;
+    float* pml = part_ml + static_cast<std::size_t>(r) * ml_stride;
+    float* orow = out + static_cast<std::size_t>(r) * q_heads * kSlidingDim;
+    const Gemma4Status cs = LaunchCombine(pacc, pml, plan.splits, q_heads,
+                                          kSlidingDim, orow, stream);
+    if (cs != Gemma4Status::kOk) {
+      return cs;
+    }
+  }
+  return Gemma4Status::kOk;
+}
+
+Gemma4Status Gemma4AttnFullVerify(
+    const float* q, const Gemma4FullPlaneView& plane, const float* k_norm,
+    const Gemma4RopeParams& rope, std::uint32_t pos0, std::uint32_t n_rows,
+    std::uint32_t q_heads, float* out, void* scratch, std::size_t scratch_bytes,
+    hipStream_t stream) {
+  if (q == nullptr || out == nullptr || k_norm == nullptr ||
+      plane.vhat == nullptr || !Aligned16(q) || !Aligned16(out) ||
+      !Aligned16(plane.vhat) || plane.head_dim != kFullDim ||
+      !RopeOk(rope, kFullDim) || plane.kv_heads == 0 || q_heads == 0 ||
+      q_heads % plane.kv_heads != 0 ||
+      (q_heads / plane.kv_heads) % kFullHeadsPerWave != 0 ||
+      q_heads / kFullHeadsPerWave > 8 || n_rows == 0 ||
+      static_cast<std::uint64_t>(pos0) + n_rows > plane.capacity) {
+    return Gemma4Status::kBadArgument;
+  }
+  const SplitPlan plan = FullSplits(pos0 + n_rows);
+  // Rows share one chunk unless the window straddles a chunk step; then the
+  // rows run one at a time, which is the single-row result by construction.
+  bool shared = true;
+  for (std::uint32_t r = 0; r < n_rows; ++r) {
+    if (FullSplits(pos0 + r + 1).chunk != plan.chunk) {
+      shared = false;
+      break;
+    }
+  }
+  // The shared kernel runs one head wave (4 query heads) per row per 8 heads
+  // of the group, two at most (its launch bound); a wider group keeps the
+  // one-row pass.
+  const std::uint32_t hpr = (q_heads / plane.kv_heads) / kFullHeadsPerWave;
+  if (hpr > 2) {
+    shared = false;
+  }
+  if (!shared) {
+    for (std::uint32_t r = 0; r < n_rows; ++r) {
+      const Gemma4Status rs = Gemma4AttnFullDecode(
+          q + static_cast<std::size_t>(r) * q_heads * kFullDim, plane, k_norm,
+          rope, pos0 + r, q_heads,
+          out + static_cast<std::size_t>(r) * q_heads * kFullDim, scratch,
+          scratch_bytes, stream);
+      if (rs != Gemma4Status::kOk) {
+        return rs;
+      }
+    }
+    return Gemma4Status::kOk;
+  }
+  const std::uint32_t acc_stride = plan.splits * q_heads * kFullDim;
+  const std::uint32_t ml_stride = plan.splits * q_heads * 2;
+  float* part_acc = nullptr;
+  float* part_ml = nullptr;
+  if (plan.splits > 1) {
+    if (scratch == nullptr || !Aligned16(scratch) ||
+        plan.splits > kMaxCombineSplits ||
+        static_cast<std::size_t>(n_rows) *
+                (static_cast<std::size_t>(acc_stride) + ml_stride) *
+                sizeof(float) >
+            scratch_bytes) {
+      return Gemma4Status::kBadArgument;
+    }
+    part_acc = static_cast<float*>(scratch);
+    part_ml = part_acc + static_cast<std::size_t>(n_rows) * acc_stride;
+  }
+  constexpr std::uint32_t kRows = 4;
+  FullVerifyArgs a{};
+  a.q = q;
+  a.vhat = plane.vhat;
+  a.k_norm = k_norm;
+  a.factors = rope.factors;
+  a.out = out;
+  a.part_acc = part_acc;
+  a.part_ml = part_ml;
+  a.theta_scale = ThetaScale(rope);
+  a.pos0 = pos0;
+  a.n_rows = n_rows;
+  a.n_keys_max = pos0 + n_rows;
+  a.chunk = plan.chunk;
+  a.q_heads = q_heads;
+  a.kv_heads = plane.kv_heads;
+  a.acc_stride = acc_stride;
+  a.ml_stride = ml_stride;
+  if (plan.splits == 0) {
+    return Gemma4Status::kOk;
+  }
+  const std::uint32_t groups = (n_rows + kRows - 1) / kRows;
+  hipLaunchKernelGGL((FullVerifyKernel<kRows>),
+                     dim3(plan.splits, plane.kv_heads, groups),
+                     dim3(kRows * hpr * kWave), 0, stream, a);
+  Gemma4Status st = LaunchStatus();
+  if (st != Gemma4Status::kOk || plan.splits == 1) {
+    return st;
+  }
+  for (std::uint32_t r = 0; r < n_rows; ++r) {
+    float* pacc = part_acc + static_cast<std::size_t>(r) * acc_stride;
+    float* pml = part_ml + static_cast<std::size_t>(r) * ml_stride;
+    float* orow = out + static_cast<std::size_t>(r) * q_heads * kFullDim;
+    const Gemma4Status cs =
+        LaunchCombine(pacc, pml, plan.splits, q_heads, kFullDim, orow, stream);
+    if (cs != Gemma4Status::kOk) {
+      return cs;
+    }
+  }
+  return Gemma4Status::kOk;
+}
+
 std::size_t Gemma4AttnFullPrefillScratchBytes(std::uint32_t n_keys,
                                               std::uint32_t kv_heads,
                                               std::uint32_t rot_pairs) {
@@ -1841,8 +2370,8 @@ std::size_t Gemma4AttnFullPrefillScratchBytes(std::uint32_t n_keys,
 Gemma4Status Gemma4AttnFullPrefill(
     const float* q, const Gemma4FullPlaneView& plane, const float* k_norm,
     const Gemma4RopeParams& rope, std::uint32_t pos0, std::uint32_t n_rows,
-    std::uint32_t q_heads, float* out, void* scratch,
-    std::size_t scratch_bytes, std::uint32_t rot_pairs, hipStream_t stream) {
+    std::uint32_t q_heads, float* out, void* scratch, std::size_t scratch_bytes,
+    std::uint32_t rot_pairs, hipStream_t stream) {
   using S = WmmaShape<true>;
   if (q == nullptr || out == nullptr || k_norm == nullptr ||
       plane.vhat == nullptr || !Aligned16(q) || !Aligned16(out) ||
@@ -1893,8 +2422,7 @@ Gemma4Status Gemma4AttnFullPrefill(
   f.rot_pairs = rot_pairs;
   constexpr std::uint32_t kPerBlock = kKrotThreads / kWave;
   const std::uint32_t total = n_keys * plane.kv_heads;
-  hipLaunchKernelGGL(KrotFormKernel,
-                     dim3((total + kPerBlock - 1) / kPerBlock),
+  hipLaunchKernelGGL(KrotFormKernel, dim3((total + kPerBlock - 1) / kPerBlock),
                      dim3(kKrotThreads), 0, stream, f);
   Gemma4Status st = LaunchStatus();
   if (st != Gemma4Status::kOk) {

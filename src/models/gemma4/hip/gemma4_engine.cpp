@@ -1368,47 +1368,41 @@ struct Engine::Impl {
     const std::size_t nq = config.num_heads;
     const std::size_t d = l.head_dim;
     const float eps = config.rms_eps;
-    const std::size_t qw = nq * d;
-    const std::size_t kvw = static_cast<std::size_t>(l.kv_heads) * d;
 
     superroc::hip::LaunchBatchedRMSNorm(vx, l.attn_norm, vh, nullptr, n, H, eps,
                                         stream);
     VRecBlock(il, 0);
     GemvVerifyQkv(vh, l, n, vq, vk, vv);
     VRecBlock(il, 1);
-    // Cache write and attention per row in order, as n single steps do.
-    for (std::uint32_t r = 0; r < n; ++r) {
-      float* qr = vq + static_cast<std::size_t>(r) * qw;
-      float* kr = vk + static_cast<std::size_t>(r) * kvw;
-      float* ar = vattn + static_cast<std::size_t>(r) * qw;
-      const std::uint32_t pos = pos0 + r;
-      if (l.full) {
-        const Gemma4RopeParams rope = FullRope(il);
-        if (!Check(Gemma4QkNormRopeWriteFull(qr, kr, l.q_norm, eps, rope, pos,
-                                             1, static_cast<std::uint32_t>(nq),
-                                             planes[il], stream),
-                   "Gemma4QkNormRopeWriteFull", error) ||
-            !Check(
-                Gemma4AttnFullDecode(qr, planes[il], l.k_norm, rope, pos,
-                                     static_cast<std::uint32_t>(nq), ar,
-                                     attn_scratch, attn_scratch_bytes, stream),
-                "Gemma4AttnFullDecode", error)) {
-          return false;
-        }
-      } else {
-        const Gemma4RopeParams rope{config.rope_freq_base_swa, nullptr,
-                                    static_cast<std::uint32_t>(d)};
-        float* vr = vv + static_cast<std::size_t>(r) * kvw;
-        if (!Check(Gemma4QkNormRopeWriteSliding(
-                       qr, kr, vr, l.q_norm, l.k_norm, eps, rope, pos, 1,
-                       static_cast<std::uint32_t>(nq), rings[il], stream),
-                   "Gemma4QkNormRopeWriteSliding", error) ||
-            !Check(Gemma4AttnSlidingDecode(
-                       qr, SlidingRing(il), pos, static_cast<std::uint32_t>(nq),
-                       ar, attn_scratch, attn_scratch_bytes, stream),
-                   "Gemma4AttnSlidingDecode", error)) {
-          return false;
-        }
+    // Cache write for every row, then one attention pass in which each K/V
+    // row is read once for all n rows. A row's keys stop at its own position,
+    // and no row's write lands on a ring row another row still needs, so the
+    // writes can all happen first; each row's bits equal its single step.
+    if (l.full) {
+      const Gemma4RopeParams rope = FullRope(il);
+      if (!Check(Gemma4QkNormRopeWriteFull(vq, vk, l.q_norm, eps, rope, pos0, n,
+                                           static_cast<std::uint32_t>(nq),
+                                           planes[il], stream),
+                 "Gemma4QkNormRopeWriteFull", error) ||
+          !Check(Gemma4AttnFullVerify(vq, planes[il], l.k_norm, rope, pos0, n,
+                                      static_cast<std::uint32_t>(nq), vattn,
+                                      attn_scratch, attn_scratch_bytes, stream),
+                 "Gemma4AttnFullVerify", error)) {
+        return false;
+      }
+    } else {
+      const Gemma4RopeParams rope{config.rope_freq_base_swa, nullptr,
+                                  static_cast<std::uint32_t>(d)};
+      if (!Check(Gemma4QkNormRopeWriteSliding(
+                     vq, vk, vv, l.q_norm, l.k_norm, eps, rope, pos0, n,
+                     static_cast<std::uint32_t>(nq), rings[il], stream),
+                 "Gemma4QkNormRopeWriteSliding", error) ||
+          !Check(
+              Gemma4AttnSlidingVerify(vq, SlidingRing(il), pos0, n,
+                                      static_cast<std::uint32_t>(nq), vattn,
+                                      attn_scratch, attn_scratch_bytes, stream),
+              "Gemma4AttnSlidingVerify", error)) {
+        return false;
       }
     }
     VRecBlock(il, 2);
@@ -1937,7 +1931,9 @@ std::unique_ptr<Engine> Engine::Load(const std::string& path,
   e.moe = e.Alloc<float>(H, sb);
   e.f = e.Alloc<float>(H, sb);
   e.logits = e.Alloc<float>(config->vocab_size, sb);
-  e.attn_scratch_bytes = Gemma4AttnDecodeScratchBytes(ctx, config->num_heads);
+  e.attn_scratch_bytes = std::max(
+      Gemma4AttnDecodeScratchBytes(ctx, config->num_heads),
+      Gemma4AttnVerifyScratchBytes(ctx, config->num_heads, Impl::kVerifyRows));
   e.attn_scratch =
       e.Alloc<std::uint8_t>(std::max<std::size_t>(e.attn_scratch_bytes, 1), sb);
   for (const void* p :

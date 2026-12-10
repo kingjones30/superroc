@@ -72,6 +72,33 @@ Gemma4Status Gemma4AttnFullDecode(
     const Gemma4RopeParams& rope, std::uint32_t pos, std::uint32_t q_heads,
     float* out, void* scratch, std::size_t scratch_bytes, hipStream_t stream);
 
+/// n_rows query rows at positions pos0 .. pos0 + n_rows - 1 over the ring.
+/// Every row computes exactly what one Gemma4AttnSlidingDecode at its own
+/// position computes (same bits), while each ring K/V row is read once from
+/// memory for all the rows that need it. q, out
+/// [n_rows][q_heads][256]. Scratch of Gemma4AttnVerifyScratchBytes.
+Gemma4Status Gemma4AttnSlidingVerify(const float* q, const Gemma4RingView& ring,
+                                     std::uint32_t pos0, std::uint32_t n_rows,
+                                     std::uint32_t q_heads, float* out,
+                                     void* scratch, std::size_t scratch_bytes,
+                                     hipStream_t stream);
+
+/// n_rows query rows at positions pos0 .. over the plane, K formed on read
+/// as in Gemma4AttnFullDecode. Every row matches one Gemma4AttnFullDecode at
+/// its own position (same bits), and each plane row is loaded once for all
+/// the rows. q, out [n_rows][q_heads][512].
+Gemma4Status Gemma4AttnFullVerify(
+    const float* q, const Gemma4FullPlaneView& plane, const float* k_norm,
+    const Gemma4RopeParams& rope, std::uint32_t pos0, std::uint32_t n_rows,
+    std::uint32_t q_heads, float* out, void* scratch, std::size_t scratch_bytes,
+    hipStream_t stream);
+
+/// Scratch bytes the two verify passes need for `n_rows` rows of a session of
+/// `max_context` (at least the one-row decode requirement).
+std::size_t Gemma4AttnVerifyScratchBytes(std::uint32_t max_context,
+                                         std::uint32_t q_heads,
+                                         std::uint32_t n_rows);
+
 /// Bytes of device scratch the full-block prompt pass needs to pre-form the
 /// rotated part of K for `n_keys` keys of `kv_heads` KV heads: both halves of
 /// each key's leading `rot_pairs` rotating pairs, widened to whole 16-dim

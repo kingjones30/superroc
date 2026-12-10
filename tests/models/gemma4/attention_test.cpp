@@ -455,6 +455,159 @@ void TestSlidingDecode(std::uint32_t n_ctx, float q_scale, std::uint64_t seed) {
   Check(ok, name);
 }
 
+// ------------------------- multi-row verify --------------------------------
+
+/// The n_rows rows at positions ctx - n_rows .. ctx - 1, run once per row and
+/// once as a multi-row verify; every row's output must be byte-identical (the
+/// verify reads each K/V row once for all rows, but keeps each row's bits).
+void TestFullVerify(std::uint32_t ctx, std::uint32_t n_rows,
+                    std::uint64_t seed) {
+  const std::uint32_t pos0 = ctx - n_rows;
+  const std::vector<float> factors = ModelFactors();
+  const std::vector<float> q = Normals(
+      seed, static_cast<std::size_t>(n_rows) * kQHeads * kFullDim, 1.0F);
+  const std::vector<float> kn = Normals(seed + 1, kFullDim, 0.00625F, 0.0625F);
+  std::vector<std::uint16_t> plane = RandomPlane(seed + 2, ctx);
+  plane.resize(plane.size() + 64 * kFullKv * kFullDim, kHalfNan);
+  const std::size_t rows_elems =
+      static_cast<std::size_t>(n_rows) * kQHeads * kFullDim;
+
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<float> dkn(kn.size());
+  DeviceBuffer<float> dfac(factors.size());
+  DeviceBuffer<std::uint16_t> dplane(plane.size());
+  DeviceBuffer<float> dsingle(rows_elems);
+  DeviceBuffer<float> dmulti(rows_elems);
+  const std::size_t scratch_bytes =
+      gpu::Gemma4AttnVerifyScratchBytes(ctx, kQHeads, n_rows);
+  DeviceBuffer<std::uint8_t> dscratch(scratch_bytes);
+  if (dq.get() == nullptr || dplane.get() == nullptr ||
+      dsingle.get() == nullptr || dmulti.get() == nullptr ||
+      dscratch.get() == nullptr || !dq.Upload(q) || !dkn.Upload(kn) ||
+      !dfac.Upload(factors) || !dplane.Upload(plane)) {
+    Check(false, "full verify buffers");
+    return;
+  }
+  gpu::Gemma4FullPlaneView view;
+  view.vhat = dplane.get();
+  view.capacity = ctx + 64;
+  view.kv_heads = kFullKv;
+  view.head_dim = kFullDim;
+  gpu::Gemma4RopeParams rope;
+  rope.base = kFullBase;
+  rope.factors = dfac.get();
+  rope.head_dim = kFullDim;
+  for (std::uint32_t r = 0; r < n_rows; ++r) {
+    const gpu::Gemma4Status s = gpu::Gemma4AttnFullDecode(
+        dq.get() + static_cast<std::size_t>(r) * kQHeads * kFullDim, view,
+        dkn.get(), rope, pos0 + r, kQHeads,
+        dsingle.get() + static_cast<std::size_t>(r) * kQHeads * kFullDim,
+        dscratch.get(), scratch_bytes, nullptr);
+    if (s != gpu::Gemma4Status::kOk) {
+      Check(false, "full verify single decode");
+      return;
+    }
+  }
+  const gpu::Gemma4Status st = gpu::Gemma4AttnFullVerify(
+      dq.get(), view, dkn.get(), rope, pos0, n_rows, kQHeads, dmulti.get(),
+      dscratch.get(), scratch_bytes, nullptr);
+  std::vector<float> single;
+  std::vector<float> multi;
+  if (!HipOk(hipDeviceSynchronize(), "full verify") ||
+      !dsingle.Download(single) || !dmulti.Download(multi)) {
+    Check(false, "full verify run");
+    return;
+  }
+  const bool same = std::memcmp(single.data(), multi.data(),
+                                single.size() * sizeof(float)) == 0;
+  char name[176];
+  std::snprintf(name, sizeof(name),
+                "full_verify ctx=%u rows=%u: status %d, multi-row bits %s "
+                "single-row",
+                ctx, n_rows, static_cast<int>(st),
+                same ? "equal to" : "DIFFER from");
+  const bool ok = st == gpu::Gemma4Status::kOk && same;
+  std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+  Check(ok, name);
+}
+
+void TestSlidingVerify(std::uint32_t ctx, std::uint32_t n_rows,
+                       std::uint64_t seed) {
+  const std::uint32_t pos0 = ctx - n_rows;
+  const std::size_t row_elems = kSlidingKv * kSlidingDim;
+  std::vector<std::uint16_t> ring_k(kRingRows * row_elems, kHalfNan);
+  std::vector<std::uint16_t> ring_v(kRingRows * row_elems, kHalfNan);
+  std::vector<std::uint16_t> rk;
+  std::vector<std::uint16_t> rv;
+  const std::uint32_t last = ctx - 1;
+  const std::uint32_t lo_first = pos0 + 1 > kWindow ? pos0 + 1 - kWindow : 0;
+  for (std::uint32_t p = lo_first; p <= last; ++p) {
+    SlidingRow(p, rk, rv);
+    const std::size_t row = p % kRingRows;
+    std::copy(rk.begin(), rk.end(), ring_k.begin() + row * row_elems);
+    std::copy(rv.begin(), rv.end(), ring_v.begin() + row * row_elems);
+  }
+  const std::vector<float> q = Normals(
+      seed, static_cast<std::size_t>(n_rows) * kQHeads * kSlidingDim, 1.0F);
+  const std::size_t rows_elems =
+      static_cast<std::size_t>(n_rows) * kQHeads * kSlidingDim;
+
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<std::uint16_t> dk(ring_k.size());
+  DeviceBuffer<std::uint16_t> dv(ring_v.size());
+  DeviceBuffer<float> dsingle(rows_elems);
+  DeviceBuffer<float> dmulti(rows_elems);
+  const std::size_t scratch_bytes =
+      gpu::Gemma4AttnVerifyScratchBytes(ctx, kQHeads, n_rows);
+  DeviceBuffer<std::uint8_t> dscratch(scratch_bytes);
+  if (dq.get() == nullptr || dk.get() == nullptr || dv.get() == nullptr ||
+      dsingle.get() == nullptr || dmulti.get() == nullptr ||
+      dscratch.get() == nullptr || !dq.Upload(q) || !dk.Upload(ring_k) ||
+      !dv.Upload(ring_v)) {
+    Check(false, "sliding verify buffers");
+    return;
+  }
+  gpu::Gemma4RingView ring;
+  ring.k = dk.get();
+  ring.v = dv.get();
+  ring.rows = kRingRows;
+  ring.kv_heads = kSlidingKv;
+  ring.head_dim = kSlidingDim;
+  ring.window = kWindow;
+  for (std::uint32_t r = 0; r < n_rows; ++r) {
+    const gpu::Gemma4Status s = gpu::Gemma4AttnSlidingDecode(
+        dq.get() + static_cast<std::size_t>(r) * kQHeads * kSlidingDim, ring,
+        pos0 + r, kQHeads,
+        dsingle.get() + static_cast<std::size_t>(r) * kQHeads * kSlidingDim,
+        dscratch.get(), scratch_bytes, nullptr);
+    if (s != gpu::Gemma4Status::kOk) {
+      Check(false, "sliding verify single decode");
+      return;
+    }
+  }
+  const gpu::Gemma4Status st = gpu::Gemma4AttnSlidingVerify(
+      dq.get(), ring, pos0, n_rows, kQHeads, dmulti.get(), dscratch.get(),
+      scratch_bytes, nullptr);
+  std::vector<float> single;
+  std::vector<float> multi;
+  if (!HipOk(hipDeviceSynchronize(), "sliding verify") ||
+      !dsingle.Download(single) || !dmulti.Download(multi)) {
+    Check(false, "sliding verify run");
+    return;
+  }
+  const bool same = std::memcmp(single.data(), multi.data(),
+                                single.size() * sizeof(float)) == 0;
+  char name[176];
+  std::snprintf(name, sizeof(name),
+                "sliding_verify ctx=%u rows=%u: status %d, multi-row bits %s "
+                "single-row",
+                ctx, n_rows, static_cast<int>(st),
+                same ? "equal to" : "DIFFER from");
+  const bool ok = st == gpu::Gemma4Status::kOk && same;
+  std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+  Check(ok, name);
+}
+
 // ----------------------------- prompt pass ---------------------------------
 
 /// Rows of a prompt chunk checked against the CPU formula: the first 8, the
@@ -1298,6 +1451,18 @@ int main(int argc, char** argv) {
     TestSlidingDecode(ctx, 1.0F, seed++);
   }
   TestSlidingDecode(3073, 4.0F, seed++);
+
+  // B4: multi-row verify, byte-identical to the per-row decode.
+  for (std::uint32_t ctx : {512U, 4097U, 32769U}) {
+    for (std::uint32_t n : {1U, 2U, 3U, 4U, 5U, 8U, 16U}) {
+      TestFullVerify(ctx, n, seed++);
+    }
+  }
+  for (std::uint32_t ctx : {512U, 1025U, 5000U, 100000U}) {
+    for (std::uint32_t n : {1U, 2U, 3U, 4U, 5U, 8U, 16U}) {
+      TestSlidingVerify(ctx, n, seed++);
+    }
+  }
 
   // B3: prompt pass (chunks of 1 .. 2048 rows, consecutive chunks, windows
   // across a chunk boundary, ring wrap).
