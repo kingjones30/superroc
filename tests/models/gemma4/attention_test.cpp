@@ -458,11 +458,12 @@ void TestSlidingDecode(std::uint32_t n_ctx, float q_scale, std::uint64_t seed) {
 // ----------------------------- prompt pass ---------------------------------
 
 /// Rows of a prompt chunk checked against the CPU formula: the first 8, the
-/// last 8 and every 97th.
+/// last 8, every 97th and every row congruent to 5 mod 16 (a second residue
+/// class, so a defect confined to one residue cannot hide between samples).
 std::vector<std::uint32_t> SampleRows(std::uint32_t n_rows) {
   std::vector<std::uint32_t> rows;
   for (std::uint32_t r = 0; r < n_rows; ++r) {
-    if (r < 8 || r + 8 >= n_rows || r % 97 == 0) {
+    if (r < 8 || r + 8 >= n_rows || r % 97 == 0 || r % 16 == 5) {
       rows.push_back(r);
     }
   }
@@ -1279,11 +1280,12 @@ int main(int argc, char** argv) {
   const FullCase full[] = {
       {1, 0.0625F, true},     {1023, 0.0625F, true},   {1024, 0.0625F, true},
       {1025, 0.0625F, true},  {3072, 0.0625F, true},   {8192, 0.0625F, true},
-      {32769, 0.0625F, true}, {100000, 0.0625F, true}, {1025, 0.5F, true},
-      {32769, 0.5F, true},    {1025, 0.0625F, false},  {4097, 0.25F, false},
-      {2, 0.0625F, true},     {7, 0.0625F, true},      {8, 0.0625F, true},
-      {9, 0.0625F, true},     {31, 0.0625F, true},     {33, 0.0625F, true},
-      {63, 0.0625F, true},    {65, 0.0625F, true},     {129, 0.0625F, true},
+      {32769, 0.0625F, true}, {100000, 0.0625F, true}, {131073, 0.0625F, true},
+      {1025, 0.5F, true},     {32769, 0.5F, true},     {1025, 0.0625F, false},
+      {4097, 0.25F, false},   {2, 0.0625F, true},      {7, 0.0625F, true},
+      {8, 0.0625F, true},     {9, 0.0625F, true},      {31, 0.0625F, true},
+      {33, 0.0625F, true},    {63, 0.0625F, true},     {65, 0.0625F, true},
+      {129, 0.0625F, true},
   };
   std::uint64_t seed = 300;
   for (const FullCase& c : full) {
@@ -1291,7 +1293,8 @@ int main(int argc, char** argv) {
   }
 
   // B2: sliding decode, window edges and ring wrap.
-  for (std::uint32_t ctx : {1U, 1023U, 1024U, 1025U, 3072U, 8192U, 100000U}) {
+  for (std::uint32_t ctx :
+       {1U, 1023U, 1024U, 1025U, 3072U, 8192U, 100000U, 131073U}) {
     TestSlidingDecode(ctx, 1.0F, seed++);
   }
   TestSlidingDecode(3073, 4.0F, seed++);
@@ -1305,6 +1308,7 @@ int main(int argc, char** argv) {
   TestFullPrefill(1024, 300, seed++);
   TestFullPrefill(32768, 64, seed++);
   TestFullPrefill(100000, 5, seed++);
+  TestFullPrefill(131072, 5, seed++);
   for (std::uint32_t n = 2; n <= 9; ++n) {
     TestFullPrefill(500, n, seed++);
     TestSlidingPrefill(1500, n, seed++);

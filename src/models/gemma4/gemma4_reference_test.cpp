@@ -43,6 +43,11 @@
 // export of the same prompt: the gate's floor (other numerics, same inputs).
 // --export-only "0 5 29" keeps the traced tensors of those blocks only (the
 // inputs and K/V history of every block are always written).
+// --export-ids FILE [--export-rows-from N]: record-free export over the raw
+// int32 ids in FILE (no scoring): Forward over every row, then export as
+// above, cut to rows [N, P). With --replay-inputs the twin export's offset
+// must equal N: the twin history is seeded and the run continues at row N
+// over the replayed twin inputs. N = 0 writes the legacy layout bit for bit.
 // --forced feeds the record's own continuation (teacher forcing) and scores
 // every row, the protocol of gemma4_gpu_test --teacher.
 //
@@ -60,6 +65,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -257,25 +263,44 @@ struct BlockTraces {
   std::vector<Tensor> tensors;
   /// Blocks whose tensors are kept (empty: every block and block -1).
   std::vector<std::int32_t> only;
+  /// Window kept when a full batch of `from + keep` rows is traced (a long
+  /// prompt's tail export); otherwise every row is kept.
+  std::uint32_t row_from{0};
+  std::uint32_t row_keep{0};
   void operator()(std::int32_t block, const char* name, const float* data,
                   std::size_t width, std::size_t rows) {
     if (!only.empty() &&
         std::find(only.begin(), only.end(), block) == only.end()) {
       return;
     }
+    if (row_keep > 0 && rows == static_cast<std::size_t>(row_from) + row_keep) {
+      data += static_cast<std::size_t>(row_from) * width;
+      rows = row_keep;
+    }
     tensors.push_back({block, name, width, rows,
                        std::vector<float>(data, data + width * rows)});
   }
 };
+
+constexpr std::uint32_t kExportMagic = 0x4B423447U;
+constexpr std::uint32_t kExportMagicOffset = 0x4F423447U;
 
 /// The per-block gate's input file: magic "G4BK", blocks, rows (positions
 /// 0 .. rows-1), hidden; per block: its input rows [rows][hidden], its K and V
 /// history [rows][kv heads][head dim] (full blocks: V is V-hat), then its
 /// traced tensors (count, then per tensor: name length, name, width, rows,
 /// data). Tensors outside the blocks (block -1) follow last as block "-1".
+/// A tail export (row offset N > 0) uses magic "G4BO" with one more header
+/// word (the offset N): inputs and traced tensors cover rows [N, P) with
+/// P = N + rows, a sliding block's history the ring rows covering
+/// [N - window, P), a full block's V-hat rows [0, P). A zero offset writes
+/// the legacy layout bit for bit.
 bool ExportBlocks(const std::string& path, const gemma4::ReferenceModel& model,
                   const gemma4::Config& c, const BlockTraces& traces,
-                  std::uint32_t rows) {
+                  std::uint32_t rows_total, std::uint32_t row_from) {
+  if (rows_total > 0 && row_from >= rows_total) {
+    return false;
+  }
   std::unique_ptr<FILE, int (*)(FILE*)> f(std::fopen(path.c_str(), "wb"),
                                           &std::fclose);
   if (!f) {
@@ -301,27 +326,53 @@ bool ExportBlocks(const std::string& path, const gemma4::ReferenceModel& model,
       std::fwrite(t.data.data(), sizeof(float), t.data.size(), f.get());
     }
   };
-  put32(0x4B423447U);
+  const std::uint32_t rows_out = rows_total - row_from;
+  put32(row_from == 0 ? kExportMagic : kExportMagicOffset);
   put32(c.block_count);
-  put32(rows);
+  put32(rows_out);
   put32(c.hidden_size);
+  if (row_from > 0) {
+    put32(row_from);
+  }
   for (std::uint32_t b = 0; b < c.block_count; ++b) {
     const auto& in = model.BlockInput(b);
+    if (in.size() != static_cast<std::size_t>(rows_out) * c.hidden_size) {
+      return false;
+    }
     std::fwrite(in.data(), sizeof(float), in.size(), f.get());
-    const std::size_t kv =
-        static_cast<std::size_t>(rows) * c.HeadCountKv(b) * c.HeadDim(b);
-    std::fwrite(model.KHistory(b), sizeof(float), kv, f.get());
-    std::fwrite(model.VHistory(b), sizeof(float), kv, f.get());
+    const std::size_t kv_row =
+        static_cast<std::size_t>(c.HeadCountKv(b)) * c.HeadDim(b);
+    const std::uint32_t hstart =
+        c.IsFull(b)
+            ? 0
+            : (row_from > c.sliding_window ? row_from - c.sliding_window : 0);
+    const std::size_t hcount = static_cast<std::size_t>(rows_total) - hstart;
+    std::fwrite(model.KHistory(b) + static_cast<std::size_t>(hstart) * kv_row,
+                sizeof(float), hcount * kv_row, f.get());
+    std::fwrite(model.VHistory(b) + static_cast<std::size_t>(hstart) * kv_row,
+                sizeof(float), hcount * kv_row, f.get());
     put_tensors(static_cast<std::int32_t>(b));
   }
   put_tensors(-1);
   return true;
 }
 
-/// The per-block inputs of an --export-blocks file (the other parts skipped).
-bool ReadBlockInputs(const std::string& path, const gemma4::Config& c,
-                     std::vector<std::vector<float>>* inputs,
-                     std::uint32_t* rows_out) {
+/// An --export-blocks file for replay: the row offset, the exported rows,
+/// every block's input rows and K/V history with its start position.
+struct ReplayExport {
+  std::uint32_t offset{0};
+  std::uint32_t rows{0};
+  std::vector<std::vector<float>> inputs;
+  std::vector<std::vector<float>> k;
+  std::vector<std::vector<float>> v;
+  std::vector<std::uint32_t> hist_start;
+};
+
+/// The per-block inputs and K/V histories of an --export-blocks file (the
+/// traced tensors skipped). Accepts the legacy layout (offset 0) and the
+/// tail layout with its offset word.
+bool ReadReplayExport(const std::string& path, const gemma4::Config& c,
+                      ReplayExport* out) {
   std::unique_ptr<FILE, int (*)(FILE*)> f(std::fopen(path.c_str(), "rb"),
                                           &std::fclose);
   if (!f) {
@@ -330,22 +381,39 @@ bool ReadBlockInputs(const std::string& path, const gemma4::Config& c,
   const auto get32 = [&](std::uint32_t* v) {
     return std::fread(v, sizeof(*v), 1, f.get()) == 1;
   };
-  std::uint32_t magic = 0, blocks = 0, rows = 0, hidden = 0;
+  std::uint32_t magic = 0, blocks = 0, rows = 0, hidden = 0, offset = 0;
   if (!get32(&magic) || !get32(&blocks) || !get32(&rows) || !get32(&hidden) ||
-      magic != 0x4B423447U || blocks != c.block_count ||
-      hidden != c.hidden_size || rows == 0) {
+      (magic != kExportMagic && magic != kExportMagicOffset) ||
+      blocks != c.block_count || hidden != c.hidden_size || rows == 0) {
     return false;
   }
-  inputs->assign(blocks, {});
+  if (magic == kExportMagicOffset && !get32(&offset)) {
+    return false;
+  }
+  out->offset = offset;
+  out->rows = rows;
+  out->inputs.assign(blocks, {});
+  out->k.assign(blocks, {});
+  out->v.assign(blocks, {});
+  out->hist_start.assign(blocks, 0);
   for (std::uint32_t b = 0; b < blocks; ++b) {
-    auto& in = (*inputs)[b];
+    const std::uint32_t hstart =
+        c.IsFull(b)
+            ? 0
+            : (offset > c.sliding_window ? offset - c.sliding_window : 0);
+    const std::size_t kv_row =
+        static_cast<std::size_t>(c.HeadCountKv(b)) * c.HeadDim(b);
+    const std::size_t hcount = static_cast<std::size_t>(offset) + rows - hstart;
+    out->hist_start[b] = hstart;
+    auto& in = out->inputs[b];
+    auto& kk = out->k[b];
+    auto& vv = out->v[b];
     in.resize(static_cast<std::size_t>(rows) * hidden);
-    if (std::fread(in.data(), sizeof(float), in.size(), f.get()) != in.size()) {
-      return false;
-    }
-    const long kv = static_cast<long>(rows) * c.HeadCountKv(b) * c.HeadDim(b) *
-                    static_cast<long>(sizeof(float));
-    if (std::fseek(f.get(), 2 * kv, SEEK_CUR) != 0) {
+    kk.resize(hcount * kv_row);
+    vv.resize(hcount * kv_row);
+    if (std::fread(in.data(), sizeof(float), in.size(), f.get()) != in.size() ||
+        std::fread(kk.data(), sizeof(float), kk.size(), f.get()) != kk.size() ||
+        std::fread(vv.data(), sizeof(float), vv.size(), f.get()) != vv.size()) {
       return false;
     }
     std::uint32_t count = 0;
@@ -364,8 +432,124 @@ bool ReadBlockInputs(const std::string& path, const gemma4::Config& c,
       }
     }
   }
-  *rows_out = rows;
   return true;
+}
+
+/// Raw int32 ids of a file, little endian.
+bool ReadIdsFile(const std::string& path, std::vector<std::int32_t>* ids) {
+  std::unique_ptr<FILE, int (*)(FILE*)> f(std::fopen(path.c_str(), "rb"),
+                                          &std::fclose);
+  if (!f) {
+    return false;
+  }
+  if (std::fseek(f.get(), 0, SEEK_END) != 0) {
+    return false;
+  }
+  const long size = std::ftell(f.get());
+  if (size <= 0 || size % 4 != 0 || std::fseek(f.get(), 0, SEEK_SET) != 0) {
+    return false;
+  }
+  ids->resize(static_cast<std::size_t>(size) / 4);
+  return std::fread(ids->data(), sizeof(std::int32_t), ids->size(), f.get()) ==
+         ids->size();
+}
+
+/// Record-free export over raw int32 ids: Forward over every row, export the
+/// window [`rows_from`, P). Floor mode (`replay_inputs` set): the twin
+/// export's offset must equal `rows_from`; the twin history is seeded and the
+/// run continues at `rows_from` over the replayed twin inputs. No scoring.
+int RunIdsExport(gemma4::ReferenceModel& model, const gemma4::Config& c,
+                 const std::vector<std::int32_t>& ids, std::uint32_t rows_from,
+                 const std::string& export_blocks,
+                 const std::string& replay_inputs,
+                 const std::vector<std::int32_t>& export_only) {
+  const std::uint32_t P = static_cast<std::uint32_t>(ids.size());
+  if (rows_from >= P) {
+    std::fprintf(
+        stderr, "gemma4_reference_test: --export-rows-from %u outside %u ids\n",
+        rows_from, P);
+    return 1;
+  }
+  model.Reset();
+  std::vector<std::vector<float>> replay;
+  const bool floor = !replay_inputs.empty();
+  std::uint32_t first = 0;
+  if (floor) {
+    ReplayExport twin;
+    if (!ReadReplayExport(replay_inputs, c, &twin)) {
+      std::fprintf(stderr,
+                   "gemma4_reference_test: cannot read %s (needs an export "
+                   "of these ids at this offset)\n",
+                   replay_inputs.c_str());
+      return 1;
+    }
+    if (twin.offset != rows_from || twin.rows != P - rows_from ||
+        twin.inputs.size() != c.block_count) {
+      std::fprintf(stderr,
+                   "gemma4_reference_test: cannot replay %s (offset %u, rows "
+                   "%u; need offset %u, rows %u)\n",
+                   replay_inputs.c_str(), twin.offset, twin.rows, rows_from,
+                   P - rows_from);
+      return 1;
+    }
+    for (std::uint32_t b = 0; b < c.block_count; ++b) {
+      const std::size_t kv_row =
+          static_cast<std::size_t>(c.HeadCountKv(b)) * c.HeadDim(b);
+      const std::uint32_t hcount =
+          static_cast<std::uint32_t>(twin.k[b].size() / kv_row);
+      if (kv_row == 0 || twin.k[b].size() != hcount * kv_row ||
+          twin.v[b].size() != hcount * kv_row ||
+          twin.inputs[b].size() !=
+              static_cast<std::size_t>(P - rows_from) * c.hidden_size) {
+        std::fprintf(stderr,
+                     "gemma4_reference_test: cannot replay %s (block %u "
+                     "shape)\n",
+                     replay_inputs.c_str(), b);
+        return 1;
+      }
+      if (!model.SeedHistory(b, twin.hist_start[b], twin.k[b].data(),
+                             twin.v[b].data(), hcount)) {
+        std::fprintf(stderr,
+                     "gemma4_reference_test: cannot seed block %u (past the "
+                     "history)\n",
+                     b);
+        return 1;
+      }
+    }
+    model.Seek(rows_from);
+    replay = std::move(twin.inputs);
+    model.SetReplayBlockInputs(&replay);
+    first = rows_from;
+  } else {
+    model.SetCaptureWindow(rows_from, P - rows_from);
+  }
+  model.SetCaptureBlockInputs(true);
+  BlockTraces traces;
+  traces.only = export_only;
+  if (!floor) {
+    traces.row_from = rows_from;
+    traces.row_keep = P - rows_from;
+  }
+  model.SetTrace(std::ref(traces));
+  std::vector<float> logits;
+  std::string error;
+  std::span<const std::int32_t> batch(ids.data() + first, P - first);
+  const bool ok = model.Forward(batch, batch.size() - 1, logits, &error);
+  model.SetTrace(nullptr);
+  model.SetCaptureBlockInputs(false);
+  model.SetReplayBlockInputs(nullptr);
+  if (!ok) {
+    std::fprintf(stderr, "gemma4_reference_test: %s\n", error.c_str());
+    return 1;
+  }
+  if (!ExportBlocks(export_blocks, model, c, traces, P, rows_from)) {
+    std::fprintf(stderr, "gemma4_reference_test: cannot write %s\n",
+                 export_blocks.c_str());
+    return 1;
+  }
+  std::printf("exported %u blocks of %u rows (offset %u) to %s\n",
+              c.block_count, P - rows_from, rows_from, export_blocks.c_str());
+  return 0;
 }
 
 /// Perplexity in the reference engine's scoring: chunks of `ctx` ids from the
@@ -441,8 +625,10 @@ int main(int argc, char** argv) {
         "[--numerics engine|float] [--expert-scale-applications N] "
         "[--max-context N] [--sums DIR] [--rows] [--save DIR] "
         "[--f32-accumulation] [--kv-half] [--forced] [--export-blocks FILE "
-        "[--replay-inputs FILE] [--export-only LIST]]\n",
-        argv[0]);
+        "[--replay-inputs FILE] [--export-only LIST]]\n"
+        "   or: %s <model.gguf> --export-ids IDS [--export-rows-from N] "
+        "--export-blocks FILE [--replay-inputs FILE] [--export-only LIST]\n",
+        argv[0], argv[0]);
     return 77;
   }
   const std::string model_path = argv[1];
@@ -456,6 +642,8 @@ int main(int argc, char** argv) {
   std::string ppl_ids;
   std::string export_blocks;
   std::string replay_inputs;
+  std::string export_ids;
+  std::uint32_t export_rows_from{0};
   bool forced = false;
   std::vector<std::int32_t> export_only;
   std::uint32_t ppl_ctx = 2048;
@@ -494,6 +682,10 @@ int main(int argc, char** argv) {
       ppl_ctx = static_cast<std::uint32_t>(std::atoi(argv[++i]));
     } else if (a == "--chunks" && has) {
       ppl_chunks = static_cast<std::uint32_t>(std::atoi(argv[++i]));
+    } else if (a == "--export-ids" && has) {
+      export_ids = argv[++i];
+    } else if (a == "--export-rows-from" && has) {
+      export_rows_from = static_cast<std::uint32_t>(std::atoi(argv[++i]));
     } else if (a == "--export-blocks" && has) {
       export_blocks = argv[++i];
     } else if (a == "--export-only" && has) {
@@ -555,11 +747,48 @@ int main(int argc, char** argv) {
   } else if (gelu_mode == "table") {
     opt.gelu_half_table = true;
   }
-  if (ppl_ids.empty() && (ref_dir.empty() || names.empty())) {
-    std::fprintf(
-        stderr,
-        "gemma4_reference_test: --ref and --prompts (or --ppl) needed\n");
+  if (ppl_ids.empty() && export_ids.empty() &&
+      (ref_dir.empty() || names.empty())) {
+    std::fprintf(stderr,
+                 "gemma4_reference_test: --ref and --prompts (or --ppl, or "
+                 "--export-ids) needed\n");
     return 2;
+  }
+  if (!export_ids.empty() && !ppl_ids.empty()) {
+    std::fprintf(stderr,
+                 "gemma4_reference_test: --export-ids takes no --ppl\n");
+    return 2;
+  }
+  if (!export_ids.empty() && export_blocks.empty()) {
+    std::fprintf(stderr,
+                 "gemma4_reference_test: --export-ids needs --export-blocks\n");
+    return 2;
+  }
+  if (!export_ids.empty() &&
+      (!save_dir.empty() || !sums_dir.empty() || forced || !names.empty())) {
+    std::fprintf(stderr,
+                 "gemma4_reference_test: --export-ids needs no record "
+                 "(--ref/--prompts/--save/--sums/--forced)\n");
+    return 2;
+  }
+  if (export_ids.empty() && export_rows_from > 0) {
+    std::fprintf(stderr,
+                 "gemma4_reference_test: --export-rows-from needs "
+                 "--export-ids\n");
+    return 2;
+  }
+  std::vector<std::int32_t> export_id_list;
+  if (!export_ids.empty()) {
+    if (!ReadIdsFile(export_ids, &export_id_list)) {
+      std::fprintf(stderr, "gemma4_reference_test: cannot read %s\n",
+                   export_ids.c_str());
+      return 1;
+    }
+    if (static_cast<std::size_t>(opt.max_context) < export_id_list.size()) {
+      opt.max_context = static_cast<std::uint32_t>(export_id_list.size());
+      std::printf("max context raised to %u for %zu ids\n", opt.max_context,
+                  export_id_list.size());
+    }
   }
 
   std::string error;
@@ -597,6 +826,10 @@ int main(int argc, char** argv) {
   }
   if (!ppl_ids.empty()) {
     return RunPerplexity(model, ppl_ids, ppl_ctx, ppl_chunks, V);
+  }
+  if (!export_ids.empty()) {
+    return RunIdsExport(model, *config, export_id_list, export_rows_from,
+                        export_blocks, replay_inputs, export_only);
   }
   {
     // The per-expert scales, so a run can say whether applying them once or
@@ -649,18 +882,17 @@ int main(int argc, char** argv) {
     std::vector<float> logits;
     const bool exporting = !export_blocks.empty() && &name == &names.front();
     model.SetCaptureBlockInputs(exporting);
-    std::vector<std::vector<float>> replay;
+    ReplayExport replay;
     if (exporting && !replay_inputs.empty()) {
-      std::uint32_t replay_rows = 0;
-      if (!ReadBlockInputs(replay_inputs, *config, &replay, &replay_rows) ||
-          replay_rows != rec.prompt.size()) {
+      if (!ReadReplayExport(replay_inputs, *config, &replay) ||
+          replay.offset != 0 || replay.rows != rec.prompt.size()) {
         std::fprintf(stderr,
                      "gemma4_reference_test: cannot replay %s (needs an "
                      "export of this prompt)\n",
                      replay_inputs.c_str());
         return 1;
       }
-      model.SetReplayBlockInputs(&replay);
+      model.SetReplayBlockInputs(&replay.inputs);
     }
     BlockTraces traces;
     traces.only = export_only;
@@ -684,7 +916,7 @@ int main(int argc, char** argv) {
       model.SetCaptureBlockInputs(false);
       model.SetReplayBlockInputs(nullptr);
       if (!ExportBlocks(export_blocks, model, *config, traces,
-                        static_cast<std::uint32_t>(rec.prompt.size()))) {
+                        static_cast<std::uint32_t>(rec.prompt.size()), 0)) {
         std::fprintf(stderr, "gemma4_reference_test: cannot write %s\n",
                      export_blocks.c_str());
         return 1;

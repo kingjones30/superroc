@@ -31,6 +31,18 @@ bool IsSupportedType(GgmlType type) {
   }
 }
 
+/// The failure message for a quantized row whose width is not block
+/// aligned, or empty when the geometry binds. F32/F16 rows are never block
+/// structured.
+std::string RowAlignmentError(GgmlType type, std::uint64_t cols,
+                              std::string_view name) {
+  if (type != GgmlType::kF32 && type != GgmlType::kF16 &&
+      quant::EncodedSizeBytes(type, static_cast<std::size_t>(cols)) == 0) {
+    return std::string(name) + " has a row width that is not block aligned";
+  }
+  return {};
+}
+
 struct Binder {
   const core::GgufReader& gguf;
   std::string* error;
@@ -82,6 +94,15 @@ struct Binder {
       }
       ++i;
     }
+    // A quantized row whose width is not block aligned would bind with a
+    // zero RowBytes: the upload then hands out a 1-byte device buffer for a
+    // full-size tensor. Fail closed here with the tensor's name.
+    if (const std::string misaligned =
+            RowAlignmentError(info->type, info->dimensions[0], name);
+        !misaligned.empty()) {
+      Fail(misaligned);
+      return {};
+    }
     TensorRef ref;
     ref.data = info->data;
     ref.type = info->type;
@@ -122,6 +143,10 @@ std::size_t TensorRef::RowBytes() const noexcept {
   // QuantizedRowBytes for the block formats, returning 0 when the element
   // count is not block aligned.
   return quant::EncodedSizeBytes(type, static_cast<std::size_t>(cols));
+}
+
+std::string RowAlignmentErrorOf(const TensorRef& ref) {
+  return RowAlignmentError(ref.type, ref.cols, ref.name);
 }
 
 std::optional<Weights> Weights::Bind(const core::GgufReader& gguf,

@@ -18,6 +18,9 @@
 //                         line, in order, no BOS) and write the ids as raw
 //                         little-endian int32 to OUT; prints the tokens per
 //                         file and the total, then exits (no checks)
+//   --stop-check          print whether <eos> (any token type, by name) and
+//                         <turn|> (control, by name) are stop tokens and
+//                         bos/pad are not, then exit
 //
 // The model file is opened in the reader's metadata role: only the tokenizer
 // arrays are read. CPU only: no HIP, no GPU. Exit 0 when every requested
@@ -480,6 +483,7 @@ int main(int argc, char** argv) {
   std::string messages_out;
   std::string encode_list;
   std::string encode_out;
+  bool stop_check = false;
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg = argv[i];
     const auto next = [&](std::string* out) {
@@ -504,6 +508,8 @@ int main(int argc, char** argv) {
     } else if (arg == "--encode") {
       next(&encode_list);
       next(&encode_out);
+    } else if (arg == "--stop-check") {
+      stop_check = true;
     }
   }
 
@@ -526,6 +532,30 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::printf("FILE %s\nvocab %zu\n", model.c_str(), tokenizer->GetVocabSize());
+
+  if (stop_check) {
+    const auto eos = tokenizer->FindVocabToken("<eos>");
+    const auto turn = tokenizer->FindSpecialToken("<turn|>");
+    const TokenId eos_id =
+        eos.value_or(superroc::tokenization::kInvalidTokenId);
+    const TokenId turn_id =
+        turn.value_or(superroc::tokenization::kInvalidTokenId);
+    const int stop_eos = eos && tokenizer->IsStopToken(*eos) ? 1 : 0;
+    const int stop_turn = turn && tokenizer->IsStopToken(*turn) ? 1 : 0;
+    const int stop_bos =
+        tokenizer->IsStopToken(tokenizer->GetBosTokenId()) ? 1 : 0;
+    const int stop_pad =
+        tokenizer->IsStopToken(tokenizer->GetPadTokenId()) ? 1 : 0;
+    std::printf(
+        "STOPCHECK file_eos=%u eos_tok=%u turn_tok=%u stop(<eos>)=%d "
+        "stop(<turn|>)=%d stop(bos)=%d stop(pad)=%d\n",
+        tokenizer->GetEosTokenId(), eos_id, turn_id, stop_eos, stop_turn,
+        stop_bos, stop_pad);
+    const bool pass = eos.has_value() && turn.has_value() && stop_eos == 1 &&
+                      stop_turn == 1 && stop_bos == 0 && stop_pad == 0;
+    std::printf("STOPCHECK %s\n", pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+  }
 
   if (!encode_list.empty()) {
     std::ifstream list(encode_list);

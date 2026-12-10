@@ -2,15 +2,21 @@
 # gemma4-gate.sh — the gemma4 merge gate (PHASE2-SPEC section 6).
 #
 # Usage: gemma4-gate.sh BUILD_DIR [item ...]
-#   items: 1 2 3 4 5 (default: 1 2 3 4 5). Further items join as their tools land.
+#   items: 1 2 3 4 5 6 (default: 1 2 3 4 5). Further items join as their tools land.
 # Environment:
-#   GEMMA4_FILE    the 4-bit 102 artifact (required for item 2)
+#   GEMMA4_FILE    the 4-bit 102 artifact (required for items 2 and 6)
 #   GEMMA4_TRACES  folder of cached CPU-reference exports and records (items
-#                  2, 3); made on first use
+#                  2, 3, 6); made on first use
 #   GEMMA4_PROMPTS reference records folder (NAME.bin) for items 2 and 3
 #   GEMMA4_GATE_RECORD  item 2's prompt record (default GEMMA4_PROMPTS/
 #                  p2_chat.bin; one longer than the 1,024-row window covers it)
 #   GEMMA4_BLOCKS  blocks of item 2 (default "0 5 29"; nightly: all 30)
+#   GEMMA4_IDS_6   item 6's long raw-ids prompt (int32 ids, one per row).
+#                  Item 6 runs on in-turn text (coordinator ruling): the ids
+#                  are a model turn, not plain prose.
+#   GEMMA4_ROWS_FROM_6  item 6's first exported row (default: ids rows - 256,
+#                  the last 256 rows of the prompt)
+#   GEMMA4_BLOCKS_6  blocks of item 6 (default "0 5 11 29")
 #   GEMMA4_TWIN_FLAGS  CPU-twin numerics (CONTRACT 9.1)
 #   GEMMA4_INJECT  item 2 with a deliberate engine defect (calibration only)
 #   GEMMA4_TEACHER_PROMPTS  item 3's prompts (default p1_plain,p2_chat,
@@ -266,6 +272,64 @@ item5() {
   fi
 }
 
+item6() {
+  # The long-window stage: item 2's BlockGate (its stage checks and bars) on
+  # rows at DEPTH. The twin exports the tail of a long raw-ids prompt
+  # (GEMMA4_IDS_6) at GEMMA4_ROWS_FROM_6, the float floor replays the twin
+  # file, and the gate compares with item 2's per-tensor bar, ids rule and
+  # the CONTRACT 9.1.4/9.1.5 expert stages. One export pair per file (the
+  # weights differ), tagged by the file name.
+  local file=${GEMMA4_FILE:-} traces=${GEMMA4_TRACES:-}
+  local ids=${GEMMA4_IDS_6:-} from=${GEMMA4_ROWS_FROM_6:-}
+  local blocks=${GEMMA4_BLOCKS_6:-0 5 11 29}
+  local gpu_test="$B/src/models/gemma4/gemma4_gpu_test"
+  if [ ! -x "$gpu_test" ]; then
+    say "6 PENDING: gemma4_gpu_test not built yet"
+    return
+  fi
+  if [ -z "$file" ] || [ -z "$traces" ] || [ ! -s "$ids" ]; then
+    say "6 FAIL: GEMMA4_FILE, GEMMA4_TRACES and GEMMA4_IDS_6 are required"
+    fail=1
+    return
+  fi
+  if [ -z "$from" ]; then
+    from=$(( $(wc -c <"$ids") / 4 - 256 ))
+  fi
+  local tag
+  tag=$(basename "$file" .gguf)
+  mkdir -p "$traces"
+  if [ ! -s "$traces/blocks-6-$tag.bin" ] || [ ! -s "$traces/floor-6-$tag.bin" ]; then
+    # shellcheck disable=SC2046
+    "$B/gemma4_reference_test" "$file" --export-ids "$ids" \
+      --export-rows-from "$from" \
+      $(twin_flags) --expert-scale-applications 1 \
+      --export-only "$blocks" \
+      --export-blocks "$traces/blocks-6-$tag.bin" >"$traces/export-6-$tag.log" 2>&1
+    # shellcheck disable=SC2086
+    "$B/gemma4_reference_test" "$file" --export-ids "$ids" \
+      --export-rows-from "$from" \
+      $FLOAT_FLAGS --expert-scale-applications 1 \
+      --replay-inputs "$traces/blocks-6-$tag.bin" --export-only "$blocks" \
+      --export-blocks "$traces/floor-6-$tag.bin" >"$traces/floor-6-$tag.log" 2>&1
+    if [ ! -s "$traces/blocks-6-$tag.bin" ] || [ ! -s "$traces/floor-6-$tag.bin" ]; then
+      say "6 FAIL: CPU export failed ($traces/export-6-$tag.log, floor-6-$tag.log)"
+      fail=1
+      return
+    fi
+  fi
+  local out
+  out=$("$gpu_test" "$file" --block-gate "$traces/blocks-6-$tag.bin" \
+    --floor "$traces/floor-6-$tag.bin" --blocks "$blocks" ${GEMMA4_INJECT:+--inject "$GEMMA4_INJECT"} 2>&1)
+  local rc=$?
+  echo "$out" | grep -E '^(BLOCK|STAGE) ' || true
+  if [ $rc -ne 0 ]; then
+    say "6 FAIL: $(echo "$out" | grep -E '^RESULT' | tail -1)"
+    fail=1
+  else
+    say "6 PASS: $(echo "$out" | grep -E '^RESULT' | tail -1)"
+  fi
+}
+
 for i in $items; do
   case $i in
     1) item1 ;;
@@ -273,6 +337,7 @@ for i in $items; do
     3) item3 ;;
     4) item4 ;;
     5) item5 ;;
+    6) item6 ;;
     *) say "$i PENDING: not in the script yet" ;;
   esac
 done

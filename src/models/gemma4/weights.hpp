@@ -108,6 +108,10 @@ struct Weights {
       std::string* error_msg = nullptr);
 };
 
+/// The message Weights::Bind fails with for `ref`'s row geometry (a
+/// quantized row whose width is not block aligned), or empty when it binds.
+[[nodiscard]] std::string RowAlignmentErrorOf(const TensorRef& ref);
+
 }  // namespace superroc::models::gemma4
 
 #endif  // SUPERROC_MODELS_GEMMA4_WEIGHTS_HPP_

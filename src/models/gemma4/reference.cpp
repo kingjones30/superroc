@@ -279,6 +279,25 @@ ReferenceModel::ReferenceModel(const Weights& weights, ReferenceOptions options)
               rope_factors_.data());
 }
 
+bool ReferenceModel::SeedHistory(std::uint32_t block, std::uint32_t start,
+                                 const float* k, const float* v,
+                                 std::uint32_t rows) {
+  if (block >= cache_.size() || k == nullptr || v == nullptr) {
+    return false;
+  }
+  const std::size_t row =
+      static_cast<std::size_t>(c_.HeadCountKv(block)) * c_.HeadDim(block);
+  LayerCache& lc = cache_[block];
+  if ((static_cast<std::uint64_t>(start) + rows) * row > lc.k.size()) {
+    return false;
+  }
+  std::copy_n(k, static_cast<std::size_t>(rows) * row,
+              lc.k.data() + static_cast<std::size_t>(start) * row);
+  std::copy_n(v, static_cast<std::size_t>(rows) * row,
+              lc.v.data() + static_cast<std::size_t>(start) * row);
+  return true;
+}
+
 std::uint64_t ReferenceModel::StateBytes() const noexcept {
   std::uint64_t per_position = 0;
   for (std::uint32_t i = 0; i < c_.block_count; ++i) {
@@ -629,7 +648,16 @@ bool ReferenceModel::Forward(std::span<const std::int32_t> tokens,
     }
     if (capture_inputs_) {
       block_inputs_.resize(c_.block_count);
-      block_inputs_[il].assign(x_.begin(), x_.begin() + n * H);
+      const std::size_t lo = capture_count_ > 0 ? capture_from_ : 0;
+      const std::size_t hi =
+          capture_count_ > 0 ? capture_from_ + capture_count_ : n;
+      if (hi > n || lo > hi) {
+        if (error_msg != nullptr) {
+          *error_msg = "the capture window is outside the batch";
+        }
+        return false;
+      }
+      block_inputs_[il].assign(x_.begin() + lo * H, x_.begin() + hi * H);
     }
 
     for (std::size_t j = 0; j < n; ++j) {

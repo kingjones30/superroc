@@ -1021,6 +1021,25 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
     // The first pass ran before the mode was known; rebuild the byte table
     // from the file's `<0xXX>` spellings.
     tokenizer->InitializeByteTokens(true);
+    // Official generation ends on both <eos> and <turn|>. A converter
+    // stores one id and may re-type <eos> as normal, so <eos> is found
+    // by name and <turn|> by control type and name.
+    const auto eos_id = tokenizer->FindVocabToken("<eos>");
+    if (!eos_id.has_value()) {
+      if (error_msg != nullptr) {
+        *error_msg = "gemma4 tokenizer missing special token <eos>";
+      }
+      return nullptr;
+    }
+    const auto turn_id = tokenizer->FindSpecialToken("<turn|>");
+    if (!turn_id.has_value()) {
+      if (error_msg != nullptr) {
+        *error_msg = "gemma4 tokenizer missing special token <turn|>";
+      }
+      return nullptr;
+    }
+    tokenizer->gemma4_stop_ids_[0] = *eos_id;
+    tokenizer->gemma4_stop_ids_[1] = *turn_id;
   } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
              std::optional<std::string_view>{"qwen35"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
@@ -1836,6 +1855,15 @@ std::optional<TokenId> QwenTokenizer::FindSpecialToken(
     return it->second;
   }
   return std::nullopt;
+}
+
+std::optional<TokenId> QwenTokenizer::FindVocabToken(
+    std::string_view text) const {
+  const auto it = token_to_id_.find(std::string(text));
+  if (it == token_to_id_.end()) {
+    return std::nullopt;
+  }
+  return it->second;
 }
 
 bool QwenTokenizer::IsSpecialToken(TokenId id) const noexcept {

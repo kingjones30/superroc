@@ -140,6 +140,21 @@ public:
   /// Keep each block's input rows of the next Forward calls (for the
   /// per-block GPU gate). Off by default.
   void SetCaptureBlockInputs(bool on) { capture_inputs_ = on; }
+  /// Capture window: when `count` > 0 only rows [`from`, `from` + `count`)
+  /// of each block input are kept (a long prompt's tail export). The
+  /// default keeps every row of the batch.
+  void SetCaptureWindow(std::uint32_t from, std::uint32_t count) {
+    capture_from_ = from;
+    capture_count_ = count;
+  }
+  /// Seed the K/V history of `block` at positions [`start`, `start` +
+  /// `rows`) from `k`/`v` (an export's history slice for a tail replay).
+  /// Positions must fit the history. Does not move Position().
+  [[nodiscard]] bool SeedHistory(std::uint32_t block, std::uint32_t start,
+                                 const float* k, const float* v,
+                                 std::uint32_t rows);
+  /// Continue the next Forward at `pos` (a tail replay over seeded history).
+  void Seek(std::uint32_t pos) noexcept { position_ = pos; }
   /// Replace each block's input with `inputs`[b] (rows x hidden of the next
   /// Forward; an empty entry keeps the computed input): runs every block on
   /// another numerics' inputs (the per-block gate's floor). nullptr = off.
@@ -195,6 +210,8 @@ private:
   Trace trace_;
   std::vector<LayerCache> cache_;
   bool capture_inputs_{false};
+  std::uint32_t capture_from_{0};
+  std::uint32_t capture_count_{0};
   const std::vector<std::vector<float>>* replay_inputs_{nullptr};
   std::vector<std::vector<float>> block_inputs_;
   /// The reference engine's GELU table: half(gelu(half value)) per code.

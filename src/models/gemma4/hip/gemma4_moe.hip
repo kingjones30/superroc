@@ -541,4 +541,748 @@ Gemma4Status Gemma4DenseGeluPrefill(Gemma4WeightType type, const void* gate,
   return FromFp4(rc);
 }
 
+namespace {
+
+// Multi-row GELU verify (the union form). The per-block dot, codebook, warp
+// sum and GELU element below are exact copies of the single-row GELU path
+// in src/core/rocm_fp4 (ls1_fp4_codebook16, ls1_load_blk32, ls1_dot_blk32,
+// ls1_dot_fp4_blk32_q8, ls1_warp_sum, superroc_fp4_gelu_tanh_elem and
+// superroc_fp4_k_moe_gate_up_gelu_rows' walk): lane l adds blocks
+// l, l + 32, ... into one accumulator, then the 16..1 shuffle tree. The
+// union kernels keep that order per (row, slot); only the weight-block
+// load is shared by the pairs of one distinct expert.
+
+__device__ __forceinline__ int2 GvCodebook16(int q4) {
+  constexpr std::uint32_t values0 = 0x03020100u;
+  constexpr std::uint32_t values1 = 0x0a080604u;
+  constexpr std::uint32_t values2 = 0xfdfeff00u;
+  constexpr std::uint32_t values3 = 0xf6f8fafcu;
+  const std::uint32_t q_even = static_cast<std::uint32_t>(q4);
+  const std::uint32_t q_odd = static_cast<std::uint32_t>(q4) >> 4;
+  const std::uint32_t v_even_low =
+      __builtin_amdgcn_perm(values1, values0, q_even & 0x07070707u);
+  const std::uint32_t v_odd_low =
+      __builtin_amdgcn_perm(values1, values0, q_odd & 0x07070707u);
+  const std::uint32_t v_even_high =
+      __builtin_amdgcn_perm(values3, values2, q_even & 0x07070707u);
+  const std::uint32_t v_odd_high =
+      __builtin_amdgcn_perm(values3, values2, q_odd & 0x07070707u);
+  const std::uint32_t mask_even = 0x03020100u | ((q_even & 0x08080808u) >> 1);
+  const std::uint32_t mask_odd = 0x03020100u | ((q_odd & 0x08080808u) >> 1);
+  return make_int2(__builtin_amdgcn_perm(v_even_high, v_even_low, mask_even),
+                   __builtin_amdgcn_perm(v_odd_high, v_odd_low, mask_odd));
+}
+
+__device__ __forceinline__ int GvLd32(const std::uint8_t* p) {
+  return static_cast<int>(static_cast<std::uint32_t>(p[0]) |
+                          (static_cast<std::uint32_t>(p[1]) << 8) |
+                          (static_cast<std::uint32_t>(p[2]) << 16) |
+                          (static_cast<std::uint32_t>(p[3]) << 24));
+}
+
+struct GvBlk32 {
+  int vx[4], vy[4];
+  float slo, shi;
+};
+
+__device__ __forceinline__ GvBlk32 GvLoadBlk32(int qtype,
+                                               const std::uint8_t* blk) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  GvBlk32 c;
+#pragma unroll
+  for (int l = 0; l < 4; ++l) {
+    const int2 v = GvCodebook16(GvLd32(blk + 4 * l));
+    c.vx[l] = v.x;
+    c.vy[l] = v.y;
+  }
+  c.slo = superroc_fp4_ue4m3_half(blk[16]);
+  c.shi = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4)
+              ? superroc_fp4_ue4m3_half(blk[17])
+              : c.slo;
+  return c;
+}
+
+__device__ __forceinline__ float GvDotBlk32(const GvBlk32& c,
+                                            const std::int8_t* xq32, float xd) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const int* q8 = reinterpret_cast<const int*>(xq32);
+  int sumi0 = 0;
+  int sumi1 = 0;
+#pragma unroll
+  for (int l = 0; l < 4; ++l) {
+    sumi0 = static_cast<int>(
+        __builtin_amdgcn_sudot4(true, c.vx[l], true, q8[l + 0], sumi0, false));
+    sumi1 = static_cast<int>(
+        __builtin_amdgcn_sudot4(true, c.vy[l], true, q8[l + 4], sumi1, false));
+  }
+  return xd * (c.slo * static_cast<float>(sumi0) +
+               c.shi * static_cast<float>(sumi1));
+}
+
+__device__ __forceinline__ float GvDotBlk32Q8(int qtype,
+                                              const std::uint8_t* blk,
+                                              const std::int8_t* xq32,
+                                              float xd) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const int* q8 = reinterpret_cast<const int*>(xq32);
+  if (qtype == SUPERROC_FP4_Q8_0) {
+    const float dw = superroc_fp4_fp16_to_fp32(superroc_fp4_ld16(blk));
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+      sumi = static_cast<int>(__builtin_amdgcn_sudot4(
+          true, GvLd32(blk + 2 + 4 * l), true, q8[l], sumi, false));
+    }
+    return xd * (dw * static_cast<float>(sumi));
+  }
+  int sumi0 = 0;
+  int sumi1 = 0;
+#pragma unroll
+  for (int l = 0; l < 4; ++l) {
+    const int2 v = GvCodebook16(GvLd32(blk + 4 * l));
+    sumi0 = static_cast<int>(
+        __builtin_amdgcn_sudot4(true, v.x, true, q8[l + 0], sumi0, false));
+    sumi1 = static_cast<int>(
+        __builtin_amdgcn_sudot4(true, v.y, true, q8[l + 4], sumi1, false));
+  }
+  const float slo = superroc_fp4_ue4m3_half(blk[16]);
+  const float shi = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4)
+                        ? superroc_fp4_ue4m3_half(blk[17])
+                        : slo;
+  return xd *
+         (slo * static_cast<float>(sumi0) + shi * static_cast<float>(sumi1));
+}
+
+__device__ __forceinline__ float GvWarpSum(float s) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    s += __shfl_down(s, off);
+  }
+  return s;
+}
+
+__device__ __forceinline__ float GvGeluElem(float g, float u) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const float c = 0.79788456080286535587989211986876f;
+  const float a = 0.044715f;
+  const float t = tanhf(c * g * (1.0f + a * g * g));
+  return 0.5f * g * (1.0f + t) * u;
+}
+
+constexpr int kGvChunk = 8;
+constexpr int kGvPlanHead = 129;
+constexpr int kGvPlanStride = 64;
+constexpr int kGvPlanInts = 129 + 64 * 64;
+
+// Gate/up over the union plan: wave (d, j) owns row j of distinct expert d
+// and replays the single GELU kernel per pair, the pair loop inside the
+// block walk so each weight block is loaded once per chunk of pairs.
+__global__ void GvGateUpGeluUnionKernel(int qtype, const std::uint8_t* gate,
+                                        const std::uint8_t* up,
+                                        std::size_t rb_k, const std::int8_t* xq,
+                                        const float* xd, float* hs, int n_ff,
+                                        int expert_rows, int n_used, int k,
+                                        int npairs, const int* plan) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int sub = static_cast<int>(threadIdx.x >> 5);
+  const int nwarps = static_cast<int>(blockDim.x) >> 5;
+  const int distinct = plan[0];
+  const int maxwaves = npairs * n_ff;
+  const int stride = static_cast<int>(gridDim.x) * nwarps;
+  const int tsz = superroc_fp4_type_size(qtype);
+  const int nblk = k >> 5;
+  const bool fp4 = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ||
+                    qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
+  for (int w = static_cast<int>(blockIdx.x) * nwarps + sub; w < maxwaves;
+       w += stride) {
+    const int d = w / n_ff;
+    const int j = w - d * n_ff;
+    if (d >= distinct) {
+      continue;
+    }
+    const int e = plan[1 + d];
+    const int pairs = plan[65 + d];
+    const std::size_t row =
+        static_cast<std::size_t>(e) * static_cast<std::size_t>(expert_rows) +
+        static_cast<std::size_t>(j);
+    const std::uint8_t* gw = gate + row * rb_k;
+    const std::uint8_t* uw = up + row * rb_k;
+    for (int c0 = 0; c0 < pairs; c0 += kGvChunk) {
+      const int count = (pairs - c0 < kGvChunk) ? (pairs - c0) : kGvChunk;
+      int prow[kGvChunk];
+      int pslot[kGvChunk];
+      float g[kGvChunk];
+      float u[kGvChunk];
+      for (int i = 0; i < count; ++i) {
+        const int f = plan[kGvPlanHead + d * kGvPlanStride + c0 + i];
+        prow[i] = f / n_used;
+        pslot[i] = f - prow[i] * n_used;
+        g[i] = 0.f;
+        u[i] = 0.f;
+      }
+      for (int qb = lane; qb < nblk; qb += 32) {
+        const std::size_t off =
+            static_cast<std::size_t>(qb) * static_cast<std::size_t>(tsz);
+        if (fp4) {
+          const GvBlk32 cg = GvLoadBlk32(qtype, gw + off);
+          const GvBlk32 cu = GvLoadBlk32(qtype, uw + off);
+          for (int i = 0; i < count; ++i) {
+            const std::int8_t* xqp = xq +
+                                     static_cast<std::size_t>(prow[i]) *
+                                         static_cast<std::size_t>(k) +
+                                     static_cast<std::size_t>(qb) * 32;
+            const float xdp = xd[static_cast<std::size_t>(prow[i]) *
+                                     static_cast<std::size_t>(nblk) +
+                                 static_cast<std::size_t>(qb)];
+            g[i] += GvDotBlk32(cg, xqp, xdp);
+            u[i] += GvDotBlk32(cu, xqp, xdp);
+          }
+        } else {
+          for (int i = 0; i < count; ++i) {
+            const std::int8_t* xqp = xq +
+                                     static_cast<std::size_t>(prow[i]) *
+                                         static_cast<std::size_t>(k) +
+                                     static_cast<std::size_t>(qb) * 32;
+            const float xdp = xd[static_cast<std::size_t>(prow[i]) *
+                                     static_cast<std::size_t>(nblk) +
+                                 static_cast<std::size_t>(qb)];
+            g[i] += GvDotBlk32Q8(qtype, gw + off, xqp, xdp);
+            u[i] += GvDotBlk32Q8(qtype, uw + off, xqp, xdp);
+          }
+        }
+      }
+      for (int i = 0; i < count; ++i) {
+        const float gg = GvWarpSum(g[i]);
+        const float uu = GvWarpSum(u[i]);
+        if (lane == 0) {
+          hs[(static_cast<std::size_t>(prow[i]) *
+                  static_cast<std::size_t>(n_used) +
+              static_cast<std::size_t>(pslot[i])) *
+                 static_cast<std::size_t>(n_ff) +
+             static_cast<std::size_t>(j)] = GvGeluElem(gg, uu);
+        }
+      }
+    }
+  }
+}
+
+// Down over the plan: wave (d, c) loads down row c of distinct expert d
+// once per chunk and writes the unweighted per-pair partials with the
+// single down kernel's walk. No fp-contract pragma, like the down kernels.
+__global__ void GvDownUnionRowsKernel(int qtype, const std::uint8_t* down,
+                                      std::size_t rb_ff, const std::int8_t* hq,
+                                      const float* hd, float* partial, int n_ff,
+                                      int k, int npairs, const int* plan) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int sub = static_cast<int>(threadIdx.x >> 5);
+  const int nwarps = static_cast<int>(blockDim.x) >> 5;
+  const int distinct = plan[0];
+  const int maxwaves = npairs * k;
+  const int stride = static_cast<int>(gridDim.x) * nwarps;
+  const int tsz = superroc_fp4_type_size(qtype);
+  const int nb = n_ff >> 5;
+  const bool fp4 = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ||
+                    qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
+  for (int w = static_cast<int>(blockIdx.x) * nwarps + sub; w < maxwaves;
+       w += stride) {
+    const int d = w / k;
+    const int c = w - d * k;
+    if (d >= distinct) {
+      continue;
+    }
+    const int e = plan[1 + d];
+    const int pairs = plan[65 + d];
+    const std::uint8_t* drow =
+        down + (static_cast<std::size_t>(e) * static_cast<std::size_t>(k) +
+                static_cast<std::size_t>(c)) *
+                   rb_ff;
+    for (int c0 = 0; c0 < pairs; c0 += kGvChunk) {
+      const int count = (pairs - c0 < kGvChunk) ? (pairs - c0) : kGvChunk;
+      int pf[kGvChunk];
+      float part[kGvChunk];
+      for (int i = 0; i < count; ++i) {
+        pf[i] = plan[kGvPlanHead + d * kGvPlanStride + c0 + i];
+        part[i] = 0.f;
+      }
+      for (int qb = lane; qb < nb; qb += 32) {
+        const std::size_t off =
+            static_cast<std::size_t>(qb) * static_cast<std::size_t>(tsz);
+        if (fp4) {
+          const GvBlk32 cb = GvLoadBlk32(qtype, drow + off);
+          for (int i = 0; i < count; ++i) {
+            const std::size_t hss = static_cast<std::size_t>(pf[i]);
+            part[i] += GvDotBlk32(cb,
+                                  hq + hss * static_cast<std::size_t>(n_ff) +
+                                      static_cast<std::size_t>(qb) * 32,
+                                  hd[hss * static_cast<std::size_t>(nb) +
+                                     static_cast<std::size_t>(qb)]);
+          }
+        } else {
+          for (int i = 0; i < count; ++i) {
+            const std::size_t hss = static_cast<std::size_t>(pf[i]);
+            part[i] += GvDotBlk32Q8(qtype, drow + off,
+                                    hq + hss * static_cast<std::size_t>(n_ff) +
+                                        static_cast<std::size_t>(qb) * 32,
+                                    hd[hss * static_cast<std::size_t>(nb) +
+                                       static_cast<std::size_t>(qb)]);
+          }
+        }
+      }
+      for (int i = 0; i < count; ++i) {
+        const float p = GvWarpSum(part[i]);
+        if (lane == 0) {
+          partial[static_cast<std::size_t>(pf[i]) *
+                      static_cast<std::size_t>(k) +
+                  static_cast<std::size_t>(c)] = p;
+        }
+      }
+    }
+  }
+}
+
+// Down over the plan, 704-thread form (the map704 bench arm, n_ff == 704
+// only): one block owns 32 output rows of one distinct expert. Thread t
+// owns block t / 22 of that slab (local row t / 22, block t % 22). The
+// weight block loads once, dots with every pair, then the 22-lane warp sum
+// runs (lanes 22..31 add +0). The old kernel's qb = lane walk holds exactly
+// one block per lane too (22 blocks < 32 lanes), so the same summands reach
+// the same shuffle tree in the same order: every row stays bit-identical.
+// P is the chunk rows (pairs[d] <= rows: one row holds each expert at most
+// once). No fp-contract pragma, like the down kernels.
+template <int P>
+__global__ void GvDownUnion704Kernel(int qtype, const std::uint8_t* down,
+                                     std::size_t rb_ff, const std::int8_t* hq,
+                                     const float* hd, float* partial, int k,
+                                     const int* plan) {
+  __shared__ float part[P][32][22];
+  const int d = static_cast<int>(blockIdx.y);
+  if (d >= plan[0]) {
+    return;
+  }
+  const int tid = static_cast<int>(threadIdx.x);
+  const int local = tid / 22;
+  const int qb = tid - local * 22;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int c0 = static_cast<int>(blockIdx.x) * 32;
+  const int col = c0 + local;
+  const int e = plan[1 + d];
+  const int pairs = plan[65 + d];
+  const int count = pairs < P ? pairs : P;
+  const int tsz = superroc_fp4_type_size(qtype);
+  const bool fp4 = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ||
+                    qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
+  int pf[P];
+  for (int i = 0; i < count; ++i) {
+    pf[i] = plan[kGvPlanHead + d * kGvPlanStride + i];
+  }
+  const std::size_t base = (static_cast<std::size_t>(e) *
+                                static_cast<std::size_t>(k) +
+                            static_cast<std::size_t>(col)) *
+                           rb_ff;
+  const std::size_t boff =
+      static_cast<std::size_t>(qb) * static_cast<std::size_t>(tsz);
+  if (fp4) {
+    const GvBlk32 cb = GvLoadBlk32(qtype, down + base + boff);
+#pragma unroll
+    for (int i = 0; i < count; ++i) {
+      const std::size_t hss = static_cast<std::size_t>(pf[i]);
+      part[i][local][qb] = GvDotBlk32(
+          cb, hq + hss * 704 + static_cast<std::size_t>(qb) * 32,
+          hd[hss * 22 + static_cast<std::size_t>(qb)]);
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < count; ++i) {
+      const std::size_t hss = static_cast<std::size_t>(pf[i]);
+      part[i][local][qb] = GvDotBlk32Q8(
+          qtype, down + base + boff,
+          hq + hss * 704 + static_cast<std::size_t>(qb) * 32,
+          hd[hss * 22 + static_cast<std::size_t>(qb)]);
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < count; ++i) {
+    const float s0 = GvWarpSum((lane < 22) ? part[i][warp][lane] : 0.f);
+    if (lane == 0) {
+      partial[static_cast<std::size_t>(pf[i]) * static_cast<std::size_t>(k) +
+              static_cast<std::size_t>(c0 + warp)] = s0;
+    }
+  }
+  if (warp < 10) {
+    const int row = 22 + warp;
+#pragma unroll
+    for (int i = 0; i < count; ++i) {
+      const float s1 = GvWarpSum((lane < 22) ? part[i][row][lane] : 0.f);
+      if (lane == 0) {
+        partial[static_cast<std::size_t>(pf[i]) *
+                    static_cast<std::size_t>(k) +
+                static_cast<std::size_t>(c0 + row)] = s1;
+      }
+    }
+  }
+}
+
+// Union down form: the 704-thread map above, unless GEMMA4_UNION_DOWN=old
+// keeps today's walk for A/B.
+bool GvUseDown704() {
+  static const bool old = [] {
+    const char* v = std::getenv("GEMMA4_UNION_DOWN");
+    return v != nullptr && v[0] == 'o' && v[1] == 'l' && v[2] == 'd' &&
+           v[3] == '\0';
+  }();
+  return !old;
+}
+
+bool GvDownVariantOn() {
+  static const bool on = [] {
+    const char* down = std::getenv("SUPERROC_FP4_GEMV_DOWN");
+    bool v = !(down != nullptr && down[0] != '\0' && down[0] != '1');
+    if (!v) {
+      const char* variant = std::getenv("SUPERROC_FP4_GEMV_VARIANT");
+      v = variant != nullptr && variant[0] == '1';
+    }
+    return v;
+  }();
+  return on;
+}
+
+// Verify GELU scratch, grown to the largest chunk and kept for the life of
+// the process (the single-stream contract of the other scratch here).
+struct GvScratch {
+  std::mutex mu;
+  std::int8_t* xq = nullptr;
+  float* xd = nullptr;
+  int x_cap = 0;
+  std::int8_t* hq = nullptr;
+  float* hd = nullptr;
+  int h_cap = 0;
+  float* hs = nullptr;
+  std::size_t hs_cap = 0;
+  float* partial = nullptr;
+  std::size_t partial_cap = 0;
+  int* plan = nullptr;
+  int* rc = nullptr;
+  int* dense_id = nullptr;
+  float* dense_w = nullptr;
+};
+
+GvScratch& Gv() {
+  static GvScratch s;
+  return s;
+}
+
+bool GvGrowQ8(std::int8_t** q, float** d, int* cap, int total,
+              hipStream_t stream) {
+  if (total <= *cap && *q != nullptr && *d != nullptr) {
+    return true;
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    return false;
+  }
+  (void)hipFree(*q);
+  (void)hipFree(*d);
+  *q = nullptr;
+  *d = nullptr;
+  *cap = 0;
+  if (hipMalloc(reinterpret_cast<void**>(q),
+                static_cast<std::size_t>(total) + SUPERROC_FP4_TAIL_PAD) !=
+          hipSuccess ||
+      hipMalloc(reinterpret_cast<void**>(d),
+                static_cast<std::size_t>(total / 32) * sizeof(float) +
+                    SUPERROC_FP4_TAIL_PAD) != hipSuccess) {
+    return false;
+  }
+  *cap = total;
+  return true;
+}
+
+bool GvGrowFloats(float** p, std::size_t* cap, std::size_t want,
+                  hipStream_t stream) {
+  if (*cap >= want && *p != nullptr) {
+    return true;
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    return false;
+  }
+  (void)hipFree(*p);
+  *p = nullptr;
+  *cap = 0;
+  if (hipMalloc(reinterpret_cast<void**>(p),
+                want * sizeof(float) + SUPERROC_FP4_TAIL_PAD) != hipSuccess) {
+    return false;
+  }
+  *cap = want;
+  return true;
+}
+
+bool GvEnsureFixed(GvScratch& s, hipStream_t stream) {
+  if (s.plan != nullptr && s.rc != nullptr && s.dense_id != nullptr &&
+      s.dense_w != nullptr) {
+    return true;
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    return false;
+  }
+  int* plan = nullptr;
+  int* rc = nullptr;
+  int* dense_id = nullptr;
+  float* dense_w = nullptr;
+  const int zeros[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  const float ones[8] = {1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
+  if (hipMalloc(reinterpret_cast<void**>(&plan),
+                static_cast<std::size_t>(kGvPlanInts) * sizeof(int) +
+                    SUPERROC_FP4_TAIL_PAD) != hipSuccess ||
+      hipMalloc(reinterpret_cast<void**>(&rc), sizeof(int)) != hipSuccess ||
+      hipMalloc(reinterpret_cast<void**>(&dense_id), sizeof(zeros)) !=
+          hipSuccess ||
+      hipMalloc(reinterpret_cast<void**>(&dense_w), sizeof(ones)) !=
+          hipSuccess ||
+      hipMemset(rc, 0, sizeof(int)) != hipSuccess ||
+      hipMemcpy(dense_id, zeros, sizeof(zeros), hipMemcpyHostToDevice) !=
+          hipSuccess ||
+      hipMemcpy(dense_w, ones, sizeof(ones), hipMemcpyHostToDevice) !=
+          hipSuccess) {
+    (void)hipFree(plan);
+    (void)hipFree(rc);
+    (void)hipFree(dense_id);
+    (void)hipFree(dense_w);
+    return false;
+  }
+  s.plan = plan;
+  s.rc = rc;
+  s.dense_id = dense_id;
+  s.dense_w = dense_w;
+  return true;
+}
+
+int GvBlocks(int n, int nwarps) {
+  const int want = (n + nwarps - 1) / nwarps;
+  return want < 1 ? 1 : want;
+}
+
+// One chunk of up to 8 rows. The caller has validated the geometry; a core
+// refusal before the gate launch still queues nothing the fallback reads
+// (the fallback writes every y row again).
+Gemma4Status GeluVerifyChunk(int qtype, const std::uint8_t* gate,
+                             const std::uint8_t* up, const void* down,
+                             const float* x, const int* ids,
+                             const float* weights, int rows, int n_used,
+                             int n_expert, int k, int n_ff, int expert_rows,
+                             float* y, hipStream_t stream) {
+  GvScratch& s = Gv();
+  const std::lock_guard<std::mutex> lock(s.mu);
+  const int npairs = rows * n_used;
+  const std::size_t nn =
+      static_cast<std::size_t>(npairs) * static_cast<std::size_t>(n_ff);
+  if (!GvEnsureFixed(s, stream) ||
+      !GvGrowQ8(&s.xq, &s.xd, &s.x_cap, rows * k, stream) ||
+      !GvGrowQ8(&s.hq, &s.hd, &s.h_cap, static_cast<int>(nn), stream) ||
+      !GvGrowFloats(&s.hs, &s.hs_cap, nn, stream) ||
+      !GvGrowFloats(
+          &s.partial, &s.partial_cap,
+          static_cast<std::size_t>(npairs) * static_cast<std::size_t>(k),
+          stream)) {
+    return Gemma4Status::kLaunchFailed;
+  }
+  const std::size_t rb_k = superroc_fp4_row_bytes(qtype, k);
+  const std::size_t rb_ff = superroc_fp4_row_bytes(qtype, n_ff);
+  Gemma4Status st =
+      FromFp4(superroc_fp4_quant_to(x, rows, k, s.xq, s.xd, stream));
+  if (st != Gemma4Status::kOk) {
+    return st;
+  }
+  st = FromFp4(superroc_fp4_moe_union_plan_only(ids, rows, n_used, n_expert,
+                                                s.plan, s.rc, stream));
+  if (st != Gemma4Status::kOk) {
+    return st;
+  }
+  {
+    constexpr int nwarps = 8;
+    GvGateUpGeluUnionKernel<<<static_cast<unsigned>(
+                                  GvBlocks(npairs * n_ff, nwarps)),
+                              nwarps * 32, 0, stream>>>(
+        qtype, gate, up, rb_k, s.xq, s.xd, s.hs, n_ff, expert_rows, n_used, k,
+        npairs, s.plan);
+    if (hipGetLastError() != hipSuccess) {
+      return Gemma4Status::kLaunchFailed;
+    }
+  }
+  st = FromFp4(
+      superroc_fp4_quant_to(s.hs, 1, static_cast<int>(nn), s.hq, s.hd, stream));
+  if (st != Gemma4Status::kOk) {
+    return st;
+  }
+  if (GvUseDown704() && n_ff == 704 && rows >= 1 && rows <= 8) {
+    // pairs[d] <= rows: one row holds each expert at most once.
+    const dim3 grid(static_cast<unsigned>(k >> 5),
+                    static_cast<unsigned>(npairs));
+    switch (rows) {
+      case 1:
+        GvDownUnion704Kernel<1><<<grid, 704, 0, stream>>>(
+            qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
+            s.partial, k, s.plan);
+        break;
+      case 2:
+        GvDownUnion704Kernel<2><<<grid, 704, 0, stream>>>(
+            qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
+            s.partial, k, s.plan);
+        break;
+      case 3:
+        GvDownUnion704Kernel<3><<<grid, 704, 0, stream>>>(
+            qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
+            s.partial, k, s.plan);
+        break;
+      case 4:
+        GvDownUnion704Kernel<4><<<grid, 704, 0, stream>>>(
+            qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
+            s.partial, k, s.plan);
+        break;
+      case 5:
+        GvDownUnion704Kernel<5><<<grid, 704, 0, stream>>>(
+            qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
+            s.partial, k, s.plan);
+        break;
+      case 6:
+        GvDownUnion704Kernel<6><<<grid, 704, 0, stream>>>(
+            qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
+            s.partial, k, s.plan);
+        break;
+      case 7:
+        GvDownUnion704Kernel<7><<<grid, 704, 0, stream>>>(
+            qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
+            s.partial, k, s.plan);
+        break;
+      default:
+        GvDownUnion704Kernel<8><<<grid, 704, 0, stream>>>(
+            qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
+            s.partial, k, s.plan);
+        break;
+    }
+    if (hipGetLastError() != hipSuccess) {
+      return Gemma4Status::kLaunchFailed;
+    }
+  } else {
+    constexpr int nwarps = 16;
+    GvDownUnionRowsKernel<<<static_cast<unsigned>(GvBlocks(npairs * k, nwarps)),
+                            nwarps * 32, 0, stream>>>(
+        qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
+        s.partial, n_ff, k, npairs, s.plan);
+    if (hipGetLastError() != hipSuccess) {
+      return Gemma4Status::kLaunchFailed;
+    }
+  }
+  return FromFp4(superroc_fp4_moe_union_combine_only(s.partial, weights, y,
+                                                     rows, n_used, k, stream));
+}
+
+Gemma4Status GeluVerifyImpl(Gemma4WeightType type, const void* gate,
+                            const void* up, const void* down, const float* x,
+                            const int* ids, const float* weights, int rows,
+                            int n_used, int n_expert, int k, int n_ff,
+                            int expert_rows, float* y, hipStream_t stream) {
+  if (!TypeOk(type) || gate == nullptr || up == nullptr || down == nullptr ||
+      x == nullptr || ids == nullptr || weights == nullptr || y == nullptr) {
+    return Gemma4Status::kBadArgument;
+  }
+  if (rows < 1 || rows > 16 || n_used < 1 || n_used > 8 || n_expert < 1 ||
+      n_expert > 256 || n_used > n_expert || k < 32 || k > 16384 ||
+      (k % 32) != 0 || n_ff < 32 || n_ff > 32768 || (n_ff % 32) != 0 ||
+      (expert_rows != n_ff && expert_rows != 2 * n_ff) || !GvDownVariantOn()) {
+    return Gemma4Status::kBadArgument;
+  }
+  const int qtype = static_cast<int>(type);
+  if (superroc_fp4_row_bytes(qtype, k) == 0 ||
+      superroc_fp4_row_bytes(qtype, n_ff) == 0) {
+    return Gemma4Status::kBadArgument;
+  }
+  for (int base = 0; base < rows; base += 8) {
+    const int chunk = (rows - base < 8) ? (rows - base) : 8;
+    const Gemma4Status st = GeluVerifyChunk(
+        qtype, static_cast<const std::uint8_t*>(gate),
+        static_cast<const std::uint8_t*>(up), down,
+        x + static_cast<std::size_t>(base) * static_cast<std::size_t>(k),
+        ids + static_cast<std::size_t>(base) * static_cast<std::size_t>(n_used),
+        weights +
+            static_cast<std::size_t>(base) * static_cast<std::size_t>(n_used),
+        chunk, n_used, n_expert, k, n_ff, expert_rows,
+        y + static_cast<std::size_t>(base) * static_cast<std::size_t>(k),
+        stream);
+    if (st != Gemma4Status::kOk) {
+      return st;
+    }
+  }
+  return Gemma4Status::kOk;
+}
+
+}  // namespace
+
+Gemma4Status Gemma4ExpertGeluVerify(
+    Gemma4WeightType type, const void* gate_up, const void* down,
+    const float* x, const std::int32_t* ids, const float* weights,
+    std::uint32_t n_rows, std::uint32_t n_used, std::uint32_t n_expert,
+    std::uint32_t k, std::uint32_t n_ff, float* y, hipStream_t stream) {
+  if (gate_up == nullptr || n_ff == 0 || k == 0 || (k % 32) != 0) {
+    return Gemma4Status::kBadArgument;
+  }
+  const std::size_t rb_k =
+      superroc_fp4_row_bytes(static_cast<int>(type), static_cast<int>(k));
+  if (rb_k == 0) {
+    return Gemma4Status::kBadArgument;
+  }
+  const auto* up = static_cast<const std::uint8_t*>(gate_up) +
+                   static_cast<std::size_t>(n_ff) * rb_k;
+  return GeluVerifyImpl(
+      type, gate_up, up, down, x, ids, weights, static_cast<int>(n_rows),
+      static_cast<int>(n_used), static_cast<int>(n_expert), static_cast<int>(k),
+      static_cast<int>(n_ff), 2 * static_cast<int>(n_ff), y, stream);
+}
+
+Gemma4Status Gemma4DenseGeluVerify(Gemma4WeightType type, const void* gate,
+                                   const void* up, const void* down,
+                                   const float* x, std::uint32_t n_rows,
+                                   std::uint32_t k, std::uint32_t n_ff,
+                                   float* y, hipStream_t stream) {
+  // The plan and combine read n_rows ids and weights (id 0, weight 1 in
+  // chunk order); the fixed scratch holds 8 of each for one chunk, and
+  // GeluVerifyImpl advances its ids/weights pointers per chunk, so pass
+  // per-chunk calls through the chunk loop there with stride 1.
+  if (n_rows < 1 || n_rows > 16) {
+    return Gemma4Status::kBadArgument;
+  }
+  GvScratch& s = Gv();
+  {
+    const std::lock_guard<std::mutex> lock(s.mu);
+    if (!GvEnsureFixed(s, stream)) {
+      return Gemma4Status::kLaunchFailed;
+    }
+  }
+  for (std::uint32_t base = 0; base < n_rows; base += 8) {
+    const std::uint32_t chunk = (n_rows - base < 8) ? (n_rows - base) : 8;
+    const Gemma4Status st = GeluVerifyImpl(
+        type, gate, up, down,
+        x + static_cast<std::size_t>(base) * static_cast<std::size_t>(k),
+        s.dense_id, s.dense_w, static_cast<int>(chunk), 1, 1,
+        static_cast<int>(k), static_cast<int>(n_ff), static_cast<int>(n_ff),
+        y + static_cast<std::size_t>(base) * static_cast<std::size_t>(k),
+        stream);
+    if (st != Gemma4Status::kOk) {
+      return st;
+    }
+  }
+  return Gemma4Status::kOk;
+}
+
 }  // namespace superroc::models::gemma4::gpu

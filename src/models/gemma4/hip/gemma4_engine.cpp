@@ -25,6 +25,7 @@
 #include "src/models/gemma4/hip/gemma4_attention.hpp"
 #include "src/models/gemma4/hip/gemma4_kernels.hpp"
 #include "src/models/gemma4/hip/gemma4_moe.hpp"
+#include "src/models/gemma4/hip/gemma4_mtp.hpp"
 #include "src/models/gemma4/hip/gemma4_ops.hpp"
 #include "src/models/gemma4/hip/gemma4_router.hpp"
 #include "src/models/gemma4/weights.hpp"
@@ -84,6 +85,7 @@ struct DevTensor {
   std::uint64_t cols{0};
   std::uint64_t rows{0};
   std::uint64_t experts{1};
+  std::uint64_t bytes{0};  ///< device bytes as stored (after any repack)
 };
 
 struct DevLayer {
@@ -171,6 +173,163 @@ struct Engine::Impl {
   std::uint32_t* verify_argmax{nullptr};
   float* verify_hidden{nullptr};
   std::uint32_t verify_rows_done{0};
+  // Multi-row verify scratch (kVerifyRows rows), made on first batched use.
+  float *vx{}, *vh{}, *vq{}, *vk{}, *vv{}, *vattn{}, *vo{}, *vattn_out{}, *vm{},
+      *vdense{}, *vrouter_in{}, *vrouter_logits{}, *vroute_w{}, *vmoe_in{},
+      *vmoe{}, *vlogits{};
+  std::int32_t* vroute_ids{nullptr};
+  // Verify cost collection (VerifyStats): boundary events [0] total begin,
+  // [1] total end, [2] head begin, [3] head end, then 10 per block (QKV,
+  // attention, O, dense, router and experts spans), plus the host copy of
+  // the routed ids the distinct-expert count reads.
+  static constexpr std::size_t kVEvPerBlock = 10;
+  bool vstats_on{false};
+  bool vstats_active{false};
+  bool vstats_ids_ok{false};
+  VerifyStats vstats;
+  std::vector<hipEvent_t> vev;
+  std::vector<std::int32_t> vids_host;
+
+  [[nodiscard]] hipEvent_t VEv(std::uint32_t block, std::size_t slot) const {
+    return vev[4 + static_cast<std::size_t>(block) * kVEvPerBlock + slot];
+  }
+  void VRec(std::size_t i) {
+    if (vstats_active && i < vev.size() && vev[i] != nullptr) {
+      (void)hipEventRecord(vev[i], stream);
+    }
+  }
+  void VRecBlock(std::uint32_t block, std::size_t slot) {
+    VRec(4 + static_cast<std::size_t>(block) * kVEvPerBlock + slot);
+  }
+  bool EnsureVerifyEvents() {
+    const std::size_t need =
+        4 + static_cast<std::size_t>(config.block_count) * kVEvPerBlock;
+    if (vev.size() == need) {
+      return true;
+    }
+    for (hipEvent_t ev : vev) {
+      if (ev != nullptr) {
+        (void)hipEventDestroy(ev);
+      }
+    }
+    vev.assign(need, nullptr);
+    for (hipEvent_t& ev : vev) {
+      if (hipEventCreate(&ev) != hipSuccess) {
+        ev = nullptr;
+        for (hipEvent_t old : vev) {
+          if (old != nullptr) {
+            (void)hipEventDestroy(old);
+          }
+        }
+        vev.clear();
+        return false;
+      }
+    }
+    vids_host.assign(static_cast<std::size_t>(config.block_count) *
+                         kVerifyRows * config.expert_used_count,
+                     0);
+    return true;
+  }
+  /// Fills vstats for a finished Verify of `n` rows at pos0 (the stream is
+  /// already synchronised). See VerifyStats for the byte formulas; a failed
+  /// ids copy degrades the expert count to no sharing (n * used per block).
+  void FillVerifyStats(std::uint32_t n, std::uint32_t pos0, bool batched) {
+    VerifyStats s;
+    s.rows = n;
+    const std::size_t K = config.expert_used_count;
+    const std::size_t E = config.expert_count;
+    std::uint64_t shared_once = 0;
+    std::uint64_t kv = 0;
+    for (std::uint32_t il = 0; il < config.block_count; ++il) {
+      const DevLayer& l = layers[il];
+      shared_once += l.q.bytes + l.k.bytes + l.v.bytes + l.o.bytes +
+                     l.gate.bytes + l.up.bytes + l.down.bytes +
+                     l.gate_inp.bytes;
+      const std::uint64_t row_bytes =
+          static_cast<std::uint64_t>(l.kv_heads) * l.head_dim * 2;
+      for (std::uint32_t r = 0; r < n; ++r) {
+        const std::uint64_t pos = pos0 + r;
+        kv +=
+            l.full
+                ? (pos + 1) * row_bytes
+                : 2 * std::min<std::uint64_t>(pos + 1, config.sliding_window) *
+                      row_bytes;
+      }
+    }
+    s.shared_bytes = batched ? shared_once : shared_once * n;
+    s.head_bytes = batched ? embd.bytes : embd.bytes * n;
+    s.kv_bytes = kv;
+    std::uint64_t experts = 0;
+    std::uint32_t distinct = 0;
+    std::vector<char> seen(E);
+    for (std::uint32_t il = 0; il < config.block_count; ++il) {
+      const DevLayer& l = layers[il];
+      const std::uint64_t per_expert =
+          E == 0 ? 0 : (l.gate_up_exps.bytes + l.down_exps.bytes) / E;
+      std::uint32_t block_distinct = 0;
+      if (batched && vstats_ids_ok && E > 0) {
+        const std::int32_t* ids =
+            vids_host.data() + static_cast<std::size_t>(il) * kVerifyRows * K;
+        for (std::uint32_t base = 0; base < n; base += 8) {
+          std::fill(seen.begin(), seen.end(), 0);
+          const std::uint32_t chunk = std::min<std::uint32_t>(8, n - base);
+          for (std::uint32_t i = 0; i < chunk * K; ++i) {
+            const std::int32_t id = ids[static_cast<std::size_t>(base) * K + i];
+            if (id >= 0 && static_cast<std::size_t>(id) < E &&
+                seen[static_cast<std::size_t>(id)] == 0) {
+              seen[static_cast<std::size_t>(id)] = 1;
+              ++block_distinct;
+            }
+          }
+        }
+      } else {
+        block_distinct = static_cast<std::uint32_t>(n * K);
+      }
+      distinct += block_distinct;
+      experts += block_distinct * per_expert;
+    }
+    s.distinct_experts = distinct;
+    s.experts_bytes = experts;
+    const auto span = [](hipEvent_t a, hipEvent_t b) -> float {
+      float ms = 0.0F;
+      if (a == nullptr || b == nullptr ||
+          hipEventElapsedTime(&ms, a, b) != hipSuccess || !(ms >= 0.0F)) {
+        return -1.0F;
+      }
+      return ms;
+    };
+    if (vev.size() >= 4) {
+      s.total_ms = span(vev[0], vev[1]);
+      if (batched) {
+        s.head_ms = span(vev[2], vev[3]);
+        float shared = 0.0F, kv_ms = 0.0F, exp_ms = 0.0F;
+        bool ok = true;
+        const auto add = [&](std::uint32_t il, std::size_t a, std::size_t b,
+                             float* acc) {
+          const float part = span(VEv(il, a), VEv(il, b));
+          if (part < 0.0F) {
+            ok = false;
+          } else {
+            *acc += part;
+          }
+        };
+        for (std::uint32_t il = 0; il < config.block_count; ++il) {
+          add(il, 0, 1, &shared);
+          add(il, 2, 3, &shared);
+          add(il, 4, 5, &shared);
+          add(il, 6, 7, &shared);
+          add(il, 1, 2, &kv_ms);
+          add(il, 8, 9, &exp_ms);
+        }
+        if (ok) {
+          s.shared_ms = shared;
+          s.kv_ms = kv_ms;
+          s.experts_ms = exp_ms;
+        }
+      }
+    }
+    vstats = s;
+  }
 
   // One decode step's stage times. Recorded only when GEMMA4_STAGE_TIMES=1,
   // and only on the last step of Generate.
@@ -400,6 +559,11 @@ struct Engine::Impl {
         (void)hipEventDestroy(ev);
       }
     }
+    for (hipEvent_t ev : vev) {
+      if (ev != nullptr) {
+        (void)hipEventDestroy(ev);
+      }
+    }
     for (void* p : allocations) {
       (void)hipFree(p);
     }
@@ -447,6 +611,7 @@ struct Engine::Impl {
       }
       out->p = dst;
       out->type = GgmlType::kQ8_0;
+      out->bytes = bytes;
       return true;
     }
     const std::size_t bytes = t.SizeBytes();
@@ -463,6 +628,7 @@ struct Engine::Impl {
     }
     out->p = dst;
     out->type = t.type;
+    out->bytes = bytes;
     return true;
   }
 
@@ -1012,6 +1178,297 @@ struct Engine::Impl {
     }
     return true;
   }
+
+  bool EnsureVerifyScratch(std::string* error) {
+    if (vx != nullptr) {
+      return true;
+    }
+    const std::size_t H = config.hidden_size;
+    std::size_t qw = 0;
+    for (std::uint32_t il = 0; il < config.block_count; ++il) {
+      qw = std::max(
+          qw, static_cast<std::size_t>(config.num_heads) * config.HeadDim(il));
+    }
+    const std::size_t n = kVerifyRows;
+    std::size_t unused = 0;
+    const auto rows = [&](std::size_t w) {
+      return Alloc<float>(n * w, &unused);
+    };
+    vx = rows(H);
+    vh = rows(H);
+    vq = rows(qw);
+    vk = rows(qw);
+    vv = rows(qw);
+    vattn = rows(qw);
+    vo = rows(H);
+    vattn_out = rows(H);
+    vm = rows(H);
+    vdense = rows(H);
+    vrouter_in = rows(H);
+    vrouter_logits = rows(config.expert_count);
+    vroute_w = rows(config.expert_used_count);
+    vmoe_in = rows(H);
+    vmoe = rows(H);
+    vlogits = rows(config.vocab_size);
+    vroute_ids = Alloc<std::int32_t>(n * config.expert_used_count, &unused);
+    for (void* ptr :
+         {static_cast<void*>(vx), static_cast<void*>(vh),
+          static_cast<void*>(vq), static_cast<void*>(vk),
+          static_cast<void*>(vv), static_cast<void*>(vattn),
+          static_cast<void*>(vo), static_cast<void*>(vattn_out),
+          static_cast<void*>(vm), static_cast<void*>(vdense),
+          static_cast<void*>(vrouter_in), static_cast<void*>(vrouter_logits),
+          static_cast<void*>(vroute_w), static_cast<void*>(vmoe_in),
+          static_cast<void*>(vmoe), static_cast<void*>(vlogits),
+          static_cast<void*>(vroute_ids)}) {
+      if (ptr == nullptr) {
+        if (error != nullptr) {
+          *error = "verify scratch allocation failed";
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // y [n][t.rows] = xin [n][t.cols] through t, each row bit-identical to
+  // Gemv of that row: the FP4 verify GEMV when it serves the tensor, else
+  // one Gemv per row (exactly the single step's launches).
+  void GemvVerifyRows(const DevTensor& t, const float* xin, std::uint32_t n,
+                      float* y) {
+    if (n >= 2 && superroc::hip::IsRocmFp4(t.type) &&
+        superroc::hip::RocmFp4ShapeOk(static_cast<std::size_t>(t.rows),
+                                      static_cast<std::size_t>(t.cols)) &&
+        superroc_fp4_gemv_verify_m(
+            superroc::hip::RocmFp4Qtype(t.type), t.p, xin, y,
+            static_cast<int>(t.cols), static_cast<int>(t.rows),
+            static_cast<int>(n), stream) == SUPERROC_FP4_OK) {
+      return;
+    }
+    for (std::uint32_t r = 0; r < n; ++r) {
+      Gemv(t, xin + static_cast<std::size_t>(r) * t.cols,
+           y + static_cast<std::size_t>(r) * t.rows);
+    }
+  }
+
+  // Q, K and (sliding) V of n rows from one quantisation of xin: the first
+  // matrix quantises, the rest reuse that copy. Any refusal reruns every
+  // matrix through GemvVerifyRows.
+  void GemvVerifyQkv(const float* xin, const DevLayer& l, std::uint32_t n,
+                     float* yq, float* yk, float* yv) {
+    const DevTensor& a = l.q;
+    const DevTensor& b = l.k;
+    const bool grouped =
+        n >= 2 && superroc::hip::IsRocmFp4(a.type) && b.type == a.type &&
+        b.cols == a.cols &&
+        (l.full || (l.v.type == a.type && l.v.cols == a.cols)) &&
+        superroc::hip::RocmFp4ShapeOk(static_cast<std::size_t>(a.rows),
+                                      static_cast<std::size_t>(a.cols)) &&
+        superroc::hip::RocmFp4ShapeOk(static_cast<std::size_t>(b.rows),
+                                      static_cast<std::size_t>(b.cols)) &&
+        (l.full ||
+         superroc::hip::RocmFp4ShapeOk(static_cast<std::size_t>(l.v.rows),
+                                       static_cast<std::size_t>(l.v.cols)));
+    if (grouped) {
+      const int qt = superroc::hip::RocmFp4Qtype(a.type);
+      const int k = static_cast<int>(a.cols);
+      const int m = static_cast<int>(n);
+      bool ok = superroc_fp4_gemv_verify_m(qt, a.p, xin, yq, k,
+                                           static_cast<int>(a.rows), m,
+                                           stream) == SUPERROC_FP4_OK &&
+                superroc_fp4_gemv_verify_m_xq(qt, b.p, xin, yk, k,
+                                              static_cast<int>(b.rows), m,
+                                              stream) == SUPERROC_FP4_OK;
+      if (ok && !l.full) {
+        ok = superroc_fp4_gemv_verify_m_xq(qt, l.v.p, xin, yv, k,
+                                           static_cast<int>(l.v.rows), m,
+                                           stream) == SUPERROC_FP4_OK;
+      }
+      if (ok) {
+        return;
+      }
+    }
+    GemvVerifyRows(l.q, xin, n, yq);
+    GemvVerifyRows(l.k, xin, n, yk);
+    if (!l.full) {
+      GemvVerifyRows(l.v, xin, n, yv);
+    }
+  }
+
+  bool DenseVerifyRows(const DevLayer& l, std::uint32_t n, std::string* error) {
+    const std::size_t H = config.hidden_size;
+    const Gemma4Status st = Gemma4DenseGeluVerify(
+        KernelType(l.gate.type), l.gate.p, l.up.p, l.down.p, vm, n,
+        static_cast<std::uint32_t>(H),
+        static_cast<std::uint32_t>(config.feed_forward_length), vdense, stream);
+    if (st == Gemma4Status::kOk) {
+      return true;
+    }
+    if (st != Gemma4Status::kBadArgument) {
+      return Check(st, "Gemma4DenseGeluVerify", error);
+    }
+    for (std::uint32_t r = 0; r < n; ++r) {
+      if (!Check(Gemma4DenseGeluDecode(
+                     KernelType(l.gate.type), l.gate.p, l.up.p, l.down.p,
+                     vm + static_cast<std::size_t>(r) * H,
+                     static_cast<std::uint32_t>(H),
+                     static_cast<std::uint32_t>(config.feed_forward_length),
+                     vdense + static_cast<std::size_t>(r) * H, stream),
+                 "Gemma4DenseGeluDecode", error)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool ExpertsVerifyRows(const DevLayer& l, std::uint32_t n,
+                         std::string* error) {
+    const std::size_t H = config.hidden_size;
+    const std::size_t K = config.expert_used_count;
+    const Gemma4Status st = Gemma4ExpertGeluVerify(
+        KernelType(l.gate_up_exps.type), l.gate_up_exps.p, l.down_exps.p,
+        vmoe_in, vroute_ids, vroute_w, n, static_cast<std::uint32_t>(K),
+        static_cast<std::uint32_t>(config.expert_count),
+        static_cast<std::uint32_t>(H),
+        static_cast<std::uint32_t>(config.expert_feed_forward_length), vmoe,
+        stream);
+    if (st == Gemma4Status::kOk) {
+      return true;
+    }
+    if (st != Gemma4Status::kBadArgument) {
+      return Check(st, "Gemma4ExpertGeluVerify", error);
+    }
+    for (std::uint32_t r = 0; r < n; ++r) {
+      if (!Check(
+              Gemma4ExpertGeluDecode(
+                  KernelType(l.gate_up_exps.type), l.gate_up_exps.p,
+                  l.down_exps.p, vmoe_in + static_cast<std::size_t>(r) * H,
+                  vroute_ids + static_cast<std::size_t>(r) * K,
+                  vroute_w + static_cast<std::size_t>(r) * K,
+                  static_cast<std::uint32_t>(K),
+                  static_cast<std::uint32_t>(config.expert_count),
+                  static_cast<std::uint32_t>(H),
+                  static_cast<std::uint32_t>(config.expert_feed_forward_length),
+                  vmoe + static_cast<std::size_t>(r) * H, stream),
+              "Gemma4ExpertGeluDecode", error)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // One block over n verify rows at positions pos0 .. pos0+n-1: Block's
+  // arithmetic per row, with each weight read once for the rows. Only the
+  // untraced, uninjected path (Verify falls back otherwise).
+  bool BlockVerify(std::uint32_t il, std::uint32_t pos0, std::uint32_t n,
+                   std::string* error) {
+    const DevLayer& l = layers[il];
+    const std::size_t H = config.hidden_size;
+    const std::size_t nq = config.num_heads;
+    const std::size_t d = l.head_dim;
+    const float eps = config.rms_eps;
+    const std::size_t qw = nq * d;
+    const std::size_t kvw = static_cast<std::size_t>(l.kv_heads) * d;
+
+    superroc::hip::LaunchBatchedRMSNorm(vx, l.attn_norm, vh, nullptr, n, H, eps,
+                                        stream);
+    VRecBlock(il, 0);
+    GemvVerifyQkv(vh, l, n, vq, vk, vv);
+    VRecBlock(il, 1);
+    // Cache write and attention per row in order, as n single steps do.
+    for (std::uint32_t r = 0; r < n; ++r) {
+      float* qr = vq + static_cast<std::size_t>(r) * qw;
+      float* kr = vk + static_cast<std::size_t>(r) * kvw;
+      float* ar = vattn + static_cast<std::size_t>(r) * qw;
+      const std::uint32_t pos = pos0 + r;
+      if (l.full) {
+        const Gemma4RopeParams rope = FullRope(il);
+        if (!Check(Gemma4QkNormRopeWriteFull(qr, kr, l.q_norm, eps, rope, pos,
+                                             1, static_cast<std::uint32_t>(nq),
+                                             planes[il], stream),
+                   "Gemma4QkNormRopeWriteFull", error) ||
+            !Check(
+                Gemma4AttnFullDecode(qr, planes[il], l.k_norm, rope, pos,
+                                     static_cast<std::uint32_t>(nq), ar,
+                                     attn_scratch, attn_scratch_bytes, stream),
+                "Gemma4AttnFullDecode", error)) {
+          return false;
+        }
+      } else {
+        const Gemma4RopeParams rope{config.rope_freq_base_swa, nullptr,
+                                    static_cast<std::uint32_t>(d)};
+        float* vr = vv + static_cast<std::size_t>(r) * kvw;
+        if (!Check(Gemma4QkNormRopeWriteSliding(
+                       qr, kr, vr, l.q_norm, l.k_norm, eps, rope, pos, 1,
+                       static_cast<std::uint32_t>(nq), rings[il], stream),
+                   "Gemma4QkNormRopeWriteSliding", error) ||
+            !Check(Gemma4AttnSlidingDecode(
+                       qr, SlidingRing(il), pos, static_cast<std::uint32_t>(nq),
+                       ar, attn_scratch, attn_scratch_bytes, stream),
+                   "Gemma4AttnSlidingDecode", error)) {
+          return false;
+        }
+      }
+    }
+    VRecBlock(il, 2);
+    GemvVerifyRows(l.o, vattn, n, vo);
+    VRecBlock(il, 3);
+    if (!Check(Gemma4AttnTailRows(vo, vx, l.post_attention_norm, l.ffn_norm,
+                                  l.gate_inp_scale,
+                                  1.0F / std::sqrt(static_cast<float>(H)),
+                                  l.pre_ffw_norm_2, eps, H, n, nullptr,
+                                  vattn_out, vm, vrouter_in, vmoe_in, stream),
+               "Gemma4AttnTailRows", error)) {
+      return false;
+    }
+    VRecBlock(il, 4);
+    if (!DenseVerifyRows(l, n, error)) {
+      return false;
+    }
+    VRecBlock(il, 5);
+    superroc::hip::LaunchBatchedRMSNorm(vdense, l.post_ffw_norm_1, vm, nullptr,
+                                        n, H, eps, stream);
+    const std::size_t E = config.expert_count;
+    const std::size_t K = config.expert_used_count;
+    VRecBlock(il, 6);
+    for (std::uint32_t r = 0; r < n; ++r) {
+      Gemv(l.gate_inp, vrouter_in + static_cast<std::size_t>(r) * H,
+           vrouter_logits + static_cast<std::size_t>(r) * E);
+    }
+    VRecBlock(il, 7);
+    if (!Check(Gemma4RouteRows(vrouter_logits, l.down_exps_scale, n,
+                               static_cast<std::uint32_t>(E),
+                               static_cast<std::uint32_t>(K), vroute_ids,
+                               vroute_w, stream),
+               "Gemma4RouteRows", error)) {
+      return false;
+    }
+    if (vstats_active &&
+        hipMemcpyAsync(
+            vids_host.data() + static_cast<std::size_t>(il) * kVerifyRows * K,
+            vroute_ids, static_cast<std::size_t>(n) * K * sizeof(std::int32_t),
+            hipMemcpyDeviceToHost, stream) != hipSuccess) {
+      vstats_ids_ok = false;
+    }
+    VRecBlock(il, 8);
+    if (!ExpertsVerifyRows(l, n, error)) {
+      return false;
+    }
+    VRecBlock(il, 9);
+    if (!Check(Gemma4FfnTailRows(vmoe, vm, vattn_out, l.post_ffw_norm_2,
+                                 l.post_ffw_norm, l.layer_output_scale, eps, H,
+                                 n, nullptr, nullptr, nullptr, vx, stream),
+               "Gemma4FfnTailRows", error)) {
+      return false;
+    }
+    if (hipGetLastError() != hipSuccess) {
+      if (error != nullptr) {
+        *error = HipError("verify block launch");
+      }
+      return false;
+    }
+    return true;
+  }
 };
 
 Engine::Engine(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -1028,6 +1485,7 @@ std::size_t Engine::StateBytes() const noexcept {
 }
 void Engine::Reset() noexcept {
   impl_->position = 0;
+  impl_->verify_rows_done = 0;
 }
 std::uint32_t Engine::Position() const noexcept {
   return impl_->position;
@@ -1047,23 +1505,31 @@ bool Engine::Rollback(std::uint32_t r) noexcept {
 namespace {
 
 constexpr std::uint32_t kSnapshotMagic = 0x53533447U;  // "G4SS"
-constexpr std::uint32_t kLayoutL1 = 1;
+constexpr std::uint32_t kLayoutL2 = 2;
 
-/// CONTRACT section 3: {magic, layout, P, ring_rows, window}, then every
-/// sliding block (block order) K rows then V rows, then every full block's
-/// V-hat rows.
+/// CONTRACT section 3: six u32 words {magic, layout, P, ring_rows, window,
+/// block_count}, then one pattern byte per block (1 = sliding, 0 = full),
+/// then the KV heads per block (u32), then the head dim per block (u32);
+/// then every sliding block (block order) K rows then V rows, then every
+/// full block's V-hat rows.
 struct SnapshotHeader {
   std::uint32_t magic;
   std::uint32_t layout;
   std::uint32_t position;
   std::uint32_t ring_rows;
   std::uint32_t window;
+  std::uint32_t block_count;
 };
+
+std::size_t SnapshotHeaderBytes(const Config& c) {
+  return sizeof(SnapshotHeader) +
+         (1 + 2 * sizeof(std::uint32_t)) * c.block_count;
+}
 
 std::size_t SnapshotBytes(const Config& c, std::uint32_t P) {
   const std::uint32_t first =
       P + 1 > c.sliding_window ? P + 1 - c.sliding_window : 0;
-  std::size_t bytes = sizeof(SnapshotHeader);
+  std::size_t bytes = SnapshotHeaderBytes(c);
   for (std::uint32_t b = 0; b < c.block_count; ++b) {
     const std::size_t row = 2ULL * c.HeadCountKv(b) * c.HeadDim(b);
     bytes += c.IsFull(b) ? row * P : 2 * row * (P - first);
@@ -1101,15 +1567,35 @@ bool Engine::SaveSnapshot(std::vector<std::uint8_t>& out,
                           std::string* error_msg) const {
   const Impl& e = *impl_;
   const Config& c = e.config;
-  (void)hipStreamSynchronize(e.stream);
+  if (hipStreamSynchronize(e.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("snapshot sync");
+    }
+    return false;
+  }
   const std::uint32_t P = e.position;
   const std::uint32_t first =
       P + 1 > c.sliding_window ? P + 1 - c.sliding_window : 0;
   out.assign(SnapshotBytes(c, P), 0);
-  const SnapshotHeader hdr{kSnapshotMagic, kLayoutL1, P, kRingRows,
-                           c.sliding_window};
-  std::memcpy(out.data(), &hdr, sizeof(hdr));
-  std::uint8_t* cur = out.data() + sizeof(hdr);
+  const SnapshotHeader hdr{kSnapshotMagic, kLayoutL2,        P,
+                           kRingRows,      c.sliding_window, c.block_count};
+  std::uint8_t* hdr_cur = out.data();
+  std::memcpy(hdr_cur, &hdr, sizeof(hdr));
+  hdr_cur += sizeof(hdr);
+  for (std::uint32_t b = 0; b < c.block_count; ++b) {
+    *hdr_cur++ = c.IsSliding(b) ? 1 : 0;
+  }
+  for (std::uint32_t b = 0; b < c.block_count; ++b) {
+    const std::uint32_t kv = c.HeadCountKv(b);
+    std::memcpy(hdr_cur, &kv, sizeof(kv));
+    hdr_cur += sizeof(kv);
+  }
+  for (std::uint32_t b = 0; b < c.block_count; ++b) {
+    const std::uint32_t dim = c.HeadDim(b);
+    std::memcpy(hdr_cur, &dim, sizeof(dim));
+    hdr_cur += sizeof(dim);
+  }
+  std::uint8_t* cur = out.data() + SnapshotHeaderBytes(c);
   for (const bool full_pass : {false, true}) {
     for (std::uint32_t b = 0; b < c.block_count; ++b) {
       if (c.IsFull(b) != full_pass) {
@@ -1158,10 +1644,21 @@ bool Engine::RestoreSnapshot(const std::vector<std::uint8_t>& in,
     return fail("snapshot too short");
   }
   std::memcpy(&hdr, in.data(), sizeof(hdr));
-  if (hdr.magic != kSnapshotMagic || hdr.layout != kLayoutL1) {
+  if (hdr.magic == kSnapshotMagic && hdr.layout == 1) {
+    return fail(
+        "snapshot layout 1 is no longer read: it has no per-block "
+        "geometry; save the session again (layout 2)");
+  }
+  if (hdr.magic != kSnapshotMagic || hdr.layout != kLayoutL2) {
     return fail("snapshot of another layout");
   }
+  if (hdr.ring_rows != kRingRows) {
+    return fail("snapshot of another model geometry");
+  }
   if (hdr.window != c.sliding_window) {
+    return fail("snapshot of another model geometry");
+  }
+  if (hdr.block_count != c.block_count) {
     return fail("snapshot of another model geometry");
   }
   if (hdr.position > e.options.max_context) {
@@ -1174,12 +1671,40 @@ bool Engine::RestoreSnapshot(const std::vector<std::uint8_t>& in,
   if (in.size() != SnapshotBytes(c, P)) {
     return fail("snapshot size does not match its header");
   }
+  const std::uint8_t* geom = in.data() + sizeof(hdr);
+  for (std::uint32_t b = 0; b < c.block_count; ++b) {
+    if (geom[b] != (c.IsSliding(b) ? 1 : 0)) {
+      return fail("snapshot of another model geometry");
+    }
+  }
+  geom += c.block_count;
+  for (std::uint32_t b = 0; b < c.block_count; ++b) {
+    std::uint32_t kv = 0;
+    std::memcpy(&kv, geom + b * sizeof(kv), sizeof(kv));
+    if (kv != c.HeadCountKv(b)) {
+      return fail("snapshot of another model geometry");
+    }
+  }
+  geom += c.block_count * sizeof(std::uint32_t);
+  for (std::uint32_t b = 0; b < c.block_count; ++b) {
+    std::uint32_t dim = 0;
+    std::memcpy(&dim, geom + b * sizeof(dim), sizeof(dim));
+    if (dim != c.HeadDim(b)) {
+      return fail("snapshot of another model geometry");
+    }
+  }
   const std::uint32_t first =
       P + 1 > c.sliding_window ? P + 1 - c.sliding_window : 0;
-  std::vector<std::uint8_t> copy(in.begin() + sizeof(hdr), in.end());
+  std::vector<std::uint8_t> copy(in.begin() + SnapshotHeaderBytes(c), in.end());
   std::uint8_t* cur = copy.data();
-  (void)hipStreamSynchronize(e.stream);
+  if (hipStreamSynchronize(e.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("snapshot sync");
+    }
+    return false;
+  }
   e.position = 0;  // an interrupted restore leaves an empty session
+  e.verify_rows_done = 0;
   for (const bool full_pass : {false, true}) {
     for (std::uint32_t b = 0; b < c.block_count; ++b) {
       if (c.IsFull(b) != full_pass) {
@@ -1304,10 +1829,24 @@ std::unique_ptr<Engine> Engine::Load(const std::string& path,
       return fail(error);
     }
   }
-  // The weights stay on the device; the mapping is no longer read.
-  if (!superroc::hip::WarmupRocmFp4Slots(kMaxReduction, e.stream)) {
-    return fail("FP4 GEMV warm-up for K = 8192 failed");
+  // The weights stay on the device; the mapping is no longer read. The
+  // widest reduction of the uploaded projections sizes both warm-ups (8192
+  // for this model: the full blocks' output projection).
+  std::size_t max_reduction = static_cast<std::size_t>(e.embd.cols);
+  for (const DevLayer& d : e.layers) {
+    for (const DevTensor* t : {&d.q, &d.k, &d.v, &d.o}) {
+      max_reduction =
+          std::max(max_reduction, static_cast<std::size_t>(t->cols));
+    }
   }
+  max_reduction = std::max(max_reduction, kMaxReduction);
+  if (!superroc::hip::WarmupRocmFp4Slots(max_reduction, e.stream)) {
+    return fail("FP4 GEMV warm-up failed");
+  }
+  // The multi-row verify GEMV's Q8 buffer for 16 rows at the widest
+  // reduction; a short reserve only makes Verify fall back per row.
+  (void)superroc_fp4_verify_m_reserve(
+      static_cast<int>(Impl::kVerifyRows * max_reduction));
 
   // Session state, sized for max_context at creation (fails closed).
   const std::uint32_t ctx = options.max_context;
@@ -1418,7 +1957,28 @@ std::unique_ptr<Engine> Engine::Load(const std::string& path,
     }
   }
   (void)hipStreamSynchronize(e.stream);
-  return std::unique_ptr<Engine>(new Engine(std::move(impl)));
+  auto engine = std::unique_ptr<Engine>(new Engine(std::move(impl)));
+  if (options.warm_up) {
+    // The first Prefill pays a one-time, token-count-independent setup: the
+    // lazy prompt scratch (EnsurePrompt) and the cold code-object loads of
+    // the prompt-only kernels. A short prompt pass here moves that cost to
+    // load time. Reset() returns the session to position 0; every row this
+    // pass wrote is overwritten by the next prompt as its positions become
+    // reachable, and attention never reads past Position().
+    const std::uint32_t warm_count = std::min<std::uint32_t>(64, ctx);
+    std::vector<std::int32_t> warm_tokens(warm_count, 1);
+    warm_tokens[0] = 2;
+    std::string warm_error;
+    if (!engine->Prefill(warm_tokens.data(), warm_count, nullptr,
+                         &warm_error)) {
+      if (error_msg != nullptr) {
+        *error_msg = "warm-up: " + warm_error;
+      }
+      return nullptr;
+    }
+    engine->Reset();
+  }
+  return engine;
 }
 
 bool Engine::DecodeStep(std::int32_t token, float* logits,
@@ -1465,7 +2025,7 @@ bool Engine::Generate(std::int32_t token, std::uint32_t count,
   const Config& c = e.config;
   if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size ||
       count == 0 || out == nullptr ||
-      e.position + count > e.options.max_context) {
+      static_cast<std::uint64_t>(e.position) + count > e.options.max_context) {
     if (error_msg != nullptr) {
       *error_msg = "generate arguments";
     }
@@ -1550,6 +2110,8 @@ bool Engine::Verify(const std::int32_t* tokens, std::uint32_t n,
   const Config& c = e.config;
   const std::size_t H = c.hidden_size;
   const std::size_t V = c.vocab_size;
+  // A failed Verify leaves no rows behind: clear before the checks below.
+  e.verify_rows_done = 0;
   if (tokens == nullptr || argmax == nullptr || n == 0 ||
       n > Impl::kVerifyRows || e.position + n > e.options.max_context) {
     if (error_msg != nullptr) {
@@ -1588,30 +2150,108 @@ bool Engine::Verify(const std::int32_t* tokens, std::uint32_t n,
     }
     return false;
   }
-  // Row i is exactly the decode step at Position() + i (same kernels, same
-  // launch shapes, same order): its bits equal a DecodeStep's.
+  // Row i is exactly the decode step at Position() + i: its bits equal a
+  // DecodeStep's. The batched path keeps that arithmetic per row while
+  // reading each weight once; tracing or an injected defect keeps the
+  // per-row steps below.
   const std::uint32_t pos0 = e.position;
-  for (std::uint32_t i = 0; i < n; ++i) {
-    if (!e.StepCore(e.verify_ids + i, 0, error_msg)) {
-      e.position = pos0;
-      return false;
-    }
-    if (hipMemcpyAsync(e.verify_hidden + static_cast<std::size_t>(i) * H, e.x,
-                       H * sizeof(float), hipMemcpyDeviceToDevice,
-                       e.stream) != hipSuccess) {
-      e.position = pos0;
-      return false;
-    }
-    superroc::hip::LaunchGPUArgmax(e.logits, e.verify_argmax + i, V, e.stream);
-    if (logits != nullptr &&
-        hipMemcpyAsync(logits + static_cast<std::size_t>(i) * V, e.logits,
-                       V * sizeof(float), hipMemcpyDeviceToHost,
-                       e.stream) != hipSuccess) {
-      e.position = pos0;
-      return false;
-    }
-    ++e.position;
+  static const bool kVerifyTimes = [] {
+    const char* env = std::getenv("GEMMA4_VERIFY_TIMES");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  const bool timing = kVerifyTimes;
+  e.vstats_active = (e.vstats_on || timing) && e.EnsureVerifyEvents();
+  e.vstats_ids_ok = e.vstats_active;
+  if (e.vstats_active) {
+    e.vstats = VerifyStats{};
+    e.VRec(0);
   }
+  const bool batched =
+      n >= 2 && !e.trace && e.options.inject == EngineInject::kNone;
+  if (batched) {
+    if (!e.EnsureVerifyScratch(error_msg)) {
+      return false;
+    }
+    for (std::uint32_t i = 0; i < n; ++i) {
+      superroc::hip::LaunchEmbeddingLookup(
+          e.embd.p, e.embd.type, e.verify_ids + i,
+          e.vx + static_cast<std::size_t>(i) * H, H, e.stream);
+    }
+    if (!e.Check(Gemma4Scale(e.vx, static_cast<std::size_t>(n) * H,
+                             std::sqrt(static_cast<float>(H)), e.stream),
+                 "Gemma4Scale", error_msg)) {
+      return false;
+    }
+    for (std::uint32_t il = 0; il < c.block_count; ++il) {
+      if (!e.BlockVerify(il, pos0, n, error_msg)) {
+        return false;
+      }
+    }
+    if (hipMemcpyAsync(e.verify_hidden, e.vx,
+                       static_cast<std::size_t>(n) * H * sizeof(float),
+                       hipMemcpyDeviceToDevice, e.stream) != hipSuccess) {
+      if (error_msg != nullptr) {
+        *error_msg = HipError("verify hidden copy");
+      }
+      return false;
+    }
+    superroc::hip::LaunchBatchedRMSNorm(e.vx, e.output_norm, e.vh, nullptr, n,
+                                        H, c.rms_eps, e.stream);
+    e.VRec(2);
+    superroc::hip::LaunchBatchedQuantGEMMFp32(e.embd.type, e.embd.p, e.vh,
+                                              e.vlogits, n, V, H, e.stream);
+    e.VRec(3);
+    if (hipGetLastError() != hipSuccess) {
+      if (error_msg != nullptr) {
+        *error_msg = HipError("verify head");
+      }
+      return false;
+    }
+    if (!e.Check(Gemma4Softcap(e.vlogits, static_cast<std::size_t>(n) * V,
+                               c.final_logit_softcapping, e.stream),
+                 "Gemma4Softcap", error_msg)) {
+      return false;
+    }
+    for (std::uint32_t i = 0; i < n; ++i) {
+      superroc::hip::LaunchGPUArgmax(
+          e.vlogits + static_cast<std::size_t>(i) * V, e.verify_argmax + i, V,
+          e.stream);
+    }
+    if (logits != nullptr &&
+        hipMemcpyAsync(logits, e.vlogits,
+                       static_cast<std::size_t>(n) * V * sizeof(float),
+                       hipMemcpyDeviceToHost, e.stream) != hipSuccess) {
+      if (error_msg != nullptr) {
+        *error_msg = HipError("verify logits copy");
+      }
+      return false;
+    }
+    e.position = pos0 + n;
+  } else {
+    for (std::uint32_t i = 0; i < n; ++i) {
+      if (!e.StepCore(e.verify_ids + i, 0, error_msg)) {
+        e.position = pos0;
+        return false;
+      }
+      if (hipMemcpyAsync(e.verify_hidden + static_cast<std::size_t>(i) * H, e.x,
+                         H * sizeof(float), hipMemcpyDeviceToDevice,
+                         e.stream) != hipSuccess) {
+        e.position = pos0;
+        return false;
+      }
+      superroc::hip::LaunchGPUArgmax(e.logits, e.verify_argmax + i, V,
+                                     e.stream);
+      if (logits != nullptr &&
+          hipMemcpyAsync(logits + static_cast<std::size_t>(i) * V, e.logits,
+                         V * sizeof(float), hipMemcpyDeviceToHost,
+                         e.stream) != hipSuccess) {
+        e.position = pos0;
+        return false;
+      }
+      ++e.position;
+    }
+  }
+  e.VRec(1);
   std::uint32_t host[Impl::kVerifyRows];
   if (hipMemcpyAsync(host, e.verify_argmax, n * sizeof(std::uint32_t),
                      hipMemcpyDeviceToHost, e.stream) != hipSuccess ||
@@ -1620,6 +2260,17 @@ bool Engine::Verify(const std::int32_t* tokens, std::uint32_t n,
       *error_msg = HipError("verify");
     }
     return false;
+  }
+  bool stats_filled = false;
+  if (e.vstats_active) {
+    e.FillVerifyStats(n, pos0, batched);
+    e.vstats_active = false;
+    stats_filled = true;
+  }
+  if (timing && stats_filled && e.vstats.total_ms >= 0.0F) {
+    std::printf("VERIFY-TIME n %u ms %.3f\n", n,
+                static_cast<double>(e.vstats.total_ms));
+    std::fflush(stdout);
   }
   for (std::uint32_t i = 0; i < n; ++i) {
     argmax[i] = static_cast<std::int32_t>(host[i]);
@@ -1634,6 +2285,128 @@ const float* Engine::VerifyHidden(std::uint32_t row) const noexcept {
     return nullptr;
   }
   return e.verify_hidden + static_cast<std::size_t>(row) * e.config.hidden_size;
+}
+
+void Engine::SetVerifyStats(bool on) {
+  impl_->vstats_on = on;
+}
+
+bool Engine::LastVerifyStats(VerifyStats* out) const {
+  if (out == nullptr || impl_->vstats.rows == 0) {
+    return false;
+  }
+  *out = impl_->vstats;
+  return true;
+}
+
+bool Engine::DrafterView(MtpTargetView* out) const {
+  const Impl& e = *impl_;
+  const Config& c = e.config;
+  if (out == nullptr) {
+    return false;
+  }
+  // The drafter reads the target's last sliding block (28) and last full
+  // block (29): the highest block of each kind in the pattern.
+  std::uint32_t swa = c.block_count;
+  std::uint32_t full = c.block_count;
+  for (std::uint32_t b = 0; b < c.block_count; ++b) {
+    if (c.IsFull(b)) {
+      full = b;
+    } else {
+      swa = b;
+    }
+  }
+  if (swa == c.block_count || full == c.block_count ||
+      e.rings[swa].k == nullptr || e.rings[swa].v == nullptr ||
+      e.planes[full].vhat == nullptr || e.layers[full].k_norm == nullptr ||
+      e.embd.p == nullptr) {
+    return false;
+  }
+  out->swa = e.rings[swa];
+  out->full = e.planes[full];
+  out->full_k_norm = e.layers[full].k_norm;
+  out->embd = e.embd.p;
+  out->embd_type = e.embd.type;
+  out->target_hidden = c.hidden_size;
+  return true;
+}
+
+bool Engine::GenerateDrafted(MtpGpu& drafter, std::int32_t token,
+                             std::uint32_t count, std::uint32_t depth,
+                             std::int32_t* out, DraftStats* stats,
+                             std::string* error_msg) {
+  Impl& e = *impl_;
+  const Config& c = e.config;
+  // One cycle verifies depth + 1 rows, and Verify holds at most 16.
+  if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size ||
+      count == 0 || depth > Impl::kVerifyRows - 1 || out == nullptr ||
+      static_cast<std::uint64_t>(e.position) + count > e.options.max_context) {
+    if (error_msg != nullptr) {
+      *error_msg = "drafted generate arguments";
+    }
+    return false;
+  }
+  MtpTargetView view;
+  if (!DrafterView(&view)) {
+    if (error_msg != nullptr) {
+      *error_msg = "no drafter view of this session";
+    }
+    return false;
+  }
+  if (stats != nullptr) {
+    *stats = DraftStats{};
+  }
+  std::int32_t id_last = token;
+  // The pre-output-norm hidden row of the last committed row; null until
+  // the first (undrafted) row of this call produces one. It points into
+  // the verify buffer, which the next Verify overwrites only after the
+  // draft that reads it, so it is used in place.
+  const float* h = nullptr;
+  std::uint32_t done = 0;
+  while (done < count) {
+    const std::uint32_t remaining = count - done;
+    const std::uint32_t d = h == nullptr ? 0 : std::min(depth, remaining - 1);
+    std::int32_t drafts[Impl::kVerifyRows - 1];
+    if (d > 0 && !drafter.Draft(view, id_last, h, e.position, d, drafts,
+                                e.stream, error_msg)) {
+      return false;
+    }
+    std::int32_t rows_in[Impl::kVerifyRows];
+    std::int32_t argmax[Impl::kVerifyRows];
+    rows_in[0] = id_last;
+    for (std::uint32_t i = 0; i < d; ++i) {
+      rows_in[i + 1] = drafts[i];
+    }
+    if (!Verify(rows_in, d + 1, argmax, nullptr, error_msg)) {
+      return false;
+    }
+    // Draft i is confirmed when it is the argmax of the row before it;
+    // the first unconfirmed draft and everything after it roll back. The
+    // kept rows are 0 .. a, and their argmax values are this cycle's
+    // tokens: the confirmed drafts, then row a's own argmax (the
+    // correction, or the bonus token when every draft matched).
+    std::uint32_t a = 0;
+    while (a < d && drafts[a] == argmax[a]) {
+      ++a;
+    }
+    h = VerifyHidden(a);
+    if (h == nullptr || (d > a && !Rollback(d - a))) {
+      if (error_msg != nullptr) {
+        *error_msg = "drafted generate: verify state";
+      }
+      return false;
+    }
+    for (std::uint32_t i = 0; i <= a; ++i) {
+      out[done++] = argmax[i];
+    }
+    id_last = argmax[a];
+    if (stats != nullptr) {
+      stats->cycles += 1;
+      stats->drafted += d;
+      stats->accepted += a;
+    }
+  }
+  return true;
 }
 
 bool Engine::CopyFinalNormRow(float* host, std::string* error_msg) const {
@@ -1909,7 +2682,12 @@ bool Engine::LoadKvHistory(std::uint32_t block, std::uint32_t rows,
       half[i] = quant::FloatToFp16(src[i]);
     }
   };
-  (void)hipStreamSynchronize(e.stream);
+  if (hipStreamSynchronize(e.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("history sync");
+    }
+    return false;
+  }
   const std::size_t row_bytes = width * sizeof(std::uint16_t);
   bool ok = true;
   if (c.IsFull(block)) {

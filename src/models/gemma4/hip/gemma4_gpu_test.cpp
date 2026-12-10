@@ -8,8 +8,10 @@
 //                   [--blocks "0 5 29"]
 //       per-block isolation: each listed block runs alone on the GPU for every
 //       row of the CPU reference's export (gemma4_reference_test
-//       --export-blocks), fed the CPU block input of that row and the CPU's
-//       K/V history; every traced tensor is compared with the CPU's (worst
+//       --export-blocks, or a tail export with --export-rows-from), fed the
+//       CPU block input of that row and the CPU's K/V history at absolute
+//       positions (the export's row offset + row); every traced tensor is
+//       compared with the CPU's (worst
 //       row's relative error; NaN fails; expert ids must be equal; a tensor
 //       the CPU traces and the GPU does not fails, except full-block K).
 //       With --floor (an export of other numerics run on the same block
@@ -43,6 +45,11 @@
 //   gemma4_gpu_test FILE --verify-check IDS.bin [--starts "300 1100 2100"]
 //       Verify of N = 1..5 rows against N single decode steps: rows
 //       bit-identical, argmax equal, rollback + re-verify equal.
+//   gemma4_gpu_test FILE --fx1-checks IDS.bin
+//       finding-fix checks (FX1): Generate refuses a 32-bit-wrapped count,
+//       VerifyHidden is null after Reset / a failed Verify / RestoreSnapshot,
+//       a snapshot with forged header geometry is refused, and a crafted
+//       misaligned quantized row is refused at bind. Exit 0 when all pass.
 //   gemma4_gpu_test FILE --dump-hidden IDS1[,IDS2...] OUT.f32 [--rows 1024]
 //       final-norm hidden rows of decode steps over the ids (head study).
 //   gemma4_gpu_test FILE --bench IDS.bin [--contexts "512 4096 32768"]
@@ -51,6 +58,23 @@
 //       context's device-argmax tokens must equal the host-argmax path's.
 //       GEMMA4_STAGE_TIMES=1 prints that generate's last step, summed over
 //       the blocks.
+//   gemma4_gpu_test FILE --draft-bench IDS.bin --drafter FILE
+//                   [--depths "1 2 3 4"] [--contexts "512 4096"]
+//                   [--steps 128]
+//       first the view check (one depth-4 chain from the live session view
+//       must equal the chain from a view rebuilt by hand out of a
+//       snapshot); then per context and depth, from one snapshot of the
+//       warmed start state: whether the drafted tokens equal the plain
+//       Generate tokens, the acceptance, tokens per cycle, and the decode
+//       rate with and without the drafter.
+//   gemma4_gpu_test FILE --draft-prompts P1[,P2...] --drafter FILE
+//                   [--depths "1 2 3 4"] [--tokens 200]
+//       the same comparison per prompt record (the --teacher format; its
+//       prompt ids prefill the session) and depth.
+//   gemma4_gpu_test FILE --chat TEXT --max-new N [--tokenizer-from FILE]
+//       one user turn, generation prompt on and thinking off. Greedy
+//       decoding stops on the tokenizer's stop tokens or after N kept
+//       tokens. The tokenizer is FILE, or the model file when omitted.
 //   gemma4_gpu_test --gemv-check
 //       synthetic rows, no weight file: shared-slot Q/K/V against one GEMV
 //       per matrix, the dense feed-forward's two entries against each
@@ -61,6 +85,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -73,18 +98,22 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
+#include "src/models/gemma4/chat_template.hpp"
 #include "src/models/gemma4/hip/gemma4_engine.hpp"
 #include "src/models/gemma4/hip/gemma4_moe.hpp"
+#include "src/models/gemma4/hip/gemma4_mtp.hpp"
 #include "src/models/gemma4/hip/gemma4_router.hpp"
 #include "src/models/gemma4/weights.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/models/qwen/tokenizer.hpp"
 
 namespace g4 = superroc::models::gemma4::gpu;
 
@@ -154,12 +183,20 @@ struct Tensor {
   std::vector<float> data;
 };
 
+constexpr std::uint32_t kExportMagic = 0x4B423447U;
+constexpr std::uint32_t kExportMagicOffset = 0x4F423447U;
+/// The sliding ring rows (the engine's kRingRows): a query at absolute
+/// position p reads ring slots (t % kSlidingRingRows) for its keys t.
+constexpr std::uint32_t kSlidingRingRows = 3072;
+
 struct BlockExport {
-  std::uint32_t rows{0};
+  std::uint32_t rows{0};    // exported rows [offset, offset + rows)
+  std::uint32_t offset{0};  // row offset N (0: the legacy full-prompt layout)
   std::uint32_t hidden{0};
   std::vector<float> input;  // [rows][hidden]
-  std::vector<float> k;      // [rows][kv heads][head dim]
+  std::vector<float> k;      // history from hist_start ([rows] when offset 0)
   std::vector<float> v;
+  std::uint32_t hist_start{0};
   std::map<std::string, Tensor> tensors;
 };
 
@@ -189,35 +226,53 @@ bool ReadTensors(FILE* f, std::map<std::string, Tensor>* out) {
   return true;
 }
 
-/// Every block of an --export-blocks file; `kv_dims(b)` = kv heads x head dim.
-template<typename KvDims>
-bool ReadExport(const std::string& path, KvDims kv_dims,
-                std::vector<BlockExport>* ex, std::uint32_t* rows_out) {
+/// Every block of an --export-blocks file: the legacy layout (offset 0,
+/// histories of `rows` rows) and the tail layout (offset N, sliding history
+/// from N - window, full V-hat history from 0).
+bool ReadExport(const std::string& path,
+                const superroc::models::gemma4::Config& cfg,
+                std::vector<BlockExport>* ex, std::uint32_t* rows_out,
+                std::uint32_t* offset_out) {
   File f = Open(path, "rb");
-  std::uint32_t magic = 0, nb = 0, rows = 0, hidden = 0;
-  if (!f || !Get32(f.get(), &magic) || magic != 0x4B423447U ||
+  std::uint32_t magic = 0, nb = 0, rows = 0, hidden = 0, offset = 0;
+  if (!f || !Get32(f.get(), &magic) ||
+      (magic != kExportMagic && magic != kExportMagicOffset) ||
       !Get32(f.get(), &nb) || !Get32(f.get(), &rows) ||
       !Get32(f.get(), &hidden)) {
+    return false;
+  }
+  if (magic == kExportMagicOffset && !Get32(f.get(), &offset)) {
     return false;
   }
   ex->assign(nb, {});
   for (std::uint32_t b = 0; b < nb; ++b) {
     BlockExport& e = (*ex)[b];
     e.rows = rows;
+    e.offset = offset;
     e.hidden = hidden;
+    const std::size_t kw =
+        static_cast<std::size_t>(cfg.HeadCountKv(b)) * cfg.HeadDim(b);
+    const std::uint32_t hstart =
+        cfg.IsFull(b)
+            ? 0
+            : (offset > cfg.sliding_window ? offset - cfg.sliding_window : 0);
+    e.hist_start = hstart;
+    const std::size_t hcount = static_cast<std::size_t>(offset) + rows - hstart;
     e.input.resize(static_cast<std::size_t>(rows) * hidden);
-    const std::size_t kv = static_cast<std::size_t>(rows) * kv_dims(b);
-    e.k.resize(kv);
-    e.v.resize(kv);
+    e.k.resize(hcount * kw);
+    e.v.resize(hcount * kw);
     if (std::fread(e.input.data(), sizeof(float), e.input.size(), f.get()) !=
             e.input.size() ||
-        std::fread(e.k.data(), sizeof(float), kv, f.get()) != kv ||
-        std::fread(e.v.data(), sizeof(float), kv, f.get()) != kv ||
+        std::fread(e.k.data(), sizeof(float), e.k.size(), f.get()) !=
+            e.k.size() ||
+        std::fread(e.v.data(), sizeof(float), e.v.size(), f.get()) !=
+            e.v.size() ||
         !ReadTensors(f.get(), &e.tensors)) {
       return false;
     }
   }
   *rows_out = rows;
+  *offset_out = offset;
   return true;
 }
 
@@ -634,19 +689,27 @@ int BlockGate(const std::string& model, const std::string& path,
   std::vector<BlockExport> ex;
   std::vector<BlockExport> fl;
   std::uint32_t rows = 0;
+  std::uint32_t offset = 0;
   std::uint32_t floor_rows = 0;
+  std::uint32_t floor_offset = 0;
   std::unique_ptr<g4::Engine> engine;
   {
-    // The row count sizes the engine; read the header first.
+    // The prompt length sizes the engine; read the header first (a tail
+    // export carries the row offset behind the hidden size).
     File f = Open(path, "rb");
-    std::uint32_t hdr[3] = {};
-    if (!f || std::fread(hdr, sizeof(std::uint32_t), 3, f.get()) != 3 ||
-        hdr[0] != 0x4B423447U) {
+    std::uint32_t hdr[4] = {};
+    if (!f || std::fread(hdr, sizeof(std::uint32_t), 4, f.get()) != 4 ||
+        (hdr[0] != kExportMagic && hdr[0] != kExportMagicOffset)) {
+      std::printf("RESULT block gate: cannot read %s\n", path.c_str());
+      return 1;
+    }
+    if (hdr[0] == kExportMagicOffset &&
+        std::fread(&offset, sizeof(offset), 1, f.get()) != 1) {
       std::printf("RESULT block gate: cannot read %s\n", path.c_str());
       return 1;
     }
     g4::EngineOptions opt;
-    opt.max_context = std::max<std::uint32_t>(hdr[2], 1024);
+    opt.max_context = std::max<std::uint32_t>(offset + hdr[2], 1024);
     opt.inject = g_inject;
     engine = g4::Engine::Load(model, opt, &error);
     if (!engine) {
@@ -658,17 +721,59 @@ int BlockGate(const std::string& model, const std::string& path,
   const auto kv_dims = [&](std::uint32_t b) {
     return static_cast<std::size_t>(c.HeadCountKv(b)) * c.HeadDim(b);
   };
-  if (!ReadExport(path, kv_dims, &ex, &rows) || ex.size() != c.block_count) {
+  if (!ReadExport(path, c, &ex, &rows, &offset) || ex.size() != c.block_count) {
     std::printf("RESULT block gate: cannot read %s\n", path.c_str());
     return 1;
   }
   const bool with_floor = !floor_path.empty();
-  if (with_floor && (!ReadExport(floor_path, kv_dims, &fl, &floor_rows) ||
-                     floor_rows != rows || fl.size() != ex.size())) {
+  if (with_floor &&
+      (!ReadExport(floor_path, c, &fl, &floor_rows, &floor_offset) ||
+       floor_rows != rows || floor_offset != offset ||
+       fl.size() != ex.size())) {
     std::printf("RESULT block gate: cannot read the floor %s\n",
                 floor_path.c_str());
     return 1;
   }
+  // The history behind the gate rows: full blocks hold rows [0, P) at plane
+  // rows [0, P); sliding blocks hold the ring rows covering [H0, P) placed
+  // at ring slots (t % kSlidingRingRows), zeros elsewhere. A zero offset
+  // keeps the legacy direct load. Refuses to run when the needed slots wrap
+  // the ring instead of failing silently on a shifted history.
+  std::vector<float> pad_k, pad_v;
+  const auto load_history = [&](std::uint32_t b) -> bool {
+    if (c.IsFull(b)) {
+      return engine->LoadKvHistory(b, offset + rows, ex[b].k.data(),
+                                   ex[b].v.data(), &error);
+    }
+    if (offset == 0) {
+      return engine->LoadKvHistory(b, rows, ex[b].k.data(), ex[b].v.data(),
+                                   &error);
+    }
+    const std::size_t kw = kv_dims(b);
+    const std::uint32_t h0 = ex[b].hist_start;
+    const std::uint32_t total = offset + rows;
+    if (kw == 0 ||
+        ex[b].k.size() != (static_cast<std::size_t>(total) - h0) * kw ||
+        ex[b].v.size() != ex[b].k.size()) {
+      error = "history shape";
+      return false;
+    }
+    if ((h0 % kSlidingRingRows) + (total - h0) > kSlidingRingRows ||
+        (offset % kSlidingRingRows) + rows > kSlidingRingRows) {
+      error = "history wraps the ring";
+      return false;
+    }
+    const std::uint32_t upto = (h0 % kSlidingRingRows) + (total - h0);
+    pad_k.assign(static_cast<std::size_t>(upto) * kw, 0.0F);
+    pad_v.assign(static_cast<std::size_t>(upto) * kw, 0.0F);
+    std::copy(
+        ex[b].k.begin(), ex[b].k.end(),
+        pad_k.begin() + static_cast<std::size_t>(h0 % kSlidingRingRows) * kw);
+    std::copy(
+        ex[b].v.begin(), ex[b].v.end(),
+        pad_v.begin() + static_cast<std::size_t>(h0 % kSlidingRingRows) * kw);
+    return engine->LoadKvHistory(b, upto, pad_k.data(), pad_v.data(), &error);
+  };
   // The cause probe's twin h needs the gate/up/down weights: bind the model
   // file (payloads stay mapped; diagnostic only, never the verdict).
   std::unique_ptr<superroc::core::GgufReader> probe_reader;
@@ -701,9 +806,9 @@ int BlockGate(const std::string& model, const std::string& path,
       continue;
     }
     // The CPU's K/V history of this block; each GPU row then overwrites
-    // only its own position, so row r attends over CPU rows 0 .. r-1.
-    if (!engine->LoadKvHistory(b, rows, ex[b].k.data(), ex[b].v.data(),
-                               &error)) {
+    // only its own position, so row r attends over CPU rows 0 .. r-1
+    // (absolute positions offset + r on a tail export).
+    if (!load_history(b)) {
       std::printf("BLOCK %u: history: %s: FAIL\n", b, error.c_str());
       ++failed;
       continue;
@@ -721,7 +826,7 @@ int BlockGate(const std::string& model, const std::string& path,
     bool bad = false;
     for (std::uint32_t r = 0; r < rows; ++r) {
       if (!engine->RunBlock(
-              b, r,
+              b, offset + r,
               ex[b].input.data() + static_cast<std::size_t>(r) * ex[b].hidden,
               out.data(), &error)) {
         std::printf("BLOCK %u: row %u: %s\n", b, r, error.c_str());
@@ -860,14 +965,13 @@ int BlockGate(const std::string& model, const std::string& path,
         worst_name = std::string("stage ") + what;
       }
     };
-    if (!engine->LoadKvHistory(b, rows, ex[b].k.data(), ex[b].v.data(),
-                               &error)) {
+    if (!load_history(b)) {
       std::printf("STAGE %u history: %s\n", b, error.c_str());
       bad = true;
     } else {
       stage("attention", "Qcur_pos", "kqv_out",
             [&](std::uint32_t r, const float* q, float* out) {
-              return engine->RunAttention(b, r, q, out, &error);
+              return engine->RunAttention(b, offset + r, q, out, &error);
             });
     }
     const std::size_t used = c.expert_used_count;
@@ -1162,6 +1266,15 @@ int Teacher(const std::string& model, const std::vector<std::string>& paths,
 /// next id. Mode "prompt": the prompt pass over rows 0 .. ctx/2 (its last
 /// row scored), then decode steps; mode "steps": decode steps only. Prints
 /// both, their difference, and the prompt-pass and decode rates.
+// --ppl-buckets B: score every row from --score-from S (default ctx/2) in
+// the prompt-pass mode only and print the mean loss per bucket of B rows
+// (absolute positions), to locate where a long window's loss changes.
+std::uint32_t g_ppl_buckets = 0;
+// --ppl-dump-rows "r1 r2 ...": at those rows print the top 5 predicted ids
+// with probabilities and the true next id's probability and rank.
+std::vector<std::uint32_t> g_ppl_dump_rows;
+std::uint32_t g_ppl_score_from = 0;
+
 int Perplexity(const std::string& model, const std::string& ids_path,
                std::uint32_t ctx, std::uint32_t chunks) {
   std::vector<std::int32_t> ids;
@@ -1186,7 +1299,16 @@ int Perplexity(const std::string& model, const std::string& ids_path,
     return 1;
   }
   const std::size_t V = engine->config().vocab_size;
-  const std::uint32_t first = ctx / 2;
+  const std::uint32_t first = g_ppl_score_from > 0 && g_ppl_score_from < ctx - 1
+                                  ? g_ppl_score_from
+                                  : ctx / 2;
+  const std::uint32_t buckets = g_ppl_buckets;
+  std::vector<double> bucket_nll;
+  std::vector<std::size_t> bucket_n;
+  if (buckets > 0) {
+    bucket_nll.assign(ctx / buckets + 1, 0.0);
+    bucket_n.assign(ctx / buckets + 1, 0);
+  }
   std::vector<float> logits(V);
   double nll[2] = {0.0, 0.0};
   std::size_t hits[2] = {0, 0};
@@ -1200,7 +1322,35 @@ int Perplexity(const std::string& model, const std::string& ids_path,
   const auto add = [&](int mode, const std::vector<std::int32_t>& chunk,
                        std::uint32_t row) {
     const double lse = LogSumExp(logits.data(), V);
-    nll[mode] += lse - static_cast<double>(logits[chunk[row + 1]]);
+    const double loss = lse - static_cast<double>(logits[chunk[row + 1]]);
+    if (mode == 0 && std::find(g_ppl_dump_rows.begin(), g_ppl_dump_rows.end(),
+                               row) != g_ppl_dump_rows.end()) {
+      std::vector<std::size_t> order(V);
+      for (std::size_t i = 0; i < V; ++i) {
+        order[i] = i;
+      }
+      std::partial_sort(
+          order.begin(), order.begin() + 5, order.end(),
+          [&](std::size_t a, std::size_t b) { return logits[a] > logits[b]; });
+      const float want = logits[chunk[row + 1]];
+      std::size_t rank = 0;
+      for (std::size_t i = 0; i < V; ++i) {
+        rank += logits[i] > want ? 1U : 0U;
+      }
+      std::printf("PPL-DUMP row %u true %d p %.3e rank %zu top5", row,
+                  chunk[row + 1], std::exp(static_cast<double>(want) - lse),
+                  rank);
+      for (int i = 0; i < 5; ++i) {
+        std::printf(" %zu:%.3e", order[i],
+                    std::exp(static_cast<double>(logits[order[i]]) - lse));
+      }
+      std::printf("\n");
+    }
+    nll[mode] += loss;
+    if (buckets > 0 && mode == 0) {
+      bucket_nll[row / buckets] += loss;
+      ++bucket_n[row / buckets];
+    }
     hits[mode] +=
         Argmax(logits.data(), V) == static_cast<std::size_t>(chunk[row + 1])
             ? 1U
@@ -1210,7 +1360,7 @@ int Perplexity(const std::string& model, const std::string& ids_path,
     std::vector<std::int32_t> chunk(ids.begin() + c * ctx,
                                     ids.begin() + (c + 1) * ctx);
     chunk[0] = 2;
-    for (int mode = 0; mode < 2; ++mode) {
+    for (int mode = 0; mode < (buckets > 0 ? 1 : 2); ++mode) {
       engine->Reset();
       std::uint32_t row = 0;
       if (mode == 0) {
@@ -1240,6 +1390,20 @@ int Perplexity(const std::string& model, const std::string& ids_path,
       }
     }
     scored += ctx - 1 - first;
+  }
+  if (buckets > 0) {
+    for (std::size_t b = 0; b < bucket_n.size(); ++b) {
+      if (bucket_n[b] == 0) {
+        continue;
+      }
+      std::printf(
+          "PPL-BUCKET rows %zu..%zu: scored %zu, mean loss %.4f, ppl %.4f\n",
+          b * buckets, (b + 1) * buckets - 1, bucket_n[b],
+          bucket_nll[b] / static_cast<double>(bucket_n[b]),
+          std::exp(bucket_nll[b] / static_cast<double>(bucket_n[b])));
+    }
+    nll[1] = nll[0];
+    hits[1] = hits[0];
   }
   const double p0 = std::exp(nll[0] / static_cast<double>(scored));
   const double p1 = std::exp(nll[1] / static_cast<double>(scored));
@@ -1429,10 +1593,12 @@ int State(const std::string& model, const std::string& ids_path,
 }
 
 /// Speed: for each context C, the prompt pass over C ids (ids repeated when
-/// the file is shorter), then greedy decoding (Generate: device argmax, no
-/// host copy per step) timed over `steps` tokens after 4 warm-up steps. The
-/// first context's tokens are also produced through DecodeStep with host
-/// argmax: the two token lists must be equal (replies unchanged).
+/// the file is shorter) and the same length again in the same process (the
+/// warm pass; the engine loads with warm_up off so the first one is cold),
+/// then greedy decoding (Generate: device argmax, no host copy per step)
+/// timed over `steps` tokens after 4 warm-up steps. The first context's
+/// tokens are also produced through DecodeStep with host argmax: the two
+/// token lists must be equal (replies unchanged).
 int Bench(const std::string& model, const std::string& ids_path,
           const std::vector<std::uint32_t>& contexts, std::uint32_t steps) {
   std::vector<std::int32_t> base;
@@ -1459,6 +1625,7 @@ int Bench(const std::string& model, const std::string& ids_path,
   std::string error;
   g4::EngineOptions opt;
   opt.max_context = longest + steps + 8;
+  opt.warm_up = false;  // the first context's pass is meant to be cold
   auto engine = g4::Engine::Load(model, opt, &error);
   if (!engine) {
     std::printf("RESULT bench: load: %s\n", error.c_str());
@@ -1480,6 +1647,16 @@ int Bench(const std::string& model, const std::string& ids_path,
       return 1;
     }
     const double prompt_s = secs(t0, now());
+    // The same length again in this process (the warm pass): Reset first,
+    // since a second pass at Position() would lengthen the history and
+    // change the numbers. The decode below runs from this pass's state.
+    engine->Reset();
+    const auto tw = now();
+    if (!engine->Prefill(ids.data(), ctx, logits.data(), &error)) {
+      std::printf("RESULT bench: prompt warm %u: %s\n", ctx, error.c_str());
+      return 1;
+    }
+    const double prompt_warm_s = secs(tw, now());
     const auto first = static_cast<std::int32_t>(Argmax(logits.data(), V));
     std::vector<std::int32_t> warm(4), out(steps);
     if (!engine->Generate(first, 4, warm.data(), &error)) {
@@ -1496,6 +1673,8 @@ int Bench(const std::string& model, const std::string& ids_path,
         "BENCH ctx %u: prompt pass %.3f s = %.1f tok/s; decode %u "
         "tokens %.3f s = %.2f tok/s\n",
         ctx, prompt_s, ctx / prompt_s, steps, dec_s, steps / dec_s);
+    std::printf("BENCH ctx %u: prompt warm %.3f s = %.1f tok/s\n", ctx,
+                prompt_warm_s, ctx / prompt_warm_s);
     if (ci == 0) {
       // The same tokens through DecodeStep with host argmax.
       engine->Reset();
@@ -1528,6 +1707,480 @@ int Bench(const std::string& model, const std::string& ids_path,
     }
   }
   std::printf("RESULT bench: %s\n", failed == 0 ? "PASS" : "FAIL");
+  return failed == 0 ? 0 : 1;
+}
+
+/// The prompt ids of one reference record (the --teacher format: magic,
+/// vocab, prompt length, continuation length, then the prompt and
+/// continuation ids): the first prompt-length ids.
+bool ReadPromptIds(const std::string& path, std::vector<std::int32_t>* ids) {
+  File f = Open(path, "rb");
+  std::int32_t hdr[4] = {};
+  if (!f || std::fread(hdr, 4, 4, f.get()) != 4 || hdr[0] != 0x47344c47 ||
+      hdr[2] <= 0) {
+    return false;
+  }
+  ids->resize(static_cast<std::size_t>(hdr[2]));
+  return std::fread(ids->data(), 4, ids->size(), f.get()) == ids->size();
+}
+
+/// One depth-4 chain from the live session view (Engine::DrafterView)
+/// against the same chain from a view built by hand here out of a
+/// snapshot of the same history: the snapshot's rows of the last sliding
+/// block laid back into a ring (position t in row t % ring rows, the
+/// slots the snapshot does not carry stay zero and are outside the
+/// drafter's mask) and of the last full block into a plane, with the
+/// geometry taken from the config. The history is `n` ids: n - 1 decode
+/// steps and a 1-row verify, whose hidden row and argmax feed both
+/// chains at position n. The k_norm and embedding fields are the live
+/// view's: what is checked is the state layout. Leaves Position() at n.
+bool DraftViewCheck(g4::Engine& engine, g4::MtpGpu& drafter,
+                    const std::vector<std::int32_t>& ids, std::uint32_t n) {
+  std::string error;
+  const auto fail = [&](const std::string& why) {
+    std::printf("DRAFT-VIEW: %s\n", why.c_str());
+    return false;
+  };
+  const auto& c = engine.config();
+  if (n < 2 || ids.size() < n) {
+    return fail("history too short");
+  }
+  engine.Reset();
+  for (std::uint32_t r = 0; r + 1 < n; ++r) {
+    if (!engine.DecodeStep(ids[r], nullptr, &error)) {
+      return fail(error);
+    }
+  }
+  std::int32_t id_last = 0;
+  if (!engine.Verify(ids.data() + (n - 1), 1, &id_last, nullptr, &error)) {
+    return fail(error);
+  }
+  const float* h = engine.VerifyHidden(0);
+  g4::MtpTargetView live;
+  std::vector<std::uint8_t> snap;
+  if (h == nullptr || !engine.DrafterView(&live) ||
+      !engine.SaveSnapshot(snap, &error)) {
+    return fail(error.empty() ? "no live view" : error);
+  }
+  std::uint32_t swa = c.block_count;
+  std::uint32_t full = c.block_count;
+  for (std::uint32_t b = 0; b < c.block_count; ++b) {
+    if (c.IsFull(b)) {
+      full = b;
+    } else {
+      swa = b;
+    }
+  }
+  // The snapshot (SaveSnapshot): six u32 words (magic, layout, P, ring
+  // rows, window, block count), then the block pattern bytes, the per-layer
+  // KV heads and head dims, then per sliding block its K rows then V rows
+  // of positions first .. P - 1, then per full block its V-hat rows
+  // 0 .. P - 1, F16 as stored. Only P, the ring rows and the window are
+  // read here; the block count sizes the header skip.
+  std::uint32_t fixed[6] = {};
+  if (swa == c.block_count || full == c.block_count ||
+      snap.size() < sizeof(fixed)) {
+    return fail("snapshot or blocks missing");
+  }
+  std::memcpy(fixed, snap.data(), sizeof(fixed));
+  const std::uint32_t p = fixed[2];
+  const std::uint32_t ring_rows = fixed[3];
+  const std::uint32_t window = fixed[4];
+  const std::size_t header_bytes =
+      sizeof(fixed) + (1 + 2 * sizeof(std::uint32_t)) * fixed[5];
+  if (snap.size() < header_bytes) {
+    return fail("snapshot or blocks missing");
+  }
+  const std::uint32_t first = p + 1 > window ? p + 1 - window : 0;
+  const std::uint8_t* swa_k = nullptr;
+  const std::uint8_t* swa_v = nullptr;
+  const std::uint8_t* vhat = nullptr;
+  const std::uint8_t* cur = snap.data() + header_bytes;
+  for (const bool full_pass : {false, true}) {
+    for (std::uint32_t b = 0; b < c.block_count; ++b) {
+      if (c.IsFull(b) != full_pass) {
+        continue;
+      }
+      const std::size_t row = 2ULL * c.HeadCountKv(b) * c.HeadDim(b);
+      if (full_pass) {
+        if (b == full) {
+          vhat = cur;
+        }
+        cur += row * p;
+      } else {
+        if (b == swa) {
+          swa_k = cur;
+          swa_v = cur + row * (p - first);
+        }
+        cur += 2 * row * (p - first);
+      }
+    }
+  }
+  if (p != n || cur != snap.data() + snap.size() || swa_k == nullptr ||
+      vhat == nullptr) {
+    return fail("snapshot layout disagrees with the config");
+  }
+  const std::size_t swa_row =
+      static_cast<std::size_t>(c.HeadCountKv(swa)) * c.HeadDim(swa);
+  const std::size_t full_row =
+      static_cast<std::size_t>(c.HeadCountKv(full)) * c.HeadDim(full);
+  std::vector<std::uint16_t> ring_k(
+      static_cast<std::size_t>(ring_rows) * swa_row, 0);
+  std::vector<std::uint16_t> ring_v(ring_k.size(), 0);
+  for (std::uint32_t t = first; t < p; ++t) {
+    const std::size_t slot = static_cast<std::size_t>(t % ring_rows) * swa_row;
+    const std::size_t src = static_cast<std::size_t>(t - first) * swa_row * 2;
+    std::memcpy(&ring_k[slot], swa_k + src, swa_row * 2);
+    std::memcpy(&ring_v[slot], swa_v + src, swa_row * 2);
+  }
+  void* dk = nullptr;
+  void* dv = nullptr;
+  void* dp = nullptr;
+  const std::size_t ring_bytes = ring_k.size() * sizeof(std::uint16_t);
+  const std::size_t plane_bytes = static_cast<std::size_t>(p) * full_row * 2;
+  bool ok =
+      hipMalloc(&dk, ring_bytes) == hipSuccess &&
+      hipMalloc(&dv, ring_bytes) == hipSuccess &&
+      hipMalloc(&dp, plane_bytes) == hipSuccess &&
+      hipMemcpy(dk, ring_k.data(), ring_bytes, hipMemcpyHostToDevice) ==
+          hipSuccess &&
+      hipMemcpy(dv, ring_v.data(), ring_bytes, hipMemcpyHostToDevice) ==
+          hipSuccess &&
+      hipMemcpy(dp, vhat, plane_bytes, hipMemcpyHostToDevice) == hipSuccess;
+  g4::MtpTargetView hand = live;
+  hand.swa = g4::Gemma4RingView{static_cast<std::uint16_t*>(dk),
+                                static_cast<std::uint16_t*>(dv),
+                                ring_rows,
+                                c.HeadCountKv(swa),
+                                c.HeadDim(swa),
+                                window};
+  hand.full = g4::Gemma4FullPlaneView{static_cast<std::uint16_t*>(dp), p,
+                                      c.HeadCountKv(full), c.HeadDim(full)};
+  std::int32_t a[4] = {};
+  std::int32_t b[4] = {};
+  // The drafter here runs on this check's own stream, not the engine's:
+  // the FP4 slot sets attach 1:1 to streams and an unattached stream is
+  // refused in-launch, so attach (growing one set) and warm it first,
+  // and detach before the stream is destroyed. The engine's stream is
+  // already synchronized (the verify and the snapshot), so reading the
+  // session state from this stream is safe.
+  hipStream_t stream = nullptr;
+  ok = ok && hipStreamCreate(&stream) == hipSuccess &&
+       superroc_fp4_slot_stream_attach_grow(stream, "DraftViewCheck", 1024) >=
+           0 &&
+       superroc::hip::WarmupRocmFp4Slots(8192, stream);
+  ok = ok && drafter.Draft(live, id_last, h, p, 4, a, stream, &error) &&
+       drafter.Draft(hand, id_last, h, p, 4, b, stream, &error);
+  if (stream != nullptr) {
+    (void)superroc_fp4_slot_stream_detach(stream);
+    (void)hipStreamDestroy(stream);
+  }
+  (void)hipFree(dk);
+  (void)hipFree(dv);
+  (void)hipFree(dp);
+  if (!ok) {
+    return fail(error.empty() ? "device copies" : error);
+  }
+  const bool equal = std::memcmp(a, b, sizeof(a)) == 0;
+  std::printf(
+      "DRAFT-VIEW pos %u depth 4: live %d %d %d %d, hand-built %d %d %d "
+      "%d: %s\n",
+      p, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],
+      equal ? "equal" : "DIFFER");
+  return equal;
+}
+
+/// From the snapshot `snap` of a warmed start state (whose next input
+/// token is `start`): one timed plain Generate of `steps` tokens and, per
+/// depth, one timed GenerateDrafted, each from the restored snapshot.
+/// The drafted path runs once untimed first, so its lazy buffers are not
+/// in any timing. Prints one line per run under `label`; returns how
+/// many depths produced tokens different from the plain run's, or -1 on
+/// an error (already printed).
+int DraftCompare(g4::Engine& engine, g4::MtpGpu& drafter,
+                 const std::vector<std::uint8_t>& snap, std::int32_t start,
+                 std::uint32_t steps, const std::vector<std::uint32_t>& depths,
+                 const std::string& label) {
+  std::string error;
+  const auto fail = [&]() {
+    std::printf("RESULT %s: %s\n", label.c_str(), error.c_str());
+    return -1;
+  };
+  const auto now = [] { return std::chrono::steady_clock::now(); };
+  const auto secs = [](auto a, auto b) {
+    return std::chrono::duration<double>(b - a).count();
+  };
+  const std::uint32_t warm_n = std::min<std::uint32_t>(steps, 8);
+  std::vector<std::int32_t> warm_out(warm_n);
+  if (!engine.RestoreSnapshot(snap, &error) ||
+      !engine.GenerateDrafted(drafter, start, warm_n, depths.front(),
+                              warm_out.data(), nullptr, &error) ||
+      !engine.RestoreSnapshot(snap, &error)) {
+    return fail();
+  }
+  std::vector<std::int32_t> plain(steps), out(steps);
+  const auto t0 = now();
+  if (!engine.Generate(start, steps, plain.data(), &error)) {
+    return fail();
+  }
+  const double plain_s = secs(t0, now());
+  std::printf("%s: plain %.2f tok/s\n", label.c_str(), steps / plain_s);
+  int differ = 0;
+  for (const auto depth : depths) {
+    if (!engine.RestoreSnapshot(snap, &error)) {
+      return fail();
+    }
+    g4::DraftStats stats;
+    const auto t1 = now();
+    if (!engine.GenerateDrafted(drafter, start, steps, depth, out.data(),
+                                &stats, &error)) {
+      return fail();
+    }
+    const double s = secs(t1, now());
+    const bool equal = out == plain;
+    const double acceptance = stats.drafted == 0
+                                  ? 0.0
+                                  : static_cast<double>(stats.accepted) /
+                                        static_cast<double>(stats.drafted);
+    const double per_cycle =
+        stats.cycles == 0
+            ? 0.0
+            : static_cast<double>(steps) / static_cast<double>(stats.cycles);
+    std::printf(
+        "%s depth %u: %.2f tok/s, tokens equal %s, acceptance %llu/%llu "
+        "= %.3f, tokens/cycle %.2f, cycles %llu\n",
+        label.c_str(), depth, steps / s, equal ? "yes" : "NO",
+        static_cast<unsigned long long>(stats.accepted),
+        static_cast<unsigned long long>(stats.drafted), acceptance, per_cycle,
+        static_cast<unsigned long long>(stats.cycles));
+    differ += equal ? 0 : 1;
+  }
+  return differ;
+}
+
+/// Per verify pass size N = 1..5 from the snapshot state: one Verify with
+/// cost collection on (per-class hipEvent spans and byte counts, distinct
+/// routed experts from the rows' ids) and N single DecodeSteps timed as
+/// the per-row reference, each rolled back. Prints one VERIFY-REPORT line
+/// per N (a class time of -1.000 ms was not measured: the per-row path).
+/// Returns 0 on success, 1 on an error (already printed).
+int VerifyReport(g4::Engine& engine, const std::vector<std::uint8_t>& snap,
+                 const std::vector<std::int32_t>& ids, std::uint32_t ctx) {
+  std::string error;
+  const auto fail = [&]() {
+    engine.SetVerifyStats(false);
+    std::printf("RESULT verify-report: %s\n", error.c_str());
+    return 1;
+  };
+  const auto now = [] { return std::chrono::steady_clock::now(); };
+  if (!engine.RestoreSnapshot(snap, &error)) {
+    return fail();
+  }
+  engine.SetVerifyStats(true);
+  for (std::uint32_t n = 1; n <= 5; ++n) {
+    std::int32_t rows_in[5] = {0};
+    std::int32_t am[5] = {0};
+    for (std::uint32_t i = 0; i < n; ++i) {
+      rows_in[i] = ids[i % ids.size()];
+    }
+    if (!engine.Verify(rows_in, n, am, nullptr, &error) ||
+        !engine.Rollback(n)) {
+      return fail();
+    }
+    g4::VerifyStats st;
+    if (!engine.LastVerifyStats(&st)) {
+      error = "no verify stats";
+      return fail();
+    }
+    const auto t0 = now();
+    for (std::uint32_t i = 0; i < n; ++i) {
+      if (!engine.DecodeStep(rows_in[i], nullptr, &error)) {
+        return fail();
+      }
+    }
+    const double steps_ms =
+        std::chrono::duration<double, std::milli>(now() - t0).count();
+    if (!engine.Rollback(n)) {
+      error = "rollback";
+      return fail();
+    }
+    const auto gb = [](std::uint64_t bytes) {
+      return static_cast<double>(bytes) / 1.0e9;
+    };
+    const auto gbps = [&](std::uint64_t bytes, float ms) {
+      return ms > 0.0F ? gb(bytes) / (static_cast<double>(ms) / 1000.0) : 0.0;
+    };
+    std::printf(
+        "VERIFY-REPORT ctx %u N %u: verify %.3f ms, steps %.3f ms, shared "
+        "%.3f ms %.4f GB %.1f GB/s, experts %.3f ms %.4f GB %.1f GB/s "
+        "distinct %u, head %.3f ms %.4f GB %.1f GB/s, kv %.3f ms %.4f GB "
+        "%.1f GB/s\n",
+        ctx, n, static_cast<double>(st.total_ms), steps_ms,
+        static_cast<double>(st.shared_ms), gb(st.shared_bytes),
+        gbps(st.shared_bytes, st.shared_ms), static_cast<double>(st.experts_ms),
+        gb(st.experts_bytes), gbps(st.experts_bytes, st.experts_ms),
+        st.distinct_experts, static_cast<double>(st.head_ms), gb(st.head_bytes),
+        gbps(st.head_bytes, st.head_ms), static_cast<double>(st.kv_ms),
+        gb(st.kv_bytes), gbps(st.kv_bytes, st.kv_ms));
+  }
+  engine.SetVerifyStats(false);
+  if (!engine.RestoreSnapshot(snap, &error)) {
+    return fail();
+  }
+  return 0;
+}
+
+/// Drafted against plain decoding per context, on ids repeated to the
+/// context length like --bench: the view check, then per context the
+/// prompt pass and 4 warm-up steps, a snapshot of that start state, and
+/// DraftCompare over `steps` tokens.
+int DraftBench(const std::string& model, const std::string& ids_path,
+               const std::string& drafter_path,
+               const std::vector<std::uint32_t>& contexts,
+               const std::vector<std::uint32_t>& depths, std::uint32_t steps) {
+  if (drafter_path.empty()) {
+    std::printf("RESULT draft-bench: --drafter FILE is required\n");
+    return 1;
+  }
+  std::vector<std::int32_t> base;
+  {
+    File f = Open(ids_path, "rb");
+    std::int32_t v = 0;
+    while (f && std::fread(&v, sizeof(v), 1, f.get()) == 1) {
+      base.push_back(v);
+    }
+  }
+  std::uint32_t longest = 0;
+  for (const auto c : contexts) {
+    longest = std::max(longest, c);
+  }
+  if (base.size() < 2 || longest < 2 || contexts.empty() || depths.empty() ||
+      steps == 0) {
+    std::printf("RESULT draft-bench: arguments\n");
+    return 1;
+  }
+  std::vector<std::int32_t> ids;
+  while (ids.size() < longest) {
+    ids.insert(ids.end(), base.begin(), base.end());
+  }
+  ids[0] = 2;
+  std::string error;
+  g4::EngineOptions opt;
+  opt.max_context = longest + steps + 8;
+  auto engine = g4::Engine::Load(model, opt, &error);
+  std::unique_ptr<g4::MtpGpu> drafter;
+  if (engine) {
+    drafter = g4::MtpGpu::Load(drafter_path, opt.max_context, &error);
+  }
+  if (!engine || !drafter) {
+    std::printf("RESULT draft-bench: load: %s\n", error.c_str());
+    return 1;
+  }
+  int failed = 0;
+  const std::uint32_t vn =
+      std::min<std::uint32_t>(128, static_cast<std::uint32_t>(ids.size()));
+  failed += DraftViewCheck(*engine, *drafter, ids, vn) ? 0 : 1;
+  const std::size_t V = engine->config().vocab_size;
+  std::vector<float> logits(V);
+  for (const auto ctx : contexts) {
+    engine->Reset();
+    if (!engine->Prefill(ids.data(), ctx, logits.data(), &error)) {
+      std::printf("RESULT draft-bench: prompt pass %u: %s\n", ctx,
+                  error.c_str());
+      return 1;
+    }
+    const auto first = static_cast<std::int32_t>(Argmax(logits.data(), V));
+    std::vector<std::int32_t> warm(4);
+    std::vector<std::uint8_t> snap;
+    if (!engine->Generate(first, 4, warm.data(), &error) ||
+        !engine->SaveSnapshot(snap, &error)) {
+      std::printf("RESULT draft-bench: warm-up: %s\n", error.c_str());
+      return 1;
+    }
+    const int r =
+        DraftCompare(*engine, *drafter, snap, warm.back(), steps, depths,
+                     "DRAFT-BENCH ctx " + std::to_string(ctx));
+    if (r < 0) {
+      return 1;
+    }
+    failed += r;
+    if (VerifyReport(*engine, snap, ids, ctx) != 0) {
+      return 1;
+    }
+  }
+  std::printf("RESULT draft-bench: %s\n", failed == 0 ? "PASS" : "FAIL");
+  return failed == 0 ? 0 : 1;
+}
+
+/// Drafted against plain decoding per prompt record: the view check on
+/// the first prompt's ids, then per prompt the prompt pass over its ids,
+/// 4 warm-up steps, a snapshot, and DraftCompare over `tokens` tokens.
+int DraftPrompts(const std::string& model,
+                 const std::vector<std::string>& paths,
+                 const std::string& drafter_path,
+                 const std::vector<std::uint32_t>& depths,
+                 std::uint32_t tokens) {
+  if (drafter_path.empty()) {
+    std::printf("RESULT draft-prompts: --drafter FILE is required\n");
+    return 1;
+  }
+  std::vector<std::vector<std::int32_t>> prompts(paths.size());
+  std::uint32_t longest = 0;
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    if (!ReadPromptIds(paths[i], &prompts[i]) || prompts[i].size() < 2) {
+      std::printf("RESULT draft-prompts: cannot read %s\n", paths[i].c_str());
+      return 1;
+    }
+    longest = std::max(longest, static_cast<std::uint32_t>(prompts[i].size()));
+  }
+  if (paths.empty() || depths.empty() || tokens == 0) {
+    std::printf("RESULT draft-prompts: arguments\n");
+    return 1;
+  }
+  std::string error;
+  g4::EngineOptions opt;
+  opt.max_context = longest + tokens + 8;
+  auto engine = g4::Engine::Load(model, opt, &error);
+  std::unique_ptr<g4::MtpGpu> drafter;
+  if (engine) {
+    drafter = g4::MtpGpu::Load(drafter_path, opt.max_context, &error);
+  }
+  if (!engine || !drafter) {
+    std::printf("RESULT draft-prompts: load: %s\n", error.c_str());
+    return 1;
+  }
+  int failed = 0;
+  const std::uint32_t vn = std::min<std::uint32_t>(
+      128, static_cast<std::uint32_t>(prompts[0].size()));
+  failed += DraftViewCheck(*engine, *drafter, prompts[0], vn) ? 0 : 1;
+  const std::size_t V = engine->config().vocab_size;
+  std::vector<float> logits(V);
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    engine->Reset();
+    if (!engine->Prefill(prompts[i].data(), prompts[i].size(), logits.data(),
+                         &error)) {
+      std::printf("RESULT draft-prompts: prompt pass %s: %s\n",
+                  paths[i].c_str(), error.c_str());
+      return 1;
+    }
+    const auto first = static_cast<std::int32_t>(Argmax(logits.data(), V));
+    std::vector<std::int32_t> warm(4);
+    std::vector<std::uint8_t> snap;
+    if (!engine->Generate(first, 4, warm.data(), &error) ||
+        !engine->SaveSnapshot(snap, &error)) {
+      std::printf("RESULT draft-prompts: warm-up: %s\n", error.c_str());
+      return 1;
+    }
+    const std::string name = paths[i].substr(paths[i].find_last_of('/') + 1);
+    const int r = DraftCompare(
+        *engine, *drafter, snap, warm.back(), tokens, depths,
+        "DRAFT-PROMPT " + name + " len " + std::to_string(prompts[i].size()));
+    if (r < 0) {
+      return 1;
+    }
+    failed += r;
+  }
+  std::printf("RESULT draft-prompts: %s\n", failed == 0 ? "PASS" : "FAIL");
   return failed == 0 ? 0 : 1;
 }
 
@@ -1606,6 +2259,262 @@ int VerifyCheck(const std::string& model, const std::string& ids_path,
   }
   std::printf("RESULT verify: %zu starts x N 1..5, %d failed\n", starts.size(),
               failed);
+  return failed == 0 ? 0 : 1;
+}
+
+/// Finding 1.1: Generate must refuse a count whose position + count bound
+/// wraps in 32 bits. Runs last: on unfixed code the wrapped call does not
+/// return, so this waits on a deadline and leaves the bounded worker to die
+/// with the process.
+int Fx1GenerateRejectsWrappedCount(g4::Engine& engine) {
+  std::string error;
+  engine.Reset();
+  for (std::uint32_t r = 0; r < 10; ++r) {
+    if (!engine.DecodeStep(2, nullptr, &error)) {
+      std::printf("FX1 generate-wrap: setup step %u (%s): FAIL\n", r,
+                  error.c_str());
+      return 1;
+    }
+  }
+  if (engine.Position() != 10) {
+    std::printf("FX1 generate-wrap: position %u, want 10: FAIL\n",
+                engine.Position());
+    return 1;
+  }
+  // 10 + 4294967286 wraps to 0 in 32 bits; the bound must still refuse it.
+  constexpr std::uint32_t kWrappedCount = 4294967286u;
+  static std::vector<std::int32_t> out(1 << 20);
+  std::atomic<bool> done{false};
+  std::atomic<bool> accepted{false};
+  std::thread worker([&] {
+    accepted = engine.Generate(2, kWrappedCount, out.data(), nullptr);
+    done = true;
+  });
+  worker.detach();
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (!done.load() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  if (!done.load()) {
+    std::printf(
+        "FX1 generate-wrap: Generate did not refuse a wrapped count "
+        "within 30 s: FAIL\n");
+    std::printf(
+        "RESULT fx1-checks: incomplete (generate-wrap did not "
+        "return)\n");
+    // The worker is still inside the wrapped call (it never returns on
+    // unfixed code): a normal return would destroy the engine under it.
+    // The FAIL is already printed above, so leave immediately.
+    std::_Exit(1);
+  }
+  if (accepted.load()) {
+    std::printf("FX1 generate-wrap: wrapped count accepted: FAIL\n");
+    return 1;
+  }
+  std::printf("FX1 generate-wrap: wrapped count refused: PASS\n");
+  return 0;
+}
+
+/// Finding 2.1: VerifyHidden rows must not survive Reset, a failed Verify or
+/// RestoreSnapshot.
+int Fx1VerifyHiddenInvalidAfterReset(g4::Engine& engine,
+                                     const std::vector<std::int32_t>& ids) {
+  std::string error;
+  std::int32_t am[4] = {0};
+  engine.Reset();
+  if (!engine.Verify(ids.data(), 4, am, nullptr, &error)) {
+    std::printf("FX1 verify-hidden: setup verify (%s): FAIL\n", error.c_str());
+    return 1;
+  }
+  if (engine.VerifyHidden(0) == nullptr) {
+    std::printf("FX1 verify-hidden: setup verify left no row: FAIL\n");
+    return 1;
+  }
+  int bad = 0;
+  std::printf("FX1 verify-hidden: setup verify returned, hidden %s\n",
+              engine.VerifyHidden(0) == nullptr ? "null" : "ready");
+  std::fflush(stdout);
+  engine.Reset();
+  if (engine.VerifyHidden(0) != nullptr) {
+    std::printf("FX1 verify-hidden: row survives Reset: FAIL\n");
+    bad = 1;
+  } else {
+    std::printf("FX1 verify-hidden: row cleared by Reset: PASS\n");
+  }
+  if (!engine.Verify(ids.data(), 4, am, nullptr, &error)) {
+    std::printf("FX1 verify-hidden: second verify (%s): FAIL\n", error.c_str());
+    return 1;
+  }
+  std::int32_t bad_ids[4] = {-1, -1, -1, -1};
+  if (engine.Verify(bad_ids, 4, am, nullptr, nullptr)) {
+    std::printf("FX1 verify-hidden: bad-token verify accepted: FAIL\n");
+    bad = 1;
+  } else if (engine.VerifyHidden(0) != nullptr) {
+    std::printf("FX1 verify-hidden: row survives failed Verify: FAIL\n");
+    bad = 1;
+  } else {
+    std::printf("FX1 verify-hidden: row cleared by failed Verify: PASS\n");
+  }
+  if (!engine.Verify(ids.data(), 4, am, nullptr, &error)) {
+    std::printf("FX1 verify-hidden: third verify (%s): FAIL\n", error.c_str());
+    return 1;
+  }
+  std::vector<std::uint8_t> snap;
+  if (!engine.SaveSnapshot(snap, &error)) {
+    std::printf("FX1 verify-hidden: snapshot (%s): FAIL\n", error.c_str());
+    return 1;
+  }
+  if (!engine.RestoreSnapshot(snap, &error)) {
+    std::printf("FX1 verify-hidden: restore (%s): FAIL\n", error.c_str());
+    return 1;
+  }
+  if (engine.VerifyHidden(0) != nullptr) {
+    std::printf("FX1 verify-hidden: row survives RestoreSnapshot: FAIL\n");
+    bad = 1;
+  } else {
+    std::printf("FX1 verify-hidden: row cleared by RestoreSnapshot: PASS\n");
+  }
+  return bad;
+}
+
+/// Findings 2.2/2.4: restoring a snapshot whose header geometry differs from
+/// the engine's must be refused.
+int Fx1SnapshotGeometryRefused(g4::Engine& engine,
+                               const std::vector<std::int32_t>& ids) {
+  std::string error;
+  engine.Reset();
+  constexpr std::uint32_t kP0 = 32;
+  for (std::uint32_t r = 0; r < kP0; ++r) {
+    if (!engine.DecodeStep(ids[r], nullptr, &error)) {
+      std::printf("FX1 snapshot-geometry: setup step %u (%s): FAIL\n", r,
+                  error.c_str());
+      return 1;
+    }
+  }
+  std::vector<std::uint8_t> snap;
+  if (!engine.SaveSnapshot(snap, &error)) {
+    std::printf("FX1 snapshot-geometry: snapshot (%s): FAIL\n", error.c_str());
+    return 1;
+  }
+  engine.Reset();
+  if (!engine.RestoreSnapshot(snap, &error) || engine.Position() != kP0) {
+    std::printf("FX1 snapshot-geometry: clean restore (%s): FAIL\n",
+                error.c_str());
+    return 1;
+  }
+  int bad = 0;
+  const auto forged = [&](std::size_t off, std::uint8_t mask,
+                          const char* what) {
+    if (snap.size() <= off) {
+      std::printf("FX1 snapshot-geometry: snapshot too short: FAIL\n");
+      bad = 1;
+      return;
+    }
+    std::vector<std::uint8_t> f = snap;
+    f[off] ^= mask;
+    engine.Reset();
+    if (engine.RestoreSnapshot(f, nullptr)) {
+      std::printf("FX1 snapshot-geometry: forged %s accepted: FAIL\n", what);
+      bad = 1;
+    } else {
+      std::printf("FX1 snapshot-geometry: forged %s refused: PASS\n", what);
+    }
+  };
+  forged(12, 0xFF, "ring_rows");
+  forged(24, 0x01, "geometry tail");
+  {
+    std::vector<std::uint8_t> f = snap;
+    const std::uint32_t old_layout = 1;
+    std::memcpy(f.data() + 4, &old_layout, sizeof(old_layout));
+    engine.Reset();
+    std::string why;
+    if (engine.RestoreSnapshot(f, &why)) {
+      std::printf("FX1 snapshot-geometry: old layout version accepted: FAIL\n");
+      bad = 1;
+    } else if (why.find("layout 1") == std::string::npos) {
+      std::printf(
+          "FX1 snapshot-geometry: old layout refused without the "
+          "layout-1 message (%s): FAIL\n",
+          why.c_str());
+      bad = 1;
+    } else {
+      std::printf(
+          "FX1 snapshot-geometry: old layout version refused (%s): "
+          "PASS\n",
+          why.c_str());
+    }
+  }
+  return bad;
+}
+
+/// Finding 3.4: a quantized row whose width is not block aligned must fail
+/// at bind with a clear message. The crafted ref drives the same gate
+/// Binder::Get applies; the reader already rejects such files earlier.
+int Fx1BindRejectsMisalignedQuantRow() {
+  using superroc::models::gemma4::RowAlignmentErrorOf;
+  using superroc::models::gemma4::TensorRef;
+  int bad = 0;
+  TensorRef ref;
+  ref.type = superroc::core::GgmlType::kQ6_K;
+  ref.cols = 2880;  // not a multiple of the 256-element block
+  ref.rows = 8;
+  ref.name = "token_embd.weight";
+  const std::string err = RowAlignmentErrorOf(ref);
+  if (err.empty() || err.find("block aligned") == std::string::npos) {
+    std::printf("FX1 bind-align: misaligned Q6_K row accepted: FAIL\n");
+    bad = 1;
+  } else {
+    std::printf("FX1 bind-align: misaligned Q6_K row refused (%s): PASS\n",
+                err.c_str());
+  }
+  TensorRef aligned;
+  aligned.type = superroc::core::GgmlType::kQ6_K;
+  aligned.cols = 2816;  // a multiple of 256
+  aligned.name = "token_embd.weight";
+  if (!RowAlignmentErrorOf(aligned).empty()) {
+    std::printf("FX1 bind-align: aligned Q6_K row refused: FAIL\n");
+    bad = 1;
+  } else {
+    std::printf("FX1 bind-align: aligned Q6_K row accepted: PASS\n");
+  }
+  return bad;
+}
+
+int Fx1Checks(const std::string& model, const std::string& ids_path) {
+  std::vector<std::int32_t> ids;
+  {
+    File f = Open(ids_path, "rb");
+    std::int32_t v = 0;
+    while (f && std::fread(&v, sizeof(v), 1, f.get()) == 1) {
+      ids.push_back(v);
+    }
+  }
+  if (ids.size() < 64) {
+    std::printf("RESULT fx1-checks: %zu ids, need 64\n", ids.size());
+    return 1;
+  }
+  ids[0] = 2;
+  std::string error;
+  g4::EngineOptions opt;
+  opt.max_context = 8192;
+  auto engine = g4::Engine::Load(model, opt, &error);
+  if (!engine) {
+    std::printf("RESULT fx1-checks: load: %s\n", error.c_str());
+    return 1;
+  }
+  std::printf("FX1 loaded: position %u\n", engine->Position());
+  std::fflush(stdout);
+  // Unbuffered from here: on unfixed code the wrapped Generate call never
+  // returns and the process dies by _Exit/kill/abort, so every line must
+  // survive without normal exit flushing.
+  setvbuf(stdout, nullptr, _IONBF, 0);
+  int failed = 0;
+  failed += Fx1VerifyHiddenInvalidAfterReset(*engine, ids);
+  failed += Fx1SnapshotGeometryRefused(*engine, ids);
+  failed += Fx1BindRejectsMisalignedQuantRow();
+  failed += Fx1GenerateRejectsWrappedCount(*engine);
+  std::printf("RESULT fx1-checks: %d failed\n", failed);
   return failed == 0 ? 0 : 1;
 }
 
@@ -2038,6 +2947,98 @@ int CheckRouter(hipStream_t stream) {
   return gemv_us >= 0.0 && gemm_us >= 0.0 ? 0 : 1;
 }
 
+/// One user turn, greedy. stop_id is the stop token, or the invalid id
+/// when the reply hits the length cap before a stop token.
+int Chat(const std::string& model, const std::string& text,
+         std::uint32_t max_new, const std::string& tokenizer_from) {
+  const std::string& tok_path = tokenizer_from.empty() ? model : tokenizer_from;
+  std::string error;
+  const auto reader = superroc::core::GgufReader::OpenFile(
+      tok_path, &error, superroc::core::GgufReader::FileRole::kMetadata);
+  if (reader == nullptr) {
+    std::printf("CHAT FAIL open %s: %s\n", tok_path.c_str(), error.c_str());
+    return 1;
+  }
+  const auto tokenizer =
+      superroc::tokenization::QwenTokenizer::CreateFromGguf(*reader, &error);
+  if (tokenizer == nullptr) {
+    std::printf("CHAT FAIL tokenizer %s: %s\n", tok_path.c_str(),
+                error.c_str());
+    return 1;
+  }
+  superroc::models::gemma4::chat::Message message;
+  message.role = "user";
+  message.content = superroc::json::Value(text);
+  superroc::models::gemma4::chat::RenderOptions render;
+  render.add_generation_prompt = true;
+  render.enable_thinking = false;
+  const auto prompt =
+      superroc::models::gemma4::chat::RenderChat({message}, render, &error);
+  if (!prompt.has_value()) {
+    std::printf("CHAT FAIL render: %s\n", error.c_str());
+    return 1;
+  }
+  superroc::tokenization::TokenizerOptions enc;
+  enc.add_bos = tokenizer->AddBosToken();
+  enc.add_eos = false;
+  enc.parse_special_tokens = true;
+  const auto encoded = tokenizer->Encode(*prompt, enc);
+  if (encoded.empty()) {
+    std::printf("CHAT FAIL empty prompt\n");
+    return 1;
+  }
+  std::vector<std::int32_t> ids(encoded.size());
+  for (std::size_t i = 0; i < encoded.size(); ++i) {
+    ids[i] = static_cast<std::int32_t>(encoded[i]);
+  }
+  g4::EngineOptions opt;
+  opt.max_context = static_cast<std::uint32_t>(ids.size()) + max_new + 8;
+  auto engine = g4::Engine::Load(model, opt, &error);
+  if (!engine) {
+    std::printf("CHAT FAIL load: %s\n", error.c_str());
+    return 1;
+  }
+  const std::size_t vocab = engine->config().vocab_size;
+  std::vector<float> logits(vocab);
+  if (!engine->Prefill(ids.data(), ids.size(), logits.data(), &error)) {
+    std::printf("CHAT FAIL prefill: %s\n", error.c_str());
+    return 1;
+  }
+  std::vector<superroc::tokenization::TokenId> kept;
+  kept.reserve(max_new);
+  const char* reason = "length";
+  auto stop_id = superroc::tokenization::kInvalidTokenId;
+  for (std::uint32_t n = 0; n < max_new; ++n) {
+    const auto next = static_cast<superroc::tokenization::TokenId>(
+        Argmax(logits.data(), vocab));
+    if (tokenizer->IsStopToken(next)) {
+      reason = "stop";
+      stop_id = next;
+      break;
+    }
+    kept.push_back(next);
+    if (!engine->DecodeStep(static_cast<std::int32_t>(next), logits.data(),
+                            &error)) {
+      std::printf("CHAT FAIL step: %s\n", error.c_str());
+      return 1;
+    }
+  }
+  const std::string reply = tokenizer->Decode(kept);
+  std::printf(
+      "CHAT prompt_tokens %zu completion_tokens %zu stop_reason %s "
+      "stop_id %u\n",
+      ids.size(), kept.size(), reason, stop_id);
+  std::printf("CHAT reply: %s\n", reply.c_str());
+  if (reply.find("<turn|>") != std::string::npos ||
+      reply.find("<eos>") != std::string::npos ||
+      reply.find("<|turn>") != std::string::npos) {
+    std::printf("CHAT FAIL marker\n");
+    return 1;
+  }
+  std::printf("CHAT PASS\n");
+  return 0;
+}
+
 }  // namespace
 
 int GemvCheck() {
@@ -2087,7 +3088,17 @@ int main(int argc, char** argv) {
   std::string gate, floor_path, ppl_ids;
   std::uint32_t ppl_ctx = 4096, ppl_chunks = 1;
   std::string pvs_ids, state_ids, bench_ids, verify_ids, dump_ids, dump_out;
+  std::string fx1_ids;
   std::uint32_t dump_rows = 1024;
+  std::string draft_bench_ids, drafter_path;
+  std::string chat_text, tokenizer_from;
+  bool chat_mode = false;
+  bool have_max_new = false;
+  std::uint32_t max_new = 0;
+  std::vector<std::string> draft_prompt_paths;
+  std::vector<std::uint32_t> draft_contexts = {512, 4096};
+  std::vector<std::uint32_t> draft_depths = {1, 2, 3, 4};
+  std::uint32_t draft_tokens = 200;
   std::vector<std::uint32_t> bench_contexts = {512, 4096, 32768};
   std::uint32_t bench_steps = 64;
   std::vector<std::uint32_t> state_starts = {300, 1100, 2100};
@@ -2115,12 +3126,43 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "gemma4_gpu_test: unknown --inject %s\n", argv[i]);
         return 2;
       }
+    } else if (a == "--ppl-buckets" && has) {
+      g_ppl_buckets =
+          static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+    } else if (a == "--ppl-dump-rows" && has) {
+      std::istringstream rows_in(argv[++i]);
+      std::uint32_t r = 0;
+      while (rows_in >> r) {
+        g_ppl_dump_rows.push_back(r);
+      }
+    } else if (a == "--score-from" && has) {
+      g_ppl_score_from =
+          static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
     } else if (a == "--ppl" && has) {
       ppl_ids = argv[++i];
     } else if (a == "--prompt-vs-step" && has) {
       pvs_ids = argv[++i];
     } else if (a == "--bench" && has) {
       bench_ids = argv[++i];
+    } else if (a == "--draft-bench" && has) {
+      draft_bench_ids = argv[++i];
+    } else if (a == "--draft-prompts" && has) {
+      std::istringstream list(argv[++i]);
+      std::string one;
+      while (std::getline(list, one, ',')) {
+        draft_prompt_paths.push_back(one);
+      }
+    } else if (a == "--drafter" && has) {
+      drafter_path = argv[++i];
+    } else if (a == "--depths" && has) {
+      draft_depths.clear();
+      std::istringstream list(argv[++i]);
+      std::uint32_t v = 0;
+      while (list >> v) {
+        draft_depths.push_back(v);
+      }
+    } else if (a == "--tokens" && has) {
+      draft_tokens = static_cast<std::uint32_t>(std::atoi(argv[++i]));
     } else if (a == "--contexts" && has) {
       bench_contexts.clear();
       std::istringstream list(argv[++i]);
@@ -2128,6 +3170,7 @@ int main(int argc, char** argv) {
       while (list >> v) {
         bench_contexts.push_back(v);
       }
+      draft_contexts = bench_contexts;
     } else if (a == "--steps" && has) {
       bench_steps = static_cast<std::uint32_t>(std::atoi(argv[++i]));
     } else if (a == "--dump-hidden" && has && i + 2 < argc) {
@@ -2137,6 +3180,8 @@ int main(int argc, char** argv) {
       dump_rows = static_cast<std::uint32_t>(std::atoi(argv[++i]));
     } else if (a == "--verify-check" && has) {
       verify_ids = argv[++i];
+    } else if (a == "--fx1-checks" && has) {
+      fx1_ids = argv[++i];
     } else if (a == "--state" && has) {
       state_ids = argv[++i];
     } else if (a == "--starts" && has) {
@@ -2171,10 +3216,32 @@ int main(int argc, char** argv) {
       while (s >> b) {
         blocks.push_back(b);
       }
+    } else if (a == "--chat" && has) {
+      chat_mode = true;
+      chat_text = argv[++i];
+    } else if (a == "--max-new" && has) {
+      have_max_new = true;
+      max_new = static_cast<std::uint32_t>(std::atoi(argv[++i]));
+    } else if (a == "--tokenizer-from" && has) {
+      tokenizer_from = argv[++i];
     } else {
       std::fprintf(stderr, "gemma4_gpu_test: unknown argument %s\n", argv[i]);
       return 2;
     }
+  }
+  if (chat_mode || have_max_new || !tokenizer_from.empty()) {
+    const bool other =
+        !gate.empty() || !dump_ids.empty() || !verify_ids.empty() ||
+        !bench_ids.empty() || !draft_bench_ids.empty() ||
+        !draft_prompt_paths.empty() || !state_ids.empty() || !pvs_ids.empty() ||
+        !ppl_ids.empty() || !teachers.empty();
+    if (other || !chat_mode || !have_max_new) {
+      std::fprintf(stderr,
+                   "gemma4_gpu_test: --chat TEXT --max-new N "
+                   "[--tokenizer-from FILE]\n");
+      return 2;
+    }
+    return Chat(model, chat_text, max_new, tokenizer_from);
   }
   if (!gate.empty()) {
     return BlockGate(model, gate, floor_path, blocks);
@@ -2185,8 +3252,19 @@ int main(int argc, char** argv) {
   if (!verify_ids.empty()) {
     return VerifyCheck(model, verify_ids, state_starts);
   }
+  if (!fx1_ids.empty()) {
+    return Fx1Checks(model, fx1_ids);
+  }
   if (!bench_ids.empty()) {
     return Bench(model, bench_ids, bench_contexts, bench_steps);
+  }
+  if (!draft_bench_ids.empty()) {
+    return DraftBench(model, draft_bench_ids, drafter_path, draft_contexts,
+                      draft_depths, bench_steps);
+  }
+  if (!draft_prompt_paths.empty()) {
+    return DraftPrompts(model, draft_prompt_paths, drafter_path, draft_depths,
+                        draft_tokens);
   }
   if (!state_ids.empty()) {
     return State(model, state_ids, state_starts);

@@ -91,6 +91,13 @@ public:
         }
       }
     }
+    if (pre_tokenizer_ == PreTokenizer::kGemma4) {
+      for (TokenId id : gemma4_stop_ids_) {
+        if (token == id) {
+          return true;
+        }
+      }
+    }
     // <|eot|> ends a Muse Glimmer turn. <|eom|> is only a channel boundary.
     // Qwen pre-tokenizers do not consult eot_token_id_.
     return pre_tokenizer_ == PreTokenizer::kLlama4 && token == eot_token_id_;
@@ -98,6 +105,9 @@ public:
 
   [[nodiscard]] std::optional<TokenId> FindSpecialToken(
       std::string_view token_str) const noexcept;
+  /// Whole-vocabulary lookup by exact piece text, any token type.
+  [[nodiscard]] std::optional<TokenId> FindVocabToken(
+      std::string_view text) const;
   [[nodiscard]] bool IsSpecialToken(TokenId id) const noexcept;
 
   // GLIMMER: tokenizer.ggml.pre == "llama4" is the GPT-4o splitter.
@@ -212,6 +222,8 @@ private:
   // Flint generation_config eos extras: <|user|> <|observation|> <|developer|>.
   std::array<TokenId, 3> flint_stop_ids_{kInvalidTokenId, kInvalidTokenId,
                                          kInvalidTokenId};
+  // Gemma 4 stops on <eos> and <turn|>, looked up when the file is read.
+  std::array<TokenId, 2> gemma4_stop_ids_{kInvalidTokenId, kInvalidTokenId};
 };
 
 }  // namespace superroc::tokenization

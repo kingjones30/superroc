@@ -8,6 +8,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 
 #include "src/models/gemma4/hip/gemma4_kernels.hpp"
 
@@ -49,6 +50,17 @@ Gemma4Status Gemma4AttnTail(const float* o, const float* x,
                             float* m_out, float* router_in_out,
                             float* moe_in_out, hipStream_t stream);
 
+/// The attention tail of `rows` rows in one launch (one block per row):
+/// every row runs Gemma4AttnTail's exact body on its own row (bit-identical
+/// per row). All row pointers are [rows][dim]; `attn_post_norm_out` may be
+/// null.
+Gemma4Status Gemma4AttnTailRows(
+    const float* o, const float* x, const float* w_post_attn,
+    const float* w_ffn_norm, const float* w_router_scale, float router_s,
+    const float* w_pre_ffw2, float eps, std::size_t dim, std::uint32_t rows,
+    float* attn_post_norm_out, float* attn_out, float* m_out,
+    float* router_in_out, float* moe_in_out, hipStream_t stream);
+
 /// The feed-forward tail of one decode row in one launch: the norm of `moe`
 /// (weight `w_post_ffw2`) into `ffn_moe_out`, the residual
 /// `combined = m + normed_moe`, the norm of `combined` (weight `w_post_ffw`)
@@ -65,6 +77,19 @@ Gemma4Status Gemma4FfnTail(const float* moe, const float* m,
                            float eps, std::size_t dim, float* ffn_moe_out,
                            float* combined_out, float* post_norm_out,
                            float* x_out, hipStream_t stream);
+
+/// The feed-forward tail of `rows` rows in one launch (one block per row):
+/// every row runs Gemma4FfnTail's exact body on its own row (bit-identical
+/// per row). All row pointers are [rows][dim]; the three traced outputs may
+/// be null.
+Gemma4Status Gemma4FfnTailRows(const float* moe, const float* m,
+                               const float* attn_out, const float* w_post_ffw2,
+                               const float* w_post_ffw,
+                               const float* layer_scale, float eps,
+                               std::size_t dim, std::uint32_t rows,
+                               float* ffn_moe_out, float* combined_out,
+                               float* post_norm_out, float* x_out,
+                               hipStream_t stream);
 
 }  // namespace superroc::models::gemma4::gpu
 

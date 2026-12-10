@@ -21,6 +21,42 @@
 
 namespace superroc::models::gemma4::gpu {
 
+struct MtpTargetView;
+class MtpGpu;
+
+/// Totals of one GenerateDrafted call: verify rounds, tokens the drafter
+/// proposed, and proposals the target's own argmax confirmed.
+struct DraftStats {
+  std::uint64_t cycles{0};
+  std::uint64_t drafted{0};
+  std::uint64_t accepted{0};
+};
+
+/// Cost of the last Verify call (analysis use; filled only while stats are
+/// enabled with SetVerifyStats, or under GEMMA4_VERIFY_TIMES=1). Times are
+/// hipEvent spans on the engine stream; a negative time was not measured
+/// (the per-row path measures only the total). Byte counts follow the
+/// launch structure: shared = the Q/K/V/O projections, the dense gate/up/
+/// down and the router matrix of every block, each read once per batched
+/// pass (n times on the per-row path; the router matrix is launched per
+/// row and counted once); head = the tied embedding matrix; experts =
+/// distinct routed experts (summed over blocks and 8-row chunks) times the
+/// bytes of one expert; kv = the stored K/V rows the rows' attention
+/// reads (sliding: K and V over the window; full: the V-hat plane).
+struct VerifyStats {
+  std::uint32_t rows{0};
+  float total_ms{-1.0F};
+  float shared_ms{-1.0F};
+  float experts_ms{-1.0F};
+  float head_ms{-1.0F};
+  float kv_ms{-1.0F};
+  std::uint64_t shared_bytes{0};
+  std::uint64_t experts_bytes{0};
+  std::uint64_t head_bytes{0};
+  std::uint64_t kv_bytes{0};
+  std::uint32_t distinct_experts{0};
+};
+
 /// A deliberate defect, for calibrating the per-block gate only (CONTRACT
 /// 9.1): each one is a bug the gate must catch. Never set outside a test.
 enum class EngineInject : std::uint8_t {
@@ -45,6 +81,10 @@ struct EngineOptions {
   std::uint32_t max_context{8192};
   /// Gate calibration only.
   EngineInject inject{EngineInject::kNone};
+  /// Runs one short prompt pass at the end of Load (see Load) so the
+  /// first-pass setup is paid there and the caller's first prompt is warm;
+  /// the session is left at position 0. Off only for measuring that cost.
+  bool warm_up{true};
 };
 
 /// Called with (block, name, host data, width, rows) after each traced
@@ -62,7 +102,10 @@ public:
 
   /// Opens the GGUF, binds every tensor (G1 binder), uploads the weights
   /// (Q8_0_ROCMFPX repacked to Q8_0), warms the FP4 GEMV slots for the
-  /// largest reduction width (8192) and allocates the session state.
+  /// largest reduction width (8192), allocates the session state, and (with
+  /// options.warm_up) runs one 64-token prompt pass, then resets: the
+  /// lazy prompt scratch and the prompt-only code objects are paid here
+  /// and the session is returned at position 0.
   [[nodiscard]] static std::unique_ptr<Engine> Load(
       const std::string& path, const EngineOptions& options,
       std::string* error_msg = nullptr);
@@ -78,14 +121,18 @@ public:
   [[nodiscard]] std::uint32_t Position() const noexcept;
   /// Rolls back r committed positions (r <= 2048).
   [[nodiscard]] bool Rollback(std::uint32_t r) noexcept;
-  /// The state at the current token boundary (CONTRACT section 3): header,
-  /// then per sliding block the K and V rows of positions max(0, P - window
+  /// The state at the current token boundary (CONTRACT section 3): header
+  /// (magic, layout version, P, ring rows, window, block count, the
+  /// sliding/full pattern and the per-layer KV heads and head dims), then
+  /// per sliding block the K and V rows of positions max(0, P - window
   /// + 1) .. P - 1 in position order, then per full block V-hat rows 0 ..
   /// P - 1. F16 as stored.
   [[nodiscard]] bool SaveSnapshot(std::vector<std::uint8_t>& out,
                                   std::string* error_msg = nullptr) const;
-  /// Restores a snapshot of the same layout and window; refuses one whose
-  /// position does not fit this session.
+  /// Restores a snapshot written by the same model geometry; refuses one
+  /// whose position does not fit this session or whose header geometry
+  /// (ring rows, window, block count, block pattern, per-layer KV heads
+  /// and head dims) differs, including older layout versions.
   [[nodiscard]] bool RestoreSnapshot(const std::vector<std::uint8_t>& in,
                                      std::string* error_msg = nullptr);
 
@@ -102,9 +149,10 @@ public:
                               std::int32_t* out,
                               std::string* error_msg = nullptr);
   /// The N-row verify entry (speculative decoding; CONTRACT 6): tokens[0..n)
-  /// at Position() .. Position()+n-1, each row exactly one decode step (the
-  /// same kernels and order as DecodeStep, so every row's logits are
-  /// bit-identical to the single step's). argmax[i] = the greedy token after
+  /// at Position() .. Position()+n-1, each row with exactly a decode step's
+  /// arithmetic (multi-row kernels documented bit-identical per row, so
+  /// every row's logits are bit-identical to the single step's). argmax[i]
+  /// = the greedy token after
   /// row i; logits (host, n x vocab) when non-null. Commits n positions: the
   /// caller rolls back the rejected rows (Rollback). n <= 16.
   [[nodiscard]] bool Verify(const std::int32_t* tokens, std::uint32_t n,
@@ -112,8 +160,42 @@ public:
                             std::string* error_msg = nullptr);
   /// Device pointer to the pre-output-norm hidden row (block 29's output) of
   /// verify row `row` of the last Verify, or null; valid until the next
-  /// DecodeStep / Generate / Verify / Rollback.
+  /// DecodeStep / Generate / Verify / Rollback. Reset, RestoreSnapshot and
+  /// a failed Verify clear the rows, so they never describe another
+  /// session's tokens.
   [[nodiscard]] const float* VerifyHidden(std::uint32_t row) const noexcept;
+  /// Turns Verify cost collection on or off (off at load). While on, each
+  /// Verify records per-class hipEvents and copies the routed ids to the
+  /// host; the numbers land in LastVerifyStats. Analysis use: leave it off
+  /// in timed generation.
+  void SetVerifyStats(bool on);
+  /// Copies the last collected VerifyStats to `out`; false when no Verify
+  /// has run with stats on (or the last one failed).
+  [[nodiscard]] bool LastVerifyStats(VerifyStats* out) const;
+
+  /// The live target views a drafter reads (gemma4_mtp.hpp): the last
+  /// sliding block's ring (block 28), the last full block's V-hat plane and
+  /// k_norm (block 29), and token_embd with its stored type, in the layout
+  /// the drafter's own test builds by hand. The pointers are the session's
+  /// own state and stay valid while the engine lives; their contents are
+  /// the state at the current Position().
+  [[nodiscard]] bool DrafterView(MtpTargetView* out) const;
+
+  /// Greedy decoding of `count` tokens from `token` at Position() with the
+  /// drafter proposing `depth` tokens per cycle (depth <= 15): each cycle
+  /// drafts from (the last sampled token, the pre-output-norm hidden row
+  /// of the last committed row) at Position(), verifies the sampled token
+  /// plus the drafts in one Verify, keeps the longest prefix the target's
+  /// argmax confirms plus that row's own argmax, and rolls the rest back.
+  /// The first row runs without a draft, which is what produces the first
+  /// hidden row. out and the committed positions are exactly Generate's:
+  /// the drafter changes only how many target rows confirm each token.
+  /// `stats`, when non-null, is zeroed first. On failure the cycles
+  /// completed so far stay committed and written.
+  [[nodiscard]] bool GenerateDrafted(MtpGpu& drafter, std::int32_t token,
+                                     std::uint32_t count, std::uint32_t depth,
+                                     std::int32_t* out, DraftStats* stats,
+                                     std::string* error_msg = nullptr);
 
   /// Copies the final-norm hidden row of the last DecodeStep (the head's
   /// input, hidden floats) to `host`. Analysis use (head design).

@@ -1,0 +1,629 @@
+// gemma4_mtp.hip — implementation of gemma4_mtp.hpp.
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <utility>
+
+#include "src/models/gemma4/hip/gemma4_attention.hpp"
+#include "src/models/gemma4/hip/gemma4_moe.hpp"
+#include "src/models/gemma4/hip/gemma4_mtp.hpp"
+#include "src/models/gemma4/hip/gemma4_ops.hpp"
+#include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "src/models/qwen/hip/ops/token.hpp"
+
+namespace superroc::models::gemma4::gpu {
+namespace {
+
+using core::GgmlType;
+
+constexpr int kWave = 32;
+/// A RoPE factor above this marks an identity pair (CONTRACT 1: 1e30).
+constexpr float kIdentityFactor = 1e20F;
+
+__device__ __forceinline__ float WaveSum(float x) {
+#pragma unroll
+  for (int bit = 16; bit >= 1; bit >>= 1) {
+    x += __shfl_xor(x, bit, kWave);
+  }
+  return x;
+}
+
+/// One wave per head; lane l owns pairs [kPairs l, kPairs l + kPairs) of
+/// both halves. The norm and RoPE arithmetic of the target's q kernel:
+/// square sum in lane order then the wave tree, every product rounded, the
+/// angle by the running product theta_{i+1} = theta_i * theta_scale.
+template<int kPairs>
+__global__ void __launch_bounds__(128)
+    MtpQNormRopeKernel(float* q, const float* q_norm, const float* factors,
+                       float eps, float theta_scale, std::uint32_t heads,
+                       std::uint32_t pos) {
+#pragma clang fp contract(off)
+  constexpr std::uint32_t kDim = 64 * kPairs;
+  constexpr std::uint32_t kHalf = kDim / 2;
+  const int lane = static_cast<int>(threadIdx.x) % kWave;
+  const std::uint32_t head =
+      blockIdx.x * (blockDim.x / kWave) + threadIdx.x / kWave;
+  if (head >= heads) {
+    return;
+  }
+  float* src = q + static_cast<std::size_t>(head) * kDim;
+  const std::uint32_t d0 = static_cast<std::uint32_t>(lane) * kPairs;
+  float lo[kPairs];
+  float hi[kPairs];
+#pragma unroll
+  for (int i = 0; i < kPairs; ++i) {
+    lo[i] = src[d0 + i];
+    hi[i] = src[kHalf + d0 + i];
+  }
+  float ss = 0.0F;
+#pragma unroll
+  for (int i = 0; i < kPairs; ++i) {
+    ss = __fadd_rn(ss, __fmul_rn(lo[i], lo[i]));
+  }
+#pragma unroll
+  for (int i = 0; i < kPairs; ++i) {
+    ss = __fadd_rn(ss, __fmul_rn(hi[i], hi[i]));
+  }
+  ss = WaveSum(ss);
+  const float mean = ss / static_cast<float>(kDim);
+  const float scale = 1.0F / sqrtf(mean + eps);
+  float theta = static_cast<float>(pos);
+  for (std::uint32_t i = 0; i < d0; ++i) {
+    theta = __fmul_rn(theta, theta_scale);
+  }
+#pragma unroll
+  for (int i = 0; i < kPairs; ++i) {
+    float a = __fmul_rn(__fmul_rn(lo[i], scale), q_norm[d0 + i]);
+    float b = __fmul_rn(__fmul_rn(hi[i], scale), q_norm[kHalf + d0 + i]);
+    const float factor = factors != nullptr ? factors[d0 + i] : 1.0F;
+    if (factor <= kIdentityFactor) {
+      float sn = 0.0F;
+      float cs = 1.0F;
+      sincosf(theta / factor, &sn, &cs);
+      const float ra = a * cs - b * sn;
+      const float rb = a * sn + b * cs;
+      a = ra;
+      b = rb;
+    }
+    lo[i] = a;
+    hi[i] = b;
+    theta = __fmul_rn(theta, theta_scale);
+  }
+#pragma unroll
+  for (int i = 0; i < kPairs; ++i) {
+    src[d0 + i] = lo[i];
+    src[kHalf + d0 + i] = hi[i];
+  }
+}
+
+__global__ void MtpMapIdsKernel(const std::uint32_t* __restrict__ index,
+                                const std::int32_t* __restrict__ map,
+                                std::uint32_t n, std::uint32_t map_size,
+                                std::uint32_t* __restrict__ out) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    const std::uint32_t k = index[i];
+    out[i] = k < map_size ? static_cast<std::uint32_t>(map[k]) : 0U;
+  }
+}
+
+/// x[i] = src[i] (device copy of the fed hidden row into the concat input).
+bool DevCopyAsync(void* d, const void* s, std::size_t n, hipStream_t st) {
+  return hipMemcpyAsync(d, s, n, hipMemcpyDeviceToDevice, st) == hipSuccess;
+}
+
+struct DevMat {
+  void* p{nullptr};
+  GgmlType type{GgmlType::kQ8_0};
+  std::size_t rows{0};
+  std::size_t cols{0};
+};
+
+struct DevBlock {
+  bool sliding{true};
+  std::uint32_t head_dim{0};
+  DevMat q, o, gate, up, down;
+  float* attn_norm{nullptr};
+  float* q_norm{nullptr};
+  float* post_attention_norm{nullptr};
+  float* ffn_norm{nullptr};
+  float* post_ffw_norm{nullptr};
+  float* out_scale{nullptr};
+};
+
+}  // namespace
+
+Gemma4Status Gemma4MtpQNormRope(float* q, const float* q_norm,
+                                const float* factors, float eps, float base,
+                                std::uint32_t head_dim, std::uint32_t heads,
+                                std::uint32_t pos, hipStream_t stream) {
+  if (q == nullptr || q_norm == nullptr || heads == 0 || heads > 64 ||
+      (head_dim != 256 && head_dim != 512) || !(base > 0.0F)) {
+    return Gemma4Status::kBadArgument;
+  }
+  // The reference forward's expression, evaluated on the host.
+  const float theta_scale =
+      std::pow(base, -2.0F / static_cast<float>(head_dim));
+  const std::uint32_t per_block = 4;
+  const std::uint32_t blocks = (heads + per_block - 1) / per_block;
+  if (head_dim == 256) {
+    MtpQNormRopeKernel<4><<<blocks, per_block * kWave, 0, stream>>>(
+        q, q_norm, factors, eps, theta_scale, heads, pos);
+  } else {
+    MtpQNormRopeKernel<8><<<blocks, per_block * kWave, 0, stream>>>(
+        q, q_norm, factors, eps, theta_scale, heads, pos);
+  }
+  return hipGetLastError() == hipSuccess ? Gemma4Status::kOk
+                                         : Gemma4Status::kLaunchFailed;
+}
+
+Gemma4Status Gemma4MtpMapIds(const std::uint32_t* index,
+                             const std::int32_t* map, std::uint32_t map_size,
+                             std::uint32_t n, std::uint32_t* out,
+                             hipStream_t stream) {
+  if (index == nullptr || map == nullptr || out == nullptr || n == 0 ||
+      map_size == 0) {
+    return Gemma4Status::kBadArgument;
+  }
+  MtpMapIdsKernel<<<(n + 255) / 256, 256, 0, stream>>>(index, map, n, map_size,
+                                                       out);
+  return hipGetLastError() == hipSuccess ? Gemma4Status::kOk
+                                         : Gemma4Status::kLaunchFailed;
+}
+
+struct MtpGpu::Impl {
+  std::unique_ptr<core::GgufReader> reader;
+  MtpWeights w;
+  std::size_t weight_bytes{0};
+  std::vector<void*> allocations;
+  DevMat head, pre, post;
+  float* output_norm{nullptr};
+  float* rope_freqs{nullptr};
+  std::vector<DevBlock> blocks;
+  // Shortlist (empty: the full head).
+  DevMat head_sl;
+  std::int32_t* sl_map{nullptr};
+  std::uint32_t sl_size{0};
+  // Scratch.
+  float *x0{}, *x{}, *n{}, *q{}, *att{}, *o{}, *attn_out{}, *m{}, *f{},
+      *logits{}, *h[2]{};
+  std::uint32_t* index{nullptr};
+  std::uint32_t* toks{nullptr};  ///< [kMaxDepth + 1]
+  void* attn_scratch{nullptr};
+  std::size_t attn_scratch_bytes{0};
+  std::uint32_t max_context{0};
+  int cur_h{0};
+
+  // Stage trace (SetTrace): the rows of the last step, copied device to
+  // device after each stage so a test reads them back and bisects a
+  // difference to one operator.
+  bool trace{false};
+  MtpStageRows rows;
+  float* tr_embedding{nullptr};
+  float* tr_pre{nullptr};
+  float* tr_block_x_in{nullptr};
+  float* tr_block_n{nullptr};
+  float* tr_block_q{nullptr};
+  float* tr_block_att{nullptr};
+  float* tr_block_o{nullptr};
+  float* tr_block_o_norm{nullptr};
+  float* tr_block_attn_out{nullptr};
+  float* tr_block_m{nullptr};
+  float* tr_block_ffn{nullptr};
+  float* tr_block_x_out{nullptr};
+  float* tr_final_n{nullptr};
+  float* tr_h_out{nullptr};
+  std::size_t tr_q_stride{0};
+
+  static constexpr std::uint32_t kMaxDepth = 16;
+
+  ~Impl() {
+    for (void* p : allocations) {
+      (void)hipFree(p);
+    }
+  }
+
+  void* Alloc(std::size_t bytes) {
+    void* p = nullptr;
+    if (hipMalloc(&p, std::max<std::size_t>(bytes, 1)) != hipSuccess) {
+      return nullptr;
+    }
+    allocations.push_back(p);
+    return p;
+  }
+  float* AllocF(std::size_t n) { return static_cast<float*>(Alloc(n * 4)); }
+
+  bool Upload(const TensorRef& t, DevMat* d) {
+    const std::size_t bytes = t.SizeBytes();
+    d->p = Alloc(bytes);
+    d->type = t.type;
+    d->rows = static_cast<std::size_t>(t.rows);
+    d->cols = static_cast<std::size_t>(t.cols);
+    weight_bytes += bytes;
+    return d->p != nullptr &&
+           hipMemcpy(d->p, t.data, bytes, hipMemcpyHostToDevice) == hipSuccess;
+  }
+  float* UploadVec(const VectorRef& v) {
+    const std::size_t n = static_cast<std::size_t>(v.tensor.cols);
+    float* p = AllocF(n);
+    weight_bytes += n * 4;
+    if (p == nullptr || hipMemcpy(p, v.tensor.data, n * 4,
+                                  hipMemcpyHostToDevice) != hipSuccess) {
+      return nullptr;
+    }
+    return p;
+  }
+
+  void Gemv(const DevMat& m, const float* in, float* out, hipStream_t st) {
+    superroc::hip::LaunchGEMV(m.p, m.type, in, out, m.rows, m.cols, st);
+  }
+
+  bool Fail(std::string* e, const std::string& what) {
+    if (e != nullptr) {
+      *e = what;
+    }
+    return false;
+  }
+
+  /// Keeps `n` floats of a stage row when the trace is on.
+  void Trace(const float* src, float* dst, std::size_t n, hipStream_t st) {
+    if (trace && src != nullptr && dst != nullptr) {
+      (void)DevCopyAsync(dst, src, n * sizeof(float), st);
+    }
+  }
+
+  bool StepImpl(const MtpTargetView& t, const std::uint32_t* d_token,
+                const float* h_in, std::uint32_t pos, std::uint32_t* d_next,
+                hipStream_t st, std::string* e) {
+    const MtpConfig& c = w.config;
+    const std::size_t H = c.hidden_size;
+    const std::size_t TH = c.target_hidden_size;
+    // Every step of a chain reads the same target keys: the drafter writes no
+    // state, so only q changes. The sliding mask of the reference is
+    // pos - 1023 .. pos - 1, so the target's ring must cover the drafter's
+    // window; a narrower ring is refused rather than read short.
+    if (pos == 0 || pos > max_context || t.embd == nullptr ||
+        t.target_hidden != TH || t.swa.k == nullptr || t.swa.v == nullptr ||
+        t.full.vhat == nullptr || t.full_k_norm == nullptr ||
+        c.sliding_window < 2 || t.swa.window < c.sliding_window ||
+        t.swa.head_dim != c.key_length_swa ||
+        // The sliding decode kernel pairs two query heads with one KV head.
+        t.swa.kv_heads * 2 != c.num_heads || t.full.head_dim != c.key_length ||
+        t.full.kv_heads == 0 || c.num_heads % t.full.kv_heads != 0 ||
+        pos > t.full.capacity) {
+      return Fail(e, "draft step: bad position or target view");
+    }
+    superroc::hip::LaunchEmbeddingLookup(t.embd, t.embd_type, d_token, x0, TH,
+                                         st);
+    if (Gemma4Scale(x0, TH, std::sqrt(static_cast<float>(TH)), st) !=
+            Gemma4Status::kOk ||
+        !DevCopyAsync(x0 + TH, h_in, TH * sizeof(float), st)) {
+      return Fail(e, "draft input");
+    }
+    Trace(x0, tr_embedding, 2 * TH, st);
+    Gemv(pre, x0, x, st);
+    Trace(x, tr_pre, H, st);
+    for (std::uint32_t b = 0; b < c.block_count; ++b) {
+      const DevBlock& l = blocks[b];
+      const std::uint32_t d = l.head_dim;
+      const std::size_t at = static_cast<std::size_t>(b);
+      Trace(x, tr_block_x_in + at * H, H, st);
+      superroc::hip::LaunchRMSNorm(x, l.attn_norm, n, H, c.rms_eps, st);
+      Trace(n, tr_block_n + at * H, H, st);
+      Gemv(l.q, n, q, st);
+      if (Gemma4MtpQNormRope(
+              q, l.q_norm, l.sliding ? nullptr : rope_freqs, c.rms_eps,
+              l.sliding ? c.rope_freq_base_swa : c.rope_freq_base, d,
+              c.num_heads, pos, st) != Gemma4Status::kOk) {
+        return Fail(e, "q norm rope");
+      }
+      const std::size_t qw = static_cast<std::size_t>(c.num_heads) * d;
+      Trace(q, tr_block_q + at * tr_q_stride, qw, st);
+      Gemma4Status s = Gemma4Status::kOk;
+      if (l.sliding) {
+        // Keys pos - 1023 .. pos - 1: the target kernel at pos - 1 with a
+        // window one shorter than the drafter's.
+        Gemma4RingView ring = t.swa;
+        ring.window = c.sliding_window - 1;
+        s = Gemma4AttnSlidingDecode(q, ring, pos - 1, c.num_heads, att,
+                                    attn_scratch, attn_scratch_bytes, st);
+      } else {
+        Gemma4RopeParams rope;
+        rope.base = c.rope_freq_base;
+        rope.factors = rope_freqs;
+        rope.head_dim = d;
+        s = Gemma4AttnFullDecode(q, t.full, t.full_k_norm, rope, pos - 1,
+                                 c.num_heads, att, attn_scratch,
+                                 attn_scratch_bytes, st);
+      }
+      if (s != Gemma4Status::kOk) {
+        return Fail(e, "draft attention");
+      }
+      Trace(att, tr_block_att + at * tr_q_stride, qw, st);
+      Gemv(l.o, att, o, st);
+      Trace(o, tr_block_o + at * H, H, st);
+      superroc::hip::LaunchRMSNorm(o, l.post_attention_norm, o, H, c.rms_eps,
+                                   st);
+      Trace(o, tr_block_o_norm + at * H, H, st);
+      superroc::hip::LaunchResidualAdd(o, x, attn_out, H, st);
+      Trace(attn_out, tr_block_attn_out + at * H, H, st);
+      superroc::hip::LaunchRMSNorm(attn_out, l.ffn_norm, m, H, c.rms_eps, st);
+      Trace(m, tr_block_m + at * H, H, st);
+      if (Gemma4DenseGeluDecode(Gemma4WeightType::kQ8_0, l.gate.p, l.up.p,
+                                l.down.p, m, static_cast<std::uint32_t>(H),
+                                c.feed_forward_length, f,
+                                st) != Gemma4Status::kOk) {
+        return Fail(e, "draft feed-forward");
+      }
+      Trace(f, tr_block_ffn + at * H, H, st);
+      superroc::hip::LaunchRMSNorm(f, l.post_ffw_norm, f, H, c.rms_eps, st);
+      if (Gemma4AddScale(f, attn_out, l.out_scale, H, x, st) !=
+          Gemma4Status::kOk) {
+        return Fail(e, "draft residual");
+      }
+      Trace(x, tr_block_x_out + at * H, H, st);
+    }
+    superroc::hip::LaunchRMSNorm(x, output_norm, n, H, c.rms_eps, st);
+    Trace(n, tr_final_n, H, st);
+    const int next = 1 - cur_h;
+    Gemv(post, n, h[next], st);
+    Trace(h[next], tr_h_out, TH, st);
+    cur_h = next;
+    if (sl_size == 0) {
+      Gemv(head, n, logits, st);
+      superroc::hip::LaunchGPUArgmax(logits, d_next, head.rows, st);
+    } else {
+      Gemv(head_sl, n, logits, st);
+      superroc::hip::LaunchGPUArgmax(logits, index, sl_size, st);
+      if (Gemma4MtpMapIds(index, sl_map, sl_size, 1, d_next, st) !=
+          Gemma4Status::kOk) {
+        return Fail(e, "shortlist map");
+      }
+    }
+    return hipGetLastError() == hipSuccess || Fail(e, "draft launch");
+  }
+};
+
+MtpGpu::MtpGpu(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+MtpGpu::~MtpGpu() = default;
+
+std::unique_ptr<MtpGpu> MtpGpu::Load(const std::string& path,
+                                     std::uint32_t max_context,
+                                     std::string* error_msg) {
+  auto impl = std::make_unique<Impl>();
+  impl->reader = core::GgufReader::OpenFile(
+      path, error_msg, core::GgufReader::FileRole::kMetadata);
+  if (!impl->reader) {
+    return nullptr;
+  }
+  auto config = MtpConfig::FromGguf(*impl->reader, error_msg);
+  if (!config) {
+    return nullptr;
+  }
+  auto w = MtpWeights::Bind(*impl->reader, *config, error_msg);
+  if (!w) {
+    return nullptr;
+  }
+  impl->w = std::move(*w);
+  Impl& m = *impl;
+  const MtpConfig& c = m.w.config;
+  bool ok = m.Upload(m.w.token_embd, &m.head) &&
+            m.Upload(m.w.pre_projection, &m.pre) &&
+            m.Upload(m.w.post_projection, &m.post);
+  m.output_norm = m.UploadVec(m.w.output_norm);
+  m.rope_freqs = m.UploadVec(m.w.rope_freqs);
+  ok = ok && m.output_norm != nullptr && m.rope_freqs != nullptr;
+  for (std::uint32_t b = 0; ok && b < c.block_count; ++b) {
+    const MtpLayerWeights& s = m.w.layers[b];
+    DevBlock l;
+    l.sliding = s.sliding;
+    l.head_dim = c.HeadDim(b);
+    ok = m.Upload(s.attn_q, &l.q) && m.Upload(s.attn_output, &l.o) &&
+         m.Upload(s.ffn_gate, &l.gate) && m.Upload(s.ffn_up, &l.up) &&
+         m.Upload(s.ffn_down, &l.down);
+    l.attn_norm = m.UploadVec(s.attn_norm);
+    l.q_norm = m.UploadVec(s.attn_q_norm);
+    l.post_attention_norm = m.UploadVec(s.post_attention_norm);
+    l.ffn_norm = m.UploadVec(s.ffn_norm);
+    l.post_ffw_norm = m.UploadVec(s.post_ffw_norm);
+    l.out_scale = m.UploadVec(s.layer_output_scale);
+    ok = ok && l.attn_norm && l.q_norm && l.post_attention_norm && l.ffn_norm &&
+         l.post_ffw_norm && l.out_scale;
+    m.blocks.push_back(l);
+  }
+  const std::size_t H = c.hidden_size;
+  const std::size_t TH = c.target_hidden_size;
+  const std::size_t QW = static_cast<std::size_t>(c.num_heads) * c.key_length;
+  m.x0 = m.AllocF(2 * TH);
+  m.x = m.AllocF(H);
+  m.n = m.AllocF(H);
+  m.q = m.AllocF(QW);
+  m.att = m.AllocF(QW);
+  m.o = m.AllocF(H);
+  m.attn_out = m.AllocF(H);
+  m.m = m.AllocF(H);
+  m.f = m.AllocF(H);
+  m.logits = m.AllocF(c.vocab_size);
+  m.h[0] = m.AllocF(TH);
+  m.h[1] = m.AllocF(TH);
+  m.index = static_cast<std::uint32_t*>(m.Alloc(sizeof(std::uint32_t)));
+  m.toks = static_cast<std::uint32_t*>(
+      m.Alloc((Impl::kMaxDepth + 1) * sizeof(std::uint32_t)));
+  m.max_context = max_context;
+  m.attn_scratch_bytes = Gemma4AttnDecodeScratchBytes(max_context, c.num_heads);
+  m.attn_scratch = m.Alloc(m.attn_scratch_bytes);
+  // Stage trace buffers (SetTrace enables the per-stage copies).
+  const std::size_t B = c.block_count;
+  m.tr_q_stride = QW;
+  m.tr_embedding = m.AllocF(2 * TH);
+  m.tr_pre = m.AllocF(H);
+  m.tr_block_x_in = m.AllocF(B * H);
+  m.tr_block_n = m.AllocF(B * H);
+  m.tr_block_q = m.AllocF(B * QW);
+  m.tr_block_att = m.AllocF(B * QW);
+  m.tr_block_o = m.AllocF(B * H);
+  m.tr_block_o_norm = m.AllocF(B * H);
+  m.tr_block_attn_out = m.AllocF(B * H);
+  m.tr_block_m = m.AllocF(B * H);
+  m.tr_block_ffn = m.AllocF(B * H);
+  m.tr_block_x_out = m.AllocF(B * H);
+  m.tr_final_n = m.AllocF(H);
+  m.tr_h_out = m.AllocF(TH);
+  m.rows.embedding = m.tr_embedding;
+  m.rows.pre = m.tr_pre;
+  m.rows.block_x_in = m.tr_block_x_in;
+  m.rows.block_n = m.tr_block_n;
+  m.rows.block_q = m.tr_block_q;
+  m.rows.block_att = m.tr_block_att;
+  m.rows.block_o = m.tr_block_o;
+  m.rows.block_o_norm = m.tr_block_o_norm;
+  m.rows.block_attn_out = m.tr_block_attn_out;
+  m.rows.block_m = m.tr_block_m;
+  m.rows.block_ffn = m.tr_block_ffn;
+  m.rows.block_x_out = m.tr_block_x_out;
+  m.rows.final_n = m.tr_final_n;
+  m.rows.logits = m.logits;
+  m.rows.h_out = m.tr_h_out;
+  m.rows.blocks = c.block_count;
+  m.rows.hidden = c.hidden_size;
+  m.rows.q_stride = static_cast<std::uint32_t>(QW);
+  ok = ok && m.x0 && m.x && m.n && m.q && m.att && m.o && m.attn_out && m.m &&
+       m.f && m.logits && m.h[0] && m.h[1] && m.index && m.toks &&
+       m.attn_scratch && m.tr_embedding && m.tr_pre && m.tr_block_x_in &&
+       m.tr_block_n && m.tr_block_q && m.tr_block_att && m.tr_block_o &&
+       m.tr_block_o_norm && m.tr_block_attn_out && m.tr_block_m &&
+       m.tr_block_ffn && m.tr_block_x_out && m.tr_final_n && m.tr_h_out;
+  if (!ok) {
+    if (error_msg != nullptr) {
+      *error_msg = "drafter upload or scratch allocation failed";
+    }
+    return nullptr;
+  }
+  return std::unique_ptr<MtpGpu>(new MtpGpu(std::move(impl)));
+}
+
+const MtpConfig& MtpGpu::config() const noexcept {
+  return impl_->w.config;
+}
+std::size_t MtpGpu::WeightBytes() const noexcept {
+  return impl_->weight_bytes;
+}
+const float* MtpGpu::Logits() const noexcept {
+  return impl_->logits;
+}
+std::size_t MtpGpu::LogitCount() const noexcept {
+  return impl_->sl_size != 0 ? impl_->sl_size : impl_->head.rows;
+}
+const float* MtpGpu::HiddenOut() const noexcept {
+  return impl_->h[impl_->cur_h];
+}
+
+void MtpGpu::SetTrace(bool enabled) noexcept {
+  impl_->trace = enabled;
+}
+
+const MtpStageRows& MtpGpu::TraceRows() const noexcept {
+  return impl_->rows;
+}
+
+bool MtpGpu::SetShortlist(const std::vector<std::int32_t>& ids,
+                          std::string* error_msg) {
+  Impl& m = *impl_;
+  // The rows are copied over the buffer a pending step may still read.
+  if (hipDeviceSynchronize() != hipSuccess) {
+    return m.Fail(error_msg, "shortlist: device synchronisation failed");
+  }
+  m.sl_size = 0;
+  if (ids.empty()) {
+    return true;
+  }
+  const TensorRef& t = m.w.token_embd;
+  if (ids.size() > t.rows) {
+    return m.Fail(error_msg, "shortlist larger than the vocabulary");
+  }
+  std::vector<std::uint8_t> seen(static_cast<std::size_t>(t.rows), 0);
+  for (const std::int32_t id : ids) {
+    if (id < 0 || static_cast<std::uint64_t>(id) >= t.rows ||
+        seen[static_cast<std::size_t>(id)] != 0) {
+      return m.Fail(error_msg, "shortlist id out of range or repeated");
+    }
+    seen[static_cast<std::size_t>(id)] = 1;
+  }
+  const std::size_t rb = t.RowBytes();
+  std::vector<std::uint8_t> rows(ids.size() * rb);
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    std::memcpy(rows.data() + i * rb,
+                static_cast<const std::uint8_t*>(t.data) +
+                    static_cast<std::size_t>(ids[i]) * rb,
+                rb);
+  }
+  if (m.head_sl.p == nullptr || m.head_sl.rows < ids.size()) {
+    m.head_sl.p = m.Alloc(rows.size());
+    m.sl_map =
+        static_cast<std::int32_t*>(m.Alloc(ids.size() * sizeof(std::int32_t)));
+    if (m.head_sl.p == nullptr || m.sl_map == nullptr) {
+      return m.Fail(error_msg, "shortlist allocation");
+    }
+  }
+  m.head_sl.type = t.type;
+  m.head_sl.rows = ids.size();
+  m.head_sl.cols = static_cast<std::size_t>(t.cols);
+  if (hipMemcpy(m.head_sl.p, rows.data(), rows.size(), hipMemcpyHostToDevice) !=
+          hipSuccess ||
+      hipMemcpy(m.sl_map, ids.data(), ids.size() * sizeof(std::int32_t),
+                hipMemcpyHostToDevice) != hipSuccess) {
+    return m.Fail(error_msg, "shortlist upload");
+  }
+  m.sl_size = static_cast<std::uint32_t>(ids.size());
+  return true;
+}
+
+bool MtpGpu::Step(const MtpTargetView& target, const std::uint32_t* d_token,
+                  const float* h_in, std::uint32_t pos, std::uint32_t* d_next,
+                  hipStream_t stream, std::string* error_msg) {
+  if (d_token == nullptr || h_in == nullptr || d_next == nullptr) {
+    return impl_->Fail(error_msg, "draft step: null argument");
+  }
+  return impl_->StepImpl(target, d_token, h_in, pos, d_next, stream, error_msg);
+}
+
+bool MtpGpu::Draft(const MtpTargetView& target, std::int32_t token,
+                   const float* h_in, std::uint32_t pos, std::uint32_t depth,
+                   std::int32_t* out, hipStream_t stream,
+                   std::string* error_msg) {
+  Impl& m = *impl_;
+  if (depth == 0 || depth > Impl::kMaxDepth || out == nullptr ||
+      h_in == nullptr || token < 0 ||
+      static_cast<std::uint32_t>(token) >= m.w.config.vocab_size) {
+    return m.Fail(error_msg, "draft: bad depth, token or argument");
+  }
+  const auto t0 = static_cast<std::uint32_t>(token);
+  if (hipMemcpyAsync(m.toks, &t0, sizeof(t0), hipMemcpyHostToDevice, stream) !=
+      hipSuccess) {
+    return m.Fail(error_msg, "draft token copy");
+  }
+  const float* hin = h_in;
+  for (std::uint32_t i = 0; i < depth; ++i) {
+    if (!m.StepImpl(target, m.toks + i, hin, pos, m.toks + i + 1, stream,
+                    error_msg)) {
+      return false;
+    }
+    hin = m.h[m.cur_h];
+  }
+  std::uint32_t host[Impl::kMaxDepth];
+  if (hipMemcpyAsync(host, m.toks + 1, depth * sizeof(std::uint32_t),
+                     hipMemcpyDeviceToHost, stream) != hipSuccess ||
+      hipStreamSynchronize(stream) != hipSuccess) {
+    return m.Fail(error_msg, "draft result copy");
+  }
+  for (std::uint32_t i = 0; i < depth; ++i) {
+    out[i] = static_cast<std::int32_t>(host[i]);
+  }
+  return true;
+}
+
+}  // namespace superroc::models::gemma4::gpu

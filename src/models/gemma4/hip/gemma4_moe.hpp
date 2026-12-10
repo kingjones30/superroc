@@ -51,6 +51,27 @@ Gemma4Status Gemma4ExpertGeluPrefill(
     std::uint32_t n_rows, std::uint32_t n_used, std::uint32_t n_expert,
     std::uint32_t k, std::uint32_t n_ff, float* y, hipStream_t stream);
 
+/// Routed experts of n_rows rows (1..16) reading each distinct expert once
+/// per chunk of up to 8 rows: x [n][k], ids / weights [n][n_used],
+/// y [n][k]. Every row is bit-identical to Gemma4ExpertGeluDecode of that
+/// row. kBadArgument (nothing queued) when the geometry is not covered, so
+/// the caller can fall back to the per-row entry.
+Gemma4Status Gemma4ExpertGeluVerify(
+    Gemma4WeightType type, const void* gate_up, const void* down,
+    const float* x, const std::int32_t* ids, const float* weights,
+    std::uint32_t n_rows, std::uint32_t n_used, std::uint32_t n_expert,
+    std::uint32_t k, std::uint32_t n_ff, float* y, hipStream_t stream);
+
+/// Dense GELU feed-forward of n_rows rows (1..16) reading gate, up and down
+/// once per chunk of up to 8 rows: x [n][k], y [n][k]. Every row is
+/// bit-identical to Gemma4DenseGeluDecode of that row (the default expert
+/// entry). kBadArgument (nothing queued) when the geometry is not covered.
+Gemma4Status Gemma4DenseGeluVerify(Gemma4WeightType type, const void* gate,
+                                   const void* up, const void* down,
+                                   const float* x, std::uint32_t n_rows,
+                                   std::uint32_t k, std::uint32_t n_ff,
+                                   float* y, hipStream_t stream);
+
 /// Dense GELU feed-forward of one row (3.3c): y = down(gelu(gate x) * up x);
 /// gate and up are separate [n_ff][k] matrices, down [k][n_ff]. WRITES y.
 Gemma4Status Gemma4DenseGeluDecode(Gemma4WeightType type, const void* gate,
