@@ -836,7 +836,8 @@ void RunCpuStep(const CpuWeights& cw, const gemma4::MtpConfig& c, ActMode mode,
   if (!DecodeRowTo(cw.target_embd, token, out->embedding.data())) {
     return;
   }
-  const float embed_scale = std::sqrt(static_cast<float>(TH));
+  const float embed_scale =
+      gemma4::EmbeddingScale(static_cast<std::uint32_t>(TH));
   for (std::size_t i = 0; i < TH; ++i) {
     out->embedding[i] = out->embedding[i] * embed_scale;
   }
@@ -1733,10 +1734,29 @@ int Usage() {
   return 77;
 }
 
+/// EmbeddingScale is the float square root of the width, bit for bit
+/// (2816 -> 53.065998, not the bfloat16 53.0 the checkpoint's code rounds
+/// to; see config.hpp for the measurements behind that choice).
+int TestEmbeddingScale() {
+  constexpr std::uint32_t kHidden[] = {2816, 5376, 3840, 2560, 256};
+  bool ok = true;
+  for (const std::uint32_t h : kHidden) {
+    const float got = gemma4::EmbeddingScale(h);
+    const float expect = std::sqrt(static_cast<float>(h));
+    std::printf("EMBED hidden=%u scale=%.6f expect=%.6f\n", h,
+                static_cast<double>(got), static_cast<double>(expect));
+    ok = ok && std::memcmp(&got, &expect, sizeof(got)) == 0;
+  }
+  const float g4 = gemma4::EmbeddingScale(2816);
+  ok = ok && g4 > 53.0659F && g4 < 53.0661F;
+  std::printf("EMBED %s\n", ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (TestDrafterWindow() != 0) {
+  if (TestDrafterWindow() != 0 || TestEmbeddingScale() != 0) {
     return 1;
   }
   int devices = 0;

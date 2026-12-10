@@ -299,8 +299,8 @@ struct MtpGpu::Impl {
     }
     superroc::hip::LaunchEmbeddingLookup(t.embd, t.embd_type, d_token, x0, TH,
                                          st);
-    if (Gemma4Scale(x0, TH, std::sqrt(static_cast<float>(TH)), st) !=
-            Gemma4Status::kOk ||
+    if (Gemma4Scale(x0, TH, EmbeddingScale(static_cast<std::uint32_t>(TH)),
+                    st) != Gemma4Status::kOk ||
         !DevCopyAsync(x0 + TH, h_in, TH * sizeof(float), st)) {
       return Fail(e, "draft input");
     }

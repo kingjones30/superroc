@@ -468,7 +468,8 @@ struct Engine::Impl {
       superroc::hip::LaunchEmbeddingLookup(embd.p, embd.type, token, x, H,
                                            stream);
     }
-    if (!Check(Gemma4Scale(x, H, std::sqrt(static_cast<float>(H)), stream),
+    if (!Check(Gemma4Scale(x, H, EmbeddingScale(static_cast<std::uint32_t>(H)),
+                           stream),
                "Gemma4Scale", error)) {
       return false;
     }
@@ -2178,7 +2179,8 @@ bool Engine::Verify(const std::int32_t* tokens, std::uint32_t n,
           e.vx + static_cast<std::size_t>(i) * H, H, e.stream);
     }
     if (!e.Check(Gemma4Scale(e.vx, static_cast<std::size_t>(n) * H,
-                             std::sqrt(static_cast<float>(H)), e.stream),
+                             EmbeddingScale(static_cast<std::uint32_t>(H)),
+                             e.stream),
                  "Gemma4Scale", error_msg)) {
       return false;
     }
@@ -2621,7 +2623,8 @@ bool Engine::Prefill(const std::int32_t* tokens, std::size_t count,
           e.embd.p, e.embd.type, static_cast<std::uint32_t>(tokens[done + r]),
           e.px + static_cast<std::size_t>(r) * H, H, e.stream);
     }
-    if (!e.Check(Gemma4Scale(e.px, n * H, std::sqrt(static_cast<float>(H)),
+    if (!e.Check(Gemma4Scale(e.px, n * H,
+                             EmbeddingScale(static_cast<std::uint32_t>(H)),
                              e.stream),
                  "Gemma4Scale", error_msg)) {
       return false;

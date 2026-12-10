@@ -608,7 +608,7 @@ bool ReferenceModel::Forward(std::span<const std::int32_t> tokens,
 
   // Embedding, scaled by sqrt(hidden).
   x_.resize(n * H);
-  const float embed_scale = std::sqrt(static_cast<float>(H));
+  const float embed_scale = EmbeddingScale(static_cast<std::uint32_t>(H));
   for (std::size_t j = 0; j < n; ++j) {
     if (tokens[j] < 0 || static_cast<std::size_t>(tokens[j]) >= V) {
       if (error_msg != nullptr) {

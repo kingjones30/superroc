@@ -337,4 +337,8 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
   return c;
 }
 
+float EmbeddingScale(std::uint32_t hidden) noexcept {
+  return std::sqrt(static_cast<float>(hidden));
+}
+
 }  // namespace superroc::models::gemma4

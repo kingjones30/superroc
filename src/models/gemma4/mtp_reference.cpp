@@ -215,7 +215,7 @@ bool MtpReference::Step(std::int32_t token, const float* h_in,
     }
     return false;
   }
-  const float embed_scale = std::sqrt(static_cast<float>(TH));
+  const float embed_scale = EmbeddingScale(static_cast<std::uint32_t>(TH));
   for (std::size_t i = 0; i < TH; ++i) {
     xh[i] = xh[i] * embed_scale;
   }

@@ -45,8 +45,8 @@
 //   gemma4_gpu_test FILE --verify-check IDS.bin [--starts "300 1100 2100"]
 //       Verify of N = 1..5 rows against N single decode steps: rows
 //       bit-identical, argmax equal, rollback + re-verify equal.
-//   gemma4_gpu_test FILE --fx1-checks IDS.bin
-//       finding-fix checks (FX1): Generate refuses a 32-bit-wrapped count,
+//   gemma4_gpu_test FILE --state-checks IDS.bin
+//       state and bound checks: Generate refuses a 32-bit-wrapped count,
 //       VerifyHidden is null after Reset / a failed Verify / RestoreSnapshot,
 //       a snapshot with forged header geometry is refused, and a crafted
 //       misaligned quantized row is refused at bind. Exit 0 when all pass.
@@ -2266,18 +2266,18 @@ int VerifyCheck(const std::string& model, const std::string& ids_path,
 /// wraps in 32 bits. Runs last: on unfixed code the wrapped call does not
 /// return, so this waits on a deadline and leaves the bounded worker to die
 /// with the process.
-int Fx1GenerateRejectsWrappedCount(g4::Engine& engine) {
+int StateCheckGenerateRejectsWrappedCount(g4::Engine& engine) {
   std::string error;
   engine.Reset();
   for (std::uint32_t r = 0; r < 10; ++r) {
     if (!engine.DecodeStep(2, nullptr, &error)) {
-      std::printf("FX1 generate-wrap: setup step %u (%s): FAIL\n", r,
+      std::printf("STATE-CHECK generate-wrap: setup step %u (%s): FAIL\n", r,
                   error.c_str());
       return 1;
     }
   }
   if (engine.Position() != 10) {
-    std::printf("FX1 generate-wrap: position %u, want 10: FAIL\n",
+    std::printf("STATE-CHECK generate-wrap: position %u, want 10: FAIL\n",
                 engine.Position());
     return 1;
   }
@@ -2298,10 +2298,10 @@ int Fx1GenerateRejectsWrappedCount(g4::Engine& engine) {
   }
   if (!done.load()) {
     std::printf(
-        "FX1 generate-wrap: Generate did not refuse a wrapped count "
+        "STATE-CHECK generate-wrap: Generate did not refuse a wrapped count "
         "within 30 s: FAIL\n");
     std::printf(
-        "RESULT fx1-checks: incomplete (generate-wrap did not "
+        "RESULT state-checks: incomplete (generate-wrap did not "
         "return)\n");
     // The worker is still inside the wrapped call (it never returns on
     // unfixed code): a normal return would destroy the engine under it.
@@ -2309,97 +2309,107 @@ int Fx1GenerateRejectsWrappedCount(g4::Engine& engine) {
     std::_Exit(1);
   }
   if (accepted.load()) {
-    std::printf("FX1 generate-wrap: wrapped count accepted: FAIL\n");
+    std::printf("STATE-CHECK generate-wrap: wrapped count accepted: FAIL\n");
     return 1;
   }
-  std::printf("FX1 generate-wrap: wrapped count refused: PASS\n");
+  std::printf("STATE-CHECK generate-wrap: wrapped count refused: PASS\n");
   return 0;
 }
 
 /// Finding 2.1: VerifyHidden rows must not survive Reset, a failed Verify or
 /// RestoreSnapshot.
-int Fx1VerifyHiddenInvalidAfterReset(g4::Engine& engine,
-                                     const std::vector<std::int32_t>& ids) {
+int StateCheckVerifyHiddenInvalidAfterReset(
+    g4::Engine& engine, const std::vector<std::int32_t>& ids) {
   std::string error;
   std::int32_t am[4] = {0};
   engine.Reset();
   if (!engine.Verify(ids.data(), 4, am, nullptr, &error)) {
-    std::printf("FX1 verify-hidden: setup verify (%s): FAIL\n", error.c_str());
+    std::printf("STATE-CHECK verify-hidden: setup verify (%s): FAIL\n",
+                error.c_str());
     return 1;
   }
   if (engine.VerifyHidden(0) == nullptr) {
-    std::printf("FX1 verify-hidden: setup verify left no row: FAIL\n");
+    std::printf("STATE-CHECK verify-hidden: setup verify left no row: FAIL\n");
     return 1;
   }
   int bad = 0;
-  std::printf("FX1 verify-hidden: setup verify returned, hidden %s\n",
+  std::printf("STATE-CHECK verify-hidden: setup verify returned, hidden %s\n",
               engine.VerifyHidden(0) == nullptr ? "null" : "ready");
   std::fflush(stdout);
   engine.Reset();
   if (engine.VerifyHidden(0) != nullptr) {
-    std::printf("FX1 verify-hidden: row survives Reset: FAIL\n");
+    std::printf("STATE-CHECK verify-hidden: row survives Reset: FAIL\n");
     bad = 1;
   } else {
-    std::printf("FX1 verify-hidden: row cleared by Reset: PASS\n");
+    std::printf("STATE-CHECK verify-hidden: row cleared by Reset: PASS\n");
   }
   if (!engine.Verify(ids.data(), 4, am, nullptr, &error)) {
-    std::printf("FX1 verify-hidden: second verify (%s): FAIL\n", error.c_str());
+    std::printf("STATE-CHECK verify-hidden: second verify (%s): FAIL\n",
+                error.c_str());
     return 1;
   }
   std::int32_t bad_ids[4] = {-1, -1, -1, -1};
   if (engine.Verify(bad_ids, 4, am, nullptr, nullptr)) {
-    std::printf("FX1 verify-hidden: bad-token verify accepted: FAIL\n");
+    std::printf("STATE-CHECK verify-hidden: bad-token verify accepted: FAIL\n");
     bad = 1;
   } else if (engine.VerifyHidden(0) != nullptr) {
-    std::printf("FX1 verify-hidden: row survives failed Verify: FAIL\n");
+    std::printf(
+        "STATE-CHECK verify-hidden: row survives failed Verify: FAIL\n");
     bad = 1;
   } else {
-    std::printf("FX1 verify-hidden: row cleared by failed Verify: PASS\n");
+    std::printf(
+        "STATE-CHECK verify-hidden: row cleared by failed Verify: PASS\n");
   }
   if (!engine.Verify(ids.data(), 4, am, nullptr, &error)) {
-    std::printf("FX1 verify-hidden: third verify (%s): FAIL\n", error.c_str());
+    std::printf("STATE-CHECK verify-hidden: third verify (%s): FAIL\n",
+                error.c_str());
     return 1;
   }
   std::vector<std::uint8_t> snap;
   if (!engine.SaveSnapshot(snap, &error)) {
-    std::printf("FX1 verify-hidden: snapshot (%s): FAIL\n", error.c_str());
+    std::printf("STATE-CHECK verify-hidden: snapshot (%s): FAIL\n",
+                error.c_str());
     return 1;
   }
   if (!engine.RestoreSnapshot(snap, &error)) {
-    std::printf("FX1 verify-hidden: restore (%s): FAIL\n", error.c_str());
+    std::printf("STATE-CHECK verify-hidden: restore (%s): FAIL\n",
+                error.c_str());
     return 1;
   }
   if (engine.VerifyHidden(0) != nullptr) {
-    std::printf("FX1 verify-hidden: row survives RestoreSnapshot: FAIL\n");
+    std::printf(
+        "STATE-CHECK verify-hidden: row survives RestoreSnapshot: FAIL\n");
     bad = 1;
   } else {
-    std::printf("FX1 verify-hidden: row cleared by RestoreSnapshot: PASS\n");
+    std::printf(
+        "STATE-CHECK verify-hidden: row cleared by RestoreSnapshot: PASS\n");
   }
   return bad;
 }
 
 /// Findings 2.2/2.4: restoring a snapshot whose header geometry differs from
 /// the engine's must be refused.
-int Fx1SnapshotGeometryRefused(g4::Engine& engine,
-                               const std::vector<std::int32_t>& ids) {
+int StateCheckSnapshotGeometryRefused(g4::Engine& engine,
+                                      const std::vector<std::int32_t>& ids) {
   std::string error;
   engine.Reset();
   constexpr std::uint32_t kP0 = 32;
   for (std::uint32_t r = 0; r < kP0; ++r) {
     if (!engine.DecodeStep(ids[r], nullptr, &error)) {
-      std::printf("FX1 snapshot-geometry: setup step %u (%s): FAIL\n", r,
-                  error.c_str());
+      std::printf("STATE-CHECK snapshot-geometry: setup step %u (%s): FAIL\n",
+                  r, error.c_str());
       return 1;
     }
   }
   std::vector<std::uint8_t> snap;
   if (!engine.SaveSnapshot(snap, &error)) {
-    std::printf("FX1 snapshot-geometry: snapshot (%s): FAIL\n", error.c_str());
+    std::printf("STATE-CHECK snapshot-geometry: snapshot (%s): FAIL\n",
+                error.c_str());
     return 1;
   }
   engine.Reset();
   if (!engine.RestoreSnapshot(snap, &error) || engine.Position() != kP0) {
-    std::printf("FX1 snapshot-geometry: clean restore (%s): FAIL\n",
+    std::printf("STATE-CHECK snapshot-geometry: clean restore (%s): FAIL\n",
                 error.c_str());
     return 1;
   }
@@ -2407,7 +2417,7 @@ int Fx1SnapshotGeometryRefused(g4::Engine& engine,
   const auto forged = [&](std::size_t off, std::uint8_t mask,
                           const char* what) {
     if (snap.size() <= off) {
-      std::printf("FX1 snapshot-geometry: snapshot too short: FAIL\n");
+      std::printf("STATE-CHECK snapshot-geometry: snapshot too short: FAIL\n");
       bad = 1;
       return;
     }
@@ -2415,10 +2425,12 @@ int Fx1SnapshotGeometryRefused(g4::Engine& engine,
     f[off] ^= mask;
     engine.Reset();
     if (engine.RestoreSnapshot(f, nullptr)) {
-      std::printf("FX1 snapshot-geometry: forged %s accepted: FAIL\n", what);
+      std::printf("STATE-CHECK snapshot-geometry: forged %s accepted: FAIL\n",
+                  what);
       bad = 1;
     } else {
-      std::printf("FX1 snapshot-geometry: forged %s refused: PASS\n", what);
+      std::printf("STATE-CHECK snapshot-geometry: forged %s refused: PASS\n",
+                  what);
     }
   };
   forged(12, 0xFF, "ring_rows");
@@ -2430,17 +2442,18 @@ int Fx1SnapshotGeometryRefused(g4::Engine& engine,
     engine.Reset();
     std::string why;
     if (engine.RestoreSnapshot(f, &why)) {
-      std::printf("FX1 snapshot-geometry: old layout version accepted: FAIL\n");
+      std::printf(
+          "STATE-CHECK snapshot-geometry: old layout version accepted: FAIL\n");
       bad = 1;
     } else if (why.find("layout 1") == std::string::npos) {
       std::printf(
-          "FX1 snapshot-geometry: old layout refused without the "
+          "STATE-CHECK snapshot-geometry: old layout refused without the "
           "layout-1 message (%s): FAIL\n",
           why.c_str());
       bad = 1;
     } else {
       std::printf(
-          "FX1 snapshot-geometry: old layout version refused (%s): "
+          "STATE-CHECK snapshot-geometry: old layout version refused (%s): "
           "PASS\n",
           why.c_str());
     }
@@ -2451,7 +2464,7 @@ int Fx1SnapshotGeometryRefused(g4::Engine& engine,
 /// Finding 3.4: a quantized row whose width is not block aligned must fail
 /// at bind with a clear message. The crafted ref drives the same gate
 /// Binder::Get applies; the reader already rejects such files earlier.
-int Fx1BindRejectsMisalignedQuantRow() {
+int StateCheckBindRejectsMisalignedQuantRow() {
   using superroc::models::gemma4::RowAlignmentErrorOf;
   using superroc::models::gemma4::TensorRef;
   int bad = 0;
@@ -2462,26 +2475,27 @@ int Fx1BindRejectsMisalignedQuantRow() {
   ref.name = "token_embd.weight";
   const std::string err = RowAlignmentErrorOf(ref);
   if (err.empty() || err.find("block aligned") == std::string::npos) {
-    std::printf("FX1 bind-align: misaligned Q6_K row accepted: FAIL\n");
+    std::printf("STATE-CHECK bind-align: misaligned Q6_K row accepted: FAIL\n");
     bad = 1;
   } else {
-    std::printf("FX1 bind-align: misaligned Q6_K row refused (%s): PASS\n",
-                err.c_str());
+    std::printf(
+        "STATE-CHECK bind-align: misaligned Q6_K row refused (%s): PASS\n",
+        err.c_str());
   }
   TensorRef aligned;
   aligned.type = superroc::core::GgmlType::kQ6_K;
   aligned.cols = 2816;  // a multiple of 256
   aligned.name = "token_embd.weight";
   if (!RowAlignmentErrorOf(aligned).empty()) {
-    std::printf("FX1 bind-align: aligned Q6_K row refused: FAIL\n");
+    std::printf("STATE-CHECK bind-align: aligned Q6_K row refused: FAIL\n");
     bad = 1;
   } else {
-    std::printf("FX1 bind-align: aligned Q6_K row accepted: PASS\n");
+    std::printf("STATE-CHECK bind-align: aligned Q6_K row accepted: PASS\n");
   }
   return bad;
 }
 
-int Fx1Checks(const std::string& model, const std::string& ids_path) {
+int StateChecks(const std::string& model, const std::string& ids_path) {
   std::vector<std::int32_t> ids;
   {
     File f = Open(ids_path, "rb");
@@ -2491,7 +2505,7 @@ int Fx1Checks(const std::string& model, const std::string& ids_path) {
     }
   }
   if (ids.size() < 64) {
-    std::printf("RESULT fx1-checks: %zu ids, need 64\n", ids.size());
+    std::printf("RESULT state-checks: %zu ids, need 64\n", ids.size());
     return 1;
   }
   ids[0] = 2;
@@ -2500,21 +2514,21 @@ int Fx1Checks(const std::string& model, const std::string& ids_path) {
   opt.max_context = 8192;
   auto engine = g4::Engine::Load(model, opt, &error);
   if (!engine) {
-    std::printf("RESULT fx1-checks: load: %s\n", error.c_str());
+    std::printf("RESULT state-checks: load: %s\n", error.c_str());
     return 1;
   }
-  std::printf("FX1 loaded: position %u\n", engine->Position());
+  std::printf("STATE-CHECK loaded: position %u\n", engine->Position());
   std::fflush(stdout);
   // Unbuffered from here: on unfixed code the wrapped Generate call never
   // returns and the process dies by _Exit/kill/abort, so every line must
   // survive without normal exit flushing.
   setvbuf(stdout, nullptr, _IONBF, 0);
   int failed = 0;
-  failed += Fx1VerifyHiddenInvalidAfterReset(*engine, ids);
-  failed += Fx1SnapshotGeometryRefused(*engine, ids);
-  failed += Fx1BindRejectsMisalignedQuantRow();
-  failed += Fx1GenerateRejectsWrappedCount(*engine);
-  std::printf("RESULT fx1-checks: %d failed\n", failed);
+  failed += StateCheckVerifyHiddenInvalidAfterReset(*engine, ids);
+  failed += StateCheckSnapshotGeometryRefused(*engine, ids);
+  failed += StateCheckBindRejectsMisalignedQuantRow();
+  failed += StateCheckGenerateRejectsWrappedCount(*engine);
+  std::printf("RESULT state-checks: %d failed\n", failed);
   return failed == 0 ? 0 : 1;
 }
 
@@ -3088,7 +3102,7 @@ int main(int argc, char** argv) {
   std::string gate, floor_path, ppl_ids;
   std::uint32_t ppl_ctx = 4096, ppl_chunks = 1;
   std::string pvs_ids, state_ids, bench_ids, verify_ids, dump_ids, dump_out;
-  std::string fx1_ids;
+  std::string state_check_ids;
   std::uint32_t dump_rows = 1024;
   std::string draft_bench_ids, drafter_path;
   std::string chat_text, tokenizer_from;
@@ -3180,8 +3194,8 @@ int main(int argc, char** argv) {
       dump_rows = static_cast<std::uint32_t>(std::atoi(argv[++i]));
     } else if (a == "--verify-check" && has) {
       verify_ids = argv[++i];
-    } else if (a == "--fx1-checks" && has) {
-      fx1_ids = argv[++i];
+    } else if (a == "--state-checks" && has) {
+      state_check_ids = argv[++i];
     } else if (a == "--state" && has) {
       state_ids = argv[++i];
     } else if (a == "--starts" && has) {
@@ -3252,8 +3266,8 @@ int main(int argc, char** argv) {
   if (!verify_ids.empty()) {
     return VerifyCheck(model, verify_ids, state_starts);
   }
-  if (!fx1_ids.empty()) {
-    return Fx1Checks(model, fx1_ids);
+  if (!state_check_ids.empty()) {
+    return StateChecks(model, state_check_ids);
   }
   if (!bench_ids.empty()) {
     return Bench(model, bench_ids, bench_contexts, bench_steps);

@@ -97,6 +97,20 @@ struct Config {
       const core::GgufReader& reader, std::string* error_msg = nullptr);
 };
 
+/// The input embedding scale: sqrt(hidden) in float (53.065998 for hidden
+/// 2816), as the published converters, the other engines and the outside
+/// reference records use. The checkpoint's own code rounds it to bfloat16
+/// (53.0). Measured on the 102 file against noise arms (one ulp up, and the
+/// mirror 53.132): in-turn perplexity at 53.0 +0.29 % (4K geomean) and
+/// +0.63 % (32K), one ulp +0.25 %; drafted depth 3 pooled tok/s at 200 /
+/// 1,100 tokens 82.3 / 93.1 (float), 85.4 / 96.5 (53.0), 71.2 / 90.1 (one
+/// ulp), 75.3 / 90.6 (mirror). The gain at 53.0 is smaller than the noise
+/// arms' swing, it comes from the target, not the drafter (the drafter's
+/// acceptance is unchanged by its own scale), and the CPU reference at 53.0
+/// parts from the outside record (top-1 1,050 -> 961 of 1,248 rows). The
+/// float value is kept.
+[[nodiscard]] float EmbeddingScale(std::uint32_t hidden) noexcept;
+
 }  // namespace superroc::models::gemma4
 
 #endif  // SUPERROC_MODELS_GEMMA4_CONFIG_HPP_
