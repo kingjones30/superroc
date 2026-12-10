@@ -642,6 +642,13 @@ if (BUILD_TESTING)
   add_test(NAME sampling_test COMMAND sampling_test)
   set_tests_properties(sampling_test PROPERTIES LABELS "cpu;sampling")
 
+  add_executable(sampling_padded_tail_test
+    tests/core/sampling_padded_tail_test.cpp)
+  target_link_libraries(sampling_padded_tail_test PRIVATE superroc_core)
+  add_test(NAME sampling_padded_tail_test COMMAND sampling_padded_tail_test)
+  set_tests_properties(sampling_padded_tail_test PROPERTIES
+    LABELS "cpu;sampling")
+
   # The speculative target interface is HIP-only.
   if(ENGINE_ENABLE_HIP)
     add_executable(lookup_sampled_lossless_test

@@ -509,6 +509,16 @@ if (ENGINE_ENABLE_HIP)
   set_tests_properties(inkling2_verify_rows_test PROPERTIES
     LABELS "hip;gpu;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
+  # The padded tail of verify rows is minus infinity; no model file needed.
+  add_executable(inkling2_logits_tail_hip_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_logits_tail_hip_test.hip)
+  target_link_libraries(inkling2_logits_tail_hip_test PRIVATE
+    superroc_core hip::host)
+  add_test(NAME inkling2_logits_tail_hip_test
+    COMMAND inkling2_logits_tail_hip_test)
+  set_tests_properties(inkling2_logits_tail_hip_test PROPERTIES
+    LABELS "hip;gpu;gfx1151;models;inkling2"
+    SKIP_RETURN_CODE 77)
   # Regression: multi-round verify->partial-commit with accumulation.
   # Catches conv-snapshot pollution across rows (partial rewinds must restore
   # the accepted prefix's conv state exactly); single-round identity cannot

@@ -148,6 +148,12 @@ void LaunchBatchedGPUArgmax(const float* logits, std::uint32_t* out_tokens,
                             std::span<float> scratch,
                             hipStream_t stream = nullptr);
 
+/// Sets [real_width, row_stride) of every device row to minus infinity.
+/// A call with no rows or no padding returns without launching.
+void FillLogitsTail(float* device_rows, std::size_t rows,
+                    std::uint32_t real_width, std::uint32_t row_stride,
+                    hipStream_t stream);
+
 /// Batched Embedding lookup for B tokens
 void LaunchBatchedEmbeddingLookup(const void* table, core::GgmlType type,
                                   const std::uint32_t* token_ids,

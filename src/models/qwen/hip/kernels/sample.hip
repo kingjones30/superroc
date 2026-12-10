@@ -1067,6 +1067,35 @@ void LaunchBatchedGPUArgmax(const float* logits, std::uint32_t* out_tokens,
   }
 }
 
+__global__ void FillLogitsTailKernel(float* __restrict__ rows,
+                                     std::uint32_t real_width,
+                                     std::uint32_t row_stride,
+                                     std::uint32_t tail) {
+  const std::size_t row = blockIdx.x;
+  const std::size_t col =
+      static_cast<std::size_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+  if (col >= tail) {
+    return;
+  }
+  rows[row * row_stride + real_width + col] = -INFINITY;
+}
+
+void FillLogitsTail(float* device_rows, std::size_t rows,
+                    std::uint32_t real_width, std::uint32_t row_stride,
+                    hipStream_t stream) {
+  if (rows == 0 || real_width >= row_stride) {
+    return;
+  }
+  const std::uint32_t tail = row_stride - real_width;
+  const std::size_t col_blocks =
+      (tail + kSamplingThreads - 1U) / kSamplingThreads;
+  FillLogitsTailKernel<<<dim3(static_cast<unsigned>(rows),
+                              static_cast<unsigned>(col_blocks)),
+                         kSamplingThreads, 0, stream>>>(
+      device_rows, real_width, row_stride, tail);
+  SUPERROC_CHECK_LAUNCH("FillLogitsTailKernel");
+}
+
 std::size_t EstimateGpuSamplingWorkspaceBytes(std::size_t vocab_size,
                                               std::size_t penalty_capacity) {
   GpuSamplingWorkspace workspace;

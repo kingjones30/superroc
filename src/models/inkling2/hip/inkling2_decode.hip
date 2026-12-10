@@ -7264,8 +7264,10 @@ QwenGpuExecutor::ForwardInkling2VerificationRows(
                        /*image_rows=*/nullptr, /*image_slots=*/nullptr,
                        /*n_img=*/0, d_inkling_row_conv_, row_taps);
   }
-  // Expand the compact unpadded rows to the padded stride; the padding stays
-  // zero and the argmax below runs over the unpadded width only.
+  // Expand the compact unpadded rows to the padded stride, then set the
+  // tail past the real vocabulary to minus infinity, as the decode path
+  // does, so no softmax or sampler gives it mass; the argmax below runs
+  // over the real width.
   HIP_CHECK(hipMemsetAsync(d_verification_logits_, 0,
                            rows * static_cast<std::size_t>(vocab_full) *
                                sizeof(float),
@@ -7277,6 +7279,8 @@ QwenGpuExecutor::ForwardInkling2VerificationRows(
         static_cast<std::size_t>(vocab) * sizeof(float),
         hipMemcpyDeviceToDevice, arena_.stream));
   }
+  FillLogitsTail(d_verification_logits_, rows, vocab, vocab_full,
+                 arena_.stream);
   auto scratch = arena_.GetScratchView(rows);
   auto* const d_out_tokens = scratch.decode.prompt_tokens.data();
   LaunchBatchedGPUArgmax(d_inkling_verify_logits_, d_out_tokens, rows, vocab,
