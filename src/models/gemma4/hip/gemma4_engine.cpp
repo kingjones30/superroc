@@ -2397,6 +2397,7 @@ bool Engine::GenerateDrafted(MtpGpu& drafter, std::int32_t token,
     for (std::uint32_t i = 0; i <= a; ++i) {
       out[done++] = argmax[i];
     }
+    drafter.ObserveEmitted(argmax, a + 1);
     id_last = argmax[a];
     if (stats != nullptr) {
       stats->cycles += 1;

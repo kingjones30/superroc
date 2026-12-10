@@ -66,15 +66,26 @@
 //       snapshot); then per context and depth, from one snapshot of the
 //       warmed start state: whether the drafted tokens equal the plain
 //       Generate tokens, the acceptance, tokens per cycle, and the decode
-//       rate with and without the drafter.
+//       rate with and without the drafter. The head is the same built-in
+//       row list as --draft-prompts.
 //   gemma4_gpu_test FILE --draft-prompts P1[,P2...] --drafter FILE
 //                   [--depths "1 2 3 4"] [--tokens 200]
+//                   [--shortlist FILE|full]
 //       the same comparison per prompt record (the --teacher format; its
-//       prompt ids prefill the session) and depth.
+//       prompt ids prefill the session) and depth. The head scores the
+//       built-in row list unless --shortlist is "full" or a file of int32
+//       ids (comma-separated list: one pass each). A pass prints the draft
+//       step time next to the acceptance. --draft-fallback off keeps that
+//       head for the whole request (measurement only; the default counts
+//       misses and may score the full head).
 //   gemma4_gpu_test FILE --draft-ids F1.ids[,F2.ids...] --drafter FILE
-//                   [--depths "1 2 3 4"] [--tokens 200]
+//                   [--depths "1 2 3 4"] [--tokens 200] [--shortlist FILE|full]
+//                   [--draft-fallback off]
 //       the same comparison per raw prompt-ids file (int32 LE ids, used as
 //       the prefill ids) and depth.
+//   gemma4_gpu_test FILE --draft-modes IDS.bin --drafter FILE [--tokens 64]
+//       drafted tokens against plain, with the built-in list held in list
+//       mode and again held in full-head mode.
 //   gemma4_gpu_test FILE --chat TEXT --max-new N [--tokenizer-from FILE]
 //       one user turn, generation prompt on and thinking off. Greedy
 //       decoding stops on the tokenizer's stop tokens or after N kept
@@ -111,6 +122,7 @@
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/models/gemma4/chat_template.hpp"
 #include "src/models/gemma4/hip/gemma4_engine.hpp"
+#include "src/models/gemma4/hip/gemma4_head_rows.inc"
 #include "src/models/gemma4/hip/gemma4_moe.hpp"
 #include "src/models/gemma4/hip/gemma4_mtp.hpp"
 #include "src/models/gemma4/hip/gemma4_router.hpp"
@@ -127,6 +139,9 @@ constexpr double kBlockTolerance = 1e-4;
 
 /// --inject NAME: a deliberate defect (gate calibration, CONTRACT 9.1).
 g4::EngineInject g_inject = g4::EngineInject::kNone;
+
+/// --draft-fallback off disables the miss window (measurement only).
+bool g_draft_fallback = true;
 
 bool ParseInject(std::string_view name) {
   static const std::pair<const char*, g4::EngineInject> kNames[] = {
@@ -1894,17 +1909,92 @@ bool DraftViewCheck(g4::Engine& engine, g4::MtpGpu& drafter,
   return equal;
 }
 
+/// `spec` empty: the built-in head rows. "full": every vocabulary row.
+/// Otherwise a comma-separated list of "full" and int32 id files. Ids are
+/// sorted so a tied logit keeps the lower id, the same rule as the full head.
+bool HeadLists(const std::string& spec,
+               std::vector<std::vector<std::int32_t>>* out) {
+  out->clear();
+  auto add_builtin = [&] {
+    std::vector<std::int32_t> ids(kDraftHeadRows,
+                                  kDraftHeadRows + kDraftHeadRowsCount);
+    std::sort(ids.begin(), ids.end());
+    out->push_back(std::move(ids));
+  };
+  auto add_file = [&](const std::string& path) {
+    File f = Open(path, "rb");
+    std::vector<std::int32_t> ids;
+    std::int32_t v = 0;
+    while (f && std::fread(&v, sizeof(v), 1, f.get()) == 1) {
+      ids.push_back(v);
+    }
+    if (!f || ids.empty()) {
+      return false;
+    }
+    std::sort(ids.begin(), ids.end());
+    out->push_back(std::move(ids));
+    return true;
+  };
+  if (spec.empty()) {
+    add_builtin();
+    return true;
+  }
+  std::size_t start = 0;
+  while (start <= spec.size()) {
+    const std::size_t comma = spec.find(',', start);
+    const std::string tok = spec.substr(
+        start, comma == std::string::npos ? std::string::npos : comma - start);
+    if (tok == "full") {
+      out->emplace_back();
+    } else if (!tok.empty() && !add_file(tok)) {
+      return false;
+    }
+    if (comma == std::string::npos) {
+      break;
+    }
+    start = comma + 1;
+  }
+  return !out->empty();
+}
+
+bool ArmHead(g4::MtpGpu& drafter, const std::vector<std::int32_t>& ids,
+             std::string* error) {
+  if (!drafter.SetShortlist(ids, error)) {
+    return false;
+  }
+  if (ids.empty()) {
+    std::printf("draft head rows all\n");
+  } else {
+    std::printf("draft head rows %zu\n", ids.size());
+  }
+  std::fflush(stdout);
+  return true;
+}
+
+double Harmonic(const std::vector<double>& rates) {
+  double inv = 0.0;
+  for (const double r : rates) {
+    inv += 1.0 / r;
+  }
+  return static_cast<double>(rates.size()) / inv;
+}
+
 /// From the snapshot `snap` of a warmed start state (whose next input
 /// token is `start`): one timed plain Generate of `steps` tokens and, per
 /// depth, one timed GenerateDrafted, each from the restored snapshot.
 /// The drafted path runs once untimed first, so its lazy buffers are not
-/// in any timing. Prints one line per run under `label`; returns how
-/// many depths produced tokens different from the plain run's, or -1 on
-/// an error (already printed).
+/// in any timing (both heads, when the miss window can switch). Each
+/// drafted request starts with ResetDraftMode. Prints one line per run
+/// under `label`; returns how many depths produced tokens different from
+/// the plain run's, or -1 on an error (already printed). `depth_rate`,
+/// when set, receives tok/s. With `force_modes`, two further untimed
+/// requests hold list mode and full-head mode and compare again.
 int DraftCompare(g4::Engine& engine, g4::MtpGpu& drafter,
                  const std::vector<std::uint8_t>& snap, std::int32_t start,
                  std::uint32_t steps, const std::vector<std::uint32_t>& depths,
-                 const std::string& label) {
+                 const std::string& label,
+                 std::map<std::uint32_t, double>* depth_rate,
+                 bool force_modes = false) {
   std::string error;
   const auto fail = [&]() {
     std::printf("RESULT %s: %s\n", label.c_str(), error.c_str());
@@ -1915,11 +2005,25 @@ int DraftCompare(g4::Engine& engine, g4::MtpGpu& drafter,
     return std::chrono::duration<double>(b - a).count();
   };
   const std::uint32_t warm_n = std::min<std::uint32_t>(steps, 8);
+  drafter.ResetDraftMode();
   std::vector<std::int32_t> warm_out(warm_n);
   if (!engine.RestoreSnapshot(snap, &error) ||
       !engine.GenerateDrafted(drafter, start, warm_n, depths.front(),
-                              warm_out.data(), nullptr, &error) ||
-      !engine.RestoreSnapshot(snap, &error)) {
+                              warm_out.data(), nullptr, &error)) {
+    return fail();
+  }
+  if (drafter.DraftFallbackEnabled() && drafter.ShortlistActive()) {
+    g4::DraftModeState forced = drafter.SaveDraftMode();
+    forced.mode = g4::kDraftModeFull;
+    drafter.RestoreDraftMode(forced);
+    std::vector<std::int32_t> warm_full(warm_n);
+    if (!engine.RestoreSnapshot(snap, &error) ||
+        !engine.GenerateDrafted(drafter, start, warm_n, depths.front(),
+                                warm_full.data(), nullptr, &error)) {
+      return fail();
+    }
+  }
+  if (!engine.RestoreSnapshot(snap, &error)) {
     return fail();
   }
   std::vector<std::int32_t> plain(steps), out(steps);
@@ -1935,6 +2039,8 @@ int DraftCompare(g4::Engine& engine, g4::MtpGpu& drafter,
       return fail();
     }
     g4::DraftStats stats;
+    drafter.ResetDraftMode();
+    drafter.ResetStepTime();
     const auto t1 = now();
     if (!engine.GenerateDrafted(drafter, start, steps, depth, out.data(),
                                 &stats, &error)) {
@@ -1950,15 +2056,64 @@ int DraftCompare(g4::Engine& engine, g4::MtpGpu& drafter,
         stats.cycles == 0
             ? 0.0
             : static_cast<double>(steps) / static_cast<double>(stats.cycles);
+    const double step_ms =
+        drafter.StepTimeCount() == 0
+            ? 0.0
+            : drafter.StepTimeMs() /
+                  static_cast<double>(drafter.StepTimeCount());
+    const double rate = steps / s;
     std::printf(
         "%s depth %u: %.2f tok/s, tokens equal %s, acceptance %llu/%llu "
-        "= %.3f, tokens/cycle %.2f, cycles %llu\n",
-        label.c_str(), depth, steps / s, equal ? "yes" : "NO",
+        "= %.3f, tokens/cycle %.2f, cycles %llu, draft step %.3f ms\n",
+        label.c_str(), depth, rate, equal ? "yes" : "NO",
         static_cast<unsigned long long>(stats.accepted),
         static_cast<unsigned long long>(stats.drafted), acceptance, per_cycle,
-        static_cast<unsigned long long>(stats.cycles));
+        static_cast<unsigned long long>(stats.cycles), step_ms);
+    std::fflush(stdout);
+    if (depth_rate != nullptr) {
+      (*depth_rate)[depth] = rate;
+    }
     differ += equal ? 0 : 1;
   }
+  if (!force_modes || !drafter.ShortlistActive()) {
+    return differ;
+  }
+  // Hold each head for a whole request. Four ids past the armed list (or
+  // a repeated id the list cannot contain twice) flip the window to the
+  // full head; the fallback is then switched off so the request stays there.
+  const std::uint32_t depth = depths.front();
+  const auto hold = [&](bool full, const char* name) {
+    if (!engine.RestoreSnapshot(snap, &error)) {
+      return false;
+    }
+    drafter.SetDraftFallback(true);
+    drafter.ResetDraftMode();
+    if (full) {
+      const std::int32_t absent[4] = {-1, -1, -1, -1};
+      drafter.ObserveEmitted(absent, 4);
+      if (drafter.SaveDraftMode().mode != g4::kDraftModeFull) {
+        error = "four misses did not score the full head";
+        return false;
+      }
+    }
+    drafter.SetDraftFallback(false);
+    if (!engine.GenerateDrafted(drafter, start, steps, depth, out.data(),
+                                nullptr, &error)) {
+      return false;
+    }
+    const bool same = out == plain;
+    const char* mode =
+        drafter.SaveDraftMode().mode == g4::kDraftModeFull ? "full" : "list";
+    std::printf("%s force %s: tokens equal %s, mode %s\n", label.c_str(), name,
+                same ? "yes" : "NO", mode);
+    std::fflush(stdout);
+    differ += same && (full ? mode[0] == 'f' : mode[0] == 'l') ? 0 : 1;
+    return true;
+  };
+  if (!hold(false, "list") || !hold(true, "full")) {
+    return fail();
+  }
+  drafter.SetDraftFallback(g_draft_fallback);
   return differ;
 }
 
@@ -2041,9 +2196,15 @@ int VerifyReport(g4::Engine& engine, const std::vector<std::uint8_t>& snap,
 int DraftBench(const std::string& model, const std::string& ids_path,
                const std::string& drafter_path,
                const std::vector<std::uint32_t>& contexts,
-               const std::vector<std::uint32_t>& depths, std::uint32_t steps) {
+               const std::vector<std::uint32_t>& depths, std::uint32_t steps,
+               const std::string& head_spec) {
   if (drafter_path.empty()) {
     std::printf("RESULT draft-bench: --drafter FILE is required\n");
+    return 1;
+  }
+  std::vector<std::vector<std::int32_t>> heads;
+  if (!HeadLists(head_spec, &heads)) {
+    std::printf("RESULT draft-bench: shortlist\n");
     return 1;
   }
   std::vector<std::int32_t> base;
@@ -2080,6 +2241,11 @@ int DraftBench(const std::string& model, const std::string& ids_path,
     std::printf("RESULT draft-bench: load: %s\n", error.c_str());
     return 1;
   }
+  drafter->SetDraftFallback(g_draft_fallback);
+  if (!ArmHead(*drafter, heads.front(), &error)) {
+    std::printf("RESULT draft-bench: %s\n", error.c_str());
+    return 1;
+  }
   int failed = 0;
   const std::uint32_t vn =
       std::min<std::uint32_t>(128, static_cast<std::uint32_t>(ids.size()));
@@ -2103,7 +2269,7 @@ int DraftBench(const std::string& model, const std::string& ids_path,
     }
     const int r =
         DraftCompare(*engine, *drafter, snap, warm.back(), steps, depths,
-                     "DRAFT-BENCH ctx " + std::to_string(ctx));
+                     "DRAFT-BENCH ctx " + std::to_string(ctx), nullptr);
     if (r < 0) {
       return 1;
     }
@@ -2129,22 +2295,41 @@ bool ReadRawIds(const std::string& path, std::vector<std::int32_t>* ids) {
   return !ids->empty();
 }
 
-/// Drafted against plain decoding per prompt record: the view check on
-/// the first prompt's ids, then per prompt the prompt pass over its ids,
-/// 4 warm-up steps, a snapshot, and DraftCompare over `tokens` tokens.
+double Median(std::vector<double> rates) {
+  if (rates.empty()) {
+    return 0.0;
+  }
+  std::sort(rates.begin(), rates.end());
+  const std::size_t n = rates.size();
+  if (n % 2 == 1) {
+    return rates[n / 2];
+  }
+  return 0.5 * (rates[n / 2 - 1] + rates[n / 2]);
+}
+
+/// Drafted against plain decoding per prompt: `raw_ids` reads each file as
+/// bare int32 prompt ids (--draft-ids), else as a --teacher record
+/// (--draft-prompts). Same view check, warm-up, snapshot and DraftCompare.
 int DraftPrompts(const std::string& model,
                  const std::vector<std::string>& paths,
                  const std::string& drafter_path,
-                 const std::vector<std::uint32_t>& depths,
-                 std::uint32_t tokens) {
+                 const std::vector<std::uint32_t>& depths, std::uint32_t tokens,
+                 const std::string& head_spec, bool raw_ids) {
   if (drafter_path.empty()) {
     std::printf("RESULT draft-prompts: --drafter FILE is required\n");
+    return 1;
+  }
+  std::vector<std::vector<std::int32_t>> heads;
+  if (!HeadLists(head_spec, &heads)) {
+    std::printf("RESULT draft-prompts: shortlist\n");
     return 1;
   }
   std::vector<std::vector<std::int32_t>> prompts(paths.size());
   std::uint32_t longest = 0;
   for (std::size_t i = 0; i < paths.size(); ++i) {
-    if (!ReadPromptIds(paths[i], &prompts[i]) || prompts[i].size() < 2) {
+    const bool read = raw_ids ? ReadRawIds(paths[i], &prompts[i])
+                              : ReadPromptIds(paths[i], &prompts[i]);
+    if (!read || prompts[i].size() < 2) {
       std::printf("RESULT draft-prompts: cannot read %s\n", paths[i].c_str());
       return 1;
     }
@@ -2166,110 +2351,126 @@ int DraftPrompts(const std::string& model,
     std::printf("RESULT draft-prompts: load: %s\n", error.c_str());
     return 1;
   }
+  drafter->SetDraftFallback(g_draft_fallback);
+  if (!ArmHead(*drafter, heads.front(), &error)) {
+    std::printf("RESULT draft-prompts: %s\n", error.c_str());
+    return 1;
+  }
   int failed = 0;
   const std::uint32_t vn = std::min<std::uint32_t>(
       128, static_cast<std::uint32_t>(prompts[0].size()));
   failed += DraftViewCheck(*engine, *drafter, prompts[0], vn) ? 0 : 1;
   const std::size_t V = engine->config().vocab_size;
   std::vector<float> logits(V);
-  for (std::size_t i = 0; i < paths.size(); ++i) {
-    engine->Reset();
-    if (!engine->Prefill(prompts[i].data(), prompts[i].size(), logits.data(),
-                         &error)) {
-      std::printf("RESULT draft-prompts: prompt pass %s: %s\n",
-                  paths[i].c_str(), error.c_str());
+  for (std::size_t h = 0; h < heads.size(); ++h) {
+    if (h > 0 && !ArmHead(*drafter, heads[h], &error)) {
+      std::printf("RESULT draft-prompts: %s\n", error.c_str());
       return 1;
     }
-    const auto first = static_cast<std::int32_t>(Argmax(logits.data(), V));
-    std::vector<std::int32_t> warm(4);
-    std::vector<std::uint8_t> snap;
-    if (!engine->Generate(first, 4, warm.data(), &error) ||
-        !engine->SaveSnapshot(snap, &error)) {
-      std::printf("RESULT draft-prompts: warm-up: %s\n", error.c_str());
-      return 1;
+    std::vector<double> depth3;
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+      engine->Reset();
+      if (!engine->Prefill(prompts[i].data(), prompts[i].size(), logits.data(),
+                           &error)) {
+        std::printf("RESULT draft-prompts: prompt pass %s: %s\n",
+                    paths[i].c_str(), error.c_str());
+        return 1;
+      }
+      const auto first = static_cast<std::int32_t>(Argmax(logits.data(), V));
+      std::vector<std::int32_t> warm(4);
+      std::vector<std::uint8_t> snap;
+      if (!engine->Generate(first, 4, warm.data(), &error) ||
+          !engine->SaveSnapshot(snap, &error)) {
+        std::printf("RESULT draft-prompts: warm-up: %s\n", error.c_str());
+        return 1;
+      }
+      const std::string name = paths[i].substr(paths[i].find_last_of('/') + 1);
+      std::map<std::uint32_t, double> rates;
+      const int r = DraftCompare(
+          *engine, *drafter, snap, warm.back(), tokens, depths,
+          "DRAFT-PROMPT " + name + " len " + std::to_string(prompts[i].size()),
+          &rates);
+      if (r < 0) {
+        return 1;
+      }
+      failed += r;
+      const auto it = rates.find(3);
+      if (it != rates.end()) {
+        depth3.push_back(it->second);
+      }
     }
-    const std::string name = paths[i].substr(paths[i].find_last_of('/') + 1);
-    const int r = DraftCompare(
-        *engine, *drafter, snap, warm.back(), tokens, depths,
-        "DRAFT-PROMPT " + name + " len " + std::to_string(prompts[i].size()));
-    if (r < 0) {
-      return 1;
+    if (depth3.size() == paths.size() && !depth3.empty()) {
+      std::printf("POOLED depth 3: %.2f tok/s\n", Harmonic(depth3));
+      std::printf("MEDIAN depth 3: %.2f tok/s\n", Median(depth3));
+      std::fflush(stdout);
     }
-    failed += r;
   }
   std::printf("RESULT draft-prompts: %s\n", failed == 0 ? "PASS" : "FAIL");
   return failed == 0 ? 0 : 1;
 }
 
-/// Drafted against plain decoding per raw prompt-ids file: the same loop
-/// as DraftPrompts (the view check on the first file's ids, then per file
-/// the prompt pass over its ids, 4 warm-up steps, a snapshot, and
-/// DraftCompare over `tokens` tokens), with the same DRAFT-PROMPT lines.
-int DraftIds(const std::string& model, const std::vector<std::string>& paths,
-             const std::string& drafter_path,
-             const std::vector<std::uint32_t>& depths, std::uint32_t tokens) {
-  if (drafter_path.empty()) {
-    std::printf("RESULT draft-ids: --drafter FILE is required\n");
+/// Drafted output against plain with the built-in list held in each mode.
+int DraftForceModes(const std::string& model, const std::string& ids_path,
+                    const std::string& drafter_path, std::uint32_t steps) {
+  if (drafter_path.empty() || steps == 0) {
+    std::printf("RESULT draft-modes: arguments\n");
     return 1;
   }
-  std::vector<std::vector<std::int32_t>> prompts(paths.size());
-  std::uint32_t longest = 0;
-  for (std::size_t i = 0; i < paths.size(); ++i) {
-    if (!ReadRawIds(paths[i], &prompts[i]) || prompts[i].size() < 2) {
-      std::printf("RESULT draft-ids: cannot read %s\n", paths[i].c_str());
-      return 1;
-    }
-    longest = std::max(longest, static_cast<std::uint32_t>(prompts[i].size()));
-  }
-  if (paths.empty() || depths.empty() || tokens == 0) {
-    std::printf("RESULT draft-ids: arguments\n");
+  std::vector<std::int32_t> base;
+  if (!ReadRawIds(ids_path, &base) || base.size() < 2) {
+    std::printf("RESULT draft-modes: cannot read %s\n", ids_path.c_str());
     return 1;
   }
+  constexpr std::uint32_t kPrompt = 128;
+  std::vector<std::int32_t> ids;
+  while (ids.size() < kPrompt) {
+    ids.insert(ids.end(), base.begin(), base.end());
+  }
+  ids.resize(kPrompt);
+  ids[0] = 2;
   std::string error;
   g4::EngineOptions opt;
-  opt.max_context = longest + tokens + 8;
+  opt.max_context = kPrompt + steps + 8;
   auto engine = g4::Engine::Load(model, opt, &error);
   std::unique_ptr<g4::MtpGpu> drafter;
   if (engine) {
     drafter = g4::MtpGpu::Load(drafter_path, opt.max_context, &error);
   }
   if (!engine || !drafter) {
-    std::printf("RESULT draft-ids: load: %s\n", error.c_str());
+    std::printf("RESULT draft-modes: load: %s\n", error.c_str());
     return 1;
   }
-  int failed = 0;
-  const std::uint32_t vn = std::min<std::uint32_t>(
-      128, static_cast<std::uint32_t>(prompts[0].size()));
-  failed += DraftViewCheck(*engine, *drafter, prompts[0], vn) ? 0 : 1;
-  const std::size_t V = engine->config().vocab_size;
-  std::vector<float> logits(V);
-  for (std::size_t i = 0; i < paths.size(); ++i) {
-    engine->Reset();
-    if (!engine->Prefill(prompts[i].data(), prompts[i].size(), logits.data(),
-                         &error)) {
-      std::printf("RESULT draft-ids: prompt pass %s: %s\n", paths[i].c_str(),
-                  error.c_str());
-      return 1;
-    }
-    const auto first = static_cast<std::int32_t>(Argmax(logits.data(), V));
-    std::vector<std::int32_t> warm(4);
-    std::vector<std::uint8_t> snap;
-    if (!engine->Generate(first, 4, warm.data(), &error) ||
-        !engine->SaveSnapshot(snap, &error)) {
-      std::printf("RESULT draft-ids: warm-up: %s\n", error.c_str());
-      return 1;
-    }
-    const std::string name = paths[i].substr(paths[i].find_last_of('/') + 1);
-    const int r = DraftCompare(
-        *engine, *drafter, snap, warm.back(), tokens, depths,
-        "DRAFT-PROMPT " + name + " len " + std::to_string(prompts[i].size()));
-    if (r < 0) {
-      return 1;
-    }
-    failed += r;
+  drafter->SetDraftFallback(true);
+  std::vector<std::vector<std::int32_t>> heads;
+  if (!HeadLists("", &heads) || !ArmHead(*drafter, heads.front(), &error)) {
+    std::printf("RESULT draft-modes: %s\n",
+                error.empty() ? "shortlist" : error.c_str());
+    return 1;
   }
-  std::printf("RESULT draft-ids: %s\n", failed == 0 ? "PASS" : "FAIL");
-  return failed == 0 ? 0 : 1;
+  const std::size_t vocab = engine->config().vocab_size;
+  std::vector<float> logits(vocab);
+  engine->Reset();
+  drafter->ResetDraftMode();
+  if (!engine->Prefill(ids.data(), ids.size(), logits.data(), &error)) {
+    std::printf("RESULT draft-modes: prompt: %s\n", error.c_str());
+    return 1;
+  }
+  const auto first = static_cast<std::int32_t>(Argmax(logits.data(), vocab));
+  std::vector<std::int32_t> warm(4);
+  std::vector<std::uint8_t> snap;
+  if (!engine->Generate(first, 4, warm.data(), &error) ||
+      !engine->SaveSnapshot(snap, &error)) {
+    std::printf("RESULT draft-modes: warm-up: %s\n", error.c_str());
+    return 1;
+  }
+  const int differ =
+      DraftCompare(*engine, *drafter, snap, warm.back(), steps,
+                   std::vector<std::uint32_t>{3}, "DRAFT-MODES", nullptr, true);
+  if (differ < 0) {
+    return 1;
+  }
+  std::printf("RESULT draft-modes: %s\n", differ == 0 ? "PASS" : "FAIL");
+  return differ == 0 ? 0 : 1;
 }
 
 /// The N-row verify entry against single decode steps: at each start P0,
@@ -3192,7 +3393,7 @@ int main(int argc, char** argv) {
   std::string pvs_ids, state_ids, bench_ids, verify_ids, dump_ids, dump_out;
   std::string state_check_ids;
   std::uint32_t dump_rows = 1024;
-  std::string draft_bench_ids, drafter_path;
+  std::string draft_bench_ids, drafter_path, head_spec, draft_modes_ids;
   std::string chat_text, tokenizer_from;
   bool chat_mode = false;
   bool have_max_new = false;
@@ -3261,8 +3462,22 @@ int main(int argc, char** argv) {
       while (std::getline(list, one, ',')) {
         draft_id_paths.push_back(one);
       }
+    } else if (a == "--draft-modes" && has) {
+      draft_modes_ids = argv[++i];
+    } else if (a == "--draft-fallback" && has) {
+      const std::string_view fallback = argv[++i];
+      if (fallback == "off") {
+        g_draft_fallback = false;
+      } else if (fallback == "on") {
+        g_draft_fallback = true;
+      } else {
+        std::fprintf(stderr, "gemma4_gpu_test: --draft-fallback off|on\n");
+        return 2;
+      }
     } else if (a == "--drafter" && has) {
       drafter_path = argv[++i];
+    } else if (a == "--shortlist" && has) {
+      head_spec = argv[++i];
     } else if (a == "--depths" && has) {
       draft_depths.clear();
       std::istringstream list(argv[++i]);
@@ -3339,12 +3554,12 @@ int main(int argc, char** argv) {
     }
   }
   if (chat_mode || have_max_new || !tokenizer_from.empty()) {
-    const bool other = !gate.empty() || !dump_ids.empty() ||
-                       !verify_ids.empty() || !bench_ids.empty() ||
-                       !draft_bench_ids.empty() ||
-                       !draft_prompt_paths.empty() || !draft_id_paths.empty() ||
-                       !state_ids.empty() || !pvs_ids.empty() ||
-                       !ppl_ids.empty() || !teachers.empty();
+    const bool other =
+        !gate.empty() || !dump_ids.empty() || !verify_ids.empty() ||
+        !bench_ids.empty() || !draft_bench_ids.empty() ||
+        !draft_prompt_paths.empty() || !draft_id_paths.empty() ||
+        !draft_modes_ids.empty() || !state_ids.empty() || !pvs_ids.empty() ||
+        !ppl_ids.empty() || !teachers.empty();
     if (other || !chat_mode || !have_max_new) {
       std::fprintf(stderr,
                    "gemma4_gpu_test: --chat TEXT --max-new N "
@@ -3370,15 +3585,18 @@ int main(int argc, char** argv) {
   }
   if (!draft_bench_ids.empty()) {
     return DraftBench(model, draft_bench_ids, drafter_path, draft_contexts,
-                      draft_depths, bench_steps);
+                      draft_depths, bench_steps, head_spec);
+  }
+  if (!draft_modes_ids.empty()) {
+    return DraftForceModes(model, draft_modes_ids, drafter_path, draft_tokens);
   }
   if (!draft_prompt_paths.empty()) {
     return DraftPrompts(model, draft_prompt_paths, drafter_path, draft_depths,
-                        draft_tokens);
+                        draft_tokens, head_spec, false);
   }
   if (!draft_id_paths.empty()) {
-    return DraftIds(model, draft_id_paths, drafter_path, draft_depths,
-                    draft_tokens);
+    return DraftPrompts(model, draft_id_paths, drafter_path, draft_depths,
+                        draft_tokens, head_spec, true);
   }
   if (!state_ids.empty()) {
     return State(model, state_ids, state_starts);

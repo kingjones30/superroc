@@ -11,6 +11,11 @@
 //          an index past it, and the refusals (null, empty list, empty map).
 //        * The device argmax on ties (the lower id wins), all-equal logits,
 //          one entry, and a maximum at the last entry.
+//        * A gathered Q8_0 row list of length 1..16 matches the product of
+//          the whole matrix on those rows, bit for bit, for random rows and
+//          for structured rows.
+//   gemma4_mtp_gpu_test --rows-check DRAFTER
+//       The same check on rows copied from the drafter's tied head.
 //   gemma4_mtp_gpu_test --model TARGET DRAFTER --ref DIR --prompts NAMES
 //       [--tokens 200] [--depth 4]
 //       The model test (ctest label gemma4_model; it needs both files, the
@@ -32,8 +37,10 @@
 //       The step and a depth-3 chain at position N; numbers only.
 //
 // The sliding-window lower bound is checked first (DrafterSlidingLo against
-// the plain rule pos + 1 > window). No device and no model file. A miss
-// exits 1 before any GPU work.
+// the plain rule pos + 1 > window), then the miss window (3 misses inside
+// 64 stay on the list, the 4th scores the full head, 63 clean tokens stay
+// there, the 64th returns to the list, and a saved copy takes the same
+// steps). No device and no model file. A miss exits 1 before any GPU work.
 //
 // Exit 0 = pass, 1 = a check failed, 77 = no GPU or no arguments.
 
@@ -61,6 +68,7 @@
 #include "src/models/gemma4/hip/gemma4_mtp.hpp"
 #include "src/models/gemma4/reference.hpp"
 #include "src/models/gemma4/weights.hpp"
+#include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 
 namespace core = superroc::core;
@@ -132,6 +140,9 @@ public:
     return HipOk(
         hipMemcpy(ptr_, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice),
         "upload");
+  }
+  bool UploadRaw(const void* src, std::size_t bytes) {
+    return HipOk(hipMemcpy(ptr_, src, bytes, hipMemcpyHostToDevice), "upload");
   }
   bool Download(std::vector<T>& h) {
     h.resize(count_);
@@ -357,6 +368,207 @@ std::uint32_t RunArgmax(const std::vector<float>& logits) {
     return 0xFFFFFFFFU;
   }
   return got[0];
+}
+
+bool RunGemv(const void* a, std::size_t a_bytes, std::uint32_t rows,
+             std::uint32_t k, const std::vector<float>& x,
+             std::vector<float>* y) {
+  DeviceBuffer<std::uint8_t> da(a_bytes);
+  DeviceBuffer<float> dx(k);
+  DeviceBuffer<float> dy(rows);
+  if (!da.ok() || !dx.ok() || !dy.ok() || !da.UploadRaw(a, a_bytes) ||
+      !dx.Upload(x)) {
+    return false;
+  }
+  superroc::hip::LaunchGEMV(da.get(), core::GgmlType::kQ8_0, dx.get(), dy.get(),
+                            rows, k, nullptr);
+  if (!HipOk(hipDeviceSynchronize(), "head row product")) {
+    return false;
+  }
+  return dy.Download(*y);
+}
+
+/// `which` indexes rows of `matrix` (K quantised as Q8_0). An odd count is
+/// padded so the product uses the same even-row kernel as a full head.
+/// Every listed row must match bit for bit. `full_cache`, when it already
+/// holds `n_rows` products, is reused instead of scoring the whole matrix
+/// again.
+bool MatchHeadRows(const std::uint8_t* matrix, std::uint32_t n_rows,
+                   std::uint32_t k, const std::vector<float>& x,
+                   const std::vector<std::uint32_t>& which, const char* tag,
+                   std::vector<float>* full_cache) {
+  constexpr std::size_t kBlockBytes = 34;
+  const std::size_t rb = (static_cast<std::size_t>(k) / 32) * kBlockBytes;
+  std::vector<float> owned;
+  std::vector<float>* full = full_cache != nullptr ? full_cache : &owned;
+  if (full->size() != n_rows) {
+    const std::size_t bytes = static_cast<std::size_t>(n_rows) * rb;
+    if (!RunGemv(matrix, bytes, n_rows, k, x, full)) {
+      G4_CHECK(false, "%s: full product", tag);
+      return false;
+    }
+  }
+  std::vector<std::uint8_t> sub;
+  for (const std::uint32_t id : which) {
+    if (id >= n_rows) {
+      G4_CHECK(false, "%s: row %u past %u", tag, id, n_rows);
+      return false;
+    }
+    const std::size_t at = static_cast<std::size_t>(id) * rb;
+    sub.insert(sub.end(), matrix + at, matrix + at + rb);
+  }
+  std::uint32_t sub_rows = static_cast<std::uint32_t>(which.size());
+  if (sub_rows % 2 == 1) {
+    sub.insert(sub.end(), sub.begin(), sub.begin() + rb);
+    ++sub_rows;
+  }
+  std::vector<float> got;
+  if (!RunGemv(sub.data(), sub.size(), sub_rows, k, x, &got)) {
+    G4_CHECK(false, "%s N %zu: gathered product", tag, which.size());
+    return false;
+  }
+  int differ = 0;
+  for (std::size_t i = 0; i < which.size(); ++i) {
+    if (std::memcmp(&(*full)[which[i]], &got[i], sizeof(float)) != 0) {
+      ++differ;
+    }
+  }
+  G4_CHECK(differ == 0, "%s N %zu: %d rows differ", tag, which.size(), differ);
+  return differ == 0;
+}
+
+void FillQ8(std::vector<std::uint8_t>* bytes, std::uint32_t rows,
+            std::uint32_t k, bool structured, Rng* rng) {
+  constexpr std::size_t kBlockBytes = 34;
+  const std::size_t rb = (static_cast<std::size_t>(k) / 32) * kBlockBytes;
+  bytes->assign(static_cast<std::size_t>(rows) * rb, 0);
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    std::uint8_t* row = bytes->data() + static_cast<std::size_t>(r) * rb;
+    for (std::uint32_t b = 0; b < k / 32; ++b) {
+      std::uint8_t* blk = row + static_cast<std::size_t>(b) * kBlockBytes;
+      const float scale = structured
+                              ? (0.01F * static_cast<float>(r + 1) + 0.001F * b)
+                              : (rng->Normal() * 0.05F);
+      const std::uint16_t half = quant::FloatToFp16(scale);
+      std::memcpy(blk, &half, sizeof(half));
+      for (int i = 0; i < 32; ++i) {
+        blk[2 + i] =
+            structured
+                ? static_cast<std::uint8_t>((r * 17U + b * 3U + i * 5U) % 251U)
+                : static_cast<std::uint8_t>(rng->Below(256));
+      }
+    }
+  }
+}
+
+void TestHeadRows() {
+  constexpr std::uint32_t kK = 1024;
+  constexpr std::uint32_t kM = 32;
+  Rng rng(0x4E554D31ULL);
+  std::vector<std::uint8_t> bytes;
+  FillQ8(&bytes, kM, kK, false, &rng);
+  std::vector<float> x(kK);
+  for (float& v : x) {
+    v = rng.Normal();
+  }
+  std::vector<std::uint32_t> order(kM);
+  for (std::uint32_t i = 0; i < kM; ++i) {
+    order[i] = i;
+  }
+  for (std::uint32_t i = kM; i > 1; --i) {
+    const std::uint32_t j = rng.Below(i);
+    std::swap(order[i - 1], order[j]);
+  }
+  for (std::uint32_t n = 1; n <= 16; ++n) {
+    MatchHeadRows(bytes.data(), kM, kK, x,
+                  std::vector<std::uint32_t>(order.begin(), order.begin() + n),
+                  "random", nullptr);
+  }
+  Rng real_rng(0xA1C0DEULL);
+  FillQ8(&bytes, kM, kK, true, &real_rng);
+  for (float& v : x) {
+    v = real_rng.Normal();
+  }
+  std::vector<std::uint32_t> real;
+  for (std::uint32_t i = 0; i < kM / 2; ++i) {
+    real.push_back(i);
+    real.push_back(kM - 1 - i);
+  }
+  for (std::uint32_t n = 1; n <= 16; ++n) {
+    MatchHeadRows(bytes.data(), kM, kK, x,
+                  std::vector<std::uint32_t>(real.begin(), real.begin() + n),
+                  "real", nullptr);
+  }
+}
+
+/// Thirty-two rows of the drafter's tied head: a fixed set, then draws,
+/// each compared with the whole-matrix product at lengths 1..16.
+int RowsCheck(const char* path) {
+  std::string error;
+  const auto reader = core::GgufReader::OpenFile(
+      path, &error, core::GgufReader::FileRole::kMetadata);
+  if (!reader) {
+    std::fprintf(stderr, "rows: open: %s\n", error.c_str());
+    G4_CHECK(false, "rows: open");
+    return 1;
+  }
+  const core::GgufTensorInfo* t = reader->FindTensor("token_embd.weight");
+  if (t == nullptr || t->data == nullptr || t->dimensions.size() < 2) {
+    std::fprintf(stderr, "rows: token embedding missing\n");
+    G4_CHECK(false, "rows: token embedding");
+    return 1;
+  }
+  const std::uint64_t dim0 = t->dimensions[0];
+  const std::uint64_t dim1 = t->dimensions[1];
+  constexpr std::size_t kBlockBytes = 34;
+  const bool shape = t->type == GgmlType::kQ8_0 && dim0 == 1024 && dim1 > 0 &&
+                     dim1 <= 0xFFFFFFFFULL && dim0 % 32 == 0;
+  const std::size_t rb =
+      shape ? (static_cast<std::size_t>(dim0) / 32) * kBlockBytes : 0;
+  const std::size_t need = rb * static_cast<std::size_t>(dim1);
+  if (!shape || rb == 0 || t->size_bytes != need) {
+    std::fprintf(stderr, "rows: type %u dim0 %llu dim1 %llu bytes %zu\n",
+                 static_cast<unsigned>(t->type),
+                 static_cast<unsigned long long>(dim0),
+                 static_cast<unsigned long long>(dim1), t->size_bytes);
+    G4_CHECK(false, "rows: head shape");
+    return 1;
+  }
+  const auto n_rows = static_cast<std::uint32_t>(dim1);
+  std::vector<std::uint32_t> which;
+  auto push = [&](std::uint32_t id) {
+    if (id >= n_rows) {
+      return;
+    }
+    if (std::find(which.begin(), which.end(), id) == which.end()) {
+      which.push_back(id);
+    }
+  };
+  const std::uint32_t fixed[] = {
+      0U,         1U,         2U,         3U,         17U,    255U,
+      1023U,      4095U,      8191U,      16383U,     32767U, 65535U,
+      n_rows / 2, n_rows / 3, n_rows - 1, n_rows - 32};
+  for (const std::uint32_t id : fixed) {
+    push(id);
+  }
+  Rng rng(0x524F5753ULL);
+  while (which.size() < 32 && which.size() < n_rows) {
+    push(rng.Below(n_rows));
+  }
+  std::vector<float> x(static_cast<std::size_t>(dim0));
+  for (float& v : x) {
+    v = rng.Normal();
+  }
+  const auto* bytes = static_cast<const std::uint8_t*>(t->data);
+  std::vector<float> full;
+  const std::uint32_t limit =
+      std::min<std::uint32_t>(16, static_cast<std::uint32_t>(which.size()));
+  for (std::uint32_t n = 1; n <= limit; ++n) {
+    MatchHeadRows(bytes, n_rows, static_cast<std::uint32_t>(dim0), x,
+                  std::vector<std::uint32_t>(which.begin(), which.begin() + n),
+                  "rows", &full);
+  }
+  return g_failures == 0 ? 0 : 1;
 }
 
 void TestArgmax() {
@@ -1696,6 +1908,76 @@ int ModelMain(const Options& o) {
   return 77;
 }
 
+/// No model. Miss flags: 0 is in the list, 1 is absent. A copy of the POD
+/// at the switch stands in for SaveDraftMode / RestoreDraftMode.
+int TestDraftMode() {
+  auto run = [](const std::vector<std::uint8_t>& miss, gpu::DraftModeState in) {
+    gpu::DraftModeObserve(&in, miss.data(),
+                          static_cast<std::uint32_t>(miss.size()));
+    return in;
+  };
+  const auto same = [](const gpu::DraftModeState& a,
+                       const gpu::DraftModeState& b) {
+    return a.count == b.count && a.mode == b.mode &&
+           std::memcmp(a.window, b.window, gpu::kDraftMissWindow) == 0;
+  };
+  gpu::DraftModeState state{};
+  std::vector<std::uint8_t> prefix(61, 0);
+  prefix.insert(prefix.end(), 3, 1);
+  state = run(prefix, state);
+  const bool three =
+      state.mode == gpu::kDraftModeList && gpu::DraftModeMisses(state) == 3;
+  std::printf("DRAFT-MODE 3 misses in 64: %s\n", three ? "list" : "FULL");
+  const std::uint8_t miss = 1;
+  gpu::DraftModeObserve(&state, &miss, 1);
+  const bool fourth =
+      state.mode == gpu::kDraftModeFull && gpu::DraftModeMisses(state) == 4;
+  std::printf("DRAFT-MODE 4th miss: %s\n", fourth ? "full" : "LIST");
+  const gpu::DraftModeState saved = state;
+  std::vector<std::uint8_t> clean(63, 0);
+  state = run(clean, state);
+  const bool still = state.mode == gpu::kDraftModeFull;
+  std::printf("DRAFT-MODE 63 clean: %s\n", still ? "full" : "LIST");
+  const std::uint8_t hit = 0;
+  gpu::DraftModeObserve(&state, &hit, 1);
+  const bool back =
+      state.mode == gpu::kDraftModeList && gpu::DraftModeMisses(state) == 0;
+  std::printf("DRAFT-MODE 64th clean: %s\n", back ? "list" : "FULL");
+  gpu::DraftModeState restored = saved;
+  restored = run(clean, restored);
+  const bool mid = restored.mode == gpu::kDraftModeFull;
+  gpu::DraftModeObserve(&restored, &hit, 1);
+  const bool round = mid && same(restored, state);
+  std::printf("DRAFT-MODE save/restore: %s\n", round ? "same" : "DIFFER");
+  // Three misses that age out of the window never reach the full head, and
+  // three new ones still do not.
+  gpu::DraftModeState aged{};
+  std::vector<std::uint8_t> early(3, 1);
+  early.insert(early.end(), 64, 0);
+  early.insert(early.end(), 3, 1);
+  aged = run(early, aged);
+  const bool stayed =
+      aged.mode == gpu::kDraftModeList && gpu::DraftModeMisses(aged) == 3;
+  std::printf("DRAFT-MODE aged misses: %s\n", stayed ? "list" : "FULL");
+  // A miss breaks the clean run: 63, then 63 more, stay on the full head.
+  gpu::DraftModeState streak{};
+  streak = run(std::vector<std::uint8_t>(4, 1), streak);
+  streak = run(std::vector<std::uint8_t>(63, 0), streak);
+  gpu::DraftModeObserve(&streak, &miss, 1);
+  streak = run(std::vector<std::uint8_t>(63, 0), streak);
+  const bool broken = streak.mode == gpu::kDraftModeFull;
+  gpu::DraftModeObserve(&streak, &hit, 1);
+  const bool resumed = broken && streak.mode == gpu::kDraftModeList;
+  std::printf("DRAFT-MODE broken run: %s\n", resumed ? "list" : "FULL");
+  gpu::DraftModeReset(&aged);
+  const bool cleared = aged.mode == gpu::kDraftModeList && aged.count == 0 &&
+                       gpu::DraftModeMisses(aged) == 0;
+  const bool ok =
+      three && fourth && still && back && round && stayed && resumed && cleared;
+  std::printf("DRAFT-MODE %s\n", ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
+}
+
 /// Window 1024. The expected lower bound is written here, not taken from
 /// DrafterSlidingLo. Key count is pos - lo, which must be min(pos, window-1).
 int TestDrafterWindow() {
@@ -1718,6 +2000,7 @@ int TestDrafterWindow() {
 int Usage() {
   std::fprintf(stderr,
                "usage: gemma4_mtp_gpu_test\n"
+               "       gemma4_mtp_gpu_test --rows-check DRAFTER\n"
                "       gemma4_mtp_gpu_test --model TARGET DRAFTER --ref DIR "
                "--prompts NAMES\n"
                "                            [--tokens N] [--depth D]"
@@ -1756,7 +2039,8 @@ int TestEmbeddingScale() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (TestDrafterWindow() != 0 || TestEmbeddingScale() != 0) {
+  if (TestDrafterWindow() != 0 || TestEmbeddingScale() != 0 ||
+      TestDraftMode() != 0) {
     return 1;
   }
   int devices = 0;
@@ -1768,9 +2052,16 @@ int main(int argc, char** argv) {
     TestQNormRope();
     TestMapIds();
     TestArgmax();
+    TestHeadRows();
     std::printf("RESULT %s checks=%d failures=%d\n",
                 g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
+  }
+  if (argc == 3 && std::strcmp(argv[1], "--rows-check") == 0) {
+    const int rc = RowsCheck(argv[2]);
+    std::printf("RESULT %s checks=%d failures=%d\n",
+                g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);
+    return rc != 0 || g_failures != 0 ? 1 : 0;
   }
   Options o;
   bool have_model = false;

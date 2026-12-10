@@ -1,0 +1,1 @@
+Derive the quadratic formula step by step. Start from ax^2 + bx + c = 0 with a not equal to 0, complete the square, and finish at x = (-b ± sqrt(b^2 - 4ac)) / (2a). Write each algebraic step as a displayed LaTeX equation.

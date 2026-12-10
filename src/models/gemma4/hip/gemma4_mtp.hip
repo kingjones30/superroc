@@ -184,10 +184,19 @@ struct MtpGpu::Impl {
   float* output_norm{nullptr};
   float* rope_freqs{nullptr};
   std::vector<DevBlock> blocks;
-  // Shortlist (empty: the full head).
+  // Shortlist (empty: the full head). sl_member[id] is 1 when that
+  // vocabulary row is in the active list (the miss test). draft_mode
+  // chooses which head a step scores; the list itself stays put.
   DevMat head_sl;
   std::int32_t* sl_map{nullptr};
   std::uint32_t sl_size{0};
+  std::vector<std::uint8_t> sl_member;
+  DraftModeState draft_mode{};
+  bool draft_fallback{true};
+
+  [[nodiscard]] bool ScoreList() const noexcept {
+    return sl_size != 0 && draft_mode.mode == kDraftModeList;
+  }
   // Scratch.
   float *x0{}, *x{}, *n{}, *q{}, *att{}, *o{}, *attn_out{}, *m{}, *f{},
       *logits{}, *h[2]{};
@@ -197,6 +206,10 @@ struct MtpGpu::Impl {
   std::size_t attn_scratch_bytes{0};
   std::uint32_t max_context{0};
   int cur_h{0};
+  hipEvent_t ev_begin{nullptr};
+  hipEvent_t ev_end{nullptr};
+  double step_ms{0};
+  std::uint64_t step_n{0};
 
   // Stage trace (SetTrace): the rows of the last step, copied device to
   // device after each stage so a test reads them back and bisects a
@@ -222,6 +235,12 @@ struct MtpGpu::Impl {
   static constexpr std::uint32_t kMaxDepth = 16;
 
   ~Impl() {
+    if (ev_begin != nullptr) {
+      (void)hipEventDestroy(ev_begin);
+    }
+    if (ev_end != nullptr) {
+      (void)hipEventDestroy(ev_end);
+    }
     for (void* p : allocations) {
       (void)hipFree(p);
     }
@@ -373,7 +392,7 @@ struct MtpGpu::Impl {
     Gemv(post, n, h[next], st);
     Trace(h[next], tr_h_out, TH, st);
     cur_h = next;
-    if (sl_size == 0) {
+    if (!ScoreList()) {
       Gemv(head, n, logits, st);
       superroc::hip::LaunchGPUArgmax(logits, d_next, head.rows, st);
     } else {
@@ -491,6 +510,12 @@ std::unique_ptr<MtpGpu> MtpGpu::Load(const std::string& path,
   m.rows.blocks = c.block_count;
   m.rows.hidden = c.hidden_size;
   m.rows.q_stride = static_cast<std::uint32_t>(QW);
+  if (hipEventCreate(&m.ev_begin) != hipSuccess) {
+    m.ev_begin = nullptr;
+  }
+  if (hipEventCreate(&m.ev_end) != hipSuccess) {
+    m.ev_end = nullptr;
+  }
   ok = ok && m.x0 && m.x && m.n && m.q && m.att && m.o && m.attn_out && m.m &&
        m.f && m.logits && m.h[0] && m.h[1] && m.index && m.toks &&
        m.attn_scratch && m.tr_embedding && m.tr_pre && m.tr_block_x_in &&
@@ -516,7 +541,7 @@ const float* MtpGpu::Logits() const noexcept {
   return impl_->logits;
 }
 std::size_t MtpGpu::LogitCount() const noexcept {
-  return impl_->sl_size != 0 ? impl_->sl_size : impl_->head.rows;
+  return impl_->ScoreList() ? impl_->sl_size : impl_->head.rows;
 }
 const float* MtpGpu::HiddenOut() const noexcept {
   return impl_->h[impl_->cur_h];
@@ -530,6 +555,19 @@ const MtpStageRows& MtpGpu::TraceRows() const noexcept {
   return impl_->rows;
 }
 
+void MtpGpu::ResetStepTime() noexcept {
+  impl_->step_ms = 0;
+  impl_->step_n = 0;
+}
+
+double MtpGpu::StepTimeMs() const noexcept {
+  return impl_->step_ms;
+}
+
+std::uint64_t MtpGpu::StepTimeCount() const noexcept {
+  return impl_->step_n;
+}
+
 bool MtpGpu::SetShortlist(const std::vector<std::int32_t>& ids,
                           std::string* error_msg) {
   Impl& m = *impl_;
@@ -538,6 +576,7 @@ bool MtpGpu::SetShortlist(const std::vector<std::int32_t>& ids,
     return m.Fail(error_msg, "shortlist: device synchronisation failed");
   }
   m.sl_size = 0;
+  m.sl_member.clear();
   if (ids.empty()) {
     return true;
   }
@@ -578,8 +617,50 @@ bool MtpGpu::SetShortlist(const std::vector<std::int32_t>& ids,
                 hipMemcpyHostToDevice) != hipSuccess) {
     return m.Fail(error_msg, "shortlist upload");
   }
+  m.sl_member = std::move(seen);
   m.sl_size = static_cast<std::uint32_t>(ids.size());
   return true;
+}
+
+void MtpGpu::ObserveEmitted(const std::int32_t* tokens, std::uint32_t n) {
+  Impl& m = *impl_;
+  if (!m.draft_fallback || m.sl_size == 0 || tokens == nullptr || n == 0) {
+    return;
+  }
+  for (std::uint32_t i = 0; i < n; ++i) {
+    const std::int32_t id = tokens[i];
+    const bool miss =
+        id < 0 || static_cast<std::uint64_t>(id) >= m.sl_member.size() ||
+        m.sl_member[static_cast<std::size_t>(id)] == 0;
+    DraftModePush(&m.draft_mode, miss);
+  }
+}
+
+void MtpGpu::ResetDraftMode() noexcept {
+  DraftModeReset(&impl_->draft_mode);
+}
+
+DraftModeState MtpGpu::SaveDraftMode() const {
+  return impl_->draft_mode;
+}
+
+void MtpGpu::RestoreDraftMode(const DraftModeState& state) noexcept {
+  impl_->draft_mode = state;
+  if (impl_->draft_mode.mode != kDraftModeFull) {
+    impl_->draft_mode.mode = kDraftModeList;
+  }
+}
+
+void MtpGpu::SetDraftFallback(bool enabled) noexcept {
+  impl_->draft_fallback = enabled;
+}
+
+bool MtpGpu::DraftFallbackEnabled() const noexcept {
+  return impl_->draft_fallback;
+}
+
+bool MtpGpu::ShortlistActive() const noexcept {
+  return impl_->sl_size != 0;
 }
 
 bool MtpGpu::Step(const MtpTargetView& target, const std::uint32_t* d_token,
@@ -602,6 +683,8 @@ bool MtpGpu::Draft(const MtpTargetView& target, std::int32_t token,
     return m.Fail(error_msg, "draft: bad depth, token or argument");
   }
   const auto t0 = static_cast<std::uint32_t>(token);
+  bool timed = m.ev_begin != nullptr && m.ev_end != nullptr &&
+               hipEventRecord(m.ev_begin, stream) == hipSuccess;
   if (hipMemcpyAsync(m.toks, &t0, sizeof(t0), hipMemcpyHostToDevice, stream) !=
       hipSuccess) {
     return m.Fail(error_msg, "draft token copy");
@@ -616,9 +699,21 @@ bool MtpGpu::Draft(const MtpTargetView& target, std::int32_t token,
   }
   std::uint32_t host[Impl::kMaxDepth];
   if (hipMemcpyAsync(host, m.toks + 1, depth * sizeof(std::uint32_t),
-                     hipMemcpyDeviceToHost, stream) != hipSuccess ||
-      hipStreamSynchronize(stream) != hipSuccess) {
+                     hipMemcpyDeviceToHost, stream) != hipSuccess) {
     return m.Fail(error_msg, "draft result copy");
+  }
+  if (timed && hipEventRecord(m.ev_end, stream) != hipSuccess) {
+    timed = false;
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    return m.Fail(error_msg, "draft result copy");
+  }
+  if (timed) {
+    float ms = 0.0F;
+    if (hipEventElapsedTime(&ms, m.ev_begin, m.ev_end) == hipSuccess) {
+      m.step_ms += static_cast<double>(ms);
+      m.step_n += depth;
+    }
   }
   for (std::uint32_t i = 0; i < depth; ++i) {
     out[i] = static_cast<std::int32_t>(host[i]);

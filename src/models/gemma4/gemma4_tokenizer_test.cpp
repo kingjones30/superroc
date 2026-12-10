@@ -18,6 +18,11 @@
 //                         line, in order, no BOS) and write the ids as raw
 //                         little-endian int32 to OUT; prints the tokens per
 //                         file and the total, then exits (no checks)
+//   --chat-encode LIST DIR
+//                         each file in LIST is one user turn. Render it with
+//                         the generation prompt on and thinking off, encode
+//                         with the file's BOS setting, and write DIR/stem.txt
+//                         (the rendered text) and DIR/stem.ids (int32 LE).
 //   --stop-check          print whether <eos> (any token type, by name) and
 //                         <turn|> (control, by name) are stop tokens and
 //                         bos/pad are not, then exit
@@ -483,6 +488,8 @@ int main(int argc, char** argv) {
   std::string messages_out;
   std::string encode_list;
   std::string encode_out;
+  std::string chat_list;
+  std::string chat_dir;
   bool stop_check = false;
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg = argv[i];
@@ -508,6 +515,9 @@ int main(int argc, char** argv) {
     } else if (arg == "--encode") {
       next(&encode_list);
       next(&encode_out);
+    } else if (arg == "--chat-encode") {
+      next(&chat_list);
+      next(&chat_dir);
     } else if (arg == "--stop-check") {
       stop_check = true;
     }
@@ -590,6 +600,76 @@ int main(int argc, char** argv) {
     out.close();
     std::printf("ENCODE_TOTAL %zu tokens -> %s\n", total, encode_out.c_str());
     return out ? 0 : 1;
+  }
+
+  if (!chat_list.empty()) {
+    std::ifstream list(chat_list);
+    if (!list) {
+      std::printf("CHAT_ENCODE_FAIL open %s\n", chat_list.c_str());
+      return 1;
+    }
+    superroc::models::gemma4::chat::RenderOptions render;
+    render.add_generation_prompt = true;
+    render.enable_thinking = false;
+    superroc::tokenization::TokenizerOptions enc;
+    enc.add_bos = tokenizer->AddBosToken();
+    enc.add_eos = false;
+    enc.parse_special_tokens = true;
+    std::size_t total = 0;
+    std::size_t files = 0;
+    std::string path;
+    while (std::getline(list, path)) {
+      if (path.empty()) {
+        continue;
+      }
+      std::ifstream in(path, std::ios::binary);
+      if (!in) {
+        std::printf("CHAT_ENCODE_FAIL read %s\n", path.c_str());
+        return 1;
+      }
+      std::string text((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+      while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+        text.pop_back();
+      }
+      superroc::models::gemma4::chat::Message message;
+      message.role = "user";
+      message.content = superroc::json::Value(text);
+      std::string error;
+      const auto rendered =
+          superroc::models::gemma4::chat::RenderChat({message}, render, &error);
+      if (!rendered.has_value()) {
+        std::printf("CHAT_ENCODE_FAIL render %s: %s\n", path.c_str(),
+                    error.c_str());
+        return 1;
+      }
+      const auto slash = path.find_last_of('/');
+      const std::string base =
+          slash == std::string::npos ? path : path.substr(slash + 1);
+      const auto dot = base.find_last_of('.');
+      const std::string stem =
+          dot == std::string::npos ? base : base.substr(0, dot);
+      const std::string text_path = chat_dir + "/" + stem + ".txt";
+      const std::string ids_path = chat_dir + "/" + stem + ".ids";
+      std::ofstream text_out(text_path, std::ios::binary);
+      std::ofstream ids_out(ids_path, std::ios::binary);
+      if (!text_out || !ids_out) {
+        std::printf("CHAT_ENCODE_FAIL write %s\n", chat_dir.c_str());
+        return 1;
+      }
+      text_out << *rendered;
+      const auto ids = tokenizer->Encode(*rendered, enc);
+      for (const auto id : ids) {
+        const auto v = static_cast<std::int32_t>(id);
+        ids_out.write(reinterpret_cast<const char*>(&v), sizeof(v));
+      }
+      total += ids.size();
+      ++files;
+      std::printf("CHAT_ENCODE %zu tokens %s\n", ids.size(), stem.c_str());
+    }
+    std::printf("CHAT_ENCODE_TOTAL %zu files %zu tokens -> %s\n", files, total,
+                chat_dir.c_str());
+    return files == 0 ? 1 : 0;
   }
 
   bool ok = true;

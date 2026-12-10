@@ -18,6 +18,11 @@
 // (a permuted copy of the head) and maps the winner back to its token id. A
 // proposal only changes how many drafted tokens the target accepts, never
 // the verified output: the target checks every drafted token.
+//
+// ObserveEmitted counts, over the last 64 verified tokens, how many are
+// absent from that list. At 4 the step scores the full head. It returns to
+// the list only after 64 verified tokens in a row with none absent. The
+// count is tokens, never a clock. ResetDraftMode clears it at request start.
 
 #ifndef SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_MTP_HPP_
 #define SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_MTP_HPP_
@@ -28,6 +33,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
@@ -35,6 +41,76 @@
 #include "src/models/gemma4/mtp.hpp"
 
 namespace superroc::models::gemma4::gpu {
+
+/// Tokens in the miss window, and how many of them must be absent from the
+/// active list before the drafter scores the full head.
+inline constexpr std::uint32_t kDraftMissWindow = 64;
+inline constexpr std::uint32_t kDraftMissLimit = 4;
+/// DraftModeState::mode. List scores the shortlist; full scores every row.
+inline constexpr std::uint8_t kDraftModeList = 0;
+inline constexpr std::uint8_t kDraftModeFull = 1;
+
+/// POD a snapshot can carry: miss flags of the recent verified tokens
+/// (`window` is a ring; `count` is how many tokens have been observed),
+/// and which head the next step scores.
+struct DraftModeState {
+  std::uint8_t window[kDraftMissWindow];
+  std::uint32_t count{0};
+  std::uint8_t mode{kDraftModeList};
+  std::uint8_t pad[3]{};
+};
+
+static_assert(std::is_standard_layout_v<DraftModeState>);
+static_assert(std::is_trivially_copyable_v<DraftModeState>);
+
+inline void DraftModeReset(DraftModeState* state) noexcept {
+  if (state != nullptr) {
+    *state = DraftModeState{};
+  }
+}
+
+/// How many of the last min(count, 64) observed tokens were misses.
+inline std::uint32_t DraftModeMisses(const DraftModeState& state) noexcept {
+  const std::uint32_t filled =
+      state.count < kDraftMissWindow ? state.count : kDraftMissWindow;
+  std::uint32_t misses = 0;
+  for (std::uint32_t i = 0; i < filled; ++i) {
+    const std::uint32_t slot = (state.count - filled + i) % kDraftMissWindow;
+    misses += state.window[slot];
+  }
+  return misses;
+}
+
+/// One verified token. `miss` is true when the token is not in the list.
+inline void DraftModePush(DraftModeState* state, bool miss) noexcept {
+  if (state == nullptr) {
+    return;
+  }
+  const std::uint32_t slot = state->count % kDraftMissWindow;
+  state->window[slot] = miss ? static_cast<std::uint8_t>(1) : 0;
+  state->count += 1;
+  const std::uint32_t filled =
+      state->count < kDraftMissWindow ? state->count : kDraftMissWindow;
+  const std::uint32_t misses = DraftModeMisses(*state);
+  if (state->mode == kDraftModeList) {
+    if (misses >= kDraftMissLimit) {
+      state->mode = kDraftModeFull;
+    }
+  } else if (filled == kDraftMissWindow && misses == 0) {
+    state->mode = kDraftModeList;
+  }
+}
+
+/// `miss[i] != 0` means that verified token is absent from the list.
+inline void DraftModeObserve(DraftModeState* state, const std::uint8_t* miss,
+                             std::uint32_t n) noexcept {
+  if (state == nullptr || miss == nullptr) {
+    return;
+  }
+  for (std::uint32_t i = 0; i < n; ++i) {
+    DraftModePush(state, miss[i] != 0);
+  }
+}
 
 /// What the drafter reads of the target (device pointers, owned by the
 /// target engine). `swa.window` is the target's sliding window (1024): the
@@ -106,9 +182,34 @@ public:
   [[nodiscard]] std::size_t WeightBytes() const noexcept;
 
   /// Scores only the head rows of `ids` (distinct token ids); an empty list
-  /// restores the full head.
+  /// restores the full head. The list stays the membership test for misses
+  /// while a fallback step is scoring the full head.
   [[nodiscard]] bool SetShortlist(const std::vector<std::int32_t>& ids,
                                   std::string* error_msg = nullptr);
+
+  /// Records `n` verified (emitted) token ids against the active list.
+  /// Four misses inside the last 64 score the full head; 64 in a row with
+  /// no miss return to the list. A no-op when the fallback is off or no
+  /// list is armed (the full head has no misses).
+  void ObserveEmitted(const std::int32_t* tokens, std::uint32_t n);
+
+  /// List mode and an empty window. The caller uses this at request start
+  /// and when it resets the engine.
+  void ResetDraftMode() noexcept;
+  [[nodiscard]] DraftModeState SaveDraftMode() const;
+  void RestoreDraftMode(const DraftModeState& state) noexcept;
+
+  /// Measurement switch. Off keeps the armed head for the whole request.
+  void SetDraftFallback(bool enabled) noexcept;
+  [[nodiscard]] bool DraftFallbackEnabled() const noexcept;
+  [[nodiscard]] bool ShortlistActive() const noexcept;
+
+  /// Clears the device time recorded by Draft().
+  void ResetStepTime() noexcept;
+  /// Sum of device milliseconds Draft() has recorded since the reset, and
+  /// the number of steps in that sum.
+  [[nodiscard]] double StepTimeMs() const noexcept;
+  [[nodiscard]] std::uint64_t StepTimeCount() const noexcept;
 
   /// A chain of `depth` draft steps at query position `pos` (>= 1): the first
   /// step is fed `token` and `h_in` (device, target hidden floats); writes
