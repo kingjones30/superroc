@@ -43,7 +43,7 @@ struct ModelFamily {
   std::string_view speculative_refusal;
 };
 
-inline constexpr std::array<ModelFamily, 13> kModelFamilies{{
+inline constexpr std::array<ModelFamily, 14> kModelFamilies{{
     {ModelFamilyId::kQwen35Moe, "qwen35moe", false, "", ""},
     {ModelFamilyId::kQwen4Exp, "qwen4exp", false, "", ""},
     {ModelFamilyId::kDeepSeek4, "deepseek4", false, "", ""},
