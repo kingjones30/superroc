@@ -59,7 +59,7 @@ Lfm2LaunchStatus CheckRoute(const float* x, const float* gate_inp,
   if (n_expert == 0 || n_expert > 256U) {
     return Bad("lfm2 moe route refused: n_expert");
   }
-  if (n_used == 0 || n_used > 8U || n_used > n_expert) {
+  if (n_used == 0 || n_used > 16U || n_used > n_expert) {
     return Bad("lfm2 moe route refused: n_used");
   }
   return Ok();
@@ -341,6 +341,9 @@ __global__ void Lfm2MoeDotRowsKernel(const float* __restrict__ x,
 // order the former serial scan used (strict >, ascending). NaN sel never
 // wins. Thread 0 normalizes in pick order. (Super Roc: the serial scan of
 // one thread over a 256-entry local array cost 21.5 us per layer.)
+// kMaxPick sizes the pick array: 8 for every eight-expert model (the code is
+// the same as the untemplated kernel), 16 for top-16 routing (MiniCPM5).
+template <std::uint32_t kMaxPick>
 __global__ void Lfm2MoePickKernel(const float* __restrict__ logits,
                                   const float* __restrict__ bias,
                                   std::uint32_t n_expert,
@@ -355,7 +358,7 @@ __global__ void Lfm2MoePickKernel(const float* __restrict__ logits,
   __shared__ float p_sh[kBlock];
   __shared__ float red_v[kBlock];
   __shared__ int red_i[kBlock];
-  __shared__ int esel[8];
+  __shared__ int esel[kMaxPick];
   constexpr int kNoExpert = std::numeric_limits<int>::max();
   float sel = -INFINITY;
   if (e < n_expert) {
@@ -407,6 +410,20 @@ __global__ void Lfm2MoePickKernel(const float* __restrict__ logits,
   for (std::uint32_t i = 0; i < n_used; ++i) {
     irow[i] = esel[i];
     wrow[i] = p_sh[esel[i]] / denom;
+  }
+}
+
+// One pick launch: the 8-slot kernel for n_used <= 8, the 16-slot one above.
+void LaunchPick(std::uint32_t grid, const float* logits, const float* bias,
+                std::uint32_t n_expert, std::uint32_t n_tokens,
+                std::uint32_t n_used, int* ids, float* weights,
+                hipStream_t stream) {
+  if (n_used > 8U) {
+    Lfm2MoePickKernel<16U><<<grid, kBlock, 0, stream>>>(
+        logits, bias, n_expert, n_tokens, n_used, ids, weights);
+  } else {
+    Lfm2MoePickKernel<8U><<<grid, kBlock, 0, stream>>>(
+        logits, bias, n_expert, n_tokens, n_used, ids, weights);
   }
 }
 
@@ -495,8 +512,7 @@ Lfm2LaunchStatus LaunchLfm2MoeRoute(const float* x, const float* gate_inp,
   if (!dot.ok) {
     return dot;
   }
-  Lfm2MoePickKernel<<<1, kBlock, 0, stream>>>(logits, bias, n_expert, 1U, n_used,
-                                             ids, weights);
+  LaunchPick(1U, logits, bias, n_expert, 1U, n_used, ids, weights, stream);
   return CheckLaunch("lfm2 moe route pick launch failed");
 }
 
@@ -522,8 +538,7 @@ Lfm2LaunchStatus LaunchLfm2MoeRouteF16(const float* x, const void* gate_inp_f16,
   if (!dot.ok) {
     return dot;
   }
-  Lfm2MoePickKernel<<<1, kBlock, 0, stream>>>(logits, bias, n_expert, 1U, n_used,
-                                             ids, weights);
+  LaunchPick(1U, logits, bias, n_expert, 1U, n_used, ids, weights, stream);
   return CheckLaunch("lfm2 moe route f16 pick launch failed");
 }
 
@@ -560,8 +575,8 @@ Lfm2LaunchStatus LaunchLfm2MoeRouteBatch(
   if (!dot.ok) {
     return dot;
   }
-  Lfm2MoePickKernel<<<n_tokens, kBlock, 0, stream>>>(
-      logits, bias, n_expert, n_tokens, n_used, ids, weights);
+  LaunchPick(n_tokens, logits, bias, n_expert, n_tokens, n_used, ids, weights,
+             stream);
   return CheckLaunch("lfm2 moe route pick launch failed");
 }
 
@@ -577,15 +592,15 @@ Lfm2LaunchStatus LaunchLfm2MoePickBatch(const float* logits, const float* bias,
   if (n_expert == 0 || n_expert > 256U) {
     return Bad("lfm2 moe pick refused: n_expert");
   }
-  if (n_used == 0 || n_used > 8U || n_used > n_expert) {
+  if (n_used == 0 || n_used > 16U || n_used > n_expert) {
     return Bad("lfm2 moe pick refused: n_used");
   }
   const Lfm2LaunchStatus tok = CheckTokens(n_tokens);
   if (!tok.ok) {
     return tok;
   }
-  Lfm2MoePickKernel<<<n_tokens, kBlock, 0, stream>>>(
-      logits, bias, n_expert, n_tokens, n_used, ids, weights);
+  LaunchPick(n_tokens, logits, bias, n_expert, n_tokens, n_used, ids, weights,
+             stream);
   return CheckLaunch("lfm2 moe pick launch failed");
 }
 

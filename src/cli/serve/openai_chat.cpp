@@ -39,6 +39,7 @@
 #include "src/core/utf8.hpp"
 #include "src/models/deepseek_v4_flash/chat_template.hpp"
 #include "src/models/deepseek_v4_flash/tool_calls.hpp"
+#include "src/models/minicpm5/minicpm5_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
 
 namespace superroc::server {
@@ -103,6 +104,11 @@ struct ParsedGeneration {
   std::vector<ParsedToolCall> tool_calls;
   bool hide_tool_markup{false};
 };
+
+// MiniCPM5's grammar opens a call with this exact prefix and closes it with
+// </function>. It is not Qwen's <tool_call> and not Flint's <tool_call>NAME.
+constexpr std::string_view kMiniCpm5CallOpen = "<function name=\"";
+constexpr std::string_view kMiniCpm5CallClose = "</function>";
 
 constexpr std::array<std::string_view, 7> kToolMarkers{
     tokenization::QwenToolSyntax::kCallOpen,
@@ -244,6 +250,10 @@ ToolMarkerSet ToolMarkers(
     return kToolMarkers;
   // Match the canonical opener selected by JsonConstraint::WithTools. Other
   // dialects are ordinary prose under that grammar, not additional calls.
+  // MiniCPM5's opener is the grammar's "<function name=\"" prefix.
+  static constexpr std::array<std::string_view, 1> minicpm5{kMiniCpm5CallOpen};
+  if (*format == Format::kMiniCpm5)
+    return minicpm5;
   // Flint shares Qwen's opener; the name follows it with no "<function=".
   return *format == Format::kDeepSeek ? ToolMarkerSet(deepseek)
                                       : ToolMarkerSet(qwen);
@@ -261,6 +271,11 @@ ToolMarkerSet ReasoningToolMarkers(
       models::deepseek_v4_flash::DeepSeekToolSyntax::
           kNativeCallOpenWithSeparator,
       models::deepseek_v4_flash::DeepSeekToolSyntax::kNativeCallOpen};
+  // MiniCPM5's opener is the implicit reasoning boundary, as Flint's is:
+  // a call can begin before </think> closes.
+  static constexpr std::array<std::string_view, 1> minicpm5{kMiniCpm5CallOpen};
+  if (format && *format == Format::kMiniCpm5)
+    return minicpm5;
   // Flint's template puts the name straight after <tool_call>, so the call
   // marker itself is the reasoning boundary (no Qwen "<function=" header).
   static constexpr std::array<std::string_view, 1> flint{
@@ -313,6 +328,11 @@ ToolCloserSet ToolClosers(
   // envelope syntax the model writes stays visible text.
   if (*format == Format::kDeepSeek)
     return {};
+  // MiniCPM5's only closer is </function>. Qwen's </tool_call> and
+  // </parameter> tags are not part of this dialect.
+  static constexpr std::array<std::string_view, 1> minicpm5{kMiniCpm5CallClose};
+  if (*format == Format::kMiniCpm5)
+    return minicpm5;
   // Flint's only closer is </tool_call>; the Qwen parameter/function tags are
   // not part of its dialect and stay content. Its opener is Qwen's.
   static constexpr std::array<std::string_view, 1> flint{
@@ -1776,7 +1796,85 @@ void ParseQwenCalls(
     std::string_view text, std::span<const tokenization::ChatTool> tools,
     std::vector<ParsedToolCall>* calls,
     std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
-    bool require_schema = false, bool partial = false) {
+    bool require_schema = false, bool partial = false,
+    std::optional<sampling::JsonConstraint::ToolFormat> format = {}) {
+  using Format = sampling::JsonConstraint::ToolFormat;
+  // MiniCPM5 writes <function name="NAME"><param name="P">VALUE</param>...
+  // </function>, not <tool_call>. Same acceptance rules as Flint: the name
+  // must be a declared tool, every required parameter must be present, and
+  // a scan that has not closed is partial rather than complete.
+  if (format && *format == Format::kMiniCpm5) {
+    QuoteTracker call_quotes;
+    call_quotes.Reset(text);
+    std::size_t cursor = 0;
+    while ((cursor = text.find(kMiniCpm5CallOpen, cursor)) !=
+           std::string_view::npos) {
+      if (call_quotes.QuotedAt(cursor) ||
+          (partial && call_quotes.UnclosedAt(cursor))) {
+        cursor += kMiniCpm5CallOpen.size();
+        continue;
+      }
+      const auto marker_begin = cursor;
+      auto scan =
+          tokenization::ScanMiniCpm5ToolCall(text.substr(marker_begin));
+      if (!scan.matched) {
+        cursor = marker_begin + kMiniCpm5CallOpen.size();
+        continue;
+      }
+      const auto tool = std::ranges::find(tools, scan.name,
+                                          &tokenization::ChatTool::name);
+      const bool declared = !scan.name.empty() && tool != tools.end();
+      if (!declared) {
+        cursor = scan.complete ? marker_begin + scan.end
+                               : marker_begin + kMiniCpm5CallOpen.size();
+        if (cursor <= marker_begin)
+          cursor = marker_begin + kMiniCpm5CallOpen.size();
+        continue;
+      }
+      tokenization::TypeMiniCpm5Arguments(scan, tool->parameters_json);
+      bool required_present = true;
+      if (scan.complete) {
+        if (const auto schema = TryParseJson(tool->parameters_json)) {
+          if (const auto* required = schema->find("required");
+              required != nullptr && required->is_array()) {
+            for (const auto& key : required->items()) {
+              if (!key.is_string())
+                continue;
+              const std::string name = key.get_str();
+              if (std::ranges::none_of(scan.arguments, [&](const auto& arg) {
+                    return arg.name == name;
+                  })) {
+                required_present = false;
+                break;
+              }
+            }
+          }
+        }
+      }
+      const bool complete = scan.complete && required_present;
+      if (complete || (partial && !scan.complete)) {
+        ParsedToolCall call;
+        call.id = RandomId("call_");
+        call.name = std::move(scan.name);
+        call.arguments = std::move(scan.arguments);
+        if (!complete)
+          call.partial_arguments = ArgumentsPrefix(call);
+        calls->push_back(std::move(call));
+        if (!complete)
+          break;
+        cursor = marker_begin + scan.end;
+        call_quotes.Reset(text, cursor);
+        if (spans)
+          spans->emplace_back(marker_begin, cursor);
+        continue;
+      }
+      cursor = scan.complete ? marker_begin + scan.end
+                             : marker_begin + kMiniCpm5CallOpen.size();
+      if (cursor <= marker_begin)
+        cursor = marker_begin + kMiniCpm5CallOpen.size();
+    }
+    return;
+  }
   QuoteTracker call_quotes;
   call_quotes.Reset(text);
   std::size_t cursor = 0;
@@ -2932,7 +3030,10 @@ ParsedGeneration ParseStructuredGeneration(
       !tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
       (tool_only || marker == 0) && marker != std::string_view::npos &&
       !content.substr(marker).starts_with(
-          tokenization::QwenToolSyntax::kCallOpen)) {
+          tokenization::QwenToolSyntax::kCallOpen) &&
+      // MiniCPM5's opener is not <tool_call>. Keep it on the ParseQwenCalls
+      // path, which holds the MiniCPM5 branch; DSML would drop the call.
+      !(format && *format == sampling::JsonConstraint::ToolFormat::kMiniCpm5)) {
     auto native = ParseGeneration(
         content, TextGenerationBackend::InitialOutputState::kContent, tools,
         choice, enforce_required, markers, closers, quotes, partial);
@@ -2956,7 +3057,7 @@ ParsedGeneration ParseStructuredGeneration(
     ParsedGeneration call;
     std::vector<std::pair<std::size_t, std::size_t>> spans;
     ParseQwenCalls(content, tools, &call.tool_calls,
-                   tool_only ? &spans : nullptr, false, partial);
+                   tool_only ? &spans : nullptr, false, partial, format);
     if (tool_only) {
       std::size_t cursor = 0;
       for (const auto& [begin, end] : spans) {

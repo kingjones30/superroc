@@ -23,6 +23,7 @@
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
 #include "src/models/flint/flint_chat.hpp"
+#include "src/models/minicpm5/minicpm5_chat.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
 #include "src/models/inkling2/inkling2_chat.hpp"
 #include "src/models/lfm2/lfm2_chat.hpp"
@@ -951,7 +952,12 @@ superroc::hip::QwenExecutionPolicy GlimmerAwarePolicy(
     policy.fuse_qk_norm_rope_kv = false;
   } else if (superroc::core::IsModelFamily(
                  reader.GetMetadataString("general.architecture").value_or(""),
-                 superroc::core::ModelFamilyId::kFlint)) {
+                 superroc::core::ModelFamilyId::kFlint) ||
+             superroc::core::IsModelFamily(
+                 reader.GetMetadataString("general.architecture").value_or(""),
+                 superroc::core::ModelFamilyId::kMiniCpm5Moe)) {
+    // MiniCPM5 runs on the Flint chassis, so it takes Flint's caches (serve
+    // picks them from config.flint).
     policy.kv_cache_storage = superroc::hip::QwenKvCacheStorage::kFp32;
     policy.fuse_qk_norm_rope_kv = false;
     policy.glimmer_fp16_kv = true;
@@ -1082,6 +1088,10 @@ ChatTemplateFamily ChatTemplateFamilyForArchitecture(
   if (superroc::core::IsLfm2Family(architecture)) {
     return ChatTemplateFamily::kLfm2;
   }
+  if (superroc::core::IsModelFamily(
+          architecture, superroc::core::ModelFamilyId::kMiniCpm5Moe)) {
+    return ChatTemplateFamily::kMiniCpm5;
+  }
   if (superroc::core::IsModelFamily(architecture,
                                     superroc::core::ModelFamilyId::kFlint)) {
     return ChatTemplateFamily::kFlint;
@@ -1096,8 +1106,8 @@ ChatTemplateFamily ChatTemplateFamilyForArchitecture(
 namespace {
 
 // One chat render for `prompt` and `chat`: the static Qwen renderer emits
-// ChatML; Muse Glimmer, LFM2, Flint and Inkling 2 use their own renderers, as
-// serve does.
+// ChatML; Muse Glimmer, LFM2, MiniCPM5, Flint and Inkling 2 use their own
+// renderers, as serve does.
 // Prints the error and returns nullopt on failure.
 std::optional<std::string> RenderChatForModel(
     const superroc::core::GgufReader& reader,
@@ -1143,6 +1153,15 @@ std::optional<std::string> RenderChatForModel(
           span, {}, chat_options, &chat_error, content_spans, *lfm2_variant);
       if (!rendered.has_value()) {
         std::cerr << "Error formatting lfm2moe chat template: " << chat_error
+                  << "\n";
+      }
+      return rendered;
+    }
+    case ChatTemplateFamily::kMiniCpm5: {
+      auto rendered = tokenization::MiniCpm5Render(span, {}, chat_options,
+                                                   &chat_error, content_spans);
+      if (!rendered.has_value()) {
+        std::cerr << "Error formatting minicpm5 chat template: " << chat_error
                   << "\n";
       }
       return rendered;
@@ -1609,7 +1628,8 @@ int RunChat(std::span<const char* const> args) {
     history.push_back({tokenization::ChatRole::kUser, user_input, "", ""});
     const auto reasoning = PromptReasoningOptions(opt);
     std::vector<tokenization::ContentSpan> content_spans;
-    // Same family dispatch as `prompt` (Flint, Muse Glimmer, LFM2, Inkling 2).
+    // Same family dispatch as `prompt` (Flint, MiniCPM5, Muse Glimmer, LFM2,
+    // Inkling 2).
     const auto rendered_prompt = RenderChatForModel(
         *reader, tokenizer, history, reasoning,
         tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id),

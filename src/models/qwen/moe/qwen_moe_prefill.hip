@@ -26,7 +26,7 @@ constexpr int kSubTokens = 4096;  // 32k grouper handles slots <= 32768.
 constexpr int kGroupCap = 256;
 constexpr int kActTileBytes = 576;
 constexpr int kMaxTokens = 4096;
-constexpr int kMaxUsed = 8;
+constexpr int kMaxUsed = 16;
 constexpr int kMaxExpert = 256;
 
 // i in [0, n). Reads g[i], u[i] and writes h[i] only. n is the host-checked

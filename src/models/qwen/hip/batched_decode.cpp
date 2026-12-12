@@ -2186,6 +2186,10 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
   if (!config.flint) {
     throw std::runtime_error("flint verify called for a non-flint config");
   }
+  if (config.minicpm5) {
+    // The rows pass has no attention gate and applies q/k norms and sinks.
+    throw std::runtime_error("flint verify does not serve minicpm5_moe");
+  }
   if (arena_.d_kv_cache == nullptr) {
     throw std::runtime_error("flint verify requires the fp32 KV cache");
   }

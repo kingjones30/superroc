@@ -62,6 +62,7 @@ __device__ __forceinline__ std::size_t FlintKvRow(std::uint32_t layer,
          pos;
 }
 
+template <std::uint32_t kGroup>
 __global__ void __launch_bounds__(kSplitThreads)
     FlintSplitKernelA(const float* __restrict__ q,
                       const float* __restrict__ k_cache,
@@ -83,10 +84,10 @@ __global__ void __launch_bounds__(kSplitThreads)
   const std::uint32_t start = begin + s * chunk;
   const std::uint32_t end = start + chunk < n ? start + chunk : n;
 
-  __shared__ float qsm[kMaxGroup][128];
-  __shared__ float team_m[kTeams][kMaxGroup];
-  __shared__ float team_l[kTeams][kMaxGroup];
-  __shared__ float team_acc[kTeams][kMaxGroup][128];
+  __shared__ float qsm[kGroup][128];
+  __shared__ float team_m[kTeams][kGroup];
+  __shared__ float team_l[kTeams][kGroup];
+  __shared__ float team_acc[kTeams][kGroup][128];
 
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t team = tid / kTeam;
@@ -98,11 +99,11 @@ __global__ void __launch_bounds__(kSplitThreads)
   }
   __syncthreads();
 
-  float m[kMaxGroup];
-  float l[kMaxGroup];
-  float a[4][kMaxGroup];
+  float m[kGroup];
+  float l[kGroup];
+  float a[4][kGroup];
 #pragma unroll
-  for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+  for (std::uint32_t g = 0; g < kGroup; ++g) {
     m[g] = -INFINITY;
     l[g] = 0.0F;
 #pragma unroll
@@ -115,9 +116,9 @@ __global__ void __launch_bounds__(kSplitThreads)
        tb += kTeams * kTeam) {
     const std::uint32_t tn = end - tb < kTeam ? end - tb : kTeam;
     const bool live = lane < tn;
-    float w[kMaxGroup];
+    float w[kGroup];
 #pragma unroll
-    for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+    for (std::uint32_t g = 0; g < kGroup; ++g) {
       w[g] = 0.0F;
     }
     if (live) {
@@ -129,7 +130,7 @@ __global__ void __launch_bounds__(kSplitThreads)
         float k8[8];
         FlintKvLoad8(krow + c, k8);
 #pragma unroll
-        for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+        for (std::uint32_t g = 0; g < kGroup; ++g) {
           if (g < group) {
             float dot = w[g];
 #pragma unroll
@@ -142,7 +143,7 @@ __global__ void __launch_bounds__(kSplitThreads)
       }
     }
 #pragma unroll
-    for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+    for (std::uint32_t g = 0; g < kGroup; ++g) {
       if (g < group) {
         const float score = live ? w[g] : -INFINITY;
         float tmax = score;
@@ -177,7 +178,7 @@ __global__ void __launch_bounds__(kSplitThreads)
         vk[k] = v_cache[vbase + lane + 32U * k];
       }
 #pragma unroll
-      for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+      for (std::uint32_t g = 0; g < kGroup; ++g) {
         if (g < group) {
           const float wj =
               __shfl(w[g], static_cast<int>(j), static_cast<int>(kTeam));
@@ -191,7 +192,7 @@ __global__ void __launch_bounds__(kSplitThreads)
   }
 
 #pragma unroll
-  for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+  for (std::uint32_t g = 0; g < kGroup; ++g) {
     if (g < group) {
       if (lane == 0U) {
         team_m[team][g] = m[g];
@@ -408,6 +409,7 @@ __device__ __forceinline__ std::size_t FlintKvRowF16(std::uint32_t layer,
          kvh;
 }
 
+template <std::uint32_t kGroup>
 __global__ void __launch_bounds__(kSplitThreads)
     FlintSplitKernelAF16(const float* __restrict__ q,
                          const __half* __restrict__ k_cache,
@@ -429,10 +431,10 @@ __global__ void __launch_bounds__(kSplitThreads)
   const std::uint32_t start = begin + s * chunk;
   const std::uint32_t end = start + chunk < n ? start + chunk : n;
 
-  __shared__ float qsm[kMaxGroup][128];
-  __shared__ float team_m[kTeams][kMaxGroup];
-  __shared__ float team_l[kTeams][kMaxGroup];
-  __shared__ float team_acc[kTeams][kMaxGroup][128];
+  __shared__ float qsm[kGroup][128];
+  __shared__ float team_m[kTeams][kGroup];
+  __shared__ float team_l[kTeams][kGroup];
+  __shared__ float team_acc[kTeams][kGroup][128];
 
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t team = tid / kTeam;
@@ -444,11 +446,11 @@ __global__ void __launch_bounds__(kSplitThreads)
   }
   __syncthreads();
 
-  float m[kMaxGroup];
-  float l[kMaxGroup];
-  float a[4][kMaxGroup];
+  float m[kGroup];
+  float l[kGroup];
+  float a[4][kGroup];
 #pragma unroll
-  for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+  for (std::uint32_t g = 0; g < kGroup; ++g) {
     m[g] = -INFINITY;
     l[g] = 0.0F;
 #pragma unroll
@@ -461,9 +463,9 @@ __global__ void __launch_bounds__(kSplitThreads)
        tb += kTeams * kTeam) {
     const std::uint32_t tn = end - tb < kTeam ? end - tb : kTeam;
     const bool live = lane < tn;
-    float w[kMaxGroup];
+    float w[kGroup];
 #pragma unroll
-    for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+    for (std::uint32_t g = 0; g < kGroup; ++g) {
       w[g] = 0.0F;
     }
     if (live) {
@@ -478,7 +480,7 @@ __global__ void __launch_bounds__(kSplitThreads)
           k8[d] = __half2float(krow[c + d]);
         }
 #pragma unroll
-        for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+        for (std::uint32_t g = 0; g < kGroup; ++g) {
           if (g < group) {
             float dot = w[g];
 #pragma unroll
@@ -491,7 +493,7 @@ __global__ void __launch_bounds__(kSplitThreads)
       }
     }
 #pragma unroll
-    for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+    for (std::uint32_t g = 0; g < kGroup; ++g) {
       if (g < group) {
         const float score = live ? w[g] : -INFINITY;
         float tmax = score;
@@ -526,7 +528,7 @@ __global__ void __launch_bounds__(kSplitThreads)
         vk[k] = __half2float(v_cache[vbase + lane + 32U * k]);
       }
 #pragma unroll
-      for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+      for (std::uint32_t g = 0; g < kGroup; ++g) {
         if (g < group) {
           const float wj =
               __shfl(w[g], static_cast<int>(j), static_cast<int>(kTeam));
@@ -540,7 +542,7 @@ __global__ void __launch_bounds__(kSplitThreads)
   }
 
 #pragma unroll
-  for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+  for (std::uint32_t g = 0; g < kGroup; ++g) {
     if (g < group) {
       if (lane == 0U) {
         team_m[team][g] = m[g];
@@ -1351,6 +1353,7 @@ __global__ void __launch_bounds__(kSplitThreads)
 // scale. k_cache points at the K half, v_cache one full values-plane past K;
 // k_scales/v_scales are the matching per-half scale planes. Same splits,
 // same online softmax, same combine and sinks as the F16 kernel.
+template <std::uint32_t kGroup>
 __global__ void __launch_bounds__(kSplitThreads)
     FlintSplitKernelAI8(const float* __restrict__ q,
                         const std::int8_t* __restrict__ k_cache,
@@ -1374,10 +1377,10 @@ __global__ void __launch_bounds__(kSplitThreads)
   const std::uint32_t start = begin + s * chunk;
   const std::uint32_t end = start + chunk < n ? start + chunk : n;
 
-  __shared__ float qsm[kMaxGroup][128];
-  __shared__ float team_m[kTeams][kMaxGroup];
-  __shared__ float team_l[kTeams][kMaxGroup];
-  __shared__ float team_acc[kTeams][kMaxGroup][128];
+  __shared__ float qsm[kGroup][128];
+  __shared__ float team_m[kTeams][kGroup];
+  __shared__ float team_l[kTeams][kGroup];
+  __shared__ float team_acc[kTeams][kGroup][128];
 
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t team = tid / kTeam;
@@ -1389,11 +1392,11 @@ __global__ void __launch_bounds__(kSplitThreads)
   }
   __syncthreads();
 
-  float m[kMaxGroup];
-  float l[kMaxGroup];
-  float a[4][kMaxGroup];
+  float m[kGroup];
+  float l[kGroup];
+  float a[4][kGroup];
 #pragma unroll
-  for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+  for (std::uint32_t g = 0; g < kGroup; ++g) {
     m[g] = -INFINITY;
     l[g] = 0.0F;
 #pragma unroll
@@ -1406,9 +1409,9 @@ __global__ void __launch_bounds__(kSplitThreads)
        tb += kTeams * kTeam) {
     const std::uint32_t tn = end - tb < kTeam ? end - tb : kTeam;
     const bool live = lane < tn;
-    float w[kMaxGroup];
+    float w[kGroup];
 #pragma unroll
-    for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+    for (std::uint32_t g = 0; g < kGroup; ++g) {
       w[g] = 0.0F;
     }
     if (live) {
@@ -1429,7 +1432,7 @@ __global__ void __launch_bounds__(kSplitThreads)
           k8[d] = static_cast<float>(krow[c + d]) * ks;
         }
 #pragma unroll
-        for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+        for (std::uint32_t g = 0; g < kGroup; ++g) {
           if (g < group) {
             float dot = w[g];
 #pragma unroll
@@ -1442,7 +1445,7 @@ __global__ void __launch_bounds__(kSplitThreads)
       }
     }
 #pragma unroll
-    for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+    for (std::uint32_t g = 0; g < kGroup; ++g) {
       if (g < group) {
         const float score = live ? w[g] : -INFINITY;
         float tmax = score;
@@ -1485,7 +1488,7 @@ __global__ void __launch_bounds__(kSplitThreads)
         vk[k] = static_cast<float>(vrow[lane + 32U * k]) * vs;
       }
 #pragma unroll
-      for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+      for (std::uint32_t g = 0; g < kGroup; ++g) {
         if (g < group) {
           const float wj =
               __shfl(w[g], static_cast<int>(j), static_cast<int>(kTeam));
@@ -1499,7 +1502,7 @@ __global__ void __launch_bounds__(kSplitThreads)
   }
 
 #pragma unroll
-  for (std::uint32_t g = 0; g < kMaxGroup; ++g) {
+  for (std::uint32_t g = 0; g < kGroup; ++g) {
     if (g < group) {
       if (lane == 0U) {
         team_m[team][g] = m[g];
@@ -1888,6 +1891,9 @@ __global__ void FlintFusedQkRopeRowsKernel(
 // process).
 __device__ unsigned int flint_fuse_router_counter = 0U;
 
+// kMaxPick sizes the pick array: 8 for every eight-expert model (the code
+// is the same as the untemplated body), 16 for MiniCPM5's top-16 routing.
+template <std::uint32_t kMaxPick>
 __device__ __forceinline__ void FlintFusedRouterF16Body(
     const float* __restrict__ x, const __half* __restrict__ gate_inp,
     const float* __restrict__ bias, std::uint32_t k, std::uint32_t n_expert,
@@ -1950,7 +1956,7 @@ __device__ __forceinline__ void FlintFusedRouterF16Body(
   __shared__ float p_sh[kFlintFuseThreads];
   __shared__ float red_v[kFlintFuseThreads];
   __shared__ int red_i[kFlintFuseThreads];
-  __shared__ int esel[8];
+  __shared__ int esel[kMaxPick];
   constexpr int kNoExpert = std::numeric_limits<int>::max();
   constexpr double kMoeWeightFloor = 6.103515625e-5;
   float sel = -INFINITY;
@@ -2004,13 +2010,15 @@ __device__ __forceinline__ void FlintFusedRouterF16Body(
   }
 }
 
+template <std::uint32_t kMaxPick>
 __global__ void FlintFusedRouterF16Kernel(
     const float* __restrict__ x, const __half* __restrict__ gate_inp,
     const float* __restrict__ bias, std::uint32_t k, std::uint32_t n_expert,
     std::uint32_t n_used, float* __restrict__ logits,
     int* __restrict__ ids, float* __restrict__ weights) {
-  FlintFusedRouterF16Body(x, gate_inp, bias, k, n_expert, n_used, logits, ids,
-                          weights, &flint_fuse_router_counter);
+  FlintFusedRouterF16Body<kMaxPick>(x, gate_inp, bias, k, n_expert, n_used,
+                                    logits, ids, weights,
+                                    &flint_fuse_router_counter);
 }
 
 // Verification rows: blockIdx.y is the row; each row has its own counter,
@@ -2023,10 +2031,10 @@ __global__ void FlintFusedRouterF16RowsKernel(
     std::uint32_t n_used, float* __restrict__ logits,
     int* __restrict__ ids, float* __restrict__ weights) {
   const std::size_t r = blockIdx.y;
-  FlintFusedRouterF16Body(x + r * k, gate_inp, bias, k, n_expert, n_used,
-                          logits + r * n_expert, ids + r * n_used,
-                          weights + r * n_used,
-                          &flint_fuse_router_rows_counter[r]);
+  FlintFusedRouterF16Body<8U>(x + r * k, gate_inp, bias, k, n_expert, n_used,
+                              logits + r * n_expert, ids + r * n_used,
+                              weights + r * n_used,
+                              &flint_fuse_router_rows_counter[r]);
 }
 
 // ---- SUPERROC_FLINT_FFN_HEAD -----------------------------------------------
@@ -2442,15 +2450,22 @@ FlintLaunchStatus LaunchFlintFusedRouterF16(
   if (x == nullptr || gate_inp_f16 == nullptr || bias == nullptr ||
       logits == nullptr || ids == nullptr || weights == nullptr ||
       n_expert == 0 || n_expert > kFlintFuseThreads || n_used == 0 ||
-      n_used > 8U || n_used > n_expert) {
+      n_used > 16U || n_used > n_expert) {
     return Bad("flint fused router refused by host audit");
   }
   if (k == 0 || (k % 8U) != 0U) {
     return Bad("flint fused router refused: k % 8");
   }
-  FlintFusedRouterF16Kernel<<<n_expert, kFlintFuseThreads, 0, stream>>>(
-      x, static_cast<const __half*>(gate_inp_f16), bias, k, n_expert, n_used,
-      logits, ids, weights);
+  const auto* gate = static_cast<const __half*>(gate_inp_f16);
+  if (n_used > 8U) {
+    FlintFusedRouterF16Kernel<16U>
+        <<<n_expert, kFlintFuseThreads, 0, stream>>>(
+            x, gate, bias, k, n_expert, n_used, logits, ids, weights);
+  } else {
+    FlintFusedRouterF16Kernel<8U>
+        <<<n_expert, kFlintFuseThreads, 0, stream>>>(
+            x, gate, bias, k, n_expert, n_used, logits, ids, weights);
+  }
   return CheckLaunch("flint fused router launch failed");
 }
 
@@ -2555,7 +2570,7 @@ FlintLaunchStatus LaunchFlintDecodeAttention(
     return Bad("flint decode attention refused: heads");
   }
   const std::uint32_t group = num_heads / num_kv_heads;
-  if (group > kMaxGroup) {
+  if (group != 16U && group > kMaxGroup) {
     return Bad("flint decode attention refused: group");
   }
   if (n_splits == 0 || n_splits > kMaxSplits) {
@@ -2565,9 +2580,15 @@ FlintLaunchStatus LaunchFlintDecodeAttention(
     return Bad("flint decode attention refused: max_ctx");
   }
   const dim3 grid(num_kv_heads, n_splits);
-  FlintSplitKernelA<<<grid, kSplitThreads, 0, stream>>>(
-      q, k_cache, v_cache, partial, layer, d_pos, window, max_context,
-      num_heads, num_kv_heads, head_dim, n_splits);
+  if (group == 16U) {
+    FlintSplitKernelA<16U><<<grid, kSplitThreads, 0, stream>>>(
+        q, k_cache, v_cache, partial, layer, d_pos, window, max_context,
+        num_heads, num_kv_heads, head_dim, n_splits);
+  } else {
+    FlintSplitKernelA<8U><<<grid, kSplitThreads, 0, stream>>>(
+        q, k_cache, v_cache, partial, layer, d_pos, window, max_context,
+        num_heads, num_kv_heads, head_dim, n_splits);
+  }
   const FlintLaunchStatus split = CheckLaunch("flint split launch failed");
   if (!split.ok) {
     return split;
@@ -2626,7 +2647,7 @@ FlintLaunchStatus LaunchFlintDecodeAttentionF16(
     return Bad("flint decode attention f16 refused: heads");
   }
   const std::uint32_t group = num_heads / num_kv_heads;
-  if (group > kMaxGroup) {
+  if (group != 16U && group > kMaxGroup) {
     return Bad("flint decode attention f16 refused: group");
   }
   if (n_splits == 0 || n_splits > kMaxSplits) {
@@ -2668,10 +2689,17 @@ FlintLaunchStatus LaunchFlintDecodeAttentionF16(
         q, kh, vh, partial, layer, d_pos, window, max_context, num_kv_heads,
         head_dim, n_splits);
   } else {
-    FlintSplitKernelAF16<<<grid, kSplitThreads, 0, stream>>>(
-        q, static_cast<const __half*>(k_f16), static_cast<const __half*>(v_f16),
-        partial, layer, d_pos, window, max_context, num_heads, num_kv_heads,
-        head_dim, n_splits);
+    if (group == 16U) {
+      FlintSplitKernelAF16<16U><<<grid, kSplitThreads, 0, stream>>>(
+          q, static_cast<const __half*>(k_f16),
+          static_cast<const __half*>(v_f16), partial, layer, d_pos, window,
+          max_context, num_heads, num_kv_heads, head_dim, n_splits);
+    } else {
+      FlintSplitKernelAF16<8U><<<grid, kSplitThreads, 0, stream>>>(
+          q, static_cast<const __half*>(k_f16),
+          static_cast<const __half*>(v_f16), partial, layer, d_pos, window,
+          max_context, num_heads, num_kv_heads, head_dim, n_splits);
+    }
   }
   const FlintLaunchStatus split = CheckLaunch("flint split f16 launch failed");
   if (!split.ok) {
@@ -2840,7 +2868,7 @@ FlintLaunchStatus LaunchFlintDecodeAttentionI8(
     return Bad("flint decode attention i8 refused: heads");
   }
   const std::uint32_t group = num_heads / num_kv_heads;
-  if (group > kMaxGroup) {
+  if (group != 16U && group > kMaxGroup) {
     return Bad("flint decode attention i8 refused: group");
   }
   if (n_splits == 0 || n_splits > kMaxSplits) {
@@ -2850,10 +2878,17 @@ FlintLaunchStatus LaunchFlintDecodeAttentionI8(
     return Bad("flint decode attention i8 refused: max_ctx");
   }
   const dim3 grid(num_kv_heads, n_splits);
-  FlintSplitKernelAI8<<<grid, kSplitThreads, 0, stream>>>(
-      q, static_cast<const std::int8_t*>(k_i8), k_scales,
-      static_cast<const std::int8_t*>(v_i8), v_scales, partial, layer, d_pos,
-      window, max_context, num_heads, num_kv_heads, head_dim, n_splits);
+  if (group == 16U) {
+    FlintSplitKernelAI8<16U><<<grid, kSplitThreads, 0, stream>>>(
+        q, static_cast<const std::int8_t*>(k_i8), k_scales,
+        static_cast<const std::int8_t*>(v_i8), v_scales, partial, layer, d_pos,
+        window, max_context, num_heads, num_kv_heads, head_dim, n_splits);
+  } else {
+    FlintSplitKernelAI8<8U><<<grid, kSplitThreads, 0, stream>>>(
+        q, static_cast<const std::int8_t*>(k_i8), k_scales,
+        static_cast<const std::int8_t*>(v_i8), v_scales, partial, layer, d_pos,
+        window, max_context, num_heads, num_kv_heads, head_dim, n_splits);
+  }
   const FlintLaunchStatus split = CheckLaunch("flint split i8 launch failed");
   if (!split.ok) {
     return split;
@@ -3224,6 +3259,58 @@ FlintLaunchStatus LaunchFlintFullAttnPrefill(
         q, kh, vh, out, start_pos, batch, 0U, sinks);
   }
   return CheckLaunch("flint prefill attention launch failed");
+}
+
+namespace {
+
+// MiniCPM5 elementwise helpers (256-thread blocks, grid covers n).
+
+__global__ void FlintSigmoidMulKernel(float* __restrict__ x,
+                                      const float* __restrict__ g,
+                                      std::size_t n) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) {
+    return;
+  }
+  const float gv = g[i];
+  x[i] *= 1.0F / (1.0F + expf(-gv));
+}
+
+__global__ void FlintScaleKernel(float* __restrict__ x, float s,
+                                 std::size_t n) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) {
+    return;
+  }
+  x[i] *= s;
+}
+
+}  // namespace
+
+FlintLaunchStatus LaunchSigmoidMulInPlace(float* x, const float* g,
+                                          std::size_t n, hipStream_t stream) {
+  if (x == nullptr || g == nullptr || n == 0) {
+    return Bad("flint sigmoid-mul refused by host audit");
+  }
+  constexpr std::uint32_t kBlock = 256U;
+  const std::uint32_t grid =
+      static_cast<std::uint32_t>((n + kBlock - 1U) / kBlock);
+  FlintSigmoidMulKernel<<<grid, kBlock, 0, stream>>>(x, g, n);
+  return CheckLaunch("flint sigmoid-mul launch failed");
+}
+
+FlintLaunchStatus LaunchScaleInPlace(float* x, float s, std::size_t n,
+                                     hipStream_t stream) {
+  if (x == nullptr || n == 0) {
+    return Bad("flint scale refused by host audit");
+  }
+  constexpr std::uint32_t kBlock = 256U;
+  const std::uint32_t grid =
+      static_cast<std::uint32_t>((n + kBlock - 1U) / kBlock);
+  FlintScaleKernel<<<grid, kBlock, 0, stream>>>(x, s, n);
+  return CheckLaunch("flint scale launch failed");
 }
 
 }  // namespace superroc::hip

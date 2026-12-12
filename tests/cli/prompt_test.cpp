@@ -225,6 +225,8 @@ void TestChatTemplateFamily() {
          ChatTemplateFamily::kLfm2);
   assert(ChatTemplateFamilyForArchitecture("inkling2_loop") ==
          ChatTemplateFamily::kInkling2);
+  assert(ChatTemplateFamilyForArchitecture("minicpm5_moe") ==
+         ChatTemplateFamily::kMiniCpm5);
   assert(ChatTemplateFamilyForArchitecture("qwen35") ==
          ChatTemplateFamily::kQwen);
   assert(ChatTemplateFamilyForArchitecture("") == ChatTemplateFamily::kQwen);

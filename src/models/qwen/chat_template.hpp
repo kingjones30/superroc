@@ -209,6 +209,7 @@ public:
     kQwen4,
     kMuseGlimmer,  // GLIMMER
     kLfm2,
+    kMiniCpm5,
     kFlint,
   };
 
@@ -274,6 +275,11 @@ public:
   [[nodiscard]] static constexpr std::string_view
   Lfm2TemplateSha256() noexcept {
     return "ea663864491de7ade391839479860ca95541f892f72665c73251fbd4643b1bef";
+  }
+
+  [[nodiscard]] static constexpr std::string_view
+  MiniCpm5TemplateSha256() noexcept {
+    return "cc945752db555d60949b16989df4ccfeb52a313d6b4b5c5229dd786e2e9fcf1c";
   }
 
   [[nodiscard]] static constexpr std::string_view

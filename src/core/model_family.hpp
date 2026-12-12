@@ -27,6 +27,9 @@ enum class ModelFamilyId : std::uint8_t {
   kInkling2Loop,
   kLlama,  // plain Llama: dense GQA + SwiGLU, adjacent-pair RoPE, untied output
   kRaon1,  // Raon-1 mini: hyper-connections, RDA + absorbed MLA, sigmoid MoE
+  // MiniCPM5 MoE: the Flint chassis (sigmoid MoE + shared expert, dense lead)
+  // with full RoPE attention, a separate sigmoid output gate, no q/k norm.
+  kMiniCpm5Moe,
 };
 
 struct ModelFamily {
@@ -40,7 +43,7 @@ struct ModelFamily {
   std::string_view speculative_refusal;
 };
 
-inline constexpr std::array<ModelFamily, 12> kModelFamilies{{
+inline constexpr std::array<ModelFamily, 13> kModelFamilies{{
     {ModelFamilyId::kQwen35Moe, "qwen35moe", false, "", ""},
     {ModelFamilyId::kQwen4Exp, "qwen4exp", false, "", ""},
     {ModelFamilyId::kDeepSeek4, "deepseek4", false, "", ""},
@@ -76,6 +79,9 @@ inline constexpr std::array<ModelFamily, 12> kModelFamilies{{
     // first; serving, vision and drafting are not wired yet).
     {ModelFamilyId::kRaon1, "raon1", false, "raon1 does not support vision",
      "raon1 has no speculative decoding yet"},
+    {ModelFamilyId::kMiniCpm5Moe, "minicpm5_moe", false,
+     "minicpm5_moe does not support vision",
+     "minicpm5_moe has no speculative decoding yet"},
     {ModelFamilyId::kQwen35, "qwen", true, "", ""},
 }};
 

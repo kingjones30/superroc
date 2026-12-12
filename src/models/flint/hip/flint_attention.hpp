@@ -500,7 +500,8 @@ inline constexpr std::uint32_t kFlintAttnPartialSplits = 128U * 8U;
 // Flint (SUPERROC_FLINT_FUSE_ROUTER): one launch replacing the F16 router dot
 // (one block per expert, logits written to `logits`) and the top-k pick (the
 // last block to finish runs the same pick over `logits`). Same ids/weights as
-// the two-kernel route. n_expert <= 256 and k % 8 == 0 are required.
+// the two-kernel route. n_expert <= 256, n_used <= 16 and k % 8 == 0 are
+// required.
 [[nodiscard]] FlintLaunchStatus LaunchFlintFusedRouterF16(
     const float* x, const void* gate_inp_f16, const float* bias,
     std::uint32_t k, std::uint32_t n_expert, std::uint32_t n_used,
@@ -566,6 +567,16 @@ inline constexpr std::uint32_t kFlintAttnPartialSplits = 128U * 8U;
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t window,
     const float* sinks, hipStream_t stream);
+
+// MiniCPM5 (minicpm5_moe): elementwise x[i] *= sigmoid(g[i]) over n floats
+// (attention gate applied after the attention launcher, before attn_output).
+[[nodiscard]] FlintLaunchStatus LaunchSigmoidMulInPlace(
+    float* x, const float* g, std::size_t n, hipStream_t stream);
+
+// MiniCPM5 (minicpm5_moe): elementwise x[i] *= s over n floats (routed-expert
+// weight scaling by config.expert_weights_scale after the router launch).
+[[nodiscard]] FlintLaunchStatus LaunchScaleInPlace(
+    float* x, float s, std::size_t n, hipStream_t stream);
 
 }  // namespace superroc::hip
 

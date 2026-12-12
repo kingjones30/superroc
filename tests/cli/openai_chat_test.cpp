@@ -3228,6 +3228,110 @@ void TestFlintArgValueKeepsDataNewlines() {
   }
 }
 
+void TestMiniCpm5StructuredToolCalls() {
+  // The served auto reply. City and unit are strings in the wired schema;
+  // required is city only. Text before the opener stays content.
+  const std::string call =
+      "<function name=\"get_weather\"><param name=\"city\">Paris</param>"
+      "<param name=\"unit\">celsius</param></function>";
+  const std::string body = R"({
+      "model":"test-model",
+      "messages":[{"role":"user","content":"What is the weather in Paris?"}],
+      "tools":[{"type":"function","function":{
+        "name":"get_weather",
+        "description":"Get the current weather for a city",
+        "parameters":{"type":"object",
+          "properties":{"city":{"type":"string"},
+                        "unit":{"type":"string","enum":["celsius","fahrenheit"]}},
+          "required":["city"]}}}]
+    })";
+  const auto run = [&](std::string text, bool stream, const char* choice,
+                       FakeBackend::InitialOutputState initial) {
+    FakeBackend backend;
+    backend.tool_format =
+        superroc::sampling::JsonConstraint::ToolFormat::kMiniCpm5;
+    backend.native_tools = false;
+    backend.initial_output_state_override = initial;
+    backend.pieces = {std::move(text)};
+    auto request = superroc::json::parse(body);
+    request["stream"] = stream;
+    request["tool_choice"] = choice;
+    const auto response =
+        superroc::server::HandleOpenAiChat(Request(request.dump()), backend);
+    Expect(response.status == 200, "MiniCPM5 tool request is accepted");
+    std::string finish, content;
+    std::vector<superroc::json::Value> calls;
+    std::string output;
+    if (!stream) {
+      output = response.body;
+      const auto parsed = superroc::json::parse(output);
+      const auto& choice_json = parsed.find("choices")->items()[0];
+      finish = choice_json.member_str("finish_reason");
+      const auto& message = *choice_json.find("message");
+      const auto* content_value = message.find("content");
+      if (content_value != nullptr && content_value->is_string())
+        content = content_value->str();
+      if (const auto* found = message.find("tool_calls"))
+        calls.assign(found->items().begin(), found->items().end());
+    } else {
+      response.streaming_body([&](std::string_view part) {
+        output.append(part);
+        return true;
+      });
+      std::size_t cursor = 0;
+      while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+        const auto begin = cursor + 6;
+        cursor = output.find('\n', begin);
+        const auto payload = output.substr(begin, cursor - begin);
+        if (payload == "[DONE]")
+          break;
+        const auto event = superroc::json::parse(payload);
+        const auto* choices = event.find("choices");
+        if (!choices || choices->empty())
+          continue;
+        const auto& choice_json = choices->items()[0];
+        if (!choice_json.member_str("finish_reason").empty())
+          finish = choice_json.member_str("finish_reason");
+        const auto* delta = choice_json.find("delta");
+        if (!delta)
+          continue;
+        content += delta->member_str("content");
+        if (const auto* found = delta->find("tool_calls"))
+          AppendToolDeltas(calls, *found, stream);
+      }
+    }
+    Expect(output.find("<function") == std::string::npos,
+           "MiniCPM5 call markup never reaches the client");
+    Expect(finish == "tool_calls", "MiniCPM5 calls finish as tool_calls");
+    Expect(calls.size() == 1, "the MiniCPM5 call is parsed once");
+    if (calls.size() != 1)
+      return content;
+    const auto& function = *calls[0].find("function");
+    Expect(function.member_str("name") == "get_weather",
+           "the MiniCPM5 tool name is get_weather");
+    Expect(function.member_str("arguments") ==
+               R"({"city":"Paris","unit":"celsius"})",
+           "MiniCPM5 arguments keep the wired string types");
+    return content;
+  };
+  using Initial = FakeBackend::InitialOutputState;
+  for (const bool stream : {false, true}) {
+    const auto content = run(call, stream, "auto", Initial::kContent);
+    Expect(content.empty(), "the auto reply leaves content empty");
+    const auto prefixed =
+        run("Look up Paris. " + call, stream, "auto", Initial::kContent);
+    Expect(prefixed == "Look up Paris. ",
+           "text before the MiniCPM5 call stays content");
+    const auto required = run(call, stream, "required", Initial::kContent);
+    Expect(required.empty(), "a required MiniCPM5 call is not a 502");
+    // Thinking-on serves from a prefilled <think>. The same bytes are the
+    // implicit reasoning boundary when the model never writes </think>.
+    const auto reasoned = run(call, stream, "auto", Initial::kReasoning);
+    Expect(reasoned.empty(),
+           "a MiniCPM5 call in the reasoning phase is not content");
+  }
+}
+
 void TestBackendSamplingDefaults() {
   FakeBackend backend;
   backend.defaults = {
@@ -8319,6 +8423,7 @@ int main() {
   TestLfm2RequiredCallNeverLeaksAsContent();
   TestMuseToolRecipientMatchesBothTransports();
   TestFlintArgValueKeepsDataNewlines();
+  TestMiniCpm5StructuredToolCalls();
   TestStreamingStopsAtRejectedParameter();
   TestWrongModelIsRejected();
   TestAnyModelNameAcceptedWhenAllowed();

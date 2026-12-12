@@ -151,9 +151,12 @@ std::optional<ChatRequest> ConstrainChatRequest(
   if (output_state == TextGenerationBackend::InitialOutputState::kReasoning)
     grammar = sampling::JsonConstraint::WithReasoning(grammar);
   else if (output_state == TextGenerationBackend::InitialOutputState::kAuto &&
-           format == sampling::JsonConstraint::ToolFormat::kFlint)
+           (format == sampling::JsonConstraint::ToolFormat::kMiniCpm5 ||
+            format == sampling::JsonConstraint::ToolFormat::kFlint))
     // Flint (RecursiveSI/flint) is not prefilled into a reasoning block; it
-    // may open "<think>" itself before the answer or the call.
+    // may open "<think>" itself before the answer or the call. MiniCPM5
+    // uses this only if a caller left the state on auto: its served path
+    // prefills <think> and starts in reasoning instead.
     grammar = sampling::JsonConstraint::WithOptionalReasoning(grammar);
   sampling->constraint = runner.BindConstraint(grammar);
   return constrained;

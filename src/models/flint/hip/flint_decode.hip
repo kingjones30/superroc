@@ -230,6 +230,14 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                  scratch.decode.normed.data(), scratch.attention.v.data(),
                  kv, hidden, arena.stream);
     }
+    if (config.minicpm5) {
+      if (scratch.ssm.gate.size() < attn) {
+        throw std::runtime_error("flint decode scratch is short");
+      }
+      LaunchGEMV(layer.attn_gate.data, layer.attn_gate.type,
+                 scratch.decode.normed.data(), scratch.ssm.gate.data(), attn,
+                 hidden, arena.stream);
+    }
     const std::uint32_t* d_pos = scratch.decode.prompt_tokens.data() + 1;
     const bool kv16 = FlintKv16DecodeEnabled() &&
                       arena.d_glimmer_kv_f16 != nullptr;
@@ -239,7 +247,7 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                      arena.d_flint_kv8_values != nullptr &&
                      arena.d_flint_kv8_scales != nullptr;
     const bool use_rope = config.LayerUsesRope(l);
-    if (FlintFuseQkRopeEnabled()) {
+    if (FlintFuseQkRopeEnabled() && !config.minicpm5) {
       // One launch replaces q norm + k norm + rope + fp32 KV write + F16 KV
       // write. Same per-head reduction, rope math and writes; kv_f16 is null
       // exactly when the unfused path would skip the F16 write.
@@ -253,14 +261,16 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
           kv_heads, head_dim, rotary_dim, rope_theta, eps, plane,
           arena.stream));
     } else {
-      LaunchPerHeadRMSNorm(scratch.attention.q.data(),
-                           static_cast<const float*>(layer.attn_q_norm.data),
-                           scratch.attention.q.data(), heads, head_dim, eps,
-                           arena.stream);
-      LaunchPerHeadRMSNorm(scratch.attention.k.data(),
-                           static_cast<const float*>(layer.attn_k_norm.data),
-                           scratch.attention.k.data(), kv_heads, head_dim, eps,
-                           arena.stream);
+      if (!config.minicpm5) {
+        LaunchPerHeadRMSNorm(scratch.attention.q.data(),
+                             static_cast<const float*>(layer.attn_q_norm.data),
+                             scratch.attention.q.data(), heads, head_dim, eps,
+                             arena.stream);
+        LaunchPerHeadRMSNorm(scratch.attention.k.data(),
+                             static_cast<const float*>(layer.attn_k_norm.data),
+                             scratch.attention.k.data(), kv_heads, head_dim,
+                             eps, arena.stream);
+      }
       if (use_rope) {
         LaunchRoPE(scratch.attention.q.data(), scratch.attention.k.data(),
                    heads, kv_heads, head_dim, rotary_dim, d_pos, rope_theta,
@@ -301,7 +311,10 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
             scratch.attention.q.data(), k_i8, k_sc, v_i8, v_sc,
             scratch.ssm.out.data(), l, d_pos, config.LayerSwaWindow(l), max_ctx,
             heads, kv_heads, head_dim, n_splits, arena.d_lfm2_attn_partial,
-            static_cast<const float*>(layer.attn_sinks.data), arena.stream));
+            config.minicpm5
+                ? nullptr
+                : static_cast<const float*>(layer.attn_sinks.data),
+            arena.stream));
       } else if (kv16) {
         const void* k_f16 = arena.d_glimmer_kv_f16;
         const void* v_f16 =
@@ -310,21 +323,35 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
             scratch.attention.q.data(), k_f16, v_f16,
             scratch.ssm.out.data(), l, d_pos, config.LayerSwaWindow(l), max_ctx,
             heads, kv_heads, head_dim, n_splits, arena.d_lfm2_attn_partial,
-            static_cast<const float*>(layer.attn_sinks.data), arena.stream));
+            config.minicpm5
+                ? nullptr
+                : static_cast<const float*>(layer.attn_sinks.data),
+            arena.stream));
       } else {
         Require(LaunchFlintDecodeAttention(
             scratch.attention.q.data(), arena.d_kv_cache, v_cache,
             scratch.ssm.out.data(), l, d_pos, config.LayerSwaWindow(l),
             max_ctx, heads, kv_heads, head_dim, n_splits,
             arena.d_lfm2_attn_partial,
-            static_cast<const float*>(layer.attn_sinks.data), arena.stream));
+            config.minicpm5
+                ? nullptr
+                : static_cast<const float*>(layer.attn_sinks.data),
+            arena.stream));
       }
     } else {
       Require(LaunchGlimmerWindowAttention(
           scratch.attention.q.data(), nullptr, arena.d_kv_cache, v_cache,
           scratch.ssm.out.data(), l, pos, config.LayerSwaWindow(l), max_ctx,
           heads, kv_heads, head_dim, attn, 0, plane, scratch.ssm.out.size(),
-          arena.stream, static_cast<const float*>(layer.attn_sinks.data)));
+          arena.stream,
+          config.minicpm5
+              ? nullptr
+              : static_cast<const float*>(layer.attn_sinks.data)));
+    }
+    if (config.minicpm5) {
+      Require(LaunchSigmoidMulInPlace(scratch.ssm.out.data(),
+                                      scratch.ssm.gate.data(), attn,
+                                      arena.stream));
     }
     // SUPERROC_FLINT_OPROJ_NORM: projection + add/norm/Q8_1 in one launch.
     const bool oproj_norm_want =
@@ -450,6 +477,11 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
             static_cast<std::uint32_t>(hidden), n_expert, n_used,
             arena.d_moe_logits, arena.d_moe_ids, arena.d_moe_weights,
             arena.stream));
+      }
+      if (config.minicpm5) {
+        Require(LaunchScaleInPlace(arena.d_moe_weights,
+                                   config.expert_weights_scale, n_used,
+                                   arena.stream));
       }
       // SUPERROC_FLINT_MOE_FOLD: the gate/up launch also quantises its output.
       const bool moe_fold = fuse_quant && FlintMoeFoldEnabled();

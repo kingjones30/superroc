@@ -37,6 +37,7 @@
 #include "src/core/sampling.hpp"
 #include "src/models/flint/flint_chat.hpp"
 #include "src/models/flint/flint_state.hpp"
+#include "src/models/minicpm5/minicpm5_chat.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
 #include "src/models/inkling2/inkling2_chat.hpp"
 #include "src/models/inkling2/inkling2_state.hpp"
@@ -475,7 +476,7 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
     std::string_view draft_artifact_fingerprint, std::uint32_t max_context,
     const hip::QwenExecutionPolicy& execution_policy, bool speculative,
     const speculative::SpeculativeOptions& speculative_options, bool lfm2,
-    bool flint, bool mtp, bool pair = false,
+    bool flint, bool mtp, bool minicpm5 = false, bool pair = false,
     std::string_view second_draft_artifact_fingerprint = {}) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
@@ -515,14 +516,16 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
       << artifact_fingerprint << '\n'
       << "tokenizer=embedded-in-artifact\n"
       << "chat_template="
-      << (flint  ? "flint-roles-v1"
-          : lfm2 ? "lfm2-chatml-think-v1"
-                 : "qwen38-reasoning-compiled-v3")
+      << (minicpm5 ? "minicpm5-chatml-think-v1"
+          : flint  ? "flint-roles-v1"
+          : lfm2   ? "lfm2-chatml-think-v1"
+                   : "qwen38-reasoning-compiled-v3")
       << "\n"
       << "chat_template_reference_sha256="
-      << (flint  ? tokenization::kFlintChatTemplateSha256
-          : lfm2 ? tokenization::QwenChatTemplate::Lfm2TemplateSha256()
-                 : tokenization::QwenChatTemplate::OfficialTemplateSha256())
+      << (minicpm5 ? tokenization::kMiniCpm5ChatTemplateSha256
+          : flint  ? tokenization::kFlintChatTemplateSha256
+          : lfm2   ? tokenization::QwenChatTemplate::Lfm2TemplateSha256()
+                   : tokenization::QwenChatTemplate::OfficialTemplateSha256())
       << '\n'
       << "state_abi=" << state_abi << '\n'
       << "payload_layout="
@@ -1730,7 +1733,11 @@ public:
                : HipTextModelRunner::PromptCheckpointInterval();
   }
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
+    // MiniCPM5 teaches <function name="NAME"><param name="P">VALUE</param>.
     // Flint's template teaches <tool_call>NAME<arg_key>K</arg_key>...
+    if (model_->GetConfig().minicpm5) {
+      return sampling::JsonConstraint::ToolFormat::kMiniCpm5;
+    }
     return model_->GetConfig().flint
                ? sampling::JsonConstraint::ToolFormat::kFlint
                : sampling::JsonConstraint::ToolFormat::kQwen;
@@ -1802,8 +1809,8 @@ public:
               artifact_fingerprint, draft_artifact_fingerprint, max_context_,
               execution_policy_, speculative, speculative_options_,
               superroc::core::IsLfm2Family(model_->GetConfig().architecture),
-              model_->GetConfig().flint, mtp_model_ != nullptr, pair_mode_,
-              second_draft_artifact_),
+              model_->GetConfig().flint, mtp_model_ != nullptr,
+              model_->GetConfig().minicpm5, pair_mode_, second_draft_artifact_),
           .payload_version = kQwenPersistentPayloadVersion,
       };
     }
@@ -2103,6 +2110,17 @@ public:
           model_->GetTokenizer(), messages, tools,
           QwenChatOptions(request, max_context_), nullptr, *lfm2_variant);
     }
+    if (model_->GetConfig().minicpm5) {
+      const auto messages = std::span<const tokenization::ChatMessage>(
+          request.messages.data(), request.messages.size());
+      const auto tools = request.tool_choice == ChatRequest::ToolChoice::kNone
+                             ? std::span<const tokenization::ChatTool>{}
+                             : std::span<const tokenization::ChatTool>(
+                                   request.tools.data(), request.tools.size());
+      return tokenization::MiniCpm5RenderAndTokenize(
+          model_->GetTokenizer(), messages, tools,
+          QwenChatOptions(request, max_context_));
+    }
     if (model_->GetConfig().flint) {
       const auto messages = std::span<const tokenization::ChatMessage>(
           request.messages.data(), request.messages.size());
@@ -2396,6 +2414,25 @@ public:
       }
       return prepared;
     }
+    if (model_->GetConfig().minicpm5) {
+      auto tokens = RenderAndTokenize(request);
+      if (!tokens.has_value()) {
+        return std::nullopt;
+      }
+      TextPreparedPrompt prepared{std::move(*tokens), {}, 0};
+      // The generation suffix (<|im_start|>assistant and its think tag) is
+      // outside the stable conversation. An extra user turn starts there.
+      auto continuation = request;
+      continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
+      if (const auto continued = RenderAndTokenize(continuation)) {
+        prepared.cache_prefix_tokens = static_cast<std::size_t>(
+            std::mismatch(prepared.tokens.begin(), prepared.tokens.end(),
+                          continued->begin(), continued->end())
+                .first -
+            prepared.tokens.begin());
+      }
+      return prepared;
+    }
     if (model_->GetConfig().flint) {
       auto tokens = RenderAndTokenize(request);
       if (!tokens.has_value()) {
@@ -2423,8 +2460,8 @@ public:
 
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
       const ChatRequest& request) const override {
-    if (model_->GetConfig().flint || model_->GetConfig().llama ||
-        model_->GetConfig().inkling2) {
+    if (model_->GetConfig().minicpm5 || model_->GetConfig().flint ||
+        model_->GetConfig().llama || model_->GetConfig().inkling2) {
       auto tokens = RenderAndTokenize(request);
       if (!tokens.has_value()) {
         return std::nullopt;
@@ -2475,6 +2512,13 @@ public:
     // no <think> prefill is ever wanted, so this is content like LLAMA.
     if (model_->GetConfig().inkling2) {
       return TextGenerationBackend::InitialOutputState::kContent;
+    }
+    if (model_->GetConfig().minicpm5) {
+      // Thinking on prefills <think>, so text before </think> is
+      // reasoning_content. Thinking off already closed that block.
+      return QwenChatOptions(request, max_context_).enable_thinking
+                 ? TextGenerationBackend::InitialOutputState::kReasoning
+                 : TextGenerationBackend::InitialOutputState::kContent;
     }
     if (model_->GetConfig().flint)
       return TextGenerationBackend::InitialOutputState::kAuto;
@@ -5555,6 +5599,15 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
             arch, superroc::core::ModelFamilyId::kInkling2Loop) &&
         speculative_config.prompt_lookup) {
       SetError(error, "inkling2_loop does not support --prompt-lookup yet");
+      return false;
+    }
+    // MiniCPM5 runs on the Flint chassis, whose multi-row verify pass has no
+    // attention gate and still applies q/k norms and sinks. Refuse copied
+    // tokens until that pass serves this family.
+    if (superroc::core::IsModelFamily(
+            arch, superroc::core::ModelFamilyId::kMiniCpm5Moe) &&
+        speculative_config.prompt_lookup) {
+      SetError(error, "minicpm5_moe does not support --prompt-lookup yet");
       return false;
     }
   }

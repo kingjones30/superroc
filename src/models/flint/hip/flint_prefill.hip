@@ -826,6 +826,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                     arena_.d_k, batch, kv, H);  // LFM2
       FlintProjectQ8(arena_, layer.attn_v, arena_.d_scratch_q8_act,  // LFM2
                     arena_.d_v, batch, kv, H);  // LFM2
+      if (config.minicpm5) {  // (minicpm5_moe attention gate)
+        FlintProjectQ8(arena_, layer.attn_gate, arena_.d_scratch_q8_act,
+                      arena_.d_ssm_gate, batch, attn, H);
+      }
     } else if (FlintSideActive(arena_, batch) &&  // overlap k/v with q
                FlintSideAttnOn() &&  // "attn" or "1"
                FlintF16RouteCapable(layer.attn_q.type) &&
@@ -852,6 +856,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                      "flint prefill side record E1 failed");
       FlintGemmFromF16(layer.attn_q, f16, arena_.d_q, batch, attn, H,
                        arena_.stream);
+      if (config.minicpm5) {  // (minicpm5_moe attention gate, same F16 input)
+        FlintGemmFromF16(layer.attn_gate, f16, arena_.d_ssm_gate, batch, attn,
+                         H, arena_.stream);
+      }
       FlintSideCheck(hipStreamWaitEvent(arena_.stream, FlintSideEvent(arena_, 1)),
                      "flint prefill side wait E1 failed");
     } else {  // LFM2
@@ -861,21 +869,27 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                   arena_.d_k, batch, kv, H, weight_elems);  // LFM2
       FlintProject(arena_, layer.attn_v, arena_.d_normed, bf16,  // LFM2
                   arena_.d_v, batch, kv, H, weight_elems);  // LFM2
+      if (config.minicpm5) {  // (minicpm5_moe attention gate)
+        FlintProject(arena_, layer.attn_gate, arena_.d_normed, bf16,
+                    arena_.d_ssm_gate, batch, attn, H, weight_elems);
+      }
     }  // LFM2
-    if (FlintWarpNormEnabled() && batch >= 64) {
-      LaunchBatchedPerHeadRMSNormWarp(
-          arena_.d_q, static_cast<const float*>(layer.attn_q_norm.data),
-          arena_.d_q, batch, heads, head_dim, eps, arena_.stream);
-      LaunchBatchedPerHeadRMSNormWarp(
-          arena_.d_k, static_cast<const float*>(layer.attn_k_norm.data),
-          arena_.d_k, batch, kv_heads, head_dim, eps, arena_.stream);
-    } else {
-      LaunchBatchedPerHeadRMSNorm(  // LFM2
-          arena_.d_q, static_cast<const float*>(layer.attn_q_norm.data),  // LFM2
-          arena_.d_q, batch, heads, head_dim, eps, arena_.stream);  // LFM2
-      LaunchBatchedPerHeadRMSNorm(  // LFM2
-          arena_.d_k, static_cast<const float*>(layer.attn_k_norm.data),  // LFM2
-          arena_.d_k, batch, kv_heads, head_dim, eps, arena_.stream);  // LFM2
+    if (!config.minicpm5) {  // (minicpm5_moe has no q/k norms)
+      if (FlintWarpNormEnabled() && batch >= 64) {
+        LaunchBatchedPerHeadRMSNormWarp(
+            arena_.d_q, static_cast<const float*>(layer.attn_q_norm.data),
+            arena_.d_q, batch, heads, head_dim, eps, arena_.stream);
+        LaunchBatchedPerHeadRMSNormWarp(
+            arena_.d_k, static_cast<const float*>(layer.attn_k_norm.data),
+            arena_.d_k, batch, kv_heads, head_dim, eps, arena_.stream);
+      } else {
+        LaunchBatchedPerHeadRMSNorm(  // LFM2
+            arena_.d_q, static_cast<const float*>(layer.attn_q_norm.data),  // LFM2
+            arena_.d_q, batch, heads, head_dim, eps, arena_.stream);  // LFM2
+        LaunchBatchedPerHeadRMSNorm(  // LFM2
+            arena_.d_k, static_cast<const float*>(layer.attn_k_norm.data),  // LFM2
+            arena_.d_k, batch, kv_heads, head_dim, eps, arena_.stream);  // LFM2
+      }
     }
     FlintCheckGpu("flint prefill qk norm failed");  // LFM2
     if (config.LayerUsesRope(l)) {
@@ -893,7 +907,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
     void* v_f16 =
         k_f16 == nullptr ? nullptr
                          : static_cast<std::uint16_t*>(k_f16) + plane;
-    if (FlintWmmaEnabled() && k_f16 != nullptr) {
+    // minicpm5_moe: the WMMA kernel's folded-GQA shapes give wrong attention at
+    // GQA group 16 (32 q / 2 kv heads: long prompts loop); it takes the fp32
+    // kernel below until a group-16 shape is checked.
+    if (FlintWmmaEnabled() && !config.minicpm5 && k_f16 != nullptr) {
       const std::size_t per_layer =
           static_cast<std::size_t>(arena_.GetMaxContext()) *
           config.num_key_value_heads * config.head_dim;
@@ -963,7 +980,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
           start_pos, static_cast<std::uint32_t>(batch),
           config.LayerSwaWindow(l), max_ctx, heads, kv_heads, head_dim,
           batch * attn, 0, plane, batch * attn, arena_.stream,
-          static_cast<const float*>(layer.attn_sinks.data)));
+          config.minicpm5  // (minicpm5_moe has no sinks)
+              ? nullptr
+              : static_cast<const float*>(layer.attn_sinks.data)));
+    }
+    if (config.minicpm5) {  // (gated attention: out *= sigmoid(gate))
+      FlintRequire(LaunchSigmoidMulInPlace(arena_.d_ssm_out, arena_.d_ssm_gate,
+                                          batch * attn, arena_.stream));
     }
     if (w8) {  // LFM2
       LaunchQuantizeActivationQ8_1FromFp32(  // LFM2
@@ -1146,6 +1169,12 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
             static_cast<std::uint32_t>(H), n_expert,  // LFM2
             static_cast<std::uint32_t>(batch), n_used, arena_.d_moe_logits,  // LFM2
             arena_.d_moe_ids, arena_.d_moe_weights, arena_.stream));  // LFM2
+      }
+      if (config.minicpm5) {  // (routed weights scaled by expert_weights_scale)
+        FlintRequire(LaunchScaleInPlace(arena_.d_moe_weights,
+                                       config.expert_weights_scale,
+                                       batch * static_cast<std::size_t>(n_used),
+                                       arena_.stream));
       }
       // F16 routed experts behind SUPERROC_MOE_F16_EXPERTS=1 (same block
       // as the patch's prefill_chunk.cpp hunk): taken only when all three

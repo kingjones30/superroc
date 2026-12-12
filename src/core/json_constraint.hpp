@@ -22,7 +22,7 @@ namespace superroc::sampling {
 // verification.
 class JsonConstraint {
 public:
-  enum class ToolFormat { kJson, kQwen, kDeepSeek, kFlint };
+  enum class ToolFormat { kJson, kQwen, kDeepSeek, kFlint, kMiniCpm5 };
   struct Stack {
     std::vector<std::uint32_t> symbols;
     std::string lexeme;

@@ -91,6 +91,13 @@ public:
         }
       }
     }
+    if (pre_tokenizer_ == PreTokenizer::kMiniCpm5) {
+      for (TokenId id : minicpm5_stop_ids_) {
+        if (token == id) {
+          return true;
+        }
+      }
+    }
     // <|eot|> ends a Muse Glimmer turn. <|eom|> is only a channel boundary.
     // Qwen pre-tokenizers do not consult eot_token_id_.
     return pre_tokenizer_ == PreTokenizer::kLlama4 && token == eot_token_id_;
@@ -145,6 +152,9 @@ private:
     kLlama4,  // GLIMMER
     kLlama3,
     kFlint,  // numbers 1-3, CJK/kana isolated, then GPT-4o / kLlama4
+    // MiniCPM5 (tokenizer.ggml.pre "minicpm5"): \p{N}{1,3}, then the GPT-2
+    // regex, BPE with ignore_merges. Stops are <|im_end|> and </s>.
+    kMiniCpm5,
     // Inkling 2: the same GPT-4o split as kLlama4 (tokenizer.ggml.pre
     // "inkling2"), but no BOS and no space cleaning.
     kInkling2,
@@ -196,6 +206,8 @@ private:
   // Flint generation_config eos extras: <|user|> <|observation|> <|developer|>.
   std::array<TokenId, 3> flint_stop_ids_{kInvalidTokenId, kInvalidTokenId,
                                          kInvalidTokenId};
+  // MiniCPM5 eos list: <|im_end|> and </s>.
+  std::array<TokenId, 2> minicpm5_stop_ids_{kInvalidTokenId, kInvalidTokenId};
 };
 
 }  // namespace superroc::tokenization

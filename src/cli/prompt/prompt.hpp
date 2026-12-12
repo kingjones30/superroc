@@ -62,7 +62,14 @@ void PrintChatHelp(std::string_view program_name);
 
 /// The chat template `prompt` and `chat` render for a GGUF
 /// `general.architecture` value (the HTTP server picks the same family).
-enum class ChatTemplateFamily { kQwen, kMuseGlimmer, kLfm2, kFlint, kInkling2 };
+enum class ChatTemplateFamily {
+  kQwen,
+  kMuseGlimmer,
+  kLfm2,
+  kFlint,
+  kInkling2,
+  kMiniCpm5,
+};
 [[nodiscard]] ChatTemplateFamily ChatTemplateFamilyForArchitecture(
     std::string_view architecture);
 

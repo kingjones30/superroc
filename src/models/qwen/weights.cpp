@@ -679,9 +679,24 @@ std::optional<QwenModelWeights> BindFlintWeights(
     layer.attn_k = ExtractTensorRef(reader, prefix + "attn_k.weight");
     layer.attn_v = ExtractTensorRef(reader, prefix + "attn_v.weight");
     layer.attn_output = ExtractTensorRef(reader, prefix + "attn_output.weight");
-    layer.attn_q_norm = ExtractTensorRef(reader, prefix + "attn_q_norm.weight");
-    layer.attn_k_norm = ExtractTensorRef(reader, prefix + "attn_k_norm.weight");
-    layer.attn_sinks = ExtractTensorRef(reader, prefix + "attn_sinks");
+    if (config.minicpm5) {
+      if (reader.FindTensor(prefix + "attn_q_norm.weight") != nullptr) {
+        return fail("minicpm5_moe file has attn_q_norm.weight at " + prefix);
+      }
+      if (reader.FindTensor(prefix + "attn_k_norm.weight") != nullptr) {
+        return fail("minicpm5_moe file has attn_k_norm.weight at " + prefix);
+      }
+      if (reader.FindTensor(prefix + "attn_sinks") != nullptr) {
+        return fail("minicpm5_moe file has attn_sinks at " + prefix);
+      }
+      layer.attn_gate = ExtractTensorRef(reader, prefix + "attn_gate.weight");
+    } else {
+      layer.attn_q_norm =
+          ExtractTensorRef(reader, prefix + "attn_q_norm.weight");
+      layer.attn_k_norm =
+          ExtractTensorRef(reader, prefix + "attn_k_norm.weight");
+      layer.attn_sinks = ExtractTensorRef(reader, prefix + "attn_sinks");
+    }
     const auto attn_hidden = mul(attn, hidden);
     const auto kv_hidden = mul(kv, hidden);
     const auto hidden_attn = mul(hidden, attn);
@@ -697,16 +712,30 @@ std::optional<QwenModelWeights> BindFlintWeights(
                         prefix + "attn_v.weight", error_msg, hidden) ||
         !ValidateTensor(layer.attn_output, *hidden_attn,
                         TensorRole::kProjection, prefix + "attn_output.weight",
-                        error_msg, attn) ||
-        !ValidateTensor(layer.attn_q_norm, config.head_dim, TensorRole::kNorm,
-                        prefix + "attn_q_norm.weight", error_msg) ||
-        !ValidateTensor(layer.attn_k_norm, config.head_dim, TensorRole::kNorm,
-                        prefix + "attn_k_norm.weight", error_msg) ||
-        !ValidateTensor(layer.attn_sinks, config.num_attention_heads,
-                        TensorRole::kNorm, prefix + "attn_sinks", error_msg)) {
+                        error_msg, attn)) {
       return std::nullopt;
     }
-    if (layer.attn_sinks.type != core::GgmlType::kF32) {
+    if (config.minicpm5) {
+      if (!ValidateTensor(layer.attn_gate, *attn_hidden,
+                          TensorRole::kProjection, prefix + "attn_gate.weight",
+                          error_msg, hidden)) {
+        return std::nullopt;
+      }
+    } else {
+      if (!ValidateTensor(layer.attn_q_norm, config.head_dim,
+                          TensorRole::kNorm, prefix + "attn_q_norm.weight",
+                          error_msg) ||
+          !ValidateTensor(layer.attn_k_norm, config.head_dim,
+                          TensorRole::kNorm, prefix + "attn_k_norm.weight",
+                          error_msg) ||
+          !ValidateTensor(layer.attn_sinks, config.num_attention_heads,
+                          TensorRole::kNorm, prefix + "attn_sinks",
+                          error_msg)) {
+        return std::nullopt;
+      }
+    }
+    if (!config.minicpm5 &&
+        layer.attn_sinks.type != core::GgmlType::kF32) {
       return fail("flint " + prefix + "attn_sinks must be F32");
     }
     if (reader.FindTensor(prefix + "shortconv.in_proj.weight") != nullptr) {

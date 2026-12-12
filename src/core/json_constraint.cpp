@@ -477,21 +477,26 @@ private:
   // literals; DeepSeek keeps its own attribute form.
   static bool QwenLike(JsonConstraint::ToolFormat format) {
     return format == JsonConstraint::ToolFormat::kQwen ||
-           format == JsonConstraint::ToolFormat::kFlint;
+           format == JsonConstraint::ToolFormat::kFlint ||
+           format == JsonConstraint::ToolFormat::kMiniCpm5;
   }
   // The bytes that close one parameter value. Flint's chat template writes
   // "<arg_key>K</arg_key><arg_value>V</arg_value>" with no framing newline.
+  // MiniCPM5 writes <param name="P">VALUE</param>.
   static std::string ParameterClose(JsonConstraint::ToolFormat format) {
-    return format == JsonConstraint::ToolFormat::kFlint ? "</arg_value>"
+    return format == JsonConstraint::ToolFormat::kMiniCpm5 ? "</param>"
+           : format == JsonConstraint::ToolFormat::kFlint  ? "</arg_value>"
            : format == JsonConstraint::ToolFormat::kQwen
                ? "\n</parameter>\n"
                : "</｜DSML｜parameter>";
   }
-  // The opening tag up to and including the value delimiter, for the two
+  // The opening tag up to and including the value delimiter, for the
   // Qwen-like dialects.
   static std::string ParameterOpen(JsonConstraint::ToolFormat format,
                                    const std::string& name) {
-    return format == JsonConstraint::ToolFormat::kFlint
+    return format == JsonConstraint::ToolFormat::kMiniCpm5
+               ? "<param name=\"" + name + "\">"
+           : format == JsonConstraint::ToolFormat::kFlint
                ? "<arg_key>" + name + "</arg_key><arg_value>"
                : "<parameter=" + name + ">\n";
   }
@@ -645,7 +650,8 @@ public:
         value = Visit(original, 1);
       }
       const std::string open =
-          format == Format::kQwen ? "<parameter=" + name + ">\n"
+          format == Format::kMiniCpm5 ? "<param name=\"" + name + "\">"
+          : format == Format::kQwen   ? "<parameter=" + name + ">\n"
           : format == Format::kFlint
               ? "<arg_key>" + name + "</arg_key><arg_value>"
               : "<｜DSML｜parameter name=\"" + name + "\" string=\"" +
@@ -706,9 +712,11 @@ public:
       // names, including surrounding spaces, are written literally as llama.cpp
       // does; the parser matches declared names exactly. Flint's name is
       // delimited by "</arg_key>", so a leading "<" is the hazard there.
-      const std::string_view name_ban = format == Format::kFlint ? "<\r\n"
-                                        : qwen                   ? ">\r\n"
-                                                                 : "\"\r\n";
+      const std::string_view name_ban =
+          format == Format::kMiniCpm5 ? "\"<>\r\n"
+          : format == Format::kFlint  ? "<\r\n"
+          : qwen                      ? ">\r\n"
+                                      : "\"\r\n";
       if (name.empty() || name.find_first_of(name_ban) != std::string::npos) {
         required.erase(name);
         continue;
@@ -838,6 +846,7 @@ private:
     using Format = JsonConstraint::ToolFormat;
     const bool qwen = format == Format::kQwen;
     const bool flint = format == Format::kFlint;
+    const bool minicpm5 = format == Format::kMiniCpm5;
     // Dynamic names must survive the native parser's trimming and cannot
     // contain tag/attribute delimiters. Values retain literal UTF-8 text.
     auto name_schema = json::parse(
@@ -857,21 +866,22 @@ private:
           excluded + name_schema.find("pattern")->str().substr(1);
     }
     // Flint's name ends at its closing tag, so "<" delimits the lexeme.
-    const auto name =
-        Lexeme(JsonSchemaLexeme::RawString(name_schema, flint  ? "<"
-                                                        : qwen ? ">"
-                                                               : "\""));
+    const auto name = Lexeme(JsonSchemaLexeme::RawString(
+        name_schema, minicpm5 ? "\"" : flint ? "<" : qwen ? ">" : "\""));
     const std::string close = ParameterClose(format);
     const auto raw = Optional(
         Lexeme(JsonSchemaLexeme::RawString(json::Value::object(), close)));
-    const auto value = flint  ? Seq({Literal("</arg_key><arg_value>"), raw})
-                       : qwen ? Seq({Literal(">\n"), raw})
-                              : Alt({Seq({Literal("\" string=\"true\">"), raw}),
-                                     Seq({Literal("\" string=\"false\">"),
-                                          GenericValue(kMaxDepth)})});
-    return Seq({Literal(flint  ? "<arg_key>"
-                        : qwen ? "<parameter="
-                               : "<｜DSML｜parameter name=\""),
+    const auto value =
+        minicpm5 ? Seq({Literal("\">"), raw})
+        : flint  ? Seq({Literal("</arg_key><arg_value>"), raw})
+        : qwen   ? Seq({Literal(">\n"), raw})
+                 : Alt({Seq({Literal("\" string=\"true\">"), raw}),
+                        Seq({Literal("\" string=\"false\">"),
+                             GenericValue(kMaxDepth)})});
+    return Seq({Literal(minicpm5 ? "<param name=\""
+                        : flint   ? "<arg_key>"
+                        : qwen    ? "<parameter="
+                                  : "<｜DSML｜parameter name=\""),
                 name, value, Literal(QwenLike(format) ? close : close + "\n")});
   }
 
@@ -2131,7 +2141,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
   const bool open_untyped =
       grammar && untyped && !preserve_root &&
       !ClosedProperties(schema, best_effort) && (best_effort || open) &&
-      !((format == ToolFormat::kQwen || format == ToolFormat::kFlint) &&
+      !((format == ToolFormat::kQwen || format == ToolFormat::kFlint ||
+         format == ToolFormat::kMiniCpm5) &&
         HasPropertySchemas(schema));
   if (open_untyped) {
     grammar = OpenToolParameters(format);
@@ -2186,9 +2197,15 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
     return JsonConstraintCompiler(schema, false)
         .OpenToolParameters(ToolFormat::kFlint);
   }();
-  return format == ToolFormat::kFlint  ? flint
-         : format == ToolFormat::kQwen ? qwen
-                                       : deepseek;
+  static const auto minicpm5 = [] {
+    const auto schema = json::Value::object();
+    return JsonConstraintCompiler(schema, false)
+        .OpenToolParameters(ToolFormat::kMiniCpm5);
+  }();
+  return format == ToolFormat::kMiniCpm5 ? minicpm5
+         : format == ToolFormat::kFlint  ? flint
+         : format == ToolFormat::kQwen   ? qwen
+                                         : deepseek;
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
@@ -2363,11 +2380,14 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     return id;
   };
   const bool deepseek = format == ToolFormat::kDeepSeek;
-  const std::string_view marker =
-      deepseek ? "<｜DSML｜tool_calls>" : "<tool_call>";
-  const auto end = literal(format == ToolFormat::kJson    ? "}</tool_call>"
-                           : format == ToolFormat::kFlint ? "</tool_call>"
-                           : deepseek                     ? "</｜DSML｜invoke>"
+  const bool minicpm5 = format == ToolFormat::kMiniCpm5;
+  const std::string_view marker = deepseek ? "<｜DSML｜tool_calls>"
+                                   : minicpm5 ? "<function name=\""
+                                              : "<tool_call>";
+  const auto end = literal(format == ToolFormat::kJson      ? "}</tool_call>"
+                           : format == ToolFormat::kFlint   ? "</tool_call>"
+                           : format == ToolFormat::kMiniCpm5 ? "</function>"
+                           : deepseek ? "</｜DSML｜invoke>"
                                       : "</function>\n</tool_call>");
   const auto calls = static_cast<std::uint32_t>(grammar->rules_.size());
   grammar->rules_.push_back({});
@@ -2411,8 +2431,9 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   // echoed framing used to leak into content (#383, #438).
   // Flint writes its calls back to back like Qwen; only the tag literals
   // differ, so it shares the ending and whitespace rules.
-  const bool qwen_like =
-      format == ToolFormat::kQwen || format == ToolFormat::kFlint;
+  const bool qwen_like = format == ToolFormat::kQwen ||
+                         format == ToolFormat::kFlint ||
+                         format == ToolFormat::kMiniCpm5;
   const bool ends_output = deepseek || qwen_like || !plain_answer;
   auto after = ends_output ? static_cast<std::uint32_t>(grammar->rules_.size())
                : parallel  ? prose
@@ -2464,9 +2485,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     imported.emplace(answer.get(), answer->root_);
   if (format != ToolFormat::kJson) {
     grammar->reasoning_tool_prefix_ =
-        deepseek ? "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\""
-        : format == ToolFormat::kFlint ? "<tool_call>"
-                                       : "<tool_call>\n<function=";
+        deepseek                       ? "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\""
+        : format == ToolFormat::kMiniCpm5 ? "<function name=\""
+        : format == ToolFormat::kFlint     ? "<tool_call>"
+                                           : "<tool_call>\n<function=";
     grammar->reasoning_tool_root_ = grammar->rules_.size();
     grammar->rules_.push_back({});
   }
@@ -2474,7 +2496,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     const auto begin = literal(
         format == ToolFormat::kJson
             ? "{\"name\":" + json::Value(name).dump() + ",\"arguments\":"
-        : format == ToolFormat::kFlint ? name
+        : format == ToolFormat::kMiniCpm5 ? name + "\">"
+        : format == ToolFormat::kFlint    ? name
         : deepseek ? "\n<｜DSML｜invoke name=\"" + name + "\">\n"
                    : "\n<function=" + name + ">\n");
     if (const auto found = imported.find(arguments.get());
@@ -2482,9 +2505,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
       grammar->rules_[calls].push_back({begin, found->second, end, after});
       if (format != ToolFormat::kJson) {
         const auto named =
-            literal(name + (deepseek                       ? "\">\n"
-                            : format == ToolFormat::kFlint ? ""
-                                                           : ">\n"));
+            literal(name + (deepseek                          ? "\">\n"
+                            : format == ToolFormat::kMiniCpm5 ? "\">"
+                            : format == ToolFormat::kFlint    ? ""
+                                                              : ">\n"));
         grammar->rules_[grammar->reasoning_tool_root_].push_back(
             {named, found->second, end, after});
       }
@@ -2525,9 +2549,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     grammar->rules_[calls].push_back({begin, root, end, after});
     if (format != ToolFormat::kJson) {
       const auto named =
-          literal(name + (deepseek                       ? "\">\n"
-                          : format == ToolFormat::kFlint ? ""
-                                                         : ">\n"));
+          literal(name + (deepseek                          ? "\">\n"
+                          : format == ToolFormat::kMiniCpm5 ? "\">"
+                          : format == ToolFormat::kFlint    ? ""
+                                                            : ">\n"));
       grammar->rules_[grammar->reasoning_tool_root_].push_back(
           {named, root, end, after});
     }

@@ -2037,6 +2037,107 @@ std::optional<ModelConfig> GgufReader::ExtractModelConfig(
   }
 
   if (superroc::core::IsModelFamily(
+          config.architecture,
+          superroc::core::ModelFamilyId::kMiniCpm5Moe)) {
+    if (HasMtpTensors() || embedded_mtp_layers.value_or(0U) != 0U) {
+      if (error_msg != nullptr) {
+        *error_msg = "minicpm5_moe does not support MTP";
+      }
+      return std::nullopt;
+    }
+    config.flint = true;
+    config.minicpm5 = true;
+    config.attn_sinks = false;
+    config.num_layers = total_layers;
+    config.mtp_num_layers = 0;
+    config.full_attention_interval = 1;
+    config.rope_variant = RopeVariant::kNeox;
+    config.moe_sigmoid_bias = true;
+    config.attn_gate_mode = AttnGateMode::kSeparate;
+    config.swa_window = 0;
+
+    const auto eps =
+        GetMetadataFloat32(prefix + "attention.layer_norm_rms_epsilon");
+    if (!eps.has_value() || !std::isfinite(*eps) || !(*eps > 0.0F)) {
+      if (error_msg != nullptr) {
+        *error_msg =
+            "minicpm5_moe is missing attention.layer_norm_rms_epsilon";
+      }
+      return std::nullopt;
+    }
+    config.norm_eps_pre = *eps;
+    config.norm_eps_post = *eps;
+
+    if (config.num_layers > config.use_rope.size()) {
+      if (error_msg != nullptr) {
+        *error_msg = "minicpm5_moe block_count exceeds use_rope capacity";
+      }
+      return std::nullopt;
+    }
+    for (std::uint32_t i = 0; i < config.num_layers; ++i) {
+      config.use_rope[i] = 1U;
+    }
+
+    const auto dense_lead =
+        GetMetadataUint32(prefix + "leading_dense_block_count");
+    if (!dense_lead.has_value() || *dense_lead == 0U ||
+        *dense_lead >= config.num_layers) {
+      if (error_msg != nullptr) {
+        *error_msg =
+            "minicpm5_moe leading_dense_block_count must be in [1, "
+            "block_count)";
+      }
+      return std::nullopt;
+    }
+    config.dense_lead_layers = *dense_lead;
+
+    const auto gating = GetMetadataUint32(prefix + "expert_gating_func");
+    if (!gating.has_value() || *gating != 2U) {
+      if (error_msg != nullptr) {
+        *error_msg = "minicpm5_moe expert_gating_func must be 2 (sigmoid)";
+      }
+      return std::nullopt;
+    }
+
+    const auto weights_norm = GetMetadataBool(prefix + "expert_weights_norm");
+    if (!weights_norm.has_value() || !*weights_norm) {
+      if (error_msg != nullptr) {
+        *error_msg = "minicpm5_moe expert_weights_norm must be true";
+      }
+      return std::nullopt;
+    }
+
+    const auto weights_scale =
+        GetMetadataFloat32(prefix + "expert_weights_scale");
+    if (!weights_scale.has_value() || !std::isfinite(*weights_scale) ||
+        !(*weights_scale > 0.0F)) {
+      if (error_msg != nullptr) {
+        *error_msg = "minicpm5_moe is missing expert_weights_scale";
+      }
+      return std::nullopt;
+    }
+    config.expert_weights_scale = *weights_scale;
+
+    const auto rope_dim = GetMetadataUint32(prefix + "rope.dimension_count");
+    if (!rope_dim.has_value() || *rope_dim != config.head_dim) {
+      if (error_msg != nullptr) {
+        *error_msg = "minicpm5_moe rope.dimension_count must equal head_dim";
+      }
+      return std::nullopt;
+    }
+
+    const auto shared_count = GetMetadataUint32(prefix + "expert_shared_count");
+    if (!shared_count.has_value() || *shared_count != 1U) {
+      if (error_msg != nullptr) {
+        *error_msg = "minicpm5_moe expert_shared_count must be 1";
+      }
+      return std::nullopt;
+    }
+    config.expert_shared_feed_forward_length =
+        config.expert_feed_forward_length;
+  }
+
+  if (superroc::core::IsModelFamily(
           config.architecture, superroc::core::ModelFamilyId::kInkling2Loop)) {
     // INK: every architectural key is required. The struct defaults are
     // Qwen's, so a missing key must never be inherited: inkling2_loop files

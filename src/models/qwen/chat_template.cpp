@@ -704,6 +704,28 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
     return std::unique_ptr<QwenChatTemplate>(
         new QwenChatTemplate(std::string(*template_str), sha, Profile::kLfm2));
   }
+  // MiniCPM5 rides the Flint chassis, so this pin has to win before Flint.
+  if (superroc::core::IsModelFamily(
+          reader.GetMetadataString("general.architecture").value_or(""),
+          superroc::core::ModelFamilyId::kMiniCpm5Moe)) {
+    if (!template_str.has_value() || template_str->empty()) {
+      if (error_msg != nullptr) {
+        *error_msg = "minicpm5 GGUF is missing tokenizer.chat_template";
+      }
+      return nullptr;
+    }
+    const std::string sha = TemplateSha256(*template_str);
+    if (sha != MiniCpm5TemplateSha256()) {
+      if (error_msg != nullptr) {
+        *error_msg =
+            "minicpm5 chat template SHA-256 is not the pinned template: " +
+            sha;
+      }
+      return nullptr;
+    }
+    return std::unique_ptr<QwenChatTemplate>(new QwenChatTemplate(
+        std::string(*template_str), sha, Profile::kMiniCpm5));
+  }
   if (superroc::core::IsModelFamily(
           reader.GetMetadataString("general.architecture").value_or(""),
           superroc::core::ModelFamilyId::kFlint)) {
@@ -789,6 +811,10 @@ bool QwenChatTemplate::ValidateGgufTemplate(const core::GgufReader& reader,
   const auto arch =
       reader.GetMetadataString("general.architecture").value_or("");
   if (superroc::core::IsModelFamily(
+          arch, superroc::core::ModelFamilyId::kMiniCpm5Moe)) {
+    return CreateFromGguf(reader, error_msg) != nullptr;
+  }
+  if (superroc::core::IsModelFamily(
           arch, superroc::core::ModelFamilyId::kMuseGlimmer) ||
       superroc::core::IsLfm2Family(arch) ||
       superroc::core::IsModelFamily(arch,
@@ -829,6 +855,8 @@ std::string_view QwenChatTemplate::GetTemplateId() const noexcept {
       return "muse-glimmer-onyx-atem-v1";
     case Profile::kLfm2:
       return "lfm2-chatml-think-v1";
+    case Profile::kMiniCpm5:
+      return "minicpm5-chatml-think-v1";
     case Profile::kFlint:
       return "flint-roles-v1";
   }

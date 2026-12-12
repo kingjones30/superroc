@@ -708,6 +708,59 @@ std::vector<std::string> FlintPieces(std::string_view text) {
   return out;
 }
 
+// MiniCPM5 (tokenizer.ggml.pre = "minicpm5"): two passes, in order.
+// 1. \p{N}{1,3} — left-to-right groups of at most three numbers, gaps kept.
+// 2. The GPT-2 regex with \p{N}+ on each piece. Number pieces are already
+//    length 1-3 and the gaps contain no numbers, so Llama3PieceEnd (which
+//    caps a number run at 3) is that second pass. No space cleaning.
+std::vector<std::string> MiniCpm5Pieces(std::string_view text) {
+  std::vector<std::string> after_num;
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const Utf8CodePoint cp = DecodeUtf8(text, i);
+    if (IsUnicodeNumber(cp.value)) {
+      std::size_t end = i;
+      std::size_t count = 0;
+      while (end < text.size() && count < 3) {
+        const Utf8CodePoint next = DecodeUtf8(text, end);
+        if (!IsUnicodeNumber(next.value)) {
+          break;
+        }
+        end += next.length;
+        ++count;
+      }
+      after_num.emplace_back(text.substr(i, end - i));
+      i = end;
+      continue;
+    }
+    std::size_t end = i + cp.length;
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (IsUnicodeNumber(next.value)) {
+        break;
+      }
+      end += next.length;
+    }
+    after_num.emplace_back(text.substr(i, end - i));
+    i = end;
+  }
+
+  std::vector<std::string> out;
+  out.reserve(after_num.size());
+  for (const std::string& piece : after_num) {
+    std::size_t offset = 0;
+    while (offset < piece.size()) {
+      const std::size_t end = Llama3PieceEnd(piece, offset);
+      if (end <= offset) {
+        break;
+      }
+      out.emplace_back(piece.substr(offset, end - offset));
+      offset = end;
+    }
+  }
+  return out;
+}
+
 // Raon-1 mini pre-tokenizer (tokenizer.ggml.pre = "raon"), the regex
 //   ?[CJK]+
 // | ?(?:(?:(?![CJK])\p{L})\p{M}*)+(?: (?:(?:(?![CJK])\p{L})\p{M}*)+)*
@@ -1011,6 +1064,23 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
       tokenizer->flint_stop_ids_[i] = *id;
     }
   } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
+             std::optional<std::string_view>{"minicpm5"}) {
+    tokenizer->pre_tokenizer_ = PreTokenizer::kMiniCpm5;
+    tokenizer->ignore_merges_ = true;
+    constexpr std::array<std::string_view, 2> kMiniCpm5StopNames{
+        "<|im_end|>", "</s>"};
+    for (std::size_t i = 0; i < kMiniCpm5StopNames.size(); ++i) {
+      const auto id = tokenizer->FindSpecialToken(kMiniCpm5StopNames[i]);
+      if (!id.has_value()) {
+        if (error_msg != nullptr) {
+          *error_msg = "minicpm5 tokenizer missing special token " +
+                       std::string(kMiniCpm5StopNames[i]);
+        }
+        return nullptr;
+      }
+      tokenizer->minicpm5_stop_ids_[i] = *id;
+    }
+  } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
              std::optional<std::string_view>{"inkling2"}) {
     // INK: the GPT-4o split under another name. add_bos_token_ stays whatever
     // tokenizer.ggml.add_bos_token says (false for Inkling 2), so the turn
@@ -1308,6 +1378,9 @@ std::vector<std::string> QwenTokenizer::PreTokenizePieces(
   if (pre_tokenizer_ == PreTokenizer::kFlint) {
     return FlintPieces(text);
   }
+  if (pre_tokenizer_ == PreTokenizer::kMiniCpm5) {
+    return MiniCpm5Pieces(text);
+  }
   if (pre_tokenizer_ == PreTokenizer::kRaon) {
     return RaonPieces(text);
   }
@@ -1353,6 +1426,36 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
       const auto piece_tokens = BpeMergeChunk(piece);
       tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
       offset = end;
+    }
+    return tokens;
+  }
+  // MiniCPM5: two-pass pieces, no NFC, no space cleaning. With ignore_merges_
+  // a piece whose byte-level spelling is one vocabulary entry is that one id.
+  if (pre_tokenizer_ == PreTokenizer::kMiniCpm5) {
+    std::vector<TokenId> tokens;
+    for (const std::string& piece : MiniCpm5Pieces(text)) {
+      if (ignore_merges_) {
+        std::string spelled;
+        spelled.reserve(piece.size() * 2);
+        bool bytes_ok = true;
+        for (unsigned char c : piece) {
+          const TokenId byte_id = byte_tokens_[c];
+          if (byte_id >= id_to_token_.size()) {
+            bytes_ok = false;
+            break;
+          }
+          spelled += id_to_token_[byte_id];
+        }
+        if (bytes_ok) {
+          if (const auto it = token_to_id_.find(spelled);
+              it != token_to_id_.end()) {
+            tokens.push_back(it->second);
+            continue;
+          }
+        }
+      }
+      const auto piece_tokens = BpeMergeChunk(piece);
+      tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
     }
     return tokens;
   }

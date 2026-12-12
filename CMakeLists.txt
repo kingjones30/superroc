@@ -217,6 +217,32 @@ if (OpenMP_CXX_FOUND)
   target_link_libraries(superroc_core PUBLIC OpenMP::OpenMP_CXX)
 endif()
 
+# MiniCPM5 tokenizer dump. Tokenizer sources only.
+add_executable(minicpm5_tokenize
+  tests/minicpm5_tokenize.cpp
+  src/models/qwen/tokenizer.cpp
+  src/core/gguf_reader.cpp
+  src/core/quant/ggml_dequant.cpp)
+target_include_directories(minicpm5_tokenize PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(minicpm5_tokenize PRIVATE ICU::uc ICU::i18n Threads::Threads)
+
+# MiniCPM5 chat render. The renderer only: EncodeRendered
+# sits in an unreferenced section and is dropped, so the tokenizer stays out.
+add_executable(minicpm5_render
+  tests/minicpm5_render.cpp
+  src/models/minicpm5/minicpm5_chat.cpp)
+target_include_directories(minicpm5_render PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_options(minicpm5_render PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(minicpm5_render PRIVATE -Wl,--gc-sections)
+
+# MiniCPM5 tool-call scan. Same drop of EncodeRendered.
+add_executable(minicpm5_tools
+  tests/minicpm5_tools.cpp
+  src/models/minicpm5/minicpm5_chat.cpp)
+target_include_directories(minicpm5_tools PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_options(minicpm5_tools PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(minicpm5_tools PRIVATE -Wl,--gc-sections)
+
 if (ENGINE_ENABLE_HIP)
   set_property(SOURCE src/models/minimax_h3/dit.hip
     APPEND PROPERTY COMPILE_OPTIONS -O2)

@@ -2426,8 +2426,10 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardVerificationChunk(
   // acceptance still decides which of these rows stay committed, and the
   // conv-state rollback in SaveState/RestoreState undoes the rest.
   lfm2_rows_verified_ = false;
+  // MiniCPM5 on the Flint chassis verifies with the single-token steps below:
+  // the Flint rows pass has no attention gate.
   if (candidate_tokens.size() >= 2 && candidate_tokens.size() <= 8 &&
-      Lfm2VerifyBatchOn()) {
+      Lfm2VerifyBatchOn() && !weights_.config.minicpm5) {
     return weights_.config.flint
                ? ForwardFlintVerificationRows(candidate_tokens, start_pos,
                                               capture_logits)

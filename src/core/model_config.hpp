@@ -87,6 +87,11 @@ struct ModelConfig {
   /// Flint: RecursiveSI/flint on the qwen chassis (sliding/NoPE GQA, sigmoid
   /// MoE, attention sinks).
   bool flint{false};
+  /// MiniCPM5 MoE (minicpm5_moe): runs on the Flint chassis (flint is also
+  /// true) with full causal attention + RoPE in every layer (swa_window 0),
+  /// no q/k norm, no sinks, a separate sigmoid output gate (attn_gate) before
+  /// attn_output, and routed weights scaled by expert_weights_scale.
+  bool minicpm5{false};
   /// Flint: per-head softmax sinks (`blk.N.attn_sinks`) participate in
   /// decode/prefill softmax.
   bool attn_sinks{false};
@@ -265,6 +270,11 @@ struct ModelConfig {
           expert_used_count <= expert_count && expert_feed_forward_length > 0 &&
           expert_shared_feed_forward_length > 0 && dense_lead_layers > 0 &&
           dense_lead_layers < num_layers && moe_sigmoid_bias;
+      const bool attn_ok =
+          minicpm5 ? (swa_window == 0 && !attn_sinks &&
+                      attn_gate_mode == AttnGateMode::kSeparate &&
+                      expert_weights_scale > 0.0F)
+                   : (swa_window > 0 && attn_sinks);
       return num_layers > 0 && num_layers <= use_rope.size() &&
              hidden_size > 0 && head_dim > 0 && intermediate_size > 0 &&
              num_attention_heads > 0 && num_key_value_heads > 0 &&
@@ -272,9 +282,9 @@ struct ModelConfig {
              (num_attention_heads % num_key_value_heads) == 0 &&
              AttentionSize() > 0 && vocab_size > 0 && ffn_ok &&
              rotary_dim == head_dim && (rotary_dim % 2) == 0 &&
-             rope_variant == RopeVariant::kNeox && swa_window > 0 &&
-             attn_sinks && norm_eps_pre > 0.0F && rope_theta > 0.0F &&
-             context_length > 0 && is_text_only;
+             rope_variant == RopeVariant::kNeox && attn_ok &&
+             norm_eps_pre > 0.0F && rope_theta > 0.0F && context_length > 0 &&
+             is_text_only;
     }
     // Inkling 2: own structural rule. No RoPE (rotary_dim 0), relative-bias
     // attention, short convs, MoE in every physical layer, and a re-entered
