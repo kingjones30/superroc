@@ -444,6 +444,23 @@ public:
     return executor_->GetHistoryCapacity();
   }
 
+  /// The position the next AppendTargetContext accepts with this backend's
+  /// own capture layout: the injected context length plus the pending
+  /// committed rows, while primed and between proposals. Cold or mid-proposal
+  /// is unknown.
+  [[nodiscard]] std::optional<std::uint32_t> TargetContextPosition()
+      const noexcept override {
+    if (!primed_ || proposal_active_) {
+      return std::nullopt;
+    }
+    const std::size_t width = executor_->GetTargetFeaturesSize();
+    if (width == 0 || pending_target_features_.size() % width != 0) {
+      return std::nullopt;
+    }
+    return executor_->GetInjectedContextLength() +
+           static_cast<std::uint32_t>(pending_target_features_.size() / width);
+  }
+
   /// Advances the committed draft context over [position, position +
   /// num_tokens) without injecting those rows (see
   /// QwenDFlashGpuExecutor::SkipTargetContext).

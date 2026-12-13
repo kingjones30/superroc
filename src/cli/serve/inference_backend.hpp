@@ -57,12 +57,16 @@ enum class TextSpeculativeBackend : std::uint8_t {
   kDisabled,
   kDFlash,
   kDSpark,
-  kMtp,  ///< Qwen MTP draft block
+  kMtp,         ///< Qwen MTP draft block
+  kDFlash2Mtp,  ///< DFlash2 and the MTP head in one seat, chooser per step
 };
 
 struct TextSpeculativeConfig {
   TextSpeculativeBackend backend{TextSpeculativeBackend::kDisabled};
   std::string draft_model_path;
+  /// The pair's MTP sidecar (kDFlash2Mtp only; empty selects the MTP
+  /// block inside the model file, as with kMtp).
+  std::string second_draft_model_path;
   std::uint32_t max_draft_tokens{7};
   /// The draft length was not given: the backend may use the default of the
   /// drafter it loads instead of max_draft_tokens.
@@ -74,6 +78,9 @@ struct TextSpeculativeConfig {
   /// No speculative option was given. A dense Qwen file that carries its own
   /// MTP block then drafts with it; any other model stays without a drafter.
   bool automatic{false};
+  /// Stop drafting once the committed target position reaches this bound;
+  /// 0 = unlimited.
+  std::uint32_t draft_max_context{0};
 };
 
 struct TextDiskCacheConfig {
@@ -83,6 +90,8 @@ struct TextDiskCacheConfig {
   std::size_t staging_capacity_bytes{0};
   std::string model_artifact_fingerprint;
   std::string draft_model_artifact_fingerprint;
+  /// The pair's second (MTP) artifact; only the pair identity reads it.
+  std::string second_draft_model_artifact_fingerprint;
 };
 
 /// Thread-safe HTTP inference facade over shared immutable GPU model resources

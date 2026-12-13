@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -446,6 +447,15 @@ public:
   /// the draft prefix covers exactly the target's committed context.
   [[nodiscard]] std::uint32_t DraftPosition() const noexcept {
     return executor_ != nullptr ? executor_->GetNextPosition() : 0;
+  }
+
+  /// The position the next AppendTargetContext accepts: the committed
+  /// frontier while primed and between proposals, nothing otherwise.
+  [[nodiscard]] std::optional<std::uint32_t> TargetContextPosition()
+      const noexcept override {
+    return primed_ && !proposal_active_
+               ? std::optional<std::uint32_t>(DraftPosition())
+               : std::nullopt;
   }
 
   /// The draft KV prefix plus the pending normalized target hidden row.

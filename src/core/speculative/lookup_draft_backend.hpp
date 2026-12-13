@@ -81,7 +81,12 @@ public:
       depth_ = wide_cap_;
   }
   [[nodiscard]] bool ProposalBypassesAdaptiveLength() const noexcept override {
-    return copying_;
+    return copying_ ||
+           (inner_ != nullptr && inner_->ProposalBypassesAdaptiveLength());
+  }
+  [[nodiscard]] std::uint32_t LastProposerChild() const noexcept override {
+    return copying_ ? 2U
+                    : (inner_ != nullptr ? inner_->LastProposerChild() : 0U);
   }
 
   [[nodiscard]] DraftProposal Propose(

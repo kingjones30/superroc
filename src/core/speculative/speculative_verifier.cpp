@@ -54,6 +54,30 @@ bool UpkeepTraceEnabled() {
   return trace;
 }
 
+//. SUPERROC_DRAFT_STEP_TRACE: one stderr row per completed draft step --
+// the position, the requested draft length (the max_tokens handed to
+// Propose), the proposal's token count, the accepted count and the proposer
+// (0 = the drafter itself or the pair's first child, 1 = the pair's second
+// child, 2 = a prompt-lookup copy). Off by default; a parity diagnostic, it
+// changes no drafting behaviour.
+void TraceDraftStep(std::uint32_t position, std::uint32_t requested,
+                    std::size_t proposed, std::size_t accepted,
+                    std::uint32_t proposer) {
+  static const bool on =
+      ::superroc::core::GetEnv("SUPERROC_DRAFT_STEP_TRACE") != nullptr;
+  if (!on) {
+    return;
+  }
+  std::fprintf(stderr,
+               "[DraftStep] pos=%llu requested=%llu proposed=%llu "
+               "accepted=%llu proposer=%llu\n",
+               static_cast<unsigned long long>(position),
+               static_cast<unsigned long long>(requested),
+               static_cast<unsigned long long>(proposed),
+               static_cast<unsigned long long>(accepted),
+               static_cast<unsigned long long>(proposer));
+}
+
 class CostTimer {
 public:
   explicit CostTimer(double& bucket) : bucket_(bucket) {
@@ -566,6 +590,7 @@ struct SpeculativeVerifier::PreparedStep {
   bool capture_logits{false};
   bool target_only{false};
   std::uint32_t max_draft_tokens{0};
+  std::uint32_t proposer_child{0};
   std::size_t chunk_limit{std::numeric_limits<std::size_t>::max()};
   std::size_t verified_rows{0};
   std::size_t accepted_count{0};
@@ -591,8 +616,14 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifyStep(
       PrepareStep({*this, current_sequence, cur_pos, current_token, eos_id,
                    max_emitted_tokens, sampler, sampler.logprobs_enabled(),
                    sampler.logprobs_top_n()});
-  if (prepared.immediate.has_value())
+  if (prepared.immediate.has_value()) {
+    // An empty proposal from a live drafter is still a draft step.
+    if (prepared.max_draft_tokens > 0) {
+      TraceDraftStep(prepared.position, prepared.max_draft_tokens, 0, 0,
+                     prepared.proposer_child);
+    }
     return std::move(*prepared.immediate);
+  }
   const auto verification = [&prepared, this] {
     CostTimer cost_verify(g_cost.verify_ms);
     return target_executor_->ForwardVerificationChunk(
@@ -643,6 +674,12 @@ SpeculativeVerifier::PreparedStep SpeculativeVerifier::PrepareStep(
                               draft_backend_->ExtraDraftCapacity()),
                      request.max_emitted_tokens - 1)
           : 0;
+  // draft_max_context: past the bound the drafter conditions on history it
+  // was never trained on, so stop proposing and verify plain single tokens.
+  if (prepared.max_draft_tokens > 0 && options_.draft_max_context > 0 &&
+      request.position >= options_.draft_max_context) {
+    prepared.max_draft_tokens = 0;
+  }
   if (draft_backend_ != nullptr)
     draft_backend_->SetAdaptiveDraftLimit(current_draft_length_);
   if (UpkeepTraceEnabled() && prepared.sampled) {
@@ -778,6 +815,8 @@ void SpeculativeVerifier::PrepareTargetOnlyStep(PreparedStep& prepared,
 void SpeculativeVerifier::PrepareProposalVerification(
     PreparedStep& prepared, const StepRequest& request,
     bool defer_target_only) {
+  prepared.proposer_child =
+      draft_backend_ != nullptr ? draft_backend_->LastProposerChild() : 0U;
   const auto& proposal = prepared.proposal;
   if (proposal.tokens.empty()) {
     PrepareTargetOnlyStep(prepared, request, defer_target_only);
@@ -1265,6 +1304,13 @@ SpeculativeVerifier::ProcessVerificationChunk(
       CostRow(draft_backend_->Name());
     }
   }
+  // The single-request path suppresses requested=0 rows (a target-only
+  // step is not a draft step); the deferred path routes those steps
+  // through here, so the row policy stays the same for a parity diff.
+  if (prepared.max_draft_tokens > 0) {
+    TraceDraftStep(prepared.position, prepared.max_draft_tokens, num_draft,
+                   accepted_count, prepared.proposer_child);
+  }
   return result;
 }
 
@@ -1432,7 +1478,13 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
                          : current_draft_length_,
                      max_emitted_tokens - 1)
           : 0;
-  if (draft_backend_ == nullptr || max_draft_tokens == 0) {
+  // draft_max_context: same bound as PrepareStep, for the sequential route.
+  std::uint32_t effective_max_draft_tokens = max_draft_tokens;
+  if (effective_max_draft_tokens > 0 && options_.draft_max_context > 0 &&
+      cur_pos >= options_.draft_max_context) {
+    effective_max_draft_tokens = 0;
+  }
+  if (draft_backend_ == nullptr || effective_max_draft_tokens == 0) {
     tokenization::TokenId next = 0;
     {
       // Sequential verification only runs for untouched greedy requests, so a
@@ -1473,13 +1525,14 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
   std::optional<speculative::DraftProposal> proposal_holder;
   {
     CostTimer cost_draft(g_cost.draft_ms);
-    proposal_holder =
-        draft_backend_->Propose(current_sequence, cur_pos, max_draft_tokens);
+    proposal_holder = draft_backend_->Propose(current_sequence, cur_pos,
+                                              effective_max_draft_tokens);
     if (g_cost.on && proposal_holder.has_value()) {
       g_cost.proposed += proposal_holder->tokens.size();
     }
   }
   const auto proposal = std::move(*proposal_holder);
+  const std::uint32_t proposer_child = draft_backend_->LastProposerChild();
   if (proposal.tokens.empty()) {
     // A governor pause or cold start keeps the drafter warm for the next
     // round: this empty proposal still carries draft tokens in max_draft.
@@ -1511,6 +1564,7 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
       capture_row(next);
       no_draft_result.emitted_target_logprobs = std::move(row_logprobs);
     }
+    TraceDraftStep(cur_pos, effective_max_draft_tokens, 0, 0, proposer_child);
     return no_draft_result;
   }
 
@@ -1702,6 +1756,8 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
     }
   }
 
+  TraceDraftStep(cur_pos, effective_max_draft_tokens, num_draft, accepted_count,
+                 proposer_child);
   return result;
 }
 
@@ -1823,11 +1879,14 @@ void SpeculativeVerifier::RestoreSnapshot(
     throw std::invalid_argument("speculative verifier snapshot is incomplete");
   }
   const bool capture_hidden = draft_backend_->RequiresTargetHiddenStates();
+  // The draft restores first: a multi-drafter backend re-derives its
+  // request choice from the restored children, and the capture set staged
+  // below must match that choice.
+  draft_backend_->RestoreSnapshot(*snapshot.draft_snapshot_);
   const auto target_layer_ids = capture_hidden
                                     ? draft_backend_->TargetHiddenLayerIds()
                                     : std::span<const std::uint32_t>{};
   target_executor_->SetPromptHiddenCapture(capture_hidden, target_layer_ids);
-  draft_backend_->RestoreSnapshot(*snapshot.draft_snapshot_);
   stats_ = snapshot.stats_;
   current_draft_length_ = snapshot.current_draft_length_;
   rolling_acceptance_ = snapshot.rolling_acceptance_;
@@ -1906,12 +1965,14 @@ void SpeculativeVerifier::RestorePersistentSnapshot(
   }
 
   const bool capture_hidden = draft_backend_->RequiresTargetHiddenStates();
+  // The draft restores first (see RestoreSnapshot): the staged capture set
+  // must match the restored multi-drafter choice.
+  draft_backend_->RestorePersistentSnapshot(
+      payload.subspan(draft_offset, draft_payload_bytes));
   const auto target_layer_ids = capture_hidden
                                     ? draft_backend_->TargetHiddenLayerIds()
                                     : std::span<const std::uint32_t>{};
   target_executor_->SetPromptHiddenCapture(capture_hidden, target_layer_ids);
-  draft_backend_->RestorePersistentSnapshot(
-      payload.subspan(draft_offset, draft_payload_bytes));
   stats_ = {
       .total_draft_tokens = static_cast<std::size_t>(total_draft_tokens),
       .total_accepted_tokens = static_cast<std::size_t>(total_accepted_tokens),

@@ -2267,6 +2267,9 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
          impl_->checkpoints.front() <= impl_->prefill_offset)
     impl_->checkpoints.erase(impl_->checkpoints.begin());
   auto& state = dynamic_cast<TextRunnerState&>(impl_->lease.state());
+  // The request's full templated prompt length, before any pass: a passless
+  // request (identical prompt served from cache) keeps the previous value.
+  state.SetRequestPromptTokens(impl_->prompt.size());
   // This request's sampler is fixed for its lifetime; tell the runner before
   // any prompt pass so a drafter this request can never use stays untouched.
   impl_->runner->SetPrefillSampling(state, impl_->sampler.config());

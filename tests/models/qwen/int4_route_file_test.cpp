@@ -20,11 +20,19 @@
 namespace {
 
 using superroc::hip::detail::Int4RouteTables;
+using superroc::hip::detail::Int4SigmaFitsModel;
+using superroc::hip::detail::Int4SigmaScales;
 using superroc::hip::detail::Int4TensorExtent;
 using superroc::hip::detail::Int4WeightsHeader;
+using superroc::hip::detail::kInt4GemmFormDefault;
 using superroc::hip::detail::kInt4Sets;
 using superroc::hip::detail::kInt4TensorKinds;
+using superroc::hip::detail::ParseInt4Clip;
+using superroc::hip::detail::ParseInt4Fine;
+using superroc::hip::detail::ParseInt4Form;
+using superroc::hip::detail::ParseInt4PackLds;
 using superroc::hip::detail::ReadInt4RouteTables;
+using superroc::hip::detail::ReadInt4SigmaScales;
 
 int failures = 0;
 
@@ -221,6 +229,239 @@ void TestOffsets() {
         "an offset right after the tables is accepted");
 }
 
+// A scale file in memory: magic A4S2, u32 layers, u32 columns, then 2 x
+// layers x columns float32 input scales.
+struct SigmaImage {
+  char magic[4] = {'A', '4', 'S', '2'};
+  std::uint32_t layers = 2;
+  std::uint32_t columns = 8;
+  std::vector<float> sigma;
+
+  SigmaImage() {
+    sigma.assign(std::size_t{kInt4Sets} * layers * columns, 0.5F);
+  }
+  [[nodiscard]] std::uint64_t Want() const {
+    return 12 + std::uint64_t{kInt4Sets} * layers * columns * sizeof(float);
+  }
+  [[nodiscard]] std::string Bytes() const {
+    std::string out(magic, 4);
+    out.append(reinterpret_cast<const char*>(&layers), 4);
+    out.append(reinterpret_cast<const char*>(&columns), 4);
+    out.append(reinterpret_cast<const char*>(sigma.data()),
+               sigma.size() * sizeof(float));
+    return out;
+  }
+  void ResizeScales() {
+    sigma.assign(std::size_t{kInt4Sets} * layers * columns, 0.5F);
+  }
+};
+
+// Writes `bytes` to a file and runs the scale reader on it.
+const char* ReadSigma(const std::string& bytes, Int4SigmaScales& scales) {
+  const auto path = temp_dir / "scale.a4s";
+  std::FILE* out = std::fopen(path.c_str(), "wb");
+  if (out == nullptr ||
+      std::fwrite(bytes.data(), 1, bytes.size(), out) != bytes.size()) {
+    std::cout << "FAIL cannot write the test file\n";
+    ++failures;
+  }
+  if (out != nullptr) {
+    std::fclose(out);
+  }
+  std::FILE* in = std::fopen(path.c_str(), "rb");
+  const char* wrong = ReadInt4SigmaScales(in, scales);
+  if (in != nullptr) {
+    std::fclose(in);
+  }
+  return wrong;
+}
+
+bool SigmaRefused(const std::string& bytes, std::string_view message) {
+  Int4SigmaScales scales;
+  const char* wrong = ReadSigma(bytes, scales);
+  return wrong != nullptr &&
+         std::string_view(wrong).find(message) != std::string_view::npos;
+}
+
+void TestSigmaGoodFile() {
+  SigmaImage image;
+  image.sigma[3] = 1.25F;
+  image.sigma[31] = 0.F;
+  Int4SigmaScales scales;
+  const char* wrong = ReadSigma(image.Bytes(), scales);
+  Check(wrong == nullptr, std::string("a well-formed scale file is read: ") +
+                              (wrong != nullptr ? wrong : "ok"));
+  Check(scales.layers == 2 && scales.columns == 8,
+        "the scale header fields are returned");
+  Check(scales.sigma.size() == 32, "the scales have the header's sizes");
+  Check(scales.sigma[3] == 1.25F && scales.sigma[31] == 0.F,
+        "the scale values are returned, zero included");
+  Check(image.Bytes().size() == image.Want(),
+        "the good file holds exactly 12 + 2 x layers x columns floats");
+}
+
+void TestSigmaHeader() {
+  const std::string_view not_scale = "is not a column scale file";
+  SigmaImage image;
+  Check(SigmaRefused(
+            [&] {
+              SigmaImage bad = image;
+              bad.magic[3] = '1';
+              return bad.Bytes();
+            }(),
+            not_scale),
+        "another magic is refused");
+  Check(SigmaRefused(
+            [&] {
+              SigmaImage bad = image;
+              bad.layers = 0;
+              bad.ResizeScales();
+              return bad.Bytes();
+            }(),
+            not_scale),
+        "zero layers are refused");
+  Check(SigmaRefused(
+            [&] {
+              SigmaImage bad = image;
+              bad.columns = 0;
+              bad.ResizeScales();
+              return bad.Bytes();
+            }(),
+            not_scale),
+        "zero columns are refused");
+  Check(SigmaRefused(
+            [&] {
+              SigmaImage bad = image;
+              bad.columns = 65537;
+              bad.ResizeScales();
+              return bad.Bytes();
+            }(),
+            not_scale),
+        "more than 65536 columns are refused");
+  Check(SigmaRefused(std::string("A4S2"), not_scale),
+        "a file shorter than the header is refused");
+  Int4SigmaScales scales;
+  Check(ReadSigma(std::string(), scales) != nullptr,
+        "an empty file is refused");
+  Check(ReadInt4SigmaScales(nullptr, scales) != nullptr,
+        "a file that did not open is refused");
+}
+
+void TestSigmaSize() {
+  SigmaImage image;
+  std::string short_bytes = image.Bytes();
+  short_bytes.resize(short_bytes.size() - 1);
+  Check(SigmaRefused(short_bytes, "is short"),
+        "scales one byte short are refused");
+  // A real model's shape on an 88-byte file: refused before anything is sized.
+  SigmaImage model;
+  model.layers = 64;
+  model.columns = 5120;
+  std::string header_only(model.Bytes().data(), 12 + 64);
+  Check(SigmaRefused(header_only, "is short"),
+        "scales larger than the file are refused before they are sized");
+  Check(SigmaRefused(image.Bytes() + std::string(1, '\0'), "holds more than"),
+        "a trailing byte past the scales is refused");
+  SigmaImage huge;
+  huge.layers = 0xFFFFFFFFU;
+  huge.columns = 65536;
+  std::string huge_head(huge.Bytes().data(), 12 + 64);
+  Check(SigmaRefused(huge_head, "is not a column scale file"),
+        "a header that asks for petabytes of scales is refused");
+}
+
+void TestSigmaScales() {
+  for (const float scale : {std::numeric_limits<float>::quiet_NaN(),
+                            std::numeric_limits<float>::infinity(),
+                            -std::numeric_limits<float>::infinity(), -1.F}) {
+    SigmaImage image;
+    image.sigma[17] = scale;
+    Check(SigmaRefused(image.Bytes(), "not a finite, non-negative number"),
+          "an input scale of " + std::to_string(scale) + " is refused");
+  }
+}
+
+void TestSigmaFitsModel() {
+  Check(Int4SigmaFitsModel(2, 8, 2, 8),
+        "a scale file with the model's dims fits the model");
+  Check(!Int4SigmaFitsModel(4, 8, 2, 8),
+        "a scale file with more layers does not fit the model");
+  Check(!Int4SigmaFitsModel(1, 8, 2, 8),
+        "a scale file with fewer layers does not fit the model");
+  Check(!Int4SigmaFitsModel(2, 16, 2, 8),
+        "a scale file with other columns does not fit the model");
+}
+
+void TestParseClip() {
+  float out = 0.F;
+  Check(ParseInt4Clip(nullptr, 3.F, &out) == nullptr && out == 3.F,
+        "an unset clip keeps the default");
+  Check(ParseInt4Clip("", 3.F, &out) == nullptr && out == 3.F,
+        "an empty clip keeps the default");
+  Check(ParseInt4Clip("3", 3.F, &out) == nullptr && out == 3.F,
+        "a clip of 3 is read");
+  Check(ParseInt4Clip("2.5", 3.F, &out) == nullptr && out == 2.5F,
+        "a clip of 2.5 is read");
+  for (const char* bad : {"0", "-1", "abc", "3junk", "nan", "inf"}) {
+    float rejected = 7.F;
+    Check(ParseInt4Clip(bad, 3.F, &rejected) != nullptr,
+          std::string("a clip of '") + bad + "' is refused");
+  }
+}
+
+void TestParseForm() {
+  int out = 7;
+  Check(ParseInt4Form(nullptr, &out) == nullptr && out == kInt4GemmFormDefault,
+        "an unset form keeps the tree default");
+  Check(ParseInt4Form("", &out) == nullptr && out == kInt4GemmFormDefault,
+        "an empty form keeps the tree default");
+  Check(ParseInt4Form("0", &out) == nullptr && out == 0, "a form of 0 is read");
+  Check(ParseInt4Form("1", &out) == nullptr && out == 1, "a form of 1 is read");
+  Check(ParseInt4Form("2", &out) == nullptr && out == 2, "a form of 2 is read");
+  Check(ParseInt4Form("3", &out) == nullptr && out == 3, "a form of 3 is read");
+  for (const char* bad : {"4", "00", "0 ", " 0", "a", "10", "-1", "1x"}) {
+    int rejected = 7;
+    Check(ParseInt4Form(bad, &rejected) != nullptr,
+          std::string("a form of '") + bad + "' is refused");
+  }
+}
+
+void TestParsePackLds() {
+  int out = 7;
+  Check(ParseInt4PackLds(nullptr, &out) == nullptr && out == 0,
+        "an unset pack-lds keeps the tree pack");
+  Check(ParseInt4PackLds("", &out) == nullptr && out == 0,
+        "an empty pack-lds keeps the tree pack");
+  Check(ParseInt4PackLds("0", &out) == nullptr && out == 0,
+        "a pack-lds of 0 keeps the tree pack");
+  Check(ParseInt4PackLds("1", &out) == nullptr && out == 1,
+        "a pack-lds of 1 is read");
+  for (const char* bad : {"2", "01", "1 ", " 1", "true", "-1", "on"}) {
+    int rejected = 7;
+    Check(ParseInt4PackLds(bad, &rejected) != nullptr,
+          std::string("a pack-lds of '") + bad + "' is refused");
+  }
+}
+
+void TestParseFine() {
+  std::size_t out = 0;
+  Check(ParseInt4Fine(nullptr, 64, &out) == nullptr && out == 64,
+        "an unset fine keeps the default");
+  Check(ParseInt4Fine("", 64, &out) == nullptr && out == 64,
+        "an empty fine keeps the default");
+  Check(ParseInt4Fine("64", 64, &out) == nullptr && out == 64,
+        "a fine of 64 is read");
+  Check(ParseInt4Fine("0", 64, &out) == nullptr && out == 0,
+        "a fine of 0 is read");
+  Check(ParseInt4Fine("65536", 64, &out) == nullptr && out == 65536,
+        "a fine of 65536 is read");
+  for (const char* bad : {"65537", "-1", "6x", "1.5"}) {
+    std::size_t rejected = 64;
+    Check(ParseInt4Fine(bad, 64, &rejected) != nullptr,
+          std::string("a fine of '") + bad + "' is refused");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -233,6 +474,15 @@ int main() {
   TestTablesMustFit();
   TestScales();
   TestOffsets();
+  TestSigmaGoodFile();
+  TestSigmaHeader();
+  TestSigmaSize();
+  TestSigmaScales();
+  TestSigmaFitsModel();
+  TestParseClip();
+  TestParseFine();
+  TestParseForm();
+  TestParsePackLds();
   std::filesystem::remove_all(temp_dir);
   if (failures != 0) {
     std::cout << failures << " check(s) failed\n";

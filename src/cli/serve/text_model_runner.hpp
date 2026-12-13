@@ -268,6 +268,20 @@ public:
   void SetStopAtEos(bool value) noexcept { stop_at_eos_ = value; }
   [[nodiscard]] bool stop_at_eos() const noexcept { return stop_at_eos_; }
 
+  /// This request's total templated prompt length, set before any prompt
+  /// pass (a passless request keeps the previous value, which is the same
+  /// prompt's). The runner hands each prefill pass a prompt truncated at
+  /// the next checkpoint, so the request total cannot be read from a pass.
+  /// A state with a request-dependent drafting policy (the two-drafter
+  /// pair) overrides this to fix its choice before the runner plans the
+  /// pass, so reservations and the pass itself see the same choice.
+  virtual void SetRequestPromptTokens(std::size_t tokens) noexcept {
+    request_prompt_tokens_ = tokens;
+  }
+  [[nodiscard]] std::size_t request_prompt_tokens() const noexcept {
+    return request_prompt_tokens_;
+  }
+
   /// Prompt tokens past the next Prefill's frontier, up to the frontier
   /// planned after it. A runner may read their inputs ahead during that call
   /// but never consumes them. Empty outside a prefill step.
@@ -303,6 +317,7 @@ public:
 
 private:
   bool stop_at_eos_{true};
+  std::size_t request_prompt_tokens_{0};
   std::span<const TextRunnerToken> prefill_lookahead_;
   const std::function<void()>* prompt_logits_hook_{nullptr};
 };

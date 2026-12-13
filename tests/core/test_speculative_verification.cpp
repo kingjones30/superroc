@@ -724,6 +724,55 @@ void TestFullAcceptanceProducesTargetBonusToken() {
          "full acceptance statistics");
 }
 
+void TestDraftMaxContextStopsDrafting() {
+  constexpr TokenId eos_id = 900;
+  const std::vector<TokenId> generated{10, 11, 12, 13};
+  const std::vector<TokenId> prompt{1, 2, 3};
+  const std::vector<TokenId> expected{10, 11, 12, 13};
+  for (const bool batched : {false, true}) {
+    // Unlimited drafting still proposes once the prompt is primed.
+    ScriptedTargetExecutor unlimited_target(generated, eos_id);
+    superroc::speculative::SpeculativeOptions unlimited;
+    unlimited.use_batched_verification = batched;
+    superroc::speculative::SpeculativeVerifier unlimited_verifier(
+        unlimited_target,
+        std::make_unique<superroc::speculative::MockDraftBackend>(
+            std::vector<TokenId>{11, 12}),
+        unlimited);
+    Expect(
+        unlimited_verifier.Generate(prompt, GenerationOptions(8)) == expected,
+        "unlimited speculative generation");
+    Expect(unlimited_verifier.GetStats().total_draft_tokens > 0,
+           "unlimited generation consults the drafter");
+
+    // A cap every decode position already passes stops all drafting but must
+    // emit exactly the plain target stream.
+    ScriptedTargetExecutor capped_target(generated, eos_id);
+    ScriptedTargetExecutor plain_target(generated, eos_id);
+    superroc::speculative::SpeculativeOptions capped;
+    capped.use_batched_verification = batched;
+    capped.draft_max_context = 1;
+    superroc::speculative::SpeculativeVerifier capped_verifier(
+        capped_target,
+        std::make_unique<superroc::speculative::MockDraftBackend>(
+            std::vector<TokenId>{11, 12}),
+        capped);
+    superroc::speculative::SpeculativeVerifier plain_verifier(plain_target,
+                                                              nullptr);
+    const auto capped_output =
+        capped_verifier.Generate(prompt, GenerationOptions(8));
+    Expect(capped_output == expected, "capped speculative generation");
+    Expect(
+        capped_output == plain_verifier.Generate(prompt, GenerationOptions(8)),
+        "capped drafting stays byte-exact with the plain target stream");
+    Expect(capped_verifier.GetStats().total_draft_tokens == 0,
+           "past the cap no draft tokens are proposed");
+    Expect(
+        capped_verifier.GetStats().total_emitted_tokens == capped_output.size(),
+        "capped generation still emits every committed token");
+  }
+}
+
 void TestHiddenAwareBackendReceivesCommittedTargetState() {
   constexpr TokenId eos_id = 900;
   ScriptedTargetExecutor target({10, 11, 12}, eos_id);
@@ -2126,6 +2175,7 @@ int main() {
   TestSpeculativeStats();
   TestStopTokensFollowTargetVocabulary();
   TestFullAcceptanceProducesTargetBonusToken();
+  TestDraftMaxContextStopsDrafting();
   TestPartialRejectionRestoresAndReplaysState();
   TestImmediateRejectionRestoresGreedyState();
   TestHiddenAwareBackendReceivesCommittedTargetState();

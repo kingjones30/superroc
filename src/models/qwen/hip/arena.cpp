@@ -29,7 +29,9 @@ namespace superroc::hip {
 namespace {
 
 constexpr std::uint32_t kMaxPromptBatch = 4096;
-constexpr std::size_t kMaxTargetLayerTaps = 5;
+// Six taps: the pair mode captures the DFlash2 taps (five on Qwen3.8)
+// plus the final layer for its second drafter.
+constexpr std::size_t kMaxTargetLayerTaps = 6;
 constexpr std::array<std::uint8_t, 8> kCompactSnapshotMagic = {
     'G', 'Q', 'K', 'V', 'S', 'N', 'P', '1'};
 constexpr std::uint32_t kCompactSnapshotVersion = 1;

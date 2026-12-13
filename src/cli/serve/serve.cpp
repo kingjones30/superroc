@@ -680,6 +680,7 @@ void PrintServeHelp(std::string_view program_name,
     std::string vision_model_path;
     std::size_t draft_tokens = 7;
     std::size_t min_draft_tokens = 1;
+    std::size_t draft_max_context = 0;
     std::size_t prefill_chunk_tokens =
         server::kDefaultDecodeActivePrefillTokens;
     std::size_t max_pending_requests = 16;
@@ -797,6 +798,10 @@ void PrintServeHelp(std::string_view program_name,
     parser.AddOption("", "--min-draft-tokens", "N",
                      "Adaptive draft floor (default: 1)", "Speculative",
                      &min_draft_tokens);
+    parser.AddOption(
+        "", "--draft-max-context", "N",
+        "Stop drafting at this committed context; 0 = unlimited (default: 0)",
+        "Speculative", &draft_max_context);
     parser.AddOption(
         "", "--prefill-chunk", "N",
         "Maximum prompt tokens between active decode rounds (default: 512)",
@@ -1325,6 +1330,7 @@ int RunServe(std::span<const char* const> args) {
     std::string vision_model_path;
     std::size_t draft_tokens = 7;
     std::size_t min_draft_tokens = 1;
+    std::size_t draft_max_context = 0;
     std::size_t prefill_chunk_tokens =
         server::kDefaultDecodeActivePrefillTokens;
     std::size_t max_pending_requests = 16;
@@ -1437,6 +1443,10 @@ int RunServe(std::span<const char* const> args) {
     llm_parser.AddOption("", "--min-draft-tokens", "N",
                          "Adaptive draft floor (default: 1)", "Speculative",
                          &min_draft_tokens);
+    llm_parser.AddOption(
+        "", "--draft-max-context", "N",
+        "Stop drafting at this committed context; 0 = unlimited (default: 0)",
+        "Speculative", &draft_max_context);
     llm_parser.AddFlag(
         "", "--prompt-lookup",
         "Copy draft tokens from the session's own text when it repeats "
@@ -1694,7 +1704,8 @@ int RunServe(std::span<const char* const> args) {
     }
     if (draft_tokens == 0 || min_draft_tokens == 0 ||
         min_draft_tokens > draft_tokens ||
-        draft_tokens > std::numeric_limits<std::uint32_t>::max()) {
+        draft_tokens > std::numeric_limits<std::uint32_t>::max() ||
+        draft_max_context > std::numeric_limits<std::uint32_t>::max()) {
       std::cerr << "Error: speculative draft limits are invalid\n";
       return 2;
     }
@@ -1754,6 +1765,8 @@ int RunServe(std::span<const char* const> args) {
       speculative_config.backend = server::TextSpeculativeBackend::kDSpark;
     } else if (speculative_backend == "mtp") {
       speculative_config.backend = server::TextSpeculativeBackend::kMtp;
+    } else if (speculative_backend == "dflash2+mtp") {
+      speculative_config.backend = server::TextSpeculativeBackend::kDFlash2Mtp;
     } else {
       std::cerr << "Error: speculative backend '" << speculative_backend
                 << "' is not supported by the HTTP server\n";
@@ -1761,7 +1774,10 @@ int RunServe(std::span<const char* const> args) {
     }
     try {
       if (!draft_policy.empty() &&
-          speculative_config.backend != server::TextSpeculativeBackend::kDFlash)
+          speculative_config.backend !=
+              server::TextSpeculativeBackend::kDFlash &&
+          speculative_config.backend !=
+              server::TextSpeculativeBackend::kDFlash2Mtp)
         throw std::invalid_argument("--draft-policy requires DFlash2");
       speculative_config.dflash_policy =
           speculative::ParseDFlashDraftPolicy(draft_policy);
@@ -1769,7 +1785,10 @@ int RunServe(std::span<const char* const> args) {
       std::cerr << "Error: " << exception.what() << '\n';
       return 2;
     }
-    if (speculative_config.backend == server::TextSpeculativeBackend::kDFlash &&
+    if ((speculative_config.backend ==
+             server::TextSpeculativeBackend::kDFlash ||
+         speculative_config.backend ==
+             server::TextSpeculativeBackend::kDFlash2Mtp) &&
         (dflash_model_path.empty() || min_draft_tokens != 1)) {
       std::cerr << "Error: DFlash2 requires --dflash-model and "
                    "--min-draft-tokens 1; bound blocks with --draft-tokens\n";
@@ -1781,12 +1800,19 @@ int RunServe(std::span<const char* const> args) {
         : speculative_config.backend == server::TextSpeculativeBackend::kMtp
             ? mtp_model_path
             : dflash_model_path;
+    speculative_config.second_draft_model_path =
+        speculative_config.backend ==
+                server::TextSpeculativeBackend::kDFlash2Mtp
+            ? mtp_model_path
+            : std::string{};
     speculative_config.max_draft_tokens =
         static_cast<std::uint32_t>(draft_tokens);
     speculative_config.default_draft_tokens =
         !llm_parser.WasSupplied("--draft-tokens");
     speculative_config.min_draft_tokens =
         static_cast<std::uint32_t>(min_draft_tokens);
+    speculative_config.draft_max_context =
+        static_cast<std::uint32_t>(draft_max_context);
     speculative_config.prompt_lookup = prompt_lookup;
     if (model.empty()) {
       std::cerr << "Error: --model <PATH> is required\n";
@@ -1920,6 +1946,9 @@ int RunServe(std::span<const char* const> args) {
             ? "dspark"
         : speculative_config.backend == server::TextSpeculativeBackend::kMtp
             ? "mtp"
+        : speculative_config.backend ==
+                server::TextSpeculativeBackend::kDFlash2Mtp
+            ? "dflash2+mtp"
         : automatic_mtp ? "mtp-auto"
                         : "off";
     load_log.Complete(

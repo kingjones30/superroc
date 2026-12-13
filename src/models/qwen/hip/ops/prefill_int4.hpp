@@ -30,10 +30,31 @@ struct Int4Shifts {
 // kInt4FinePass or kInt4FineInput on its finer passes, or kInt4NoColumn for
 // padding. `k_in` is the source width, `k_out` the packed one.
 // `inverse[position]` is one over the power of two of that packed column.
+// A row's step starts from the clip rule and rises while its clipped weights,
+// weighed by their columns' input energy, cost more than this share of its
+// rounding. Clipping shrinks a row's largest weights, an error that lines up
+// with the signal where rounding does not.
+constexpr float kInt4RowClipShare = 0.25F;
+void LaunchInt4EncodeFp4(superroc::core::GgmlType type, const void* w,
+                         std::uint8_t* out, float* row_scale,
+                         const std::uint32_t* order, const float* inverse,
+                         std::size_t m, std::size_t k_in, std::size_t k_out,
+                         float clip, hipStream_t stream);
 void LaunchInt4PackHalf(const void* x, std::uint8_t* out, float* token_scale,
                         const std::uint32_t* order, const float* inverse,
                         float base, std::size_t batch, std::size_t k_in,
                         std::size_t k_out, float clip, hipStream_t stream);
+// Pack with a block-diagonal normalized Hadamard rotation (block 128 or 256,
+// k_in a multiple of it) applied to each token row first; order, inverse and
+// base describe rotated columns. When smooth is not null it holds k_in
+// per-channel scales each row is divided by before the rotation. Rows wider
+// than the LDS form stages are rotated in place first, so x must be writable
+// then.
+void LaunchInt4PackHalfRot(void* x, std::uint8_t* out, float* token_scale,
+                           const std::uint32_t* order, const float* inverse,
+                           float base, std::size_t batch, std::size_t k_in,
+                           std::size_t k_out, float clip, std::size_t block,
+                           const float* smooth, hipStream_t stream);
 // One matrix; y holds floats, token major.
 void LaunchInt4GemmStore(const std::uint8_t* w, const std::uint8_t* x,
                          const float* row_scale, const float* token_scale,

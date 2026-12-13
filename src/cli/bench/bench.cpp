@@ -33,6 +33,7 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"  // alias.
+#include "src/core/speculative/alternating_draft_backend.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -182,7 +183,8 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
     speculative_explicit = true;
     if (value == "off") {
       opt.speculative_backend.clear();
-    } else if (value == "dspark" || value == "dflash2" || value == "mtp") {
+    } else if (value == "dspark" || value == "dflash2" || value == "mtp" ||
+               value == "dflash2+mtp") {
       opt.speculative_backend = value;
     } else {
       if (error != nullptr)
@@ -191,9 +193,10 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
     }
     return true;
   };
-  parser.AddCustomOption("", "--speculative", "MODE",
-                         "Draft backend: dflash2, mtp, dspark, or off",
-                         "Speculative", parse_speculative_backend);
+  parser.AddCustomOption(
+      "", "--speculative", "MODE",
+      "Draft backend: dflash2, mtp, dflash2+mtp, dspark, or off", "Speculative",
+      parse_speculative_backend);
   parser.AddOption("", "--dflash-model", "PATH",
                    "Path to Qwen DFlash2 GGUF file", "Speculative",
                    &opt.dflash_model_path);
@@ -1223,12 +1226,14 @@ std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
   }
   if (!opt.draft_policy.empty() &&
       ((opt.draft_policy != "fixed" && opt.draft_policy != "adaptive") ||
-       opt.speculative_backend != "dflash2")) {
+       (opt.speculative_backend != "dflash2" &&
+        opt.speculative_backend != "dflash2+mtp"))) {
     if (error_msg != nullptr)
       *error_msg = "--draft-policy requires DFlash2 and fixed or adaptive";
     return std::nullopt;
   }
-  if (opt.min_draft_tokens != 1 && opt.speculative_backend == "dflash2") {
+  if (opt.min_draft_tokens != 1 && (opt.speculative_backend == "dflash2" ||
+                                    opt.speculative_backend == "dflash2+mtp")) {
     if (error_msg != nullptr)
       *error_msg =
           "DFlash2 requires --min-draft-tokens 1; bound blocks with "
@@ -1325,7 +1330,8 @@ int RunBench(std::span<const char* const> args) {
     // Argument errors are reported before the weights load. Serve's
     // embedded-MTP detection, decided from the file's metadata so an empty
     // --mtp-model can be resolved the way serve resolves it.
-    const bool mtp_mode = opt.speculative_backend == "mtp";
+    const bool mtp_mode = opt.speculative_backend == "mtp" ||
+                          opt.speculative_backend == "dflash2+mtp";
     std::string config_error;
     const auto model_config = reader->ExtractModelConfig(&config_error);
     if (!model_config.has_value()) {
@@ -1411,7 +1417,8 @@ int RunBench(std::span<const char* const> args) {
 
     const auto& config = gpu_exec->GetConfig();
     std::shared_ptr<const hip::QwenMtpGpuModel> mtp_gpu_model;
-    if (opt.speculative_backend == "mtp") {
+    if (opt.speculative_backend == "mtp" ||
+        opt.speculative_backend == "dflash2+mtp") {
       std::string mtp_error;
       auto target_model = gpu_exec->GetSharedModel();
       if (opt.mtp_model_path.empty()) {
@@ -1455,7 +1462,8 @@ int RunBench(std::span<const char* const> args) {
     // prompt/serving. Keep one backend alive across warmup, depth restores and
     // TG.
     std::unique_ptr<speculative::SpeculativeVerifier> dflash_verifier;
-    if (opt.speculative_backend == "dflash2") {
+    if (opt.speculative_backend == "dflash2" ||
+        opt.speculative_backend == "dflash2+mtp") {
       hip::QwenDFlashGpuDraftConfig draft_config{
           .max_context = static_cast<std::uint32_t>(required_context),
           .max_draft_tokens = opt.draft_tokens,
@@ -1467,14 +1475,43 @@ int RunBench(std::span<const char* const> args) {
       if (!draft) {
         throw std::runtime_error("DFlash2 initialization failed: " + err);
       }
+      std::unique_ptr<speculative::IDraftBackend> draft_backend =
+          std::move(draft);
+      if (opt.speculative_backend == "dflash2+mtp") {
+        hip::QwenMtpGpuDraftConfig mtp_cfg{
+            .max_context = static_cast<std::uint32_t>(required_context),
+            .max_draft_tokens = opt.draft_tokens,
+            .vision_input = &gpu_exec->VisionInput(),
+        };
+        auto mtp_draft =
+            hip::QwenMtpGpuDraftBackend::Create(mtp_gpu_model, mtp_cfg, &err);
+        if (mtp_draft == nullptr) {
+          throw std::runtime_error("MTP initialization failed: " + err);
+        }
+        if (superroc_fp4_slot_stream_alias(mtp_draft->DraftStream(),
+                                           gpu_exec->ArenaStream()) < 0) {
+          throw std::runtime_error("MTP draft stream alias failed: " + err);
+        }
+        auto pair = std::make_unique<speculative::AlternatingDraftBackend>(
+            std::move(draft_backend), std::move(mtp_draft),
+            config.num_layers > 0 ? config.num_layers - 1 : 0,
+            config.hidden_size);
+        if (pair->TargetHiddenLayerIds().size() > 6) {
+          throw std::invalid_argument(
+              "dflash2+mtp needs more target hidden-layer taps than the "
+              "capture supports");
+        }
+        draft_backend = std::move(pair);
+      }
       speculative::SpeculativeOptions options;
       options.max_draft_tokens = opt.draft_tokens;
       options.min_draft_tokens = opt.min_draft_tokens;
       options.initial_draft_tokens = opt.draft_tokens;
-      options.enable_adaptive_draft_length = false;
+      options.enable_adaptive_draft_length =
+          opt.speculative_backend != "dflash2";
       options.use_batched_verification = true;
       dflash_verifier = std::make_unique<speculative::SpeculativeVerifier>(
-          *gpu_exec, std::move(draft), options);
+          *gpu_exec, std::move(draft_backend), options);
     }
     const std::string model_name =
         config.model_name + " " + reader->GetQuantizationLabel();

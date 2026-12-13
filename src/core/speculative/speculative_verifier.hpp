@@ -37,6 +37,13 @@ struct SpeculativeOptions {
   /// runs the plain target step (drafter upkeep continues, so the drafter
   /// stays consistent). 0 = no gate.
   std::uint32_t draft_context_limit{0};
+  /// Draft only while the committed target position stays below this bound;
+  /// 0 = unlimited. Past it every step verifies a single committed token, so
+  /// the output stays byte-exact with a non-speculative session.
+  std::uint32_t draft_max_context{0};
+  /// Pair mode only: the second (MTP) drafter's own proposal cap.
+  /// 0 = use max_draft_tokens, as every existing backend does.
+  std::uint32_t second_max_draft_tokens{0};
 };
 
 struct SpeculativeStats {

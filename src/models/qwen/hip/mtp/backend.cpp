@@ -636,11 +636,13 @@ class QwenMtpDraftSnapshot final : public speculative::IDraftBackendSnapshot {
 public:
   QwenMtpDraftSnapshot(std::unique_ptr<QwenMtpGpuSnapshot> gpu_snapshot,
                        std::vector<float> target_hidden,
-                       std::uint32_t max_context, bool primed)
+                       std::uint32_t max_context, bool primed,
+                       std::size_t hidden_width)
       : gpu_snapshot(std::move(gpu_snapshot)),
         target_hidden(std::move(target_hidden)),
         max_context(max_context),
-        primed(primed) {}
+        primed(primed),
+        hidden_width(hidden_width) {}
 
   [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
     return (gpu_snapshot != nullptr ? gpu_snapshot->PayloadBytes() : 0) +
@@ -663,7 +665,10 @@ public:
   [[nodiscard]] std::size_t SerializePersistent(
       std::span<std::uint8_t> destination) const override {
     const std::size_t expected_bytes = PersistentPayloadBytes();
-    if (destination.size() != expected_bytes || target_hidden.empty() ||
+    // A primed payload carries the hidden row; an unprimed (cold) payload
+    // carries none, exactly what RestorePersistentSnapshot accepts.
+    if (destination.size() != expected_bytes ||
+        (primed ? target_hidden.empty() : !target_hidden.empty()) ||
         target_hidden.size() > std::numeric_limits<std::uint32_t>::max()) {
       throw std::invalid_argument(
           "MTP draft persistent destination is invalid");
@@ -683,8 +688,11 @@ public:
         static_cast<std::uint32_t>(kMtpDraftPersistentHeaderBytes));
     PutLittleEndian<std::uint32_t>(destination, 16,
                                    primed ? kMtpDraftPrimedFlag : 0U);
-    PutLittleEndian<std::uint32_t>(
-        destination, 20, static_cast<std::uint32_t>(target_hidden.size()));
+    // The feature width is the backend's; the hidden count is zero for a
+    // cold (unprimed) payload, exactly what RestorePersistentSnapshot
+    // accepts.
+    PutLittleEndian<std::uint32_t>(destination, 20,
+                                   static_cast<std::uint32_t>(hidden_width));
     PutLittleEndian<std::uint64_t>(
         destination, 24, static_cast<std::uint64_t>(target_hidden.size()));
     PutLittleEndian<std::uint64_t>(
@@ -720,6 +728,7 @@ public:
   std::vector<float> target_hidden;
   std::uint32_t max_context{0};
   bool primed{false};
+  std::size_t hidden_width{0};
 };
 
 }  // namespace
@@ -730,7 +739,9 @@ std::size_t QwenMtpGpuDraftBackend::SnapshotPayloadBytes() const {
       (std::numeric_limits<std::size_t>::max() - gpu_bytes) / sizeof(float)) {
     throw std::overflow_error("MTP snapshot size overflows");
   }
-  return gpu_bytes + target_hidden_.size() * sizeof(float);
+  // An unprimed (cold) snapshot carries no hidden row; the byte count and
+  // the object must agree or the caller drops the entry.
+  return gpu_bytes + (primed_ ? target_hidden_.size() * sizeof(float) : 0);
 }
 
 std::optional<std::size_t> QwenMtpGpuDraftBackend::SnapshotPayloadBytesAt(
@@ -745,12 +756,12 @@ QwenMtpGpuDraftBackend::Snapshot() const {
     throw std::logic_error(
         "MTP snapshot requires a committed proposal boundary");
   }
-  if (!primed_) {
-    throw std::logic_error("MTP snapshot requires a primed draft backend");
-  }
+  // An unprimed backend (the pair's idle child) snapshots as cold: no
+  // hidden row, the executor's fresh state, primed = false.
   return std::make_unique<QwenMtpDraftSnapshot>(
-      executor_->SaveSnapshot(), target_hidden_, executor_->GetMaxContext(),
-      primed_);
+      executor_->SaveSnapshot(),
+      primed_ ? target_hidden_ : std::vector<float>{},
+      executor_->GetMaxContext(), primed_, target_hidden_.size());
 }
 
 void QwenMtpGpuDraftBackend::RestoreSnapshot(
@@ -761,12 +772,17 @@ void QwenMtpGpuDraftBackend::RestoreSnapshot(
     throw std::invalid_argument(
         "MTP draft snapshot is incompatible with the backend");
   }
-  if (mtp_snapshot->target_hidden.size() != target_hidden_.size()) {
+  if (mtp_snapshot->primed &&
+      mtp_snapshot->target_hidden.size() != target_hidden_.size()) {
     throw std::invalid_argument(
         "MTP draft snapshot hidden width does not match the backend");
   }
   executor_->RestoreSnapshot(*mtp_snapshot->gpu_snapshot);
-  target_hidden_ = mtp_snapshot->target_hidden;
+  if (mtp_snapshot->primed) {
+    target_hidden_ = mtp_snapshot->target_hidden;
+  } else {
+    std::ranges::fill(target_hidden_, 0.0F);
+  }
   proposed_tokens_.clear();
   proposal_target_hidden_.clear();
   committed_target_hidden_.clear();
@@ -800,8 +816,13 @@ void QwenMtpGpuDraftBackend::RestorePersistentSnapshot(
       GetLittleEndian<std::uint32_t>(payload, 48);
   const std::uint32_t max_context = GetLittleEndian<std::uint32_t>(payload, 52);
 
+  const bool primed = (flags & kMtpDraftPrimedFlag) != 0;
+  // A primed payload carries feature_width hidden rows; a cold (unprimed)
+  // payload carries none.
+  const std::size_t expected_hidden = primed ? feature_width : 0U;
   if ((flags & ~kMtpDraftPrimedFlag) != 0 ||
-      feature_width != target_hidden_.size() || hidden_count != feature_width ||
+      feature_width != target_hidden_.size() ||
+      hidden_count != expected_hidden ||
       hidden_count >
           std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t) ||
       max_context != config_.max_context ||
@@ -809,7 +830,6 @@ void QwenMtpGpuDraftBackend::RestorePersistentSnapshot(
     throw std::invalid_argument(
         "MTP draft persistent metadata is incompatible");
   }
-  const bool primed = (flags & kMtpDraftPrimedFlag) != 0;
   if (!primed && (valid_context != 0 || hidden_count != 0)) {
     throw std::invalid_argument("MTP draft unprimed payload contains state");
   }
@@ -832,7 +852,11 @@ void QwenMtpGpuDraftBackend::RestorePersistentSnapshot(
       payload.subspan(gpu_offset, gpu_payload_bytes));
   // The restored draft prefix must cover exactly the stored boundary.
   CheckMtpSnapshotPosition(DraftPosition(), valid_context);
-  target_hidden_ = std::move(target_hidden);
+  if (primed) {
+    target_hidden_ = std::move(target_hidden);
+  } else {
+    std::ranges::fill(target_hidden_, 0.0F);
+  }
   proposed_tokens_.clear();
   proposal_target_hidden_.clear();
   committed_target_hidden_.clear();

@@ -34,6 +34,7 @@
 #include <hip/hip_runtime.h>
 
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"  // alias.
+#include "src/core/speculative/alternating_draft_backend.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -141,7 +142,8 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
     speculative_explicit = true;
     if (value == "off") {
       opt.speculative_backend.clear();
-    } else if (value == "dspark" || value == "dflash2" || value == "mtp") {
+    } else if (value == "dspark" || value == "dflash2" || value == "mtp" ||
+               value == "dflash2+mtp") {
       opt.speculative_backend = value;
     } else {
       if (error != nullptr)
@@ -150,10 +152,10 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
     }
     return true;
   };
-  parser.AddCustomOption(
-      "", "--speculative", "MODE",
-      "Draft backend: dspark (DeepSeek V4 Flash), dflash2, mtp, or off",
-      "Speculative", parse_speculative_backend);
+  parser.AddCustomOption("", "--speculative", "MODE",
+                         "Draft backend: dspark (DeepSeek V4 Flash), dflash2, "
+                         "mtp, dflash2+mtp, or off",
+                         "Speculative", parse_speculative_backend);
   parser.AddOption("", "--dflash-model", "PATH",
                    "Path to Qwen DFlash2 GGUF file", "Speculative",
                    &opt.dflash_model_path);
@@ -816,6 +818,58 @@ std::unique_ptr<speculative::SpeculativeVerifier> CreateQwenVerifier(
             executor.ArenaStream()) < 0) {
       throw std::runtime_error("Failed to alias MTP draft stream: " + err);
     }
+  } else if (opt.speculative_backend == "dflash2+mtp") {
+    if (opt.dflash_model_path.empty()) {
+      throw std::invalid_argument("DFlash2 requires --dflash-model");
+    }
+    hip::QwenDFlashGpuDraftConfig dflash_cfg{
+        .max_context = executor.GetMaxContext(),
+        .max_draft_tokens = static_cast<std::uint32_t>(opt.draft_tokens),
+        .policy = speculative::ParseDFlashDraftPolicy(opt.draft_policy),
+    };
+    auto dflash_backend = hip::QwenDFlashGpuDraftBackend::CreateFromGguf(
+        opt.dflash_model_path, executor.GetSharedModel(), dflash_cfg, &err);
+    if (dflash_backend == nullptr) {
+      throw std::runtime_error("Failed to initialize DFlash backend: " + err);
+    }
+    hip::QwenMtpGpuDraftConfig mtp_cfg{
+        .max_context = executor.GetMaxContext(),
+        .max_draft_tokens = static_cast<std::uint32_t>(opt.draft_tokens),
+        .vision_input = &executor.VisionInput(),
+    };
+    std::unique_ptr<speculative::IDraftBackend> mtp_backend;
+    if (opt.mtp_model_path.empty()) {
+      auto embedded = hip::QwenMtpGpuModel::CreateFromEmbedded(
+          executor.GetSharedModel(), &err);
+      if (embedded == nullptr) {
+        throw std::runtime_error("Failed to initialize MTP backend: " + err);
+      }
+      mtp_backend = hip::QwenMtpGpuDraftBackend::Create(std::move(embedded),
+                                                        mtp_cfg, &err);
+    } else {
+      mtp_backend = hip::QwenMtpGpuDraftBackend::CreateFromGguf(
+          opt.mtp_model_path, executor.GetSharedModel(), mtp_cfg, &err);
+    }
+    if (mtp_backend == nullptr) {
+      throw std::runtime_error("Failed to initialize MTP backend: " + err);
+    }
+    if (superroc_fp4_slot_stream_alias(
+            static_cast<hip::QwenMtpGpuDraftBackend*>(mtp_backend.get())
+                ->DraftStream(),
+            executor.ArenaStream()) < 0) {
+      throw std::runtime_error("Failed to alias MTP draft stream: " + err);
+    }
+    const auto& target_config = executor.GetConfig();
+    auto pair = std::make_unique<speculative::AlternatingDraftBackend>(
+        std::move(dflash_backend), std::move(mtp_backend),
+        target_config.num_layers > 0 ? target_config.num_layers - 1 : 0,
+        target_config.hidden_size);
+    if (pair->TargetHiddenLayerIds().size() > 6) {
+      throw std::invalid_argument(
+          "dflash2+mtp needs more target hidden-layer taps than the "
+          "capture supports");
+    }
+    draft_backend = std::move(pair);
   } else {
     throw std::invalid_argument("Unknown speculative backend: " +
                                 opt.speculative_backend);
@@ -950,7 +1004,8 @@ static std::optional<PromptOptions> ParseTextOptions(
     return std::nullopt;
   }
   const auto& backend = opt.speculative_backend;
-  if (backend == "dflash2" && opt.dflash_model_path.empty()) {
+  if ((backend == "dflash2" || backend == "dflash2+mtp") &&
+      opt.dflash_model_path.empty()) {
     if (error_msg != nullptr)
       *error_msg = "DFlash2 requires --dflash-model";
     return std::nullopt;
@@ -967,12 +1022,14 @@ static std::optional<PromptOptions> ParseTextOptions(
   }
   if (!opt.draft_policy.empty() &&
       ((opt.draft_policy != "fixed" && opt.draft_policy != "adaptive") ||
-       opt.speculative_backend != "dflash2")) {
+       (opt.speculative_backend != "dflash2" &&
+        opt.speculative_backend != "dflash2+mtp"))) {
     if (error_msg != nullptr)
       *error_msg = "--draft-policy requires DFlash2 and fixed or adaptive";
     return std::nullopt;
   }
-  if (opt.min_draft_tokens != 1 && backend == "dflash2") {
+  if (opt.min_draft_tokens != 1 &&
+      (backend == "dflash2" || backend == "dflash2+mtp")) {
     if (error_msg != nullptr)
       *error_msg =
           "DFlash2 requires --min-draft-tokens 1; bound blocks with "

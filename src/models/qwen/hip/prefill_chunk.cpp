@@ -100,9 +100,16 @@ struct Int4Route {
     if (in.order == nullptr) {
       if (!announced) {
         announced = true;
-        std::fprintf(stderr,
-                     "prefill int4: on, %u layers, %u columns, %zu fine\n",
-                     layers, cols, fine_columns);
+        if (weights_file != nullptr) {
+          std::fprintf(stderr,
+                       "prefill int4: on, %u layers, %u columns, %zu fine\n",
+                       layers, cols, fine_columns);
+        } else {
+          std::fprintf(stderr,
+                       "prefill int4: on, %u layers, %u columns, %zu fine, "
+                       "scale file\n",
+                       layers, cols, fine_columns);
+        }
       }
       const detail::Int4Plan plan = detail::MakeInt4Plan(
           sigma.data() + (std::size_t{set} * layers + layer) * cols, cols,
@@ -137,34 +144,57 @@ struct Int4Route {
               ? weights_offset[std::size_t{layer} * detail::kInt4TensorKinds +
                                which]
               : 0;
-      if (offset == 0)
-        throw std::logic_error(
-            "prefill int4: the route weights file has no entry for this "
-            "tensor");
-      // Read before anything is allocated: a short file must leave no entry
-      // behind that a later prefill would take for loaded weights.
-      const std::size_t weight_bytes = m * (in.k_out / 2),
-                        scale_bytes = m * sizeof(float);
-      if (detail::Int4TensorExtent(weights_offset, file_bytes, offset) !=
-          weight_bytes + scale_bytes) {
-        throw std::runtime_error(
-            "SUPERROC_INT4_WEIGHTS does not fit this model: a tensor in the "
-            "file has another size (the file was made for another model "
-            "file)");
+      if (weights_file != nullptr) {
+        if (offset == 0)
+          throw std::logic_error(
+              "prefill int4: the route weights file has no entry for this "
+              "tensor");
+        // Read before anything is allocated: a short file must leave no entry
+        // behind that a later prefill would take for loaded weights.
+        const std::size_t weight_bytes = m * (in.k_out / 2),
+                          scale_bytes = m * sizeof(float);
+        if (detail::Int4TensorExtent(weights_offset, file_bytes, offset) !=
+            weight_bytes + scale_bytes) {
+          throw std::runtime_error(
+              "SUPERROC_INT4_WEIGHTS does not fit this model: a tensor in the "
+              "file has another size (the file was made for another model "
+              "file)");
+        }
+        std::vector<std::uint8_t> host(weight_bytes + scale_bytes);
+        if (fseeko(weights_file, static_cast<off_t>(offset), SEEK_SET) != 0 ||
+            std::fread(host.data(), 1, host.size(), weights_file) !=
+                host.size())
+          throw std::runtime_error("SUPERROC_INT4_WEIGHTS is short");
+        std::uint8_t* w = nullptr;
+        float* scale = nullptr;
+        HIP_CHECK(hipMalloc(&w, weight_bytes));
+        HIP_CHECK(hipMalloc(&scale, scale_bytes));
+        HIP_CHECK(
+            hipMemcpy(w, host.data(), weight_bytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(scale, host.data() + weight_bytes, scale_bytes,
+                            hipMemcpyHostToDevice));
+        a.scale = scale;
+        a.w = w;
+      } else {
+        // No weights file: the scale file names only the input scales, so a
+        // row is rounded here from the model's own ROCmFP4 tensor.
+        std::uint8_t* w = nullptr;
+        float* scale = nullptr;
+        try {
+          HIP_CHECK(hipMalloc(&w, m * (in.k_out / 2)));
+          HIP_CHECK(hipMalloc(&scale, m * sizeof(float)));
+          LaunchInt4EncodeFp4(t.type, t.data, w, scale, in.order, in.inverse, m,
+                              cols, in.k_out, clip_w, stream);
+        } catch (...) {
+          if (w != nullptr)
+            (void)hipFree(w);
+          if (scale != nullptr)
+            (void)hipFree(scale);
+          throw;
+        }
+        a.scale = scale;
+        a.w = w;
       }
-      std::vector<std::uint8_t> host(weight_bytes + scale_bytes);
-      if (fseeko(weights_file, static_cast<off_t>(offset), SEEK_SET) != 0 ||
-          std::fread(host.data(), 1, host.size(), weights_file) != host.size())
-        throw std::runtime_error("SUPERROC_INT4_WEIGHTS is short");
-      std::uint8_t* w = nullptr;
-      float* scale = nullptr;
-      HIP_CHECK(hipMalloc(&w, weight_bytes));
-      HIP_CHECK(hipMalloc(&scale, scale_bytes));
-      HIP_CHECK(hipMemcpy(w, host.data(), weight_bytes, hipMemcpyHostToDevice));
-      HIP_CHECK(hipMemcpy(scale, host.data() + weight_bytes, scale_bytes,
-                          hipMemcpyHostToDevice));
-      a.scale = scale;
-      a.w = w;
     }
     return a;
   }
@@ -188,6 +218,46 @@ struct Int4Route {
     }
     LaunchInt4PackHalf(x, s.x4, s.xs, in.order, in.inverse, in.base, batch,
                        cols, in.k_out, clip_x, stream);
+    return s;
+  }
+  // Grows this stream's packed-activation buffers for a pack of `k_in` columns.
+  // The down route packs the FFN intermediate width, which can exceed `cols`.
+  void EnsurePacked(const Int4Input& in, std::size_t batch, hipStream_t stream,
+                    std::size_t k_in) {
+    Int4Scratch& s = scratch[stream];
+    const std::size_t bytes = batch * (in.k_out / 2);
+    if (s.x4_bytes < bytes || s.xs_rows < batch) {
+      HIP_CHECK(hipStreamSynchronize(stream));
+      const std::size_t x4_bytes = std::max(
+          bytes, batch * ((std::max<std::size_t>(cols, k_in) + 1024) / 2));
+      std::uint8_t* x4 = nullptr;
+      float* xs = nullptr;
+      HIP_CHECK(hipMalloc(&x4, x4_bytes));
+      HIP_CHECK(hipMalloc(&xs, batch * sizeof(float)));
+      if (s.x4 != nullptr) {
+        (void)hipFree(s.x4);
+        (void)hipFree(s.xs);
+      }
+      s = Int4Scratch{x4, xs, x4_bytes, batch};
+    }
+  }
+  const Int4Scratch& Pack(const void* x, const Int4Input& in, std::size_t batch,
+                          hipStream_t stream, std::size_t k_in, float clip) {
+    EnsurePacked(in, batch, stream, k_in);
+    Int4Scratch& s = scratch[stream];
+    LaunchInt4PackHalf(x, s.x4, s.xs, in.order, in.inverse, in.base, batch,
+                       k_in, in.k_out, clip, stream);
+    return s;
+  }
+  // The rotated down route: x holds unrotated half rows in a writable arena
+  // buffer.
+  const Int4Scratch& PackRot(void* x, const Int4Input& in, std::size_t batch,
+                             hipStream_t stream, std::size_t k_in, float clip,
+                             std::size_t block, const float* smooth) {
+    EnsurePacked(in, batch, stream, k_in);
+    Int4Scratch& s = scratch[stream];
+    LaunchInt4PackHalfRot(x, s.x4, s.xs, in.order, in.inverse, in.base, batch,
+                          k_in, in.k_out, clip, block, smooth, stream);
     return s;
   }
 };
@@ -248,8 +318,345 @@ Int4Route& Int4() {
       r.on = true;
       return r;
     }
+    // Without a weights file, a scale file turns the route on instead: the
+    // weights are rounded on the GPU at load from the model's own ROCmFP4
+    // tensors. Magic A4S2, u32 layers, u32 columns, then 2 x layers x columns
+    // float32 per-column input scales (set 0 is the FFN input, set 1 the
+    // attention input).
+    const char* scales = ::superroc::core::GetEnv("SUPERROC_INT4_SIGMA");
+    if (scales == nullptr || scales[0] == '\0')
+      return r;
+    if (::superroc::core::CanonicalCacheOn()) {
+      // The 4-bit route takes passes of 512 rows and more and rounds
+      // differently from the F16 route below that, so a canonical server
+      // does not use it.
+      std::fprintf(stderr,
+                   "SUPERROC_INT4_SIGMA is not used with "
+                   "SUPERROC_CANONICAL_CACHE=1\n");
+      return r;
+    }
+    std::FILE* scales_file = std::fopen(scales, "rb");
+    detail::Int4SigmaScales scales_tables;
+    const char* wrong = detail::ReadInt4SigmaScales(scales_file, scales_tables);
+    if (scales_file != nullptr)
+      std::fclose(scales_file);
+    if (wrong != nullptr)
+      throw std::runtime_error(wrong);
+    r.layers = scales_tables.layers;
+    r.cols = scales_tables.columns;
+    r.sigma = std::move(scales_tables.sigma);
+    r.inputs.resize(std::size_t{detail::kInt4Sets} * r.layers);
+    const auto clip = [](const char* name, float fallback, float* out) {
+      const char* e = ::superroc::core::GetEnv(name);
+      if (const char* wrong = detail::ParseInt4Clip(e, fallback, out)) {
+        throw std::runtime_error(std::string(name) + " " + wrong + ": '" +
+                                 (e != nullptr ? e : "") + "'");
+      }
+    };
+    clip("SUPERROC_INT4_CLIP_W", r.clip_w, &r.clip_w);
+    clip("SUPERROC_INT4_CLIP_X", r.clip_x, &r.clip_x);
+    {
+      const char* e = ::superroc::core::GetEnv("SUPERROC_INT4_FINE");
+      if (const char* wrong = detail::ParseInt4Fine(e, 64, &r.fine_columns)) {
+        throw std::runtime_error(std::string("SUPERROC_INT4_FINE") + " " +
+                                 wrong + ": '" + (e != nullptr ? e : "") + "'");
+      }
+    }
+    r.on = true;
     return r;
   }();
+  return route;
+}
+
+// FFN down through the 4-bit matrix unit, opt-in. SUPERROC_INT4_DOWN_WEIGHTS
+// names a rotated weights file (A4R1 or A4R2) and turns the route on with
+// offline rotated weights; SUPERROC_INT4_DOWN_ROT must then match the file's
+// Hadamard block. SUPERROC_INT4_DOWN_FINE sets the finer-pass column count
+// check and SUPERROC_INT4_DOWN_CLIP_X the input clip.
+struct Int4Down {
+  bool on = false;
+  std::uint32_t layers = 0, cols = 0;
+  std::uint32_t first_layer = 0, end_layer = 0;  // layers a..b-1 take the route
+  std::vector<char> layer_on;  // per-layer list when _LAYERS names ranges;
+                               // empty uses the range
+  std::size_t fine_columns = 64;
+  float clip_x = 3.F;
+  std::size_t rot_block =
+      0;  // 0, or the Hadamard block of a rotated weights file
+  std::uint32_t rows =
+      0;  // output rows of a rotated weights file, 0 without one
+  std::FILE* weights_file = nullptr;
+  std::vector<std::uint64_t> weights_offset;
+  std::vector<std::uint32_t> weights_kout;
+  std::uint64_t file_bytes = 0;
+  std::vector<float> sigma;
+  std::vector<float>
+      smooth;  // A4R2 per-channel scales, empty without smoothing
+  std::vector<float*>
+      smooth_dev;  // one device copy per layer, uploaded on first use
+  std::vector<Int4Input> inputs;
+  std::unordered_map<const void*, Int4Matrix> matrices;
+
+  const float* Smooth(std::uint32_t layer) {
+    if (smooth.empty())
+      return nullptr;
+    float*& d = smooth_dev[layer];
+    if (d == nullptr) {
+      float* uploaded = nullptr;
+      try {
+        HIP_CHECK(hipMalloc(&uploaded, cols * sizeof(float)));
+        HIP_CHECK(hipMemcpy(uploaded, smooth.data() + std::size_t{layer} * cols,
+                            cols * sizeof(float), hipMemcpyHostToDevice));
+      } catch (...) {
+        if (uploaded != nullptr)
+          (void)hipFree(uploaded);
+        throw;
+      }
+      d = uploaded;
+    }
+    return d;
+  }
+
+  [[nodiscard]] bool Routes(std::uint32_t layer) const {
+    return on &&
+           (layer_on.empty() ? layer >= first_layer && layer < end_layer
+                             : layer < layer_on.size() && layer_on[layer] != 0);
+  }
+  // Same rule as Int4Route::Supplies: with a rotated weights file every routed
+  // layer's matrix comes from the file, so the GGUF type does not gate the
+  // route.
+  [[nodiscard]] bool Supplies() const { return weights_file != nullptr; }
+  const Int4Input& Input(std::uint32_t layer) {
+    Int4Input& in = inputs[layer];
+    if (in.order == nullptr) {
+      const detail::Int4Plan plan = detail::MakeInt4Plan(
+          sigma.data() + std::size_t{layer} * cols, cols, fine_columns);
+      std::uint32_t* order = nullptr;
+      float* inverse = nullptr;
+      try {
+        HIP_CHECK(hipMalloc(&order, plan.order.size() * sizeof(std::uint32_t)));
+        HIP_CHECK(hipMalloc(&inverse, plan.inverse.size() * sizeof(float)));
+        HIP_CHECK(hipMemcpy(order, plan.order.data(),
+                            plan.order.size() * sizeof(std::uint32_t),
+                            hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(inverse, plan.inverse.data(),
+                            plan.inverse.size() * sizeof(float),
+                            hipMemcpyHostToDevice));
+      } catch (...) {
+        if (order != nullptr)
+          (void)hipFree(order);
+        if (inverse != nullptr)
+          (void)hipFree(inverse);
+        throw;
+      }
+      in.inverse = inverse;
+      in.base = plan.base;
+      in.k_out = plan.k_out;
+      in.shifts = plan.shifts;
+      in.order = order;
+    }
+    return in;
+  }
+  const Int4Matrix& Matrix(const models::QwenTensorRef& t, const Int4Input& in,
+                           std::size_t m, float clip_w, hipStream_t stream,
+                           std::uint32_t layer) {
+    Int4Matrix& a = matrices[t.data];
+    if (a.w == nullptr) {
+      if (weights_file != nullptr) {
+        if (m != rows || in.k_out != weights_kout[layer])
+          throw std::runtime_error(
+              "rotated int4 weights do not match this projection");
+        const std::size_t weight_bytes = m * (in.k_out / 2),
+                          scale_bytes = m * sizeof(float);
+        if (layer >= weights_offset.size() ||
+            detail::Int4TensorExtent(weights_offset, file_bytes,
+                                     weights_offset[layer]) !=
+                weight_bytes + scale_bytes) {
+          throw std::runtime_error(
+              "SUPERROC_INT4_DOWN_WEIGHTS does not fit this model: a tensor in "
+              "the file has another size (the file was made for another model "
+              "file)");
+        }
+        std::vector<std::uint8_t> host(weight_bytes + scale_bytes);
+        if (fseeko(weights_file, static_cast<off_t>(weights_offset[layer]),
+                   SEEK_SET) != 0 ||
+            std::fread(host.data(), 1, host.size(), weights_file) !=
+                host.size())
+          throw std::runtime_error("rotated int4 weights are short");
+        std::uint8_t* w = nullptr;
+        float* scale = nullptr;
+        try {
+          HIP_CHECK(hipMalloc(&w, weight_bytes));
+          HIP_CHECK(hipMalloc(&scale, scale_bytes));
+          HIP_CHECK(
+              hipMemcpy(w, host.data(), weight_bytes, hipMemcpyHostToDevice));
+          HIP_CHECK(hipMemcpy(scale, host.data() + weight_bytes, scale_bytes,
+                              hipMemcpyHostToDevice));
+        } catch (...) {
+          if (w != nullptr)
+            (void)hipFree(w);
+          if (scale != nullptr)
+            (void)hipFree(scale);
+          throw;
+        }
+        a.scale = scale;
+        a.w = w;
+      } else {
+        std::uint8_t* w = nullptr;
+        float* scale = nullptr;
+        try {
+          HIP_CHECK(hipMalloc(&w, m * (in.k_out / 2)));
+          HIP_CHECK(hipMalloc(&scale, m * sizeof(float)));
+          LaunchInt4EncodeFp4(t.type, t.data, w, scale, in.order, in.inverse, m,
+                              cols, in.k_out, clip_w, stream);
+        } catch (...) {
+          if (w != nullptr)
+            (void)hipFree(w);
+          if (scale != nullptr)
+            (void)hipFree(scale);
+          throw;
+        }
+        a.scale = scale;
+        a.w = w;
+      }
+    }
+    return a;
+  }
+};
+// SUPERROC_INT4_DOWN_WEIGHTS names a rotated weights file and turns the route
+// on with offline rotated weights; SUPERROC_INT4_DOWN_ROT must then match the
+// file's Hadamard block.
+Int4Down LoadInt4DownWeights() {
+  Int4Down r;
+  std::size_t want_rot = 0;
+  {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_INT4_DOWN_ROT");
+    if (const char* wrong = detail::ParseInt4DownRot(e, &want_rot)) {
+      throw std::runtime_error(std::string("SUPERROC_INT4_DOWN_ROT") + " " +
+                               wrong + ": '" + (e != nullptr ? e : "") + "'");
+    }
+  }
+  const char* weights = ::superroc::core::GetEnv("SUPERROC_INT4_DOWN_WEIGHTS");
+  if (weights != nullptr && weights[0] != '\0' &&
+      ::superroc::core::CanonicalCacheOn()) {
+    // The 4-bit route takes passes of 512 rows and more and rounds
+    // differently from the F16 route below that, so a canonical server
+    // does not use it.
+    std::fprintf(stderr,
+                 "SUPERROC_INT4_DOWN_WEIGHTS is not used with "
+                 "SUPERROC_CANONICAL_CACHE=1\n");
+    return r;
+  }
+  if (weights == nullptr || weights[0] == '\0') {
+    if (want_rot != 0)
+      throw std::runtime_error(
+          "SUPERROC_INT4_DOWN_ROT needs SUPERROC_INT4_DOWN_WEIGHTS (rotated "
+          "weights)");
+    return r;
+  }
+  r.weights_file = std::fopen(weights, "rb");
+  const auto refuse = [&r](const char* what) {
+    if (r.weights_file != nullptr)
+      std::fclose(r.weights_file);
+    r.weights_file = nullptr;
+    throw std::runtime_error(what);
+  };
+  if (r.weights_file == nullptr)
+    refuse("SUPERROC_INT4_DOWN_WEIGHTS cannot be opened");
+  try {
+    detail::Int4RotTables tables;
+    if (const char* wrong =
+            detail::ReadInt4RotWeights(r.weights_file, tables, want_rot)) {
+      refuse(wrong);
+    }
+    r.layers = tables.head.layers;
+    r.cols = tables.head.columns;
+    r.rows = tables.head.rows;
+    r.fine_columns = tables.head.fine_columns;
+    r.rot_block = tables.head.block;
+    r.weights_offset = std::move(tables.weights_offset);
+    r.weights_kout = std::move(tables.weights_kout);
+    r.sigma = std::move(tables.sigma);
+    r.smooth = std::move(tables.smooth);
+    r.file_bytes = tables.file_bytes;
+    if (!r.smooth.empty())
+      r.smooth_dev.assign(r.layers, nullptr);
+    if (const char* e = ::superroc::core::GetEnv("SUPERROC_INT4_DOWN_FINE");
+        e != nullptr && e[0] != '\0') {
+      std::size_t fine = 0;
+      if (const char* wrong = detail::ParseInt4Fine(e, r.fine_columns, &fine)) {
+        refuse((std::string("SUPERROC_INT4_DOWN_FINE") + " " + wrong + ": '" +
+                e + "'")
+                   .c_str());
+      }
+      if (fine != r.fine_columns)
+        refuse(
+            "SUPERROC_INT4_DOWN_FINE does not match the rotated weights file");
+    }
+    r.inputs.resize(r.layers);
+    {
+      const char* e = ::superroc::core::GetEnv("SUPERROC_INT4_DOWN_CLIP_X");
+      if (const char* wrong = detail::ParseInt4Clip(e, r.clip_x, &r.clip_x)) {
+        const std::string message = std::string("SUPERROC_INT4_DOWN_CLIP_X") +
+                                    " " + wrong + ": '" +
+                                    (e != nullptr ? e : "") + "'";
+        refuse(message.c_str());
+      }
+    }
+    r.end_layer = r.layers;
+    if (const char* e = ::superroc::core::GetEnv("SUPERROC_INT4_DOWN_LAYERS");
+        e != nullptr && e[0] != '\0') {
+      // One range a-b, or a comma list of ranges and single layers (a-b,c-d,e).
+      std::vector<char> on(r.layers, 0);
+      bool any = false;
+      for (const char* p = e; *p != '\0';) {
+        unsigned a = 0, b = 0;
+        int used = 0;
+        if (std::sscanf(p, "%u-%u%n", &a, &b, &used) == 2 && a < b &&
+            b <= r.layers) {
+          for (unsigned l = a; l < b; ++l)
+            on[l] = 1;
+          any = true;
+        } else if (std::sscanf(p, "%u%n", &a, &used) == 1 && a < r.layers) {
+          on[a] = 1;
+          any = true;
+        } else {
+          break;
+        }
+        p += used;
+        if (*p == ',')
+          ++p;
+      }
+      if (any) {
+        r.layer_on = on;
+        r.first_layer = 0;
+        while (r.first_layer < r.layers && on[r.first_layer] == 0)
+          ++r.first_layer;
+        r.end_layer = r.layers;
+        while (r.end_layer > 0 && on[r.end_layer - 1] == 0)
+          --r.end_layer;
+      }
+    }
+    std::size_t routed = r.end_layer - r.first_layer;
+    if (!r.layer_on.empty())
+      routed = static_cast<std::size_t>(
+          std::count(r.layer_on.begin(), r.layer_on.end(), 1));
+    std::fprintf(stderr,
+                 "prefill int4 SUPERROC_INT4_DOWN: on, layers %u-%u of %u (%zu "
+                 "routed), %u columns, %zu fine, clip %.3f, rot %zu\n",
+                 r.first_layer, r.end_layer, r.layers, routed, r.cols,
+                 r.fine_columns, static_cast<double>(r.clip_x), r.rot_block);
+    r.on = true;
+    return r;
+  } catch (...) {
+    if (r.weights_file != nullptr)
+      std::fclose(r.weights_file);
+    r.weights_file = nullptr;
+    throw;
+  }
+}
+Int4Down& Int4DownRoute() {
+  static Int4Down route = LoadInt4DownWeights();
   return route;
 }
 
@@ -628,10 +1035,43 @@ bool Lfm2VerifyBatchOn() {
 }  // namespace
 
 void QwenGpuExecutor::PrepareInt4Route() {
+  if (const char* down_weights =
+          ::superroc::core::GetEnv("SUPERROC_INT4_DOWN_WEIGHTS");
+      down_weights != nullptr && down_weights[0] != '\0') {
+    Int4Down& down = Int4DownRoute();
+    if (down.on) {
+      const auto& config = weights_.config;
+      if (!detail::Int4RotFitsModel(
+              down.layers, down.cols, down.rows, config.num_layers,
+              static_cast<std::uint32_t>(config.intermediate_size),
+              static_cast<std::uint32_t>(config.hidden_size))) {
+        throw std::runtime_error(
+            "SUPERROC_INT4_DOWN_WEIGHTS does not fit this model: file has " +
+            std::to_string(down.layers) + " layers x " +
+            std::to_string(down.cols) + " columns x " +
+            std::to_string(down.rows) + " rows, model has " +
+            std::to_string(config.num_layers) + " x " +
+            std::to_string(config.intermediate_size) + " x " +
+            std::to_string(config.hidden_size));
+      }
+    }
+  }
   Int4Route& int4 = Int4();
+  const auto& config = weights_.config;
+  if (int4.on && int4.weights_file == nullptr &&
+      !detail::Int4SigmaFitsModel(int4.layers, int4.cols, config.num_layers,
+                                  config.hidden_size)) {
+    throw std::runtime_error(
+        "SUPERROC_INT4_SIGMA does not fit this model: file has " +
+        std::to_string(int4.layers) + " layers x " + std::to_string(int4.cols) +
+        " columns, model has " + std::to_string(config.num_layers) + " x " +
+        std::to_string(config.hidden_size));
+  }
   if (!int4.on || !UseQwen27bFp16Prefill(weights_, 512))
     return;
-  const auto& config = weights_.config;
+  const char* down_weights =
+      ::superroc::core::GetEnv("SUPERROC_INT4_DOWN_WEIGHTS");
+  const bool prepare_down = down_weights != nullptr && down_weights[0] != '\0';
   for (std::uint32_t l = 0; l < config.num_layers && l < int4.layers; ++l) {
     const auto& layer = weights_.layers[l];
     // K-quant MoE layers never use the int4 route file (it carries
@@ -669,6 +1109,17 @@ void QwenGpuExecutor::PrepareInt4Route() {
            int4.Supplies(detail::kInt4AttnGate, l)))
         (void)int4.Matrix(layer.attn_gate, attn, config.ssm_inner_size,
                           arena_.stream, l, detail::kInt4AttnGate);
+    }
+    // Build the rotated down matrices now, as the main route's are built
+    // above: left lazy, their file reads land in the first long prompt.
+    if (prepare_down && !layer.is_moe) {
+      Int4Down& down = Int4DownRoute();
+      if (down.on && down.cols == config.intermediate_size && down.Routes(l) &&
+          (IsQwenFp4(layer.ffn_down.type) || down.Supplies())) {
+        const Int4Input& down_in = down.Input(l);
+        (void)down.Matrix(layer.ffn_down, down_in, config.hidden_size,
+                          int4.clip_w, arena_.stream, l);
+      }
     }
   }
   HIP_CHECK(hipStreamSynchronize(arena_.stream));
@@ -1755,7 +2206,63 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
         }
       }
 
-      if (half_prefill) {
+      if (const char* down_weights =
+              ::superroc::core::GetEnv("SUPERROC_INT4_DOWN_WEIGHTS");
+          down_weights != nullptr && down_weights[0] != '\0') {
+        Int4Down& int4_down = Int4DownRoute();
+        if (half_prefill && int4_down.on &&
+            batch_size >= Int4PrefillMinRows() &&
+            int4_down.cols == intermediate_size &&
+            int4_down.Routes(static_cast<std::uint32_t>(l)) &&
+            (IsQwenFp4(layer.ffn_down.type) || int4_down.Supplies())) {
+          Int4Route& int4_route = Int4();
+          const Int4Input& in = int4_down.Input(static_cast<std::uint32_t>(l));
+          const Int4Matrix& a = int4_down.Matrix(
+              layer.ffn_down, in, hidden_size, int4_route.clip_w, arena_.stream,
+              static_cast<std::uint32_t>(l));
+          const Int4Scratch* packed = nullptr;
+          if (int4_down.rot_block != 0)
+            packed = &int4_route.PackRot(
+                const_cast<void*>(ffn_down_input), in, batch_size,
+                arena_.stream, intermediate_size, int4_down.clip_x,
+                int4_down.rot_block,
+                int4_down.Smooth(static_cast<std::uint32_t>(l)));
+          else
+            packed =
+                &int4_route.Pack(ffn_down_input, in, batch_size, arena_.stream,
+                                 intermediate_size, int4_down.clip_x);
+          LaunchInt4GemmStore(a.w, packed->x4, a.scale, packed->xs, in.shifts,
+                              arena_.d_ffn_out, batch_size, hidden_size,
+                              in.k_out, arena_.stream);
+          LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,
+                                   arena_.d_hidden, batch_size, hidden_size,
+                                   arena_.stream);
+        } else if (half_prefill) {
+          if (IsQwenFp4(layer.ffn_down.type) && QwenFp4PortedOn()) {
+            // ported GEMM into the FFN-output buffer, then the residual
+            // add the non-half path does (d_ffn_out is dead in half mode
+            // otherwise). F16 path takes the fused Residual epilogue in
+            // the else arm (DirectGemm FP4 cases).
+            gemm_weight(layer.ffn_down, ffn_down_input, nullptr,
+                        arena_.d_ffn_out, hidden_size, intermediate_size);
+            LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,
+                                     arena_.d_hidden, batch_size, hidden_size,
+                                     arena_.stream);
+          } else {
+            LaunchBatchedQuantGEMMResidualFp16(
+                layer.ffn_down.type, layer.ffn_down.data, ffn_down_input,
+                arena_.d_hidden, batch_size, hidden_size, intermediate_size,
+                arena_.stream);
+          }
+        } else {
+          gemm_weight(layer.ffn_down, ffn_down_input, arena_.d_ffn_act,
+                      arena_.d_ffn_out, hidden_size, intermediate_size,
+                      ffn_down_q8_act);
+          LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,
+                                   arena_.d_hidden, batch_size, hidden_size,
+                                   arena_.stream);
+        }
+      } else if (half_prefill) {
         if (IsQwenFp4(layer.ffn_down.type) && QwenFp4PortedOn()) {
           // ported GEMM into the FFN-output buffer, then the residual
           // add the non-half path does (d_ffn_out is dead in half mode

@@ -68,6 +68,7 @@
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"  // Slot sets.
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"    // codes.
+#include "src/core/speculative/alternating_draft_backend.hpp"
 #include "src/core/speculative/lookup_draft_backend.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
@@ -139,9 +140,14 @@ void LogFp4SlotRefusals(const char* phase) {
     return buffer;
   }
   if (config.backend == TextSpeculativeBackend::kDFlash)
-    return "dflash2";
+    return config.draft_max_context > 0
+               ? "dflash2 draft_max_context=" +
+                     std::to_string(config.draft_max_context)
+               : "dflash2";
   if (config.backend == TextSpeculativeBackend::kDSpark)
     return "dspark";
+  if (config.backend == TextSpeculativeBackend::kDFlash2Mtp)
+    return "dflash2+mtp";
   return {};
 }
 
@@ -469,19 +475,24 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
     std::string_view draft_artifact_fingerprint, std::uint32_t max_context,
     const hip::QwenExecutionPolicy& execution_policy, bool speculative,
     const speculative::SpeculativeOptions& speculative_options, bool lfm2,
-    bool flint, bool mtp) {
+    bool flint, bool mtp, bool pair = false,
+    std::string_view second_draft_artifact_fingerprint = {}) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "Qwen disk cache requires an artifact fingerprint");
   }
   // Prompt lookup with no drafter has no draft artifact to name and no draft
   // state to persist.
-  const bool lookup_only = speculative && !mtp &&
+  const bool lookup_only = speculative && !mtp && !pair &&
                            speculative_options.prompt_lookup &&
                            draft_artifact_fingerprint.empty();
   if (speculative && !lookup_only && !IsSha256Hex(draft_artifact_fingerprint)) {
     throw std::invalid_argument(
         "Qwen DFlash disk cache requires a draft artifact fingerprint");
+  }
+  if (pair && !IsSha256Hex(second_draft_artifact_fingerprint)) {
+    throw std::invalid_argument(
+        "Qwen pair disk cache requires both draft artifact fingerprints");
   }
   // LFM2: state ABI follows the KV storage, selected by the caller arch test.
   const std::string_view lfm2_state_abi =
@@ -539,7 +550,40 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
       << "position_policy=absolute-v1\n"
       << "rope_window_policy=qwen-gguf-config-v1\n"
       << "adapters=none\n";
-  if (speculative && mtp) {
+  if (speculative && pair) {
+    // Per-request entries may hold a cold idle child, which per-step
+    // cannot restore; the layouts do not mix.
+    const char* pair_layout = speculative::PairChoiceIsPerRequest()
+                                  ? "alternating-pair-v2"
+                                  : "alternating-pair-v1";
+    identity
+        << "draft_backend=dflash2-mtp-gfx1151-v1\n"
+        << "draft_artifact_id=" << core::kGgufIdentityScheme << ':'
+        << draft_artifact_fingerprint << '\n'
+        << "second_draft_artifact_id=" << core::kGgufIdentityScheme << ':'
+        << second_draft_artifact_fingerprint << '\n'
+        << "draft_state_layout=" << pair_layout << '\n'
+        << "draft_policy="
+        << speculative::DFlashDraftPolicyName(speculative_options.dflash_policy)
+        << "-v3\n"
+        << "draft_max_tokens=" << speculative_options.max_draft_tokens << '\n'
+        << "draft_min_tokens=" << speculative_options.min_draft_tokens << '\n'
+        << "draft_initial_tokens=" << speculative_options.initial_draft_tokens
+        << '\n'
+        << "draft_rolling_window=" << speculative_options.rolling_window << '\n'
+        << std::setprecision(std::numeric_limits<float>::max_digits10)
+        << "draft_target_acceptance="
+        << speculative_options.target_acceptance_rate << '\n'
+        << "draft_adaptive="
+        << (speculative_options.enable_adaptive_draft_length ? "true" : "false")
+        << '\n'
+        << "draft_batched_verification="
+        << (speculative_options.use_batched_verification ? "true" : "false")
+        << " prompt_lookup="
+        << (speculative_options.prompt_lookup ? "true" : "false") << '\n'
+        << "draft_target_verification=decode-equivalent-v1\n";
+  }
+  if (speculative && mtp && !pair) {
     identity << "draft_backend=mtp-gfx1151-v1\n"
              << "draft_artifact_id=" << core::kGgufIdentityScheme << ':'
              << draft_artifact_fingerprint << '\n'
@@ -553,7 +597,7 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
     identity << "draft_backend=prompt-lookup-v1\n"
              << "draft_state_layout=none\n";
   }
-  if (speculative && !mtp && !lookup_only) {
+  if (speculative && !mtp && !pair && !lookup_only) {
     identity
         << "draft_backend=dflash2-gfx1151-v1\n"
         << "draft_artifact_id=" << core::kGgufIdentityScheme << ':'
@@ -659,13 +703,61 @@ public:
       return std::make_unique<speculative::LookupDraftBackend>(
           std::move(inner));
     };
-    if ((dflash_model != nullptr) + (mtp_model != nullptr) +
-            (ink_dspark_model != nullptr) >
-        1) {
+    if (dflash_model != nullptr && mtp_model != nullptr &&
+        ink_dspark_model == nullptr) {
+      // The pair: both drafters in one session, the chooser picks the
+      // proposer per step. Both concrete pointers stay members so the
+      // cancel, snapshot-position and memory paths run per child.
+      auto dflash_backend = hip::QwenDFlashGpuDraftBackend::Create(
+          std::move(dflash_model),
+          hip::QwenDFlashGpuDraftConfig{
+              .max_context = max_context,
+              .max_draft_tokens = speculative_options.max_draft_tokens,
+              .policy = speculative_options.dflash_policy,
+          },
+          &error);
+      if (dflash_backend == nullptr) {
+        throw std::runtime_error("Failed to create DFlash session: " + error);
+      }
+      auto mtp_backend = hip::QwenMtpGpuDraftBackend::Create(
+          std::move(mtp_model),
+          hip::QwenMtpGpuDraftConfig{
+              .max_context = max_context,
+              .max_draft_tokens =
+                  speculative_options.second_max_draft_tokens != 0
+                      ? speculative_options.second_max_draft_tokens
+                      : speculative_options.max_draft_tokens,
+              .vision_input = &executor_->VisionInput(),
+          },
+          &error);
+      if (mtp_backend == nullptr) {
+        throw std::runtime_error("Failed to create MTP session: " + error);
+      }
+      if (superroc_fp4_slot_stream_alias(mtp_backend->DraftStream(),
+                                         executor_->ArenaStream()) < 0) {
+        throw std::runtime_error("Failed to alias MTP draft stream");
+      }
+      draft_backend_ = dflash_backend.get();
+      mtp_backend_ = mtp_backend.get();
+      const auto& target_config = model_->GetConfig();
+      auto pair = std::make_unique<speculative::AlternatingDraftBackend>(
+          std::move(dflash_backend), std::move(mtp_backend),
+          target_config.num_layers > 0 ? target_config.num_layers - 1 : 0,
+          target_config.hidden_size);
+      if (pair->TargetHiddenLayerIds().size() > 6) {
+        throw std::invalid_argument(
+            "dflash2+mtp needs more target hidden-layer taps than the "
+            "capture supports");
+      }
+      pair_backend_ = pair.get();
+      verifier_ = std::make_unique<speculative::SpeculativeVerifier>(
+          *executor_, wrap_lookup(std::move(pair)), speculative_options);
+    } else if ((dflash_model != nullptr) + (mtp_model != nullptr) +
+                   (ink_dspark_model != nullptr) >
+               1) {
       throw std::invalid_argument(
           "Qwen sessions accept one speculative draft backend");
-    }
-    if (dflash_model != nullptr) {
+    } else if (dflash_model != nullptr) {
       auto draft_backend = hip::QwenDFlashGpuDraftBackend::Create(
           std::move(dflash_model),
           hip::QwenDFlashGpuDraftConfig{
@@ -817,11 +909,31 @@ public:
     });
   }
 
+  void SetRequestPromptTokens(std::size_t tokens) noexcept override {
+    TextRunnerState::SetRequestPromptTokens(tokens);
+    // The pair fixes this request's drafter here, before the runner plans
+    // the pass: the in-pass checkpoint reservation reads the pair's
+    // snapshot size, which depends on the latch, and it must equal what
+    // the pass itself builds. Each pass re-derives the latch with its own
+    // prefix position before it reads the capture set.
+    if (pair_backend_ != nullptr) {
+      pair_backend_->SetRequestPromptTokens(static_cast<std::uint32_t>(tokens),
+                                            0U);
+    }
+  }
+
   void PrimeSpeculative(std::span<const TextRunnerToken> prompt,
                         bool decode_ready, std::uint32_t total_prompt_tokens,
                         const std::function<void()>* logits_hook = nullptr) {
     if (verifier_ == nullptr) {
       throw std::logic_error("Qwen state has no speculative verifier");
+    }
+    // The pair fixes this request's drafter from the request's full token
+    // count (the runner hands this pass a prompt truncated at the next
+    // checkpoint) before the verifier reads the capture set.
+    if (pair_backend_ != nullptr) {
+      pair_backend_->SetRequestPromptTokens(
+          static_cast<std::uint32_t>(request_prompt_tokens()), 0U);
     }
     // Cleared first: the hook leaves the first token pending during the pass.
     resume_tokens_.clear();
@@ -883,6 +995,10 @@ public:
         (!frontier_.has_value() ||
          (verifier_ != nullptr && sequence_.size() != position_))) {
       throw std::logic_error("Qwen prompt checkpoint has no retained prefix");
+    }
+    if (pair_backend_ != nullptr) {
+      pair_backend_->SetRequestPromptTokens(
+          static_cast<std::uint32_t>(request_prompt_tokens()), position);
     }
     // Any token still pending goes through this pass with the rest. The hook
     // below may leave the first token of this request pending.
@@ -998,6 +1114,11 @@ public:
     const InklingRowsGuard image_rows{
         *executor_, ArmInklingPromptRows(
                         suffix.size(), static_cast<std::uint32_t>(position_))};
+    if (pair_backend_ != nullptr) {
+      pair_backend_->SetRequestPromptTokens(
+          static_cast<std::uint32_t>(request_prompt_tokens()),
+          static_cast<std::uint32_t>(position_));
+    }
     frontier_ =
         verifier_->ExtendPrompt(suffix, static_cast<std::uint32_t>(position_),
                                 decode_ready, total_prompt_tokens);
@@ -1147,7 +1268,24 @@ public:
     // Verification already saved the target state. Its target features are
     // still pending in the draft, so rewinding needs no new per-step copy.
     // Ink DSpark: cancel is a full drafter Reset, no truncate.
-    if (mtp_backend_ != nullptr) {
+    // The pair discards on its active children: in per-step mode (or
+    // unlatched) that is both, exactly as before; a latched request discards
+    // only the child that drafted it — DFlash2 drops its pending rows (its
+    // injected length is still the rollback position), MTP rewinds.
+    if (draft_backend_ != nullptr && mtp_backend_ != nullptr) {
+      const bool discard_dflash =
+          pair_backend_ == nullptr || pair_backend_->ChildActiveThisRequest(0);
+      const bool discard_mtp =
+          pair_backend_ == nullptr || pair_backend_->ChildActiveThisRequest(1);
+      if (discard_dflash) {
+        draft_backend_->DiscardPendingTargetContext(
+            static_cast<std::uint32_t>(*rollback_position_));
+      }
+      if (discard_mtp) {
+        mtp_backend_->DiscardPendingTargetContext(
+            static_cast<std::uint32_t>(*rollback_position_));
+      }
+    } else if (mtp_backend_ != nullptr) {
       mtp_backend_->DiscardPendingTargetContext(
           static_cast<std::uint32_t>(*rollback_position_));
     } else if (ink_backend_ != nullptr) {
@@ -1337,9 +1475,15 @@ public:
   // position and every later Propose would throw (an HTTP 500 in serve),
   // so the capture is refused here and the cache path records a skip.
   void CheckMtpDraftPosition() const {
-    if (mtp_backend_ != nullptr) {
-      hip::CheckMtpSnapshotPosition(mtp_backend_->DraftPosition(), position_);
+    if (mtp_backend_ == nullptr) {
+      return;
     }
+    // The pair's per-request mode runs one drafter per request; an idle MTP
+    // child legitimately sits below the target position.
+    if (pair_backend_ != nullptr && !pair_backend_->ChildActiveThisRequest(1)) {
+      return;
+    }
+    hip::CheckMtpSnapshotPosition(mtp_backend_->DraftPosition(), position_);
   }
   [[nodiscard]] std::size_t SnapshotPayloadBytes() const {
     std::size_t bytes = executor_->SnapshotPayloadBytes(position_);
@@ -1431,6 +1575,9 @@ private:
   hip::QwenDFlashGpuDraftBackend* draft_backend_{nullptr};
   hip::QwenMtpGpuDraftBackend* mtp_backend_{nullptr};
   hip::InkDsparkGpuDraftBackend* ink_backend_{nullptr};
+  // The pair wrapper inside the verifier (lookup wraps it), for the
+  // per-request-mode seams: cancellation and the MTP position check.
+  speculative::AlternatingDraftBackend* pair_backend_{nullptr};
   std::vector<TextRunnerToken> sequence_;
   std::size_t position_{0};
   std::optional<TextRunnerToken> frontier_;
@@ -1597,7 +1744,8 @@ public:
       std::string draft_artifact_fingerprint = {},
       std::shared_ptr<models::inkling2::vision::Encoder> inkling_vision =
           nullptr,
-      std::shared_ptr<const hip::InkDsparkGpuModel> ink_dspark_model = nullptr)
+      std::shared_ptr<const hip::InkDsparkGpuModel> ink_dspark_model = nullptr,
+      bool pair_mode = false, std::string second_draft_artifact = {})
       : model_(std::move(model)),
         dflash_model_(std::move(dflash_model)),
         mtp_model_(std::move(mtp_model)),
@@ -1605,12 +1753,19 @@ public:
         max_context_(max_context),
         speculative_options_(speculative_options),
         execution_policy_(hip::QwenExecutionPolicy::Production()),
+        pair_mode_(pair_mode),
+        second_draft_artifact_(std::move(second_draft_artifact)),
         inkling_vision_(std::move(inkling_vision)) {
-    if ((dflash_model_ != nullptr) + (mtp_model_ != nullptr) +
-            (ink_dspark_model_ != nullptr) >
-        1) {
+    if (!pair_mode_ && (dflash_model_ != nullptr) + (mtp_model_ != nullptr) +
+                               (ink_dspark_model_ != nullptr) >
+                           1) {
       throw std::invalid_argument(
           "Qwen runner accepts one speculative draft backend");
+    }
+    if (pair_mode_ && (dflash_model_ == nullptr || mtp_model_ == nullptr ||
+                       ink_dspark_model_ != nullptr)) {
+      throw std::invalid_argument(
+          "Qwen pair mode requires exactly the DFlash2 and MTP drafters");
     }
     // Glimmer, Flint and llama: fp32 KV with the fp16 plane; LFM2: its own
     // token-major KV (SUPERROC_LFM2_KV=fp32 for the reference). The same
@@ -1647,7 +1802,8 @@ public:
               artifact_fingerprint, draft_artifact_fingerprint, max_context_,
               execution_policy_, speculative, speculative_options_,
               superroc::core::IsLfm2Family(model_->GetConfig().architecture),
-              model_->GetConfig().flint, mtp_model_ != nullptr),
+              model_->GetConfig().flint, mtp_model_ != nullptr, pair_mode_,
+              second_draft_artifact_),
           .payload_version = kQwenPersistentPayloadVersion,
       };
     }
@@ -2989,6 +3145,8 @@ private:
   std::uint32_t max_context_;
   speculative::SpeculativeOptions speculative_options_;
   hip::QwenExecutionPolicy execution_policy_;
+  bool pair_mode_{false};
+  std::string second_draft_artifact_;
   std::optional<TextRunnerPersistenceDescriptor> persistence_;
 };
 
@@ -5632,6 +5790,34 @@ bool InferenceBackend::load(
     SetError(error, "Qwen MTP HTTP decoding requires --mtp-model");
     return false;
   }
+  // The pair resolves its MTP source exactly like kMtp, but from the
+  // second draft path.
+  const bool pair_mode =
+      speculative_config.backend == TextSpeculativeBackend::kDFlash2Mtp;
+  const bool pair_embedded_mtp =
+      pair_mode && speculative_config.second_draft_model_path.empty() &&
+      model->GetConfig().is_moe && model->GetWeights().mtp.has_value();
+  bool pair_own_file_mtp = false;
+  if (pair_mode && !model->GetConfig().is_moe &&
+      speculative_config.second_draft_model_path.empty()) {
+    std::string block_error;
+    pair_own_file_mtp = speculative::QwenMtpWeights::LoadFromGguf(
+                            model->GetReader(), &block_error,
+                            /*require_tied_embeddings=*/false)
+                            .has_value();
+  }
+  if (pair_mode && speculative_config.second_draft_model_path.empty() &&
+      !pair_embedded_mtp && !pair_own_file_mtp) {
+    SetError(error, "Qwen dflash2+mtp HTTP decoding requires --mtp-model");
+    return false;
+  }
+  if (pair_mode &&
+      speculative_config.max_draft_tokens > hip::kQwenMaxDraftTokens) {
+    SetError(error, "Qwen MTP drafts at most " +
+                        std::to_string(hip::kQwenMaxDraftTokens) +
+                        " tokens per step; lower --draft-tokens");
+    return false;
+  }
   if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
       speculative_config.default_draft_tokens && !model->GetConfig().is_moe) {
     speculative_config.max_draft_tokens = std::max(
@@ -5665,7 +5851,8 @@ bool InferenceBackend::load(
     SetError(error, "HTTP speculative draft limits are invalid");
     return false;
   }
-  if (speculative_config.backend == TextSpeculativeBackend::kDFlash &&
+  if ((speculative_config.backend == TextSpeculativeBackend::kDFlash ||
+       pair_mode) &&
       speculative_config.min_draft_tokens != 1) {
     SetError(error,
              "DFlash2 requires --min-draft-tokens 1; bound blocks with "
@@ -5679,7 +5866,8 @@ bool InferenceBackend::load(
     std::shared_ptr<const hip::InkDsparkGpuModel> ink_dspark_model;
     speculative::SpeculativeOptions speculative_options;
     speculative_options.prompt_lookup = speculative_config.prompt_lookup;
-    if (speculative_config.backend == TextSpeculativeBackend::kDFlash) {
+    if (speculative_config.backend == TextSpeculativeBackend::kDFlash ||
+        pair_mode) {
       if (speculative_config.draft_model_path.empty()) {
         SetError(error, "DFlash HTTP decoding requires --dflash-model");
         return false;
@@ -5786,42 +5974,45 @@ bool InferenceBackend::load(
       // DFlash2; the verifier length stays pinned at --draft-tokens.
       speculative_options.enable_adaptive_draft_length = false;
     }
-    if (speculative_config.backend == TextSpeculativeBackend::kMtp) {
+    if (speculative_config.backend == TextSpeculativeBackend::kMtp ||
+        pair_mode) {
       std::string mtp_error;
+      const bool use_embedded_mtp =
+          pair_mode ? pair_embedded_mtp : embedded_mtp;
+      const bool use_own_file_mtp =
+          pair_mode ? pair_own_file_mtp : own_file_mtp;
+      const std::string& mtp_model_path =
+          pair_mode ? speculative_config.second_draft_model_path
+                    : speculative_config.draft_model_path;
+      std::string* mtp_fingerprint =
+          pair_mode ? &disk_cache_config.second_draft_model_artifact_fingerprint
+                    : &disk_cache_config.draft_model_artifact_fingerprint;
       Logger::Info("loader", "event=load_phase phase=draft_weights " +
                                  Logger::MemoryStatus());
-      if (embedded_mtp) {
+      if (use_embedded_mtp) {
         // KAT-MTP: alias the target's own nextn block. No sidecar reader.
         mtp_model = hip::QwenMtpGpuModel::CreateFromEmbedded(model, &mtp_error);
-        if (DiskCacheEnabled(disk_cache_config) &&
-            disk_cache_config.draft_model_artifact_fingerprint.empty()) {
-          disk_cache_config.draft_model_artifact_fingerprint =
-              disk_cache_config.model_artifact_fingerprint;
+        if (DiskCacheEnabled(disk_cache_config) && mtp_fingerprint->empty()) {
+          *mtp_fingerprint = disk_cache_config.model_artifact_fingerprint;
         }
-      } else if (own_file_mtp) {
+      } else if (use_own_file_mtp) {
         // The block inside the model file, bound through the model's reader.
         mtp_model = hip::QwenMtpGpuModel::Create(model->ShareReader(), model,
                                                  &mtp_error);
-        if (DiskCacheEnabled(disk_cache_config) &&
-            disk_cache_config.draft_model_artifact_fingerprint.empty()) {
-          disk_cache_config.draft_model_artifact_fingerprint =
-              disk_cache_config.model_artifact_fingerprint;
+        if (DiskCacheEnabled(disk_cache_config) && mtp_fingerprint->empty()) {
+          *mtp_fingerprint = disk_cache_config.model_artifact_fingerprint;
         }
       } else {
         auto mtp_reader_owner = core::GgufReader::OpenFile(
-            speculative_config.draft_model_path, &mtp_error,
-            core::GgufReader::FileRole::kSidecar);
+            mtp_model_path, &mtp_error, core::GgufReader::FileRole::kSidecar);
         if (mtp_reader_owner == nullptr) {
           SetError(error, "Failed to open MTP GGUF: " + mtp_error);
           return false;
         }
         std::shared_ptr<const core::GgufReader> mtp_reader(
             std::move(mtp_reader_owner));
-        if (DiskCacheEnabled(disk_cache_config) &&
-            disk_cache_config.draft_model_artifact_fingerprint.empty() &&
-            !FingerprintArtifact(
-                "MTP", *mtp_reader,
-                &disk_cache_config.draft_model_artifact_fingerprint, error)) {
+        if (DiskCacheEnabled(disk_cache_config) && mtp_fingerprint->empty() &&
+            !FingerprintArtifact("MTP", *mtp_reader, mtp_fingerprint, error)) {
           return false;
         }
         // A MoE target binds the sidecar's own nextn block; a dense target
@@ -5859,6 +6050,25 @@ bool InferenceBackend::load(
       speculative_options.retain_frontier_logits = true;
       speculative_options.enable_adaptive_draft_length = false;
     }
+    if (pair_mode) {
+      // The pair pins the verifier length like DFlash2 (its block
+      // drafter diffuses a fixed width; the adaptive controller would
+      // shrink its proposals). The MTP child keeps its own cap instead:
+      // the dense default when --draft-tokens was not given.
+      speculative_options.enable_adaptive_draft_length = false;
+      speculative_options.second_max_draft_tokens =
+          speculative_config.max_draft_tokens;
+      if (speculative_config.default_draft_tokens &&
+          !model->GetConfig().is_moe) {
+        speculative_options.second_max_draft_tokens =
+            std::max(hip::kMtpDenseDraftTokensDefault,
+                     speculative_config.min_draft_tokens);
+      }
+    }
+    // --draft-max-context applies to every drafter alike: past the bound the
+    // session verifies plain single tokens.
+    speculative_options.draft_max_context =
+        speculative_config.draft_max_context;
 
     PrepareVision(model->VisionEncoder());
     auto new_state = std::make_shared<Impl::State>();
@@ -5876,7 +6086,8 @@ bool InferenceBackend::load(
         std::move(mtp_model), speculative_options,
         disk_cache_config.model_artifact_fingerprint,
         disk_cache_config.draft_model_artifact_fingerprint,
-        std::move(inkling_vision), std::move(ink_dspark_model));
+        std::move(inkling_vision), std::move(ink_dspark_model), pair_mode,
+        disk_cache_config.second_draft_model_artifact_fingerprint);
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;

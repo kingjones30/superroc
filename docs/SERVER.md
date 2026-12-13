@@ -229,6 +229,29 @@ step, and a draft stops at the first token the head gives less than
 `SUPERROC_MTP_PMIN` (default 0.40 on a dense block, 0 turns the gate off);
 greedy output is the same with or without the drafter.
 
+A dense Qwen seat can load both drafters at once:
+`--speculative dflash2+mtp --dflash-model <file> --mtp-model <file>`
+(an empty `--mtp-model` binds the model file's own block, as with
+`--speculative mtp`). Verification is unchanged, so greedy output matches
+drafter-off serving token for token, and the pair loses DFlash2's
+cross-session joint draft forward.
+
+`SUPERROC_PAIR_CHOICE` (default `per-request`) picks how the pair chooses
+its drafter. `per-request` fixes one drafter per request before its first
+prompt pass: prompts of at least `SUPERROC_PAIR_MTP_MIN_PROMPT` tokens
+(default 2048) use the MTP head, shorter ones DFlash2. The idle drafter
+does no work for the request, and the prompt pass captures exactly what
+the chosen drafter alone would capture. A later request may switch
+drafters; when its prompt prefix is served from cache the switch falls
+back to the drafter whose state already covers the prefix, so cache reuse
+does not drop. `per-step` restores the round-1 chooser: for each draft
+step a running average of accepted tokens per verified step picks one of
+them, starting with DFlash2 and re-probing the other every
+`SUPERROC_DRAFT_CHOICE_PROBE_STEPS` proposer steps (default 32; smoothing
+`SUPERROC_DRAFT_CHOICE_EMA`, default 0.2); both drafters stay in sync with
+the committed sequence and the pair needs a captured row for every prompt
+token. The two modes do not share continuation-cache entries.
+
 Qwen3.8-Flash-Next uses the same scheduler, with independent recurrent, KV,
 indexer, sampling and MTP state per session. Prefix snapshots retain complete
 state; `--cache-disk` adds restart-safe reuse. MTP draft length adapts within the

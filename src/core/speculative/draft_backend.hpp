@@ -174,6 +174,14 @@ public:
     return true;
   }
 
+  /// The position this backend's next AppendTargetContext accepts with its
+  /// own target-hidden layout, or nothing when no append can succeed now
+  /// (cold, mid-proposal). A pure query: it must not mutate state.
+  [[nodiscard]] virtual std::optional<std::uint32_t> TargetContextPosition()
+      const noexcept {
+    return std::nullopt;
+  }
+
   /// Appends externally supplied tokens and their target features to an
   /// already primed draft. Position is the first new target input position.
   [[nodiscard]] virtual bool AppendTargetContext(
@@ -278,6 +286,13 @@ public:
   /// drafter.
   [[nodiscard]] virtual bool ProposalBypassesAdaptiveLength() const noexcept {
     return false;
+  }
+  /// Identifies the proposer of the most recent proposal, for the
+  /// draft-step trace switch. A single drafter returns 0; a multi-child
+  /// backend returns the child index that proposed; a wrapping copy
+  /// backend returns 2 when its own copy proposed.
+  [[nodiscard]] virtual std::uint32_t LastProposerChild() const noexcept {
+    return 0;
   }
 };
 

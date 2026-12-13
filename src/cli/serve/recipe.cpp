@@ -167,7 +167,9 @@ bool IsDiagnosticEnvKey(std::string_view key) {
 // The variables whose value is a file the engine only reads; `files` may set
 // these and nothing else.
 bool IsInputFileEnvKey(std::string_view key) {
-  return key == "SUPERROC_INT4_WEIGHTS" || key == "SUPERROC_TENSOR_OVERLAY";
+  return key == "SUPERROC_INT4_WEIGHTS" || key == "SUPERROC_INT4_SIGMA" ||
+         key == "SUPERROC_INT4_DOWN_WEIGHTS" ||
+         key == "SUPERROC_TENSOR_OVERLAY";
 }
 
 // Every engine variable this build reads, generated from the source tree by
@@ -547,7 +549,8 @@ bool ParseRecipeFile(const std::string& path, RecipeSpec* spec,
       }
       if (IsKnownEnvKey(kv.first) && !IsInputFileEnvKey(kv.first)) {
         return fail("bad files key '" + kv.first +
-                    "' (not an input-file variable: SUPERROC_INT4_WEIGHTS or "
+                    "' (not an input-file variable: SUPERROC_INT4_WEIGHTS, "
+                    "SUPERROC_INT4_SIGMA, SUPERROC_INT4_DOWN_WEIGHTS or "
                     "SUPERROC_TENSOR_OVERLAY)");
       }
       if (!kv.second.is_string() || kv.second.str().empty()) {

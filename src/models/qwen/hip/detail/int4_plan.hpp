@@ -161,5 +161,55 @@ inline Int4Plan MakeInt4Plan(const float* sigma, std::size_t k,
   return plan;
 }
 
+// Block-diagonal normalized Hadamard rotation for the down route. y = W x is
+// computed as (W H^T)(H x) with H block-diagonal Sylvester Hadamard blocks, so
+// a few loud input channels spread over their block before 4-bit rounding. The
+// same butterfly order runs in the pack kernel and the scale writer; H is
+// symmetric and its own inverse, so one routine serves weights (rows of W H^T)
+// and activations (H x).
+#ifndef SUPERROC_INT4_ROT_HELPERS_
+#define SUPERROC_INT4_ROT_HELPERS_
+inline bool IsInt4RotBlock(std::size_t block) {
+  return block == 128 || block == 256;
+}
+inline void FwhtBlock(float* a, std::size_t block) {
+  for (std::size_t len = 1; len < block; len *= 2) {
+    for (std::size_t i = 0; i < block; i += 2 * len) {
+      for (std::size_t j = i; j < i + len; ++j) {
+        const float u = a[j], v = a[j + len];
+        a[j] = u + v;
+        a[j + len] = u - v;
+      }
+    }
+  }
+  const float scale = 1.F / std::sqrt(static_cast<float>(block));
+  for (std::size_t j = 0; j < block; ++j)
+    a[j] *= scale;
+}
+inline void RotateRow(float* a, std::size_t k, std::size_t block) {
+  for (std::size_t b = 0; b < k; b += block)
+    FwhtBlock(a + b, block);
+}
+
+// Rotated down weights. After the header: layers uint64 offsets, layers uint32
+// packed widths, layers * columns float32 rotated input scales; per layer its
+// packed weights (rows * k_out / 2 bytes), then one float32 step per row. One
+// tensor per layer, all with the same shape. Magic A4R2 adds layers * columns
+// float32 per-channel smoothing scales after the input scales: inputs are
+// divided by them before the rotation and the weights were multiplied by them
+// before theirs, migrating range from the inputs into the weights
+// (y = W x = (W D H^T)(H D^-1 x)).
+struct Int4RotHeader {
+  char magic[4] = {0, 0, 0, 0};
+  std::uint32_t layers = 0;
+  std::uint32_t columns = 0;
+  std::uint32_t rows = 0;
+  std::uint32_t fine_columns = 0;
+  float clip = 0.F;
+  std::uint32_t block = 0;
+  std::uint32_t reserved = 0;
+};
+#endif  // SUPERROC_INT4_ROT_HELPERS_
+
 }  // namespace superroc::hip::detail
 #endif  // SUPERROC_MODELS_QWEN_HIP_DETAIL_INT4_PLAN_HPP_
