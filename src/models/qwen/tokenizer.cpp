@@ -1265,11 +1265,16 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
   // GGUF token_type 3 (CONTROL) is a special token in the reference engine
   // even when its spelling matches no pattern above (North Mini Code:
   // <MASK_TOKEN>, <EOS_TOKEN>, <UNK> beside <PAD>/<BOS_TOKEN>).
-  const auto token_types =
-      reader.GetMetadataUintArray("tokenizer.ggml.token_type");
-  for (std::size_t index = 0; index < token_types.size(); ++index) {
-    if (token_types[index] == 3U && index < tokens.size()) {
-      special_tokens[tokens[index]] = static_cast<TokenId>(index);
+  // Only this family: the same pre names as the split below.
+  const auto token_pre = reader.GetMetadataString("tokenizer.ggml.pre");
+  if (token_pre == std::optional<std::string_view>{"cohere2moe"} ||
+      token_pre == std::optional<std::string_view>{"tiny_aya"}) {
+    const auto token_types =
+        reader.GetMetadataUintArray("tokenizer.ggml.token_type");
+    for (std::size_t index = 0; index < token_types.size(); ++index) {
+      if (token_types[index] == 3U && index < tokens.size()) {
+        special_tokens[tokens[index]] = static_cast<TokenId>(index);
+      }
     }
   }
 

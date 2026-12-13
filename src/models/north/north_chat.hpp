@@ -43,6 +43,13 @@ struct NorthToolCallScan {
   std::string arguments_json;
 };
 
+/// Offset of the <|END_ACTION|> that closes a block whose body starts at
+/// `from`. Markers inside JSON strings, including after an escaped quote
+/// or an escaped backslash, do not close the block. Returns npos when the
+/// block is still open.
+[[nodiscard]] std::size_t FindNorthActionClose(std::string_view text,
+                                               std::size_t from);
+
 /// The calls of the first complete <|START_ACTION|>[...]<|END_ACTION|>
 /// block in `text`. A block that has not closed (or whose JSON does not
 /// parse) completes no call.

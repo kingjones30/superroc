@@ -3021,6 +3021,38 @@ ParsedGeneration ParseInklingGeneration(
   return parsed;
 }
 
+// Visible content of a North span: text-block bodies, plus bytes that sit
+// outside those blocks (between <|END_TEXT|> and the next tag, and a raw
+// tail). Action markup stays in the span when the caller left it there.
+std::string NorthTextContent(std::string_view span) {
+  std::string out;
+  std::size_t pos = 0;
+  while (pos < span.size()) {
+    const auto open = span.find(kNorthTextOpen, pos);
+    const auto close = span.find(kNorthTextClose, pos);
+    if (open == std::string_view::npos && close == std::string_view::npos) {
+      out.append(span.substr(pos));
+      break;
+    }
+    if (open != std::string_view::npos &&
+        (close == std::string_view::npos || open < close)) {
+      out.append(span.substr(pos, open - pos));
+      pos = open + kNorthTextOpen.size();
+      const auto end = span.find(kNorthTextClose, pos);
+      if (end == std::string_view::npos) {
+        out.append(span.substr(pos));
+        break;
+      }
+      out.append(span.substr(pos, end - pos));
+      pos = end + kNorthTextClose.size();
+      continue;
+    }
+    out.append(span.substr(pos, close - pos));
+    pos = close + kNorthTextClose.size();
+  }
+  return out;
+}
+
 // North Mini Code (cohere2moe): the reply is thinking text up to the
 // thinking close (or to an action opener, which ends thinking without
 // one), then either a text block or an action block holding a JSON array
@@ -3073,73 +3105,74 @@ ParsedGeneration ParseNorthGeneration(
     }
   }
 
-  const auto action =
-      recognize_tools ? rest.find(kNorthCallOpen) : std::string_view::npos;
-  std::string_view text_part =
-      action == std::string_view::npos ? rest : rest.substr(0, action);
-  if (const auto text_open = text_part.find(kNorthTextOpen);
-      text_open != std::string_view::npos) {
-    text_part = text_part.substr(text_open + kNorthTextOpen.size());
-    if (const auto text_close = text_part.find(kNorthTextClose);
-        text_close != std::string_view::npos) {
-      text_part = text_part.substr(0, text_close);
-    }
-  } else if (const auto text_close = text_part.find(kNorthTextClose);
-             text_close != std::string_view::npos) {
-    text_part = text_part.substr(0, text_close);
-  }
-  parsed.text = std::string(text_part);
-
-  if (action != std::string_view::npos) {
-    parsed.hide_tool_markup = true;
-    for (auto& scan : tokenization::ScanNorthToolCalls(rest.substr(action))) {
-      if (!scan.complete || scan.name.empty()) {
-        continue;
+  if (!recognize_tools) {
+    parsed.text = NorthTextContent(rest);
+  } else {
+    std::string_view cursor = rest;
+    while (true) {
+      const auto action = cursor.find(kNorthCallOpen);
+      if (action == std::string_view::npos) {
+        parsed.text.append(NorthTextContent(cursor));
+        break;
       }
-      const auto tool =
-          std::ranges::find(tools, scan.name, &tokenization::ChatTool::name);
-      if (tool == tools.end()) {
-        continue;
-      }
-      bool required_present = true;
-      if (const auto schema = TryParseJson(tool->parameters_json)) {
-        if (const auto* required = schema->find("required");
-            required != nullptr && required->is_array()) {
-          const auto parameters = TryParseJson(scan.arguments_json);
-          for (const auto& key : required->items()) {
-            if (!key.is_string()) {
-              continue;
-            }
-            if (!parameters.has_value() ||
-                parameters->find(key.get_str()) == nullptr) {
-              required_present = false;
-              break;
+      parsed.text.append(NorthTextContent(cursor.substr(0, action)));
+      parsed.hide_tool_markup = true;
+      for (auto& scan :
+           tokenization::ScanNorthToolCalls(cursor.substr(action))) {
+        if (!scan.complete || scan.name.empty()) {
+          continue;
+        }
+        const auto tool =
+            std::ranges::find(tools, scan.name, &tokenization::ChatTool::name);
+        if (tool == tools.end()) {
+          continue;
+        }
+        bool required_present = true;
+        if (const auto schema = TryParseJson(tool->parameters_json)) {
+          if (const auto* required = schema->find("required");
+              required != nullptr && required->is_array()) {
+            const auto parameters = TryParseJson(scan.arguments_json);
+            for (const auto& key : required->items()) {
+              if (!key.is_string()) {
+                continue;
+              }
+              if (!parameters.has_value() ||
+                  parameters->find(key.get_str()) == nullptr) {
+                required_present = false;
+                break;
+              }
             }
           }
         }
-      }
-      if (!required_present) {
-        continue;
-      }
-      ParsedToolCall call;
-      call.id = RandomId("call_");
-      call.name = scan.name;
-      if (const auto parameters = TryParseJson(scan.arguments_json);
-          parameters.has_value() && parameters->is_object()) {
-        for (const auto& member : parameters->members()) {
-          tokenization::ChatMessage::ToolArgument argument;
-          argument.name = member.first;
-          if (member.second.is_string()) {
-            argument.is_string = true;
-            argument.value = member.second.str();
-          } else {
-            argument.is_string = false;
-            argument.value = member.second.dump();
-          }
-          call.arguments.push_back(std::move(argument));
+        if (!required_present) {
+          continue;
         }
+        ParsedToolCall call;
+        call.id = RandomId("call_");
+        call.name = scan.name;
+        if (const auto parameters = TryParseJson(scan.arguments_json);
+            parameters.has_value() && parameters->is_object()) {
+          for (const auto& member : parameters->members()) {
+            tokenization::ChatMessage::ToolArgument argument;
+            argument.name = member.first;
+            if (member.second.is_string()) {
+              argument.is_string = true;
+              argument.value = member.second.str();
+            } else {
+              argument.is_string = false;
+              argument.value = member.second.dump();
+            }
+            call.arguments.push_back(std::move(argument));
+          }
+        }
+        parsed.tool_calls.push_back(std::move(call));
       }
-      parsed.tool_calls.push_back(std::move(call));
+      const auto close = tokenization::FindNorthActionClose(
+          cursor, action + kNorthCallOpen.size());
+      if (close == std::string_view::npos) {
+        break;
+      }
+      cursor = cursor.substr(close + kNorthCallClose.size());
     }
     (void)partial;
   }
@@ -3595,6 +3628,9 @@ public:
     quotes_.Append(piece);
     if (tool_mode_) {
       hidden_.append(piece);
+      if (north_) {
+        return PushNorth(final);
+      }
       return true;
     }
     pending_.append(piece);
@@ -3771,9 +3807,11 @@ public:
       return true;
     }
     if (north_) {
-      // PushNorth classifies incrementally, as for Inkling: nothing
-      // remains to flush; the final tool parse drives the call deltas.
+      // PushNorth(true) already flushed content and reasoning. Drop any
+      // held action markup; the final tool parse drives the call deltas.
       pending_.clear();
+      hidden_.clear();
+      tool_mode_ = false;
       return true;
     }
     if (tool_mode_ && state_ == State::kThinking) {
@@ -4036,31 +4074,73 @@ private:
     return held;
   }
 
+  bool EmitNorthReason(std::string_view piece, bool end) {
+    north_reason_pending_.append(piece);
+    if (!north_reason_started_) {
+      std::size_t lead = 0;
+      while (lead < north_reason_pending_.size() &&
+             std::isspace(static_cast<unsigned char>(
+                 north_reason_pending_[lead])) != 0) {
+        ++lead;
+      }
+      if (lead == north_reason_pending_.size()) {
+        if (end) {
+          north_reason_pending_.clear();
+        }
+        return true;
+      }
+      north_reason_pending_.erase(0, lead);
+      north_reason_started_ = true;
+    }
+    std::size_t keep = north_reason_pending_.size();
+    while (keep > 0 && std::isspace(static_cast<unsigned char>(
+                           north_reason_pending_[keep - 1])) != 0) {
+      --keep;
+    }
+    if (keep > 0 &&
+        !Emit(std::string_view(north_reason_pending_).substr(0, keep), true)) {
+      return false;
+    }
+    north_reason_pending_.erase(0, keep);
+    if (end) {
+      north_reason_pending_.clear();
+      north_reason_started_ = false;
+    }
+    return true;
+  }
+
+  bool EnterNorthAction() {
+    hidden_.assign(std::string_view(pending_));
+    pending_.clear();
+    tool_mode_ = true;
+    state_ = State::kNorthAction;
+    return true;
+  }
+
   // North Mini Code block stream (see ParseNorthGeneration): route the
   // thinking body to reasoning, the text body to content, and hide the
-  // action block. Tags are consumed whole, so chunk boundaries inside a
-  // tag never leak; the final parse stays authoritative for the calls.
+  // action block when tools are recognized. Tags are consumed whole, so
+  // chunk boundaries inside a tag never leak; the final parse stays
+  // authoritative for the calls.
   bool PushNorth(bool final) {
     while (true) {
       const std::string_view view = std::string_view(pending_);
       if (state_ == State::kNorthReasoning) {
         const auto think_end = view.find(kNorthThinkClose);
-        const auto action = view.find(kNorthCallOpen);
+        const auto action = recognize_tools_ ? view.find(kNorthCallOpen)
+                                             : std::string_view::npos;
         if (action < think_end) {
           pending_.NoteEmitted(action);
-          if (action > 0 && !Emit(view.substr(0, action), true)) {
+          if (!EmitNorthReason(view.substr(0, action), true)) {
             return false;
           }
           pending_.erase(0, action + kNorthCallOpen.size());
-          hidden_.assign(std::string_view(pending_));
-          pending_.clear();
-          tool_mode_ = true;
-          state_ = State::kNorthAction;
-          return true;
+          EnterNorthAction();
+          continue;
         }
         if (think_end != std::string_view::npos) {
           pending_.NoteEmitted(think_end);
-          if (think_end > 0 && !Emit(view.substr(0, think_end), true)) {
+          if (!EmitNorthReason(view.substr(0, think_end), true)) {
             return false;
           }
           pending_.erase(0, think_end + kNorthThinkClose.size());
@@ -4069,7 +4149,7 @@ private:
         }
         if (final) {
           pending_.NoteEmitted(view.size());
-          if (!view.empty() && !Emit(view, true)) {
+          if (!EmitNorthReason(view, true)) {
             return false;
           }
           pending_.clear();
@@ -4077,11 +4157,28 @@ private:
         }
         const std::size_t ready = view.size() - NorthHeldSuffix(view);
         pending_.NoteEmitted(ready);
-        if (ready > 0 && !Emit(view.substr(0, ready), true)) {
+        if (ready > 0 && !EmitNorthReason(view.substr(0, ready), false)) {
           return false;
         }
         pending_.erase(0, ready);
         return true;
+      }
+      if (state_ == State::kNorthAction) {
+        const auto close = tokenization::FindNorthActionClose(hidden_, 0);
+        if (close == std::string_view::npos) {
+          if (final) {
+            hidden_.clear();
+            tool_mode_ = false;
+            pending_.clear();
+          }
+          return true;
+        }
+        std::string tail = hidden_.substr(close + kNorthCallClose.size());
+        hidden_.clear();
+        tool_mode_ = false;
+        pending_ = tail;
+        state_ = State::kNorthContentStart;
+        continue;
       }
       if (state_ == State::kNorthContentStart) {
         if (view.empty() && !final) {
@@ -4089,39 +4186,48 @@ private:
         }
         if (view.starts_with(kNorthTextOpen)) {
           pending_.erase(0, kNorthTextOpen.size());
+          north_in_text_block_ = true;
           state_ = State::kNorthContent;
           continue;
         }
-        if (view.starts_with(kNorthCallOpen)) {
+        if (recognize_tools_ && view.starts_with(kNorthCallOpen)) {
           pending_.erase(0, kNorthCallOpen.size());
-          hidden_.assign(std::string_view(pending_));
-          pending_.clear();
-          tool_mode_ = true;
-          state_ = State::kNorthAction;
-          return true;
+          EnterNorthAction();
+          continue;
         }
         if (!view.empty() && !final &&
             (kNorthTextOpen.starts_with(view) ||
-             kNorthCallOpen.starts_with(view))) {
+             (recognize_tools_ && kNorthCallOpen.starts_with(view)))) {
           return true;
         }
+        north_in_text_block_ = false;
         state_ = State::kNorthContent;
         continue;
       }
       if (state_ == State::kNorthContent) {
         const auto text_end = view.find(kNorthTextClose);
-        const auto action = view.find(kNorthCallOpen);
-        if (action < text_end) {
+        const auto text_open = north_in_text_block_ ? std::string_view::npos
+                                                    : view.find(kNorthTextOpen);
+        const auto action = recognize_tools_ ? view.find(kNorthCallOpen)
+                                             : std::string_view::npos;
+        if (text_open != std::string_view::npos && text_open < text_end &&
+            text_open < action) {
+          pending_.NoteEmitted(text_open);
+          if (text_open > 0 && !Emit(view.substr(0, text_open), false)) {
+            return false;
+          }
+          pending_.erase(0, text_open + kNorthTextOpen.size());
+          north_in_text_block_ = true;
+          continue;
+        }
+        if (action < text_end && action < text_open) {
           pending_.NoteEmitted(action);
           if (action > 0 && !Emit(view.substr(0, action), false)) {
             return false;
           }
           pending_.erase(0, action + kNorthCallOpen.size());
-          hidden_.assign(std::string_view(pending_));
-          pending_.clear();
-          tool_mode_ = true;
-          state_ = State::kNorthAction;
-          return true;
+          EnterNorthAction();
+          continue;
         }
         if (text_end != std::string_view::npos) {
           pending_.NoteEmitted(text_end);
@@ -4129,7 +4235,8 @@ private:
             return false;
           }
           pending_.erase(0, text_end + kNorthTextClose.size());
-          state_ = State::kNorthDone;
+          north_in_text_block_ = false;
+          state_ = State::kNorthContentStart;
           continue;
         }
         if (final) {
@@ -4148,7 +4255,10 @@ private:
         pending_.erase(0, ready);
         return true;
       }
-      // kNorthAction is held through tool_mode_; kNorthDone drops the rest.
+      if (state_ == State::kNorthDone) {
+        state_ = State::kNorthContentStart;
+        continue;
+      }
       pending_.clear();
       return true;
     }
@@ -4437,6 +4547,9 @@ private:
   // North Mini Code block stream; derived from the tool format, as the
   // markers are. Set in the constructor body.
   bool north_{false};
+  std::string north_reason_pending_;
+  bool north_reason_started_{false};
+  bool north_in_text_block_{false};
   // Offset of the current tool block's header in raw_, for exact re-emission
   // when the final parse fail-closes it to content. npos outside a tool block.
   std::size_t inkling_block_start_{std::string_view::npos};

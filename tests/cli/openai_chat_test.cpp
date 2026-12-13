@@ -20,6 +20,7 @@
 #include "src/core/json.hpp"
 #include "src/core/json_constraint.hpp"
 #include "src/models/deepseek_v4_flash/chat_template.hpp"
+#include "src/models/north/north_chat.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 
 using superroc::tokenization::kImEnd;
@@ -3330,6 +3331,260 @@ void TestMiniCpm5StructuredToolCalls() {
     Expect(reasoned.empty(),
            "a MiniCPM5 call in the reasoning phase is not content");
   }
+}
+
+struct NorthReply {
+  std::string content;
+  std::string reasoning;
+  std::vector<std::string> calls;
+};
+
+NorthReply CollectNorthReply(superroc::server::HttpResponse& response,
+                             bool stream) {
+  NorthReply reply;
+  if (!stream) {
+    Expect(response.status == 200, "North equality request is accepted");
+    const auto parsed = superroc::json::parse(response.body);
+    const auto& message = *parsed.find("choices")->items()[0].find("message");
+    const auto* content_value = message.find("content");
+    if (content_value != nullptr && content_value->is_string())
+      reply.content = content_value->str();
+    const auto* reasoning_value = message.find("reasoning_content");
+    if (reasoning_value != nullptr && reasoning_value->is_string())
+      reply.reasoning = reasoning_value->str();
+    if (const auto* found = message.find("tool_calls")) {
+      for (const auto& call : found->items()) {
+        const auto& function = *call.find("function");
+        reply.calls.push_back(function.member_str("name") + "\n" +
+                              function.member_str("arguments"));
+      }
+    }
+    return reply;
+  }
+  Expect(response.status == 200, "North equality stream is accepted");
+  std::string output;
+  response.streaming_body([&](std::string_view part) {
+    output.append(part);
+    return true;
+  });
+  std::vector<superroc::json::Value> calls;
+  std::size_t cursor = 0;
+  while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+    const auto begin = cursor + 6;
+    cursor = output.find('\n', begin);
+    const auto payload = output.substr(begin, cursor - begin);
+    if (payload == "[DONE]")
+      break;
+    const auto event = superroc::json::parse(payload);
+    const auto* choices = event.find("choices");
+    if (!choices || choices->empty())
+      continue;
+    const auto* delta = choices->items()[0].find("delta");
+    if (!delta)
+      continue;
+    reply.content += delta->member_str("content");
+    reply.reasoning += delta->member_str("reasoning_content");
+    if (const auto* found = delta->find("tool_calls"))
+      AppendToolDeltas(calls, *found, true);
+  }
+  for (const auto& call : calls) {
+    const auto* function = call.find("function");
+    if (function == nullptr)
+      continue;
+    reply.calls.push_back(function->member_str("name") + "\n" +
+                          function->member_str("arguments"));
+  }
+  return reply;
+}
+
+NorthReply RunNorthReply(std::string_view text, bool stream,
+                         std::vector<std::string> pieces, bool with_tools,
+                         const char* choice,
+                         FakeBackend::InitialOutputState initial,
+                         FakeBackend::FinishReason finish) {
+  FakeBackend backend;
+  backend.tool_format =
+      superroc::sampling::JsonConstraint::ToolFormat::kCohere2Moe;
+  backend.native_tools = true;
+  backend.initial_output_state_override = initial;
+  backend.finish_reason = finish;
+  if (pieces.empty())
+    backend.pieces = {std::string(text)};
+  else
+    backend.pieces = std::move(pieces);
+  std::string body =
+      R"({"model":"test-model","messages":[{"role":"user","content":"go"}])";
+  if (with_tools) {
+    body +=
+        R"(,"tools":[{"type":"function","function":{"name":"get_weather",)"
+        R"("description":"Get the current weather for a city",)"
+        R"("parameters":{"type":"object","properties":{"city":{"type":"string"},)"
+        R"("unit":{"type":"string"}},"required":["city"]}}},)"
+        R"({"type":"function","function":{"name":"add",)"
+        R"("description":"Add two numbers",)"
+        R"("parameters":{"type":"object","properties":{"x":{"type":"number"},)"
+        R"("y":{"type":"number"}},"required":["x"]}}}])";
+  }
+  body += R"(,"stream":)";
+  body += stream ? "true" : "false";
+  body += R"(,"tool_choice":")";
+  body += choice;
+  body += "\"}";
+  auto response =
+      superroc::server::HandleOpenAiChat(Request(std::move(body)), backend);
+  return CollectNorthReply(response, stream);
+}
+
+bool SameNorthReply(const NorthReply& left, const NorthReply& right) {
+  return left.content == right.content && left.reasoning == right.reasoning &&
+         left.calls == right.calls;
+}
+
+void ExpectNorthBufferedEqualsStream(std::string_view name,
+                                     std::string_view text, bool with_tools,
+                                     const char* choice,
+                                     FakeBackend::InitialOutputState initial,
+                                     FakeBackend::FinishReason finish) {
+  const NorthReply buffered =
+      RunNorthReply(text, false, {}, with_tools, choice, initial, finish);
+  const auto check = [&](const std::vector<std::string>& pieces,
+                         std::string_view how) {
+    const NorthReply streamed =
+        RunNorthReply(text, true, pieces, with_tools, choice, initial, finish);
+    if (!SameNorthReply(buffered, streamed)) {
+      std::cerr << name << " " << how << " buffered content=["
+                << buffered.content << "] stream content=[" << streamed.content
+                << "] buffered reasoning=[" << buffered.reasoning
+                << "] stream reasoning=[" << streamed.reasoning << "]\n";
+      Expect(false, std::string(name) + " " + std::string(how));
+    }
+  };
+  check({std::string(text)}, "whole");
+  for (std::size_t at = 0; at <= text.size(); ++at) {
+    check({std::string(text.substr(0, at)), std::string(text.substr(at))},
+          "split");
+  }
+  for (const std::size_t width : {1U, 2U, 3U, 7U, 64U}) {
+    std::vector<std::string> pieces;
+    for (std::size_t at = 0; at < text.size(); at += width) {
+      pieces.emplace_back(text.substr(at, width));
+    }
+    if (pieces.empty())
+      pieces.emplace_back();
+    check(pieces, "chunks");
+  }
+}
+
+void TestNorthReplyEquality() {
+  using Initial = FakeBackend::InitialOutputState;
+  using Finish = FakeBackend::FinishReason;
+  const std::string call =
+      "<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": "
+      "\"get_weather\", \"parameters\": {\"city\": \"Paris\", \"unit\": "
+      "\"celsius\"}}]<|END_ACTION|>";
+  const std::string two =
+      "<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": "
+      "\"get_weather\", \"parameters\": {\"city\": \"Paris\"}}, "
+      "{\"tool_call_id\": \"1\", \"tool_name\": \"add\", \"parameters\": "
+      "{\"x\": 1, \"y\": 2}}]<|END_ACTION|>";
+  const std::string marked =
+      "<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": "
+      "\"get_weather\", \"parameters\": {\"city\": "
+      "\"Paris<|END_ACTION|>\\\"\\\\\"}}]<|END_ACTION|>";
+
+  ExpectNorthBufferedEqualsStream(
+      "text before and after one call",
+      "<|START_TEXT|>before<|END_TEXT|> mid " + call +
+          " after <|START_TEXT|>tail<|END_TEXT|>",
+      true, "auto", Initial::kContent, Finish::kStop);
+  {
+    const auto reply = RunNorthReply(
+        "<|START_TEXT|>before<|END_TEXT|> mid " + call +
+            " after <|START_TEXT|>tail<|END_TEXT|>",
+        false, {}, true, "auto", Initial::kContent, Finish::kStop);
+    Expect(reply.content == "before mid  after tail",
+           "text before, between, and after the call stays content");
+    Expect(reply.calls.size() == 1, "the surrounded call is parsed once");
+  }
+
+  ExpectNorthBufferedEqualsStream("two calls in one block", two, true, "auto",
+                                  Initial::kContent, Finish::kStop);
+  {
+    const auto reply = RunNorthReply(two, false, {}, true, "auto",
+                                     Initial::kContent, Finish::kStop);
+    Expect(reply.calls.size() == 2, "two calls in one block are both parsed");
+  }
+
+  ExpectNorthBufferedEqualsStream("marker in string", marked, true, "auto",
+                                  Initial::kContent, Finish::kStop);
+  {
+    const auto reply = RunNorthReply(marked, false, {}, true, "auto",
+                                     Initial::kContent, Finish::kStop);
+    Expect(reply.calls.size() == 1, "the marker-in-string call is parsed");
+    if (reply.calls.size() == 1) {
+      Expect(reply.calls[0].find("<|END_ACTION|>") != std::string::npos,
+             "the closing marker inside the string stays in the argument");
+    }
+  }
+
+  ExpectNorthBufferedEqualsStream(
+      "call cut by the token limit",
+      "<|START_TEXT|>before<|END_TEXT|><|START_ACTION|>[{\"tool_call_id\": "
+      "\"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"city\": "
+      "\"Par",
+      true, "auto", Initial::kContent, Finish::kLength);
+  {
+    const auto reply = RunNorthReply(
+        "<|START_TEXT|>before<|END_TEXT|><|START_ACTION|>[{\"tool_call_id\": "
+        "\"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"city\": "
+        "\"Par",
+        false, {}, true, "auto", Initial::kContent, Finish::kLength);
+    Expect(reply.calls.empty(), "the cut call completes no call");
+    Expect(reply.content == "before", "text before the cut call stays content");
+  }
+
+  ExpectNorthBufferedEqualsStream("no tools with an action block", call, false,
+                                  "auto", Initial::kContent, Finish::kStop);
+  {
+    const auto reply = RunNorthReply(call, false, {}, false, "auto",
+                                     Initial::kContent, Finish::kStop);
+    Expect(reply.calls.empty(), "no tools means the action is not a call");
+    Expect(reply.content == call,
+           "with no tools the action block stays in the content");
+  }
+
+  ExpectNorthBufferedEqualsStream("tool_choice none with an action block", call,
+                                  true, "none", Initial::kContent,
+                                  Finish::kStop);
+  {
+    const auto reply = RunNorthReply(call, false, {}, true, "none",
+                                     Initial::kContent, Finish::kStop);
+    Expect(reply.calls.empty(), "tool_choice none does not parse a call");
+    Expect(reply.content == call,
+           "with tool_choice none the action block stays in the content");
+  }
+
+  ExpectNorthBufferedEqualsStream(
+      "reasoning then call then text",
+      "check the sky<|END_THINKING|>" + call + "<|START_TEXT|>done<|END_TEXT|>",
+      true, "auto", Initial::kReasoning, Finish::kStop);
+  {
+    const auto reply = RunNorthReply("check the sky<|END_THINKING|>" + call +
+                                         "<|START_TEXT|>done<|END_TEXT|>",
+                                     false, {}, true, "auto",
+                                     Initial::kReasoning, Finish::kStop);
+    Expect(reply.reasoning == "check the sky",
+           "thinking before the call is reasoning_content");
+    Expect(reply.content == "done", "text after the call stays content");
+    Expect(reply.calls.size() == 1, "the reasoned call is parsed once");
+  }
+
+  const auto scans = superroc::tokenization::ScanNorthToolCalls(
+      "<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": "
+      "\"get_weather\", \"parameters\": {\"city\": "
+      "\"Paris<|END_ACTION|>\\\"\\\\\"}}]<|END_ACTION|>");
+  Expect(scans.size() == 1 && scans.front().complete,
+         "the scan keeps a call whose string holds the closing marker");
 }
 
 void TestNorthStructuredToolCalls() {
@@ -8610,6 +8865,7 @@ int main() {
   TestFlintArgValueKeepsDataNewlines();
   TestMiniCpm5StructuredToolCalls();
   TestNorthStructuredToolCalls();
+  TestNorthReplyEquality();
   TestStreamingStopsAtRejectedParameter();
   TestWrongModelIsRejected();
   TestAnyModelNameAcceptedWhenAllowed();

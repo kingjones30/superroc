@@ -271,14 +271,46 @@ std::optional<std::vector<TokenId>> NorthRenderAndTokenize(
   return tokens;
 }
 
+std::size_t FindNorthActionClose(std::string_view text, std::size_t from) {
+  bool in_string = false;
+  bool escape = false;
+  for (std::size_t i = from; i < text.size(); ++i) {
+    const char byte = text[i];
+    if (in_string) {
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (byte == '\\') {
+        escape = true;
+        continue;
+      }
+      if (byte == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    if (byte == '"') {
+      in_string = true;
+      continue;
+    }
+    if (text.substr(i).starts_with(kActionClose)) {
+      return i;
+    }
+  }
+  return std::string_view::npos;
+}
+
 std::vector<NorthToolCallScan> ScanNorthToolCalls(std::string_view text) {
   std::vector<NorthToolCallScan> calls;
   const auto open = text.find(kActionOpen);
   if (open == std::string_view::npos) {
     return calls;
   }
-  const auto close = text.find(kActionClose, open + kActionOpen.size());
+  const auto close = FindNorthActionClose(text, open + kActionOpen.size());
   if (close == std::string_view::npos) {
+    // Unterminated block at the end of the reply: matched, not complete,
+    // no call is filled, and the scan end stays 0.
     NorthToolCallScan scan;
     scan.matched = true;
     scan.complete = false;

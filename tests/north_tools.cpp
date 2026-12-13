@@ -52,7 +52,6 @@ int main() {
       R"([{"id":"call_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}},{"id":"call_1","type":"function","function":{"name":"add","arguments":"{\"x\":1,\"y\":2}"}}])";
   const std::string typed =
       R"([{"id":"call_0","type":"function","function":{"name":"add","arguments":"{\"x\":1,\"y\":2.5}"}}])";
-
   Check("no call", "hello", {}, "[]", false, false);
   Check("one call",
         "<|START_THINKING|>look<|END_THINKING|><|START_ACTION|>[\n"
@@ -79,11 +78,52 @@ int main() {
         "<|START_THINKING|>think<|END_THINKING|><|START_TEXT|>The answer."
         "<|END_TEXT|>",
         {}, "[]", false, false);
+  Check("text before and after",
+        "<|START_TEXT|>before<|END_TEXT|> mid <|START_ACTION|>[\n"
+        "    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", "
+        "\"parameters\": {\"city\": \"Paris\"}}\n]<|END_ACTION|> after "
+        "<|START_TEXT|>tail<|END_TEXT|>",
+        {Tool("get_weather", "{}")}, one, true, true);
+  Check("two calls in one block",
+        "<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": "
+        "\"get_weather\", \"parameters\": {\"city\": \"Paris\"}}, "
+        "{\"tool_call_id\": \"1\", \"tool_name\": \"add\", \"parameters\": "
+        "{\"x\": 1, \"y\": 2}}]<|END_ACTION|>",
+        {Tool("get_weather", "{}"), Tool("add", "{}")}, two, true, true);
+  {
+    const std::string_view text =
+        "<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": "
+        "\"get_weather\", \"parameters\": {\"city\": "
+        "\"Paris<|END_ACTION|>\\\"\\\\\"}}]<|END_ACTION|>";
+    const auto scans = superroc::tokenization::ScanNorthToolCalls(text);
+    Expect(scans.size() == 1, "marker in string", "count");
+    if (scans.size() == 1) {
+      Expect(scans.front().complete, "marker in string", "complete");
+      Expect(scans.front().name == "get_weather", "marker in string", "name");
+      Expect(scans.front().arguments_json.find("<|END_ACTION|>") !=
+                 std::string::npos,
+             "marker in string", "marker kept");
+      Expect(scans.front().arguments_json.find('"') != std::string::npos,
+             "marker in string", "quote kept");
+      Expect(scans.front().arguments_json.find('\\') != std::string::npos,
+             "marker in string", "backslash kept");
+    }
+  }
+  Check("cut by token limit",
+        "<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": "
+        "\"get_weather\", \"parameters\": {\"city\": \"Par",
+        {Tool("get_weather", "{}")}, "[]", true, false);
+  Check("reasoning then call then text",
+        "check the sky<|END_THINKING|><|START_ACTION|>[\n"
+        "    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", "
+        "\"parameters\": {\"city\": \"Paris\"}}\n]<|END_ACTION|>"
+        "<|START_TEXT|>done<|END_TEXT|>",
+        {Tool("get_weather", "{}")}, one, true, true);
 
   if (fails != 0) {
     std::cerr << fails << " failed\n";
     return 1;
   }
-  std::cout << "7/7\n";
+  std::cout << "12/12\n";
   return 0;
 }
