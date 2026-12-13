@@ -60,3 +60,4 @@ Perplexity on long6k (n_ctx 4096): 8.08751 on Super Roc against 8.1080 ± 0.3650
 - The MTP block is embedded in the model file with its weights at Q8_0. This release drafts only with an 8-bit block, so the earlier file (block at 4 bits) is served without a drafter.
 - The drafter pays most on code. The measured numbers use temperature 0.
 - With thinking on, the model returns an empty answer on most non-code prompts; the serve flags disable thinking.
+- Image input: add `--mmproj /path/to/mmproj-Agents-A1-Abliterated-BF16.gguf` (same repository). The image check passed on release 0.22.8 with the drafter loaded.
