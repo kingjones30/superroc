@@ -22,13 +22,13 @@ superroc serve --host 127.0.0.1 --port 8080 llm -m /path/to/MiMo-V2.6-Distill-Qw
 
 ## Measured on Super Roc
 
-AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache, drafter as in the serve command.
+Release 0.22.8, measured 2026-12-13. AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache, drafter as in the serve command.
 
 | Measurement | Result |
 |---|---:|
-| Prompt processing, 1566-token prompt | 1625.4 tok/s |
-| Generation after that prompt (up to 256 tokens) | 42.2 tok/s |
-| Code generation, 6 prompts, up to 256 tokens each, mean (range) | 42.5 tok/s (42.5-42.6) |
+| Prompt processing, 1566-token prompt | 2005.0 tok/s |
+| Generation after that prompt (up to 256 tokens) | 42.0 tok/s |
+| Code generation, 6 prompts, up to 256 tokens each, mean (range) | 42.4 tok/s (42.4-42.4) |
 | Drafted tokens accepted on those prompts | no drafter |
 | Tool calls correct, tool_choice required / auto | 6/7 / 5/7 |
 
