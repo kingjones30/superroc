@@ -24,14 +24,14 @@ superroc serve --host 127.0.0.1 --port 8080 llm -m /path/to/Qwen3.8-27B-TURBO-Fa
 
 ## Measured on Super Roc
 
-AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache, drafter as in the serve command.
+AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache, drafter as in the serve command. Super Roc 0.22.8.
 
 | Measurement | Result |
 |---|---:|
-| Prompt processing, 1566-token prompt | 498.8 tok/s |
-| Generation after that prompt (up to 256 tokens) | 29.1 tok/s |
-| Code generation, 6 prompts, up to 256 tokens each, mean (range) | 41.7 tok/s (37.3-43.3) |
-| Drafted tokens accepted on those prompts | 920/1295 |
+| Prompt processing, 1566-token prompt | 657.2 tok/s |
+| Generation after that prompt (up to 256 tokens) | 28.7 tok/s |
+| Code generation, 6 prompts, up to 256 tokens each, mean (range) | 43.0 tok/s (39.7-46.2) |
+| Drafted tokens accepted on those prompts | 898/1183 |
 | Tool calls correct, tool_choice required / auto | 7/7 / 7/7 |
 
 ## Quality
