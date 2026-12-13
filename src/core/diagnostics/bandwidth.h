@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/diagnostics/build_info.hpp"
 #include "src/core/diagnostics/fingerprint.h"
 
 namespace superroc::diagnostics {
@@ -40,7 +41,7 @@ struct BandwidthPathResult {
 struct BandwidthReport {
   std::string schema_version{"1.0.0"};
   std::string fingerprint_id;
-  std::string engine_revision{"0.1.0"};
+  std::string engine_revision{kEngineRevision};
   std::string timestamp;
   BandwidthOptions options;
   std::vector<BandwidthPathResult> paths;

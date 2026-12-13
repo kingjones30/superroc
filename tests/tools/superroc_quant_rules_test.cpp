@@ -25,6 +25,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -228,6 +229,23 @@ void Part3() {
   Expect(gqt::CensusTypeName((gqt::Type)32) == "T32", "P3: T32 name");
   (void)gqt::CensusTensorBytes(2, {33, 8}, &known);
   Expect(!known, "P3: unaligned ne0 falls back to diffing");
+  // The reader/writer size helpers for the K-quant types community files
+  // carry: Q3_K and Q4_K blocks are 110/144 bytes per 256 elements, and the
+  // row size multiplies the block count (512 elements = 2 blocks).
+  Expect(gqt::BlockBytes(11) == 110 && gqt::BlockElems(11) == 256 &&
+             gqt::RowSize(11, 512) == 220 && gqt::TypeName(11) == "Q3_K",
+         "P3: Q3_K block bytes");
+  Expect(gqt::BlockBytes(12) == 144 && gqt::BlockElems(12) == 256 &&
+             gqt::RowSize(12, 512) == 288 && gqt::TypeName(12) == "Q4_K",
+         "P3: Q4_K block bytes");
+  // RowSize refuses a row that is not a whole number of blocks.
+  bool threw = false;
+  try {
+    (void)gqt::RowSize(12, 255);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  Expect(threw, "P3: Q4_K partial block rejected");
   std::cout << "Part 3 census helpers PASS\n";
 }
 

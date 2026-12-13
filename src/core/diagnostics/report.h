@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/diagnostics/build_info.hpp"
 #include "src/core/diagnostics/compatibility.h"
 #include "src/core/diagnostics/fingerprint.h"
 #include "src/core/diagnostics/system_inventory.h"
@@ -78,7 +79,7 @@ private:
   void RecomputeStatus();
 
   std::string schema_version_{"1.0.0"};
-  std::string engine_revision_{"0.1.0"};
+  std::string engine_revision_{kEngineRevision};
   std::string timestamp_;
   DiagnosticStatus overall_status_{DiagnosticStatus::kPass};
   std::vector<DiagnosticCheck> checks_;

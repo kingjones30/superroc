@@ -515,6 +515,55 @@ void TestAuthorization() {
   assert(secured.backend->calls == 1);
 }
 
+// The `x-api-key` header is an alternative credential with the same
+// SHA-256 + constant-time comparison, and either header's valid credential
+// authorizes when both are present. Health and readiness answer without a
+// key so probe configuration works unmodified.
+void TestApiKeyHeaderAndProbes() {
+  RunningServer secured({.api_key = "test-secret"});
+  // Probe routes need no key at all, with or without credentials.
+  for (const std::string path : {"/health", "/v1/health", "/healthz", "/ready",
+                                 "/v1/ready", "/readyz"}) {
+    ExpectStatus(secured.Send("GET " + path + " HTTP/1.1\r\n\r\n"), 200);
+    ExpectStatus(
+        secured.Send("GET " + path + " HTTP/1.1\r\nx-api-key: wrong\r\n\r\n"),
+        200);
+  }
+  // A valid `x-api-key` authorizes like a bearer token.
+  ExpectStatus(secured.Send("GET /v1/models HTTP/1.1\r\nx-api-key: "
+                            "test-secret\r\n\r\n"),
+               200);
+  ExpectStatus(secured.Send("GET /v1/models HTTP/1.1\r\nX-API-KEY:  "
+                            "test-secret\r\n\r\n"),
+               200);
+  // Wrong, empty and duplicated keys are rejected.
+  for (const std::string header :
+       {"x-api-key: wrong\r\n", "x-api-key: \r\n",
+        "x-api-key: test-secret\r\nx-api-key: test-secret\r\n"}) {
+    const auto response =
+        secured.Send("GET /v1/models HTTP/1.1\r\n" + header + "\r\n");
+    ExpectStatus(response, 401);
+    assert(response.find("WWW-Authenticate: Bearer") != std::string::npos);
+    assert(response.find("test-secret") == std::string::npos);
+  }
+  // Either valid credential is enough when both headers are present.
+  ExpectStatus(secured.Send("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer "
+                            "wrong\r\nx-api-key: test-secret\r\n\r\n"),
+               200);
+  ExpectStatus(secured.Send("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer "
+                            "test-secret\r\nx-api-key: wrong\r\n\r\n"),
+               200);
+  // Neither credential valid: rejected, and a Basic scheme does not leak the
+  // key through the comparison order.
+  ExpectStatus(secured.Send("GET /v1/models HTTP/1.1\r\nAuthorization: Basic "
+                            "test-secret\r\nx-api-key: wrong\r\n\r\n"),
+               401);
+  ExpectStatus(secured.Send("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer "
+                            "wrong\r\nx-api-key: wrong\r\n\r\n"),
+               401);
+  assert(secured.backend->calls == 0);
+}
+
 // CORS headers are opt-in (SEC-A-01): absent unless cors_origin is set, and
 // a handler exception's text never reaches the client (U-02).
 void TestCorsAndInternalErrors() {
@@ -3777,6 +3826,7 @@ int main() {
   TestLoadingResponderStopSurvivesConnectionResets();
   TestQueryParameters();
   TestAuthorization();
+  TestApiKeyHeaderAndProbes();
   TestCorsAndInternalErrors();
   TestFramingAndMetrics();
   TestExpectContinue();

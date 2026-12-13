@@ -85,6 +85,14 @@ tensor counts are from an earlier print of the same file.
 gain, from accept rates learned per request, and pauses drafting while recent
 gains are low.
 
+Community "dynamic" quants of `qwen35moe` keep some routed or shared expert
+tensors in a type the expert kernels do not execute (BF16, F16, Q3_K, ...).
+A model-file load re-encodes exactly those tensors to Q8_0 in memory and
+runs the existing Q8_0 expert path; a file whose expert types are already
+supported loads through exactly the old path. `superroc recipe` lists the
+tensors that will be re-encoded in `expert_reencode` (an empty list when
+none) and prints a warning line beside the JSON.
+
 ```sh
 superroc recipe /path/to/Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf
 ```

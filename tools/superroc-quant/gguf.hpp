@@ -83,6 +83,8 @@ inline std::uint64_t BlockBytes(Type t) {
     case (Type)2: return 18;  // Q4_0
     case (Type)8: return 34;  // Q8_0
     case (Type)7: return 24;  // Q5_1 (f16 d + f16 m + 4 qh + 16 qs)
+    case (Type)11: return 110;// Q3_K
+    case (Type)12: return 144;// Q4_K
     case (Type)13: return 176;// Q5_K
     case (Type)14: return 210;// Q6_K
     case (Type)100: return 18;// Q4_0_ROCMFP4
@@ -96,6 +98,7 @@ inline std::uint64_t BlockElems(Type t) {
   switch (t) {
     case (Type)2: case (Type)7: case (Type)8:
     case (Type)100: case (Type)101: case (Type)120: case (Type)121: return 32;
+    case (Type)11: case (Type)12:
     case (Type)13: case (Type)14: return 256;
     default: return 1;
   }
@@ -110,6 +113,8 @@ inline std::string TypeName(Type t) {
     case (Type)2: return "Q4_0";
     case (Type)7: return "Q5_1";
     case (Type)8: return "Q8_0";
+    case (Type)11: return "Q3_K";
+    case (Type)12: return "Q4_K";
     case (Type)13: return "Q5_K";
     case (Type)14: return "Q6_K";
     case (Type)100: return "Q4_0_ROCMFP4";

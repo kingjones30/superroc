@@ -247,16 +247,19 @@ std::string MachineFingerprint::ToJson() const {
 }
 
 std::string MachineFingerprint::ToHuman() const {
+  const auto count_or_unknown = [](std::uint64_t value) -> std::string {
+    return value == 0 ? std::string("unknown") : std::to_string(value);
+  };
   std::ostringstream oss;
   oss << "=== Machine Fingerprint ===\n";
   oss << "Fingerprint ID      : " << fingerprint_id << "\n";
   oss << "Target Platform     : " << canonical.cpu_architecture
       << "-linux (Linux " << canonical.kernel_release << ")\n";
   oss << "CPU Model           : " << canonical.cpu_model << " ("
-      << canonical.cpu_logical_cores << " threads)\n";
+      << count_or_unknown(canonical.cpu_logical_cores) << " threads)\n";
   oss << "GPU Architecture    : " << canonical.gpu_name << " ["
-      << canonical.gpu_architecture << ", " << canonical.gpu_compute_units
-      << " CUs]\n";
+      << canonical.gpu_architecture << ", "
+      << count_or_unknown(canonical.gpu_compute_units) << " CUs]\n";
   oss << "Pinned Toolchain    : ROCm " << canonical.rocm_version << "\n";
   return oss.str();
 }

@@ -27,8 +27,8 @@ cmake --build build -j 8 --target superroc-quant kv_swap
 or standalone, exactly as the shipped 27B/Glimmer files were built:
 
 ```sh
-g++ -O3 -DNDEBUG -std=c++17 -pthread -I tools/superroc-quant \
-    tools/superroc-quant/superroc_quant_main.cpp -o superroc-quant
+g++ -O3 -DNDEBUG -std=c++20 -pthread -I . -I tools/superroc-quant \
+    tools/superroc-quant/superroc_quant_main.cpp src/core/quant/ggml_dequant.cpp -o superroc-quant
 g++ -O3 -DNDEBUG -std=c++17 -pthread -I tools/superroc-quant \
     tools/superroc-quant/kv_swap.cpp -o kv_swap
 ```

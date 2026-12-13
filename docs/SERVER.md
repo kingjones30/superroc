@@ -25,6 +25,15 @@ organization, or account behavior.
 
 The only supported production platform is Linux x86-64 on Strix Halo.
 
+## Windows 11 + WSL2
+
+Windows is not an officially supported platform. One community-tested path
+exists: the unmodified Linux release archive runs inside WSL2 on Strix Halo
+with ROCm 7.2.4 and AMD's WSL GPU bridge package (`rocdxg-roct`), with a
+single environment switch: `HSA_ENABLE_DXG_DETECTION=1`. An outside tester
+verified serving and the GPU allocation paths this way, but it is
+community-tested, not officially supported.
+
 ## Implementation
 
 The C++20 runtime uses bounded HTTP/1.1 requests, one connection worker per

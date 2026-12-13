@@ -83,8 +83,17 @@ public:
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override;
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override;
   [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override;
-  /// Ling3: GLM-style <arg_key>/<arg_value> calls from the Bailing-V3
-  /// template, parsed after generation (no constraint vocabulary).
+
+  /// The Ling tokenizer's full vocabulary as constraint pieces: the raw
+  /// decoded piece of each token and whether it ends a turn, so
+  /// response_format and schema-constrained tool calls can decode under a
+  /// grammar.
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override;
+  [[nodiscard]] std::uint32_t VocabularySize() const override;
+
+  /// Ling3: without a response_format, GLM-style <arg_key/<arg_val> calls
+  /// from the Bailing-V3 template are parsed after generation.
   [[nodiscard]] bool UnconstrainedNativeTools() const override { return true; }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(

@@ -927,6 +927,14 @@ if (BUILD_TESTING)
   add_test(NAME bandwidth_test COMMAND bandwidth_test)
   set_tests_properties(bandwidth_test PROPERTIES LABELS "cpu;diagnostics;bandwidth;bandwidth_schema;bandwidth_correctness")
 
+  add_executable(system_inventory_test
+    tests/diagnostics/system_inventory_test.cpp)
+  target_link_libraries(system_inventory_test PRIVATE superroc_diagnostics)
+
+  add_test(NAME system_inventory_test COMMAND system_inventory_test)
+  set_tests_properties(system_inventory_test PROPERTIES
+    LABELS "cpu;diagnostics;inventory")
+
   add_executable(allocation_benchmark_test
     tests/diagnostics/allocation_benchmark_test.cpp)
   target_compile_definitions(allocation_benchmark_test PRIVATE
@@ -954,6 +962,15 @@ if (BUILD_TESTING)
 
   add_test(NAME gguf_rocmfpx_repack_test COMMAND gguf_rocmfpx_repack_test)
   set_tests_properties(gguf_rocmfpx_repack_test
+    PROPERTIES LABELS "cpu;core;gguf")
+
+  add_executable(gguf_qwen_moe_expert_repack_test
+    tests/core/gguf_qwen_moe_expert_repack_test.cpp)
+  target_link_libraries(gguf_qwen_moe_expert_repack_test PRIVATE superroc_core)
+
+  add_test(NAME gguf_qwen_moe_expert_repack_test
+    COMMAND gguf_qwen_moe_expert_repack_test)
+  set_tests_properties(gguf_qwen_moe_expert_repack_test
     PROPERTIES LABELS "cpu;core;gguf")
 
   add_executable(minimax_h3_runtime_test

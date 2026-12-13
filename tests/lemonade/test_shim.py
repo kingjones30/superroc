@@ -148,6 +148,25 @@ class ShimTest(unittest.TestCase):
         out0 = self.run_shim(["-m", self.model, "-c", "0"])
         self.assertNotIn("-c", out0["argv"])
 
+    def test_parallel_mapping(self):
+        out = self.run_shim(["-m", self.model, "--parallel", "4"])
+        argv = self.superroc_prefix(self.model, "Model-Q4")
+        argv[argv.index("-j") + 1] = "4"
+        self.assertEqual(out["argv"], argv)
+        out2 = self.run_shim(["-m", self.model, "-np", "2"])
+        argv2 = self.superroc_prefix(self.model, "Model-Q4")
+        argv2[argv2.index("-j") + 1] = "2"
+        self.assertEqual(out2["argv"], argv2)
+        out3 = self.run_shim(["-m", self.model, "--parallel=3"])
+        argv3 = self.superroc_prefix(self.model, "Model-Q4")
+        argv3[argv3.index("-j") + 1] = "3"
+        self.assertEqual(out3["argv"], argv3)
+
+    def test_parallel_bad_value_fallback(self):
+        for bad in ["0", "-1", "two"]:
+            out = self.run_shim(["-m", self.model, "--parallel", bad])
+            self.assertEqual(out["mode"], "fallback", bad)
+
     def test_unknown_flag_fallback(self):
         out = self.run_shim(["-m", self.model, "--some-unknown-flag"])
         self.assertEqual(out["mode"], "fallback")

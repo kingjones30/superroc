@@ -171,6 +171,20 @@ std::vector<TextExecutionPlan> Ling3TextRunner::SupportedPlans() const {
   return plans;
 }
 
+std::shared_ptr<const sampling::ConstraintVocabulary>
+Ling3TextRunner::BuildConstraintVocabulary() const {
+  return std::make_shared<const sampling::ConstraintVocabulary>(
+      model_->tokenizer().Size(), [this](std::uint32_t id) {
+        const auto token = static_cast<std::int32_t>(id);
+        return sampling::ConstraintVocabulary::Piece{
+            model_->TokenText(token), model_->IsStopToken(token)};
+      });
+}
+
+std::uint32_t Ling3TextRunner::VocabularySize() const {
+  return model_->tokenizer().Size();
+}
+
 std::vector<TextRunnerToken> Ling3TextRunner::Tokenize(
     std::string_view text) const {
   const auto ids = model_->tokenizer().Encode(text);

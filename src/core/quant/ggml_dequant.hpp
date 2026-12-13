@@ -191,6 +191,11 @@ float Fp16ToFloat(std::uint16_t h) noexcept;
 /// float -> IEEE half, round to nearest even (overflow gives infinity).
 [[nodiscard]] std::uint16_t FloatToFp16(float f) noexcept;
 
+/// Quantizes k floats (a multiple of 32) to ggml Q8_0 blocks: a half scale
+/// d = max|x| / 127 and 32 signed bytes round(x / d). A value that is not
+/// finite is treated as zero.
+void QuantizeQ8_0(const float* src, void* dst, std::size_t k) noexcept;
+
 /// Quantizes k floats (a multiple of 32) to ggml Q4_0 blocks: a half scale d
 /// and 32 four-bit codes, value = d * (code - 8). The scale is the block's
 /// largest-magnitude value over -8, as in ggml's reference quantizer, so that

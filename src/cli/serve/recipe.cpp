@@ -1384,6 +1384,23 @@ int RunRecipe(std::span<const char* const> args) {
   out["tensors"] = static_cast<unsigned long long>(reader->GetTensorCount());
   out["has_mtp_tensors"] = reader->HasMtpTensors();
   out["has_vision_tensors"] = reader->HasVisionTensors();
+  // Community "dynamic" quants keep some experts in types the expert
+  // kernels do not execute; a model-file load re-encodes exactly these
+  // tensors to Q8_0 (the same plan function the load path applies, with
+  // this reader opened metadata-only so no repack has run yet).
+  json::Value reencoded = json::Value::array();
+  const auto reencode_plan =
+      ::superroc::core::GgufReader::QwenMoeExpertReencodePlan(*reader);
+  for (const auto& item : reencode_plan) {
+    reencoded.push_back(std::string(item.name) + ": " +
+                        std::string(::superroc::core::ToString(item.from)) +
+                        " -> Q8_0");
+  }
+  out["expert_reencode"] = std::move(reencoded);
+  if (!reencode_plan.empty()) {
+    std::cerr << "Warning: " << reencode_plan.size()
+              << " expert tensor(s) will be re-encoded to Q8_0 at load\n";
+  }
   json::Value exact = json::Value::object();
   json::Value tuned = json::Value::object();
   for (const FamilySwitch& sw : FamilySwitches(arch)) {

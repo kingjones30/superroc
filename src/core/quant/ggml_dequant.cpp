@@ -454,6 +454,37 @@ std::uint16_t FloatToFp16(float f) noexcept {
   return static_cast<std::uint16_t>(sign | h);
 }
 
+void QuantizeQ8_0(const float* src, void* dst, std::size_t k) noexcept {
+  auto* blocks = static_cast<block_q8_0*>(dst);
+  const std::size_t nb = k / 32;
+  for (std::size_t b = 0; b < nb; ++b) {
+    const float* x = src + (b * 32);
+    float amax = 0.0F;
+    for (std::size_t j = 0; j < 32; ++j) {
+      const float v = std::isfinite(x[j]) ? std::fabs(x[j]) : 0.0F;
+      if (v > amax) {
+        amax = v;
+      }
+    }
+    const float d = amax / 127.0F;
+    blocks[b].d = FloatToFp16(d);
+    const float stored = Fp16ToFloat(blocks[b].d);
+    if (!std::isfinite(stored) || stored == 0.0F) {
+      blocks[b].d = 0;
+      for (std::size_t j = 0; j < 32; ++j) {
+        blocks[b].qs[j] = 0;
+      }
+      continue;
+    }
+    const float id = 1.0F / stored;
+    for (std::size_t j = 0; j < 32; ++j) {
+      const float v = std::isfinite(x[j]) ? x[j] : 0.0F;
+      const int q = static_cast<int>(std::round(v * id));
+      blocks[b].qs[j] = static_cast<std::int8_t>(std::clamp(q, -127, 127));
+    }
+  }
+}
+
 void QuantizeQ4_0(const float* src, void* dst, std::size_t k) noexcept {
   auto* blocks = static_cast<block_q4_0*>(dst);
   const std::size_t nb = k / 32;

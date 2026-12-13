@@ -213,6 +213,30 @@ public:
   [[nodiscard]] static std::unique_ptr<GgufReader> RepackRocmFpx(
       std::unique_ptr<GgufReader> base, std::string* error_msg = nullptr);
 
+  /// One qwen35moe expert tensor a model-file load re-encodes to Q8_0.
+  /// Community "dynamic" quants keep some routed or shared experts in a type
+  /// the expert kernels do not execute (BF16, F16, Q3_K, ...). `name` and
+  /// `from` borrow the reader the plan was computed from.
+  struct QwenMoeExpertReencode {
+    std::string_view name;
+    GgmlType from = GgmlType::kF32;
+  };
+
+  /// The expert tensors of a qwen35moe model file whose type the expert
+  /// kernels do not take but the host dequantizers (quant/ggml_dequant.*)
+  /// read, so a load re-encodes them to Q8_0. Empty for every other
+  /// architecture, and for a qwen35moe file whose expert types are already
+  /// supported: those files take exactly the old load path.
+  [[nodiscard]] static std::vector<QwenMoeExpertReencode>
+  QwenMoeExpertReencodePlan(const GgufReader& reader);
+
+  /// Load-time re-encode of those tensors to Q8_0 in one reader-owned
+  /// anonymous mapping, so the trunk's existing K-quant/Q8_0 expert path and
+  /// the MTP draft's Q8_0 expert GEMV execute them. Returns `base` unchanged
+  /// when the plan is empty.
+  [[nodiscard]] static std::unique_ptr<GgufReader> RepackQwenMoeExperts(
+      std::unique_ptr<GgufReader> base, std::string* error_msg = nullptr);
+
   [[nodiscard]] std::uint32_t GetVersion() const noexcept { return version_; }
   [[nodiscard]] std::uint64_t GetTensorCount() const noexcept {
     return tensors_.size();

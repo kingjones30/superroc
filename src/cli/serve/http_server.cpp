@@ -470,29 +470,46 @@ bool IsAuthorized(const HttpRequest& request, const std::string& key_hash) {
   if (key_hash.empty()) {
     return true;
   }
-  std::string_view credential;
-  bool found = false;
+  std::string_view authorization;
+  std::string_view api_key;
+  bool authorization_found = false;
+  bool api_key_found = false;
   for (const auto& [name, value] : request.headers) {
-    if (ToLower(name) == "authorization") {
-      if (found) {
+    const std::string lowered = ToLower(name);
+    if (lowered == "authorization") {
+      if (authorization_found) {
         return false;
       }
-      found = true;
-      credential = value;
+      authorization_found = true;
+      authorization = value;
+    } else if (lowered == "x-api-key") {
+      if (api_key_found) {
+        return false;
+      }
+      api_key_found = true;
+      api_key = value;
     }
   }
-  const auto space = credential.find(' ');
-  if (space == std::string_view::npos ||
-      ToLower(credential.substr(0, space)) != "bearer") {
-    return false;
+  // Either credential authorizes when both headers are present: compare
+  // each candidate's digest against the configured digest in constant time.
+  if (authorization_found) {
+    std::string_view credential = authorization;
+    const auto space = credential.find(' ');
+    if (space != std::string_view::npos &&
+        ToLower(credential.substr(0, space)) == "bearer") {
+      credential.remove_prefix(space + 1);
+      while (credential.starts_with(' ')) {
+        credential.remove_prefix(1);
+      }
+      if (ConstantTimeEquals(CredentialHash(credential), key_hash)) {
+        return true;
+      }
+    }
   }
-  credential.remove_prefix(space + 1);
-  while (credential.starts_with(' ')) {
-    credential.remove_prefix(1);
+  if (api_key_found) {
+    return ConstantTimeEquals(CredentialHash(api_key), key_hash);
   }
-  // Constant-time compare of the credential digests.
-  const std::string candidate_hash = CredentialHash(credential);
-  return ConstantTimeEquals(candidate_hash, key_hash);
+  return false;
 }
 
 bool HasHeader(const HttpResponse& response, std::string_view name) {
@@ -2506,15 +2523,9 @@ void HttpServer::reap_workers() {
 }
 
 HttpResponse HttpServer::handle_request(const HttpRequest& req) {
-  if (!IsAuthorized(req, api_key_hash_)) {
-    auto response = Err(401, "Unauthorized", "missing or invalid API key",
-                        "authentication_error", "invalid_api_key");
-    response.headers.emplace_back("WWW-Authenticate", "Bearer");
-    return response;
-  }
   // `/health` and `/ready` are the native spelling and match llama-server's
   // `/health`. `/healthz` and `/readyz` are aliases so Kubernetes-style probe
-  // configuration works unmodified.
+  // configuration works unmodified. They answer without an API key.
   if (req.method == "GET" &&
       (req.path == "/health" || req.path == "/v1/health" ||
        req.path == "/healthz")) {
@@ -2557,6 +2568,12 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       body["model"] = "minimax-h3";
     }
     return Ok(body);
+  }
+  if (!IsAuthorized(req, api_key_hash_)) {
+    auto response = Err(401, "Unauthorized", "missing or invalid API key",
+                        "authentication_error", "invalid_api_key");
+    response.headers.emplace_back("WWW-Authenticate", "Bearer");
+    return response;
   }
   if (req.method == "GET" &&
       (req.path == "/v1/models" || req.path == "/models")) {

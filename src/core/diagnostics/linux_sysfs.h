@@ -21,10 +21,10 @@ struct HostUnameInfo {
 struct HostCpuInfo {
   std::string model_name;
   std::string vendor_id;
-  std::string architecture{"x86_64"};
+  std::string architecture{"unknown"};
   std::uint32_t logical_cores{0};
   std::uint32_t physical_cores{0};
-  std::uint32_t numa_nodes{1};
+  std::uint32_t numa_nodes{0};
 };
 
 struct HostMemInfo {
@@ -48,12 +48,15 @@ struct SysfsGpuDevice {
 class LinuxSysfs {
 public:
   explicit LinuxSysfs(const std::filesystem::path& sys_root = "/sys",
-                      const std::filesystem::path& proc_root = "/proc");
+                      const std::filesystem::path& proc_root = "/proc",
+                      const std::filesystem::path& rocm_root = "/opt/rocm");
 
   [[nodiscard]] std::optional<HostUnameInfo> QueryUname() const;
   [[nodiscard]] std::optional<HostCpuInfo> QueryCpuInfo() const;
   [[nodiscard]] std::optional<HostMemInfo> QueryMemInfo() const;
   [[nodiscard]] std::vector<SysfsGpuDevice> QueryDrmGpuDevices() const;
+  // First line of <rocm_root>/.info/version, as installed ROCm records it.
+  [[nodiscard]] std::optional<std::string> QueryRocmVersion() const;
 
   [[nodiscard]] std::optional<std::string> ReadFile(
       const std::filesystem::path& relative_or_absolute_path) const;
@@ -61,6 +64,7 @@ public:
 private:
   std::filesystem::path sys_root_;
   std::filesystem::path proc_root_;
+  std::filesystem::path rocm_root_;
 };
 
 }  // namespace superroc::diagnostics

@@ -29,21 +29,51 @@ std::string EscapeJsonStr(std::string_view str) {
   return oss.str();
 }
 
+// The compiler that built this translation unit, from the predefined macros.
+std::string CompilerVersionString() {
+#if defined(__clang__)
+  return "Clang " __clang_version__;
+#elif defined(__GNUC__)
+  return "GCC " __VERSION__;
+#else
+  return "unknown";
+#endif
+}
+
+// The C++ standard this translation unit was compiled as (C++17 -> "C++17").
+std::string CppStandardString() {
+#if defined(_MSVC_LANG)
+  constexpr long kValue = _MSVC_LANG;
+#else
+  constexpr long kValue = __cplusplus;
+#endif
+  if (kValue < 201103L) {
+    return "unknown";
+  }
+  return "C++" + std::to_string(kValue / 100 - 2000);
+}
+
 }  // namespace
 
-SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
+std::uint32_t ComputeUnitsFromMultiprocessorCount(
+    std::string_view architecture, std::uint32_t multiprocessor_count) {
+  const bool wgp_mode =
+      architecture.starts_with("gfx11") || architecture == "gfx1201";
+  return wgp_mode ? multiprocessor_count * 2U : multiprocessor_count;
+}
+
+SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs,
+                                       bool probe_hip) {
   SystemInventory inv;
 
-  // 1. CPU
+  // 1. CPU topology
   if (const auto cpu_opt = sysfs.QueryCpuInfo()) {
     inv.cpu.model_name = cpu_opt->model_name;
     inv.cpu.vendor = cpu_opt->vendor_id;
-    inv.cpu.architecture = cpu_opt->architecture;
     inv.cpu.logical_cores = cpu_opt->logical_cores;
     inv.cpu.physical_cores = cpu_opt->physical_cores;
     inv.cpu.numa_nodes = cpu_opt->numa_nodes;
-  } else {
-    inv.cpu.model_name = "unavailable (could not read /proc/cpuinfo)";
+    inv.cpu.source = "/proc/cpuinfo";
   }
 
   // 2. Memory
@@ -52,25 +82,52 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
     inv.memory.available_bytes = mem_opt->available_bytes;
     inv.memory.free_bytes = mem_opt->free_bytes;
     inv.memory.is_unified = mem_opt->is_unified_memory;
+    inv.memory.source = "/proc/meminfo";
   }
 
-  // 3. Linux Kernel & Driver Inventory
+  // 3. Kernel release and CPU architecture
   if (const auto uname_opt = sysfs.QueryUname()) {
-    inv.toolchain.kernel_release = uname_opt->release;
-  } else {
-    inv.toolchain.kernel_release = "unknown";
+    if (!uname_opt->release.empty()) {
+      inv.toolchain.kernel_release = uname_opt->release;
+    }
+    if (!uname_opt->machine.empty()) {
+      inv.cpu.architecture = uname_opt->machine;
+    }
+    inv.toolchain.source = "uname(2)";
   }
 
-  // 4. GPU (Sysfs + HIP query)
+  // 4. ROCm version, from the file the installed toolkit writes
+  if (const auto rocm = sysfs.QueryRocmVersion()) {
+    inv.toolchain.rocm_version = *rocm;
+    inv.toolchain.source =
+        inv.toolchain.source == "unknown"
+            ? std::string("/opt/rocm/.info/version")
+            : inv.toolchain.source + " + /opt/rocm/.info/version";
+  }
+
+  inv.toolchain.cxx_compiler = CompilerVersionString();
+  inv.toolchain.cpp_standard = CppStandardString();
+
+  // 5. GPU from sysfs
   const auto gpus = sysfs.QueryDrmGpuDevices();
   if (!gpus.empty()) {
     const auto& primary_gpu = gpus[0];
-    inv.gpu.driver_name =
-        primary_gpu.driver.empty() ? "amdgpu" : primary_gpu.driver;
-    inv.gpu.pci_id = primary_gpu.pci_id;
-    inv.gpu.pci_slot = primary_gpu.pci_slot;
-    inv.gpu.power_mode = primary_gpu.power_mode;
+    if (!primary_gpu.driver.empty()) {
+      inv.gpu.driver_name = primary_gpu.driver;
+    }
+    if (!primary_gpu.pci_id.empty()) {
+      inv.gpu.pci_id = primary_gpu.pci_id;
+    }
+    if (!primary_gpu.pci_slot.empty()) {
+      inv.gpu.pci_slot = primary_gpu.pci_slot;
+    }
+    if (!primary_gpu.power_mode.empty()) {
+      inv.gpu.power_mode = primary_gpu.power_mode;
+    }
     inv.gpu.temperatures = primary_gpu.hwmon_sensors;
+    inv.gpu.source = "/sys/class/drm";
+    inv.toolchain.amdgpu_status =
+        primary_gpu.driver == "amdgpu" ? "loaded" : "unknown";
 
     const std::string_view pci_view = primary_gpu.pci_id;
     if (pci_view.find("1002:1586") != std::string_view::npos ||
@@ -78,41 +135,48 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
         pci_view.find("1002:1588") != std::string_view::npos) {
       inv.gpu.architecture = "gfx1151";
       inv.gpu.availability = "available";
-    } else {
+    } else if (!pci_view.empty()) {
       inv.gpu.architecture = primary_gpu.pci_id;
       inv.gpu.availability = "unsupported GPU (" + primary_gpu.pci_id + ")";
     }
   }
 
+  // 6. GPU device query
+  if (probe_hip) {
 #if defined(ENGINE_ENABLE_HIP)
-  int dev_count = 0;
-  const hipError_t err = hipGetDeviceCount(&dev_count);
-  if (err == hipSuccess && dev_count > 0) {
-    hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
-      inv.gpu.name = prop.name;
-      inv.gpu.raw_arch_name = prop.gcnArchName;
-      inv.gpu.total_memory_bytes = prop.totalGlobalMem;
-      inv.gpu.compute_units =
-          static_cast<std::uint32_t>(prop.multiProcessorCount);
+    int dev_count = 0;
+    const hipError_t err = hipGetDeviceCount(&dev_count);
+    if (err == hipSuccess && dev_count > 0) {
+      hipDeviceProp_t prop{};
+      if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
+        inv.gpu.name = prop.name;
+        inv.gpu.raw_arch_name = prop.gcnArchName;
+        inv.gpu.total_memory_bytes = prop.totalGlobalMem;
+        inv.gpu.compute_units = ComputeUnitsFromMultiprocessorCount(
+            prop.gcnArchName,
+            static_cast<std::uint32_t>(prop.multiProcessorCount));
 
-      // Normalize architecture to gfx1151
-      const std::string_view raw_view(prop.gcnArchName);
-      if (raw_view.find("gfx1151") != std::string_view::npos) {
-        inv.gpu.architecture = "gfx1151";
-        inv.gpu.availability = "available";
-      } else {
-        inv.gpu.architecture = prop.gcnArchName;
-        inv.gpu.availability = "unsupported architecture";
+        // Normalize architecture to gfx1151
+        const std::string_view raw_view(prop.gcnArchName);
+        if (raw_view.find("gfx1151") != std::string_view::npos) {
+          inv.gpu.architecture = "gfx1151";
+          inv.gpu.availability = "available";
+        } else {
+          inv.gpu.architecture = prop.gcnArchName;
+          inv.gpu.availability = "unsupported architecture";
+        }
+        inv.gpu.source = inv.gpu.source == "unknown"
+                             ? std::string("HIP")
+                             : "HIP + " + inv.gpu.source;
       }
+    } else {
+      inv.gpu.availability =
+          "unavailable (" + std::string(hipGetErrorName(err)) + ")";
     }
-  } else {
-    inv.gpu.availability =
-        "unavailable (" + std::string(hipGetErrorName(err)) + ")";
-  }
 #else
-  inv.gpu.availability = "uncompiled (ENGINE_ENABLE_HIP=OFF)";
+    inv.gpu.availability = "uncompiled (ENGINE_ENABLE_HIP=OFF)";
 #endif
+  }
 
   return inv;
 }
@@ -203,13 +267,23 @@ std::string SystemInventory::ToHuman() const {
   std::ostringstream oss;
   oss << "=== Hardware and Software Inventory ===\n\n";
 
-  oss << "CPU Model           : " << cpu.model_name << " (" << cpu.logical_cores
-      << " threads, " << cpu.architecture << ")\n";
-  oss << "System Memory       : "
-      << (memory.total_bytes / (1024ULL * 1024 * 1024)) << " GiB ("
-      << memory.memory_type << ")\n";
+  const auto count_or_unknown = [](std::uint64_t value) -> std::string {
+    return value == 0 ? std::string("unknown") : std::to_string(value);
+  };
+
+  oss << "CPU Model           : " << cpu.model_name << " ("
+      << count_or_unknown(cpu.logical_cores) << " threads, " << cpu.architecture
+      << ")\n";
+  oss << "System Memory       : ";
+  if (memory.total_bytes == 0) {
+    oss << "unknown";
+  } else {
+    oss << (memory.total_bytes / (1024ULL * 1024 * 1024)) << " GiB";
+  }
+  oss << " (" << memory.memory_type << ")\n";
   oss << "GPU Model           : " << gpu.name << " [" << gpu.architecture
-      << ", " << gpu.compute_units << " CUs] (" << gpu.availability << ")\n";
+      << ", " << count_or_unknown(gpu.compute_units) << " CUs] ("
+      << gpu.availability << ")\n";
   oss << "Linux Kernel        : " << toolchain.kernel_release << "\n";
   oss << "ROCm Version        : " << toolchain.rocm_version << "\n";
 

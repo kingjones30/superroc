@@ -75,6 +75,10 @@ void OutputContent(std::string_view content, std::string_view output_file) {
   }
 }
 
+std::string NumberOrUnknown(std::uint64_t value) {
+  return value == 0 ? std::string("unknown") : std::to_string(value);
+}
+
 std::vector<std::string> SplitCommaSeparated(std::string_view csv) {
   std::vector<std::string> result;
   std::size_t start = 0;
@@ -134,22 +138,26 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     diagnostics::DiagnosticCheck cpu_check;
     cpu_check.name = "cpu";
     cpu_check.status = diagnostics::DiagnosticStatus::kPass;
-    cpu_check.message = "CPU processor topology queried";
+    cpu_check.message = inventory.cpu.logical_cores > 0
+                            ? "CPU processor topology queried"
+                            : "CPU topology unavailable";
     cpu_check.details["modelName"] = inventory.cpu.model_name;
     cpu_check.details["logicalCores"] =
-        std::to_string(inventory.cpu.logical_cores);
+        NumberOrUnknown(inventory.cpu.logical_cores);
     cpu_check.details["physicalCores"] =
-        std::to_string(inventory.cpu.physical_cores);
+        NumberOrUnknown(inventory.cpu.physical_cores);
     report.AddCheck(std::move(cpu_check));
 
     diagnostics::DiagnosticCheck mem_check;
     mem_check.name = "memory";
     mem_check.status = diagnostics::DiagnosticStatus::kPass;
-    mem_check.message = "Host unified memory pool identified";
+    mem_check.message = inventory.memory.total_bytes > 0
+                            ? "Host unified memory pool identified"
+                            : "Host memory inventory unavailable";
     mem_check.details["totalBytes"] =
-        std::to_string(inventory.memory.total_bytes);
+        NumberOrUnknown(inventory.memory.total_bytes);
     mem_check.details["availableBytes"] =
-        std::to_string(inventory.memory.available_bytes);
+        NumberOrUnknown(inventory.memory.available_bytes);
     mem_check.details["memoryType"] = inventory.memory.memory_type;
     report.AddCheck(std::move(mem_check));
   }
@@ -160,7 +168,8 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     check.name = "gpu";
     check.details["name"] = inventory.gpu.name;
     check.details["architecture"] = inventory.gpu.architecture;
-    check.details["computeUnits"] = std::to_string(inventory.gpu.compute_units);
+    check.details["computeUnits"] =
+        NumberOrUnknown(inventory.gpu.compute_units);
     check.details["driverName"] = inventory.gpu.driver_name;
     check.details["pciId"] = inventory.gpu.pci_id;
     check.details["powerMode"] = inventory.gpu.power_mode;
@@ -184,7 +193,9 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     diagnostics::DiagnosticCheck check;
     check.name = "toolchain";
     check.status = diagnostics::DiagnosticStatus::kPass;
-    check.message = "Toolchain and driver stack verified";
+    check.message = inventory.toolchain.rocm_version != "unknown"
+                        ? "Toolchain and driver stack verified"
+                        : "Toolchain version unavailable";
     check.details["kernelRelease"] = inventory.toolchain.kernel_release;
     check.details["amdgpuStatus"] = inventory.toolchain.amdgpu_status;
     check.details["rocmVersion"] = inventory.toolchain.rocm_version;

@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <regex>
@@ -176,8 +177,10 @@ std::unique_ptr<GgufReader> GgufReader::OpenFile(
   if (role == FileRole::kSidecar) {
     return RepackRocmFpx(std::move(first), error_msg);
   }
-  return RepackRocmFpx(ApplyTensorOverlay(std::move(first), error_msg),
-                       error_msg);
+  return RepackRocmFpx(
+      RepackQwenMoeExperts(ApplyTensorOverlay(std::move(first), error_msg),
+                           error_msg),
+      error_msg);
 }
 
 std::unique_ptr<GgufReader> GgufReader::RepackRocmFpx(
@@ -333,6 +336,436 @@ std::unique_ptr<GgufReader> GgufReader::RepackRocmFpx(
                "(%.2f GiB in memory)\n",
                repack_count,
                static_cast<double>(total) / (1024.0 * 1024.0 * 1024.0));
+  return repacked;
+}
+
+namespace {
+
+// qwen35moe expert tensor basenames: the routed experts (one 3-D tensor per
+// role) and the shared expert (2-D). The slot order matches the log line.
+struct QwenMoeExpertRole {
+  std::string_view basename;
+  bool shared;
+  int slot;  // 0 gate, 1 up, 2 down
+};
+constexpr QwenMoeExpertRole kQwenMoeExpertTensors[] = {
+    {"ffn_gate_exps.weight", false, 0}, {"ffn_up_exps.weight", false, 1},
+    {"ffn_down_exps.weight", false, 2}, {"ffn_gate_shexp.weight", true, 0},
+    {"ffn_up_shexp.weight", true, 1},   {"ffn_down_shexp.weight", true, 2},
+};
+
+// "blk.<digits>.<basename>" of a qwen35moe expert tensor, else nullopt.
+std::optional<QwenMoeExpertRole> QwenMoeExpertName(std::string_view name) {
+  constexpr std::string_view kPrefix = "blk.";
+  if (!name.starts_with(kPrefix)) {
+    return std::nullopt;
+  }
+  const std::size_t dot = name.find('.', kPrefix.size());
+  if (dot == std::string_view::npos || dot == kPrefix.size() ||
+      dot + 1 >= name.size()) {
+    return std::nullopt;
+  }
+  for (std::size_t i = kPrefix.size(); i < dot; ++i) {
+    if (name[i] < '0' || name[i] > '9') {
+      return std::nullopt;
+    }
+  }
+  const std::string_view basename = name.substr(dot + 1);
+  for (const auto& role : kQwenMoeExpertTensors) {
+    if (basename == role.basename) {
+      return role;
+    }
+  }
+  return std::nullopt;
+}
+
+// The types of the two expert type mixes the qwen35moe expert kernels
+// execute (the BindKatMoe audit): the ROCmFP4 rule takes the FP4 pair on
+// every expert tensor, and the moe_kquant rule takes {Q4_K,Q5_K,Q6_K,Q8_0}
+// on the routed experts (gate.type == up.type) with Q8_0 shared experts.
+// Whether a type is kernel-taken is a property of the whole mix, so the
+// plan below decides per block, never per tensor.
+bool QwenMoeFp4Type(GgmlType type) noexcept {
+  return type == GgmlType::kQ4_0_ROCMFP4 ||
+         type == GgmlType::kQ4_0_ROCMFP4_FAST;
+}
+
+bool QwenMoeKQuantType(GgmlType type) noexcept {
+  return type == GgmlType::kQ4_K || type == GgmlType::kQ5_K ||
+         type == GgmlType::kQ6_K || type == GgmlType::kQ8_0;
+}
+
+// The types the host dequantizers (quant/ggml_dequant.*) read row-wise,
+// plus the plain float layouts. Q8_0_ROCMFPX is excluded on purpose: it
+// keeps its own lossless repack above.
+bool QwenMoeExpertReencodeReadable(GgmlType type) noexcept {
+  switch (type) {
+    case GgmlType::kF32:
+    case GgmlType::kF16:
+    case GgmlType::kBF16:
+    case GgmlType::kQ4_0:
+    case GgmlType::kQ4_1:
+    case GgmlType::kQ5_0:
+    case GgmlType::kQ8_0:
+    case GgmlType::kQ3_K:
+    case GgmlType::kQ4_K:
+    case GgmlType::kQ5_K:
+    case GgmlType::kQ6_K:
+    case GgmlType::kQ8_K:
+    case GgmlType::kIQ4_NL:
+    case GgmlType::kIQ4_XS:
+    case GgmlType::kIQ3_S:
+    case GgmlType::kQ4_0_ROCMFP4:
+    case GgmlType::kQ4_0_ROCMFP4_FAST:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Reads one row of any re-encodable type. `k` must be the row length the
+// type's blocks divide (the bind audit enforces the same alignment).
+void DequantizeQwenMoeExpertRow(GgmlType type, const void* src, float* dst,
+                                std::size_t k) noexcept {
+  switch (type) {
+    case GgmlType::kF32:
+      std::memcpy(dst, src, k * sizeof(float));
+      return;
+    case GgmlType::kBF16: {
+      const auto* bits = static_cast<const std::uint16_t*>(src);
+      for (std::size_t i = 0; i < k; ++i) {
+        dst[i] =
+            std::bit_cast<float>(static_cast<std::uint32_t>(bits[i]) << 16U);
+      }
+      return;
+    }
+    case GgmlType::kF16: {
+      const auto* bits = static_cast<const std::uint16_t*>(src);
+      for (std::size_t i = 0; i < k; ++i) {
+        dst[i] = quant::Fp16ToFloat(bits[i]);
+      }
+      return;
+    }
+    case GgmlType::kQ3_K:
+      quant::DequantizeQ3_K(src, dst, k);
+      return;
+    case GgmlType::kQ4_K:
+      quant::DequantizeQ4_K(src, dst, k);
+      return;
+    case GgmlType::kQ5_K:
+      quant::DequantizeQ5_K(src, dst, k);
+      return;
+    case GgmlType::kQ6_K:
+      quant::DequantizeQ6_K(src, dst, k);
+      return;
+    case GgmlType::kQ8_K:
+      quant::DequantizeQ8_K(src, dst, k);
+      return;
+    case GgmlType::kQ4_0:
+      quant::DequantizeQ4_0(src, dst, k);
+      return;
+    case GgmlType::kQ4_1:
+      quant::DequantizeQ4_1(src, dst, k);
+      return;
+    case GgmlType::kQ5_0:
+      quant::DequantizeQ5_0(src, dst, k);
+      return;
+    case GgmlType::kQ8_0:
+      quant::DequantizeQ8_0(src, dst, k);
+      return;
+    case GgmlType::kIQ4_NL:
+      quant::DequantizeIQ4_NL(src, dst, k);
+      return;
+    case GgmlType::kIQ4_XS:
+      quant::DequantizeIQ4_XS(src, dst, k);
+      return;
+    case GgmlType::kIQ3_S:
+      quant::DequantizeIQ3_S(src, dst, k);
+      return;
+    case GgmlType::kQ4_0_ROCMFP4:
+      quant::DequantizeROCMFP4_Dual(src, dst, k);
+      return;
+    case GgmlType::kQ4_0_ROCMFP4_FAST:
+      quant::DequantizeROCMFP4_Fast(src, dst, k);
+      return;
+    default:
+      return;  // unreachable: the plan only holds readable types
+  }
+}
+
+}  // namespace
+
+std::vector<GgufReader::QwenMoeExpertReencode>
+GgufReader::QwenMoeExpertReencodePlan(const GgufReader& reader) {
+  std::vector<QwenMoeExpertReencode> plan;
+  const auto arch = reader.GetMetadataString("general.architecture");
+  if (!arch.has_value() || !IsModelFamily(*arch, ModelFamilyId::kQwen35Moe)) {
+    return plan;
+  }
+  // The six expert tensors of one block: [routed gate, up, down | shared
+  // gate, up, down]. A block without all six is left alone; the bind audit
+  // refuses it with its own message.
+  struct Block {
+    const GgufTensorInfo* tensor[6] = {};
+  };
+  std::map<std::string_view, Block> blocks;
+  for (const auto& tensor : reader.tensors_) {
+    const auto role = QwenMoeExpertName(tensor.name);
+    if (!role.has_value()) {
+      continue;
+    }
+    const std::size_t dot = tensor.name.find('.', 4);
+    const std::string_view block = tensor.name.substr(4, dot - 4);
+    blocks[block].tensor[static_cast<std::size_t>(role->shared ? 3 : 0) +
+                         static_cast<std::size_t>(role->slot)] = &tensor;
+  }
+  for (const auto& [name, block] : blocks) {
+    if (std::any_of(std::begin(block.tensor), std::end(block.tensor),
+                    [](const GgufTensorInfo* t) { return t == nullptr; })) {
+      continue;
+    }
+    const auto type = [&block](std::size_t i) { return block.tensor[i]->type; };
+    // A mix the kernels already execute takes exactly the old path.
+    if ((QwenMoeFp4Type(type(0)) && QwenMoeFp4Type(type(1)) &&
+         QwenMoeFp4Type(type(2)) && QwenMoeFp4Type(type(3)) &&
+         QwenMoeFp4Type(type(4)) && QwenMoeFp4Type(type(5))) ||
+        (QwenMoeKQuantType(type(0)) && QwenMoeKQuantType(type(1)) &&
+         QwenMoeKQuantType(type(2)) && type(0) == type(1) &&
+         type(3) == GgmlType::kQ8_0 && type(4) == GgmlType::kQ8_0 &&
+         type(5) == GgmlType::kQ8_0)) {
+      continue;
+    }
+    // Otherwise the only mix Q8_0 re-encoding can reach is the K-quant
+    // rule: routed experts all in {Q4_K,Q5_K,Q6_K,Q8_0} with
+    // gate.type == up.type, shared experts Q8_0. Re-encode exactly what
+    // that needs; a type no host dequantizer reads stays for the audit to
+    // refuse (fail closed).
+    bool reencode[6] = {};
+    const auto projected = [&](std::size_t i) {
+      return reencode[i] ? GgmlType::kQ8_0 : type(i);
+    };
+    for (std::size_t i = 0; i < 3; ++i) {
+      reencode[i] =
+          !QwenMoeKQuantType(type(i)) && QwenMoeExpertReencodeReadable(type(i));
+    }
+    if (projected(0) != projected(1)) {
+      // The fused gate+up kernel needs one type: the re-encode lifts both
+      // sides to Q8_0 when it can read them.
+      if (QwenMoeExpertReencodeReadable(type(0))) {
+        reencode[0] = true;
+      }
+      if (QwenMoeExpertReencodeReadable(type(1))) {
+        reencode[1] = true;
+      }
+    }
+    for (std::size_t i = 3; i < 6; ++i) {
+      reencode[i] =
+          type(i) != GgmlType::kQ8_0 && QwenMoeExpertReencodeReadable(type(i));
+    }
+    for (std::size_t i = 0; i < 6; ++i) {
+      if (reencode[i]) {
+        plan.push_back({block.tensor[i]->name, type(i)});
+      }
+    }
+  }
+  return plan;
+}
+
+std::unique_ptr<GgufReader> GgufReader::RepackQwenMoeExperts(
+    std::unique_ptr<GgufReader> base, std::string* error_msg) {
+  if (base == nullptr) {
+    return nullptr;
+  }
+  const auto plan = QwenMoeExpertReencodePlan(*base);
+  if (plan.empty()) {
+    return base;
+  }
+
+  struct Target {
+    std::size_t index = 0;  // into base->tensors_
+    std::uint64_t row_elements = 0;
+    std::uint64_t rows = 0;
+    std::size_t src_row_bytes = 0;
+    std::size_t dst_row_bytes = 0;
+    std::size_t offset = 0;  // into the anonymous buffer
+    std::size_t bytes = 0;
+  };
+  std::vector<Target> targets;
+  targets.reserve(plan.size());
+  const auto fail = [error_msg](const char* message) {
+    if (error_msg != nullptr) {
+      *error_msg = message;
+    }
+    return nullptr;
+  };
+
+  const std::size_t alignment =
+      base->alignment_ != 0 ? static_cast<std::size_t>(base->alignment_) : 32;
+  std::size_t total = 0;
+  for (const auto& item : plan) {
+    const auto found = base->tensor_index_.find(item.name);
+    if (found == base->tensor_index_.end()) {
+      return fail("qwen35moe expert re-encode lost a planned tensor");
+    }
+    const auto& tensor = base->tensors_[found->second];
+    if (tensor.dimensions.empty() || tensor.data == nullptr) {
+      continue;  // the bind audit refuses it with its own message
+    }
+    const std::uint64_t row_elements = tensor.dimensions[0];
+    const std::uint64_t elements = tensor.ElementCount();
+    if (row_elements == 0 || elements % row_elements != 0) {
+      continue;
+    }
+    const std::size_t dst_row_bytes =
+        quant::QuantizedRowBytes(GgmlType::kQ8_0, row_elements);
+    const std::size_t src_row_bytes =
+        quant::EncodedSizeBytes(tensor.type, row_elements);
+    if (dst_row_bytes == 0 || src_row_bytes == 0) {
+      continue;  // not block aligned for Q8_0; the audit refuses it
+    }
+    const std::uint64_t rows = elements / row_elements;
+    if (rows > std::numeric_limits<std::size_t>::max() / dst_row_bytes) {
+      return fail("qwen35moe expert re-encode size overflows");
+    }
+    const std::size_t bytes = static_cast<std::size_t>(rows) * dst_row_bytes;
+    const std::size_t offset = (total + alignment - 1) / alignment * alignment;
+    if (offset > std::numeric_limits<std::size_t>::max() - bytes) {
+      return fail("qwen35moe expert re-encode buffer size overflows");
+    }
+    targets.push_back({found->second, row_elements, rows, src_row_bytes,
+                       dst_row_bytes, offset, bytes});
+    total = offset + bytes;
+  }
+  if (targets.empty()) {
+    return base;
+  }
+
+  void* buffer = mmap(nullptr, total, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (buffer == MAP_FAILED) {
+    return fail("Failed to allocate the qwen35moe expert re-encode buffer");
+  }
+  (void)madvise(buffer, total, MADV_HUGEPAGE);
+
+  // Row chunks of every target in one work queue, so the encode cannot
+  // finish with one tensor idle. Rows are independent.
+  struct Span {
+    std::size_t target = 0;
+    std::uint64_t row = 0;
+    std::uint64_t rows = 0;
+  };
+  std::vector<Span> spans;
+  for (std::size_t t = 0; t < targets.size(); ++t) {
+    const std::uint64_t rows = targets[t].rows;
+    for (std::uint64_t start = 0; start < rows; start += 2048) {
+      spans.push_back({t, start, std::min<std::uint64_t>(2048, rows - start)});
+    }
+  }
+  std::uint64_t widest_row = 0;
+  for (const auto& target : targets) {
+    widest_row = std::max<std::uint64_t>(widest_row, target.row_elements);
+  }
+  std::atomic<std::size_t> next{0};
+  const auto worker = [&] {
+    std::vector<float> row(static_cast<std::size_t>(widest_row));
+    while (true) {
+      const std::size_t index = next.fetch_add(1, std::memory_order_relaxed);
+      if (index >= spans.size()) {
+        return;
+      }
+      const auto& span = spans[index];
+      const auto& target = targets[span.target];
+      const auto& tensor = base->tensors_[target.index];
+      const auto* source =
+          static_cast<const std::uint8_t*>(tensor.data) +
+          static_cast<std::size_t>(span.row) * target.src_row_bytes;
+      auto* destination =
+          static_cast<std::uint8_t*>(buffer) + target.offset +
+          static_cast<std::size_t>(span.row) * target.dst_row_bytes;
+      for (std::uint64_t r = 0; r < span.rows; ++r) {
+        DequantizeQwenMoeExpertRow(
+            tensor.type, source + r * target.src_row_bytes, row.data(),
+            static_cast<std::size_t>(target.row_elements));
+        quant::QuantizeQ8_0(row.data(), destination + r * target.dst_row_bytes,
+                            static_cast<std::size_t>(target.row_elements));
+      }
+    }
+  };
+  {
+    std::vector<std::thread> threads;
+    const std::size_t worker_count = std::min<std::size_t>(
+        {16, spans.size(), std::max(1U, std::thread::hardware_concurrency())});
+    for (std::size_t i = 1; i < worker_count; ++i) {
+      threads.emplace_back(worker);
+    }
+    worker();
+    for (auto& thread : threads) {
+      thread.join();
+    }
+  }
+  if (mprotect(buffer, total, PROT_READ) != 0) {
+    const int saved = errno;
+    munmap(buffer, total);
+    if (error_msg != nullptr) {
+      *error_msg = std::string(
+                       "Failed to seal the qwen35moe expert "
+                       "re-encode buffer: ") +
+                   std::strerror(saved);
+    }
+    return nullptr;
+  }
+
+  auto repacked = std::unique_ptr<GgufReader>(new GgufReader());
+  repacked->version_ = base->version_;
+  repacked->alignment_ = base->alignment_;
+  repacked->metadata_ = base->metadata_;
+  repacked->tensors_ = base->tensors_;
+  repacked->tensor_index_ = base->tensor_index_;
+  // Unchanged tensors keep their bytes in the base regions (the base reader
+  // stays alive in shards_); only the re-encoded experts move to the
+  // anonymous region, so the loader registers it in place like a repack.
+  repacked->mapped_regions_ = base->mapped_regions_;
+  repacked->mapped_regions_.push_back({buffer, total, -1, /*anonymous=*/true});
+  repacked->identity_regions_ = base->identity_regions_.empty()
+                                    ? base->mapped_regions_
+                                    : base->identity_regions_;
+  std::map<std::string, std::array<std::string, 3>> groups;
+  for (const auto& target : targets) {
+    auto& tensor = repacked->tensors_[target.index];
+    tensor.data = static_cast<const std::uint8_t*>(buffer) + target.offset;
+    tensor.type = GgmlType::kQ8_0;
+    tensor.size_bytes = target.bytes;
+    tensor.offset = static_cast<std::uint64_t>(target.offset);
+    const auto& name = tensor.name;
+    const auto role = QwenMoeExpertName(name);
+    const std::size_t dot = name.find('.', 4);
+    const std::string block(name.substr(4, dot - 4));
+    const std::string key = block + (role->shared ? " shared" : " routed");
+    groups[key][static_cast<std::size_t>(role->slot)] =
+        std::string(ToString(base->tensors_[target.index].type));
+  }
+  repacked->anon_addr_ = buffer;
+  repacked->anon_size_ = total;
+  repacked->shards_.push_back(std::move(base));
+  // One line per re-encoded tensor group (a block's routed or shared side).
+  static constexpr const char* kSlotNames[3] = {"gate=", "up=", "down="};
+  for (const auto& [key, slots] : groups) {
+    const std::size_t space = key.find(' ');
+    std::string line;
+    for (std::size_t slot = 0; slot < slots.size(); ++slot) {
+      if (slots[slot].empty()) {
+        continue;
+      }
+      if (!line.empty()) {
+        line += " ";
+      }
+      line += kSlotNames[slot] + slots[slot];
+    }
+    std::fprintf(stderr,
+                 "qwen35moe: blk.%s %s experts re-encoded to Q8_0 (%s)\n",
+                 key.substr(0, space).c_str(), key.substr(space + 1).c_str(),
+                 line.c_str());
+  }
   return repacked;
 }
 

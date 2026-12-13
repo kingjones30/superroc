@@ -71,12 +71,20 @@ public:
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override;
   [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override;
 
+  /// The Qwen tokenizer's full vocabulary as constraint pieces: the raw
+  /// decoded piece of each token and whether it ends a turn, so
+  /// response_format and schema-constrained tool calls can decode under a
+  /// grammar.
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override;
+  [[nodiscard]] std::uint32_t VocabularySize() const override;
+
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const override;
   [[nodiscard]] std::optional<TextRunnerToken> RawPromptBos() const override;
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override;
-  /// Raon-1 mini has no constraint vocabulary: like Ling-3.0, its native
+  /// Without a response_format: like Ling-3.0, its native
   /// tool calls (the template's Qwen-family `<tool_call><function=...>`
   /// framing) are parsed after generation.
   [[nodiscard]] bool UnconstrainedNativeTools() const override { return true; }

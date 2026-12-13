@@ -117,6 +117,9 @@ void TestArtifactValidation() {
   using superroc::diagnostics::ValidateArtifactContent;
   superroc::diagnostics::MachineFingerprint fingerprint;
   fingerprint.canonical.cpu_model = "a \"quoted\" CPU";
+  // An artifact that validates carries a supported, detected architecture;
+  // an undetected GPU reads "unknown" and is rejected by design.
+  fingerprint.canonical.gpu_architecture = "gfx1151";
   fingerprint.fingerprint_id = fingerprint.canonical.ComputeFingerprintId();
   const auto valid = fingerprint.ToJson();
   Expect(ValidateArtifactContent(valid).is_valid,

@@ -37,6 +37,7 @@
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
+#include "src/models/qwen/mtp_reference.hpp"
 #endif
 
 namespace superroc::cli {
@@ -1321,6 +1322,41 @@ int RunBench(std::span<const char* const> args) {
       return 1;
     }
 
+    // Argument errors are reported before the weights load. Serve's
+    // embedded-MTP detection, decided from the file's metadata so an empty
+    // --mtp-model can be resolved the way serve resolves it.
+    const bool mtp_mode = opt.speculative_backend == "mtp";
+    std::string config_error;
+    const auto model_config = reader->ExtractModelConfig(&config_error);
+    if (!model_config.has_value()) {
+      std::cerr << "Error reading model config: " << config_error << "\n";
+      PrintModelLoadTime(model_load_start, false);
+      return 1;
+    }
+    // KAT-MTP: a KAT qwen35moe carries its nextn block in the model file, so
+    // an empty --mtp-model selects the embedded path instead of being
+    // refused. The weights loader refuses the file when the block it
+    // announces cannot be bound, so the metadata check matches the load.
+    const bool embedded_mtp =
+        model_config->is_moe && model_config->mtp_num_layers > 0;
+    // A dense file that carries its own MTP block is its own MTP file.
+    bool own_file_mtp = false;
+    if (mtp_mode && !embedded_mtp && !model_config->is_moe) {
+      std::string block_error;
+      own_file_mtp = speculative::QwenMtpWeights::LoadFromGguf(
+                         *reader, &block_error, false)
+                         .has_value();
+    }
+    if (mtp_mode && opt.mtp_model_path.empty() && !embedded_mtp &&
+        !own_file_mtp) {
+      std::cerr << "Error: MTP requires --mtp-model\n";
+      return 2;
+    }
+    if (opt.speculative_backend == "dflash2" && opt.dflash_model_path.empty()) {
+      std::cerr << "Error: DFlash2 requires --dflash-model\n";
+      return 2;
+    }
+
     int device_count = 0;
     if (hipGetDeviceCount(&device_count) != hipSuccess || device_count == 0) {
       std::cerr << "Error: No HIP GPU devices available for benchmarking.\n";
@@ -1376,30 +1412,37 @@ int RunBench(std::span<const char* const> args) {
     const auto& config = gpu_exec->GetConfig();
     std::shared_ptr<const hip::QwenMtpGpuModel> mtp_gpu_model;
     if (opt.speculative_backend == "mtp") {
-      std::string mtp_path = opt.mtp_model_path;
-      if (mtp_path.empty()) {
-        std::cerr << "MTP requires --mtp-model\n";
-        return 1;
-      }
-      auto mtp_reader_owner = core::GgufReader::OpenFile(
-          mtp_path, &err,
-          core::GgufReader::SidecarRole(mtp_path, opt.model_path));
-      if (mtp_reader_owner == nullptr) {
-        std::cerr << "Error loading MTP GGUF model: " << err << '\n';
-        return 1;
-      }
-      std::shared_ptr<const core::GgufReader> mtp_reader(
-          std::move(mtp_reader_owner));
-      // A MoE target binds the sidecar's own nextn block; a dense target keeps
-      // the standalone-sidecar pack.
+      std::string mtp_error;
       auto target_model = gpu_exec->GetSharedModel();
-      mtp_gpu_model = target_model->GetConfig().is_moe
-                          ? hip::QwenMtpGpuModel::CreateFromMoeSidecar(
-                                std::move(mtp_reader), target_model, &err)
-                          : hip::QwenMtpGpuModel::Create(std::move(mtp_reader),
-                                                         target_model, &err);
+      if (opt.mtp_model_path.empty()) {
+        // Serve's detection: an empty --mtp-model selects the target's own
+        // MTP block — embedded for a KAT MoE file, the file's own block for
+        // a dense file. Only a sidecar path opens a second GGUF.
+        mtp_gpu_model = embedded_mtp ? hip::QwenMtpGpuModel::CreateFromEmbedded(
+                                           target_model, &mtp_error)
+                                     : hip::QwenMtpGpuModel::Create(
+                                           reader, target_model, &mtp_error);
+      } else {
+        auto mtp_reader_owner = core::GgufReader::OpenFile(
+            opt.mtp_model_path, &mtp_error,
+            core::GgufReader::SidecarRole(opt.mtp_model_path, opt.model_path));
+        if (mtp_reader_owner == nullptr) {
+          std::cerr << "Error loading MTP GGUF model: " << mtp_error << '\n';
+          return 1;
+        }
+        std::shared_ptr<const core::GgufReader> mtp_reader(
+            std::move(mtp_reader_owner));
+        // A MoE target binds the sidecar's own nextn block; a dense target
+        // keeps the standalone-sidecar pack.
+        mtp_gpu_model =
+            target_model->GetConfig().is_moe
+                ? hip::QwenMtpGpuModel::CreateFromMoeSidecar(
+                      std::move(mtp_reader), target_model, &mtp_error)
+                : hip::QwenMtpGpuModel::Create(std::move(mtp_reader),
+                                               target_model, &mtp_error);
+      }
       if (mtp_gpu_model == nullptr) {
-        std::cerr << "Error creating GPU MTP model: " << err << '\n';
+        std::cerr << "Error creating GPU MTP model: " << mtp_error << '\n';
         return 1;
       }
       if (opt.verbose) {

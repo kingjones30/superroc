@@ -53,14 +53,16 @@ ALIASES = {
     "--spec-type": "spec_type",
     "--spec-draft-n-max": "spec_n_max",
     "--pooling": "pooling",
+    "--parallel": "parallel", "-np": "parallel",
 }
 
 USAGE = """usage: llama-server [llama-server flags]
 
 Super Roc shim for Lemonade's llama.cpp backend. Models in a Super Roc
 family run on `superroc serve`; all others run on the stock llama-server
-with these same flags. Set SUPERROC_SHIM_DRYRUN=1 to print the chosen
-command as JSON instead of running it. See docs/LEMONADE.md.
+with these same flags. --parallel/-np N maps to superroc serve's -j N
+(preallocated request sessions). Set SUPERROC_SHIM_DRYRUN=1 to print the
+chosen command as JSON instead of running it. See docs/LEMONADE.md.
 """
 
 
@@ -256,10 +258,19 @@ def build_superroc_argv(values, binary):
     served = os.path.basename(model)
     if served.lower().endswith(".gguf"):
         served = served[:-5]
+    # --parallel/-np N and -j N both size the pool of parallel decode
+    # sessions, so the value maps straight across.
+    sessions = values.get("parallel") or "1"
+    try:
+        sessions_n = int(sessions)
+    except ValueError:
+        raise Fallback("bad parallel %r" % sessions)
+    if sessions_n < 1:
+        raise Fallback("bad parallel %r" % sessions)
     argv = [binary, "serve",
             "-i", values.get("host") or "127.0.0.1",
             "-p", values.get("port") or "8080",
-            "-j", "1",
+            "-j", sessions,
             "llm", "-m", model,
             "--served-model-name", served, "--accept-any-model-name"]
     ctx = values.get("ctx")

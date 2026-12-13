@@ -32,9 +32,11 @@ std::uint32_t ParseUint(std::string_view str) {
 }  // namespace
 
 LinuxSysfs::LinuxSysfs(const std::filesystem::path& sys_root,
-                       const std::filesystem::path& proc_root)
+                       const std::filesystem::path& proc_root,
+                       const std::filesystem::path& rocm_root)
     : sys_root_(std::filesystem::absolute(sys_root)),
-      proc_root_(std::filesystem::absolute(proc_root)) {}
+      proc_root_(std::filesystem::absolute(proc_root)),
+      rocm_root_(std::filesystem::absolute(rocm_root)) {}
 
 std::optional<std::string> LinuxSysfs::ReadFile(
     const std::filesystem::path& path) const {
@@ -144,6 +146,25 @@ std::optional<HostMemInfo> LinuxSysfs::QueryMemInfo() const {
     }
   }
   return mem_info;
+}
+
+std::optional<std::string> LinuxSysfs::QueryRocmVersion() const {
+  std::ifstream file(rocm_root_ / ".info" / "version");
+  if (!file.is_open()) {
+    return std::nullopt;
+  }
+  std::string line;
+  if (!std::getline(file, line)) {
+    return std::nullopt;
+  }
+  while (!line.empty() && (line.back() == '\n' || line.back() == '\r' ||
+                           line.back() == ' ' || line.back() == '\t')) {
+    line.pop_back();
+  }
+  if (line.empty()) {
+    return std::nullopt;
+  }
+  return line;
 }
 
 std::vector<SysfsGpuDevice> LinuxSysfs::QueryDrmGpuDevices() const {

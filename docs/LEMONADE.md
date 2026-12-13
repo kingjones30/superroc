@@ -18,6 +18,10 @@ header:
 So one Lemonade keeps serving every model it served before; Super Roc
 models just run on the faster engine.
 
+`llama-server`'s `--parallel`/`-np N` maps to `superroc serve`'s `-j N`
+(the pool of parallel request sessions); the other mapped flags keep their
+existing behaviour.
+
 ## Requirements
 
 - AMD Strix Halo (gfx1151) machine with ROCm installed.

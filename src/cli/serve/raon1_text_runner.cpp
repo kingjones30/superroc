@@ -136,6 +136,19 @@ std::vector<TextExecutionPlan> Raon1TextRunner::SupportedPlans() const {
   return plans;
 }
 
+std::shared_ptr<const sampling::ConstraintVocabulary>
+Raon1TextRunner::BuildConstraintVocabulary() const {
+  return std::make_shared<const sampling::ConstraintVocabulary>(
+      tokenizer_->GetVocabSize(), [this](std::uint32_t id) {
+        return sampling::ConstraintVocabulary::Piece{
+            tokenizer_->DecodeTokenCopy(id), tokenizer_->IsStopToken(id)};
+      });
+}
+
+std::uint32_t Raon1TextRunner::VocabularySize() const {
+  return static_cast<std::uint32_t>(tokenizer_->GetVocabSize());
+}
+
 std::vector<TextRunnerToken> Raon1TextRunner::Tokenize(
     std::string_view text) const {
   return tokenizer_->Encode(text);
