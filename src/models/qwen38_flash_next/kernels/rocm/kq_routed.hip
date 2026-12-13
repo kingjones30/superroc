@@ -40,7 +40,7 @@ __host__ __device__ inline float HalfBitsToFloat(std::uint16_t h) {
     bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
   }
   float f;
-  std::memcpy(&f, &bits, sizeof(f));
+  __builtin_memcpy(&f, &bits, sizeof(f));
   return f;
 }
 

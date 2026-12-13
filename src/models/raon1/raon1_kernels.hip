@@ -382,7 +382,7 @@ __device__ __forceinline__ float DecodeQ5_0(const Q5_0Block& blk, float* qv) {
       static_cast<std::uint16_t>(blk.d[0]) | (static_cast<std::uint16_t>(blk.d[1]) << 8);
   const float d = HalfToFloat(h);
   std::uint32_t qh_bits = 0;
-  std::memcpy(&qh_bits, blk.qh, 4);
+  __builtin_memcpy(&qh_bits, blk.qh, 4);
 #pragma unroll
   for (int j = 0; j < 16; ++j) {
     const int hi0 = static_cast<int>((qh_bits >> j) & 1U) << 4;
@@ -1081,7 +1081,7 @@ __device__ __forceinline__ float AbsorbWeight(const void* w, std::size_t i) {
         static_cast<std::uint32_t>(static_cast<const std::uint16_t*>(w)[i])
         << 16;
     float f = 0.0F;
-    std::memcpy(&f, &bits, sizeof(f));
+    __builtin_memcpy(&f, &bits, sizeof(f));
     return f;
   } else {
     return static_cast<const float*>(w)[i];
