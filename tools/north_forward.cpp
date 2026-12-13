@@ -9,9 +9,18 @@
 //   north_forward <model.gguf> verify <prompt.txt> <width> <positions>
 //   north_forward <model.gguf> snapshot <prompt.txt> <split> <n_gen>
 //   north_forward <model.gguf> topk <prompt.txt> <n_positions>
+//   north_forward <model.gguf> ppl-prefill <ids.txt> [n_ctx] [first]
+//   north_forward <model.gguf> prefill-logits <ids.txt> <n> <out.bin>
+//   north_forward <model.gguf> taps <ids.txt> <n> <out.bin>
+// ppl-prefill scores through ForwardPromptBatch (the prompt route the
+// SUPERROC_NORTH_PREFILL_ROWS switch selects); prefill-logits writes the
+// per-row logits of the first n prompt rows (batched route via row
+// materialisation, rows route via the verification logits); taps writes
+// the [n][5][hidden] drafter tap capture (layers 2, 13, 24, 35, 46).
 // SUPERROC_NORTH_DUMP=<file> also writes every scored position's argmax
 // and loss; the results with and without it must agree.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -186,6 +195,175 @@ int main(int argc, char** argv) {
       const double ppl = std::exp(sum_nll / static_cast<double>(count));
       std::printf("PPL %.6f scored_tokens=%zu n_ctx=%u first=%u mode=%s\n",
                   ppl, count, n_ctx, first, mode.c_str());
+      return 0;
+    }
+
+    if (mode == "ppl-prefill") {
+      const std::uint32_t n_ctx =
+          argc > 4 ? static_cast<std::uint32_t>(std::stoul(argv[4])) : 512;
+      const std::uint32_t first =
+          argc > 5 ? static_cast<std::uint32_t>(std::stoul(argv[5]))
+                   : n_ctx / 2;
+      if (ids.size() < n_ctx) {
+        throw std::runtime_error("ids shorter than one chunk");
+      }
+      auto executor = MakeExecutor(argv[1], n_ctx);
+      double sum_nll = 0.0;
+      std::size_t count = 0;
+      executor->Reset();
+      const bool rows_route =
+          std::getenv("SUPERROC_NORTH_PREFILL_ROWS") != nullptr &&
+          std::string(std::getenv("SUPERROC_NORTH_PREFILL_ROWS")) == "1";
+      if (rows_route) {
+        // The rows route keeps its per-row logits in the verification
+        // buffer, not in the prompt batch hidden rows.
+        std::uint32_t start = 0;
+        while (start < n_ctx) {
+          const std::uint32_t rows =
+              std::min<std::uint32_t>(8, n_ctx - start);
+          const auto chunk = std::span<const Token>(ids).subspan(start, rows);
+          (void)executor->ForwardVerificationChunk(chunk, start, true);
+          const auto all = executor->GetVerificationLogits();
+          const std::size_t vocab = executor->GetConfig().vocab_size;
+          for (std::uint32_t r = 0; r < rows; ++r) {
+            const std::uint32_t pos = start + r;
+            if (pos < first || pos + 1 >= n_ctx) {
+              continue;
+            }
+            sum_nll += TokenNll(
+                all.subspan(static_cast<std::size_t>(r) * vocab, vocab),
+                ids[pos + 1]);
+            ++count;
+          }
+          start += rows;
+        }
+        const double ppl = std::exp(sum_nll / static_cast<double>(count));
+        std::printf("PPL %.6f scored_tokens=%zu n_ctx=%u first=%u mode=%s\n",
+                    ppl, count, n_ctx, first, mode.c_str());
+        return 0;
+      }
+      std::uint32_t start = 0;
+      while (start < n_ctx) {
+        const std::uint32_t rows = std::min<std::uint32_t>(512, n_ctx - start);
+        const auto chunk = std::span<const Token>(ids).subspan(start, rows);
+        (void)executor->ForwardPromptBatch(chunk, start, false);
+        for (std::uint32_t r = 0; r < rows; ++r) {
+          const std::uint32_t pos = start + r;
+          if (pos < first || pos + 1 >= n_ctx) {
+            continue;
+          }
+          executor->MaterializeFlintRowLogits(r);
+          const auto logits = executor->CopyLastLogits();
+          sum_nll += TokenNll(logits, ids[pos + 1]);
+          ++count;
+        }
+        start += rows;
+      }
+      const double ppl = std::exp(sum_nll / static_cast<double>(count));
+      std::printf("PPL %.6f scored_tokens=%zu n_ctx=%u first=%u mode=%s\n",
+                  ppl, count, n_ctx, first, mode.c_str());
+      return 0;
+    }
+
+    if (mode == "prefill-logits") {
+      if (argc < 6) {
+        throw std::runtime_error("prefill-logits needs n and an output file");
+      }
+      const std::uint32_t n =
+          static_cast<std::uint32_t>(std::stoul(argv[4]));
+      if (ids.size() < n) {
+        throw std::runtime_error("ids shorter than n");
+      }
+      std::ofstream out(argv[5], std::ios::binary);
+      if (!out) {
+        throw std::runtime_error("cannot open logits output");
+      }
+      auto executor = MakeExecutor(argv[1], 8192);
+      const std::size_t vocab = executor->GetConfig().vocab_size;
+      const bool rows_route =
+          std::getenv("SUPERROC_NORTH_PREFILL_ROWS") != nullptr &&
+          std::string(std::getenv("SUPERROC_NORTH_PREFILL_ROWS")) == "1";
+      executor->Reset();
+      if (rows_route) {
+        std::uint32_t start = 0;
+        while (start < n) {
+          const std::uint32_t rows = std::min<std::uint32_t>(8, n - start);
+          const auto chunk = std::span<const Token>(ids).subspan(start, rows);
+          (void)executor->ForwardVerificationChunk(chunk, start, true);
+          const auto all = executor->GetVerificationLogits();
+          if (all.size() < static_cast<std::size_t>(rows) * vocab) {
+            throw std::runtime_error("verification logits short");
+          }
+          out.write(reinterpret_cast<const char*>(all.data()),
+                    static_cast<std::streamsize>(rows * vocab * sizeof(float)));
+          start += rows;
+        }
+      } else {
+        std::uint32_t start = 0;
+        while (start < n) {
+          const std::uint32_t rows = std::min<std::uint32_t>(512, n - start);
+          const auto chunk = std::span<const Token>(ids).subspan(start, rows);
+          (void)executor->ForwardPromptBatch(chunk, start, false);
+          for (std::uint32_t r = 0; r < rows; ++r) {
+            executor->MaterializeFlintRowLogits(r);
+            const auto logits = executor->CopyLastLogits();
+            out.write(reinterpret_cast<const char*>(logits.data()),
+                      static_cast<std::streamsize>(vocab * sizeof(float)));
+          }
+          start += rows;
+        }
+      }
+      std::printf("LOGITS rows=%u vocab=%zu route=%s\n", n, vocab,
+                  rows_route ? "rows" : "batched");
+      return 0;
+    }
+
+    if (mode == "taps") {
+      if (argc < 6) {
+        throw std::runtime_error("taps needs n and an output file");
+      }
+      const std::uint32_t n =
+          static_cast<std::uint32_t>(std::stoul(argv[4]));
+      if (ids.size() < n) {
+        throw std::runtime_error("ids shorter than n");
+      }
+      std::ofstream out(argv[5], std::ios::binary);
+      if (!out) {
+        throw std::runtime_error("cannot open taps output");
+      }
+      auto executor = MakeExecutor(argv[1], 8192);
+      const std::array<std::uint32_t, 5> tap_layers{2, 13, 24, 35, 46};
+      executor->SetPromptHiddenCapture(
+          true, std::span<const std::uint32_t>(tap_layers), 0);
+      const bool rows_route =
+          std::getenv("SUPERROC_NORTH_PREFILL_ROWS") != nullptr &&
+          std::string(std::getenv("SUPERROC_NORTH_PREFILL_ROWS")) == "1";
+      executor->Reset();
+      std::size_t written = 0;
+      if (rows_route) {
+        std::uint32_t start = 0;
+        while (start < n) {
+          const std::uint32_t rows = std::min<std::uint32_t>(8, n - start);
+          const auto chunk = std::span<const Token>(ids).subspan(start, rows);
+          (void)executor->ForwardVerificationChunk(chunk, start, false);
+          const auto hidden = executor->GetVerificationHiddenStates();
+          out.write(reinterpret_cast<const char*>(hidden.data()),
+                    static_cast<std::streamsize>(hidden.size() *
+                                                 sizeof(float)));
+          written += hidden.size();
+          start += rows;
+        }
+      } else {
+        (void)executor->ForwardPromptBatch(
+            std::span<const Token>(ids).subspan(0, n), 0, false);
+        const auto hidden = executor->GetPromptHiddenStates();
+        out.write(reinterpret_cast<const char*>(hidden.data()),
+                  static_cast<std::streamsize>(hidden.size() * sizeof(float)));
+        written += hidden.size();
+      }
+      executor->SetPromptHiddenCapture(false);
+      std::printf("TAPS floats=%zu route=%s\n", written,
+                  rows_route ? "rows" : "batched");
       return 0;
     }
 

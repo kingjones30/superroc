@@ -2599,6 +2599,92 @@ FlintLaunchStatus LaunchCohere2MoeRouterF16Rows(
   return CheckLaunch("cohere2moe router rows launch failed");
 }
 
+namespace {
+
+// Batched pick for the family: one block per token over logits the caller
+// computed with a GEMM. Same selection as the fused router's kNoRenorm
+// pick: sigmoid scores, larger wins, equal -> lower id, NaN never wins;
+// weights are the sigmoid scores themselves (no bias, no renormalisation).
+__global__ void Cohere2MoePickBatchKernel(const float* __restrict__ logits,
+                                          std::uint32_t n_expert,
+                                          std::uint32_t n_tokens,
+                                          std::uint32_t n_used,
+                                          int* __restrict__ ids,
+                                          float* __restrict__ weights) {
+  const std::uint32_t t = blockIdx.x;
+  if (t >= n_tokens) {
+    return;
+  }
+  const std::uint32_t e = threadIdx.x;
+  __shared__ float p_sh[kFlintFuseThreads];
+  __shared__ float red_v[kFlintFuseThreads];
+  __shared__ int red_i[kFlintFuseThreads];
+  __shared__ int esel[8];
+  constexpr int kNoExpert = std::numeric_limits<int>::max();
+  float sel = -INFINITY;
+  if (e < n_expert) {
+    const float logit = logits[static_cast<std::size_t>(t) * n_expert + e];
+    const float p = 1.0F / (1.0F + expf(-logit));
+    p_sh[e] = p;
+    sel = p;
+    if (!(sel == sel)) {
+      sel = -INFINITY;
+    }
+  }
+  bool taken = e >= n_expert;
+  for (std::uint32_t i = 0; i < n_used; ++i) {
+    red_v[e] = taken ? -INFINITY : sel;
+    red_i[e] = taken ? kNoExpert : static_cast<int>(e);
+    __syncthreads();
+    for (std::uint32_t s = blockDim.x / 2U; s > 0U; s >>= 1U) {
+      if (e < s) {
+        const float ov = red_v[e + s];
+        const int oi = red_i[e + s];
+        if (ov > red_v[e] || (ov == red_v[e] && oi < red_i[e])) {
+          red_v[e] = ov;
+          red_i[e] = oi;
+        }
+      }
+      __syncthreads();
+    }
+    const int best = red_i[0];
+    __syncthreads();
+    if (static_cast<int>(e) == best) {
+      taken = true;
+    }
+    if (e == 0) {
+      esel[i] = best;
+    }
+  }
+  if (e != 0) {
+    return;
+  }
+  int* irow = ids + static_cast<std::size_t>(t) * n_used;
+  float* wrow = weights + static_cast<std::size_t>(t) * n_used;
+  for (std::uint32_t i = 0; i < n_used; ++i) {
+    irow[i] = esel[i];
+    wrow[i] = p_sh[esel[i]];
+  }
+}
+
+}  // namespace
+
+FlintLaunchStatus LaunchCohere2MoePickBatch(const float* logits,
+                                            std::uint32_t n_expert,
+                                            std::uint32_t n_tokens,
+                                            std::uint32_t n_used, int* ids,
+                                            float* weights,
+                                            hipStream_t stream) {
+  if (logits == nullptr || ids == nullptr || weights == nullptr ||
+      n_expert == 0 || n_expert > kFlintFuseThreads || n_tokens == 0 ||
+      n_used == 0 || n_used > 8U || n_used > n_expert) {
+    return Bad("cohere2moe pick batch refused by host audit");
+  }
+  Cohere2MoePickBatchKernel<<<n_tokens, kFlintFuseThreads, 0, stream>>>(
+      logits, n_expert, n_tokens, n_used, ids, weights);
+  return CheckLaunch("cohere2moe pick batch launch failed");
+}
+
 FlintLaunchStatus LaunchFlintWriteKvDevPos(
     const float* k, const float* v, float* k_cache, float* v_cache,
     std::uint32_t layer, const std::uint32_t* d_pos,

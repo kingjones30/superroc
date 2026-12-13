@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -820,13 +821,22 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptChunk(
     throw std::length_error("prompt exceeds the GPU context length");
   }
   if (config.cohere2moe && batch >= 2) {
-    // Batched prompt pass: sub-chunks of at most eight rows through the
-    // rows pass (shared weight reads, per-row positions), which runs the
-    // one-token arithmetic per row.
+    static const bool route_logged = [] {
+      std::fprintf(stderr, "north prefill route: %s\n",
+                   NorthPrefillRowsEnabled() ? "rows" : "batched");
+      return true;
+    }();
+    (void)route_logged;
+    if (!NorthPrefillRowsEnabled()) {
+      return ForwardFlintPromptBatch(prompt_tokens, start_pos, compute_logits);
+    }
+    // Rows prompt route (SUPERROC_NORTH_PREFILL_ROWS=1): sub-chunks of at
+    // most eight rows through the rows pass (shared weight reads, per-row
+    // positions), which runs the one-token arithmetic per row.
     tokenization::TokenId next = 0;
     std::size_t last_rows = 0;
     for (std::size_t off = 0; off < batch;) {
-      const std::size_t rows = std::min<std::size_t>(8, batch - off);
+      const std::size_t rows = models::flint::NorthRowsSubChunk(batch - off);
       const auto predictions = ForwardFlintVerificationRows(
           prompt_tokens.subspan(off, rows),
           start_pos + static_cast<std::uint32_t>(off), true);

@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "src/models/flint/north_prefill_plan.hpp"
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
@@ -77,6 +79,15 @@ inline bool FlintKv16DecodeEnabled() {
     const char* env = std::getenv("SUPERROC_FLINT_KV16_DECODE");
     return env != nullptr && env[0] == '1' && env[1] == '\0';
   }();
+  return enabled;
+}
+
+// North Mini Code (cohere2moe): SUPERROC_NORTH_PREFILL_ROWS=1 selects the
+// rows prompt route (the exact one-token arithmetic per row); unset and
+// every other value select the batched prompt route. Read once.
+inline bool NorthPrefillRowsEnabled() {
+  static const bool enabled = models::flint::NorthPrefillRowsSelected(
+      std::getenv("SUPERROC_NORTH_PREFILL_ROWS"));
   return enabled;
 }
 
@@ -575,6 +586,14 @@ inline constexpr std::uint32_t kFlintAttnPartialSplits = 128U * 8U;
     const float* x, const void* gate_inp_f16, std::uint32_t k,
     std::uint32_t n_expert, std::uint32_t n_used, std::uint32_t rows,
     float* logits, int* ids, float* weights, hipStream_t stream);
+
+// North Mini Code (cohere2moe): batched top-k pick over GEMM router logits
+// (one block per token): sigmoid scores, no bias, weights are the sigmoid
+// scores themselves (no renormalisation), same selection as the fused
+// router's no-renorm pick.
+[[nodiscard]] FlintLaunchStatus LaunchCohere2MoePickBatch(
+    const float* logits, std::uint32_t n_expert, std::uint32_t n_tokens,
+    std::uint32_t n_used, int* ids, float* weights, hipStream_t stream);
 
 // Prompt-pass attention for a layer with 32 query heads, 4 KV heads and
 // head_dim 128 (window 0 = full attention, else a sliding window of that many

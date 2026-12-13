@@ -7,3 +7,6 @@ endfunction()
 
 add_north_cpu_test(north_config_test
   tests/models/north/north_config_test.cpp)
+
+add_north_cpu_test(north_prefill_plan_test
+  tests/models/north/north_prefill_plan_test.cpp)

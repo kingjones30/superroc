@@ -524,6 +524,17 @@ void LaunchDequantizeToBf16(core::GgmlType type, const void* w,
     }
     return;
   }
+  if (type == core::GgmlType::kIQ3_XXS || type == core::GgmlType::kIQ4_XS) {
+    // Elementwise decoder (QuantBlockElement carries these grids); used by
+    // the North Mini Code stock file's expert gate/up and down tensors.
+    constexpr unsigned int threads = 256;
+    const unsigned int grid =
+        static_cast<unsigned int>((n_elems + threads - 1) / threads);
+    DequantizeRocmFp4ToBf16Kernel<<<grid, threads, 0, stream>>>(type, w, out,
+                                                                n_elems);
+    SUPERROC_CHECK_LAUNCH("DequantizeIQToBf16Kernel");
+    return;
+  }
   if (type == core::GgmlType::kQ4_0_ROCMFP4 ||
       type == core::GgmlType::kQ4_0_ROCMFP4_FAST) {
     if (n_elems % 32 != 0) {
