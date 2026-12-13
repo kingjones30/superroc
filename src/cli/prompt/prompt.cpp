@@ -955,9 +955,12 @@ superroc::hip::QwenExecutionPolicy GlimmerAwarePolicy(
                  superroc::core::ModelFamilyId::kFlint) ||
              superroc::core::IsModelFamily(
                  reader.GetMetadataString("general.architecture").value_or(""),
-                 superroc::core::ModelFamilyId::kMiniCpm5Moe)) {
-    // MiniCPM5 runs on the Flint chassis, so it takes Flint's caches (serve
-    // picks them from config.flint).
+                 superroc::core::ModelFamilyId::kMiniCpm5Moe) ||
+             superroc::core::IsModelFamily(
+                 reader.GetMetadataString("general.architecture").value_or(""),
+                 superroc::core::ModelFamilyId::kCohere2Moe)) {
+    // MiniCPM5 and North Mini Code run on the Flint chassis, so they take
+    // Flint's caches (serve picks them from config.flint).
     policy.kv_cache_storage = superroc::hip::QwenKvCacheStorage::kFp32;
     policy.fuse_qk_norm_rope_kv = false;
     policy.glimmer_fp16_kv = true;

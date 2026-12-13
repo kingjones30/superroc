@@ -19,6 +19,7 @@
 #include "src/models/flint/hip/flint_attention.hpp"
 #include "src/models/glimmer/hip/glimmer_decode.hpp"
 #include "src/models/lfm2/hip/lfm2_kernels.hpp"
+#include "src/models/llama/hip/llama_rope.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
@@ -181,6 +182,231 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
       ffn_x_qs != nullptr && ffn_x_ds != nullptr;
   for (std::uint32_t l = 0; l < config.num_layers; ++l) {
     const auto& layer = weights.layers[l];
+    if (config.cohere2moe) {
+      // Parallel block: attention and FFN both read the one normed input;
+      // the layer output is hidden + attention + FFN. RoPE runs in every
+      // layer; the window applies on the windowed layers only. No q/k
+      // norm, no sinks, no gate, no shared expert, no router bias.
+      LaunchGEMV(layer.attn_q.data, layer.attn_q.type,
+                 scratch.decode.normed.data(), scratch.attention.q.data(),
+                 attn, hidden, arena.stream);
+      LaunchGEMV(layer.attn_k.data, layer.attn_k.type,
+                 scratch.decode.normed.data(), scratch.attention.k.data(),
+                 kv, hidden, arena.stream);
+      LaunchGEMV(layer.attn_v.data, layer.attn_v.type,
+                 scratch.decode.normed.data(), scratch.attention.v.data(),
+                 kv, hidden, arena.stream);
+      const std::uint32_t* d_pos_n = scratch.decode.prompt_tokens.data() + 1;
+      if (config.LayerUsesRope(l)) {
+        LaunchRoPENorm(scratch.attention.q.data(),
+                       scratch.attention.k.data(), heads, kv_heads, head_dim,
+                       rotary_dim, d_pos_n, rope_theta, arena.stream);
+      }
+      Require(LaunchFlintWriteKvDevPos(
+          scratch.attention.k.data(), scratch.attention.v.data(),
+          arena.d_kv_cache, v_cache, l, d_pos_n, max_ctx, kv_heads,
+          head_dim, arena.stream));
+      const bool kv16_n = (FlintKv16DecodeEnabled() ||
+                           Cohere2MoeKvF16Enabled()) &&
+                          arena.d_glimmer_kv_f16 != nullptr;
+      const bool kv8_n = FlintKv8DecodeEnabled() &&
+                         arena.d_flint_kv8_values != nullptr &&
+                         arena.d_flint_kv8_scales != nullptr;
+      if (kv16_n || kv8_n) {
+        Require(LaunchFlintWriteKvF16DevPos(
+            scratch.attention.k.data(), scratch.attention.v.data(),
+            arena.d_glimmer_kv_f16, l, d_pos_n, max_ctx, kv_heads, head_dim,
+            plane, arena.stream));
+      }
+      if (kv8_n) {
+        Require(LaunchFlintWriteKvI8DevPos(
+            scratch.attention.k.data(), scratch.attention.v.data(),
+            arena.d_flint_kv8_values, arena.d_flint_kv8_scales, l, d_pos_n,
+            max_ctx, kv_heads, head_dim, plane, plane / head_dim,
+            arena.stream));
+      }
+      const std::uint32_t window_n = config.LayerSwaWindow(l);
+      const std::uint32_t n_splits_n = window_n == 0U
+                                           ? FlintSplitsFullForPos(pos)
+                                           : FlintSplitsSwaForPos(pos);
+      if (kv8_n) {
+        const void* k_i8 = arena.d_flint_kv8_values;
+        const void* v_i8 = static_cast<const std::int8_t*>(k_i8) + plane;
+        const float* k_sc = arena.d_flint_kv8_scales;
+        const float* v_sc = k_sc + plane / head_dim;
+        Require(LaunchFlintDecodeAttentionI8(
+            scratch.attention.q.data(), k_i8, k_sc, v_i8, v_sc,
+            scratch.ssm.out.data(), l, d_pos_n, window_n, max_ctx, heads,
+            kv_heads, head_dim, n_splits_n, arena.d_lfm2_attn_partial,
+            nullptr, arena.stream));
+      } else if (kv16_n) {
+        const void* k_f16 = arena.d_glimmer_kv_f16;
+        const void* v_f16 =
+            static_cast<const std::uint16_t*>(k_f16) + plane;
+        Require(LaunchFlintDecodeAttentionF16(
+            scratch.attention.q.data(), k_f16, v_f16,
+            scratch.ssm.out.data(), l, d_pos_n, window_n, max_ctx, heads,
+            kv_heads, head_dim, n_splits_n, arena.d_lfm2_attn_partial,
+            nullptr, arena.stream));
+      } else {
+        Require(LaunchFlintDecodeAttention(
+            scratch.attention.q.data(), arena.d_kv_cache, v_cache,
+            scratch.ssm.out.data(), l, d_pos_n, window_n, max_ctx, heads,
+            kv_heads, head_dim, n_splits_n, arena.d_lfm2_attn_partial,
+            nullptr, arena.stream));
+      }
+      LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
+                 scratch.ssm.out.data(), scratch.attention.output.data(),
+                 hidden, attn, arena.stream);
+      if (!layer.is_moe) {
+        LaunchFusedSwiGLUGEMV(layer.ffn_gate.data, layer.ffn_gate.type,
+                              layer.ffn_up.data, layer.ffn_up.type,
+                              scratch.decode.normed.data(),
+                              scratch.ffn.activation.data(), intermediate,
+                              hidden, arena.stream);
+        LaunchGEMV(layer.ffn_down.data, layer.ffn_down.type,
+                   scratch.ffn.activation.data(), scratch.ffn.out.data(),
+                   hidden, intermediate, arena.stream);
+      } else {
+        const void* gate_f16_n =
+            arena.d_flint_router_f16 != nullptr
+                ? static_cast<const void*>(
+                      static_cast<const char*>(arena.d_flint_router_f16) +
+                      static_cast<std::size_t>(l) * n_expert * hidden * 2U)
+                : nullptr;
+        if (gate_f16_n == nullptr) {
+          throw std::runtime_error(
+              "cohere2moe decode requires the F16 router copy");
+        }
+        Require(LaunchCohere2MoeRouterF16(
+            scratch.decode.normed.data(), gate_f16_n,
+            static_cast<std::uint32_t>(hidden), n_expert, n_used,
+            arena.d_moe_logits, arena.d_moe_ids, arena.d_moe_weights,
+            arena.stream));
+        const bool fp4_separate =
+            !layer.ffn_gate_exps.empty() &&
+            IsRocmFp4(layer.ffn_gate_exps.type) &&
+            IsRocmFp4(layer.ffn_up_exps.type) &&
+            IsRocmFp4(layer.ffn_down_exps.type) &&
+            layer.ffn_gate_exps.type == layer.ffn_up_exps.type &&
+            layer.ffn_gate_exps.type == layer.ffn_down_exps.type;
+        if (fp4_separate) {
+          const int rc = superroc_fp4_expert_ffn_dev(
+              static_cast<int>(layer.ffn_gate_exps.type),
+              layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+              layer.ffn_down_exps.data, scratch.decode.normed.data(),
+              arena.d_moe_ids, arena.d_moe_weights,
+              static_cast<int>(n_used), static_cast<int>(n_expert),
+              static_cast<int>(hidden), static_cast<int>(expert_ff), 0.0F,
+              scratch.ffn.out.data(), arena.stream);
+          if (rc != SUPERROC_FP4_OK) {
+            throw std::runtime_error("cohere2moe decode experts failed");
+          }
+        } else {
+          std::vector<std::int32_t> h_ids(n_used);
+          std::vector<float> h_weights(n_used);
+          HIP_CHECK(hipMemcpyAsync(h_ids.data(), arena.d_moe_ids,
+                                   n_used * sizeof(std::int32_t),
+                                   hipMemcpyDeviceToHost, arena.stream));
+          HIP_CHECK(hipMemcpyAsync(h_weights.data(), arena.d_moe_weights,
+                                   n_used * sizeof(float),
+                                   hipMemcpyDeviceToHost, arena.stream));
+          HIP_CHECK(hipStreamSynchronize(arena.stream));
+          HIP_CHECK(hipMemsetAsync(scratch.ffn.out.data(), 0,
+                                   hidden * sizeof(float), arena.stream));
+          const std::size_t gate_row_bytes =
+              superroc::quant::EncodedSizeBytes(layer.ffn_gate_exps.empty()
+                                                    ? layer.ffn_gate_up_exps.type
+                                                    : layer.ffn_gate_exps.type,
+                                                hidden);
+          (void)gate_row_bytes;
+          for (std::uint32_t j = 0; j < n_used; ++j) {
+            const std::int32_t expert = h_ids[j];
+            if (expert < 0 || static_cast<std::uint32_t>(expert) >= n_expert) {
+              throw std::runtime_error("cohere2moe router id out of range");
+            }
+            const std::size_t e = static_cast<std::size_t>(expert);
+            const void* gate_ptr = nullptr;
+            const void* up_ptr = nullptr;
+            core::GgmlType gate_type = layer.ffn_gate_exps.type;
+            core::GgmlType up_type = layer.ffn_up_exps.type;
+            if (!layer.ffn_gate_exps.empty()) {
+              const std::size_t expert_bytes =
+                  superroc::quant::EncodedSizeBytes(
+                      layer.ffn_gate_exps.type,
+                      static_cast<std::size_t>(hidden) * expert_ff);
+              gate_ptr = static_cast<const std::uint8_t*>(
+                             layer.ffn_gate_exps.data) +
+                         e * expert_bytes;
+              up_ptr = static_cast<const std::uint8_t*>(
+                           layer.ffn_up_exps.data) +
+                       e * expert_bytes;
+            } else {
+              const std::size_t half_bytes =
+                  superroc::quant::EncodedSizeBytes(
+                      layer.ffn_gate_up_exps.type,
+                      static_cast<std::size_t>(hidden) * expert_ff);
+              const std::size_t expert_bytes = half_bytes * 2U;
+              const auto* base = static_cast<const std::uint8_t*>(
+                  layer.ffn_gate_up_exps.data);
+              gate_ptr = base + e * expert_bytes;
+              up_ptr = base + e * expert_bytes + half_bytes;
+              gate_type = layer.ffn_gate_up_exps.type;
+              up_type = layer.ffn_gate_up_exps.type;
+            }
+            const std::size_t down_bytes = superroc::quant::EncodedSizeBytes(
+                layer.ffn_down_exps.type,
+                static_cast<std::size_t>(expert_ff) * hidden);
+            const void* down_ptr =
+                static_cast<const std::uint8_t*>(layer.ffn_down_exps.data) +
+                e * down_bytes;
+            LaunchFusedSwiGLUGEMV(gate_ptr, gate_type, up_ptr, up_type,
+                                  scratch.decode.normed.data(),
+                                  scratch.ffn.activation.data(), expert_ff,
+                                  hidden, arena.stream);
+            LaunchGEMV(down_ptr, layer.ffn_down_exps.type,
+                       scratch.ffn.activation.data(), scratch.ssm.out.data(),
+                       hidden, expert_ff, arena.stream);
+            Require(LaunchScaleInPlace(scratch.ssm.out.data(), h_weights[j],
+                                       hidden, arena.stream));
+            LaunchResidualAdd(scratch.ffn.out.data(),
+                              scratch.ssm.out.data(), scratch.ffn.out.data(),
+                              hidden, arena.stream);
+          }
+        }
+      }
+      const float* next_norm_n =
+          l + 1U < config.num_layers
+              ? static_cast<const float*>(
+                    weights.layers[l + 1U].attn_norm.data)
+              : (compute_logits
+                     ? static_cast<const float*>(weights.output_norm.data)
+                     : nullptr);
+      if (next_norm_n != nullptr) {
+        Require(LaunchLfm2Add2RMSNorm(
+            scratch.decode.hidden.data(), scratch.ffn.out.data(),
+            scratch.attention.output.data(), next_norm_n,
+            scratch.decode.normed.data(),
+            static_cast<std::uint32_t>(hidden), eps, arena.stream));
+      } else {
+        LaunchResidualAdd(scratch.decode.hidden.data(),
+                          scratch.attention.output.data(),
+                          scratch.decode.hidden.data(), hidden, arena.stream);
+        LaunchResidualAdd(scratch.decode.hidden.data(),
+                          scratch.ffn.out.data(), scratch.decode.hidden.data(),
+                          hidden, arena.stream);
+      }
+      if (const auto tap = arena.GetTargetLayerCaptureIndex(l);
+          tap.has_value()) {
+        if (hipMemcpyAsync(arena.d_target_layer_features + (*tap * hidden),
+                           scratch.decode.hidden.data(),
+                           hidden * sizeof(float), hipMemcpyDeviceToDevice,
+                           arena.stream) != hipSuccess) {
+          throw std::runtime_error("cohere2moe target-layer tap copy failed");
+        }
+      }
+      continue;
+    }
     const bool shared_qkv =
         IsRocmFp4(layer.attn_q.type) && IsRocmFp4(layer.attn_k.type) &&
         IsRocmFp4(layer.attn_v.type) && RocmFp4ShapeOk(attn, hidden) &&
@@ -592,6 +818,23 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptChunk(
   const std::size_t end_pos = static_cast<std::size_t>(start_pos) + batch;
   if (end_pos > arena_.GetMaxContext()) {
     throw std::length_error("prompt exceeds the GPU context length");
+  }
+  if (config.cohere2moe && batch >= 2) {
+    // Batched prompt pass: sub-chunks of at most eight rows through the
+    // rows pass (shared weight reads, per-row positions), which runs the
+    // one-token arithmetic per row.
+    tokenization::TokenId next = 0;
+    for (std::size_t off = 0; off < batch;) {
+      const std::size_t rows = std::min<std::size_t>(8, batch - off);
+      const auto predictions = ForwardFlintVerificationRows(
+          prompt_tokens.subspan(off, rows),
+          start_pos + static_cast<std::uint32_t>(off), true);
+      if (!predictions.empty()) {
+        next = predictions.back();
+      }
+      off += rows;
+    }
+    return compute_logits ? next : 0;
   }
   if (batch >= 2) {
     return ForwardFlintPromptBatch(prompt_tokens, start_pos, compute_logits);

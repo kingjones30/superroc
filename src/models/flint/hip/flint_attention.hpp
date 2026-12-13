@@ -80,6 +80,16 @@ inline bool FlintKv16DecodeEnabled() {
   return enabled;
 }
 
+// North Mini Code (cohere2moe): the KV planes are F16. Read once;
+// SUPERROC_NORTH_KV_F16=0 keeps the fp32 plane (debug only).
+inline bool Cohere2MoeKvF16Enabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_NORTH_KV_F16");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+  }();
+  return enabled;
+}
+
 // SUPERROC_FLINT_KV8_DECODE=1 reads decode attention from the token-major
 // int8 KV plane (opt-in, quality-gated; takes precedence over KV16).
 // Read once; default off.
@@ -553,6 +563,18 @@ inline constexpr std::uint32_t kFlintAttnPartialSplits = 128U * 8U;
     std::uint32_t k, std::uint32_t n_expert, std::uint32_t n_used,
     std::uint32_t rows, float* logits, int* ids, float* weights,
     hipStream_t stream);
+
+// North Mini Code (cohere2moe): the fused router instantiation with no
+// router bias and no top-k renormalisation. Same dot and pick as
+// LaunchFlintFusedRouterF16; the file carries no bias tensor.
+[[nodiscard]] FlintLaunchStatus LaunchCohere2MoeRouterF16(
+    const float* x, const void* gate_inp_f16, std::uint32_t k,
+    std::uint32_t n_expert, std::uint32_t n_used, float* logits, int* ids,
+    float* weights, hipStream_t stream);
+[[nodiscard]] FlintLaunchStatus LaunchCohere2MoeRouterF16Rows(
+    const float* x, const void* gate_inp_f16, std::uint32_t k,
+    std::uint32_t n_expert, std::uint32_t n_used, std::uint32_t rows,
+    float* logits, int* ids, float* weights, hipStream_t stream);
 
 // Prompt-pass attention for a layer with 32 query heads, 4 KV heads and
 // head_dim 128 (window 0 = full attention, else a sliding window of that many

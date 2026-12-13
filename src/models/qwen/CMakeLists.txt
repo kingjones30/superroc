@@ -198,6 +198,11 @@ if (ENGINE_ENABLE_HIP)
   add_executable(flint_parity EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/flint_parity.cpp)
   target_link_libraries(flint_parity PRIVATE superroc_core)
+  # North Mini Code (cohere2moe): stage-1 forward checks over token-id
+  # inputs (PPL, greedy, agreement, verify rows, snapshot, top-k).
+  add_executable(north_forward EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/north_forward.cpp)
+  target_link_libraries(north_forward PRIVATE superroc_core)
 
   # ported-kernel unit test + 27B-shape microbench. GPU-only tools,
   # EXCLUDE_FROM_ALL like the other qualification tools; run on an otherwise idle GPU.

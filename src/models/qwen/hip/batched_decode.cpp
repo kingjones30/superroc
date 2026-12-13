@@ -18,6 +18,7 @@
 #include "src/models/inkling2/hip/inkling2_decode.hpp"
 #include "src/models/lfm2/hip/lfm2_attention.hpp"
 #include "src/models/lfm2/hip/lfm2_kernels.hpp"
+#include "src/models/llama/hip/llama_rope.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
 #include "src/models/qwen/hip/detail/kv_q8_store.hpp"
@@ -2321,7 +2322,9 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
     // Row order matters: row r reads the K/V rows the rows before it wrote.
     // With the rows attention every row's K/V is written first; row r still
     // reads only positions up to its own, so it sees the same entries.
-    const float* sinks = static_cast<const float*>(layer.attn_sinks.data);
+    const float* sinks = config.cohere2moe
+                             ? nullptr
+                             : static_cast<const float*>(layer.attn_sinks.data);
     const bool rows_attn =
         FlintVerifyRowsAttentionOn() && FlintSplitKEnabled() &&
         FlintKv16DecodeEnabled() && arena_.d_glimmer_kv_f16 != nullptr &&
@@ -2330,7 +2333,7 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
     // With the one-token step's fused q/k norm + rope + KV write switched on,
     // all rows take that same kernel body in one launch.
     const bool rows_prep =
-        FlintFuseQkRopeEnabled() &&
+        !config.cohere2moe && FlintFuseQkRopeEnabled() &&
         LaunchFlintFusedQkRopeRows(
             scratch.attention.q.data(), scratch.attention.k.data(),
             scratch.attention.v.data(),
@@ -2352,23 +2355,31 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
       float* v = scratch.attention.v.data() + r * kv;
       const std::uint32_t* row_pos = d_pos + r;
       const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(r);
-      const bool kv16 =
-          FlintKv16DecodeEnabled() && arena_.d_glimmer_kv_f16 != nullptr;
+      const bool kv16 = (FlintKv16DecodeEnabled() ||
+                         (config.cohere2moe && Cohere2MoeKvF16Enabled())) &&
+                        arena_.d_glimmer_kv_f16 != nullptr;
       // K2 int8 takes precedence over KV16 for the reader; writes keep the
       // F16 plane fresh too so prefill WMMA (which reads it) stays valid.
       const bool kv8 = FlintKv8DecodeEnabled() &&
                        arena_.d_flint_kv8_values != nullptr &&
                        arena_.d_flint_kv8_scales != nullptr;
       if (!rows_prep) {
-        LaunchPerHeadRMSNorm(q,
-                             static_cast<const float*>(layer.attn_q_norm.data),
-                             q, heads, head_dim, eps, arena_.stream);
-        LaunchPerHeadRMSNorm(k,
-                             static_cast<const float*>(layer.attn_k_norm.data),
-                             k, kv_heads, head_dim, eps, arena_.stream);
+        if (!config.cohere2moe) {
+          LaunchPerHeadRMSNorm(
+              q, static_cast<const float*>(layer.attn_q_norm.data), q, heads,
+              head_dim, eps, arena_.stream);
+          LaunchPerHeadRMSNorm(
+              k, static_cast<const float*>(layer.attn_k_norm.data), k, kv_heads,
+              head_dim, eps, arena_.stream);
+        }
         if (config.LayerUsesRope(l)) {
-          LaunchRoPE(q, k, heads, kv_heads, head_dim, rotary_dim, row_pos,
-                     rope_theta, arena_.stream, nullptr);
+          if (config.cohere2moe) {
+            LaunchRoPENorm(q, k, heads, kv_heads, head_dim, rotary_dim, row_pos,
+                           rope_theta, arena_.stream);
+          } else {
+            LaunchRoPE(q, k, heads, kv_heads, head_dim, rotary_dim, row_pos,
+                       rope_theta, arena_.stream, nullptr);
+          }
         }
         Require(LaunchGlimmerWriteKv(k, v, arena_.d_kv_cache, v_cache, l, pos,
                                      max_ctx, kv_heads, head_dim, kv, plane,
@@ -2472,16 +2483,151 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
                            arena_.stream,
                            DecodeSingleIntegerPath(layer.attn_output, H, attn));
     // Flint: residual + ffn_norm, all rows in one launch of the same body.
-    Require(LaunchLfm2AddRMSNormRows(
-        scratch.decode.hidden.data(), scratch.attention.output.data(),
-        static_cast<const float*>(layer.ffn_norm.data),
-        scratch.decode.normed.data(), static_cast<std::uint32_t>(rows),
-        static_cast<std::uint32_t>(H), eps, arena_.stream));
+    // North Mini Code: the parallel block has no second norm; the FFN
+    // below reads the attention norm output directly.
+    if (!config.cohere2moe) {
+      Require(LaunchLfm2AddRMSNormRows(
+          scratch.decode.hidden.data(), scratch.attention.output.data(),
+          static_cast<const float*>(layer.ffn_norm.data),
+          scratch.decode.normed.data(), static_cast<std::uint32_t>(rows),
+          static_cast<std::uint32_t>(H), eps, arena_.stream));
+    }
     if (!layer.is_moe) {  // Flint dense layer
       LaunchFfnActivation(layer, scratch, rows, I, H, arena_.stream);
       LaunchVerifyProjection(layer.ffn_down, scratch.ffn.activation.data(),
                              scratch.ffn.out.data(), rows, H, I, arena_.stream,
                              DecodeSingleIntegerPath(layer.ffn_down, H, I));
+    } else if (config.cohere2moe) {  // North Mini Code MoE layer (no shared)
+      const void* gate_f16_n =
+          arena_.d_flint_router_f16 != nullptr
+              ? static_cast<const char*>(arena_.d_flint_router_f16) +
+                    static_cast<std::size_t>(l) * n_expert * H * 2U
+              : nullptr;
+      if (gate_f16_n == nullptr) {
+        throw std::runtime_error("cohere2moe rows require the F16 router copy");
+      }
+      const bool router_rows_n =
+          LaunchCohere2MoeRouterF16Rows(
+              scratch.decode.normed.data(), gate_f16_n,
+              static_cast<std::uint32_t>(H), n_expert, n_used,
+              static_cast<std::uint32_t>(rows), arena_.d_moe_logits,
+              arena_.d_moe_ids, arena_.d_moe_weights, arena_.stream)
+              .ok;
+      for (std::size_t r = 0; r < rows && !router_rows_n; ++r) {
+        Require(LaunchCohere2MoeRouterF16(
+            scratch.decode.normed.data() + r * H, gate_f16_n,
+            static_cast<std::uint32_t>(H), n_expert, n_used,
+            arena_.d_moe_logits + r * n_expert, arena_.d_moe_ids + r * n_used,
+            arena_.d_moe_weights + r * n_used, arena_.stream));
+      }
+      const bool fp4_separate_n =
+          !layer.ffn_gate_exps.empty() && IsRocmFp4(layer.ffn_gate_exps.type) &&
+          IsRocmFp4(layer.ffn_up_exps.type) &&
+          IsRocmFp4(layer.ffn_down_exps.type) &&
+          layer.ffn_gate_exps.type == layer.ffn_up_exps.type &&
+          layer.ffn_gate_exps.type == layer.ffn_down_exps.type;
+      bool experts_done_n = false;
+      if (fp4_separate_n) {
+        experts_done_n =
+            superroc_fp4_expert_ffn_dev_batch(
+                static_cast<int>(layer.ffn_gate_exps.type),
+                layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                layer.ffn_down_exps.data, scratch.decode.normed.data(),
+                arena_.d_moe_ids, arena_.d_moe_weights, static_cast<int>(rows),
+                static_cast<int>(n_used), static_cast<int>(n_expert),
+                static_cast<int>(H), static_cast<int>(expert_ff), 0.0F,
+                scratch.ffn.out.data(), arena_.stream) == SUPERROC_FP4_OK;
+        if (!experts_done_n) {
+          experts_done_n = true;
+          for (std::size_t r = 0; r < rows; ++r) {
+            if (superroc_fp4_expert_ffn_dev(
+                    static_cast<int>(layer.ffn_gate_exps.type),
+                    layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                    layer.ffn_down_exps.data,
+                    scratch.decode.normed.data() + r * H,
+                    arena_.d_moe_ids + r * n_used,
+                    arena_.d_moe_weights + r * n_used, static_cast<int>(n_used),
+                    static_cast<int>(n_expert), static_cast<int>(H),
+                    static_cast<int>(expert_ff), 0.0F,
+                    scratch.ffn.out.data() + r * H,
+                    arena_.stream) != SUPERROC_FP4_OK) {
+              experts_done_n = false;
+              break;
+            }
+          }
+        }
+      }
+      if (!experts_done_n) {
+        std::vector<std::int32_t> h_ids(rows * n_used);
+        std::vector<float> h_weights(rows * n_used);
+        HIP_CHECK(hipMemcpyAsync(h_ids.data(), arena_.d_moe_ids,
+                                 rows * n_used * sizeof(std::int32_t),
+                                 hipMemcpyDeviceToHost, arena_.stream));
+        HIP_CHECK(hipMemcpyAsync(h_weights.data(), arena_.d_moe_weights,
+                                 rows * n_used * sizeof(float),
+                                 hipMemcpyDeviceToHost, arena_.stream));
+        HIP_CHECK(hipStreamSynchronize(arena_.stream));
+        HIP_CHECK(hipMemsetAsync(scratch.ffn.out.data(), 0,
+                                 rows * H * sizeof(float), arena_.stream));
+        for (std::size_t r = 0; r < rows; ++r) {
+          for (std::uint32_t j = 0; j < n_used; ++j) {
+            const std::int32_t expert = h_ids[r * n_used + j];
+            if (expert < 0 || static_cast<std::uint32_t>(expert) >= n_expert) {
+              throw std::runtime_error("cohere2moe router id out of range");
+            }
+            const std::size_t e = static_cast<std::size_t>(expert);
+            const void* gate_ptr = nullptr;
+            const void* up_ptr = nullptr;
+            core::GgmlType gate_type = layer.ffn_gate_exps.type;
+            core::GgmlType up_type = layer.ffn_up_exps.type;
+            if (!layer.ffn_gate_exps.empty()) {
+              const std::size_t expert_bytes =
+                  superroc::quant::EncodedSizeBytes(
+                      layer.ffn_gate_exps.type,
+                      static_cast<std::size_t>(H) * expert_ff);
+              gate_ptr =
+                  static_cast<const std::uint8_t*>(layer.ffn_gate_exps.data) +
+                  e * expert_bytes;
+              up_ptr =
+                  static_cast<const std::uint8_t*>(layer.ffn_up_exps.data) +
+                  e * expert_bytes;
+            } else {
+              const std::size_t half_bytes = superroc::quant::EncodedSizeBytes(
+                  layer.ffn_gate_up_exps.type,
+                  static_cast<std::size_t>(H) * expert_ff);
+              const std::size_t expert_bytes = half_bytes * 2U;
+              const auto* base =
+                  static_cast<const std::uint8_t*>(layer.ffn_gate_up_exps.data);
+              gate_ptr = base + e * expert_bytes;
+              up_ptr = base + e * expert_bytes + half_bytes;
+              gate_type = layer.ffn_gate_up_exps.type;
+              up_type = layer.ffn_gate_up_exps.type;
+            }
+            const std::size_t down_bytes = superroc::quant::EncodedSizeBytes(
+                layer.ffn_down_exps.type,
+                static_cast<std::size_t>(expert_ff) * H);
+            const void* down_ptr =
+                static_cast<const std::uint8_t*>(layer.ffn_down_exps.data) +
+                e * down_bytes;
+            LaunchFusedSwiGLUGEMV(gate_ptr, gate_type, up_ptr, up_type,
+                                  scratch.decode.normed.data() + r * H,
+                                  scratch.ffn.activation.data() + r * expert_ff,
+                                  expert_ff, H, arena_.stream);
+            LaunchGEMV(down_ptr, layer.ffn_down_exps.type,
+                       scratch.ffn.activation.data() + r * expert_ff,
+                       scratch.ssm.out.data() + r * attn, H, expert_ff,
+                       arena_.stream);
+            Require(LaunchScaleInPlace(scratch.ssm.out.data() + r * attn,
+                                       h_weights[r * n_used + j], H,
+                                       arena_.stream));
+            LaunchResidualAdd(scratch.ffn.out.data() + r * H,
+                              scratch.ssm.out.data() + r * attn,
+                              scratch.ffn.out.data() + r * H, H, arena_.stream);
+          }
+        }
+      }
+      // attention.output holds the attention branch; the shared combine
+      // below adds it to the routed output, as the decode step does.
     } else {  // Flint MoE layer
       // The ungated shared expert. Q8_0 gate/up/down: one read of each
       // matrix for all rows through the shared projections (the dense FFN
@@ -2586,6 +2732,12 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
         }
       }
       // Elementwise: one launch over all rows adds the same pairs.
+      LaunchResidualAdd(scratch.ffn.out.data(), scratch.attention.output.data(),
+                        scratch.ffn.out.data(), rows * H, arena_.stream);
+    }
+    if (config.cohere2moe) {
+      // Parallel block: the FFN output and the attention branch (still in
+      // attention.output) are both added to the residual below.
       LaunchResidualAdd(scratch.ffn.out.data(), scratch.attention.output.data(),
                         scratch.ffn.out.data(), rows * H, arena_.stream);
     }

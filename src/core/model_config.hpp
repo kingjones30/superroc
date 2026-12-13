@@ -92,6 +92,17 @@ struct ModelConfig {
   /// no q/k norm, no sinks, a separate sigmoid output gate (attn_gate) before
   /// attn_output, and routed weights scaled by expert_weights_scale.
   bool minicpm5{false};
+  /// North Mini Code (cohere2moe): runs on the Flint chassis (flint is also
+  /// true) with a parallel block (one norm per layer; attention and FFN read
+  /// the same normed input), RoPE in every layer, swa_window on the windowed
+  /// layers only (swa_pattern), no q/k norm, no sinks, no attention gate, no
+  /// router bias, no shared expert, and sigmoid top-k weights that are not
+  /// renormalised.
+  bool cohere2moe{false};
+  /// North Mini Code: 1 = windowed layer (window swa_window), 0 = full
+  /// attention. RoPE applies in every layer, so this pattern is separate
+  /// from use_rope. Empty (all zero) on every other family.
+  std::array<std::uint8_t, 128> swa_pattern{};
   /// Flint: per-head softmax sinks (`blk.N.attn_sinks`) participate in
   /// decode/prefill softmax.
   bool attn_sinks{false};
@@ -223,6 +234,10 @@ struct ModelConfig {
   /// GLIMMER: 0 means full (unwindowed) attention.
   [[nodiscard]] constexpr std::uint32_t LayerSwaWindow(
       std::uint32_t layer) const noexcept {
+    if (cohere2moe) {
+      return layer < swa_pattern.size() && swa_pattern[layer] != 0 ? swa_window
+                                                                   : 0U;
+    }
     return LayerUsesRope(layer) ? swa_window : 0U;
   }
 
@@ -266,15 +281,26 @@ struct ModelConfig {
     }
     if (flint) {
       const bool ffn_ok =
-          is_moe && expert_count > 0 && expert_used_count > 0 &&
-          expert_used_count <= expert_count && expert_feed_forward_length > 0 &&
-          expert_shared_feed_forward_length > 0 && dense_lead_layers > 0 &&
-          dense_lead_layers < num_layers && moe_sigmoid_bias;
+          cohere2moe ? (is_moe && expert_count > 0 && expert_used_count > 0 &&
+                        expert_used_count <= expert_count &&
+                        expert_feed_forward_length > 0 &&
+                        expert_shared_feed_forward_length == 0 &&
+                        dense_lead_layers > 0 &&
+                        dense_lead_layers < num_layers && !moe_sigmoid_bias)
+                     : (is_moe && expert_count > 0 && expert_used_count > 0 &&
+                        expert_used_count <= expert_count &&
+                        expert_feed_forward_length > 0 &&
+                        expert_shared_feed_forward_length > 0 &&
+                        dense_lead_layers > 0 &&
+                        dense_lead_layers < num_layers && moe_sigmoid_bias);
       const bool attn_ok =
-          minicpm5 ? (swa_window == 0 && !attn_sinks &&
-                      attn_gate_mode == AttnGateMode::kSeparate &&
-                      expert_weights_scale > 0.0F)
-                   : (swa_window > 0 && attn_sinks);
+          cohere2moe ? (swa_window > 0 && !attn_sinks &&
+                        attn_gate_mode == AttnGateMode::kFused &&
+                        expert_weights_scale == 1.0F)
+          : minicpm5 ? (swa_window == 0 && !attn_sinks &&
+                        attn_gate_mode == AttnGateMode::kSeparate &&
+                        expert_weights_scale > 0.0F)
+                     : (swa_window > 0 && attn_sinks);
       return num_layers > 0 && num_layers <= use_rope.size() &&
              hidden_size > 0 && head_dim > 0 && intermediate_size > 0 &&
              num_attention_heads > 0 && num_key_value_heads > 0 &&
@@ -282,9 +308,10 @@ struct ModelConfig {
              (num_attention_heads % num_key_value_heads) == 0 &&
              AttentionSize() > 0 && vocab_size > 0 && ffn_ok &&
              rotary_dim == head_dim && (rotary_dim % 2) == 0 &&
-             rope_variant == RopeVariant::kNeox && attn_ok &&
-             norm_eps_pre > 0.0F && rope_theta > 0.0F && context_length > 0 &&
-             is_text_only;
+             (cohere2moe ? rope_variant == RopeVariant::kNorm
+                         : rope_variant == RopeVariant::kNeox) &&
+             attn_ok && norm_eps_pre > 0.0F && rope_theta > 0.0F &&
+             context_length > 0 && is_text_only;
     }
     // Inkling 2: own structural rule. No RoPE (rotary_dim 0), relative-bias
     // attention, short convs, MoE in every physical layer, and a re-entered

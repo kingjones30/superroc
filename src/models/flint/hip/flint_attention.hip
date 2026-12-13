@@ -1893,7 +1893,10 @@ __device__ unsigned int flint_fuse_router_counter = 0U;
 
 // kMaxPick sizes the pick array: 8 for every eight-expert model (the code
 // is the same as the untemplated body), 16 for MiniCPM5's top-16 routing.
-template <std::uint32_t kMaxPick>
+// kNoRenorm (cohere2moe only): selection is the sigmoid score itself (the
+// file carries no router bias, so bias is never read) and the weights are
+// the sigmoid scores, not renormalised over the top-k.
+template <std::uint32_t kMaxPick, bool kNoRenorm = false>
 __device__ __forceinline__ void FlintFusedRouterF16Body(
     const float* __restrict__ x, const __half* __restrict__ gate_inp,
     const float* __restrict__ bias, std::uint32_t k, std::uint32_t n_expert,
@@ -1952,6 +1955,7 @@ __device__ __forceinline__ void FlintFusedRouterF16Body(
   // Verbatim Lfm2MoePickKernel body for a single token (t = 0): same sigmoid,
   // same bias add, the same n_used rounds of the block argmax (larger sel
   // wins, equal sel -> lower id, NaN sel never wins) and the same normalization.
+  // The kNoRenorm instantiation skips the bias add and the normalisation.
   const std::uint32_t te = threadIdx.x;
   __shared__ float p_sh[kFlintFuseThreads];
   __shared__ float red_v[kFlintFuseThreads];
@@ -1965,7 +1969,7 @@ __device__ __forceinline__ void FlintFusedRouterF16Body(
                                           __HIP_MEMORY_SCOPE_AGENT);
     const float p = 1.0F / (1.0F + expf(-logit));
     p_sh[te] = p;
-    sel = p + bias[te];
+    sel = kNoRenorm ? p : p + bias[te];
     if (!(sel == sel)) {
       sel = -INFINITY;
     }
@@ -1998,6 +2002,13 @@ __device__ __forceinline__ void FlintFusedRouterF16Body(
   if (te != 0) {
     return;
   }
+  if (kNoRenorm) {
+    for (std::uint32_t i = 0; i < n_used; ++i) {
+      ids[i] = esel[i];
+      weights[i] = p_sh[esel[i]];
+    }
+    return;
+  }
   double sum = 0.0;
   for (std::uint32_t i = 0; i < n_used; ++i) {
     sum += static_cast<double>(p_sh[esel[i]]);
@@ -2010,15 +2021,15 @@ __device__ __forceinline__ void FlintFusedRouterF16Body(
   }
 }
 
-template <std::uint32_t kMaxPick>
+template <std::uint32_t kMaxPick, bool kNoRenorm = false>
 __global__ void FlintFusedRouterF16Kernel(
     const float* __restrict__ x, const __half* __restrict__ gate_inp,
     const float* __restrict__ bias, std::uint32_t k, std::uint32_t n_expert,
     std::uint32_t n_used, float* __restrict__ logits,
     int* __restrict__ ids, float* __restrict__ weights) {
-  FlintFusedRouterF16Body<kMaxPick>(x, gate_inp, bias, k, n_expert, n_used,
-                                    logits, ids, weights,
-                                    &flint_fuse_router_counter);
+  FlintFusedRouterF16Body<kMaxPick, kNoRenorm>(
+      x, gate_inp, bias, k, n_expert, n_used, logits, ids, weights,
+      &flint_fuse_router_counter);
 }
 
 // Verification rows: blockIdx.y is the row; each row has its own counter,
@@ -2035,6 +2046,18 @@ __global__ void FlintFusedRouterF16RowsKernel(
                               logits + r * n_expert, ids + r * n_used,
                               weights + r * n_used,
                               &flint_fuse_router_rows_counter[r]);
+}
+
+__global__ void Cohere2MoeRouterF16RowsKernel(
+    const float* __restrict__ x, const __half* __restrict__ gate_inp,
+    const float* __restrict__ bias, std::uint32_t k, std::uint32_t n_expert,
+    std::uint32_t n_used, float* __restrict__ logits,
+    int* __restrict__ ids, float* __restrict__ weights) {
+  const std::size_t r = blockIdx.y;
+  FlintFusedRouterF16Body<8U, true>(x + r * k, gate_inp, bias, k, n_expert,
+                                    n_used, logits + r * n_expert,
+                                    ids + r * n_used, weights + r * n_used,
+                                    &flint_fuse_router_rows_counter[r]);
 }
 
 // ---- SUPERROC_FLINT_FFN_HEAD -----------------------------------------------
@@ -2534,6 +2557,46 @@ FlintLaunchStatus LaunchFlintFusedRouterF16Rows(
       x, static_cast<const __half*>(gate_inp_f16), bias, k, n_expert, n_used,
       logits, ids, weights);
   return CheckLaunch("flint fused router rows launch failed");
+}
+
+FlintLaunchStatus LaunchCohere2MoeRouterF16(
+    const float* x, const void* gate_inp_f16, std::uint32_t k,
+    std::uint32_t n_expert, std::uint32_t n_used, float* logits, int* ids,
+    float* weights, hipStream_t stream) {
+  if (x == nullptr || gate_inp_f16 == nullptr || logits == nullptr ||
+      ids == nullptr || weights == nullptr || n_expert == 0 ||
+      n_expert > kFlintFuseThreads || n_used == 0 || n_used > 8U ||
+      n_used > n_expert) {
+    return Bad("cohere2moe router refused by host audit");
+  }
+  if (k == 0 || (k % 8U) != 0U) {
+    return Bad("cohere2moe router refused: k % 8");
+  }
+  FlintFusedRouterF16Kernel<8U, true>
+      <<<n_expert, kFlintFuseThreads, 0, stream>>>(
+          x, static_cast<const __half*>(gate_inp_f16), nullptr, k, n_expert,
+          n_used, logits, ids, weights);
+  return CheckLaunch("cohere2moe router launch failed");
+}
+
+FlintLaunchStatus LaunchCohere2MoeRouterF16Rows(
+    const float* x, const void* gate_inp_f16, std::uint32_t k,
+    std::uint32_t n_expert, std::uint32_t n_used, std::uint32_t rows,
+    float* logits, int* ids, float* weights, hipStream_t stream) {
+  if (x == nullptr || gate_inp_f16 == nullptr || logits == nullptr ||
+      ids == nullptr || weights == nullptr || n_expert == 0 ||
+      n_expert > kFlintFuseThreads || n_used == 0 || n_used > 8U ||
+      n_used > n_expert || rows == 0 || rows > 8U) {
+    return Bad("cohere2moe router rows refused by host audit");
+  }
+  if (k == 0 || (k % 8U) != 0U) {
+    return Bad("cohere2moe router rows refused: k % 8");
+  }
+  Cohere2MoeRouterF16RowsKernel<<<dim3(n_expert, rows), kFlintFuseThreads, 0,
+                                  stream>>>(
+      x, static_cast<const __half*>(gate_inp_f16), nullptr, k, n_expert,
+      n_used, logits, ids, weights);
+  return CheckLaunch("cohere2moe router rows launch failed");
 }
 
 FlintLaunchStatus LaunchFlintWriteKvDevPos(

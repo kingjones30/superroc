@@ -112,6 +112,17 @@ struct QwenTensorRef {
       }
       return block_buf[pos];
     }
+    if (type == core::GgmlType::kIQ3_XXS) {
+      constexpr std::size_t kBlockSize = 256;
+      const std::size_t block_idx = index / kBlockSize;
+      const std::size_t pos = index % kBlockSize;
+      const std::size_t block_bytes = sizeof(superroc::quant::block_iq3_xxs);
+      const auto* block_ptr =
+          static_cast<const std::uint8_t*>(data) + block_idx * block_bytes;
+      float block_buf[kBlockSize];
+      superroc::quant::DequantizeIQ3_XXS(block_ptr, block_buf, kBlockSize);
+      return block_buf[pos];
+    }
     // Unsupported (or non-block-aligned) type: fail loudly instead of silently
     // returning 0.0F.
     assert(false && "QwenTensorRef::Get: unsupported GgmlType");

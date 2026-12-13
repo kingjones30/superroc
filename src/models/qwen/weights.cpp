@@ -74,6 +74,7 @@ enum class TensorRole : std::uint8_t {
              type == core::GgmlType::kQ6_K || type == core::GgmlType::kIQ4_NL ||
              type == core::GgmlType::kIQ4_XS ||
              type == core::GgmlType::kIQ3_S ||
+             type == core::GgmlType::kIQ3_XXS ||
              type == core::GgmlType::kQ4_0_ROCMFP4 ||
              type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
     case TensorRole::kNorm:
@@ -92,6 +93,7 @@ enum class TensorRole : std::uint8_t {
              type == core::GgmlType::kIQ4_NL ||
              type == core::GgmlType::kIQ4_XS ||
              type == core::GgmlType::kIQ3_S ||
+             type == core::GgmlType::kIQ3_XXS ||
              type == core::GgmlType::kQ4_0_ROCMFP4 ||
              type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
   }
@@ -650,6 +652,10 @@ std::optional<QwenModelWeights> BindFlintWeights(
   }
   weights.output_norm = ExtractTensorRef(reader, "output_norm.weight");
   weights.output = ExtractTensorRef(reader, "output.weight");
+  if (weights.output.empty() && config.cohere2moe) {
+    weights.output = weights.token_embd;
+    weights.output_tied_to_token_embd = true;
+  }
   if (weights.output.empty()) {
     return fail("flint output.weight is required (untied)");
   }
@@ -668,10 +674,18 @@ std::optional<QwenModelWeights> BindFlintWeights(
     auto& layer = weights.layers[i];
     layer.attn_norm = ExtractTensorRef(reader, prefix + "attn_norm.weight");
     layer.ffn_norm = ExtractTensorRef(reader, prefix + "ffn_norm.weight");
-    if (!ValidateTensor(layer.attn_norm, hidden, TensorRole::kNorm,
-                        prefix + "attn_norm.weight", error_msg) ||
-        !ValidateTensor(layer.ffn_norm, hidden, TensorRole::kNorm,
-                        prefix + "ffn_norm.weight", error_msg)) {
+    if (config.cohere2moe) {
+      if (reader.FindTensor(prefix + "ffn_norm.weight") != nullptr) {
+        return fail("cohere2moe file has ffn_norm.weight at " + prefix);
+      }
+      if (!ValidateTensor(layer.attn_norm, hidden, TensorRole::kNorm,
+                          prefix + "attn_norm.weight", error_msg)) {
+        return std::nullopt;
+      }
+    } else if (!ValidateTensor(layer.attn_norm, hidden, TensorRole::kNorm,
+                               prefix + "attn_norm.weight", error_msg) ||
+               !ValidateTensor(layer.ffn_norm, hidden, TensorRole::kNorm,
+                               prefix + "ffn_norm.weight", error_msg)) {
       return std::nullopt;
     }
     layer.is_full_attention = true;
@@ -679,7 +693,20 @@ std::optional<QwenModelWeights> BindFlintWeights(
     layer.attn_k = ExtractTensorRef(reader, prefix + "attn_k.weight");
     layer.attn_v = ExtractTensorRef(reader, prefix + "attn_v.weight");
     layer.attn_output = ExtractTensorRef(reader, prefix + "attn_output.weight");
-    if (config.minicpm5) {
+    if (config.cohere2moe) {
+      if (reader.FindTensor(prefix + "attn_q_norm.weight") != nullptr) {
+        return fail("cohere2moe file has attn_q_norm.weight at " + prefix);
+      }
+      if (reader.FindTensor(prefix + "attn_k_norm.weight") != nullptr) {
+        return fail("cohere2moe file has attn_k_norm.weight at " + prefix);
+      }
+      if (reader.FindTensor(prefix + "attn_sinks") != nullptr) {
+        return fail("cohere2moe file has attn_sinks at " + prefix);
+      }
+      if (reader.FindTensor(prefix + "attn_gate.weight") != nullptr) {
+        return fail("cohere2moe file has attn_gate.weight at " + prefix);
+      }
+    } else if (config.minicpm5) {
       if (reader.FindTensor(prefix + "attn_q_norm.weight") != nullptr) {
         return fail("minicpm5_moe file has attn_q_norm.weight at " + prefix);
       }
@@ -715,7 +742,9 @@ std::optional<QwenModelWeights> BindFlintWeights(
                         error_msg, attn)) {
       return std::nullopt;
     }
-    if (config.minicpm5) {
+    if (config.cohere2moe) {
+      // No q/k norm, no sinks, no gate: nothing to validate here.
+    } else if (config.minicpm5) {
       if (!ValidateTensor(layer.attn_gate, *attn_hidden,
                           TensorRole::kProjection, prefix + "attn_gate.weight",
                           error_msg, hidden)) {
@@ -734,7 +763,7 @@ std::optional<QwenModelWeights> BindFlintWeights(
         return std::nullopt;
       }
     }
-    if (!config.minicpm5 &&
+    if (!config.minicpm5 && !config.cohere2moe &&
         layer.attn_sinks.type != core::GgmlType::kF32) {
       return fail("flint " + prefix + "attn_sinks must be F32");
     }
@@ -779,6 +808,8 @@ std::optional<QwenModelWeights> BindFlintWeights(
           ExtractTensorRef(reader, prefix + "ffn_up_shexp.weight");
       layer.ffn_down_shexp =
           ExtractTensorRef(reader, prefix + "ffn_down_shexp.weight");
+      layer.ffn_gate_up_exps =
+          ExtractTensorRef(reader, prefix + "ffn_gate_up_exps.weight");
       const auto router_elems = mul(hidden, n_expert);
       const auto hidden_ff = mul(hidden, n_ff);
       const auto ff_hidden = mul(n_ff, hidden);
@@ -793,6 +824,78 @@ std::optional<QwenModelWeights> BindFlintWeights(
       const auto exp_down = mul(*ff_hidden, n_expert);
       if (!exp_gate.has_value() || !exp_down.has_value()) {
         return std::nullopt;
+      }
+      if (config.cohere2moe) {
+        if (reader.FindTensor(prefix + "exp_probs_b.bias") != nullptr) {
+          return fail("cohere2moe file has exp_probs_b.bias at " + prefix);
+        }
+        if (reader.FindTensor(prefix + "ffn_gate_shexp.weight") != nullptr ||
+            reader.FindTensor(prefix + "ffn_up_shexp.weight") != nullptr ||
+            reader.FindTensor(prefix + "ffn_down_shexp.weight") != nullptr) {
+          return fail("cohere2moe file has a shared expert at " + prefix);
+        }
+        if (!ValidateTensor(layer.ffn_gate_inp, *router_elems,
+                            TensorRole::kSsmParameter,
+                            prefix + "ffn_gate_inp.weight", error_msg) ||
+            !ValidateTensor(layer.ffn_down_exps, *exp_down,
+                            TensorRole::kProjection,
+                            prefix + "ffn_down_exps.weight", error_msg, n_ff)) {
+          return std::nullopt;
+        }
+        const bool separate =
+            !layer.ffn_gate_exps.empty() && !layer.ffn_up_exps.empty();
+        const bool merged = !layer.ffn_gate_up_exps.empty();
+        if (separate == merged) {
+          return fail(
+              "cohere2moe layer must carry separate or merged experts at " +
+              prefix);
+        }
+        if (separate) {
+          if (!ValidateTensor(
+                  layer.ffn_gate_exps, *exp_gate, TensorRole::kProjection,
+                  prefix + "ffn_gate_exps.weight", error_msg, hidden) ||
+              !ValidateTensor(
+                  layer.ffn_up_exps, *exp_gate, TensorRole::kProjection,
+                  prefix + "ffn_up_exps.weight", error_msg, hidden)) {
+            return std::nullopt;
+          }
+        } else {
+          const auto merged_elems = mul(*exp_gate, 2U);
+          if (!merged_elems.has_value() ||
+              !ValidateTensor(layer.ffn_gate_up_exps, *merged_elems,
+                              TensorRole::kProjection,
+                              prefix + "ffn_gate_up_exps.weight", error_msg,
+                              hidden)) {
+            return std::nullopt;
+          }
+        }
+        if (layer.ffn_gate_inp.type != core::GgmlType::kF32) {
+          return fail("cohere2moe router must be F32; " + prefix +
+                      "ffn_gate_inp.weight is " +
+                      std::string(core::ToString(layer.ffn_gate_inp.type)));
+        }
+        const std::uint64_t router_dims[] = {hidden, n_expert};
+        const std::uint64_t gate_dims[] = {hidden, n_ff, n_expert};
+        const std::uint64_t merged_dims[] = {hidden, 2U * n_ff, n_expert};
+        const std::uint64_t down_dims[] = {n_ff, hidden, n_expert};
+        if (!expect_dims(prefix + "ffn_gate_inp.weight", router_dims, 2) ||
+            !expect_dims(prefix + "ffn_down_exps.weight", down_dims, 3)) {
+          return std::nullopt;
+        }
+        if (separate) {
+          if (!expect_dims(prefix + "ffn_gate_exps.weight", gate_dims, 3) ||
+              !expect_dims(prefix + "ffn_up_exps.weight", gate_dims, 3)) {
+            return std::nullopt;
+          }
+        } else if (!expect_dims(prefix + "ffn_gate_up_exps.weight", merged_dims,
+                                3)) {
+          return std::nullopt;
+        }
+        if (reader.FindTensor(prefix + "ffn_gate_inp_shexp.weight") !=
+            nullptr) {
+          return fail("cohere2moe has no shared expert");
+        }
+        continue;
       }
       if (!ValidateTensor(layer.ffn_gate_inp, *router_elems,
                           TensorRole::kSsmParameter,
@@ -861,7 +964,9 @@ std::optional<QwenModelWeights> BindFlintWeights(
   };
   track(weights.token_embd, "token_embd.weight");
   track(weights.output_norm, "output_norm.weight");
-  track(weights.output, "output.weight");
+  if (!weights.output_tied_to_token_embd) {
+    track(weights.output, "output.weight");
+  }
   for (std::uint32_t i = 0; i < config.num_layers; ++i) {
     const std::string prefix = "blk." + std::to_string(i) + ".";
     const auto& layer = weights.layers[i];
@@ -882,6 +987,8 @@ std::optional<QwenModelWeights> BindFlintWeights(
     track(layer.ffn_gate_exps, prefix + "ffn_gate_exps.weight");
     track(layer.ffn_up_exps, prefix + "ffn_up_exps.weight");
     track(layer.ffn_down_exps, prefix + "ffn_down_exps.weight");
+    track(layer.ffn_gate_up_exps, prefix + "ffn_gate_up_exps.weight");
+    track(layer.attn_gate, prefix + "attn_gate.weight");
     track(layer.ffn_gate_shexp, prefix + "ffn_gate_shexp.weight");
     track(layer.ffn_up_shexp, prefix + "ffn_up_shexp.weight");
     track(layer.ffn_down_shexp, prefix + "ffn_down_shexp.weight");

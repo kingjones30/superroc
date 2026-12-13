@@ -74,7 +74,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
       config.flint && (!FlintGraphEnabled() || !FlintSplitKEnabled() ||
                        (FlintSplitsAutoEnabled() && !FlintGraphAutoEnabled()));
   if (config.attention_only || config.lfm2 || flint_eager_only ||
-      config.llama || config.inkling2) {
+      config.cohere2moe || config.llama || config.inkling2) {
     const float* step_row = nullptr;
     if (config.inkling2) {
       step_row = inkling_step_row_;

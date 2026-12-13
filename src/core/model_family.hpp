@@ -30,6 +30,9 @@ enum class ModelFamilyId : std::uint8_t {
   // MiniCPM5 MoE: the Flint chassis (sigmoid MoE + shared expert, dense lead)
   // with full RoPE attention, a separate sigmoid output gate, no q/k norm.
   kMiniCpm5Moe,
+  // North Mini Code: the Flint chassis with a parallel block, RoPE on every
+  // layer, a 4096 window on the windowed layers, no shared expert.
+  kCohere2Moe,
 };
 
 struct ModelFamily {
@@ -82,6 +85,9 @@ inline constexpr std::array<ModelFamily, 14> kModelFamilies{{
     {ModelFamilyId::kMiniCpm5Moe, "minicpm5_moe", false,
      "minicpm5_moe does not support vision",
      "minicpm5_moe has no speculative decoding yet"},
+    {ModelFamilyId::kCohere2Moe, "cohere2moe", false,
+     "cohere2moe does not support vision",
+     "cohere2moe has no speculative decoding yet"},
     {ModelFamilyId::kQwen35, "qwen", true, "", ""},
 }};
 

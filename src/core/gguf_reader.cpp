@@ -2138,6 +2138,171 @@ std::optional<ModelConfig> GgufReader::ExtractModelConfig(
   }
 
   if (superroc::core::IsModelFamily(
+          config.architecture, superroc::core::ModelFamilyId::kCohere2Moe)) {
+    const auto fail = [error_msg](std::string_view key) {
+      if (error_msg != nullptr) {
+        *error_msg =
+            "cohere2moe is missing or has an invalid " + std::string(key);
+      }
+      return std::nullopt;
+    };
+    if (HasMtpTensors() || embedded_mtp_layers.value_or(0U) != 0U) {
+      if (error_msg != nullptr) {
+        *error_msg = "cohere2moe does not support MTP";
+      }
+      return std::nullopt;
+    }
+    config.flint = true;
+    config.cohere2moe = true;
+    config.attn_sinks = false;
+    config.num_layers = total_layers;
+    config.mtp_num_layers = 0;
+    config.full_attention_interval = 1;
+    config.rope_variant = RopeVariant::kNorm;
+    config.moe_sigmoid_bias = false;
+    config.attn_gate_mode = AttnGateMode::kFused;
+
+    if (config.num_layers != 49U) {
+      return fail("block_count (must be 49)");
+    }
+    if (config.num_layers > config.use_rope.size() ||
+        config.num_layers > config.swa_pattern.size()) {
+      return fail("block_count (exceeds layer capacity)");
+    }
+    if (config.hidden_size != 2048U) {
+      return fail("embedding_length (must be 2048)");
+    }
+    if (config.intermediate_size != 3072U) {
+      return fail("feed_forward_length (must be 3072)");
+    }
+    if (config.num_attention_heads != 32U) {
+      return fail("attention.head_count (must be 32)");
+    }
+    if (config.num_key_value_heads != 4U) {
+      return fail("attention.head_count_kv (must be 4)");
+    }
+    if (config.head_dim != 128U) {
+      return fail("attention.key_length (must be 128)");
+    }
+    const auto value_len = GetMetadataUint32(prefix + "attention.value_length");
+    if (!value_len.has_value() || *value_len != 128U) {
+      return fail("attention.value_length (must be 128)");
+    }
+    if (config.context_length != 500000U) {
+      return fail("context_length (must be 500000)");
+    }
+    if (config.vocab_size != 262144U) {
+      return fail("vocab_size (must be 262144)");
+    }
+    const auto vocab = GetMetadataUint32(prefix + "vocab_size");
+    if (!vocab.has_value() || *vocab != 262144U) {
+      return fail("vocab_size (must be 262144)");
+    }
+
+    const auto eps =
+        GetMetadataFloat32(prefix + "attention.layer_norm_rms_epsilon");
+    if (!eps.has_value() || !std::isfinite(*eps) ||
+        std::fabs(*eps - 1.0e-6F) > 1.0e-9F) {
+      return fail("attention.layer_norm_rms_epsilon (must be 1e-6)");
+    }
+    config.norm_eps_pre = *eps;
+    config.norm_eps_post = *eps;
+
+    if (!std::isfinite(config.rope_theta) ||
+        std::fabs(config.rope_theta - 50000.0F) > 1.0F) {
+      return fail("rope.freq_base (must be 50000)");
+    }
+    const auto rope_dim = GetMetadataUint32(prefix + "rope.dimension_count");
+    if (!rope_dim.has_value() || *rope_dim != config.head_dim) {
+      return fail("rope.dimension_count (must equal head_dim)");
+    }
+    const auto rope_scaling = GetMetadataString(prefix + "rope.scaling.type");
+    if (rope_scaling.has_value() && *rope_scaling != "none") {
+      return fail("rope.scaling.type (must be none)");
+    }
+
+    const auto window = GetMetadataUint32(prefix + "attention.sliding_window");
+    if (!window.has_value() || *window != 4096U) {
+      return fail("attention.sliding_window (must be 4096)");
+    }
+    config.swa_window = *window;
+
+    const auto pattern =
+        GetMetadataUintArray(prefix + "attention.sliding_window_pattern");
+    if (pattern.size() != config.num_layers) {
+      return fail("attention.sliding_window_pattern (length must be 49)");
+    }
+    std::uint32_t n_full = 0;
+    for (std::uint32_t i = 0; i < config.num_layers; ++i) {
+      if (pattern[i] > 1U) {
+        return fail("attention.sliding_window_pattern (not boolean)");
+      }
+      const bool windowed = pattern[i] != 0U;
+      const bool expect_windowed = (i % 4U) != 0U;
+      if (windowed != expect_windowed) {
+        return fail("attention.sliding_window_pattern (period 4)");
+      }
+      // The file's engine applies RoPE on the windowed layers and the
+      // dense lead only; the other full layers are NoPE.
+      config.use_rope[i] = (windowed || i == 0U) ? 1U : 0U;
+      config.swa_pattern[i] = windowed ? 1U : 0U;
+      if (!windowed) {
+        ++n_full;
+      }
+    }
+    if (n_full != 13U) {
+      return fail("attention.sliding_window_pattern (13 full layers)");
+    }
+
+    const auto dense_lead =
+        GetMetadataUint32(prefix + "leading_dense_block_count");
+    if (!dense_lead.has_value() || *dense_lead != 1U) {
+      return fail("leading_dense_block_count (must be 1)");
+    }
+    config.dense_lead_layers = *dense_lead;
+
+    if (config.expert_count != 128U) {
+      return fail("expert_count (must be 128)");
+    }
+    if (config.expert_used_count != 8U || config.ExpertsInFile() != 8U) {
+      return fail("expert_used_count (must be 8)");
+    }
+    if (config.expert_feed_forward_length != 768U) {
+      return fail("expert_feed_forward_length (must be 768)");
+    }
+    const auto gating = GetMetadataUint32(prefix + "expert_gating_func");
+    if (!gating.has_value() || *gating != 2U) {
+      return fail("expert_gating_func (must be 2, sigmoid)");
+    }
+    const auto weights_norm = GetMetadataBool(prefix + "expert_weights_norm");
+    if (!weights_norm.has_value() || *weights_norm) {
+      return fail("expert_weights_norm (must be false)");
+    }
+    const auto weights_scale =
+        GetMetadataFloat32(prefix + "expert_weights_scale");
+    if (weights_scale.has_value() &&
+        (!std::isfinite(*weights_scale) || *weights_scale != 1.0F)) {
+      return fail("expert_weights_scale (must be 1.0 when present)");
+    }
+    config.expert_weights_scale = 1.0F;
+
+    const auto shared_count = GetMetadataUint32(prefix + "expert_shared_count");
+    if (shared_count.has_value() && *shared_count != 0U) {
+      return fail("expert_shared_count (must be 0)");
+    }
+    if (config.expert_shared_feed_forward_length != 0U) {
+      return fail("expert_shared_feed_forward_length (must be 0)");
+    }
+
+    const auto logit_scale = GetMetadataFloat32(prefix + "logit_scale");
+    if (!logit_scale.has_value() || !std::isfinite(*logit_scale) ||
+        *logit_scale != 1.0F) {
+      return fail("logit_scale (must be 1.0)");
+    }
+    config.logit_scale = *logit_scale;
+  }
+
+  if (superroc::core::IsModelFamily(
           config.architecture, superroc::core::ModelFamilyId::kInkling2Loop)) {
     // INK: every architectural key is required. The struct defaults are
     // Qwen's, so a missing key must never be inherited: inkling2_loop files
