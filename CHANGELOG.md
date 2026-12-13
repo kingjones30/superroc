@@ -6,6 +6,30 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-13
+
+### Added
+
+- `--speculative dflash2+mtp` loads the DFlash2 block drafter and the model's
+  MTP head behind one verifier and chooses one drafter per request from the
+  templated prompt length: prompts of at least `SUPERROC_PAIR_MTP_MIN_PROMPT`
+  tokens (default 2048) use the MTP head, shorter ones DFlash2. Greedy replies
+  and logprobs are identical to a session without a drafter.
+- The optional 4-bit prompt route covers the FFN down projection
+  (`SUPERROC_INT4_DOWN_WEIGHTS`, `SUPERROC_INT4_DOWN_ROT`, `SUPERROC_INT4_SIGMA`),
+  prepared when the session is created. The route stays off unless its
+  switches are set; it changes prompt-side numerics slightly.
+- `serve --draft-max-context`: past the bound a speculative session stops
+  proposing and verifies single tokens, so replies stay byte-exact.
+- `SUPERROC_DRAFT_STEP_TRACE` prints one line per draft step.
+
+### Performance
+
+- Qwen3.8-27B with the 4-bit prompt route and the two-drafter mode: prompt
+  processing 851 / 830 / 766 tok/s at 1,566 / 13,384 / 26,821 tokens (623 /
+  613 / 581 with release 0.22.8's DFlash2 seat line), generation 34.0 / 30.1 /
+  25.5 tok/s after those prompts (30.5 / 25.6 / 24.9), code 59.9 tok/s (60.0).
+
 ## [0.23.0] - 2026-12-13
 
 ### Added
