@@ -824,6 +824,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptChunk(
     // rows pass (shared weight reads, per-row positions), which runs the
     // one-token arithmetic per row.
     tokenization::TokenId next = 0;
+    std::size_t last_rows = 0;
     for (std::size_t off = 0; off < batch;) {
       const std::size_t rows = std::min<std::size_t>(8, batch - off);
       const auto predictions = ForwardFlintVerificationRows(
@@ -832,7 +833,20 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptChunk(
       if (!predictions.empty()) {
         next = predictions.back();
       }
+      last_rows = rows;
       off += rows;
+    }
+    if (compute_logits && last_rows != 0) {
+      // The rows pass writes its logits into the verification buffer,
+      // never into the shared decode slot CopyLastLogits reads. Put the
+      // last row's logits into that slot, as the decode step does, so a
+      // sampled first token draws from this prompt, not a stale row.
+      auto scratch = arena_.GetScratchView();
+      HIP_CHECK(hipMemcpyAsync(
+          scratch.decode.logits.data(),
+          d_verification_logits_ + (last_rows - 1) * config.vocab_size,
+          config.vocab_size * sizeof(float), hipMemcpyDeviceToDevice,
+          arena_.stream));
     }
     return compute_logits ? next : 0;
   }

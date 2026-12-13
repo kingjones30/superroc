@@ -726,6 +726,28 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
     return std::unique_ptr<QwenChatTemplate>(new QwenChatTemplate(
         std::string(*template_str), sha, Profile::kMiniCpm5));
   }
+  // North Mini Code rides the Flint chassis, so this pin wins before Flint.
+  if (superroc::core::IsModelFamily(
+          reader.GetMetadataString("general.architecture").value_or(""),
+          superroc::core::ModelFamilyId::kCohere2Moe)) {
+    if (!template_str.has_value() || template_str->empty()) {
+      if (error_msg != nullptr) {
+        *error_msg = "cohere2moe GGUF is missing tokenizer.chat_template";
+      }
+      return nullptr;
+    }
+    const std::string sha = TemplateSha256(*template_str);
+    if (sha != NorthTemplateSha256() && sha != NorthSeatTemplateSha256()) {
+      if (error_msg != nullptr) {
+        *error_msg =
+            "cohere2moe chat template SHA-256 is not the pinned template: " +
+            sha;
+      }
+      return nullptr;
+    }
+    return std::unique_ptr<QwenChatTemplate>(
+        new QwenChatTemplate(std::string(*template_str), sha, Profile::kNorth));
+  }
   if (superroc::core::IsModelFamily(
           reader.GetMetadataString("general.architecture").value_or(""),
           superroc::core::ModelFamilyId::kFlint)) {
@@ -815,6 +837,10 @@ bool QwenChatTemplate::ValidateGgufTemplate(const core::GgufReader& reader,
     return CreateFromGguf(reader, error_msg) != nullptr;
   }
   if (superroc::core::IsModelFamily(
+          arch, superroc::core::ModelFamilyId::kCohere2Moe)) {
+    return CreateFromGguf(reader, error_msg) != nullptr;
+  }
+  if (superroc::core::IsModelFamily(
           arch, superroc::core::ModelFamilyId::kMuseGlimmer) ||
       superroc::core::IsLfm2Family(arch) ||
       superroc::core::IsModelFamily(arch,
@@ -859,6 +885,8 @@ std::string_view QwenChatTemplate::GetTemplateId() const noexcept {
       return "minicpm5-chatml-think-v1";
     case Profile::kFlint:
       return "flint-roles-v1";
+    case Profile::kNorth:
+      return "north-minicode-v1";
   }
   return "qwen-chatml-compiled-v1";
 }

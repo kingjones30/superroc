@@ -211,6 +211,7 @@ public:
     kLfm2,
     kMiniCpm5,
     kFlint,
+    kNorth,
   };
 
   ~QwenChatTemplate() = default;
@@ -285,6 +286,18 @@ public:
   [[nodiscard]] static constexpr std::string_view
   FlintTemplateSha256() noexcept {
     return "7940f4ffa3275c36caa4a582f845aaad79da11018b3961e8fbcad6ae29733466";
+  }
+
+  // North Mini Code: the publisher template (stock file) and the seat
+  // file's none-guard variant; both render the same bytes.
+  [[nodiscard]] static constexpr std::string_view
+  NorthTemplateSha256() noexcept {
+    return "d8366efb9f07c571da620ce6a924594fc52c80273a0fbb46a38b643972df95fd";
+  }
+
+  [[nodiscard]] static constexpr std::string_view
+  NorthSeatTemplateSha256() noexcept {
+    return "f7287caba6e436a1b2471b07d048d38a72f0eaca13d05d200380ef9e58baf579";
   }
 
   /// Formats a list of messages into a deterministic UTF-8 prompt string.

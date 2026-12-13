@@ -761,6 +761,244 @@ std::vector<std::string> MiniCpm5Pieces(std::string_view text) {
   return out;
 }
 
+// North Mini Code (tokenizer.ggml.pre = "cohere2moe"): the reference
+// engine's TINY_AYA split, in two passes. Pass 1 groups each \p{N} run by
+// three from the right (1234567 -> 1, 234, 567), gaps kept. Pass 2 is
+//   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+//     (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?
+// |
+// [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(...)?
+// | \p{N}{1,3} | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+// on each pass-1 piece. No NFC, no space cleaning, no ignore_merges.
+bool IsCohereUpperish(UChar32 value) noexcept {
+  const auto type = u_charType(value);
+  return type == U_UPPERCASE_LETTER || type == U_TITLECASE_LETTER ||
+         type == U_MODIFIER_LETTER || type == U_OTHER_LETTER ||
+         IsUnicodeMark(value);
+}
+
+bool IsCohereLowerish(UChar32 value) noexcept {
+  const auto type = u_charType(value);
+  return type == U_LOWERCASE_LETTER || type == U_MODIFIER_LETTER ||
+         type == U_OTHER_LETTER || IsUnicodeMark(value);
+}
+
+std::size_t CohereAlt1End(std::string_view text, std::size_t start) {
+  // Upperish prefix lengths, longest first: the prefix may shrink so the
+  // lowerish run keeps at least one code point.
+  std::vector<std::size_t> cuts;
+  cuts.push_back(start);
+  std::size_t pos = start;
+  while (pos < text.size()) {
+    const Utf8CodePoint cp = DecodeUtf8(text, pos);
+    if (!IsCohereUpperish(cp.value)) {
+      break;
+    }
+    pos += cp.length;
+    cuts.push_back(pos);
+  }
+  for (std::size_t take = cuts.size(); take-- > 0;) {
+    std::size_t end = cuts[take];
+    std::size_t nlower = 0;
+    while (end < text.size()) {
+      const Utf8CodePoint cp = DecodeUtf8(text, end);
+      if (!IsCohereLowerish(cp.value)) {
+        break;
+      }
+      end += cp.length;
+      ++nlower;
+    }
+    if (nlower >= 1) {
+      return Qwen35ContractionEnd(text, end);
+    }
+    if (take == 0) {
+      break;
+    }
+  }
+  return start;
+}
+
+std::size_t CohereAlt2End(std::string_view text, std::size_t start) noexcept {
+  std::size_t end = start;
+  std::size_t nupper = 0;
+  while (end < text.size()) {
+    const Utf8CodePoint cp = DecodeUtf8(text, end);
+    if (!IsCohereUpperish(cp.value)) {
+      break;
+    }
+    end += cp.length;
+    ++nupper;
+  }
+  if (nupper == 0) {
+    return start;
+  }
+  while (end < text.size()) {
+    const Utf8CodePoint cp = DecodeUtf8(text, end);
+    if (!IsCohereLowerish(cp.value)) {
+      break;
+    }
+    end += cp.length;
+  }
+  return Qwen35ContractionEnd(text, end);
+}
+
+std::size_t Cohere2MoePieceEnd(std::string_view text, std::size_t offset) {
+  if (offset >= text.size()) {
+    return offset;
+  }
+  const std::size_t prefixed = Gpt4oPrefixEnd(text, offset);
+  if (prefixed != offset) {
+    if (const std::size_t alt = CohereAlt1End(text, prefixed);
+        alt != prefixed) {
+      return alt;
+    }
+    if (const std::size_t alt = CohereAlt2End(text, prefixed);
+        alt != prefixed) {
+      return alt;
+    }
+  }
+  if (const std::size_t alt = CohereAlt1End(text, offset); alt != offset) {
+    return alt;
+  }
+  if (const std::size_t alt = CohereAlt2End(text, offset); alt != offset) {
+    return alt;
+  }
+
+  const Utf8CodePoint first = DecodeUtf8(text, offset);
+  if (IsUnicodeNumber(first.value)) {
+    std::size_t end = offset;
+    std::size_t count = 0;
+    while (end < text.size() && count < 3) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (!IsUnicodeNumber(next.value)) {
+        break;
+      }
+      end += next.length;
+      ++count;
+    }
+    return end;
+  }
+
+  std::size_t punctuation_start = offset;
+  if (first.value == ' ' && offset + first.length < text.size()) {
+    const Utf8CodePoint next = DecodeUtf8(text, offset + first.length);
+    if (!IsUnicodeWhitespace(next.value) && !IsUnicodeLetter(next.value) &&
+        !IsUnicodeNumber(next.value)) {
+      punctuation_start += first.length;
+    }
+  }
+  const Utf8CodePoint punctuation = DecodeUtf8(text, punctuation_start);
+  if (!IsUnicodeWhitespace(punctuation.value) &&
+      !IsUnicodeLetter(punctuation.value) &&
+      !IsUnicodeNumber(punctuation.value)) {
+    std::size_t end = punctuation_start;
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (IsUnicodeWhitespace(next.value) || IsUnicodeLetter(next.value) ||
+          IsUnicodeNumber(next.value)) {
+        break;
+      }
+      end += next.length;
+    }
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (!IsNewline(next.value) && next.value != '/') {
+        break;
+      }
+      end += next.length;
+    }
+    return end;
+  }
+
+  if (IsUnicodeWhitespace(first.value)) {
+    std::size_t end = offset;
+    std::size_t last_start = offset;
+    std::size_t last_newline_end = offset;
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (!IsUnicodeWhitespace(next.value)) {
+        break;
+      }
+      last_start = end;
+      end += next.length;
+      if (IsNewline(next.value)) {
+        last_newline_end = end;
+      }
+    }
+    if (last_newline_end != offset) {
+      return last_newline_end;
+    }
+    return end < text.size() && last_start > offset ? last_start : end;
+  }
+
+  return offset + first.length;
+}
+
+std::vector<std::string> Cohere2MoePieces(std::string_view text) {
+  std::vector<std::string> after_num;
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const Utf8CodePoint cp = DecodeUtf8(text, i);
+    if (IsUnicodeNumber(cp.value)) {
+      std::size_t run_end = i;
+      std::size_t count = 0;
+      while (run_end < text.size()) {
+        const Utf8CodePoint next = DecodeUtf8(text, run_end);
+        if (!IsUnicodeNumber(next.value)) {
+          break;
+        }
+        run_end += next.length;
+        ++count;
+      }
+      std::size_t at = i;
+      const std::size_t first = count % 3;
+      if (first != 0) {
+        std::size_t end = at;
+        for (std::size_t k = 0; k < first; ++k) {
+          end += DecodeUtf8(text, end).length;
+        }
+        after_num.emplace_back(text.substr(at, end - at));
+        at = end;
+      }
+      while (at < run_end) {
+        std::size_t end = at;
+        for (int k = 0; k < 3; ++k) {
+          end += DecodeUtf8(text, end).length;
+        }
+        after_num.emplace_back(text.substr(at, end - at));
+        at = end;
+      }
+      i = run_end;
+      continue;
+    }
+    std::size_t end = i + cp.length;
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (IsUnicodeNumber(next.value)) {
+        break;
+      }
+      end += next.length;
+    }
+    after_num.emplace_back(text.substr(i, end - i));
+    i = end;
+  }
+
+  std::vector<std::string> out;
+  out.reserve(after_num.size());
+  for (const std::string& piece : after_num) {
+    std::size_t offset = 0;
+    while (offset < piece.size()) {
+      const std::size_t end = Cohere2MoePieceEnd(piece, offset);
+      if (end <= offset) {
+        break;
+      }
+      out.emplace_back(piece.substr(offset, end - offset));
+      offset = end;
+    }
+  }
+  return out;
+}
+
 // Raon-1 mini pre-tokenizer (tokenizer.ggml.pre = "raon"), the regex
 //   ?[CJK]+
 // | ?(?:(?:(?![CJK])\p{L})\p{M}*)+(?: (?:(?:(?![CJK])\p{L})\p{M}*)+)*
@@ -1024,6 +1262,16 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
   mark_id(reader.GetMetadataUint32("tokenizer.ggml.bos_token_id"));
   mark_id(reader.GetMetadataUint32("tokenizer.ggml.eos_token_id"));
   mark_id(reader.GetMetadataUint32("tokenizer.ggml.padding_token_id"));
+  // GGUF token_type 3 (CONTROL) is a special token in the reference engine
+  // even when its spelling matches no pattern above (North Mini Code:
+  // <MASK_TOKEN>, <EOS_TOKEN>, <UNK> beside <PAD>/<BOS_TOKEN>).
+  const auto token_types =
+      reader.GetMetadataUintArray("tokenizer.ggml.token_type");
+  for (std::size_t index = 0; index < token_types.size(); ++index) {
+    if (token_types[index] == 3U && index < tokens.size()) {
+      special_tokens[tokens[index]] = static_cast<TokenId>(index);
+    }
+  }
 
   auto tokenizer =
       CreateFromVocabulary(tokens, merges, special_tokens, error_msg);
@@ -1080,6 +1328,15 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
       }
       tokenizer->minicpm5_stop_ids_[i] = *id;
     }
+  } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
+                 std::optional<std::string_view>{"cohere2moe"} ||
+             reader.GetMetadataString("tokenizer.ggml.pre") ==
+                 std::optional<std::string_view>{"tiny_aya"}) {
+    // North Mini Code: the stock file spells the pre "cohere2moe", the
+    // seat file "tiny_aya"; the reference engine maps both to its
+    // TINY_AYA split (see Cohere2MoePieces). The GGUF eos (255001,
+    // <|END_OF_TURN_TOKEN|>) is the stop; no extra stop list.
+    tokenizer->pre_tokenizer_ = PreTokenizer::kCohere2Moe;
   } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
              std::optional<std::string_view>{"inkling2"}) {
     // INK: the GPT-4o split under another name. add_bos_token_ stays whatever
@@ -1381,6 +1638,9 @@ std::vector<std::string> QwenTokenizer::PreTokenizePieces(
   if (pre_tokenizer_ == PreTokenizer::kMiniCpm5) {
     return MiniCpm5Pieces(text);
   }
+  if (pre_tokenizer_ == PreTokenizer::kCohere2Moe) {
+    return Cohere2MoePieces(text);
+  }
   if (pre_tokenizer_ == PreTokenizer::kRaon) {
     return RaonPieces(text);
   }
@@ -1454,6 +1714,15 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
           }
         }
       }
+      const auto piece_tokens = BpeMergeChunk(piece);
+      tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
+    }
+    return tokens;
+  }
+  // North Mini Code: TINY_AYA pieces, plain BPE per piece.
+  if (pre_tokenizer_ == PreTokenizer::kCohere2Moe) {
+    std::vector<TokenId> tokens;
+    for (const std::string& piece : Cohere2MoePieces(text)) {
       const auto piece_tokens = BpeMergeChunk(piece);
       tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
     }

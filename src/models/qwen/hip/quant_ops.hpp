@@ -316,7 +316,7 @@ __device__ inline float Q6KValue(const Q6KBlock& block,
          static_cast<float>(quant);
 }
 
-// IQ3_XXS grid and sign tables, verbatim from ggml-common.h.
+// IQ3_XXS grid and sign tables.
 __device__ inline constexpr std::uint32_t kDeviceIq3xxsGrid[256] = {
     0x04040404U, 0x04040414U, 0x04040424U, 0x04040c0cU, 0x04040c1cU,
     0x04040c3eU, 0x04041404U, 0x04041414U, 0x04041c0cU, 0x04042414U,
@@ -788,8 +788,12 @@ __device__ inline void DecodeQuantSub16(core::GgmlType type,
         const std::size_t within = index % 32;
         const std::size_t l = within / 8;
         const std::size_t jj = within % 8;
-        std::uint32_t aux32 = 0;
-        __builtin_memcpy(&aux32, blk.qs + 64 + (4 * ib32), sizeof(aux32));
+        const std::uint8_t* aux_bytes = blk.qs + 64 + (4 * ib32);
+        const std::uint32_t aux32 =
+            static_cast<std::uint32_t>(aux_bytes[0]) |
+            (static_cast<std::uint32_t>(aux_bytes[1]) << 8U) |
+            (static_cast<std::uint32_t>(aux_bytes[2]) << 16U) |
+            (static_cast<std::uint32_t>(aux_bytes[3]) << 24U);
         const auto* grid = reinterpret_cast<const std::uint8_t*>(
             &kDeviceIq3xxsGrid[blk.qs[(ib32 * 8) + (2 * l) + (jj / 4)]]);
         const int magnitude = static_cast<int>(grid[jj % 4]);

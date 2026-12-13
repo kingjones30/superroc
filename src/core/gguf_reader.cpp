@@ -2152,6 +2152,14 @@ std::optional<ModelConfig> GgufReader::ExtractModelConfig(
       }
       return std::nullopt;
     }
+    const auto fai_file = GetMetadataUint32(prefix + "full_attention_interval");
+    if (fai_file.has_value() && *fai_file != 1U) {
+      return fail("full_attention_interval (must be 1 when present)");
+    }
+    const auto eos_file = GetMetadataUint32("tokenizer.ggml.eos_token_id");
+    if (!eos_file.has_value() || *eos_file != 255001U) {
+      return fail("tokenizer.ggml.eos_token_id (must be 255001)");
+    }
     config.flint = true;
     config.cohere2moe = true;
     config.attn_sinks = false;
@@ -2208,8 +2216,7 @@ std::optional<ModelConfig> GgufReader::ExtractModelConfig(
     config.norm_eps_pre = *eps;
     config.norm_eps_post = *eps;
 
-    if (!std::isfinite(config.rope_theta) ||
-        std::fabs(config.rope_theta - 50000.0F) > 1.0F) {
+    if (!std::isfinite(config.rope_theta) || config.rope_theta != 50000.0F) {
       return fail("rope.freq_base (must be 50000)");
     }
     const auto rope_dim = GetMetadataUint32(prefix + "rope.dimension_count");

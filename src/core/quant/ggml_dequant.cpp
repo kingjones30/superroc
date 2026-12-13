@@ -781,7 +781,7 @@ constexpr std::uint32_t kIq3sGrid[512] = {
 
 constexpr std::uint8_t kSignMaskIq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 
-// IQ3_XXS grid and sign tables, verbatim from ggml-common.h.
+// IQ3_XXS grid and sign tables.
 constexpr std::uint32_t kIq3xxsGrid[256] = {
     0x04040404U, 0x04040414U, 0x04040424U, 0x04040c0cU, 0x04040c1cU,
     0x04040c3eU, 0x04041404U, 0x04041414U, 0x04041c0cU, 0x04042414U,
@@ -967,6 +967,9 @@ void DequantizeIQ3_S(const void* src, float* dst, std::size_t k) {
 }
 
 void DequantizeIQ3_XXS(const void* src, float* dst, std::size_t k) {
+  if (k % 256 != 0) {
+    return;
+  }
   const auto* blocks = static_cast<const block_iq3_xxs*>(src);
   const std::size_t nb = k / 256;
   for (std::size_t b = 0; b < nb; ++b) {
@@ -1020,6 +1023,9 @@ float DotProductIQ3_S(const void* row_data, std::span<const float> vec,
 
 float DotProductIQ3_XXS(const void* row_data, std::span<const float> vec,
                         std::size_t k) {
+  if (k % 256 != 0) {
+    return 0.0F;
+  }
   const auto* blocks = static_cast<const block_iq3_xxs*>(row_data);
   const std::size_t nb = k / 256;
   float sum = 0.0F;

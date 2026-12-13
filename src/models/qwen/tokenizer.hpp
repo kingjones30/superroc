@@ -155,6 +155,10 @@ private:
     // MiniCPM5 (tokenizer.ggml.pre "minicpm5"): \p{N}{1,3}, then the GPT-2
     // regex, BPE with ignore_merges. Stops are <|im_end|> and </s>.
     kMiniCpm5,
+    // North Mini Code (tokenizer.ggml.pre "cohere2moe"): digits grouped by
+    // three from the right, then the TINY_AYA letter/punct/space split,
+    // plain BPE per piece (no ignore_merges, no space cleaning).
+    kCohere2Moe,
     // Inkling 2: the same GPT-4o split as kLlama4 (tokenizer.ggml.pre
     // "inkling2"), but no BOS and no space cleaning.
     kInkling2,

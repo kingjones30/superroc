@@ -243,6 +243,32 @@ target_include_directories(minicpm5_tools PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_options(minicpm5_tools PRIVATE -ffunction-sections -fdata-sections)
 target_link_options(minicpm5_tools PRIVATE -Wl,--gc-sections)
 
+# North Mini Code tokenizer dump. Tokenizer sources only.
+add_executable(north_tokenize
+  tests/north_tokenize.cpp
+  src/models/qwen/tokenizer.cpp
+  src/core/gguf_reader.cpp
+  src/core/quant/ggml_dequant.cpp)
+target_include_directories(north_tokenize PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(north_tokenize PRIVATE ICU::uc ICU::i18n Threads::Threads)
+
+# North Mini Code chat render. The renderer only: EncodeRendered
+# sits in an unreferenced section and is dropped, so the tokenizer stays out.
+add_executable(north_render
+  tests/north_render.cpp
+  src/models/north/north_chat.cpp)
+target_include_directories(north_render PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_options(north_render PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(north_render PRIVATE -Wl,--gc-sections)
+
+# North Mini Code tool-call scan. Same drop of EncodeRendered.
+add_executable(north_tools
+  tests/north_tools.cpp
+  src/models/north/north_chat.cpp)
+target_include_directories(north_tools PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_options(north_tools PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(north_tools PRIVATE -Wl,--gc-sections)
+
 if (ENGINE_ENABLE_HIP)
   set_property(SOURCE src/models/minimax_h3/dit.hip
     APPEND PROPERTY COMPILE_OPTIONS -O2)
@@ -486,6 +512,7 @@ if (BUILD_TESTING)
   add_subdirectory(tests/models/inkling2)
   add_subdirectory(tests/models/llama)
   add_subdirectory(tests/models/ling3)
+  add_subdirectory(tests/models/north)
   superroc_qwen3_asr_register_tests()
   superroc_qwen_image_21_register_tests()
 

@@ -2300,12 +2300,25 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
                             IsRocmFp4(layer.attn_k.type) &&
                             IsRocmFp4(layer.attn_v.type) &&
                             RocmFp4ShapeOk(attn, H) && RocmFp4ShapeOk(kv, H);
-    if (!shared_qkv ||
-        !TryLaunchVerifyIntegerGroup(
-            {{&layer.attn_q, scratch.attention.q.data(), attn},
-             {&layer.attn_k, scratch.attention.k.data(), kv},
-             {&layer.attn_v, scratch.attention.v.data(), kv}},
-            scratch.decode.normed.data(), rows, H, arena_.stream)) {
+    if (config.cohere2moe) {
+      for (std::size_t r = 0; r < rows; ++r) {
+        LaunchGEMV(layer.attn_q.data, layer.attn_q.type,
+                   scratch.decode.normed.data() + r * H,
+                   scratch.attention.q.data() + r * attn, attn, H,
+                   arena_.stream);
+        LaunchGEMV(layer.attn_k.data, layer.attn_k.type,
+                   scratch.decode.normed.data() + r * H,
+                   scratch.attention.k.data() + r * kv, kv, H, arena_.stream);
+        LaunchGEMV(layer.attn_v.data, layer.attn_v.type,
+                   scratch.decode.normed.data() + r * H,
+                   scratch.attention.v.data() + r * kv, kv, H, arena_.stream);
+      }
+    } else if (!shared_qkv ||
+               !TryLaunchVerifyIntegerGroup(
+                   {{&layer.attn_q, scratch.attention.q.data(), attn},
+                    {&layer.attn_k, scratch.attention.k.data(), kv},
+                    {&layer.attn_v, scratch.attention.v.data(), kv}},
+                   scratch.decode.normed.data(), rows, H, arena_.stream)) {
       LaunchVerifyProjection(layer.attn_q, scratch.decode.normed.data(),
                              scratch.attention.q.data(), rows, attn, H,
                              arena_.stream,
@@ -2381,20 +2394,38 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
                        rope_theta, arena_.stream, nullptr);
           }
         }
-        Require(LaunchGlimmerWriteKv(k, v, arena_.d_kv_cache, v_cache, l, pos,
-                                     max_ctx, kv_heads, head_dim, kv, plane,
-                                     arena_.stream));
-        if (kv16 || kv8) {
-          Require(LaunchFlintWriteKvF16(k, v, arena_.d_glimmer_kv_f16, l, pos,
-                                        max_ctx, kv_heads, head_dim, plane,
-                                        arena_.stream));
+        if (config.cohere2moe) {
+          Require(LaunchFlintWriteKvDevPos(k, v, arena_.d_kv_cache, v_cache, l,
+                                           row_pos, max_ctx, kv_heads, head_dim,
+                                           arena_.stream));
+          if (kv16 || kv8) {
+            Require(LaunchFlintWriteKvF16DevPos(
+                k, v, arena_.d_glimmer_kv_f16, l, row_pos, max_ctx, kv_heads,
+                head_dim, plane, arena_.stream));
+          }
+        } else {
+          Require(LaunchGlimmerWriteKv(k, v, arena_.d_kv_cache, v_cache, l, pos,
+                                       max_ctx, kv_heads, head_dim, kv, plane,
+                                       arena_.stream));
+          if (kv16 || kv8) {
+            Require(LaunchFlintWriteKvF16(k, v, arena_.d_glimmer_kv_f16, l, pos,
+                                          max_ctx, kv_heads, head_dim, plane,
+                                          arena_.stream));
+          }
         }
       }
       if (kv8) {
-        Require(LaunchFlintWriteKvI8(k, v, arena_.d_flint_kv8_values,
-                                     arena_.d_flint_kv8_scales, l, pos, max_ctx,
-                                     kv_heads, head_dim, plane,
-                                     plane / head_dim, arena_.stream));
+        if (config.cohere2moe) {
+          Require(LaunchFlintWriteKvI8DevPos(
+              k, v, arena_.d_flint_kv8_values, arena_.d_flint_kv8_scales, l,
+              row_pos, max_ctx, kv_heads, head_dim, plane, plane / head_dim,
+              arena_.stream));
+        } else {
+          Require(LaunchFlintWriteKvI8(k, v, arena_.d_flint_kv8_values,
+                                       arena_.d_flint_kv8_scales, l, pos,
+                                       max_ctx, kv_heads, head_dim, plane,
+                                       plane / head_dim, arena_.stream));
+        }
       }
       if (rows_attn) {
         continue;  // attention below, all rows in shared launches
@@ -2478,10 +2509,19 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
         r0 = r1;
       }
     }
-    LaunchVerifyProjection(layer.attn_output, scratch.ssm.out.data(),
-                           scratch.attention.output.data(), rows, H, attn,
-                           arena_.stream,
-                           DecodeSingleIntegerPath(layer.attn_output, H, attn));
+    if (config.cohere2moe) {
+      for (std::size_t r = 0; r < rows; ++r) {
+        LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
+                   scratch.ssm.out.data() + r * attn,
+                   scratch.attention.output.data() + r * H, H, attn,
+                   arena_.stream);
+      }
+    } else {
+      LaunchVerifyProjection(
+          layer.attn_output, scratch.ssm.out.data(),
+          scratch.attention.output.data(), rows, H, attn, arena_.stream,
+          DecodeSingleIntegerPath(layer.attn_output, H, attn));
+    }
     // Flint: residual + ffn_norm, all rows in one launch of the same body.
     // North Mini Code: the parallel block has no second norm; the FFN
     // below reads the attention norm output directly.
@@ -2493,10 +2533,23 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
           static_cast<std::uint32_t>(H), eps, arena_.stream));
     }
     if (!layer.is_moe) {  // Flint dense layer
-      LaunchFfnActivation(layer, scratch, rows, I, H, arena_.stream);
-      LaunchVerifyProjection(layer.ffn_down, scratch.ffn.activation.data(),
-                             scratch.ffn.out.data(), rows, H, I, arena_.stream,
-                             DecodeSingleIntegerPath(layer.ffn_down, H, I));
+      if (config.cohere2moe) {
+        for (std::size_t r = 0; r < rows; ++r) {
+          LaunchFusedSwiGLUGEMV(
+              layer.ffn_gate.data, layer.ffn_gate.type, layer.ffn_up.data,
+              layer.ffn_up.type, scratch.decode.normed.data() + r * H,
+              scratch.ffn.activation.data() + r * I, I, H, arena_.stream);
+          LaunchGEMV(layer.ffn_down.data, layer.ffn_down.type,
+                     scratch.ffn.activation.data() + r * I,
+                     scratch.ffn.out.data() + r * H, H, I, arena_.stream);
+        }
+      } else {
+        LaunchFfnActivation(layer, scratch, rows, I, H, arena_.stream);
+        LaunchVerifyProjection(layer.ffn_down, scratch.ffn.activation.data(),
+                               scratch.ffn.out.data(), rows, H, I,
+                               arena_.stream,
+                               DecodeSingleIntegerPath(layer.ffn_down, H, I));
+      }
     } else if (config.cohere2moe) {  // North Mini Code MoE layer (no shared)
       const void* gate_f16_n =
           arena_.d_flint_router_f16 != nullptr
@@ -2506,14 +2559,7 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
       if (gate_f16_n == nullptr) {
         throw std::runtime_error("cohere2moe rows require the F16 router copy");
       }
-      const bool router_rows_n =
-          LaunchCohere2MoeRouterF16Rows(
-              scratch.decode.normed.data(), gate_f16_n,
-              static_cast<std::uint32_t>(H), n_expert, n_used,
-              static_cast<std::uint32_t>(rows), arena_.d_moe_logits,
-              arena_.d_moe_ids, arena_.d_moe_weights, arena_.stream)
-              .ok;
-      for (std::size_t r = 0; r < rows && !router_rows_n; ++r) {
+      for (std::size_t r = 0; r < rows; ++r) {
         Require(LaunchCohere2MoeRouterF16(
             scratch.decode.normed.data() + r * H, gate_f16_n,
             static_cast<std::uint32_t>(H), n_expert, n_used,
@@ -2528,32 +2574,21 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
           layer.ffn_gate_exps.type == layer.ffn_down_exps.type;
       bool experts_done_n = false;
       if (fp4_separate_n) {
-        experts_done_n =
-            superroc_fp4_expert_ffn_dev_batch(
-                static_cast<int>(layer.ffn_gate_exps.type),
-                layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
-                layer.ffn_down_exps.data, scratch.decode.normed.data(),
-                arena_.d_moe_ids, arena_.d_moe_weights, static_cast<int>(rows),
-                static_cast<int>(n_used), static_cast<int>(n_expert),
-                static_cast<int>(H), static_cast<int>(expert_ff), 0.0F,
-                scratch.ffn.out.data(), arena_.stream) == SUPERROC_FP4_OK;
-        if (!experts_done_n) {
-          experts_done_n = true;
-          for (std::size_t r = 0; r < rows; ++r) {
-            if (superroc_fp4_expert_ffn_dev(
-                    static_cast<int>(layer.ffn_gate_exps.type),
-                    layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
-                    layer.ffn_down_exps.data,
-                    scratch.decode.normed.data() + r * H,
-                    arena_.d_moe_ids + r * n_used,
-                    arena_.d_moe_weights + r * n_used, static_cast<int>(n_used),
-                    static_cast<int>(n_expert), static_cast<int>(H),
-                    static_cast<int>(expert_ff), 0.0F,
-                    scratch.ffn.out.data() + r * H,
-                    arena_.stream) != SUPERROC_FP4_OK) {
-              experts_done_n = false;
-              break;
-            }
+        experts_done_n = true;
+        for (std::size_t r = 0; r < rows; ++r) {
+          if (superroc_fp4_expert_ffn_dev(
+                  static_cast<int>(layer.ffn_gate_exps.type),
+                  layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                  layer.ffn_down_exps.data,
+                  scratch.decode.normed.data() + r * H,
+                  arena_.d_moe_ids + r * n_used,
+                  arena_.d_moe_weights + r * n_used, static_cast<int>(n_used),
+                  static_cast<int>(n_expert), static_cast<int>(H),
+                  static_cast<int>(expert_ff), 0.0F,
+                  scratch.ffn.out.data() + r * H,
+                  arena_.stream) != SUPERROC_FP4_OK) {
+            experts_done_n = false;
+            break;
           }
         }
       }
@@ -2735,22 +2770,27 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
       LaunchResidualAdd(scratch.ffn.out.data(), scratch.attention.output.data(),
                         scratch.ffn.out.data(), rows * H, arena_.stream);
     }
-    if (config.cohere2moe) {
-      // Parallel block: the FFN output and the attention branch (still in
-      // attention.output) are both added to the residual below.
-      LaunchResidualAdd(scratch.ffn.out.data(), scratch.attention.output.data(),
-                        scratch.ffn.out.data(), rows * H, arena_.stream);
-    }
     // Flint: residual + the next RMSNorm (next layer's attn_norm, or
     // output_norm after the last layer).
     const float* next_norm =
         l + 1U < config.num_layers
             ? static_cast<const float*>(weights_.layers[l + 1U].attn_norm.data)
             : static_cast<const float*>(weights_.output_norm.data);
-    Require(LaunchLfm2AddRMSNormRows(
-        scratch.decode.hidden.data(), scratch.ffn.out.data(), next_norm,
-        scratch.decode.normed.data(), static_cast<std::uint32_t>(rows),
-        static_cast<std::uint32_t>(H), eps, arena_.stream));
+    if (config.cohere2moe) {
+      for (std::size_t r = 0; r < rows; ++r) {
+        Require(LaunchLfm2Add2RMSNorm(
+            scratch.decode.hidden.data() + r * H,
+            scratch.ffn.out.data() + r * H,
+            scratch.attention.output.data() + r * H, next_norm,
+            scratch.decode.normed.data() + r * H, static_cast<std::uint32_t>(H),
+            eps, arena_.stream));
+      }
+    } else {
+      Require(LaunchLfm2AddRMSNormRows(
+          scratch.decode.hidden.data(), scratch.ffn.out.data(), next_norm,
+          scratch.decode.normed.data(), static_cast<std::uint32_t>(rows),
+          static_cast<std::uint32_t>(H), eps, arena_.stream));
+    }
     // DSpark tap: the layer output is the hidden state the drafter's
     // feature-fusion encoder consumes (same point as the Qwen paths).
     if (capture_prompt_hidden_) {
@@ -2781,10 +2821,18 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
     }
   }
   // Flint: normed already holds output_norm(hidden) of every row.
-  LaunchVerifyProjection(
-      weights_.output, scratch.decode.normed.data(), logits_buffer, rows,
-      vocab_size, H, arena_.stream,
-      DecodeSingleIntegerPath(weights_.output, vocab_size, H));
+  if (config.cohere2moe) {
+    for (std::size_t r = 0; r < rows; ++r) {
+      LaunchGEMV(weights_.output.data, weights_.output.type,
+                 scratch.decode.normed.data() + r * H,
+                 logits_buffer + r * vocab_size, vocab_size, H, arena_.stream);
+    }
+  } else {
+    LaunchVerifyProjection(
+        weights_.output, scratch.decode.normed.data(), logits_buffer, rows,
+        vocab_size, H, arena_.stream,
+        DecodeSingleIntegerPath(weights_.output, vocab_size, H));
+  }
   auto* const d_out_tokens = scratch.decode.prompt_tokens.data();
   LaunchBatchedGPUArgmax(logits_buffer, d_out_tokens, rows, vocab_size,
                          scratch.ffn.out, arena_.stream);

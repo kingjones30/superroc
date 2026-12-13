@@ -45,6 +45,7 @@
 #include "src/models/inkling2/vision/image_rows.hpp"
 #include "src/models/inkling2/vision/prompt.hpp"
 #include "src/models/lfm2/lfm2_chat.hpp"
+#include "src/models/north/north_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/generator.hpp"
@@ -476,8 +477,8 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
     std::string_view draft_artifact_fingerprint, std::uint32_t max_context,
     const hip::QwenExecutionPolicy& execution_policy, bool speculative,
     const speculative::SpeculativeOptions& speculative_options, bool lfm2,
-    bool flint, bool mtp, bool minicpm5 = false, bool pair = false,
-    std::string_view second_draft_artifact_fingerprint = {}) {
+    bool flint, bool mtp, bool minicpm5 = false, bool north = false,
+    bool pair = false, std::string_view second_draft_artifact_fingerprint = {}) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "Qwen disk cache requires an artifact fingerprint");
@@ -516,16 +517,18 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
       << artifact_fingerprint << '\n'
       << "tokenizer=embedded-in-artifact\n"
       << "chat_template="
-      << (minicpm5 ? "minicpm5-chatml-think-v1"
-          : flint  ? "flint-roles-v1"
-          : lfm2   ? "lfm2-chatml-think-v1"
-                   : "qwen38-reasoning-compiled-v3")
+      << (north      ? "north-minicode-v1"
+          : minicpm5 ? "minicpm5-chatml-think-v1"
+          : flint    ? "flint-roles-v1"
+          : lfm2     ? "lfm2-chatml-think-v1"
+                     : "qwen38-reasoning-compiled-v3")
       << "\n"
       << "chat_template_reference_sha256="
-      << (minicpm5 ? tokenization::kMiniCpm5ChatTemplateSha256
-          : flint  ? tokenization::kFlintChatTemplateSha256
-          : lfm2   ? tokenization::QwenChatTemplate::Lfm2TemplateSha256()
-                   : tokenization::QwenChatTemplate::OfficialTemplateSha256())
+      << (north      ? tokenization::kNorthChatTemplateSha256
+          : minicpm5 ? tokenization::kMiniCpm5ChatTemplateSha256
+          : flint    ? tokenization::kFlintChatTemplateSha256
+          : lfm2     ? tokenization::QwenChatTemplate::Lfm2TemplateSha256()
+                     : tokenization::QwenChatTemplate::OfficialTemplateSha256())
       << '\n'
       << "state_abi=" << state_abi << '\n'
       << "payload_layout="
@@ -1733,6 +1736,11 @@ public:
                : HipTextModelRunner::PromptCheckpointInterval();
   }
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
+    // North Mini Code teaches a JSON array in an action block; it is
+    // parsed after generation (UnconstrainedNativeTools below).
+    if (model_->GetConfig().cohere2moe) {
+      return sampling::JsonConstraint::ToolFormat::kCohere2Moe;
+    }
     // MiniCPM5 teaches <function name="NAME"><param name="P">VALUE</param>.
     // Flint's template teaches <tool_call>NAME<arg_key>K</arg_key>...
     if (model_->GetConfig().minicpm5) {
@@ -1810,7 +1818,8 @@ public:
               execution_policy_, speculative, speculative_options_,
               superroc::core::IsLfm2Family(model_->GetConfig().architecture),
               model_->GetConfig().flint, mtp_model_ != nullptr,
-              model_->GetConfig().minicpm5, pair_mode_, second_draft_artifact_),
+              model_->GetConfig().minicpm5, model_->GetConfig().cohere2moe,
+              pair_mode_, second_draft_artifact_),
           .payload_version = kQwenPersistentPayloadVersion,
       };
     }
@@ -2109,6 +2118,17 @@ public:
       return tokenization::Lfm2RenderAndTokenize(
           model_->GetTokenizer(), messages, tools,
           QwenChatOptions(request, max_context_), nullptr, *lfm2_variant);
+    }
+    if (model_->GetConfig().cohere2moe) {
+      const auto messages = std::span<const tokenization::ChatMessage>(
+          request.messages.data(), request.messages.size());
+      const auto tools = request.tool_choice == ChatRequest::ToolChoice::kNone
+                             ? std::span<const tokenization::ChatTool>{}
+                             : std::span<const tokenization::ChatTool>(
+                                   request.tools.data(), request.tools.size());
+      return tokenization::NorthRenderAndTokenize(
+          model_->GetTokenizer(), messages, tools,
+          QwenChatOptions(request, max_context_));
     }
     if (model_->GetConfig().minicpm5) {
       const auto messages = std::span<const tokenization::ChatMessage>(
@@ -2414,6 +2434,25 @@ public:
       }
       return prepared;
     }
+    if (model_->GetConfig().cohere2moe) {
+      auto tokens = RenderAndTokenize(request);
+      if (!tokens.has_value()) {
+        return std::nullopt;
+      }
+      TextPreparedPrompt prepared{std::move(*tokens), {}, 0};
+      // The generation suffix (the chatbot turn and its thinking tag) is
+      // outside the stable conversation. An extra user turn starts there.
+      auto continuation = request;
+      continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
+      if (const auto continued = RenderAndTokenize(continuation)) {
+        prepared.cache_prefix_tokens = static_cast<std::size_t>(
+            std::mismatch(prepared.tokens.begin(), prepared.tokens.end(),
+                          continued->begin(), continued->end())
+                .first -
+            prepared.tokens.begin());
+      }
+      return prepared;
+    }
     if (model_->GetConfig().minicpm5) {
       auto tokens = RenderAndTokenize(request);
       if (!tokens.has_value()) {
@@ -2460,8 +2499,9 @@ public:
 
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
       const ChatRequest& request) const override {
-    if (model_->GetConfig().minicpm5 || model_->GetConfig().flint ||
-        model_->GetConfig().llama || model_->GetConfig().inkling2) {
+    if (model_->GetConfig().cohere2moe || model_->GetConfig().minicpm5 ||
+        model_->GetConfig().flint || model_->GetConfig().llama ||
+        model_->GetConfig().inkling2) {
       auto tokens = RenderAndTokenize(request);
       if (!tokens.has_value()) {
         return std::nullopt;
@@ -2513,6 +2553,13 @@ public:
     if (model_->GetConfig().inkling2) {
       return TextGenerationBackend::InitialOutputState::kContent;
     }
+    if (model_->GetConfig().cohere2moe) {
+      // Thinking on prefills the thinking block, so text before its close
+      // is reasoning_content. Thinking off already closed that block.
+      return QwenChatOptions(request, max_context_).enable_thinking
+                 ? TextGenerationBackend::InitialOutputState::kReasoning
+                 : TextGenerationBackend::InitialOutputState::kContent;
+    }
     if (model_->GetConfig().minicpm5) {
       // Thinking on prefills <think>, so text before </think> is
       // reasoning_content. Thinking off already closed that block.
@@ -2561,6 +2608,12 @@ public:
   // loaded model's family.
   [[nodiscard]] bool InklingBlockParse() const override {
     return model_->GetConfig().inkling2;
+  }
+
+  // North Mini Code: the action-block JSON has no constraint grammar;
+  // calls are parsed after generation.
+  [[nodiscard]] bool UnconstrainedNativeTools() const override {
+    return model_->GetConfig().cohere2moe;
   }
 
   [[nodiscard]] std::string Decode(

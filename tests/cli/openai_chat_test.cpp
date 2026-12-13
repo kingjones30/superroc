@@ -3332,6 +3332,191 @@ void TestMiniCpm5StructuredToolCalls() {
   }
 }
 
+void TestNorthStructuredToolCalls() {
+  // The served reply forms: a JSON array in an action block, thinking in
+  // a thinking block, the answer in a text block.
+  const std::string call =
+      "<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": "
+      "\"get_weather\", \"parameters\": {\"city\": \"Paris\", \"unit\": "
+      "\"celsius\"}}]<|END_ACTION|>";
+  const std::string body = R"({
+      "model":"test-model",
+      "messages":[{"role":"user","content":"What is the weather in Paris?"}],
+      "tools":[{"type":"function","function":{
+        "name":"get_weather",
+        "description":"Get the current weather for a city",
+        "parameters":{"type":"object",
+          "properties":{"city":{"type":"string"},
+                        "unit":{"type":"string","enum":["celsius","fahrenheit"]}},
+          "required":["city"]}}}]
+    })";
+  struct Summary {
+    std::string content;
+    std::vector<superroc::json::Value> calls;
+  };
+  const auto run = [&](std::string text, bool stream, const char* choice,
+                       FakeBackend::InitialOutputState initial,
+                       FakeBackend::FinishReason finish, std::string* reasoning,
+                       std::vector<std::string> pieces = {}) {
+    FakeBackend backend;
+    backend.tool_format =
+        superroc::sampling::JsonConstraint::ToolFormat::kCohere2Moe;
+    backend.native_tools = true;
+    backend.initial_output_state_override = initial;
+    backend.finish_reason = finish;
+    backend.pieces = pieces.empty() ? std::vector<std::string>{std::move(text)}
+                                    : std::move(pieces);
+    auto request = superroc::json::parse(body);
+    request["stream"] = stream;
+    request["tool_choice"] = choice;
+    const auto response =
+        superroc::server::HandleOpenAiChat(Request(request.dump()), backend);
+    Expect(response.status == 200, "North tool request is accepted");
+    std::string finish_reason, content;
+    std::vector<superroc::json::Value> calls;
+    std::string output;
+    if (!stream) {
+      output = response.body;
+      const auto parsed = superroc::json::parse(output);
+      const auto& choice_json = parsed.find("choices")->items()[0];
+      finish_reason = choice_json.member_str("finish_reason");
+      const auto& message = *choice_json.find("message");
+      const auto* content_value = message.find("content");
+      if (content_value != nullptr && content_value->is_string())
+        content = content_value->str();
+      if (reasoning != nullptr) {
+        const auto* value = message.find("reasoning_content");
+        if (value != nullptr && value->is_string())
+          *reasoning = value->str();
+      }
+      if (const auto* found = message.find("tool_calls"))
+        calls.assign(found->items().begin(), found->items().end());
+    } else {
+      response.streaming_body([&](std::string_view part) {
+        output.append(part);
+        return true;
+      });
+      std::size_t cursor = 0;
+      while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+        const auto begin = cursor + 6;
+        cursor = output.find('\n', begin);
+        const auto payload = output.substr(begin, cursor - begin);
+        if (payload == "[DONE]")
+          break;
+        const auto event = superroc::json::parse(payload);
+        const auto* choices = event.find("choices");
+        if (!choices || choices->empty())
+          continue;
+        const auto& choice_json = choices->items()[0];
+        if (!choice_json.member_str("finish_reason").empty())
+          finish_reason = choice_json.member_str("finish_reason");
+        const auto* delta = choice_json.find("delta");
+        if (!delta)
+          continue;
+        content += delta->member_str("content");
+        if (reasoning != nullptr)
+          *reasoning += delta->member_str("reasoning_content");
+        if (const auto* found = delta->find("tool_calls"))
+          AppendToolDeltas(calls, *found, stream);
+      }
+    }
+    Expect(output.find("<|START_ACTION|>") == std::string::npos,
+           "North call markup never reaches the client");
+    Expect(output.find("<|END_THINKING|>") == std::string::npos,
+           "North thinking markup never reaches the client");
+    return std::pair{finish_reason, Summary{content, calls}};
+  };
+  using Initial = FakeBackend::InitialOutputState;
+  using Finish = FakeBackend::FinishReason;
+  for (const bool stream : {false, true}) {
+    std::string reasoning;
+    const auto [finish, summary] =
+        run(call, stream, "auto", Initial::kContent, Finish::kStop, &reasoning);
+    Expect(finish == "tool_calls", "North calls finish as tool_calls");
+    Expect(summary.content.empty(), "the auto reply leaves content empty");
+    Expect(summary.calls.size() == 1, "the North call is parsed once");
+    if (summary.calls.size() == 1) {
+      const auto& function = *summary.calls[0].find("function");
+      Expect(function.member_str("name") == "get_weather",
+             "the North tool name is get_weather");
+      Expect(function.member_str("arguments") ==
+                 R"({"city":"Paris","unit":"celsius"})",
+             "North arguments keep the JSON values");
+    }
+    const auto prefixed =
+        run("<|START_TEXT|>Look up Paris.<|END_TEXT|>" + call, stream, "auto",
+            Initial::kContent, Finish::kStop, nullptr);
+    Expect(prefixed.second.content == "Look up Paris.",
+           "text before the North call stays content");
+    Expect(prefixed.first == "tool_calls", "the prefixed call still finishes");
+    const auto required = run(call, stream, "required", Initial::kContent,
+                              Finish::kStop, nullptr);
+    Expect(required.first == "tool_calls",
+           "a required North call is not a 502");
+    // Thinking on serves inside the opened thinking block.
+    std::string thought;
+    const auto reasoned =
+        run("check the sky<|END_THINKING|>" + call, stream, "auto",
+            Initial::kReasoning, Finish::kStop, &thought);
+    Expect(reasoned.first == "tool_calls", "the reasoned call finishes");
+    Expect(thought == "check the sky", "thinking becomes reasoning_content");
+    Expect(reasoned.second.content.empty(),
+           "a North call after thinking is not content");
+    // A call that starts before the thinking block closes ends thinking.
+    std::string implicit_thought;
+    const auto implicit =
+        run("check the sky" + call, stream, "auto", Initial::kReasoning,
+            Finish::kStop, &implicit_thought);
+    Expect(implicit.first == "tool_calls",
+           "the implicit-boundary call finishes");
+    Expect(implicit_thought == "check the sky",
+           "thinking before the call is reasoning_content");
+    // A plain answer: text block becomes content, thinking reasoning.
+    std::string answer_thought;
+    const auto answer =
+        run("plan<|END_THINKING|><|START_TEXT|>The answer.<|END_TEXT|>", stream,
+            "auto", Initial::kReasoning, Finish::kStop, &answer_thought);
+    Expect(answer.first == "stop", "a North text answer finishes as stop");
+    Expect(answer.second.content == "The answer.",
+           "the text block becomes content");
+    Expect(answer_thought == "plan", "the thinking block is reasoning_content");
+    // A reply cut by the token limit inside the action block completes no
+    // call and shows no markup.
+    const auto cut =
+        run("<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": "
+            "\"get_weather\", \"parameters\": {\"city\": \"Par",
+            stream, "auto", Initial::kContent, Finish::kLength, nullptr);
+    Expect(cut.first == "length", "the cut reply finishes as length");
+    Expect(cut.second.calls.empty(), "the cut reply completes no call");
+    Expect(cut.second.content.empty(), "the cut action block is not content");
+  }
+  // The same reply in token-sized pieces, with tags split across pieces:
+  // the streamed fields still match the buffered parse byte for byte.
+  std::string split_thought;
+  const auto split =
+      run("", true, "auto", Initial::kReasoning, Finish::kStop, &split_thought,
+          {"check the sky<|END_THINK",
+           "ING|><|START_ACTION|>[{\"tool_call_id\": "
+           "\"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"city\": "
+           "\"Paris\", \"unit\": \"celsius\"}}]<|END_AC",
+           "TION|>"});
+  Expect(split.first == "tool_calls", "the split-piece call finishes");
+  Expect(split_thought == "check the sky",
+         "split thinking becomes reasoning_content");
+  Expect(split.second.content.empty(), "the split call is not content");
+  Expect(split.second.calls.size() == 1, "the split call is parsed once");
+  std::string split_answer_thought;
+  const auto split_answer = run(
+      "", true, "auto", Initial::kReasoning, Finish::kStop,
+      &split_answer_thought,
+      {"plan<|END_THINKING|>", "<|START_TEX", "T|>The answer.<|END_TEXT|>"});
+  Expect(split_answer.first == "stop", "the split answer finishes as stop");
+  Expect(split_answer.second.content == "The answer.",
+         "the split text block becomes content");
+  Expect(split_answer_thought == "plan",
+         "the split thinking block is reasoning_content");
+}
+
 void TestBackendSamplingDefaults() {
   FakeBackend backend;
   backend.defaults = {
@@ -8424,6 +8609,7 @@ int main() {
   TestMuseToolRecipientMatchesBothTransports();
   TestFlintArgValueKeepsDataNewlines();
   TestMiniCpm5StructuredToolCalls();
+  TestNorthStructuredToolCalls();
   TestStreamingStopsAtRejectedParameter();
   TestWrongModelIsRejected();
   TestAnyModelNameAcceptedWhenAllowed();

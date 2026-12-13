@@ -267,14 +267,13 @@ int main(int argc, char** argv) {
       std::size_t top1_same = 0;
       double max_rel = 0.0;
       std::uint32_t base = 0;
+      executor->Reset();
       while (checked < positions) {
         const std::uint32_t rows =
             std::min<std::uint32_t>(width, positions - checked);
-        // Reference: one-token steps from a saved state.
-        executor->Reset();
-        for (std::uint32_t p = 0; p < base; ++p) {
-          (void)executor->ForwardToken(ids[p % ids.size()], p, false);
-        }
+        // Reference: one-token steps from a saved state. The executor
+        // already holds the one-token state at base (advanced below), so
+        // no replay from zero is needed.
         executor->SaveState(base);
         std::vector<std::vector<float>> ref_logits;
         std::vector<Token> chunk;
@@ -310,8 +309,14 @@ int main(int argc, char** argv) {
           }
           ++checked;
         }
+        // Advance the clean one-token state to the next base.
+        executor->RestoreState();
+        for (std::uint32_t r = 0; r < rows; ++r) {
+          (void)executor->ForwardToken(chunk[r], base + r, false);
+        }
         base += rows;
         if (base + rows > 4096) {
+          executor->Reset();
           base = 0;
         }
       }

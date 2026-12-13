@@ -808,8 +808,6 @@ std::optional<QwenModelWeights> BindFlintWeights(
           ExtractTensorRef(reader, prefix + "ffn_up_shexp.weight");
       layer.ffn_down_shexp =
           ExtractTensorRef(reader, prefix + "ffn_down_shexp.weight");
-      layer.ffn_gate_up_exps =
-          ExtractTensorRef(reader, prefix + "ffn_gate_up_exps.weight");
       const auto router_elems = mul(hidden, n_expert);
       const auto hidden_ff = mul(hidden, n_ff);
       const auto ff_hidden = mul(n_ff, hidden);
@@ -826,6 +824,8 @@ std::optional<QwenModelWeights> BindFlintWeights(
         return std::nullopt;
       }
       if (config.cohere2moe) {
+        layer.ffn_gate_up_exps =
+            ExtractTensorRef(reader, prefix + "ffn_gate_up_exps.weight");
         if (reader.FindTensor(prefix + "exp_probs_b.bias") != nullptr) {
           return fail("cohere2moe file has exp_probs_b.bias at " + prefix);
         }
@@ -987,8 +987,10 @@ std::optional<QwenModelWeights> BindFlintWeights(
     track(layer.ffn_gate_exps, prefix + "ffn_gate_exps.weight");
     track(layer.ffn_up_exps, prefix + "ffn_up_exps.weight");
     track(layer.ffn_down_exps, prefix + "ffn_down_exps.weight");
-    track(layer.ffn_gate_up_exps, prefix + "ffn_gate_up_exps.weight");
-    track(layer.attn_gate, prefix + "attn_gate.weight");
+    if (config.cohere2moe) {
+      track(layer.ffn_gate_up_exps, prefix + "ffn_gate_up_exps.weight");
+      track(layer.attn_gate, prefix + "attn_gate.weight");
+    }
     track(layer.ffn_gate_shexp, prefix + "ffn_gate_shexp.weight");
     track(layer.ffn_up_shexp, prefix + "ffn_up_shexp.weight");
     track(layer.ffn_down_shexp, prefix + "ffn_down_shexp.weight");

@@ -34,6 +34,33 @@ std::optional<ChatRequest> ConstrainChatRequest(
   const auto format = runner.ToolFormat();
   if (tool_format)
     *tool_format = format;
+  if (format == sampling::JsonConstraint::ToolFormat::kCohere2Moe) {
+    // North Mini Code: tool calls are JSON in an action block, parsed
+    // after generation; no grammar constrains them. A response format
+    // instructs through the prompt only, again with no grammar.
+    if (!request.response_format)
+      return std::nullopt;
+    auto constrained = request;
+    std::string instruction = request.response_format->prompt();
+    if (!request.response_format_description.empty())
+      instruction = request.response_format_description + "\n\n" + instruction;
+    if (!constrained.messages.empty() &&
+        (constrained.messages.front().role == tokenization::ChatRole::kSystem ||
+         constrained.messages.front().role ==
+             tokenization::ChatRole::kDeveloper)) {
+      auto& front = constrained.messages.front();
+      const std::size_t base = front.framing_suffix.size() + 2;
+      front.framing_client_ranges.emplace_back(base, instruction.size());
+      front.framing_suffix += "\n\n" + instruction;
+    } else {
+      tokenization::ChatMessage message{tokenization::ChatRole::kSystem, ""};
+      message.framing_client_ranges.emplace_back(0, instruction.size());
+      message.framing_suffix = std::move(instruction);
+      constrained.messages.insert(constrained.messages.begin(),
+                                  std::move(message));
+    }
+    return constrained;
+  }
   if (runner.UnconstrainedNativeTools() && !request.response_format) {
     // Ling3 (Super Roc): Ling-3.0 has no constraint vocabulary. Its GLM-style
     // tool_call blocks (<arg_key>/<arg_value>) render in the model's own
