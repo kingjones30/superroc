@@ -62,18 +62,18 @@ a route file used with any other 27B file (a finetune or another quant) still lo
 
 ### ROCmFP4 STRIX, imatrix, output/embedding Q6_K
 
-AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache, drafter as in the serve command.
+Release 0.22.8, measured 2026-12-13. AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache, drafter as in the serve command.
 
 | Measurement | Result |
 |---|---:|
-| Prompt processing, 1566-token prompt | 513.6 tok/s |
-| Generation after that prompt (up to 256 tokens) | 27.6 tok/s |
-| Prompt processing, 13384-token prompt | 556.6 tok/s |
-| Generation after that prompt | 21.3 tok/s |
-| Prompt processing, 26821-token prompt | 534.6 tok/s |
-| Generation after that prompt | 21.2 tok/s |
-| Code generation, 6 prompts, up to 256 tokens each, mean (range) | 50.6 tok/s (45.4-54.9) |
-| Drafted tokens accepted on those prompts | 1106/1578 |
+| Prompt processing, 1566-token prompt | 680.0 tok/s |
+| Generation after that prompt (up to 256 tokens) | 31.0 tok/s |
+| Prompt processing, 13384-token prompt | 663.6 tok/s |
+| Generation after that prompt | 23.4 tok/s |
+| Prompt processing, 26821-token prompt | 627.7 tok/s |
+| Generation after that prompt | 22.0 tok/s |
+| Code generation, 6 prompts, up to 256 tokens each, mean (range) | 64.0 tok/s (53.0-81.2) |
+| Drafted tokens accepted on those prompts | 1078/1467 |
 | Tool calls correct, tool_choice required / auto | 7/7 / 7/7 |
 
 ### Unsloth UD-Q4_K_XL (stock 4-bit GGUF)
