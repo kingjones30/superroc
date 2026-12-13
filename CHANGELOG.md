@@ -6,6 +6,34 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-13
+
+### Added
+
+- The server accepts the `x-api-key` header as well as `Authorization: Bearer`
+  when `--api-key` is set.
+- Raon-1 mini and Ling 3.x seats serve JSON-schema `response_format` and
+  required tool calls instead of rejecting them.
+- Community quantized qwen35moe files that keep some expert tensors in types
+  the expert kernels do not take (BF16, F16, Q3_K and similar) now load: those
+  tensors are re-encoded to Q8_0 in memory at load, with one log line per
+  tensor group, and `superroc recipe` warns which tensors will be re-encoded.
+- `docs/SERVER.md` has a community-tested Windows 11 + WSL2 section.
+
+### Fixed
+
+- `/health` and `/ready` answer without an API key, so container and proxy
+  probes work when `--api-key` is set.
+- `superroc bench --speculative mtp` no longer requires `--mtp-model` on
+  models with an embedded MTP block, and reports argument errors before the
+  weights load.
+- `superroc diagnose` prints `unknown` for fields it cannot detect instead of
+  a built-in default, and reports the real ROCm version and the GPU's
+  compute-unit count.
+- The quantize tool knows the Q3_K and Q4_K block sizes, and the standalone
+  build line in `docs/superroc-quant.md` is fixed.
+- The Lemonade shim maps `--parallel` / `-np` to the engine's job count.
+
 ## [0.22.8] - 2026-12-09
 
 ### Added
