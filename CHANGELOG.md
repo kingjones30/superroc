@@ -6,6 +6,30 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-14
+
+### Performance
+
+- Qwen3.8-27B with the 4-bit prompt route and the two-drafter mode: prompt
+  processing 870 / 842 / 774 tok/s at 1,566 / 13,384 / 26,821 tokens (851 /
+  830 / 766 on 0.24.0), generation 34.1 / 30.3 / 25.8 tok/s after those
+  prompts (34.0 / 30.1 / 25.5), code 60.1 tok/s (59.9). The route folds the
+  down projection's residual add into the GEMM store, and long prompts pack
+  only each chunk's new KV rows instead of the whole prefix. Replies and
+  logprobs are identical to 0.24.0.
+- Flash-Next models with an odd number of routed experts keep the paired
+  down path for all but the tail expert, and the expert tile quantize runs
+  across the block's lanes: prompt processing 1,978 / 2,045 tok/s at 2K / 8K
+  (1,939 / 1,980). Output is bit-identical.
+
+### Fixed
+
+- inkling2: the decode S2 done counters are per session, so two concurrent
+  sessions no longer share one buffer.
+- The dspark grid barrier fences after its release step.
+- 4-bit route weight file reads are serialized, so concurrent sessions
+  cannot interleave seeks and reads.
+
 ## [0.24.0] - 2026-12-13
 
 ### Added
