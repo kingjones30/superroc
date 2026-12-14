@@ -102,10 +102,23 @@ const GovernConfig& GetGovernConfig() {
   return cfg;
 }
 
-// Snapshots v1 (Q3): the payload is empty and restore is a cold Reset, so
-// the snapshot object itself carries no state.
+// Snapshots v1 (Q3): the persistent payload is empty and a persistent
+// restore is a cold Reset. With resume on, the in-memory snapshot keeps the
+// committed token history at snapshot time, so a restore can tell whether
+// the rows the device still holds below the restored position describe the
+// same tokens (same conversation) whatever suffix follows.
 class InkDsparkEmptySnapshot final : public speculative::IDraftBackendSnapshot {
 public:
+  InkDsparkEmptySnapshot() = default;
+  explicit InkDsparkEmptySnapshot(std::vector<tokenization::TokenId> tokens)
+      : tokens_(std::move(tokens)) {}
+  [[nodiscard]] const std::vector<tokenization::TokenId>& tokens()
+      const noexcept {
+    return tokens_;
+  }
+  // The token list is host bookkeeping, not a drafter payload: the cache
+  // reserves SnapshotPayloadBytesAt() (0) before the snapshot is taken and
+  // skips a snapshot whose size differs, so the size stays 0.
   [[nodiscard]] std::size_t PayloadBytes() const noexcept override { return 0; }
   [[nodiscard]] std::size_t PersistentPayloadBytes() const override {
     return 0;
@@ -114,6 +127,9 @@ public:
       std::span<std::uint8_t>) const override {
     return 0;
   }
+
+private:
+  std::vector<tokenization::TokenId> tokens_;
 };
 
 void LogDraftFailureOnce(const std::string& error) {
@@ -480,6 +496,28 @@ bool InkDsparkGpuDraftBackend::TryResumeRewind(std::uint32_t position,
     return false;
   }
   next_inject_ = position;
+  // A floor at or above the rewind point belongs to the abandoned tail (its
+  // rows are re-injected from here); the rows below the point are trustworthy
+  // from valid_base_ up, which the coherence check already required.
+  if (injected_floor_ >= position) {
+    injected_floor_ = valid_base_;
+  }
+  return true;
+}
+
+bool InkDsparkGpuDraftBackend::ResumePrefixMatchesSnapshot(
+    std::uint32_t position) const noexcept {
+  const std::size_t pos = static_cast<std::size_t>(position);
+  if (pos == 0 || restored_tokens_.size() < pos || token_hist_.size() < pos ||
+      valid_base_ > position) {
+    return false;
+  }
+  for (std::size_t i = valid_base_; i < pos; ++i) {
+    if (token_hist_[i] == tokenization::kInvalidTokenId ||
+        token_hist_[i] != restored_tokens_[i]) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -1027,7 +1065,8 @@ bool InkDsparkGpuDraftBackend::AppendTargetContext(
     if (position < next_inject_) {
       const bool coherent =
           pending_target_features_.empty() && DevicePendingEmpty() &&
-          ResumeOverlapMatches(context.prompt_tokens, position);
+          (ResumeOverlapMatches(context.prompt_tokens, position) ||
+           ResumePrefixMatchesSnapshot(position));
       if (TraceEnabled()) {
         std::size_t mismatch_at = context.prompt_tokens.size();
         const std::uint64_t hist_size =
@@ -1219,8 +1258,13 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::Propose(
       static_cast<std::uint64_t>(current_pos)) {
     if (TraceEnabled()) {
       ++trace_g_other_;
+      std::fprintf(stderr,
+                   "ink dspark gap next=%u pending=%zu pos=%u floor=%u\n",
+                   next_inject_, pending_rows, current_pos, injected_floor_);
     }
-    if (current_pos > injected_floor_) {
+    // A restore whose append has not run yet is not a gap: the resume
+    // check in AppendTargetContext rewinds or takes the cold path.
+    if (!(ResumeEnabled() && restored_) && current_pos > injected_floor_) {
       injected_floor_ = current_pos;
     }
     DropPendingRows();
@@ -1517,7 +1561,7 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::ProposeSampled(
     if (TraceEnabled()) {
       ++trace_gap_;
     }
-    if (current_pos > injected_floor_) {
+    if (!(ResumeEnabled() && restored_) && current_pos > injected_floor_) {
       injected_floor_ = current_pos;
     }
     DropPendingRows();
@@ -1726,15 +1770,20 @@ std::optional<std::size_t> InkDsparkGpuDraftBackend::SnapshotPayloadBytesAt(
 
 std::unique_ptr<speculative::IDraftBackendSnapshot>
 InkDsparkGpuDraftBackend::Snapshot() const {
+  if (ResumeEnabled()) {
+    return std::make_unique<InkDsparkEmptySnapshot>(token_hist_);
+  }
   return std::make_unique<InkDsparkEmptySnapshot>();
 }
 
 void InkDsparkGpuDraftBackend::RestoreSnapshot(
     const speculative::IDraftBackendSnapshot& snapshot) {
-  if (dynamic_cast<const InkDsparkEmptySnapshot*>(&snapshot) == nullptr) {
+  const auto* ink = dynamic_cast<const InkDsparkEmptySnapshot*>(&snapshot);
+  if (ink == nullptr) {
     throw std::invalid_argument(
         "Ink DSpark draft snapshot is incompatible with the backend");
   }
+  restored_tokens_ = ink->tokens();
   if (ResumeEnabled() && !proposal_active_ &&
       token_hist_.size() >= next_inject_) {
     // The device still holds the rows the recorded history describes; the
@@ -1772,6 +1821,7 @@ void InkDsparkGpuDraftBackend::Reset() noexcept {
   DropPendingRows();
   proposed_tokens_.clear();
   token_hist_.clear();
+  restored_tokens_.clear();
   valid_base_ = 0;
   restored_ = false;
   next_inject_ = 0;

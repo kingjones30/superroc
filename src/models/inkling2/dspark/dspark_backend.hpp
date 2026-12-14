@@ -219,6 +219,10 @@ private:
                            std::uint32_t position);
   [[nodiscard]] bool TryResumeRewind(std::uint32_t position,
                                      std::string* error_msg);
+  // Whether the recorded history below `position` equals the history the
+  // restored snapshot carried (every position from valid_base_ known).
+  [[nodiscard]] bool ResumePrefixMatchesSnapshot(
+      std::uint32_t position) const noexcept;
 
 public:
   /// Test hook: the lowest position a draft may trust. 0 means no gap.
@@ -313,6 +317,8 @@ private:
   // `valid_base_` is the lowest position with trustworthy device rows.
   // `restored_` marks a snapshot restore since the last append.
   std::vector<tokenization::TokenId> token_hist_;
+  // The history the last restored snapshot carried (empty without resume).
+  std::vector<tokenization::TokenId> restored_tokens_;
   std::uint32_t valid_base_{0};
   bool restored_{false};
   // Per-request sampled-path outcome counts, reported when the matching
