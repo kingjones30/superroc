@@ -57,7 +57,7 @@ Without Lemonade, build it ([Build from source](#build-from-source)) and serve a
   for byte the same as the ROCmFPX `llama-quantize`. See [docs/superroc-quant.md](docs/superroc-quant.md).
 - **More model families**: `qwen35` / `qwen35moe` ROC builds (Qwen3.8, KAT-Coder, Ornith, MiniCPM-V, OxCoder, Agnes,
   Nex, BTL-4, MiMo), `qwen4exp` (Qwen4-35B-A3B on the Flash-Next engine, with its MTP sidecar and vision projector),
-  `bailingmoe3` (Ling-3.0-flash and Ling-3.0-flash-VL), `lfm2` / `lfm2moe` (LFM2.5), `flint`
+  `bailingmoe3` (Ling-3.0-flash, Ling-3.0-flash-VL and Ling-3.2-air), `lfm2` / `lfm2moe` (LFM2.5), `flint`
   (Flint 40B-A2.5B and Flint 1.1: sliding-window and position-free attention layers with attention sinks), `cohere2moe`
   (North Mini Code 1.0) and `minicpm5_moe` (MiniCPM5 MoE) on the Flint chassis, `llama`
   (Nanbeige4.3-33B-Base, serve-only: [limits](docs/models/llama/README.md)) and Muse Glimmer.
@@ -208,6 +208,7 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | Ornith-1.5-9B | 9B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Ornith-1.5-9B-ROCmFP4-STRIX-LEAN-GGUF) | none | 1,703.1 | 42.3 | 42.7 | [card](docs/models/ornith-1.5-9b/README.md) |
 | MiMo-V2.6-Distill-Qwen-9B | 9B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/MiMo-V2.6-Distill-Qwen-9B-ROCmFP4-GGUF) | none | 2,005.0 ⁵ | 42.0 ⁵ | 42.4 ⁵ | [card](docs/models/mimo-v2.6-9b/README.md) |
 | Ling-3.0-flash-VL | 124B-A5.5B MoE, vision | [STRIX_LEAN](https://huggingface.co/kingjones777/Ling-3.0-flash-VL-MTP-ROCmFP4-GGUF) | none | 569.2 | 38.4 | 37.4 | [card](docs/models/ling-3.0-flash-vl/README.md) |
+| Ling-3.2-air | 124B-A5.5B MoE, vision | [ROCmFP4 STRIX imatrix](https://huggingface.co/kingjones777/Ling-3.2-air-ROCmFP4-STRIX-GGUF) | none (`--recipe tuned`) | 597.3 ⁶ | 44.7 ⁶ | 42.8 ⁶ | [card](docs/models/ling-3.2-air/README.md) |
 | LFM2.5-24B-A2B | 24B-A2B MoE | [LEAN (from the QAD 4-bit file)](https://huggingface.co/kingjones777/LFM2.5-24B-A2B-ROCmFP4-GGUF) | none | 2,459.2 | 97.8 | 101.8 | [card](docs/models/lfm2.5/README.md) |
 | LFM2.5-8B-A1B | 8B-A1B MoE | [LEAN](https://huggingface.co/kingjones777/LFM2.5-8B-A1B-ROCmFP4-LEAN-GGUF) | none | 4,037.2 | 153.4 | 158.5 | [card](docs/models/lfm2.5/README.md) |
 | LFM2.5-2.6B | 2.6B dense | [LEAN](https://huggingface.co/kingjones777/LFM2.5-2.6B-ROCmFP4-LEAN-GGUF) | none | 3,317.9 | 104.9 | 108.6 | [card](docs/models/lfm2.5/README.md) |
