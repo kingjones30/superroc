@@ -6,6 +6,36 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-14
+
+### Added
+
+- North Mini Code 1.0 (`cohere2moe`) runs on the Flint chassis: the stock
+  and ROCmFP4 files, text, tool calls, the two-turn prompt cache and a
+  batched prompt pass (`SUPERROC_NORTH_PREFILL_ROWS=1` selects the
+  row-by-row pass; the cache is F16, `SUPERROC_NORTH_KV_F16=0` keeps an
+  fp32 plane for debugging). The
+  batched pass changes prompt-side numerics slightly: perplexity 5.431
+  against 5.473 on the stock file, 5.392 against 5.406 on the ROCmFP4 file.
+  Speculative decoding is not offered for this family yet.
+- MiniCPM5 MoE (`minicpm5_moe`) runs on the Flint chassis: full RoPE
+  attention with a sigmoid output gate, top-16 sigmoid routing with a shared
+  expert, its chat template and tool calls.
+
+### Fixed
+
+- Inkling 2 Mini with DSpark drafting kept drafting off for a whole reply
+  whenever its prompt hit the prompt cache (with the tuned recipe's
+  `SUPERROC_INK_DSPARK_RESUME=1`). The second turn of a short chat now
+  generates at the speed of an uncached prompt (58.8-68.2 instead of
+  48.4-49.0 tok/s on three prompts), a repeated prompt at 69.7-87.0 instead
+  of about 49, and a 6.8K-token document's second turn at 50.5 instead of
+  44.2. Replies are unchanged.
+- Inkling 2 Mini: the padded tail of a verify row's logits is minus
+  infinity, so the logprobs of tokens emitted from a verify row no longer
+  carry a shift from 966 padded ids; drafted logprobs now equal the
+  drafter-off ones. Greedy and sampled text are unchanged.
+
 ## [0.24.1] - 2026-12-14
 
 ### Performance
