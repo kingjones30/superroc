@@ -887,8 +887,8 @@ void CaseRefusals(std::mt19937& rng) {
   }
   hipGetLastError();
   CheckRefused(
-      "refuse_n_used9",
-      superroc::hip::LaunchLfm2MoeRoute(d_x, d_gate, d_bias, kK, kE, 9U,
+      "refuse_n_used17",
+      superroc::hip::LaunchLfm2MoeRoute(d_x, d_gate, d_bias, kK, kE, 17U,
                                         d_logits, d_ids, d_w, nullptr),
       DeviceUnchanged(d_w, weights));
   hipGetLastError();
