@@ -58,7 +58,8 @@ Without Lemonade, build it ([Build from source](#build-from-source)) and serve a
 - **More model families**: `qwen35` / `qwen35moe` ROC builds (Qwen3.8, KAT-Coder, Ornith, MiniCPM-V, OxCoder, Agnes,
   Nex, BTL-4, MiMo), `qwen4exp` (Qwen4-35B-A3B on the Flash-Next engine, with its MTP sidecar and vision projector),
   `bailingmoe3` (Ling-3.0-flash and Ling-3.0-flash-VL), `lfm2` / `lfm2moe` (LFM2.5), `flint`
-  (Flint 40B-A2.5B and Flint 1.1: sliding-window and position-free attention layers with attention sinks), `llama`
+  (Flint 40B-A2.5B and Flint 1.1: sliding-window and position-free attention layers with attention sinks), `cohere2moe`
+  (North Mini Code 1.0) and `minicpm5_moe` (MiniCPM5 MoE) on the Flint chassis, `llama`
   (Nanbeige4.3-33B-Base, serve-only: [limits](docs/models/llama/README.md)) and Muse Glimmer.
 - **Drafting**: embedded and sidecar MTP heads with a per-request draft depth and exact verification, the DSpark
   and DFlash2 drafters, and prompt-cache snapshots that keep working while a drafter is on.
@@ -213,6 +214,7 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | LFM2.5-1.2B-Instruct | 1.2B dense | [LEAN](https://huggingface.co/kingjones777/LFM2.5-1.2B-Instruct-ROCmFP4-GGUF) | none | 6,992.6 | 210.7 | 223.3 | [card](docs/models/lfm2.5/README.md) |
 | Qwen4-35B-A3B | 35B-A3B MoE, vision | [ROCmFP4 STRIX_LEAN imatrix + shared-expert overlay](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | MTP Q8_0, 2 draft tokens | 3,255.3 ⁴ | 93.8 ⁴ | — | [card](docs/models/qwen4-35b-a3b/README.md) |
 | Qwen4-35B-A3B | 35B-A3B MoE, vision | [official Q4_K_M](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) | MTP Q8_0, 2 draft tokens | 2,797.6 ⁴ | 88.5 ⁴ | — | [card](docs/models/qwen4-35b-a3b/README.md) |
+| North Mini Code 1.0 | 49-layer MoE, 128 experts | [ROCmFP4 STRIX](https://huggingface.co/kingjones777/North-Mini-Code-1.0-ROCmFP4-STRIX-GGUF) | none | 2,504.8 ⁶ | 67.1 ⁶ | 71.5 ⁶ | [card](docs/models/north-mini-code/README.md) |
 | Flint 1.1 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,825 ¹ | 69.9 ¹ | — | [card](docs/models/flint-1.1/README.md) |
 | Flint 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,753 ¹ | 69.2 ¹ | — | [card](docs/models/flint/README.md) |
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DFlash2 Q8_0 (`--recipe tuned`) | — | 52.7 ¹ | — | [card](docs/models/inkling-2-mini/README.md) |
@@ -231,6 +233,9 @@ prompt processing with the DFlash2 drafter loaded. No *Code* measurement on this
 2 runs, 256 generated tokens, thinking off, the 0.22.8 defaults.
 
 ⁵ Release 0.22.8, measured 2026-12-13 with the requests and method of the unmarked rows (the document question, its
+answer, six coding prompts), the serve command in the card.
+
+⁶ Release 0.25.0, measured 2026-12-14 with the requests and method of the unmarked rows (the document question, its
 answer, six coding prompts), the serve command in the card.
 
 ² Release 0.21.2, 2026-12-01: a 1,617-token prompt, 256 generated tokens, the DSpark serve command in the card.
@@ -255,6 +260,22 @@ Also supported, with the upstream project's guides (its measurements, not re-mea
 [MiniMax H3](docs/models/minimax-h3/README.md). The upstream usage guide for
 [Qwen3.8 27B](docs/models/qwen3.8-27b/README.md) is kept next to the Super Roc card for that model; the
 [Qwen3.8 Flash-Next guide](docs/models/qwen3.8-flash-next/README.md) covers running that model with this release.
+
+## New in 0.23 to 0.25
+
+Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); the short version:
+
+- **North Mini Code 1.0 and MiniCPM5 MoE** (0.25.0): two new families on the Flint chassis
+  ([North card](docs/models/north-mini-code/README.md)).
+- **Inkling 2 Mini keeps drafting after a prompt-cache hit** (0.25.0): the second turn of a chat generates at the speed
+  of an uncached prompt, and drafted logprobs equal the drafter-off ones. Replies unchanged.
+- **Qwen3.8-27B** (0.24.0, 0.24.1): `--speculative dflash2+mtp` picks one drafter per request by prompt length; an
+  optional 4-bit route for the FFN down projection; long prompts pack only new KV rows. Replies unchanged by 0.24.1.
+- **Server** (0.23.0): `x-api-key` accepted, `/health` and `/ready` answer without a key, community qwen35moe files with
+  BF16 / F16 / Q3_K expert tensors load (re-encoded to Q8_0 at load), Raon-1 mini and Ling 3.x serve JSON-schema
+  replies and required tool calls.
+- **Prebuilt package**: `superroc-0.25.0-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.25.0 release](https://github.com/kingjones30/superroc/releases/tag/v0.25.0) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## New in 0.22
 
@@ -298,8 +319,6 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
   perplexity figures.
 - **Requests decoded together** (0.22.8): Qwen4 and Flash-Next greedy replies of requests decoded at once are the same
   tokens as each request decoded alone.
-- **Prebuilt package**: `superroc-0.22.8-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.22.8 release](https://github.com/kingjones30/superroc/releases/tag/v0.22.8) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## Build from source
 
