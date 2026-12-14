@@ -69,9 +69,10 @@ int main() {
         R"(<function name="echo"><param name="text">a</param></function>)"
         R"(<function name="echo"><param name="text">b</param></function>)",
         {}, two, true, true, true);
-  Check("cdata",
-        R"(<function name="echo"><param name="s"><![CDATA[a<b]]></param></function>)",
-        {}, cdata, true, true, true);
+  Check(
+      "cdata",
+      R"(<function name="echo"><param name="s"><![CDATA[a<b]]></param></function>)",
+      {}, cdata, true, true, true);
   Check("number",
         R"(<function name="add"><param name="x">1</param></function>)",
         {Tool("add",

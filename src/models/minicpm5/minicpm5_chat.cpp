@@ -52,8 +52,8 @@ std::string_view StripNewlines(std::string_view text) {
 // `{{ param_value }}` writes. Strings are not quoted: the caller prints them
 // raw. Dict keys and nested strings use Python's quote choice.
 std::string PythonQuote(std::string_view text) {
-  const bool use_double =
-      text.find('\'') != std::string_view::npos && text.find('"') == std::string_view::npos;
+  const bool use_double = text.find('\'') != std::string_view::npos &&
+                          text.find('"') == std::string_view::npos;
   const char quote = use_double ? '"' : '\'';
   std::string out;
   out.push_back(quote);
@@ -218,8 +218,8 @@ AssistantPieces PrepareAssistant(const ChatMessage& message) {
       // split('</think>')[-1].lstrip('\n') — the strip happens here, so the
       // later "newline before the first function" check sees the stripped text.
       const auto last = pieces.content.rfind("</think>");
-      const std::string after(pieces.content.substr(
-          last + std::string_view("</think>").size()));
+      const std::string after(
+          pieces.content.substr(last + std::string_view("</think>").size()));
       pieces.content = std::string(LStripNewlines(after));
     }
   }
@@ -266,10 +266,12 @@ std::optional<std::string> MiniCpm5Render(
     if (first_is_system) {
       const auto sep = messages.front().content.find("<tool_def_sep>");
       if (sep != std::string::npos) {
-        AppendContent(out, content_spans, messages.front().content.substr(0, sep));
+        AppendContent(out, content_spans,
+                      messages.front().content.substr(0, sep));
         out.append(defs);
-        AppendContent(out, content_spans, messages.front().content.substr(
-                                               sep + std::string_view("<tool_def_sep>").size()));
+        AppendContent(out, content_spans,
+                      messages.front().content.substr(
+                          sep + std::string_view("<tool_def_sep>").size()));
       } else {
         AppendContent(out, content_spans, messages.front().content);
         out.append("\n\n");
@@ -332,8 +334,7 @@ std::optional<std::string> MiniCpm5Render(
     }
     if (message.role == ChatRole::kTool) {
       const bool open = first || messages[index - 1].role != ChatRole::kTool;
-      const bool close =
-          last || messages[index + 1].role != ChatRole::kTool;
+      const bool close = last || messages[index + 1].role != ChatRole::kTool;
       if (open) {
         out.append("<|im_start|>user");
       }

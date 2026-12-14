@@ -718,8 +718,7 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
     if (sha != MiniCpm5TemplateSha256()) {
       if (error_msg != nullptr) {
         *error_msg =
-            "minicpm5 chat template SHA-256 is not the pinned template: " +
-            sha;
+            "minicpm5 chat template SHA-256 is not the pinned template: " + sha;
       }
       return nullptr;
     }

@@ -751,12 +751,10 @@ std::optional<QwenModelWeights> BindFlintWeights(
         return std::nullopt;
       }
     } else {
-      if (!ValidateTensor(layer.attn_q_norm, config.head_dim,
-                          TensorRole::kNorm, prefix + "attn_q_norm.weight",
-                          error_msg) ||
-          !ValidateTensor(layer.attn_k_norm, config.head_dim,
-                          TensorRole::kNorm, prefix + "attn_k_norm.weight",
-                          error_msg) ||
+      if (!ValidateTensor(layer.attn_q_norm, config.head_dim, TensorRole::kNorm,
+                          prefix + "attn_q_norm.weight", error_msg) ||
+          !ValidateTensor(layer.attn_k_norm, config.head_dim, TensorRole::kNorm,
+                          prefix + "attn_k_norm.weight", error_msg) ||
           !ValidateTensor(layer.attn_sinks, config.num_attention_heads,
                           TensorRole::kNorm, prefix + "attn_sinks",
                           error_msg)) {

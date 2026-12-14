@@ -2037,8 +2037,7 @@ std::optional<ModelConfig> GgufReader::ExtractModelConfig(
   }
 
   if (superroc::core::IsModelFamily(
-          config.architecture,
-          superroc::core::ModelFamilyId::kMiniCpm5Moe)) {
+          config.architecture, superroc::core::ModelFamilyId::kMiniCpm5Moe)) {
     if (HasMtpTensors() || embedded_mtp_layers.value_or(0U) != 0U) {
       if (error_msg != nullptr) {
         *error_msg = "minicpm5_moe does not support MTP";
@@ -2060,8 +2059,7 @@ std::optional<ModelConfig> GgufReader::ExtractModelConfig(
         GetMetadataFloat32(prefix + "attention.layer_norm_rms_epsilon");
     if (!eps.has_value() || !std::isfinite(*eps) || !(*eps > 0.0F)) {
       if (error_msg != nullptr) {
-        *error_msg =
-            "minicpm5_moe is missing attention.layer_norm_rms_epsilon";
+        *error_msg = "minicpm5_moe is missing attention.layer_norm_rms_epsilon";
       }
       return std::nullopt;
     }

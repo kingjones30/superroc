@@ -1320,8 +1320,8 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
              std::optional<std::string_view>{"minicpm5"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kMiniCpm5;
     tokenizer->ignore_merges_ = true;
-    constexpr std::array<std::string_view, 2> kMiniCpm5StopNames{
-        "<|im_end|>", "</s>"};
+    constexpr std::array<std::string_view, 2> kMiniCpm5StopNames{"<|im_end|>",
+                                                                 "</s>"};
     for (std::size_t i = 0; i < kMiniCpm5StopNames.size(); ++i) {
       const auto id = tokenizer->FindSpecialToken(kMiniCpm5StopNames[i]);
       if (!id.has_value()) {

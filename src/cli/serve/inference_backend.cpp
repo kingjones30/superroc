@@ -37,7 +37,6 @@
 #include "src/core/sampling.hpp"
 #include "src/models/flint/flint_chat.hpp"
 #include "src/models/flint/flint_state.hpp"
-#include "src/models/minicpm5/minicpm5_chat.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
 #include "src/models/inkling2/inkling2_chat.hpp"
 #include "src/models/inkling2/inkling2_state.hpp"
@@ -45,6 +44,7 @@
 #include "src/models/inkling2/vision/image_rows.hpp"
 #include "src/models/inkling2/vision/prompt.hpp"
 #include "src/models/lfm2/lfm2_chat.hpp"
+#include "src/models/minicpm5/minicpm5_chat.hpp"
 #include "src/models/north/north_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/control_tokens.hpp"
@@ -478,7 +478,8 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
     const hip::QwenExecutionPolicy& execution_policy, bool speculative,
     const speculative::SpeculativeOptions& speculative_options, bool lfm2,
     bool flint, bool mtp, bool minicpm5 = false, bool north = false,
-    bool pair = false, std::string_view second_draft_artifact_fingerprint = {}) {
+    bool pair = false,
+    std::string_view second_draft_artifact_fingerprint = {}) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "Qwen disk cache requires an artifact fingerprint");

@@ -1838,14 +1838,13 @@ void ParseQwenCalls(
         continue;
       }
       const auto marker_begin = cursor;
-      auto scan =
-          tokenization::ScanMiniCpm5ToolCall(text.substr(marker_begin));
+      auto scan = tokenization::ScanMiniCpm5ToolCall(text.substr(marker_begin));
       if (!scan.matched) {
         cursor = marker_begin + kMiniCpm5CallOpen.size();
         continue;
       }
-      const auto tool = std::ranges::find(tools, scan.name,
-                                          &tokenization::ChatTool::name);
+      const auto tool =
+          std::ranges::find(tools, scan.name, &tokenization::ChatTool::name);
       const bool declared = !scan.name.empty() && tool != tools.end();
       if (!declared) {
         cursor = scan.complete ? marker_begin + scan.end

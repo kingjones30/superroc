@@ -712,11 +712,10 @@ public:
       // names, including surrounding spaces, are written literally as llama.cpp
       // does; the parser matches declared names exactly. Flint's name is
       // delimited by "</arg_key>", so a leading "<" is the hazard there.
-      const std::string_view name_ban =
-          format == Format::kMiniCpm5 ? "\"<>\r\n"
-          : format == Format::kFlint  ? "<\r\n"
-          : qwen                      ? ">\r\n"
-                                      : "\"\r\n";
+      const std::string_view name_ban = format == Format::kMiniCpm5 ? "\"<>\r\n"
+                                        : format == Format::kFlint  ? "<\r\n"
+                                        : qwen                      ? ">\r\n"
+                                                                    : "\"\r\n";
       if (name.empty() || name.find_first_of(name_ban) != std::string::npos) {
         required.erase(name);
         continue;
@@ -866,22 +865,24 @@ private:
           excluded + name_schema.find("pattern")->str().substr(1);
     }
     // Flint's name ends at its closing tag, so "<" delimits the lexeme.
-    const auto name = Lexeme(JsonSchemaLexeme::RawString(
-        name_schema, minicpm5 ? "\"" : flint ? "<" : qwen ? ">" : "\""));
+    const auto name =
+        Lexeme(JsonSchemaLexeme::RawString(name_schema, minicpm5 ? "\""
+                                                        : flint  ? "<"
+                                                        : qwen   ? ">"
+                                                                 : "\""));
     const std::string close = ParameterClose(format);
     const auto raw = Optional(
         Lexeme(JsonSchemaLexeme::RawString(json::Value::object(), close)));
-    const auto value =
-        minicpm5 ? Seq({Literal("\">"), raw})
-        : flint  ? Seq({Literal("</arg_key><arg_value>"), raw})
-        : qwen   ? Seq({Literal(">\n"), raw})
-                 : Alt({Seq({Literal("\" string=\"true\">"), raw}),
-                        Seq({Literal("\" string=\"false\">"),
-                             GenericValue(kMaxDepth)})});
+    const auto value = minicpm5 ? Seq({Literal("\">"), raw})
+                       : flint  ? Seq({Literal("</arg_key><arg_value>"), raw})
+                       : qwen   ? Seq({Literal(">\n"), raw})
+                              : Alt({Seq({Literal("\" string=\"true\">"), raw}),
+                                     Seq({Literal("\" string=\"false\">"),
+                                          GenericValue(kMaxDepth)})});
     return Seq({Literal(minicpm5 ? "<param name=\""
-                        : flint   ? "<arg_key>"
-                        : qwen    ? "<parameter="
-                                  : "<｜DSML｜parameter name=\""),
+                        : flint  ? "<arg_key>"
+                        : qwen   ? "<parameter="
+                                 : "<｜DSML｜parameter name=\""),
                 name, value, Literal(QwenLike(format) ? close : close + "\n")});
   }
 
@@ -2381,11 +2382,11 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   };
   const bool deepseek = format == ToolFormat::kDeepSeek;
   const bool minicpm5 = format == ToolFormat::kMiniCpm5;
-  const std::string_view marker = deepseek ? "<｜DSML｜tool_calls>"
-                                   : minicpm5 ? "<function name=\""
-                                              : "<tool_call>";
-  const auto end = literal(format == ToolFormat::kJson      ? "}</tool_call>"
-                           : format == ToolFormat::kFlint   ? "</tool_call>"
+  const std::string_view marker = deepseek   ? "<｜DSML｜tool_calls>"
+                                  : minicpm5 ? "<function name=\""
+                                             : "<tool_call>";
+  const auto end = literal(format == ToolFormat::kJson       ? "}</tool_call>"
+                           : format == ToolFormat::kFlint    ? "</tool_call>"
                            : format == ToolFormat::kMiniCpm5 ? "</function>"
                            : deepseek ? "</｜DSML｜invoke>"
                                       : "</function>\n</tool_call>");
@@ -2485,10 +2486,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     imported.emplace(answer.get(), answer->root_);
   if (format != ToolFormat::kJson) {
     grammar->reasoning_tool_prefix_ =
-        deepseek                       ? "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\""
+        deepseek ? "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\""
         : format == ToolFormat::kMiniCpm5 ? "<function name=\""
-        : format == ToolFormat::kFlint     ? "<tool_call>"
-                                           : "<tool_call>\n<function=";
+        : format == ToolFormat::kFlint    ? "<tool_call>"
+                                          : "<tool_call>\n<function=";
     grammar->reasoning_tool_root_ = grammar->rules_.size();
     grammar->rules_.push_back({});
   }

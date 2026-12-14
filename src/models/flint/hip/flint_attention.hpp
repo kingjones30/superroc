@@ -611,13 +611,16 @@ inline constexpr std::uint32_t kFlintAttnPartialSplits = 128U * 8U;
 
 // MiniCPM5 (minicpm5_moe): elementwise x[i] *= sigmoid(g[i]) over n floats
 // (attention gate applied after the attention launcher, before attn_output).
-[[nodiscard]] FlintLaunchStatus LaunchSigmoidMulInPlace(
-    float* x, const float* g, std::size_t n, hipStream_t stream);
+[[nodiscard]] FlintLaunchStatus LaunchSigmoidMulInPlace(float* x,
+                                                        const float* g,
+                                                        std::size_t n,
+                                                        hipStream_t stream);
 
 // MiniCPM5 (minicpm5_moe): elementwise x[i] *= s over n floats (routed-expert
 // weight scaling by config.expert_weights_scale after the router launch).
-[[nodiscard]] FlintLaunchStatus LaunchScaleInPlace(
-    float* x, float s, std::size_t n, hipStream_t stream);
+[[nodiscard]] FlintLaunchStatus LaunchScaleInPlace(float* x, float s,
+                                                   std::size_t n,
+                                                   hipStream_t stream);
 
 }  // namespace superroc::hip
 
