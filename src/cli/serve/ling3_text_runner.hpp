@@ -92,7 +92,7 @@ public:
   BuildConstraintVocabulary() const override;
   [[nodiscard]] std::uint32_t VocabularySize() const override;
 
-  /// Ling3: without a response_format, GLM-style <arg_key/<arg_val> calls
+  /// Ling3: without a response_format, GLM-style <arg_key>/<arg_value> calls
   /// from the Bailing-V3 template are parsed after generation.
   [[nodiscard]] bool UnconstrainedNativeTools() const override { return true; }
 

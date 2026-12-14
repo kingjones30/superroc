@@ -14,6 +14,7 @@ Strix Halo, quality numbers where they exist, and known limits.
 | Qwen4-35B-A3B, ROCmFP4 STRIX_LEAN imatrix and the official Q4_K_M, MTP drafter and vision | [card](qwen4-35b-a3b/README.md) |
 | KAT-Coder-V2.5-Dev Abliterated, ROCmFP4 STRIX_LEAN with an 8-bit MTP head | [card](kat-coder-v2.5/README.md) |
 | Agents-A1 Abliterated, ROCmFP4 STRIX_LEAN | [card](agents-a1/README.md) |
+| Cyber-Tiel-Coder-35B-A3B (MTP), ROCmFP4 STRIX_LEAN with an 8-bit MTP head | [card](cyber-tiel-coder/README.md) |
 | Agnes-3.0-Flash-Preview, ROCmFP4 STRIX_LEAN with a Q8_0 MTP sidecar | [card](agnes-3.0-flash/README.md) |
 | BTL-4, ROCmFP4 STRIX_LEAN | [card](btl-4/README.md) |
 | Nex-N2.5-mini, ROCmFP4 STRIX_LEAN | [card](nex-n2.5-mini/README.md) |

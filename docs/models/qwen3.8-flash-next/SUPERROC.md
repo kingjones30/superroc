@@ -70,21 +70,26 @@ hold the overlay file yet, so these two variables cannot be used as written unti
 
 ## Measured on Super Roc
 
-Earlier measurements: both tables come from the card measurements of 2026-10-23, before release 0.20.0. The stock
-UD-Q4_K_XL file was measured again on release 0.22.6 (2026-12-07), with a 65,536-token context and new prompts of about 2K, 8K and
-32K tokens: see [Speed on release 0.22.6](README.md#speed-on-release-0226). The Uncensored file has no measurement on a
-0.22.x release. Changes to this model in 0.22.x are in the [changelog](../../../CHANGELOG.md).
+The Uncensored table is from release 0.22.8 (measured 2026-12-13, the serve command above). The UD-Q4_K_XL table comes
+from the card measurements of 2026-10-23, before release 0.20.0; that stock file was measured again on release 0.22.6
+(2026-12-07), with a 65,536-token context and new prompts of about 2K, 8K and 32K tokens: see
+[Speed on release 0.22.6](README.md#speed-on-release-0226). Changes to this model in 0.22.x are in the
+[changelog](../../../CHANGELOG.md).
 
 ### Uncensored ROCmFP4 STRIX_LEAN imatrix, hc tensors Q8_0, SSM alpha/beta F32 (3 shards)
 
-AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache, drafter as in the serve command.
+Release 0.22.8, measured 2026-12-13. AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache, drafter as in the serve command.
 
 | Measurement | Result |
 |---|---:|
-| Prompt processing, 1594-token prompt | 1261.2 tok/s |
-| Generation after that prompt (up to 256 tokens) | 56.1 tok/s |
-| Code generation, 6 prompts, up to 256 tokens each, mean (range) | 56.8 tok/s (53.8-60.2) |
-| Drafted tokens accepted on those prompts | 1031/1342 |
+| Prompt processing, 1594-token prompt | 1587.4 tok/s |
+| Generation after that prompt (up to 256 tokens) | 64.1 tok/s |
+| Prompt processing, 13412-token prompt | 1734.8 tok/s |
+| Generation after that prompt | 56.7 tok/s |
+| Prompt processing, 26849-token prompt | 1753.9 tok/s |
+| Generation after that prompt | 58.0 tok/s |
+| Code generation, 6 prompts, up to 256 tokens each, mean (range) | 65.8 tok/s (62.6-70.0) |
+| Drafted tokens accepted on those prompts | 1048/1407 |
 | Tool calls correct, tool_choice required / auto | 7/7 / 6/7 |
 
 ### Unsloth UD-Q4_K_XL (stock 4-bit GGUF, 4 shards) + shared MTP Q8_0
