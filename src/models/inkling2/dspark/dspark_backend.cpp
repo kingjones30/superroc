@@ -488,6 +488,15 @@ bool InkDsparkGpuDraftBackend::TryResumeRewind(std::uint32_t position,
       session_->injected() - position > session_->max_positions()) {
     return false;
   }
+  // The ring cache holds only the last max_positions() - 8 positions (one
+  // 8-row draft block of slack): rows the abandoned tail wrapped over are
+  // gone, so the lowest row a draft may read after the rewind is the oldest
+  // row still held.
+  const std::uint32_t injected_before = session_->injected();
+  const std::uint32_t held =
+      session_->max_positions() > 8U ? session_->max_positions() - 8U : 0U;
+  const std::uint32_t lowest_held =
+      injected_before > held ? injected_before - held : 0U;
   std::string error;
   if (!session_->RewindTo(position, &error)) {
     if (error_msg != nullptr) {
@@ -497,10 +506,25 @@ bool InkDsparkGpuDraftBackend::TryResumeRewind(std::uint32_t position,
   }
   next_inject_ = position;
   // A floor at or above the rewind point belongs to the abandoned tail (its
-  // rows are re-injected from here); the rows below the point are trustworthy
-  // from valid_base_ up, which the coherence check already required.
-  if (injected_floor_ >= position) {
-    injected_floor_ = valid_base_;
+  // rows are re-injected from here). Below the point, the floor must stay
+  // past valid_base_ and past every zeroed span that starts below it (a
+  // declared skip zeros rows without moving valid_base_); spans that start
+  // at or above the point are the abandoned tail.
+  std::uint32_t keep = std::max(valid_base_, std::min(lowest_held, position));
+  for (const auto& [begin, end] : zero_spans_) {
+    if (begin < position) {
+      keep = std::max(keep, std::min(end, position));
+    }
+  }
+  if (injected_floor_ >= position || injected_floor_ < keep) {
+    injected_floor_ = keep;
+  }
+  // Rows from the point up are re-injected: drop or clip those spans.
+  std::erase_if(zero_spans_, [position](const auto& span) {
+    return span.first >= position;
+  });
+  for (auto& span : zero_spans_) {
+    span.second = std::min(span.second, position);
   }
   return true;
 }
@@ -509,10 +533,12 @@ bool InkDsparkGpuDraftBackend::ResumePrefixMatchesSnapshot(
     std::uint32_t position) const noexcept {
   const std::size_t pos = static_cast<std::size_t>(position);
   if (pos == 0 || restored_tokens_.size() < pos || token_hist_.size() < pos ||
-      valid_base_ > position) {
+      valid_base_ >= position) {
     return false;
   }
-  for (std::size_t i = valid_base_; i < pos; ++i) {
+  // The whole prefix must be the same conversation, not only the rows from
+  // valid_base_ up.
+  for (std::size_t i = 0; i < pos; ++i) {
     if (token_hist_[i] == tokenization::kInvalidTokenId ||
         token_hist_[i] != restored_tokens_[i]) {
       return false;
@@ -792,6 +818,9 @@ bool InkDsparkGpuDraftBackend::AdvanceTo(std::uint32_t position) {
   if (!session_->SkipTo(position, &error)) {
     return false;
   }
+  // The device rows [next_inject_, position) are zeros now; a later resume
+  // rewind keeps the floor past any such span still inside the window.
+  zero_spans_.emplace_back(next_inject_, position);
   next_inject_ = position;
   return true;
 }
@@ -1822,6 +1851,7 @@ void InkDsparkGpuDraftBackend::Reset() noexcept {
   proposed_tokens_.clear();
   token_hist_.clear();
   restored_tokens_.clear();
+  zero_spans_.clear();
   valid_base_ = 0;
   restored_ = false;
   next_inject_ = 0;

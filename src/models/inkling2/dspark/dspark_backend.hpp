@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "src/core/speculative/draft_backend.hpp"
@@ -319,6 +320,8 @@ private:
   std::vector<tokenization::TokenId> token_hist_;
   // The history the last restored snapshot carried (empty without resume).
   std::vector<tokenization::TokenId> restored_tokens_;
+  // Device row spans [begin, end) zeroed by AdvanceTo since the last Reset.
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> zero_spans_;
   std::uint32_t valid_base_{0};
   bool restored_{false};
   // Per-request sampled-path outcome counts, reported when the matching
