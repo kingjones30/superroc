@@ -181,7 +181,8 @@ __launch_bounds__(256, 2) __global__
                              const std::int8_t* __restrict__ k_cache_q8 = nullptr,
                              const std::int8_t* __restrict__ v_cache_q8 = nullptr,
                              const __half* __restrict__ k_scale = nullptr,
-                             const __half* __restrict__ v_scale = nullptr) {
+                             const __half* __restrict__ v_scale = nullptr,
+                             std::uint32_t packed_capacity = 0) {
   // KAT-ATTN: per-instantiation head geometry. Same names as the old file
   // constants, so the body below is untouched; (24,4): GQA 6, widths 6144 /
   // 1024. (16,2): GQA 8, widths 4096 / 512.
@@ -345,8 +346,19 @@ __launch_bounds__(256, 2) __global__
   const std::uint32_t v_key = lane % kKeys;
   const std::uint32_t v_slice = (tid / kKeys) * (kVRegs * 8);
   constexpr std::size_t kv_stride = kHeadMajor ? kHeadDim : kKvWidth;
-  const std::size_t head_offset = static_cast<std::size_t>(kv_head) * kHeadDim *
-                                  (kHeadMajor ? context_end : 1);
+  // A persistent packed workspace keeps one fixed per-head row capacity
+  // across the chunks of a prompt; the transient scratch packs stride by the
+  // live context, which is what a zero capacity selects.
+  if constexpr (!kHeadMajor) {
+    (void)packed_capacity;
+  }
+  const std::size_t head_rows =
+      kHeadMajor ? (packed_capacity != 0
+                        ? static_cast<std::size_t>(packed_capacity)
+                        : static_cast<std::size_t>(context_end))
+                 : std::size_t{1};
+  const std::size_t head_offset =
+      static_cast<std::size_t>(kv_head) * kHeadDim * head_rows;
   const auto* v_base = v_cache_f16 + head_offset + v_slice;
   const auto* k_base = k_cache_f16 + head_offset;
   // The int8 value plane shares the f16 plane's element offsets, so the head
@@ -365,7 +377,11 @@ __launch_bounds__(256, 2) __global__
       // Each wave consumes two dimension tiles. The temporary value layout
       // supplies their WMMA fragments directly, avoiding a repeated LDS
       // transpose and barrier for every 16-key tile.
-      const std::size_t padded = (context_end + 15u) & ~std::size_t{15};
+      const std::size_t padded =
+          (packed_capacity != 0
+               ? (static_cast<std::size_t>(packed_capacity) + 15u)
+               : (static_cast<std::size_t>(context_end) + 15u)) &
+          ~std::size_t{15};
 #pragma unroll
       for (std::uint32_t t = 0; t < 2; ++t) {
         const std::uint32_t dim = (wave + t * 8u) * 16u + sub;
@@ -1036,11 +1052,21 @@ __global__ void WmmaFoldedAttentionMerge(
 // enters the source stride and group bounds below.
 // Templated on head dim (default 256); (24,4) and (16,2) fold to the
 // same values as before.
+// `count` rows are packed from `keys`/`values` (whose base may already sit at
+// the first row; `src_offset` skips source rows when it does not) into packed
+// rows [dst_begin, dst_begin + count) of a per-head layout with `key_rows` K
+// rows and `v_rows` (16-padded) V rows per head. The whole-prefix call of the
+// transient scratch passes count = key_rows = length, v_rows = padded(length)
+// and zero offsets; a persistent workspace passes its fixed capacity and packs
+// only the chunk's own rows. dst_begin must be a multiple of 16.
 template<std::uint32_t kHq = kQueryHeads, std::uint32_t kHkv = kKvHeads,
          std::uint32_t kHd = kHeadDim>
 __global__ void PackAttentionHeads(const __half* keys, const __half* values,
                                    __half* packed_keys, __half* packed_values,
-                                   std::uint32_t length) {
+                                   std::uint32_t count, std::uint32_t key_rows,
+                                   std::uint32_t v_rows,
+                                   std::uint32_t dst_begin,
+                                   std::size_t src_offset) {
   constexpr std::uint32_t kKvHeads = kHkv;
   constexpr std::uint32_t kHeadDim = kHd;
   (void)kHq;
@@ -1051,13 +1077,15 @@ __global__ void PackAttentionHeads(const __half* keys, const __half* values,
     const std::uint32_t key = i / (kHeadDim / 8);
     const std::uint32_t dim = (i % (kHeadDim / 8)) * 8;
     uint4 value = make_uint4(0, 0, 0, 0);
-    if (base + key < length) {
+    if (base + key < count) {
       const auto src =
+          src_offset +
           (static_cast<std::size_t>(base + key) * kKvHeads + head) * kHeadDim +
           dim;
-      const auto dst =
-          (static_cast<std::size_t>(head) * length + base + key) * kHeadDim +
-          dim;
+      const auto dst = (static_cast<std::size_t>(head) * key_rows + dst_begin +
+                        base + key) *
+                           kHeadDim +
+                       dim;
       *reinterpret_cast<uint4*>(packed_keys + dst) =
           *reinterpret_cast<const uint4*>(keys + src);
       value = *reinterpret_cast<const uint4*>(values + src);
@@ -1065,7 +1093,7 @@ __global__ void PackAttentionHeads(const __half* keys, const __half* values,
     *reinterpret_cast<uint4*>(&tile[key][dim]) = value;
   }
   __syncthreads();
-  const std::size_t padded = (length + 15u) & ~std::size_t{15};
+  const std::size_t padded = v_rows;
   for (std::uint32_t i = threadIdx.x; i < 16 * kHeadDim / 8; i += 256) {
     const std::uint32_t dim = i / 2, key = (i % 2) * 8;
     union {
@@ -1077,7 +1105,8 @@ __global__ void PackAttentionHeads(const __half* keys, const __half* values,
       value.halves[j] = tile[key + j][dim];
     *reinterpret_cast<uint4*>(
         packed_values + static_cast<std::size_t>(head) * padded * kHeadDim +
-        static_cast<std::size_t>(base) * kHeadDim + dim * 16 + key) =
+        static_cast<std::size_t>(dst_begin + base) * kHeadDim + dim * 16 +
+        key) =
         value.packed;
   }
 }
@@ -1093,7 +1122,11 @@ __global__ void PackAttentionHeadsQ8(const std::int8_t* keys_q8,
                                      const std::int8_t* values_q8,
                                      const __half* value_scales,
                                      __half* packed_keys, __half* packed_values,
-                                     std::uint32_t length) {
+                                     std::uint32_t count,
+                                     std::uint32_t key_rows,
+                                     std::uint32_t v_rows,
+                                     std::uint32_t dst_begin,
+                                     std::size_t src_offset) {
   constexpr std::uint32_t kKvHeads = kHkv;
   constexpr std::uint32_t kHeadDim = kHd;
   (void)kHq;
@@ -1104,13 +1137,15 @@ __global__ void PackAttentionHeadsQ8(const std::int8_t* keys_q8,
     const std::uint32_t key = i / (kHeadDim / 8);
     const std::uint32_t dim = (i % (kHeadDim / 8)) * 8;
     uint4 value = make_uint4(0, 0, 0, 0);
-    if (base + key < length) {
+    if (base + key < count) {
       const auto src =
+          src_offset +
           (static_cast<std::size_t>(base + key) * kKvHeads + head) * kHeadDim +
           dim;
-      const auto dst =
-          (static_cast<std::size_t>(head) * length + base + key) * kHeadDim +
-          dim;
+      const auto dst = (static_cast<std::size_t>(head) * key_rows + dst_begin +
+                        base + key) *
+                           kHeadDim +
+                       dim;
       *reinterpret_cast<uint4*>(packed_keys + dst) =
           QwenLoadQ8AsHalf8(keys_q8, key_scales, src);
       value = QwenLoadQ8AsHalf8(values_q8, value_scales, src);
@@ -1118,7 +1153,7 @@ __global__ void PackAttentionHeadsQ8(const std::int8_t* keys_q8,
     *reinterpret_cast<uint4*>(&tile[key][dim]) = value;
   }
   __syncthreads();
-  const std::size_t padded = (length + 15u) & ~std::size_t{15};
+  const std::size_t padded = v_rows;
   for (std::uint32_t i = threadIdx.x; i < 16 * kHeadDim / 8; i += 256) {
     const std::uint32_t dim = i / 2, key = (i % 2) * 8;
     union {
@@ -1130,7 +1165,8 @@ __global__ void PackAttentionHeadsQ8(const std::int8_t* keys_q8,
       value.halves[j] = tile[key + j][dim];
     *reinterpret_cast<uint4*>(
         packed_values + static_cast<std::size_t>(head) * padded * kHeadDim +
-        static_cast<std::size_t>(base) * kHeadDim + dim * 16 + key) =
+        static_cast<std::size_t>(dst_begin + base) * kHeadDim + dim * 16 +
+        key) =
         value.packed;
   }
 }
@@ -1188,7 +1224,8 @@ bool LaunchQwenWmmaAttentionImpl(
     std::uint32_t key_limit = 0, std::uint32_t splits = 1,
     std::uint32_t fixed_chunk = 0, void* k_cache_i8 = nullptr,
     void* v_cache_i8 = nullptr, void* k_scale_f16 = nullptr,
-    void* v_scale_f16 = nullptr) {
+    void* v_scale_f16 = nullptr, std::uint32_t packed_capacity = 0,
+    std::uint32_t* packed_through = nullptr) {
   constexpr std::uint32_t kGqa = kHq / kHkv;
   // Default tile is 32 query rows x 2 heads (kSTiles=4). Llama GQA is 7, which
   // 2 does not divide, so that instantiation uses 1 head x 64 rows instead.
@@ -1299,6 +1336,22 @@ bool LaunchQwenWmmaAttentionImpl(
   const auto heads_per_group = static_cast<std::uint32_t>(std::min(
       {std::size_t{kKvHeads}, packed_k_workspace.size_bytes() / key_head_bytes,
        packed_v_workspace.size_bytes() / value_head_bytes}));
+  // Heads the same workspaces hold at the persistent capacity (zero when no
+  // capacity is given; the divisions below stay guarded against zero).
+  const std::size_t cap_key_head_bytes =
+      static_cast<std::size_t>(packed_capacity) * kHeadDimT * sizeof(__half);
+  const std::size_t cap_value_head_bytes =
+      ((static_cast<std::size_t>(packed_capacity) + 15u) & ~std::size_t{15}) *
+      kHeadDimT * sizeof(__half);
+  const auto capacity_heads =
+      static_cast<std::uint32_t>(std::min(
+          {std::size_t{kKvHeads},
+           cap_key_head_bytes == 0
+               ? std::size_t{0}
+               : packed_k_workspace.size_bytes() / cap_key_head_bytes,
+           cap_value_head_bytes == 0
+               ? std::size_t{0}
+               : packed_v_workspace.size_bytes() / cap_value_head_bytes}));
   // Copying the prefix pays off only for large chunks. Small prefill tails
   // and speculative commit replays retain the canonical cache directly.
   // Reuse the same workspace for bounded groups at depths where all four
@@ -1331,7 +1384,9 @@ bool LaunchQwenWmmaAttentionImpl(
             PackAttentionHeads<kHq, kHkv, kHeadDimT>
                 <<<dim3(heads, (length + 15u) / 16u), block_size, 0, stream>>>(
                     layer_k + first * kHeadDimT, layer_v + first * kHeadDimT,
-                    packed_k, packed_v, length);
+                    packed_k, packed_v, length, length,
+                    (length + 15u) & ~std::uint32_t{15}, 0,
+                    std::size_t{0});
             if (::superroc::hip_check::LaunchFailed()) return false;
             const dim3 group_grid4(grid4.x, heads * (kGqa / kHeads4));
             // The query, gate, output and lse pointers above advance to this
@@ -1363,12 +1418,41 @@ bool LaunchQwenWmmaAttentionImpl(
     }
   }
   if constexpr (!kFoldedGqa) {
-    if (batch_size >= 256 && heads_per_group != 0 && key_begin < length &&
-        key_begin % kWmmaKeys == 0) {
+    // Persistent packed workspace: the per-head row capacity is fixed across
+    // the chunks of one prompt, so a chunk packs only its own rows and keeps
+    // the prefix that earlier chunks packed (their cache rows are immutable).
+    // *packed_through names the valid prefix rows; on any mismatch (first
+    // chunk, new prompt, restore) the whole prefix is packed once -- exactly
+    // the transient scratch's per-call work. Capacity 0 keeps today's
+    // whole-prefix pack every call.
+    const bool persistent =
+        packed_capacity != 0 && packed_through != nullptr &&
+        static_cast<std::size_t>(length) <=
+            static_cast<std::size_t>(packed_capacity) &&
+        capacity_heads == kKvHeads;
+    if (batch_size >= 256 && key_begin < length &&
+        key_begin % kWmmaKeys == 0 && (persistent || heads_per_group != 0)) {
+    const std::uint32_t group_heads =
+        persistent ? kKvHeads : heads_per_group;
+    const std::uint32_t key_rows = persistent ? packed_capacity : length;
+    const std::uint32_t v_rows =
+        persistent ? ((packed_capacity + 15u) & ~std::uint32_t{15})
+                   : ((length + 15u) & ~std::uint32_t{15});
+    // Incremental: rows [0, start_pos) are already packed, so this chunk
+    // packs only its own rows at their absolute positions. The 16-row pack
+    // tile needs a 16-aligned start_pos.
+    const bool incremental =
+        persistent && *packed_through == start_pos && (start_pos % 16u) == 0;
+    const std::uint32_t count =
+        incremental ? static_cast<std::uint32_t>(batch_size) : length;
+    const std::uint32_t dst_begin = incremental ? start_pos : 0;
+    const std::size_t src_offset =
+        incremental ? static_cast<std::size_t>(start_pos) * kKvWidth
+                    : std::size_t{0};
     auto* packed_k = reinterpret_cast<__half*>(packed_k_workspace.data());
     auto* packed_v = reinterpret_cast<__half*>(packed_v_workspace.data());
-    for (std::uint32_t first = 0; first < kKvHeads; first += heads_per_group) {
-      const auto heads = std::min(heads_per_group, kKvHeads - first);
+    for (std::uint32_t first = 0; first < kKvHeads; first += group_heads) {
+      const auto heads = std::min(group_heads, kKvHeads - first);
       const std::size_t query_offset =
           static_cast<std::size_t>(first) * kGqa * kHeadDimT;
       if (q8) {
@@ -1377,17 +1461,18 @@ bool LaunchQwenWmmaAttentionImpl(
         // offset divided by the block size (kHeadDimT is a multiple of
         // 32, keeping the block alignment).
         PackAttentionHeadsQ8<kHq, kHkv, kHeadDimT>
-            <<<dim3(heads, (length + 15u) / 16u), block_size, 0, stream>>>(
+            <<<dim3(heads, (count + 15u) / 16u), block_size, 0, stream>>>(
                 layer_k8 + first * kHeadDimT,
                 layer_ksc + (first * kHeadDimT) / kQwenQ8BlockSize,
                 layer_v8 + first * kHeadDimT,
                 layer_vsc + (first * kHeadDimT) / kQwenQ8BlockSize, packed_k,
-                packed_v, length);
+                packed_v, count, key_rows, v_rows, dst_begin, src_offset);
       } else {
         PackAttentionHeads<kHq, kHkv, kHeadDimT>
-            <<<dim3(heads, (length + 15u) / 16u), block_size, 0, stream>>>(
+            <<<dim3(heads, (count + 15u) / 16u), block_size, 0, stream>>>(
                 layer_k + first * kHeadDimT, layer_v + first * kHeadDimT,
-                packed_k, packed_v, length);
+                packed_k, packed_v, count, key_rows, v_rows, dst_begin,
+                src_offset);
       }
       if (::superroc::hip_check::LaunchFailed()) return false;
       const dim3 group_grid(grid.x, heads * (kGqa / kHeadsPerBlock));
@@ -1401,8 +1486,13 @@ bool LaunchQwenWmmaAttentionImpl(
               packed_v, out_context + query_offset, start_pos, batch_size,
               lse_out ? lse_out + first * kGqa * batch_size : nullptr,
               key_begin, window, sinks ? sinks + first * kGqa : nullptr,
-              key_limit, splits, fixed_chunk, fast_edge, win_interior);
+              key_limit, splits, fixed_chunk, fast_edge, win_interior,
+              /*q8=*/false, nullptr, nullptr, nullptr, nullptr,
+              persistent ? packed_capacity : 0);
       if (::superroc::hip_check::LaunchFailed()) return false;
+    }
+    if (persistent) {
+      *packed_through = length;
     }
     return true;
     }
@@ -1428,7 +1518,8 @@ bool LaunchQwenWmmaAttention(
     std::span<float> packed_k_workspace, std::span<float> packed_v_workspace,
     std::uint32_t window, const float* sinks, std::uint32_t key_limit,
     void* k_cache_i8, void* v_cache_i8, void* k_scale_f16, void* v_scale_f16,
-    bool single_sweep) {
+    bool single_sweep, std::uint32_t packed_capacity,
+    std::uint32_t* packed_through) {
   // KAT-ATTN: runtime dispatch at the launcher edge. (24,4) is the production
   // 27B instantiation; (16,2) is KAT-Coder full attention; (16,4) is MiMo-9B
   // full attention; (32,2) is Ornith-1.5-122B full attention. Anything else
@@ -1462,7 +1553,7 @@ bool LaunchQwenWmmaAttention(
         layer_idx, start_pos, batch_size, max_context, num_heads, num_kv_heads,
         head_dim, stream, lse_out, key_begin, skip_kv_write, packed_k_workspace,
         packed_v_workspace, 0, nullptr, 0, 1, 0, k_cache_i8, v_cache_i8,
-        k_scale_f16, v_scale_f16);
+        k_scale_f16, v_scale_f16, packed_capacity, packed_through);
   }
   if (detail::IsWmmaAttentionSupportedFor<detail::kKatFullAttentionQueryHeads,
                                           detail::kKatFullAttentionKvHeads>(
@@ -1473,7 +1564,7 @@ bool LaunchQwenWmmaAttention(
         layer_idx, start_pos, batch_size, max_context, num_heads, num_kv_heads,
         head_dim, stream, lse_out, key_begin, skip_kv_write, packed_k_workspace,
         packed_v_workspace, 0, nullptr, 0, 1, 0, k_cache_i8, v_cache_i8,
-        k_scale_f16, v_scale_f16);
+        k_scale_f16, v_scale_f16, packed_capacity, packed_through);
   }
   if (detail::IsWmmaAttentionSupportedFor<detail::kMimoFullAttentionQueryHeads,
                                           detail::kMimoFullAttentionKvHeads>(
@@ -1484,7 +1575,7 @@ bool LaunchQwenWmmaAttention(
         layer_idx, start_pos, batch_size, max_context, num_heads, num_kv_heads,
         head_dim, stream, lse_out, key_begin, skip_kv_write, packed_k_workspace,
         packed_v_workspace, 0, nullptr, 0, 1, 0, k_cache_i8, v_cache_i8,
-        k_scale_f16, v_scale_f16);
+        k_scale_f16, v_scale_f16, packed_capacity, packed_through);
   }
   if (q8) {
     return false;

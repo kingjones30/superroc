@@ -340,9 +340,33 @@ __global__ void __launch_bounds__(32 * (32 / R))
     }
   }
   __syncthreads();
-  if (threadIdx.x == 0) {
-    const size_t o = (size_t)s * (size_t)n_ff + (size_t)jb;
-    superroc_fp4_q8_1_quant_block(vals, hq + o, hd + (o >> 5), 0);
+  {
+    // Q8_1 over the tile, split across the block's lanes instead of lane 0
+    // alone. The 32 rows of vals[] are already written (one per lane of the
+    // owning warps) and synced above. Every lane now scans the 32 rows in
+    // index order with the serial scan's own strict `a > amax` (a tie keeps
+    // the first index), so all lanes compute the identical winner -- byte for
+    // byte the same as superroc_fp4_q8_1_quant_block -- while the 32-lane
+    // block does the scan in parallel instead of one thread alone.
+    const float* xb = vals;
+    float amax = 0.f;
+    float max = 0.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+      const float v = xb[j];
+      const float a = fabsf(v);
+      if (a > amax) {
+        amax = a;
+        max = v;
+      }
+    }
+    const float d = max / 127.f;
+    const float id = d != 0.f ? 1.0f / d : 0.f;
+    if (threadIdx.x == 0) {
+      const size_t o = (size_t)s * (size_t)n_ff + (size_t)jb;
+      hd[(o >> 5)] = d;
+      for (int j = 0; j < 32; ++j) hq[o + j] = (int8_t)roundf(vals[j] * id);
+    }
   }
 }
 
@@ -407,6 +431,112 @@ __global__ void __launch_bounds__(32)
           a1 += wa * p1;
           a0 += wb * q0;
           a1 += wb * q1;
+        }
+      }
+      if (lane == 0) {
+        y[(size_t)t * (size_t)k + (size_t)j0] = a0;
+        if (has1) {
+          y[(size_t)t * (size_t)k + (size_t)j1] = a1;
+        }
+      }
+    }
+  }
+}
+
+// ---- 2c. down + weighted slot sum, two rows per block, odd slot count.
+//
+// down2 pairs the slots two at a time and can only do that when the count is
+// even. This arm takes the odd counts: the pairs cover slots 0..n_used-2 and
+// one tail slot (n_used-1) is walked the way down1 walks a slot. The paired
+// part is down2's own arithmetic, so an even count never changes behaviour --
+// down2 still handles those; the tail is down1's arithmetic, so the last slot
+// of an odd count is summed exactly as down1 would have summed it.
+__global__ void __launch_bounds__(32)
+    xp_k_moe_down2_odd(int qtype, const uint8_t* __restrict__ down,
+                       size_t rb_ff, const int* __restrict__ ids,
+                       const float* __restrict__ weights,
+                       const int8_t* __restrict__ hq,
+                       const float* __restrict__ hd, float* __restrict__ y,
+                       int n_used, int n_expert, int k, int n_ff, int m,
+                       int* rc, int group) {
+  const int lane = (int)threadIdx.x;
+  const int half = lane >> 4;
+  const int hl = lane & 15;
+  const int tsz = superroc_fp4_type_size(qtype);
+  const int nb = n_ff >> 5;
+  const int npair = (k + 1) >> 1;
+  const int pairs = n_used >> 1;
+  const bool has_tail = (n_used & 1) != 0;
+  for (int pair = (int)blockIdx.x; pair < npair; pair += (int)gridDim.x) {
+    const int j0 = pair << 1;
+    const int j1 = j0 + 1;
+    const bool has1 = j1 < k;
+    int s = 0;
+    for (int t = 0; t < m; ++t) {
+      float a0 = 0.f;
+      float a1 = 0.f;
+      const int s_tok = t * n_used;
+#pragma unroll 4
+      for (int sp = 0; sp < pairs; ++sp) {
+        const int s = s_tok + (sp << 1) + half;
+        const int id = ids[s];
+        const bool ok = (id >= 0 && id < n_expert);
+        if (!ok && hl == 0) {
+          *rc = SUPERROC_FP4_ERR_ARG;
+        }
+        const size_t base0 =
+            ok ? xp_grouped_row(id, k, j0, rb_ff, tsz, group) : 0;
+        const size_t base1 = (has1 && ok)
+                                 ? xp_grouped_row(id, k, j1, rb_ff, tsz, group)
+                                 : base0;
+        float e0[1] = {0.f};
+        float e1[1] = {0.f};
+        if (hl < nb) {
+          xp_dot2(qtype, down + base0, down + base1, has1,
+                  hq + (size_t)s * (size_t)n_ff, hd + (size_t)s * (size_t)nb,
+                  tsz * group, hl, e0, e1);
+        }
+        const float r0 = xp_row16_sum(e0[0]);
+        const float r1 = xp_row16_sum(e1[0]);
+        const float p0 = 0.f + r0;
+        const float p1 = has1 ? 0.f + r1 : 0.f;
+        const float q0 = __shfl(p0, 16, 32);
+        const float q1 = __shfl(p1, 16, 32);
+        if (lane == 0) {
+          const float wa = weights[s];
+          const float wb = weights[s + 1];
+          a0 += wa * p0;
+          a1 += wa * p1;
+          a0 += wb * q0;
+          a1 += wb * q1;
+        }
+      }
+      if (has_tail) {
+        // One slot left: the walk, one row of blocks per wave.
+        const int s = s_tok + (n_used - 1);
+        const int id = ids[s];
+        const bool ok = (id >= 0 && id < n_expert);
+        if (!ok && lane == 0) {
+          *rc = SUPERROC_FP4_ERR_ARG;
+        }
+        const size_t base0 =
+            ok ? xp_grouped_row(id, k, j0, rb_ff, tsz, group) : 0;
+        const size_t base1 = (has1 && ok)
+                                 ? xp_grouped_row(id, k, j1, rb_ff, tsz, group)
+                                 : base0;
+        float e0 = 0.f;
+        float e1 = 0.f;
+        float o0 = 0.f;
+        float o1 = 0.f;
+        xp_wave_walk2(qtype, down + base0, down + base1, has1,
+                      hq + (size_t)s * (size_t)n_ff,
+                      hd + (size_t)s * (size_t)nb, nb, tsz * group, lane, e0,
+                      e1, o0, o1);
+        const float p0 = xp_row_sum(e0, o0, nb);
+        const float p1 = has1 ? xp_row_sum(e1, o1, nb) : 0.f;
+        if (lane == 0) {
+          a0 += weights[s] * p0;
+          a1 += weights[s] * p1;
         }
       }
       if (lane == 0) {
@@ -534,10 +664,16 @@ extern "C" int superroc_xpert_moe_ffn(int qtype, const void* gate,
   }
   const auto* d = static_cast<const uint8_t*>(down);
   const unsigned grid = (unsigned)((k + 1) >> 1);
-  if ((n_ff >> 5) <= 16 && (n_used & 1) == 0) {
-    xp_k_moe_down2<<<grid, 32, 0, stream>>>(qtype, d, rb_ff, ids_d, weights_d,
-                                            hq, hd, y, n_used, n_expert, k,
-                                            n_ff, n_tokens, rc, group);
+  if ((n_ff >> 5) <= 16) {
+    if ((n_used & 1) == 0) {
+      xp_k_moe_down2<<<grid, 32, 0, stream>>>(
+          qtype, d, rb_ff, ids_d, weights_d, hq, hd, y, n_used, n_expert, k,
+          n_ff, n_tokens, rc, group);
+    } else {
+      xp_k_moe_down2_odd<<<grid, 32, 0, stream>>>(
+          qtype, d, rb_ff, ids_d, weights_d, hq, hd, y, n_used, n_expert, k,
+          n_ff, n_tokens, rc, group);
+    }
   } else {
     xp_k_moe_down1<<<grid, 32, 0, stream>>>(qtype, d, rb_ff, ids_d, weights_d,
                                             hq, hd, y, n_used, n_expert, k,

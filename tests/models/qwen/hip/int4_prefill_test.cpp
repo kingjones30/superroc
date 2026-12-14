@@ -370,6 +370,37 @@ void RunCase(std::size_t k, std::size_t m, std::size_t batch, GgmlType type,
   for (std::size_t i = 0; i < guard; ++i)
     CHECK(stored[batch * m + i] == 7.F, "store wrote past the end at %zu", i);
   std::printf("store: worst relative %g\n", worst_store);
+
+  // The same store with the residual add folded in, in place on the residual:
+  // every value must equal the plain store's value plus the residual, exactly.
+  std::vector<float> y_res_init(batch * m + guard, 0.F);
+  for (std::size_t t = 0; t < batch; ++t)
+    for (std::size_t r = 0; r < m; ++r)
+      y_res_init[t * m + r] =
+          static_cast<float>(((t * 7 + r * 3) % 97) - 48) * 0.25F;
+  for (std::size_t i = 0; i < guard; ++i)
+    y_res_init[batch * m + i] = 123.F;
+  auto* y_res = Upload(y_res_init);
+  superroc::hip::LaunchInt4GemmStoreResidual(
+      gate.device, x4, gate.device_scale, ts_device, plan.shifts, y_res, y_res,
+      batch, m, plan.k_out, stream);
+  HIP(hipStreamSynchronize(stream));
+  const auto summed = Download(y_res, batch * m + guard);
+  std::size_t residual_off = 0;
+  for (std::size_t t = 0; t < batch; ++t) {
+    for (std::size_t r = 0; r < m; ++r) {
+      const float want = stored[t * m + r] + y_res_init[t * m + r];
+      if (summed[t * m + r] != want)
+        ++residual_off;
+    }
+  }
+  CHECK(residual_off == 0, "store residual: %zu values differ", residual_off);
+  for (std::size_t i = 0; i < guard; ++i)
+    CHECK(summed[batch * m + i] == 123.F,
+          "store residual wrote past the end at %zu", i);
+  std::printf("store residual: %zu values differ from store + residual\n",
+              residual_off);
+  HIP(hipFree(y_res));
   HIP(hipFree(y_float));
 
   // With a fine pass, the two nibbles of an input column must rebuild its

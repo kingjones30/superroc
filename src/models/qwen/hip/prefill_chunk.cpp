@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -66,6 +67,10 @@ struct Int4Route {
   std::uint32_t layers = 0, cols = 0;
   std::vector<float> sigma;
   std::FILE* weights_file = nullptr;
+  // One reader at a time. This route object is process-wide, so two sessions'
+  // prefills would otherwise interleave an fseeko/fread pair and load another
+  // tensor's bytes under this tensor's offset.
+  inline static std::mutex file_mutex;
   std::vector<std::uint64_t> weights_offset;
   std::uint64_t file_bytes = 0;
   std::uint32_t tensors = 0xFFFFFFFFU;  // one bit per Int4Tensor
@@ -161,10 +166,13 @@ struct Int4Route {
               "file)");
         }
         std::vector<std::uint8_t> host(weight_bytes + scale_bytes);
-        if (fseeko(weights_file, static_cast<off_t>(offset), SEEK_SET) != 0 ||
-            std::fread(host.data(), 1, host.size(), weights_file) !=
-                host.size())
-          throw std::runtime_error("SUPERROC_INT4_WEIGHTS is short");
+        {
+          const std::lock_guard<std::mutex> lock(file_mutex);
+          if (fseeko(weights_file, static_cast<off_t>(offset), SEEK_SET) != 0 ||
+              std::fread(host.data(), 1, host.size(), weights_file) !=
+                  host.size())
+            throw std::runtime_error("SUPERROC_INT4_WEIGHTS is short");
+        }
         std::uint8_t* w = nullptr;
         float* scale = nullptr;
         HIP_CHECK(hipMalloc(&w, weight_bytes));
@@ -386,6 +394,9 @@ struct Int4Down {
   std::uint32_t rows =
       0;  // output rows of a rotated weights file, 0 without one
   std::FILE* weights_file = nullptr;
+  // Same one-reader rule as Int4Route: the route object is process-wide and
+  // two sessions' prefills share it.
+  inline static std::mutex file_mutex;
   std::vector<std::uint64_t> weights_offset;
   std::vector<std::uint32_t> weights_kout;
   std::uint64_t file_bytes = 0;
@@ -478,11 +489,14 @@ struct Int4Down {
               "file)");
         }
         std::vector<std::uint8_t> host(weight_bytes + scale_bytes);
-        if (fseeko(weights_file, static_cast<off_t>(weights_offset[layer]),
-                   SEEK_SET) != 0 ||
-            std::fread(host.data(), 1, host.size(), weights_file) !=
-                host.size())
-          throw std::runtime_error("rotated int4 weights are short");
+        {
+          const std::lock_guard<std::mutex> lock(file_mutex);
+          if (fseeko(weights_file, static_cast<off_t>(weights_offset[layer]),
+                     SEEK_SET) != 0 ||
+              std::fread(host.data(), 1, host.size(), weights_file) !=
+                  host.size())
+            throw std::runtime_error("rotated int4 weights are short");
+        }
         std::uint8_t* w = nullptr;
         float* scale = nullptr;
         try {
@@ -1479,6 +1493,19 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
       // below only applies RoPE in place and never touches the cache, so it
       // still needs the pack.
       const bool kv_already_written = fused_qknorm_rope_kv;
+      // Long prompts: hand the attention the persistent packed-KV
+      // workspace (fixed per-head capacity, prefix packed by earlier
+      // chunks) when the arena holds one; the FFN scratch keeps the
+      // transient whole-prefix pack otherwise.
+      const std::uint32_t wmma_packed_capacity = arena_.WmmaPackedCapacity();
+      std::span<float> wmma_pack_k = attention_workspace.gate;
+      std::span<float> wmma_pack_v = attention_workspace.up;
+      std::uint32_t* wmma_packed_through = nullptr;
+      if (wmma_packed_capacity != 0) {
+        wmma_pack_k = arena_.WmmaPackedK(attn_layer_idx);
+        wmma_pack_v = arena_.WmmaPackedV(attn_layer_idx);
+        wmma_packed_through = arena_.WmmaPackedThrough(attn_layer_idx);
+      }
       // the int8 planes are null unless kInt8 is on;
       // the kernel stores Q8_0 blocks when they are given, f16 otherwise.
       const bool wmma_attention = LaunchQwenWmmaAttention(
@@ -1491,15 +1518,16 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
           arena_.GetMaxContext(), config.num_attention_heads,
           config.num_key_value_heads, config.head_dim, arena_.stream,
           /*lse_out=*/nullptr, /*key_begin=*/0,
-          /*skip_kv_write=*/kv_already_written, attention_workspace.gate,
-          attention_workspace.up, /*window=*/0, /*sinks=*/nullptr,
+          /*skip_kv_write=*/kv_already_written, wmma_pack_k, wmma_pack_v,
+          /*window=*/0, /*sinks=*/nullptr,
           /*key_limit=*/0, arena_.d_attention_kv_i8,
           OffsetIfPresent(static_cast<std::int8_t*>(arena_.d_attention_kv_i8),
                           total_k),
           arena_.d_attention_kv_scale,
           OffsetIfPresent(
               static_cast<std::uint16_t*>(arena_.d_attention_kv_scale),
-              total_k / kQwenQ8BlockSize));
+              total_k / kQwenQ8BlockSize),
+          /*single_sweep=*/false, wmma_packed_capacity, wmma_packed_through);
       if (wmma_attention) {
         detail::EmitAttentionDispatch("prefill_wmma", "");
       }
@@ -2231,12 +2259,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
             packed =
                 &int4_route.Pack(ffn_down_input, in, batch_size, arena_.stream,
                                  intermediate_size, int4_down.clip_x);
-          LaunchInt4GemmStore(a.w, packed->x4, a.scale, packed->xs, in.shifts,
-                              arena_.d_ffn_out, batch_size, hidden_size,
-                              in.k_out, arena_.stream);
-          LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,
-                                   arena_.d_hidden, batch_size, hidden_size,
-                                   arena_.stream);
+          LaunchInt4GemmStoreResidual(a.w, packed->x4, a.scale, packed->xs,
+                                      in.shifts, arena_.d_hidden,
+                                      arena_.d_hidden, batch_size, hidden_size,
+                                      in.k_out, arena_.stream);
         } else if (half_prefill) {
           if (IsQwenFp4(layer.ffn_down.type) && QwenFp4PortedOn()) {
             // ported GEMM into the FFN-output buffer, then the residual

@@ -369,6 +369,129 @@ void RunCase(std::uint32_t start_pos, std::size_t batch_size, bool want_lse,
                  "fallback\n";
   }
 
+  if (start_pos >= 8192 || batch_size >= 256) {
+    // Persistent packed workspace: replay the same visible range as the
+    // chunked prefill of one long prompt -- prefix pieces through a small
+    // scratch, then this chunk -- packing every piece's own rows into one
+    // fixed-capacity buffer whose prefix the earlier pieces filled. The
+    // final chunk must stay byte-identical to the whole-prefix pack above,
+    // both with the trusted prefix chain and after a forced mismatch (one
+    // whole-prefix repack). Uninitialized workspace bytes make any missed
+    // or stale row show up as an output difference. The capacity is
+    // 16-aligned like the arena's, so the persistent branch stays active for
+    // every case here; an unaligned capacity would size the V plane below a
+    // whole head and silently fall back to the transient pack (which would
+    // test nothing new).
+    const std::uint32_t capacity = (kMaxContext + 15u) & ~std::uint32_t{15};
+    const auto plane_bytes_for = [&](std::uint32_t cap) {
+      return static_cast<std::size_t>(kNumKvHeads) * cap * kHeadDim *
+             sizeof(std::uint16_t);
+    };
+    const std::size_t plane_bytes = plane_bytes_for(capacity);
+    void* ws_k = nullptr;
+    void* ws_v = nullptr;
+    HIP_CHECK(hipMalloc(&ws_k, plane_bytes));
+    HIP_CHECK(hipMalloc(&ws_v, plane_bytes));
+    const std::span<float> k_work{reinterpret_cast<float*>(ws_k),
+                                  plane_bytes / sizeof(float)};
+    const std::span<float> v_work{reinterpret_cast<float*>(ws_v),
+                                  plane_bytes / sizeof(float)};
+    constexpr std::size_t kPiece = 4096;
+    float* piece_q = nullptr;
+    float* piece_gate = nullptr;
+    float* piece_out = nullptr;
+    if (start_pos > 0) {
+      HIP_CHECK(hipMalloc(&piece_q, kPiece * attention_size * sizeof(float)));
+      HIP_CHECK(
+          hipMalloc(&piece_gate, kPiece * attention_size * sizeof(float)));
+      HIP_CHECK(hipMalloc(&piece_out, kPiece * attention_size * sizeof(float)));
+      HIP_CHECK(hipMemset(piece_q, 0, kPiece * attention_size * sizeof(float)));
+      HIP_CHECK(
+          hipMemset(piece_gate, 0, kPiece * attention_size * sizeof(float)));
+    }
+    std::vector<float> lse_saved(lse_elements);
+    if (want_lse) {
+      HIP_CHECK(hipMemcpy(lse_saved.data(), d_lse_new,
+                          lse_elements * sizeof(float), hipMemcpyDeviceToHost));
+    }
+    std::uint32_t packed_through = 0;
+    const auto chunk_call = [&](std::uint32_t piece_start,
+                                std::size_t piece_rows, const float* q_in,
+                                const float* gate_in, float* out_in, float* lse,
+                                std::span<float> k_span,
+                                std::span<float> v_span, std::uint32_t cap) {
+      return superroc::hip::LaunchQwenWmmaAttention(
+          q_in, d_k, d_v, gate_in, d_cache, v_cache, d_cache_f16, cache_f16_v,
+          out_in, /*layer_idx=*/0, piece_start, piece_rows, kMaxContext,
+          kNumHeads, kNumKvHeads, kHeadDim, nullptr, lse, key_begin,
+          /*skip_kv_write=*/true, k_span, v_span,
+          /*window=*/0, /*sinks=*/nullptr, /*key_limit=*/0, nullptr, nullptr,
+          nullptr, nullptr, /*single_sweep=*/false, cap, &packed_through);
+    };
+    const auto run_chain = [&](std::span<float> k_span, std::span<float> v_span,
+                               std::uint32_t cap) -> std::size_t {
+      packed_through = 0;
+      for (std::size_t off = 0; off < start_pos; off += kPiece) {
+        const std::size_t rows = std::min(kPiece, start_pos - off);
+        if (!chunk_call(static_cast<std::uint32_t>(off), rows, piece_q,
+                        piece_gate, piece_out, nullptr, k_span, v_span, cap)) {
+          std::abort();
+        }
+      }
+      HIP_CHECK(hipMemset(d_out_new, 0, q_elements * sizeof(float)));
+      if (!chunk_call(start_pos, batch_size, d_q, d_gate, d_out_new, lse_new,
+                      k_span, v_span, cap)) {
+        std::abort();
+      }
+      HIP_CHECK(hipDeviceSynchronize());
+      HIP_CHECK(hipMemcpy(again.data(), d_out_new, q_elements * sizeof(float),
+                          hipMemcpyDeviceToHost));
+      std::size_t diffs = 0;
+      for (std::size_t i = 0; i < q_elements; ++i) {
+        diffs += (again[i] != got[i]) ? 1 : 0;
+      }
+      return diffs;
+    };
+    if (run_chain(k_work, v_work, capacity) != 0) {
+      std::cerr << "persistent incremental pack changed the output\n";
+      std::abort();
+    }
+    if (want_lse) {
+      std::vector<float> lse_got(lse_elements);
+      HIP_CHECK(hipMemcpy(lse_got.data(), d_lse_new,
+                          lse_elements * sizeof(float), hipMemcpyDeviceToHost));
+      if (std::memcmp(lse_got.data(), lse_saved.data(),
+                      lse_elements * sizeof(float)) != 0) {
+        std::cerr << "persistent incremental pack changed the LSE\n";
+        std::abort();
+      }
+    }
+    // Forced mismatch: the chunk repacks the whole visible prefix once and
+    // must still match byte for byte.
+    packed_through = 0;
+    HIP_CHECK(hipMemset(d_out_new, 0, q_elements * sizeof(float)));
+    if (!chunk_call(start_pos, batch_size, d_q, d_gate, d_out_new, lse_new,
+                    k_work, v_work, capacity)) {
+      std::abort();
+    }
+    HIP_CHECK(hipDeviceSynchronize());
+    HIP_CHECK(hipMemcpy(again.data(), d_out_new, q_elements * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    if (std::memcmp(again.data(), got.data(), q_elements * sizeof(float)) !=
+        0) {
+      std::cerr << "persistent whole-prefix repack changed the output\n";
+      std::abort();
+    }
+    if (piece_q != nullptr) {
+      HIP_CHECK(hipFree(piece_q));
+      HIP_CHECK(hipFree(piece_gate));
+      HIP_CHECK(hipFree(piece_out));
+    }
+    HIP_CHECK(hipFree(ws_k));
+    HIP_CHECK(hipFree(ws_v));
+    std::cout << "  persistent workspace: chunked pack byte-identical\n";
+  }
+
   if (want_lse) {
     std::vector<float> lref(lse_elements);
     std::vector<float> lgot(lse_elements);

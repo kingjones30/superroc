@@ -359,6 +359,12 @@ inline constexpr std::uint32_t kInkling2DumpPerSlot = 19;
 /// clamped to kInkling2DattnMaxSplits.
 inline constexpr std::uint32_t kInkling2DattnMaxSplits = 128;
 
+/// S2 decode-attention last-block counters: one device uint32 per kv head
+/// (sized for 64 heads; the model uses 8), zeroed once at allocation. One
+/// buffer per arena/session: the last finisher of each launch resets its own
+/// counter, so two sessions must never share the block.
+inline constexpr std::uint32_t kInkling2DattnS2DoneCap = 64;
+
 /// Bytes of one Q8_0-quantized activation row: ggml's block_q8_0 is an f16
 /// scale plus 32 int8 values.
 [[nodiscard]] inline std::size_t Inkling2QuantRowBytes(std::size_t n) noexcept {

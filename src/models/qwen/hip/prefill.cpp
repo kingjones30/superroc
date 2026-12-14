@@ -61,6 +61,20 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptBatch(
     throw std::length_error("prompt exceeds the GPU context length");
   }
 
+  // Long-prompt prefill: size the persistent WMMA packed-KV workspace for
+  // this prompt before the first chunk (a mid-prompt grow would wipe the
+  // packed prefix). Chassis models only; the other families dispatch to
+  // their own prefill paths. A failed allocation keeps the transient
+  // whole-prefix pack of every chunk.
+  {
+    const auto& route = weights_.config;
+    if (!route.attention_only && !route.lfm2 && !route.flint &&
+        !route.inkling2 && !route.llama) {
+      (void)arena_.EnsureWmmaPackedWorkspace(
+          static_cast<std::uint32_t>(end_pos));
+    }
+  }
+
   // KAT: chunk limit is the arena batch. A one-token probe was not the fix.
   const std::size_t chunk_limit = arena_.GetMaxBatch();
 

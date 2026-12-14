@@ -3718,7 +3718,8 @@ static void RunVisit_G3(QwenGpuArena& arena,
               s.dattn_partials, heads, kv_heads, head_dim, n_cells, plane_rows,
               is_local ? 1U : 0U, pos, extent, arena.stream,
               fuse ? s.gate : nullptr, fold.on ? fold.qs : nullptr,
-              fold.on ? fold.ds : nullptr);
+              fold.on ? fold.ds : nullptr, nullptr, nullptr, nullptr, nullptr,
+              arena.d_inkling_s2_done);
           HIP_CHECK(hipMemcpyAsync(kv8_ref_dev, s.attn, kv8_bytes,
                                    hipMemcpyDeviceToDevice, arena.stream));
         }
@@ -3727,7 +3728,8 @@ static void RunVisit_G3(QwenGpuArena& arena,
             s.dattn_partials, heads, kv_heads, head_dim, n_cells, plane_rows,
             is_local ? 1U : 0U, pos, extent, arena.stream,
             fuse ? s.gate : nullptr, fold.on ? fold.qs : nullptr,
-            fold.on ? fold.ds : nullptr, k8, v8, k8_scales, v8_scales);
+            fold.on ? fold.ds : nullptr, k8, v8, k8_scales, v8_scales,
+            arena.d_inkling_s2_done);
         if (kv8_ref_dev != nullptr) {
           const std::size_t kv8_bytes =
               static_cast<std::size_t>(attn32) * sizeof(float);
@@ -5319,7 +5321,7 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
             partials_row_stride, heads, kv_heads, head_dim, plane_rows,
             is_local ? window : plane_rows, rows[0].pos + r_begin, extent, rc,
             stream, fuse ? rows[0].s.gate + rb * gate_stride : nullptr,
-            gate_stride);
+            gate_stride, arena.d_inkling_s2_done);
         if (!ran && !is_local) {
           ran = LaunchInkling2DecodeAttentionV6SharedRows(
               rows[0].s.q + rb * q_stride, q_stride, k_base, v_base,

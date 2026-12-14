@@ -388,10 +388,11 @@ __global__ void Int4RotateHalfInPlace(__half* __restrict__ x, std::uint32_t k_in
 using Int4V2 = __attribute__((__vector_size__(2 * sizeof(int)))) int;
 using Int4V8 = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 
-enum class Int4Mode { kPair, kStore };
+enum class Int4Mode { kPair, kStore, kStoreResidual };
 
 // kPair: even 16-row fragments are gate and odd ones up, for the same logical rows, with
 // SwiGLU applied and half floats written. kStore: one matrix, floats written.
+// kStoreResidual: like kStore, the product added onto ru and the sum written.
 // Row tiles run in groups so one token tile serves several rows before it leaves the cache.
 template <Int4Mode Mode, int WM, int WN, int BK>
 __launch_bounds__(WM* WN * 32) __global__ void Int4GemmKernel(
@@ -399,6 +400,7 @@ __launch_bounds__(WM* WN * 32) __global__ void Int4GemmKernel(
     void* __restrict__ out, const float* __restrict__ rg, const float* __restrict__ ru, const float* __restrict__ ts,
     Int4Shifts shifts, int batch, int m, int k) {
   constexpr bool kPair = Mode == Int4Mode::kPair;
+  constexpr bool kResidual = Mode == Int4Mode::kStoreResidual;
   constexpr int BM = 256, BN = 256;
   constexpr int kThreads = WM * WN * 32;
   constexpr int RS = BM / 16, TS = BN / 16, WRS = RS / WM, WTS = TS / WN;
@@ -514,6 +516,16 @@ __launch_bounds__(WM* WN * 32) __global__ void Int4GemmKernel(
           const float u = static_cast<float>(acc[i + 1][j][l]) * su * t_scale;
           const float sig = 1.0F / (1.0F + expf(-g));
           static_cast<__half*>(out)[index] = Int4RoundActivation(__fmul_rn(g * sig, u));
+        } else if constexpr (kResidual) {
+          // One plain fp32 add on the rounded product, so the bits match the
+          // separate add kernel that used to run after the store. __fadd_rn is
+          // a plain + on this toolchain and the compiler contracts a product
+          // into an adjacent add, so the empty asm with the product as an
+          // in-out VGPR pins it first. y may alias the residual (ru): each
+          // element is read then written by the same thread.
+          float gp = g;
+          asm volatile("" : "+v"(gp));
+          static_cast<float*>(out)[index] = gp + ru[index];
         } else {
           static_cast<float*>(out)[index] = g;
         }
@@ -523,6 +535,7 @@ __launch_bounds__(WM* WN * 32) __global__ void Int4GemmKernel(
 }
 // kPair: even 16-row fragments are gate and odd ones up, for the same logical rows, with
 // SwiGLU applied and half floats written. kStore: one matrix, floats written.
+// kStoreResidual: like kStore, the product added onto ru and the sum written.
 // Row tiles run in groups so one token tile serves several rows before it leaves the cache.
 // kDouble keeps two LDS stages: the next stage is stored while this one is read, so one
 // barrier per stage remains. The sums run in the same order either way, so the bits match.
@@ -532,6 +545,7 @@ __launch_bounds__(WM* WN * 32) __global__ void Int4GemmKernel(
     void* __restrict__ out, const float* __restrict__ rg, const float* __restrict__ ru, const float* __restrict__ ts,
     Int4Shifts shifts, int batch, int m, int k) {
   constexpr bool kPair = Mode == Int4Mode::kPair;
+  constexpr bool kResidual = Mode == Int4Mode::kStoreResidual;
   constexpr int BM = 256, BN = 256;
   constexpr int kThreads = WM * WN * 32;
   constexpr int RS = BM / 16, TS = BN / 16, WRS = RS / WM, WTS = TS / WN;
@@ -669,6 +683,16 @@ __launch_bounds__(WM* WN * 32) __global__ void Int4GemmKernel(
           const float u = static_cast<float>(acc[i + 1][j][l]) * su * t_scale;
           const float sig = 1.0F / (1.0F + expf(-g));
           static_cast<__half*>(out)[index] = Int4RoundActivation(__fmul_rn(g * sig, u));
+        } else if constexpr (kResidual) {
+          // One plain fp32 add on the rounded product, so the bits match the
+          // separate add kernel that used to run after the store. __fadd_rn is
+          // a plain + on this toolchain and the compiler contracts a product
+          // into an adjacent add, so the empty asm with the product as an
+          // in-out VGPR pins it first. y may alias the residual (ru): each
+          // element is read then written by the same thread.
+          float gp = g;
+          asm volatile("" : "+v"(gp));
+          static_cast<float*>(out)[index] = gp + ru[index];
         } else {
           static_cast<float*>(out)[index] = g;
         }
@@ -814,6 +838,25 @@ void LaunchInt4GemmStore(const std::uint8_t* w, const std::uint8_t* x, const flo
       w, w, x, y, row_scale, row_scale, token_scale, shifts, static_cast<int>(batch), static_cast<int>(m),
       static_cast<int>(k_out));
   SUPERROC_CHECK_LAUNCH("Int4GemmStore");
+}
+// The down route's store with the residual add folded into its epilogue: one
+// plain fp32 add on the rounded product, so the bits match the separate add
+// kernel it replaces. y may alias residual (each element is read then
+// written by the same thread).
+void LaunchInt4GemmStoreResidual(const std::uint8_t* w, const std::uint8_t* x, const float* row_scale,
+                                 const float* token_scale, const Int4Shifts& shifts, const float* residual, float* y,
+                                 std::size_t batch, std::size_t m, std::size_t k_out, hipStream_t stream) {
+  if (Int4GemmForm() != detail::kInt4GemmFormDefault) {
+    LaunchInt4GemmAnyForm<Int4Mode::kStoreResidual>(dim3((batch + 255) / 256, (m + 255) / 256), w, w, x, y,
+                                                    row_scale, residual, token_scale, shifts, batch, m, k_out,
+                                                    stream);
+    SUPERROC_CHECK_LAUNCH("Int4GemmStoreResidual");
+    return;
+  }
+  Int4GemmKernel<Int4Mode::kStoreResidual, 8, 4, kInt4BlockSteps><<<dim3((batch + 255) / 256, (m + 255) / 256), 1024, 0, stream>>>(
+      w, w, x, y, row_scale, residual, token_scale, shifts, static_cast<int>(batch), static_cast<int>(m),
+      static_cast<int>(k_out));
+  SUPERROC_CHECK_LAUNCH("Int4GemmStoreResidual");
 }
 }  // namespace superroc::hip
 #endif

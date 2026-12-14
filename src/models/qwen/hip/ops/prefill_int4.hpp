@@ -60,6 +60,16 @@ void LaunchInt4GemmStore(const std::uint8_t* w, const std::uint8_t* x,
                          const float* row_scale, const float* token_scale,
                          const Int4Shifts& shifts, float* y, std::size_t batch,
                          std::size_t m, std::size_t k_out, hipStream_t stream);
+// One matrix added onto a residual, token major; y may alias residual (each
+// element is read then written by the same thread, one plain fp32 add on the
+// rounded product).
+void LaunchInt4GemmStoreResidual(const std::uint8_t* w, const std::uint8_t* x,
+                                 const float* row_scale,
+                                 const float* token_scale,
+                                 const Int4Shifts& shifts,
+                                 const float* residual, float* y,
+                                 std::size_t batch, std::size_t m,
+                                 std::size_t k_out, hipStream_t stream);
 // Gate and up for the same rows with SwiGLU applied; y holds half floats, token
 // major.
 void LaunchInt4GemmPair(const std::uint8_t* gate, const std::uint8_t* up,

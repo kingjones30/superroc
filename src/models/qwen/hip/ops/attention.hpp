@@ -174,6 +174,18 @@ inline void ThrowIfKv8PathUnsupported(QwenKvCacheStorage storage,
 /// Window is the sliding-window size (0 = full attention). Only the
 /// Glimmer (32,2,128) instantiation reads it; the (24,4)/(16,2) arms ignore
 /// it.
+/// Persistent packed workspace: when packed_capacity is nonzero, the workspace
+/// spans are a per-layer buffer with one fixed per-head row capacity
+/// (packed_capacity rows per KV head, K rows then 16-padded V rows), and the
+/// prefix rows [0, *packed_through) are already packed from earlier chunks of
+/// the same prompt (the KV cache rows they mirror are immutable). The launcher
+/// then packs only the rows [start_pos, start_pos + batch_size) and advances
+/// *packed_through on success; when *packed_through does not match start_pos
+/// it packs the whole visible prefix once, as the transient path does per
+/// call. The f16/int8 cache planes must start at row 0 of the layer for the
+/// persistent mode (the transient mode reads them however they are offset).
+/// packed_capacity 0 (or a workspace that cannot hold every head at that
+/// capacity) keeps today's transient whole-prefix pack.
 [[nodiscard]] bool LaunchQwenWmmaAttention(
     const float* q, const float* k, const float* v, const float* gate,
     float* k_cache, float* v_cache, void* k_cache_f16, void* v_cache_f16,
@@ -187,7 +199,8 @@ inline void ThrowIfKv8PathUnsupported(QwenKvCacheStorage storage,
     const float* sinks = nullptr, std::uint32_t key_limit = 0,
     void* k_cache_i8 = nullptr, void* v_cache_i8 = nullptr,
     void* k_scale_f16 = nullptr, void* v_scale_f16 = nullptr,
-    bool single_sweep = false);
+    bool single_sweep = false, std::uint32_t packed_capacity = 0,
+    std::uint32_t* packed_through = nullptr);
 
 /// SUPERROC_ATTN_FOLDED=1 (read once).
 [[nodiscard]] bool FoldedDecodeAttentionOn();

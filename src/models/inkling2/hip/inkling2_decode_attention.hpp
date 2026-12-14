@@ -104,7 +104,12 @@ bool LaunchInkling2DecodeAttentionV2(
     // the int8 V6 variant (only when the F16 V6 path would run; any null
     // pointer or the V6s opt-in keeps the F16 kernel).
     const std::int8_t* k8 = nullptr, const std::int8_t* v8 = nullptr,
-    const float* k8_scales = nullptr, const float* v8_scales = nullptr);
+    const float* k8_scales = nullptr, const float* v8_scales = nullptr,
+    // Non-null: the caller's session-owned S2 last-block counters (one buffer
+    // per arena, zeroed once). Null keeps the single-session fallback for
+    // tests; a server passes its arena's buffer so two sessions never share
+    // the counters.
+    std::uint32_t* owned_done = nullptr);
 // Forced entries for A-B tests: same signature, checks and partials as
 // V2, but fixed 512-cell slices running the V3, V4 or V5 split kernel
 // (V4/V5 throw unless head_dim % 8 == 0).
@@ -222,7 +227,7 @@ bool LaunchInkling2DecodeAttentionS2SharedRows(
     std::uint32_t kv_heads, std::uint32_t head_dim, std::uint32_t plane_rows,
     std::uint32_t window, std::uint32_t pos0, std::uint32_t extent,
     std::uint32_t rows, hipStream_t stream, const float* gate = nullptr,
-    std::uint32_t gate_stride = 0);
+    std::uint32_t gate_stride = 0, std::uint32_t* owned_done = nullptr);
 
 void LaunchInkling2DecodeAttentionV2Rows(
     const float* q, std::uint32_t q_stride, const __half* k_base,

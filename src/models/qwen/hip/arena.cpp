@@ -2085,6 +2085,16 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
           models::inkling2::ScratchElements(config_, max_context_);
       HIP_CHECK(hipMalloc(&d_inkling_scratch,
                           d_inkling_scratch_elements * sizeof(float)));
+      // S2 last-block counters, one buffer per session: a launch's last
+      // finisher resets its kv head's counter, so the shared default would
+      // let one session release another's combine early.
+      HIP_CHECK(hipMalloc(
+          &d_inkling_s2_done,
+          models::inkling2::kInkling2DattnS2DoneCap * sizeof(std::uint32_t)));
+      HIP_CHECK(hipMemsetAsync(
+          d_inkling_s2_done, 0,
+          models::inkling2::kInkling2DattnS2DoneCap * sizeof(std::uint32_t),
+          stream));
     }
 
     const std::size_t hidden_size = config_.hidden_size;
@@ -2329,6 +2339,87 @@ QwenGpuScratchView QwenGpuArena::GetScratchView(
   };
 }
 
+bool QwenGpuArena::EnsureWmmaPackedWorkspace(std::uint32_t rows) {
+  const std::size_t layers = config_.FullAttentionLayerCount();
+  if (layers == 0 || config_.num_key_value_heads == 0) {
+    return false;
+  }
+  const std::uint32_t aligned = (rows + 15u) & ~std::uint32_t{15};
+  if (aligned <= wmma_packed_rows_) {
+    return true;
+  }
+  const std::size_t plane_halves = CheckedMultiply(
+      CheckedMultiply(config_.num_key_value_heads, aligned), config_.head_dim);
+  const std::size_t bytes =
+      CheckedMultiply(CheckedMultiply(plane_halves, std::size_t{2}), layers);
+  // Free first: a grow never needs both sizes resident, and on failure the
+  // prefill falls back to the transient whole-prefix pack (capacity 0).
+  if (d_wmma_packed_k != nullptr)
+    LogCleanupError(hipFree(d_wmma_packed_k));
+  if (d_wmma_packed_v != nullptr)
+    LogCleanupError(hipFree(d_wmma_packed_v));
+  d_wmma_packed_k = nullptr;
+  d_wmma_packed_v = nullptr;
+  wmma_packed_rows_ = 0;
+  wmma_packed_through_.assign(layers, 0);
+  void* k = nullptr;
+  void* v = nullptr;
+  hipError_t status = hipMalloc(&k, bytes);
+  if (status == hipSuccess) {
+    status = hipMalloc(&v, bytes);
+    if (status != hipSuccess) {
+      LogCleanupError(hipFree(k));
+      k = nullptr;
+    }
+  }
+  if (k == nullptr || v == nullptr) {
+    std::fprintf(stderr,
+                 "wmma packed workspace: %zu bytes per plane did not fit; "
+                 "prefill keeps the per-chunk prefix pack\n",
+                 bytes);
+    return false;
+  }
+  d_wmma_packed_k = k;
+  d_wmma_packed_v = v;
+  wmma_packed_rows_ = aligned;
+  return true;
+}
+
+std::span<float> QwenGpuArena::WmmaPackedK(
+    std::uint32_t attn_layer) const noexcept {
+  if (d_wmma_packed_k == nullptr) {
+    return {};
+  }
+  const std::size_t floats =
+      (static_cast<std::size_t>(config_.num_key_value_heads) *
+       wmma_packed_rows_ * config_.head_dim) /
+      2;
+  return {reinterpret_cast<float*>(d_wmma_packed_k) +
+              static_cast<std::size_t>(attn_layer) * floats,
+          floats};
+}
+
+std::span<float> QwenGpuArena::WmmaPackedV(
+    std::uint32_t attn_layer) const noexcept {
+  if (d_wmma_packed_v == nullptr) {
+    return {};
+  }
+  const std::size_t floats =
+      (static_cast<std::size_t>(config_.num_key_value_heads) *
+       wmma_packed_rows_ * config_.head_dim) /
+      2;
+  return {reinterpret_cast<float*>(d_wmma_packed_v) +
+              static_cast<std::size_t>(attn_layer) * floats,
+          floats};
+}
+
+std::uint32_t* QwenGpuArena::WmmaPackedThrough(std::uint32_t attn_layer) {
+  if (attn_layer >= wmma_packed_through_.size()) {
+    return nullptr;
+  }
+  return &wmma_packed_through_[attn_layer];
+}
+
 void QwenGpuArena::SetTargetLayerCapture(
     std::span<const std::uint32_t> target_layer_ids) {
   if (target_layer_ids.size() > kMaxTargetLayerTaps) {
@@ -2368,7 +2459,9 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
       incremental_snapshots_(other.incremental_snapshots_),
       restore_skip_(other.restore_skip_),
       kv_lineage_(std::move(other.kv_lineage_)),
-      kv_lineage_rows_(std::exchange(other.kv_lineage_rows_, 0)) {
+      kv_lineage_rows_(std::exchange(other.kv_lineage_rows_, 0)),
+      wmma_packed_rows_(std::exchange(other.wmma_packed_rows_, 0)),
+      wmma_packed_through_(std::move(other.wmma_packed_through_)) {
   d_hidden = other.d_hidden;
   d_normed = other.d_normed;
   d_q = other.d_q;
@@ -2391,6 +2484,8 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   d_attention_kv_f16 = other.d_attention_kv_f16;
   d_attention_kv_i8 = other.d_attention_kv_i8;
   d_attention_kv_scale = other.d_attention_kv_scale;
+  d_wmma_packed_k = other.d_wmma_packed_k;
+  d_wmma_packed_v = other.d_wmma_packed_v;
   d_kv_cache = other.d_kv_cache;
   d_glimmer_kv_f16 = other.d_glimmer_kv_f16;
   d_flint_kv8_values = other.d_flint_kv8_values;  // K2 int8
@@ -2437,6 +2532,7 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   d_inkling_conv = other.d_inkling_conv;
   d_inkling_scratch = other.d_inkling_scratch;
   d_inkling_scratch_elements = other.d_inkling_scratch_elements;
+  d_inkling_s2_done = other.d_inkling_s2_done;
   d_inkling_kv8 = other.d_inkling_kv8;
   d_inkling_kv8_scales = other.d_inkling_kv8_scales;
   inkling_kv8_rows = other.inkling_kv8_rows;
@@ -2478,6 +2574,8 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   other.d_attention_kv_f16 = nullptr;
   other.d_attention_kv_i8 = nullptr;
   other.d_attention_kv_scale = nullptr;
+  other.d_wmma_packed_k = nullptr;
+  other.d_wmma_packed_v = nullptr;
   other.d_kv_cache = nullptr;
   other.d_glimmer_kv_f16 = nullptr;
   other.d_flint_kv8_values = nullptr;  // K2 int8
@@ -2523,6 +2621,7 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   other.d_inkling_conv = nullptr;
   other.d_inkling_scratch = nullptr;
   other.d_inkling_scratch_elements = 0;
+  other.d_inkling_s2_done = nullptr;
   other.d_inkling_kv8 = nullptr;
   other.d_inkling_kv8_scales = nullptr;
   other.inkling_kv8_rows.fill(0);
@@ -2625,6 +2724,7 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     d_inkling_conv = other.d_inkling_conv;
     d_inkling_scratch = other.d_inkling_scratch;
     d_inkling_scratch_elements = other.d_inkling_scratch_elements;
+    d_inkling_s2_done = other.d_inkling_s2_done;
     d_inkling_kv8 = other.d_inkling_kv8;
     d_inkling_kv8_scales = other.d_inkling_kv8_scales;
     inkling_kv8_rows = other.inkling_kv8_rows;
@@ -2711,6 +2811,7 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     other.d_inkling_conv = nullptr;
     other.d_inkling_scratch = nullptr;
     other.d_inkling_scratch_elements = 0;
+    other.d_inkling_s2_done = nullptr;
     other.d_inkling_kv8 = nullptr;
     other.d_inkling_kv8_scales = nullptr;
     other.inkling_kv8_rows.fill(0);
@@ -2783,6 +2884,23 @@ void QwenGpuArena::Reset() {
   // restore all funnel through Reset) invalidates the int8 shadow; the lazy
   // catch-up re-quantizes the rows a later V6 launch reads.
   inkling_kv8_rows.fill(0);
+  // The persistent WMMA packed-KV workspace dies with the sequence; the next
+  // prompt sizes it from its own end position again.
+  if (d_wmma_packed_k != nullptr)
+    LogCleanupError(hipFree(d_wmma_packed_k));
+  if (d_wmma_packed_v != nullptr)
+    LogCleanupError(hipFree(d_wmma_packed_v));
+  d_wmma_packed_k = nullptr;
+  d_wmma_packed_v = nullptr;
+  wmma_packed_rows_ = 0;
+  wmma_packed_through_.clear();
+  if (d_inkling_s2_done != nullptr) {
+    // A new sequence starts with every S2 last-block counter at zero.
+    HIP_CHECK(hipMemsetAsync(
+        d_inkling_s2_done, 0,
+        models::inkling2::kInkling2DattnS2DoneCap * sizeof(std::uint32_t),
+        stream));
+  }
 }
 
 void QwenGpuArena::FreeAll() noexcept {
@@ -2830,6 +2948,12 @@ void QwenGpuArena::FreeAll() noexcept {
     LogCleanupError(hipFree(d_attention_kv_i8));
   if (d_attention_kv_scale != nullptr)
     LogCleanupError(hipFree(d_attention_kv_scale));
+  if (d_wmma_packed_k != nullptr)
+    LogCleanupError(hipFree(d_wmma_packed_k));
+  if (d_wmma_packed_v != nullptr)
+    LogCleanupError(hipFree(d_wmma_packed_v));
+  wmma_packed_rows_ = 0;
+  wmma_packed_through_.clear();
   if (d_target_layer_features != nullptr) {
     LogCleanupError(hipFree(d_target_layer_features));
     d_target_layer_features = nullptr;
@@ -2842,6 +2966,8 @@ void QwenGpuArena::FreeAll() noexcept {
     LogCleanupError(hipFree(d_inkling_conv));
   if (d_inkling_scratch != nullptr)
     LogCleanupError(hipFree(d_inkling_scratch));
+  if (d_inkling_s2_done != nullptr)
+    LogCleanupError(hipFree(d_inkling_s2_done));
   if (d_inkling_kv8 != nullptr)
     LogCleanupError(hipFree(d_inkling_kv8));
   if (d_inkling_kv8_scales != nullptr)
@@ -2938,6 +3064,7 @@ void QwenGpuArena::FreeAll() noexcept {
   d_inkling_conv = nullptr;
   d_inkling_scratch = nullptr;
   d_inkling_scratch_elements = 0;
+  d_inkling_s2_done = nullptr;
   d_flint_kv8_values = nullptr;  // K2 int8
   d_flint_kv8_scales = nullptr;  // K2 int8
   d_ssm_conv_state = nullptr;

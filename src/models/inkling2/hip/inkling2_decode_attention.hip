@@ -4817,10 +4817,18 @@ bool UseDattnS2(std::uint32_t n_cells, std::uint32_t head_dim) {
 // S2 last-block counters: one device uint32 per kv head, zeroed once at
 // allocation; the last finisher of each launch resets its head's counter, so
 // no per-launch clear is needed. Sized for 64 kv heads (the model uses 8).
-std::uint32_t* DattnS2Done(std::uint32_t kv_heads) {
-  constexpr std::uint32_t kCap = 64;
+// `owned` is the caller's session-owned buffer (the arena's
+// d_inkling_s2_done, one per session): two sessions must never share the
+// counters, because one session's arrival votes would release the other's
+// combine early and reset the shared count. Null keeps a single process-wide
+// buffer for tests and benches that run one session.
+std::uint32_t* DattnS2Done(std::uint32_t kv_heads, std::uint32_t* owned) {
+  constexpr std::uint32_t kCap = models::inkling2::kInkling2DattnS2DoneCap;
   if (kv_heads == 0 || kv_heads > kCap) {
     throw std::runtime_error("inkling2 decode s2: kv_heads out of range");
+  }
+  if (owned != nullptr) {
+    return owned;
   }
   static std::uint32_t* s_done = nullptr;
   if (s_done == nullptr) {
@@ -4991,7 +4999,7 @@ bool LaunchInkling2DecodeAttentionV2(
     std::uint32_t ring, std::uint32_t pos, std::uint32_t extent,
     hipStream_t stream, const float* gate, std::int8_t* qs, float* ds,
     const std::int8_t* k8, const std::int8_t* v8, const float* k8_scales,
-    const float* v8_scales) {
+    const float* v8_scales, std::uint32_t* owned_done) {
   if (kv_heads == 0 || heads == 0 || heads % kv_heads != 0) {
     throw std::runtime_error("inkling2 decode v2: heads must be a nonzero "
                              "multiple of kv_heads");
@@ -5112,7 +5120,7 @@ bool LaunchInkling2DecodeAttentionV2(
   const std::uint32_t pairs_all = heads * head_dim;
   const bool fold_req = qs != nullptr && ds != nullptr;
   if (use_s2) {
-    std::uint32_t* done = DattnS2Done(kv_heads);
+    std::uint32_t* done = DattnS2Done(kv_heads, owned_done);
     // probe dispatch (SUPERROC_INK_DATTN_PROBE, read once; 0 = today).
     // parallel-score dispatch (SUPERROC_INK_DATTN_QKPAR=1, read once).
     // 64-cell-tile dispatch (SUPERROC_INK_DATTN_TILE64=1, read once,
@@ -5621,7 +5629,7 @@ bool LaunchInkling2DecodeAttentionS2SharedRows(
     std::uint32_t kv_heads, std::uint32_t head_dim, std::uint32_t plane_rows,
     std::uint32_t window, std::uint32_t pos0, std::uint32_t extent,
     std::uint32_t rows, hipStream_t stream, const float* gate,
-    std::uint32_t gate_stride) {
+    std::uint32_t gate_stride, std::uint32_t* owned_done) {
   if (rows < 2 || rows > 4 || kv_heads == 0 || heads % kv_heads != 0 ||
       head_dim != kV2MaxHeadDim || window == 0 || window > plane_rows) {
     return false;
@@ -5653,7 +5661,7 @@ bool LaunchInkling2DecodeAttentionS2SharedRows(
     }
     n_splits = s_r;
   }
-  std::uint32_t* done = DattnS2Done(kv_heads);
+  std::uint32_t* done = DattnS2Done(kv_heads, owned_done);
   const float inv_scale = 1.0F / std::sqrt(static_cast<float>(head_dim));
   const dim3 grid(n_splits, kv_heads);
   const bool swz = DattnS2Swz() == 1;

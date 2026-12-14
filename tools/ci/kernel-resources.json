@@ -1153,23 +1153,23 @@
    "max_scratch": 140,
    "comment": "qwen WMMA draft-verify partials (SUPERROC_ATTN_VW=1 only); attention_wmma.hip; vgpr 256, spill 34"
   },
-  "_ZN8superroc3hip19WmmaCausalAttentionILj64ELj16ELb0ELj24ELj4ELj256ELb0ELj1ELb1EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_": {
+  "_ZN8superroc3hip19WmmaCausalAttentionILj64ELj16ELb0ELj24ELj4ELj256ELb0ELj1ELb1EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_j": {
    "max_scratch": 128,
    "comment": "qwen WMMA folded-GQA decode (SUPERROC_ATTN_FOLDED=1 only); attention_wmma.hip; vgpr 256, spill 31"
   },
-  "_ZN8superroc3hip19WmmaCausalAttentionILj64ELj16ELb0ELj16ELj2ELj256ELb0ELj1ELb1EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_": {
+  "_ZN8superroc3hip19WmmaCausalAttentionILj64ELj16ELb0ELj16ELj2ELj256ELb0ELj1ELb1EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_j": {
    "max_scratch": 128,
    "comment": "qwen WMMA folded-GQA decode (SUPERROC_ATTN_FOLDED=1 only); attention_wmma.hip; vgpr 256, spill 31"
   },
-  "_ZN8superroc3hip19WmmaCausalAttentionILj64ELj16ELb0ELj16ELj4ELj256ELb0ELj1ELb1EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_": {
+  "_ZN8superroc3hip19WmmaCausalAttentionILj64ELj16ELb0ELj16ELj4ELj256ELb0ELj1ELb1EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_j": {
    "max_scratch": 128,
    "comment": "qwen WMMA folded-GQA decode (SUPERROC_ATTN_FOLDED=1 only); attention_wmma.hip; vgpr 256, spill 31"
   },
-  "_ZN8superroc3hip19WmmaCausalAttentionILj32ELj16ELb0ELj32ELj2ELj128ELb1ELj4ELb0EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_": {
+  "_ZN8superroc3hip19WmmaCausalAttentionILj32ELj16ELb0ELj32ELj2ELj128ELb1ELj4ELb0EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_j": {
    "max_scratch": 60,
    "comment": "qwen WMMA causal attention, windowed: kQueryRows 32 x kKeys 16, 32 Q heads / 2 KV heads, head_dim 128, 4 WMMA heads; reached by Flint's windowed layers; src/models/qwen/hip/kernels/attention_wmma.hip; vgpr 256, spill 14"
   },
-  "_ZN8superroc3hip19WmmaCausalAttentionILj32ELj16ELb0ELj32ELj4ELj128ELb1ELj4ELb0EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_": {
+  "_ZN8superroc3hip19WmmaCausalAttentionILj32ELj16ELb0ELj32ELj4ELj128ELb1ELj4ELb0EEEvPKfS3_PK6__halfS6_PfjmS7_jjS3_jjjbbbPKaS9_S6_S6_j": {
    "max_scratch": 60,
    "comment": "qwen WMMA causal attention, windowed: kQueryRows 32 x kKeys 16, 32 Q heads / 4 KV heads, head_dim 128, 4 WMMA heads; reached by Flint's windowed layers; src/models/qwen/hip/kernels/attention_wmma.hip; vgpr 256, spill 14"
   },

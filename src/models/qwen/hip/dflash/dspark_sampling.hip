@@ -386,6 +386,11 @@ __device__ __forceinline__ void DsparkGridBarrier(int* barrier,
       while (atomicAdd(barrier + 1, 0) == sense) {
       }
     }
+    // The release above only orders the arriving block's own writes; a
+    // __syncthreads() orders within one block and drops no other block's
+    // cache lines. Fence after the release so the reads that follow the
+    // barrier see every block's writes device-wide.
+    __threadfence();
   }
   __syncthreads();
 }

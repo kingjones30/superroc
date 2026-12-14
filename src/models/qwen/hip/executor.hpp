@@ -525,6 +525,10 @@ public:
   // element_offset / 32 (K then V).
   void* d_attention_kv_i8{nullptr};
   void* d_attention_kv_scale{nullptr};
+  // Persistent WMMA packed-KV workspace (see EnsureWmmaPackedWorkspace).
+  // Per layer l: K plane then V plane of wmma_packed_rows_ rows per KV head.
+  void* d_wmma_packed_k{nullptr};
+  void* d_wmma_packed_v{nullptr};
   float* d_kv_cache{nullptr};
   // Token-major fp16 K then V, same element count as d_kv_cache. Null
   // unless policy.glimmer_fp16_kv. Ling leaves this null.
@@ -602,6 +606,10 @@ public:
   float* d_inkling_conv{nullptr};
   float* d_inkling_scratch{nullptr};
   std::size_t d_inkling_scratch_elements{0};
+  // S2 decode-attention last-block counters (one uint32 per kv head, zeroed
+  // at creation and on Reset). Per arena so two sessions' launches never share
+  // a counter.
+  std::uint32_t* d_inkling_s2_done{nullptr};
   // SUPERROC_INK_KV8_FULL=1: an int8 shadow of only the 8
   // full-attention slots' K/V planes, same [head][row][head_dim] layout, K
   // block then V block (one byte per F16 half). d_inkling_kv8_scales holds the
@@ -630,6 +638,27 @@ public:
     return static_cast<std::size_t>(config_.FullAttentionLayerCount()) *
            config_.num_key_value_heads * max_context_ * config_.head_dim;
   }
+  /// Persistent WMMA packed-KV workspace: per full-attention layer, one K and
+  /// one V plane of [kv head][row][head dim] F16 halves with a fixed row
+  /// capacity, so a long prompt's prefill chunks pack only their own rows
+  /// and keep the prefix earlier chunks packed (the cache rows they mirror
+  /// are immutable). Allocated lazily from the prompt's end position; freed
+  /// on Reset and destruction. Returns false when the allocation fails --
+  /// prefill then keeps the transient whole-prefix pack.
+  [[nodiscard]] bool EnsureWmmaPackedWorkspace(std::uint32_t rows);
+  /// Rows per KV head the workspace holds (0 = not allocated).
+  [[nodiscard]] std::uint32_t WmmaPackedCapacity() const noexcept {
+    return wmma_packed_rows_;
+  }
+  /// This layer's workspace planes as float spans (F16 halves underneath);
+  /// empty spans while the workspace is not allocated.
+  [[nodiscard]] std::span<float> WmmaPackedK(
+      std::uint32_t attn_layer) const noexcept;
+  [[nodiscard]] std::span<float> WmmaPackedV(
+      std::uint32_t attn_layer) const noexcept;
+  /// The packed-prefix row counter the attention launcher advances; null
+  /// when the workspace is not allocated.
+  [[nodiscard]] std::uint32_t* WmmaPackedThrough(std::uint32_t attn_layer);
   /// INKLING2: the loop's cache geometry, the local slots' ring width, the
   /// per-slot conv state and the transient scratch of one decode step.
   [[nodiscard]] const models::inkling2::KvGeometry& GetInkling2KvGeometry()
@@ -738,6 +767,10 @@ private:
   // of its leading rows the live attention rows still equal.
   std::weak_ptr<const QwenGpuKvSegment> kv_lineage_;
   std::uint32_t kv_lineage_rows_{0};
+  // Persistent WMMA packed-KV workspace: rows per KV head, and the packed
+  // prefix rows per full-attention layer the launcher has validated.
+  std::uint32_t wmma_packed_rows_{0};
+  std::vector<std::uint32_t> wmma_packed_through_;
   // Buffer 0 comes from the constructor; buffer 1 is allocated by the first
   // SaveState. `live_recurrent_` holds the current state, `saved_recurrent_`
   // the pinned one (meaningful while has_saved_state_), `source_recurrent_`
