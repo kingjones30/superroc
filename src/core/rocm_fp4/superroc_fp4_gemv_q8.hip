@@ -5950,6 +5950,11 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
     const bool q465 = mode65 && qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
         k == 2048 && n_ff == 512 && n_used == 8 && n_expert == 256 &&
         group == 2 && rb_k == 1088 && rb_ff == 272 && n_tokens >= 4 && n_tokens <= 8;
+    // Mode 3 at hidden 2560, ff 640, seven routed: the same gate/up cap and
+    // eight-wave down, on the kernels that already take that row width.
+    const bool wide2560 = mode65 == 3 && qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
+        k == 2560 && n_ff == 640 && n_used == 7 && n_expert == 512 &&
+        group == 2 && rb_k == 1360 && rb_ff == 340 && n_tokens >= 4 && n_tokens <= 8;
     // Only WIDE65 mode 3 on the native Qwen4 shape may dispatch this path.
     // 1: aligned gate/up, 2: aligned split down, 3: both,
     // 4: aligned in-CTA down only, 5: aligned gate/up and in-CTA down.
@@ -5999,6 +6004,8 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
         }();
         if (q465) {
             launch_plan65(ids_d, n_slots, n_expert, rec, moe_rc_m, stream);
+        } else if (wide2560) {
+            launch_plan33(ids_d, n_slots, n_expert, rec, moe_rc_m, stream);
         } else if (enable_plan33 && qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
             k == 2560 && n_ff == 640 && n_used == 7 && group == 2 &&
             n_expert > 0 && n_expert <= 1024 && n_tokens >= 4 && n_tokens <= 8) {
@@ -6066,6 +6073,10 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
                     static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
                     rec, qs, ds, moe_hs_m, limit);
             }
+        } else if (wide2560) {
+            fn_once_gu38<2><<<dim3(80, static_cast<unsigned>(n_slots)), 128, 0, stream>>>(
+                static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
+                rec, qs, ds, moe_hs_m, limit);
         } else if (folded32) {
             fn_gu_quant32<<<dim3(20, static_cast<unsigned>(n_slots)), 512, 0, stream>>>(
                 static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
@@ -6171,6 +6182,17 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
                 seen65 |= 1u << n_tokens;
             }
             return ls1_chk("Qwen4 wide65 down");
+        }
+        if (wide2560) {
+            fn_wide34_down<false><<<1280, 32 * 8, 0, stream>>>(
+                static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
+            if ((rc = ls1_chk("wide65 down")) != SUPERROC_FP4_OK) return rc;
+            static thread_local unsigned seen2560 = 0;
+            if (!(seen2560 & (1u << n_tokens))) {
+                fprintf(stderr, "SUPERROC_Q4_WIDE65 rows=%d mode=3 waves=8 k=2560\n", n_tokens);
+                seen2560 |= 1u << n_tokens;
+            }
+            return SUPERROC_FP4_OK;
         }
         static const bool use_token_lanes = [] {
             const char * value = ::superroc::core::GetEnv("SUPERROC_FN_DOWN_LANES");
