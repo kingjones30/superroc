@@ -13233,11 +13233,15 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    __half* out_half, GdnCheckpoint checkpoint,
                    std::uint32_t out_half_stride, void* out_q8_1,
                    GdnCheckpoint checkpoint2, std::int8_t* out_fp4_q,
-                   float* out_fp4_d, float* state_out) {
+                   float* out_fp4_d, float* state_out,
+                   const GdnCheckpoint* grid, std::uint32_t grid_count) {
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
   const std::size_t count = static_cast<std::size_t>(n_tokens) * channels;
   const bool saved_history = !convolved && kernel == kSsmConvTaps &&
                              n_tokens <= kSsmConvTokensPerThread;
+  for (std::uint32_t i = 0; i < grid_count; ++i)
+    HistoryPrefix(qkv, qkv_stride, conv_state, grid[i].history, grid[i].tokens,
+                  channels, kernel - 1, stream);
   if (checkpoint2.history != nullptr)
     HistoryPrefix(qkv, qkv_stride, conv_state, checkpoint2.history,
                   checkpoint2.tokens, channels, kernel - 1, stream);
@@ -13330,6 +13334,34 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
       row_split && d == kGdnDim && !state_snapshots.rows[0] && !state_out;
   const bool q476 = mode76 && split && n_tokens >= 128 && k_heads == 16 &&
                     v_heads == 32 && kernel == 4;
+  if (grid_count != 0 && !split)
+    throw std::logic_error("grid rows need the row-split recurrence");
+  // Runs the row-split recurrence over the chunk, stopping at each grid row:
+  // a span leaves its state in `state`, where the next one starts, and
+  // writes the same rows to the grid view it ends at.
+  const auto recur = [&](auto kernel_fn, const float* scales) {
+    std::uint32_t first = 0;
+    for (std::uint32_t i = 0; i <= grid_count; ++i) {
+      const std::uint32_t last = i < grid_count ? grid[i].tokens : n_tokens;
+      const auto within = [&](GdnCheckpoint view) {
+        if (view.state == nullptr || view.tokens <= first || view.tokens > last)
+          return GdnCheckpoint{};
+        view.tokens -= first;
+        return view;
+      };
+      hipLaunchKernelGGL(
+          kernel_fn, dim3(kGdnDim / kGdnRowSplitRowsPerBlock, v_heads),
+          dim3(kGdnWaves * 32), 0, stream,
+          conv_scratch + static_cast<std::size_t>(first) * channels,
+          scales ? scales + static_cast<std::size_t>(first) * k_heads * 3
+                 : nullptr,
+          kn + static_cast<std::size_t>(first) * v_heads * 2, state,
+          raw + static_cast<std::size_t>(first) * v_heads * d, last - first,
+          k_heads, v_heads, within(i < grid_count ? grid[i] : checkpoint),
+          within(i < grid_count ? GdnCheckpoint{} : checkpoint2), eps);
+      first = last;
+    }
+  };
   if (split) {
     if (!q476 || !(mode76 & 1)) {
       hipLaunchKernelGGL(GdnPrepKqKernel, dim3(k_heads, n_tokens), dim3(32), 0,
@@ -13342,22 +13374,14 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
         dim3(kThreads), 0, stream, alpha_beta, a, dt, kn,
         static_cast<std::size_t>(n_tokens) * v_heads, v_heads);
     if (q476 && (mode76 & 1)) {
-      hipLaunchKernelGGL((GdnRowSplitKernel<true>),
-                         dim3(kGdnDim / kGdnRowSplitRowsPerBlock, v_heads),
-                         dim3(kGdnWaves * 32), 0, stream, conv_scratch, nullptr,
-                         kn, state, raw, n_tokens, k_heads, v_heads, checkpoint,
-                         checkpoint2, eps);
+      recur(GdnRowSplitKernel<true>, nullptr);
       static const bool logged = [] {
         std::fprintf(stderr, "SUPERROC_Q4_GDN76 fused qk\n");
         return true;
       }();
       (void)logged;
     } else {
-      hipLaunchKernelGGL((GdnRowSplitKernel<false>),
-                         dim3(kGdnDim / kGdnRowSplitRowsPerBlock, v_heads),
-                         dim3(kGdnWaves * 32), 0, stream, conv_scratch, qn, kn,
-                         state, raw, n_tokens, k_heads, v_heads, checkpoint,
-                         checkpoint2, eps);
+      recur(GdnRowSplitKernel<false>, qn);
     }
   } else {
     if (!fused30 && !fuse82) {

@@ -6,6 +6,14 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+### Changed
+
+- Qwen4-35B-A3B and Flash-Next with an MTP drafter can take the checkpoints
+  inside a long prompt without ending the prompt pass
+  (`SUPERROC_CACHE_INPASS_GRID=1`; the default on Qwen4-35B-A3B). A
+  13,400-token prompt runs as one pass instead of five, with the same
+  checkpoints and the same reply.
+
 ## [0.26.0] - 2026-12-16
 
 ### Added

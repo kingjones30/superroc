@@ -93,6 +93,7 @@
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/qwen38_flash_next/mtp_defaults.hpp"
 #include "src/models/raon1/engine.hpp"
 #endif
 
@@ -4547,6 +4548,10 @@ public:
                 .batched_multi_token_decode_max_width = use_mtp_ ? 8u : 0u,
                 .prefix_reuse = true,
                 .in_pass_checkpoint = true,
+                .in_pass_grid =
+                    use_mtp_ &&
+                    models::qwen38_flash_next::CacheInPassGridEnabled(
+                        model_->config().hidden_size),
                 .partial_prefill_retention = true,
                 // Measured with qwen38_flash_next_split_probe: the session
                 // state is the same bits for every split whose cuts fall on
@@ -4955,6 +4960,95 @@ public:
               // Optional retention may refuse; the complete live prefill
               // stays valid and the snapshot is dropped.
               checkpoint->reset();
+            }
+            capture_ms += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - started)
+                              .count();
+          });
+    } catch (...) {
+      qfn.set_position(0);
+      throw;
+    }
+    qfn.set_position(next_position);
+    return {.consumed_tokens = consumed,
+            .decode_ready = next_position == prompt.size(),
+            .checkpoint_ms = capture_ms};
+  }
+
+  // Grid in-pass checkpoints: each claimed row lies strictly inside the pass,
+  // a whole number of 128-row tiles from its start, so the pass computes
+  // every row as the passes ending at those rows did. The first row that
+  // does not keeps its cut.
+  [[nodiscard]] PrefillGridClaim PrefillCheckpointGrid(
+      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t budget,
+      std::span<const std::size_t> points) const override {
+    const auto& qfn = RequireQwenFlashNextState(state);
+    if (!use_mtp_ || offset >= prompt.size() || offset != qfn.position())
+      return {};
+    const std::size_t remaining = prompt.size() - offset;
+    PrefillGridClaim claim{.rows = std::min<std::size_t>(
+                               {budget, remaining,
+                                remaining <= model_->PrefillThroughCapacity()
+                                    ? model_->PrefillThroughCapacity()
+                                    : model_->PrefillCapacity()})};
+    if (claim.rows < QwenFlashNextSession::kMinGridPassRows)
+      return {};
+    for (const auto point : points) {
+      if (claim.views == QwenFlashNextSession::kMaxGridViews ||
+          point <= offset || point >= offset + claim.rows ||
+          (point - offset) % QwenFlashNextSession::kGridViewRows != 0 ||
+          !qfn.session().PrefillCheckpointBytes(
+              static_cast<std::uint32_t>(point)))
+        break;
+      ++claim.views;
+    }
+    return claim;
+  }
+
+  [[nodiscard]] TextPrefillStep PrefillThroughGrid(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t budget, std::span<const std::size_t> grid,
+      std::size_t boundary_first, std::size_t boundary,
+      const std::function<void(std::size_t)>& capture) const override {
+    auto& qfn = RequireQwenFlashNextState(state);
+    if (!capture || grid.empty() || offset != qfn.position())
+      throw std::logic_error("invalid grid in-pass checkpoint request");
+    const std::size_t remaining = prompt.size() - offset;
+    const std::size_t consumed =
+        std::min<std::size_t>({budget, remaining,
+                               remaining <= model_->PrefillThroughCapacity()
+                                   ? model_->PrefillThroughCapacity()
+                                   : model_->PrefillCapacity()});
+    const std::size_t next_position = offset + consumed;
+    const auto prefix = QwenFlashNextEngineTokens(prompt.first(next_position));
+    // As in Prefill: the next step's n-gram rows are read during this one.
+    const auto rest = next_position == prompt.size()
+                          ? state.prefill_lookahead()
+                          : prompt.subspan(next_position);
+    const auto next =
+        QwenFlashNextEngineTokens(rest.first(std::min<std::size_t>(
+            rest.size(), rest.size() <= model_->PrefillThroughCapacity()
+                             ? model_->PrefillThroughCapacity()
+                             : model_->PrefillCapacity())));
+    std::vector<std::uint32_t> rows(grid.size());
+    std::ranges::transform(grid, rows.begin(), [](std::size_t row) {
+      return static_cast<std::uint32_t>(row);
+    });
+    double capture_ms = 0;
+    const QwenFlashNextLogitsHook logits_hook{
+        qfn.session(),
+        next_position == prompt.size() ? state.prompt_logits_hook() : nullptr};
+    try {
+      qfn.adapter().PrefillThroughGrid(
+          qfn.slot(), prefix, rows, static_cast<std::uint32_t>(boundary_first),
+          static_cast<std::uint32_t>(boundary), next, [&](std::uint32_t at) {
+            const auto started = std::chrono::steady_clock::now();
+            try {
+              capture(at);
+            } catch (...) {
+              // Optional retention may refuse; the complete live prefill
+              // stays valid and only that copy is dropped.
             }
             capture_ms += std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - started)

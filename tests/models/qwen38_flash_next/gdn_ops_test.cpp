@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -337,6 +338,80 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
             pair_second_state_host[kStateCount + i] != kCheckpointSentinel ||
             pair_second_conv_host[kConvState + i] != kCheckpointSentinel)
           throw std::runtime_error("GDN pair wrote beyond its boundary");
+      // Grid checkpoints: several rows of one wide pass beside the pair must
+      // freeze the states and histories of passes ending there, and keep
+      // every live row identical.
+      if (route == 1 && kTokens >= 128) {
+        std::vector<std::uint32_t> rows;
+        for (std::uint32_t i = 1; i <= 4; ++i) {
+          const auto row = kTokens * i / 5 / 32 * 32;
+          if (row != 0 && (rows.empty() || row > rows.back()))
+            rows.push_back(row);
+        }
+        std::vector<std::unique_ptr<HipBuffer<float>>> grid_buffers;
+        std::vector<q::GdnCheckpoint> grid;
+        for (const auto row : rows) {
+          for (const auto count : {kStateCount, kConvState}) {
+            grid_buffers.push_back(
+                std::make_unique<HipBuffer<float>>(count + kCheckpointGuard));
+            Upload(grid_buffers.back().get(),
+                   std::vector<float>(count + kCheckpointGuard,
+                                      kCheckpointSentinel));
+          }
+          grid.push_back({grid_buffers[grid_buffers.size() - 2]->get(),
+                          grid_buffers.back()->get(), row});
+        }
+        const std::uint32_t late = kTokens - 8;
+        const std::uint32_t stable = kTokens - 3;
+        Upload(&d_conv_state, conv_state);
+        Upload(&d_state, state);
+        q::GatedDeltaNet(
+            d_qkv.get(), kChannels, d_z.get(), kZ, d_alpha_beta.get(),
+            d_conv_w.get(), d_a.get(), d_dt.get(), d_norm_w.get(),
+            d_conv_state.get(), d_scratch.get(), d_qn.get(), d_kn.get(),
+            d_raw.get(), d_state.get(), d_out.get(), nullptr, {}, {}, kTokens,
+            kKHeads, kVHeads, kDim, kKernel, true, false, kEps, nullptr,
+            nullptr, {pair_second_state.get(), pair_second_conv.get(), stable},
+            0, nullptr, {pair_first_state.get(), pair_first_conv.get(), late},
+            nullptr, nullptr, nullptr, grid.data(),
+            static_cast<std::uint32_t>(grid.size()));
+        CheckHip(hipDeviceSynchronize(), "GDN synchronization");
+        const auto live_state = Download(&d_state, kStateCount);
+        const auto live_out = Download(&d_out, kOut);
+        const auto live_raw = Download(&d_raw, kRaw);
+        if (std::memcmp(live_state.data(), states[route].data(),
+                        kStateCount * sizeof(float)) ||
+            std::memcmp(live_out.data(), outs[route].data(),
+                        kOut * sizeof(float)) ||
+            std::memcmp(live_raw.data(), raws[route].data(),
+                        kRaw * sizeof(float)))
+          throw std::runtime_error("GDN grid changed full-pass arithmetic");
+        const auto same_as_pass = [&](std::uint32_t row,
+                                      HipBuffer<float>* view_state,
+                                      HipBuffer<float>* view_conv) {
+          const auto got_state =
+              Download(view_state, kStateCount + kCheckpointGuard);
+          const auto got_conv =
+              Download(view_conv, kConvState + kCheckpointGuard);
+          forward(row, {});
+          const auto want_state = Download(&d_state, kStateCount);
+          const auto want_conv = Download(&d_conv_state, kConvState);
+          if (std::memcmp(got_state.data(), want_state.data(),
+                          kStateCount * sizeof(float)) ||
+              std::memcmp(got_conv.data(), want_conv.data(),
+                          kConvState * sizeof(float)))
+            throw std::runtime_error("GDN grid changed a boundary");
+          for (std::size_t i = 0; i < kCheckpointGuard; ++i)
+            if (got_state[kStateCount + i] != kCheckpointSentinel ||
+                got_conv[kConvState + i] != kCheckpointSentinel)
+              throw std::runtime_error("GDN grid wrote beyond a boundary");
+        };
+        for (std::size_t i = 0; i < rows.size(); ++i)
+          same_as_pass(rows[i], grid_buffers[2 * i].get(),
+                       grid_buffers[2 * i + 1].get());
+        same_as_pass(late, &pair_first_state, &pair_first_conv);
+        same_as_pass(stable, &pair_second_state, &pair_second_conv);
+      }
       // Direct F16 output must equal narrowing the independently checked
       // F32 epilogue and must not change the recurrent state.
       constexpr std::size_t kHalfGuard = 16;

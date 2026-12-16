@@ -33,6 +33,15 @@ public:
   void PrefillThroughBoundary(cache::Slot&, std::span<const std::int32_t>,
                               std::uint32_t boundary,
                               const std::function<void(std::uint32_t)>&);
+  /// Grid in-pass capture: one pass freezing every `grid` row it covers, and
+  /// the pair's boundary_first (P) and boundary (S) when they are nonzero.
+  /// The consumer runs once per frozen view, in ascending boundary order.
+  /// `next` names the tokens of the following pass.
+  void PrefillThroughGrid(cache::Slot&, std::span<const std::int32_t>,
+                          std::span<const std::uint32_t> grid,
+                          std::uint32_t boundary_first, std::uint32_t boundary,
+                          std::span<const std::int32_t> next,
+                          const std::function<void(std::uint32_t)>&);
   [[nodiscard]] std::vector<ContinuationBackingClass> BackingPlan(
       std::size_t ram_bytes) const {
     return layout_.BackingPlan(ram_bytes, model_->DecodeConcurrency());

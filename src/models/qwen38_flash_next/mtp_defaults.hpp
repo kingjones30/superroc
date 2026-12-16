@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
+#include <string>
 #include <string_view>
 
 #include "src/models/qwen38_flash_next/mtp_policy.hpp"
@@ -256,6 +258,29 @@ inline MtpGateAction MtpGateDecision(float p, float chain_p, float pmin,
   return verify_boundary && p > 0.F && std::isfinite(p)
              ? MtpGateAction::kVerifyLast
              : MtpGateAction::kSkip;
+}
+
+/// Cache in-pass grid. `env` is the text of SUPERROC_CACHE_INPASS_GRID or
+/// nullptr. "1" takes the interior grid checkpoints as views of one pass, "0"
+/// or any other text keeps every grid cut. Unset picks the profile's default:
+/// the 2048-wide profile takes the views, the others keep the cuts.
+inline bool CacheInPassGridOn(const char* env, std::uint32_t hidden_size) {
+  if (env != nullptr && env[0] != '\0') {
+    return env[0] == '1' && env[1] == '\0';
+  }
+  return hidden_size == 2048;
+}
+
+/// The text of SUPERROC_CACHE_INPASS_GRID, read once per process. Only the
+/// text is remembered: the decision itself is CacheInPassGridOn on every
+/// call, so it follows the caller's profile. One process may serve profiles
+/// of different widths, and a remembered decision would fix the first one.
+inline bool CacheInPassGridEnabled(std::uint32_t hidden_size) {
+  static const std::optional<std::string> env = [] {
+    const char* text = std::getenv("SUPERROC_CACHE_INPASS_GRID");
+    return text != nullptr ? std::optional<std::string>(text) : std::nullopt;
+  }();
+  return CacheInPassGridOn(env ? env->c_str() : nullptr, hidden_size);
 }
 
 }  // namespace superroc::models::qwen38_flash_next

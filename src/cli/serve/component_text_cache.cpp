@@ -629,14 +629,15 @@ struct ComponentTextCache::Lease::Impl {
   cache::ResourceCharge edit_metadata;
   /// Dual in-pass capture slots: slot 0 is today's
   /// stable boundary reservation, slot 1 the earlier P reservation; a slot
-  /// without a reservation stays at its defaults and never captures.
+  /// without a reservation stays at its defaults and never captures. Slot 2
+  /// serves the pass's grid views in turn.
   struct CapturePlan {
     std::size_t boundary{};
     SnapshotPurpose purpose{SnapshotPurpose::kContinuation};
     bool preserve{false};
     std::vector<cache::Token> tokens;
   };
-  std::array<CapturePlan, 2> captures;
+  std::array<CapturePlan, 3> captures;
   ContinuationLookup lookup_result;
   ComponentCacheMetrics metrics;
   Impl(ComponentTextCache::Impl* cache, ComponentTextCache::Impl::Entry* entry,
@@ -1322,6 +1323,22 @@ bool ComponentTextCache::Lease::TryReserveSecondSnapshot(
   plan.purpose = purpose;
   return true;
 }
+bool ComponentTextCache::Lease::TryReserveGridSnapshot(
+    std::size_t bytes, std::size_t boundary, SnapshotPurpose purpose,
+    std::span<const ContinuationToken> tokens) {
+  auto& plan = impl_->captures[2];
+  if (!boundary || boundary > impl_->prompt.size() ||
+      (bytes > impl_->cache->ledger.Limits().ram_bytes &&
+       (!impl_->cache->queue || purpose == SnapshotPurpose::kHistory)))
+    return false;
+  plan.boundary = boundary;
+  plan.tokens.assign(tokens.begin(), tokens.end());
+  // As for a pass ending here: the copy never displaces the frontier this
+  // request branched from.
+  plan.preserve = true;
+  plan.purpose = purpose;
+  return true;
+}
 void ComponentTextCache::Lease::SkipSnapshot(SnapshotEventReason reason,
                                              std::size_t bytes,
                                              std::size_t boundary) noexcept {
@@ -1355,6 +1372,10 @@ std::unique_ptr<TextRunnerSnapshot> ComponentTextCache::Lease::Capture() {
 
 std::unique_ptr<TextRunnerSnapshot> ComponentTextCache::Lease::CaptureSecond() {
   return CaptureAt(1);
+}
+
+std::unique_ptr<TextRunnerSnapshot> ComponentTextCache::Lease::CaptureGrid() {
+  return CaptureAt(2);
 }
 
 std::unique_ptr<TextRunnerSnapshot> ComponentTextCache::Lease::CaptureAt(
@@ -1537,6 +1558,12 @@ std::size_t ComponentTextCache::Lease::PublishSecondSnapshot(
     std::vector<ContinuationToken> tokens,
     std::shared_ptr<const ContinuationSnapshot> snapshot, bool preserve) {
   return PublishAt(1, std::move(tokens), std::move(snapshot), preserve);
+}
+
+std::size_t ComponentTextCache::Lease::PublishGridSnapshot(
+    std::vector<ContinuationToken> tokens,
+    std::shared_ptr<const ContinuationSnapshot> snapshot) {
+  return PublishAt(2, std::move(tokens), std::move(snapshot), true);
 }
 
 std::size_t ComponentTextCache::Lease::PublishAt(
@@ -1805,5 +1832,19 @@ std::size_t ServingCacheLease::PublishSecondSnapshot(
     std::shared_ptr<const ContinuationSnapshot> snapshot, bool preserve) {
   return component_->PublishSecondSnapshot(std::move(tokens),
                                            std::move(snapshot), preserve);
+}
+bool ServingCacheLease::TryReserveGridSnapshot(
+    std::size_t bytes, std::size_t boundary, SnapshotPurpose purpose,
+    std::span<const ContinuationToken> tokens) {
+  return component_->TryReserveGridSnapshot(bytes, boundary, purpose, tokens);
+}
+std::unique_ptr<TextRunnerSnapshot> ServingCacheLease::CaptureGrid() {
+  return component_->CaptureGrid();
+}
+std::size_t ServingCacheLease::PublishGridSnapshot(
+    std::vector<ContinuationToken> tokens,
+    std::shared_ptr<const ContinuationSnapshot> snapshot) {
+  return component_->PublishGridSnapshot(std::move(tokens),
+                                         std::move(snapshot));
 }
 }  // namespace superroc::server

@@ -354,6 +354,13 @@ public:
   /// a PLE table.
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept;
 
+  /// Grid in-pass checkpoints of one prompt pass (SUPERROC_CACHE_INPASS_GRID;
+  /// the executor's limits): how many rows it may freeze, the tile a row must
+  /// end on counted from the pass start, and the narrowest such pass.
+  static constexpr std::uint32_t kMaxGridViews = 4;
+  static constexpr std::uint32_t kGridViewRows = 128;
+  static constexpr std::uint32_t kMinGridPassRows = 1024;
+
   /// Compatibility version; bump on payload or inference arithmetic changes.
   static constexpr std::uint32_t kSnapshotPayloadVersion = 18;
   /// Bytes a snapshot of the current context occupies.
@@ -400,6 +407,18 @@ private:
                                  std::uint32_t boundary_first,
                                  std::uint32_t boundary,
                                  const PrefillCapturePair&, std::string*);
+  /// Grid in-pass capture: one pass also freezes up to
+  /// rocm::kMaxGridViews earlier `grid` rows, ascending and anywhere inside
+  /// it. `boundary_first` (P) and `boundary` (S) keep the pair's rules; zero
+  /// leaves either out. The consumer runs once per view, ascending. `next`
+  /// names the tokens of the following pass, as in Sync.
+  bool SyncThroughComponentsGrid(std::span<const std::int32_t>,
+                                 std::span<const std::uint32_t> grid,
+                                 std::uint32_t boundary_first,
+                                 std::uint32_t boundary,
+                                 const PrefillCapturePair&,
+                                 std::span<const std::int32_t> next,
+                                 std::string*);
 
   bool Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
             bool prefill = false, std::uint32_t boundary = 0,
@@ -408,7 +427,8 @@ private:
             std::span<const std::int32_t> after = {},
             const PrefillCapture& capture = {}, std::uint32_t boundary2 = 0,
             const PrefillCapturePair& capture_pair = {},
-            std::unique_ptr<SessionSnapshot>* checkpoint2 = nullptr);
+            std::unique_ptr<SessionSnapshot>* checkpoint2 = nullptr,
+            std::span<const std::uint32_t> grid = {});
   bool SyncImpl(std::span<const std::int32_t> prompt, std::string* error_msg,
                 std::uint32_t boundary,
                 std::unique_ptr<SessionSnapshot>* checkpoint,
@@ -416,7 +436,8 @@ private:
                 std::span<const std::int32_t> next = {},
                 const PrefillCapture& capture = {}, std::uint32_t boundary2 = 0,
                 const PrefillCapturePair& capture_pair = {},
-                std::unique_ptr<SessionSnapshot>* checkpoint2 = nullptr);
+                std::unique_ptr<SessionSnapshot>* checkpoint2 = nullptr,
+                std::span<const std::uint32_t> grid = {});
   std::unique_ptr<SessionSnapshot> SaveSnapshotImpl(
       const rocm::Session& state, std::span<const std::int32_t> tokens,
       std::span<const float> logits, std::uint32_t hidden_rows,

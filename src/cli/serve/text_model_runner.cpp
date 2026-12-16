@@ -2011,6 +2011,49 @@ struct TextRunnerPool::Request::Impl {
     }
   }
 
+  // Keeps the grid view a running pass exposes, as CaptureBoundarySnapshotNow
+  // keeps a pass that ends at `position`. The view is readable only during
+  // this call, so the copy reserves, captures and publishes here.
+  void CaptureGridView(std::size_t position) noexcept {
+    if (skip_private_copies)
+      return;
+    std::size_t bytes = 0;
+    bool reserved = false;
+    try {
+      const auto prefix =
+          std::span<const TextRunnerToken>(prompt).first(position);
+      if (lease.HasSnapshotFor(prefix))
+        return;
+      bytes = lease.CaptureBytes();
+      const bool shared = std::ranges::find(shared_checkpoints, position) !=
+                          shared_checkpoints.end();
+      if (!lease.TryReserveGridSnapshot(bytes, position,
+                                        shared ? SnapshotPurpose::kBranchPoint
+                                               : SnapshotPurpose::kHistory,
+                                        prefix)) {
+        DropInPassCapture("grid", position, "reservation");
+        return;
+      }
+      reserved = true;
+      if (FloorRefusesSnapshotBytes(floor_bytes, bytes)) {
+        reserved = false;
+        lease.SkipSnapshot(SnapshotEventReason::kHostFloor, bytes, position);
+        DropInPassCapture("grid", position, "host_floor");
+        return;
+      }
+      std::shared_ptr<const TextRunnerSnapshot> snapshot = lease.CaptureGrid();
+      if (snapshot) {
+        snapshot_metrics.snapshot_bytes += lease.PublishGridSnapshot(
+            {prefix.begin(), prefix.end()}, std::move(snapshot));
+        reserved = false;
+      }
+    } catch (...) {
+      // Optional retention; the pass goes on.
+    }
+    if (reserved)
+      lease.SkipSnapshot(SnapshotEventReason::kCaptureFailure, bytes, position);
+  }
+
   std::shared_ptr<TextModelRunner> runner;
   std::shared_ptr<ContinuationDiskStore> disk_store;
   ServingCacheLease lease;
@@ -2367,6 +2410,37 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
       std::ranges::binary_search(impl_->checkpoints,
                                  impl_->fn_shared_grid_point))
     pair_point = impl_->fn_shared_grid_point;
+  // Grid in-pass captures: the planned grid rows this step covers are frozen
+  // inside its pass instead of ending one each, so a prompt runs as few,
+  // full passes. The rows and the snapshots are the plan's own; only where a
+  // pass ends changes. The late point and the stable boundary keep their
+  // in-pass pair below. A row the runner refuses stays a cut, and so does
+  // every one after it in this step.
+  std::vector<std::size_t> grid_views;
+  if (impl_->runner->Descriptor().capabilities.in_pass_grid &&
+      impl_->lease.component() && impl_->canonical_min_pass == 0 &&
+      !impl_->disk_store && impl_->boundaries.empty() &&
+      !impl_->checkpoints.empty()) {
+    std::vector<std::size_t> points;
+    for (const auto point : impl_->checkpoints) {
+      // A stable boundary ahead of the grid ends the pass before it.
+      if (point == pair_point || (impl_->prefill_offset < snapshot_position &&
+                                  point >= snapshot_position))
+        break;
+      points.push_back(point);
+    }
+    const auto claim = impl_->runner->PrefillCheckpointGrid(
+        state, impl_->prompt, impl_->prefill_offset, max_input_tokens, points);
+    if (claim.views > points.size())
+      throw std::logic_error("text runner claimed unplanned grid rows");
+    if (claim.views != 0) {
+      const auto end = static_cast<std::ptrdiff_t>(claim.views);
+      grid_views.assign(points.begin(), points.begin() + end);
+      impl_->checkpoints.erase(impl_->checkpoints.begin(),
+                               impl_->checkpoints.begin() + end);
+      max_input_tokens = std::min(max_input_tokens, claim.rows);
+    }
+  }
   if (pair_point) {
     std::vector<std::size_t> others = impl_->checkpoints;
     (void)std::erase(others, *pair_point);
@@ -2555,6 +2629,11 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
     frontier = std::min(frontier, impl_->checkpoints.front());
   if (!impl_->boundaries.empty())
     frontier = std::min(frontier, impl_->boundaries.front());
+  // A grid step that stops before every remaining cut is followed by another
+  // step that covers them: show the runner the prompt it reads next.
+  if (!grid_views.empty() &&
+      impl_->prefill_offset + max_input_tokens < frontier)
+    frontier = impl_->prompt.size();
   const auto model_prompt =
       std::span<const TextRunnerToken>(impl_->prompt).first(frontier);
   std::unique_ptr<TextRunnerSnapshot> captured;
@@ -2632,8 +2711,22 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   state.SetPrefillLookahead(std::span<const TextRunnerToken>(impl_->prompt)
                                 .subspan(frontier, lookahead_end - frontier));
   const auto timeline_step = std::chrono::steady_clock::now();
+  const std::size_t step_start = impl_->prefill_offset;
   auto step =
-      boundary_in_pass
+      !grid_views.empty()
+          ? impl_->runner->PrefillThroughGrid(
+                state, model_prompt, impl_->prefill_offset, max_input_tokens,
+                grid_views, pair_in_pass ? impl_->pair_position : 0,
+                in_pass ? snapshot_position : 0,
+                [&](std::size_t at) {
+                  if (in_pass && at == snapshot_position)
+                    captured = capture();
+                  else if (pair_in_pass && at == impl_->pair_position)
+                    captured_pair = capture_pair(at);
+                  else
+                    impl_->CaptureGridView(at);
+                })
+      : boundary_in_pass
           ? impl_->runner->PrefillThroughBoundary(
                 state, model_prompt, impl_->prefill_offset, max_input_tokens,
                 boundary_position, &captured_boundary, capture_boundary)
@@ -2655,6 +2748,19 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
       "ms=%.3f",
       impl_->prefill_offset, step.consumed_tokens, in_pass ? 1 : 0,
       impl_->prompt.size(), core::CacheTimelineSinceMs(timeline_step));
+  if (impl_->runner->Descriptor().capabilities.in_pass_grid &&
+      Logger::Enabled(LogLevel::kDebug)) {
+    // One line per prompt step: the rows it covered and the views it held.
+    std::string views;
+    for (const auto view : grid_views)
+      views += (views.empty() ? "" : ",") + std::to_string(view);
+    Logger::Debug(
+        "cache",
+        "event=prefill_step start=" + std::to_string(step_start) +
+            " end=" + std::to_string(step_start + step.consumed_tokens) +
+            " grid_views=" + views +
+            " in_pass=" + std::to_string(in_pass + pair_in_pass));
+  }
   const std::size_t maximum_consumed = std::min(remaining, max_input_tokens);
   if (step.consumed_tokens == 0 || step.consumed_tokens > maximum_consumed) {
     throw std::runtime_error(
@@ -2673,7 +2779,8 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   if (in_pass) {
     impl_->snapshot_metrics.snapshot_ms += step.checkpoint_ms;
     // A dual capture's S payload shares the chunks P just committed, so it
-    // legitimately lands below its reserved budget;
+    // legitimately lands below its reserved budget (and so do both after a
+    // grid view of the same pass);
     // anything costlier than the reservation is still a mismatch. The
     // single-capture path keeps today's exact equality.
     const bool payload_over_budget =
@@ -2682,7 +2789,7 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
       // Dropped before the pass: nothing was reserved or copied.
     } else if (!captured || impl_->prefill_offset <= snapshot_position ||
                payload_over_budget ||
-               (!pair_keep && captured &&
+               (!pair_keep && grid_views.empty() && captured &&
                 captured->PayloadBytes() != impl_->snapshot_bytes)) {
       impl_->lease.SkipSnapshot(SnapshotEventReason::kReservationMismatch,
                                 captured ? captured->PayloadBytes() : 0,
@@ -2696,7 +2803,9 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
     } else if (pair_in_pass &&
                (!captured_pair ||
                 impl_->prefill_offset <= impl_->pair_position ||
-                captured_pair->PayloadBytes() != impl_->pair_bytes)) {
+                (grid_views.empty()
+                     ? captured_pair->PayloadBytes() != impl_->pair_bytes
+                     : captured_pair->PayloadBytes() > impl_->pair_bytes))) {
       // A mismatched P skips only the P snapshot.
       impl_->lease.SkipSnapshot(
           SnapshotEventReason::kReservationMismatch,
@@ -2707,6 +2816,8 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
     }
     impl_->AdvancePromptTarget();
   }
+  if (!in_pass && !grid_views.empty())
+    impl_->snapshot_metrics.snapshot_ms += step.checkpoint_ms;
   if (boundary_in_pass && boundary_keep) {
     // The canonical boundary checkpoint publishes like a captured cut;
     // canonical mode never advances a prompt target, so this is the only

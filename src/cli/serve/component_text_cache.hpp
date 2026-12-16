@@ -83,6 +83,16 @@ public:
     std::size_t PublishSecondSnapshot(
         std::vector<ContinuationToken>,
         std::shared_ptr<const ContinuationSnapshot>, bool);
+    /// Grid in-pass captures: the views of one pass reserve, capture and
+    /// publish one at a time, each while its view is readable. They never
+    /// disturb the stable or the P reservation of the same pass.
+    [[nodiscard]] bool TryReserveGridSnapshot(
+        std::size_t, std::size_t, SnapshotPurpose,
+        std::span<const ContinuationToken>);
+    [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureGrid();
+    std::size_t PublishGridSnapshot(
+        std::vector<ContinuationToken>,
+        std::shared_ptr<const ContinuationSnapshot>);
     void SkipSnapshot(SnapshotEventReason, std::size_t, std::size_t) noexcept;
     std::size_t PublishSnapshot(std::vector<ContinuationToken>,
                                 std::shared_ptr<const ContinuationSnapshot>,
@@ -179,6 +189,13 @@ public:
   std::size_t PublishSecondSnapshot(std::vector<ContinuationToken>,
                                     std::shared_ptr<const ContinuationSnapshot>,
                                     bool);
+  /// Grid in-pass captures: component-cache-only, one view at a time.
+  [[nodiscard]] bool TryReserveGridSnapshot(std::size_t, std::size_t,
+                                            SnapshotPurpose,
+                                            std::span<const ContinuationToken>);
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureGrid();
+  std::size_t PublishGridSnapshot(std::vector<ContinuationToken>,
+                                  std::shared_ptr<const ContinuationSnapshot>);
   void PreparePrefill(std::size_t tokens);
   [[nodiscard]] std::optional<ComponentCacheMetrics> Metrics() const;
   [[nodiscard]] std::vector<std::size_t> PlannedCaptures(

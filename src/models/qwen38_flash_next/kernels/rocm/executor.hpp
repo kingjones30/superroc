@@ -278,6 +278,14 @@ inline constexpr std::uint64_t kStateSwappedKey = std::uint64_t{1} << 38;
 // its boundary logits and kept hidden rows stay in the widened final-layer
 // scratch rows.
 constexpr std::uint32_t kPairTailRows = 256;
+// Grid in-pass checkpoints (SUPERROC_CACHE_INPASS_GRID): the planner's grid
+// rows one pass may keep beside the pair, anywhere inside it. A grid row is
+// a whole 128-row tile from the pass start, so every tiled launch covers the
+// same rows as a pass ending there. The pass must be wide enough for the
+// tiled prompt kernels.
+constexpr std::uint32_t kMaxGridViews = 4;
+constexpr std::uint32_t kGridViewRows = 128;
+constexpr std::uint32_t kMinGridPassRows = 1024;
 
 /// Runs the trunk graph on the GPU for one session at a time. Buffers are
 /// sized once for `max_batch` tokens; longer prompts are fed in chunks.
@@ -315,6 +323,13 @@ public:
       Session& session, std::span<const std::int32_t> tokens,
       std::uint32_t prefix, std::string* error_msg,
       std::uint32_t max_tail = kVecBatch) const;
+  /// A grid in-pass view: like the checkpoint above, at any row of the pass
+  /// that is a multiple of kGridViewRows. `index` (below kMaxGridViews) names
+  /// its storage. Needs a drafting session: only its passes keep the final
+  /// residual of every row.
+  [[nodiscard]] std::unique_ptr<PrefillCheckpoint> MakeGridCheckpoint(
+      Session& session, std::span<const std::int32_t> tokens,
+      std::uint32_t prefix, std::uint32_t index, std::string* error_msg) const;
 
   /// Appends `tokens` (at most max_batch) to the session and returns the
   /// logits of the last `n_logits` tokens in `logits` (n_logits * vocab
@@ -332,7 +347,8 @@ public:
       std::string* error_msg, PrefillCheckpoint* checkpoint = nullptr,
       PrefillCheckpoint* checkpoint2 = nullptr,
       std::span<const std::int32_t> next = {},
-      const std::function<void()>* logits_ready = nullptr) const;
+      const std::function<void()>* logits_ready = nullptr,
+      std::span<PrefillCheckpoint* const> grid = {}) const;
 
   /// Configure the ordered, zero-based completed trunk layers from the
   /// bridge. An executor can repeat the same setup, never replace it while
@@ -660,14 +676,16 @@ private:
            bool speculative, std::string* error_msg,
            bool embeddings_ready = false,
            PrefillCheckpoint* checkpoint = nullptr,
-           PrefillCheckpoint* checkpoint2 = nullptr) const;
+           PrefillCheckpoint* checkpoint2 = nullptr,
+           std::span<PrefillCheckpoint* const> grid = {}) const;
   bool LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                        const float* x, float* out, std::uint32_t n_tokens,
                        bool speculative, std::string* error_msg,
                        bool projections_ready = false,
                        bool project_output = true,
                        GdnCheckpoint checkpoint = {},
-                       GdnCheckpoint checkpoint2 = {}) const;
+                       GdnCheckpoint checkpoint2 = {},
+                       std::span<const GdnCheckpoint> grid = {}) const;
   /// `pos`/`first_block` are device values; `start_pos` and `pool_grid`
   /// are their host-side counterparts for the eager-only decisions.
   bool Attention(const DeviceLayer& l, Session::AttentionState& s,
@@ -678,7 +696,8 @@ private:
                  bool last_only = false, bool projections_ready = false,
                  bool project_output = true,
                  std::uint32_t checkpoint_tokens = 0,
-                 std::uint32_t checkpoint_tokens2 = 0) const;
+                 std::uint32_t checkpoint_tokens2 = 0,
+                 std::span<const std::uint32_t> grid_tokens = {}) const;
   // The trunk may route fewer experts than the file; the draft head keeps the
   // file's count.
   mutable bool in_draft_head_ = false;
@@ -724,7 +743,8 @@ private:
                    std::string* error_msg,
                    PrefillCheckpoint* checkpoint = nullptr,
                    PrefillCheckpoint* checkpoint2 = nullptr,
-                   bool embeddings_ready = false) const;
+                   bool embeddings_ready = false,
+                   std::span<PrefillCheckpoint* const> grid = {}) const;
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,
@@ -742,7 +762,12 @@ private:
   [[nodiscard]] std::shared_ptr<SnapshotAllocator> GetSnapshotAllocator() const;
   mutable std::once_flag snapshot_allocator_once_;
   mutable std::shared_ptr<SnapshotAllocator> snapshot_allocator_;
-  mutable std::array<std::shared_ptr<void>, 2> checkpoint_storage_;
+  [[nodiscard]] std::unique_ptr<PrefillCheckpoint> MakeCheckpointView(
+      Session& session, std::span<const std::int32_t> tokens,
+      std::uint32_t prefix, std::shared_ptr<void>& arena) const;
+  // The stable view, the late point's view, then the grid views.
+  mutable std::array<std::shared_ptr<void>, 2 + kMaxGridViews>
+      checkpoint_storage_;
   hipStream_t stream_{nullptr};
   hipEvent_t counts_ready_{nullptr};
   // Private graph-capture branch. The two events express stream dependencies

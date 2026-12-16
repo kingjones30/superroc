@@ -152,11 +152,13 @@ bool PfTimesArm(hipStream_t stream) {
   return true;
 }
 
-void PfTimesDisarm() { PfTimesGet().armed = false; }
+void PfTimesDisarm() {
+  PfTimesGet().armed = false;
+}
 
 /// One stage interval. Stop records the end event. The destructor stops.
 class PfSpan {
- public:
+public:
   PfSpan(PfStage stage, hipStream_t stream) : idx_(-1) {
     auto& state = PfTimesGet();
     if (!state.armed || stream == nullptr ||
@@ -191,7 +193,7 @@ class PfSpan {
   PfSpan(const PfSpan&) = delete;
   PfSpan& operator=(const PfSpan&) = delete;
 
- private:
+private:
   int idx_;
 };
 
@@ -1479,6 +1481,30 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
     AssignError(error_msg, "prefill checkpoint must be in the text tail");
     return nullptr;
   }
+  // A widened tail marks the pair's earlier P view; it
+  // freezes into the second arena so the default-tail S view keeps slot 0.
+  return MakeCheckpointView(
+      source, tokens, prefix,
+      max_tail != kVecBatch ? checkpoint_storage_[1] : checkpoint_storage_[0]);
+}
+
+std::unique_ptr<PrefillCheckpoint> Executor::MakeGridCheckpoint(
+    Session& source, std::span<const std::int32_t> tokens, std::uint32_t prefix,
+    std::uint32_t index, std::string* error_msg) const {
+  if (source.owner_ != this || index >= kMaxGridViews || prefix == 0 ||
+      prefix >= tokens.size() || prefix % kGridViewRows != 0 ||
+      tokens.size() < kMinGridPassRows || !source.mtp_enabled_ ||
+      !source.VisionLayout().images.empty()) {
+    AssignError(error_msg, "unsupported grid checkpoint row");
+    return nullptr;
+  }
+  return MakeCheckpointView(source, tokens, prefix,
+                            checkpoint_storage_[2 + index]);
+}
+
+std::unique_ptr<PrefillCheckpoint> Executor::MakeCheckpointView(
+    Session& source, std::span<const std::int32_t> tokens, std::uint32_t prefix,
+    std::shared_ptr<void>& arena) const {
   const auto& c = config();
   auto checkpoint = std::make_unique<PrefillCheckpoint>();
   checkpoint->source = &source;
@@ -1528,10 +1554,6 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
       floats += conv + recurrent;
   if (c.ple_layer >= 0)
     floats += std::size_t{c.PleConvHistory()} * c.HcDim();
-  // A widened tail marks the pair's earlier P view; it
-  // freezes into the second arena so the default-tail S view keeps slot 0.
-  auto& arena =
-      max_tail != kVecBatch ? checkpoint_storage_[1] : checkpoint_storage_[0];
   if (!arena) {
     // Forward scratch is shared by the executor. The checkpoint is frozen
     // into private snapshot storage before another session can reuse it.
@@ -2755,6 +2777,12 @@ std::size_t Executor::DeferredScratchBytes() const {
   }
   if (!checkpoint_storage_[1] && LateCheckpointEnabled()) {
     bytes += view_bytes;
+  }
+  if (has_mtp() && CacheInPassGridEnabled(c.hidden_size)) {
+    for (std::uint32_t i = 0; i < kMaxGridViews; ++i) {
+      if (!checkpoint_storage_[2 + i])
+        bytes += view_bytes;
+    }
   }
   // Committed spare blocks for captures, whether or not they exist yet.
   return bytes + SnapshotAllocator::SpareBytes(mutable_bytes);
@@ -4989,7 +5017,8 @@ void Executor::FinishPrefetch() const {
 bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
                    float* res, bool speculative, std::string* error_msg,
                    bool embeddings_ready, PrefillCheckpoint* checkpoint,
-                   PrefillCheckpoint* checkpoint2) const {
+                   PrefillCheckpoint* checkpoint2,
+                   std::span<PrefillCheckpoint* const> grid) const {
   const Config& c = config();
   if (!embeddings_ready && !WaitPle(error_msg)) {
     return false;
@@ -5013,6 +5042,10 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
           c.hidden_size, c.hc_count, stream_);
   RmsNormRows(s_.ple_gated, l.ple_norm_conv.f32(), s_.ple_norm, n, hc_dim,
               c.hc_count, c.rms_eps, stream_);
+  for (const auto* view : grid)
+    HistoryPrefix(s_.ple_norm, hc_dim, session.ple_history_,
+                  view->state->ple_history_, view->tokens, hc_dim,
+                  c.PleConvHistory(), stream_);
   if (checkpoint2)
     HistoryPrefix(s_.ple_norm, hc_dim, session.ple_history_,
                   checkpoint2->state->ple_history_, checkpoint2->tokens, hc_dim,
@@ -5035,8 +5068,14 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                std::uint32_t n_tokens, bool speculative,
                                std::string* error_msg, bool projections_ready,
                                bool project_output, GdnCheckpoint checkpoint,
-                               GdnCheckpoint checkpoint2) const {
+                               GdnCheckpoint checkpoint2,
+                               std::span<const GdnCheckpoint> grid) const {
   const Config& c = config();
+  if (!grid.empty() &&
+      (speculative || c.ssm_head_dim != 128 || !MatrixRows(n_tokens))) {
+    AssignError(error_msg, "grid checkpoints need a wide prompt pass");
+    return false;
+  }
   const std::uint32_t channels = c.SsmConvChannels();
   const float* qkv = s_.qkv;
   const float* z = s_.z;
@@ -5258,7 +5297,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
       MatrixRows(n_tokens) && !speculative, convolved, c.rms_eps, stream_,
       out_half, checkpoint, half_stride, out_q8_1 ? s_.gdn_q8_1 : nullptr,
       checkpoint2, out_fp4 ? s_.gdn_fp4_q : nullptr,
-      out_fp4 ? s_.gdn_fp4_d : nullptr, speculative ? s.state_next : nullptr);
+      out_fp4 ? s_.gdn_fp4_d : nullptr, speculative ? s.state_next : nullptr,
+      grid.data(), static_cast<std::uint32_t>(grid.size()));
   if (!project_output) {
     return true;
   }
@@ -5348,7 +5388,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                          std::string* error_msg, bool last_only,
                          bool projections_ready, bool project_output,
                          std::uint32_t checkpoint_tokens,
-                         std::uint32_t checkpoint_tokens2) const {
+                         std::uint32_t checkpoint_tokens2,
+                         std::span<const std::uint32_t> grid_tokens) const {
   const Config& c = config();
   const std::uint32_t kv_row = c.AttentionKvDim();
   const std::uint32_t index_capacity =
@@ -5702,6 +5743,27 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   // earlier pass's cached prefix; only the stable boundary keeps its split.
   // The per-row kernel below has no query grouping, so a checkpoint split
   // only matters where the WMMA tiles serve the heads (Flash-Next's 24).
+  if (!grid_tokens.empty() &&
+      WmmaCausalAttentionSupports(c.num_heads, c.num_kv_heads, c.head_dim,
+                                  c.compress_ratio)) {
+    // Grid rows used to end their passes. Group the queries as those passes
+    // did, so the reply does not depend on which layout served the prompt.
+    std::uint32_t first = 0;
+    const auto attend_to = [&](std::uint32_t last) {
+      const auto begin = std::exchange(first, last);
+      return last <= begin || attend(begin, last - begin, false);
+    };
+    bool served = true;
+    for (const auto row : grid_tokens)
+      served = served && attend_to(row);
+    if (checkpoint_tokens != 0 && checkpoint_tokens < n_tokens)
+      served = served && attend_to(checkpoint_tokens);
+    if (served && attend_to(n_tokens)) {
+      return !project_output ||
+             Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    }
+    // Refused: as below, the per-row kernel rewrites every row.
+  }
   if (checkpoint_tokens != 0 && checkpoint_tokens < n_tokens &&
       WmmaCausalAttentionSupports(c.num_heads, c.num_kv_heads, c.head_dim,
                                   c.compress_ratio)) {
@@ -7433,7 +7495,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                        std::string* error_msg, PrefillCheckpoint* checkpoint,
                        PrefillCheckpoint* checkpoint2,
                        std::span<const std::int32_t> next,
-                       const std::function<void()>* logits_ready) const {
+                       const std::function<void()>* logits_ready,
+                       std::span<PrefillCheckpoint* const> grid) const {
   dflash_rows_ = 0;
   selected_dflash_ = nullptr;
   // Only this call's PLE layer may start the prefetch of `next`.
@@ -7470,6 +7533,21 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     AssignError(error_msg, "prefill checkpoint does not match this pass");
     return false;
   }
+  // Grid views ascend and precede the pair, as the passes they replace did.
+  std::uint32_t grid_row = 0;
+  for (const PrefillCheckpoint* view : grid) {
+    if (view == nullptr || mode != ForwardMode::kPrefill ||
+        view->source != &session || view->tokens <= grid_row ||
+        view->tokens >= n || view->tokens % kGridViewRows != 0 ||
+        n < kMinGridPassRows || !session.mtp_enabled_ ||
+        (checkpoint2 != nullptr && view->tokens >= checkpoint2->tokens) ||
+        (checkpoint != nullptr && view->tokens >= checkpoint->tokens) ||
+        view->state->position_ != session.position_ + view->tokens) {
+      AssignError(error_msg, "grid checkpoint does not match this pass");
+      return false;
+    }
+    grid_row = view->tokens;
+  }
   if (n == 0 || n > options_.max_batch ||
       (speculative && n > options_.max_speculative)) {
     AssignError(error_msg, "token batch is empty or exceeds the batch limit");
@@ -7477,6 +7555,10 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
   if (n_logits > n || n_logits > options_.max_logit_rows) {
     AssignError(error_msg, "requested logit rows exceed the batch or limit");
+    return false;
+  }
+  if (grid.size() > kMaxGridViews) {
+    AssignError(error_msg, "too many grid checkpoints in one pass");
     return false;
   }
   if (session.owner_ != this || session.position_ + n > session.max_context_) {
@@ -7607,7 +7689,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     return ForwardBody(session, n, n_logits, logits != nullptr, speculative,
                        sparse, start_pos, graph ? graph_pool_grid : pool_grid,
                        first_layer, c.num_layers, error_msg, checkpoint,
-                       checkpoint2, graph);
+                       checkpoint2, graph, grid);
   };
   // The prefix is already queued. Wait once before the suffix so recording
   // its graph can reuse these pinned rows while the eager pass executes.
@@ -7681,15 +7763,13 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   return true;
 }
 
-bool Executor::ForwardBody(Session& session, std::uint32_t n,
-                           std::uint32_t n_logits, bool download_logits,
-                           bool speculative, bool sparse,
-                           std::uint32_t start_pos, std::uint32_t pool_grid,
-                           std::uint32_t first_layer, std::uint32_t end_layer,
-                           std::string* error_msg,
-                           PrefillCheckpoint* checkpoint,
-                           PrefillCheckpoint* checkpoint2,
-                           bool embeddings_ready) const {
+bool Executor::ForwardBody(
+    Session& session, std::uint32_t n, std::uint32_t n_logits,
+    bool download_logits, bool speculative, bool sparse,
+    std::uint32_t start_pos, std::uint32_t pool_grid, std::uint32_t first_layer,
+    std::uint32_t end_layer, std::string* error_msg,
+    PrefillCheckpoint* checkpoint, PrefillCheckpoint* checkpoint2,
+    bool embeddings_ready, std::span<PrefillCheckpoint* const> grid) const {
   const Config& c = config();
   // Hand-offs between the two combines of a layer. A pass that returned an
   // error between them left them set; every pass starts without them.
@@ -7751,7 +7831,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     if (c.IsPleLayer(il)) {
       SettleRes16();
       if (!Ple(l, session, n, s_.res, speculative, error_msg, embeddings_ready,
-               checkpoint, checkpoint2)) {
+               checkpoint, checkpoint2, grid)) {
         return false;
       }
     }
@@ -7807,22 +7887,33 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                               checkpoint2->state->linear_[il].conv_state,
                               checkpoint2->tokens}
               : GdnCheckpoint{};
+      std::array<GdnCheckpoint, kMaxGridViews> grid_states;
+      for (std::size_t i = 0; i < grid.size(); ++i)
+        grid_states[i] = {grid[i]->state->linear_[il].state,
+                          grid[i]->state->linear_[il].conv_state,
+                          grid[i]->tokens};
       {
         PfSpan ssm_span(PfStage::kSsm, stream_);
         if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
                              speculative, error_msg, false, true, capture,
-                             capture2)) {
+                             capture2,
+                             std::span<const GdnCheckpoint>(grid_states)
+                                 .first(grid.size()))) {
           return false;
         }
       }
     } else {
+      std::array<std::uint32_t, kMaxGridViews> grid_tokens{};
+      for (std::size_t i = 0; i < grid.size(); ++i)
+        grid_tokens[i] = grid[i]->tokens;
       PfSpan attn_span(PfStage::kAttn, stream_);
-      if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
-                     &session.control_->position, &session.control_->blocks,
-                     start_pos, pool_grid, session.max_context_, sparse,
-                     error_msg, last_attention, false, true,
-                     checkpoint ? checkpoint->tokens : 0,
-                     checkpoint2 ? checkpoint2->tokens : 0)) {
+      if (!Attention(
+              l, session.attention_[il], s_.mixed, s_.block_out, n,
+              &session.control_->position, &session.control_->blocks, start_pos,
+              pool_grid, session.max_context_, sparse, error_msg,
+              last_attention, false, true, checkpoint ? checkpoint->tokens : 0,
+              checkpoint2 ? checkpoint2->tokens : 0,
+              std::span<const std::uint32_t>(grid_tokens).first(grid.size()))) {
         return false;
       }
     }
@@ -7923,7 +8014,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   }
   // Dual in-pass capture: kept hidden rows plus the
   // boundary logits row for each view, earliest first.
-  const std::array<PrefillCheckpoint*, 2> checkpoints{checkpoint2, checkpoint};
+  std::array<PrefillCheckpoint*, kMaxGridViews + 2> checkpoints{};
+  std::ranges::copy(grid, checkpoints.begin());
+  checkpoints[grid.size()] = checkpoint2;
+  checkpoints[grid.size() + 1] = checkpoint;
   for (PrefillCheckpoint* ckpt : checkpoints) {
     if (ckpt == nullptr) {
       continue;

@@ -18,6 +18,28 @@ add_qwen38_flash_next_test(continuation_layout superroc_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(ngram superroc_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(mtp_sampling superroc_core "cpu")
 add_qwen38_flash_next_test(mtp_defaults superroc_core "cpu")
+# Cache in-pass grid env handling: one process per SUPERROC_CACHE_INPASS_GRID
+# value (ctest ENVIRONMENT), so the wrapper's remembered env text is read
+# fresh in each registration. The unset one carries no property: the caller's
+# environment must not set the variable, and the test fails loudly if it does.
+add_executable(qwen38_flash_next_cache_inpass_grid_env_test
+  cache_inpass_grid_env_test.cpp)
+target_link_libraries(qwen38_flash_next_cache_inpass_grid_env_test PRIVATE
+  superroc_core)
+add_dependencies(qwen38_flash_next_tests
+  qwen38_flash_next_cache_inpass_grid_env_test)
+add_test(NAME qwen38_flash_next.cache_inpass_grid_env
+  COMMAND qwen38_flash_next_cache_inpass_grid_env_test)
+add_test(NAME qwen38_flash_next.cache_inpass_grid_env_on
+  COMMAND qwen38_flash_next_cache_inpass_grid_env_test)
+add_test(NAME qwen38_flash_next.cache_inpass_grid_env_off
+  COMMAND qwen38_flash_next_cache_inpass_grid_env_test)
+set_tests_properties(qwen38_flash_next.cache_inpass_grid_env PROPERTIES
+  LABELS "qwen38_flash_next;cpu")
+set_tests_properties(qwen38_flash_next.cache_inpass_grid_env_on PROPERTIES
+  LABELS "qwen38_flash_next;cpu" ENVIRONMENT "SUPERROC_CACHE_INPASS_GRID=1")
+set_tests_properties(qwen38_flash_next.cache_inpass_grid_env_off PROPERTIES
+  LABELS "qwen38_flash_next;cpu" ENVIRONMENT "SUPERROC_CACHE_INPASS_GRID=0")
 add_qwen38_flash_next_test(ssm_out_route superroc_core "cpu")
 add_qwen38_flash_next_test(ssm_fused_route superroc_core "cpu")
 add_qwen38_flash_next_test(draft_vocab superroc_core "cpu")

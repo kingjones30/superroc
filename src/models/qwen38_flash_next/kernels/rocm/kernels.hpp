@@ -623,6 +623,12 @@ struct GdnCheckpoint {
   float* history = nullptr;
   std::uint32_t tokens = 0;
 };
+// GatedDeltaNet's `grid` names further rows of the same chunk whose state
+// and history are kept: ascending, multiples of 32 (the fused projection
+// leaves the raw rows its history needs there), all before `checkpoint2`
+// and `checkpoint`. They need the row-split recurrence (a wide chunk). The
+// recurrence runs once per span between them, on the same state and in the
+// same token order, so no row's arithmetic depends on them.
 
 /// Gated DeltaNet over a chunk of tokens for one layer. Runs the causal
 /// conv (with rolling `conv_state`, [kernel-1][channels]) and the recurrence
@@ -651,21 +657,20 @@ struct GdnCheckpoint {
 /// count and `checkpoint`'s in the same scan, and the host wrapper copies both
 /// conv-history prefixes before the conv; empty keeps single-capture
 /// behaviour.
-void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
-                   std::uint32_t z_stride, const float* alpha_beta,
-                   const float* conv_w, const float* a, const float* dt,
-                   const float* norm_w, float* conv_state, float* conv_scratch,
-                   float* qn, float* kn, float* raw, float* state, float* out,
-                   void* out_q8, RollbackRows state_snapshots,
-                   RollbackRows conv_snapshots, std::uint32_t n_tokens,
-                   std::uint32_t k_heads, std::uint32_t v_heads,
-                   std::uint32_t d, std::uint32_t kernel, bool row_split,
-                   bool convolved, float eps, hipStream_t stream,
-                   __half* out_half = nullptr, GdnCheckpoint checkpoint = {},
-                   std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
-                   GdnCheckpoint checkpoint2 = {},
-                   std::int8_t* out_fp4_q = nullptr, float* out_fp4_d = nullptr,
-                   float* state_out = nullptr);
+void GatedDeltaNet(
+    const float* qkv, std::uint32_t qkv_stride, const float* z,
+    std::uint32_t z_stride, const float* alpha_beta, const float* conv_w,
+    const float* a, const float* dt, const float* norm_w, float* conv_state,
+    float* conv_scratch, float* qn, float* kn, float* raw, float* state,
+    float* out, void* out_q8, RollbackRows state_snapshots,
+    RollbackRows conv_snapshots, std::uint32_t n_tokens, std::uint32_t k_heads,
+    std::uint32_t v_heads, std::uint32_t d, std::uint32_t kernel,
+    bool row_split, bool convolved, float eps, hipStream_t stream,
+    __half* out_half = nullptr, GdnCheckpoint checkpoint = {},
+    std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
+    GdnCheckpoint checkpoint2 = {}, std::int8_t* out_fp4_q = nullptr,
+    float* out_fp4_d = nullptr, float* state_out = nullptr,
+    const GdnCheckpoint* grid = nullptr, std::uint32_t grid_count = 0);
 
 /// Private rows for one request in a decode batch. Scratch regions and all
 /// recurrent/history/rollback buffers must be disjoint between requests.

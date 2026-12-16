@@ -683,6 +683,15 @@ many such mid-prompt checkpoints a long prompt gets (0 to 4, default 4); `0`
 serves the prompt without them. Qwen4-35B-A3B, Qwen3.8-Flash-Next and
 Inkling 2 Mini were tested and are not affected.
 
+Each of those checkpoints ends a prompt pass, and a pass has a fixed cost. With
+`SUPERROC_CACHE_INPASS_GRID=1` the Qwen4-35B-A3B and Flash-Next sessions that
+draft with MTP copy the recurrent state, the histories and the kept rows at
+the same positions while one pass runs on, up to four of them next to the
+late and the stable checkpoint. A position rides in the pass when it is a
+multiple of 128 rows from the pass start; any other one still ends it. The
+attention queries are grouped as if the pass had ended there, so the reply
+and the stored bytes do not change.
+
 [Reproducibility](REPRODUCIBILITY.md) has the two tools that run the
 36-turn and growing-prompt checks against any OpenAI-compatible server.
 
