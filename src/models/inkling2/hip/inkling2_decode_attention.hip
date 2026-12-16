@@ -5909,6 +5909,98 @@ int DattnS2Qkpar() {
   return kQkpar;
 }
 
+// Half-open attended-cell windows for an opt-in form. Unset or empty:
+// every length passes (today's behaviour). Otherwise one or more
+// "lo:hi" ranges, comma-separated, and the form runs only when the
+// call's attended cells n satisfy lo <= n < hi for some range. A
+// present but unparsable value matches nothing (the form stays off).
+struct DattnCellGate {
+  bool restricted;
+  int n;
+  std::uint32_t lo[4];
+  std::uint32_t hi[4];
+};
+
+static bool DattnParseU32(const char*& p, std::uint32_t* out) {
+  if (p == nullptr || *p < '0' || *p > '9') {
+    return false;
+  }
+  std::uint64_t v = 0;
+  while (*p >= '0' && *p <= '9') {
+    v = v * 10ULL + static_cast<std::uint64_t>(*p - '0');
+    if (v > 0xFFFFFFFFULL) {
+      return false;
+    }
+    ++p;
+  }
+  *out = static_cast<std::uint32_t>(v);
+  return true;
+}
+
+static DattnCellGate DattnParseCellGate(const char* env) {
+  DattnCellGate g{};
+  if (env == nullptr || env[0] == '\0') {
+    return g;
+  }
+  g.restricted = true;
+  const char* p = env;
+  while (*p != '\0') {
+    if (g.n >= 4) {
+      g.n = 0;
+      return g;
+    }
+    std::uint32_t lo = 0;
+    std::uint32_t hi = 0;
+    if (!DattnParseU32(p, &lo) || *p != ':') {
+      g.n = 0;
+      return g;
+    }
+    ++p;
+    if (!DattnParseU32(p, &hi) || lo >= hi) {
+      g.n = 0;
+      return g;
+    }
+    g.lo[g.n] = lo;
+    g.hi[g.n] = hi;
+    ++g.n;
+    if (*p == ',') {
+      ++p;
+      if (*p == '\0') {
+        g.n = 0;
+        return g;
+      }
+      continue;
+    }
+    if (*p != '\0') {
+      g.n = 0;
+      return g;
+    }
+  }
+  return g;
+}
+
+static bool DattnCellGateAllows(const DattnCellGate& g, std::uint32_t n_cells) {
+  if (!g.restricted) {
+    return true;
+  }
+  for (int i = 0; i < g.n; ++i) {
+    if (n_cells >= g.lo[i] && n_cells < g.hi[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static DattnCellGate DattnCellGateFromEnv(const char* name) {
+  const char* e = std::getenv(name);
+  DattnCellGate g = DattnParseCellGate(e);
+  if (g.restricted && g.n == 0) {
+    std::fprintf(stderr,
+                 "inkling2: %s unparsable, that form stays off\n", name);
+  }
+  return g;
+}
+
 // wave-per-row V6 shared-rows form (read once; =1 routes the full-context
 // shared-rows launch to Inkling2DecodeAttentionV6SharedRowsKernelWr — for
 // rows >= 5 only, where the form wins; see the launcher): each 32-lane
@@ -5917,6 +6009,8 @@ int DattnS2Qkpar() {
 // Scores, m and the P x V chains stay bit-identical to the default kernel;
 // only l's partial grouping moves (rounding-level). Default 0 = the
 // default kernel. Opt-in, microbench/quality-gated.
+// SUPERROC_INK_DATTN_V6_WAVROW_CELLS, when set, further limits the form
+// to calls whose attended cells fall in those ranges.
 int DattnV6WaveRow() {
   static const int kWr = [] {
     const char* e = std::getenv("SUPERROC_INK_DATTN_V6_WAVROW");
@@ -5926,6 +6020,14 @@ int DattnV6WaveRow() {
     return 0;
   }();
   return kWr;
+}
+
+// Attended-cell window for the wave-per-row form. Unset: every call
+// passes. Set: the form runs only for n in [lo, hi).
+static bool DattnV6WaveRowCells(std::uint32_t n_cells) {
+  static const DattnCellGate kGate =
+      DattnCellGateFromEnv("SUPERROC_INK_DATTN_V6_WAVROW_CELLS");
+  return DattnCellGateAllows(kGate, n_cells);
 }
 
 // Fused-phase opt-in (read once; =1 replaces the wave-per-row kernel with
@@ -5984,6 +6086,15 @@ int DattnV6MpackMin() {
     return 5;
   }();
   return kMin;
+}
+
+// Attended-cell window for the M-pack form. Unset: every call passes.
+// Set: the form runs only for n in [lo, hi). Several ranges are written
+// lo:hi,lo:hi (the served mix uses a gap between the short and long wins).
+static bool DattnV6MpackCells(std::uint32_t n_cells) {
+  static const DattnCellGate kGate =
+      DattnCellGateFromEnv("SUPERROC_INK_DATTN_V6_MPACK_CELLS");
+  return DattnCellGateAllows(kGate, n_cells);
 }
 
 // Wide combine opt-in (read once; =1 launches the combine over
@@ -6794,9 +6905,15 @@ bool LaunchInkling2DecodeAttentionV6SharedRows(
     return false;
   }
   std::uint32_t n_splits = 0;
+  // Largest per-row attended length. The rows of one call differ by at
+  // most rows-1, so this is the call's attended cells.
+  std::uint32_t n_attn = 0;
   for (std::uint32_t r = 0; r < rows; ++r) {
     const std::uint32_t n_r =
         pos0 + r + 1U < plane_rows ? pos0 + r + 1U : plane_rows;
+    if (n_r > n_attn) {
+      n_attn = n_r;
+    }
     // The one-row router's V6 condition (not S2) and its 512-cell slices.
     if ((n_r <= 1024U && UseDattnS2(n_r, head_dim)) ||
         !UseDattnV6(n_r, head_dim)) {
@@ -6822,8 +6939,10 @@ bool LaunchInkling2DecodeAttentionV6SharedRows(
   // attention 34.95 -> 27.91 event-ms) and ties at n=4, but loses at n<=3
   // (38.8 -> 43.0 at n=2, 28,640): few active waves leave the SIMDs idle
   // against the default form's one-row-per-issue spread. 5+ rows saturate
-  // the waves, so the form engages only there.
-  const bool wr = DattnV6WaveRow() != 0 && rows >= 5U;
+  // the waves, so the form engages only there. A cell window, when set,
+  // further requires n_attn in [lo, hi); unset keeps this row gate alone.
+  const bool wr = DattnV6WaveRow() != 0 && rows >= 5U &&
+                  DattnV6WaveRowCells(n_attn);
   // Fused one-pass form on top of the wave-per-row form (same rows gate;
   // SUPERROC_INK_DATTN_V6_FUSED selects it only when the wave-per-row form
   // is already selected).
@@ -6832,9 +6951,29 @@ bool LaunchInkling2DecodeAttentionV6SharedRows(
   // all rows' (row, head) pairs in the
   // WMMA M dimension, about half the MFMA issues per tile at 8 rows
   // (SUPERROC_INK_DATTN_V6_MPACK selects it; the fused form wins if both
-  // are set).
+  // are set). Its cell window is independent. When both windows contain
+  // n_attn and the fused form is off, M-pack is the one that runs.
   const bool mp = !fused && DattnV6Mpack() != 0 &&
-                  rows >= static_cast<std::uint32_t>(DattnV6MpackMin());
+                  rows >= static_cast<std::uint32_t>(DattnV6MpackMin()) &&
+                  DattnV6MpackCells(n_attn);
+  static const bool kCellGate = [] {
+    const char* a = std::getenv("SUPERROC_INK_DATTN_V6_WAVROW_CELLS");
+    const char* b = std::getenv("SUPERROC_INK_DATTN_V6_MPACK_CELLS");
+    return (a != nullptr && a[0] != '\0') || (b != nullptr && b[0] != '\0');
+  }();
+  if (kCellGate) {
+    static int last_form = -1;
+    const int form = fused ? 3 : (mp ? 2 : (wr ? 1 : 0));
+    if (form != last_form) {
+      last_form = form;
+      std::fprintf(stderr,
+                   "inkling2: shared-rows form %s at cells %u rows %u\n",
+                   fused ? "wavrow-fused"
+                         : (mp ? "mpack" : (wr ? "wavrow" : "rowloop")),
+                   static_cast<unsigned>(n_attn),
+                   static_cast<unsigned>(rows));
+    }
+  }
 #define INK_V6_ROWS_LAUNCH(RR, I8, KERN)                                       \
   KERN<RR, I8><<<grid, kV4Threads, 0, stream>>>(                               \
       q, q_stride, k_base, v_base, (I8) ? k8 : nullptr,                        \
