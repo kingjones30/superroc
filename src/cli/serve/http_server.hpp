@@ -36,6 +36,8 @@ struct HttpRequest {
   std::string request_id{};
   /// Transport-derived peer address, never read from client headers.
   std::string client_id{"anonymous"};
+  /// Set only on in-process child requests, never parsed from the wire.
+  bool subagent{false};
 
   /// URL-decoded value of a query param, or "" if absent.
   std::string query_param(const std::string& key) const;
@@ -96,6 +98,30 @@ struct HttpResponse {
 using Handler =
     std::function<HttpResponse(const HttpRequest&, TextGenerationBackend&)>;
 
+/// Bounds for the opt-in POST /v1/subagents endpoint. Disabled by
+/// default: the route is not registered and answers like any unknown
+/// path until an operator enables it (serve llm --enable-subagents).
+/// Every limit must be positive when enabled.
+struct SubagentOptions {
+  bool enabled{false};
+  /// Maximum tasks accepted in one request.
+  std::size_t max_tasks{16};
+  /// Maximum tasks generating at once. The scheduler still applies its
+  /// own admission and session limits; 1 dispatches sequentially.
+  std::size_t max_concurrency{4};
+  /// Hard per-task completion-token cap. Also the effective limit when
+  /// neither the task, the request nor the server default bounds a
+  /// task, so a subagent generation is always finite.
+  std::size_t max_completion_tokens_per_task{4096};
+  /// Hard cap on the sum of per-task completion-token limits in one
+  /// request, checked before any task is dispatched.
+  std::size_t max_total_completion_tokens{16384};
+  /// Maximum bytes in one task prompt.
+  std::size_t max_task_prompt_bytes{65536};
+  /// Maximum messages in the shared context.
+  std::size_t max_shared_messages{256};
+};
+
 struct HttpServerOptions {
   std::size_t max_request_body_bytes{static_cast<std::size_t>(8) * 1024 * 1024};
   std::size_t max_connections{16};
@@ -113,6 +139,11 @@ struct HttpServerOptions {
   /// a lost device. Health, readiness and generation answer 503 `device_lost`
   /// from then on; the hook decides how the process exits.
   std::function<void()> on_device_lost{};
+  /// Opt-in subagent batch endpoint limits; disabled by default.
+  SubagentOptions subagents{};
+  // Opt-in supervised AMD Loom text worker. Use only after authentication,
+  // with the same public health and readiness probes as the native backend.
+  std::function<HttpResponse(const HttpRequest&)> loom_handler{};
 };
 
 /// True for a numeric IPv4 or IPv6 literal `HttpServer` can bind. Host names

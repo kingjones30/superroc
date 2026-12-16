@@ -321,6 +321,9 @@ bool FlintRouterF16PfEnabled() {
   return on;
 }
 
+bool FlintTrafficF16Projected(const models::QwenTensorRef& weight,
+                              std::size_t batch);
+
 // LFM2: Glimmer's Project renamed (BF16 dequant + hipBLAS, batch 1 via GEMV). // LFM2
 void FlintProject(QwenGpuArena& arena, const models::QwenTensorRef& weight,  // LFM2
                  const float* fp32, const void* bf16, float* y,  // LFM2
@@ -340,9 +343,7 @@ void FlintProject(QwenGpuArena& arena, const models::QwenTensorRef& weight,  // 
     FlintCheckGpu("flint prefill gemv failed");  // LFM2
     return;  // LFM2
   }  // LFM2
-  if (allow_f16 && FlintF16DenseEnabled() && batch >= 128 &&
-      (weight.type == core::GgmlType::kQ8_0 ||
-       detail::IsNativeWmmaQuant(weight.type))) {
+  if (allow_f16 && FlintTrafficF16Projected(weight, batch)) {
     const std::size_t elems = batch * k;
     const bool cast_hit =
         !FlintCastOnceOff() && arena.flint_cast_valid &&
@@ -626,6 +627,27 @@ void* FlintSideScratch(QwenGpuArena& arena, std::size_t elems) {
 bool FlintF16RouteCapable(core::GgmlType t) {
   return t == core::GgmlType::kQ8_0 || detail::IsNativeWmmaQuant(t);
 }
+
+// SUPERROC_FLINT_TRAFFIC=1 (read once; default off): skip activation
+// packing/conversion writes whose bytes no later kernel reads on the F16
+// path (dead BF16 copies, one repeated F16 cast). Same kernels, same outputs;
+// when off every site below runs exactly as before.
+bool FlintTrafficEnabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FLINT_TRAFFIC");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
+// True when FlintProject would take its F16-dense branch for this weight at
+// this batch. The down projections keep allow_f16=false and never satisfy a
+// TRAFFIC skip; every TRAFFIC site below pairs with an allow_f16=true call.
+bool FlintTrafficF16Projected(const models::QwenTensorRef& weight,
+                              std::size_t batch) {
+  return FlintF16DenseEnabled() && batch >= 128 &&
+         FlintF16RouteCapable(weight.type);
+}
 // Active for a chunk: the switch is on, the batch is large enough that
 // the F16 route is taken, the stream + events exist, and no dump/check hook
 // is armed (the checkers synchronize the stream, which would serialize the
@@ -814,6 +836,16 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
   }  // LFM2
 
   const bool cohere = config.cohere2moe;
+  // Only ordinary Flint has the audited shared-expert and router layout.
+  const bool traffic = !cohere && !config.minicpm5 && !w8 &&
+                       batch >= 128 && FlintTrafficEnabled();
+  if (traffic) {
+    static const bool logged = [] {
+      std::fprintf(stderr, "SUPERROC_FLINT_TRAFFIC 1 (FP16 prompt path)\n");
+      return true;
+    }();
+    (void)logged;
+  }
   // North Mini Code stock-file experts: per-expert group scratch, allocated
   // once per chunk and owned until the prompt pass returns or throws.
   FlintCohereScratch cohere_idx;
@@ -887,9 +919,18 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
   for (std::uint32_t l = 0; l < config.num_layers; ++l) {  // LFM2
     PrefillLayerCheckpoint(l);  // LFM2
     const auto& layer = weights_.layers[l];  // LFM2
+    // TRAFFIC: the Flint q/k/v projections read fp32 d_normed through the
+    // F16 cast (side overlap or the F16-dense FlintProject branch), never the
+    // BF16 copy, so skip writing it. The W8A8 leg quantises from BF16.
+    const bool traffic_attn_nobf16 =
+        traffic &&
+        FlintTrafficF16Projected(layer.attn_q, batch) &&
+        FlintTrafficF16Projected(layer.attn_k, batch) &&
+        FlintTrafficF16Projected(layer.attn_v, batch);
+    void* attn_bf16 = traffic_attn_nobf16 ? nullptr : bf16;
     LaunchBatchedRMSNorm(arena_.d_hidden,  // LFM2
                          static_cast<const float*>(layer.attn_norm.data),  // LFM2
-                         arena_.d_normed, bf16, batch, H, eps,  // LFM2
+                         arena_.d_normed, attn_bf16, batch, H, eps,  // LFM2
                          arena_.stream);  // LFM2
     FlintCheckGpu("flint prefill attn norm failed");  // LFM2
     if (w8) {  // LFM2 (like Glimmer, no attn_gate)
@@ -1097,9 +1138,16 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
       FlintProjectQ8(arena_, layer.attn_output, arena_.d_scratch_q8_act,  // LFM2
                     arena_.d_attn_out, batch, H, attn);  // LFM2
     } else {  // LFM2
-      LaunchFloatToBfloat16(arena_.d_ssm_out, bf16, batch * attn,  // LFM2
-                            arena_.stream);  // LFM2
-      FlintCheckGpu("flint prefill attn bf16 cast failed");  // LFM2
+      // TRAFFIC: the attention-output projection reads fp32 d_ssm_out
+      // through the F16 cast on its F16-dense branch, never this BF16 copy
+      // (this leg is already non-W8A8), so skip writing it.
+      const bool traffic_attnout_nobf16 =
+          traffic && FlintTrafficF16Projected(layer.attn_output, batch);
+      if (!traffic_attnout_nobf16) {
+        LaunchFloatToBfloat16(arena_.d_ssm_out, bf16, batch * attn,  // LFM2
+                              arena_.stream);  // LFM2
+        FlintCheckGpu("flint prefill attn bf16 cast failed");  // LFM2
+      }
       FlintProject(arena_, layer.attn_output, arena_.d_ssm_out, bf16,  // LFM2
                   arena_.d_attn_out, batch, H, attn, weight_elems);  // LFM2
     }  // LFM2
@@ -1107,9 +1155,22 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
       LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_attn_out,  // LFM2
                                arena_.d_hidden, batch, H, arena_.stream);  // LFM2
       FlintCheckGpu("flint prefill attn residual failed");  // LFM2
+      // TRAFFIC: gate/up read fp32 d_normed through the F16 cast (side
+      // overlap or the F16-dense branch), never the BF16 copy, so skip
+      // writing it. The W8A8 leg quantises from BF16; the down projection
+      // keeps its BF16 temp (allow_f16=false) and is untouched.
+      const models::QwenTensorRef& traffic_gate_w =
+          layer.is_moe ? layer.ffn_gate_shexp : layer.ffn_gate;
+      const models::QwenTensorRef& traffic_up_w =
+          layer.is_moe ? layer.ffn_up_shexp : layer.ffn_up;
+      const bool traffic_ffn_nobf16 =
+          traffic &&
+          FlintTrafficF16Projected(traffic_gate_w, batch) &&
+          FlintTrafficF16Projected(traffic_up_w, batch);
+      void* ffn_bf16 = traffic_ffn_nobf16 ? nullptr : bf16;
       LaunchBatchedRMSNorm(arena_.d_hidden,  // LFM2
                            static_cast<const float*>(layer.ffn_norm.data),  // LFM2
-                           arena_.d_normed, bf16, batch, H, eps,  // LFM2
+                           arena_.d_normed, ffn_bf16, batch, H, eps,  // LFM2
                            arena_.stream);  // LFM2
       FlintCheckGpu("flint prefill ffn norm failed");  // LFM2
     }
@@ -1461,9 +1522,21 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
           // [n_expert][H] half, X is [batch][H] half, Y is row-major
           // [batch][n_expert] F32; only the accumulation differs.
           void* x_f16 = FlintF16DenseScratch(arena_, batch * H);
-          LaunchFloatToFp16(arena_.d_normed, x_f16, batch * H,
-                            arena_.stream);
-          FlintCheckGpu("flint prefill router f16 cast failed");
+          // TRAFFIC: the shared-expert gate/up just cast this exact source
+          // into this exact scratch on this stream (same batch and H, so no
+          // regrow; the swiglu and the shared down between them touch only
+          // d_ffn_act, the BF16 scratch and d_weights_bf16, and d_normed is
+          // not rewritten), so the bytes are already here: skip the second
+          // cast. The side-overlap and W8A8 legs never cast here: excluded.
+          const bool traffic_router_reuse =
+              traffic && !side_moe &&
+              FlintTrafficF16Projected(layer.ffn_gate_shexp, batch) &&
+              FlintTrafficF16Projected(layer.ffn_up_shexp, batch);
+          if (!traffic_router_reuse) {
+            LaunchFloatToFp16(arena_.d_normed, x_f16, batch * H,
+                              arena_.stream);
+            FlintCheckGpu("flint prefill router f16 cast failed");
+          }
           const float one = 1.0F;
           const float zero = 0.0F;
           HIPBLAS_CHECK(hipblasSetStream(arena_.hipblas_handle,

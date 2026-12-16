@@ -1063,6 +1063,7 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
     return Error(400, "Bad Request", error.what(), "invalid_response_format");
   }
   output->chat.client_id = request.client_id;
+  output->chat.subagent = request.subagent;
   // As in llama-server, null keeps the default.
   if (const auto* cache_prompt = body.find("cache_prompt");
       cache_prompt != nullptr && !cache_prompt->is_null()) {
@@ -6212,6 +6213,7 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
         false;  // Inkling 2: no grammar for the block stream; the inkling
                 // path parses the calls after generation
   try {
+    parsed.chat.output_budget = parsed.max_tokens;
     const auto initial_output_state = backend.initial_output_state(parsed.chat);
     auto generation =
         backend.start_chat(parsed.chat, parsed.max_tokens, parsed.sampling,

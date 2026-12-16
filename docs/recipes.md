@@ -221,8 +221,8 @@ Schema tag `"superroc-recipe/1"`:
 - `env` values are settings, never paths: 1 to 256 letters, digits and
   `_ . , : + -` only, not starting with a dot. Anything else, an empty value
   included, refuses to start.
-- `files` keys are the engine's input-file variables, `SUPERROC_INT4_WEIGHTS`
-  and `SUPERROC_TENSOR_OVERLAY`. Values are paths relative to the recipe's
+- `files` keys are the engine's input-file variables, `SUPERROC_INT4_WEIGHTS`,
+  `SUPERROC_TENSOR_OVERLAY` and `SUPERROC_FN_DFLASH_MODEL` (the Qwen4 DFlash2 drafter). Values are paths relative to the recipe's
   directory (absolute paths and any `..` component refuse to start), must
   name an existing regular file (a directory is not; a symbolic link only
   when it stays inside the recipe's folder), and are exported as environment
@@ -403,7 +403,7 @@ python3 tools/recipe/command_to_recipe.py serve.line superroc-recipe.json
 ```
 
 `SUPERROC_`/`LFN_`/`LING3_` assignments become `env`, except the input-file
-variables (`SUPERROC_INT4_WEIGHTS`, `SUPERROC_TENSOR_OVERLAY`), which become
+variables (`SUPERROC_INT4_WEIGHTS`, `SUPERROC_TENSOR_OVERLAY`, `SUPERROC_FN_DFLASH_MODEL`), which become
 `files` with the basename. Variables a recipe cannot set, and variables this
 source tree does not read, are dropped and listed on stderr. The `llm`
 arguments a recipe may set become `args`; every other flag is dropped with its

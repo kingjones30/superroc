@@ -5,6 +5,7 @@
 #include <atomic>
 #include <charconv>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <exception>
@@ -86,6 +87,9 @@ struct ScheduledRequest {
   std::string client_id{"anonymous"};
   std::vector<TextRunnerToken> prompt;
   std::shared_ptr<const TextPromptContext> prompt_context;
+  // Remember worker, budget and vision hints after moving them into the lease.
+  bool had_prompt_context{false};
+  bool plain_worker{false};
   bool cache_prompt{true};
   std::size_t cache_prefix_tokens{0};
   bool stop_at_eos{true};
@@ -94,6 +98,9 @@ struct ScheduledRequest {
   sampling::SamplingConfig sampling;
   TextGenerationScheduler::CancellationCheck external_cancellation;
   bool publish_token_pieces{false};
+  // Scheduler-thread only. Bound the number of short streams allowed
+  // ahead of a buffered request already holding a runner lease.
+  unsigned stream_passes{0};
   bool publish_prompt_progress{false};
   TextGenerationScheduler::Clock::time_point request_start;
   TextGenerationScheduler::Clock::time_point stream_start_deadline;
@@ -116,6 +123,7 @@ struct ScheduledRequest {
   std::optional<TextGenerationScheduler::Clock::time_point> prefill_start;
   bool decode_due{false};
   std::optional<TextRunnerToken> preview_token;
+  bool shared_admission{false};
   std::exception_ptr first_token_failure;
   bool advance_pending{false};
   bool preview_stops{false};
@@ -1342,6 +1350,147 @@ struct TextGenerationScheduler::Impl {
     }
   }
 
+  void RecordPrefill(const std::shared_ptr<ScheduledRequest>& request,
+                     const TextPrefillStep& step, double step_ms,
+                     double prompt_ms, bool decoder_runnable, bool peer_waiting,
+                     bool first_in_chunk = true) {
+    request->result.prefill_ms += prompt_ms;
+    request->result.prefill_tokens += step.consumed_tokens;
+    if (!decoder_runnable && !peer_waiting)
+      publication_prefill.Observe(step.consumed_tokens, step_ms);
+    request->live_prefill_tokens.store(request->result.prefill_tokens,
+                                       std::memory_order_relaxed);
+    detail::TotalPromptTokens().fetch_add(step.consumed_tokens,
+                                          std::memory_order_relaxed);
+    ++request->result.prefill_chunks;
+    request->result.max_prefill_chunk_tokens = std::max(
+        request->result.max_prefill_chunk_tokens, step.consumed_tokens);
+    LogPrefillProgress(request, step.consumed_tokens, step_ms);
+    PublishPromptProgress(request);
+
+    if (decoder_runnable) {
+      ++request->result.active_decode_prefill_chunks;
+      if (first_in_chunk)
+        ++consecutive_active_prefill_chunks;
+      request->result.max_consecutive_active_prefill_chunks =
+          std::max(request->result.max_consecutive_active_prefill_chunks,
+                   consecutive_active_prefill_chunks);
+    } else {
+      consecutive_active_prefill_chunks = 0;
+    }
+  }
+
+  // An already-resident group counts as one active prefill chunk.
+  // No waiting for peers. Keep the queue untouched on clean scalar fallback.
+  bool TrySharedPrefill(std::deque<std::shared_ptr<ScheduledRequest>>& pending,
+                        std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
+                        bool refresh, std::size_t width = 2) {
+    if ((width != 2 && width != 3) || pending.size() < width)
+      return false;
+    std::array<TextRunnerPool::Request*, 3> slots{};
+    auto batch = std::span(slots).first(width);
+    std::size_t rows = 0;
+    for (std::size_t i = 0; i < width; ++i) {
+      if (width == 3 && pending[i]->plain_worker)
+        return false;
+      batch[i] = &pending[i]->runner_request;
+      rows += batch[i]->prompt_tokens();
+    }
+    if (rows >= (width == 3 ? 128U : 96U) ||
+        rows > prefill_policy.decode_active_tokens)
+      return false;
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+      if (CompleteIfStopped(pending[i])) {
+        pending.erase(pending.begin() + i);
+        return true;
+      }
+    }
+    const auto start = Clock::now();
+    try {
+      const auto* preview = core::GetEnv("SUPERROC_PAIR_PREVIEW");
+      const auto* early = core::GetEnv("SUPERROC_EARLY_FIRST_TOKEN");
+      const bool publish =
+          refresh && preview && std::string_view(preview) == "1" &&
+          (!early || early[0] != '0') && !pending[0]->plain_worker &&
+          !pending[1]->plain_worker;
+      // The backend borrows these hooks during this synchronous pass only.
+      // Restore on exceptions and on clean fallback to ordinary prefill.
+      struct ResetHooks {
+        std::span<TextRunnerPool::Request*> batch;
+        ~ResetHooks() {
+          for (auto* r : batch)
+            r->SetPromptLogitsHook({});
+        }
+      } reset{publish ? std::span<TextRunnerPool::Request*>(batch)
+                      : std::span<TextRunnerPool::Request*>{}};
+      if (publish) {
+        for (std::size_t i = 0; i < batch.size(); ++i)
+          batch[i]->SetPromptLogitsHook(
+              [this, &pending, i] { PublishPromptLogits(pending[i]); });
+      }
+      if (!runner_pool->TryPrefillCold(batch))
+        return false;
+    } catch (...) {
+      const auto failure = ClassifyFailure(std::current_exception());
+      for (std::size_t i = 0; i < batch.size(); ++i) {
+        auto request = std::move(pending.front());
+        pending.pop_front();
+        if (!CompleteIfStopped(request))
+          CompleteFailure(request, failure, true);
+      }
+      return true;
+    }
+    if (refresh)
+      for (auto& peer : decoding)
+        if (!peer->plain_worker)
+          peer->shared_admission = true;
+    const auto ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    std::fprintf(stderr,
+                 pending.front()->plain_worker
+                     ? "SUPERROC_WORKER_PAIR width=%zu rows=%zu ms=%.3f\n"
+                     : "SUPERROC_SHARED_PREFILL width=%zu rows=%zu ms=%.3f\n",
+                 batch.size(), rows, ms);
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+      auto request = std::move(pending.front());
+      pending.pop_front();
+      try {
+        last_prefill_request_id = request->id;
+        const TextPrefillStep step{
+            .consumed_tokens = request->runner_request.prompt_tokens(),
+            .decode_ready = true};
+        if (request->first_token_failure) {
+          CompleteFailure(request,
+                          std::exchange(request->first_token_failure, nullptr));
+          continue;
+        }
+        double prompt_ms = ms;
+        if (request->previous_token) {
+          const auto offset = std::chrono::duration<double, std::milli>(
+                                  start - request->request_start)
+                                  .count();
+          prompt_ms = std::clamp(request->result.ttft_ms - offset, 0.0, ms);
+          request->result.prefill_tail_ms += ms - prompt_ms;
+        }
+        RecordPrefill(request, step, ms, prompt_ms, true, false, i == 0);
+        if (CompleteIfStopped(request))
+          continue;
+        request->phase.store(TextRequestPhase::kDecodeReady,
+                             std::memory_order_release);
+        request->shared_admission = refresh;
+        // Publish exactly one preview per lease. The existing first-step
+        // check consumes it without streaming the same token twice.
+        if (PrepareFirstSnapshot(request) || !IsTerminal(request))
+          decoding.push_back(std::move(request));
+      } catch (...) {
+        const auto failure = ClassifyFailure(std::current_exception());
+        if (!CompleteIfStopped(request))
+          CompleteFailure(request, failure, true);
+      }
+    }
+    return true;
+  }
+
   void StepPrefill(const std::shared_ptr<ScheduledRequest>& request,
                    bool decoder_runnable, bool peer_waiting = false) {
     try {
@@ -1401,30 +1550,8 @@ struct TextGenerationScheduler::Impl {
             std::clamp(request->result.ttft_ms - step_start_ms, 0.0, step_ms);
         request->result.prefill_tail_ms += step_ms - prompt_ms;
       }
-      request->result.prefill_ms += prompt_ms;
-      request->result.prefill_tokens += step.consumed_tokens;
-      if (!decoder_runnable && !peer_waiting)
-        publication_prefill.Observe(step.consumed_tokens, step_ms);
-      request->live_prefill_tokens.store(request->result.prefill_tokens,
-                                         std::memory_order_relaxed);
-      detail::TotalPromptTokens().fetch_add(step.consumed_tokens,
-                                            std::memory_order_relaxed);
-      ++request->result.prefill_chunks;
-      request->result.max_prefill_chunk_tokens = std::max(
-          request->result.max_prefill_chunk_tokens, step.consumed_tokens);
-      LogPrefillProgress(request, step.consumed_tokens, step_ms);
-      PublishPromptProgress(request);
-
-      if (decoder_runnable) {
-        ++request->result.active_decode_prefill_chunks;
-        ++consecutive_active_prefill_chunks;
-        request->result.max_consecutive_active_prefill_chunks =
-            std::max(request->result.max_consecutive_active_prefill_chunks,
-                     consecutive_active_prefill_chunks);
-      } else {
-        consecutive_active_prefill_chunks = 0;
-      }
-
+      RecordPrefill(request, step, step_ms, prompt_ms, decoder_runnable,
+                    peer_waiting);
       if (CompleteIfStopped(request)) {
         return;
       }
@@ -1790,13 +1917,14 @@ struct TextGenerationScheduler::Impl {
   }
 
   void StepDecodeBatch(
-      const std::vector<std::shared_ptr<ScheduledRequest>>& requests) {
+      const std::vector<std::shared_ptr<ScheduledRequest>>& requests,
+      std::size_t admission_cap) {
     const auto selected_plan = runner_pool->SelectDecodePlan(requests.size());
     if (batched_multi_token_decode &&
         (batched_multi_token_decode_max_width == 0 ||
          selected_plan.physical_width <=
              batched_multi_token_decode_max_width)) {
-      StepMultiTokenDecodeBatch(requests);
+      StepMultiTokenDecodeBatch(requests, admission_cap);
       return;
     }
     if (requests.size() == 1) {
@@ -1913,7 +2041,8 @@ struct TextGenerationScheduler::Impl {
   }
 
   void StepMultiTokenDecodeBatch(
-      const std::vector<std::shared_ptr<ScheduledRequest>>& requests) {
+      const std::vector<std::shared_ptr<ScheduledRequest>>& requests,
+      std::size_t admission_cap) {
     if (requests.size() == 1) {
       StepMultiTokenDecode(requests.front());
       return;
@@ -1974,7 +2103,9 @@ struct TextGenerationScheduler::Impl {
     max_tokens.reserve(prepared.size());
     for (const auto& item : prepared) {
       runner_requests.push_back(&item.request->runner_request);
-      max_tokens.push_back(item.remaining);
+      max_tokens.push_back(admission_cap
+                               ? std::min(item.remaining, admission_cap)
+                               : item.remaining);
     }
 
     std::vector<TextDecodeStep> steps;
@@ -2028,6 +2159,15 @@ struct TextGenerationScheduler::Impl {
           step.lookup_accepted_tokens;
 
       bool published = true;
+      // On the first full-width turn a rejected draft can leave only
+      // the already published token. Bridge that turn once as well, then
+      // clear the per-request flag before normal decoding continues.
+      const bool refresh = item.request->shared_admission &&
+                           (admission_cap || prepared.size() == 8) &&
+                           item.request->preview_token && !step.stop &&
+                           step.selections.size() == 1;
+      if (!admission_cap)
+        item.request->shared_admission = false;
       try {
         CheckPreviewResult(item.request, step);
       } catch (...) {
@@ -2043,6 +2183,35 @@ struct TextGenerationScheduler::Impl {
           }
           if (item.request->stop_filter.stopped())
             break;
+        }
+        // A one-row turn can consume just the token already streamed.
+        // Preview only the completed target's next greedy selection. The
+        // ordinary preview check consumes it exactly once on the next turn.
+        if (refresh && published && !item.request->stop_filter.stopped() &&
+            !item.request->preview_token &&
+            item.request->result.tokens.size() + 1 <
+                item.request->token_limit &&
+            !CompleteIfStopped(item.request)) {
+          auto next = item.request->runner_request.PreviewVerifiedNext();
+          if (next && !next->stop) {
+            published = PublishSelection(item.request, *next);
+            if (published) {
+              item.request->preview_token = next->token;
+              if (!admission_cap) {
+                static const bool bridged = [] {
+                  std::fprintf(stderr, "SUPERROC_SHARED_REFRESH full width\n");
+                  return true;
+                }();
+                (void)bridged;
+              }
+              static const bool logged = [] {
+                std::fprintf(stderr,
+                             "SUPERROC_SHARED_REFRESH target preview\n");
+                return true;
+              }();
+              (void)logged;
+            }
+          }
         }
       } catch (...) {
         const auto failure = std::current_exception();
@@ -2155,6 +2324,125 @@ struct TextGenerationScheduler::Impl {
     std::deque<std::shared_ptr<ScheduledRequest>> capturing;
     // Cold requests waiting for a resident prefill of their shared prefix.
     std::deque<std::shared_ptr<ScheduledRequest>> waiting;
+    // A prompt preview has not advanced the decode state. Permit one ready
+    // peer to join it without waiting for arrivals or extending a live decode.
+    const char* fair_flag = core::GetEnv("SUPERROC_SHORT_STREAM_FIRST");
+    const bool stream_first = fair_flag && std::string_view(fair_flag) == "1";
+    const char* pair_flag = core::GetEnv("SUPERROC_BATCH_START_PAIR");
+    const bool pair_previews = pair_flag && std::string_view(pair_flag) == "1";
+    const auto admission_cap = []() -> std::size_t {
+      const char* value = core::GetEnv("SUPERROC_STREAM_ADMISSION_CAP");
+      return value && (*value == '1' || *value == '2') && value[1] == 0
+                 ? static_cast<std::size_t>(*value - '0')
+                 : 0;
+    }();
+    const char* shared_flag = core::GetEnv("SUPERROC_SHARED_PREFILL");
+    const bool shared_pair =
+        shared_flag && std::string_view(shared_flag) == "2";
+    const char* refresh_flag = core::GetEnv("SUPERROC_SHARED_REFRESH");
+    const bool refresh = refresh_flag && std::string_view(refresh_flag) == "1";
+    const char* solo_flag = core::GetEnv("SUPERROC_SECOND_SOLO");
+    const bool second_solo = solo_flag && std::string_view(solo_flag) == "1";
+    const char* ramp_flag = core::GetEnv("SUPERROC_STREAM_RAMP");
+    const bool ramp = ramp_flag && std::string_view(ramp_flag) == "1";
+    const char* burst_flag = core::GetEnv("SUPERROC_STREAM_DOUBLE");
+    const bool double_short = burst_flag && std::string_view(burst_flag) == "1";
+    const char* worker_flag = core::GetEnv("SUPERROC_WORKER_PAIR");
+    const bool worker_pair =
+        shared_pair && worker_flag && std::string_view(worker_flag) == "1";
+    const char* open_flag = core::GetEnv("SUPERROC_OPEN_PAIR");
+    const bool open_pair = open_flag && std::string_view(open_flag) == "1" &&
+                           second_solo && shared_pair && pair_previews &&
+                           refresh && ramp && batched_multi_token_decode &&
+                           runner_pool->capacity() == 8;
+    const auto cold_stream = [](const auto& r) {
+      return r->publish_token_pieces && !r->deadline && !r->warmup &&
+             r->sampling.temperature == 0.F && !r->sampling.constraint &&
+             !r->sampling.uses_random_sampling() &&
+             r->runner_request.prompt_tokens() <= 64;
+    };
+    const auto shareable = [&](const auto& r) {
+      const auto n = r->runner_request.prompt_tokens();
+      return !r->cache_prompt && !r->had_prompt_context && cold_stream(r) &&
+             n >= 32 && n < 64 && !r->runner_request.cache_hit();
+    };
+    const char* pair_ramp_flag = core::GetEnv("SUPERROC_PAIR_RAMP");
+    const bool pair_ramp = pair_ramp_flag &&
+                           std::string_view(pair_ramp_flag) == "1" && ramp &&
+                           refresh && shared_pair && pair_previews &&
+                           admission_cap == 2 && batched_multi_token_decode;
+    const auto* blend_flag = core::GetEnv("SUPERROC_BLEND129");
+    const char* fold_flag = core::GetEnv("SUPERROC_PAIR_FOLD129");
+    const char* tri_flag = core::GetEnv("SUPERROC_TRI129");
+    const bool tri = open_pair && pair_ramp && !double_short && tri_flag &&
+                     std::string_view(tri_flag) == "1";
+    const bool blend = tri && blend_flag && std::string_view(blend_flag) == "1";
+    const bool fold_pair = !tri && open_pair && pair_ramp && !double_short &&
+                           fold_flag && std::string_view(fold_flag) == "1";
+    const char* mixed_fair_flag = core::GetEnv("SUPERROC_MIXED_FAIR");
+    const bool mixed_fair =
+        mixed_fair_flag && std::string_view(mixed_fair_flag) == "1" &&
+        batched_multi_token_decode && incremental_prefill_supported &&
+        !deterministic_prefill_cuts;
+    // Recognize short buffered work by shape, not by body or client.
+    const auto cold_short = [](const auto& r) {
+      return !r->cache_prompt && !r->runner_request.cache_hit() && !r->warmup &&
+             !r->deadline && r->sampling.temperature == 0.F &&
+             !r->sampling.constraint && !r->sampling.uses_random_sampling() &&
+             (r->publish_token_pieces
+                  ? r->runner_request.prompt_tokens() <= 64
+                  : r->token_limit <= 32 &&
+                        r->runner_request.prompt_tokens() <= 128);
+    };
+    const auto worker_ready = [&](const auto& r) {
+      const auto n = r->runner_request.prompt_tokens();
+      return r->plain_worker && !r->publish_token_pieces &&
+             r->token_limit <= 32 && !r->result.prefill_chunks && n >= 32 &&
+             n < 64 && cold_short(r);
+    };
+    const char* team_flag = core::GetEnv("SUPERROC_WORKER_OPEN");
+    const bool team_start = open_pair && worker_pair && mixed_fair &&
+                            team_flag && std::string_view(team_flag) == "1";
+    const char* cohort_flag = core::GetEnv("SUPERROC_MIXED_OPEN");
+    const bool mixed_open =
+        team_start && cohort_flag && std::string_view(cohort_flag) == "1";
+    const char* mix_flag = core::GetEnv("SUPERROC_MIXED_PREFILL");
+    const bool mix = !stream_first && multi_token_decode &&
+                     incremental_prefill_supported &&
+                     !deterministic_prefill_cuts && mix_flag &&
+                     std::string_view(mix_flag) == "1";
+    // Start with the arriving request. Then share short prefill turns
+    // between two buffered jobs and one stream, FIFO within each class.
+    // Count actual dispatches, never scheduler iterations. The first
+    // buffered start counts toward the opening pair with a stream.
+    unsigned buffered_starts = 1;
+    bool started = false;
+    auto pop_prefill = [&] {
+      if (mix && started && prefilling.size() > 1) {
+        const bool want_stream = buffered_starts >= 2;
+        const auto limit =
+            std::min<std::size_t>(128, prefill_policy.decode_active_tokens);
+        for (auto it = prefilling.begin(); it != prefilling.end(); ++it) {
+          const auto& r = *it;
+          if (r->deadline || r->result.prefill_chunks ||
+              r->runner_request.prompt_tokens() > limit)
+            break;
+          if (r->publish_token_pieces != want_stream)
+            continue;
+          if (it != prefilling.begin())
+            std::rotate(prefilling.begin(), it, std::next(it));
+          break;
+        }
+      }
+      auto next = std::move(prefilling.front());
+      prefilling.pop_front();
+      if (mix) {
+        started = true;
+        buffered_starts =
+            next->publish_token_pieces ? 0U : std::min(2U, buffered_starts + 1);
+      }
+      return next;
+    };
     while (!stop_token.stop_requested()) {
       if (device_lost.load(std::memory_order_acquire))
         break;
@@ -2183,7 +2471,113 @@ struct TextGenerationScheduler::Impl {
       Admit(prefilling, decoding, capturing, waiting, stop_token);
       if (device_lost.load(std::memory_order_acquire))
         break;
+      // An idle eight-slot server can open with a pair. The budget
+      // starts at submission, not after acquisition. Any queued request,
+      // cancellation or shutdown wakes it. Never wait behind active work.
+      const auto open_ready = [&](const auto& r) {
+        const auto n = r->runner_request.prompt_tokens();
+        return !r->cache_prompt && !r->had_prompt_context && cold_stream(r) &&
+               n >= 32 && n <= 47 && !r->runner_request.cache_hit() &&
+               !r->result.prefill_chunks;
+      };
+      const bool idle_pair =
+          open_pair && !stream_first && !mix && incremental_prefill_supported &&
+          !deterministic_prefill_cuts && decoding.empty() &&
+          capturing.empty() && waiting.empty() && !prefilling.empty();
+      const bool opening = idle_pair && open_ready(prefilling.front());
+      // At most 1 ms from submission for the first short worker. Never
+      // wait behind active work or bypass a chat for a different partner.
+      const bool team =
+          idle_pair && team_start && worker_ready(prefilling.front()) &&
+          prefilling.front()->runner_request.prompt_tokens() <= 47;
+      if ((opening || team) && prefilling.size() == 1) {
+        auto& first = prefilling.front();
+        const auto until =
+            first->request_start + std::chrono::milliseconds(team ? 1 : 6);
+        if (Clock::now() < until) {
+          std::unique_lock<std::mutex> lock(queue_mutex);
+          queue_condition.wait_until(lock, until, [&] {
+            return queued_count || stopping || stop_token.stop_requested() ||
+                   first->cancellation_requested.load(
+                       std::memory_order_relaxed) ||
+                   device_lost.load(std::memory_order_acquire);
+          });
+          if (queued_count || stopping || stop_token.stop_requested() ||
+              device_lost.load(std::memory_order_acquire))
+            continue;
+        }
+      }
+      // Only an idle server may group the first two chats around a
+      // worker. Bound the group by submission time, not by an add-on
+      // delay per arrival. Never reorder a deadline, an older worker,
+      // a cached request or a partial fill. No waits behind a decoder.
+      std::size_t left = prefilling.size(), right = prefilling.size();
+      if (mixed_open && (opening || team) && prefilling.size() >= 2 &&
+          !(opening && open_ready(prefilling[1]))) {
+        auto oldest = prefilling.front()->request_start;
+        auto newest = oldest;
+        bool eligible = true;
+        for (std::size_t i = 0; i < prefilling.size(); ++i) {
+          const auto& r = prefilling[i];
+          oldest = std::min(oldest, r->request_start);
+          newest = std::max(newest, r->request_start);
+          if (open_ready(r)) {
+            if (left == prefilling.size())
+              left = i;
+            else if (right == prefilling.size())
+              right = i;
+          } else if (!worker_ready(r) || r->stream_passes ||
+                     r->runner_request.prompt_tokens() > 47) {
+            eligible = false;
+            break;
+          }
+        }
+        const auto end = oldest + std::chrono::milliseconds(1);
+        if (!eligible || newest > end) {
+          right = prefilling.size();
+        } else if (right == prefilling.size() &&
+                   prefilling.size() < runner_pool->capacity() &&
+                   Clock::now() < end) {
+          std::unique_lock<std::mutex> lock(queue_mutex);
+          queue_condition.wait_until(lock, end, [&] {
+            return queued_count || stopping || stop_token.stop_requested() ||
+                   device_lost.load(std::memory_order_acquire) ||
+                   std::any_of(prefilling.begin(), prefilling.end(),
+                               [](const auto& r) {
+                                 return r->cancellation_requested.load(
+                                     std::memory_order_relaxed);
+                               });
+          });
+          if (queued_count || stopping || stop_token.stop_requested() ||
+              device_lost.load(std::memory_order_acquire))
+            continue;
+        }
+      }
+      // Select only from resident, unstarted prefills. Keep admission,
+      // cancellation, due decoder turns and chunk size unchanged. Never
+      // move a request past an older stream, a deadline or a partial fill.
+      if (stream_first && prefilling.size() > 1 &&
+          !prefilling.front()->publish_token_pieces) {
+        auto it = prefilling.begin();
+        for (; it != prefilling.end(); ++it) {
+          const auto& r = *it;
+          if (r->result.prefill_chunks || r->deadline || r->stream_passes >= 2)
+            break;
+          if (!r->publish_token_pieces)
+            continue;
+          if (r->runner_request.prompt_tokens() <= 128) {
+            for (auto older = prefilling.begin(); older != it; ++older)
+              ++(*older)->stream_passes;
+            std::rotate(prefilling.begin(), it, std::next(it));
+            if (Logger::Enabled(LogLevel::kDebug))
+              Logger::Debug("scheduler", "event=short_stream_first");
+          }
+          break;
+        }
+      }
       if (prefilling.empty() && decoding.empty()) {
+        buffered_starts = 1;
+        started = false;
         std::unique_lock<std::mutex> lock(queue_mutex);
         const auto wake = [&] {
           return stop_token.stop_requested() || stopping ||
@@ -2233,6 +2627,38 @@ struct TextGenerationScheduler::Impl {
           ready->runner_request.PrepareBatchExecution();
         }
       }
+      if (right < prefilling.size() && preparing_multi_token_batch) {
+        // Stable within both classes. Undo both moves on clean fallback.
+        auto begin = prefilling.begin();
+        std::rotate(begin, begin + left, begin + left + 1);
+        std::rotate(begin + 1, begin + right, begin + right + 1);
+        if (TrySharedPrefill(prefilling, decoding, true)) {
+          for (auto& r : prefilling)
+            if (worker_ready(r))
+              ++r->stream_passes;
+          std::fprintf(stderr, "SUPERROC_MIXED_OPEN cold group\n");
+          MarkAllDecodersDue(decoding);
+          continue;
+        }
+        std::rotate(begin + 1, begin + 2, begin + right + 1);
+        std::rotate(begin, begin + 1, begin + left + 1);
+      }
+      if (team && prefilling.size() >= 2 && preparing_multi_token_batch &&
+          worker_ready(prefilling[1]) &&
+          TrySharedPrefill(prefilling, decoding, false)) {
+        std::fprintf(stderr, "SUPERROC_WORKER_OPEN idle pair\n");
+        MarkAllDecodersDue(decoding);
+        continue;
+      }
+      if (opening && prefilling.size() >= 2 && preparing_multi_token_batch &&
+          open_ready(prefilling[1]) &&
+          TrySharedPrefill(prefilling, decoding, true)) {
+        if (decoding.size() == 2) {
+          std::fprintf(stderr, "SUPERROC_OPEN_PAIR two cold streams\n");
+          MarkAllDecodersDue(decoding);
+        }
+        continue;
+      }
       // Give simultaneous new requests one bounded chunk to form their first
       // batch. Once decoding starts, every due decoder runs before more
       // prefill.
@@ -2242,19 +2668,195 @@ struct TextGenerationScheduler::Impl {
           prefilling.front()->runner_request.prompt_tokens() -
                   prefilling.front()->runner_request.prefill_position() <=
               prefill_policy.decode_active_tokens &&
-          std::all_of(decoding.begin(), decoding.end(),
-                      [](const auto& request) {
-                        return request->result.tokens.empty();
-                      });
+          std::all_of(
+              decoding.begin(), decoding.end(), [&](const auto& request) {
+                if (request->result.tokens.empty())
+                  return true;
+                // Only the first peer, and only a short prompt. Never
+                // defer an already advanced or stalled decoder.
+                return pair_previews && decoding.size() == 1 &&
+                       incremental_prefill_supported &&
+                       !deterministic_prefill_cuts &&
+                       request->preview_token.has_value() &&
+                       request->result.tokens.size() == 1 &&
+                       request->previous_token &&
+                       Clock::now() - *request->previous_token <
+                           std::chrono::milliseconds(80) &&
+                       prefilling.front()->runner_request.prompt_tokens() <=
+                           128;
+              });
+      // Limit any changes to a resident burst of short greedy streams.
+      // Mixed traffic, deadlines, pending snapshots and partial prefills
+      // retain the ordinary one-chunk scheduler.
+      const bool short_burst =
+          (ramp || double_short) && admission_cap &&
+          preparing_multi_token_batch && incremental_prefill_supported &&
+          !deterministic_prefill_cuts && resident_count >= 6 &&
+          capturing.empty() && waiting.empty() &&
+          std::all_of(prefilling.begin(), prefilling.end(),
+                      [&](const auto& r) {
+                        return !r->result.prefill_chunks && cold_stream(r);
+                      }) &&
+          std::all_of(decoding.begin(), decoding.end(), cold_stream);
+      // Both opening streams just published their first target token.
+      // Let one more resident pair join their first decode. Keep every
+      // preview due for the normal check and never extend a partial turn.
+      // The next decode must run after the second group.
+      if ((fold_pair || blend) && short_burst && !mix && !stream_first &&
+          due_decoder && decoding.size() == 2 && prefilling.size() == 6 &&
+          consecutive_active_prefill_chunks == 1) {
+        const auto eligible = [&](const auto& r) {
+          return shareable(r) && !r->plain_worker && r->token_limit > 1 &&
+                 !r->cancellation_requested.load(std::memory_order_relaxed);
+        };
+        const auto fresh = [&](const auto& r) {
+          return eligible(r) && r->decode_due && r->shared_admission &&
+                 r->preview_token && r->result.tokens.size() == 1 &&
+                 !r->advance_pending && !r->stop_filter.stopped() &&
+                 !r->runner_request.SnapshotPending() && r->previous_token &&
+                 Clock::now() - *r->previous_token <
+                     std::chrono::milliseconds(12);
+        };
+        bool idle_queue;
+        {
+          const std::lock_guard<std::mutex> lock(queue_mutex);
+          idle_queue = !queued_count && !stopping;
+        }
+        // A five-way opening needs two valid triples already resident.
+        // If either group is too wide, keep the normal first decode turn.
+        const auto fits = [&](std::size_t i) {
+          const auto n = prefilling[i]->runner_request.prompt_tokens() +
+                         prefilling[i + 1]->runner_request.prompt_tokens() +
+                         prefilling[i + 2]->runner_request.prompt_tokens();
+          return n < 128 && n <= prefill_policy.decode_active_tokens;
+        };
+        const std::size_t width = blend ? 3 : 2;
+        if (idle_queue &&
+            std::all_of(decoding.begin(), decoding.end(), fresh) &&
+            std::all_of(prefilling.begin(), prefilling.end(), eligible) &&
+            (!blend || (fits(0) && fits(3))) &&
+            TrySharedPrefill(prefilling, decoding, true, width)) {
+          MarkAllDecodersDue(decoding);
+          if (decoding.size() == 2 + width)
+            std::fprintf(stderr, "%s",
+                         blend
+                             ? "SUPERROC_BLEND129 five opening previews\n"
+                             : "SUPERROC_PAIR_FOLD129 four opening previews\n");
+          continue;
+        }
+      }
+      // Optional second short prefill after a real decode turn. Only allow
+      // one extra chunk. Every decoder must have produced output recently.
+      const bool extra_short =
+          double_short && short_burst && due_decoder && decoding.size() >= 3 &&
+          consecutive_active_prefill_chunks == 1 &&
+          std::all_of(decoding.begin(), decoding.end(), [&](const auto& r) {
+            return r->previous_token && !r->advance_pending &&
+                   Clock::now() - *r->previous_token <
+                       std::chrono::milliseconds(74);
+          });
       if (!prefilling.empty() && !decoding.empty() &&
-          (!due_decoder || assemble_initial_batch)) {
-        auto request = std::move(prefilling.front());
-        prefilling.pop_front();
+          (!due_decoder || assemble_initial_batch || extra_short)) {
+        if (extra_short) {
+          static const bool trace = [] {
+            std::fprintf(stderr, "SUPERROC_STREAM_DOUBLE short pair\n");
+            return true;
+          }();
+          (void)trace;
+        }
+        // The first prompt always runs normally. Only join short, cold,
+        // independent streams, in FIFO order, at a normal prefill turn.
+        // Only adjacent workers. Do not skip a stream or wait for a
+        // partner. The pool validates both context types and both leases.
+        if (worker_pair && !mix && !stream_first && !extra_short &&
+            preparing_multi_token_batch && incremental_prefill_supported &&
+            !deterministic_prefill_cuts && prefilling.size() >= 2 &&
+            capturing.empty() && waiting.empty() &&
+            worker_ready(prefilling[0]) && worker_ready(prefilling[1]) &&
+            std::all_of(decoding.begin(), decoding.end(), cold_short) &&
+            TrySharedPrefill(prefilling, decoding, false)) {
+          MarkAllDecodersDue(decoding);
+          continue;
+        }
+        // Two adjacent cold chats can share one normal turn even when
+        // other short jobs are workers. Retain class and FIFO boundaries.
+        const auto is_worker = [](const auto& r) { return r->plain_worker; };
+        if (team_start && !mix && !stream_first && !extra_short &&
+            preparing_multi_token_batch && prefilling.size() >= 2 &&
+            capturing.empty() && waiting.empty() && open_ready(prefilling[0]) &&
+            open_ready(prefilling[1]) &&
+            std::all_of(decoding.begin(), decoding.end(), cold_short) &&
+            std::all_of(prefilling.begin(), prefilling.end(), cold_short) &&
+            (std::any_of(decoding.begin(), decoding.end(), is_worker) ||
+             std::any_of(prefilling.begin(), prefilling.end(), is_worker)) &&
+            TrySharedPrefill(prefilling, decoding, true)) {
+          MarkAllDecodersDue(decoding);
+          continue;
+        }
+        const bool can_share =
+            shared_pair && !mix && !stream_first && !extra_short &&
+            preparing_multi_token_batch && incremental_prefill_supported &&
+            !deterministic_prefill_cuts && prefilling.size() >= 2 &&
+            capturing.empty() && waiting.empty() &&
+            std::all_of(decoding.begin(), decoding.end(), shareable) &&
+            std::all_of(prefilling.begin(), prefilling.end(),
+                        [&](const auto& r) {
+                          return !r->result.prefill_chunks && shareable(r);
+                        });
+        // With eight already resident, the ordinary second prefill can
+        // publish its own prompt logits early. The remaining six still
+        // form three FIFO pairs, with no wait for another arrival.
+        const bool solo = can_share && second_solo && short_burst &&
+                          pair_previews && assemble_initial_batch &&
+                          resident_count == 8 && decoding.size() == 1;
+        // For a complete resident burst keep the opening pair. Admit two
+        // groups of three after their respective due decode turns. Only
+        // start if both groups fit the short arithmetic and active budget.
+        if (tri && short_burst && can_share && !solo && !due_decoder &&
+            resident_count == 8 &&
+            (decoding.size() == 2 || decoding.size() == 5)) {
+          const auto ready = [](const auto& r) {
+            return !r->plain_worker && !r->advance_pending &&
+                   r->token_limit > 1 &&
+                   !r->cancellation_requested.load(std::memory_order_relaxed);
+          };
+          bool fits = std::all_of(decoding.begin(), decoding.end(), ready) &&
+                      std::all_of(prefilling.begin(), prefilling.end(), ready);
+          for (std::size_t i = 0; fits && i < prefilling.size(); i += 3) {
+            const auto rows =
+                prefilling[i]->runner_request.prompt_tokens() +
+                prefilling[i + 1]->runner_request.prompt_tokens() +
+                prefilling[i + 2]->runner_request.prompt_tokens();
+            fits = rows < 128 && rows <= prefill_policy.decode_active_tokens;
+          }
+          if (fits) {
+            const std::lock_guard<std::mutex> lock(queue_mutex);
+            fits = !queued_count && !stopping;
+          }
+          if (fits && TrySharedPrefill(prefilling, decoding, true, 3)) {
+            MarkAllDecodersDue(decoding);
+            continue;
+          }
+        }
+        if (can_share && !solo &&
+            TrySharedPrefill(prefilling, decoding, refresh)) {
+          MarkAllDecodersDue(decoding);
+          continue;
+        }
+        auto request = pop_prefill();
         StepPrefill(request, true);
         if (!IsTerminal(request)) {
           if (request->runner_request.SnapshotPending()) {
             capturing.push_back(std::move(request));
           } else if (request->runner_request.prefill_complete()) {
+            if (solo) {
+              // Arm both target previews before the two-user decode turn.
+              decoding.front()->shared_admission = refresh;
+              request->shared_admission = refresh;
+              std::fprintf(stderr,
+                           "SUPERROC_SECOND_SOLO resident=8 refresh=%d\n",
+                           static_cast<int>(refresh));
+            }
             decoding.push_back(std::move(request));
           } else {
             prefilling.push_back(std::move(request));
@@ -2286,7 +2888,105 @@ struct TextGenerationScheduler::Impl {
           decoded_before.push_back(DecodedTokens(*request));
           batch.push_back(std::move(request));
         }
-        StepDecodeBatch(batch);
+        // For a burst of short greedy streams, shorten only the current
+        // decode turn while another stream needs its first prefill. Keep the
+        // request budget and all due-decoder guarantees unchanged.
+        const bool admitting =
+            admission_cap && batch.size() >= 2 && !prefilling.empty() &&
+            prefilling.front()->publish_token_pieces &&
+            !prefilling.front()->result.prefill_chunks &&
+            prefilling.front()->runner_request.prompt_tokens() <= 128 &&
+            std::all_of(batch.begin(), batch.end(), [](const auto& r) {
+              return r->publish_token_pieces && !r->deadline &&
+                     r->sampling.temperature == 0.F &&
+                     !r->sampling.constraint &&
+                     !r->sampling.uses_random_sampling();
+            });
+        // For eight resident chats, the opening two previews can also
+        // take a single target row. StepDecodeBatch checks both previews
+        // and refreshes from verified logits before the next prefill.
+        // Never hold a decoder or wait for the rest of a burst.
+        const bool shorten_pair =
+            pair_ramp && short_burst && admitting && due_decoder &&
+            batch.size() == 2 && prefilling.size() == 6 &&
+            resident_count == 8 &&
+            std::all_of(prefilling.begin(), prefilling.end(), shareable) &&
+            std::all_of(batch.begin(), batch.end(), [&](const auto& r) {
+              return r->shared_admission && r->preview_token &&
+                     r->result.tokens.size() == 1 && shareable(r);
+            });
+        if (shorten_pair) {
+          static const bool trace = [] {
+            std::fprintf(stderr, "SUPERROC_PAIR_RAMP opening turn\n");
+            return true;
+          }();
+          (void)trace;
+        }
+        const bool shorter =
+            ramp && short_burst && admitting && batch.size() >= 4;
+        if (shorter) {
+          static const bool trace = [] {
+            std::fprintf(stderr, "SUPERROC_STREAM_RAMP short turn\n");
+            return true;
+          }();
+          (void)trace;
+        }
+        // A worker arriving behind multiple streams can pay for a wide
+        // speculative verification before every short prefill. Bound only
+        // this turn and retain one draft per row. No queue reordering or
+        // deferred decoder. Worker-only batches keep their normal policy.
+        const bool serving_worker =
+            mixed_fair && !prefilling.empty() && capturing.empty() &&
+            waiting.empty() && !prefilling.front()->publish_token_pieces &&
+            !prefilling.front()->result.prefill_chunks &&
+            cold_short(prefilling.front()) &&
+            std::all_of(batch.begin(), batch.end(), cold_short) &&
+            std::count_if(batch.begin(), batch.end(), [](const auto& r) {
+              return r->publish_token_pieces;
+            }) >= 2;
+        if (serving_worker) {
+          static const bool trace = [] {
+            std::fprintf(stderr, "SUPERROC_MIXED_FAIR bounded turn\n");
+            return true;
+          }();
+          (void)trace;
+        }
+        // A rejected proposal while workers wait must not strand a
+        // previewed chat until the next worker pair has finished. Restrict
+        // this to the explicit Qwen hint and the greedy text-only path.
+        if (serving_worker && worker_pair && refresh &&
+            prefilling.front()->plain_worker) {
+          for (auto& r : batch)
+            if (cold_stream(r) && !r->had_prompt_context && !r->cache_prompt &&
+                !r->runner_request.cache_hit() && r->preview_token)
+              r->shared_admission = true;
+        }
+
+        // Three pairs after two solo prompts leave a pair at the end.
+        // Process one verified row on the first full turn to avoid a
+        // 90 ms prompt pass plus a 60 ms verify without visible output.
+        const bool finish_short =
+            second_solo && ramp && refresh && shared_pair && due_decoder &&
+            batch.size() == 8 && prefilling.empty() && capturing.empty() &&
+            waiting.empty() &&
+            std::all_of(batch.begin(), batch.end(),
+                        [&](const auto& r) {
+                          return r->shared_admission && cold_stream(r);
+                        }) &&
+            std::any_of(batch.begin(), batch.end(), [](const auto& r) {
+              return r->preview_token && r->result.tokens.size() == 1;
+            });
+        const auto budget = (finish_short || shorten_pair) ? 1U
+                            : serving_worker               ? 2U
+                            : admitting ? (shorter ? 1U : admission_cap)
+                                        : 0U;
+        StepDecodeBatch(batch, budget);
+        if (finish_short) {
+          // Clear the one-turn hint even if a row stopped or was cancelled.
+          for (auto& r : batch)
+            r->shared_admission = false;
+          std::fprintf(stderr, "SUPERROC_SECOND_SOLO full turn\n");
+        }
         for (std::size_t index = 0; index < batch.size(); ++index) {
           auto& request = batch[index];
           if (!IsTerminal(request)) {
@@ -2305,8 +3005,7 @@ struct TextGenerationScheduler::Impl {
         continue;
       }
 
-      auto request = std::move(prefilling.front());
-      prefilling.pop_front();
+      auto request = pop_prefill();
       const bool short_peer_waiting = std::any_of(
           prefilling.begin(), prefilling.end(), [&](const auto& peer) {
             return peer->runner_request.prompt_tokens() -
@@ -2621,6 +3320,9 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   request->result.execution_plan =
       impl_->runner_pool->capacity() == 1 ? "serial-c1" : "serial-fallback";
   request->prompt = std::move(prompt);
+  request->had_prompt_context = static_cast<bool>(metadata.prompt_context);
+  request->plain_worker =
+      metadata.prompt_context && metadata.prompt_context->PlainWorker();
   request->prompt_context = std::move(metadata.prompt_context);
   request->cache_prompt = metadata.cache_prompt;
   request->cache_prefix_tokens = metadata.cache_prefix_tokens;

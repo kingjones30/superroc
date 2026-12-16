@@ -4,9 +4,11 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -52,6 +54,7 @@
 #include "src/cli/serve/recipe.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
+#include "src/cli/serve/subagent_api.hpp"
 #include "src/cli/serve/trace.hpp"
 #include "src/cli/serve/tts_service.hpp"
 #include "src/cli/serve/video_api.hpp"
@@ -333,19 +336,56 @@ bool SendChunk(int fd, std::string_view data, std::string_view prefix = {}) {
       std::to_chars(header, header + sizeof(header) - 2, data.size(), 16);
   *length.ptr = '\r';
   *(length.ptr + 1) = '\n';
+  // Deferred headers and the first event travel in one sendmsg, avoiding a
+  // separate small packet before the client can start parsing the stream.
+  const std::size_t header_len =
+      static_cast<std::size_t>(length.ptr + 2 - header);
+  static constexpr char kCrlf[] = "\r\n";
+  struct iovec iov[4];
+  std::size_t niov = 0;
   if (!prefix.empty()) {
-    // Deferred headers and the first event travel in one send, avoiding a
-    // separate small packet before the client can start parsing the stream.
-    std::string first;
-    first.reserve(prefix.size() + data.size() + sizeof(header) + 2);
-    first.append(prefix);
-    first.append(header, length.ptr + 2);
-    first.append(data);
-    first.append("\r\n");
-    return SendAll(fd, first);
+    iov[niov].iov_base = const_cast<char*>(prefix.data());
+    iov[niov].iov_len = prefix.size();
+    ++niov;
   }
-  return SendAll(fd, std::string_view(header, length.ptr + 2 - header)) &&
-         SendAll(fd, data) && SendAll(fd, "\r\n");
+  iov[niov].iov_base = header;
+  iov[niov].iov_len = header_len;
+  ++niov;
+  iov[niov].iov_base = const_cast<char*>(data.data());
+  iov[niov].iov_len = data.size();
+  ++niov;
+  iov[niov].iov_base = const_cast<char*>(kCrlf);
+  iov[niov].iov_len = 2;
+  ++niov;
+  std::size_t idx = 0;
+  while (idx < niov) {
+    struct msghdr msg{};
+    msg.msg_iov = &iov[idx];
+    msg.msg_iovlen = niov - idx;
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
+    ssize_t n;
+    do {
+      n = ::sendmsg(fd, &msg, flags);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0)
+      return false;
+    std::size_t left = static_cast<std::size_t>(n);
+    while (left > 0 && idx < niov) {
+      if (left >= iov[idx].iov_len) {
+        left -= iov[idx].iov_len;
+        ++idx;
+      } else {
+        iov[idx].iov_base = static_cast<char*>(iov[idx].iov_base) + left;
+        iov[idx].iov_len -= left;
+        left = 0;
+      }
+    }
+  }
+  return true;
 }
 
 bool IsPeerDisconnected(int fd) noexcept {
@@ -525,7 +565,7 @@ bool IsTracedRoute(const HttpRequest& req) {
   return req.method == "POST" &&
          (req.path == "/v1/completions" || req.path == "/v1/chat/completions" ||
           req.path == "/v1/responses" || req.path == "/v1/messages" ||
-          req.path == "/completion");
+          req.path == "/v1/subagents" || req.path == "/completion");
 }
 
 // The Messages routes answer Anthropic-shaped errors, including
@@ -2276,6 +2316,15 @@ HttpServer::HttpServer(std::string host, int port,
   if (options_.max_request_body_bytes == 0 || options_.max_connections == 0) {
     throw std::invalid_argument("HTTP server limits must be positive");
   }
+  if (options_.subagents.enabled &&
+      (options_.subagents.max_tasks == 0 ||
+       options_.subagents.max_concurrency == 0 ||
+       options_.subagents.max_completion_tokens_per_task == 0 ||
+       options_.subagents.max_total_completion_tokens == 0 ||
+       options_.subagents.max_task_prompt_bytes == 0 ||
+       options_.subagents.max_shared_messages == 0)) {
+    throw std::invalid_argument("subagent limits must be positive");
+  }
   if (!options_.api_key.empty()) {
     api_key_hash_ = CredentialHash(options_.api_key);
   }
@@ -2303,6 +2352,15 @@ void HttpServer::register_routes() {
   add("POST", "/v1/chat/completions", HandleOpenAiChat);
   add("POST", "/v1/responses", OpenAiResponses);
   add("POST", "/v1/embeddings", NotImplemented);
+  // Opt-in batch endpoint: absent unless the operator enabled it, so
+  // a default server answers it like any other unknown path.
+  if (options_.subagents.enabled) {
+    add("POST", "/v1/subagents",
+        [subagents = options_.subagents](const HttpRequest& request,
+                                         TextGenerationBackend& backend) {
+          return HandleSubagents(request, backend, subagents);
+        });
+  }
 
   // ---- Anthropic ----
   add("POST", "/v1/messages", AnthropicMessages);
@@ -2529,6 +2587,8 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
   if (req.method == "GET" &&
       (req.path == "/health" || req.path == "/v1/health" ||
        req.path == "/healthz")) {
+    if (options_.loom_handler)
+      return options_.loom_handler(req);
     if (device_lost())
       return DeviceLost();
     json::Value body = json::Value::object();
@@ -2544,6 +2604,8 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
   }
   if (req.method == "GET" && (req.path == "/ready" || req.path == "/v1/ready" ||
                               req.path == "/readyz")) {
+    if (options_.loom_handler)
+      return options_.loom_handler(req);
     if (device_lost())
       return DeviceLost();
     const bool ready = (backend_ != nullptr && backend_->ready()) ||
@@ -2575,6 +2637,8 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     response.headers.emplace_back("WWW-Authenticate", "Bearer");
     return response;
   }
+  if (options_.loom_handler)
+    return options_.loom_handler(req);
   if (req.method == "GET" &&
       (req.path == "/v1/models" || req.path == "/models")) {
     return ListModels(backend_.get(), video_jobs_.get(), tts_.get(), asr_.get(),
@@ -2871,6 +2935,14 @@ void HttpServer::handle_connection(int client_fd) {
         resp.headers.emplace_back("Transfer-Encoding", "chunked");
       const auto head =
           BuildResponseHead(resp, std::nullopt, options_.cors_origin);
+      if (IsEventStream(resp)) {
+        // SSE events are small and latency-sensitive; disable Nagle so each
+        // chunk leaves without delay. Best effort: ignored for non-TCP test
+        // fds.
+        int nodelay = 1;
+        (void)::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay,
+                           sizeof(nodelay));
+      }
       if (!resp.defer_stream_headers) {
         response_started = true;
         connected = SendAll(client_fd, head);

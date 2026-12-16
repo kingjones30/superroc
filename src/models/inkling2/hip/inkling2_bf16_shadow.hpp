@@ -20,6 +20,17 @@ namespace superroc::hip {
 const std::uint16_t* Inkling2Bf16Shadow(const void* f32_dev, std::size_t n,
                                         hipStream_t stream);
 
+/// Lossy variant for the loop-controller weights: when the F32 tensor is
+/// not exactly BF16-representable, rounds every element to nearest-even
+/// BF16 instead of returning nullptr, so the controller GEMVs read half
+/// the bytes at a small weight rounding cost (the control class is a
+/// depth-flat cost). Opt-in, exactly
+/// SUPERROC_INK_CTRL_BF16_LOSSY=1; SUPERROC_INK_BF16=0 still selects F32.
+/// The rounded tensor is cached per device pointer in its own cache, so
+/// exact shadows and this variant never alias each other's entries.
+const std::uint16_t* Inkling2Bf16ShadowLossy(const void* f32_dev, std::size_t n,
+                                             hipStream_t stream);
+
 }  // namespace superroc::hip
 
 #endif  // defined(ENGINE_ENABLE_HIP)

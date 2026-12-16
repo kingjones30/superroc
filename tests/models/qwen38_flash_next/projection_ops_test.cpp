@@ -6,14 +6,23 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "src/models/qwen38_flash_next/kernels/rocm/hc48.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/hc55.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/hc56.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/hc56_api.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/hc59_api.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
+#include "src/models/qwen38_flash_next/kernels/rocm/q4mix62.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/q4mix62_api.hpp"
 
 namespace q = superroc::models::qwen38_flash_next::rocm;
 namespace {
@@ -831,6 +840,190 @@ void CheckSmallProjection(q::WeightType type, unsigned rows, unsigned cols) {
   CheckHip(hipFree(dw), "small weights free");
 }
 
+// Compare every router logit and post-SwiGLU activation, including router
+// row 512 (shared-expert weighting) and the unpaired rows 513 through 639.
+void CheckRouterShared31() {
+  constexpr int k = 2560, r = 513, u = 640, maxn = 8;
+  constexpr int stride = (r + u) * maxn + 8;
+  const auto upload = [](int rows, std::uint32_t seed) {
+    const auto w = MakeWeights(rows, k, seed, false);
+    void* d = nullptr;
+    CheckHip(hipMalloc(&d, w.blocks.size()), "shared31 weights");
+    CheckHip(
+        hipMemcpy(d, w.blocks.data(), w.blocks.size(), hipMemcpyHostToDevice),
+        "shared31 upload");
+    return d;
+  };
+  void* router = upload(r, 1234567);
+  void* up = upload(u, 2345678);
+  void* gate = upload(u, 3456789);
+  float* dx = nullptr;
+  float* dy = nullptr;
+  void* dq = nullptr;
+  CheckHip(hipMalloc(&dx, k * maxn * sizeof(float)), "shared31 inputs");
+  CheckHip(hipMalloc(&dy, stride * sizeof(float)), "shared31 outputs");
+  CheckHip(hipMalloc(&dq, qfn_mmq_q8_1_bytes(maxn, k)), "shared31 q8");
+  std::vector<float> x(k * maxn);
+  int mismatches = 0;
+  std::uint32_t seed = 4567890;
+  for (int trial = 0; trial < 3; ++trial) {
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      const float scale = trial == 0   ? 2.f
+                          : trial == 1 ? 0.003f
+                                       : (i / 32 % 5 == 0 ? 0.f : 0.25f);
+      x[i] = Uniform(&seed, scale);
+    }
+    CheckHip(hipMemcpy(dx, x.data(), x.size() * sizeof(float),
+                       hipMemcpyHostToDevice),
+             "shared31 input");
+    if (qfn_mmq_quantize_q8_1(dx, dq, maxn, k, nullptr))
+      throw std::runtime_error("shared31 activation quantization failed");
+    for (int n = 1; n <= maxn; ++n) {
+      const auto* q8 = static_cast<const std::uint8_t*>(dq) +
+                       qfn_mmq_q8_1_bytes(maxn - n, k);
+      std::vector<std::uint32_t> ref(stride), got(stride);
+      for (int mode : {0, 1}) {
+        const unsigned byte = mode ? 0x5A : 0xA5;
+        CheckHip(hipMemset(dy, byte, stride * sizeof(float)), "shared31 guard");
+        auto* out = dy + n * r + 4;
+        if (!mode) {
+          if (qfn_mmq_q8_0_dense_vec_preq(router, nullptr, q8, dy, r, n, k,
+                                          nullptr) ||
+              qfn_mmq_q8_0_dense_vec_preq(up, gate, q8, out, u, n, k, nullptr))
+            throw std::runtime_error("shared31 reference failed");
+        } else if (qfn_mmq_router_shared31(router, up, gate, q8, dy, out, n,
+                                           nullptr)) {
+          throw std::runtime_error("shared31 launch failed");
+        }
+        auto& bits = mode ? got : ref;
+        CheckHip(hipMemcpy(bits.data(), dy, stride * sizeof(float),
+                           hipMemcpyDeviceToHost),
+                 "shared31 read");
+        for (int i = 0; i < stride; ++i) {
+          if ((i >= r * n && i < r * n + 4) || i >= (r + u) * n + 4) {
+            if (bits[i] != byte * 0x01010101U)
+              throw std::runtime_error("shared31 output overrun");
+            bits[i] = 0;
+          }
+        }
+      }
+      if (ref != got) {
+        const auto index =
+            std::mismatch(ref.begin(), ref.end(), got.begin()).first -
+            ref.begin();
+        int rr = 0, gg = 0;
+        for (int i = 0; i < stride; ++i)
+          if (ref[i] != got[i])
+            (i < r * n ? rr : gg)++;
+        ++mismatches;
+        std::fprintf(stderr,
+                     "DIFF31 n=%d trial=%d router=%d gated=%d idx=%td ref=%08x "
+                     "got=%08x\n",
+                     n, trial, rr, gg, index, ref[index], got[index]);
+      }
+    }
+  }
+  for (void* ptr :
+       {router, up, gate, dq, static_cast<void*>(dx), static_cast<void*>(dy)})
+    CheckHip(hipFree(ptr), "shared31 free");
+  if (mismatches)
+    throw std::runtime_error("shared31 mismatched trials");
+  std::puts("PASS shared31 Q8 router and gated outputs + guards 24/24");
+}
+
+void CheckKv32() {
+  constexpr int k = 2560, r = 512, u = 512, maxn = 8;
+  constexpr int stride = (r + u) * maxn + 8;
+  const auto upload = [](int rows, std::uint32_t seed) {
+    const auto w = MakeWeights(rows, k, seed, false);
+    void* d = nullptr;
+    CheckHip(hipMalloc(&d, w.blocks.size()), "kv32 weights");
+    CheckHip(
+        hipMemcpy(d, w.blocks.data(), w.blocks.size(), hipMemcpyHostToDevice),
+        "kv32 upload");
+    return d;
+  };
+  void* key = upload(r, 1234567);
+  void* value = upload(u, 2345678);
+  float* dx = nullptr;
+  float* dy = nullptr;
+  void* dq = nullptr;
+  CheckHip(hipMalloc(&dx, k * maxn * sizeof(float)), "kv32 inputs");
+  CheckHip(hipMalloc(&dy, stride * sizeof(float)), "kv32 outputs");
+  CheckHip(hipMalloc(&dq, qfn_mmq_q8_1_bytes(maxn, k)), "kv32 q8");
+  std::vector<float> x(k * maxn);
+  int mismatches = 0;
+  std::uint32_t seed = 4567890;
+  for (int trial = 0; trial < 3; ++trial) {
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      const float scale = trial == 0   ? 2.f
+                          : trial == 1 ? 0.003f
+                                       : (i / 32 % 5 == 0 ? 0.f : 0.25f);
+      x[i] = Uniform(&seed, scale);
+    }
+    CheckHip(hipMemcpy(dx, x.data(), x.size() * sizeof(float),
+                       hipMemcpyHostToDevice),
+             "kv32 input");
+    if (qfn_mmq_quantize_q8_1(dx, dq, maxn, k, nullptr))
+      throw std::runtime_error("kv32 activation quantization failed");
+    for (int n = 1; n <= maxn; ++n) {
+      const auto* q8 = static_cast<const std::uint8_t*>(dq) +
+                       qfn_mmq_q8_1_bytes(maxn - n, k);
+      std::vector<std::uint32_t> ref(stride), got(stride);
+      for (int mode : {0, 1}) {
+        const unsigned byte = mode ? 0x5A : 0xA5;
+        CheckHip(hipMemset(dy, byte, stride * sizeof(float)), "kv32 guard");
+        auto* out = dy + n * r + 4;
+        if (!mode) {
+          if (qfn_mmq_q8_0_dense_vec_preq(key, nullptr, q8, dy, r, n, k,
+                                          nullptr) ||
+              qfn_mmq_q8_0_dense_vec_preq(value, nullptr, q8, out, u, n, k,
+                                          nullptr))
+            throw std::runtime_error("kv32 reference failed");
+        } else if (qfn_mmq_kv32(key, value, q8, dy, out, n, nullptr)) {
+          throw std::runtime_error("kv32 launch failed");
+        }
+        auto& bits = mode ? got : ref;
+        CheckHip(hipMemcpy(bits.data(), dy, stride * sizeof(float),
+                           hipMemcpyDeviceToHost),
+                 "kv32 read");
+        for (int i = 0; i < stride; ++i) {
+          if ((i >= r * n && i < r * n + 4) || i >= (r + u) * n + 4) {
+            if (bits[i] != byte * 0x01010101U)
+              throw std::runtime_error("kv32 output overrun");
+            bits[i] = 0;
+          }
+        }
+      }
+      if (ref != got) {
+        const auto index =
+            std::mismatch(ref.begin(), ref.end(), got.begin()).first -
+            ref.begin();
+        int rr = 0, gg = 0;
+        for (int i = 0; i < stride; ++i)
+          if (ref[i] != got[i])
+            (i < r * n ? rr : gg)++;
+        ++mismatches;
+        std::fprintf(
+            stderr,
+            "DIFF32 n=%d trial=%d key=%d value=%d idx=%td ref=%08x got=%08x\n",
+            n, trial, rr, gg, index, ref[index], got[index]);
+      }
+    }
+  }
+  if (qfn_mmq_kv32(key, value, dq, dy, dy + r + 4, 0, nullptr) != -1 ||
+      qfn_mmq_kv32(key, value, dq, dy, dy + r + 4, 9, nullptr) != -1 ||
+      qfn_mmq_kv32(key, value, dq, dy, dy, 1, nullptr) != -1)
+    throw std::runtime_error(
+        "kv32 accepted invalid shape or overlapping outputs");
+  for (void* ptr :
+       {key, value, dq, static_cast<void*>(dx), static_cast<void*>(dy)})
+    CheckHip(hipFree(ptr), "kv32 free");
+  if (mismatches)
+    throw std::runtime_error("kv32 mismatched trials");
+  std::puts("PASS kv32 Q8 key and value outputs + guards 24/24");
+}
+
 void CheckDecodeGrouping(int rows, int cols, int grouped_tokens = 0) {
   const int tokens = grouped_tokens != 0 ? grouped_tokens
                      : rows == 320 && cols == 10240
@@ -1085,13 +1278,1255 @@ void CheckMtpOutputHead(float input_scale) {
     CheckHip(hipFree(p), "MTP free");
 }
 
+void CheckPack33() {
+  std::uint32_t seed = 4103;
+  for (int m = 1; m <= 8; ++m)
+    for (int p = 0; p < 6; ++p) {
+      std::vector<float> logits(513 * m), values(640 * m);
+      for (auto& v : logits)
+        v = p == 0   ? 0.f
+            : p == 1 ? Uniform(&seed, 5.f)
+                     : float(NextRandom(&seed) % 4);
+      if (p >= 3) {
+        for (int t = 0; t < m; ++t) {
+          auto* row = logits.data() + t * 513;
+          for (int e = 0; e < 512; ++e) {
+            if (p == 3)
+              row[e] = (e >= 496 ? 7.f : -7.f);
+            if (p == 4)
+              row[e] = (e + 1) % 16 <= 1 ? 1.f : -2.f;
+            if (p == 5)
+              row[e] = e == 511 ? 100.f : -100.f;
+          }
+          row[512] = 500.f;  // shared gate is never a routed expert
+        }
+      }
+      for (auto& v : values)
+        v = p ? Uniform(&seed, 2.f) : 0.f;
+      const auto n = qfn_mmq_q8_1_bytes(m, 640);
+      float *x, *l;
+      CheckHip(hipMalloc(&x, 4 * values.size()), "alloc x");
+      CheckHip(hipMalloc(&l, 4 * logits.size()), "alloc l");
+      CheckHip(
+          hipMemcpy(x, values.data(), 4 * values.size(), hipMemcpyHostToDevice),
+          "values");
+      CheckHip(
+          hipMemcpy(l, logits.data(), 4 * logits.size(), hipMemcpyHostToDevice),
+          "logits");
+      const auto stride = 7 * m * 4 + 64;
+      std::vector<unsigned char> result[2];
+      for (int mode = 0; mode <= 1; ++mode) {
+        auto& host = result[mode];
+        host.resize(n + 64 + 2 * stride);
+        unsigned char* y;
+        CheckHip(hipMalloc(&y, host.size()), "alloc results");
+        CheckHip(hipMemset(y, 0xa5, host.size()), "guards");
+        auto* ids = reinterpret_cast<std::int32_t*>(y + n + 64);
+        auto* w = reinterpret_cast<float*>(y + n + 64 + stride);
+        int k = p == 1 ? 7 : (p == 3 ? 32 : 10);
+        if (!mode) {
+          q::RouterTopK(l, 513, ids, w, m, 512, 7, k, nullptr);
+          if (qfn_mmq_quantize_q8_1(x, y, m, 640, nullptr))
+            throw std::runtime_error("PACK33 reference");
+        } else {
+          q::RouterPack33(l, ids, w, m, k, x, y, n / m / 36 * 32, nullptr);
+        }
+        CheckHip(hipGetLastError(), "PACK33 launch");
+        CheckHip(hipMemcpy(host.data(), y, host.size(), hipMemcpyDeviceToHost),
+                 "download");
+        CheckHip(hipFree(y), "free results");
+      }
+      if (result[0] != result[1])
+        throw std::runtime_error("PACK33 mismatch");
+      CheckHip(hipFree(x), "free x");
+      CheckHip(hipFree(l), "free l");
+      std::printf("PACK33 exact m=%d pattern=%d\n", m, p);
+    }
+}
+
+// Two fresh processes, one per switch state, write raw outputs for
+// byte comparison. Deterministic Q8_0 blocks with finite half scales.
+template<bool up = false>
+void CheckHc31(bool test50 = false) {
+  constexpr int m = up ? 10240 : 320, k = up ? 320 : 10240, nt = 8,
+                matrices = 97;
+  constexpr size_t bytes = size_t(m) * (k / 32) * 34;
+  std::vector<std::uint8_t> w(bytes);
+  std::uint32_t seed = 0x121431;
+  for (size_t i = 0; i < w.size(); i += 34) {
+    w[i] = NextRandom(&seed) & 255;
+    w[i + 1] = 0x21 + (NextRandom(&seed) % 20);
+    for (int j = 2; j < 34; j++)
+      w[i + j] = NextRandom(&seed) >> 24;
+  }
+  std::vector<float> x(nt * k);
+  for (auto& v : x)
+    v = Uniform(&seed, 2.0F);
+  std::uint8_t* dw = nullptr;
+  void* dq = nullptr;
+  float *dx = nullptr, *dy = nullptr;
+  hipStream_t s;
+  hipEvent_t a, b;
+  CheckHip(hipStreamCreate(&s), "stream");
+  CheckHip(hipEventCreate(&a), "a");
+  CheckHip(hipEventCreate(&b), "b");
+  CheckHip(hipMalloc(&dw, bytes * matrices), "weights");
+  CheckHip(hipMalloc(&dq, qfn_mmq_q8_1_bytes(nt, k)), "q");
+  CheckHip(hipMalloc(&dx, x.size() * sizeof(float)), "x");
+  CheckHip(hipMalloc(&dy, (nt * m + 8) * matrices * sizeof(float)), "y");
+  const char* flag = std::getenv("SUPERROC_FN_FUSE50");
+  const bool fuse50 = test50 && flag && std::strcmp(flag, "1") == 0;
+  unsigned* arrivals = nullptr;
+  unsigned expected = 0xfffffff8u;
+  std::uint8_t* low = nullptr;
+  constexpr size_t qrow = 16 * 36;
+  if (test50) {
+    if (up || hc48::Mode() != 0 || qfn_mmq_q8_1_bytes(1, 320) != qrow)
+      throw std::runtime_error("FUSE50 requires original Q8 mixer");
+    CheckHip(hipMalloc(&low, matrices * (nt * qrow + 32)), "low q8");
+    CheckHip(hipMalloc(&arrivals, 10 * sizeof(unsigned)), "arrivals");
+    std::vector<unsigned> init(10, expected);
+    CheckHip(hipMemcpy(arrivals, init.data(), 10 * sizeof(unsigned),
+                       hipMemcpyHostToDevice),
+             "init");
+  }
+  static_assert(bytes == hc48::kBytes);
+  const bool packed48 = (hc48::Mode() & (up ? 2 : 1)) != 0;
+  std::vector<std::uint8_t> packed(packed48 ? bytes : 0);
+  for (int j = 0; j < matrices; ++j) {
+    w[2 + j] = std::uint8_t(j + 1);
+    if (test50)
+      for (size_t b = 0; b < bytes; b += 34 * 320)
+        w[b + 2] = std::uint8_t(j + 1);
+    if (packed48)
+      hc48::Pack(packed.data(), w.data());
+    CheckHip(hipMemcpy(dw + j * bytes, packed48 ? packed.data() : w.data(),
+                       bytes, hipMemcpyHostToDevice),
+             "W");
+  }
+  CheckHip(hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice), "X");
+  if (qfn_mmq_quantize_q8_1(dx, dq, nt, k, s))
+    throw std::runtime_error("quant");
+  CheckHip(hipStreamSynchronize(s), "pre");
+  auto* f =
+      std::fopen(test50 ? "fuse50.bin" : (up ? "up33.bin" : "hc31.bin"), "wx");
+  if (!f)
+    throw std::runtime_error("file");
+  for (int n = 1; n <= nt; ++n) {
+    auto run = [&](int i) {
+      auto* z = test50 ? low + i * (n * qrow + 32) + 16 : nullptr;
+      auto* dst = dy + i * (n * m + 8) + 4;
+      if (fuse50) {
+        if (qfn_mmq_hc50_preq(dw + i * bytes, dq, dst, z, arrivals, n, s))
+          throw std::runtime_error("fused projection");
+        return;
+      }
+      if (packed48 ? qfn_mmq_hc48_preq(dw + i * bytes, dq,
+                                       dy + i * (n * m + 8) + 4, m, n, k, s)
+                   : qfn_mmq_q8_0_dense_vec_preq(dw + i * bytes, nullptr, dq,
+                                                 dy + i * (n * m + 8) + 4, m, n,
+                                                 k, s))
+        throw std::runtime_error("projection");
+      if (test50 && !q::SiluScaleQ8_1(dst, 0.25f, n, 320, 512, z, s))
+        throw std::runtime_error("reference silu");
+    };
+    run(0);
+    CheckHip(hipStreamSynchronize(s), "warm");
+    std::vector<std::uint32_t> y((n * m + 8) * matrices);
+    CheckHip(hipMemset(dy, 0xa5, y.size() * 4), "redzones");
+    std::vector<std::uint8_t> codes(test50 ? matrices * (n * qrow + 32) : 0);
+    if (test50)
+      CheckHip(hipMemset(low, 0xa5, codes.size()), "q8 guards");
+    hipGraph_t g;
+    hipGraphExec_t exec;
+    CheckHip(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal), "capture");
+    for (int j = 0; j < matrices; ++j)
+      run(j);
+    CheckHip(hipStreamEndCapture(s, &g), "graph");
+    if (test50) {
+      size_t nodes = 0;
+      CheckHip(hipGraphGetNodes(g, nullptr, &nodes), "count nodes");
+      if (nodes != size_t(matrices) * (fuse50 ? 1 : 2))
+        throw std::runtime_error("FUSE50 launch count");
+      std::printf("FUSE50 graph n=%d nodes=%zu\n", n, nodes);
+    }
+    CheckHip(hipGraphInstantiate(&exec, g, nullptr, nullptr, 0), "instantiate");
+    for (int j = 0; j < 3; ++j)
+      CheckHip(hipGraphLaunch(exec, s), "warmup");
+    float samples[5];
+    for (auto& ms : samples) {
+      CheckHip(hipEventRecord(a, s), "start");
+      for (int j = 0; j < 12; ++j)
+        CheckHip(hipGraphLaunch(exec, s), "replay");
+      CheckHip(hipEventRecord(b, s), "end");
+      CheckHip(hipEventSynchronize(b), "sync");
+      CheckHip(hipEventElapsedTime(&ms, a, b), "ms");
+      ms /= 12;
+    }
+    std::sort(samples, samples + 5);
+    CheckHip(hipMemcpy(y.data(), dy, y.size() * 4, hipMemcpyDeviceToHost),
+             "result");
+    for (int j = 0; j < matrices; ++j) {
+      auto* z = y.data() + j * (n * m + 8);
+      for (int l = 0; l < 4; l++)
+        if (z[l] != 0xa5a5a5a5u || z[n * m + 4 + l] != 0xa5a5a5a5u)
+          throw std::runtime_error("hc guard");
+      for (int l = 4; l < n * m + 4; l++)
+        if (z[l] == 0xa5a5a5a5u || (z[l] & 0x7f800000u) == 0x7f800000u)
+          throw std::runtime_error("hc invalid");
+    }
+    if (std::fwrite(y.data(), 4, y.size(), f) != y.size())
+      throw std::runtime_error("write");
+    if (test50) {
+      CheckHip(
+          hipMemcpy(codes.data(), low, codes.size(), hipMemcpyDeviceToHost),
+          "q8 result");
+      for (int j = 0; j < matrices; ++j) {
+        const auto* start = codes.data() + j * (n * qrow + 32);
+        for (size_t l = 0; l < 16; l++)
+          if (start[l] != 0xa5 || start[n * qrow + 16 + l] != 0xa5)
+            throw std::runtime_error("FUSE50 q8 guard");
+        for (int t = 0; t < n; t++)
+          for (size_t l = 10 * 36; l < qrow; l++)
+            if (start[16 + t * qrow + l] != 0xa5)
+              throw std::runtime_error("FUSE50 q8 padding");
+      }
+      for (int replay = 0; replay < 2; ++replay) {
+        CheckHip(hipMemsetAsync(dy, 0xa5, y.size() * 4, s), "reset f32");
+        CheckHip(hipMemsetAsync(low, 0xa5, codes.size(), s), "reset q8");
+        CheckHip(hipGraphLaunch(exec, s), "replay after reset");
+        CheckHip(hipStreamSynchronize(s), "replay sync");
+        auto yy = y;
+        auto cc = codes;
+        CheckHip(hipMemcpy(yy.data(), dy, yy.size() * 4, hipMemcpyDeviceToHost),
+                 "repeat f32");
+        CheckHip(hipMemcpy(cc.data(), low, cc.size(), hipMemcpyDeviceToHost),
+                 "repeat q8");
+        if (yy != y || cc != codes)
+          throw std::runtime_error("FUSE50 replay drift");
+      }
+      if (fuse50)
+        expected += 8u * (1u + matrices * (3u + 5u * 12u + 2u));
+      unsigned actual[10];
+      CheckHip(
+          hipMemcpy(actual, arrivals, sizeof(actual), hipMemcpyDeviceToHost),
+          "arrivals");
+      for (auto v : actual)
+        if (v != expected)
+          throw std::runtime_error("FUSE50 counter");
+      if (std::fwrite(codes.data(), 1, codes.size(), f) != codes.size())
+        throw std::runtime_error("write q8");
+    }
+    std::printf("%s n=%d median_ms=%.6f low=%.6f high=%.6f\n",
+                test50 ? "FUSE50" : (up ? "UP33" : "HC31"), n, samples[2],
+                samples[0], samples[4]);
+    CheckHip(hipGraphExecDestroy(exec), "release");
+    CheckHip(hipGraphDestroy(g), "release graph");
+  }
+  if (std::fclose(f))
+    throw std::runtime_error("close");
+  if (test50) {
+    CheckHip(hipFree(low), "free low");
+    CheckHip(hipFree(arrivals), "free arrivals");
+  }
+  CheckHip(hipFree(dw), "W");
+  CheckHip(hipFree(dx), "X");
+  CheckHip(hipFree(dy), "Y");
+  CheckHip(hipFree(dq), "Q");
+  CheckHip(hipEventDestroy(a), "a");
+  CheckHip(hipEventDestroy(b), "b");
+  CheckHip(hipStreamDestroy(s), "stream");
+}
+
+template<bool wide = false>
+void CheckFuse55() {
+  const char* mode = std::getenv("SUPERROC_FN_FUSE55");
+  const bool fused = !wide && mode && std::strcmp(mode, "1") == 0;
+  constexpr int m = 97, k = 320, width = 10240, h = 2560, nt = wide ? 8 : 3;
+  constexpr int first = wide ? 4 : 1;
+  const bool pack56 = hc56::Use(first);
+  const bool retain_raw = pack56 && !hc56::Use(nt);
+  static_assert(size_t(width) * 10 * 34 == hc48::kBytes);
+  constexpr size_t bytes = width * 10 * 34, iw = 4 * width;
+  std::uint32_t seed = 0x551214;
+  hipStream_t s;
+  hipEvent_t a, b;
+  CheckHip(hipStreamCreate(&s), "stream");
+  CheckHip(hipEventCreate(&a), "start");
+  CheckHip(hipEventCreate(&b), "end");
+  std::vector<void*> allocs;
+  auto allocate = [&](size_t size) {
+    void* z = nullptr;
+    CheckHip(hipMalloc(&z, size), "FUSE55 allocate");
+    allocs.push_back(z);
+    return static_cast<std::uint8_t*>(z);
+  };
+  auto* w = allocate(m * bytes);
+  auto* x = reinterpret_cast<float*>(allocate(nt * k * 4));
+  auto* lo = allocate(qfn_mmq_q8_1_bytes(nt, k));
+  auto* xn = reinterpret_cast<float*>(allocate(m * nt * width * 4));
+  auto* inject_w = reinterpret_cast<float*>(allocate(m * iw * 4));
+  auto* raw = retain_raw ? allocate(m * bytes) : w;
+  std::vector<std::uint8_t> weights(bytes), packed(pack56 ? bytes : 0);
+  for (int j = 0; j < m; ++j) {
+    for (size_t r = 0; r < bytes; r += 34) {
+      weights[r] = NextRandom(&seed) & 255;
+      weights[r + 1] = 0x10 + NextRandom(&seed) % 15;
+      for (int i = 2; i < 34; ++i)
+        weights[r + i] = NextRandom(&seed) >> 24;
+    }
+    if (retain_raw)
+      CheckHip(hipMemcpy(raw + j * bytes, weights.data(), bytes,
+                         hipMemcpyHostToDevice),
+               "raw");
+    if (pack56)
+      hc56::Pack(packed.data(), weights.data());
+    CheckHip(hipMemcpy(w + j * bytes, pack56 ? packed.data() : weights.data(),
+                       bytes, hipMemcpyHostToDevice),
+             "weights");
+  }
+  auto randomize = [&](float* ptr, size_t count, float scale) {
+    std::vector<float> v(count);
+    for (auto& z : v)
+      z = Uniform(&seed, scale);
+    CheckHip(hipMemcpy(ptr, v.data(), count * 4, hipMemcpyHostToDevice),
+             "activation");
+  };
+  randomize(x, nt * k, 1.75f);
+  randomize(xn, m * nt * width, 2.5f);
+  randomize(inject_w, m * iw, 0.25f);
+  if (qfn_mmq_quantize_q8_1(x, lo, nt, k, s))
+    throw std::runtime_error("FUSE55 low");
+  CheckHip(hipStreamSynchronize(s), "FUSE55 low sync");
+  FILE* f = std::fopen(wide ? "wide56.bin" : "fuse55.bin", "wx");
+  if (!f)
+    throw std::runtime_error("FUSE56 open");
+  for (int n = first; n <= nt; ++n) {
+    const bool packed56 = hc56::Use(n);
+    const size_t sizes[6] = {size_t(n * width * 4), size_t(n * h * 4),
+                             size_t(n * 40 * 4),    qfn_mmq_q8_1_bytes(n, h),
+                             size_t(n * h),         size_t(n * 80 * 4)};
+    const char* names[] = {"gate", "mixed", "inject", "q8", "fp4-q", "fp4-d"};
+    std::uint8_t* buf[6];
+    for (int i = 0; i < 6; ++i) {
+      buf[i] = allocate(m * (sizes[i] + 32));
+      CheckHip(hipMemset(buf[i], 0xa5, m * (sizes[i] + 32)), "guard");
+    }
+    auto run = [&](int j, bool debug) {
+      auto ptr = [&](int i) { return buf[i] + j * (sizes[i] + 32) + 16; };
+      auto* y = reinterpret_cast<float*>(ptr(0));
+      auto* mixed = reinterpret_cast<float*>(ptr(1));
+      auto* inject = reinterpret_cast<float*>(ptr(2));
+      auto* q8 = ptr(3);
+      auto* codes = reinterpret_cast<std::int8_t*>(ptr(4));
+      auto* scales = reinterpret_cast<float*>(ptr(5));
+      const float* v = xn + j * nt * width;
+      const float* wt = inject_w + j * iw;
+      if (packed56) {
+        const auto project = hc59::Mode(n) ? qfn_hc59 : qfn_hc56;
+        if (project(w + j * bytes, lo, v, wt, mixed, inject, q8, codes, scales,
+                    n, s, debug ? y : nullptr))
+          throw std::runtime_error("FUSE56 launch");
+      } else if (fused) {
+        if (qfn_hc55(w + j * bytes, lo, v, wt, mixed, inject, q8, codes, scales,
+                     n, s, debug ? y : nullptr))
+          throw std::runtime_error("FUSE55 launch");
+      } else {
+        if (qfn_mmq_q8_0_dense_vec_preq(raw + j * bytes, nullptr, lo, y, width,
+                                        n, k, s))
+          throw std::runtime_error("Q8 up");
+        q::HcMixEpilogue(v, y, wt, mixed, inject, n, h, 4, s, q8, codes,
+                         scales);
+      }
+    };
+    run(0, false);
+    CheckHip(hipStreamSynchronize(s), "warm");
+    hipGraph_t g;
+    hipGraphExec_t exec;
+    CheckHip(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal), "capture");
+    for (int j = 0; j < m; ++j)
+      run(j, false);
+    CheckHip(hipStreamEndCapture(s, &g), "graph");
+    size_t nodes = 0;
+    CheckHip(hipGraphGetNodes(g, nullptr, &nodes), "nodes");
+    if (nodes != size_t(m) * ((fused || packed56) ? 1 : 2))
+      throw std::runtime_error("FUSE55 graph count");
+    CheckHip(hipGraphInstantiate(&exec, g, nullptr, nullptr, 0), "instantiate");
+    for (int j = 0; j < 3; ++j)
+      CheckHip(hipGraphLaunch(exec, s), "warm");
+    float ms[5];
+    for (auto& sample : ms) {
+      CheckHip(hipEventRecord(a, s), "start");
+      for (int j = 0; j < 12; ++j)
+        CheckHip(hipGraphLaunch(exec, s), "replay");
+      CheckHip(hipEventRecord(b, s), "end");
+      CheckHip(hipEventSynchronize(b), "sync");
+      CheckHip(hipEventElapsedTime(&sample, a, b), "timer");
+      sample /= 12;
+    }
+    std::sort(ms, ms + 5);
+    std::printf("FUSE55 n=%d nodes=%zu median_ms=%.6f low=%.6f high=%.6f\n", n,
+                nodes, ms[2], ms[0], ms[4]);
+    std::vector<std::uint8_t> timed[6];
+    for (int i = 1; i < 6; ++i) {
+      timed[i].resize(m * (sizes[i] + 32));
+      CheckHip(hipMemcpy(timed[i].data(), buf[i], timed[i].size(),
+                         hipMemcpyDeviceToHost),
+               "timed");
+    }
+    // Separate, untimed pass exports all gates for pinpointing a mismatch.
+    for (int i = 0; i < 6; i++)
+      CheckHip(hipMemsetAsync(buf[i], 0xa5, m * (sizes[i] + 32), s), "reset");
+    for (int j = 0; j < m; ++j)
+      run(j, true);
+    CheckHip(hipStreamSynchronize(s), "debug sync");
+    for (int i = 0; i < 6; i++) {
+      std::vector<std::uint8_t> v(m * (sizes[i] + 32));
+      CheckHip(hipMemcpy(v.data(), buf[i], v.size(), hipMemcpyDeviceToHost),
+               "read");
+      if (i && timed[i] != v)
+        throw std::runtime_error("FUSE55 replay drift");
+      for (int j = 0; j < m; j++) {
+        const auto* z = v.data() + j * (sizes[i] + 32);
+        for (size_t l = 0; l < 16; l++)
+          if (z[l] != 0xa5 || z[16 + sizes[i] + l] != 0xa5)
+            throw std::runtime_error("FUSE55 guard");
+        if (i <= 2 || i == 5)
+          for (size_t l = 16; l < 16 + sizes[i]; l += 4) {
+            std::uint32_t bits;
+            std::memcpy(&bits, z + l, 4);
+            if (bits == 0xa5a5a5a5u || (bits & 0x7f800000u) == 0x7f800000u)
+              throw std::runtime_error("FUSE55 invalid F32");
+          }
+      }
+      std::printf("FUSE55 n=%d section=%s bytes=%zu\n", n, names[i], v.size());
+      if (std::fwrite(v.data(), 1, v.size(), f) != v.size())
+        throw std::runtime_error("FUSE55 write");
+    }
+    CheckHip(hipGraphExecDestroy(exec), "exec");
+    CheckHip(hipGraphDestroy(g), "graph");
+  }
+  if (std::fclose(f))
+    throw std::runtime_error("fuse55 close");
+  for (void* z : allocs)
+    CheckHip(hipFree(z), "free");
+  CheckHip(hipEventDestroy(a), "a");
+  CheckHip(hipEventDestroy(b), "b");
+  CheckHip(hipStreamDestroy(s), "stream");
+}
+
+void CheckQ4Mix62() {
+  constexpr int m = 80, k = 256, width = 8192, h = 2048, nt = 8, first = 1;
+  const bool pack62 = q4mix62::Up(first);
+  const bool retain_raw = pack62 && !q4mix62::Up(nt);
+  static_assert(size_t(width) * 8 * 34 == q4mix62::kBytes);
+  if (qfn_mmq_q8_1_bytes(1, k) != 16 * 36)
+    throw std::runtime_error("Q4MIX62 unexpected low row stride");
+  constexpr size_t bytes = width * 8 * 34, iw = 4 * width;
+  std::uint32_t seed = 0x551214;
+  hipStream_t s;
+  hipEvent_t a, b;
+  CheckHip(hipStreamCreate(&s), "stream");
+  CheckHip(hipEventCreate(&a), "start");
+  CheckHip(hipEventCreate(&b), "end");
+  std::vector<void*> allocs;
+  auto allocate = [&](size_t size) {
+    void* z = nullptr;
+    CheckHip(hipMalloc(&z, size), "Q4MIX62 allocate");
+    allocs.push_back(z);
+    return static_cast<std::uint8_t*>(z);
+  };
+  auto* w = allocate(m * bytes);
+  auto* x = reinterpret_cast<float*>(allocate(nt * k * 4));
+  auto* lo = allocate(qfn_mmq_q8_1_bytes(nt, k));
+  auto* xn = reinterpret_cast<float*>(allocate(m * nt * width * 4));
+  auto* inject_w = reinterpret_cast<float*>(allocate(m * iw * 4));
+  auto* raw = retain_raw ? allocate(m * bytes) : w;
+  std::vector<std::uint8_t> weights(bytes), packed(pack62 ? bytes : 0);
+  for (int j = 0; j < m; ++j) {
+    for (size_t r = 0; r < bytes; r += 34) {
+      weights[r] = NextRandom(&seed) & 255;
+      weights[r + 1] = 0x10 + NextRandom(&seed) % 15;
+      for (int i = 2; i < 34; ++i)
+        weights[r + i] = NextRandom(&seed) >> 24;
+    }
+    if (retain_raw)
+      CheckHip(hipMemcpy(raw + j * bytes, weights.data(), bytes,
+                         hipMemcpyHostToDevice),
+               "raw");
+    if (pack62)
+      q4mix62::Pack(packed.data(), weights.data());
+    CheckHip(hipMemcpy(w + j * bytes, pack62 ? packed.data() : weights.data(),
+                       bytes, hipMemcpyHostToDevice),
+             "weights");
+  }
+  auto randomize = [&](float* ptr, size_t count, float scale) {
+    std::vector<float> v(count);
+    for (auto& z : v)
+      z = Uniform(&seed, scale);
+    CheckHip(hipMemcpy(ptr, v.data(), count * 4, hipMemcpyHostToDevice),
+             "activation");
+  };
+  randomize(x, nt * k, 1.75f);
+  randomize(xn, m * nt * width, 2.5f);
+  randomize(inject_w, m * iw, 0.25f);
+  if (qfn_mmq_quantize_q8_1(x, lo, nt, k, s))
+    throw std::runtime_error("Q4MIX62 low");
+  CheckHip(hipStreamSynchronize(s), "Q4MIX62 low sync");
+  FILE* f = std::fopen("q4mix62.bin", "wx");
+  if (!f)
+    throw std::runtime_error("Q4MIX62 open");
+  for (int n = first; n <= nt; ++n) {
+    const bool packed62 = q4mix62::Up(n);
+    const size_t sizes[6] = {size_t(n * width * 4), size_t(n * h * 4),
+                             size_t(n * 32 * 4),    qfn_mmq_q8_1_bytes(n, h),
+                             size_t(n * h),         size_t(n * 64 * 4)};
+    const char* names[] = {"gate", "mixed", "inject", "q8", "fp4-q", "fp4-d"};
+    std::uint8_t* buf[6];
+    for (int i = 0; i < 6; ++i) {
+      buf[i] = allocate(m * (sizes[i] + 32));
+      CheckHip(hipMemset(buf[i], 0xa5, m * (sizes[i] + 32)), "guard");
+    }
+    auto run = [&](int j, bool debug) {
+      auto ptr = [&](int i) { return buf[i] + j * (sizes[i] + 32) + 16; };
+      auto* y = reinterpret_cast<float*>(ptr(0));
+      auto* mixed = reinterpret_cast<float*>(ptr(1));
+      auto* inject = reinterpret_cast<float*>(ptr(2));
+      auto* q8 = ptr(3);
+      auto* codes = reinterpret_cast<std::int8_t*>(ptr(4));
+      auto* scales = reinterpret_cast<float*>(ptr(5));
+      const float* v = xn + j * nt * width;
+      const float* wt = inject_w + j * iw;
+      if (packed62) {
+        const auto project = qfn_q4mix62;
+        if (project(w + j * bytes, lo, v, wt, mixed, inject, q8, codes, scales,
+                    n, s, debug ? y : nullptr))
+          throw std::runtime_error("Q4MIX62 launch");
+      } else {
+        if (qfn_mmq_q8_0_dense_vec_preq(raw + j * bytes, nullptr, lo, y, width,
+                                        n, k, s))
+          throw std::runtime_error("Q8 up");
+        q::HcMixEpilogue(v, y, wt, mixed, inject, n, h, 4, s, q8, codes,
+                         scales);
+      }
+    };
+    run(0, false);
+    CheckHip(hipStreamSynchronize(s), "warm");
+    hipGraph_t g;
+    hipGraphExec_t exec;
+    CheckHip(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal), "capture");
+    for (int j = 0; j < m; ++j)
+      run(j, false);
+    CheckHip(hipStreamEndCapture(s, &g), "graph");
+    size_t nodes = 0;
+    CheckHip(hipGraphGetNodes(g, nullptr, &nodes), "nodes");
+    if (nodes != size_t(m) * ((packed62) ? 1 : 2))
+      throw std::runtime_error("Q4MIX62 graph count");
+    CheckHip(hipGraphInstantiate(&exec, g, nullptr, nullptr, 0), "instantiate");
+    for (int j = 0; j < 3; ++j)
+      CheckHip(hipGraphLaunch(exec, s), "warm");
+    float ms[5];
+    for (auto& sample : ms) {
+      CheckHip(hipEventRecord(a, s), "start");
+      for (int j = 0; j < 12; ++j)
+        CheckHip(hipGraphLaunch(exec, s), "replay");
+      CheckHip(hipEventRecord(b, s), "end");
+      CheckHip(hipEventSynchronize(b), "sync");
+      CheckHip(hipEventElapsedTime(&sample, a, b), "timer");
+      sample /= 12;
+    }
+    std::sort(ms, ms + 5);
+    std::printf("Q4MIX62 n=%d nodes=%zu median_ms=%.6f low=%.6f high=%.6f\n", n,
+                nodes, ms[2], ms[0], ms[4]);
+    std::vector<std::uint8_t> timed[6];
+    for (int i = 1; i < 6; ++i) {
+      timed[i].resize(m * (sizes[i] + 32));
+      CheckHip(hipMemcpy(timed[i].data(), buf[i], timed[i].size(),
+                         hipMemcpyDeviceToHost),
+               "timed");
+    }
+    // Separate, untimed pass exports all gates for pinpointing a mismatch.
+    for (int i = 0; i < 6; i++)
+      CheckHip(hipMemsetAsync(buf[i], 0xa5, m * (sizes[i] + 32), s), "reset");
+    for (int j = 0; j < m; ++j)
+      run(j, true);
+    CheckHip(hipStreamSynchronize(s), "debug sync");
+    for (int i = 0; i < 6; i++) {
+      std::vector<std::uint8_t> v(m * (sizes[i] + 32));
+      CheckHip(hipMemcpy(v.data(), buf[i], v.size(), hipMemcpyDeviceToHost),
+               "read");
+      if (i && timed[i] != v)
+        throw std::runtime_error("Q4MIX62 replay drift");
+      for (int j = 0; j < m; j++) {
+        const auto* z = v.data() + j * (sizes[i] + 32);
+        for (size_t l = 0; l < 16; l++)
+          if (z[l] != 0xa5 || z[16 + sizes[i] + l] != 0xa5)
+            throw std::runtime_error("Q4MIX62 guard");
+        if (i <= 2 || i == 5)
+          for (size_t l = 16; l < 16 + sizes[i]; l += 4) {
+            std::uint32_t bits;
+            std::memcpy(&bits, z + l, 4);
+            if (bits == 0xa5a5a5a5u || (bits & 0x7f800000u) == 0x7f800000u)
+              throw std::runtime_error("Q4MIX62 invalid F32");
+          }
+      }
+      std::printf("Q4MIX62 n=%d section=%s bytes=%zu\n", n, names[i], v.size());
+      if (std::fwrite(v.data(), 1, v.size(), f) != v.size())
+        throw std::runtime_error("Q4MIX62 write");
+    }
+    CheckHip(hipGraphExecDestroy(exec), "exec");
+    CheckHip(hipGraphDestroy(g), "graph");
+  }
+  if (std::fclose(f))
+    throw std::runtime_error("fuse55 close");
+  for (void* z : allocs)
+    CheckHip(hipFree(z), "free");
+  CheckHip(hipEventDestroy(a), "a");
+  CheckHip(hipEventDestroy(b), "b");
+  CheckHip(hipStreamDestroy(s), "stream");
+}
+
+template<int k = 2560>
+void CheckHead30() {
+  constexpr int rows = 248320, maxn = 8;
+  constexpr std::size_t block = 210,
+                        bytes = std::size_t(rows) * (k / 256) * block;
+  std::vector<std::uint8_t> w(bytes);
+  std::uint32_t seed = 0x6B30u;
+  for (std::size_t i = 0; i < bytes; i += block) {
+    for (std::size_t j = 0; j < 208; j += 4) {
+      const auto word = NextRandom(&seed);
+      std::memcpy(w.data() + i + j, &word, sizeof(word));
+    }
+    w[i + 208] = static_cast<std::uint8_t>(NextRandom(&seed));
+    w[i + 209] = static_cast<std::uint8_t>(0x24 + NextRandom(&seed) % 20);
+  }
+  std::vector<float> x(maxn * k);
+  for (auto& v : x)
+    v = Uniform(&seed, 2.0F);
+  void* dw = nullptr;
+  void* dq = nullptr;
+  float* dx = nullptr;
+  float* dy = nullptr;
+  CheckHip(hipMalloc(&dw, bytes), "head30 weights");
+  CheckHip(hipMalloc(&dq, qfn_mmq_q8_1_bytes(maxn, k)), "head30 quantized");
+  CheckHip(hipMalloc(&dx, x.size() * sizeof(float)), "head30 inputs");
+  CheckHip(hipMalloc(&dy, (maxn * rows + 8) * sizeof(float)), "head30 logits");
+  CheckHip(hipMemcpy(dw, w.data(), bytes, hipMemcpyHostToDevice), "head30 W");
+  CheckHip(
+      hipMemcpy(dx, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice),
+      "head30 X");
+  if (qfn_mmq_quantize_q8_1(dx, dq, maxn, k, nullptr))
+    throw std::runtime_error("head30 quantization");
+  auto* file = std::fopen("head30.bin", "wx");
+  if (!file)
+    throw std::runtime_error("head30 output file");
+  const auto stride = qfn_mmq_q8_1_bytes(1, k);
+  for (int n = 1; n <= maxn; ++n) {
+    std::vector<std::uint32_t> y(n * rows + 8);
+    CheckHip(hipMemset(dy, 0xA5, y.size() * sizeof(float)), "head30 guard");
+    const auto* q = static_cast<const std::uint8_t*>(dq) + (maxn - n) * stride;
+    if (qfn_mmq_q6_K_dense_vec_preq(dw, q, dy + 4, rows, n, k, nullptr))
+      throw std::runtime_error("head30 projection");
+    if constexpr (k == 2048) {
+      hipEvent_t start, stop;
+      CheckHip(hipEventCreate(&start), "start");
+      CheckHip(hipEventCreate(&stop), "stop");
+      float samples[7]{};
+      for (auto& ms : samples) {
+        CheckHip(hipEventRecord(start, nullptr), "start");
+        for (int r = 0; r < 7; ++r)
+          if (qfn_mmq_q6_K_dense_vec_preq(dw, q, dy + 4, rows, n, k, nullptr))
+            throw std::runtime_error("head68 projection");
+        CheckHip(hipEventRecord(stop, nullptr), "stop");
+        CheckHip(hipEventSynchronize(stop), "sync");
+        CheckHip(hipEventElapsedTime(&ms, start, stop), "elapsed");
+      }
+      std::sort(samples, samples + 7);
+      std::printf("HEAD68 n=%d ms=%.5f\n", n, samples[3] / 7.0);
+      CheckHip(hipEventDestroy(start), "start");
+      CheckHip(hipEventDestroy(stop), "stop");
+    }
+    CheckHip(hipMemcpy(y.data(), dy, y.size() * sizeof(float),
+                       hipMemcpyDeviceToHost),
+             "head30 download");
+    for (int i = 0; i < 4; ++i) {
+      if (y[i] != 0xA5A5A5A5u || y[n * rows + 4 + i] != 0xA5A5A5A5u)
+        throw std::runtime_error("head30 output guard changed");
+    }
+    if (std::fwrite(y.data() + 4, sizeof(float), n * rows, file) !=
+        std::size_t(n * rows))
+      throw std::runtime_error("head30 write");
+    std::cout << "HEAD30 guards passed n=" << n << '\n';
+  }
+  if (std::fclose(file))
+    throw std::runtime_error("head30 close");
+  CheckHip(hipFree(dw), "head30 W free");
+  CheckHip(hipFree(dx), "head30 X free");
+  CheckHip(hipFree(dq), "head30 quantized free");
+  CheckHip(hipFree(dy), "head30 logits free");
+}
+
 }  // namespace
+
+#include "src/core/rocm_fp4/fn_dense47.hpp"
+#include "src/core/rocm_fp4/q4_dense69.hpp"
+#include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
+#include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+
+static void CheckQ4Dense69() {
+  namespace pack = superroc::core::q4dense69;
+  constexpr int a = 8192, b = 4096, c = 64, k = 2048, guard = 32;
+  constexpr int capacity = 8 * (a + b + c) + 4 * guard;
+  constexpr int banks = 6;
+  constexpr int dual = SUPERROC_FP4_Q4_0_ROCMFP4;
+  constexpr int fast = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
+  std::uint32_t seed = 0x695065u;
+  struct Storage {
+    std::vector<void*> ptrs;
+    ~Storage() {
+      for (void* p : ptrs)
+        (void)hipFree(p);
+    }
+  } storage;
+  auto upload = [&]<class T>(const std::vector<T>& host) {
+    T* p = nullptr;
+    const auto size = host.size() * sizeof(T);
+    CheckHip(hipMalloc(&p, size), "DENSE69 allocate");
+    storage.ptrs.push_back(p);
+    CheckHip(hipMemcpy(p, host.data(), size, hipMemcpyHostToDevice),
+             "DENSE69 copy");
+    return p;
+  };
+  std::vector<std::uint8_t> raw(pack::kBytes), enc(raw.size());
+  std::vector<std::uint8_t> out(pack::kOutBytes), outenc(out.size());
+  std::vector<std::int8_t> quants(8 * 4096);
+  std::vector<float> scales(8 * 128), input(8 * k);
+  std::vector<__half> ab(c * k);
+  std::vector<float> ref(banks * capacity), got(ref.size());
+  std::uint8_t *dw[banks], *dp[banks], *dwo[banks], *dpo[banks];
+  for (int i = 0; i < banks; ++i) {
+    for (std::size_t j = 0; j < raw.size(); ++j) {
+      const auto r = NextRandom(&seed);
+      raw[j] = j % 18 >= 16 ? 10 + r % 94 : r & 255;
+    }
+    for (std::size_t j = 0; j < out.size(); ++j) {
+      const auto r = NextRandom(&seed);
+      out[j] = j % 17 == 16 ? 10 + r % 94 : r & 255;
+    }
+    pack::Pack(enc.data(), raw.data(), raw.data() + a * 1152);
+    superroc::core::attn48::Pack(outenc.data(), out.data(), 2048 * 128, false);
+    dw[i] = upload(raw);
+    dp[i] = upload(enc);
+    dwo[i] = upload(out);
+    dpo[i] = upload(outenc);
+  }
+  for (auto& v : quants)
+    v = static_cast<int>(NextRandom(&seed) % 255) - 127;
+  for (auto& v : scales)
+    v = (1 + NextRandom(&seed) % 255) / 8192.f;
+  for (auto& v : input)
+    v = Uniform(&seed, 1.7345f);
+  for (auto& v : ab)
+    v = __float2half(Uniform(&seed, 0.042f));
+  auto* dq = upload(quants);
+  auto* dd = upload(scales);
+  auto* dh = upload(ab);
+  auto* dx = upload(input);
+  auto* dr = upload(ref);
+  auto* dy = upload(got);
+  hipStream_t st{};
+  hipEvent_t e0, e1;
+  CheckHip(hipStreamCreateWithFlags(&st, hipStreamNonBlocking), "stream");
+  CheckHip(hipEventCreate(&e0), "start");
+  CheckHip(hipEventCreate(&e1), "end");
+  for (int m : {0, 9}) {
+    if (superroc_fp4_q4_dense69(dp[0], dq, dd, dy, dy + a, dh, dx, dy + a + b,
+                                m, st) != SUPERROC_FP4_ERR_ARG ||
+        superroc_fp4_q4_out69(dpo[0], dq, dd, dy, m, st) !=
+            SUPERROC_FP4_ERR_ARG)
+      throw std::runtime_error("DENSE69 invalid width accepted");
+  }
+  for (int m = 1; m <= 8; ++m) {
+    const int z = 2 * guard + a * m, h = z + guard + b * m;
+    for (int output = 0; output < 2; ++output) {
+      const int size = output ? m * k + 2 * guard : h + m * c + guard;
+      const auto bytes = banks * size * sizeof(float);
+      auto run = [&](bool packed) {
+        for (int i = 0; i < banks; ++i) {
+          float* y = (packed ? dy : dr) + i * size;
+          int rc = 0;
+          if (output) {
+            rc = packed
+                     ? superroc_fp4_q4_out69(dpo[i], dq, dd, y + guard, m, st)
+                     : superroc_fp4_gemv_q8_m(fast, dwo[i], dq, dd, y + guard,
+                                              4096, k, m, st);
+          } else if (packed) {
+            rc = superroc_fp4_q4_dense69(dp[i], dq, dd, y + guard, y + z, dh,
+                                         dx, y + h, m, st);
+          } else {
+            rc = superroc_fp4_gemv_q8_m(dual, dw[i], dq, dd, y + guard, k, a, m,
+                                        st);
+            rc |= superroc_fp4_gemv_q8_m(dual, dw[i] + a * 1152, dq, dd, y + z,
+                                         k, b, m, st);
+            q::SmallGemm(dh, q::WeightType::kF16, dx, y + h, m, c, k, st);
+          }
+          if (rc)
+            throw std::runtime_error("DENSE69 launch");
+        }
+      };
+      auto check = [&]() {
+        CheckHip(hipStreamSynchronize(st), "DENSE69 sync");
+        CheckHip(hipMemcpy(ref.data(), dr, bytes, hipMemcpyDeviceToHost),
+                 "oracle");
+        CheckHip(hipMemcpy(got.data(), dy, bytes, hipMemcpyDeviceToHost),
+                 "output");
+        for (int i = 0; i < banks * size; ++i) {
+          const int j = i % size;
+          const bool value = output ? j >= guard && j < guard + m * k
+                                    : (j >= guard && j < guard + m * a) ||
+                                          (j >= z && j < z + m * b) ||
+                                          (j >= h && j < h + m * c);
+          std::uint32_t bits;
+          std::memcpy(&bits, &ref[i], 4);
+          if ((value ? !std::isfinite(ref[i]) : bits != 0xffffffffu) ||
+              std::memcmp(&ref[i], &got[i], 4)) {
+            std::fprintf(stderr,
+                         "DENSE69 FAIL output=%d m=%d i=%d ref=%a got=%a\n",
+                         output, m, i, ref[i], got[i]);
+            throw std::runtime_error("DENSE69 bit mismatch");
+          }
+        }
+      };
+      CheckHip(hipMemsetAsync(dr, 0xff, bytes, st), "clear oracle");
+      CheckHip(hipMemsetAsync(dy, 0xff, bytes, st), "clear output");
+      run(false);
+      run(true);
+      check();
+      float med[2];
+      for (int packed = 0; packed < 2; ++packed) {
+        hipGraph_t graph{};
+        hipGraphExec_t exec{};
+        CheckHip(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal),
+                 "capture");
+        run(packed);
+        CheckHip(hipStreamEndCapture(st, &graph), "end capture");
+        std::size_t nodes = 0;
+        CheckHip(hipGraphGetNodes(graph, nullptr, &nodes), "nodes");
+        if (nodes !=
+            static_cast<std::size_t>(banks * (output || packed ? 1 : 3)))
+          throw std::runtime_error("DENSE69 graph count");
+        CheckHip(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+                 "instantiate");
+        CheckHip(hipMemsetAsync(packed ? dy : dr, 0xff, bytes, st),
+                 "clear replay");
+        CheckHip(hipGraphLaunch(exec, st), "warm");
+        check();
+        float times[7];
+        for (auto& ms : times) {
+          CheckHip(hipEventRecord(e0, st), "record start");
+          for (int rep = 0; rep < 5; ++rep)
+            CheckHip(hipGraphLaunch(exec, st), "replay");
+          CheckHip(hipEventRecord(e1, st), "record end");
+          CheckHip(hipEventSynchronize(e1), "timing");
+          CheckHip(hipEventElapsedTime(&ms, e0, e1), "elapsed");
+        }
+        check();
+        std::sort(times, times + 7);
+        med[packed] = times[3] * 1000.f / (5 * banks);
+        CheckHip(hipGraphExecDestroy(exec), "free exec");
+        CheckHip(hipGraphDestroy(graph), "free graph");
+      }
+      std::printf(
+          "DENSE69 %s m=%d exact guards=ok nodes=ok base_us=%.4f "
+          "packed_us=%.4f\n",
+          output ? "output" : "input", m, med[0], med[1]);
+    }
+  }
+  CheckHip(hipEventDestroy(e0), "free e0");
+  CheckHip(hipEventDestroy(e1), "free e1");
+  CheckHip(hipStreamDestroy(st), "free stream");
+}
+
+static void CheckAlpha32() {
+  constexpr int k = 2560, a = 10240, b = 6144, c = 96, rb = 1360, guard = 32;
+  constexpr int capacity = 8 * (a + b + c) + 4 * guard;
+  constexpr auto bytes = capacity * sizeof(float);
+  std::vector<std::uint8_t> weights((a + b) * rb + 64);
+  std::vector<std::int8_t> quants(8 * k + 64);
+  std::vector<float> scales(8 * 80 + 16), input(8 * k), ref(capacity),
+      got(capacity);
+  std::vector<__half> ab(c * k);
+  std::uint32_t seed = 32256;
+  for (std::size_t i = 0; i < weights.size(); ++i) {
+    auto r = NextRandom(&seed);
+    weights[i] = i % 17 == 16 ? 10 + r % 94 : r & 255;
+  }
+  for (auto& v : quants)
+    v = static_cast<int>(NextRandom(&seed) % 255) - 127;
+  for (auto& v : scales)
+    v = (1 + NextRandom(&seed) % 255) / 8192.f;
+  for (auto& v : input)
+    v = Uniform(&seed, 1.7345f);
+  for (auto& v : ab)
+    v = __float2half(Uniform(&seed, 0.042f));
+  struct Storage {
+    std::vector<void*> ptrs;
+    ~Storage() {
+      for (void* p : ptrs)
+        (void)hipFree(p);
+    }
+  } storage;
+  auto upload = [&]<class T>(const std::vector<T>& host) {
+    T* p = nullptr;
+    const auto size = host.size() * sizeof(T);
+    CheckHip(hipMalloc(&p, size), "ALPHA32 allocate");
+    storage.ptrs.push_back(p);
+    CheckHip(hipMemcpy(p, host.data(), size, hipMemcpyHostToDevice),
+             "ALPHA32 copy");
+    return p;
+  };
+  auto* dw = upload(weights);
+  auto* gate = dw + a * rb;
+  const bool aligned = std::getenv("SUPERROC_TEST_DENSE47") != nullptr;
+  std::vector<std::uint8_t> packed(superroc::core::dense47::kBytes);
+  superroc::core::dense47::Pack(packed.data(), weights.data(),
+                                weights.data() + a * rb);
+  auto* planes = upload(packed);
+  auto* dq = upload(quants);
+  auto* dd = upload(scales);
+  auto* dh = upload(ab);
+  auto* dx = upload(input);
+  auto* dr = upload(ref);
+  auto* dy = upload(got);
+  for (int m : {0, 9}) {
+    if (superroc_fp4_dense47(planes, dq, dd, dy, dy + a, dh, dx, dy + a + b, m,
+                             nullptr) != SUPERROC_FP4_ERR_ARG)
+      throw std::runtime_error("DENSE47 invalid width accepted");
+    if (superroc_fp4_alpha32(dw, gate, dq, dd, dy, dy + a, dh, dx, dy + a + b,
+                             m, nullptr) != SUPERROC_FP4_ERR_ARG)
+      throw std::runtime_error("ALPHA32 invalid width accepted");
+  }
+  for (int m = 1; m <= 8; ++m) {
+    const int z = 2 * guard + a * m, h = z + guard + b * m;
+    CheckHip(hipMemset(dr, 0xa5, bytes), "ALPHA32 clear oracle");
+    CheckHip(hipMemset(dy, 0xa5, bytes), "ALPHA32 clear output");
+    if (superroc_fp4_dense31(dw, gate, dq, dd, dr + guard, dr + z, m,
+                             nullptr) != SUPERROC_FP4_OK)
+      throw std::runtime_error("ALPHA32 DENSE31 reference");
+    q::SmallGemm(dh, q::WeightType::kF16, dx, dr + h, m, c, k, nullptr);
+    CheckHip(hipGetLastError(), "ALPHA32 SmallGemm reference");
+    if ((aligned
+             ? superroc_fp4_dense47(planes, dq, dd, dy + guard, dy + z, dh, dx,
+                                    dy + h, m, nullptr)
+             : superroc_fp4_alpha32(dw, gate, dq, dd, dy + guard, dy + z, dh,
+                                    dx, dy + h, m, nullptr)) != SUPERROC_FP4_OK)
+      throw std::runtime_error("ALPHA32 fused launch");
+    CheckHip(hipMemcpy(ref.data(), dr, bytes, hipMemcpyDeviceToHost),
+             "ALPHA32 oracle");
+    CheckHip(hipMemcpy(got.data(), dy, bytes, hipMemcpyDeviceToHost),
+             "ALPHA32 output");
+    for (int i = 0; i < capacity; ++i) {
+      if (std::memcmp(&ref[i], &got[i], sizeof(float)) == 0)
+        continue;
+      std::fprintf(stderr, "ALPHA32 FAIL m=%d i=%d z=%d h=%d ref=%a got=%a\n",
+                   m, i, z, h, ref[i], got[i]);
+      throw std::runtime_error("ALPHA32 bit mismatch");
+    }
+    std::printf("%s exact m=%d floats=%d guards=ok\n",
+                aligned ? "DENSE47" : "ALPHA32", m, m * (a + b + c));
+  }
+}
+
+static void CheckAttn48(int k, int rows, bool q8) {
+  constexpr int guard = 32;
+  const bool kv = rows == 512;
+  const int count = kv ? 2 : 1;
+  const int capacity = 8 * rows * count + (count + 1) * guard;
+  const auto bytes = capacity * sizeof(float);
+  const std::size_t blocks = rows * (k / 32), span = blocks * (q8 ? 34 : 17);
+  std::uint32_t seed = 48375;
+  std::vector<std::uint8_t> weights(count * span + 64), packed(count * span);
+  std::vector<std::int8_t> quants(8 * k + 64);
+  std::vector<float> scales(8 * (k / 32) + 16), input(8 * k);
+  std::vector<std::uint32_t> ref(capacity), got(capacity);
+  if (q8) {
+    const auto w = MakeWeights(rows * count, k, seed, false);
+    std::memcpy(weights.data(), w.blocks.data(), span * count);
+  } else {
+    for (std::size_t i = 0; i < span; ++i) {
+      const auto r = NextRandom(&seed);
+      weights[i] = i % 17 == 16 ? 10 + r % 94 : r & 255;
+    }
+  }
+  for (int i = 0; i < count; ++i)
+    superroc::core::attn48::Pack(packed.data() + i * span,
+                                 weights.data() + i * span, blocks, q8);
+  for (auto& v : quants)
+    v = static_cast<int>(NextRandom(&seed) % 255) - 127;
+  for (auto& v : scales)
+    v = (1 + NextRandom(&seed) % 255) / 8192.f;
+  for (auto& v : input)
+    v = Uniform(&seed, 1.7345f);
+  struct Storage {
+    std::vector<void*> ptrs;
+    ~Storage() {
+      for (void* p : ptrs)
+        (void)hipFree(p);
+    }
+  } storage;
+  auto upload = [&]<class T>(const std::vector<T>& host) {
+    T* p = nullptr;
+    const auto size = host.size() * sizeof(T);
+    CheckHip(hipMalloc(&p, size), "ATTN48 allocate");
+    storage.ptrs.push_back(p);
+    CheckHip(hipMemcpy(p, host.data(), size, hipMemcpyHostToDevice),
+             "ATTN48 copy");
+    return p;
+  };
+  auto* dw = upload(weights);
+  auto* planes = upload(packed);
+  auto* dx = upload(input);
+  auto* dq = upload(quants);
+  auto* dd = upload(scales);
+  std::vector<std::uint8_t> q8rows(qfn_mmq_q8_1_bytes(8, k));
+  auto* act = upload(q8rows);
+  if (q8 && qfn_mmq_quantize_q8_1(dx, act, 8, k, nullptr))
+    throw std::runtime_error("ATTN48 Q8 input");
+  auto* dr = reinterpret_cast<float*>(upload(ref));
+  auto* dy = reinterpret_cast<float*>(upload(got));
+  auto candidate = [&](int m) {
+    auto* dest = dy + guard;
+    if (q8)
+      return qfn_mmq_attn48(
+          planes, kv ? planes + span : nullptr, act, dest,
+          kv ? dest + rows * (m >= 1 && m <= 8 ? m : 1) + guard : nullptr, m,
+          nullptr);
+    return superroc_fp4_attn48(planes, dq, dd, dest, k, rows, m, nullptr);
+  };
+  if (candidate(0) == 0 || candidate(9) == 0)
+    throw std::runtime_error("ATTN48 bad width accepted");
+  for (int m = 1; m <= 8; ++m) {
+    CheckHip(hipMemset(dr, 0xa5, bytes), "ATTN48 clear oracle");
+    CheckHip(hipMemset(dy, 0x5a, bytes), "ATTN48 clear output");
+    auto* dst = dr + guard;
+    const int status =
+        kv   ? qfn_mmq_kv32(dw, dw + span, act, dst, dst + rows * m + guard, m,
+                            nullptr)
+        : q8 ? qfn_mmq_q8_0_dense_vec_preq(dw, nullptr, act, dst, rows, m, k,
+                                           nullptr)
+             : superroc_fp4_gemv_q8_m(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, dw, dq,
+                                      dd, dst, k, rows, m, nullptr);
+    if (status || candidate(m))
+      throw std::runtime_error("ATTN48 launch");
+    CheckHip(hipMemcpy(ref.data(), dr, bytes, hipMemcpyDeviceToHost),
+             "ATTN48 oracle");
+    CheckHip(hipMemcpy(got.data(), dy, bytes, hipMemcpyDeviceToHost),
+             "ATTN48 result");
+    for (int i = 0; i < capacity; ++i) {
+      const int span_out = rows * m + guard;
+      const bool active = i < count * span_out && i % span_out >= guard;
+      if (active ? ref[i] != got[i]
+                 : (ref[i] != 0xa5a5a5a5U || got[i] != 0x5a5a5a5aU)) {
+        std::fprintf(stderr,
+                     "ATTN48 k=%d rows=%d q8=%d m=%d idx=%d %08x vs %08x\n", k,
+                     rows, int(q8), m, i, ref[i], got[i]);
+        throw std::runtime_error("ATTN48 bit or guard mismatch");
+      }
+    }
+    std::printf("ATTN48 exact k=%d rows=%d q8=%d m=%d guards=ok\n", k, rows,
+                int(q8), m);
+  }
+}
+
+// Independent processes write every guarded row for byte-level comparison.
+// Cycle across a whole 80-mixer footprint, well beyond the last-level cache.
+void CheckDecode88() {
+  constexpr int rows = 256, k = 8192, matrices = 80;
+  constexpr std::size_t bytes = std::size_t(rows) * (k / 32) * 34;
+  std::uint32_t seed = 0x88ced417U;
+  std::vector<std::uint8_t> w(bytes);
+  for (std::size_t i = 0; i < bytes; i += 34) {
+    w[i] = NextRandom(&seed) & 255;
+    w[i + 1] = 0x21 + NextRandom(&seed) % 20;
+    for (int j = 2; j < 34; j++)
+      w[i + j] = NextRandom(&seed) >> 24;
+  }
+  std::vector<float> x(8 * k);
+  for (auto& v : x)
+    v = Uniform(&seed, 2.f);
+  std::uint8_t* dw = nullptr;
+  void* dq = nullptr;
+  float *dx = nullptr, *dy = nullptr;
+  hipStream_t s;
+  hipEvent_t a, b;
+  CheckHip(hipStreamCreate(&s), "stream");
+  CheckHip(hipEventCreate(&a), "start");
+  CheckHip(hipEventCreate(&b), "stop");
+  CheckHip(hipMalloc(&dw, bytes * matrices), "weights");
+  CheckHip(hipMalloc(&dq, qfn_mmq_q8_1_bytes(8, k)), "q8");
+  CheckHip(hipMalloc(&dx, x.size() * 4), "x");
+  CheckHip(hipMalloc(&dy, (8 * rows + 8) * matrices * 4), "y");
+  for (int j = 0; j < matrices; ++j) {
+    for (std::size_t i = 2; i < bytes; i += 34 * 256)
+      w[i] = NextRandom(&seed) >> 24;
+    CheckHip(hipMemcpy(dw + j * bytes, w.data(), bytes, hipMemcpyHostToDevice),
+             "transfer W");
+  }
+  CheckHip(hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice),
+           "transfer x");
+  if (qfn_mmq_quantize_q8_1(dx, dq, 8, k, s))
+    throw std::runtime_error("quant");
+  auto* f = std::fopen("decode88.bin", "wb");
+  if (!f)
+    throw std::runtime_error("file");
+  for (int n = 1; n <= 8; ++n) {
+    const int stride = n * rows + 8;
+    const std::size_t count = stride * matrices;
+    auto run = [&]() {
+      for (int j = 0; j < matrices; ++j)
+        if (qfn_mmq_q8_0_dense_vec_preq(dw + j * bytes, nullptr, dq,
+                                        dy + j * stride + 4, rows, n, k, s))
+          throw std::runtime_error("Decode88 launch");
+    };
+    auto read = [&]() {
+      std::vector<std::uint32_t> y(count);
+      CheckHip(hipStreamSynchronize(s), "sync");
+      CheckHip(hipMemcpy(y.data(), dy, count * 4, hipMemcpyDeviceToHost),
+               "download");
+      for (int j = 0; j < matrices; ++j)
+        for (int i = 0; i < stride; ++i) {
+          const auto bits = y[j * stride + i];
+          if (i < 4 || i >= stride - 4) {
+            if (bits != 0xffffffffU)
+              throw std::runtime_error("Decode88 sentinel");
+          } else if ((bits & 0x7f800000U) == 0x7f800000U)
+            throw std::runtime_error("Decode88 unwritten or nonfinite");
+        }
+      return y;
+    };
+    CheckHip(hipMemsetAsync(dy, 0xff, count * 4, s), "guards");
+    run();
+    const auto y = read();
+    hipGraph_t g;
+    hipGraphExec_t exec;
+    CheckHip(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal), "capture");
+    run();
+    CheckHip(hipStreamEndCapture(s, &g), "end");
+    std::size_t nodes = 0;
+    CheckHip(hipGraphGetNodes(g, nullptr, &nodes), "nodes");
+    if (nodes != matrices)
+      throw std::runtime_error("Decode88 graph count");
+    CheckHip(hipGraphInstantiate(&exec, g, nullptr, nullptr, 0), "instantiate");
+    CheckHip(hipMemsetAsync(dy, 0xff, count * 4, s), "reset");
+    CheckHip(hipGraphLaunch(exec, s), "replay");
+    if (read() != y)
+      throw std::runtime_error("Decode88 graph drift");
+    float times[7];
+    for (auto& ms : times) {
+      CheckHip(hipEventRecord(a, s), "start");
+      for (int i = 0; i < 6; i++)
+        CheckHip(hipGraphLaunch(exec, s), "timed replay");
+      CheckHip(hipEventRecord(b, s), "stop");
+      CheckHip(hipEventSynchronize(b), "elapsed");
+      CheckHip(hipEventElapsedTime(&ms, a, b), "time");
+      ms /= 6;
+    }
+    if (read() != y)
+      throw std::runtime_error("Decode88 replay drift");
+    std::sort(times, times + 7);
+    if (std::fwrite(y.data(), 4, count, f) != count)
+      throw std::runtime_error("write");
+    std::printf("DECODE88 n=%d nodes=%zu median_ms=%.6f low=%.6f high=%.6f\n",
+                n, nodes, times[3], times[0], times[6]);
+    CheckHip(hipGraphExecDestroy(exec), "destroy executable");
+    CheckHip(hipGraphDestroy(g), "destroy graph");
+  }
+  if (std::fclose(f))
+    throw std::runtime_error("close");
+  CheckHip(hipFree(dw), "W");
+  CheckHip(hipFree(dx), "x");
+  CheckHip(hipFree(dq), "q8");
+  CheckHip(hipFree(dy), "y");
+  CheckHip(hipEventDestroy(a), "start");
+  CheckHip(hipEventDestroy(b), "stop");
+  CheckHip(hipStreamDestroy(s), "stream");
+}
 
 int main() {
   try {
+    if (std::getenv("SUPERROC_TEST_DECODE88")) {
+      if (qfn_mmq_init(0))
+        throw std::runtime_error("prepare Decode88");
+      CheckDecode88();
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_PACK33")) {
+      CheckPack33();
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_Q4MIX62")) {
+      CheckQ4Mix62();
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_Q4DENSE69")) {
+      CheckQ4Dense69();
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_ALPHA32")) {
+      CheckAlpha32();
+      return 0;
+    }
     CheckHip(q::PrepareW8A8GemmWave64(), "prepare wide Q8 projection");
     if (qfn_mmq_init(0) != 0)
       throw std::runtime_error("prepare quantized decode projections");
+    if (std::getenv("SUPERROC_TEST_ATTN48")) {
+      CheckAttn48(6144, 2560, false);
+      CheckAttn48(2560, 12288, false);
+      CheckAttn48(6144, 2560, true);
+      CheckAttn48(2560, 512, true);
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_UP33")) {
+      CheckHc31<true>();
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_FUSE56")) {
+      CheckFuse55<false>();
+      CheckFuse55<true>();
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_FUSE55")) {
+      CheckFuse55();
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_FUSE50")) {
+      CheckHc31<false>(true);
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_HC31")) {
+      CheckHc31();
+      return 0;
+    }
+    if (const char* t = std::getenv("SUPERROC_TEST_HEAD30");
+        t && std::strcmp(t, "1") == 0) {
+      if (std::getenv("SUPERROC_TEST_HEAD68"))
+        CheckHead30<2048>();
+      else
+        CheckHead30();
+      return 0;
+    }
+    if (const char* t = std::getenv("SUPERROC_TEST_SHARED31");
+        t && std::strcmp(t, "1") == 0) {
+      CheckRouterShared31();
+      return 0;
+    }
+    if (const char* t = std::getenv("SUPERROC_TEST_KV32");
+        t && std::strcmp(t, "1") == 0) {
+      CheckKv32();
+      CheckRouterShared31();
+      return 0;
+    }
     CheckRoutedQ8Placement();
     CheckSmallProjection(q::WeightType::kF32, 513, 2560);
     CheckSmallProjection(q::WeightType::kF32, 96, 2560);

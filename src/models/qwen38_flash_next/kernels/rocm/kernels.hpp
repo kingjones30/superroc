@@ -50,6 +50,38 @@ void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
                      std::uint32_t k_heads, std::uint32_t v_heads,
                      hipStream_t stream);
 
+/// Compact kernel arguments for restoring one or two accepted rows across
+/// 30 Qwen4 or 36 Flash-Next linear layers. These are borrowed device pointers.
+// Qwen4-only grouped replay with all seven possible kept prefixes.
+struct GdnLayer79 {
+  float* state;
+  const float* rows[7];
+  float* conv;
+  const float* saved_conv;
+};
+struct GdnGroup79 {
+  GdnLayer79 layers[32];
+  unsigned count;
+};
+static_assert(sizeof(GdnGroup79) < 3072);
+bool Restore79(const GdnGroup79& group, unsigned keep, hipStream_t stream);
+
+struct GdnRestoreLayer {
+  float* state;
+  const float* rows[2];
+  float* conv;
+  const float* saved_conv;
+};
+struct GdnRestoreGroup {
+  static constexpr std::uint32_t kCapacity = 36;
+  GdnRestoreLayer layers[kCapacity];
+  std::uint32_t count;
+};
+/// False declines the whole operation before launching any device work.
+bool RestoreGdnGrouped(const GdnRestoreGroup& group, std::uint32_t keep,
+                       std::uint32_t k_heads, std::uint32_t v_heads,
+                       std::size_t conv_elems, hipStream_t stream);
+
 /// GGUF type ids the runtime accepts for the small-matrix and lookup paths.
 enum class WeightType : std::uint32_t {
   kF32 = 0,
@@ -116,6 +148,17 @@ void HcMixEpilogueVec4F16(const __half* xn, const float* gate,
                           std::uint32_t n_tokens, std::uint32_t hidden,
                           hipStream_t stream);
 
+/// Copy the attention mixer's projected F32 rows into one DFlash tap.
+void DFlashMixedRows(const float* mixed, float* out, std::uint32_t rows,
+                     std::uint32_t hidden, std::uint32_t taps,
+                     hipStream_t stream);
+
+/// Mean of four live HC streams, stored at a single tap in [row,tap,hidden].
+/// When non-null res16 holds the live BF16 representation of the residual.
+void DFlashStreamMean(const float* res, const void* res16, float* out,
+                      std::uint32_t rows, std::uint32_t hidden,
+                      std::uint32_t taps, hipStream_t stream);
+
 /// res[t][s][i] += block_out[t][i] * 2*sigmoid(inject[t][s] / streams), and
 /// when `gamma` is non-null also the next mixer's grouped RMSNorm of the
 /// updated residual into `xn`.
@@ -178,14 +221,17 @@ void HcApplyDeferred(float* res, const float* block_out, const float* w,
 /// (with gamma and `prior_out`) also writes the next mixer's inject partials
 /// to `inject_out`, as HcMixF16Gemm would from the F16 norm; they may
 /// replace this combine's own `inject` logits.
-bool HcCombineMoeF16(
-    float* res, const __half* expert_out, const float* weights,
-    const float* shared_out, const float* gate, std::uint32_t gate_stride,
-    std::uint32_t used, const float* inject, std::uint32_t inject_parts,
-    const float* gamma, __half* xn, void* xn_q8, std::uint32_t n_tokens,
-    std::uint32_t hidden, std::uint32_t streams, float eps, hipStream_t stream,
-    const float* prior_out = nullptr, const float* prior_w = nullptr,
-    float* inject_out = nullptr, const float* inject_w = nullptr);
+bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
+                     const float* shared_out, const float* gate,
+                     std::uint32_t gate_stride, std::uint32_t used,
+                     const float* inject, std::uint32_t inject_parts,
+                     const float* gamma, __half* xn, void* xn_q8,
+                     std::uint32_t n_tokens, std::uint32_t hidden,
+                     std::uint32_t streams, float eps, hipStream_t stream,
+                     const float* prior_out = nullptr,
+                     const float* prior_w = nullptr,
+                     float* inject_out = nullptr,
+                     const float* inject_w = nullptr, bool striped = false);
 
 /// The BF16 residual of the wide prompt pass (SUPERROC_FN_PF_RES_BF16): the
 /// combines below keep it in BF16 between layers ([tokens][streams * hidden]
@@ -377,7 +423,9 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
                    std::int32_t* pad_bounds, std::int32_t* cursors,
                    std::int32_t* rows_token, std::int32_t* rows_slot,
                    std::uint32_t n_tokens, std::uint32_t k,
-                   std::uint32_t n_experts, hipStream_t stream);
+                   std::uint32_t n_experts, hipStream_t stream,
+                   std::int32_t* short_tiles = nullptr,
+                   std::uint32_t tile_capacity = 0);
 
 /// Routed expert GEMM on the F16 WMMA cores over F16 activation rows
 /// `x` ([rows][k]): the weights are dequantized to F16 after the LDS read
@@ -393,13 +441,46 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
 /// other types and tile widths return false.
 /// FP4 tiles from a list of blocks in any order: expert | row tile << 10 |
 /// tile << 16 per block. The results do not depend on the order.
+/// Qwen4 FAST group-two tensors with 256 experts. A non-null up selects
+/// the paired gate/up view. The other form packs the down matrix alone.
+bool Q4Pack74(const void* w, const void* up, void* packed, hipStream_t stream);
+bool Q4Pipe89(const void* w, const void* up, const __half* x,
+              const std::int32_t* blocks, std::uint32_t count,
+              const std::int32_t* bounds, const std::int32_t* rows_in,
+              const std::int32_t* rows_out, __half* out, hipStream_t stream,
+              unsigned mode);
+// Qwen4 full Q4Map67 block list. Modes 1,2,4 share activations
+// across two adjacent output channel tiles. Never pass a partial map.
+bool Q4PF97(const void* w, const void* up, const __half* x,
+            const std::int32_t* blocks, std::uint32_t count,
+            const std::int32_t* bounds, const std::int32_t* rows_in,
+            const std::int32_t* rows_out, __half* out, hipStream_t stream,
+            unsigned mode);
+/// Use with complete maps and the single-tile suffix from Q4Map98.
+bool Q4PP98(const void* w, const void* up, const __half* x,
+            const std::int32_t* blocks, std::uint32_t count,
+            const std::int32_t* bounds, const std::int32_t* rows_in,
+            const std::int32_t* rows_out, __half* out, hipStream_t stream,
+            unsigned mode, unsigned small);
+bool Q4Mapped81(const void* w, const void* up, const __half* x,
+                const std::int32_t* blocks, std::uint32_t n_blocks,
+                std::uint32_t wide, const std::int32_t* bounds,
+                const std::int32_t* rows_in, const std::int32_t* rows_out,
+                __half* out, hipStream_t stream, int row_group);
+bool Q4Mapped74(const void* packed, bool pair, const __half* x,
+                const std::int32_t* blocks, std::uint32_t n_blocks,
+                const std::int32_t* bounds, const std::int32_t* rows_in,
+                const std::int32_t* rows_out, __half* out, hipStream_t stream);
+
 bool RoutedMappedF16Gemm(const void* w, WeightType type, const __half* x,
                          const std::int32_t* blocks, std::uint32_t n_blocks,
                          const std::int32_t* pad_bounds,
                          const std::int32_t* rows_in,
                          const std::int32_t* rows_out, __half* out_half,
                          std::size_t m, std::size_t k, hipStream_t stream,
-                         int row_group = 1);
+                         int row_group = 1, bool striped = false);
+void UnstripeQ4(const __half* src, __half* dst, std::uint32_t n_tokens,
+                hipStream_t stream);
 bool RoutedMappedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                               const __half* x, const std::int32_t* blocks,
                               std::uint32_t n_blocks,
@@ -407,14 +488,17 @@ bool RoutedMappedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                               const std::int32_t* rows_in,
                               const std::int32_t* rows_out, __half* out,
                               std::size_t m, std::size_t k, hipStream_t stream,
-                              int row_group = 1, int pair_shift = 0);
+                              int row_group = 1, int pair_shift = 0,
+                              std::uint32_t pair_rows = 128);
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const std::int32_t* tiles, std::uint32_t n_tiles,
                    std::uint32_t tile_rows, const std::int32_t* pad_bounds,
                    const std::int32_t* rows_in, const std::int32_t* rows_out,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream,
-                   int row_group = 1, int bm = 128, bool reg_weights = false);
+                   int row_group = 1, int bm = 128, bool reg_weights = false,
+                   bool short_tiles = false);
+bool RoutedF16DecodeCommitOn();
 
 /// Paired Q4_K/Q5_K gate/up GEMM with SwiGLU and F16 output. FP4 needs
 /// k % 64 == 0. Uses the same
@@ -650,6 +734,12 @@ bool PrepareAttentionSplit(const float* qg, std::uint32_t qg_stride,
                            float eps, hipStream_t stream,
                            const qwen::vision::DeviceRope* rope = nullptr);
 
+bool Prepare92(const float* k_in, const float* v_in, const float* q_gamma,
+               const float* k_gamma, float* q, __half* k_cache, __half* v_cache,
+               std::uint32_t n_tokens, const std::uint32_t* start_pos,
+               float theta, float eps, hipStream_t stream,
+               const qwen::vision::DeviceRope* rope, unsigned group);
+
 /// NEOX partial rotary on x [t][heads][d] at positions start_pos + t.
 /// Positions are read from device memory (`start_pos` points at the
 /// session's control block) so a captured decode graph replays at any
@@ -809,6 +899,13 @@ void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
 /// Softmax over `n_experts` logits per token (rows `stride` apart), top-k
 /// selection, weights normalized over k_select. ids [t][k] int32, weights
 /// [t][k] f32.
+/// 512 experts, stride 513, seven outputs. Pack independent shared rows
+/// of width 640 into an alternating buffer with padded Q8_1 stride.
+void RouterPack33(const float* logits, std::int32_t* ids, float* weights,
+                  std::uint32_t rows, std::uint32_t k_select,
+                  const float* values, void* packed, unsigned padded,
+                  hipStream_t stream);
+
 void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                 float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,
                 std::uint32_t k, std::uint32_t k_select, hipStream_t stream);
@@ -881,9 +978,9 @@ void GatherArgmaxCandidates(const float* logits, const std::uint32_t* ids,
                             ArgmaxCandidate* out, std::uint32_t rows,
                             std::uint32_t vocab, hipStream_t stream);
 
-/// Draft logits of empty table slots (table[i] < 0) become -infinity.
+/// Mask empty slots and any table IDs already covered by the prefix.
 void MaskDraftLogits(float* logits, const std::int32_t* table, std::uint32_t n,
-                     hipStream_t stream);
+                     hipStream_t stream, std::int32_t prefix = 0);
 
 /// Full-vocabulary logits to the small-head layout, in place: row
 /// prefix + i becomes logits[table[i]], or -infinity for an empty slot
@@ -908,6 +1005,13 @@ std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab);
 void MtpTopCandidates(const float* logits, std::uint32_t* ids,
                       std::uint32_t* scratch_ids, float* scores,
                       std::uint32_t vocab, hipStream_t stream);
+
+/// Only the greedy fork gate consumes this prefix. The stable radix order,
+/// workspace allocation and score offset are the same as for MtpTopCandidates.
+inline constexpr std::uint32_t kMtpGateCandidates = 10;
+void MtpTopGateCandidates(const float* logits, std::uint32_t* ids,
+                          std::uint32_t* scratch_ids, float* scores,
+                          std::uint32_t vocab, hipStream_t stream);
 
 }  // namespace superroc::models::qwen38_flash_next::rocm
 

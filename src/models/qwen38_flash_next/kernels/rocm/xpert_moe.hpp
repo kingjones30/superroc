@@ -34,6 +34,31 @@ int superroc_xpert_moe_ffn(int qtype, const void* gate, const void* up,
                            float* hd, int* rc, int group, int gu_rows,
                            hipStream_t stream);
 
+/// Optional grouped FAST tile view. Null selects the ordinary grouped weights.
+int superroc_xpert_moe_ffn48(int qtype, const void* gate, const void* up,
+                             const void* down, const int8_t* xq,
+                             const float* xd, const int* ids_d,
+                             const float* weights_d, int n_tokens, int n_used,
+                             int n_expert, int k, int n_ff, float limit,
+                             float* y, int8_t* hq, float* hd, int* rc,
+                             int group, int gu_rows, hipStream_t stream,
+                             const void* gu48);
+
+/// Source tensors are already grouped in pairs. Destination spans exactly
+/// experts * 640 * 80 * 34 bytes and must be 16-byte aligned.
+int superroc_xpert_pack48(const void* gate, const void* up, void* dst,
+                          int experts, hipStream_t stream);
+
+/// Narrow Flash Next only. FAST group 2, 7 slots, 2560 -> 640 -> 2560,
+/// no clipping. shared_w is Q8_0, shared_q is PACK33 Q8_1 with stride
+/// in 36-byte blocks. The two down outputs must be disjoint.
+int superroc_xpert_moe50(const void* gate, const void* up, const void* down,
+                         const int8_t* xq, const float* xd, const int* ids,
+                         const float* weights, int rows, int experts, float* y,
+                         int8_t* hq, float* hd, int* rc, const void* shared_w,
+                         const void* shared_q, int stride, float* shared_out,
+                         hipStream_t stream);
+
 /// Whether superroc_xpert_moe_ffn serves this shape (no launch).
 int superroc_xpert_moe_supported(int qtype, int n_tokens, int n_used, int k,
                                  int n_ff, int group);

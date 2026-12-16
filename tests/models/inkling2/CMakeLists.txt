@@ -89,6 +89,110 @@ if (ENGINE_ENABLE_HIP)
   set_tests_properties(inkling2_dspark_sampled_test PROPERTIES
     LABELS "hip;gpu;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
+  # Sampled DFlash2 proposals on the Inkling 2 target: sampled support on,
+  # every row passes the verifier's row checks. Needs both model files.
+  add_executable(inkling2_dflash_sampled_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_sampled_test.cpp)
+  target_link_libraries(inkling2_dflash_sampled_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  add_test(NAME inkling2_dflash_sampled_test COMMAND inkling2_dflash_sampled_test)
+  set_tests_properties(inkling2_dflash_sampled_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2;external-model"
+    SKIP_RETURN_CODE 77)
+  # Head shortlist kernels (Q8_0 -> Q4_K draft copy, exact rescore) vs the
+  # full selector on synthetic rows. No model file needed.
+  add_executable(inkling2_dflash_shortlist_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_shortlist_test.cpp)
+  target_link_libraries(inkling2_dflash_shortlist_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_shortlist_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  add_test(NAME inkling2_dflash_shortlist_test COMMAND inkling2_dflash_shortlist_test)
+  set_tests_properties(inkling2_dflash_shortlist_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    SKIP_RETURN_CODE 77)
+  # 2-bit shortlist head (Q8_0 -> Q2_K draft copy, custom GEMV, top-64
+  # capped exact rescore) vs host dequant and the full selector.
+  add_executable(inkling2_dflash_head2_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_head2_test.cpp)
+  target_link_libraries(inkling2_dflash_head2_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_head2_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  add_test(NAME inkling2_dflash_head2_test COMMAND inkling2_dflash_head2_test)
+  set_tests_properties(inkling2_dflash_head2_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    SKIP_RETURN_CODE 77)
+  # Producer-quantized int8 FFN input: SwiGLU-written
+  # tiled Q8_1 feeding the pre-quantized ffn_down GEMM vs the FP32 route on
+  # synthetic Q8_0/Q6_K weights. No model file needed.
+  add_executable(inkling2_dflash_ffn_int8_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_ffn_int8_test.cpp)
+  target_link_libraries(inkling2_dflash_ffn_int8_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_ffn_int8_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  add_test(NAME inkling2_dflash_ffn_int8_test COMMAND inkling2_dflash_ffn_int8_test)
+  set_tests_properties(inkling2_dflash_ffn_int8_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    SKIP_RETURN_CODE 77)
+  # Draft-only Q2_K ffn_down copy (pilot) vs the FP32
+  # source on synthetic rows, and the head-shape WMMA GEMV pointed at the
+  # ffn shape vs the WMMA host oracle. No model file needed.
+  add_executable(inkling2_dflash_ffn_q2_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_ffn_q2_test.cpp)
+  target_link_libraries(inkling2_dflash_ffn_q2_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_ffn_q2_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  add_test(NAME inkling2_dflash_ffn_q2_test COMMAND inkling2_dflash_ffn_q2_test)
+  set_tests_properties(inkling2_dflash_ffn_q2_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    SKIP_RETURN_CODE 77)
+  # Fused attention-output dynamic conv + residual + RMSNorm
+  # vs the three separate launches on synthetic rows. No model file.
+  add_executable(inkling2_dflash_conv_resnorm_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_conv_resnorm_test.cpp)
+  target_link_libraries(inkling2_dflash_conv_resnorm_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_conv_resnorm_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  add_test(NAME inkling2_dflash_conv_resnorm_test COMMAND inkling2_dflash_conv_resnorm_test)
+  set_tests_properties(inkling2_dflash_conv_resnorm_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    SKIP_RETURN_CODE 77)
+  # Device-position kernels for proposal graph capture (wave attention and
+  # QK-norm+RoPE) vs the host-position routes on synthetic rows.
+  add_executable(inkling2_dflash_graph_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_graph_test.cpp)
+  target_link_libraries(inkling2_dflash_graph_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_graph_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  add_test(NAME inkling2_dflash_graph_test COMMAND inkling2_dflash_graph_test)
+  set_tests_properties(inkling2_dflash_graph_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    SKIP_RETURN_CODE 77)
+  # Rows-shared split attention: one K/V load shared by
+  # the block rows vs the wave route on synthetic seat-shaped rows.
+  # No model file needed.
+  add_executable(inkling2_dflash_attn_rows_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_attn_rows_test.cpp)
+  target_link_libraries(inkling2_dflash_attn_rows_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dflash_attn_rows_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  add_test(NAME inkling2_dflash_attn_rows_test COMMAND inkling2_dflash_attn_rows_test)
+  set_tests_properties(inkling2_dflash_attn_rows_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    SKIP_RETURN_CODE 77)
   add_executable(inkling2_dspark_link_equiv_test
     ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dspark_link_equiv_test.cpp)
   target_link_libraries(inkling2_dspark_link_equiv_test PRIVATE
@@ -499,6 +603,12 @@ if (ENGINE_ENABLE_HIP)
   add_executable(inkling2_verify_cost_bench EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_verify_cost_bench.cpp)
   target_link_libraries(inkling2_verify_cost_bench PRIVATE
+    superroc_core superroc_qwen38_flash_next hip::host roc::hipblas roc::rocblas)
+  # verify_mt bandwidth by row count on the real dense shapes (bench, no
+  # CTest entry; needs the model file).
+  add_executable(inkling2_verify_m_bench EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_verify_m_bench.cpp)
+  target_link_libraries(inkling2_verify_m_bench PRIVATE
     superroc_core superroc_qwen38_flash_next hip::host roc::hipblas roc::rocblas)
   # Verification rows through the prompt pass vs token-by-token decode.
   add_executable(inkling2_verify_rows_test

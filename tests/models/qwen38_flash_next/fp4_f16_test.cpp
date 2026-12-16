@@ -1,3 +1,9 @@
+#include <chrono>
+
+#include "src/core/rocm_fp4/q4_down91.hpp"
+#include "src/core/rocm_fp4/q4_ssm78.hpp"
+#include "src/core/rocm_fp4/q4_ssm86.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/pack63.hpp"
 // (a) FP4->F16 decode exactness vs the
 // superroc_fp4_elem CPU oracle (all 16 codes x all 256 scale bytes x types
 // 100/101, bitwise + max_abs); (b) Fp4DenseF16Gemm vs an F64 reference on
@@ -5,8 +11,6 @@
 // own error, plus bitwise determinism; 6(a) FP4->int8 code exactness;
 // 6(b) Fp4Int8Gemm vs F64 on 320x10240 and 2560x6144; mixer F16-vs-F32
 // equivalence. Run on an otherwise idle GPU. (LANGUAGE HIP.)
-#include "src/models/qwen38_flash_next/kernels/rocm/fp4_f16.hpp"
-
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -22,6 +26,7 @@
 
 #include "src/core/rocm_fp4/grid_tile.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/fp4_f16.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 
@@ -1274,8 +1279,325 @@ void GridTileCase(unsigned tok_tiles, unsigned row_tiles, unsigned order) {
 
 }  // namespace
 
-int main() {
+void TestSsm78(unsigned batch) {
   g_hip_case = __func__;
+  constexpr unsigned qkv = 8192, gate = 4096, k = 2048;
+  constexpr bool fast_qkv = false, fast_gate = false;
+  const std::size_t m = qkv + gate;
+  auto wq = MakeFp4(qkv, k, fast_qkv);
+  auto wg = MakeFp4(gate, k, fast_gate);
+  std::vector<__half> xh(batch * k);
+  for (__half& v : xh) {
+    v = __float2half(static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f);
+  }
+  std::vector<float> convw(qkv * 4), hist(3 * qkv);
+  for (float& v : convw) {
+    v = static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f;
+  }
+  for (float& v : hist) {
+    v = static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f;
+  }
+  Dev d_wq(wq.size()), d_wg(wg.size()), d_x(xh.size() * 2),
+      d_cw(convw.size() * 4), d_hi(hist.size() * 4), d_qkvz(batch * m * 4),
+      d_conv(batch * qkv * 4), d_qkvz2(batch * m * 4), d_conv2(batch * qkv * 4);
+  LFP_HIP_CHECK(hipMemcpy(d_wq.p, wq.data(), wq.size(), hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(hipMemcpy(d_wg.p, wg.data(), wg.size(), hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(
+      hipMemcpy(d_x.p, xh.data(), xh.size() * 2, hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(
+      hipMemcpy(d_cw.p, convw.data(), convw.size() * 4, hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(
+      hipMemcpy(d_hi.p, hist.data(), hist.size() * 4, hipMemcpyHostToDevice));
+  hipStream_t st = nullptr;
+  LFP_HIP_CHECK(hipStreamCreate(&st));
+  namespace plane = superroc::core::ssm78;
+  namespace expanded = superroc::core::ssm86;
+  const auto size86 = expanded::Mode() ? expanded::kSize : plane::kSize;
+  std::vector<std::uint8_t> packed(size86);
+  if (expanded::Mode())
+    expanded::Pack(packed.data(), wq.data(), wg.data());
+  else
+    plane::Pack(packed.data(), wq.data(), wg.data());
+  // Check the original device FP4 decoder against expanded fragments
+  // before launching either matrix path. Signed zero is logged separately.
+  if (expanded::Mode() && batch == 128) {
+    Dev decoded(expanded::kSize);
+    auto* dst = static_cast<std::uint16_t*>(decoded.p);
+    for (int i = 0; i < 2; ++i) {
+      const int blocks = (i ? gate : qkv) * 64;
+      hipLaunchKernelGGL(DecodeCheckKernel, dim3(blocks / 256), dim3(256), 0,
+                         st,
+                         static_cast<const std::uint8_t*>(i ? d_wg.p : d_wq.p),
+                         dst + (i ? qkv * k : 0), blocks, 18);
+      LFP_LAUNCHED();
+    }
+    LFP_HIP_CHECK(hipStreamSynchronize(st));
+    std::vector<std::uint16_t> ref(expanded::kSize / 2);
+    LFP_HIP_CHECK(hipMemcpy(ref.data(), decoded.p, expanded::kSize,
+                            hipMemcpyDeviceToHost));
+    unsigned bad = 0, zeros = 0;
+    for (unsigned row = 0; row < m; ++row) {
+      for (unsigned kb = 0; kb < 64; ++kb) {
+        const unsigned tid =
+            ((row & 255) / 32) * 32 + (row & 15) + 16 * ((row ^ kb) & 1);
+        const auto* stage =
+            packed.data() + (row / 256 * 32 + kb / 2) * expanded::kStage;
+        for (unsigned j = 0; j < 32; ++j) {
+          std::uint16_t h;
+          const unsigned plane = ((row >> 4) & 1) * 4 + j / 8;
+          std::memcpy(&h, stage + 16 * (plane * 256 + tid) + 2 * (j & 7), 2);
+          const auto r = ref[(row * 64 + kb) * 32 + j];
+          if (h == r)
+            continue;
+          if (((h | r) & 0x7fff) == 0) {
+            ++zeros;
+            continue;
+          }
+          if (!bad++)
+            std::printf("FIX86 decode row=%u kb=%u j=%u ref=%04x got=%04x\n",
+                        row, kb, j, unsigned(r), unsigned(h));
+        }
+      }
+    }
+    std::printf("FIX86 elements=25165824 numerical_diff=%u signed_zeros=%u\n",
+                bad, zeros);
+    Check(bad == 0, "FIX86 FP4 numerical mismatch");
+  }
+  Dev view(size86);
+  LFP_HIP_CHECK(
+      hipMemcpy(view.p, packed.data(), size86, hipMemcpyHostToDevice));
+  for (auto* dst : {d_qkvz.p, d_qkvz2.p})
+    LFP_HIP_CHECK(hipMemset(dst, 0x6b, batch * m * 4));
+  LFP_HIP_CHECK(hipMemset(d_conv.p, 0x6b, batch * qkv * 4));
+  LFP_HIP_CHECK(hipMemset(d_conv2.p, 0x79, batch * qkv * 4));
+  auto launch = [&](bool candidate, unsigned n) {
+    const bool test94 = std::getenv("SUPERROC_TEST_PF94") != nullptr;
+    return rocm::Fp4SsmF16Gemm78(
+        (candidate || test94) ? view.p : nullptr, d_wq.p, d_wg.p,
+        static_cast<const __half*>(d_x.p), static_cast<const float*>(d_cw.p),
+        static_cast<const float*>(d_hi.p),
+        static_cast<float*>(candidate ? d_qkvz2.p : d_qkvz.p),
+        static_cast<float*>(candidate ? d_conv2.p : d_conv.p), n, m, k, qkv, 4,
+        st, false, false, 59, n - 5,
+        test94 && !candidate ? 0xfffffffeu : rocm::kTokGroupDefault);
+  };
+  Check(!launch(true, 127), "SSM78 short must decline");
+  for (bool use : {false, true}) {
+    Check(launch(use, batch), "SSM78 launch");
+    LFP_LAUNCHED();
+  }
+  LFP_HIP_CHECK(hipStreamSynchronize(st));
+  auto compare = [&](void* a, void* b, std::size_t bytes) {
+    constexpr std::size_t limit = 4u << 20;
+    std::vector<unsigned char> want(limit), got(limit);
+    for (std::size_t off = 0; off < bytes; off += limit) {
+      const auto n = std::min(limit, bytes - off);
+      LFP_HIP_CHECK(hipMemcpy(want.data(), static_cast<unsigned char*>(a) + off,
+                              n, hipMemcpyDeviceToHost));
+      LFP_HIP_CHECK(hipMemcpy(got.data(), static_cast<unsigned char*>(b) + off,
+                              n, hipMemcpyDeviceToHost));
+      if (std::memcmp(want.data(), got.data(), n)) {
+        unsigned bad = 0;
+        for (std::size_t pos = 0; pos < n; pos += 4) {
+          unsigned r, v;
+          std::memcpy(&r, want.data() + pos, 4);
+          std::memcpy(&v, got.data() + pos, 4);
+          if (r != v && bad++ < 3)
+            std::printf("FIX86 word=%zu ref=%08x got=%08x\n", (off + pos) / 4,
+                        r, v);
+        }
+        std::printf("FIX86 mismatches=%u first_chunk_bytes=%zu\n", bad, n);
+        return false;
+      }
+    }
+    return true;
+  };
+  Check(compare(d_qkvz.p, d_qkvz2.p, batch * m * 4),
+        "SSM78 raw/checkpoint/gate mismatch");
+  Check(compare(d_conv.p, d_conv2.p, batch * qkv * 4),
+        "SSM78 convolved mismatch");
+  if (!failures)
+    std::printf("PASS SSM78 n=%u raw gate checkpoints convolution exact\n",
+                batch);
+  if (!failures && batch >= 2048) {
+    hipEvent_t start, stop;
+    LFP_HIP_CHECK(hipEventCreate(&start));
+    LFP_HIP_CHECK(hipEventCreate(&stop));
+    auto measure = [&](bool use) {
+      LFP_HIP_CHECK(hipEventRecord(start, st));
+      Check(launch(use, batch), "SSM78 timing launch");
+      LFP_LAUNCHED();
+      LFP_HIP_CHECK(hipEventRecord(stop, st));
+      LFP_HIP_CHECK(hipEventSynchronize(stop));
+      float elapsed = 0.0f;
+      LFP_HIP_CHECK(hipEventElapsedTime(&elapsed, start, stop));
+      return elapsed;
+    };
+    float ref[8], candidate[8];
+    for (int i = 0; i < 8; ++i) {
+      if (i % 2) {
+        candidate[i] = measure(true);
+        ref[i] = measure(false);
+      } else {
+        ref[i] = measure(false);
+        candidate[i] = measure(true);
+      }
+      std::printf("SSM78 n=%u trial=%d ref_ms=%.5f view_ms=%.5f\n", batch, i,
+                  ref[i], candidate[i]);
+    }
+    std::sort(ref, ref + 8);
+    std::sort(candidate, candidate + 8);
+    std::printf("SSM78 n=%u median ref_ms=%.5f view_ms=%.5f\n", batch,
+                (ref[3] + ref[4]) / 2, (candidate[3] + candidate[4]) / 2);
+    LFP_HIP_CHECK(hipEventDestroy(start));
+    LFP_HIP_CHECK(hipEventDestroy(stop));
+  }
+  LFP_HIP_CHECK(hipStreamDestroy(st));
+}
+
+static void Down91Case(unsigned n, bool hc) {
+  g_hip_case = "DOWN91";
+  namespace view = superroc::core::down91;
+  const unsigned m = hc ? 256 : 2048, k = hc ? 8192 : 4096;
+  const unsigned size = n * m * (hc ? 2 : 4);
+  constexpr unsigned guard = 4096;
+  std::vector<std::uint8_t> w(m * (k / 32) * (hc ? 34 : 17));
+  for (auto& v : w)
+    v = static_cast<std::uint8_t>(Next());
+  if (hc) {
+    for (unsigned i = 0; i < w.size(); i += 34) {
+      // Small, signed binary16 scales, including subnormal values.
+      w[i + 1] &= 0x8f;
+    }
+  } else {
+    for (unsigned i = 16; i < w.size(); i += 17)
+      w[i] &= 0x3f;
+  }
+  std::vector<std::uint8_t> view_w(view::Bytes(hc));
+  view::Pack(view_w.data(), w.data(), hc);
+  // Fill the native input layout directly. PACK63 is four interleaved
+  // blocks per group. SSM uses the ordinary one-block tiled layout.
+  std::vector<std::uint8_t> x(n / 16 * (k / 32) * 576);
+  const unsigned group = hc ? 4 : 1;
+  for (unsigned i = 0; i < x.size(); i += 576 * group) {
+    for (unsigned j = 0; j < 512 * group; ++j)
+      x[i + j] = static_cast<std::uint8_t>(Next());
+    for (unsigned j = 0; j < 16 * group; ++j) {
+      const float d = static_cast<float>(Next() & 65535) * 1.0e-7f;
+      std::memcpy(x.data() + i + 512 * group + 4 * j, &d, 4);
+    }
+  }
+  Dev a(w.size()), b(view_w.size()), act(x.size()), ref(size + guard),
+      out(size + guard);
+  LFP_HIP_CHECK(hipMemcpy(a.p, w.data(), w.size(), hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(
+      hipMemcpy(b.p, view_w.data(), view_w.size(), hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(hipMemcpy(act.p, x.data(), x.size(), hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(hipMemset(ref.p, 0x3c, size + guard));
+  LFP_HIP_CHECK(hipMemset(out.p, 0xa5, size + guard));
+  hipStream_t st;
+  LFP_HIP_CHECK(hipStreamCreate(&st));
+  for (unsigned bad : {0u, 1u, 96u, 127u, 129u, 2047u})
+    Check(!rocm::Q4Down91(b.p, act.p, out.p, bad, hc, st),
+          "DOWN91 must decline partial tiles");
+  Check(!rocm::Q4Down91(nullptr, act.p, out.p, n, hc, st),
+        "DOWN91 null weight");
+  auto launch = [&](bool use) {
+    if (use)
+      Check(rocm::Q4Down91(b.p, act.p, out.p, n, hc, st), "DOWN91 declined");
+    else if (hc)
+      rocm::pack63::Down(a.p, act.p, static_cast<__half*>(ref.p), n, st);
+    else
+      Check(rocm::Fp4Int8Gemm(a.p, act.p, static_cast<float*>(ref.p), n, m, k,
+                              true, st),
+            "DOWN91 SSM reference declined");
+    LFP_LAUNCHED();
+  };
+  auto compare = [&]() {
+    LFP_HIP_CHECK(hipStreamSynchronize(st));
+    std::vector<std::uint8_t> first(size + guard), second(size + guard);
+    LFP_HIP_CHECK(
+        hipMemcpy(first.data(), ref.p, first.size(), hipMemcpyDeviceToHost));
+    LFP_HIP_CHECK(
+        hipMemcpy(second.data(), out.p, second.size(), hipMemcpyDeviceToHost));
+    if (std::memcmp(first.data(), second.data(), size)) {
+      unsigned i = 0;
+      while (i < size && first[i] == second[i])
+        ++i;
+      std::printf("DOWN91 mismatch hc=%u n=%u byte=%u ref=%u out=%u\n",
+                  unsigned(hc), n, i, unsigned(first[i]), unsigned(second[i]));
+      Check(false, "DOWN91 different bytes");
+    }
+    for (unsigned j = size; j < size + guard; ++j)
+      if (first[j] != 0x3c || second[j] != 0xa5) {
+        Check(false, "DOWN91 guard overrun");
+        break;
+      }
+  };
+  launch(false);
+  launch(true);
+  compare();
+  if (!failures) {
+    // Avoid GPU event clock inversions. Time completed work in batches.
+    auto time = [&](bool use) {
+      constexpr unsigned samples = 5;
+      LFP_HIP_CHECK(hipStreamSynchronize(st));
+      const auto start = std::chrono::steady_clock::now();
+      for (unsigned j = 0; j < samples; ++j)
+        launch(use);
+      LFP_HIP_CHECK(hipStreamSynchronize(st));
+      const auto elapsed = std::chrono::steady_clock::now() - start;
+      const float ms =
+          std::chrono::duration<float, std::milli>(elapsed).count() / samples;
+      Check(ms > 0.f && std::isfinite(ms), "invalid DOWN91 elapsed time");
+      return ms;
+    };
+    for (unsigned i = 0; i < 8; ++i) {
+      float v[2];
+      v[i & 1] = time(i & 1);
+      v[1 - (i & 1)] = time(!(i & 1));
+      std::printf("DOWN91 %s n=%u group=%u pair=%u base_ms=%.6f view_ms=%.6f\n",
+                  hc ? "hc" : "ssm", n, view::Order(hc), i, v[0], v[1]);
+    }
+    compare();
+  }
+  LFP_HIP_CHECK(hipStreamDestroy(st));
+  if (!failures)
+    std::printf("PASS DOWN91 %s n=%u exact guards\n", hc ? "hc" : "ssm", n);
+}
+
+int main() {
+  if (std::getenv("SUPERROC_TEST_DOWN91")) {
+    if (superroc::core::down91::Mode() != 3)
+      return 2;
+    for (unsigned n : {128u, 2048u, 8192u}) {
+      for (bool hc : {false, true}) {
+        Down91Case(n, hc);
+        if (failures)
+          return 1;
+      }
+    }
+    return 0;
+  }
+  g_hip_case = __func__;
+  if (std::getenv("SUPERROC_TEST_SSM78")) {
+    if (!superroc::core::ssm78::Mode() && !superroc::core::ssm86::Mode())
+      return 2;
+    if (superroc::core::ssm86::Mode()) {
+      char report[4096]{};
+      const int waves =
+          rocm::Fp4F16PrefillMinWavesPerSimd(report, sizeof(report));
+      std::printf("%s", report);
+      if (waves < 200)
+        return 3;
+    }
+    for (unsigned n : {128u, 159u, 2048u, 8192u}) {
+      TestSsm78(n);
+      if (failures)
+        return 1;
+    }
+    return 0;
+  }
   // Launch orders: 32,768 rows are 256 token tiles; partial last groups.
   for (unsigned tok_tiles : {1u, 3u, 32u, 33u, 194u, 256u}) {
     for (unsigned group : {0u, 1u, 2u, 4u, 8u, 16u, 0x101u, 0x104u}) {

@@ -304,6 +304,48 @@ int superroc_fp4_gemv_q8_m(int qtype, const void* W, const int8_t* xq,
                            const float* xd, float* y, int k, int n, int m,
                            hipStream_t stream = nullptr);
 
+/// Flash Next FAST QKV [10240,2560] and gate [6144,2560], with one
+/// prequantized input, m = 1..8. Writes two separate token-major outputs.
+int superroc_fp4_dense31(const void* qkv, const void* gate, const int8_t* xq,
+                         const float* xd, float* yqkv, float* yz, int m,
+                         hipStream_t stream);
+
+/// Type-101 aligned SSM output or attention Q. M=1..8.
+int superroc_fp4_attn48(const void* packed, const int8_t* xq, const float* xd,
+                        float* y, int k, int n, int m, hipStream_t stream);
+
+/// Qwen4 stacked 8192+4096 two-scale FP4 input and 64 F16 rows at k=2048.
+int superroc_fp4_q4_dense69(const void* packed, const int8_t* xq,
+                            const float* xd, float* yqkv, float* yz,
+                            const void* ab, const float* x, float* alpha_beta,
+                            int m, hipStream_t stream);
+/// Project Q/K/V together, or a single output with null K/V pointers.
+/// Requires 576 floats of scratch per input row or 1152 per output row.
+int superroc_fp4_q4_gain129(const void* w, const void* wk, const void* wv,
+                            const float* x, float* scratch, float* y, float* yk,
+                            float* yv, int rows, hipStream_t stream);
+
+/// Two adjacent 8-row tiles, 9–16 active rows. Scratch is 576 floats per row.
+int superroc_fp4_q4_dense129(const void* packed, const float* x, float* scratch,
+                             float* yqkv, float* yz, const void* ab,
+                             float* alpha_beta, int rows, hipStream_t stream);
+
+/// Qwen4 FAST SSM output with 2048 rows at k=4096.
+int superroc_fp4_q4_out69(const void* packed, const int8_t* xq, const float* xd,
+                          float* y, int m, hipStream_t stream);
+
+/// Like alpha32, with QKV and gate in the aligned dense47::Pack layout.
+int superroc_fp4_dense47(const void* packed, const int8_t* xq, const float* xd,
+                         float* yqkv, float* yz, const void* ab, const float* x,
+                         float* alpha_beta, int m, hipStream_t stream);
+
+/// DENSE31 plus 96 stacked F16 rows over the original float input (m by 2560).
+/// ab and x must be 16-byte aligned. All outputs are separate F32 allocations.
+int superroc_fp4_alpha32(const void* qkv, const void* gate, const int8_t* xq,
+                         const float* xd, float* yqkv, float* yz,
+                         const void* ab, const float* x, float* alpha_beta,
+                         int m, hipStream_t stream);
+
 /// Grouped expert FFN over n_tokens * n_used (token, slot) pairs, n_tokens
 /// = 1..4. ids_d and weights_d are DEVICE pointers, flat and indexed s = token
 /// * n_used + slot -- the per-pair expert id is read on the device, never on
@@ -318,6 +360,23 @@ int superroc_fp4_expert_ffn_m(int qtype, const void* gate, const void* up,
 
 /// superroc_fp4_expert_ffn_m on tensors moved by superroc_fp4_group_rows; xq,
 /// xd may hold x quantised already.
+// Internal Qwen4 WIDE65=3, VERIFY83=2 path for 12..24 decode rows.
+// hidden and scratch hold rows * 4096 floats each, partial rows * 16384.
+// Returns the routed sum in hidden and one scalar 1 per row in scratch.
+int superroc_fp4_q4_batch_expert128(const void* gate, const void* up,
+                                    const void* down, const float* x,
+                                    const int* ids, const float* weights,
+                                    int rows, float* hidden, float* scratch,
+                                    float* partial, hipStream_t stream);
+
+/// Qwen4 12..16 rows. All three FAST expert pointers must be aligned
+/// and prepacked with contiguous uint4 codes followed by scale bytes.
+int superroc_fp4_q4_batch_panel129(const void* gate, const void* up,
+                                   const void* down, const float* x,
+                                   const int* ids, const float* weights,
+                                   int rows, float* hidden, float* scratch,
+                                   float* partial, hipStream_t stream);
+
 int superroc_fp4_expert_ffn_grouped(int qtype, const void* gate, const void* up,
                                     const void* down, const float* x,
                                     const int* ids_d, const float* weights_d,

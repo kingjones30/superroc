@@ -274,7 +274,7 @@ void CheckArgmax(std::uint32_t vocab) {
             << ": CPU oracle and graph replay passed\n";
 }
 
-void CheckCandidates(std::uint32_t vocab) {
+void CheckCandidates(std::uint32_t vocab, bool gate_only = false) {
   constexpr auto kCandidates =
       superroc::models::qwen38_flash_next::kMtpCandidates;
   const auto workspace_size = q::MtpCandidateWorkspaceSize(vocab);
@@ -287,8 +287,9 @@ void CheckCandidates(std::uint32_t vocab) {
   auto device_logits = Allocate<float>(vocab);
   std::vector<float> logits(vocab);
   std::vector<std::uint32_t> expected(vocab);
-  const auto count = std::min<std::size_t>(vocab, kCandidates);
-  const auto result_count = std::min<std::size_t>(vocab, kCandidates);
+  const auto count = std::min<std::size_t>(
+      vocab, gate_only ? q::kMtpGateCandidates : kCandidates);
+  const auto result_count = count;
   std::vector<float> scores(result_count);
   std::vector<std::uint32_t> ids(workspace_size + 2, UINT32_MAX);
   CheckHip(hipMemcpy(device_ids.get(), ids.data(), ids.size() * 4,
@@ -303,8 +304,9 @@ void CheckCandidates(std::uint32_t vocab) {
   CheckHip(hipStreamCreate(&stream), "candidate stream");
   CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal),
            "candidate capture");
-  q::MtpTopCandidates(device_logits.get(), device_ids.get() + 1,
-                      scratch_ids.get() + 1, device_scores, vocab, stream);
+  const auto select = gate_only ? q::MtpTopGateCandidates : q::MtpTopCandidates;
+  select(device_logits.get(), device_ids.get() + 1, scratch_ids.get() + 1,
+         device_scores, vocab, stream);
   CheckHip(hipStreamEndCapture(stream, &graph), "candidate capture end");
   CheckHip(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0),
            "candidate graph");
@@ -370,7 +372,9 @@ void CheckCandidates(std::uint32_t vocab) {
   CheckHip(hipGraphExecDestroy(executable), "candidate graph destroy");
   CheckHip(hipGraphDestroy(graph), "candidate source graph destroy");
   CheckHip(hipStreamDestroy(stream), "candidate stream destroy");
-  std::cout << "MTP candidates vocab=" << vocab
+  std::cout << (gate_only ? "MTP gate candidates vocab="
+                          : "MTP candidates vocab=")
+            << vocab
             << ": exact ordering, ties, guards and graph replay passed\n";
 }
 
@@ -388,6 +392,12 @@ int main() {
     for (const unsigned vocab :
          {1, 63, 64, 65, 255, 256, 257, 1024, 1025, 16385, 248320}) {
       CheckCandidates(vocab);
+    }
+    // Include the 97-tile draft head and the 102-to-103 tile transition,
+    // where a top-10 pass first requires a second merge.
+    for (const unsigned vocab :
+         {1, 9, 10, 11, 1025, 99328, 104448, 104449, 248320}) {
+      CheckCandidates(vocab, true);
     }
     return 0;
   } catch (const std::exception& error) {

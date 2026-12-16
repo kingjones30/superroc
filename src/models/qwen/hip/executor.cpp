@@ -163,7 +163,8 @@ QwenGpuMemoryUsage QwenGpuExecutor::EstimateMemoryUsage(
   // Reserve the bounded fallback for eight requests with eight rows each.
   // Large arenas reuse FFN scratch and normally retain fewer rows.
   const std::size_t rows = std::min<std::size_t>(max_context, 64);
-  const std::size_t features = rows * 5 * config.hidden_size;
+  const std::size_t features =
+      rows * QwenGpuArena::kMaxTargetLayerTaps * config.hidden_size;
   const std::size_t feature_rows =
       (features + config.vocab_size - 1) / config.vocab_size;
   usage.temporary_scratch_bytes +=

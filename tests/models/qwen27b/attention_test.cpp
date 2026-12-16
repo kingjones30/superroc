@@ -985,6 +985,29 @@ int main() {
     return device_status;
   }
 
+  // Qwen4 DFlash2 uses causal attention within the block. Zero logits
+  // make each row the exact average of all visible values.
+  {
+    using superroc::test::DeviceBuffer;
+    constexpr unsigned rows = 8, q = 16 * 128, kv = 2 * 128;
+    std::vector<float> zeros(rows * q), values(rows * kv);
+    for (unsigned i = 0; i < rows; ++i)
+      std::fill_n(values.begin() + i * kv, kv, float(2 * i + 1));
+    DeviceBuffer<float> z(zeros), v(values), out(zeros.size());
+    for (bool causal : {false, true}) {
+      superroc::hip::kernels::LaunchDFlashNonCausalAttention(
+          z.data(), z.data(), z.data(), z.data(), v.data(), out.data(), 0, 0,
+          rows, 2048, 16, 2, 128, 1.0f, nullptr, 2048, nullptr, 0, causal);
+      const auto result = out.CopyToHost();
+      for (unsigned i = 0; i < result.size(); ++i) {
+        const float want = causal ? float(i / q + 1) : float(rows);
+        if (!(std::abs(result[i] - want) < 1.0e-5f)) {
+          std::cerr << "DFlash2 block visibility mismatch at " << i << '\n';
+          return 1;
+        }
+      }
+    }
+  }
   TestDynamicConvolution();
   TestSelectorZeroUniform();
   TestSelector(2065);

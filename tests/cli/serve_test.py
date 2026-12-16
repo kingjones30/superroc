@@ -215,6 +215,28 @@ def main():
            "--cache-disk-bytes", "0"], 2,
           "sampling and scheduling limits are invalid")
 
+    # Dual Inkling serving is explicit. A valid parse reaches the missing
+    # target, while incompatible options must fail before model loading.
+    check(["serve", "llm", "--help"], 0, "--dspark-threshold")
+    dual = ["serve", "llm", "--model", "missing.gguf",
+            "--speculative", "dflash2+dspark"]
+    heads = ["--dflash-model", "a.gguf", "--dspark-model", "b.gguf"]
+    for args in ([], heads[:2], heads[2:], heads + ["--mtp-model", "c.gguf"],
+                 ["--dflash-model", "a.gguf", "--dspark-model", "a.gguf"]):
+        check(dual + args, 2, "requires distinct")
+    for bad in ("0", "4294967296"):
+        check(dual + heads + ["--dspark-threshold", bad], 2, "--dspark-threshold")
+    for args in (["--prompt-lookup"], ["--cache-disk", "/unused-cache"]):
+        check(dual + heads + args, 2, "does not support")
+    check(dual + heads + ["--min-draft-tokens", "2"], 2, "--min-draft-tokens")
+    check(["serve", "llm", "--dspark-threshold", "1"], 2,
+          "requires --speculative dflash2+dspark")
+    for args in ([], ["--draft-policy", "fixed", "--dspark-threshold", "1"]):
+        check(dual + heads + args, 1, "Error loading model")
+    for mode, flag in (("dspark", "--dspark-model"), ("dflash2", "--dflash-model")):
+        check(["serve", "llm", "--model", "missing.gguf", "--speculative", mode,
+               flag, "a.gguf"], 1, "Error loading model")
+
     for command in ("prompt", "chat", "bench"):
         check([command, "--help"], 0, "--draft-policy")
         check([command, "--draft-tokens", "0"], 2, "draft-tokens")

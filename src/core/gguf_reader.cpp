@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "src/core/env.hpp"
+#include "src/core/loom_gguf.hpp"
 #include "src/core/model_family.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 
@@ -152,7 +153,23 @@ GgufReader& GgufReader::operator=(GgufReader&& other) noexcept {
 
 std::unique_ptr<GgufReader> GgufReader::OpenFile(
     const std::filesystem::path& path, std::string* error_msg, FileRole role) {
-  auto first = OpenSingleFile(path, error_msg);
+  std::vector<std::filesystem::path> declared;
+  if (path.native().starts_with(loom_gguf::kPrefix)) {
+    if (role == FileRole::kSidecar) {
+      if (error_msg)
+        *error_msg = "loom-gguf: use the sidecar's own GGUF path";
+      return nullptr;
+    }
+    try {
+      declared = loom_gguf::Resolve(path.native());
+    } catch (const std::exception& e) {
+      if (error_msg)
+        *error_msg = std::string("loom-gguf: ") + e.what();
+      return nullptr;
+    }
+  }
+  const auto& source = declared.empty() ? path : declared.front();
+  auto first = OpenSingleFile(source, error_msg);
   if (!first) {
     return nullptr;
   }
@@ -165,8 +182,26 @@ std::unique_ptr<GgufReader> GgufReader::OpenFile(
       *error_msg = "Invalid GGUF split count";
     return nullptr;
   }
+  if (!declared.empty()) {
+    const auto index = first->GetMetadataUint32("split.no");
+    if (declared.size() != split_count ||
+        (first->FindMetadata("split.no") && (!index || *index != 0))) {
+      if (error_msg)
+        *error_msg =
+            "loom-gguf: file order or count disagrees with GGUF split metadata";
+      return nullptr;
+    }
+    const auto arch =
+        first->GetMetadataString("general.architecture").value_or("");
+    if (!FindModelFamily(arch)) {
+      if (error_msg)
+        *error_msg = "loom-gguf: unsupported target architecture '" +
+                     std::string(arch) + "'";
+      return nullptr;
+    }
+  }
   if (split_count > 1) {
-    first = OpenSplitFileSet(path, std::move(first), error_msg);
+    first = OpenSplitFileSet(source, std::move(first), error_msg, declared);
     if (!first) {
       return nullptr;
     }
@@ -873,7 +908,7 @@ std::unique_ptr<GgufReader> GgufReader::OpenSingleFile(
 
 std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
     const std::filesystem::path& path, std::unique_ptr<GgufReader> first,
-    std::string* error_msg) {
+    std::string* error_msg, std::span<const std::filesystem::path> declared) {
   const auto split_count = first->GetMetadataUint32("split.count").value_or(1U);
   const auto split_no = first->GetMetadataUint32("split.no");
   const auto total_tensor_count =
@@ -889,7 +924,7 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
   const std::string filename = path.filename().string();
   const std::regex split_pattern{R"(^(.*)-([0-9]+)-of-([0-9]+)\.gguf$)"};
   std::smatch match;
-  if (!std::regex_match(filename, match, split_pattern)) {
+  if (declared.empty() && !std::regex_match(filename, match, split_pattern)) {
     if (error_msg != nullptr) {
       *error_msg =
           "Split GGUF filename does not match "
@@ -899,10 +934,14 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
     return nullptr;
   }
 
-  const std::string prefix = match[1].str();
-  const std::size_t index_width = match[2].str().size();
-  const std::size_t count_width = match[3].str().size();
+  const std::string prefix = declared.empty() ? match[1].str() : "";
+  const std::size_t index_width = declared.empty() ? match[2].str().size() : 0;
+  const std::size_t count_width = declared.empty() ? match[3].str().size() : 0;
   const auto build_path = [&](std::uint32_t index) {
+    // A manifest's ordered file set is authoritative. Never discover extra
+    // sibling paths outside it, even for conventional split filenames.
+    if (!declared.empty())
+      return declared[index];
     std::ostringstream name;
     name << prefix << '-' << std::setfill('0')
          << std::setw(static_cast<int>(index_width)) << (index + 1) << "-of-"

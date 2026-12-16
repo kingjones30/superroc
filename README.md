@@ -369,6 +369,9 @@ cmake --build --preset release --parallel 4
 
 ## Run
 
+Use [`superroc serve loom`](docs/LOOM.md) for a trusted AMD Loom text package with
+the local AMD SDK. Run `superroc serve loom --help` for options.
+
 Serve a model (here KAT-Coder-V2.5-Dev Abliterated with its embedded MTP drafter, see its card):
 
 ```sh

@@ -35,6 +35,8 @@
 #include "src/core/json.hpp"
 #include "src/core/model_family.hpp"
 #include "src/core/sampling.hpp"
+#include "src/core/speculative/draft_capabilities.hpp"
+#include "src/core/speculative/draft_route.hpp"
 #include "src/models/flint/flint_chat.hpp"
 #include "src/models/flint/flint_state.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
@@ -114,6 +116,28 @@ void SetError(std::string* error, std::string message) {
   }
 }
 
+// Both paired routes use the same family gate. Individual loaders retain
+// their existing artifact checks, automatic choices and refusal messages.
+[[nodiscard]] bool ValidatePairedDraft(const TextSpeculativeConfig& config,
+                                       std::string_view architecture,
+                                       std::string* error) {
+  using Backend = TextSpeculativeBackend;
+  using Route = speculative::DraftRoute;
+  if (config.backend != Backend::kDFlash2DSpark &&
+      config.backend != Backend::kDFlash2Mtp)
+    return true;
+  const auto route = config.backend == Backend::kDFlash2DSpark
+                         ? Route::kDFlash2DSpark
+                         : Route::kDFlash2Mtp;
+  const auto issue = speculative::ValidateDraftRoute(
+      route, speculative::DraftCapabilitiesFor(architecture),
+      config.dspark_threshold, config.prompt_lookup);
+  if (issue.empty())
+    return true;
+  SetError(error, std::string(architecture) + ": " + std::string(issue));
+  return false;
+}
+
 #if defined(ENGINE_ENABLE_HIP)
 // The FP4 slot refusal counter in the server log, at load
 // end and at shutdown. A refusal falls back to the eager kernels (a valid
@@ -126,6 +150,16 @@ void LogFp4SlotRefusals(const char* phase) {
 #endif
 
 #if defined(ENGINE_ENABLE_HIP)
+
+// Target-only copied tokens verified one row at a time, on request. Without
+// the switch, prompt lookup on Inkling 2 uses the multi-row verify pass.
+[[nodiscard]] bool InklingSerialLookup(const TextSpeculativeConfig& config) {
+  const char* enable = core::GetEnv("SUPERROC_INK_LOOKUP_SERIAL");
+  return enable && std::string_view(enable) == "1" && config.prompt_lookup &&
+         config.backend == TextSpeculativeBackend::kDisabled &&
+         config.draft_model_path.empty() &&
+         config.second_draft_model_path.empty();
+}
 
 // KAT-MTP: /health summary of the speculative draft configuration. The MTP
 // draft head reports lossless sampled proposals, so sampled
@@ -148,6 +182,9 @@ void LogFp4SlotRefusals(const char* phase) {
                : "dflash2";
   if (config.backend == TextSpeculativeBackend::kDSpark)
     return "dspark";
+  if (config.backend == TextSpeculativeBackend::kDFlash2DSpark)
+    return "dflash2+dspark dspark_threshold=" +
+           std::to_string(config.dspark_threshold);
   if (config.backend == TextSpeculativeBackend::kDFlash2Mtp)
     return "dflash2+mtp";
   return {};
@@ -759,9 +796,10 @@ public:
       pair_backend_ = pair.get();
       verifier_ = std::make_unique<speculative::SpeculativeVerifier>(
           *executor_, wrap_lookup(std::move(pair)), speculative_options);
-    } else if ((dflash_model != nullptr) + (mtp_model != nullptr) +
-                   (ink_dspark_model != nullptr) >
-               1) {
+    } else if (ink_dspark_model != nullptr &&
+               (mtp_model != nullptr ||
+                (dflash_model != nullptr &&
+                 speculative_options.dspark_threshold == 0))) {
       throw std::invalid_argument(
           "Qwen sessions accept one speculative draft backend");
     } else if (dflash_model != nullptr) {
@@ -806,7 +844,8 @@ public:
       verifier_ = std::make_unique<speculative::SpeculativeVerifier>(
           *executor_, wrap_lookup(std::move(draft_backend)),
           speculative_options);
-    } else if (ink_dspark_model != nullptr) {
+    }
+    if (ink_dspark_model != nullptr) {
       auto draft_backend = hip::InkDsparkGpuDraftBackend::Create(
           std::move(ink_dspark_model),
           hip::InkDsparkGpuDraftConfig{
@@ -819,10 +858,22 @@ public:
                                  error);
       }
       ink_backend_ = draft_backend.get();
-      verifier_ = std::make_unique<speculative::SpeculativeVerifier>(
-          *executor_, wrap_lookup(std::move(draft_backend)),
-          speculative_options);
-    } else if (speculative_options.prompt_lookup) {
+      // SUPERROC_DRAFT_CONTEXT_LIMIT is read by the DFlash loader only.
+      // A limit on short-route drafts must not silence the long route.
+      auto ink_options = speculative_options;
+      if (verifier_ != nullptr)
+        ink_options.draft_context_limit = 0;
+      auto ink_verifier = std::make_unique<speculative::SpeculativeVerifier>(
+          *executor_, wrap_lookup(std::move(draft_backend)), ink_options);
+      if (verifier_ != nullptr) {
+        // Keep both drafters resident. Only the active verifier primes the
+        // target, so the two sets of hidden-layer taps never have to coexist.
+        dspark_threshold_ = speculative_options.dspark_threshold;
+        alternate_verifier_ = std::move(ink_verifier);
+      } else {
+        verifier_ = std::move(ink_verifier);
+      }
+    } else if (verifier_ == nullptr && speculative_options.prompt_lookup) {
       verifier_ = std::make_unique<speculative::SpeculativeVerifier>(
           *executor_, wrap_lookup(nullptr), speculative_options);
     }
@@ -845,6 +896,9 @@ public:
     if (verifier_ != nullptr) {
       verifier_->Reset();
     }
+    // No prefix is retained for routed sessions. Reset the outgoing head
+    // before allowing the next request to choose a different verifier.
+    ink_route_latched_ = false;
     executor_->Reset();
     sequence_.clear();
     position_ = 0;
@@ -918,6 +972,24 @@ public:
 
   void SetRequestPromptTokens(std::size_t tokens) noexcept override {
     TextRunnerState::SetRequestPromptTokens(tokens);
+    if (alternate_verifier_ != nullptr && !ink_route_latched_) {
+      // The runner supplies the full templated length before setting the
+      // sampler. It repeats this call on every chunk of the same prompt.
+      const auto route = speculative::SelectDraftRoute(
+          speculative::DraftRoute::kDFlash2DSpark, tokens, dspark_threshold_);
+      const bool dspark = route == speculative::DraftRoute::kDSpark;
+      if (dspark != dspark_active_) {
+        verifier_.swap(alternate_verifier_);
+        dspark_active_ = dspark;
+      }
+      ink_route_latched_ = true;
+      const auto name = speculative::DraftRouteName(route);
+      std::fprintf(stderr,
+                   "SUPERROC_INK_ROUTE route=%.*s prompt_tokens=%zu "
+                   "dspark_threshold=%u\n",
+                   static_cast<int>(name.size()), name.data(), tokens,
+                   dspark_threshold_);
+    }
     // The pair fixes this request's drafter here, before the runner plans
     // the pass: the in-pass checkpoint reservation reads the pair's
     // snapshot size, which depends on the latch, and it must equal what
@@ -1295,10 +1367,11 @@ public:
     } else if (mtp_backend_ != nullptr) {
       mtp_backend_->DiscardPendingTargetContext(
           static_cast<std::uint32_t>(*rollback_position_));
-    } else if (ink_backend_ != nullptr) {
+    } else if (ink_backend_ != nullptr &&
+               (alternate_verifier_ == nullptr || dspark_active_)) {
       ink_backend_->DiscardPendingTargetContext(
           static_cast<std::uint32_t>(*rollback_position_));
-    } else {
+    } else if (draft_backend_ != nullptr) {
       draft_backend_->DiscardPendingTargetContext(
           static_cast<std::uint32_t>(*rollback_position_));
     }
@@ -1578,7 +1651,11 @@ private:
   std::shared_ptr<const hip::QwenGpuModel> model_;
   std::unique_ptr<hip::QwenGpuExecutor> executor_;
   std::unique_ptr<speculative::SpeculativeVerifier> verifier_;
-  // Owned by verifier_; used only to account the session's draft allocations.
+  std::unique_ptr<speculative::SpeculativeVerifier> alternate_verifier_;
+  std::uint32_t dspark_threshold_{0};
+  bool dspark_active_{false};
+  bool ink_route_latched_{false};
+  // Owned by the verifiers. These handles stay valid across route changes.
   hip::QwenDFlashGpuDraftBackend* draft_backend_{nullptr};
   hip::QwenMtpGpuDraftBackend* mtp_backend_{nullptr};
   hip::InkDsparkGpuDraftBackend* ink_backend_{nullptr};
@@ -1772,9 +1849,17 @@ public:
         pair_mode_(pair_mode),
         second_draft_artifact_(std::move(second_draft_artifact)),
         inkling_vision_(std::move(inkling_vision)) {
-    if (!pair_mode_ && (dflash_model_ != nullptr) + (mtp_model_ != nullptr) +
-                               (ink_dspark_model_ != nullptr) >
-                           1) {
+    const bool ink_dual = speculative_options_.dspark_threshold != 0;
+    if (ink_dual && (!model_->GetConfig().inkling2 || pair_mode_ ||
+                     dflash_model_ == nullptr || ink_dspark_model_ == nullptr ||
+                     mtp_model_ != nullptr)) {
+      throw std::invalid_argument(
+          "DFlash2+DSpark requires an Inkling 2 target and both drafters");
+    }
+    if (!pair_mode_ && !ink_dual &&
+        (dflash_model_ != nullptr) + (mtp_model_ != nullptr) +
+                (ink_dspark_model_ != nullptr) >
+            1) {
       throw std::invalid_argument(
           "Qwen runner accepts one speculative draft backend");
     }
@@ -1803,7 +1888,7 @@ public:
       execution_policy_.kv_cache_storage =
           hip::ResolveKv8CacheStorage(model_->GetConfig(), /*session_count=*/1);
     }
-    if (!artifact_fingerprint.empty()) {
+    if (!ink_dual && !artifact_fingerprint.empty()) {
       // Persistent snapshots cover DFlash and MTP sessions: the identity
       // encodes the draft artifact, and each draft backend persists its draft
       // KV prefix next to the target state, so a file written without a
@@ -1833,6 +1918,9 @@ public:
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     const bool speculative_enabled = SpeculationEnabled();
+    // Draft snapshots do not currently tag their active backend. A new
+    // request must prime from zero even if its text shares a cached prefix.
+    const bool reusable = speculative_options_.dspark_threshold == 0;
     return {
         .model_id = model_->GetConfig().model_name,
         .state_abi =
@@ -1855,8 +1943,8 @@ public:
                 // while a peer captured or decoded). Flint keeps its own
                 // checkpoint schedule alone and with others present.
                 .deterministic_prefill_cuts = model_->GetConfig().flint,
-                .snapshot = true,
-                .fork = true,
+                .snapshot = reusable,
+                .fork = reusable,
                 .final_token_advance_required = !speculative_enabled,
                 // LLAMA: TokenText pieces are not Decode()-exact.
                 .incremental_text_is_exact =
@@ -1878,13 +1966,13 @@ public:
                             !model_->GetConfig().inkling2
                         ? MaximumDecodeBatchWidth()
                         : 0,
-                .prefix_reuse = true,
-                .in_pass_checkpoint = true,
+                .prefix_reuse = reusable,
+                .in_pass_checkpoint = reusable,
                 // Each prompt copy is a real device copy (27B, KAT, Ornith
                 // MoE and their MTP / DFlash2 drafters): the host floor
                 // governs this runner. DeepSeek and Flash-Next share
                 // session rows, so they leave the capability false.
-                .snapshot_device_copies = true,
+                .snapshot_device_copies = reusable,
             },
         .persistence = persistence_,
     };
@@ -4136,6 +4224,16 @@ struct QwenFlashNextLogitsHook {
   ~QwenFlashNextLogitsHook() { session.SetLogitsHook(nullptr); }
 };
 
+// This marker travels with the scheduled text request, including passless
+// cache hits. Its empty identity leaves prompt reuse unchanged.
+struct QwenDraftContext final : TextPromptContext {
+  bool PlainWorker() const noexcept override {
+    return worker && budget > 0 && budget <= 32;
+  }
+  bool worker{false};
+  std::size_t budget{0};
+};
+
 class QwenFlashNextTextRunnerState final : public TextRunnerState {
 public:
   QwenFlashNextTextRunnerState(QwenFlashNextSession& session,
@@ -4538,9 +4636,18 @@ public:
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override {
-    return PrepareQwenPrompt(request, model_->tokenizer(),
-                             model_->VisionEncoder(), max_context_,
-                             image_cache_);
+    auto prepared =
+        PrepareQwenPrompt(request, model_->tokenizer(), model_->VisionEncoder(),
+                          max_context_, image_cache_);
+    if (!prepared.context &&
+        (request.subagent ||
+         (request.output_budget && request.output_budget < 64))) {
+      auto hint = std::make_shared<QwenDraftContext>();
+      hint->worker = request.subagent;
+      hint->budget = request.output_budget;
+      prepared.context = std::move(hint);
+    }
+    return prepared;
   }
 
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
@@ -4553,8 +4660,11 @@ public:
   void SetPromptContext(
       TextRunnerState& state,
       std::shared_ptr<const TextPromptContext> context) const override {
-    RequireQwenFlashNextState(state).session().ConfigureVision(
-        QwenPrompt(context));
+    auto* hint = dynamic_cast<const QwenDraftContext*>(context.get());
+    auto& session = RequireQwenFlashNextState(state).session();
+    session.ConfigureVision(hint ? nullptr : QwenPrompt(context));
+    // Always overwrite the previous lease's preference, also after restore.
+    session.SetPreferMtp(hint && hint->worker, hint ? hint->budget : 0);
   }
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
@@ -4583,6 +4693,36 @@ public:
           "Qwen3.8-Flash-Next reused prefix does not match checkpoint");
     }
     qfn.session().ResetDraftPolicy();
+  }
+
+  [[nodiscard]] bool TryPrefillCold(
+      std::span<const TextRunnerColdInput> inputs) const override {
+    const auto* tri = core::GetEnv("SUPERROC_TRI129");
+    if (!use_mtp_ || (inputs.size() != 2 && !(inputs.size() == 3 && tri &&
+                                              std::string_view(tri) == "1")))
+      return false;
+    std::vector<std::vector<std::int32_t>> tokens;
+    std::vector<QwenFlashNextSession::PrefillRequest> batch;
+    tokens.reserve(inputs.size());
+    batch.reserve(inputs.size());
+    for (const auto& input : inputs) {
+      auto& qfn = RequireQwenFlashNextState(input.state.get());
+      if (qfn.position() ||
+          input.prompt.size() > model_->PrefillThroughCapacity())
+        return false;
+      tokens.push_back(QwenFlashNextEngineTokens(input.prompt));
+      batch.push_back({&qfn.session(), tokens.back(), input.logits_ready});
+    }
+    std::string error;
+    if (!QwenFlashNextSession::SyncBatch(batch, &error)) {
+      if (error.empty())
+        return false;
+      throw std::runtime_error("shared prompt processing failed: " + error);
+    }
+    for (const auto& input : inputs)
+      RequireQwenFlashNextState(input.state.get())
+          .set_position(input.prompt.size());
+    return true;
   }
 
   [[nodiscard]] TextPrefillStep Prefill(
@@ -5117,6 +5257,9 @@ struct InferenceBackend::Impl {
     SamplingDefaults sampling_defaults;
     std::uint32_t max_context{0};
     bool supports_images{false};
+    // Set for the one family whose drafter pays a prompt-length-triggered
+    // first-touch cost (Inkling 2): warm_up_drafted runs only for it.
+    bool long_prompt_warmup{false};
     ReasoningOptions reasoning_defaults;
     std::string speculative_status;
     std::uint32_t speculative_draft_limit{0};
@@ -5249,6 +5392,12 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     std::string probe_error;
     auto probe = core::GgufReader::OpenFile(
         model_path, &probe_error, core::GgufReader::FileRole::kMetadata);
+    if (probe != nullptr &&
+        !ValidatePairedDraft(
+            speculative_config,
+            probe->GetMetadataString("general.architecture").value_or(""),
+            error))
+      return false;
     if (probe != nullptr &&
         superroc::core::IsModelFamily(
             probe->GetMetadataString("general.architecture").value_or(""),
@@ -5634,27 +5783,20 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                           "(--dflash-model); it has no MTP head");
       return false;
     }
-    // Inkling 2 accepts its DSpark drafter via --speculative dspark and a
-    // DFlash-2 drafter via --speculative dflash2. Every other backend keeps
-    // the family's old refusal text.
+    // Inkling 2 accepts either individual sidecar or an explicit pair.
     if (superroc::core::IsModelFamily(
             arch, superroc::core::ModelFamilyId::kInkling2Loop) &&
         speculative_config.backend != TextSpeculativeBackend::kDisabled &&
         speculative_config.backend != TextSpeculativeBackend::kDSpark &&
+        speculative_config.backend != TextSpeculativeBackend::kDFlash2DSpark &&
         speculative_config.backend != TextSpeculativeBackend::kDFlash) {
       SetError(error, "inkling2_loop has no speculative decoding yet");
       return false;
     }
-    // Prompt lookup verifies copied tokens through this family's multi-row
-    // verify pass, which does not serve them exactly yet: with the tuned
-    // recipe every greedy request failed, without it replies could differ
-    // from plain serving. Refuse at load until it does.
-    if (superroc::core::IsModelFamily(
-            arch, superroc::core::ModelFamilyId::kInkling2Loop) &&
-        speculative_config.prompt_lookup) {
-      SetError(error, "inkling2_loop does not support --prompt-lookup yet");
-      return false;
-    }
+    // Prompt lookup on inkling2_loop: copied tokens verify in chunks of at
+    // most 8 rows (the target's advertised row limit), which run the same
+    // decode-rows pass as plain serving, and device tap rows forward
+    // through the lookup wrapper to the neural drafter.
     // MiniCPM5 runs on the Flint chassis, whose multi-row verify pass has no
     // attention gate and still applies q/k norms and sinks. Refuse copied
     // tokens until that pass serves this family.
@@ -5850,6 +5992,35 @@ bool InferenceBackend::load(
     return false;
   }
 
+  if (!ValidatePairedDraft(speculative_config, model->GetConfig().architecture,
+                           error))
+    return false;
+  const bool ink_serial =
+      model->GetConfig().inkling2 && InklingSerialLookup(speculative_config);
+  const bool ink_dual =
+      speculative_config.backend == TextSpeculativeBackend::kDFlash2DSpark;
+  if (!ink_dual && speculative_config.dspark_threshold != 0) {
+    SetError(error, "--dspark-threshold requires --speculative dflash2+dspark");
+    return false;
+  }
+  if (ink_dual) {
+    if (!model->GetConfig().inkling2) {
+      SetError(error, "dflash2+dspark requires an Inkling 2 target");
+      return false;
+    }
+    if (speculative_config.draft_model_path.empty() ||
+        speculative_config.second_draft_model_path.empty() ||
+        speculative_config.draft_model_path ==
+            speculative_config.second_draft_model_path) {
+      SetError(error, "dflash2+dspark requires two distinct sidecars");
+      return false;
+    }
+    if (DiskCacheEnabled(disk_cache_config)) {
+      SetError(error, "dflash2+dspark does not support --cache-disk");
+      return false;
+    }
+  }
+
   // The kDSpark enumerator is the DeepSeek support model on every family
   // except inkling2_loop, whose own DSpark sidecar loads below.
   if (speculative_config.backend == TextSpeculativeBackend::kDSpark &&
@@ -5872,7 +6043,7 @@ bool InferenceBackend::load(
   // no --mtp-model, and when no speculative option was given at all the
   // block is used. --speculative off keeps the model without a drafter.
   bool own_file_mtp = false;
-  if (!model->GetConfig().is_moe &&
+  if (!ink_serial && !model->GetConfig().is_moe &&
       speculative_config.draft_model_path.empty() &&
       (speculative_config.backend == TextSpeculativeBackend::kMtp ||
        (speculative_config.backend == TextSpeculativeBackend::kDisabled &&
@@ -5959,7 +6130,7 @@ bool InferenceBackend::load(
     return false;
   }
   if ((speculative_config.backend == TextSpeculativeBackend::kDFlash ||
-       pair_mode) &&
+       pair_mode || ink_dual) &&
       speculative_config.min_draft_tokens != 1) {
     SetError(error,
              "DFlash2 requires --min-draft-tokens 1; bound blocks with "
@@ -5973,8 +6144,9 @@ bool InferenceBackend::load(
     std::shared_ptr<const hip::InkDsparkGpuModel> ink_dspark_model;
     speculative::SpeculativeOptions speculative_options;
     speculative_options.prompt_lookup = speculative_config.prompt_lookup;
+    speculative_options.dspark_threshold = speculative_config.dspark_threshold;
     if (speculative_config.backend == TextSpeculativeBackend::kDFlash ||
-        pair_mode) {
+        pair_mode || ink_dual) {
       if (speculative_config.draft_model_path.empty()) {
         SetError(error, "DFlash HTTP decoding requires --dflash-model");
         return false;
@@ -6035,11 +6207,14 @@ bool InferenceBackend::load(
       speculative_options.retain_frontier_logits = true;
       speculative_options.enable_adaptive_draft_length = false;
     }
-    if (speculative_config.backend == TextSpeculativeBackend::kDSpark) {
+    if (speculative_config.backend == TextSpeculativeBackend::kDSpark ||
+        ink_dual) {
       std::string ink_error;
+      const auto& ink_path = ink_dual
+                                 ? speculative_config.second_draft_model_path
+                                 : speculative_config.draft_model_path;
       auto ink_reader_owner = core::GgufReader::OpenFile(
-          speculative_config.draft_model_path, &ink_error,
-          core::GgufReader::FileRole::kSidecar);
+          ink_path, &ink_error, core::GgufReader::FileRole::kSidecar);
       if (ink_reader_owner == nullptr) {
         SetError(error, "Failed to open Ink DSpark GGUF: " + ink_error);
         return false;
@@ -6153,7 +6328,12 @@ bool InferenceBackend::load(
       speculative_options.max_draft_tokens = 1;
       speculative_options.min_draft_tokens = 1;
       speculative_options.initial_draft_tokens = 1;
-      speculative_options.use_batched_verification = true;
+      speculative_options.use_batched_verification = !ink_serial;
+      speculative_options.strict_greedy_lookup = ink_serial;
+      if (ink_serial)
+        Logger::Info("loader",
+                     "SUPERROC_INK_LOOKUP_SERIAL 1 "
+                     "backend=lookup verification=serial");
       speculative_options.retain_frontier_logits = true;
       speculative_options.enable_adaptive_draft_length = false;
     }
@@ -6172,6 +6352,12 @@ bool InferenceBackend::load(
                      speculative_config.min_draft_tokens);
       }
     }
+    if (ink_dual) {
+      Logger::Info("loader",
+                   "event=inkling_drafters_loaded "
+                   "short=dflash2 long=dspark threshold=" +
+                       std::to_string(speculative_config.dspark_threshold));
+    }
     // --draft-max-context applies to every drafter alike: past the bound the
     // session verifies plain single tokens.
     speculative_options.draft_max_context =
@@ -6183,11 +6369,14 @@ bool InferenceBackend::load(
         sampling::TextPreset(model->GetConfig());
     new_state->sampling_defaults.supplied = {};
     new_state->speculative_status =
-        SpeculativeStatus(speculative_config, model->GetConfig().is_moe);
+        ink_serial
+            ? "lookup serial greedy"
+            : SpeculativeStatus(speculative_config, model->GetConfig().is_moe);
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled)
       new_state->speculative_draft_limit = speculative_config.max_draft_tokens;
     new_state->supports_images =
         model->VisionEncoder() != nullptr || inkling_vision != nullptr;
+    new_state->long_prompt_warmup = model->GetConfig().inkling2;
     auto runner = std::make_shared<QwenTextRunner>(
         std::move(model), max_context, std::move(dflash_model),
         std::move(mtp_model), speculative_options,
@@ -6983,6 +7172,62 @@ std::size_t InferenceBackend::warm_up(std::size_t max_tokens) {
                                               std::move(scheduled_request));
   return generation.Wait({}, {}, {}).tokens.size();
 #else
+  (void)max_tokens;
+  return 0;
+#endif
+}
+
+std::size_t InferenceBackend::warm_up_drafted(std::size_t prompt_tokens,
+                                              std::size_t max_tokens) {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  if (state == nullptr || state->scheduler == nullptr || max_tokens == 0 ||
+      prompt_tokens == 0 || !state->long_prompt_warmup) {
+    return 0;
+  }
+  // The drafter's context conditioning is prompt-length triggered, so the
+  // warm request must be long enough to reach its full-length path. The same
+  // prose as the short warm-up, repeated at the token level to exactly
+  // prompt_tokens: ordinary text conditions the drafter the way a long user
+  // prompt does, and the repeated ids keep the request deterministic.
+  auto paragraph = state->scheduler->runner().TokenizeRawPrompt(
+      "The following is a short note about the history of the bicycle.\n\n"
+      "The bicycle");
+  if (paragraph.empty()) {
+    return 0;
+  }
+  std::vector<TextRunnerToken> long_prompt;
+  long_prompt.reserve(prompt_tokens);
+  while (long_prompt.size() < prompt_tokens) {
+    const std::size_t take =
+        std::min(paragraph.size(), prompt_tokens - long_prompt.size());
+    long_prompt.insert(long_prompt.end(), paragraph.begin(),
+                       paragraph.begin() + take);
+  }
+  sampling::SamplingConfig greedy;
+  greedy.temperature = 0.0F;
+  auto scheduled_request = state->scheduler->Submit(
+      std::move(long_prompt), max_tokens, greedy, {}, false,
+      TextRequestMetadata{
+          .client_id = "warmup",
+          .deadline = std::nullopt,
+          .request_start = Clock::now(),
+          .prompt_context = {},
+          .cache_prompt = false,
+          .cache_prefix_tokens = 0,
+          .stop_at_eos = false,
+          .stop_sequences = {},
+          .return_progress = false,
+          .warmup = true,
+      });
+  // The completion path invalidates a warm-up's runner state (no checkpoint,
+  // no cache entries, no metrics), so the first real request starts exactly
+  // as it would on a process that already served one.
+  Impl::ScheduledGenerationRequest generation(state,
+                                              std::move(scheduled_request));
+  return generation.Wait({}, {}, {}).tokens.size();
+#else
+  (void)prompt_tokens;
   (void)max_tokens;
   return 0;
 #endif

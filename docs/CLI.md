@@ -21,6 +21,9 @@ The supported modalities are LLM, image, video, and audio (TTS, ASR).
 
 ### LLM or text
 
+`superroc serve loom` starts the [AMD Loom package server](LOOM.md) for a local
+text program and its declared tokenizer, weights and execution preset.
+
 **Model identity**
 
 - `mmproj` (`--mmproj FILE`) — the vision projector of a model that reads

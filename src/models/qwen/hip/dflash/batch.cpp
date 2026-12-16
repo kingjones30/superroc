@@ -134,6 +134,16 @@ std::size_t QwenDFlashGpuExecutor::BatchScratchBytes(
 
 void QwenDFlashGpuExecutor::InjectTargetContextBatch(
     std::span<const QwenDFlashContextRequest> requests) {
+  InjectContextBatchImpl(requests, false);
+}
+
+void QwenDFlashGpuExecutor::InjectDeviceRowsBatch(
+    std::span<const QwenDFlashContextRequest> requests) {
+  InjectContextBatchImpl(requests, true);
+}
+
+void QwenDFlashGpuExecutor::InjectContextBatchImpl(
+    std::span<const QwenDFlashContextRequest> requests, bool device_input) {
   if (requests.empty() || requests.size() > 8 ||
       requests.front().executor == nullptr)
     throw std::invalid_argument(
@@ -155,6 +165,8 @@ void QwenDFlashGpuExecutor::InjectTargetContextBatch(
     if (executor == nullptr || executor->model_ != coordinator.model_ ||
         request.position != executor->injected_context_len_ ||
         request.position > executor->max_context_ ||
+        (device_input && (!request.features.data() ||
+                          request.features.empty() || request.trace)) ||
         request.features.size() % feature_width != 0 ||
         request.features.size() / feature_width >
             executor->max_context_ - request.position)
@@ -171,16 +183,32 @@ void QwenDFlashGpuExecutor::InjectTargetContextBatch(
   const auto rows = offsets[requests.size()];
   if (rows == 0)
     return;
+  // Validation is complete. A failed write may wrap an existing KV ring,
+  // so restoring just the old length would expose stale or overwritten KV.
+  // Drain the active stream first (BatchCompletion or InjectDeviceRows).
+  struct DeviceCommit {
+    std::span<const QwenDFlashContextRequest> pending;
+    ~DeviceCommit() {
+      for (const auto& request : pending)
+        request.executor->Reset();
+    }
+  } commit{device_input ? requests : requests.first(0)};
   if (requests.size() == 1 || rows > coordinator.injection_capacity_ ||
       config.head_dim > 256) {
     for (std::size_t index = 0; index < requests.size(); ++index) {
       const auto& request = requests[index];
-      if (!request.executor->InjectTargetContext(
-              request.features, request.position, counts[index], request.trace))
+      const bool ok =
+          device_input ? request.executor->InjectDeviceRows(
+                             request.features, request.position, counts[index])
+                       : request.executor->InjectTargetContext(
+                             request.features, request.position, counts[index],
+                             request.trace);
+      if (!ok)
         throw std::runtime_error("DFlash2 context injection failed");
     }
     for (const auto& request : requests)
       request.executor->Settle();
+    commit.pending = {};
     return;
   }
   const auto stream = coordinator.stream_;
@@ -190,17 +218,32 @@ void QwenDFlashGpuExecutor::InjectTargetContextBatch(
   for (const auto& request : requests)
     HIP_CHECK(hipStreamSynchronize(request.executor->stream_));
   BatchCompletion completion{stream};
-  for (std::size_t index = 0; index < requests.size(); ++index) {
-    if (counts[index] == 0)
-      continue;
-    HIP_CHECK(hipMemcpyAsync(
-        coordinator.d_target_features_ + offsets[index] * feature_width,
-        requests[index].features.data(), requests[index].features.size_bytes(),
-        hipMemcpyHostToDevice, stream));
+  // A fully accepted batch can project directly from target storage.
+  // Rejected suffixes and skipped sessions leave gaps. Pack only accepted
+  // prefixes into existing scratch, without a round trip through the host.
+  bool contiguous = device_input;
+  for (std::size_t i = 1; contiguous && i < requests.size(); ++i) {
+    const auto previous = requests[i - 1].features;
+    contiguous =
+        previous.data() + previous.size() == requests[i].features.data();
   }
-  coordinator.RunInjectGemm(
-      weights.fc_projection, coordinator.d_target_features_,
-      coordinator.d_fused_features_, rows, hidden_size, feature_width);
+  const auto* features = contiguous ? requests.front().features.data()
+                                    : coordinator.d_target_features_;
+  if (!contiguous) {
+    for (std::size_t index = 0; index < requests.size(); ++index) {
+      if (counts[index] == 0)
+        continue;
+      HIP_CHECK(hipMemcpyAsync(
+          coordinator.d_target_features_ + offsets[index] * feature_width,
+          requests[index].features.data(),
+          requests[index].features.size_bytes(),
+          device_input ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice,
+          stream));
+    }
+  }
+  coordinator.RunInjectGemm(weights.fc_projection, features,
+                            coordinator.d_fused_features_, rows, hidden_size,
+                            feature_width);
   LaunchBatchedRMSNorm(coordinator.d_fused_features_,
                        static_cast<const float*>(weights.fc_norm.data),
                        coordinator.d_block_normed_, nullptr, rows, hidden_size,
@@ -268,6 +311,7 @@ void QwenDFlashGpuExecutor::InjectTargetContextBatch(
   completion.completed = true;
   for (std::size_t index = 0; index < requests.size(); ++index)
     requests[index].executor->injected_context_len_ += counts[index];
+  commit.pending = {};
 }
 
 std::vector<speculative::DraftProposal>
@@ -296,10 +340,14 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
         draft.mask_token_id >= config.vocab_size ||
         request.position != executor->injected_context_len_ ||
         request.position >= executor->max_context_ ||
+        (request.path_shares &&
+         (!request.compact_greedy || request.temperature != 0.F)) ||
         !std::isfinite(request.temperature) || request.temperature < 0.0F)
       throw std::invalid_argument("DFlash2 block batch has an invalid request");
     for (std::size_t previous = 0; previous < index; ++previous) {
-      if (requests[previous].executor == executor)
+      if (requests[previous].executor == executor ||
+          (request.path_shares &&
+           requests[previous].path_shares == request.path_shares))
         throw std::invalid_argument("DFlash2 block batch repeats a session");
     }
     // 27B selector path keeps block_size-1. DSpark honouring sample_from_anchor
@@ -332,7 +380,7 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
           request.temperature > 0.0F ? draft.selector_top_k : 0;
       proposal.tokens = request.executor->ForwardBlock(
           request.anchor, request.position, request.draft_count,
-          request.temperature, request.uniforms, nullptr,
+          request.temperature, request.uniforms, request.path_shares,
           request.temperature > 0.0F ? &proposal.candidate_ids : nullptr,
           request.temperature > 0.0F ? &proposal.candidate_probabilities
                                      : nullptr,
@@ -352,7 +400,6 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
   const auto stream = coordinator.stream_;
   for (const auto& request : requests)
     HIP_CHECK(hipStreamSynchronize(request.executor->stream_));
-  BatchCompletion completion{stream};
   const BlockWorkspace layout(nullptr, capacity, config, draft);
   if (layout.Bytes() > coordinator.batch_scratch_bytes_) {
     auto* allocation = detail::AllocateDevice(layout.Bytes());
@@ -373,6 +420,8 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
       std::copy_n(request.uniforms.begin(), counts[index],
                   uniforms.begin() + offsets[index] - index);
   }
+  // Drain asynchronous reads before the host vectors leave scope on error.
+  BatchCompletion completion{stream};
   HIP_CHECK(hipMemcpyAsync(scratch.tokens, tokens.data(),
                            rows * sizeof(std::uint32_t), hipMemcpyHostToDevice,
                            stream));
@@ -476,7 +525,7 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
           config.num_key_value_heads, config.head_dim,
           1.0F / std::sqrt(static_cast<float>(config.head_dim)), stream,
           executor.history_capacity_, executor.d_attn_split_,
-          executor.attn_split_elements_);
+          executor.attn_split_elements_, draft.causal);
     }
     stage("attention", scratch.attention, query_size);
     project(layer.attn_output, scratch.attention, scratch.projected,
@@ -542,24 +591,61 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
   ProjectBlock(weights.selector_hidden, scratch.hidden, scratch.selector,
                proposal_rows, draft.selector_rank, hidden_size, stream);
   emit("selector_hidden", scratch.selector, draft.selector_rank, true);
+  // Use a compact head only if every bridge requests the same greedy
+  // partition. Do not mix rare-token tables or traced and untraced rows.
+  // Both matrices fit in the existing full-vocabulary scratch allocation.
+  const bool compact =
+      coordinator.draft_rows_ != 0 &&
+      coordinator.draft_tail_start_ < config.vocab_size &&
+      std::ranges::all_of(
+          requests,
+          [&](const auto& request) {
+            const auto& exec = *request.executor;
+            return request.compact_greedy && request.temperature == 0.F &&
+                   !request.trace && !exec.d_draft_ids_ &&
+                   exec.draft_head_rows_ == coordinator.draft_head_rows_ &&
+                   exec.draft_tail_start_ == coordinator.draft_tail_start_;
+          });
+  const auto head = compact ? coordinator.draft_head_rows_ : config.vocab_size;
+  const auto tail = compact ? coordinator.draft_tail_start_ : 0U;
   ProjectBlock(weights.output, scratch.hidden, scratch.logits, proposal_rows,
-               config.vocab_size, hidden_size, stream);
-  emit("logits", scratch.logits, config.vocab_size, true);
+               head, hidden_size, stream);
+  float* tail_logits = nullptr;
+  if (compact) {
+    auto tail_weight = weights.output;
+    const std::size_t offset = std::size_t{tail} * coordinator.draft_row_bytes_;
+    tail_weight.data =
+        static_cast<const std::uint8_t*>(weights.output.data) + offset;
+    tail_logits = scratch.logits + std::size_t{head} * proposal_rows;
+    ProjectBlock(tail_weight, scratch.hidden, tail_logits, proposal_rows,
+                 config.vocab_size - tail, hidden_size, stream);
+  } else {
+    emit("logits", scratch.logits, config.vocab_size, true);
+  }
   std::array<kernels::DFlashSelectorSequence, 8> sequences{};
   for (std::size_t index = 0; index < requests.size(); ++index)
     sequences[index] = {counts[index], requests[index].temperature,
-                        draft.selector_softcap};
+                        draft.selector_softcap,
+                        requests[index].path_shares != nullptr};
   kernels::LaunchDFlashSelectorBatch(
       scratch.logits, scratch.selector, weights.selector_predecessor.data,
       weights.selector_successor.data, scratch.tokens, scratch.confidences,
       scratch.partial_scores, scratch.partial_ids, scratch.uniforms,
       scratch.candidates, scratch.probabilities,
       std::span(sequences).first(requests.size()), config.vocab_size,
-      draft.selector_rank, draft.selector_top_k, stream);
+      draft.selector_rank, draft.selector_top_k, stream, compact ? head : 0U,
+      tail_logits, tail);
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     auto& proposal = proposals[index];
     proposal.start_pos = request.position;
+    if (request.path_shares) {
+      request.path_shares->resize(counts[index]);
+      HIP_CHECK(hipMemcpyAsync(request.path_shares->data(),
+                               scratch.confidences + (offsets[index] - index),
+                               counts[index] * sizeof(float),
+                               hipMemcpyDeviceToHost, stream));
+    }
     proposal.tokens.resize(counts[index]);
     HIP_CHECK(hipMemcpyAsync(proposal.tokens.data(),
                              scratch.tokens + offsets[index] + 1U,

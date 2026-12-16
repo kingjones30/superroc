@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -19,6 +21,7 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/fp4_f16.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
+#include "src/models/qwen38_flash_next/kernels/rocm/q4route74.hpp"
 
 namespace q = superroc::models::qwen38_flash_next::rocm;
 namespace {
@@ -1784,8 +1787,779 @@ bool OkFp4VsW8A8(const PathCmp& r) {
 
 }  // namespace
 
+#include "src/models/qwen38_flash_next/kernels/rocm/route67.hpp"
+
+static void CheckRoute74() {
+  using I = std::int32_t;
+  constexpr unsigned one = q::route74::kOne;
+  constexpr auto type = q::WeightType::kQ4_0_ROCMFP4_FAST;
+  std::uint32_t seed = 0x74fa1bU;
+  auto weights = [&]() {
+    std::vector<std::uint8_t> data(one);
+    for (unsigned i = 0; i < one; i += 17) {
+      for (int j = 0; j < 16; j += 4) {
+        const auto r = NextRandom(&seed);
+        std::memcpy(data.data() + i + j, &r, 4);
+      }
+      data[i + 16] = 14 + NextRandom(&seed) % 26;
+    }
+    return Upload(data);
+  };
+  auto* gate = weights();
+  auto* up = weights();
+  auto* down = weights();
+  void *pair74 = nullptr, *down74 = nullptr;
+  CheckHip(hipMalloc(&pair74, 2 * one), "pack pair");
+  CheckHip(hipMalloc(&down74, one), "pack down");
+  hipStream_t st{};
+  hipEvent_t start, end;
+  CheckHip(hipStreamCreateWithFlags(&st, hipStreamNonBlocking), "stream");
+  CheckHip(hipEventCreate(&start), "start");
+  CheckHip(hipEventCreate(&end), "end");
+  if (!q::Q4Pack74(gate, up, pair74, st) ||
+      !q::Q4Pack74(down, nullptr, down74, st))
+    throw std::runtime_error("ROUTE74 pack");
+  CheckHip(hipStreamSynchronize(st), "pack sync");
+  // 1,024 slots per 16 experts, including fragment edges and multi-tile tails.
+  constexpr unsigned pattern[] = {1,  8,  15, 16, 17, 41,  32,  55,
+                                  48, 55, 63, 65, 91, 127, 150, 240};
+  for (unsigned n : {2048u, 8192u}) {
+    const unsigned slots = 8 * n;
+    unsigned counts[256];
+    std::vector<I> bounds(257), tokens, order;
+    std::vector<__half> input(std::size_t(n) * 2048);
+    for (auto& v : input)
+      v = __float2half(Uniform(&seed, .16f));
+    unsigned next = 0;
+    for (unsigned e = 0; e < 256; ++e) {
+      counts[e] = pattern[e % 16] * (n / 2048);
+      for (unsigned j = 0; j < counts[e]; ++j) {
+        const unsigned index = (719 * next + 31) % slots;
+        tokens.push_back(index / 8);
+        order.push_back(index);
+        ++next;
+      }
+      while (order.size() % 16) {
+        tokens.push_back(-1);
+        order.push_back(-1);
+      }
+      bounds[e + 1] = static_cast<I>(order.size());
+    }
+    if (next != slots)
+      throw std::runtime_error("ROUTE74 routing");
+    auto* x = Upload(input);
+    auto* rows = Upload(tokens);
+    auto* ids = Upload(order);
+    auto* bd = Upload(bounds);
+    __half* middle = nullptr;
+    for (bool pair : {true, false}) {
+      const unsigned channels = pair ? 8 : 16, width = pair ? 128 : 64;
+      std::vector<I> blocks(channels * (slots / width + 256));
+      const unsigned count =
+          q::Q4Map67(blocks.data(), counts, width, channels, true);
+      blocks.resize(count);
+      auto* map = Upload(blocks);
+      const std::size_t live = std::size_t(slots) * (pair ? 512 : 2048);
+      const auto bytes = (live + 64) * sizeof(__half);
+      __half *ref = nullptr, *got = nullptr;
+      CheckHip(hipMalloc(&ref, bytes), "reference output");
+      CheckHip(hipMalloc(&got, bytes), "packed output");
+      auto run = [&](bool test) {
+        const bool ok =
+            test
+                ? q::Q4Mapped74(pair ? pair74 : down74, pair, pair ? x : middle,
+                                map, count, bd, pair ? rows : ids, ids, got, st)
+            : pair ? q::RoutedMappedGatedF16Gemm(gate, up, type, x, map, count,
+                                                 bd, rows, ids, ref, 512, 2048,
+                                                 st, 2, 0, 128)
+                   : q::RoutedMappedF16Gemm(down, type, middle, map, count, bd,
+                                            ids, ids, ref, 2048, 512, st, 2,
+                                            false);
+        if (!ok)
+          throw std::runtime_error("ROUTE74 launch");
+      };
+      auto check = [&]() {
+        CheckHip(hipStreamSynchronize(st), "mapped sync");
+        const auto a =
+            Download(reinterpret_cast<const std::uint16_t*>(ref), live + 64);
+        const auto b =
+            Download(reinterpret_cast<const std::uint16_t*>(got), live + 64);
+        for (std::size_t j = 0; j < live + 64; ++j) {
+          if (a[j] != b[j] ||
+              (j < live ? (a[j] & 0x7c00u) == 0x7c00u : a[j] != 0xffffu)) {
+            std::fprintf(
+                stderr,
+                "ROUTE74 failure n=%u pair=%d index=%zu ref=%04x got=%04x\n", n,
+                int(pair), j, unsigned(a[j]), unsigned(b[j]));
+            throw std::runtime_error("ROUTE74 mismatch");
+          }
+        }
+      };
+      CheckHip(hipMemsetAsync(ref, 255, bytes, st), "reference poison");
+      CheckHip(hipMemsetAsync(got, 255, bytes, st), "output poison");
+      run(false);
+      run(true);
+      check();
+      float times[2][7];
+      for (int j = 0; j < 7; ++j) {
+        for (int r = 0; r < 2; ++r) {
+          const int p = (j + r) & 1;
+          CheckHip(hipEventRecord(start, st), "start");
+          for (int s = 0; s < 3; ++s)
+            run(p != 0);
+          CheckHip(hipEventRecord(end, st), "end");
+          CheckHip(hipEventSynchronize(end), "stop");
+          CheckHip(hipEventElapsedTime(&times[p][j], start, end), "time");
+        }
+      }
+      check();
+      for (auto& v : times)
+        std::sort(v, v + 7);
+      std::printf(
+          "ROUTE74 n=%u %s exact blocks=%u base_us=%.3f packed_us=%.3f\n", n,
+          pair ? "pair" : "down", count, times[0][3] * 1000.f / 3.f,
+          times[1][3] * 1000.f / 3.f);
+      if (pair)
+        middle = ref;
+      else
+        CheckHip(hipFree(ref), "free ref");
+      CheckHip(hipFree(got), "free got");
+      CheckHip(hipFree(map), "free map");
+    }
+    for (void* p : std::vector<void*>{x, rows, ids, bd, middle})
+      CheckHip(hipFree(p), "free data");
+  }
+  for (void* p : std::vector<void*>{gate, up, down, pair74, down74})
+    CheckHip(hipFree(p), "free weight");
+  CheckHip(hipEventDestroy(start), "free start");
+  CheckHip(hipEventDestroy(end), "free end");
+  CheckHip(hipStreamDestroy(st), "free stream");
+}
+
+static void CheckTiles81(unsigned mode) {
+  using I = std::int32_t;
+  constexpr unsigned one = q::route74::kOne;
+  constexpr auto type = q::WeightType::kQ4_0_ROCMFP4_FAST;
+  std::uint32_t seed = 0x74fa1bU;
+  auto weights = [&]() {
+    std::vector<std::uint8_t> data(one);
+    for (unsigned i = 0; i < one; i += 17) {
+      for (int j = 0; j < 16; j += 4) {
+        const auto r = NextRandom(&seed);
+        std::memcpy(data.data() + i + j, &r, 4);
+      }
+      data[i + 16] = 14 + NextRandom(&seed) % 26;
+    }
+    return Upload(data);
+  };
+  auto* gate = weights();
+  auto* up = weights();
+  auto* down = weights();
+  hipStream_t st{};
+  hipEvent_t start, end;
+  CheckHip(hipStreamCreateWithFlags(&st, hipStreamNonBlocking), "stream");
+  CheckHip(hipEventCreate(&start), "start");
+  CheckHip(hipEventCreate(&end), "end");
+  // 1,024 slots per 16 experts, including fragment edges and multi-tile tails.
+  constexpr unsigned pattern[] = {1,  8,  15, 16, 17, 41,  32,  55,
+                                  48, 55, 63, 65, 91, 127, 150, 240};
+  for (unsigned n : {2048u, 8192u}) {
+    const unsigned slots = 8 * n;
+    unsigned counts[256];
+    std::vector<I> bounds(257), tokens, order;
+    std::vector<__half> input(std::size_t(n) * 2048);
+    for (auto& v : input)
+      v = __float2half(Uniform(&seed, .16f));
+    unsigned next = 0;
+    for (unsigned e = 0; e < 256; ++e) {
+      counts[e] = pattern[e % 16] * (n / 2048);
+      for (unsigned j = 0; j < counts[e]; ++j) {
+        const unsigned index = (719 * next + 31) % slots;
+        tokens.push_back(index / 8);
+        order.push_back(index);
+        ++next;
+      }
+      while (order.size() % 16) {
+        tokens.push_back(-1);
+        order.push_back(-1);
+      }
+      bounds[e + 1] = static_cast<I>(order.size());
+    }
+    if (next != slots)
+      throw std::runtime_error("TILES81 routing");
+    auto* x = Upload(input);
+    auto* rows = Upload(tokens);
+    auto* ids = Upload(order);
+    auto* bd = Upload(bounds);
+    __half* middle = nullptr;
+    for (bool pair : {true, false}) {
+      const unsigned channels = pair ? 8 : 16, width = pair ? 128 : 64;
+      std::vector<I> blocks(channels * (slots / width + 256));
+      const unsigned count =
+          q::Q4Map67(blocks.data(), counts, width, channels, true);
+      blocks.resize(count);
+      auto* map = Upload(blocks);
+      unsigned wide = 0;
+      std::vector<I> newmap(count);
+      const unsigned total =
+          q::Q4Map81(newmap.data(), counts, pair, mode, true, wide);
+      if (!wide || wide > total || total >= count ||
+          (mode == 1 && wide == total) || (mode == 2 && wide != total))
+        throw std::runtime_error("TILES81 map did not exercise both paths");
+      newmap.resize(total);
+      auto* tiles = Upload(newmap);
+      const std::size_t live = std::size_t(slots) * (pair ? 512 : 2048);
+      const auto bytes = (live + 64) * sizeof(__half);
+      __half *ref = nullptr, *got = nullptr;
+      CheckHip(hipMalloc(&ref, bytes), "reference output");
+      CheckHip(hipMalloc(&got, bytes), "packed output");
+      auto run = [&](bool test) {
+        const bool ok =
+            test ? q::Q4Mapped81(pair ? gate : down, pair ? up : nullptr,
+                                 pair ? x : middle, tiles, total, wide, bd,
+                                 pair ? rows : ids, ids, got, st, 2)
+            : pair ? q::RoutedMappedGatedF16Gemm(gate, up, type, x, map, count,
+                                                 bd, rows, ids, ref, 512, 2048,
+                                                 st, 2, 0, 128)
+                   : q::RoutedMappedF16Gemm(down, type, middle, map, count, bd,
+                                            ids, ids, ref, 2048, 512, st, 2,
+                                            false);
+        if (!ok)
+          throw std::runtime_error("TILES81 launch");
+      };
+      auto check = [&]() {
+        CheckHip(hipStreamSynchronize(st), "mapped sync");
+        const auto a =
+            Download(reinterpret_cast<const std::uint16_t*>(ref), live + 64);
+        const auto b =
+            Download(reinterpret_cast<const std::uint16_t*>(got), live + 64);
+        for (std::size_t j = 0; j < live + 64; ++j) {
+          if (a[j] != b[j] ||
+              (j < live ? (a[j] & 0x7c00u) == 0x7c00u : a[j] != 0xffffu)) {
+            std::fprintf(
+                stderr,
+                "TILES81 failure n=%u pair=%d index=%zu ref=%04x got=%04x\n", n,
+                int(pair), j, unsigned(a[j]), unsigned(b[j]));
+            throw std::runtime_error("TILES81 mismatch");
+          }
+        }
+      };
+      CheckHip(hipMemsetAsync(ref, 255, bytes, st), "reference poison");
+      CheckHip(hipMemsetAsync(got, 255, bytes, st), "output poison");
+      run(false);
+      run(true);
+      check();
+      float times[2][7];
+      for (int j = 0; j < 7; ++j) {
+        for (int r = 0; r < 2; ++r) {
+          const int p = (j + r) & 1;
+          CheckHip(hipEventRecord(start, st), "start");
+          for (int s = 0; s < 3; ++s)
+            run(p != 0);
+          CheckHip(hipEventRecord(end, st), "end");
+          CheckHip(hipEventSynchronize(end), "stop");
+          CheckHip(hipEventElapsedTime(&times[p][j], start, end), "time");
+        }
+      }
+      check();
+      for (int t = 0; t < 7; ++t)
+        std::printf(
+            "TILES81 trial=%d mode=%u n=%u %s base_us=%.3f new_us=%.3f\n", t,
+            mode, n, pair ? "pair" : "down", times[0][t] * 1000.f / 3.f,
+            times[1][t] * 1000.f / 3.f);
+      for (auto& v : times)
+        std::sort(v, v + 7);
+      std::printf(
+          "TILES81 mode=%u n=%u %s exact blocks=%u wide=%u tail=%u "
+          "base_us=%.3f new_us=%.3f\n",
+          mode, n, pair ? "pair" : "down", count, wide, total - wide,
+          times[0][3] * 1000.f / 3.f, times[1][3] * 1000.f / 3.f);
+      if (pair)
+        middle = ref;
+      else
+        CheckHip(hipFree(ref), "free ref");
+      CheckHip(hipFree(got), "free got");
+      CheckHip(hipFree(map), "free map");
+      CheckHip(hipFree(tiles), "free wide map");
+    }
+    for (void* p : std::vector<void*>{x, rows, ids, bd, middle})
+      CheckHip(hipFree(p), "free data");
+  }
+  for (void* p : std::vector<void*>{gate, up, down})
+    CheckHip(hipFree(p), "free weight");
+  CheckHip(hipEventDestroy(start), "free start");
+  CheckHip(hipEventDestroy(end), "free end");
+  CheckHip(hipStreamDestroy(st), "free stream");
+}
+
+static void CheckPipe89(unsigned mode) {
+  using I = std::int32_t;
+  constexpr unsigned one = q::route74::kOne;
+  constexpr auto type = q::WeightType::kQ4_0_ROCMFP4_FAST;
+  std::uint32_t seed = 0x74fa1bU;
+  auto weights = [&]() {
+    std::vector<std::uint8_t> data(one);
+    for (unsigned i = 0; i < one; i += 17) {
+      for (int j = 0; j < 16; j += 4) {
+        const auto r = NextRandom(&seed);
+        std::memcpy(data.data() + i + j, &r, 4);
+      }
+      data[i + 16] = 14 + NextRandom(&seed) % 26;
+    }
+    return Upload(data);
+  };
+  auto* gate = weights();
+  auto* up = weights();
+  auto* down = weights();
+  hipStream_t st{};
+  hipEvent_t start, end;
+  CheckHip(hipStreamCreateWithFlags(&st, hipStreamNonBlocking), "stream");
+  CheckHip(hipEventCreate(&start), "start");
+  CheckHip(hipEventCreate(&end), "end");
+  // 1,024 slots per 16 experts, including fragment edges and multi-tile tails.
+  constexpr unsigned pattern[] = {1,  8,  15, 16, 17, 41,  32,  55,
+                                  48, 55, 63, 65, 91, 127, 150, 240};
+  for (unsigned n : {2048u, 8192u}) {
+    const unsigned slots = 8 * n;
+    unsigned counts[256];
+    std::vector<I> bounds(257), tokens, order;
+    std::vector<__half> input(std::size_t(n) * 2048);
+    for (auto& v : input)
+      v = __float2half(Uniform(&seed, .16f));
+    unsigned next = 0;
+    for (unsigned e = 0; e < 256; ++e) {
+      counts[e] = pattern[e % 16] * (n / 2048);
+      for (unsigned j = 0; j < counts[e]; ++j) {
+        const unsigned index = (719 * next + 31) % slots;
+        tokens.push_back(index / 8);
+        order.push_back(index);
+        ++next;
+      }
+      while (order.size() % 16) {
+        tokens.push_back(-1);
+        order.push_back(-1);
+      }
+      bounds[e + 1] = static_cast<I>(order.size());
+    }
+    if (next != slots)
+      throw std::runtime_error("PIPE89 routing");
+    auto* x = Upload(input);
+    auto* rows = Upload(tokens);
+    auto* ids = Upload(order);
+    auto* bd = Upload(bounds);
+    __half* middle = nullptr;
+    for (bool pair : {true, false}) {
+      const unsigned channels = pair ? 8 : 16, width = pair ? 128 : 64;
+      std::vector<I> blocks(channels * (slots / width + 256));
+      const unsigned count =
+          q::Q4Map67(blocks.data(), counts, width, channels, true);
+      blocks.resize(count);
+      auto* map = Upload(blocks);
+      const std::size_t live = std::size_t(slots) * (pair ? 512 : 2048);
+      const auto bytes = (live + 64) * sizeof(__half);
+      __half *ref = nullptr, *got = nullptr;
+      CheckHip(hipMalloc(&ref, bytes), "reference output");
+      CheckHip(hipMalloc(&got, bytes), "packed output");
+      auto run = [&](bool test) {
+        const bool ok =
+            test ? q::Q4Pipe89(pair ? gate : down, pair ? up : nullptr,
+                               pair ? x : middle, map, count, bd,
+                               pair ? rows : ids, ids, got, st, mode)
+            : pair ? q::RoutedMappedGatedF16Gemm(gate, up, type, x, map, count,
+                                                 bd, rows, ids, ref, 512, 2048,
+                                                 st, 2, 0, 128)
+                   : q::RoutedMappedF16Gemm(down, type, middle, map, count, bd,
+                                            ids, ids, ref, 2048, 512, st, 2,
+                                            false);
+        if (!ok)
+          throw std::runtime_error("PIPE89 launch");
+      };
+      auto check = [&]() {
+        CheckHip(hipStreamSynchronize(st), "mapped sync");
+        const auto a =
+            Download(reinterpret_cast<const std::uint16_t*>(ref), live + 64);
+        const auto b =
+            Download(reinterpret_cast<const std::uint16_t*>(got), live + 64);
+        for (std::size_t j = 0; j < live + 64; ++j) {
+          if (a[j] != b[j] ||
+              (j < live ? (a[j] & 0x7c00u) == 0x7c00u : a[j] != 0xffffu)) {
+            std::fprintf(
+                stderr,
+                "PIPE89 failure n=%u pair=%d index=%zu ref=%04x got=%04x\n", n,
+                int(pair), j, unsigned(a[j]), unsigned(b[j]));
+            throw std::runtime_error("PIPE89 mismatch");
+          }
+        }
+      };
+      CheckHip(hipMemsetAsync(ref, 255, bytes, st), "reference poison");
+      CheckHip(hipMemsetAsync(got, 255, bytes, st), "output poison");
+      run(false);
+      run(true);
+      check();
+      float times[2][7];
+      for (int j = 0; j < 7; ++j) {
+        for (int r = 0; r < 2; ++r) {
+          const int p = (j + r) & 1;
+          CheckHip(hipEventRecord(start, st), "start");
+          for (int s = 0; s < 3; ++s)
+            run(p != 0);
+          CheckHip(hipEventRecord(end, st), "end");
+          CheckHip(hipEventSynchronize(end), "stop");
+          CheckHip(hipEventElapsedTime(&times[p][j], start, end), "time");
+        }
+      }
+      check();
+      for (int t = 0; t < 7; ++t)
+        std::printf(
+            "PIPE89 trial=%d mode=%u n=%u %s base_us=%.3f new_us=%.3f\n", t,
+            mode, n, pair ? "pair" : "down", times[0][t] * 1000.f / 3.f,
+            times[1][t] * 1000.f / 3.f);
+      for (auto& v : times)
+        std::sort(v, v + 7);
+      std::printf(
+          "PIPE89 mode=%u n=%u %s exact blocks=%u base_us=%.3f new_us=%.3f\n",
+          mode, n, pair ? "pair" : "down", count, times[0][3] * 1000.f / 3.f,
+          times[1][3] * 1000.f / 3.f);
+      if (pair)
+        middle = ref;
+      else
+        CheckHip(hipFree(ref), "free ref");
+      CheckHip(hipFree(got), "free got");
+      CheckHip(hipFree(map), "free map");
+    }
+    for (void* p : std::vector<void*>{x, rows, ids, bd, middle})
+      CheckHip(hipFree(p), "free data");
+  }
+  for (void* p : std::vector<void*>{gate, up, down})
+    CheckHip(hipFree(p), "free weight");
+  CheckHip(hipEventDestroy(start), "free start");
+  CheckHip(hipEventDestroy(end), "free end");
+  CheckHip(hipStreamDestroy(st), "free stream");
+}
+
+static void CheckPF97(unsigned mode) {
+  using I = std::int32_t;
+  constexpr unsigned one = q::route74::kOne;
+  constexpr auto type = q::WeightType::kQ4_0_ROCMFP4_FAST;
+  std::uint32_t seed = 0x74fa1bU;
+  auto weights = [&]() {
+    std::vector<std::uint8_t> data(one);
+    for (unsigned i = 0; i < one; i += 17) {
+      for (int j = 0; j < 16; j += 4) {
+        const auto r = NextRandom(&seed);
+        std::memcpy(data.data() + i + j, &r, 4);
+      }
+      data[i + 16] = 14 + NextRandom(&seed) % 26;
+    }
+    return Upload(data);
+  };
+  auto* gate = weights();
+  auto* up = weights();
+  auto* down = weights();
+  hipStream_t st{};
+  hipEvent_t start, end;
+  CheckHip(hipStreamCreateWithFlags(&st, hipStreamNonBlocking), "stream");
+  CheckHip(hipEventCreate(&start), "start");
+  CheckHip(hipEventCreate(&end), "end");
+  // 1,024 slots per 16 experts, including fragment edges and multi-tile tails.
+  constexpr unsigned pattern[] = {1,  8,  15, 16, 17, 41,  32,  55,
+                                  48, 55, 63, 65, 91, 127, 150, 240};
+  for (unsigned n : {2048u, 8192u}) {
+    const unsigned slots = 8 * n;
+    unsigned counts[256];
+    std::vector<I> bounds(257), tokens, order;
+    std::vector<__half> input(std::size_t(n) * 2048);
+    for (auto& v : input)
+      v = __float2half(Uniform(&seed, .16f));
+    unsigned next = 0;
+    for (unsigned e = 0; e < 256; ++e) {
+      counts[e] = pattern[e % 16] * (n / 2048);
+      for (unsigned j = 0; j < counts[e]; ++j) {
+        const unsigned index = (719 * next + 31) % slots;
+        tokens.push_back(index / 8);
+        order.push_back(index);
+        ++next;
+      }
+      while (order.size() % 16) {
+        tokens.push_back(-1);
+        order.push_back(-1);
+      }
+      bounds[e + 1] = static_cast<I>(order.size());
+    }
+    if (next != slots)
+      throw std::runtime_error("PF97 routing");
+    auto* x = Upload(input);
+    auto* rows = Upload(tokens);
+    auto* ids = Upload(order);
+    auto* bd = Upload(bounds);
+    __half* middle = nullptr;
+    for (bool pair : {true, false}) {
+      const unsigned channels = pair ? 8 : 16, width = pair ? 128 : 64;
+      std::vector<I> blocks(channels * (slots / width + 256));
+      const unsigned count =
+          q::Q4Map67(blocks.data(), counts, width, channels, true);
+      blocks.resize(count);
+      auto* map = Upload(blocks);
+      const std::size_t live = std::size_t(slots) * (pair ? 512 : 2048);
+      const auto bytes = (live + 64) * sizeof(__half);
+      __half *ref = nullptr, *got = nullptr;
+      CheckHip(hipMalloc(&ref, bytes), "reference output");
+      CheckHip(hipMalloc(&got, bytes), "packed output");
+      auto run = [&](bool test) {
+        const bool ok =
+            test ? q::Q4PF97(pair ? gate : down, pair ? up : nullptr,
+                             pair ? x : middle, map, count, bd,
+                             pair ? rows : ids, ids, got, st, mode)
+            : pair ? q::RoutedMappedGatedF16Gemm(gate, up, type, x, map, count,
+                                                 bd, rows, ids, ref, 512, 2048,
+                                                 st, 2, 0, 128)
+                   : q::RoutedMappedF16Gemm(down, type, middle, map, count, bd,
+                                            ids, ids, ref, 2048, 512, st, 2,
+                                            false);
+        if (!ok)
+          throw std::runtime_error("PF97 launch");
+      };
+      auto check = [&]() {
+        CheckHip(hipStreamSynchronize(st), "mapped sync");
+        const auto a =
+            Download(reinterpret_cast<const std::uint16_t*>(ref), live + 64);
+        const auto b =
+            Download(reinterpret_cast<const std::uint16_t*>(got), live + 64);
+        for (std::size_t j = 0; j < live + 64; ++j) {
+          if (a[j] != b[j] ||
+              (j < live ? (a[j] & 0x7c00u) == 0x7c00u : a[j] != 0xffffu)) {
+            std::fprintf(
+                stderr,
+                "PF97 failure n=%u pair=%d index=%zu ref=%04x got=%04x\n", n,
+                int(pair), j, unsigned(a[j]), unsigned(b[j]));
+            throw std::runtime_error("PF97 mismatch");
+          }
+        }
+      };
+      CheckHip(hipMemsetAsync(ref, 255, bytes, st), "reference poison");
+      CheckHip(hipMemsetAsync(got, 255, bytes, st), "output poison");
+      run(false);
+      run(true);
+      check();
+      float times[2][7];
+      for (int j = 0; j < 7; ++j) {
+        for (int r = 0; r < 2; ++r) {
+          const int p = (j + r) & 1;
+          CheckHip(hipEventRecord(start, st), "start");
+          for (int s = 0; s < 3; ++s)
+            run(p != 0);
+          CheckHip(hipEventRecord(end, st), "end");
+          CheckHip(hipEventSynchronize(end), "stop");
+          CheckHip(hipEventElapsedTime(&times[p][j], start, end), "time");
+        }
+      }
+      check();
+      for (int t = 0; t < 7; ++t)
+        std::printf("PF97 trial=%d mode=%u n=%u %s base_us=%.3f new_us=%.3f\n",
+                    t, mode, n, pair ? "pair" : "down",
+                    times[0][t] * 1000.f / 3.f, times[1][t] * 1000.f / 3.f);
+      for (auto& v : times)
+        std::sort(v, v + 7);
+      std::printf(
+          "PF97 mode=%u n=%u %s exact blocks=%u base_us=%.3f new_us=%.3f\n",
+          mode, n, pair ? "pair" : "down", count, times[0][3] * 1000.f / 3.f,
+          times[1][3] * 1000.f / 3.f);
+      if (pair)
+        middle = ref;
+      else
+        CheckHip(hipFree(ref), "free ref");
+      CheckHip(hipFree(got), "free got");
+      CheckHip(hipFree(map), "free map");
+    }
+    for (void* p : std::vector<void*>{x, rows, ids, bd, middle})
+      CheckHip(hipFree(p), "free data");
+  }
+  for (void* p : std::vector<void*>{gate, up, down})
+    CheckHip(hipFree(p), "free weight");
+  CheckHip(hipEventDestroy(start), "free start");
+  CheckHip(hipEventDestroy(end), "free end");
+  CheckHip(hipStreamDestroy(st), "free stream");
+}
+
+static void CheckPP98(unsigned mode) {
+  using I = std::int32_t;
+  constexpr unsigned one = q::route74::kOne;
+  std::uint32_t seed = 0x74fa1bU;
+  auto weights = [&]() {
+    std::vector<std::uint8_t> data(one);
+    for (unsigned i = 0; i < one; i += 17) {
+      for (int j = 0; j < 16; j += 4) {
+        const auto r = NextRandom(&seed);
+        std::memcpy(data.data() + i + j, &r, 4);
+      }
+      data[i + 16] = 14 + NextRandom(&seed) % 26;
+    }
+    return Upload(data);
+  };
+  auto* gate = weights();
+  auto* up = weights();
+  auto* down = weights();
+  hipStream_t st{};
+  hipEvent_t start, end;
+  CheckHip(hipStreamCreateWithFlags(&st, hipStreamNonBlocking), "stream");
+  CheckHip(hipEventCreate(&start), "start");
+  CheckHip(hipEventCreate(&end), "end");
+  // 1,024 slots per 16 experts, including fragment edges and multi-tile tails.
+  constexpr unsigned pattern[] = {1,  8,  15, 16, 17, 41,  32,  55,
+                                  48, 55, 63, 65, 91, 127, 150, 240};
+  for (unsigned n : {1600u, 1602u, 2048u, 8192u}) {
+    const unsigned slots = 8 * n;
+    unsigned counts[256];
+    std::vector<I> bounds(257), tokens, order;
+    std::vector<__half> input(std::size_t(n) * 2048);
+    for (auto& v : input)
+      v = __float2half(Uniform(&seed, .16f));
+    unsigned next = 0, cumulative = 0;
+    for (unsigned e = 0; e < 256; ++e) {
+      cumulative += pattern[e % 16];
+      counts[e] = cumulative * n / 2048 - next;
+      for (unsigned j = 0; j < counts[e]; ++j) {
+        const unsigned index = (719 * next + 31) % slots;
+        tokens.push_back(index / 8);
+        order.push_back(index);
+        ++next;
+      }
+      while (order.size() % 16) {
+        tokens.push_back(-1);
+        order.push_back(-1);
+      }
+      bounds[e + 1] = static_cast<I>(order.size());
+    }
+    if (next != slots)
+      throw std::runtime_error("PP98 routing");
+    auto* x = Upload(input);
+    auto* rows = Upload(tokens);
+    auto* ids = Upload(order);
+    auto* bd = Upload(bounds);
+    __half* middle = nullptr;
+    for (bool pair : {true, false}) {
+      const unsigned channels = pair ? 8 : 16, width = pair ? 128 : 64;
+      std::vector<I> blocks(channels * (slots / width + 256));
+      const unsigned count =
+          q::Q4Map67(blocks.data(), counts, width, channels, true);
+      blocks.resize(count);
+      auto* map = Upload(blocks);
+      unsigned small = 0;
+      if (q::Q4Map98(blocks.data(), counts, pair, mode, small) != count ||
+          small == 0 || small >= count)
+        throw std::runtime_error("PP98 map");
+      auto* split = Upload(blocks);
+      std::printf("PP98 plan mode=%u n=%u %s blocks=%u short=%u\n", mode, n,
+                  pair ? "pair" : "down", count, small);
+      const std::size_t live = std::size_t(slots) * (pair ? 512 : 2048);
+      const auto bytes = (live + 64) * sizeof(__half);
+      __half *ref = nullptr, *got = nullptr;
+      CheckHip(hipMalloc(&ref, bytes), "reference output");
+      CheckHip(hipMalloc(&got, bytes), "packed output");
+      auto run = [&](bool test) {
+        const bool ok =
+            test ? q::Q4PP98(pair ? gate : down, pair ? up : nullptr,
+                             pair ? x : middle, split, count, bd,
+                             pair ? rows : ids, ids, got, st, mode, small)
+                 : q::Q4PF97(pair ? gate : down, pair ? up : nullptr,
+                             pair ? x : middle, map, count, bd,
+                             pair ? rows : ids, ids, ref, st, pair ? 2 : 1);
+        if (!ok)
+          throw std::runtime_error("PP98 launch");
+      };
+      auto check = [&]() {
+        CheckHip(hipStreamSynchronize(st), "mapped sync");
+        const auto a =
+            Download(reinterpret_cast<const std::uint16_t*>(ref), live + 64);
+        const auto b =
+            Download(reinterpret_cast<const std::uint16_t*>(got), live + 64);
+        for (std::size_t j = 0; j < live + 64; ++j) {
+          if (a[j] != b[j] ||
+              (j < live ? (a[j] & 0x7c00u) == 0x7c00u : a[j] != 0xffffu)) {
+            std::fprintf(
+                stderr,
+                "PP98 failure n=%u pair=%d index=%zu ref=%04x got=%04x\n", n,
+                int(pair), j, unsigned(a[j]), unsigned(b[j]));
+            throw std::runtime_error("PP98 mismatch");
+          }
+        }
+      };
+      CheckHip(hipMemsetAsync(ref, 255, bytes, st), "reference poison");
+      CheckHip(hipMemsetAsync(got, 255, bytes, st), "output poison");
+      run(false);
+      run(true);
+      check();
+      float times[2][7];
+      for (int j = 0; j < 7; ++j) {
+        for (int r = 0; r < 2; ++r) {
+          const int p = (j + r) & 1;
+          CheckHip(hipEventRecord(start, st), "start");
+          for (int s = 0; s < 3; ++s)
+            run(p != 0);
+          CheckHip(hipEventRecord(end, st), "end");
+          CheckHip(hipEventSynchronize(end), "stop");
+          CheckHip(hipEventElapsedTime(&times[p][j], start, end), "time");
+        }
+      }
+      check();
+      for (int t = 0; t < 7; ++t)
+        std::printf("PP98 trial=%d mode=%u n=%u %s base_us=%.3f new_us=%.3f\n",
+                    t, mode, n, pair ? "pair" : "down",
+                    times[0][t] * 1000.f / 3.f, times[1][t] * 1000.f / 3.f);
+      for (auto& v : times)
+        std::sort(v, v + 7);
+      std::printf(
+          "PP98 mode=%u n=%u %s exact blocks=%u base_us=%.3f new_us=%.3f\n",
+          mode, n, pair ? "pair" : "down", count, times[0][3] * 1000.f / 3.f,
+          times[1][3] * 1000.f / 3.f);
+      if (pair)
+        middle = ref;
+      else
+        CheckHip(hipFree(ref), "free ref");
+      CheckHip(hipFree(got), "free got");
+      CheckHip(hipFree(map), "free map");
+      CheckHip(hipFree(split), "free split");
+    }
+    for (void* p : std::vector<void*>{x, rows, ids, bd, middle})
+      CheckHip(hipFree(p), "free data");
+  }
+  for (void* p : std::vector<void*>{gate, up, down})
+    CheckHip(hipFree(p), "free weight");
+  CheckHip(hipEventDestroy(start), "free start");
+  CheckHip(hipEventDestroy(end), "free end");
+  CheckHip(hipStreamDestroy(st), "free stream");
+}
+
 int main() {
   try {
+    if (const char* v = std::getenv("SUPERROC_TEST_PP98")) {
+      if (*v < '1' || *v > '3' || v[1])
+        return 2;
+      CheckPP98(*v - '0');
+      return 0;
+    }
+    if (const char* v = std::getenv("SUPERROC_TEST_PF97")) {
+      if (*v < '1' || *v > '4' || v[1])
+        return 2;
+      CheckPF97(*v - '0');
+      return 0;
+    }
+    if (const char* v = std::getenv("SUPERROC_TEST_PIPE89")) {
+      if (*v < '1' || *v > '4' || v[1])
+        return 2;
+      CheckPipe89(*v - '0');
+      return 0;
+    }
+    if (const char* v = std::getenv("SUPERROC_TEST_TILES81")) {
+      if ((*v != '1' && *v != '2') || v[1])
+        return 2;
+      CheckTiles81(*v - '0');
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_Q4ROUTE74")) {
+      CheckRoute74();
+      return 0;
+    }
     ReportVectorAccuracy();
     CheckVectorGrouping();
     CheckVectorGrouping(true);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // HIP adapters for the llama.cpp-derived quantized kernels. See VENDOR.md.
 #include "qfn_mmq_prelude.h"
+#include "../hc48.hpp"
 namespace qfn_mmq {
 #include "qfn_mmq.h"
 #include "common.hpp"
@@ -564,6 +565,22 @@ extern "C" int qfn_mmq_moe_gated_vec_preq(int weight_type, const void* gate,
                                nullptr, true, x_q8);
 }
 
+extern "C" int qfn_mmq_draft77_gate(
+    const void* gate, const void* up, const void* q8, float* out,
+    int n, int32_t* groups, size_t group_bytes, hipStream_t stream) {
+  if (!gate || !up || !q8 || !out || !groups || !g_zero_ids || n <= 0 ||
+      n > MMVQ_MAX_BATCH_SIZE || n > 8 ||
+      group_bytes < size_t(mmvq_moe_group_ints(n, 1)) * sizeof(int32_t))
+    return -1;
+  // Avoid the target's temporary group allocator on a different stream.
+  constexpr int k = 2048;
+  const int stride = GGML_PAD(k, MATRIX_ROW_PADDING) / QK8_1;
+  mul_mat_vec_moe_gated(gate, up, GGML_TYPE_Q4_K,
+                         static_cast<const block_q8_1*>(q8), g_zero_ids,
+                         groups, out, k, 6144, n, 1, stride, stream);
+  return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
 extern "C" int qfn_mmq_kquant_gated_dense_vec_preq(
     int weight_type, const void* gate, const void* up, const void* x_q8,
     float* out, int m, int n, int k, hipStream_t stream) {
@@ -653,17 +670,23 @@ extern "C" int qfn_mmq_quantize_q8_1(
 
 // The 320-row HC down projection has too few waves to hide its long K
 // loads. Fetch two iterations together, retaining the MMVQ sum order.
-template<int tokens, bool grouped = false>
-__launch_bounds__(32) __global__ static void qfn_q8_hc_down_kernel(
+template<int tokens, bool grouped = false, int prefetch = 2, int waves = 1,
+         bool aligned48 = false>
+__launch_bounds__(32 * waves) __global__ static void qfn_q8_hc_down_kernel(
         const block_q8_0* __restrict__ weights,
         const block_q8_1* __restrict__ input, float* __restrict__ output) {
     constexpr int blocks = 10240 / QK8_0;
-    constexpr int prefetch = 2;
+    static_assert(40 % prefetch == 0);
     if constexpr (grouped) {
         input += size_t(blockIdx.y) * tokens * blocks;
         output += size_t(blockIdx.y) * tokens * 320;
     }
-    const int lane = threadIdx.x;
+    // Keep one wave32 per row. Co-schedule adjacent rows so independent
+    // waves can reuse the same activation cache lines on a WGP.
+    static_assert(waves == 1 || waves == 2 || waves == 4);
+    static_assert(!grouped || waves == 1);
+    const int lane = waves == 1 ? threadIdx.x : threadIdx.x % 32;
+    const int row = waves == 1 ? blockIdx.x : blockIdx.x * waves + threadIdx.x / 32;
     const int part = (lane & 3) * 2;
     float sum[tokens] = {};
     for (int first = lane / 4; first < blocks; first += 8 * prefetch) {
@@ -672,11 +695,21 @@ __launch_bounds__(32) __global__ static void qfn_q8_hc_down_kernel(
 #pragma unroll
         for (int j = 0; j < prefetch; ++j) {
             const int kb = first + 8 * j;
-            const auto& w = weights[blockIdx.x * blocks + kb];
-            dw[j] = w.d;
+            if constexpr (aligned48) {
+                const int b = row * blocks + kb;
+                const auto* codes = reinterpret_cast<const int2*>(weights);
+                const int2 pair = codes[b * 4 + (lane & 3)];
+                v[j][0] = pair.x;
+                v[j][1] = pair.y;
+                const auto* raw = reinterpret_cast<const uint8_t*>(weights);
+                dw[j] = reinterpret_cast<const half*>(raw + hc48::kCodes)[b];
+            } else {
+                const auto& w = weights[row * blocks + kb];
+                dw[j] = w.d;
 #pragma unroll
-            for (int i = 0; i < 2; ++i)
-                v[j][i] = get_int_b2(w.qs, part + i);
+                for (int i = 0; i < 2; ++i)
+                    v[j][i] = get_int_b2(w.qs, part + i);
+            }
 #pragma unroll
             for (int t = 0; t < tokens; ++t) {
                 const auto& x = input[t * blocks + kb];
@@ -711,7 +744,7 @@ __launch_bounds__(32) __global__ static void qfn_q8_hc_down_kernel(
 #pragma unroll
     for (int t = 0; t < tokens; ++t) {
         sum[t] = warp_reduce_sum<32>(sum[t]);
-        if (lane == 0) output[t * 320 + blockIdx.x] = sum[t];
+        if (lane == 0) output[t * 320 + row] = sum[t];
     }
 }
 
@@ -858,16 +891,148 @@ static int prepare_decode_kernels() {
     return status == 0 ? prepare_q8_decode() : status;
 }
 
+// Keep HC50 in a separate HIP compilation so the compiler sees the
+// original device projections, even when fusion is enabled.
+void launch_fuse50(const block_q8_0* weights, const block_q8_1* input,
+                   float* output, void* low_q8, unsigned* arrivals,
+                   int tokens, int prefetch, hipStream_t stream);
+
+template<int tokens, int prefetch>
+static inline void launch_hc_down_rows(const void* weights, const void* input,
+                                       float* output, hipStream_t stream, bool aligned48 = false,
+                              void* low_q8 = nullptr, unsigned* arrivals = nullptr) {
+    static const int mode = [] {
+        const char* v = ::getenv("SUPERROC_FN_MIX38");
+        if (!v || (*v != '1' && *v != '2') || v[1]) return 0;
+        fprintf(stderr, "SUPERROC_FN_MIX38 mode=%c n=%d prefetch=%d\n",
+                *v, tokens, prefetch);
+        return *v - '0';
+    }();
+    const auto* w = static_cast<const block_q8_0*>(weights);
+    const auto* x = static_cast<const block_q8_1*>(input);
+    if (low_q8) {
+        static const bool mark = [] {
+            fprintf(stderr, "SUPERROC_FN_FUSE50 n=%d\n", tokens);
+            return true;
+        }();
+        (void)mark;
+        launch_fuse50(w, x, output, low_q8, arrivals, tokens, prefetch, stream);
+        return;
+    }
+    if (aligned48) {
+        if (mode == 1)
+            qfn_q8_hc_down_kernel<tokens, false, prefetch, 2, true><<<160, 64, 0, stream>>>(w, x, output);
+        else if (mode == 2)
+            qfn_q8_hc_down_kernel<tokens, false, prefetch, 4, true><<<80, 128, 0, stream>>>(w, x, output);
+        else
+            qfn_q8_hc_down_kernel<tokens, false, prefetch, 1, true><<<320, 32, 0, stream>>>(w, x, output);
+        return;
+    }
+    if (mode == 1)
+        qfn_q8_hc_down_kernel<tokens, false, prefetch, 2><<<160, 64, 0, stream>>>(w, x, output);
+    else if (mode == 2)
+        qfn_q8_hc_down_kernel<tokens, false, prefetch, 4><<<80, 128, 0, stream>>>(w, x, output);
+    else
+        qfn_q8_hc_down_kernel<tokens, false, prefetch><<<320, 32, 0, stream>>>(w, x, output);
+}
+
 template<int tokens = 1>
 static void launch_q8_hc_down(const void* weights, const void* input,
-                              float* output, int rows, hipStream_t stream) {
+                              float* output, int rows, hipStream_t stream, bool aligned48 = false,
+                              void* low_q8 = nullptr, unsigned* arrivals = nullptr) {
     if (rows == tokens) {
-        qfn_q8_hc_down_kernel<tokens><<<320, 32, 0, stream>>>(
-            static_cast<const block_q8_0*>(weights),
+        if constexpr (tokens == 2 || tokens == 3) {
+            static const bool ahead = [] {
+                const char* v = ::getenv("SUPERROC_FN_HC31");
+                if (!v || *v != '4' || v[1]) return false;
+                fprintf(stderr, "SUPERROC_FN_HC31 n=%d prefetch=4\n",tokens);
+                return true;
+            }();
+            if (ahead) {
+                launch_hc_down_rows<tokens, 4>(weights, input, output, stream, aligned48, low_q8, arrivals);
+                return;
+            }
+        }
+        launch_hc_down_rows<tokens, 2>(weights, input, output, stream, aligned48, low_q8, arrivals);
+    } else if constexpr (tokens < MMVQ_MAX_BATCH_SIZE) {
+        launch_q8_hc_down<tokens + 1>(weights, input, output, rows, stream, aligned48, low_q8, arrivals);
+    }
+}
+
+extern "C" int qfn_mmq_hc50_preq(const void* weights, const void* input,
+                                  float* output, void* low_q8, unsigned* arrivals,
+                                  int N, hipStream_t stream) {
+    if (!weights || !input || !output || !low_q8 || !arrivals ||
+        N < 1 || N > MMVQ_MAX_BATCH_SIZE) return -1;
+    launch_q8_hc_down(weights, input, output, N, stream, false, low_q8, arrivals);
+    return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
+// Same wave, lane ownership, vec-dot primitive, token scatter and padded
+// input stride as the unfused Q8 MMVQ used for this projection.
+template<int tokens>
+__launch_bounds__(32, 1) static __global__ void hc48_up(
+        const int2* __restrict__ codes, const half* __restrict__ scales,
+        const block_q8_1* __restrict__ input, float* __restrict__ output) {
+    constexpr int blocks = 320 / QK8_0;
+    constexpr int stride = GGML_PAD(320, MATRIX_ROW_PADDING) / QK8_1;
+    static_assert(VDR_Q8_0_Q8_1_MMVQ == 2 && QI8_0 == 8);
+    const int row = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int part = 2 * (lane & 3);
+    float sum[tokens] = {};
+    for (int kb = lane / 4; kb < blocks; kb += 8) {
+        const int b = row * blocks + kb;
+        const int2 pair = codes[b * 4 + (lane & 3)];
+        const int v[2] = {pair.x, pair.y};
+        const half d = scales[b];
+#pragma unroll
+        for (int t = 0; t < tokens; ++t) {
+            const auto& x = input[t * stride + kb];
+            const int u[2] = {get_int_b4(x.qs, part), get_int_b4(x.qs, part + 1)};
+            sum[t] += vec_dot_q8_0_q8_1_impl<float, 2>(v, u, d, __low2half(x.ds));
+        }
+    }
+    if constexpr (tokens == 1) {
+        const float value = warp_reduce_sum<32>(sum[0]);
+        if (lane == 0) output[row] = value;
+    } else {
+        constexpr int shift = 5 - ScatterLevels(tokens);
+        const float value = scatter_reduce_sum(sum, lane);
+        const int t = lane >> shift;
+        if ((lane & ((1 << shift) - 1)) == 0 && t < tokens)
+            output[t * 10240 + row] = value;
+    }
+}
+
+template<int tokens = 1>
+static void launch_hc48_up(const void* weights, const void* input,
+                            float* output, int rows, hipStream_t stream) {
+    if (rows == tokens) {
+        const auto* raw = static_cast<const uint8_t*>(weights);
+        hc48_up<tokens><<<10240, 32, 0, stream>>>(
+            static_cast<const int2*>(weights),
+            reinterpret_cast<const half*>(raw + hc48::kCodes),
             static_cast<const block_q8_1*>(input), output);
     } else if constexpr (tokens < MMVQ_MAX_BATCH_SIZE) {
-        launch_q8_hc_down<tokens + 1>(weights, input, output, rows, stream);
+        launch_hc48_up<tokens + 1>(weights, input, output, rows, stream);
     }
+}
+
+extern "C" int qfn_mmq_hc48_preq(const void* weights, const void* input,
+                                  float* output, int M, int N, int K, hipStream_t stream) {
+    const bool down = M == 320 && K == 10240;
+    if (!weights || !input || !output || (reinterpret_cast<uintptr_t>(weights) & 7u) ||
+        N < 1 || N > MMVQ_MAX_BATCH_SIZE || (!down && (M != 10240 || K != 320))) return -1;
+    static thread_local unsigned seen = 0;
+    const unsigned bit = 1u << (N + (down ? 0 : 8));
+    if (!(seen & bit)) {
+        fprintf(stderr, "SUPERROC_FN_HC48 %s n=%d\n", down ? "down" : "up", N);
+        seen |= bit;
+    }
+    if (down) launch_q8_hc_down(weights, input, output, N, stream, true);
+    else launch_hc48_up(weights, input, output, N, stream);
+    return hipGetLastError() == hipSuccess ? 0 : -3;
 }
 
 extern "C" int qfn_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
@@ -877,7 +1042,8 @@ extern "C" int qfn_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
   const bool wide_matrix = K == 2560 && M >= 8192 && N <= 48;
   const bool grouped_matrix =
       N > 48 && N % 32 == 0 &&
-      ((K == 2560 && M >= 1024) || (K == 320 && M == 10240));
+      (((K == 2560 || (K == 2048 && N >= 128)) && M >= 1024) ||
+       (K == 320 && M == 10240));
   if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || K <= 0 || K % 32 != 0 ||
       (N > 32 && !wide_matrix && !grouped_matrix &&
        (M != 320 || K != 10240 || N % 8 != 0)) ||

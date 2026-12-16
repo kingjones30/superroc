@@ -35,6 +35,8 @@ struct QwenDFlashConfig {
   /// LoadFromGguf always fills it (the draft hidden size when absent).
   std::uint32_t target_hidden_size{0};
 
+  bool causal{false};
+
   /// Total diffusion block size, including the committed anchor token.
   std::uint32_t block_size{0};
 
@@ -130,6 +132,11 @@ struct QwenDFlashWeights {
   models::QwenTensorRef embedding_norm;
   models::QwenTensorRef output_norm;
   models::QwenTensorRef output;
+  /// Draft-only low-precision copy of `output` for the shortlist head route
+  /// (built at load from a Q8_0 head when SUPERROC_DFLASH_SHORTLIST is on;
+  /// empty otherwise). It only ranks rows: shortlisted candidates are
+  /// rescored against `output` before any probability is formed.
+  models::QwenTensorRef output_shortlist;
 
   // Draft transformer decoder layers and layer-local dynamic convolutions.
   std::vector<QwenDFlashLayerWeights> layers;
@@ -148,7 +155,8 @@ struct QwenDFlashWeights {
   models::QwenTensorRef conf_proj_bias;  // [1]
 
   [[nodiscard]] static std::optional<QwenDFlashWeights> LoadFromGguf(
-      const core::GgufReader& reader, std::string* error_msg = nullptr);
+      const core::GgufReader& reader, std::string* error_msg = nullptr,
+      bool allow_qwen4_causal = false);
 
   /// Binds the target's tied token embedding and LM head from the target GGUF.
   /// DFlash drafters carry no embedding or head of their own; every Qwen

@@ -156,7 +156,8 @@ GetNonnegativeIntegerArray(const core::GgufReader& reader,
 }  // namespace
 
 std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
-    const core::GgufReader& reader, std::string* error_msg) {
+    const core::GgufReader& reader, std::string* error_msg,
+    bool allow_qwen4_causal) {
   const auto architecture = reader.GetMetadataString("general.architecture");
   if (!architecture.has_value() || *architecture != "dflash") {
     SetError(error_msg, "DFlash-2 GGUF requires general.architecture='dflash'");
@@ -321,10 +322,16 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
         // the Nanbeige DFlash2 drafter is trained with top-k 32;
         // the selector kernels size their lists by kMaxSelectorTopK (32).
         df_cfg.selector_top_k > 32U ||
-        df_cfg.sliding_window < df_cfg.block_size || *is_causal) {
+        df_cfg.sliding_window < df_cfg.block_size ||
+        (*is_causal &&
+         (!allow_qwen4_causal || config.hidden_size != 2048 ||
+          config.head_dim != 128 || df_cfg.block_size != 8 ||
+          df_cfg.sliding_window != 2048 || config.num_attention_heads != 16 ||
+          config.num_key_value_heads != 2))) {
       SetError(error_msg, "DFlash-2 GGUF has an invalid diffusion topology");
       return std::nullopt;
     }
+    df_cfg.causal = *is_causal;
   } else {
     if (!has_markov_tensor) {
       SetError(error_msg,
@@ -686,7 +693,10 @@ bool QwenDFlashWeights::BindSharedTargetTensors(const core::GgufReader& target,
                               std::to_string(expected));
       return false;
     }
-    if (!IsSupportedMatrixType(destination.type)) {
+    if (!IsSupportedMatrixType(destination.type) &&
+        !(name == "token_embd.weight" &&
+          destination.type == core::GgmlType::kQ5_K &&
+          target.GetMetadataString("general.architecture") == "qwen4exp")) {
       SetError(error_msg, "Target tensor '" + std::string(name) +
                               "' has unsupported type " +
                               std::string(core::ToString(destination.type)));

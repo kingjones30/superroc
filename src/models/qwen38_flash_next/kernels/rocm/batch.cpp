@@ -1,9 +1,12 @@
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 #include "qfn_mmq.h"
 #include "src/core/hip/managed_alloc.hpp"
+#include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
@@ -175,7 +178,7 @@ void Executor::CombineBatch(float* res, const float* gamma,
 }
 
 bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
-                               std::string* error) const {
+                               std::string* error, bool cache_only) const {
   const Config& c = config();
   DropReadyQ8();
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions) {
@@ -373,6 +376,10 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                      session.max_context_, sparse, error, false, true, false))
         return false;
     }
+    // On an all-DFlash pass only the attention caches and indexer
+    // state survive. The next catch-up starts from verified target rows.
+    if (cache_only)
+      return true;
     // Attention retains every catch-up KV row. Only each final residual
     // contributes to the next proposal, so compact those rows into idle
     // trunk scratch before the output projection and FFN. A one-row tail
@@ -444,7 +451,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       item.session->mtp_mask_at_ = static_cast<std::uint32_t>(
           item.session->mtp_.position + item.tokens.size() - 1);
     item.session->mtp_.position += item.tokens.size();
-    item.session->mtp_.residual_valid = true;
+    item.session->mtp_.residual_valid = !cache_only;
     if (MtpSparse(item.session->mtp_.position))
       item.session->mtp_.blocks =
           item.session->mtp_.position / c.compress_ratio;
@@ -605,7 +612,6 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
       const auto rows = rows_of(i);
       const std::int32_t* table =
           slot[i] < subset_rows ? items[i].session->mtp_.draft_ids : nullptr;
-      const auto count = std::min<std::size_t>(rows, kMtpCandidates);
       if (items[i].output.candidates == nullptr) {
         Argmax(logits_of(i), s_.mtp_argmax, s_.mtp_token, 1, rows, stream_);
         if (table != nullptr)
@@ -618,8 +624,28 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
           return false;
         continue;
       }
-      MtpTopCandidates(logits_of(i), s_.mtp_ids, s_.mtp_scratch_ids,
-                       s_.mtp_scores, rows, stream_);
+      // DecodeBatchImpl requests both outputs only for gated greedy rows.
+      // Sampled rows need the full candidate distribution even in a mixed
+      // cohort. The one-row fallback above keeps its original token path.
+      static const bool gate10 = [] {
+        const char* value = std::getenv("SUPERROC_FN_GATE10");
+        return value && value[0] == '1' && value[1] == '\0';
+      }();
+      const bool gate_only = gate10 && items[i].output.token != nullptr;
+      const auto count = std::min<std::size_t>(
+          rows, gate_only ? kMtpGateCandidates : kMtpCandidates);
+      if (gate_only) {
+        static const bool logged = [] {
+          std::fprintf(stderr, "SUPERROC_FN_GATE10 1 (batched greedy head)\n");
+          return true;
+        }();
+        (void)logged;
+        MtpTopGateCandidates(logits_of(i), s_.mtp_ids, s_.mtp_scratch_ids,
+                             s_.mtp_scores, rows, stream_);
+      } else {
+        MtpTopCandidates(logits_of(i), s_.mtp_ids, s_.mtp_scratch_ids,
+                         s_.mtp_scores, rows, stream_);
+      }
       if (table != nullptr)
         RemapDraftIds(s_.mtp_ids, static_cast<std::uint32_t>(count),
                       static_cast<std::uint32_t>(prefix), table, stream_);
@@ -651,8 +677,17 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
       continue;
     if (items[i].output.token != nullptr)
       *items[i].output.token = batch_candidates_host_[i].ids[0];
-    if (items[i].output.candidates != nullptr)
-      *items[i].output.candidates = batch_candidates_host_[i];
+    if (items[i].output.candidates != nullptr) {
+      auto& result = batch_candidates_host_[i];
+      // The packed score offset is always 64 IDs. Discard workspace and
+      // prior-call data beyond the valid prefix before returning this row.
+      if (result.size < kMtpCandidates) {
+        std::fill(result.ids.begin() + result.size, result.ids.end(), 0);
+        std::fill(result.logits.begin() + result.size, result.logits.end(),
+                  0.f);
+      }
+      *items[i].output.candidates = result;
+    }
   }
   return true;
 }
@@ -682,6 +717,21 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                           std::uint32_t rows, std::string* error) const {
   if (rows <= kDecodeRows)
     return Dense(w, x, out, rows, error);
+  // Pair two 8-row waves on the same vocabulary row. QuantizeBatch
+  // reserves and clears partial rows up to the next eight-token boundary.
+  static const bool head129 = [] {
+    const char* v = std::getenv("SUPERROC_Q4_HEAD129");
+    const char* h = std::getenv("SUPERROC_Q4_HEAD68");
+    return v && *v == '1' && !v[1] && h && *h == '3' && !h[1];
+  }();
+  if (head129 && rows >= 12 && rows <= 16 && w.type == core::GgmlType::kQ6_K &&
+      w.rows == 248320 && w.cols == 2048 && &w == &model_->output()) {
+    if (!QuantizeBatch(x, rows, w.cols, error))
+      return false;
+    return qfn_mmq_q6_K_dense_vec_preq(w.data, s_.x_q8t, out, w.rows, rows,
+                                       w.cols, stream_) == 0 ||
+           Fail(error, "paired Q6_K vocabulary projection failed");
+  }
   // A Q6_K head kept on device (see device_model.cpp) and
   // the ROCmFP4 projections (types 100/101) have no GEMM here -- the
   // fallback below hands their bytes to EmbeddingType/SmallGemm, which
@@ -731,6 +781,28 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                w.cols, stream_) == 0 ||
            Fail(error, "batched Q8 projection failed");
   };
+  // Long Qwen4 prompt catch-up. Quantize once, then project the same Q8
+  // blocks in a 2-D grid. Keep all incomplete groups on the stock path.
+  static const bool group_2048 = [] {
+    const auto* v = std::getenv("SUPERROC_Q4_CATCHUP_GRID");
+    return v && v[0] == '1' && !v[1];
+  }();
+  if (group_2048 && rows >= 128 && w.cols == 2048 && w.rows >= 1024) {
+    const auto full = rows / 32 * 32;
+    static const bool first = [=] {
+      std::fprintf(stderr, "Q4_CATCHUP_GRID k=2048 m=%u rows=%u full=%u\n",
+                   static_cast<unsigned>(w.rows), static_cast<unsigned>(rows),
+                   static_cast<unsigned>(full));
+      return true;
+    }();
+    (void)first;
+    if (!project(0, full))
+      return false;
+    for (auto r = full; r < rows; r += kDecodeRows)
+      if (!project(r, std::min(kDecodeRows, rows - r)))
+        return false;
+    return true;
+  }
   if (w.rows == 320 && w.cols == 10240) {
     const auto full = rows / kDecodeRows * kDecodeRows;
     return project(0, full) && (full == rows || project(full, rows - full));
@@ -812,6 +884,60 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
                        error) ||
       !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
     return false;
+  // Both old chunks must use the same read-once, split-down kernels.
+  // Share one expert plan without widening a session's recurrent state.
+  static const bool expert128 = [] {
+    const auto flag = [](const char* key, char value) {
+      const char* v = std::getenv(key);
+      return v && v[0] == value && !v[1];
+    };
+    return flag("SUPERROC_Q4_BATCH_EXPERT128", '1') &&
+           flag("SUPERROC_Q4_WIDE65", '3') &&
+           flag("SUPERROC_Q4_VERIFY83", '2') &&
+           !std::getenv("SUPERROC_MOE_ONCE_MIN_ROWS") &&
+           (!std::getenv("SUPERROC_MOE_READ_ONCE") ||
+            flag("SUPERROC_MOE_READ_ONCE", '1'));
+  }();
+  const auto fast128 = [](const DeviceTensor& w, unsigned m, unsigned k) {
+    return w.type == core::GgmlType::kQ4_0_ROCMFP4_FAST && w.data &&
+           w.rows == m && w.cols == k && w.row_group == 2 && w.experts == 256;
+  };
+  static const bool deep129 = [] {
+    const char* v = std::getenv("SUPERROC_MTP_DEEP129");
+    return v && *v == '1' && !v[1];
+  }();
+  if (expert128 && rows >= 12 && rows <= (deep129 ? 24u : 16u) &&
+      rows <= options_.max_batch && c.num_layers == 40 &&
+      c.hidden_size == 2048 && c.expert_ff == 512 && c.num_experts == 256 &&
+      c.num_experts_used == 8 && c.num_experts_file >= 8 &&
+      &l != &model_->mtp() && fast128(l.ffn_gate_exps, 512, 2048) &&
+      fast128(l.ffn_up_exps, 512, 2048) &&
+      fast128(l.ffn_down_exps, 2048, 512)) {
+    // Only the opt-in trunk upload can populate all three views.
+    // Wider speculative plans and every partial layout stay on expert128.
+    const bool panel129 = rows <= 16 && l.gate129 && l.up129 && l.down129;
+    const auto verify = panel129 ? superroc_fp4_q4_batch_panel129
+                                 : superroc_fp4_q4_batch_expert128;
+    if (verify(panel129 ? l.gate129 : l.ffn_gate_exps.data,
+               panel129 ? l.up129 : l.ffn_up_exps.data,
+               panel129 ? l.down129 : l.ffn_down_exps.data, x, base.ids,
+               base.weights, rows, base.gate_e, base.up_e, base.down_e,
+               stream_) != 0)
+      return Fail(error, "Q4 batched expert verification failed");
+    MoeEpilogue(base.gate_e, base.up_e, base.shexp_out,
+                base.router + c.num_experts, c.num_experts + 1, out, rows, 1,
+                c.hidden_size, stream_);
+    fp4_x_ready_ = nullptr;
+    if (panel129) {
+      static const int trace =
+          std::fprintf(stderr, "SUPERROC_Q4_PANEL129 active rows=%u\n", rows);
+      (void)trace;
+    }
+    static const int once = std::fprintf(
+        stderr, "SUPERROC_Q4_BATCH_EXPERT128 active rows=%u\n", rows);
+    (void)once;
+    return true;
+  }
   if (l.ffn_gate_exps.type == core::GgmlType::kQ4_K &&
       l.ffn_up_exps.type == core::GgmlType::kQ4_K) {
     // Share expert weights across request boundaries while retaining the
@@ -846,6 +972,11 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
 bool Executor::ForwardBatch(std::span<const BatchItem> items,
                             std::string* error) const {
   selected_logits_ = nullptr;
+  batch_rows_ = 0;
+  batch_verify_lengths_.fill(0);
+  selected_dflash_ = nullptr;
+  batch_dflash_valid_ = false;
+  dflash_rows_ = 0;
   DropReadyQ8();
   const Config& c = config();
   if (items.empty() || items.size() > kBatchSessions) {
@@ -889,6 +1020,90 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
   }
   if (!AnyActive(items))
     return true;
+  static const bool batch_verify = [] {
+    const char* v = std::getenv("SUPERROC_FN_BATCH_VERIFY");
+    return v && v[0] == '1' && v[1] == '\0';
+  }();
+  constexpr std::uint32_t max_verify = kBatchSessions * kDecodeRows;
+  static_assert(max_verify <= kArgmaxParts && max_verify <= kMtpCandidates);
+  static_assert(max_verify <=
+                std::tuple_size_v<decltype(batch_verify_lengths_)>);
+  const auto* first = items.front().sampler;
+  // Heterogeneous settings keep the per-session verifier. A homogeneous
+  // batch shares kernel parameters, never the token history.
+  const bool precompute =
+      batch_verify && first && s_.mtp_ids && items.size() > 1 &&
+      std::all_of(items.begin(), items.end(),
+                  [&](const auto& item) {
+                    if (!item.sampler || item.sampler->logprobs_enabled())
+                      return false;
+                    const auto& a = first->config();
+                    const auto& b = item.sampler->config();
+                    return !b.constraint && !b.reasoning_budget &&
+                           !b.reasoning_loop_guard && b.temperature == 0.F &&
+                           b.repeat_penalty == a.repeat_penalty &&
+                           b.presence_penalty == a.presence_penalty &&
+                           b.frequency_penalty == a.frequency_penalty;
+                  }) &&
+      std::any_of(items.begin(), items.end(), [](const auto& item) {
+        return item.speculative && item.tokens.size() > 1;
+      });
+  if (precompute && !batch_verify_host_) {
+    if (!Check(host_allocations_.Allocate(&batch_verify_host_,
+                                          max_verify * sizeof(ArgmaxCandidate)),
+               error))
+      return false;
+    for (unsigned i = 0; i < max_verify; ++i)
+      std::construct_at(batch_verify_host_ + i);
+  }
+  bool predictions_queued = false;
+  batch_verify_penalized_ = precompute && first->config().penalties_enabled();
+  std::vector<sampling::TokenPenalty> penalties;
+  std::array<std::uint32_t, max_verify + 1> starts{};
+  if (batch_verify_penalized_) {
+    // FinishDecode accepts the anchor before checking row zero. Mirror that
+    // order on private copies, adding one tentative draft per later row.
+    std::uint32_t at = 0;
+    for (const auto& item : items) {
+      auto state = item.sampler->WithoutConstraint();
+      for (auto token : item.tokens) {
+        state.Accept(static_cast<sampling::TokenId>(token));
+        const auto counts = state.penalties();
+        if (counts.size() > UINT32_MAX - penalties.size())
+          return Fail(error, "batched penalty history overflow");
+        penalties.insert(penalties.end(), counts.begin(), counts.end());
+        starts[++at] = static_cast<std::uint32_t>(penalties.size());
+      }
+    }
+    if (penalties.size() > verification_penalty_capacity_) {
+      const auto capacity =
+          std::max(penalties.size(), 2 * verification_penalty_capacity_);
+      sampling::TokenPenalty* allocated = nullptr;
+      if (!Check(hip::AllocateDevice(&allocated, capacity * sizeof(*allocated)),
+                 error))
+        return false;
+      (void)hipFree(verification_penalties_);
+      verification_penalties_ = allocated;
+      verification_penalty_capacity_ = capacity;
+    }
+  }
+  // Decide once from the submitted chains, independent of the previous
+  // single-session forward or a different session's reset/desync.
+  const bool capture =
+      std::any_of(items.begin(), items.end(),
+                  [](const auto& item) { return item.capture_dflash; });
+  if (capture && !dflash_features_)
+    return Fail(error, "DFlash capture has no target taps");
+  if (capture && !batch_dflash_) {
+    constexpr auto max_rows = kBatchSessions * kDecodeRows;
+    static_assert(max_rows <=
+                  std::tuple_size_v<decltype(batch_dflash_lengths_)>);
+    // SetDFlashLayers already checked the product up to options_.max_batch.
+    const auto bytes = std::size_t{std::min(max_rows, options_.max_batch)} *
+                       dflash_taps_ * c.hidden_size * sizeof(float);
+    if (!Check(hip::AllocateDevice(&batch_dflash_, bytes), error))
+      return false;
+  }
   for (const auto& item : items) {
     if (!UpdateDepthGate(*item.session, error))
       return false;
@@ -939,7 +1154,6 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
     return false;
   }
   FinishPrefetch();
-  batch_rows_ = 0;
   ngram_owners_.clear();
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
@@ -1008,6 +1222,71 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
           items[i].session->position_, items[i].tokens.size(), c.hidden_size,
           c.hc_count, stream_);
     }
+    // The split Qwen4 projections read the same mixed rows. The FP4
+    // quantizer owns one pair of buffers per stream, so consume every
+    // projection of a tile before the next tile overwrites that pair.
+    static const bool reuse_enabled = [] {
+      const char* value = std::getenv("SUPERROC_FN_BATCH_REUSE");
+      return value && value[0] == '1' && value[1] == '\0';
+    }();
+    const bool reuse =
+        reuse_enabled && items.size() > 1 && c.hidden_size == 2048;
+    static const int gain129 = [] {
+      const char* v = std::getenv("SUPERROC_Q4_GAIN129");
+      return v && v[0] >= '1' && v[0] <= '3' && !v[1] ? v[0] - '0' : 0;
+    }();
+    const bool pair129 = gain129 && reuse && rows >= 9 && rows <= 16 &&
+                         rows <= options_.max_batch && c.num_layers == 40 &&
+                         c.num_experts == 256;
+    const auto match129 = [](const DeviceTensor& w, unsigned m, unsigned k,
+                             bool fast) {
+      return w.data && w.rows == m && w.cols == k && w.experts == 1 &&
+             w.row_group == 1 &&
+             w.type == (fast ? core::GgmlType::kQ4_0_ROCMFP4_FAST
+                             : core::GgmlType::kQ4_0_ROCMFP4);
+    };
+    struct Projection {
+      const DeviceTensor& weight;
+      float* output;
+    };
+    const auto project_split = [&](const auto& projections) {
+      const auto compatible = [&](const Projection& projection) {
+        const auto& w = projection.weight;
+        return !w.empty() && w.rows && w.cols == c.hidden_size &&
+               w.experts == 1 &&
+               (w.type == core::GgmlType::kQ4_0_ROCMFP4 ||
+                w.type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
+      };
+      if (!reuse || !std::ranges::all_of(projections, compatible)) {
+        for (const auto& [weight, output] : projections)
+          if (!DenseBatch(weight, base.mixed, output, rows, error))
+            return false;
+        return true;
+      }
+      // Keep DenseBatch's tile order within each projection, including
+      // partial tiles. No quantized state escapes this group or session call.
+      for (std::uint32_t first = 0; first < rows; first += kDecodeRows) {
+        const auto count = std::min(kDecodeRows, rows - first);
+        const auto offset = std::size_t{first};
+        Q8Input input{};
+        if (!QuantizeFp4(base.mixed + offset * c.hidden_size, count,
+                         c.hidden_size, &input, error))
+          return false;
+        for (const auto& [weight, output] : projections)
+          if (!Dense(weight, input, output + offset * weight.rows, error))
+            return false;
+        if (input.fp4_q != nullptr) {
+          static const bool logged = [&] {
+            std::fprintf(stderr,
+                         "SUPERROC_FN_BATCH_REUSE 1 projections=%zu rows=%u\n",
+                         projections.size(), count);
+            return true;
+          }();
+          (void)logged;
+        }
+      }
+      return true;
+    };
     const auto& layers = model_->layers();
     bool normed = false;
     for (std::uint32_t il = 0; il < c.num_layers; ++il) {
@@ -1029,12 +1308,70 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
       if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
                       rows, error))
         return false;
-      if (l.linear) {
+      // Mirror ForwardBody: tap a completed block at the next attention
+      // mixer, after PLE. The packed rows keep their original offsets,
+      // including cancelled and speculative rows, until SelectBatchLogits.
+      if (capture && il > 0) {
+        const auto tap = dflash_slots_[il - 1];
+        if (tap < dflash_taps_) {
+          auto* out = batch_dflash_ + std::size_t{tap} * c.hidden_size;
+          if (dflash_mixed_)
+            DFlashMixedRows(base.mixed, out, rows, c.hidden_size, dflash_taps_,
+                            stream_);
+          else
+            DFlashStreamMean(base.res, nullptr, out, rows, c.hidden_size,
+                             dflash_taps_, stream_);
+        }
+      }
+      static const int dense129 = [] {
+        const char* v = std::getenv("SUPERROC_Q4_DENSE129");
+        return v && (v[0] == '1' || v[0] == '2') && !v[1] ? v[0] - '0' : 0;
+      }();
+      const auto& ab = l.ssm_alpha_beta;
+      if (dense129 && reuse && l.linear && l.dense69 && l.ssm_in.empty() &&
+          rows > 8 && rows <= 24 && rows <= options_.max_batch &&
+          c.num_layers == 40 && c.num_experts == 256 &&
+          c.num_experts_used == 8 && c.expert_ff == 512 &&
+          l.ssm_qkv.row_group == 1 && l.ssm_gate.row_group == 1 &&
+          ab.type == core::GgmlType::kF16 && ab.rows == 64 && ab.cols == 2048 &&
+          ab.experts == 1 && ab.row_group == 1 && ab.data && base.gdn_out &&
+          c.SsmValueDim() == 4096 &&
+          (reinterpret_cast<std::uintptr_t>(ab.data) |
+           reinterpret_cast<std::uintptr_t>(base.mixed) |
+           reinterpret_cast<std::uintptr_t>(base.gdn_out)) %
+                  16 ==
+              0) {
+        // The loader validates the packed QKV and gate geometry. The
+        // pending GDN output buffer has 4096 floats per row, 576 needed.
+        if (dense129 == 2 && rows <= 16) {
+          if (superroc_fp4_q4_dense129(l.dense69, base.mixed, base.gdn_out,
+                                       base.qkv, base.z, ab.data,
+                                       base.alpha_beta, rows, stream_) != 0)
+            return Fail(error, "batched Qwen4 interleaved input failed");
+        } else {
+          for (std::uint32_t first = 0; first < rows; first += kDecodeRows) {
+            const auto count = std::min(kDecodeRows, rows - first);
+            const auto* x = base.mixed + first * 2048;
+            Q8Input q{};
+            if (!QuantizeFp4(x, count, 2048, &q, error))
+              return false;
+            if (superroc_fp4_q4_dense69(
+                    l.dense69, q.fp4_q, q.fp4_d, base.qkv + first * 8192,
+                    base.z + first * 4096, ab.data, x,
+                    base.alpha_beta + first * 64, count, stream_) != 0)
+              return Fail(error, "batched Qwen4 packed input failed");
+          }
+        }
+        static const int once = std::fprintf(
+            stderr, "SUPERROC_Q4_DENSE129 active mode=%d rows=%u\n", dense129,
+            rows);
+        (void)once;
+      } else if (l.linear) {
         if ((!l.ssm_in.empty()
                  ? !DenseBatch(l.ssm_in, base.mixed, base.qkvz, rows, error)
-                 : (!DenseBatch(l.ssm_qkv, base.mixed, base.qkv, rows, error) ||
-                    !DenseBatch(l.ssm_gate, base.mixed, base.z, rows,
-                                error))) ||
+                 : !project_split(
+                       std::array{Projection{l.ssm_qkv, base.qkv},
+                                  Projection{l.ssm_gate, base.z}})) ||
             !DenseBatch(l.ssm_alpha_beta, base.mixed, base.alpha_beta, rows,
                         error)) {
           return false;
@@ -1043,12 +1380,25 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
         if (!DenseBatch(l.attn_qkv, base.mixed, base.qg, rows, error)) {
           return false;
         }
+      } else if (pair129 && (gain129 & 2) &&
+                 match129(l.attn_q, 8192, 2048, true) &&
+                 match129(l.attn_k, 512, 2048, false) &&
+                 match129(l.attn_v, 512, 2048, false)) {
+        // block_out is a dedicated hidden-width allocation. It is dead
+        // until this layer projects the completed attention output.
+        if (superroc_fp4_q4_gain129(l.attn_q.data, l.attn_k.data, l.attn_v.data,
+                                    base.mixed, base.block_out, base.qg, base.k,
+                                    base.v, rows, stream_) != 0)
+          return Fail(error, "paired Qwen4 attention input failed");
+        static const int once =
+            std::fprintf(stderr, "SUPERROC_Q4_GAIN129 input rows=%u\n", rows);
+        (void)once;
       } else {
         // Separate Q/gate has a shorter row stride than the stacked buffer.
         // This model normally stacks QKV; keep the separate shape explicit.
-        if (!DenseBatch(l.attn_q, base.mixed, base.qg, rows, error) ||
-            !DenseBatch(l.attn_k, base.mixed, base.k, rows, error) ||
-            !DenseBatch(l.attn_v, base.mixed, base.v, rows, error)) {
+        if (!project_split(std::array{Projection{l.attn_q, base.qg},
+                                      Projection{l.attn_k, base.k},
+                                      Projection{l.attn_v, base.v}})) {
           return false;
         }
       }
@@ -1118,9 +1468,20 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
           return Fail(error, "batched GatedDeltaNet launch failed");
       }
       UseScratch(base);
-      if (!DenseBatch(l.linear ? l.ssm_out : l.attn_out,
-                      l.linear ? base.gdn_out : base.ctx, base.block_out, rows,
-                      error)) {
+      const auto& output129 = l.linear ? l.ssm_out : l.attn_out;
+      const auto* source129 = l.linear ? base.gdn_out : base.ctx;
+      if (pair129 && (gain129 & 1) && match129(output129, 2048, 4096, true)) {
+        // The attention input is now dead. mixed has 2048 floats per row
+        // and is written anew by the FFN mixer after CombineBatch.
+        if (superroc_fp4_q4_gain129(output129.data, nullptr, nullptr, source129,
+                                    base.mixed, base.block_out, nullptr,
+                                    nullptr, rows, stream_) != 0)
+          return Fail(error, "paired Qwen4 attention output failed");
+        static const int once =
+            std::fprintf(stderr, "SUPERROC_Q4_GAIN129 output rows=%u\n", rows);
+        (void)once;
+      } else if (!DenseBatch(output129, source129, base.block_out, rows,
+                             error)) {
         return false;
       }
       CombineBatch(base.res, l.hc_ffn.norm.f32(), rows);
@@ -1138,6 +1499,13 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
       CombineBatch(base.res, next_norm, rows);
       normed = next_norm != nullptr;
     }
+    if (capture && dflash_slots_.back() < dflash_taps_) {
+      // Mixed taps on this final block were refused by SetDFlashLayers.
+      auto* out =
+          batch_dflash_ + std::size_t{dflash_slots_.back()} * c.hidden_size;
+      DFlashStreamMean(base.res, nullptr, out, rows, c.hidden_size,
+                       dflash_taps_, stream_);
+    }
     for (std::size_t i = 0; i < items.size(); ++i) {
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
       UseScratch(RowScratch(base, offsets[i]));
@@ -1151,9 +1519,55 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
       }
     }
     UseScratch(base);
-    return HcMixBatch(model_->hc_head(), base.res, false, base.mixed, nullptr,
-                      rows, error) &&
-           DenseBatch(model_->output(), base.mixed, batch_logits_, rows, error);
+    if (!HcMixBatch(model_->hc_head(), base.res, false, base.mixed, nullptr,
+                    rows, error) ||
+        !DenseBatch(model_->output(), base.mixed, batch_logits_, rows, error))
+      return false;
+    if (batch_verify_penalized_) {
+      if (!penalties.empty() &&
+          !Check(hipMemcpyAsync(verification_penalties_, penalties.data(),
+                                penalties.size() * sizeof(penalties.front()),
+                                hipMemcpyHostToDevice, stream_),
+                 error))
+        return false;
+      const auto& config = first->config();
+      const auto chunk_rows = std::min(7U, options_.max_speculative);
+      for (std::uint32_t r = 0; r < rows; r += chunk_rows) {
+        const auto count = std::min(chunk_rows, rows - r);
+        GreedyPenaltyRows chunk{};
+        chunk.penalties = penalties.empty()
+                              ? verification_penalties_
+                              : verification_penalties_ + starts[r];
+        for (unsigned i = 1; i <= count; ++i)
+          chunk.offsets[i] = starts[r + i] - starts[r];
+        PenalizedArgmax(
+            batch_logits_ + std::size_t{r} * c.vocab_size, chunk,
+            config.repeat_penalty, config.frequency_penalty,
+            config.presence_penalty,
+            reinterpret_cast<PenaltyArgmaxCandidate*>(base.mtp_scratch_ids),
+            base.mtp_argmax + r, count, c.vocab_size, stream_);
+      }
+    } else if (precompute) {
+      // All proposal heads have finished. Use their scratch and the same
+      // full-vocabulary reduction as GreedyMtpPredictions, including each
+      // chain's frontier. One pinned download joins this pass's normal drain.
+      superroc::hip::LaunchBatchedGPUArgmax(
+          batch_logits_, base.mtp_ids, rows, c.vocab_size,
+          {reinterpret_cast<float*>(base.mtp_scratch_ids),
+           MtpCandidateWorkspaceSize(c.vocab_size)},
+          stream_);
+      GatherArgmaxCandidates(batch_logits_, base.mtp_ids, base.mtp_argmax, rows,
+                             c.vocab_size, stream_);
+    }
+    if (precompute) {
+      if (!Check(hipMemcpyAsync(batch_verify_host_, base.mtp_argmax,
+                                rows * sizeof(ArgmaxCandidate),
+                                hipMemcpyDeviceToHost, stream_),
+                 error))
+        return false;
+      predictions_queued = true;
+    }
+    return true;
   };
   bool ok = false;
   try {
@@ -1176,16 +1590,34 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
       items[i].session->blocks_ = complete[i];
     }
   }
+  if (predictions_queued) {
+    for (std::size_t i = 0; i < items.size(); ++i)
+      if (items[i].speculative && !items[i].session->Cancelled())
+        batch_verify_lengths_[offsets[i]] =
+            static_cast<std::uint8_t>(items[i].tokens.size());
+  }
   batch_rows_ = rows;
+  if (capture) {
+    batch_dflash_lengths_.fill(0);
+    for (std::size_t i = 0; i < items.size(); ++i)
+      if (!items[i].session->Cancelled())
+        batch_dflash_lengths_[offsets[i]] =
+            static_cast<std::uint8_t>(items[i].tokens.size());
+    batch_dflash_valid_ = true;
+  }
   return true;
 }
 
 bool Executor::SelectBatchLogits(std::uint32_t offset, std::uint32_t rows,
                                  float* logits, std::string* error) const {
+  selected_dflash_ = nullptr;
+  dflash_rows_ = 0;
   if (rows == 0 || rows > options_.max_logit_rows || offset > batch_rows_ ||
       rows > batch_rows_ - offset) {
     return Fail(error, "logit rows outside the completed decode batch");
   }
+  if (batch_dflash_valid_ && batch_dflash_lengths_[offset] != rows)
+    return Fail(error, "DFlash selection must match a complete active chain");
   const std::size_t count =
       static_cast<std::size_t>(rows) * config().vocab_size;
   selected_logits_ =
@@ -1199,6 +1631,11 @@ bool Executor::SelectBatchLogits(std::uint32_t offset, std::uint32_t rows,
       return false;
     }
     std::copy_n(logits_host_, count, logits);
+  }
+  if (batch_dflash_valid_) {
+    selected_dflash_ = batch_dflash_ + std::size_t{offset} * dflash_taps_ *
+                                           config().hidden_size;
+    dflash_rows_ = rows;
   }
   return true;
 }

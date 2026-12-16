@@ -80,7 +80,10 @@ class InkDecodeProfile {
 public:
   static constexpr int kSlots = 128;
   static constexpr int kGroups = static_cast<int>(InkProfGroup::kCount);
-  static constexpr int kPool = 4096;
+  // A multi-row verify pass opens ~170-190 spans per visit (per-row stage
+  // brackets times 8 rows plus the rows-family spans), so 48 visits need
+  // ~9k events; 16k leaves headroom. Events are created before Begin().
+  static constexpr int kPool = 16384;
 
   explicit InkDecodeProfile(hipStream_t stream) : stream_(stream) {
     for (int i = 0; i < kPool; ++i) {

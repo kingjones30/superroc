@@ -60,6 +60,10 @@ public:
     return name_;
   }
 
+  [[nodiscard]] bool IsStandaloneLookup() const noexcept override {
+    return inner_ == nullptr;
+  }
+
   [[nodiscard]] std::uint32_t ExtraDraftCapacity() const noexcept override {
     return depth_;
   }
@@ -208,12 +212,42 @@ public:
   }
   void UpdateTargetHidden(std::span<const float> hidden) override {
     if (copying_) {
+      if (copy_hidden_device_ != nullptr)
+        throw std::runtime_error(
+            "copied draft received host rows after device rows");
       hidden_width_ = hidden.size();
       copy_hidden_.insert(copy_hidden_.end(), hidden.begin(), hidden.end());
       return;
     }
     if (inner_ != nullptr)
       inner_->UpdateTargetHidden(hidden);
+  }
+  // Device rows forward like host rows: straight to the inner drafter on a
+  // neural round; on a copied round only their base is held, and the inner
+  // drafter reads them from the device in AcceptFeedback. The rows must be
+  // one contiguous run (one verify chunk); anything else fails closed.
+  [[nodiscard]] bool SupportsDeviceTargetHidden() const noexcept override {
+    return inner_ != nullptr && inner_->SupportsDeviceTargetHidden();
+  }
+  void UpdateTargetHiddenDevice(const float* device_row,
+                                std::size_t width) override {
+    if (!copying_) {
+      if (inner_ != nullptr)
+        inner_->UpdateTargetHiddenDevice(device_row, width);
+      return;
+    }
+    if (!copy_hidden_.empty() ||
+        (copy_hidden_device_ != nullptr &&
+         (width != hidden_width_ ||
+          device_row !=
+              copy_hidden_device_ + copy_hidden_rows_ * hidden_width_)))
+      throw std::runtime_error(
+          "copied draft received non-contiguous device rows");
+    if (copy_hidden_device_ == nullptr) {
+      copy_hidden_device_ = device_row;
+      hidden_width_ = width;
+    }
+    ++copy_hidden_rows_;
   }
   void AcceptFeedback(std::span<const tokenization::TokenId> accepted,
                       tokenization::TokenId correction_token) override {
@@ -234,18 +268,33 @@ public:
         misses_ = 0;
     }
     lookup_.Observe(copy_start_, copy_count_, accepted.size());
-    if (inner_ == nullptr || !inner_->RequiresTargetHiddenStates())
+    if (inner_ == nullptr || !inner_->RequiresTargetHiddenStates()) {
+      copy_hidden_device_ = nullptr;
+      copy_hidden_rows_ = 0;
       return;
+    }
     // The inner drafter never saw this round: give it the committed rows,
     // exactly as the verifier does for a step with no proposal.
     std::vector<tokenization::TokenId> rows;
     rows.reserve(accepted.size() + 1);
     rows.push_back(copy_input_);
     rows.insert(rows.end(), accepted.begin(), accepted.end());
+    // Device rows carry no count of their own: the run must cover exactly
+    // the committed rows, as the host span's size proves on the host path.
+    if (copy_hidden_device_ != nullptr && copy_hidden_rows_ != rows.size()) {
+      copy_hidden_device_ = nullptr;
+      copy_hidden_rows_ = 0;
+      throw std::runtime_error(
+          "copied draft device rows do not cover the committed rows");
+    }
+    const float* hidden_device = copy_hidden_device_;
+    copy_hidden_device_ = nullptr;
+    copy_hidden_rows_ = 0;
     if (!inner_->AppendTargetContext({.prompt_tokens = rows,
                                       .prompt_hidden_states = copy_hidden_,
                                       .hidden_size = hidden_width_,
-                                      .first_token = correction_token},
+                                      .first_token = correction_token,
+                                      .hidden_device = hidden_device},
                                      copy_position_)) {
       throw std::runtime_error(
           "draft failed to append committed target tokens after a copied "
@@ -270,6 +319,8 @@ public:
   void RestoreSnapshot(const IDraftBackendSnapshot& snapshot) override {
     lookup_.Clear();
     copying_ = false;
+    copy_hidden_device_ = nullptr;
+    copy_hidden_rows_ = 0;
     if (inner_ != nullptr)
       inner_->RestoreSnapshot(snapshot);
   }
@@ -277,18 +328,24 @@ public:
       std::span<const std::uint8_t> payload) override {
     lookup_.Clear();
     copying_ = false;
+    copy_hidden_device_ = nullptr;
+    copy_hidden_rows_ = 0;
     if (inner_ != nullptr)
       inner_->RestorePersistentSnapshot(payload);
   }
   void Reset() noexcept override {
     lookup_.Clear();
     copying_ = false;
+    copy_hidden_device_ = nullptr;
+    copy_hidden_rows_ = 0;
     if (inner_ != nullptr)
       inner_->Reset();
   }
   void BeginRequest() noexcept override {
     lookup_.Clear();
     copying_ = false;
+    copy_hidden_device_ = nullptr;
+    copy_hidden_rows_ = 0;
     // Per-request state.
     misses_ = 0;
     last_accepted_ = 0;
@@ -299,8 +356,8 @@ public:
       inner_->BeginRequest();
   }
 
-  // Back-off policy: only when the target takes wide rows (Inkling, via
-  // the target row limit). Every other target keeps exactly today's depth.
+  // Back-off policy: only when the target takes wide rows (via the target
+  // row limit). Every other target keeps exactly today's depth.
   // The threshold stays the default depth, as before the depth switch grew
   // kMaxDepth: only genuinely wide targets use the wide policy.
   [[nodiscard]] bool WidePolicy() const noexcept {
@@ -369,6 +426,8 @@ private:
     copy_count_ = static_cast<std::uint32_t>(count);
     copy_input_ = prompt_tokens.back();
     copy_hidden_.clear();
+    copy_hidden_device_ = nullptr;
+    copy_hidden_rows_ = 0;
     hidden_width_ = 0;
     ++rounds_;
     proposed_total_ += count;
@@ -409,6 +468,8 @@ private:
   std::uint32_t copy_count_{0};
   tokenization::TokenId copy_input_{0};
   std::vector<float> copy_hidden_;
+  const float* copy_hidden_device_{nullptr};
+  std::size_t copy_hidden_rows_{0};
   std::size_t hidden_width_{0};
   std::uint64_t rounds_{0}, proposed_total_{0}, accepted_total_{0};
   // Per-request learning (only read when WidePolicy()).

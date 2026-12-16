@@ -35,11 +35,13 @@
 #include "src/cli/serve/image_api.hpp"
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/loom_runtime.hpp"
 #include "src/cli/serve/openai_chat.hpp"
 #include "src/cli/serve/recipe.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
 #include "src/core/json.hpp"
+#include "src/core/speculative/draft_route.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime_api.h>
@@ -601,10 +603,34 @@ private:
   std::jthread thread_;
 };
 
+void AddLoomOptions(ArgParser& parser, server::LoomOptions& options) {
+  parser.AddOption("-m", "--model", "PATH",
+                   "Trusted local AMD Loom package directory or model.json",
+                   "Model", &options.model);
+  parser.AddOption("", "--loom-serve", "PATH",
+                   "Absolute path to the trusted AMD SDK loom-serve executable",
+                   "Model", &options.executable);
+  parser.AddOption("", "--loom-device", "DEVICE",
+                   "Loom device, amdgpu (default) or task (CPU programs)",
+                   "Model", &options.device);
+  parser.AddOption("", "--preset", "NAME", "Loom text serving preset", "Model",
+                   &options.preset);
+}
+
 }  // namespace
 
 void PrintServeHelp(std::string_view program_name,
                     std::string_view subcommand) {
+  if (subcommand == "loom") {
+    server::LoomOptions options;
+    ArgParser parser(std::string(program_name) + " serve loom",
+                     "Run a compiled AMD Loom text package via the local SDK.");
+    AddLoomOptions(parser, options);
+    ServerOptionHelpTargets server_help;
+    AddServerOptionsForHelp(parser, &server_help, false);
+    parser.PrintHelp();
+    return;
+  }
   if (subcommand == "image") {
     std::filesystem::path model;
     std::string name = "Qwen-Image-2.1";
@@ -681,6 +707,7 @@ void PrintServeHelp(std::string_view program_name,
     std::size_t draft_tokens = 7;
     std::size_t min_draft_tokens = 1;
     std::size_t draft_max_context = 0;
+    std::size_t dspark_threshold = speculative::kDefaultDSparkThreshold;
     std::size_t prefill_chunk_tokens =
         server::kDefaultDecodeActivePrefillTokens;
     std::size_t max_pending_requests = 16;
@@ -771,12 +798,13 @@ void PrintServeHelp(std::string_view program_name,
 
     // Speculative & Hardware
     parser.AddOption("", "--speculative", "MODE",
-                     "HTTP draft backend: dspark, dflash2, mtp, or off "
+                     "HTTP draft backend: dspark, dflash2, dflash2+dspark, "
+                     "dflash2+mtp, mtp, or off "
                      "(default: mtp when a dense Qwen model file carries its "
                      "own MTP block, otherwise off)",
                      "Speculative", &speculative_backend);
     parser.AddOption("", "--dflash-model", "PATH",
-                     "Path to Qwen DFlash2 GGUF file", "Speculative",
+                     "Path to the DFlash2 GGUF file", "Speculative",
                      &dflash_model_path);
     parser.AddOption(
         "", "--draft-policy", "POLICY",
@@ -786,6 +814,11 @@ void PrintServeHelp(std::string_view program_name,
                      "Path to DSpark GGUF file (DeepSeek V4 Flash support "
                      "model, or the Inkling 2 DSpark sidecar)",
                      "Speculative", &dspark_model_path);
+    parser.AddOption(
+        "", "--dspark-threshold", "N",
+        "Inkling 2 dflash2+dspark only. Use DSpark for rendered prompts of "
+        "at least N tokens, otherwise DFlash2 (default: 2048)",
+        "Speculative", &dspark_threshold);
     parser.AddOption("", "--mtp-model", "PATH",
                      "Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the "
                      "mtp-...-shared-*.gguf sidecar)",
@@ -871,6 +904,27 @@ void PrintServeHelp(std::string_view program_name,
                    "that forward their own model name, like llama-server)",
                    "Model", &accept_any_model_name);
     parser.AddOption("", "--trace", "PATH", kTraceHelp, "Logging", &trace_path);
+    bool subagents_help = false;
+    std::size_t subagents_help_value = 0;
+    parser.AddFlag(
+        "", "--enable-subagents",
+        "Enable POST /v1/subagents: bounded batches of independent tasks "
+        "over a shared context (default: off; see docs/API-SUBAGENTS.md)",
+        "Subagents", &subagents_help);
+    parser.AddOption("", "--subagents-max-tasks", "N",
+                     "Maximum tasks per subagent request (default: 16)",
+                     "Subagents", &subagents_help_value);
+    parser.AddOption("", "--subagents-max-concurrency", "N",
+                     "Maximum subagent tasks generating at once (default: 4)",
+                     "Subagents", &subagents_help_value);
+    parser.AddOption(
+        "", "--subagents-max-tokens-per-task", "N",
+        "Per-task completion-token cap for subagents (default: 4096)",
+        "Subagents", &subagents_help_value);
+    parser.AddOption("", "--subagents-max-total-tokens", "N",
+                     "Aggregate completion-token cap per subagent request "
+                     "(default: 16384)",
+                     "Subagents", &subagents_help_value);
     ServerOptionHelpTargets server_help;
     AddServerOptionsForHelp(parser, &server_help);
     parser.PrintHelp();
@@ -885,6 +939,7 @@ void PrintServeHelp(std::string_view program_name,
       << "Commands:\n"
       << "  llm       Serve text LLM endpoints (/v1/chat/completions, "
          "/v1/completions) [default]\n"
+      << "  loom      Serve a trusted AMD Loom text package (local SDK)\n"
       << "  video     Serve MiniMax H3 video generation endpoint "
          "(/v1/video/generations)\n"
       << "  image     Serve Qwen-Image-2.1 (/v1/images/generations, "
@@ -996,14 +1051,15 @@ int RunServe(std::span<const char* const> args) {
       continue;
     }
     if (arg == "llm" || arg == "video" || (arg == "tts" || arg == "asr") ||
-        arg == "image") {
+        arg == "image" || arg == "loom") {
       subcommand = arg;
       sub_args.erase(sub_args.begin() + static_cast<std::ptrdiff_t>(i));
     } else if (arg == "--help" || arg == "-h" || arg == "help") {
       const std::string_view topic =
           arg == "help" && i + 1 < args.size() ? args[i + 1] : "";
       if (!topic.empty() && topic != "llm" && topic != "video" &&
-          topic != "tts" && topic != "asr" && topic != "image") {
+          topic != "tts" && topic != "asr" && topic != "image" &&
+          topic != "loom") {
         std::cerr << "Error: unknown serve command '" << topic << "'\n";
         return 2;
       }
@@ -1120,12 +1176,37 @@ int RunServe(std::span<const char* const> args) {
   std::string parse_err;
 
   std::shared_ptr<server::InferenceBackend> backend;
+  // Subagent batch limits; only the llm branch may enable them.
+  server::SubagentOptions subagents;
   std::shared_ptr<server::VideoJobService> video_jobs;
   std::shared_ptr<server::TtsService> tts;
   std::shared_ptr<server::AsrService> asr;
   std::shared_ptr<server::ImageService> images;
+  std::function<server::HttpResponse(const server::HttpRequest&)> loom_handler;
 
-  if (subcommand == "image") {
+  if (subcommand == "loom") {
+    server::LoomOptions options;
+    ArgParser parser("superroc serve loom",
+                     "Serve a local AMD Loom text package.");
+    AddLoomOptions(parser, options);
+    add_server_options(parser, false);
+    if (!parser.Parse(sub_args, &parse_err)) {
+      std::cerr << "Error: " << parse_err << '\n';
+      return 2;
+    }
+    if (parser.IsHelpRequested()) {
+      PrintServeHelp("superroc", "loom");
+      return 0;
+    }
+    if (!prepare_server_options())
+      return 2;
+    try {
+      loom_handler = server::StartLoom(options);
+    } catch (const std::exception& error) {
+      std::cerr << "Error loading Loom package: " << error.what() << '\n';
+      return 1;
+    }
+  } else if (subcommand == "image") {
     std::filesystem::path model;
     std::string name = "Qwen-Image-2.1";
     ArgParser parser("superroc serve image",
@@ -1331,6 +1412,7 @@ int RunServe(std::span<const char* const> args) {
     std::size_t draft_tokens = 7;
     std::size_t min_draft_tokens = 1;
     std::size_t draft_max_context = 0;
+    std::size_t dspark_threshold = speculative::kDefaultDSparkThreshold;
     std::size_t prefill_chunk_tokens =
         server::kDefaultDecodeActivePrefillTokens;
     std::size_t max_pending_requests = 16;
@@ -1415,12 +1497,13 @@ int RunServe(std::span<const char* const> args) {
         "SUPERROC_REASONING_CLOSE_MESSAGE)",
         "Reasoning Defaults", &reasoning_close_message);
     llm_parser.AddOption("", "--speculative", "MODE",
-                         "HTTP draft backend: dspark, dflash2, mtp, or off "
+                         "HTTP draft backend: dspark, dflash2, dflash2+dspark, "
+                         "dflash2+mtp, mtp, or off "
                          "(default: mtp when a dense Qwen model file carries "
                          "its own MTP block, otherwise off)",
                          "Speculative", &speculative_backend);
     llm_parser.AddOption("", "--dflash-model", "PATH",
-                         "Path to Qwen DFlash2 GGUF file", "Speculative",
+                         "Path to the DFlash2 GGUF file", "Speculative",
                          &dflash_model_path);
     llm_parser.AddOption(
         "", "--draft-policy", "POLICY",
@@ -1430,6 +1513,11 @@ int RunServe(std::span<const char* const> args) {
                          "Path to DSpark GGUF file (DeepSeek V4 Flash "
                          "support model, or the Inkling 2 DSpark sidecar)",
                          "Speculative", &dspark_model_path);
+    llm_parser.AddOption(
+        "", "--dspark-threshold", "N",
+        "Inkling 2 dflash2+dspark only. Use DSpark for rendered prompts of "
+        "at least N tokens, otherwise DFlash2 (default: 2048)",
+        "Speculative", &dspark_threshold);
     llm_parser.AddOption(
         "", "--mtp-model", "PATH",
         "Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the "
@@ -1525,6 +1613,26 @@ int RunServe(std::span<const char* const> args) {
                        "Model", &accept_any_model_name);
     llm_parser.AddOption("", "--trace", "PATH", kTraceHelp, "Logging",
                          &trace_path);
+    llm_parser.AddFlag(
+        "", "--enable-subagents",
+        "Enable POST /v1/subagents: bounded batches of independent tasks "
+        "over a shared context (default: off; see docs/API-SUBAGENTS.md)",
+        "Subagents", &subagents.enabled);
+    llm_parser.AddOption("", "--subagents-max-tasks", "N",
+                         "Maximum tasks per subagent request (default: 16)",
+                         "Subagents", &subagents.max_tasks);
+    llm_parser.AddOption(
+        "", "--subagents-max-concurrency", "N",
+        "Maximum subagent tasks generating at once (default: 4)", "Subagents",
+        &subagents.max_concurrency);
+    llm_parser.AddOption(
+        "", "--subagents-max-tokens-per-task", "N",
+        "Per-task completion-token cap for subagents (default: 4096)",
+        "Subagents", &subagents.max_completion_tokens_per_task);
+    llm_parser.AddOption("", "--subagents-max-total-tokens", "N",
+                         "Aggregate completion-token cap per subagent request "
+                         "(default: 16384)",
+                         "Subagents", &subagents.max_total_completion_tokens);
 
     add_server_options(llm_parser);
     // Recipe: merge before parsing so command-line-wins is decided on the raw
@@ -1682,6 +1790,23 @@ int RunServe(std::span<const char* const> args) {
                            "event=trace_enabled path=" + trace_path +
                                " content=prompts,generated_text,replies");
     }
+    if (subagents.max_tasks == 0 || subagents.max_concurrency == 0 ||
+        subagents.max_completion_tokens_per_task == 0 ||
+        subagents.max_total_completion_tokens == 0) {
+      std::cerr << "Error: subagent limits must be positive\n";
+      return 2;
+    }
+    if (subagents.enabled) {
+      server::Logger::Info(
+          "serve",
+          "event=subagents_enabled max_tasks=" +
+              std::to_string(subagents.max_tasks) +
+              " max_concurrency=" + std::to_string(subagents.max_concurrency) +
+              " max_tokens_per_task=" +
+              std::to_string(subagents.max_completion_tokens_per_task) +
+              " max_total_tokens=" +
+              std::to_string(subagents.max_total_completion_tokens));
+    }
     sampling::SamplingConfig validated_sampling;
     const bool sampling_valid = !server::ParseSamplingConfig(
         json::Value::object(), sampling_config, &validated_sampling);
@@ -1765,6 +1890,9 @@ int RunServe(std::span<const char* const> args) {
       speculative_config.backend = server::TextSpeculativeBackend::kDSpark;
     } else if (speculative_backend == "mtp") {
       speculative_config.backend = server::TextSpeculativeBackend::kMtp;
+    } else if (speculative_backend == "dflash2+dspark") {
+      speculative_config.backend =
+          server::TextSpeculativeBackend::kDFlash2DSpark;
     } else if (speculative_backend == "dflash2+mtp") {
       speculative_config.backend = server::TextSpeculativeBackend::kDFlash2Mtp;
     } else {
@@ -1772,8 +1900,36 @@ int RunServe(std::span<const char* const> args) {
                 << "' is not supported by the HTTP server\n";
       return 2;
     }
+    const bool ink_dual = speculative_config.backend ==
+                          server::TextSpeculativeBackend::kDFlash2DSpark;
+    if (!ink_dual && llm_parser.WasSupplied("--dspark-threshold")) {
+      std::cerr << "Error: --dspark-threshold requires --speculative "
+                   "dflash2+dspark\n";
+      return 2;
+    }
+    if (ink_dual) {
+      if (dspark_threshold == 0 ||
+          dspark_threshold > std::numeric_limits<std::uint32_t>::max()) {
+        std::cerr
+            << "Error: --dspark-threshold must be a positive 32-bit integer\n";
+        return 2;
+      }
+      if (dflash_model_path.empty() || dspark_model_path.empty() ||
+          dflash_model_path == dspark_model_path || !mtp_model_path.empty()) {
+        std::cerr << "Error: dflash2+dspark requires distinct --dflash-model "
+                     "and --dspark-model paths and no --mtp-model\n";
+        return 2;
+      }
+      if (prompt_lookup || !cache_disk_directory.empty()) {
+        std::cerr << "Error: dflash2+dspark does not support --prompt-lookup "
+                     "or --cache-disk\n";
+        return 2;
+      }
+      speculative_config.dspark_threshold =
+          static_cast<std::uint32_t>(dspark_threshold);
+    }
     try {
-      if (!draft_policy.empty() &&
+      if (!draft_policy.empty() && !ink_dual &&
           speculative_config.backend !=
               server::TextSpeculativeBackend::kDFlash &&
           speculative_config.backend !=
@@ -1785,7 +1941,8 @@ int RunServe(std::span<const char* const> args) {
       std::cerr << "Error: " << exception.what() << '\n';
       return 2;
     }
-    if ((speculative_config.backend ==
+    if ((ink_dual ||
+         speculative_config.backend ==
              server::TextSpeculativeBackend::kDFlash ||
          speculative_config.backend ==
              server::TextSpeculativeBackend::kDFlash2Mtp) &&
@@ -1801,7 +1958,8 @@ int RunServe(std::span<const char* const> args) {
             ? mtp_model_path
             : dflash_model_path;
     speculative_config.second_draft_model_path =
-        speculative_config.backend ==
+        ink_dual ? dspark_model_path
+        : speculative_config.backend ==
                 server::TextSpeculativeBackend::kDFlash2Mtp
             ? mtp_model_path
             : std::string{};
@@ -1903,6 +2061,40 @@ int RunServe(std::span<const char* const> args) {
         server::Logger::Warn(
             "loader", std::string("event=warmup_failed ") + exception.what());
       }
+      // One long-prompt warm request through the drafted path: the drafter's
+      // context conditioning is prompt-length triggered, so the short warm-up
+      // above does not reach its first-touch cost and the first long request
+      // pays it (its TTFT, on served runs the prompt row). Runs only for
+      // the family that opts in (Inkling 2); SUPERROC_WARMUP=0 disables it
+      // alone.
+      const char* drafted_warmup_env =
+          ::superroc::core::GetEnv("SUPERROC_WARMUP");
+      if (drafted_warmup_env == nullptr ||
+          std::string_view(drafted_warmup_env) != "0") {
+        constexpr std::size_t kDraftedWarmupPromptTokens = 2048;
+        constexpr std::size_t kDraftedWarmupTokens = 1;
+        const auto drafted_start = std::chrono::steady_clock::now();
+        try {
+          const std::size_t generated = backend->warm_up_drafted(
+              kDraftedWarmupPromptTokens, kDraftedWarmupTokens);
+          if (generated != 0) {
+            server::Logger::Info(
+                "loader",
+                "event=warmup_drafted generated_tokens=" +
+                    std::to_string(generated) + " prompt_tokens=" +
+                    std::to_string(kDraftedWarmupPromptTokens) +
+                    " elapsed_ms=" +
+                    std::to_string(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - drafted_start)
+                            .count()));
+          }
+        } catch (const std::exception& exception) {
+          server::Logger::Warn(
+              "loader",
+              std::string("event=warmup_drafted_failed ") + exception.what());
+        }
+      }
     }
     // The first generation loads kernels the load itself did not need; one
     // last pass covers them.
@@ -1949,6 +2141,7 @@ int RunServe(std::span<const char* const> args) {
         : speculative_config.backend ==
                 server::TextSpeculativeBackend::kDFlash2Mtp
             ? "dflash2+mtp"
+        : ink_dual      ? "dflash2+dspark"
         : automatic_mtp ? "mtp-auto"
                         : "off";
     load_log.Complete(
@@ -2002,6 +2195,8 @@ int RunServe(std::span<const char* const> args) {
                 device_lost.store(true);
                 ShutdownAfterDeviceLoss();
               },
+          .subagents = subagents,
+          .loom_handler = std::move(loom_handler),
       },
       images);
   std::string err;

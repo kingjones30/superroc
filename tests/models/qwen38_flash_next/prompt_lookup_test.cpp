@@ -322,8 +322,64 @@ void CheckSampledSources() {
       "a new request could not copy the preceding answer");
 }
 
+// Deep search looks past the default candidate cap: a unique passage buried
+// under more than kMaxCandidates but fewer than 128 same-key distractors is
+// missed by default and found with deep=true, which still honors the minimum
+// gate and the first-request boundary.
+void CheckDeepCandidates() {
+  const auto passage = Range(1000, 24);
+  const std::int32_t k0 = passage[21];
+  const std::int32_t k1 = passage[22];
+  const std::int32_t k2 = passage[23];
+  std::vector<std::int32_t> committed = passage;
+  constexpr std::size_t kDistractors = 32;
+  static_assert(kDistractors > Lookup::kMaxCandidates && kDistractors < 128);
+  for (std::size_t i = 0; i < kDistractors; ++i) {
+    committed.push_back(static_cast<std::int32_t>(9000 + i));
+    committed.push_back(k0);
+    committed.push_back(k1);
+    committed.push_back(k2);
+  }
+  // Query with the full passage as the context suffix.
+  committed.insert(committed.end(), passage.begin(), passage.begin() + 21);
+  const std::vector<std::int32_t> tail = {k0, k1, k2};
+  Lookup lookup;
+  lookup.Extend(committed);
+  Require(lookup.Find(committed, tail).length == 0,
+          "default search should miss a passage buried under 32 distractors");
+  const auto deep = lookup.Find(committed, tail, Lookup::kMinMatch, true);
+  Require(deep.length == passage.size() && deep.start == passage.size(),
+          "deep search did not find the original exact start and length");
+  Require(lookup.Find(committed, tail, deep.length + 1, true).length == 0,
+          "deep search ignored the minimum gate");
+  Lookup bounded;
+  bounded.Extend(committed);
+  bounded.BeginRequest();
+  Require(!bounded.Step(committed.size()), "setup: first step copied");
+  Require(bounded.Find(committed, tail, Lookup::kMinMatch, true).length == 0,
+          "deep search leaked across the first-request boundary");
+}
+
+void CheckRepeatPeriod() {
+  for (std::size_t period = 2; period <= 9; ++period) {
+    const Lookup::Match match{65 - period, 20};
+    Require(Lookup::RepeatPeriod(match, 64, 64, 1, true) ==
+                (period <= 8 ? period : 0),
+            "period boundary");
+    Require(!Lookup::RepeatPeriod(match, 64, 64, 1, false), "sampled");
+    Require(!Lookup::RepeatPeriod(match, 64, 64, 2, true), "neural tail");
+    Require(!Lookup::RepeatPeriod(match, 63, 64, 1, true), "stale index");
+    Require(
+        !Lookup::RepeatPeriod({match.start, 2 * period - 1}, 64, 64, 1, true),
+        "short evidence");
+  }
+  Require(!Lookup::RepeatPeriod({64, 20}, 64, 64, 1, true), "no source");
+  Require(!Lookup::RepeatPeriod({3, 20}, 4, 4, 1, true), "invalid match");
+}
+
 int main() {
   try {
+    CheckRepeatPeriod();
     CheckCopy();
     CheckLongestWins();
     CheckIncremental();
@@ -334,6 +390,7 @@ int main() {
     CheckRequestBoundary();
     CheckSampledSources();
     CheckNoMatch();
+    CheckDeepCandidates();
   } catch (const std::exception& e) {
     std::cerr << "prompt_lookup_test: " << e.what() << "\n";
     return 1;

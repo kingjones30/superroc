@@ -150,7 +150,7 @@ std::vector<float> InjectReference(const std::vector<__half>& norm,
 // runs with a ninth expert of weight zero (a fused multiply-add of zero
 // leaves the sum unchanged), on the same eight rows. Both hidden widths.
 void EightExpertForm(std::uint32_t hidden) {
-  constexpr std::uint32_t kTok = 37;
+  constexpr std::uint32_t kTok = 129;
   const std::size_t dim = std::size_t{4} * hidden;
   const auto parts = q::HcInjectPartsVec4(hidden);
   const auto residual = MakeValues(kTok * dim, 0x1357U, 1.0F);
@@ -179,7 +179,16 @@ void EightExpertForm(std::uint32_t hidden) {
   HipBuffer<float> d_prior(std::size_t{kTok} * hidden);
   HipBuffer<float> d_prior_w(std::size_t{kTok} * 4);
   HipBuffer<float> d_inject_w(4 * dim);
-  Upload(&d_rows8, rows8);
+  const bool stripe = hidden == 2048;
+  auto layout = rows8;
+  if (stripe) {
+    for (std::size_t t = 0; t < kTok; ++t)
+      for (unsigned k = 0; k < 8; ++k)
+        for (unsigned i = 0; i < 2048; ++i)
+          layout[t * 16384 + (i / 128 * 8 + k) * 128 + i % 128] =
+              rows8[(t * 8 + k) * 2048 + i];
+  }
+  Upload(&d_rows8, layout);
   Upload(&d_rows9, rows9);
   Upload(&d_w8, w8);
   Upload(&d_w9, w9);
@@ -192,6 +201,19 @@ void EightExpertForm(std::uint32_t hidden) {
   Upload(&d_inject_w, MakeValues(4 * dim, 0xB357U, 0.05F));
   q::NarrowActivations(d_rows8.get(), d_h8.get(), false, rows8.size(), nullptr);
   q::NarrowActivations(d_rows9.get(), d_h9.get(), false, rows9.size(), nullptr);
+  if (stripe) {
+    HipBuffer<__half> actual(rows8.size()), expected(rows8.size());
+    q::UnstripeQ4(d_h8.get(), actual.get(), kTok, nullptr);
+    Upload(&d_rows8, rows8);
+    q::NarrowActivations(d_rows8.get(), expected.get(), false, rows8.size(),
+                         nullptr);
+    CheckHip(hipDeviceSynchronize(), "stripe restore");
+    const auto a = Download(&actual, rows8.size());
+    const auto b = Download(&expected, rows8.size());
+    if (std::memcmp(a.data(), b.data(), actual.bytes()) != 0)
+      throw std::runtime_error("stripe restore changed output");
+    std::cout << "Q4_STRIPE fallback exact" << std::endl;
+  }
   struct Out {
     HipBuffer<float> res;
     HipBuffer<__half> norm;
@@ -205,8 +227,8 @@ void EightExpertForm(std::uint32_t hidden) {
                             d_gate.get(), kGateStride, used, d_inject.get(),
                             parts, d_gamma.get(), o->norm.get(), o->q8.get(),
                             kTok, hidden, 4, 1e-6F, nullptr, d_prior.get(),
-                            d_prior_w.get(), o->inject.get(),
-                            d_inject_w.get())) {
+                            d_prior_w.get(), o->inject.get(), d_inject_w.get(),
+                            stripe && used == 8)) {
       throw std::runtime_error("eight-expert combine rejected");
     }
   };

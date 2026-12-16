@@ -34,6 +34,17 @@ using DFlashTrace =
 
 class QwenDFlashGpuExecutor;
 
+/// True when a drafter block's ffn_down GEMM can take
+/// the producer-quantized int8 activation: a Q8_0 or native-WMMA-quant
+/// weight (the prefill reads_q8_act gate), draft width within the shared
+/// batch, and K a whole number of per-32 quantization blocks for the tiled
+/// Q8_1 layout. That route measured slower with worse acceptance
+/// and reverted the wiring; the predicate stays as the tested eligibility
+/// gate (inkling2_dflash_ffn_int8_test) for a future attempt.
+[[nodiscard]] bool QwenDflashFfnDownInt8Eligible(core::GgmlType type,
+                                                 std::size_t batch,
+                                                 std::size_t k) noexcept;
+
 struct QwenDFlashContextRequest {
   QwenDFlashGpuExecutor* executor{nullptr};
   std::span<const float> features;
@@ -53,6 +64,10 @@ struct QwenDFlashBlockRequest {
   // request's rare-token table. False scores the full head. Ignored while
   // SUPERROC_DRAFT_VOCAB_FALLBACK is off.
   bool draft_subset{false};
+  // Native Qwen4 greedy bridge only. All other batch callers retain their
+  // original vocabulary and confidence behavior.
+  bool compact_greedy{false};
+  std::vector<float>* path_shares{nullptr};
 };
 
 class QwenDFlashGpuSnapshot final {
@@ -179,6 +194,25 @@ public:
   /// once the executor exists.
   void ConfigureDraftVocab(const std::vector<std::uint32_t>& special_ids);
 
+  // The Qwen4 bridge supplies its own kernel adapter. Standalone DFlash,
+  // DSpark and other Qwen clients have no link dependency on the target.
+  using Draft77Op = bool (*)(unsigned, const models::QwenTensorRef&,
+                             const models::QwenTensorRef*, const float*, float*,
+                             std::size_t, std::size_t, std::size_t, void*,
+                             std::size_t, hipStream_t);
+  void SetDraft77(unsigned mode, Draft77Op op) noexcept {
+    draft77_mode_ = mode;
+    draft77_op_ = op;
+  }
+
+  /// Confidence of the selected transition-corrected path on the shortlist.
+  void SetBias84(std::span<const std::uint32_t> ids, float bias) {
+    seen84_.assign(ids.begin(), ids.end());
+    bias84_ = bias;
+  }
+  void SetGreedyPathShare(bool enabled) noexcept {
+    greedy_path_share_ = enabled;
+  }
   /// Greedy selector blocks report each slot's top-1 softmax probability over
   /// the scanned vocabulary as its confidence (the same scan the
   /// SUPERROC_DFLASH_P_MIN gate uses), whenever the caller asks for
@@ -205,6 +239,16 @@ public:
   [[nodiscard]] bool DraftTableReady() const noexcept {
     return d_draft_ids_ != nullptr;
   }
+
+  /// Consume committed rows in device memory. All reads are finished on
+  /// return so a different stream may reuse the capture buffer immediately.
+  bool InjectDeviceRows(std::span<const float> device_features,
+                        std::uint32_t position, std::uint32_t rows);
+
+  /// Device spans into one completed capture. The target may recycle its
+  /// buffer on return. A failed write invalidates the whole draft cohort.
+  static void InjectDeviceRowsBatch(
+      std::span<const QwenDFlashContextRequest> requests);
 
   /// Queues context injection and snapshot copies without waiting for the
   /// GPU: injected features are first copied to a device stage in one upload
@@ -294,6 +338,8 @@ private:
   QwenDFlashGpuExecutor(std::shared_ptr<const QwenDFlashGpuModel> model,
                         std::uint32_t max_context);
 
+  static void InjectContextBatchImpl(
+      std::span<const QwenDFlashContextRequest> requests, bool device_input);
   bool InjectTargetContextChunk(std::span<const float> target_features,
                                 std::uint32_t position,
                                 std::uint32_t num_tokens,
@@ -304,6 +350,16 @@ private:
   [[nodiscard]] static std::size_t BatchScratchBytes(
       const QwenDFlashGpuModel& model, std::size_t rows);
   void PrewarmBlockGemms();
+  // Enqueues one proposal block (embedding through selector) on stream_
+  // without readbacks or a host wait, and returns the effective draft
+  // count (the markov confidence gate may shrink it). ForwardBlock wraps
+  // it with uploads, readbacks and the final sync.
+  [[nodiscard]] std::uint32_t EnqueueBlock(
+      std::uint32_t block_count, std::uint32_t draft_count,
+      std::uint32_t current_pos, float temperature, bool dspark_anchor,
+      bool trimmed, bool use_shortlist, bool use_table, bool selector_p_gate,
+      bool want_candidates, bool want_candidate_probabilities, bool path_share,
+      const std::uint32_t* presence84, const DFlashTrace& trace);
   void RunBlockGemm(const models::QwenTensorRef& weight, const float* input,
                     float* output, std::size_t batch_size,
                     std::size_t output_size, std::size_t input_size);
@@ -362,6 +418,9 @@ private:
   // Trimmed draft vocabulary: rows [0, draft_head_rows_) plus
   // [draft_tail_start_, vocab_size). Zero means the full head.
   bool greedy_slot_probabilities_{false};
+  std::vector<std::uint32_t> seen84_;
+  float bias84_{};
+  bool greedy_path_share_{false};
   std::uint32_t draft_head_rows_{0};
   std::uint32_t draft_tail_start_{0};
   std::uint32_t draft_rows_{0};
@@ -383,6 +442,15 @@ private:
   // scan's per-(row, block) (max, sum-of-exp), one pair per block.
   float* d_selector_lse_max_{nullptr};
   float* d_selector_lse_sum_{nullptr};
+  // Activation-quantization scratch for the WMMA form of the 2-bit
+  // shortlist head GEMV (SUPERROC_DFLASH_SHORTLIST=2).
+  std::uint8_t* d_q2_act_scratch_{nullptr};
+  std::size_t q2_act_scratch_bytes_{0};
+  // Radix top-cap select scratch, sized for block_size
+  // proposal rows; passed on the capped 2-bit shortlist route unless
+  // SUPERROC_DFLASH_RADIX=0.
+  std::uint8_t* d_radix_scratch_{nullptr};
+  std::size_t radix_scratch_bytes_{0};
   // [block_size] proposal tokens followed by [block_size] confidences
   // (d_confidences_ points into this allocation), so one copy reads both.
   std::uint32_t* d_out_token_{nullptr};
@@ -390,6 +458,9 @@ private:
   // for the readback of d_out_token_.
   std::uint32_t* h_block_io_{nullptr};
   hip_bfloat16* d_bf16_input_{nullptr};
+  unsigned draft77_mode_{0};
+  unsigned draft77_seen_{0};
+  Draft77Op draft77_op_{nullptr};
   std::size_t scratch_bytes_{0};
   void* d_batch_scratch_{nullptr};
   std::size_t batch_scratch_bytes_{0};
@@ -476,9 +547,9 @@ public:
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
       std::uint64_t* rng_state) override;
-  /// True for every target except Inkling 2, which keeps its DSpark default:
-  /// sampled, penalized and constrained requests run target-only (replies
-  /// identical to an undrafted run with the same seed).
+  /// True for every target: ProposeSampled returns the exact proposal
+  /// distribution, so drafted sampled requests keep the target's output
+  /// distribution.
   [[nodiscard]] bool SupportsSampledProposals() const noexcept override {
     return sampled_proposals_;
   }
@@ -562,6 +633,29 @@ private:
   bool flint_verify_costs_{false};
   DFlashValueWidth value_table_;
   std::vector<float> value_last_p_;
+  // Calibrated width (SUPERROC_INK_DFLASH_WIDTH_CAL=1): a
+  // calibrated policy with live-measured cycle costs. Default off, so
+  // the served path is bit-identical without the env.
+  bool width_cal_{false};
+  DFlashCalibratedWidth value_cal_table_;
+  // Coupled-proposal (sampled) calibration: seeded beside the greedy one,
+  // trained, and used by the calibrated width.
+  DFlashCalibratedWidth value_cal_sampled_{true};
+  double cal_verify_ms_[4][9]{};
+  double cal_draft_ms_[4][8]{};
+  double cal_plain_ms_[4]{};
+  double cal_gain_{0.5};
+  int cal_since_{0};
+  bool cal_round_active_{false};
+  std::uint64_t cal_propose_ns_{0};
+  std::uint64_t cal_empty_ns_{0};
+  bool cal_have_empty_{false};
+  std::uint32_t cal_last_empty_depth_{0};
+  std::uint32_t cal_last_depth_{0};
+  std::size_t cal_last_keep_{0};
+  std::vector<float> cal_last_p_;
+
+  void CalMarkPlain(std::uint32_t pos) noexcept;
   // Rows one Inkling verify pass can leave on the device (its tap buffer).
   static constexpr std::size_t kMaxDeviceRows = 64;
   bool cold_append_{false};

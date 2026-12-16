@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <hipcub/block/block_radix_sort.hpp>
 #include <stdexcept>
 #include <type_traits>
@@ -13,6 +15,7 @@
 #include "src/core/rocm_fp4/grid_tile.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/fp4_f16.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/lfn_launch.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/q4route74.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 
 // These kernels exchange data between waves through LDS only. Global inputs are
@@ -40,6 +43,10 @@ __device__ __forceinline__ __attribute__((convergent)) void LfnLdsBarrier() {
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
 namespace superroc::models::qwen38_flash_next::rocm {
+// The tiled projection already enforces the scalar convolution's product
+// rounding and FMA order. Reuse its helper in the short-row fused path.
+__device__ __forceinline__ float SsmConv4Value(float4 w, float x0, float x1,
+                                               float x2, float x3);
 namespace {
 
 constexpr unsigned kThreads = 256;
@@ -929,6 +936,61 @@ __device__ __forceinline__ float MoeFusedBlockValue(float down, float shared,
   return acc + sg * shared;
 }
 
+// Four streams, ten partials, one 256-thread block per 2560-wide row.
+// The partials are private to this block. Their first write needs no
+// preceding barrier. Keep the exact wave tree and ordered wave totals.
+template<bool Moe>
+__global__ void Norm34Kernel(float* res, const float* block,
+                             const float* inject, const float* gamma, float* xn,
+                             void* q8, float eps, const float* shared_out,
+                             const float* gate) {
+  constexpr unsigned D = 2560;
+  const unsigned t = blockIdx.x, s = blockIdx.y, lane = threadIdx.x;
+  const unsigned row = t * 4 + s;
+  const float* parts = inject + row * 10;
+  float r[10], b[10], g[10], z[10];
+  float sg = 0.0f;
+  if constexpr (Moe)
+    sg = SigmoidF(gate[t * 513]);
+  const InjectParts logit(parts, 10);
+#pragma unroll
+  for (unsigned j = 0; j < 10; ++j) {
+    const unsigned i = lane + j * 256;
+    r[j] = res[row * D + i];
+    b[j] = block[t * D + i];
+    g[j] = gamma[s * D + i];
+    if constexpr (Moe)
+      z[j] = shared_out[t * D + i];
+  }
+  const float w = 2.0f * SigmoidF(logit.Sum() / 4.f);
+  float ss = 0.f;
+#pragma unroll
+  for (unsigned j = 0; j < 10; ++j) {
+    if constexpr (Moe)
+      b[j] = MoeFusedBlockValue(b[j], z[j], sg);
+    r[j] = r[j] + b[j] * w;
+    res[row * D + lane + j * 256] = r[j];
+    ss = Materialize(ss + r[j] * r[j]);
+  }
+  __shared__ float partial[8];
+  ss = WaveSum(ss);
+  if (!(lane & 31))
+    partial[lane / 32] = ss;
+  __syncthreads();
+  float total = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    total += partial[j];
+  const float scale = rsqrtf(total / static_cast<float>(D) + eps);
+#pragma unroll
+  for (unsigned j = 0; j < 10; ++j) {
+    const unsigned i = row * D + lane + j * 256;
+    const float v = r[j] * scale * g[j];
+    xn[i] = v;
+    QuantizeQ8_1Lane(v, q8, i);
+  }
+}
+
 /// grid (tokens, streams): one block owns one residual stream, so the
 /// grouped norm of the next mixer reduces over exactly its own elements.
 /// `XnT` is float for the reference route and __half for the F16 mixer
@@ -1447,13 +1509,41 @@ __global__ void HcCombineVec4ResKernel(
   }
 }
 
+// The routed outputs are stored as four adjacent halves per lane. Fetch
+// all slots before consuming the first one, retaining the packed values
+// until their turn in the original ordered F32 accumulation.
+template<unsigned Slots>
+__device__ __forceinline__ float4 EarlyExpertSum(const __half* rows,
+                                                 const float* slot_weights,
+                                                 unsigned hidden, unsigned i) {
+  static_assert(Slots == 7 || Slots == 8);
+  uint2 packed[Slots];
+#pragma unroll
+  for (unsigned k = 0; k < Slots; ++k) {
+    __builtin_memcpy(&packed[k], rows + k * hidden + i, sizeof(uint2));
+  }
+  float4 b{0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+  for (unsigned k = 0; k < Slots; ++k) {
+    const float2 lo = __half22float2(__builtin_bit_cast(__half2, packed[k].x));
+    const float2 hi = __half22float2(__builtin_bit_cast(__half2, packed[k].y));
+    const float w = slot_weights[k];
+    b.x = __fmaf_rn(w, lo.x, b.x);
+    b.y = __fmaf_rn(w, lo.y, b.y);
+    b.z = __fmaf_rn(w, hi.x, b.z);
+    b.w = __fmaf_rn(w, hi.y, b.w);
+  }
+  return b;
+}
+
 /// HcCombineVec4Kernel<__half> with the MoE epilogue fused in: the block
 /// output row is formed in registers from the routed experts' F16 rows,
 /// their weights and the gated shared expert (MoeEpilogueVec4Kernel), so the
 /// block output never round-trips memory. Threads own hidden lanes (up to
 /// three float4 each) across the four streams.
 template<bool kNormalize, bool kPrior = false, bool kInject = false,
-         bool kUsed8 = false>
+         bool kUsed8 = false, unsigned kEarlySlots = 0, bool kLoadRes = false,
+         bool kStriped = false>
 __global__ void HcCombineMoeF16Kernel(
     float* res, const __half* expert_out, const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
@@ -1461,8 +1551,14 @@ __global__ void HcCombineMoeF16Kernel(
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t hidden,
     float eps, const float* prior_out, const float* prior_w,
     const float* inject_w, float* inject_out) {
+  if constexpr (kLoadRes) {
+    static_assert(kUsed8 && kPrior && kInject && kNormalize);
+    hidden = 2048;
+    used = 8;
+  }
   constexpr std::uint32_t kStreams = 4;
-  constexpr std::uint32_t kMaxChunks = 3;  // 2560 / 4 / kThreads, rounded up
+  // The eight-slot specialization is dispatched only for hidden 2048.
+  constexpr std::uint32_t kMaxChunks = (kEarlySlots == 8 || kLoadRes) ? 2 : 3;
   __shared__ float shared[kStreams][kThreads / 32];
   const std::uint32_t t = blockIdx.x;
   const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
@@ -1482,6 +1578,13 @@ __global__ void HcCombineMoeF16Kernel(
   // expert, per hidden chunk.
   const float g = SigmoidF(gate[static_cast<std::size_t>(t) * gate_stride]);
   const __half* rows = expert_out + static_cast<std::size_t>(t) * used * hidden;
+  // Reuse the token's routing weights across all hidden chunks.
+  float slot_weights[kEarlySlots ? kEarlySlots : 1];
+  if constexpr (kEarlySlots != 0) {
+#pragma unroll
+    for (unsigned k = 0; k < kEarlySlots; ++k)
+      slot_weights[k] = weights[t * kEarlySlots + k];
+  }
   float4 v[kStreams][kMaxChunks];
   float ss[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
@@ -1493,9 +1596,19 @@ __global__ void HcCombineMoeF16Kernel(
         prior = *reinterpret_cast<const float4*>(
             prior_out + static_cast<std::size_t>(t) * hidden + i);
     }
+    // Read the four independent residual streams while the eight
+    // expert contributions are in flight. Keep the old FMA order.
+    float4 cached[kStreams];
+    if constexpr (kLoadRes) {
+#pragma unroll
+      for (unsigned s = 0; s < kStreams; ++s)
+        cached[s] = *reinterpret_cast<const float4*>(dst + s * hidden + i);
+    }
     float4 b{0.0F, 0.0F, 0.0F, 0.0F};
     if (i < hidden) {
-      if constexpr (kUsed8) {
+      if constexpr (kEarlySlots != 0) {
+        b = EarlyExpertSum<kEarlySlots>(rows, slot_weights, hidden, i);
+      } else if constexpr (kUsed8) {
         // Eight experts: every row load is issued before the sum, instead
         // of one load and one full memory wait per expert. The sum keeps
         // the loop's compiled order and rounding: one fused multiply-add
@@ -1505,7 +1618,9 @@ __global__ void HcCombineMoeF16Kernel(
 #pragma unroll
         for (std::uint32_t k = 0; k < 8; ++k) {
           wk8[k] = weights[t * 8 + k];
-          e8[k] = Load4(rows + static_cast<std::size_t>(k) * hidden + i);
+          const auto pos = kStriped ? (i / 128 * 8 + k) * 128 + i % 128
+                                    : static_cast<std::size_t>(k) * hidden + i;
+          e8[k] = Load4(rows + pos);
         }
 #pragma unroll
         for (std::uint32_t k = 0; k < 8; ++k) {
@@ -1537,7 +1652,8 @@ __global__ void HcCombineMoeF16Kernel(
       v[s][c] = float4{0.0F, 0.0F, 0.0F, 0.0F};
       if (i < hidden) {
         const std::size_t e = (static_cast<std::size_t>(s) * hidden) + i;
-        float4 r = *reinterpret_cast<const float4*>(dst + e);
+        float4 r =
+            kLoadRes ? cached[s] : *reinterpret_cast<const float4*>(dst + e);
         if constexpr (kPrior) {
           const float pw = prior_w[static_cast<std::size_t>(t) * kStreams + s];
           r = float4{__fmaf_rn(prior.x, pw, r.x), __fmaf_rn(prior.y, pw, r.y),
@@ -2547,12 +2663,13 @@ constexpr int kGdnRows = 2;   // state rows per lane
 constexpr int kGdnWaves = 4;  // waves per block
 constexpr int kGdnRowSplitRowsPerBlock = 8 * kGdnRows * kGdnWaves;
 
+template<bool kFuse76>
 __launch_bounds__(kGdnWaves * 32) __global__
     void GdnRowSplitKernel(const float* conv_out, const float* scales,
                            const float* ab, float* state, float* raw,
                            std::uint32_t n_tokens, std::uint32_t k_heads,
                            std::uint32_t v_heads, GdnCheckpoint checkpoint,
-                           GdnCheckpoint checkpoint2) {
+                           GdnCheckpoint checkpoint2, float eps) {
   constexpr int kRows = kGdnRows;
   constexpr int kWaves = kGdnWaves;
   constexpr int d = kGdnDim;
@@ -2632,8 +2749,11 @@ __launch_bounds__(kGdnWaves * 32) __global__
     v_src[j] = conv_out + 2 * k_heads * d + h * d + blockIdx.x * kRowsPerBlock +
                v_row[j];
   }
-  const int m_tok = tid / 5;
-  const int m_idx = tid % 5;
+  // Qwen4 can form the three Q/K scalars from the vector loads below.
+  // Only the two alpha/beta columns then need a global memory read.
+  constexpr int misc76 = kFuse76 ? 2 : 5;
+  const int m_tok = tid / misc76;
+  const int m_idx = kFuse76 ? 3 + (tid & 1) : tid % 5;
   const float* m_src =
       m_idx < 3 ? scales + kh * 3 + m_idx : ab + h * 2 + (m_idx - 3);
   const std::size_t m_stride = m_idx < 3 ? k_heads * 3 : v_heads * 2;
@@ -2666,19 +2786,51 @@ __launch_bounds__(kGdnWaves * 32) __global__
       const int t_v = min((w * kW) + v_tok[j], last);
       r.v[j] = v_src[j][static_cast<std::size_t>(t_v) * channels];
     }
-    if (tid < 5 * kW) {
+    if (tid < misc76 * kW) {
       const int t_m = min((w * kW) + m_tok, last);
       r.m = m_src[static_cast<std::size_t>(t_m) * m_stride];
     }
   };
   const auto commit_window = [&](const Window& r, int lds) {
+    if constexpr (kFuse76) {
+      // Each wave owns exactly one token's q and k float4 vectors in
+      // GdnPrepKqKernel order. The existing barrier publishes the results.
+      static_assert(kWaves == kW && kW == 4 && kQkPerThread == 2 && d == 128);
+      const float4 q4 = r.qk0;
+      const float4 k4 = r.qk1;
+      // GDN80. Reproduce GdnPrepKqKernel on gfx1151 even where loop
+      // unrolling and fast math otherwise choose different FMA seeds.
+      const auto dot80 = [](float4 a, float4 b) {
+        float v = Materialize(a.x * b.x);
+        v = __builtin_fmaf(a.y, b.y, v);
+        v = __builtin_fmaf(a.z, b.z, v);
+        return __builtin_fmaf(a.w, b.w, v);
+      };
+      float qs = dot80(q4, q4);
+      float ks = dot80(k4, k4);
+      float kq = dot80(k4, q4);
+#pragma unroll
+      for (unsigned offset = 16; offset > 0; offset >>= 1) {
+        qs += XorLane(qs, offset);
+        ks += XorLane(ks, offset);
+        kq += XorLane(kq, offset);
+      }
+      // Round the final XOR sum before adding epsilon, as in PrepKq.
+      ks = Materialize(ks);
+      qs = Materialize(qs);
+      if (lane == 0) {
+        s_misc[lds][wave][0] = rsqrtf(ks + eps);
+        s_misc[lds][wave][1] = rsqrtf(qs + eps) * rsqrtf(static_cast<float>(d));
+        s_misc[lds][wave][2] = kq;
+      }
+    }
     s_qk[lds][qk_which[0]][qk_tok[0]][qk_slot[0]] = r.qk0;
     s_qk[lds][qk_which[1]][qk_tok[1]][qk_slot[1]] = r.qk1;
 #pragma unroll
     for (int j = 0; j < kVPerThread; ++j) {
       s_v[lds][v_tok[j]][v_row[j]] = r.v[j];
     }
-    if (tid < 5 * kW) {
+    if (tid < misc76 * kW) {
       s_misc[lds][m_tok][m_idx] = r.m;
     }
   };
@@ -3136,15 +3288,31 @@ __device__ __forceinline__ float GdnLastUpdate(float state, float decay,
   return value;
 }
 
-template<bool kBatch>
-__global__ void GdnKernel(const float* conv_out, const float* qn,
-                          const float* kn, const float* alpha_beta,
-                          const float* a, const float* dt, float* state,
-                          float* raw, RollbackRows snapshots,
-                          std::uint32_t n_tokens, std::uint32_t k_heads,
-                          std::uint32_t v_heads, const GdnBatchItem* batch,
-                          std::uint32_t active, GdnCheckpoint checkpoint,
-                          GdnCheckpoint checkpoint2, float* state_out) {
+// 1 = both, 2 = forward only, 3 = replay only. Freeze before graph capture.
+int State33Mode() {
+  static const int mode = [] {
+    const char* s = std::getenv("SUPERROC_FN_STATE33");
+    return s && s[0] >= '1' && s[0] <= '3' && !s[1] ? s[0] - '0' : 0;
+  }();
+  return mode;
+}
+
+bool State33Aligned(const float* p) {
+  return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0;
+}
+
+struct State33Rows {
+  float* rows[7]{};
+};
+
+template<bool kBatch, bool kShort = false>
+__global__ void GdnKernel(
+    const float* conv_out, const float* qn, const float* kn,
+    const float* alpha_beta, const float* a, const float* dt, float* state,
+    float* raw, std::conditional_t<kShort, State33Rows, RollbackRows> snapshots,
+    std::uint32_t n_tokens, std::uint32_t k_heads, std::uint32_t v_heads,
+    const GdnBatchItem* batch, std::uint32_t active, GdnCheckpoint checkpoint,
+    GdnCheckpoint checkpoint2, float* state_out) {
   if constexpr (kBatch) {
     if ((active & (1U << blockIdx.z)) == 0)
       return;
@@ -3163,7 +3331,7 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
   const std::uint32_t h = blockIdx.x;
   const std::uint32_t kh = h % k_heads;
   const std::uint32_t j =
-      blockIdx.y * kGdnRowsPerBlock + threadIdx.x / kGdnLanes;
+      blockIdx.y * (kShort ? 8 : kGdnRowsPerBlock) + threadIdx.x / kGdnLanes;
   const std::uint32_t lane = threadIdx.x % kGdnLanes;
   const std::uint32_t i0 = lane * slice;
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
@@ -3171,9 +3339,20 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
   const float dt_h = dt[h];
   float* S = state + static_cast<std::size_t>(h) * d * d + j * d + i0;
   float row[slice];
+  if constexpr (kShort) {
 #pragma unroll
-  for (std::uint32_t i = 0; i < slice; ++i) {
-    row[i] = S[i];
+    for (std::uint32_t i = 0; i < slice; i += 4) {
+      const float4 v = Load4(S + i);
+      row[i] = v.x;
+      row[i + 1] = v.y;
+      row[i + 2] = v.z;
+      row[i + 3] = v.w;
+    }
+  } else {
+#pragma unroll
+    for (std::uint32_t i = 0; i < slice; ++i) {
+      row[i] = S[i];
+    }
   }
   const float q_scale = rsqrtf(static_cast<float>(d));
   for (std::uint32_t t = 0; t < n_tokens; ++t) {
@@ -3218,7 +3397,7 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
       raw[static_cast<std::size_t>(t) * v_heads * d + h * d + j] =
           acc * q_scale;
     }
-    if constexpr (!kBatch) {
+    if constexpr (!kBatch && !kShort) {
       if (checkpoint.state != nullptr && t + 1 == checkpoint.tokens) {
         float* target =
             checkpoint.state + static_cast<std::size_t>(h) * d * d + j * d + i0;
@@ -3255,17 +3434,23 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
   }
   if (state_out != nullptr)
     S = state_out + static_cast<std::size_t>(h) * d * d + j * d + i0;
+  if constexpr (kShort) {
 #pragma unroll
-  for (std::uint32_t i = 0; i < slice; ++i) {
-    S[i] = row[i];
+    for (std::uint32_t i = 0; i < slice; i += 4)
+      StoreRes4(S + i, float4{row[i], row[i + 1], row[i + 2], row[i + 3]});
+  } else {
+#pragma unroll
+    for (std::uint32_t i = 0; i < slice; ++i) {
+      S[i] = row[i];
+    }
   }
 }
 
-__global__ void RestoreGdnStateKernel(float* state, RollbackRows snapshots,
-                                      std::uint32_t keep, std::uint32_t k_heads,
-                                      std::uint32_t v_heads) {
+template<class Rows>
+__device__ __forceinline__ void RestoreGdnEntry(
+    float* state, const Rows& snapshots, std::uint32_t keep,
+    std::uint32_t k_heads, std::uint32_t v_heads, std::size_t i) {
   constexpr std::uint32_t d = kGdnDim;
-  const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
   if (i >= std::size_t{v_heads} * d * d)
     return;
   const auto h = i / (d * d);
@@ -3286,13 +3471,88 @@ __global__ void RestoreGdnStateKernel(float* state, RollbackRows snapshots,
   state[i] = value;
 }
 
+// One wave owns an entire state row. Four adjacent components share
+// the same rounded decay, beta and error. Only the .w component can be
+// the last entry in a 32-element slice, at lanes 7, 15, 23 and 31.
+template<unsigned VH = 48, class Rows>
+__device__ __forceinline__ void Replay33(float* state, const Rows& rows,
+                                         unsigned keep, unsigned i) {
+  const unsigned h = i / (128 * 128), j = (i / 128) % 128, k = i % 128;
+  float4 v = Load4(state + i);
+  for (unsigned t = 0; t < keep; ++t) {
+    const float* update = rows.rows[t];
+    const float4 key = Load4(update + (h % 16) * 128 + k);
+    const float decay = update[2048 + h];
+    const float beta = update[2048 + VH + h];
+    const float error = update[2048 + 2 * VH + h * 128 + j];
+    v.x = __fmaf_rn(beta, __fmul_rn(error, key.x), __fmul_rn(v.x, decay));
+    v.y = __fmaf_rn(beta, __fmul_rn(error, key.y), __fmul_rn(v.y, decay));
+    v.z = __fmaf_rn(beta, __fmul_rn(error, key.z), __fmul_rn(v.z, decay));
+    v.w = (k & 31U) == 28U
+              ? GdnLastUpdate(v.w, decay, error, key.w, beta)
+              : __fmaf_rn(beta, __fmul_rn(error, key.w), __fmul_rn(v.w, decay));
+  }
+  StoreRes4(state + i, v);
+}
+
+__global__ void Replay79Kernel(const GdnGroup79 group, unsigned keep) {
+  const auto& l = group.layers[blockIdx.y];
+  const unsigned i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+  constexpr unsigned state_size = 32 * 128 * 128;
+  if (i < state_size) {
+    Replay33<32>(l.state, l, keep, i);
+  } else {
+    const unsigned j = i - state_size;
+    StoreRes4(l.conv + j, Load4(l.saved_conv + j));
+  }
+}
+__global__ void Replay33Kernel(float* state, State33Rows rows, unsigned keep) {
+  Replay33(state, rows, keep, (blockIdx.x * blockDim.x + threadIdx.x) * 4);
+}
+
+__global__ void ReplayGrouped33Kernel(const GdnRestoreGroup group,
+                                      unsigned keep) {
+  const auto& layer = group.layers[blockIdx.y];
+  const unsigned i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+  constexpr unsigned size = 48 * 128 * 128;
+  if (i < size) {
+    Replay33(layer.state, layer, keep, i);
+  } else {
+    const unsigned j = i - size;
+    StoreRes4(layer.conv + j, Load4(layer.saved_conv + j));
+  }
+}
+
+__global__ void RestoreGdnStateKernel(float* state, RollbackRows snapshots,
+                                      std::uint32_t keep, std::uint32_t k_heads,
+                                      std::uint32_t v_heads) {
+  RestoreGdnEntry(state, snapshots, keep, k_heads, v_heads,
+                  std::size_t{blockIdx.x} * blockDim.x + threadIdx.x);
+}
+
+// Each y owns one layer. The trailing x blocks restore that layer's disjoint
+// convolution history in the same launch. The host checks the exact geometry.
+__global__ void RestoreGdnGroupedKernel(const GdnRestoreGroup group,
+                                        std::uint32_t keep,
+                                        std::uint32_t v_heads) {
+  const GdnRestoreLayer& layer = group.layers[blockIdx.y];
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  const std::uint32_t state_size = v_heads * kGdnDim * kGdnDim;
+  if (i < state_size) {
+    RestoreGdnEntry(layer.state, layer, keep, 16, v_heads, i);
+  } else {
+    const auto j = i - state_size;
+    layer.conv[j] = layer.saved_conv[j];
+  }
+}
+
 /// Per-head RMSNorm of the raw attention rows and the sigmoid output gate,
 /// one wave per (token, head) row.
 /// A non-null `out_q8` receives the row quantized into the tiled Q8 layout
 /// of the ssm_out projection (K = v_heads * d) in place of the F32 row:
 /// each wave-wide slice of 32 lanes is one K block. Otherwise a non-null
 /// `out_q8_1` also receives the F32 rows' unpadded Q8_1 rows.
-template<bool kBatch>
+template<bool kBatch, bool kTile76 = false>
 __global__ void GdnEpilogueKernel(const float* raw, const float* z,
                                   std::uint32_t z_stride, const float* norm_w,
                                   float* out, void* out_q8, __half* out_half,
@@ -3313,8 +3573,15 @@ __global__ void GdnEpilogueKernel(const float* raw, const float* z,
   }
   constexpr std::uint32_t d = kGdnDim;
   const std::uint32_t lane = threadIdx.x % warpSize;
+  static_assert(!kTile76 || !kBatch);
+  // Two consecutive CTAs now cover the 16 tokens of one head's four Q8
+  // tiles. The original 32-lane reduction and element order are unchanged.
   const std::size_t row =
-      blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+      kTile76 ? (((blockIdx.x >> 6) * 16 + (blockIdx.x & 1) * 8 +
+                  threadIdx.x / 32) *
+                     32 +
+                 ((blockIdx.x >> 1) & 31))
+              : blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   if (row >= n_rows) {
     return;
   }
@@ -3330,7 +3597,7 @@ __global__ void GdnEpilogueKernel(const float* raw, const float* z,
     ss += v[r] * v[r];
   }
   const float scale = rsqrtf(WaveSum(ss) / static_cast<float>(d) + eps);
-  if (out_q8 == nullptr) {
+  if (!kTile76 && out_q8 == nullptr) {
 #pragma unroll
     for (std::uint32_t r = 0; r < per_lane; ++r) {
       const std::uint32_t i = r * warpSize + lane;
@@ -3499,6 +3766,105 @@ __global__ void SsmConv4Kernel(const float* qkv, std::uint32_t qkv_stride,
   }
 }
 
+// Flash Next short verification. Convolve Q and K directly into the
+// normalized rows read by the recurrence. Only V must occupy conv_scratch.
+// Exactly one lane owns each channel's history and all its prefix records.
+template<bool Normalize, unsigned channels = 10240>
+__device__ __forceinline__ void FnConvPrep30(
+    const float* qkv, unsigned stride, const float* w, float* history,
+    float* values, float* qn, float* kn, unsigned tokens, float eps,
+    const RollbackRows& saved, unsigned wave, unsigned lane) {
+  static_assert(channels == 10240 || channels == 8192);
+  constexpr unsigned heads = 16, dim = 128;
+  constexpr unsigned count = Normalize ? 4 : 1;
+  const unsigned first = Normalize
+                             ? wave * dim + lane
+                             : 2 * heads * dim + (wave - 2 * heads) * 32 + lane;
+  float4 taps[count];
+  float window[count][3];
+#pragma unroll
+  for (unsigned r = 0; r < count; ++r) {
+    const unsigned c = first + 32 * r;
+    taps[r] = reinterpret_cast<const float4*>(w)[c];
+#pragma unroll
+    for (unsigned j = 0; j < 3; ++j)
+      window[r][j] = history[j * channels + c];
+  }
+#pragma unroll 1
+  for (unsigned t = 0; t < tokens; ++t) {
+    float x[count];
+    float sum = 0.f;
+#pragma unroll
+    for (unsigned r = 0; r < count; ++r) {
+      const unsigned c = first + r * 32;
+      const float v = qkv[std::size_t{t} * stride + c];
+      const float conv =
+          SsmConv4Value(taps[r], window[r][0], window[r][1], window[r][2], v);
+      if constexpr (Normalize) {
+        // Keep the original FP32 boundary between convolution and norm.
+        x[r] = Materialize(conv);
+        sum += x[r] * x[r];
+      } else {
+        values[t * channels + c] = conv;
+      }
+      window[r][0] = window[r][1];
+      window[r][1] = window[r][2];
+      window[r][2] = v;
+      if (t + 1 < tokens) {
+#pragma unroll
+        for (unsigned j = 0; j < 3; ++j)
+          saved.rows[t][j * channels + c] = window[r][j];
+      }
+    }
+    if constexpr (Normalize) {
+      const float scale = rsqrtf(WaveSum(sum) + eps);
+      float* dst = (wave < heads ? qn : kn) + (t * heads + wave % heads) * dim;
+#pragma unroll
+      for (unsigned r = 0; r < count; ++r)
+        dst[r * 32 + lane] = x[r] * scale;
+    }
+  }
+#pragma unroll
+  for (unsigned r = 0; r < count; ++r) {
+#pragma unroll
+    for (unsigned j = 0; j < 3; ++j)
+      history[j * channels + first + r * 32] = window[r][j];
+  }
+}
+
+__global__ void FnConvPrep30Kernel(const float* qkv, unsigned stride,
+                                   const float* w, float* history,
+                                   float* values, float* qn, float* kn,
+                                   unsigned tokens, float eps,
+                                   RollbackRows saved) {
+  const unsigned wave = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  const unsigned lane = threadIdx.x % 32;
+  // 32 Q/K waves of 128 channels and 192 V waves of 32 channels.
+  if (wave < 32)
+    FnConvPrep30<true>(qkv, stride, w, history, values, qn, kn, tokens, eps,
+                       saved, wave, lane);
+  else
+    FnConvPrep30<false>(qkv, stride, w, history, values, qn, kn, tokens, eps,
+                        saved, wave, lane);
+}
+
+// Native Qwen4 has the same 32 Q/K waves but 128 V waves. Use the
+// same convolution and normalization ordering as FnConvPrep30.
+__global__ void Q4ConvPrep82Kernel(const float* qkv, unsigned stride,
+                                   const float* w, float* history,
+                                   float* values, float* qn, float* kn,
+                                   unsigned tokens, float eps,
+                                   RollbackRows saved) {
+  const unsigned wave = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  const unsigned lane = threadIdx.x % 32;
+  if (wave < 32)
+    FnConvPrep30<true, 8192>(qkv, stride, w, history, values, qn, kn, tokens,
+                             eps, saved, wave, lane);
+  else
+    FnConvPrep30<false, 8192>(qkv, stride, w, history, values, qn, kn, tokens,
+                              eps, saved, wave, lane);
+}
+
 __global__ void UnpackQGateKernel(const float* qg, std::uint32_t qg_stride,
                                   float* q, float* gate, float* k, float* v,
                                   std::uint32_t heads, std::uint32_t d,
@@ -3531,7 +3897,7 @@ __global__ void UnpackQGateKernel(const float* qg, std::uint32_t qg_stride,
 // the add, the second left as a rounded multiply with its sign folded in),
 // and spelling it out pins this site to the same rounding instead of
 // leaving the contraction decision to this kernel's surrounding code.
-template<std::uint32_t kHeadsPerBlock>
+template<std::uint32_t kHeadsPerBlock, bool kDirect92 = false>
 __global__ void PrepareAttentionKernel(
     const float* __restrict__ packed, std::uint32_t stride,
     const float* __restrict__ q_gamma, const float* __restrict__ k_gamma,
@@ -3550,6 +3916,8 @@ __global__ void PrepareAttentionKernel(
   const std::uint32_t live = min(kHeadsPerBlock, heads + kv_heads - first);
   const std::size_t width = std::size_t(heads) * d,
                     kv_width = std::size_t(kv_heads) * d;
+  // Direct mode reads q from `q`; `row` is then read only on the K path when
+  // k_in is absent, exactly as in the packed mode.
   const float* row = packed + std::size_t(t) * stride;
   float values[kHeadsPerBlock];
 #pragma unroll
@@ -3557,12 +3925,14 @@ __global__ void PrepareAttentionKernel(
     const std::uint32_t h = first + j;
     const bool query = h < heads;
     const std::uint32_t head = query ? h : h - heads;
-    values[j] = j < live && tid < d
-                    ? (query ? row[head * 2 * d + tid]
-                       : k_in != nullptr
-                           ? k_in[std::size_t(t) * kv_width + head * d + tid]
-                           : row[2 * width + head * d + tid])
-                    : 0.0f;
+    values[j] =
+        j < live && tid < d
+            ? (query ? (kDirect92 ? q[std::size_t(t) * width + head * d + tid]
+                                  : row[head * 2 * d + tid])
+               : (kDirect92 || k_in != nullptr)
+                   ? k_in[std::size_t(t) * kv_width + head * d + tid]
+                   : row[2 * width + head * d + tid])
+            : 0.0f;
     float ss = values[j] * values[j];
     // Match the separate RMS kernel's rounded square before its reduction.
     // Otherwise fast-math can contract it with the first shuffle addition.
@@ -3586,12 +3956,13 @@ __global__ void PrepareAttentionKernel(
     const float* gamma = query ? q_gamma : k_gamma;
     if (tid < d) {
       norm[j][tid] = values[j] * scale * (gamma != nullptr ? gamma[tid] : 1.0f);
-      if (query)
-        gate[std::size_t(t) * width + head * d + tid] =
-            row[head * 2 * d + d + tid];
-      else
+      if (query) {
+        if constexpr (!kDirect92)
+          gate[std::size_t(t) * width + head * d + tid] =
+              row[head * 2 * d + d + tid];
+      } else
         v_cache[std::size_t(*start_pos + t) * kv_width + head * d + tid] =
-            __float2half(v_in != nullptr
+            __float2half((kDirect92 || v_in != nullptr)
                              ? v_in[std::size_t(t) * kv_width + head * d + tid]
                              : row[2 * width + kv_width + head * d + tid]);
     }
@@ -5914,11 +6285,24 @@ __launch_bounds__(256) __global__
 
 // Keep the original block-wide softmax reduction. Selection then stays in
 // one wave's registers, retaining probability ordering and lowest-index ties.
-template<unsigned MaxExperts>
+template<unsigned MaxExperts, bool Pack = false, bool Router38 = false>
 __global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
                                  std::int32_t* ids, float* weights,
                                  std::uint32_t n_experts, std::uint32_t k,
-                                 std::uint32_t k_select) {
+                                 std::uint32_t k_select, unsigned rows,
+                                 const float* shared_values, void* packed,
+                                 unsigned padded) {
+  if constexpr (Pack) {
+    if (blockIdx.x >= rows) {
+      const unsigned i = (blockIdx.x - rows) * kThreads + threadIdx.x;
+      if (i < rows * padded) {
+        const unsigned j = i % padded;
+        const float v = j < 640 ? shared_values[(i / padded) * 640 + j] : 0.f;
+        QuantizeQ8_1Lane(v, packed, i);
+      }
+      return;
+    }
+  }
   __shared__ float probs[1024];
   __shared__ float shared[32];
   __shared__ std::uint32_t chosen[32];
@@ -5932,52 +6316,91 @@ __global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
   const float max_logit = BlockMax(local_max, shared);
   float local_sum = 0.0f;
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
-    probs[e] = __expf(src[e] - max_logit);
-    local_sum += probs[e];
+    probs[e + (Router38 ? e / 16 : 0)] = __expf(src[e] - max_logit);
+    local_sum += probs[e + (Router38 ? e / 16 : 0)];
   }
   const float denom = BlockSum(local_sum, shared);
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
-    probs[e] /= denom;
+    probs[e + (Router38 ? e / 16 : 0)] /= denom;
   }
   __syncthreads();
 
   if (threadIdx.x >= 32)
     return;
-  constexpr unsigned Items = MaxExperts / 32;
-  float values[Items];
+  if constexpr (Router38) {
+    static_assert(Pack && MaxExperts == 512 && kThreads == 256);
+    // One lane owns a contiguous range of 16 experts. The 17th LDS
+    // column avoids bank conflicts when all lanes load the same column.
+    const unsigned lane = threadIdx.x;
+    float v[16];
 #pragma unroll
-  for (unsigned j = 0; j < Items; ++j) {
-    unsigned e = threadIdx.x + j * 32;
-    values[j] = e < n_experts ? probs[e] : -1.0f;
-  }
-  for (unsigned slot = 0; slot < k_select; ++slot) {
-    float best = -1.0f;
-    unsigned index = 0xffffffffu;
+    for (unsigned j = 0; j < 16; ++j)
+      v[j] = probs[lane * 17 + j];
+    for (unsigned slot = 0; slot < k_select; ++slot) {
+      float local = -1.f;
+#pragma unroll
+      for (unsigned j = 0; j < 16; ++j)
+        local = fmaxf(local, v[j]);
+      // Resolve ties on normalized probabilities. First the lowest
+      // range, then the lowest column of that range. Never truncate bits.
+      unsigned mask = 0;
+#pragma unroll
+      for (unsigned j = 0; j < 16; ++j)
+        mask |= v[j] == local ? 1u << j : 0u;
+      float best = local;
+#pragma unroll
+      for (int offset = 16; offset; offset >>= 1)
+        best = fmaxf(best, XorLane(best, offset));
+      const unsigned ranges = static_cast<unsigned>(__ballot(local == best));
+      const unsigned owner = __builtin_ctz(ranges | 0x80000000u);
+      const unsigned column = __builtin_ctz(mask | 0x10000u);
+      const unsigned index = owner * 16 + __shfl(column, owner, 32);
+      if (lane == 0) {
+        chosen[slot] = best > -1.f ? index : 0xffffffffu;
+        chosen_p[slot] = best;
+      }
+#pragma unroll
+      for (unsigned j = 0; j < 16; ++j)
+        if (lane * 16 + j == index)
+          v[j] = -1.f;
+    }
+  } else {
+    constexpr unsigned Items = MaxExperts / 32;
+    float values[Items];
 #pragma unroll
     for (unsigned j = 0; j < Items; ++j) {
       unsigned e = threadIdx.x + j * 32;
-      if (values[j] > best) {
-        best = values[j];
-        index = e;
-      }
+      values[j] = e < n_experts ? probs[e] : -1.0f;
     }
+    for (unsigned slot = 0; slot < k_select; ++slot) {
+      float best = -1.0f;
+      unsigned index = 0xffffffffu;
 #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      float other = XorLane(best, offset);
-      unsigned oi = XorLane(index, offset);
-      if (other > best || (other == best && oi < index)) {
-        best = other;
-        index = oi;
+      for (unsigned j = 0; j < Items; ++j) {
+        unsigned e = threadIdx.x + j * 32;
+        if (values[j] > best) {
+          best = values[j];
+          index = e;
+        }
       }
-    }
-    if (threadIdx.x == 0) {
-      chosen[slot] = index;
-      chosen_p[slot] = best;
-    }
 #pragma unroll
-    for (unsigned j = 0; j < Items; ++j) {
-      if (threadIdx.x + j * 32 == index)
-        values[j] = -1.0f;
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        float other = XorLane(best, offset);
+        unsigned oi = XorLane(index, offset);
+        if (other > best || (other == best && oi < index)) {
+          best = other;
+          index = oi;
+        }
+      }
+      if (threadIdx.x == 0) {
+        chosen[slot] = index;
+        chosen_p[slot] = best;
+      }
+#pragma unroll
+      for (unsigned j = 0; j < Items; ++j) {
+        if (threadIdx.x + j * 32 == index)
+          values[j] = -1.0f;
+      }
     }
   }
   if (threadIdx.x == 0) {
@@ -7929,8 +8352,13 @@ template<WeightType kType, int BM, int BN, int BK, bool kPair = false,
          bool kBlockMap = false, bool kRegDown = false,
          RoutedF16Epilogue kEpilogue = RoutedF16Epilogue::SwiGLU,
          bool kSituRemap = false, bool kDecodeF16 = false, bool kPacked = false,
-         int kPairShift = 0, bool kPairLdsF16 = false>
-__launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
+         int kPairShift = 0, bool kPairLdsF16 = false,
+         bool kLiveDownOnly = false, bool kDownHalf2 = false,
+         bool kCompactPair = false, bool kStripe = false, bool kRoute74 = false,
+         unsigned kPipe89 = 0, unsigned kShare97 = 0, bool kShort98 = false,
+         bool kDeviceTiles = false>
+__launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
+                  kPairLdsF16 ? 2 : 1) __global__
     void RoutedF16GEMMKernel(const void* __restrict__ w,
                              const __half* __restrict__ x,
                              const std::int32_t* __restrict__ tiles,
@@ -7951,7 +8379,10 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
       "the InkSitu epilogue needs the paired gate/up path or the SITU remap");
   static_assert(!kSituRemap || (!kPair && BM == 128 && !kBlockMap),
                 "the SITU remap needs the non-paired BM128 path");
-  static_assert(BN % 16 == 0 && BN / 16 <= 8);
+  static_assert(
+      BN % 16 == 0 &&
+      (BN / 16 <= 8 || (BN == 256 && BM == 128 && kPair && kBlockMap &&
+                        BK == 2 && kType == WeightType::kQ4_0_ROCMFP4_FAST)));
   static_assert(BK == 2 || BK == 4,
                 "one stage is two (BK 2) or four (BK 4) "
                 "32-element K blocks");
@@ -8027,9 +8458,37 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
   // low index bits, which spreads both the weight fragment loads and the
   // activation writes across the bank groups without the 128-byte pad, so
   // the pair tile's 16 KB weights + 16 KB activations fit two CTAs' LDS.
-  constexpr bool kActSwz = kUseF16 || kPairF16;
+  static_assert(!kRoute74 ||
+                (kBlockMap && kFP4Fast && BK == 2 && BM == 128 && !kPacked &&
+                 !kPairLdsF16 &&
+                 ((kPair && BN == 128) || (kRegDown && !kPair && BN == 64))));
+  static_assert(!kCompactPair || (kPair && kBlockMap && BM == 128 &&
+                                  BN == 128 && BK == 2 && kFP4Fast));
+  static_assert(!kPipe89 ||
+                (kPipe89 <= 4 && kFP4Fast && BK == 2 && BM == 128 &&
+                 kBlockMap && !kRoute74 && !kPacked && !kStripe &&
+                 ((kPair && BN == 128 && !kRegDown && !kPairLdsF16) ||
+                  (!kPair && BN == 64 && kRegDown && kDownHalf2))));
+  constexpr bool kBanks89 = kPipe89 >= 3;
+  constexpr bool kWide97 = kShare97 == 1 || kShare97 == 4;
+  constexpr bool kTwo97 = kWide97 || kShare97 == 2;
+  constexpr bool kPlain97 = !kShort98 && (kShare97 == 3 || kShare97 == 4);
+  static_assert(!kShort98 || (kShare97 && (BN == 32 || (BN == 64 && kPair))));
+  static_assert(
+      !kShare97 ||
+      (kShare97 <= 4 && kFP4Fast && BK == 2 &&
+       BM == (kShare97 == 2 ? 256 : 128) && kBlockMap && !kRoute74 &&
+       !kPacked && !kStripe && !kPipe89 && !kCompactPair &&
+       ((kPair && (BN == 128 || kShort98) && !kRegDown && !kPairLdsF16) ||
+        (!kPair && (BN == 64 || kShort98) && kRegDown && kDownHalf2))));
+  if constexpr (kPipe89 || kShare97) {
+    k = kPair ? 2048 : 512;
+    m = kPair ? 512 : 2048;
+    row_group = 2;
+  }
+  constexpr bool kActSwz = kUseF16 || kPairF16 || kCompactPair || kBanks89;
   constexpr int kActStride = kActSwz ? BN : BN + 1;
-  constexpr int kActBytes = BK * 4 * kActStride * 16;
+  constexpr int kActBytes = BK * 4 * kActStride * 16 * (kBanks89 ? 2 : 1);
   // The epilogue transposes one 16x16 tile per wave through the same
   // bytes (8 KB), which the narrow tile's stages do not reach.
   constexpr int kStageBytes =
@@ -8037,11 +8496,16 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
   // The SITU remap stages one token chunk's F32 results ([<=64 tokens][128
   // local rows]) through the same bytes once the K loop is done.
   constexpr int kRemapBytes = kSituRemap ? (BN <= 64 ? BN : 64) * 128 * 4 : 0;
-  constexpr int kEpilogueBytes = kPair        ? BN * (BM / 2 + 2) * 2
-                                 : kSituRemap ? kRemapBytes
-                                              : 8 * 1024;
-  constexpr int kLdsBytes =
-      kStageBytes > kEpilogueBytes ? kStageBytes : kEpilogueBytes;
+  constexpr int kEpilogueBytes =
+      kPair        ? BN * (BM / 2 + (kCompactPair ? 0 : 2)) * 2
+      : kSituRemap ? kRemapBytes
+                   : 8 * 1024;
+  // Two wave groups share one activation plane, then reuse it as
+  // disjoint output transpose buffers. Down needs 16 x 130 half2s.
+  constexpr int kOut97 =
+      kWide97 ? 2 * (kPair ? kEpilogueBytes : 16 * 130 * 4)
+              : (kShort98 && !kPair ? 16 * 130 * 4 : kEpilogueBytes);
+  constexpr int kLdsBytes = kStageBytes > kOut97 ? kStageBytes : kOut97;
   __shared__ __attribute__((aligned(16))) std::uint8_t lds[kLdsBytes];
   auto* s_codes = reinterpret_cast<uint4*>(lds + kF16Bytes);
   auto* s_high =
@@ -8054,11 +8518,36 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
 
   // With a block map, one entry per block: expert | row tile << 10 | tile
   // << 16.
-  const std::int32_t tile = kBlockMap ? tiles[blockIdx.x] : tiles[blockIdx.y];
+  const std::int32_t tile = kBlockMap
+                                ? tiles[kTwo97 ? 2 * blockIdx.x : blockIdx.x]
+                                : tiles[blockIdx.y];
+  if constexpr (kDeviceTiles) {
+    static_assert(!kBlockMap && BN == 16);
+    // Each block sees the same entry. Retire unused grid capacity before
+    // indexing the expert table or reaching a block barrier.
+    if (tile < 0)
+      return;
+  }
   const int expert = kBlockMap ? tile & 0x3FF : tile & 0xFFFF;
-  const int t_local = (tile >> 16) * BN;
   const int bucket_begin = pad_bounds[expert];
   const int bucket_rows = pad_bounds[expert + 1] - bucket_begin;
+  // ROUTE67 runs are 1..4 consecutive token tiles per channel.
+  // Read every second entry and fold its offset within a channel pair.
+  // For a run of 3, inputs (even,0),(even,2),(odd,1) map to 0,1,2.
+  int tile97 = tile >> 16;
+  int channel97 = kBlockMap ? (tile >> 10) & 63 : static_cast<int>(blockIdx.x);
+  if constexpr (kShort98) {
+    // All short experts are singletons with local tile zero.
+    tile97 = 0;
+    if constexpr (kTwo97)
+      channel97 >>= 1;
+  } else if constexpr (kTwo97) {
+    const int start = tile97 & -4;
+    const int run = std::min(4, (bucket_rows + BN - 1) / BN - start);
+    tile97 = start + ((tile97 - start + (channel97 & 1) * run) >> 1);
+    channel97 >>= 1;
+  }
+  const int t_local = tile97 * BN;
   const int live_tok_tiles =
       std::min(kTokTiles, (bucket_rows - t_local + 15) / 16);
   const int num_kb = static_cast<int>(k / 32);
@@ -8092,14 +8581,15 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
     }
   }
 
-  const int tid = static_cast<int>(threadIdx.x);
+  const int side97 = kWide97 ? ((threadIdx.x >> 8) & 1) : 0;
+  const int tid = kShare97 ? static_cast<int>(threadIdx.x & 255u)
+                           : static_cast<int>(threadIdx.x);
   const int wave_id = tid >> 5;
   const int lane_id = tid & 31;
   const int sub_lane = lane_id & 15;
   const int half_id = lane_id >> 4;
   constexpr int kRows = kPair ? BM / 2 : BM;
-  const int r_block =
-      (kBlockMap ? (tile >> 10) & 0x3F : static_cast<int>(blockIdx.x)) * kRows;
+  const int r_block = (kWide97 ? 2 * channel97 + side97 : channel97) * kRows;
 
   // A paired wave owns eight gate rows and their matching eight up rows.
   // Its halves load the two 16-byte chunks of each row's nibble group;
@@ -8134,7 +8624,7 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
         kSituRemap ? ((remap_i < 64) ? remap_r : (m_i + remap_r)) : r;
     f_live[u] = kSituRemap ? (remap_r < m_i) : (r < m_i);
     const std::uint8_t* weights = w_expert;
-    if constexpr (kPair) {
+    if constexpr (kPair && !kRoute74) {
       if ((sub_lane & 8) != 0) {
         weights = static_cast<const std::uint8_t*>(w_up) +
                   static_cast<std::size_t>(expert) * expert_rows * row_bytes;
@@ -8142,7 +8632,14 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
     }
     // Grouped FP4 experts interleave K blocks inside each group of rows.
     const int f_row = f_live[u] ? wrow : (m_i - 1);
-    if constexpr (kPacked) {
+    if constexpr (kRoute74) {
+      // Stage-major view. A token tile reuses its channel group's weights.
+      constexpr int stages = kPair ? 32 : 8;
+      constexpr int channels = kPair ? 8 : 16;
+      const int channel = (tile >> 10) & 63;
+      f_ptr[u] = static_cast<const std::uint8_t*>(w) +
+                 ((expert * channels + channel) * stages) * route74::kStage;
+    } else if constexpr (kPacked) {
       const bool is_up = kPair && ((sub_lane & 8) != 0);
       p_ptr[u] = (is_up ? pk_codes_up : pk_codes) +
                  (static_cast<std::size_t>(f_row) * 2);
@@ -8160,7 +8657,7 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
   // The next stage's weights and activations, fetched one stage ahead. The
   // (scale, bias) pair is derived from the raw header word only when the
   // stage is committed, so nothing waits on the loads before the compute.
-  constexpr int kSets = 1;
+  constexpr int kSets = (kPipe89 == 2 || kPipe89 == 4) ? 2 : 1;
   uint4 f_codes_set[kSets][kWaveRowTiles];
   // Paired gate/up tiles reuse the full quantized block over four stages.
   // Keep its remaining codes in registers alongside the cached header.
@@ -8183,7 +8680,9 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
   constexpr int kActChunks = BN * BK * 4;
   constexpr int kActFetchBase = BN <= 64 ? 2 : 4;
   // BK 4 doubles the activation stage; keep every BK 2 count identical.
-  constexpr int kActFetch = kActFetchBase > (kActChunks + 255) / 256
+  constexpr int kActFetch = kShort98  ? (kWide97 ? 1 : kActChunks / 256)
+                            : kWide97 ? kActChunks / 512
+                            : kActFetchBase > (kActChunks + 255) / 256
                                 ? kActFetchBase
                                 : (kActChunks + 255) / 256;
   uint4 a_data_set[kSets][kActFetch];
@@ -8211,7 +8710,7 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
   // Activation fetch: BN tokens x (BK * 64) bytes per stage in 16-byte
   // chunks, eight per token; each thread fetches consecutive 256-chunk
   // strides, up to four for a 128-token tile.
-  static_assert(kActChunks <= kActFetch * 256);
+  static_assert(kActChunks <= kActFetch * (kWide97 ? 512 : 256));
   const __half* a_src[kActFetch];
   int a_slot[kActFetch];
   // Quarter plane q's slot for token t: padded stride normally, low-bit XOR
@@ -8226,15 +8725,20 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
   };
 #pragma unroll
   for (int i = 0; i < kActFetch; ++i) {
-    const int chunk = tid + (i * 256);
+    const int chunk = kWide97 ? tid + side97 * 256 + i * 512 : tid + i * 256;
     const int t = chunk / (BK * 4);
     const int sub = chunk % (BK * 4);
     const int c_row = t_local + t;
     const std::int32_t src = (chunk < kActChunks && c_row < bucket_rows)
                                  ? rows_in[bucket_begin + c_row]
                                  : -1;
-    a_src[i] = src >= 0 ? x + (static_cast<std::size_t>(src) * k) + (sub * 8)
-                        : nullptr;
+    // The padded slots have no consumer. Redirect to a valid token
+    // instead of divergent per-stage load masking in the plain modes.
+    a_src[i] =
+        kPlain97
+            ? x + static_cast<std::size_t>(src >= 0 ? src : 0) * k + sub * 8
+            : (src >= 0 ? x + static_cast<std::size_t>(src) * k + sub * 8
+                        : nullptr);
     a_slot[i] = chunk < kActChunks ? act_slot(sub, t) : -1;
   }
 
@@ -8265,7 +8769,11 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
         __builtin_memcpy(&f_codes_hi[u], blk + 18, 16);
       } else if constexpr (kFP4) {
         const int kb = kb0 + f_c;
-        if constexpr (kPacked) {
+        if constexpr (kRoute74) {
+          const auto* stage = f_ptr[u] + (kb0 >> 1) * route74::kStage;
+          f_codes[u] = reinterpret_cast<const uint4*>(stage)[tid];
+          f_scl[u] = stage[4096 + tid];
+        } else if constexpr (kPacked) {
           // One aligned 16-byte code load and the ready-made scale pair;
           // consecutive lanes cover consecutive rows of the same K pair.
           const std::size_t poff = static_cast<std::size_t>(kb >> 1) *
@@ -8337,7 +8845,7 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
     }
 #pragma unroll
     for (int i = 0; i < kActFetch; ++i) {
-      a_data[i] = a_src[i] != nullptr
+      a_data[i] = kPlain97 || a_src[i] != nullptr
                       ? *reinterpret_cast<const uint4*>(a_src[i] + (kb0 * 32))
                       : make_uint4(0u, 0u, 0u, 0u);
     }
@@ -8445,7 +8953,7 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
           // (type 101 sets both from its one scale byte). A dead row still
           // decodes its clamped codes, so its scales zero out here.
           const std::uint32_t scl = f_live[u] ? f_scl[u] : 0U;
-          const std::uint32_t s1 = scl >> 24;
+          const std::uint32_t s1 = kRoute74 ? scl : scl >> 24;
           const std::uint32_t s0 = kFP4Fast ? s1 : ((scl >> 16) & 0xFFU);
           scale_bias = fp4_f16::Fp4ScaleHalfBits(s0) |
                        (fp4_f16::Fp4ScaleHalfBits(s1) << 16);
@@ -8499,7 +9007,7 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
     }
 #pragma unroll
     for (int i = 0; i < kActFetch; ++i) {
-      if (a_slot[i] >= 0) {
+      if ((kShare97 && !kShort98) || a_slot[i] >= 0) {
         s_act[a_slot[i]] = a_data[i];
       }
     }
@@ -8768,7 +9276,7 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
       }
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
-        if constexpr (kPair || ((kQ5 || kQ8 || kFP4) && BN >= 48)) {
+        if constexpr (kShort98 || kPair || ((kQ5 || kQ8 || kFP4) && BN >= 48)) {
           // Keep one token tile's LDS fragments live at a time. Hoisting
           // all eight tiles spills registers and defeats the wider tile's
           // reuse of each weight decode. This is a compiler barrier only.
@@ -8776,7 +9284,8 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
         }
         // A short expert bucket has no output in the remaining token
         // tiles, so omit their WMMA work.
-        if constexpr ((kPair || ((kQ5 || kQ8 || kFP4) && BN >= 48)) &&
+        if constexpr ((kShort98 || kPair ||
+                       ((kQ5 || kQ8 || kFP4) && BN >= 48)) &&
                       kTokTiles > 1) {
           if (j >= live_tok_tiles)
             continue;
@@ -8817,7 +9326,37 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
     compute_stage();
     __syncthreads();
   };
-  if constexpr (kPair) {
+  if constexpr (kPipe89 != 0) {
+    // All valid K dimensions are multiples of two entire BK stages.
+    // In the two-slot path, a slot is consumed before reuse two stages later.
+    // In the two-bank path the commit barrier for i+1 retires every read
+    // of i before i+2 writes its bank. Drain before epilogue LDS reuse.
+    auto* const base89 = s_act;
+    fetch_stage.template operator()<0>(0, 0);
+    if constexpr (kSets == 2)
+      fetch_stage.template operator()<1>(BK, 0);
+    const auto step89 = [&]<int Phase>(int kb0) {
+      constexpr int slot = Phase % kSets;
+      if constexpr (kBanks89)
+        s_act = base89 + Phase * BK * 4 * BN;
+      commit_stage.template operator()<slot>();
+      if (kb0 + BK * kSets < num_kb)
+        fetch_stage.template operator()<slot>(kb0 + BK * kSets, 0);
+      // Keep the independent next global fetch above this stage's WMMA.
+      __builtin_amdgcn_sched_barrier(0);
+      __syncthreads();
+      compute_stage();
+      if constexpr (!kBanks89)
+        __syncthreads();
+    };
+#pragma unroll 1
+    for (int kb0 = 0; kb0 < num_kb; kb0 += BK * 2) {
+      step89.template operator()<0>(kb0);
+      step89.template operator()<1>(kb0 + BK);
+    }
+    if constexpr (kBanks89)
+      __syncthreads();
+  } else if constexpr (kPair) {
     fetch_stage.template operator()<0>(0, 0);
     // K-quant launchers require complete 256-element blocks. Expose their
     // four stages so cached code selection and scale shifts are constant.
@@ -8839,9 +9378,18 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
     // lane's two projections stay in registers through the epilogue. Stage
     // all F16 results once so stores cover the full 64-column output row;
     // two padding halves distribute the producer writes across LDS banks.
-    constexpr int kPairStride = kRows + 2;
+    // The compact layout reuses the 16 KiB activation slab without padding.
+    // Permute whole half2 pairs by token, preserving each adjacent pair.
+    constexpr int kPairStride = kRows + (kCompactPair ? 0 : 2);
+    static_assert(!kCompactPair || kLdsBytes == 16384);
+    const auto pair_offset = [](int t, int r) {
+      if constexpr (kCompactPair)
+        return t * kRows + (r ^ ((t & 15) << 1));
+      return t * kPairStride + r;
+    };
     static_assert(BN * kPairStride * sizeof(__half) <= kLdsBytes);
-    __half* scratch = reinterpret_cast<__half*>(lds);
+    __half* scratch =
+        reinterpret_cast<__half*>(lds) + side97 * BN * kPairStride;
 #pragma unroll
     for (int u = 0; u < kWaveRowTiles; ++u) {
 #pragma unroll
@@ -8876,8 +9424,8 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
             asm volatile("" : "+v"(value));
           }
           value *= 1.0F / static_cast<float>(1 << kPairShift);
-          scratch[(j * 16 + sub_lane) * kPairStride +
-                  wave_id * 8 * kWaveRowTiles + u * 8 + 2 * l + half_id] =
+          scratch[pair_offset(j * 16 + sub_lane, wave_id * 8 * kWaveRowTiles +
+                                                     u * 8 + 2 * l + half_id)] =
               __float2half(value);
         }
       }
@@ -8892,7 +9440,7 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
         const std::int32_t dst = rows_out[bucket_begin + t];
         if (dst >= 0) {
           const auto offset = static_cast<std::size_t>(dst) * m + r;
-          const int src = (flat / kRows) * kPairStride + flat % kRows;
+          const int src = pair_offset(flat / kRows, flat % kRows);
           if (m % 2 == 0 && r + 1 < m_i) {
             *reinterpret_cast<__half2*>(out_half + offset) =
                 *reinterpret_cast<const __half2*>(scratch + src);
@@ -8967,18 +9515,82 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
     return;
   }
 
+  // Mapped FAST down has no gate or other math after WMMA. Round once,
+  // exactly as in the output store below, pairing the same row of two
+  // token tiles instead of adjacent rows. Each LDS word now serves both
+  // tiles, with the same padded layout and one barrier pair per 32 tokens.
+  if constexpr (kDownHalf2) {
+    static_assert(kFP4Fast && kBlockMap && kRegDown && !kPair &&
+                  (BM == 128 || kShare97 == 2) &&
+                  (BN == 64 || (BN == 128 && !kStripe) || kShort98) && BK == 2);
+    constexpr int stride = 128 + 2;
+    static_assert(16 * stride * sizeof(__half2) <= kLdsBytes);
+    auto* scratch = reinterpret_cast<__half2*>(lds) + side97 * 16 * stride;
+#pragma unroll
+    for (int u = 0; u < kWaveRowTiles; ++u) {
+#pragma unroll
+      for (int j = 0; j < kTokTiles; j += 2) {
+        // Uniform across the block. A missing second tile has zeroed
+        // accumulators and never passes the per-token output guard.
+        if (j >= live_tok_tiles)
+          continue;
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+          scratch[sub_lane * stride + wave_id * 16 + 2 * l + half_id] =
+              __floats2half2_rn(acc[u][j][l], acc[u][j + 1][l]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int round = 0; round < 16 * 128 / (256 * 2); ++round) {
+          const int flat = (round * 256 + tid) * 2;
+          const int tr = flat / 128, row = flat % 128;
+          const int r = r_block + u * 128 + row;
+          const auto lo = scratch[tr * stride + row];
+          const auto hi = scratch[tr * stride + row + 1];
+#pragma unroll
+          for (int p = 0; p < 2; ++p) {
+            const int t = t_local + (j + p) * 16 + tr;
+            if (t < bucket_rows && r + 1 < m_i) {
+              const int dst = rows_out[bucket_begin + t];
+              if (dst >= 0) {
+                // Keep each wave's 128-byte stores contiguous. Group the
+                // eight selected rows within one 128-channel slab per token.
+                const auto o = kStripe
+                                   ? static_cast<std::size_t>(dst / 8) * 16384 +
+                                         (r / 128 * 8 + dst % 8) * 128 + r % 128
+                                   : static_cast<std::size_t>(dst) * m + r;
+                *reinterpret_cast<__half2*>(out_half + o) =
+                    p == 0 ? __lows2half2(lo, hi) : __highs2half2(lo, hi);
+              }
+            }
+          }
+        }
+        __syncthreads();
+      }
+    }
+    return;
+  }
+
   // One wave writes a complete 128-byte line of F16 output. Padding the
   // shared row by two floats also makes the accumulator scatter conflict-free.
   // Narrow buckets keep the lighter wave-local epilogue below.
   if constexpr (BN >= 48) {
     // The paired path returns through its own epilogue above and never
     // reaches this F32 scratch, so the small-BN pair LDS budget is fine.
-    static_assert(kPair || kLdsBytes >= 16 * (BM + 2) * sizeof(float));
+    static_assert(kPair || kDownHalf2 ||
+                  kLdsBytes >= 16 * (BM + 2) * sizeof(float));
     if (out_half != nullptr) {
       constexpr unsigned stride = BM + 2;
       float* scratch = reinterpret_cast<float*>(lds);
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
+        if constexpr (kLiveDownOnly) {
+          // Every thread uses the same block map and padded bucket bounds.
+          // Omit both barriers and the transpose only for whole 16-row
+          // tiles skipped by WMMA. The final live tile keeps its row guards.
+          if (j >= live_tok_tiles)
+            continue;
+        }
 #pragma unroll
         for (int u = 0; u < kWaveRowTiles; ++u) {
 #pragma unroll
@@ -9060,12 +9672,15 @@ __launch_bounds__(256, kPairLdsF16 ? 2 : 1) __global__
 
 /// Compacts the routed assignments by expert with 16-row padded buckets.
 /// One block: exclusive scan of the padded counts into pad_bounds[0..E].
+template<bool kDeviceTiles>
 __global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
                                       std::int32_t* __restrict__ pad_bounds,
                                       std::int32_t* __restrict__ cursors,
                                       std::int32_t* __restrict__ rows_token,
                                       std::int32_t* __restrict__ rows_slot,
-                                      std::uint32_t n_experts) {
+                                      std::uint32_t n_experts,
+                                      std::int32_t* __restrict__ tiles,
+                                      std::uint32_t capacity) {
   __shared__ std::int32_t padded[1024];
   // The bucket starts, for the clear below. The barrier in this file orders
   // LDS only (no global store wait, no L0 invalidate), so the clear must not
@@ -9088,6 +9703,21 @@ __global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
     pad_bounds[n_experts] = running;
   }
   __syncthreads();
+  if constexpr (kDeviceTiles) {
+    // The same exclusive scan gives each expert's first 16-row tile.
+    // Use LDS for both offsets and counts. Never read this block's global
+    // pad_bounds stores. Every position is overwritten, including the tail.
+    for (unsigned e = threadIdx.x; e < n_experts; e += blockDim.x) {
+      const unsigned first = starts[e] / 16;
+      const unsigned count = padded[e] / 16;
+      for (unsigned j = 0; j < count; ++j)
+        tiles[first + j] = static_cast<std::int32_t>(e | (j << 16));
+    }
+    const unsigned last = n_experts - 1;
+    const unsigned live = (starts[last] + padded[last]) / 16;
+    for (unsigned i = live + threadIdx.x; i < capacity; i += blockDim.x)
+      tiles[i] = -1;
+  }
   // Scatter overwrites every occupied row. Only the padding can retain a
   // previous batch's assignments; clear it while the bucket bounds are hot.
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
@@ -9313,12 +9943,40 @@ void HcCombine(float* res, const float* block_out, const float* inject,
                      nullptr);
 }
 
+bool TryNorm60(float* res, const float* block, const float* inject,
+               const float* gamma, float* xn, void* q8, float eps,
+               const float* shared_out, const float* gate, bool moe, unsigned n,
+               hipStream_t stream);
+
+static bool Norm34Enabled() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("SUPERROC_FN_NORM34");
+    return e && e[0] == '1' && !e[1];
+  }();
+  return enabled;
+}
+
 bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
                    std::uint32_t inject_parts, const float* gamma, float* xn,
                    void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
                    std::uint32_t streams, float eps, hipStream_t stream) {
   if (gamma == nullptr || hidden % 32 != 0) {
     return false;
+  }
+  if (Norm34Enabled() && n_tokens >= 1 && n_tokens <= 8 && hidden == 2560 &&
+      streams == 4 && inject_parts == 10 && gamma && xn_q8) {
+    static const bool logged = [] {
+      std::fprintf(stderr, "SUPERROC_FN_NORM34 base 2560x4\n");
+      return true;
+    }();
+    (void)logged;
+    if (TryNorm60(res, block_out, inject, gamma, xn, xn_q8, eps, nullptr,
+                  nullptr, false, n_tokens, stream))
+      return true;
+    hipLaunchKernelGGL(Norm34Kernel<false>, dim3(n_tokens, 4), dim3(256), 0,
+                       stream, res, block_out, inject, gamma, xn, xn_q8, eps,
+                       nullptr, nullptr);
+    return true;
   }
   hipLaunchKernelGGL(HcCombineKernel<float>, dim3(n_tokens, streams),
                      dim3(kThreads), 0, stream, res, block_out, inject,
@@ -9333,6 +9991,22 @@ void HcCombineMoeQ8_1(float* res, const float* down_e, const float* shared_out,
                       const float* gamma, float* xn, void* xn_q8,
                       std::uint32_t n_tokens, std::uint32_t hidden,
                       std::uint32_t streams, float eps, hipStream_t stream) {
+  if (Norm34Enabled() && n_tokens >= 1 && n_tokens <= 8 && hidden == 2560 &&
+      streams == 4 && inject_parts == 10 && gamma && xn_q8 &&
+      gate_stride == 513) {
+    static const bool logged = [] {
+      std::fprintf(stderr, "SUPERROC_FN_NORM34 moe 2560x4\n");
+      return true;
+    }();
+    (void)logged;
+    if (TryNorm60(res, down_e, inject, gamma, xn, xn_q8, eps, shared_out,
+                  moe_gate, true, n_tokens, stream))
+      return;
+    hipLaunchKernelGGL(Norm34Kernel<true>, dim3(n_tokens, 4), dim3(256), 0,
+                       stream, res, down_e, inject, gamma, xn, xn_q8, eps,
+                       shared_out, moe_gate);
+    return;
+  }
   hipLaunchKernelGGL(HcCombineKernel<float>, dim3(n_tokens, streams),
                      dim3(kThreads), 0, stream, res, down_e, inject,
                      inject_parts, gamma, xn, nullptr, hidden, streams, eps,
@@ -9347,14 +10021,49 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
                      std::uint32_t n_tokens, std::uint32_t hidden,
                      std::uint32_t streams, float eps, hipStream_t stream,
                      const float* prior_out, const float* prior_w,
-                     float* inject_out, const float* inject_w) {
+                     float* inject_out, const float* inject_w, bool striped) {
+  // A rejected layout launches nothing. The executor then restores plain
+  // slot order for the generic path, including the last unnormalized layer.
+  if (striped && (hidden != 2048 || used != 8 || inject_w == nullptr))
+    return false;
   if (streams != 4 || hidden % 128 != 0 || hidden > 3 * 4 * kThreads ||
       (gamma != nullptr && xn_q8 == nullptr) ||
       (inject_w != nullptr && (gamma == nullptr || prior_out == nullptr))) {
     return false;
   }
+  static const bool early_expert = [] {
+    const char* e = std::getenv("SUPERROC_FN_PF_EARLY_EXPERT");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  const bool early =
+      early_expert && inject_w != nullptr && n_tokens >= 128 &&
+      ((used == 7 && hidden == 2560) || (used == 8 && hidden == 2048));
+  static const bool load_res = [] {
+    const char* v = std::getenv("SUPERROC_Q4_LOAD_RES");
+    return v && v[0] == '1' && !v[1];
+  }();
+  const bool hoist = load_res && !early && inject_w != nullptr && used == 8 &&
+                     hidden == 2048 && n_tokens >= 128;
+  if (hoist) {
+    static const bool logged = [] {
+      std::fprintf(stderr, "Q4_LOAD_RES hidden=2048 slots=8\n");
+      return true;
+    }();
+    (void)logged;
+  }
+  if (striped) {
+    static const bool once = [] {
+      std::fprintf(stderr, "Q4_STRIPE combine width=128\n");
+      return true;
+    }();
+    (void)once;
+  }
   const auto combine =
-      inject_w != nullptr && used == 8
+      striped ? HcCombineMoeF16Kernel<true, true, true, true, 0, false, true>
+      : hoist ? HcCombineMoeF16Kernel<true, true, true, true, 0, true>
+      : early && used == 7 ? HcCombineMoeF16Kernel<true, true, true, false, 7>
+      : early              ? HcCombineMoeF16Kernel<true, true, true, false, 8>
+      : inject_w != nullptr && used == 8
           ? HcCombineMoeF16Kernel<true, true, true, true>
       : inject_w != nullptr  ? HcCombineMoeF16Kernel<true, true, true>
       : prior_out != nullptr ? (gamma ? HcCombineMoeF16Kernel<true, true>
@@ -9365,7 +10074,67 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
                      expert_out, weights, shared_out, gate, gate_stride, used,
                      inject, inject_parts, gamma, xn, xn_q8, hidden, eps,
                      prior_out, prior_w, inject_w, inject_out);
+  if (early) {
+    static const bool logged = [hidden, used, n_tokens] {
+      std::fprintf(
+          stderr, "SUPERROC_FN_PF_EARLY_EXPERT 1 (hidden=%u used=%u rows=%u)\n",
+          hidden, used, n_tokens);
+      return true;
+    }();
+    (void)logged;
+  }
   return true;
+}
+
+__global__ void DFlashMixedRowsKernel(const float* mixed, float* out,
+                                      std::uint32_t hidden,
+                                      std::uint32_t taps) {
+  const std::size_t row = blockIdx.x;
+  mixed += row * hidden;
+  out += row * taps * hidden;
+  for (std::uint32_t i = threadIdx.x * 4; i < hidden; i += kThreads * 4)
+    StoreRes4(out + i, LoadRes4(mixed + i));
+}
+
+void DFlashMixedRows(const float* mixed, float* out, std::uint32_t rows,
+                     std::uint32_t hidden, std::uint32_t taps,
+                     hipStream_t stream) {
+  hipLaunchKernelGGL(DFlashMixedRowsKernel, dim3(rows), dim3(kThreads), 0,
+                     stream, mixed, out, hidden, taps);
+}
+
+// Read the live representation directly. Capturing never settles or changes
+// the residual, its grouped norm, or the next layer's staged projections.
+template<typename ResT>
+__global__ void DFlashStreamMeanKernel(const ResT* res, float* out,
+                                       std::uint32_t hidden,
+                                       std::uint32_t taps) {
+  const std::size_t row = blockIdx.x;
+  res += row * 4 * hidden;
+  out += row * taps * hidden;
+  for (std::uint32_t i = threadIdx.x * 4; i < hidden; i += kThreads * 4) {
+    const auto a = LoadRes4(res + i);
+    const auto b = LoadRes4(res + hidden + i);
+    const auto c = LoadRes4(res + 2 * hidden + i);
+    const auto d = LoadRes4(res + 3 * hidden + i);
+    StoreRes4(out + i, float4{(a.x + b.x + c.x + d.x) * 0.25F,
+                              (a.y + b.y + c.y + d.y) * 0.25F,
+                              (a.z + b.z + c.z + d.z) * 0.25F,
+                              (a.w + b.w + c.w + d.w) * 0.25F});
+  }
+}
+
+void DFlashStreamMean(const float* res, const void* res16, float* out,
+                      std::uint32_t rows, std::uint32_t hidden,
+                      std::uint32_t taps, hipStream_t stream) {
+  if (res16 != nullptr) {
+    hipLaunchKernelGGL(DFlashStreamMeanKernel<Bf16Bits>, dim3(rows),
+                       dim3(kThreads), 0, stream,
+                       static_cast<const Bf16Bits*>(res16), out, hidden, taps);
+  } else {
+    hipLaunchKernelGGL(DFlashStreamMeanKernel<float>, dim3(rows),
+                       dim3(kThreads), 0, stream, res, out, hidden, taps);
+  }
 }
 
 /// res[t][s][i] += block_out[t][i] * w[t][s], the update a deferring
@@ -9902,11 +10671,18 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
                    std::int32_t* pad_bounds, std::int32_t* cursors,
                    std::int32_t* rows_token, std::int32_t* rows_slot,
                    std::uint32_t n_tokens, std::uint32_t k,
-                   std::uint32_t n_experts, hipStream_t stream) {
+                   std::uint32_t n_experts, hipStream_t stream,
+                   std::int32_t* short_tiles, std::uint32_t tile_capacity) {
   const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
-  hipLaunchKernelGGL(RoutedPadBoundsKernel, dim3(1), dim3(1024), 0, stream,
-                     counts, pad_bounds, cursors, rows_token, rows_slot,
-                     n_experts);
+  if (short_tiles) {
+    hipLaunchKernelGGL((RoutedPadBoundsKernel<true>), dim3(1), dim3(1024), 0,
+                       stream, counts, pad_bounds, cursors, rows_token,
+                       rows_slot, n_experts, short_tiles, tile_capacity);
+  } else {
+    hipLaunchKernelGGL((RoutedPadBoundsKernel<false>), dim3(1), dim3(1024), 0,
+                       stream, counts, pad_bounds, cursors, rows_token,
+                       rows_slot, n_experts, nullptr, 0u);
+  }
   hipLaunchKernelGGL(RoutedScatterKernel, dim3(Blocks(slots)), dim3(kThreads),
                      0, stream, ids, pad_bounds, cursors, rows_token, rows_slot,
                      static_cast<std::uint32_t>(slots), k);
@@ -10121,13 +10897,33 @@ bool LaunchRoutedF16BK4(const void* w, WeightType type, const __half* x,
   }
 }
 
+// Dedicated short-route specialization keeps the sentinel check out of
+// existing kernels, including the default host-planned path.
+template<int BK>
+void LaunchShortRoute124(const void* w, const __half* x,
+                         const std::int32_t* tiles, std::uint32_t n_tiles,
+                         const std::int32_t* pad_bounds,
+                         const std::int32_t* rows_in,
+                         const std::int32_t* rows_out, const float* swiglu_gate,
+                         float* out, __half* out_half, std::size_t m,
+                         std::size_t k, hipStream_t stream) {
+  const dim3 grid(static_cast<unsigned>((m + 127) / 128), n_tiles);
+  hipLaunchKernelGGL(
+      (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 16, BK, false,
+                           false, false, RoutedF16Epilogue::SwiGLU, false,
+                           false, false, 0, false, false, false, false, false,
+                           false, 0, 0, false, true>),
+      grid, dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
+      rows_out, swiglu_gate, out, out_half, m, k, nullptr, 2, 0.0f, 0.0f, 0);
+}
+
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const std::int32_t* tiles, std::uint32_t n_tiles,
                    std::uint32_t tile_rows, const std::int32_t* pad_bounds,
                    const std::int32_t* rows_in, const std::int32_t* rows_out,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream,
-                   int row_group, int bm, bool reg_weights) {
+                   int row_group, int bm, bool reg_weights, bool short_tiles) {
   const std::size_t block_elems =
       (type == WeightType::kQ4_K || type == WeightType::kQ5_K) ? 256 : 64;
   if (m == 0 || k == 0 || k % block_elems != 0 || n_tiles == 0 ||
@@ -10147,6 +10943,17 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
   // order per output). Falls back to the BK 2 launch when unavailable.
   const bool want_bk4 = fp4 && !reg_weights && bm == 128 && RoutedBk4On() &&
                         !RoutedF16DecodeCommitOn() && k % 128 == 0;
+  if (short_tiles) {
+    if (type != WeightType::kQ4_0_ROCMFP4_FAST || row_group != 2 ||
+        tile_rows != 16 || bm != 128 || reg_weights ||
+        RoutedF16DecodeCommitOn())
+      return false;
+    const auto launch =
+        want_bk4 ? LaunchShortRoute124<4> : LaunchShortRoute124<2>;
+    launch(w, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, swiglu_gate,
+           out, out_half, m, k, stream);
+    return true;
+  }
   switch (tile_rows) {
     case 16:
       if (reg_weights)
@@ -10242,17 +11049,386 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
   }
 }
 
+__global__ void UnstripeQ4Kernel(const uint4* src, uint4* dst) {
+  const auto t = static_cast<std::size_t>(blockIdx.x);
+  const auto k = blockIdx.y;
+  const auto i = threadIdx.x;
+  dst[(t * 8 + k) * 256 + i] = src[t * 2048 + (i / 16 * 8 + k) * 16 + i % 16];
+}
+void UnstripeQ4(const __half* src, __half* dst, std::uint32_t n_tokens,
+                hipStream_t stream) {
+  hipLaunchKernelGGL(UnstripeQ4Kernel, dim3(n_tokens, 8), dim3(256), 0, stream,
+                     reinterpret_cast<const uint4*>(src),
+                     reinterpret_cast<uint4*>(dst));
+}
+
+// One extra FAST view for the mapped prefill path. Keep the grouped
+// decode layout intact. Reorder only bytes, following the WMMA lanes.
+template<bool Pair>
+__global__ void Q4Pack74Kernel(const std::uint8_t* w, const std::uint8_t* up,
+                               std::uint8_t* out) {
+  const unsigned tid = threadIdx.x;
+  const auto* src =
+      (Pair && (tid & 8u) ? up : w) + route74::Source<Pair>(blockIdx.x, tid);
+  auto* stage = out + blockIdx.x * route74::kStage;
+  uint4 codes;
+  __builtin_memcpy(&codes, src, 16);
+  reinterpret_cast<uint4*>(stage)[tid] = codes;
+  stage[4096 + tid] = src[16];
+}
+
+bool Q4Pack74(const void* w, const void* up, void* packed, hipStream_t stream) {
+  if (!w || !packed || reinterpret_cast<std::uintptr_t>(packed) % 16)
+    return false;
+  const auto* a = static_cast<const std::uint8_t*>(w);
+  const auto* b = static_cast<const std::uint8_t*>(up);
+  auto* dst = static_cast<std::uint8_t*>(packed);
+  if (up) {
+    hipLaunchKernelGGL((Q4Pack74Kernel<true>), dim3(256 * 8 * 32), dim3(256), 0,
+                       stream, a, b, dst);
+  } else {
+    hipLaunchKernelGGL((Q4Pack74Kernel<false>), dim3(256 * 16 * 8), dim3(256),
+                       0, stream, a, b, dst);
+  }
+  return hipGetLastError() == hipSuccess;
+}
+
+bool Q4Pipe89(const void* w, const void* up, const __half* x,
+              const std::int32_t* blocks, std::uint32_t count,
+              const std::int32_t* bounds, const std::int32_t* rows_in,
+              const std::int32_t* rows_out, __half* out, hipStream_t stream,
+              unsigned mode) {
+  if (!w || !x || !blocks || !count || !bounds || !rows_in || !rows_out ||
+      !out || !mode || mode > 4)
+    return false;
+  const auto launch = [&]<unsigned Mode, bool Pair>() {
+    constexpr auto type = WeightType::kQ4_0_ROCMFP4_FAST;
+    hipLaunchKernelGGL(
+        (RoutedF16GEMMKernel < type, 128, Pair ? 128 : 64, 2, Pair, true, !Pair,
+         RoutedF16Epilogue::SwiGLU, false, false, false, 0, false, false, !Pair,
+         false, false, false, Mode >),
+        dim3(count), dim3(kThreads), 0, stream, w, x, blocks, bounds, rows_in,
+        rows_out, nullptr, nullptr, out, Pair ? 512u : 2048u,
+        Pair ? 2048u : 512u, up, 2, 0.f, 0.f, 0);
+    static const bool logged = [] {
+      std::fprintf(stderr, "Q4_PIPE89 %s mode=%u\n", Pair ? "pair" : "down",
+                   Mode);
+      return true;
+    }();
+    (void)logged;
+  };
+  const auto select = [&]<unsigned Mode>() {
+    if (up)
+      launch.template operator()<Mode, true>();
+    else
+      launch.template operator()<Mode, false>();
+  };
+  switch (mode) {
+    case 1:
+      select.template operator()<1>();
+      break;
+    case 2:
+      select.template operator()<2>();
+      break;
+    case 3:
+      select.template operator()<3>();
+      break;
+    case 4:
+      select.template operator()<4>();
+      break;
+    default:
+      return false;
+  }
+  return true;
+}
+
+bool Q4PF97(const void* w, const void* up, const __half* x,
+            const std::int32_t* blocks, std::uint32_t count,
+            const std::int32_t* bounds, const std::int32_t* rows_in,
+            const std::int32_t* rows_out, __half* out, hipStream_t stream,
+            unsigned mode) {
+  if (!w || !x || !blocks || !count || !bounds || !rows_in || !rows_out ||
+      !out || count % (up ? 8 : 16) || !mode || mode > 4)
+    return false;
+  const auto launch = [&]<unsigned Mode, bool Pair>() {
+    constexpr auto type = WeightType::kQ4_0_ROCMFP4_FAST;
+    hipLaunchKernelGGL(
+        (RoutedF16GEMMKernel < type, Mode == 2 ? 256 : 128, Pair ? 128 : 64, 2,
+         Pair, true, !Pair, RoutedF16Epilogue::SwiGLU, false, false, false, 0,
+         false, false, !Pair, false, false, false, 0, Mode >),
+        dim3(Mode == 3 ? count : count / 2),
+        dim3(Mode == 1 || Mode == 4 ? 512 : 256), 0, stream, w, x, blocks,
+        bounds, rows_in, rows_out, nullptr, nullptr, out, Pair ? 512u : 2048u,
+        Pair ? 2048u : 512u, up, 2, 0.f, 0.f, 0);
+    static const bool logged = [] {
+      std::fprintf(stderr, "Q4_PF97 %s mode=%u\n", Pair ? "pair" : "down",
+                   Mode);
+      return true;
+    }();
+    (void)logged;
+  };
+  const auto select = [&]<unsigned Mode>() {
+    if (up)
+      launch.template operator()<Mode, true>();
+    else
+      launch.template operator()<Mode, false>();
+  };
+  switch (mode) {
+    case 1:
+      select.template operator()<1>();
+      break;
+    case 2:
+      select.template operator()<2>();
+      break;
+    case 3:
+      select.template operator()<3>();
+      break;
+    case 4:
+      select.template operator()<4>();
+      break;
+    default:
+      return false;
+  }
+  return true;
+}
+
+bool Q4PP98(const void* w, const void* up, const __half* x,
+            const std::int32_t* blocks, std::uint32_t count,
+            const std::int32_t* bounds, const std::int32_t* rows_in,
+            const std::int32_t* rows_out, __half* out, hipStream_t stream,
+            unsigned mode, unsigned small) {
+  const unsigned groups = up ? 8 : 16;
+  if (!w || !x || !blocks || !count || !bounds || !rows_in || !rows_out ||
+      !out || count % groups || small > count || small % groups || mode < 1 ||
+      mode > 3)
+    return false;
+  const unsigned main = count - small;
+  if (main && !Q4PF97(w, up, x, blocks, main, bounds, rows_in, rows_out, out,
+                      stream, up ? 2 : 1))
+    return false;
+  if (!small)
+    return true;
+  const auto launch = [&]<bool Pair, unsigned Mode>() {
+    // 2 = two channel tiles per wave, 1 = two groups of waves.
+    // Share 3 on DOWN98=2 leaves each block one channel group.
+    constexpr int share = Mode == 3 ? 1 : (!Pair && Mode == 2 ? 3 : 2);
+    constexpr int bn = Pair && Mode != 2 ? 64 : 32;
+    constexpr auto type = WeightType::kQ4_0_ROCMFP4_FAST;
+    hipLaunchKernelGGL(
+        (RoutedF16GEMMKernel < type, share == 2 ? 256 : 128, bn, 2, Pair, true,
+         !Pair, RoutedF16Epilogue::SwiGLU, false, false, false, 0, false, false,
+         !Pair, false, false, false, 0, share, true >),
+        dim3(share == 3 ? small : small / 2), dim3(share == 1 ? 512 : 256), 0,
+        stream, w, x, blocks + main, bounds, rows_in, rows_out, nullptr,
+        nullptr, out, Pair ? 512u : 2048u, Pair ? 2048u : 512u, up, 2, 0.f, 0.f,
+        0);
+    static const bool logged = [] {
+      std::fprintf(stderr, "Q4_PP98 %s mode=%u\n", Pair ? "pair" : "down",
+                   Mode);
+      return true;
+    }();
+    (void)logged;
+  };
+  const auto select = [&]<unsigned Mode>() {
+    if (up)
+      launch.template operator()<true, Mode>();
+    else
+      launch.template operator()<false, Mode>();
+  };
+  if (mode == 1)
+    select.template operator()<1>();
+  if (mode == 2)
+    select.template operator()<2>();
+  if (mode == 3)
+    select.template operator()<3>();
+  return true;
+}
+
+bool Q4Mapped81(const void* w, const void* up, const __half* x,
+                const std::int32_t* blocks, std::uint32_t n_blocks,
+                std::uint32_t wide, const std::int32_t* bounds,
+                const std::int32_t* rows_in, const std::int32_t* rows_out,
+                __half* out, hipStream_t stream, int row_group) {
+  if (!w || !x || !blocks || !bounds || !rows_in || !rows_out || !out ||
+      !wide || wide > n_blocks || (row_group != 1 && row_group != 2))
+    return false;
+  constexpr auto type = WeightType::kQ4_0_ROCMFP4_FAST;
+  if (up) {
+    // One gate/up weight decode now serves up to 16 live WMMA fragments.
+    hipLaunchKernelGGL((RoutedF16GEMMKernel<type, 128, 256, 2, true, true>),
+                       dim3(wide), dim3(kThreads), 0, stream, w, x, blocks,
+                       bounds, rows_in, rows_out, nullptr, nullptr, out, 512u,
+                       2048u, up, row_group, 0.0f, 0.0f, 0);
+    static const bool marker = [] {
+      std::fprintf(stderr, "Q4_GATE81 active width=256\n");
+      return true;
+    }();
+    (void)marker;
+    return n_blocks == wide ||
+           RoutedMappedGatedF16Gemm(w, up, type, x, blocks + wide,
+                                    n_blocks - wide, bounds, rows_in, rows_out,
+                                    out, 512, 2048, stream, row_group, 0, 128);
+  }
+  hipLaunchKernelGGL((RoutedF16GEMMKernel<type, 128, 128, 2, false, true, true,
+                                          RoutedF16Epilogue::SwiGLU, false,
+                                          false, false, 0, false, false, true>),
+                     dim3(wide), dim3(kThreads), 0, stream, w, x, blocks,
+                     bounds, rows_in, rows_out, nullptr, nullptr, out, 2048u,
+                     512u, nullptr, row_group, 0.0f, 0.0f, 0);
+  static const bool marker = [] {
+    std::fprintf(stderr, "Q4_DOWN81 active width=128\n");
+    return true;
+  }();
+  (void)marker;
+  return n_blocks == wide ||
+         RoutedMappedF16Gemm(w, type, x, blocks + wide, n_blocks - wide, bounds,
+                             rows_in, rows_out, out, 2048, 512, stream,
+                             row_group, false);
+}
+
+bool Q4Mapped74(const void* packed, bool pair, const __half* x,
+                const std::int32_t* blocks, std::uint32_t n_blocks,
+                const std::int32_t* bounds, const std::int32_t* rows_in,
+                const std::int32_t* rows_out, __half* out, hipStream_t stream) {
+  if (!packed || !x || !blocks || !n_blocks || !bounds || !rows_in ||
+      !rows_out || !out || reinterpret_cast<std::uintptr_t>(packed) % 16)
+    return false;
+  if (pair) {
+    hipLaunchKernelGGL(
+        (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 128, 2, true,
+                             true, false, RoutedF16Epilogue::SwiGLU, false,
+                             false, false, 0, false, false, false, false, false,
+                             true>),
+        dim3(n_blocks), dim3(kThreads), 0, stream, packed, x, blocks, bounds,
+        rows_in, rows_out, nullptr, nullptr, out, 512, 2048, nullptr, 2, 0.0f,
+        0.0f, 0);
+    static const bool once = [] {
+      std::fprintf(stderr, "SUPERROC_Q4_ROUTE74 gate pair 128x64\n");
+      return true;
+    }();
+    (void)once;
+  } else {
+    hipLaunchKernelGGL(
+        (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 64, 2, false,
+                             true, true, RoutedF16Epilogue::SwiGLU, false,
+                             false, false, 0, false, false, true, false, false,
+                             true>),
+        dim3(n_blocks), dim3(kThreads), 0, stream, packed, x, blocks, bounds,
+        rows_in, rows_out, nullptr, nullptr, out, 2048, 512, nullptr, 2, 0.0f,
+        0.0f, 0);
+    static const bool once = [] {
+      std::fprintf(stderr, "SUPERROC_Q4_ROUTE74 down 64x128 half2\n");
+      return true;
+    }();
+    (void)once;
+  }
+  return hipGetLastError() == hipSuccess;
+}
+
 bool RoutedMappedF16Gemm(const void* w, WeightType type, const __half* x,
                          const std::int32_t* blocks, std::uint32_t n_blocks,
                          const std::int32_t* pad_bounds,
                          const std::int32_t* rows_in,
                          const std::int32_t* rows_out, __half* out_half,
                          std::size_t m, std::size_t k, hipStream_t stream,
-                         int row_group) {
+                         int row_group, bool striped) {
   if (n_blocks == 0) {
     return false;
   }
+  if (striped) {
+    if (type != WeightType::kQ4_0_ROCMFP4_FAST || m != 2048 || k != 512 ||
+        out_half == nullptr)
+      return false;
+    hipLaunchKernelGGL(
+        (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 64, 2, false,
+                             true, true, RoutedF16Epilogue::SwiGLU, false,
+                             false, false, 0, false, false, true, false, true>),
+        dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks, pad_bounds,
+        rows_in, rows_out, nullptr, nullptr, out_half, m, k, nullptr, row_group,
+        0.0f, 0.0f, 0);
+    static const bool once = [] {
+      std::fprintf(stderr, "Q4_STRIPE down width=128\n");
+      return true;
+    }();
+    (void)once;
+    return true;
+  }
   if (type == WeightType::kQ4_0_ROCMFP4_FAST) {
+    // Qwen4 down: keep the mixed block map and ascending K order, but
+    // stage four K32 blocks at once. Use LDS for weights here because
+    // the register path only retains the first two blocks of a stage.
+    static const bool mapped_bk4 = [] {
+      const char* e = std::getenv("SUPERROC_FN_PF_MAPPED_BK4");
+      return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    if (mapped_bk4 && m == 2048 && k == 512) {
+      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST,
+                                              128, 64, 4, false, true, false>),
+                         dim3(n_blocks), dim3(kThreads), 0, stream, w, x,
+                         blocks, pad_bounds, rows_in, rows_out, nullptr,
+                         nullptr, out_half, m, k, nullptr, row_group, 0.0f,
+                         0.0f, 0);
+      static const bool logged = [] {
+        std::fprintf(stderr,
+                     "SUPERROC_FN_PF_MAPPED_BK4 1 (mapped FAST down "
+                     "2048x512, BK4 LDS)\n");
+        return true;
+      }();
+      (void)logged;
+      return true;
+    }
+    static const bool down_half2 = [] {
+      const char* e = std::getenv("SUPERROC_FN_PF_DOWN_HALF2");
+      return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    if (down_half2 && out_half != nullptr &&
+        ((m == 2048 && k == 512) || (m == 2560 && k == 640))) {
+      static const unsigned pipe89 = [] {
+        const char* v = std::getenv("SUPERROC_Q4_DOWN89");
+        return v && *v >= '1' && *v <= '4' && !v[1] ? unsigned(*v - '0') : 0u;
+      }();
+      if (pipe89 && m == 2048 && k == 512 && row_group == 2)
+        return Q4Pipe89(w, nullptr, x, blocks, n_blocks, pad_bounds, rows_in,
+                        rows_out, out_half, stream, pipe89);
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 64, 2,
+                               false, true, true, RoutedF16Epilogue::SwiGLU,
+                               false, false, false, 0, false, false, true>),
+          dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks, pad_bounds,
+          rows_in, rows_out, nullptr, nullptr, out_half, m, k, nullptr,
+          row_group, 0.0f, 0.0f, 0);
+      static const bool logged = [m, k] {
+        std::fprintf(stderr,
+                     "SUPERROC_FN_PF_DOWN_HALF2 1 (mapped FAST down "
+                     "%zux%zu, BK2)\n",
+                     m, k);
+        return true;
+      }();
+      (void)logged;
+      return true;
+    }
+    static const bool live_down = [] {
+      const char* e = std::getenv("SUPERROC_FN_PF_LIVE_DOWN");
+      return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    if (live_down && ((m == 2048 && k == 512) || (m == 2560 && k == 640))) {
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 64, 2,
+                               false, true, true, RoutedF16Epilogue::SwiGLU,
+                               false, false, false, 0, false, true>),
+          dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks, pad_bounds,
+          rows_in, rows_out, nullptr, nullptr, out_half, m, k, nullptr,
+          row_group, 0.0f, 0.0f, 0);
+      static const bool logged = [m, k] {
+        std::fprintf(stderr,
+                     "SUPERROC_FN_PF_LIVE_DOWN 1 (mapped FAST down "
+                     "%zux%zu, BK2)\n",
+                     m, k);
+        return true;
+      }();
+      (void)logged;
+      return true;
+    }
     hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128,
                                             64, 2, false, true, true>),
                        dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks,
@@ -10278,7 +11454,8 @@ bool RoutedMappedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                               const std::int32_t* rows_in,
                               const std::int32_t* rows_out, __half* out,
                               std::size_t m, std::size_t k, hipStream_t stream,
-                              int row_group, int pair_shift) {
+                              int row_group, int pair_shift,
+                              std::uint32_t pair_rows) {
   if (n_blocks == 0) {
     return false;
   }
@@ -10286,8 +11463,53 @@ bool RoutedMappedGatedF16Gemm(const void* gate, const void* up, WeightType type,
       type != WeightType::kQ4_0_ROCMFP4) {
     return false;
   }
+  if (pair_rows == 64 && pair_shift == 0 &&
+      type == WeightType::kQ4_0_ROCMFP4_FAST &&
+      ((m == 512 && k == 2048) || (m == 640 && k == 2560))) {
+    hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128,
+                                            64, 2, true, true>),
+                       dim3(n_blocks), dim3(kThreads), 0, stream, gate, x,
+                       blocks, pad_bounds, rows_in, rows_out, nullptr, nullptr,
+                       out, m, k, up, row_group, 0.0f, 0.0f, 0);
+    static const bool logged = [m, k] {
+      std::fprintf(stderr, "SUPERROC_FN_PF_PAIR64 1 (mapped %zux%zu)\n", m, k);
+      return true;
+    }();
+    (void)logged;
+    return true;
+  }
+  if (pair_rows != 128)
+    return false;
   if (pair_shift == 0) {
     if (type == WeightType::kQ4_0_ROCMFP4_FAST) {
+      static const unsigned pipe89 = [] {
+        const char* v = std::getenv("SUPERROC_Q4_GATE89");
+        return v && *v >= '1' && *v <= '4' && !v[1] ? unsigned(*v - '0') : 0u;
+      }();
+      if (pipe89 && up && m == 512 && k == 2048 && row_group == 2)
+        return Q4Pipe89(gate, up, x, blocks, n_blocks, pad_bounds, rows_in,
+                        rows_out, out, stream, pipe89);
+      static const bool compact = [] {
+        const char* v = std::getenv("SUPERROC_Q4_PF_COMPACT_PAIR");
+        return v && v[0] == '1' && !v[1];
+      }();
+      if (compact && m == 512 && k == 2048) {
+        hipLaunchKernelGGL(
+            (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 128, 2,
+                                 true, true, false, RoutedF16Epilogue::SwiGLU,
+                                 false, false, false, 0, false, false, false,
+                                 true>),
+            dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks,
+            pad_bounds, rows_in, rows_out, nullptr, nullptr, out, m, k, up,
+            row_group, 0.0f, 0.0f, 0);
+        static const bool logged = [] {
+          std::fprintf(stderr,
+                       "SUPERROC_Q4_PF_COMPACT_PAIR 1 (512x2048, 16 KiB)\n");
+          return true;
+        }();
+        (void)logged;
+        return true;
+      }
       hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST,
                                               128, 128, 2, true, true>),
                          dim3(n_blocks), dim3(kThreads), 0, stream, gate, x,
@@ -10875,7 +12097,7 @@ struct AttentionProjectionOutput {
 template<int BM, int BN, int BK, int WM, int WN, bool kHcMix = false,
          bool kSsmConv = false, bool kAttention = false,
          bool kHalfWeights = false, bool kBf16 = false, bool kStrided = false,
-         bool kFixedOrder = false>
+         bool kFixedOrder = false, bool kReg90 = false>
 __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ y, std::size_t batch, std::size_t m, std::size_t k,
@@ -10890,7 +12112,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   // 16-bit weight rows staged as they are: F16, or BF16 with BF16
   // activations.
   constexpr bool kRawWeights = kHalfWeights || kBf16;
-  constexpr bool kRegisterWeights = kSsmConv;
+  constexpr bool kRegisterWeights = kSsmConv || kReg90;
   static_assert(!kRegisterWeights ||
                 (BM == 256 && BK == 2 && WM == 8 && WN == 1));
   constexpr int kRowTiles = BM / 16;
@@ -11293,7 +12515,9 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   }
 
   if constexpr (kHcMix) {
-    static_assert(BM == 256 && BN == 128 && BK == 1 && WM == 4 && WN == 2);
+    static_assert(BM == 256 &&
+                  ((BN == 128 && BK == 1 && WM == 4 && WN == 2) ||
+                   ((BN == 128 || BN == 64) && BK == 2 && WM == 8 && WN == 1)));
     constexpr unsigned kHiddenTile = BM / 4;
     constexpr unsigned kStreamStride = kHiddenTile + 1;
     constexpr unsigned kPlane = 16 * kStreamStride;
@@ -11563,11 +12787,48 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
   // neighbouring blocks (the backward walk costs 6 % at 2048 wide).
   if (order == kTokGroupDefault)
     order = 1 | kTokGroupUpward;
-  hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, true>), grid,
-                     dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-                     4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr,
-                     nullptr, AttentionProjectionOutput{}, 0U, std::size_t{0},
-                     order);
+  static const unsigned mode90 = [] {
+    const auto* p = std::getenv("SUPERROC_Q4_HC90");
+    return p && p[0] >= '1' && p[0] <= '3' && !p[1] ? unsigned(*p - '0') : 0U;
+  }();
+  if (mode90 && hidden == 2048 && rank == 256 && n_tokens >= 96) {
+    static const bool noted = [] {
+      std::fprintf(stderr, "Q4_HC90 mode=%u\n", mode90);
+      return true;
+    }();
+    (void)noted;
+    const dim3 alt(
+        (n_tokens + (mode90 == 1 ? 127 : 63)) / (mode90 == 1 ? 128 : 64),
+        4 * hidden / 256);
+    if (mode90 == 1) {
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<256, 128, 2, 8, 1, true, false, false, false,
+                              false, false, false, true>),
+          alt, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+          4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
+          AttentionProjectionOutput{}, 0U, std::size_t{0}, order);
+    } else if (mode90 == 2) {
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<256, 64, 2, 8, 1, true, false, false, false,
+                              false, false, false, true>),
+          alt, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+          4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
+          AttentionProjectionOutput{}, 0U, std::size_t{0}, order);
+    } else if (mode90 == 3) {
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<256, 64, 2, 8, 1, true, false, false, false,
+                              false, false, false, false>),
+          alt, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+          4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
+          AttentionProjectionOutput{}, 0U, std::size_t{0}, order);
+    }
+  } else {
+    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, true>), grid,
+                       dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+                       4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr,
+                       nullptr, AttentionProjectionOutput{}, 0U, std::size_t{0},
+                       order);
+  }
   if (inject_w != nullptr) {
     const dim3 inject_grid(HcInjectPartsVec4(hidden), n_tokens);
     hipLaunchKernelGGL((HcMixEpilogueF16Kernel<false>), inject_grid,
@@ -11867,8 +13128,86 @@ void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
                      std::uint32_t k_heads, std::uint32_t v_heads,
                      hipStream_t stream) {
   const auto count = std::size_t{v_heads} * kGdnDim * kGdnDim;
+  if ((State33Mode() == 1 || State33Mode() == 3) && keep && keep <= 7 &&
+      k_heads == 16 && v_heads == 48 && State33Aligned(state)) {
+    State33Rows rows{};
+    bool aligned = true;
+    for (unsigned t = 0; t < keep; ++t) {
+      rows.rows[t] = snapshots.rows[t];
+      aligned &= State33Aligned(rows.rows[t]);
+    }
+    if (aligned) {
+      static const bool logged = [] {
+        std::fprintf(stderr, "SUPERROC_FN_STATE33 vector replay\n");
+        return true;
+      }();
+      (void)logged;
+      Replay33Kernel<<<count / (4 * 128), 128, 0, stream>>>(state, rows, keep);
+      return;
+    }
+  }
   RestoreGdnStateKernel<<<(count + 255) / 256, 256, 0, stream>>>(
       state, snapshots, keep, k_heads, v_heads);
+}
+
+bool Restore79(const GdnGroup79& group, unsigned keep, hipStream_t stream) {
+  if (!group.count || group.count > 32 || !keep || keep > 7)
+    return false;
+  for (unsigned i = 0; i < group.count; ++i) {
+    const auto& l = group.layers[i];
+    if (!l.state || !l.conv || !l.saved_conv || !State33Aligned(l.state) ||
+        !State33Aligned(l.conv) || !State33Aligned(l.saved_conv))
+      return false;
+    for (unsigned j = 0; j < keep; ++j)
+      if (!l.rows[j] || !State33Aligned(l.rows[j]))
+        return false;
+  }
+  constexpr unsigned total = 32 * 128 * 128 + 3 * 8192;
+  static_assert(total % 512 == 0);
+  Replay79Kernel<<<dim3(total / 512, group.count), 128, 0, stream>>>(group,
+                                                                     keep);
+  return true;
+}
+
+bool RestoreGdnGrouped(const GdnRestoreGroup& group, std::uint32_t keep,
+                       std::uint32_t k_heads, std::uint32_t v_heads,
+                       std::size_t conv_elems, hipStream_t stream) {
+  if (keep < 1 || keep > 2 || group.count == 0 ||
+      group.count > GdnRestoreGroup::kCapacity || k_heads != 16 ||
+      (v_heads != 32 && v_heads != 48) ||
+      conv_elems != 3 * (2 * k_heads + v_heads) * kGdnDim)
+    return false;
+  for (std::uint32_t i = 0; i < group.count; ++i) {
+    const auto& layer = group.layers[i];
+    if (!layer.state || !layer.rows[0] || (keep == 2 && !layer.rows[1]) ||
+        !layer.conv || !layer.saved_conv)
+      return false;
+  }
+  // Both supported state and history lengths are multiples of 256.
+  const auto count = v_heads * kGdnDim * kGdnDim + conv_elems;
+  if ((State33Mode() == 1 || State33Mode() == 3) && v_heads == 48) {
+    bool aligned = true;
+    for (unsigned i = 0; i < group.count; ++i) {
+      const auto& l = group.layers[i];
+      aligned &= State33Aligned(l.state) && State33Aligned(l.rows[0]) &&
+                 (keep == 1 || State33Aligned(l.rows[1])) &&
+                 State33Aligned(l.conv) && State33Aligned(l.saved_conv);
+    }
+    if (aligned) {
+      static const bool logged = [] {
+        std::fprintf(stderr, "SUPERROC_FN_STATE33 grouped vector replay\n");
+        return true;
+      }();
+      (void)logged;
+      const dim3 short_grid(static_cast<unsigned>(count / (4 * 128)),
+                            group.count);
+      ReplayGrouped33Kernel<<<short_grid, 128, 0, stream>>>(group, keep);
+      return true;
+    }
+  }
+  const dim3 grid(static_cast<unsigned>(count / 256), group.count);
+  RestoreGdnGroupedKernel<<<grid, 256, 0, stream>>>(group, keep, v_heads);
+  return true;
 }
 
 void HistoryPrefix(const float* in, std::uint32_t stride, const float* history,
@@ -11905,8 +13244,48 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
   if (checkpoint.history != nullptr)
     HistoryPrefix(qkv, qkv_stride, conv_state, checkpoint.history,
                   checkpoint.tokens, channels, kernel - 1, stream);
+  static const bool fuse30 = [] {
+    const char* e = std::getenv("SUPERROC_FN_FUSE30");
+    return e && e[0] == '1' && !e[1];
+  }();
+  const bool fused30 =
+      fuse30 && saved_history && n_tokens >= 2 && n_tokens <= 8 &&
+      k_heads == 16 && v_heads == 48 && d == 128 && !row_split &&
+      state_snapshots.rows[0] && conv_snapshots.rows[0] && !checkpoint.state &&
+      !checkpoint2.state && !checkpoint.history && !checkpoint2.history;
+  static const unsigned mode82 = []() -> unsigned {
+    const char* p = std::getenv("SUPERROC_Q4_SHORT82");
+    return p && p[0] >= '1' && p[0] <= '3' && !p[1] ? p[0] - '0' : 0;
+  }();
+  const bool short82 =
+      mode82 && saved_history && !row_split && n_tokens >= 1 && n_tokens <= 8 &&
+      k_heads == 16 && v_heads == 32 && d == 128 && !checkpoint.state &&
+      !checkpoint2.state && !checkpoint.history && !checkpoint2.history &&
+      (n_tokens == 1 || (state_snapshots.rows[0] && conv_snapshots.rows[0]));
+  const bool fuse82 = short82 && (mode82 & 2);
+  const bool wave82 = short82 && (mode82 & 1) && State33Aligned(state) &&
+                      State33Aligned(state_out);
   if (!convolved) {
-    if (saved_history) {
+    if (fuse82) {
+      static const bool logged = [] {
+        std::fprintf(stderr, "SUPERROC_Q4_SHORT82 conv and norm\n");
+        return true;
+      }();
+      (void)logged;
+      hipLaunchKernelGGL(Q4ConvPrep82Kernel, dim3(40), dim3(128), 0, stream,
+                         qkv, qkv_stride, conv_w, conv_state, conv_scratch, qn,
+                         kn, n_tokens, eps, conv_snapshots);
+    } else if (fused30) {
+      static const bool logged = [] {
+        std::fprintf(stderr,
+                     "SUPERROC_FN_FUSE30 1 ordered convolution and QK norm\n");
+        return true;
+      }();
+      (void)logged;
+      hipLaunchKernelGGL(FnConvPrep30Kernel, dim3(56), dim3(128), 0, stream,
+                         qkv, qkv_stride, conv_w, conv_state, conv_scratch, qn,
+                         kn, n_tokens, eps, conv_snapshots);
+    } else if (saved_history) {
       hipLaunchKernelGGL((SsmConv4Kernel<true, false>), dim3(Blocks(channels)),
                          dim3(kThreads), 0, stream, qkv, qkv_stride, conv_w,
                          conv_state, conv_scratch, n_tokens, channels,
@@ -11943,30 +13322,98 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                        stream, conv_scratch + count, conv_state, hist_count);
   }
   const unsigned waves = kThreads / 32;
-  if (row_split && d == kGdnDim && state_snapshots.rows[0] == nullptr &&
-      state_out == nullptr) {
-    hipLaunchKernelGGL(GdnPrepKqKernel, dim3(k_heads, n_tokens), dim3(32), 0,
-                       stream, conv_scratch, qn, n_tokens, k_heads, channels,
-                       eps);
+  static const unsigned mode76 = []() -> unsigned {
+    const char* p = std::getenv("SUPERROC_Q4_GDN76");
+    return p && p[0] >= '1' && p[0] <= '3' && !p[1] ? p[0] - '0' : 0;
+  }();
+  const bool split =
+      row_split && d == kGdnDim && !state_snapshots.rows[0] && !state_out;
+  const bool q476 = mode76 && split && n_tokens >= 128 && k_heads == 16 &&
+                    v_heads == 32 && kernel == 4;
+  if (split) {
+    if (!q476 || !(mode76 & 1)) {
+      hipLaunchKernelGGL(GdnPrepKqKernel, dim3(k_heads, n_tokens), dim3(32), 0,
+                         stream, conv_scratch, qn, n_tokens, k_heads, channels,
+                         eps);
+    }
     hipLaunchKernelGGL(
         GdnPrepAbKernel,
         dim3(Blocks(static_cast<std::size_t>(n_tokens) * v_heads)),
         dim3(kThreads), 0, stream, alpha_beta, a, dt, kn,
         static_cast<std::size_t>(n_tokens) * v_heads, v_heads);
-    hipLaunchKernelGGL(
-        GdnRowSplitKernel, dim3(kGdnDim / kGdnRowSplitRowsPerBlock, v_heads),
-        dim3(kGdnWaves * 32), 0, stream, conv_scratch, qn, kn, state, raw,
-        n_tokens, k_heads, v_heads, checkpoint, checkpoint2);
+    if (q476 && (mode76 & 1)) {
+      hipLaunchKernelGGL((GdnRowSplitKernel<true>),
+                         dim3(kGdnDim / kGdnRowSplitRowsPerBlock, v_heads),
+                         dim3(kGdnWaves * 32), 0, stream, conv_scratch, nullptr,
+                         kn, state, raw, n_tokens, k_heads, v_heads, checkpoint,
+                         checkpoint2, eps);
+      static const bool logged = [] {
+        std::fprintf(stderr, "SUPERROC_Q4_GDN76 fused qk\n");
+        return true;
+      }();
+      (void)logged;
+    } else {
+      hipLaunchKernelGGL((GdnRowSplitKernel<false>),
+                         dim3(kGdnDim / kGdnRowSplitRowsPerBlock, v_heads),
+                         dim3(kGdnWaves * 32), 0, stream, conv_scratch, qn, kn,
+                         state, raw, n_tokens, k_heads, v_heads, checkpoint,
+                         checkpoint2, eps);
+    }
   } else {
-    hipLaunchKernelGGL(GdnPrepKernel<false>,
-                       dim3((n_tokens * k_heads + waves - 1) / waves),
-                       dim3(kThreads), 0, stream, conv_scratch, qn, kn,
-                       n_tokens * k_heads, k_heads, channels, eps, nullptr, 0);
-    hipLaunchKernelGGL(
-        GdnKernel<false>, dim3(v_heads, kGdnDim / kGdnRowsPerBlock),
-        dim3(kGdnRowsPerBlock * kGdnLanes), 0, stream, conv_scratch, qn, kn,
-        alpha_beta, a, dt, state, raw, state_snapshots, n_tokens, k_heads,
-        v_heads, nullptr, 0, checkpoint, checkpoint2, state_out);
+    if (!fused30 && !fuse82) {
+      hipLaunchKernelGGL(
+          GdnPrepKernel<false>, dim3((n_tokens * k_heads + waves - 1) / waves),
+          dim3(kThreads), 0, stream, conv_scratch, qn, kn, n_tokens * k_heads,
+          k_heads, channels, eps, nullptr, 0);
+    }
+    const bool wave33 = (State33Mode() == 1 || State33Mode() == 2) &&
+                        n_tokens >= 1 && n_tokens <= 8 && k_heads == 16 &&
+                        v_heads == 48 && d == 128 && !row_split &&
+                        (n_tokens == 1 || state_snapshots.rows[0]) &&
+                        !checkpoint.state && !checkpoint2.state &&
+                        !checkpoint.history && !checkpoint2.history &&
+                        State33Aligned(state) && State33Aligned(state_out);
+    if (wave82 || wave33) {
+      if (wave82) {
+        static const bool logged = [] {
+          std::fprintf(stderr, "SUPERROC_Q4_SHORT82 wave recurrence\n");
+          return true;
+        }();
+        (void)logged;
+      } else {
+        static const bool logged = [] {
+          std::fprintf(stderr, "SUPERROC_FN_STATE33 wave recurrence\n");
+          return true;
+        }();
+        (void)logged;
+      }
+      State33Rows rows{};
+      for (unsigned t = 0; t + 1 < n_tokens; ++t)
+        rows.rows[t] = state_snapshots.rows[t];
+      hipLaunchKernelGGL((GdnKernel<false, true>), dim3(v_heads, kGdnDim / 8),
+                         dim3(32), 0, stream, conv_scratch, qn, kn, alpha_beta,
+                         a, dt, state, raw, rows, n_tokens, k_heads, v_heads,
+                         nullptr, 0, checkpoint, checkpoint2, state_out);
+    } else {
+      hipLaunchKernelGGL(
+          GdnKernel<false>, dim3(v_heads, kGdnDim / kGdnRowsPerBlock),
+          dim3(kGdnRowsPerBlock * kGdnLanes), 0, stream, conv_scratch, qn, kn,
+          alpha_beta, a, dt, state, raw, state_snapshots, n_tokens, k_heads,
+          v_heads, nullptr, 0, checkpoint, checkpoint2, state_out);
+    }
+  }
+  if (q476 && (mode76 & 2) && out_q8 && !(n_tokens & 15u)) {
+    static_assert(waves == 8);
+    hipLaunchKernelGGL((GdnEpilogueKernel<false, true>), dim3(n_tokens * 4),
+                       dim3(kThreads), 0, stream, raw, z, z_stride, norm_w, out,
+                       out_q8, nullptr, n_tokens * 32, 32, eps, nullptr, 0,
+                       nullptr);
+    static const bool logged = [] {
+      std::fprintf(stderr, "SUPERROC_Q4_GDN76 tiled epilogue\n");
+      return true;
+    }();
+    (void)logged;
+    return;
   }
   hipLaunchKernelGGL(
       GdnEpilogueKernel<false>, dim3((n_tokens * v_heads + waves - 1) / waves),
@@ -12050,6 +13497,31 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
                        k_gamma, q, gate, k_cache, v_cache, heads, kv_heads, d,
                        rotary_dim, start_pos, theta, eps, rope);
   }
+  return true;
+}
+
+bool Prepare92(const float* k_in, const float* v_in, const float* q_gamma,
+               const float* k_gamma, float* q, __half* k_cache, __half* v_cache,
+               std::uint32_t n_tokens, const std::uint32_t* start_pos,
+               float theta, float eps, hipStream_t stream,
+               const qwen::vision::DeviceRope* rope, unsigned group) {
+  if (n_tokens < 96 || !q || !k_in || !v_in || !k_cache || !v_cache ||
+      (group != 1 && group != 2 && group != 4))
+    return false;
+  const auto launch = [&](auto heads) {
+    constexpr unsigned count = decltype(heads)::value;
+    hipLaunchKernelGGL((PrepareAttentionKernel<count, true>),
+                       dim3(n_tokens, (18 + count - 1) / count), dim3(kThreads),
+                       0, stream, nullptr, 0U, q_gamma, k_gamma, q, nullptr,
+                       k_cache, v_cache, 16U, 2U, 256U, 64U, start_pos, theta,
+                       eps, rope, k_in, v_in);
+  };
+  if (group == 1)
+    launch(std::integral_constant<unsigned, 1>{});
+  if (group == 2)
+    launch(std::integral_constant<unsigned, 2>{});
+  if (group == 4)
+    launch(std::integral_constant<unsigned, 4>{});
   return true;
 }
 
@@ -12431,17 +13903,43 @@ __global__ void ExpertCountsKernel(const std::int32_t* ids,
   }
 }
 
+void RouterPack33(const float* logits, std::int32_t* ids, float* weights,
+                  std::uint32_t rows, std::uint32_t k_select,
+                  const float* values, void* packed, unsigned padded,
+                  hipStream_t stream) {
+  static const bool router38 = [] {
+    const char* v = std::getenv("SUPERROC_FN_ROUTER38");
+    return v && v[0] == '1' && !v[1];
+  }();
+  if (router38 && rows >= 1 && rows <= 8 && k_select >= 7 && k_select <= 32) {
+    static const bool logged = [] {
+      std::fprintf(stderr, "SUPERROC_FN_ROUTER38 1 (PACK33 wave selection)\n");
+      return true;
+    }();
+    (void)logged;
+    hipLaunchKernelGGL((RouterTopKKernel<512, true, true>),
+                       dim3(rows + Blocks(rows * padded)), dim3(kThreads), 0,
+                       stream, logits, 513, ids, weights, 512, 7, k_select,
+                       rows, values, packed, padded);
+    return;
+  }
+  hipLaunchKernelGGL((RouterTopKKernel<512, true>),
+                     dim3(rows + Blocks(rows * padded)), dim3(kThreads), 0,
+                     stream, logits, 513, ids, weights, 512, 7, k_select, rows,
+                     values, packed, padded);
+}
+
 void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                 float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,
                 std::uint32_t k, std::uint32_t k_select, hipStream_t stream) {
   if (n_experts <= 512) {
     hipLaunchKernelGGL((RouterTopKKernel<512>), dim3(n_tokens), dim3(kThreads),
                        0, stream, logits, stride, ids, weights, n_experts, k,
-                       k_select);
+                       k_select, 0, nullptr, nullptr, 0);
   } else {
     hipLaunchKernelGGL((RouterTopKKernel<1024>), dim3(n_tokens), dim3(kThreads),
                        0, stream, logits, stride, ids, weights, n_experts, k,
-                       k_select);
+                       k_select, 0, nullptr, nullptr, 0);
   }
 }
 
@@ -12550,16 +14048,16 @@ void PenalizedArgmax(const float* logits, GreedyPenaltyRows penalties,
 }
 
 __global__ void MaskDraftLogitsKernel(float* logits, const std::int32_t* table,
-                                      std::uint32_t n) {
+                                      std::uint32_t n, std::int32_t prefix) {
   const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n && table[i] < 0)
+  if (i < n && table[i] < prefix)
     logits[i] = -INFINITY;
 }
 
 void MaskDraftLogits(float* logits, const std::int32_t* table, std::uint32_t n,
-                     hipStream_t stream) {
+                     hipStream_t stream, std::int32_t prefix) {
   hipLaunchKernelGGL(MaskDraftLogitsKernel, dim3(Blocks(n)), dim3(kThreads), 0,
-                     stream, logits, table, n);
+                     stream, logits, table, n, prefix);
 }
 
 // This kernel loads from global memory that other threads of the block then
@@ -12657,6 +14155,17 @@ void MtpTopCandidates(const float* logits, std::uint32_t* ids,
     throw std::invalid_argument("invalid MTP candidate scores");
   SelectMtpCandidates<kMtpCandidates>(logits, ids, scratch_ids, scores, vocab,
                                       stream);
+}
+
+void MtpTopGateCandidates(const float* logits, std::uint32_t* ids,
+                          std::uint32_t* scratch_ids, float* scores,
+                          std::uint32_t vocab, hipStream_t stream) {
+  if (scores == nullptr)
+    throw std::invalid_argument("invalid MTP gate scores");
+  // Keep only limits the stable sorted prefix exported per 1024-wide tile.
+  // At 99,328 draft rows the 97 tiles now feed a single 970-element pass.
+  SelectMtpCandidates<kMtpGateCandidates>(logits, ids, scratch_ids, scores,
+                                          vocab, stream);
 }
 
 }  // namespace superroc::models::qwen38_flash_next::rocm

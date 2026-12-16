@@ -334,10 +334,42 @@ public:
       std::span<const std::int32_t> next = {},
       const std::function<void()>* logits_ready = nullptr) const;
 
+  /// Configure the ordered, zero-based completed trunk layers from the
+  /// bridge. An executor can repeat the same setup, never replace it while
+  /// decode graphs hold pointers into the capture buffer.
+  [[nodiscard]] bool SetDFlashLayers(std::span<const std::uint32_t> layers,
+                                     std::string* error_msg) const;
+  // Set by the single executor owner before each target pass. The graph
+  // key distinguishes capture on and off for single-session forwards.
+  void CaptureDFlash(bool on) const noexcept {
+    dflash_capture_ = on && dflash_features_ != nullptr;
+  }
+  /// Read only committed rows of the last Forward or the chain most
+  /// recently selected by SelectBatchLogits. Rollback preserves the taps.
+  /// Layout is contiguous [rows][configured layers][hidden_size].
+  [[nodiscard]] bool ReadDFlashRows(std::uint32_t rows,
+                                    std::span<const float>* features,
+                                    std::string* error_msg) const;
+
+  struct PromptItem {
+    Session* session;
+    std::span<const std::int32_t> tokens;
+    float* logits;  ///< host storage, one vocabulary row per session
+    std::function<void()> logits_ready{};
+  };
+  /// Cold text prompts only. A failed dispatch invalidates all submitted
+  /// sessions. On success discard cancelled slots, including their logits.
+  [[nodiscard]] bool CanForwardPromptBatch(
+      std::span<const PromptItem> items) const;
+  [[nodiscard]] bool ForwardPromptBatch(std::span<const PromptItem> items,
+                                        std::string* error_msg) const;
+
   struct BatchItem {
     Session* session;
     std::span<const std::int32_t> tokens;
     bool speculative;
+    bool capture_dflash{false};
+    const sampling::SamplerState* sampler{nullptr};
   };
   /// Packs independent decode chains for shared projections. Every chain
   /// keeps its own recurrent/KV state and the decode arithmetic (<=8 rows).
@@ -377,6 +409,8 @@ public:
     /// Draft through the small head (the output() prefix plus the
     /// session's draft table) when the model has one.
     bool draft_subset{false};
+    bool gate_only{false};  ///< Only the top ten greedy gate scores are read.
+    unsigned mode64{0};     ///< Single greedy Qwen4 MTP proposals only.
   };
   struct MtpHeadItem {
     Session* session;
@@ -398,7 +432,8 @@ public:
   /// Runs independent short predictor chains with shared projections and
   /// private attention caches, positions and carried hidden states.
   [[nodiscard]] bool MtpForwardBatch(std::span<const MtpBatchItem> items,
-                                     std::string* error_msg) const;
+                                     std::string* error_msg,
+                                     bool cache_only = false) const;
   /// Projects each session's carried draft hidden state with shared weights.
   [[nodiscard]] bool MtpHeads(std::span<const MtpHeadItem> items,
                               std::string* error_msg) const;
@@ -569,7 +604,8 @@ private:
   /// Reads the routing of the current batch back and derives the tile
   /// hints for its expert GEMMs (tiled batches only).
   bool RouteHints(std::uint32_t n_tokens, bool fp4_mapped,
-                  std::string* error_msg, bool kq_down = false) const;
+                  std::string* error_msg, bool kq_down,
+                  std::uint32_t device_tiles) const;
   /// Routed gate/up projections followed by SwiGLU.
   bool GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                     const float* x, const std::int32_t* ids, float* out,
@@ -596,7 +632,8 @@ private:
   /// mixer's F32 `inject_w`, the fused MoE combine also leaves its inject
   /// partials in s_.inject (inject_fused_).
   void Combine(float* res, const float* gamma, std::uint32_t n_tokens,
-               const float* inject_w = nullptr) const;
+               const float* inject_w = nullptr,
+               const DeviceMixer* next63 = nullptr) const;
   /// The BF16 row of `res` when the combine over it keeps the residual in
   /// BF16 (narrowing the pass's rows first if they are F32); null when the
   /// F32 rows are to be used.
@@ -651,13 +688,15 @@ private:
   }
   bool Moe(const DeviceLayer& l, const float* x, float* out,
            std::uint32_t n_tokens, std::string* error_msg,
-           bool last_only = false) const;
+           bool last_only = false, bool shared_prompt = false) const;
   /// Whether MoeExperts takes the routed F16 WMMA route, whose epilogue the
   /// following combine absorbs (see Moe).
   bool WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const;
   /// Runs routed experts after the router and shared expert are ready.
   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
-                  std::uint32_t n_tokens, std::string* error_msg) const;
+                  std::uint32_t n_tokens, std::string* error_msg,
+                  const void* shared50 = nullptr,
+                  std::uint32_t device_tiles = 0) const;
   bool MoeBatch(const DeviceLayer& l, const float* x, float* out,
                 std::uint32_t rows, std::string* error) const;
   /// Whether a draft of `session` requesting the small head gets it.
@@ -670,13 +709,13 @@ private:
   /// Small-head draft logits: prefix rows, then the table rows with empty
   /// slots at -infinity.
   bool DraftLogits(const Session& session, const float* x, float* logits,
-                   std::string* error_msg) const;
+                   std::string* error_msg, std::uint32_t rows64) const;
   /// Selects the greedy token or compact candidates from MTP draft logits.
   /// With `draft`, the logits come from that session's small head and the
   /// returned IDs are remapped to token IDs.
   bool MtpHead(const DeviceMixer& head, const float* res, bool token,
-               bool candidates, const Session* draft,
-               std::string* error_msg) const;
+               bool candidates, const Session* draft, std::string* error_msg,
+               bool gate_only = false, std::uint32_t rows64 = 0) const;
   /// Enqueues one trunk batch (control and token upload through logits).
   bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
                    bool download_logits, bool speculative, bool sparse,
@@ -689,7 +728,7 @@ private:
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,
-               bool draft_subset) const;
+               bool draft_subset, bool gate_only, std::uint32_t rows64) const;
   /// Runs `body` eagerly, or as the session's captured graph for `key`
   /// when `graph` is set. A prefix may leave its work queued so the host
   /// can wait for disk reads while the GPU computes it.
@@ -706,6 +745,12 @@ private:
   mutable std::array<std::shared_ptr<void>, 2> checkpoint_storage_;
   hipStream_t stream_{nullptr};
   hipEvent_t counts_ready_{nullptr};
+  // Private graph-capture branch. The two events express stream dependencies
+  // only, and all work joins stream_ before the next consumer.
+  hipStream_t branch47_{nullptr};
+  hipEvent_t ready47_{nullptr}, done47_{nullptr};
+  unsigned mode47_{0};
+  mutable unsigned capture47_{0};
   hipblasHandle_t blas_{nullptr};
   std::unique_ptr<BlasLt> blaslt_;
 
@@ -727,6 +772,8 @@ private:
     /// them: xn by HcCombine, lo by SiluScale, mixed by the mix epilogue.
     void* xn_q8_1;
     void* lo_q8_1;
+    unsigned* hc50{
+        nullptr};  ///< Per-executor completion words for ten Q8 blocks.
     void* mixed_q8_1;
     void* gdn_q8_1;  ///< by the GDN epilogue (ssm_out's input)
     void* ctx_q8_1;  ///< by the attention output gate (attn_out's input)
@@ -935,7 +982,26 @@ private:
   mutable std::size_t verification_penalty_capacity_{0};
   /// Allocated only when concurrent decoding is first requested.
   mutable float* batch_logits_{nullptr};
+  // Indexed by the completed block, with the tap count
+  // as a sentinel. These addresses and indices stay fixed across graph replay.
+  mutable std::vector<std::uint32_t> dflash_slots_;
+  mutable std::uint32_t dflash_taps_{0};
+  mutable bool dflash_capture_{false};
+  mutable bool dflash_mixed_{false};
+  mutable float* dflash_features_{nullptr};
+  mutable std::uint32_t dflash_rows_{0};
+  // Batch taps have a separate lifetime from single-row graph replay.
+  // Only valid chain starts carry lengths, to guard against spanning peers.
+  mutable float* batch_dflash_{nullptr};
+  mutable const float* selected_dflash_{nullptr};
+  mutable std::array<std::uint8_t, 64> batch_dflash_lengths_{};
+  mutable bool batch_dflash_valid_{false};
   mutable Session::Control* batch_controls_{nullptr};
+  // Host predictions become visible only after the completed target pass.
+  // A nonzero length marks an exact packed chain start, never a peer suffix.
+  mutable ArgmaxCandidate* batch_verify_host_{nullptr};
+  mutable bool batch_verify_penalized_{false};
+  mutable std::array<std::uint8_t, 64> batch_verify_lengths_{};
   mutable MtpCandidateLogits* batch_candidates_host_{nullptr};
   // Mapped descriptors, one slice per layer: GPU reads cannot race the host
   // preparing the next layer. ForwardBatch drains before reusing this table.
@@ -1038,7 +1104,11 @@ private:
   /// Block lists of a wide FP4 layer, full and short tiles interleaved.
   mutable bool routed_mixed_{false};
   mutable std::uint32_t routed_pair_blocks_{0};
+  mutable std::uint32_t routed_pair_tail_{0};
+  mutable std::uint32_t mapped_pair_rows_{128};
   mutable std::uint32_t routed_down_blocks_{0};
+  mutable std::uint32_t down_wide81_{0}, gate_wide81_{0};
+  mutable std::uint32_t gate_small98_{0}, down_small98_{0};
   mutable std::uint32_t routed_tile_rows_{48};  ///< token rows per tile
   mutable int routed_tile_cols_{0};
   float* logits_host_{nullptr};
@@ -1051,6 +1121,7 @@ private:
   bool fp4_hc_down_vec_{false};
   /// Set by Moe when its epilogue is left for the combine that follows.
   mutable bool moe_pending_{false};
+  mutable bool moe_striped_{false};
   /// Set by the decode FP4 MoeExperts when its epilogue is left for the
   /// combine that follows (SUPERROC_FN_FUSE_MOE_COMBINE).
   mutable bool moe_fuse_pending_{false};
@@ -1086,6 +1157,9 @@ private:
   mutable bool half_bf16_{false};
   /// Set by a combine that wrote s_.xn_half / s_.xn_q8t instead of s_.xn.
   mutable bool xn_half_{false};
+  // Only the immediately following HC down may consume pack63.
+  mutable const DeviceMixer* packed63_{nullptr};
+  mutable std::uint32_t packed_rows63_{0};
   /// Partial sums per inject logit the last HcMix left in s_.inject.
   mutable std::uint32_t inject_parts_{1};
   /// Inject weights whose partials the last combine already wrote to

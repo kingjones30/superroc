@@ -119,6 +119,22 @@ bool MustParse(const fs::path& path, RecipeSpec* spec) {
   return ok;
 }
 
+void TestDflashDrafterFile() {
+  // The Qwen4 DFlash2 drafter is an input file a recipe may carry (files).
+  const fs::path dir = MakeDir("dflashfile");
+  const fs::path drafter = dir / "dflash2.gguf";
+  Write(drafter, "x");
+  Write(dir / "r.json",
+        R"({"schema": "superroc-recipe/1", "model": "main.gguf")"
+        R"(, "files": {"SUPERROC_FN_DFLASH_MODEL": "dflash2.gguf"}})");
+  RecipeSpec spec;
+  if (MustParse(dir / "r.json", &spec)) {
+    Check(spec.files.at("SUPERROC_FN_DFLASH_MODEL") == drafter.string(),
+          "dflash drafter file resolves against recipe dir");
+  }
+  fs::remove_all(dir);
+}
+
 void TestGoodFile() {
   const fs::path dir = MakeDir("good");
   const fs::path overlay = dir / "sidecar.gguf";
@@ -1620,6 +1636,7 @@ void TestRecipeSettingAndOtherCommands() {
 
 int main() {
   TestGoodFile();
+  TestDflashDrafterFile();
   TestRefusals();
   TestFileArgsRefusals();
   TestLauncherOwnedRefusals();

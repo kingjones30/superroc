@@ -3460,6 +3460,45 @@ void TestStreamingFraming() {
          std::string("a\0bend", 6));
 }
 
+// A deferred SSE stream still frames exactly: headers join the first event
+// on the wire, a multi-buffer event reassembles byte-for-byte, and the body
+// ends with a single terminating chunk.
+void TestDeferredSseChunkFraming() {
+  RunningServer server;
+  const std::string first = "data: first\n\n";
+  std::string filler;
+  filler.reserve(256 * 1024);
+  for (std::size_t i = 0; i < 256 * 1024; ++i)
+    filler.push_back(static_cast<char>('a' + (i % 26)));
+  const std::string large = "data: " + filler + "\n\n";
+  const std::string last = "data: last\n\n";
+  const std::string expected = first + large + last;
+  server.server.add("POST", "/sse-chunks",
+                    [first, large, last](const auto&, auto&) {
+                      return superroc::server::HttpResponse{
+                          .headers = {{"Content-Type", "text/event-stream"}},
+                          .streaming_body =
+                              [first, large, last](const auto& write) {
+                                (void)write(first);
+                                (void)write(large);
+                                (void)write(last);
+                              },
+                          .defer_stream_headers = true};
+                    });
+  const auto response = server.Post("/sse-chunks", "");
+  ExpectStatus(response, 200);
+  assert(response.find("Transfer-Encoding: chunked\r\n") != std::string::npos);
+  assert(ChunkedBody(response) == expected);
+  assert(response.find("HTTP/1.1", 1) == std::string::npos);
+  assert(response.ends_with("0\r\n\r\n"));
+
+  // HTTP/1.0 keeps close-delimited framing for the same deferred stream.
+  const auto legacy = server.Send("POST /sse-chunks HTTP/1.0\r\n\r\n");
+  assert(legacy.find("Transfer-Encoding:") == std::string::npos);
+  assert(legacy.find("HTTP/1.1", 1) == std::string::npos);
+  assert(legacy.substr(legacy.find("\r\n\r\n") + 4) == expected);
+}
+
 void TestSseHeartbeat() {
   RunningServer server(
       {.sse_heartbeat_interval = std::chrono::milliseconds(20)});
@@ -3810,6 +3849,59 @@ void TestEarlyErrorReplySurvivesUnreadRequestBytes() {
   }
 }
 
+void TestSubagentsRoute() {
+  const std::string batch =
+      R"({"model":"test","messages":[{"role":"system","content":"S"}],)"
+      R"("tasks":[{"id":"a","prompt":"one"},{"id":"b","prompt":"two"}]})";
+  // Off by default: the route is absent and nothing is dispatched.
+  {
+    RunningServer server;
+    const std::string response = server.Post("/v1/subagents", batch);
+    ExpectStatus(response, 404);
+    Expect(server.backend->calls.load() == 0,
+           "disabled subagents never reach the backend");
+  }
+  // Enabled: one buffered reply with stable order and aggregate usage.
+  {
+    RunningServer server(
+        {.subagents = {.enabled = true, .max_tasks = 4, .max_concurrency = 2}});
+    const std::string response = server.Post("/v1/subagents", batch);
+    ExpectStatus(response, 200);
+    Expect(response.find(R"("object":"subagents.batch")") != std::string::npos,
+           "batch object kind: " + response);
+    const auto first = response.find(R"("id":"a")");
+    const auto second = response.find(R"("id":"b")");
+    Expect(first != std::string::npos && second != std::string::npos &&
+               first < second,
+           "results keep input order");
+    Expect(response.find(R"("content":"ok")") != std::string::npos,
+           "task content from the backend");
+    Expect(response.find(R"("completed":2)") != std::string::npos,
+           "both tasks completed");
+    Expect(server.backend->calls.load() == 2, "one backend call per task");
+    // Malformed batches fail before dispatch.
+    const std::string duplicate =
+        R"({"model":"test","tasks":[{"id":"a","prompt":"x"},)"
+        R"({"id":"a","prompt":"y"}]})";
+    ExpectStatus(server.Post("/v1/subagents", duplicate), 400);
+    Expect(server.backend->calls.load() == 2,
+           "duplicate ids never reach the backend");
+  }
+  // The normal API key gate covers the batch route unchanged.
+  {
+    RunningServer secured(
+        {.api_key = "test-secret", .subagents = {.enabled = true}});
+    ExpectStatus(secured.Post("/v1/subagents", batch), 401);
+    Expect(secured.backend->calls.load() == 0,
+           "unauthenticated batches never dispatch");
+    const std::string authorized = secured.Send(
+        "POST /v1/subagents HTTP/1.1\r\nAuthorization: Bearer "
+        "test-secret\r\nContent-Length: " +
+        std::to_string(batch.size()) + "\r\n\r\n" + batch);
+    ExpectStatus(authorized, 200);
+  }
+}
+
 int main() {
   // The log assertions below match "[LEVEL] [component]" text written to a
   // redirected stderr sink, so the real stderr's TTY state must not add ANSI
@@ -3859,11 +3951,13 @@ int main() {
   TestPeerDisconnect();
   TestHalfClosedBufferedReplyGetsCancelledError();
   TestStreamingFraming();
+  TestDeferredSseChunkFraming();
   TestSseHeartbeat();
   TestSseHeartbeatShutdown();
   TestDeferredStreamHeaders();
   TestAdmittedStreamHeaders();
   TestSignalShutdown();
+  TestSubagentsRoute();
   std::cout << "HTTP transport checks passed.\n";
 }
 

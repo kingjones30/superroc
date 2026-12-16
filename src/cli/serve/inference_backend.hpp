@@ -57,15 +57,16 @@ enum class TextSpeculativeBackend : std::uint8_t {
   kDisabled,
   kDFlash,
   kDSpark,
-  kMtp,         ///< Qwen MTP draft block
-  kDFlash2Mtp,  ///< DFlash2 and the MTP head in one seat, chooser per step
+  kMtp,            ///< Qwen MTP draft block
+  kDFlash2Mtp,     ///< DFlash2 and the MTP head on one server, chooser per step
+  kDFlash2DSpark,  ///< Inkling 2, choose once per request
 };
 
 struct TextSpeculativeConfig {
   TextSpeculativeBackend backend{TextSpeculativeBackend::kDisabled};
   std::string draft_model_path;
-  /// The pair's MTP sidecar (kDFlash2Mtp only; empty selects the MTP
-  /// block inside the model file, as with kMtp).
+  /// MTP sidecar (optional in kDFlash2Mtp) or the required DSpark file
+  /// for Inkling 2 in kDFlash2DSpark mode.
   std::string second_draft_model_path;
   std::uint32_t max_draft_tokens{7};
   /// The draft length was not given: the backend may use the default of the
@@ -81,6 +82,8 @@ struct TextSpeculativeConfig {
   /// Stop drafting once the committed target position reaches this bound;
   /// 0 = unlimited.
   std::uint32_t draft_max_context{0};
+  /// Only kDFlash2DSpark sets a positive switch point.
+  std::uint32_t dspark_threshold{0};
 };
 
 struct TextDiskCacheConfig {
@@ -246,6 +249,16 @@ public:
   /// in the metrics. Returns the tokens generated; zero when no text model
   /// that runs through the scheduler is loaded.
   std::size_t warm_up(std::size_t max_tokens);
+
+  /// Runs one long-prompt greedy generation (the drafter's conditioning
+  /// scales with prompt length, so the short warm-up does not reach its
+  /// first-touch cost) through the same drafted request path. Like the
+  /// short warm-up it reuses nothing, leaves no state behind and is not a
+  /// request in the metrics. No-op for families that do not opt in (the
+  /// load marks Inkling 2). Returns the tokens generated; zero when the
+  /// family does not opt in or no scheduler-backed model is loaded.
+  std::size_t warm_up_drafted(std::size_t prompt_tokens,
+                              std::size_t max_tokens);
 
   /// Builds the process-wide reasoning caches (word-ban token set and
   /// closing-message tokens) once, so process start logs the per-word token

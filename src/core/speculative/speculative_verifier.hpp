@@ -44,7 +44,32 @@ struct SpeculativeOptions {
   /// Pair mode only: the second (MTP) drafter's own proposal cap.
   /// 0 = use max_draft_tokens, as every existing backend does.
   std::uint32_t second_max_draft_tokens{0};
+  /// Inkling dual mode only. Select DSpark at this rendered prompt length.
+  /// Zero keeps the existing single-backend and DFlash2+MTP modes unchanged.
+  std::uint32_t dspark_threshold{0};
+  /// Inkling pure lookup only. Copy proposals are verified one target row
+  /// at a time. All other sampling policies take a plain target step.
+  bool strict_greedy_lookup{false};
 };
+
+[[nodiscard]] inline bool StrictLookupCanPropose(
+    const sampling::SamplingConfig& config, bool forced_token) noexcept {
+  // The normal argmax test deliberately ignores a word ban and a loop
+  // guard, either of which can start diverting tokens within a proposal.
+  return !forced_token && config.can_use_unmodified_argmax() &&
+         !config.reasoning_loop_guard && !config.reasoning_word_ban;
+}
+
+inline void ValidateStrictLookup(const SpeculativeOptions& options,
+                                 const IDraftBackend* backend) {
+  if (options.strict_greedy_lookup &&
+      (!options.prompt_lookup || options.use_batched_verification ||
+       options.dspark_threshold != 0 || backend == nullptr ||
+       !backend->IsStandaloneLookup())) {
+    throw std::invalid_argument(
+        "strict greedy lookup requires standalone sequential prompt lookup");
+  }
+}
 
 struct SpeculativeStats {
   std::size_t total_draft_tokens{0};

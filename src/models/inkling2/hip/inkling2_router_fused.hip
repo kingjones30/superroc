@@ -90,6 +90,52 @@ void EnsureScores(hipStream_t stream) {
 constexpr int kRouterGemvChunks = 4;
 constexpr int kRouterGemvK2Groups = 18;
 
+// SUPERROC_INK_DLC=1 (with SUPERROC_INK_DLC_G4 not "0"): the gate (router
+// weight) reads of the two production router GEMV kernels run on DLC
+// (no-MALL-allocate) buffer loads -- the same policy the wide expert path
+// and the F3 attn_output form use -- so the streamed expert weights stop
+// being the only class that decides what MALL holds at depth. Values are
+// unchanged (a cache policy never changes a load's result), so every
+// output is bit-identical; the default (env off) launches the plain
+// kernels. Read once per process.
+bool InkRouterDlcOn() {
+  static const bool on = [] {
+    const char* master = std::getenv("SUPERROC_INK_DLC");
+    if (master == nullptr || master[0] != '1' || master[1] != '\0') {
+      return false;
+    }
+    const char* lever = std::getenv("SUPERROC_INK_DLC_G4");
+    return !(lever != nullptr && lever[0] == '0' && lever[1] == '\0');
+  }();
+  return on;
+}
+
+// Says so once per process, so a bench log proves the lever engaged.
+void InkRouterDlcNote() {
+  static bool printed = false;
+  if (!printed) {
+    printed = true;
+    std::fprintf(stderr,
+                 "SUPERROC_INK_DLC: G4 router gate reads on DLC (no-allocate) "
+                 "loads\n");
+  }
+}
+
+constexpr int kInkRouterDlcPolicy = 4;  // cache policy: DLC (no MALL alloc)
+
+__device__ __forceinline__ __amdgpu_buffer_rsrc_t InkRouterDlcRsrc(
+    const void* base) {
+  return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(base), (short)0,
+                                           0x7FFFFFFF, 0x31004000);
+}
+
+__device__ __forceinline__ float InkRouterDlcLoadF32(
+    __amdgpu_buffer_rsrc_t r, int off) {
+  return __builtin_bit_cast(
+      float, __builtin_amdgcn_raw_buffer_load_b32(r, off, 0,
+                                                  kInkRouterDlcPolicy));
+}
+
 // Widen one BF16 weight (element 0 = low half) back to the same F32 value.
 // kBf16 only runs on exact-BF16 weights, so this equals the F32 weight bit
 // for bit.
@@ -97,18 +143,23 @@ __device__ __forceinline__ float InkRouterWiden(std::uint16_t u) {
   return __uint_as_float(static_cast<std::uint32_t>(u) << 16);
 }
 
-template <bool kBf16, int kGroups>
+template <bool kBf16, int kGroups, bool kDlc>
 __device__ __forceinline__ float Inkling2RouterGemvProductsFirst(
     const float* __restrict__ row, const std::uint16_t* __restrict__ row16,
     const float* __restrict__ x, int lane) {
   float v[kRouterGemvChunks][kGroups];
+  // Built unconditionally; when kDlc is false the load below is folded to
+  // the plain read and this is dead code the compiler drops.
+  const __amdgpu_buffer_rsrc_t r = InkRouterDlcRsrc(row);
 #pragma unroll
   for (int c = 0; c < kRouterGemvChunks; ++c) {
     const int origin = c * (kGroups * 32);
 #pragma unroll
     for (int g = 0; g < kGroups; ++g) {
       const int src = origin + g * 32 + lane;
-      const float w = kBf16 ? InkRouterWiden(row16[src]) : row[src];
+      const float w = kBf16  ? InkRouterWiden(row16[src])
+                      : kDlc ? InkRouterDlcLoadF32(r, src * 4)
+                             : row[src];
       v[c][g] = w * x[src];
     }
   }
@@ -137,7 +188,7 @@ __device__ __forceinline__ float Inkling2RouterGemvProductsFirst(
   return acc;
 }
 
-template <bool kBf16>
+template <bool kBf16, bool kDlc>
 __global__ void Inkling2RouterFusedGemv(const float* __restrict__ x,
                                         const float* __restrict__ gate,
                                         const std::uint16_t* __restrict__ gate16,
@@ -153,6 +204,7 @@ __global__ void Inkling2RouterFusedGemv(const float* __restrict__ x,
   const std::uint16_t* row16 = (in_range && gate16 != nullptr)
       ? gate16 + static_cast<std::size_t>(expert) * k
       : nullptr;
+  const __amdgpu_buffer_rsrc_t r = InkRouterDlcRsrc(row);
   const int k_i = static_cast<int>(k);
   float acc = 0.0F;
   // Four contiguous chunks. Inside a chunk, each group of 32 is a warp sum
@@ -166,7 +218,7 @@ __global__ void Inkling2RouterFusedGemv(const float* __restrict__ x,
     // count is not a register array, so every other multiple of 128 keeps
     // today's serial chain (same operations, same order).
     if (groups == kRouterGemvK2Groups) {
-      acc = Inkling2RouterGemvProductsFirst<kBf16, kRouterGemvK2Groups>(
+      acc = Inkling2RouterGemvProductsFirst<kBf16, kRouterGemvK2Groups, kDlc>(
           row, row16, x, lane);
     } else {
       for (int c = 0; c < kChunks; ++c) {
@@ -174,7 +226,9 @@ __global__ void Inkling2RouterFusedGemv(const float* __restrict__ x,
         float part = 0.0F;
         for (int base = 0; base < chunk; base += 32) {
           const int src = origin + base + lane;
-          const float w = kBf16 ? InkRouterWiden(row16[src]) : row[src];
+          const float w = kBf16  ? InkRouterWiden(row16[src])
+                          : kDlc ? InkRouterDlcLoadF32(r, src * 4)
+                                 : row[src];
           float v = w * x[src];
           for (int off = 16; off > 0; off >>= 1) {
             v += __shfl_xor(v, off);
@@ -188,7 +242,9 @@ __global__ void Inkling2RouterFusedGemv(const float* __restrict__ x,
     }
   } else if (in_range && lane == 0) {
     for (int i = 0; i < k_i; ++i) {
-      const float w = kBf16 ? InkRouterWiden(row16[i]) : row[i];
+      const float w = kBf16  ? InkRouterWiden(row16[i])
+                      : kDlc ? InkRouterDlcLoadF32(r, i * 4)
+                             : row[i];
       acc += w * x[i];
     }
   }
@@ -200,18 +256,29 @@ __global__ void Inkling2RouterFusedGemv(const float* __restrict__ x,
 }
 
 // One GEMV launch with the BF16 shadow when the gate is exact BF16, else the
-// F32 kernel. All three GEMV launch sites go through here.
+// F32 kernel. All three GEMV launch sites go through here. The F32 leg takes
+// the DLC load form when SUPERROC_INK_DLC is on (values unchanged); the
+// BF16 shadow path keeps its plain loads.
 void InkLaunchRouterGemv(const float* x, const float* gate, const float* bias,
                          float* prob, float* sel, std::uint32_t k,
                          std::uint32_t n_expert, hipStream_t stream) {
   const std::uint16_t* gate16 = Inkling2Bf16Shadow(
       gate, static_cast<std::size_t>(n_expert) * k, stream);
   if (gate16 != nullptr) {
-    Inkling2RouterFusedGemv<true><<<n_expert, 32, 0, stream>>>(
+    Inkling2RouterFusedGemv<true, false><<<n_expert, 32, 0, stream>>>(
         x, gate, gate16, bias, prob, sel, k, n_expert);
   } else {
-    Inkling2RouterFusedGemv<false><<<n_expert, 32, 0, stream>>>(
-        x, gate, nullptr, bias, prob, sel, k, n_expert);
+    const bool dlc = InkRouterDlcOn();
+    if (dlc) {
+      InkRouterDlcNote();
+      Inkling2RouterFusedGemv<false, true>
+          <<<n_expert, 32, 0, stream>>>(x, gate, nullptr, bias, prob, sel, k,
+                                       n_expert);
+    } else {
+      Inkling2RouterFusedGemv<false, false>
+          <<<n_expert, 32, 0, stream>>>(x, gate, nullptr, bias, prob, sel, k,
+                                       n_expert);
+    }
   }
 }
 
@@ -220,7 +287,7 @@ void InkLaunchRouterGemv(const float* x, const float* gate, const float* bias,
 // lane -> element map, the same products and the same reduction order. The
 // gate and bias are shared across rows; x advances by x_stride floats per
 // row and each row's scores land at row * n_expert.
-template <bool kBf16>
+template <bool kBf16, bool kDlc>
 __global__ void Inkling2RouterFusedGemvRows(
     const float* __restrict__ x, const float* __restrict__ gate,
     const std::uint16_t* __restrict__ gate16, const float* __restrict__ bias,
@@ -238,6 +305,7 @@ __global__ void Inkling2RouterFusedGemvRows(
   const std::uint16_t* row16 = (in_range && gate16 != nullptr)
       ? gate16 + static_cast<std::size_t>(expert) * k
       : nullptr;
+  const __amdgpu_buffer_rsrc_t r = InkRouterDlcRsrc(prow);
   const int k_i = static_cast<int>(k);
   float acc = 0.0F;
   // Four contiguous chunks. Inside a chunk, each group of 32 is a warp sum
@@ -251,7 +319,7 @@ __global__ void Inkling2RouterFusedGemvRows(
     // count is not a register array, so every other multiple of 128 keeps
     // today's serial chain (same operations, same order).
     if (groups == kRouterGemvK2Groups) {
-      acc = Inkling2RouterGemvProductsFirst<kBf16, kRouterGemvK2Groups>(
+      acc = Inkling2RouterGemvProductsFirst<kBf16, kRouterGemvK2Groups, kDlc>(
           prow, row16, x, lane);
     } else {
       for (int c = 0; c < kChunks; ++c) {
@@ -259,7 +327,9 @@ __global__ void Inkling2RouterFusedGemvRows(
         float part = 0.0F;
         for (int base = 0; base < chunk; base += 32) {
           const int src = origin + base + lane;
-          const float w = kBf16 ? InkRouterWiden(row16[src]) : prow[src];
+          const float w = kBf16  ? InkRouterWiden(row16[src])
+                          : kDlc ? InkRouterDlcLoadF32(r, src * 4)
+                                 : prow[src];
           float v = w * x[src];
           for (int off = 16; off > 0; off >>= 1) {
             v += __shfl_xor(v, off);
@@ -273,7 +343,9 @@ __global__ void Inkling2RouterFusedGemvRows(
     }
   } else if (in_range && lane == 0) {
     for (int i = 0; i < k_i; ++i) {
-      const float w = kBf16 ? InkRouterWiden(row16[i]) : prow[i];
+      const float w = kBf16  ? InkRouterWiden(row16[i])
+                      : kDlc ? InkRouterDlcLoadF32(r, i * 4)
+                             : prow[i];
       acc += w * x[i];
     }
   }
@@ -293,11 +365,18 @@ void InkLaunchRouterGemvRows(const float* x, const float* gate,
       gate, static_cast<std::size_t>(n_expert) * k, stream);
   const dim3 grid(n_expert, rows, 1);
   if (gate16 != nullptr) {
-    Inkling2RouterFusedGemvRows<true><<<grid, 32, 0, stream>>>(
+    Inkling2RouterFusedGemvRows<true, false><<<grid, 32, 0, stream>>>(
         x, gate, gate16, bias, prob, sel, k, n_expert, x_stride);
   } else {
-    Inkling2RouterFusedGemvRows<false><<<grid, 32, 0, stream>>>(
-        x, gate, nullptr, bias, prob, sel, k, n_expert, x_stride);
+    const bool dlc = InkRouterDlcOn();
+    if (dlc) {
+      InkRouterDlcNote();
+      Inkling2RouterFusedGemvRows<false, true><<<grid, 32, 0, stream>>>(
+          x, gate, nullptr, bias, prob, sel, k, n_expert, x_stride);
+    } else {
+      Inkling2RouterFusedGemvRows<false, false><<<grid, 32, 0, stream>>>(
+          x, gate, nullptr, bias, prob, sel, k, n_expert, x_stride);
+    }
   }
 }
 

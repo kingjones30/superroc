@@ -423,6 +423,8 @@ SpeculativeVerifier::SpeculativeVerifier(
       options_(options),
       current_draft_length_(options_.initial_draft_tokens),
       use_batched_verification_(options_.use_batched_verification) {
+  if (options_.strict_greedy_lookup && !target_executor.GetConfig().inkling2)
+    throw std::invalid_argument("strict greedy lookup requires Inkling 2");
   ConfigureAdaptiveDraftPolicy();
 }
 
@@ -460,9 +462,11 @@ void SpeculativeVerifier::SetRequestSampling(
   const bool otherwise_sampled =
       sampling.uses_random_sampling() || sampling.penalties_enabled() ||
       sampling.constraint != nullptr || sampling.reasoning_budget != nullptr;
-  prefill_draft_upkeep_allowed_ = draft_backend_ == nullptr ||
-                                  !otherwise_sampled ||
-                                  draft_backend_->SupportsSampledProposals();
+  prefill_draft_upkeep_allowed_ =
+      options_.strict_greedy_lookup
+          ? StrictLookupCanPropose(sampling, false)
+          : (draft_backend_ == nullptr || !otherwise_sampled ||
+             draft_backend_->SupportsSampledProposals());
   if (!prefill_draft_upkeep_allowed_) {
     // Mark the drafter context "not primed" before the prompt pass: the next
     // greedy request rebuilds it through the existing cold path (Prime's
@@ -472,6 +476,7 @@ void SpeculativeVerifier::SetRequestSampling(
 }
 
 void SpeculativeVerifier::ConfigureAdaptiveDraftPolicy() {
+  ValidateStrictLookup(options_, draft_backend_.get());
   if (draft_backend_ != nullptr)
     draft_backend_->SetTargetRowLimit(target_executor_->MaxVerificationRows());
   options_.max_draft_tokens = std::max(options_.max_draft_tokens, 1U);
@@ -606,8 +611,11 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifyStep(
     sampling::SamplerState& sampler) {
   sampler.config().Validate();
   if (!use_batched_verification_ &&
-      sampler.config().can_use_unmodified_argmax() &&
-      !sampler.ForcedToken().has_value()) {
+      (options_.strict_greedy_lookup
+           ? StrictLookupCanPropose(sampler.config(),
+                                    sampler.ForcedToken().has_value())
+           : (sampler.config().can_use_unmodified_argmax() &&
+              !sampler.ForcedToken().has_value()))) {
     return VerifySequentialStep(
         current_sequence, cur_pos, current_token, eos_id, max_emitted_tokens,
         sampler, sampler.logprobs_top_n(), sampler.logprobs_enabled());
@@ -663,6 +671,13 @@ SpeculativeVerifier::PreparedStep SpeculativeVerifier::PrepareStep(
   prepared.sampled = otherwise_sampled || loop_guard_forced;
   if (prepared.sampled)
     prepared.working_sampler.emplace(request.sampler);
+  if (options_.strict_greedy_lookup) {
+    // Only VerifySequentialStep may propose in this mode. Even a batched
+    // caller must run the ordinary target forward and sampler immediately.
+    prepared.max_draft_tokens = 0;
+    PrepareTargetOnlyStep(prepared, request, false);
+    return prepared;
+  }
   const bool past_context_gate =
       options_.draft_context_limit != 0 &&
       request.position >= options_.draft_context_limit;
@@ -750,7 +765,8 @@ void SpeculativeVerifier::PrepareTargetOnlyStep(PreparedStep& prepared,
   const bool supports_sampled =
       draft_backend_ != nullptr && draft_backend_->SupportsSampledProposals();
   const bool skip_draft_upkeep =
-      prepared.sampled && prepared.max_draft_tokens == 0 && !supports_sampled;
+      options_.strict_greedy_lookup ||
+      (prepared.sampled && prepared.max_draft_tokens == 0 && !supports_sampled);
   if (UpkeepTraceEnabled() && skip_draft_upkeep) {
     std::fprintf(stderr,
                  "speculative upkeep skip prepare sampled=1 max_draft=0\n");
@@ -1345,6 +1361,12 @@ std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     auto& verifier = request.verifier;
+    if (verifier.options_.strict_greedy_lookup) {
+      result[index] = verifier.VerifyStep(
+          request.sequence, request.position, request.current_token,
+          request.eos_id, request.max_emitted_tokens, request.sampler);
+      continue;
+    }
     if (!verifier.use_batched_verification_ &&
         request.sampler.config().can_use_unmodified_argmax() &&
         !request.sampler.ForcedToken().has_value()) {

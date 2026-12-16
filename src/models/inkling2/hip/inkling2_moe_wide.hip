@@ -17,12 +17,68 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 
 namespace {
+
+// Streamed weight reads that bypass last-level-cache (MALL) allocation:
+// buffer loads with the DLC (no-allocate) policy. They run at the same rate
+// as plain loads, but the expert weights — read once per token because the
+// router's set changes every step — stop evicting the tensors the rest of
+// the step reuses (the window K/V, the norms, the router, the shared
+// expert). The resource is wave-uniform (a matrix's or an expert's base);
+// offsets stay below 2^31.
+//
+// Kept only up to four rows by default (the plain step and the common verify
+// widths). From six rows on the pass streams up to eight times the expert
+// weights, the allocation the plain loads give pays more than the evictions
+// cost, and the no-allocate loads measured slower. SUPERROC_INK_DLC=1
+// (with SUPERROC_INK_DLC_MOE58 not "0") extends the policy to the rows 5-8
+// path anyway: at depth the expert streams are what evicts the small re-read
+// weights (attn_output, router, controllers), so the trade is re-measured,
+// off by default and gated on the verify bench.
+__device__ __forceinline__ __amdgpu_buffer_rsrc_t ink_wide_rsrc(
+    const void* base) {
+  return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(base), (short)0,
+                                           0x7FFFFFFF, 0x31004000);
+}
+constexpr int kInkWideDlc = 4;  // cache policy: DLC (no MALL allocation)
+__device__ __forceinline__ uint4 ink_wide_dlc_load16(
+    __amdgpu_buffer_rsrc_t r, int off) {
+  return __builtin_bit_cast(
+      uint4, __builtin_amdgcn_raw_buffer_load_b128(r, off, 0, kInkWideDlc));
+}
+
+// SUPERROC_INK_DLC=1 extends the no-allocate loads to the rows 5-8 expert
+// path (see the note above). SUPERROC_INK_DLC_MOE58=0 turns this lever off
+// alone for A/B attribution. Read once per process; default off.
+static bool ink_wide_dlc_rows58() {
+  static const bool on = [] {
+    const char* master = std::getenv("SUPERROC_INK_DLC");
+    if (master == nullptr || master[0] != '1' || master[1] != '\0') {
+      return false;
+    }
+    const char* lever = std::getenv("SUPERROC_INK_DLC_MOE58");
+    return !(lever != nullptr && lever[0] == '0' && lever[1] == '\0');
+  }();
+  return on;
+}
+
+// Says so once per process, so a bench log proves the extended (rows 5-8 /
+// wide-union) lever engaged, not just the rows <= 4 default policy.
+static void ink_wide_dlc_note() {
+  static bool printed = false;
+  if (!printed) {
+    printed = true;
+    std::fprintf(stderr,
+                 "SUPERROC_INK_DLC: MOE58 wide expert reads on DLC "
+                 "(no-allocate) loads\n");
+  }
+}
 
 // The distinct experts of a pass, in the same order as the union plan kernel:
 // distinct ids first seen first, each expert's pairs in ascending pair index.
@@ -355,7 +411,7 @@ __global__ void InkMoeWideGate(const uint8_t* gate_up, size_t rb_k,
 // holds its blocks 32-35 and blocks 0-3 of the second row, lanes 5-8 the rest
 // of the second. Each lane keeps one sum per row of the pair; the split is a
 // select, so every register index is constant.
-template <int C>
+template <int C, bool DLC>
 __device__ __forceinline__ void DownBody(const uint8_t* dn, size_t ebase,
                                          const int8_t* hq, const float* hd,
                                          float* partial, const int* plan,
@@ -393,11 +449,20 @@ __device__ __forceinline__ void DownBody(const uint8_t* dn, size_t ebase,
     }
     if (live) {
       uint4 quads[9];
-      const uint4* base =
-          (const uint4*)(dn + ebase + (size_t)r0 * 648u) + 9 * g;
+      if (DLC) {
+        const __amdgpu_buffer_rsrc_t wr = ink_wide_rsrc(dn);
+        const int off0 = (int)(ebase + (size_t)r0 * 648u) + 9 * 16 * g;
 #pragma unroll
-      for (int i = 0; i < 9; ++i) {
-        quads[i] = base[i];
+        for (int i = 0; i < 9; ++i) {
+          quads[i] = ink_wide_dlc_load16(wr, off0 + 16 * i);
+        }
+      } else {
+        const uint4* base =
+            (const uint4*)(dn + ebase + (size_t)r0 * 648u) + 9 * g;
+#pragma unroll
+        for (int i = 0; i < 9; ++i) {
+          quads[i] = base[i];
+        }
       }
       asm volatile("" ::: "memory");
 #pragma unroll
@@ -450,6 +515,7 @@ __device__ __forceinline__ void DownBody(const uint8_t* dn, size_t ebase,
 // Down. 8 waves x 4 steps x 3 row pairs = 192 outputs per block, 12 blocks per
 // distinct expert. The plan holds each expert's pairs; they run two at a time
 // behind a barrier.
+template <bool DLC>
 __global__ void InkMoeWideDown(const uint8_t* dn, const int8_t* hq,
                                const float* hd, float* partial,
                                const int* plan) {
@@ -464,16 +530,16 @@ __global__ void InkMoeWideDown(const uint8_t* dn, const int8_t* hq,
   const size_t eb = (size_t)e * 2304u * 648u;
   const int j0 = cb * kOut;
   if (pairs == 1) {
-    DownBody<1>(dn, eb, hq, hd, partial, plan, di, 0, j0);
+    DownBody<1, DLC>(dn, eb, hq, hd, partial, plan, di, 0, j0);
     return;
   }
   int c0 = 0;
   for (; c0 + 2 <= pairs; c0 += 2) {
-    DownBody<2>(dn, eb, hq, hd, partial, plan, di, c0, j0);
+    DownBody<2, DLC>(dn, eb, hq, hd, partial, plan, di, c0, j0);
     __syncthreads();
   }
   if (c0 < pairs) {
-    DownBody<1>(dn, eb, hq, hd, partial, plan, di, c0, j0);
+    DownBody<1, DLC>(dn, eb, hq, hd, partial, plan, di, c0, j0);
   }
 }
 
@@ -515,7 +581,7 @@ __device__ __forceinline__ void GateStep(const uint4 (&qa)[9],
   }
 }
 
-template <int R, bool MASKED, int W, int UN>
+template <int R, bool MASKED, int W, int UN, bool DLC>
 __global__ void __launch_bounds__(32 * W)
     InkMoeWideGatePlan(const uint8_t* gate_up, size_t rb_k, const int* plan,
                        const int8_t* xq, const float* xd, int8_t* hq,
@@ -541,18 +607,33 @@ __global__ void __launch_bounds__(32 * W)
   __shared__ float sh[R][OUT];
   __shared__ int s_f[64];
   const uint8_t* ebase = gate_up + (size_t)e * (size_t)(2 * n_ff) * rb_k;
+  const __amdgpu_buffer_rsrc_t wr = ink_wide_rsrc(ebase);
   const auto load = [&](int c, uint4(&qa)[9], uint4(&qu)[9]) {
     const int j = j_base + w * (UN * 3) + c * 3 + t;
-    const uint4* rg = (const uint4*)(ebase + (size_t)j * rb_k) + 9 * g;
-    const uint4* ru =
-        (const uint4*)(ebase + (size_t)(n_ff + j) * rb_k) + 9 * g;
+    if (DLC) {
+      const int og = 9 * 16 * g;
+      const int offg = (int)((size_t)j * rb_k) + og;
+      const int offu = (int)((size_t)(n_ff + j) * rb_k) + og;
 #pragma unroll
-    for (int i = 0; i < 9; ++i) {
-      qa[i] = rg[i];
-    }
+      for (int i = 0; i < 9; ++i) {
+        qa[i] = ink_wide_dlc_load16(wr, offg + 16 * i);
+      }
 #pragma unroll
-    for (int i = 0; i < 9; ++i) {
-      qu[i] = ru[i];
+      for (int i = 0; i < 9; ++i) {
+        qu[i] = ink_wide_dlc_load16(wr, offu + 16 * i);
+      }
+    } else {
+      const uint4* rg = (const uint4*)(ebase + (size_t)j * rb_k) + 9 * g;
+      const uint4* ru =
+          (const uint4*)(ebase + (size_t)(n_ff + j) * rb_k) + 9 * g;
+#pragma unroll
+      for (int i = 0; i < 9; ++i) {
+        qa[i] = rg[i];
+      }
+#pragma unroll
+      for (int i = 0; i < 9; ++i) {
+        qu[i] = ru[i];
+      }
     }
   };
   uint4 qa0[9], qu0[9];
@@ -765,8 +846,20 @@ int superroc_ink_moe_wide_down(int qtype, const void* down, size_t rb_ff,
       max_distinct > 64) {
     return SUPERROC_FP4_ERR_ARG;
   }
-  InkMoeWideDown<<<max_distinct * 12, 256, 0, stream>>>(
-      (const uint8_t*)down, hq, hd, partial, plan_d);
+  // The no-allocate loads are kept only up to four rows by default (the
+  // plain step and the common verify widths; see the note at ink_wide_rsrc);
+  // SUPERROC_INK_DLC extends them to the wider unions.
+  const bool dlc58 = ink_wide_dlc_rows58();
+  if (max_distinct <= 32 || dlc58) {
+    if (dlc58 && max_distinct > 32) {
+      ink_wide_dlc_note();
+    }
+    InkMoeWideDown<true><<<max_distinct * 12, 256, 0, stream>>>(
+        (const uint8_t*)down, hq, hd, partial, plan_d);
+  } else {
+    InkMoeWideDown<false><<<max_distinct * 12, 256, 0, stream>>>(
+        (const uint8_t*)down, hq, hd, partial, plan_d);
+  }
   return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK
                                          : SUPERROC_FP4_ERR_HIP;
 }
@@ -787,11 +880,25 @@ int superroc_ink_moe_wide_gate_plan(const void* gate_up, size_t rb_k,
   }
   constexpr int W = 4, UN = 16, BPE = 1152 / (W * UN * 3);
   const int grid = rows * n_used * BPE;
+  // The no-allocate loads are kept only up to four rows by default (see the
+  // note at ink_wide_rsrc); SUPERROC_INK_DLC extends them to rows 5-8.
+  const bool dlc58 = ink_wide_dlc_rows58();
 #define INK_WIDE_GATE_PLAN(RR)                                             \
   case RR:                                                                 \
-    InkMoeWideGatePlan<RR, (RR > 2), W, UN><<<grid, 32 * W, 0, stream>>>(  \
-        (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd, n_ff,       \
-        n_used, beta, lb);                                                 \
+    if (rows <= 4 || dlc58) {                                              \
+      if (dlc58 && rows > 4) {                                             \
+        ink_wide_dlc_note();                                               \
+      }                                                                    \
+      InkMoeWideGatePlan<RR, (RR > 2), W, UN, true>                       \
+          <<<grid, 32 * W, 0, stream>>>(                                  \
+              (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd,      \
+              n_ff, n_used, beta, lb);                                    \
+    } else {                                                              \
+      InkMoeWideGatePlan<RR, (RR > 2), W, UN, false>                      \
+          <<<grid, 32 * W, 0, stream>>>(                                  \
+              (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd,      \
+              n_ff, n_used, beta, lb);                                    \
+    }                                                                     \
     break
   switch (rows) {
     INK_WIDE_GATE_PLAN(1);

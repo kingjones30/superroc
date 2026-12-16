@@ -91,6 +91,25 @@ public:
     return expected;
   }
 
+  // Compare E[tokens]/cost for the current prefix and one extra draft
+  // before running that draft head. The first two drafts follow the usual
+  // gates. Their committed conditional acceptance estimates stay current
+  // even while deep rows are skipped, so a weak tail can recover.
+  [[nodiscard]] bool WorthExtending(std::size_t drafts, std::uint32_t context,
+                                    float chain_p,
+                                    float expected) const noexcept {
+    if (drafts >= limit_)
+      return false;
+    if (drafts < 2)
+      return true;
+    const float next = 0.5F * (Probability(0) + Probability(1));
+    const auto costs = MtpCycleCosts(context, 1);
+    // Use the full measured marginal price here. This decision avoids
+    // both recursive drafting and verification of the next row.
+    const float extra = costs[drafts + 1] - costs[drafts];
+    return chain_p * next * costs[drafts] > expected * extra;
+  }
+
   void Observe(std::size_t accepted, std::size_t drafted,
                std::uint32_t context = 0,
                std::uint32_t concurrency = 0) noexcept {
@@ -214,13 +233,18 @@ public:
   };
 
   [[nodiscard]] std::uint32_t Choose(std::span<const Row> rows,
-                                     std::uint32_t context) const noexcept {
+                                     std::uint32_t context,
+                                     bool ragged = false) const noexcept {
     if (rows.empty() || rows.size() > 8)
       return 0;
     const auto& cell = CellFor(rows.size(), context);
-    std::uint32_t cap = kMaxMtpDraftTokens;
-    for (const auto& row : rows)
-      cap = std::min(cap, row.budget);
+    // A finishing request only pays for the rows that fit its own
+    // remaining budget. PrepareDecode clamps each row independently.
+    std::uint32_t cap = ragged ? 0U : kMaxMtpDraftTokens;
+    for (const auto& row : rows) {
+      cap = ragged ? std::max(cap, std::min(kMaxMtpDraftTokens, row.budget))
+                   : std::min(cap, row.budget);
+    }
     if (cap == 0)
       return 0;
     // Periodic headless cycles measure the actual AR alternative, including
@@ -245,7 +269,7 @@ public:
     for (unsigned width = 1; width <= cap; ++width) {
       float expected = 0;
       for (const auto& row : rows)
-        expected += row.acceptance->ExpectedTokens(width);
+        expected += row.acceptance->ExpectedTokens(std::min(width, row.budget));
       const float score = expected / costs[width];
       if (score > best_score * 1.01F) {
         best_score = score;

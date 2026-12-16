@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -18,9 +19,18 @@
 #include "src/models/qwen/vision/prompt.hpp"
 #include "src/models/qwen38_flash_next/config.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
+#include "src/models/qwen38_flash_next/mtp_defaults.hpp"
 #include "src/models/qwen38_flash_next/mtp_policy.hpp"
+#include "src/models/qwen38_flash_next/mtp_speed.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
+#include "src/models/qwen38_flash_next/prefix_price.hpp"
 #include "src/models/qwen38_flash_next/prompt_lookup.hpp"
+#include "src/models/qwen38_flash_next/timed_router.hpp"
+#include "src/models/qwen38_flash_next/tool_route.hpp"
+
+namespace superroc::hip {
+class QwenDFlashGpuModel;
+}
 
 namespace superroc::core {
 class GgufReader;
@@ -33,6 +43,10 @@ struct MtpWeights;
 struct MtpCandidateLogits;
 class ContinuationAdapter;
 class ContinuationHooks;
+/// DFlash2 drafter bridge (dflash_bridge.hpp, included by engine.cpp only).
+/// One instance per speculative Session when SUPERROC_FN_DFLASH_MODEL is set;
+/// it owns all DFlash state. Sessions only track its target position.
+class DFlashBridge;
 
 /// Page-locked host floats: the device copies a frontier logit row straight
 /// into them without a staging copy or a wait.
@@ -108,6 +122,10 @@ public:
     return options_.max_context;
   }
   [[nodiscard]] bool HasMtp() const noexcept;
+  /// SUPERROC_FN_DFLASH_MODEL named a DFlash2 sidecar and Load set the
+  /// executor taps. Speculative sessions then require a bridge (CreateSession
+  /// fails without one); unset keeps ordinary MTP-only runs unchanged.
+  [[nodiscard]] bool HasDFlash() const noexcept;
   [[nodiscard]] std::uint32_t DecodeConcurrency() const noexcept {
     return options_.decode_concurrency;
   }
@@ -146,10 +164,32 @@ private:
   std::uint32_t copy_verify_rows_{0};
   /// SUPERROC_FN_COPY_VERIFY_ADAPT: let each session grow its copy width.
   bool copy_verify_adapt_{false};
+  /// Select greedy copy length by the estimated cost per accepted token.
+  bool copy_cost_{false};
   /// SUPERROC_FN_COPY_TRACE: one stderr summary line per request at its end.
   bool copy_trace_{false};
   /// Special tokens at the start of every session's draft table.
   std::uint32_t draft_specials_{0};
+  /// SUPERROC_FN_DFLASH_MODEL: DFlash2 sidecar path; empty disables the
+  /// hybrid. `dflash_layers_` holds the probe bridge's tap layers, already
+  /// installed on the executor; every session bridge must report the same.
+  std::string dflash_model_path_;
+  std::shared_ptr<const ::superroc::hip::QwenDFlashGpuModel> dflash_weights_;
+  unsigned dflash_peers_{1};
+  bool dflash_coalesce_{false};
+  bool dflash_inject_{false};
+  bool dflash_protect_{false};
+  std::vector<std::uint32_t> dflash_layers_;
+  /// SUPERROC_FN_DFLASH_TIMED=1: choose MTP vs DFlash2 per request by timed
+  /// DecodeStep cycles (timed_router.hpp). Only set with the hybrid above;
+  /// unset keeps the emitted-per-round trial policy byte-for-byte.
+  bool dflash_timed_{false};
+  unsigned prefix_price_{};
+  unsigned q4_dfa70_{};
+  unsigned price75_{};
+  unsigned speed99_{};
+  unsigned bias84_{};
+  unsigned mtp_reference_{};
   /// Prefix and special tokens: always in the small head.
   [[nodiscard]] bool InDraftSubset(std::int32_t token) const;
 
@@ -173,6 +213,17 @@ public:
   [[nodiscard]] bool Sync(std::span<const std::int32_t> prompt,
                           std::string* error_msg = nullptr,
                           std::span<const std::int32_t> next = {});
+  struct PrefillRequest {
+    Session* session;
+    std::span<const std::int32_t> prompt;
+    const std::function<void()>* logits_ready = nullptr;
+  };
+  /// Independent, cold text prompts. False with an empty error permits a
+  /// scalar retry. A dispatch error invalidates the entire submitted group.
+  /// On success a cancelled peer is invalid and must be discarded.
+  [[nodiscard]] static bool SyncBatch(std::span<const PrefillRequest> requests,
+                                      std::string* error_msg);
+
   /// Prefills through a stable text boundary in the same forward, returning
   /// a checkpoint of that boundary while the live session reaches prompt.
   [[nodiscard]] bool SyncThrough(std::span<const std::int32_t> prompt,
@@ -276,6 +327,7 @@ public:
   void SetCancellationCheck(std::function<bool()> check);
   [[nodiscard]] bool IsValid() const noexcept { return valid_; }
   [[nodiscard]] std::size_t AllocatedBytes() const noexcept;
+  void SetPreferMtp(bool worker, std::size_t budget);
   void ConfigureVision(std::shared_ptr<const qwen::vision::Prompt> prompt);
   /// A new request reusing cached context starts its own acceptance history.
   void ResetDraftPolicy();
@@ -289,6 +341,11 @@ public:
     /// Of drafted/accepted: proposals copied by prompt lookup.
     std::uint64_t lookup{0};
     std::uint64_t lookup_accepted{0};
+    /// Of cycles/drafted/accepted: cycles drafted by DFlash2. DFlash cycles
+    /// never count as MTP or lookup for policy purposes (see FinishDecode).
+    std::uint64_t dflash_cycles{0};
+    std::uint64_t dflash_drafted{0};
+    std::uint64_t dflash_accepted{0};
   };
   [[nodiscard]] const SpeculativeStats& Statistics() const noexcept {
     return stats_;
@@ -372,11 +429,13 @@ private:
   bool DraftCatchUp(std::int32_t next_token, bool propose,
                     std::string* error_msg,
                     MtpCandidateLogits* candidates = nullptr,
-                    bool draft_subset = false);
+                    bool draft_subset = false, bool gate_only = false,
+                    bool kv_only = false, unsigned mode64 = 0);
   bool DraftReplay(std::int32_t next_token, std::vector<std::int32_t>* replay,
                    std::int32_t* hidden_row, std::string* error_msg) const;
   static bool DraftCatchUpBatch(std::span<const AdvanceRequest> requests,
-                                std::string* error_msg);
+                                std::string* error_msg,
+                                bool cache_only = false);
   template<class Request>
   static bool RunIsolatedBatch(std::span<const Request> requests,
                                std::string* error_msg);
@@ -427,6 +486,10 @@ private:
   std::vector<float> verify_logits_;
   std::uint32_t hidden_base_{0};  ///< first position whose hidden row is kept
   MtpLengthController draft_length_;
+  MtpAdaptivePolicy adaptive_policy_;
+  Q4Chain66 chain66_policy_;
+  MtpLocalPrice local_price_;
+  MtpSpeedPolicy speed_policy_;  // Ephemeral, never serialized.
   /// SUPERROC_FN_COPY_VERIFY_ADAPT: the copy-verify width this request may use
   /// (rows; anchor + proposals), its ceiling, and whether adapting.
   std::uint32_t copy_verify_rows_{8};
@@ -435,6 +498,9 @@ private:
   /// SUPERROC_FN_COPY_VERIFY_ADAPT: accepted copy tokens since the current
   /// copy run began (a run starts at a fresh match).
   std::uint64_t copy_run_accepted_{0};
+  // Only observed copy positions count. A rejected suffix is never scored.
+  std::uint32_t copy_hits_{0};
+  std::uint32_t copy_misses_{0};
   /// SUPERROC_FN_COPY_TRACE: one line per request at its end.
   bool copy_trace_{false};
   bool copy_trace_open_{false};     ///< a request's trace window is open
@@ -449,6 +515,33 @@ private:
   std::vector<std::pair<std::uint32_t, std::uint32_t>> copy_trace_hist_;
   /// Index of tokens_ for prompt lookup (single-session MTP drafts).
   PromptLookup lookup_;
+  /// DFlash2 hybrid state; null bridge means the ordinary MTP path.
+  /// `dflash_pos_` is the next target position the bridge expects: propose
+  /// and append require it to equal the committed length, with `dflash_hash_`
+  /// over that token prefix. Routing trial: the first 8 DFlash rounds must
+  /// emit at least 2.5 tokens each or the session latches to MTP.
+  std::unique_ptr<DFlashBridge> dflash_;
+  std::uint32_t dflash_pos_{0};
+  ToolRoute tool_route_;
+  bool prefer_mtp_{false};
+  bool dflash_sync_{false};
+  std::uint64_t dflash_hash_{14695981039346656037ULL};
+  std::uint32_t dflash_prompt_{std::numeric_limits<std::uint32_t>::max()};
+  bool dflash_trial_done_{false};
+  bool dflash_slow_{false};
+  std::uint64_t dflash_rounds_{0};
+  std::uint64_t dflash_emitted_{0};
+  std::uint64_t dflash_mtp_rounds_{0};
+  /// Timed routing trial for the current request; idle unless the model set
+  /// dflash_timed_. Reset with every request (BeginCopyRequest) and context
+  /// (DFlashResetState). `timed_append_ns_` is the last FinishDecode bridge
+  /// append time, subtracted from MTP samples so keeping the bridge aligned
+  /// during its trial is not charged to MTP.
+  TimedRouter timed_router_;
+  DraftWindow draft_window_{};
+  Q4Price75 q4_price_{};
+  bool timed_final_logged_{false};
+  std::int64_t timed_append_ns_{0};
   SpeculativeStats stats_;
   std::shared_ptr<const qwen::vision::Prompt> image_prompt_;
   [[nodiscard]] std::span<const std::uint8_t> ImageIdentity(
@@ -459,12 +552,43 @@ private:
   /// This request's draft vocabulary; the device table follows it.
   MtpDraftVocab draft_vocab_;
   bool draft_vocab_stale_{false};
+  unsigned draft_vocab_mode64_{0};
   std::vector<std::int32_t> draft_added_;
   /// After the token history is replaced: the table restarts from it.
   void ForgetDraftVocab() noexcept { draft_vocab_stale_ = true; }
   /// Brings the draft table up to the committed tokens.
-  bool SyncDraftVocab(std::string* error_msg);
+  bool SyncDraftVocab(std::string* error_msg, unsigned mode64);
   [[nodiscard]] bool MtpEnabled() const noexcept;
+  /// Opens this session's DFlash bridge when the model opted in. A
+  /// speculative session fails creation without one; other sessions (and
+  /// ordinary MTP-only models) keep a null bridge and the old path.
+  bool InitDFlash(std::string* error_msg);
+  /// Appends the target feature rows of the just-committed tokens `ids` at
+  /// target `position`. Called only from Feed right after its Forward and
+  /// from FinishDecode after commit; a no-op without a bridge or once out
+  /// of sync. Runtime failures desync and log, never fail generation.
+  void DFlashAppendCommitted(std::uint32_t position,
+                             std::span<const std::int32_t> ids,
+                             std::span<const float>* staged = nullptr);
+  /// Marks the bridge unusable until Reset (batch, restore, long context or
+  /// a bridge/tap error) and logs the MTP fallback once per transition.
+  void DFlashDesync(const char* reason);
+  /// Bridge Reset plus position, prefix hash and routing trial back to an
+  /// empty, in-sync context. Counters restart; callers log first if needed.
+  void DFlashResetState();
+  /// One FN_DFLASH_SESSION stderr line with the routing counts since the
+  /// last reset; `when` names the flush point (end, reset, restore).
+  void DFlashLogCounts(const char* when) const;
+  /// Whether tokens_[0, upto) still hash to the appended prefix. Catches
+  /// in-place context rewrites that bypass Feed/FinishDecode.
+  [[nodiscard]] bool DFlashPrefixIntact(std::uint32_t upto) const;
+  /// Timed routing is live for this session (opt-in plus a bridge).
+  [[nodiscard]] bool TimedEnabled() const noexcept;
+  /// Clears the timed trial for a fresh request or context.
+  void TimedResetState() noexcept;
+  /// One machine-parseable FN_TIMED line with both aggregates, the choice
+  /// and its reason; a no-op without samples or after the final line.
+  void TimedLogFinal(const char* when);
 };
 
 /// Immutable session checkpoint. Committed cache rows may still reside in

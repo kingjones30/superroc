@@ -10,12 +10,16 @@
 //    rows over 64 experts: 64 distinct, 64 pairs on one expert, drawn ids;
 //  - the shared-tile rows attention (S2 and V6 forms) against one
 //    LaunchInkling2DecodeAttentionV2 call per row at pos0 + r: out bytes,
-//    2..4 rows, local (ring) and full-context visits, with and without the
+//    2..8 rows, local (ring) and full-context visits, with and without the
 //    gate epilogue. Rows whose split counts differ must be refused (no
-//    launch), which is what sends production to the per-row path.
+//    launch), which is what sends production to the per-row path. The V6
+//    form also runs over the int8 K/V shadow (both sides quantized by
+//    LaunchInkling2FullKvQuantRows, the reference V2 calls and the shared
+//    kernel on the shadow planes): the bytes must still match.
 // The decode switches the production recipe sets are exported first.
 // Exit 0 pass, 1 fail, 77 no HIP device.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -97,6 +101,31 @@ std::size_t DiffBytes(const std::vector<T>& a, const std::vector<T>& b) {
     diff += x[i] != y[i] ? 1 : 0;
   }
   return diff;
+}
+
+// Optional float tolerance (read per comparison, not cached): when set and
+// the attn byte compare fails, PASS requires out within atol of the
+// reference AND the partials' m/o slots byte-identical — the exactness
+// contract of the wave-per-row V6 form (only l's grouping moves).
+float TestAtol() {
+  const char* e = std::getenv("SUPERROC_INK_TEST_ATOL");
+  if (e == nullptr || e[0] == '\0') {
+    return 0.0F;
+  }
+  return static_cast<float>(std::atof(e));
+}
+
+// Optional float tolerance for the partials' o slots (read per comparison,
+// not cached): the wave-per-row form keeps o bit-identical, so with this
+// unset the tolerance mode below requires exactly that. The FUSED one-pass
+// form rescales o online, so its runs set this too; m must stay
+// byte-identical either way (order-free max of the same scores).
+float TestPoAtol() {
+  const char* e = std::getenv("SUPERROC_INK_TEST_POATOL");
+  if (e == nullptr || e[0] == '\0') {
+    return 0.0F;
+  }
+  return static_cast<float>(std::atof(e));
 }
 
 // ---- plan-fed gate + up ---------------------------------------------------
@@ -247,7 +276,7 @@ enum class Form { kS2, kV6 };
 
 void AttnCase(std::mt19937& rng, const std::string& name, Form form, bool ring,
               std::uint32_t plane_rows, std::uint32_t pos0, std::uint32_t rows,
-              bool with_gate, bool expect_refused) {
+              bool with_gate, bool expect_refused, bool kv8 = false) {
   const std::size_t qw = static_cast<std::size_t>(kHeads) * kDim;
   const std::size_t tw = static_cast<std::size_t>(kExtent + 1) * kHeads;
   const std::uint32_t scores_stride = plane_rows;
@@ -273,6 +302,13 @@ void AttnCase(std::mt19937& rng, const std::string& name, Form form, bool ring,
   float* d_g = DevAlloc<float>(gate.size());
   __half* d_k = DevAlloc<__half>(plane);
   __half* d_v = DevAlloc<__half>(plane);
+  // KV8 arm: the int8 shadow of the planes plus the [head][row] scales,
+  // quantized by the production catch-up kernel over the whole plane.
+  std::int8_t* d_k8 = kv8 ? DevAlloc<std::int8_t>(plane) : nullptr;
+  std::int8_t* d_v8 = kv8 ? DevAlloc<std::int8_t>(plane) : nullptr;
+  const std::size_t scales = static_cast<std::size_t>(kKv) * plane_rows;
+  float* d_k8s = kv8 ? DevAlloc<float>(scales) : nullptr;
+  float* d_v8s = kv8 ? DevAlloc<float>(scales) : nullptr;
   float* d_sa = DevAlloc<float>(sw * rows);
   float* d_sb = DevAlloc<float>(sw * rows);
   float* d_oa = DevAlloc<float>(qw * rows);
@@ -280,12 +316,22 @@ void AttnCase(std::mt19937& rng, const std::string& name, Form form, bool ring,
   float* d_pa = DevAlloc<float>(pw * rows);
   float* d_pb = DevAlloc<float>(pw * rows);
   bool ok = d_q && d_t && d_g && d_k && d_v && d_sa && d_sb && d_oa && d_ob &&
-            d_pa && d_pb && ToDev(q, d_q) && ToDev(table, d_t) &&
-            ToDev(gate, d_g) && ToDev(kh, d_k) && ToDev(vh, d_v);
+            d_pa && d_pb && (!kv8 || (d_k8 && d_v8 && d_k8s && d_v8s)) &&
+            ToDev(q, d_q) && ToDev(table, d_t) && ToDev(gate, d_g) &&
+            ToDev(kh, d_k) && ToDev(vh, d_v);
   bool ran = false;
+  if (ok && kv8) {
+    superroc::hip::LaunchInkling2FullKvQuantRows(d_k, d_v, d_k8, d_v8, d_k8s,
+                                                 d_v8s, kKv, kDim, plane_rows,
+                                                 0, plane_rows, nullptr);
+    ok = HipOk(hipDeviceSynchronize(), "kv8 quant");
+  }
   if (ok) {
     try {
-      // Reference: one V2 call per row at its own position.
+      // Reference: one V2 call per row at its own position. The kv8 arm
+      // hands both sides the same int8 shadow: the reference routes the
+      // int8 V6 kernel, so the shared-rows kernel's int8 variant must
+      // match it bit for bit.
       for (std::uint32_t r = 0; r < rows; ++r) {
         const std::uint32_t pos = pos0 + r;
         const std::uint32_t n_cells =
@@ -295,7 +341,9 @@ void AttnCase(std::mt19937& rng, const std::string& name, Form form, bool ring,
             d_q + r * qw, d_k, d_v, d_t + r * tw, d_sa + r * sw, scores_stride,
             d_oa + r * qw, d_pa + r * pw, kHeads, kKv, kDim, n_cells,
             plane_rows, ring ? 1U : 0U, pos, kExtent, nullptr,
-            with_gate ? d_g + r * qw : nullptr);
+            with_gate ? d_g + r * qw : nullptr, nullptr, nullptr,
+            kv8 ? d_k8 : nullptr, kv8 ? d_v8 : nullptr, kv8 ? d_k8s : nullptr,
+            kv8 ? d_v8s : nullptr);
       }
       const float* g = with_gate ? d_g : nullptr;
       if (form == Form::kS2) {
@@ -307,7 +355,8 @@ void AttnCase(std::mt19937& rng, const std::string& name, Form form, bool ring,
         ran = superroc::hip::LaunchInkling2DecodeAttentionV6SharedRows(
             d_q, qw, d_k, d_v, d_t, tw, d_sb, scores_stride, sw, d_ob, qw, d_pb,
             pw, kHeads, kKv, kDim, plane_rows, pos0, kExtent, rows, nullptr, g,
-            qw);
+            qw, kv8 ? d_k8 : nullptr, kv8 ? d_v8 : nullptr,
+            kv8 ? d_k8s : nullptr, kv8 ? d_v8s : nullptr);
       }
     } catch (const std::exception& e) {
       std::cerr << "FAIL " << name << " threw: " << e.what() << "\n";
@@ -325,13 +374,61 @@ void AttnCase(std::mt19937& rng, const std::string& name, Form form, bool ring,
   } else if (!ran) {
     Report(cas, false, "refused (expected a launch)");
   } else {
-    const std::size_t diff =
-        DiffBytes(FromDev(d_oa, qw * rows), FromDev(d_ob, qw * rows));
-    Report(cas, diff == 0, "out diffbytes=" + std::to_string(diff));
+    const std::vector<float> oa = FromDev(d_oa, qw * rows);
+    const std::vector<float> ob = FromDev(d_ob, qw * rows);
+    const std::size_t diff = DiffBytes(oa, ob);
+    if (diff == 0) {
+      Report(cas, true, "out diffbytes=0");
+    } else if (TestAtol() <= 0.0F) {
+      Report(cas, false, "out diffbytes=" + std::to_string(diff));
+    } else {
+      // Tolerance mode (SUPERROC_INK_TEST_ATOL): the wave-per-row form keeps
+      // m and the o vectors bit-identical (same WMMA chains, order-free
+      // max), so only the l slots of the partials may differ, by rounding;
+      // out must sit within atol of the reference. The fused one-pass form
+      // (SUPERROC_INK_TEST_POATOL set) additionally rescales o online, so
+      // its o slots may differ too and must sit within poatol; m stays
+      // byte-identical either way. Partials layout per (head, split):
+      // [m, l, o x dim].
+      float mx = 0.0F;
+      for (std::size_t i = 0; i < oa.size(); ++i) {
+        mx = std::max(mx, std::fabs(oa[i] - ob[i]));
+      }
+      const std::vector<float> pa = FromDev(d_pa, pw * rows);
+      const std::vector<float> pb = FromDev(d_pb, pw * rows);
+      const std::size_t slot = static_cast<std::size_t>(kDim) + 2;
+      std::size_t m_diff = 0;
+      std::size_t o_diff = 0;
+      std::size_t l_diff = 0;
+      float o_maxabs = 0.0F;
+      for (std::size_t i = 0; i < pa.size(); ++i) {
+        if (pa[i] != pb[i]) {
+          const std::size_t s = i % slot;
+          if (s == 1) {
+            ++l_diff;
+          } else if (s == 0) {
+            ++m_diff;
+          } else {
+            ++o_diff;
+            o_maxabs = std::max(o_maxabs, std::fabs(pa[i] - pb[i]));
+          }
+        }
+      }
+      const bool o_ok =
+          o_diff == 0 || (TestPoAtol() > 0.0F && o_maxabs <= TestPoAtol());
+      Report(cas, mx <= TestAtol() && m_diff == 0 && o_ok,
+             "out diffbytes=" + std::to_string(diff) + " maxabs=" +
+                 std::to_string(mx) + " m_diff=" + std::to_string(m_diff) +
+                 " o_diff=" + std::to_string(o_diff) +
+                 " o_maxabs=" + std::to_string(o_maxabs) +
+                 " l_diff=" + std::to_string(l_diff));
+    }
   }
   for (void* p : {static_cast<void*>(d_q), static_cast<void*>(d_t),
                   static_cast<void*>(d_g), static_cast<void*>(d_k),
-                  static_cast<void*>(d_v), static_cast<void*>(d_sa),
+                  static_cast<void*>(d_v), static_cast<void*>(d_k8),
+                  static_cast<void*>(d_v8), static_cast<void*>(d_k8s),
+                  static_cast<void*>(d_v8s), static_cast<void*>(d_sa),
                   static_cast<void*>(d_sb), static_cast<void*>(d_oa),
                   static_cast<void*>(d_ob), static_cast<void*>(d_pa),
                   static_cast<void*>(d_pb)}) {
@@ -341,7 +438,7 @@ void AttnCase(std::mt19937& rng, const std::string& name, Form form, bool ring,
 
 void AttnCases(std::mt19937& rng) {
   const std::uint32_t local_rows = kWindow + 2048;  // window + one chunk
-  for (std::uint32_t rows = 2; rows <= 4; ++rows) {
+  for (std::uint32_t rows = 2; rows <= 8; ++rows) {
     for (int g = 0; g < 2; ++g) {
       const bool gate = g == 1;
       // Local visit past the window: every row sees 1024 cells.
@@ -354,11 +451,18 @@ void AttnCases(std::mt19937& rng) {
       AttnCase(rng, "s2-full", Form::kS2, false, 4096, 101, rows, gate, false);
       // Full-context visit past 1024 cells.
       AttnCase(rng, "v6-full", Form::kV6, false, 4096, 2001, rows, gate, false);
+      // Full-context visit past 1024 cells over the int8 shadow: the
+      // reference V2 calls and the shared-rows kernel both read the
+      // shadow, so the bytes must still match.
+      AttnCase(rng, "v6-full-kv8", Form::kV6, false, 4096, 2001, rows, gate,
+               false, true);
     }
   }
   // Rows whose split counts differ are refused.
   AttnCase(rng, "s2-split-edge", Form::kS2, false, 4096, 62, 4, false, true);
   AttnCase(rng, "v6-split-edge", Form::kV6, false, 8192, 2046, 4, false, true);
+  AttnCase(rng, "s2-split-edge", Form::kS2, false, 4096, 62, 8, false, true);
+  AttnCase(rng, "v6-split-edge", Form::kV6, false, 8192, 2046, 8, false, true);
 }
 
 }  // namespace

@@ -133,6 +133,15 @@ SUPERROC_FP4_HD inline float superroc_fp4_ue4m3_half(uint8_t e) {
   return superroc_fp4_u32_as_f32(bits);
 }
 
+// Only for a single unsigned E4M3 scale shared by both 16-value dots.
+// abs(a+b) <= 40960, times a four-bit significand fits FP32 exactly.
+// At scale +0 the original sum is -0 iff both inputs are negative.
+// Their bitwise AND keeps that sign even for unequal opposite signs.
+SUPERROC_FP4_HD inline float superroc_fp4_scaled35(float scale, int a, int b) {
+  const int dot = scale == 0.f ? (a & b) : (a + b);
+  return scale * static_cast<float>(dot);
+}
+
 // Fork rocmfp4_decode: mag = m<=4 ? m : 2m-4, sign bit 3.
 // Equivalent to S2 mmf16dq_rocmfp4_value for m in 0..7, except code 8 is +0.
 SUPERROC_FP4_HD inline int superroc_fp4_rocmfp4_code(uint32_t q) {

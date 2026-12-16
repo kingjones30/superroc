@@ -201,6 +201,7 @@ public:
   }
 
   /// Memory-maps a .gguf file from disk and parses metadata and tensor headers.
+  /// loom-gguf:DIR[#PRESET] explicitly selects local text target weights only.
   [[nodiscard]] static std::unique_ptr<GgufReader> OpenFile(
       const std::filesystem::path& path, std::string* error_msg = nullptr,
       FileRole role = FileRole::kModel);
@@ -319,7 +320,7 @@ private:
       const std::filesystem::path& path, std::string* error_msg);
   [[nodiscard]] static std::unique_ptr<GgufReader> OpenSplitFileSet(
       const std::filesystem::path& path, std::unique_ptr<GgufReader> first,
-      std::string* error_msg);
+      std::string* error_msg, std::span<const std::filesystem::path> declared);
   /// SUPERROC_TENSOR_OVERLAY names a GGUF whose tensors are read in place of
   /// the copies of the same name, so a few sharper tensors need no new model
   /// file. A tensor the model does not have is ignored; other dimensions are

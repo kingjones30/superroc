@@ -343,6 +343,19 @@ std::optional<std::size_t> SystemMemTotalBytes() {
   return ClampToSize(*total);
 }
 
+// Prefer a prefix boundary aligned with sparse attention and the large
+// prompt kernels. A new checkpoint is optional, its rows never exceed
+// what the cache matched. This policy applies only to a new branch.
+std::size_t FnSharedGridCut(std::size_t common, std::size_t prompt,
+                            std::size_t minimum_shared) {
+  constexpr std::size_t grid = 64;
+  constexpr std::size_t tail = 128;
+  if (common >= prompt || prompt <= tail)
+    return 0;
+  const auto cut = std::min(common, prompt - tail) / grid * grid;
+  return cut >= minimum_shared ? cut : 0;
+}
+
 }  // namespace
 
 bool SuperrocCanonicalCache() {
@@ -1645,6 +1658,8 @@ struct TextRunnerPool::Request::Impl {
       return;
     }
     prompt_snapshot_attempted = true;
+    if (skip_private_copies)
+      return;
 
     TextRunnerCapabilities capabilities;
     try {
@@ -1881,6 +1896,8 @@ struct TextRunnerPool::Request::Impl {
   void CaptureBoundarySnapshot(
       std::size_t position, bool history, bool shared,
       SnapshotPurpose purpose = SnapshotPurpose::kHistory) noexcept {
+    if (skip_private_copies && !shared)
+      return;
     if (!overlap_snapshots) {
       // A single execution slot has no peer work to overlap with the copy.
       CaptureBoundarySnapshotNow(position, history, shared, purpose);
@@ -2036,10 +2053,13 @@ struct TextRunnerPool::Request::Impl {
     return context ? context->CacheIdentity(token_count)
                    : std::span<const std::uint8_t>{};
   }
+  bool skip_private_copies{false};
   bool prompt_snapshot_attempted{false};
   // Canonical cache with a cut rule (see the constructor): no prompt target,
   // and every cut leaves this many rows on both sides. Zero otherwise.
   std::size_t canonical_min_pass{0};
+  // A new aligned shared point eligible for a dual in-pass capture.
+  std::size_t fn_shared_grid_point{0};
   std::shared_ptr<const TextRunnerSnapshot> prompt_snapshot;
   /// Dual in-pass capture: the earlier P snapshot of the
   /// pair, published first as history; refused or mismatched P captures
@@ -2082,6 +2102,19 @@ std::optional<TextDecodeSelection>
 TextRunnerPool::Request::PreviewFirstToken() {
   if (!impl_ || !impl_->decode_ready || !impl_->generated.empty() ||
       impl_->pending_selection || impl_->stopped)
+    return std::nullopt;
+  auto sampler = impl_->sampler;
+  return impl_->runner->PreviewFirstToken(
+      dynamic_cast<TextRunnerState&>(impl_->lease.state()), sampler);
+}
+
+std::optional<TextDecodeSelection>
+TextRunnerPool::Request::PreviewVerifiedNext() {
+  if (!impl_ || !impl_->decode_ready || impl_->generated.empty() ||
+      impl_->pending_selection || impl_->stopped ||
+      impl_->sampler.config().temperature != 0.F ||
+      impl_->sampler.config().constraint ||
+      impl_->sampler.config().uses_random_sampling())
     return std::nullopt;
   auto sampler = impl_->sampler;
   return impl_->runner->PreviewFirstToken(
@@ -2328,6 +2361,12 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
     if (pair_point && *pair_point <= impl_->prefill_offset)
       pair_point.reset();
   }
+  if (pair_eligible && !pair_point &&
+      impl_->fn_shared_grid_point > impl_->prefill_offset &&
+      impl_->prompt.size() - impl_->fn_shared_grid_point <= 256 &&
+      std::ranges::binary_search(impl_->checkpoints,
+                                 impl_->fn_shared_grid_point))
+    pair_point = impl_->fn_shared_grid_point;
   if (pair_point) {
     std::vector<std::size_t> others = impl_->checkpoints;
     (void)std::erase(others, *pair_point);
@@ -2442,10 +2481,11 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
       in_pass = true;
       if (impl_->lease.component())
         bytes = impl_->lease.CaptureBytes(snapshot_position);
-      stable_keep = impl_->lease.TryReserveSnapshot(
-          *bytes, snapshot_position,
-          impl_->retain_fallback && impl_->fallback_position == 0,
-          SnapshotPurpose::kContinuation, impl_->snapshot_tokens);
+      stable_keep = !impl_->skip_private_copies &&
+                    impl_->lease.TryReserveSnapshot(
+                        *bytes, snapshot_position,
+                        impl_->retain_fallback && impl_->fallback_position == 0,
+                        SnapshotPurpose::kContinuation, impl_->snapshot_tokens);
       const char* dropped = stable_keep ? nullptr : "reservation";
       if (stable_keep &&
           FloorRefusesSnapshotBytes(impl_->floor_bytes, *bytes)) {
@@ -2459,7 +2499,7 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
       impl_->retain_snapshot = stable_keep;
       if (stable_keep)
         impl_->snapshot_bytes = *bytes;
-      else
+      else if (!impl_->skip_private_copies)
         impl_->DropInPassCapture("stable", snapshot_position, dropped);
       if (pair_point && pair_erased) {
         // Reserve order: S above, then P. P is reserved only beside a kept
@@ -3008,6 +3048,77 @@ TextExecutionPlan TextRunnerPool::SelectDecodePlan(
   return *serial;
 }
 
+bool TextRunnerPool::TryPrefillCold(std::span<Request*> requests) {
+  const bool tri = requests.size() == 3;
+  const auto* flag = ::superroc::core::GetEnv("SUPERROC_TRI129");
+  if (requests.size() != 2 && !(tri && flag && std::string_view(flag) == "1"))
+    return false;
+  const auto& runner = *impl_->validated.runner;
+  const auto caps = impl_->validated.descriptor.capabilities;
+  std::size_t rows = 0;
+  for (auto* request : requests) {
+    if (!request || !*request ||
+        request->impl_->runner != impl_->validated.runner)
+      return false;
+    auto& r = *request->impl_;
+    // All rows must be plain chat, or all plain workers whose individual
+    // budget hints were already installed by SetPromptContext on lease.
+    if (bool(r.context) != bool(requests.front()->impl_->context) ||
+        (r.context &&
+         (!r.context->PlainWorker() || !r.context->cache_identity.empty() ||
+          !r.context->cache_prefixes.empty())))
+      return false;
+    if (r.prefill_offset || r.decode_ready || !r.state_reusable || r.stopped ||
+        r.pending_selection || r.disk_store || r.canonical_min_pass ||
+        r.lease.cache_hit() || r.lease.cached_tokens() ||
+        !r.boundaries.empty() || !r.checkpoints.empty() ||
+        r.snapshot_future.valid() || r.prompt_snapshot ||
+        r.snapshot_tokens.size() != r.prompt.size() ||
+        r.stable_prefix_position ||
+        (caps.snapshot && !r.prompt_snapshot_attempted) ||
+        r.prompt.size() < 32 || r.prompt.size() >= 64 || (tri && r.context) ||
+        (rows += r.prompt.size()) >= (tri ? 128U : 96U))
+      return false;
+  }
+  auto input = [](Request* request) -> TextRunnerColdInput {
+    auto& r = *request->impl_;
+    return {dynamic_cast<TextRunnerState&>(r.lease.state()), r.prompt,
+            r.prompt_logits_hook ? &r.prompt_logits_hook : nullptr};
+  };
+  const TextRunnerColdInput storage[]{input(requests[0]), input(requests[1]),
+                                      input(requests.back())};
+  const auto inputs = std::span(storage).first(requests.size());
+  for (std::size_t i = 1; i < inputs.size(); ++i)
+    for (std::size_t j = 0; j < i; ++j)
+      if (&inputs[i].state.get() == &inputs[j].state.get())
+        return false;
+
+  // As in Request::Prefill, allow a bounded pass to finish even if a client
+  // disconnects. The scheduler checks each client again before publication.
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    auto& r = *requests[i]->impl_;
+    auto& state = inputs[i].state.get();
+    r.state_reusable = false;
+    state.SetRequestPromptTokens(r.prompt.size());
+    runner.SetPrefillSampling(state, r.sampler.config());
+    if (caps.partial_prefill_retention && r.cancelled)
+      state.SetCancellationCheck({});
+    r.lease.PreparePrefill(r.prompt.size());
+  }
+  const bool consumed = runner.TryPrefillCold(inputs);
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    auto& r = *requests[i]->impl_;
+    if (caps.partial_prefill_retention && r.cancelled)
+      inputs[i].state.get().SetCancellationCheck(r.cancelled);
+    if (consumed) {
+      r.prefill_offset = r.prompt.size();
+      r.decode_ready = true;
+    }
+    r.state_reusable = true;
+  }
+  return consumed;
+}
+
 std::vector<std::exception_ptr> TextRunnerPool::AdvanceBatch(
     std::span<Request*> requests, const TextExecutionPlan& plan) {
   if (plan.kind != TextExecutionPlanKind::kBatched || requests.size() < 2 ||
@@ -3169,6 +3280,25 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
         std::move(context), cache_prefix_tokens, capacity() > 1,
         impl_->snapshot_floor_bytes));
     request.impl_->cancelled = is_cancelled;
+    // For independent cold text requests, skip this request's planned
+    // snapshots. A live frontier and scheduler-requested checkpoints may
+    // still be published. This is a throughput option, not a privacy mode.
+    // Different pass cuts can change rounding. Keep canonical and image
+    // requests on their normal paths and never bypass a warm request.
+    static const bool cold = [] {
+      const char* e = ::superroc::core::GetEnv("SUPERROC_COLD_NO_SNAPSHOTS");
+      return e && e[0] == '1' && e[1] == '\0';
+    }();
+    auto& state = *request.impl_;
+    if (cold && !reuse_prompt && !SuperrocCanonicalCache() &&
+        !state.lease.cache_hit() && state.prefill_offset == 0 &&
+        (!state.context || (state.context->cache_identity.empty() &&
+                            state.context->cache_prefixes.empty()))) {
+      state.checkpoints.clear();
+      state.stable_prefix_position = 0;
+      state.snapshot_tokens = state.prompt;
+      state.prompt_snapshot_attempted = true;
+    }
     if (reuse_prompt) {
       const auto common = impl_->component_cache->CachedPrefixTokens(
           request.prompt(), request.impl_->context.get(), true);
@@ -3177,8 +3307,33 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
           (common + Request::kSharedCheckpointSlack < request.prompt_tokens() ||
            (impl_->shared_prefix_max_boundaries &&
             common >= impl_->shared_prefix_min_tokens &&
-            common < request.prompt_tokens())))
-        (void)request.ShareCheckpoint(common);
+            common < request.prompt_tokens()))) {
+        static const bool grid = [] {
+          const char* value =
+              ::superroc::core::GetEnv("SUPERROC_FN_SHARED_GRID");
+          return value && std::strcmp(value, "1") == 0;
+        }();
+        // Ordinary first branch, without a disk tier or a custom plan.
+        // Leave warm continuations, images and canonical policy alone.
+        if (grid && state.prefill_offset == 0 && capacity() == 1 &&
+            !SuperrocCanonicalCache() && !impl_->disk_store &&
+            impl_->validated.descriptor.state_abi ==
+                "qwen38-flash-next-rocm-session-v1" &&
+            state.checkpoints.empty() && !SuperrocTailCaptureTokens() &&
+            (!state.context || (state.context->cache_identity.empty() &&
+                                state.context->cache_prefixes.empty()))) {
+          const auto target = FnSharedGridCut(common, request.prompt_tokens(),
+                                              Request::kSharedPrefixMinTokens);
+          if (target && request.ShareCheckpoint(target) == target) {
+            state.fn_shared_grid_point = target;
+            std::fprintf(stderr,
+                         "FN_SHARED_GRID common=%zu target=%zu rows=%zu\n",
+                         common, target, request.prompt_tokens());
+          }
+        } else {
+          (void)request.ShareCheckpoint(common);
+        }
+      }
     }
     return request;
   }
@@ -3361,6 +3516,27 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
       std::move(context), cache_prefix_tokens, impl_->cache->capacity() > 1,
       impl_->snapshot_floor_bytes));
   request.impl_->cancelled = is_cancelled;
+  // Leave all pass boundaries intact. Flint's prefill rounding depends on
+  // pass shape. A single cold caller can avoid private copies at those
+  // boundaries, while advancing the snapshot target as usual. A later
+  // warm request can still use the live frontier, but gets no new fallback.
+  static const bool skip_cold_copies = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_COLD_SKIP_COPIES");
+    return e && std::string_view(e) == "1";
+  }();
+  auto& cold_state = *request.impl_;
+  if (skip_cold_copies && !reuse_prompt && capacity() == 1 &&
+      !impl_->disk_store && !SuperrocCanonicalCache() &&
+      !cold_state.lease.cache_hit() && cold_state.prefill_offset == 0 &&
+      (!cold_state.context || (cold_state.context->cache_identity.empty() &&
+                               cold_state.context->cache_prefixes.empty()))) {
+    cold_state.skip_private_copies = true;
+    static const bool logged = [] {
+      std::fprintf(stderr, "SUPERROC_COLD_SKIP_COPIES 1 (preserve cuts)\n");
+      return true;
+    }();
+    (void)logged;
+  }
   // Prompts that diverge from a retained one after a long common prefix,
   // such as new conversations under one system prompt, publish a checkpoint
   // at the divergence point. Later prompts sharing it restore it exactly

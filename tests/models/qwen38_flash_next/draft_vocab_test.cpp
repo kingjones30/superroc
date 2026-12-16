@@ -137,6 +137,67 @@ void CheckDraftHeadSwitch() {
           "sidecar did not keep the sidecar head");
 }
 
+static_assert(qfn::Q4Mtp64Mode(nullptr) == 0 && qfn::Q4Mtp64Mode("") == 0);
+static_assert(qfn::Q4Mtp64Mode("0") == 0 && qfn::Q4Mtp64Mode("1x") == 0);
+static_assert(qfn::Q4Mtp64Mode("4") == 0 && qfn::Q4Mtp64Mode("3") == 3);
+static_assert(qfn::Q4Mtp64Rows(0, false) == 0);
+static_assert(qfn::Q4Mtp64Rows(1, false) == 32768);
+static_assert(qfn::Q4Mtp64Rows(1, true) == 16384);
+static_assert(qfn::Q4Mtp64Rows(2, false) == 16384);
+static_assert(qfn::Q4Mtp64Rows(2, true) == 8192);
+static_assert(qfn::Q4Mtp64Rows(3, false) == 98304);
+static_assert(qfn::Q4Mtp64Rows(3, true) == 32768);
+
+void CheckQ4Mtp64() {
+  for (unsigned mode : {1U, 2U, 3U}) {
+    const auto lo = static_cast<std::int32_t>(qfn::Q4Mtp64Rows(mode, true));
+    const auto hi = static_cast<std::int32_t>(qfn::Q4Mtp64Rows(mode, false));
+    const auto ordinary = [](std::int32_t id) {
+      return (id >= 0 && id < 98304) || id == 248100;
+    };
+    const auto compact = [&](std::int32_t id) {
+      return qfn::Q4Mtp64Common(id, ordinary(id), mode);
+    };
+    std::vector<std::int32_t> ids{lo - 1, lo, hi - 1, hi, 120000, lo, 248100};
+    qfn::MtpDraftVocab vocab(5);
+    std::vector<std::int32_t> added;
+    vocab.CatchUp(ids, compact, &added);
+    Require(added == std::vector<std::int32_t>{lo, hi - 1, hi, 120000},
+            "outlier order or duplicate");
+    Require(!vocab.Quiet() && vocab.Q4Mtp64Room(),
+            "paid outliers expanded head");
+    for (auto prefix : {lo, hi}) {
+      for (auto id : ids) {
+        int hits = (id < prefix) + (id == 248100);
+        for (auto row : vocab.rare())
+          hits += row >= prefix && row == id;
+        Require(hits == 1, "tabled duplicate altered top-k");
+      }
+    }
+    ids.push_back(180000);
+    vocab.CatchUp(ids, compact, nullptr);
+    Require(!vocab.Q4Mtp64Room(), "saturation failed to disable the tier");
+    added.clear();
+    vocab.Reset();
+    vocab.CatchUp(
+        ids,
+        [&](std::int32_t id) {
+          return qfn::Q4Mtp64Common(id, ordinary(id), 0);
+        },
+        &added);
+    Require(added.size() == (mode == 3 ? 3U : 2U), "stock table not restored");
+  }
+}
+
+static_assert(qfn::MtpPrefixRows(2048, 248320, "32768", "65536") == 32768);
+static_assert(qfn::MtpPrefixRows(2560, 248320, "32768", nullptr) == 98304);
+static_assert(qfn::MtpPrefixRows(2048, 248320, nullptr, "65536") == 98304);
+static_assert(qfn::MtpPrefixRows(2560, 248320, nullptr, "65536") == 65536);
+static_assert(qfn::MtpPrefixRows(2560, 248320, nullptr, "32768") == 32768);
+static_assert(qfn::MtpPrefixRows(2560, 248320, nullptr, "32768x") == 98304);
+static_assert(qfn::MtpPrefixRows(2560, 248319, nullptr, "65536") == 98304);
+static_assert(qfn::MtpPrefixRows(4096, 248320, "32768", "65536") == 98304);
+
 int main() {
   try {
     CheckCommonText();
@@ -144,6 +205,7 @@ int main() {
     CheckCapacity();
     CheckReset();
     CheckEligibility();
+    CheckQ4Mtp64();
     CheckDraftHeadPlan();
     CheckDraftHeadSwitch();
   } catch (const std::exception& e) {

@@ -59,6 +59,20 @@ public:
     std::size_t length{0};  ///< matched context tokens (>= kKeyTokens)
   };
 
+  // A greedy anchor can close a short repeated period. Require two full
+  // periods in the existing matched suffix, then repeat just that unit.
+  // The target still checks every proposal. No unverified output is stored.
+  static constexpr std::size_t RepeatPeriod(Match match, std::size_t indexed,
+                                            std::size_t committed,
+                                            std::size_t chain, bool greedy) {
+    if (!greedy || chain != 1 || indexed != committed ||
+        match.start >= committed || match.length < kMinMatch ||
+        match.length > match.start || committed - match.start >= 8)
+      return 0;
+    const auto period = committed - match.start + 1;
+    return period <= match.length / 2 ? period : 0;
+  }
+
   /// Copy state the index cannot rebuild from the tokens. Session snapshots
   /// carry it, so a restored session copies as the original would have and
   /// seeded sampled output replays.
@@ -164,7 +178,8 @@ public:
   /// chain (anchor and drafts); `committed` must extend the indexed prefix.
   [[nodiscard]] Match Find(std::span<const std::int32_t> committed,
                            std::span<const std::int32_t> tail,
-                           std::size_t minimum = kMinMatch) const {
+                           std::size_t minimum = kMinMatch,
+                           bool deep = false) const {
     const std::size_t context = committed.size() + tail.size();
     const std::size_t available =
         request_start_ == kNoResume
@@ -183,7 +198,8 @@ public:
     }
     Match best{};
     std::uint32_t end = head_.Find(Key(key_tokens));
-    for (std::size_t n = 0; n < kMaxCandidates && end != kNone; ++n) {
+    const std::size_t limit = deep ? 128 : kMaxCandidates;
+    for (std::size_t n = 0; n < limit && end != kNone; ++n) {
       // An occurrence ending at `end` proposes committed[end...]. The key
       // itself matched; extend backwards against the context.
       std::size_t length = kKeyTokens;
@@ -195,6 +211,9 @@ public:
       if (end < prev_.size() && length > best.length &&
           (length >= minimum || (resumes && length >= kResumeMinMatch))) {
         best = {end, length};
+        if (best.length >= max_match) {
+          break;
+        }
       }
       end = prev_[end];
     }

@@ -26,9 +26,58 @@ namespace superroc::models::qwen38_flash_next {
 /// corrected against the distribution they were drawn from.
 inline constexpr std::uint32_t kMtpDraftVocab = 98304;
 
+/// Optional small projection for the two known draft vocabularies.
+/// Keep the legacy 2048-wide option scoped to that model. A separate
+/// switch prevents an inherited setting from changing Flash-Next.
+inline constexpr std::uint32_t MtpPrefixRows(std::uint32_t hidden,
+                                             std::uint32_t vocab,
+                                             const char* q4,
+                                             const char* flash_next) {
+  if (vocab != 248320)
+    return kMtpDraftVocab;
+  const char* value =
+      hidden == 2048 ? q4 : (hidden == 2560 ? flash_next : nullptr);
+  if (value) {
+    const std::string_view rows(value);
+    if (rows == "32768" || rows == "65536")
+      return rows == "32768" ? 32768U : 65536U;
+  }
+  return kMtpDraftVocab;
+}
+
 /// Rows of the per-request table: the special tokens, then the request's own
 /// tokens above kMtpDraftVocab in first-use order.
 inline constexpr std::uint32_t kMtpDraftExtraRows = 1024;
+
+// Opt-in short, single-user, greedy MTP draft prefixes. A larger first
+// proposal protects the most important decision. Every shorter prefix still
+// scores the request's committed outliers in the same session table.
+[[nodiscard]] constexpr unsigned Q4Mtp64Mode(const char* p) noexcept {
+  return p && p[0] >= '1' && p[0] <= '3' && p[1] == '\0'
+             ? static_cast<unsigned>(p[0] - '0')
+             : 0U;
+}
+
+[[nodiscard]] constexpr std::uint32_t Q4Mtp64Rows(unsigned mode,
+                                                  bool recursive) noexcept {
+  if (mode == 1)
+    return recursive ? 16384U : 32768U;
+  if (mode == 2)
+    return recursive ? 8192U : 16384U;
+  if (mode == 3)
+    return recursive ? 32768U : kMtpDraftVocab;
+  return 0;
+}
+
+// The table starts with the fixed specials above the ordinary prefix.
+// Tokens between the small and ordinary prefixes now need a table slot too.
+// When a wider step includes a tabled ID, mask its duplicate before top-k.
+[[nodiscard]] constexpr bool Q4Mtp64Common(std::int32_t id, bool ordinary,
+                                           unsigned mode) noexcept {
+  return ordinary &&
+         (!mode || id < static_cast<std::int32_t>(Q4Mtp64Rows(mode, true)) ||
+          id >= static_cast<std::int32_t>(kMtpDraftVocab));
+}
 
 /// Where the head every draft read projects through comes from. A sidecar
 /// that carries its own `output.weight` lets the draft score that copy; the
@@ -149,6 +198,13 @@ public:
   template<typename Common>
   [[nodiscard]] bool Fits(std::int32_t anchor, Common common) const {
     return (common(anchor) || Known(anchor)) && Quiet();
+  }
+
+  // A committed outlier with a slot is covered even after two recent
+  // misses. Avoid expanding to all 248,320 rows on every rare identifier.
+  // At saturation decline the tier instead of silently losing new IDs.
+  [[nodiscard]] bool Q4Mtp64Room() const noexcept {
+    return rare_.size() < capacity_;
   }
 
   /// Whether the window allows the small head; Fits also needs the anchor.

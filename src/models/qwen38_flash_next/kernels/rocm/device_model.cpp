@@ -15,14 +15,25 @@
 
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/hip/weight_upload.hpp"
+#include "src/core/rocm_fp4/q4_down91.hpp"
+#include "src/core/rocm_fp4/q4_ssm78.hpp"
+#include "src/core/rocm_fp4/q4_ssm86.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/hc48.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/hc56.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/hc85.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/q4mix62.hpp"
 // FLASHNEXT: host dequantisation for the formats the ROC artifact carries on
 // tensors whose device kernels read floats only (Q5_K/Q6_K/F16).
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/rocm_fp4/fn_dense47.hpp"
+#include "src/core/rocm_fp4/q4_dense69.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
+#include "src/models/qwen38_flash_next/kernels/rocm/q4route74.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/xpert_moe.hpp"
 
 namespace superroc::models::qwen38_flash_next::rocm {
 namespace {
@@ -613,9 +624,132 @@ struct Uploader {
     return CopyHostQ8_0(t);
   }
 
+  // Optional side views. Charge every allocation in the normal two-pass pool.
+  void Upload91(const TensorRef& t, const void*& dest, bool hc) {
+    if (!ok || t.empty() || t.experts != 1 ||
+        t.type !=
+            (hc ? core::GgmlType::kQ8_0 : core::GgmlType::kQ4_0_ROCMFP4_FAST) ||
+        t.rows != (hc ? 256u : 2048u) || t.cols != (hc ? 8192u : 4096u) ||
+        t.RowBytes() != (hc ? 8704u : 2176u) ||
+        t.SizeBytes() != t.rows * t.RowBytes())
+      return;
+    const auto size = core::down91::Bytes(hc);
+    void* ptr = nullptr;
+    if (Allocate(&ptr, size) != hipSuccess) {
+      Fail("Q4_DOWN91 allocation failed");
+    } else if (!Measuring()) {
+      allocations.push_back(ptr);
+      bytes += size;
+      std::vector<std::uint8_t> packed(size);
+      core::down91::Pack(packed.data(), t.data, hc);
+      if (hipMemcpy(ptr, packed.data(), size, hipMemcpyHostToDevice) !=
+          hipSuccess)
+        Fail("Q4_DOWN91 upload failed");
+      else
+        dest = ptr;
+    }
+  }
+
+  unsigned hc48_count = 0;
+  unsigned q4up62_count = 0;
+  unsigned q4inject85_count = 0;
   DeviceMixer Mixer(const HcMixer& m) {
     DeviceMixer d{
         Copy(m.norm), MixerProjection(m.down), MixerProjection(m.up), {}};
+    const int mode = hc48::Mode();
+    const bool pack56 = hc56::Mode() && !mode && !m.inject.empty() &&
+                        m.inject.type == core::GgmlType::kF32 &&
+                        m.inject.rows == 4 && m.inject.cols == 10240;
+    if (ok && (mode || pack56) && shard_base == 0 &&
+        hc48_count < hc48::kLimit && !m.down.empty() && !m.up.empty() &&
+        m.down.type == core::GgmlType::kQ8_0 && m.up.type == m.down.type &&
+        m.down.experts == 1 && m.up.experts == 1 && m.down.rows == 320 &&
+        m.down.cols == 10240 && m.up.rows == 10240 && m.up.cols == 320 &&
+        m.down.SizeBytes() == hc48::kBytes &&
+        m.up.SizeBytes() == hc48::kBytes) {
+      ++hc48_count;
+      const auto upload = [&](const TensorRef& tensor, const void*& dest) {
+        if (!ok)
+          return;
+        void* ptr = nullptr;
+        if (Allocate(&ptr, hc48::kBytes) != hipSuccess) {
+          Fail(pack56 ? "FUSE56 mixer allocation failed"
+                      : "HC48 mixer allocation failed");
+        } else if (!Measuring()) {
+          allocations.push_back(ptr);
+          bytes += hc48::kBytes;
+          std::vector<std::uint8_t> packed(hc48::kBytes);
+          if (pack56)
+            hc56::Pack(packed.data(), tensor.data);
+          else
+            hc48::Pack(packed.data(), tensor.data);
+          if (hipMemcpy(ptr, packed.data(), packed.size(),
+                        hipMemcpyHostToDevice) != hipSuccess)
+            Fail(pack56 ? "FUSE56 mixer upload failed"
+                        : "HC48 mixer upload failed");
+          else
+            dest = ptr;
+        }
+      };
+      if (mode & 1)
+        upload(m.down, d.down48);
+      if (mode & 2)
+        upload(m.up, d.up48);
+      if (pack56)
+        upload(m.up, d.up56);
+    }
+    static const bool enable85 = hc85::Mode('m') || hc85::Mode('v');
+    if (ok && enable85 && shard_base == 0 && q4inject85_count < 80 &&
+        !m.down.empty() && !m.up.empty() && !m.inject.empty() &&
+        m.down.type == core::GgmlType::kQ8_0 && m.up.type == m.down.type &&
+        m.inject.type == m.down.type && m.down.experts == 1 &&
+        m.up.experts == 1 && m.inject.experts == 1 && m.down.rows == 256 &&
+        m.down.cols == 8192 && m.up.rows == 8192 && m.up.cols == 256 &&
+        m.inject.rows == 4 && m.inject.cols == 8192 &&
+        m.inject.SizeBytes() == hc85::kBytes) {
+      ++q4inject85_count;
+      void* ptr = nullptr;
+      if (Allocate(&ptr, hc85::kBytes) != hipSuccess) {
+        Fail("Q4_HC85 view allocation failed");
+      } else if (!Measuring()) {
+        allocations.push_back(ptr);
+        bytes += hc85::kBytes;
+        std::vector<std::uint8_t> packed(hc85::kBytes);
+        if (!hc85::Pack(packed.data(), m.inject.data)) {
+          Fail("Q4_HC85 non-finite scale");
+        } else if (hipMemcpy(ptr, packed.data(), packed.size(),
+                             hipMemcpyHostToDevice) != hipSuccess) {
+          Fail("Q4_HC85 upload failed");
+        } else {
+          d.inject85 = ptr;
+        }
+      }
+    }
+    // Native Qwen4 stores the last four rows of the down tensor as
+    // Q8_0 inject rows. Keep the original F32 expansion below.
+    if (ok && (q4mix62::Mode() & 1) && shard_base == 0 && q4up62_count < 80 &&
+        !m.down.empty() && !m.up.empty() && !m.inject.empty() &&
+        m.down.type == core::GgmlType::kQ8_0 && m.up.type == m.down.type &&
+        m.inject.type == m.down.type && m.down.experts == 1 &&
+        m.up.experts == 1 && m.down.cols == 8192 && m.down.rows == 256 &&
+        m.up.cols == 256 && m.up.rows == 8192 && m.inject.rows == 4 &&
+        m.inject.cols == 8192 && m.up.SizeBytes() == q4mix62::kBytes) {
+      ++q4up62_count;
+      void* ptr = nullptr;
+      if (Allocate(&ptr, q4mix62::kBytes) != hipSuccess) {
+        Fail("Q4MIX62 allocation failed");
+      } else if (!Measuring()) {
+        allocations.push_back(ptr);
+        bytes += q4mix62::kBytes;
+        std::vector<std::uint8_t> packed(q4mix62::kBytes);
+        q4mix62::Pack(packed.data(), m.up.data);
+        if (hipMemcpy(ptr, packed.data(), packed.size(),
+                      hipMemcpyHostToDevice) != hipSuccess)
+          Fail("Q4MIX62 upload failed");
+        else
+          d.up62 = ptr;
+      }
+    }
     // Qwen4 GGUFs merge the inject rows into the down projection, so they
     // arrive as BF16 or Q8_0 views. Four rows: expand them to F32 so the
     // combines apply them like Flash-Next's F32 inject (exact widening).
@@ -639,7 +773,8 @@ struct Uploader {
     return d;
   }
 
-  DeviceLayer Layer(const LayerWeights& l) {
+  DeviceLayer Layer(const LayerWeights& l, unsigned mask48 = 0,
+                    unsigned mode69 = 0) {
     DeviceLayer d;
     d.linear = l.linear;
     d.hc_attn = Mixer(l.hc_attn);
@@ -671,7 +806,28 @@ struct Uploader {
         static_cast<const std::uint8_t*>(l.ssm_gate.data) ==
             static_cast<const std::uint8_t*>(l.ssm_qkv.data) +
                 l.ssm_qkv.SizeBytes();
-    if (l.linear && stackable({&l.ssm_qkv, &l.ssm_gate})) {
+    // The Qwen4 pair shares one FP4 encoding and both row counts are
+    // whole two-row GEMV groups. Keep the per-matrix views for every other
+    // consumer. The measurement walk must request this same allocation.
+    static const bool verify_reuse = [] {
+      const char* e = std::getenv("SUPERROC_FN_VERIFY_REUSE");
+      return e && e[0] == '1' && e[1] == '\0';
+    }();
+    if (verify_reuse && l.linear && !l.ssm_qkv.empty() && !l.ssm_gate.empty() &&
+        l.ssm_qkv.cols == 2048 && l.ssm_gate.cols == 2048 &&
+        l.ssm_qkv.rows == 8192 && l.ssm_gate.rows == 4096 &&
+        l.ssm_qkv.experts == 1 && l.ssm_gate.experts == 1 &&
+        l.ssm_qkv.type == l.ssm_gate.type && IsRocmFp4(l.ssm_qkv.type)) {
+      d.ssm_verify = Stack({&l.ssm_qkv, &l.ssm_gate});
+      if (!d.ssm_verify.empty()) {
+        d.ssm_qkv = d.ssm_gate = d.ssm_verify;
+        d.ssm_qkv.rows = static_cast<std::uint32_t>(l.ssm_qkv.rows);
+        d.ssm_gate.rows = static_cast<std::uint32_t>(l.ssm_gate.rows);
+        d.ssm_gate.data = static_cast<std::uint8_t*>(d.ssm_verify.data) +
+                          l.ssm_qkv.SizeBytes();
+        max_q8_cols = std::max<std::size_t>(max_q8_cols, d.ssm_verify.cols);
+      }
+    } else if (l.linear && stackable({&l.ssm_qkv, &l.ssm_gate})) {
       d.ssm_in = Stack({&l.ssm_qkv, &l.ssm_gate});
     } else if (merged_kquant) {
       TensorRef both = l.ssm_qkv;
@@ -680,6 +836,81 @@ struct Uploader {
     } else {
       d.ssm_qkv = Copy(l.ssm_qkv);
       d.ssm_gate = Copy(l.ssm_gate);
+    }
+    if (mode69 && l.linear) {
+      const auto upload69 = [&](const void*& target, bool input) {
+        if (!ok)
+          return;
+        void* ptr = nullptr;
+        const auto size =
+            input ? core::q4dense69::kBytes : core::q4dense69::kOutBytes;
+        if (Allocate(&ptr, size) != hipSuccess) {
+          Fail("allocation failed for Qwen4 DENSE69");
+        } else if (!Measuring()) {
+          allocations.push_back(ptr);
+          bytes += size;
+          std::vector<std::uint8_t> packed(size);
+          if (input)
+            core::q4dense69::Pack(packed.data(), l.ssm_qkv.data,
+                                  l.ssm_gate.data);
+          else
+            core::attn48::Pack(packed.data(), l.ssm_out.data, 2048 * 128,
+                               false);
+          if (hipMemcpy(ptr, packed.data(), size, hipMemcpyHostToDevice) !=
+              hipSuccess)
+            Fail("upload failed for Qwen4 DENSE69");
+          else
+            target = ptr;
+        }
+      };
+      if ((mode69 & 1) && !l.ssm_qkv.empty() && !l.ssm_gate.empty() &&
+          l.ssm_qkv.type == core::GgmlType::kQ4_0_ROCMFP4 &&
+          l.ssm_gate.type == l.ssm_qkv.type && l.ssm_qkv.experts == 1 &&
+          l.ssm_gate.experts == 1 && l.ssm_qkv.cols == 2048 &&
+          l.ssm_gate.cols == 2048 && l.ssm_qkv.rows == 8192 &&
+          l.ssm_gate.rows == 4096 && l.ssm_qkv.RowBytes() == 1152 &&
+          l.ssm_gate.RowBytes() == 1152)
+        upload69(d.dense69, true);
+      if ((mode69 & 2) && !l.ssm_out.empty() &&
+          l.ssm_out.type == core::GgmlType::kQ4_0_ROCMFP4_FAST &&
+          l.ssm_out.experts == 1 && l.ssm_out.rows == 2048 &&
+          l.ssm_out.cols == 4096 && l.ssm_out.RowBytes() == 2176)
+        upload69(d.out69, false);
+    }
+    static const bool dense47 = [] {
+      for (const char* key : {"SUPERROC_FN_DENSE47", "SUPERROC_FN_DENSE31",
+                              "SUPERROC_FN_ALPHA32"}) {
+        const char* v = std::getenv(key);
+        if (!v || v[0] != '1' || v[1])
+          return false;
+      }
+      return true;
+    }();
+    if (ok && dense47 && l.linear && !l.ssm_qkv.empty() &&
+        !l.ssm_gate.empty() &&
+        l.ssm_qkv.type == core::GgmlType::kQ4_0_ROCMFP4_FAST &&
+        l.ssm_gate.type == l.ssm_qkv.type && l.ssm_qkv.experts == 1 &&
+        l.ssm_gate.experts == 1 && l.ssm_qkv.cols == 2560 &&
+        l.ssm_gate.cols == 2560 && l.ssm_qkv.rows == 10240 &&
+        l.ssm_gate.rows == 6144 && l.ssm_qkv.RowBytes() == 1360 &&
+        l.ssm_gate.RowBytes() == 1360) {
+      // Charge the copy to the normal pool in both measurement and upload.
+      // Keep the original files and resident prefill views intact.
+      void* ptr = nullptr;
+      constexpr auto size = core::dense47::kBytes;
+      if (Allocate(&ptr, size) != hipSuccess) {
+        Fail("allocation failed for dense47 linear projection");
+      } else if (!Measuring()) {
+        allocations.push_back(ptr);
+        bytes += size;
+        std::vector<std::uint8_t> packed(size);
+        core::dense47::Pack(packed.data(), l.ssm_qkv.data, l.ssm_gate.data);
+        if (hipMemcpy(ptr, packed.data(), size, hipMemcpyHostToDevice) !=
+            hipSuccess)
+          Fail("upload failed for dense47 linear projection");
+        else
+          d.dense47 = ptr;
+      }
     }
     d.ssm_conv1d = Copy(l.ssm_conv1d);
     if (l.linear) {
@@ -697,6 +928,47 @@ struct Uploader {
       d.attn_v = Copy(l.attn_v);
     }
     d.attn_out = Copy(l.attn_out);
+    if (mask48) {
+      auto upload48 = [&](const TensorRef& t, const void*& dst, bool q8,
+                          unsigned cols, unsigned rows) {
+        const auto type =
+            q8 ? core::GgmlType::kQ8_0 : core::GgmlType::kQ4_0_ROCMFP4_FAST;
+        if (!ok || t.empty() || t.type != type || t.experts != 1 ||
+            t.cols != cols || t.rows != rows ||
+            t.RowBytes() != cols / 32 * (q8 ? 34 : 17))
+          return;
+        const std::size_t size = t.RowBytes() * rows;
+        void* ptr = nullptr;
+        if (Allocate(&ptr, size) != hipSuccess) {
+          Fail("allocation failed for ATTN48 projection");
+        } else if (!Measuring()) {
+          allocations.push_back(ptr);
+          bytes += size;
+          std::vector<std::uint8_t> packed(size);
+          core::attn48::Pack(packed.data(), t.data, rows * (cols / 32), q8);
+          if (hipMemcpy(ptr, packed.data(), size, hipMemcpyHostToDevice) !=
+              hipSuccess)
+            Fail("upload failed for ATTN48 projection");
+          else
+            dst = ptr;
+        }
+      };
+      if (l.linear) {
+        if (mask48 & 1)
+          upload48(l.ssm_out, d.ssm48, false, 6144, 2560);
+      } else {
+        if (mask48 & 4)
+          upload48(l.attn_out, d.out48, true, 6144, 2560);
+        if (!stackable({&l.attn_q, &l.attn_k, &l.attn_v})) {
+          if (mask48 & 2)
+            upload48(l.attn_q, d.q48, false, 2560, 12288);
+          if (mask48 & 8) {
+            upload48(l.attn_k, d.k48, true, 2560, 512);
+            upload48(l.attn_v, d.v48, true, 2560, 512);
+          }
+        }
+      }
+    }
     d.attn_q_norm = Copy(l.attn_q_norm);
     d.attn_k_norm = Copy(l.attn_k_norm);
     d.indexer_q = Copy(l.indexer_q);
@@ -780,12 +1052,260 @@ struct Uploader {
     mixers_q8 = HcQ8On() && !w.layers.empty() &&
                 w.layers[0].hc_ffn.down.type == core::GgmlType::kBF16;
     u.hc_head = Mixer(w.hc_head);
+    // Measure and reserve the same optional view on both upload passes.
+    // It is filled from the original grouped tensors after staging completes.
+    const auto exact = [](const char* key, const char* value) {
+      const char* e = std::getenv(key);
+      return e && std::strcmp(e, value) == 0;
+    };
+    static const unsigned requested74 = []() -> unsigned {
+      const char* v = std::getenv("SUPERROC_Q4_ROUTE74");
+      return v && v[0] >= '1' && v[0] <= '3' && !v[1] ? v[0] - '0' : 0;
+    }();
+    const unsigned mode74 =
+        requested74 && MoeRowGroup() == 2 && w.layers.size() == 40 &&
+                w.config.hidden_size == 2048 && w.config.num_experts == 256 &&
+                w.config.expert_ff == 512
+            ? requested74
+            : 0;
+    // The optional 40-layer view adds 15.9375 GiB. Require the entire
+    // fixed shape and dispatch policy before reserving any extra memory.
+    constexpr std::size_t blocks129 = std::size_t{256} * 512 * 2048 / 32;
+    constexpr std::size_t bytes129 = blocks129 * 17;
+    const auto eligible129 = [](const TensorRef& t, unsigned rows,
+                                unsigned cols) {
+      return !t.empty() && t.type == core::GgmlType::kQ4_0_ROCMFP4_FAST &&
+             t.experts == 256 && t.rows == rows && t.cols == cols &&
+             t.RowBytes() == (cols / 32) * 17 && t.SizeBytes() == bytes129;
+    };
+    const bool panel129 =
+        exact("SUPERROC_Q4_PANEL129", "1") &&
+        exact("SUPERROC_Q4_BATCH_EXPERT128", "1") &&
+        exact("SUPERROC_Q4_WIDE65", "3") &&
+        exact("SUPERROC_Q4_VERIFY83", "2") &&
+        !std::getenv("SUPERROC_MOE_ONCE_MIN_ROWS") &&
+        (!std::getenv("SUPERROC_MOE_READ_ONCE") ||
+         exact("SUPERROC_MOE_READ_ONCE", "1")) &&
+        MoeRowGroup() == 2 && w.layers.size() == 40 &&
+        w.config.hidden_size == 2048 && w.config.num_experts == 256 &&
+        w.config.expert_ff == 512 && w.config.num_experts_used == 8 &&
+        w.config.num_experts_file >= 8 &&
+        std::all_of(w.layers.begin(), w.layers.end(), [&](const auto& l) {
+          return eligible129(l.ffn_gate_exps, 512, 2048) &&
+                 eligible129(l.ffn_up_exps, 512, 2048) &&
+                 eligible129(l.ffn_down_exps, 2048, 512);
+        });
+    std::vector<std::uint8_t> plane129;
+    const auto upload129 = [&](const TensorRef& t, const void*& dest) {
+      if (!ok)
+        return;
+      void* ptr = nullptr;
+      if (Allocate(&ptr, bytes129) != hipSuccess) {
+        Fail("Q4_PANEL129 allocation failed for " + std::string(t.name));
+        return;
+      }
+      if (Measuring())
+        return;
+      allocations.push_back(ptr);
+      bytes += bytes129;
+      // Mapped type-101 blocks are in file order, before device row
+      // grouping. Copy all 16 code bytes verbatim and keep the original
+      // UE4M3 scale at the same linear block index in the second plane.
+      plane129.resize(bytes129);
+      const auto* src = static_cast<const std::uint8_t*>(t.data);
+      auto* codes = plane129.data();
+      auto* scales = codes + blocks129 * 16;
+      for (std::size_t i = 0; i < blocks129; ++i) {
+        std::memcpy(codes + i * 16, src + i * 17, 16);
+        scales[i] = src[i * 17 + 16];
+      }
+      if (hipMemcpy(ptr, codes, bytes129, hipMemcpyHostToDevice) !=
+          hipSuccess) {
+        Fail("Q4_PANEL129 upload failed for " + std::string(t.name));
+        return;
+      }
+      dest = ptr;
+    };
+    const bool expert48 = exact("SUPERROC_FN_EXPERT48", "1") &&
+                          exact("SUPERROC_FN_HALF37", "3") &&
+                          exact("SUPERROC_FN_ROUTED31", "1") &&
+                          exact("SUPERROC_FN_PACK32", "1") &&
+                          exact("SUPERROC_FN_XPERT_THIN", "1") &&
+                          MoeRowGroup() == 2;
+    constexpr std::size_t view_bytes = std::size_t{512} * 640 * 80 * 34;
+    constexpr std::size_t max_views = 10;
+    static_assert(view_bytes == 850 * 1024 * 1024);
+    std::size_t views = 0;
+    // Trunk only. Restrict the model and layer counts to bound extra memory.
+    static const unsigned bits48 = []() -> unsigned {
+      const char* p = std::getenv("SUPERROC_FN_ATTN48");
+      if (!p || *p < '1' || *p > '9')
+        return 0;
+      unsigned bits = 0;
+      for (; *p; ++p) {
+        if (*p < '0' || *p > '9')
+          return 0;
+        bits = bits * 10 + (*p - '0');
+        if (bits > 15)
+          return 0;
+      }
+      return bits;
+    }();
+    static const unsigned requested69 = []() -> unsigned {
+      const char* p = std::getenv("SUPERROC_Q4_DENSE69");
+      return p && p[0] >= '1' && p[0] <= '3' && !p[1] ? p[0] - '0' : 0;
+    }();
+    bool view78 = false;
+    const bool expand86 = core::ssm86::Mode() != 0;
+    if ((expand86 || core::ssm78::Mode()) && w.config.hidden_size == 2048 &&
+        w.config.num_experts == 256 && w.layers.size() == 40) {
+      unsigned linear = 0;
+      for (const auto& layer : w.layers)
+        linear += layer.linear;
+      view78 = linear == 30;
+    }
+    unsigned count78 = 0;
+    unsigned mode69 = 0;
+    if (requested69 && w.config.hidden_size == 2048 &&
+        w.config.num_experts == 256 && w.layers.size() == 40) {
+      unsigned linear = 0;
+      for (const auto& layer : w.layers)
+        linear += layer.linear;
+      if (linear == 30)
+        mode69 = requested69;
+    }
+    unsigned mask48 = 0;
+    if (bits48 && w.config.hidden_size == 2560 && w.config.num_experts == 512 &&
+        w.layers.size() == 48) {
+      int linear = 0;
+      for (const auto& layer : w.layers)
+        linear += layer.linear;
+      if (linear == 36)
+        mask48 = bits48;
+    }
+    unsigned mask91 = 0;
+    if (core::down91::Mode() && shard_base == 0 &&
+        w.config.hidden_size == 2048 && w.config.num_experts == 256 &&
+        w.layers.size() == 40) {
+      unsigned linear = 0;
+      for (const auto& l : w.layers)
+        linear += l.linear;
+      if (linear == 30)
+        mask91 = core::down91::Mode();
+    }
     u.layers.reserve(w.layers.size());
     for (const auto& l : w.layers) {
-      u.layers.push_back(Layer(l));
+      u.layers.push_back(Layer(l, mask48, mode69));
+      if ((mask91 & 1u) && l.linear)
+        Upload91(l.ssm_out, u.layers.back().down91, false);
+      if (mask91 & 2u) {
+        Upload91(l.hc_attn.down, u.layers.back().hc_attn.down91, true);
+        Upload91(l.hc_ffn.down, u.layers.back().hc_ffn.down91, true);
+      }
+      if (ok && view78 && l.linear && !l.ssm_qkv.empty() &&
+          !l.ssm_gate.empty() &&
+          l.ssm_qkv.type == core::GgmlType::kQ4_0_ROCMFP4 &&
+          l.ssm_gate.type == l.ssm_qkv.type && l.ssm_qkv.experts == 1 &&
+          l.ssm_gate.experts == 1 && l.ssm_qkv.cols == 2048 &&
+          l.ssm_gate.cols == 2048 && l.ssm_qkv.rows == 8192 &&
+          l.ssm_gate.rows == 4096 && l.ssm_qkv.RowBytes() == 1152 &&
+          l.ssm_gate.RowBytes() == 1152 &&
+          l.ssm_qkv.SizeBytes() == 8192u * 1152 &&
+          l.ssm_gate.SizeBytes() == 4096u * 1152) {
+        void* ptr = nullptr;
+        const auto size = expand86 ? core::ssm86::kSize : core::ssm78::kSize;
+        if (Allocate(&ptr, size) != hipSuccess) {
+          Fail(expand86 ? "allocation failed for Q4_SSM86"
+                        : "allocation failed for Q4_SSM78");
+        } else if (!Measuring()) {
+          allocations.push_back(ptr);
+          bytes += size;
+          std::vector<std::uint8_t> packed(size);
+          if (expand86)
+            core::ssm86::Pack(packed.data(), l.ssm_qkv.data, l.ssm_gate.data);
+          else
+            core::ssm78::Pack(packed.data(), l.ssm_qkv.data, l.ssm_gate.data);
+          if (hipMemcpy(ptr, packed.data(), size, hipMemcpyHostToDevice) !=
+              hipSuccess) {
+            Fail(expand86 ? "upload failed for Q4_SSM86"
+                          : "upload failed for Q4_SSM78");
+          } else {
+            u.layers.back().ssm78 = ptr;
+            ++count78;
+          }
+        }
+      }
+      const auto& g = l.ffn_gate_exps;
+      const auto& up = l.ffn_up_exps;
+      const auto& down = l.ffn_down_exps;
+      if (panel129) {
+        auto& layer = u.layers.back();
+        upload129(g, layer.gate129);
+        upload129(up, layer.up129);
+        upload129(down, layer.down129);
+      }
+      if (ok && mode74 && !g.empty() && !up.empty() && !down.empty() &&
+          g.type == core::GgmlType::kQ4_0_ROCMFP4_FAST && g.type == up.type &&
+          down.type == g.type && g.experts == 256 && up.experts == 256 &&
+          down.experts == 256 && g.rows == 512 && up.rows == 512 &&
+          down.rows == 2048 && g.cols == 2048 && up.cols == 2048 &&
+          down.cols == 512 && g.SizeBytes() == route74::kOne &&
+          up.SizeBytes() == route74::kOne &&
+          down.SizeBytes() == route74::kOne) {
+        const auto allocate74 = [&](void*& dst, std::size_t size) {
+          void* ptr = nullptr;
+          if (!ok)
+            return;
+          if (Allocate(&ptr, size) != hipSuccess) {
+            Fail("Q4_ROUTE74 prefill view allocation failed");
+          } else if (!Measuring()) {
+            allocations.push_back(ptr);
+            bytes += size;
+            dst = ptr;
+          }
+        };
+        if (mode74 & 1)
+          allocate74(u.layers.back().pair74, 2 * route74::kOne);
+        if (mode74 & 2)
+          allocate74(u.layers.back().down74, route74::kOne);
+      }
+      if (ok && expert48 && views < max_views && !g.empty() && !up.empty() &&
+          !down.empty() && g.type == core::GgmlType::kQ4_0_ROCMFP4_FAST &&
+          up.type == g.type && down.type == g.type && g.experts == 512 &&
+          up.experts == 512 && down.experts == 512 && g.rows == 640 &&
+          up.rows == 640 && down.rows == 2560 && g.cols == 2560 &&
+          up.cols == 2560 && down.cols == 640 && g.RowBytes() == 1360 &&
+          up.RowBytes() == 1360) {
+        void* ptr = nullptr;
+        if (Allocate(&ptr, view_bytes) != hipSuccess) {
+          Fail("EXPERT48 gate and up allocation failed");
+        } else {
+          ++views;
+          if (!Measuring()) {
+            allocations.push_back(ptr);
+            bytes += view_bytes;
+            u.layers.back().gu48 = ptr;
+          }
+        }
+      }
       if (!ok) {
         return u;
       }
+    }
+    if (panel129 && !Measuring())
+      std::fprintf(stderr, "SUPERROC_Q4_PANEL129 layers=%zu bytes=%zu\n",
+                   u.layers.size(), u.layers.size() * 3 * bytes129);
+    if (q4inject85_count && !Measuring())
+      std::fprintf(stderr, "Q4_HC85 views=%u bytes=%zu\n", q4inject85_count,
+                   hc85::kBytes * q4inject85_count);
+    if (count78)
+      std::fprintf(
+          stderr, "%s layers=%u bytes=%zu\n",
+          expand86 ? "Q4_SSM86" : "Q4_SSM78", count78,
+          count78 * (expand86 ? core::ssm86::kSize : core::ssm78::kSize));
+    if (!Measuring() && views) {
+      std::fprintf(stderr, "SUPERROC_FN_EXPERT48 layers=%zu bytes=%zu\n", views,
+                   views * view_bytes);
     }
     if (mtp != nullptr) {
       shard_base = trunk_shards;
@@ -1021,6 +1541,21 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
         }
         t->row_group = group;
         ++moved;
+      }
+      if ((l.pair74 && !Q4Pack74(l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                                 l.pair74, nullptr)) ||
+          (l.down74 &&
+           !Q4Pack74(l.ffn_down_exps.data, nullptr, l.down74, nullptr))) {
+        if (error_msg)
+          *error_msg = "Q4_ROUTE74 prefill tile packing failed";
+        return nullptr;
+      }
+      if (l.gu48 &&
+          superroc_xpert_pack48(l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                                l.gu48, 512, nullptr) != 0) {
+        if (error_msg)
+          *error_msg = "EXPERT48 tile packing failed";
+        return nullptr;
       }
     }
     const auto grouped = hipDeviceSynchronize();

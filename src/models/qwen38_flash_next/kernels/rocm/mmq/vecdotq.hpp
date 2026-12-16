@@ -576,6 +576,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
 #define VDR_Q6_K_Q8_1_MMQ  8
 
 // contiguous v/x values
+template<bool Head30>
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
     const int & vl, const int & vh, const int * __restrict__ u, const int8_t * __restrict__ scales,
     const float & d, const float * __restrict__ d8) {
@@ -590,7 +591,12 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
 
         const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
 
-        const int vi = __vsubss4((vil | vih), 0x20202020); // vi = (vil | vih) - 32
+        // Every packed byte is 0..63. Adding 96 yields 96..159,
+        // so no byte carries. Flipping the high bit maps it to
+        // signed -32..31, exactly the original saturated subtraction.
+        const int vi = Head30
+            ? static_cast<int>((static_cast<unsigned>(vil | vih) + 0x60606060u) ^ 0x80808080u)
+            : __vsubss4((vil | vih), 0x20202020);
 
         sumf += d8[i] * (ggml_hip_dp4a(vi, u[i], 0) * sc); // SIMD dot product
     }
@@ -920,7 +926,8 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, bq5_K->dm, d8);
 }
 
-static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
+template<bool Head30>
+static __device__ __forceinline__ float vec_dot_q6_K_q8_1_head(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
@@ -943,7 +950,12 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
         d8[i] = __low2float(bq8_1[bq8_offset + 2*i].ds);
     }
 
-    return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
+    return vec_dot_q6_K_q8_1_impl_mmvq<Head30>(vl, vh, u, scales, bq6_K->d, d8);
+}
+
+static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    return vec_dot_q6_K_q8_1_head<false>(vbq, bq8_1, kbx, iqs);
 }
 
 #define VDR_IQ2_XXS_Q8_1_MMVQ 2

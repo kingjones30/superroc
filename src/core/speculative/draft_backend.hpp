@@ -94,6 +94,11 @@ public:
   /// Returns the name / type of the draft backend
   [[nodiscard]] virtual std::string_view Name() const noexcept = 0;
 
+  /// Only a copy proposer with no inner drafter may use the strict route.
+  [[nodiscard]] virtual bool IsStandaloneLookup() const noexcept {
+    return false;
+  }
+
   /// Proposes up to max_tokens draft tokens given the current sequence
   [[nodiscard]] virtual DraftProposal Propose(
       std::span<const tokenization::TokenId> prompt_tokens,

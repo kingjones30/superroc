@@ -5,6 +5,10 @@
 #include <stdint.h>
 extern "C" {
 int qfn_mmq_init(int device);
+// DFlash2 private-stream gate/up. Scratch belongs to the draft executor.
+int qfn_mmq_draft77_gate(const void* gate, const void* up, const void* q8,
+                         float* out, int n, int32_t* groups, size_t group_bytes,
+                         hipStream_t stream);
 
 void qfn_mmq_set_routed_max_expert_rows(int rows);
 
@@ -62,6 +66,32 @@ int qfn_mmq_quantize_q8_1(const float* X_f32, void* X_q8, int N, int K,
 int qfn_mmq_q8_0_dense_vec_preq(const void* W_q8_0, const void* W_gate,
                                 const void* X_q8, float* out_f32, int M, int N,
                                 int K, hipStream_t stream);
+
+// Flash Next Q8_0 [320,10240] down and its SiLU + Q8_1 epilogue.
+// Reuse ten zero-initialized counters only in stream order. N in [1,8].
+int qfn_mmq_hc50_preq(const void* weights, const void* input, float* output,
+                      void* low_q8, unsigned* arrivals, int N, hipStream_t stream);
+
+// HC48 planar Q8_0 mixer, N in [1,8], no gate. See hc48.hpp.
+int qfn_mmq_hc48_preq(const void* weights, const void* input, float* output,
+                      int M, int N, int K, hipStream_t stream);
+
+// Narrow Flash Next Q8_0 router (513) and shared SwiGLU (640) from
+// N contiguous quantized K=2560 vectors. Output arrays are token-major.
+int qfn_mmq_router_shared31(const void* router, const void* up,
+                            const void* gate, const void* x,
+                            float* logits, float* activated, int n,
+                            hipStream_t stream);
+
+// Two 512 x 2560 Q8_0 projections from the same 1–8 Q8_1 rows.
+// Key and value each hold n contiguous 512-column FP32 output rows.
+int qfn_mmq_kv32(const void* wk, const void* wv, const void* x,
+                 float* key, float* value, int n, hipStream_t stream);
+
+// ATTN48. A null second matrix selects output 6144->2560. Otherwise
+// both matrices must be aligned K/V 2560->512 with separate outputs.
+int qfn_mmq_attn48(const void* w, const void* wv, const void* x,
+                    float* out, float* value, int n, hipStream_t stream);
 
 // The one-wave-per-row decode kernel for 1-4 ungated rows on any shape: the
 // reference the dispatch of qfn_mmq_q8_0_dense_vec_preq must equal.

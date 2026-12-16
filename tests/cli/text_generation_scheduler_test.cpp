@@ -236,6 +236,12 @@ struct FakeControl {
   std::size_t actual_batch_width{4};
   bool prefix_reuse{true};
   bool preview_first_token{false};
+  bool shared_prefill{false};
+  bool record_turns{false};
+  std::vector<TextRunnerToken> shared_labels;
+  std::atomic<unsigned> shared_hooks{0};
+  std::vector<std::vector<std::size_t>> turn_limits;
+  std::atomic<std::size_t> shared_width{0};
   std::vector<std::string> output_pieces;
   std::uint32_t max_context{128};
   std::optional<std::size_t> stop_after;
@@ -282,10 +288,24 @@ const FakeState& RequireFakeState(const TextRunnerState& state) {
   return *fake;
 }
 
+struct FakeWorkerContext final : superroc::server::TextPromptContext {
+  explicit FakeWorkerContext(bool value) : plain(value) {}
+  [[nodiscard]] bool PlainWorker() const noexcept override { return plain; }
+  bool plain;
+};
+
 class FakeRunner final : public TextModelRunner {
 public:
   explicit FakeRunner(std::shared_ptr<FakeControl> control)
       : control_(std::move(control)) {}
+
+  void SetPromptContext(
+      TextRunnerState& state,
+      std::shared_ptr<const superroc::server::TextPromptContext> context)
+      const override {
+    if (!dynamic_cast<const FakeWorkerContext*>(context.get()))
+      TextModelRunner::SetPromptContext(state, std::move(context));
+  }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {
@@ -304,7 +324,8 @@ public:
                 .multi_token_decode = control_->multi_token_decode,
                 .batched_multi_token_decode =
                     control_->batched_multi_token_decode,
-                .batched_multi_token_decode_max_width = 4,
+                .batched_multi_token_decode_max_width =
+                    control_->actual_batch_width == 8 ? 8U : 4U,
                 .prefix_reuse = control_->prefix_reuse,
             },
         .persistence = std::nullopt,
@@ -337,6 +358,9 @@ public:
           .kind = TextExecutionPlanKind::kBatched,
           .physical_width = 4,
       });
+      if (control_->actual_batch_width == 8)
+        plans.push_back(
+            {.kind = TextExecutionPlanKind::kBatched, .physical_width = 8});
     }
     return plans;
   }
@@ -386,6 +410,29 @@ public:
   void PrepareBatchExecution(TextRunnerState& state) const override {
     (void)RequireFakeState(state);
     control_->batch_preparations.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] bool TryPrefillCold(
+      std::span<const superroc::server::TextRunnerColdInput> inputs)
+      const override {
+    if (!control_->shared_prefill)
+      return false;
+    for (const auto& item : inputs) {
+      if (!Prefill(item.state.get(), item.prompt, 0, item.prompt.size())
+               .decode_ready)
+        throw std::logic_error("fake shared prefill got a partial prompt");
+      if (control_->call_prompt_logits_hook && item.logits_ready) {
+        (*item.logits_ready)();
+        ++control_->shared_hooks;
+      }
+    }
+    if (control_->record_turns) {
+      const std::lock_guard<std::mutex> lock(control_->mutex);
+      for (const auto& item : inputs)
+        control_->shared_labels.push_back(item.prompt.front());
+    }
+    control_->shared_width.store(inputs.size());
+    return true;
   }
 
   [[nodiscard]] TextPrefillStep Prefill(
@@ -602,6 +649,12 @@ public:
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const superroc::server::TextRunnerDecode> decodes)
       const override {
+    if (control_->record_turns) {
+      const std::lock_guard<std::mutex> lock(control_->mutex);
+      auto& limits = control_->turn_limits.emplace_back();
+      for (const auto& d : decodes)
+        limits.push_back(d.max_tokens);
+    }
     auto steps = TextModelRunner::DecodeBatch(decodes);
     const auto width = std::min(control_->actual_batch_width, decodes.size());
     for (auto& step : steps) {
@@ -1546,6 +1599,329 @@ void TestDecodeActivePrefillIsBounded(bool multi_token, bool batched) {
              result_b.max_prefill_chunk_tokens == 2 &&
              result_b.max_consecutive_active_prefill_chunks == 1,
          "chunk metrics capture the selected active-decode policy");
+}
+
+void TestColdSharedPrefill() {
+  const auto value = [](const char* key) {
+    const char* s = std::getenv(key);
+    return s ? std::string_view(s) : std::string_view{};
+  };
+  const bool enabled = value("SUPERROC_SHARED_PREFILL") == "2";
+  if (value("SUPERROC_MIXED_PREFILL") == "1" ||
+      value("SUPERROC_SHORT_STREAM_FIRST") == "1")
+    return;
+  auto run = [&](bool cached, bool buffered, bool supported, bool over) {
+    auto control = std::make_shared<FakeControl>();
+    control->multi_token_decode = control->batched_multi_token_decode = true;
+    control->supports_batched_advance = control->preview_first_token = true;
+    control->shared_prefill = supported;
+    control->block_prefill_label = 1;
+    auto scheduler = MakeScheduler(control, 4);
+    auto submit = [&](TextRunnerToken label, std::size_t count, bool stream) {
+      TextRequestMetadata meta;
+      meta.cache_prompt = cached;
+      return scheduler->Submit(std::vector<TextRunnerToken>(count, label), 5,
+                               0.0F, {}, stream, std::move(meta));
+    };
+    auto first = submit(1, 32, true);
+    control->WaitForPrefill(1);
+    auto second = submit(2, 40, true);
+    auto third = submit(3, over ? 56 : 55, true);
+    auto last = submit(4, 45, !buffered);
+    control->ReleasePrefill();
+    auto wait = [](auto& req, TextRunnerToken label, std::size_t n) {
+      const auto result = req.Wait([](std::string_view) { return true; });
+      Expect(result.tokens == ExpectedTokens(label, 5) &&
+                 result.prefill_tokens == n && result.prefill_chunks == 1,
+             "shared prompt accounting and token isolation");
+    };
+    wait(first, 1, 32);
+    wait(second, 2, 40);
+    wait(third, 3, over ? 56 : 55);
+    wait(last, 4, 45);
+    const auto expected =
+        enabled && !cached && !buffered && supported && !over ? 2U : 0U;
+    Expect(control->shared_width.load() == expected,
+           "cold streams share a bounded pass only when eligible");
+  };
+  run(false, false, true, false);  // 40 + 55 = 95 rows can share.
+  run(false, false, true, true);   // 40 + 56 = 96 rows run separately.
+  run(false, false, false, false);
+  run(true, false, true, false);
+  run(false, true, true, false);
+}
+
+// Block the first prefill until all peers are queued. Inspect actual runner
+// calls instead of timing token callbacks or relying on a client race.
+void TestColdAdmissionTurns() {
+  auto flag = [](const char* key, std::string_view expected = "1") {
+    const auto* value = std::getenv(key);
+    return value && std::string_view(value) == expected;
+  };
+  if (flag("SUPERROC_MIXED_PREFILL") || flag("SUPERROC_SHORT_STREAM_FIRST") ||
+      flag("SUPERROC_STREAM_DOUBLE"))
+    return;
+  const auto run = [&](bool mixed, bool preview = false) {
+    auto c = std::make_shared<FakeControl>();
+    c->multi_token_decode = c->batched_multi_token_decode = true;
+    c->supports_batched_advance = c->record_turns = c->shared_prefill = true;
+    c->call_prompt_logits_hook = c->preview_first_token = preview;
+    c->actual_batch_width = 8;
+    c->block_prefill_label = 1;
+    auto scheduler =
+        MakeScheduler(c, 8, {}, {.max_pending_requests_per_client = 8});
+    const std::size_t lengths[] = {32, 40, 50, 42, 36, 38, 44, 43};
+    std::vector<TextGenerationScheduler::Request> requests;
+    for (std::size_t i = 0; i < (mixed ? 3U : 8U); ++i) {
+      TextRequestMetadata meta;
+      meta.cache_prompt = false;
+      requests.push_back(
+          scheduler->Submit(std::vector<TextRunnerToken>(lengths[i], i + 1), 12,
+                            0.0F, {}, !mixed || i < 2, std::move(meta)));
+      if (!i)
+        c->WaitForPrefill(1);
+    }
+    c->ReleasePrefill();
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      auto result = requests[i].Wait([](std::string_view) { return true; });
+      Expect(result.tokens == ExpectedTokens(i + 1, 12) &&
+                 result.prefill_tokens == lengths[i],
+             "admission must preserve each stream and worker trajectory");
+    }
+    const std::lock_guard<std::mutex> lock(c->mutex);
+    if (mixed) {
+      Expect(c->shared_labels.empty(), "workers cannot enter shared prefill");
+      const auto cap = flag("SUPERROC_MIXED_FAIR") ? 2U : 12U;
+      Expect(c->turn_limits.size() >= 2 &&
+                 c->turn_limits[0] == std::vector<std::size_t>({cap, cap}) &&
+                 c->turn_limits[1].size() == 3 &&
+                 std::all_of(c->turn_limits[1].begin(), c->turn_limits[1].end(),
+                             [](auto n) { return n > 2; }),
+             "a waiting worker bounds just the pending two-chat decode turn");
+    } else if (flag("SUPERROC_SHARED_PREFILL", "2") &&
+               flag("SUPERROC_BATCH_START_PAIR") &&
+               flag("SUPERROC_STREAM_RAMP") &&
+               flag("SUPERROC_STREAM_ADMISSION_CAP", "2")) {
+      const auto expected =
+          flag("SUPERROC_SECOND_SOLO")
+              ? std::vector<TextRunnerToken>{3, 4, 5, 6, 7, 8}
+              : std::vector<TextRunnerToken>{2, 3, 4, 5, 6, 7};
+      const bool hooks = preview && flag("SUPERROC_PAIR_PREVIEW") &&
+                         !flag("SUPERROC_EARLY_FIRST_TOKEN", "0") &&
+                         flag("SUPERROC_SHARED_REFRESH");
+      Expect(c->shared_hooks == (hooks ? expected.size() : 0U),
+             "each eligible prompt must publish exactly one target preview");
+      Expect(c->shared_labels == expected,
+             "second-solo moves all three FIFO pairs back exactly one slot");
+      if (flag("SUPERROC_SECOND_SOLO")) {
+        const bool shorten =
+            preview && !flag("SUPERROC_EARLY_FIRST_TOKEN", "0") &&
+            flag("SUPERROC_SHARED_REFRESH") && flag("SUPERROC_PAIR_RAMP");
+        const auto limit = shorten ? 1U : 2U;
+        const bool fold = shorten && !flag("SUPERROC_TRI129") &&
+                          flag("SUPERROC_OPEN_PAIR") &&
+                          flag("SUPERROC_PAIR_FOLD129");
+        Expect(!c->turn_limits.empty() &&
+                   c->turn_limits.front() ==
+                       std::vector<std::size_t>(fold ? 4 : 2, limit),
+               "only four eligible previews may share the opening turn");
+      }
+    }
+  };
+  run(false);
+  run(true);
+  if (flag("SUPERROC_SECOND_SOLO") && flag("SUPERROC_BATCH_START_PAIR"))
+    run(false, true);
+}
+
+// The first request is already inside prefill as the other seven are
+// admitted. Assert turn widths directly so no host timing assumption is
+// needed. Both triples must fit before the earliest one can start.
+void TestColdTripleAdmission() {
+  const auto flag = [](const char* key, std::string_view expected = "1") {
+    const auto* value = std::getenv(key);
+    return value && std::string_view(value) == expected;
+  };
+  if (!flag("SUPERROC_TRI129") || !flag("SUPERROC_OPEN_PAIR") ||
+      !flag("SUPERROC_SHARED_REFRESH") || !flag("SUPERROC_PAIR_RAMP") ||
+      !flag("SUPERROC_STREAM_RAMP") || !flag("SUPERROC_BATCH_START_PAIR") ||
+      !flag("SUPERROC_SECOND_SOLO") || !flag("SUPERROC_SHARED_PREFILL", "2") ||
+      !flag("SUPERROC_STREAM_ADMISSION_CAP", "2") ||
+      flag("SUPERROC_MIXED_PREFILL") || flag("SUPERROC_SHORT_STREAM_FIRST") ||
+      flag("SUPERROC_STREAM_DOUBLE"))
+    return;
+
+  const auto run = [&](std::size_t last, std::size_t budget, bool triple) {
+    auto c = std::make_shared<FakeControl>();
+    c->multi_token_decode = c->batched_multi_token_decode = true;
+    c->supports_batched_advance = c->record_turns = c->shared_prefill = true;
+    c->call_prompt_logits_hook = c->preview_first_token = true;
+    c->actual_batch_width = 8;
+    c->block_prefill_label = 1;
+    auto scheduler = MakeScheduler(c, 8, {.decode_active_tokens = budget},
+                                   {.max_pending_requests_per_client = 8});
+    const std::size_t lengths[] = {32, 40, 43, 42, 42, 43, 42, last};
+    std::vector<TextGenerationScheduler::Request> requests;
+    for (std::size_t i = 0; i < 8; ++i) {
+      TextRequestMetadata meta;
+      meta.cache_prompt = false;
+      requests.push_back(
+          scheduler->Submit(std::vector<TextRunnerToken>(lengths[i], i + 1), 12,
+                            0.0F, {}, true, std::move(meta)));
+      if (!i)
+        c->WaitForPrefill(1);
+    }
+    c->ReleasePrefill();
+    for (std::size_t i = 0; i < 8; ++i) {
+      const auto result =
+          requests[i].Wait([](std::string_view) { return true; });
+      Expect(result.tokens == ExpectedTokens(i + 1, 12) &&
+                 result.prefill_tokens == lengths[i] &&
+                 result.prefill_chunks == 1,
+             "triple admission preserves each response and prompt accounting");
+    }
+    const std::lock_guard<std::mutex> lock(c->mutex);
+    Expect(c->shared_labels == std::vector<TextRunnerToken>({3, 4, 5, 6, 7, 8}),
+           "shared admissions retain FIFO order");
+    const auto widths = !triple ? std::vector<std::size_t>{2, 4, 6, 8}
+                        : flag("SUPERROC_BLEND129")
+                            ? std::vector<std::size_t>{5, 8}
+                            : std::vector<std::size_t>{2, 5, 8};
+    Expect(c->turn_limits.size() >= widths.size(), "all active groups decode");
+    for (std::size_t i = 0; i < widths.size(); ++i)
+      Expect(c->turn_limits[i].size() == widths[i],
+             "triple admission checks both row bounds before joining");
+  };
+  run(42, 127, true);
+  run(43, 512, false);  // Last group has 128 rows.
+  run(42, 126, false);  // Both groups exceed the active chunk budget.
+}
+
+void TestWorkerPrefillPair() {
+  auto enabled = [](const char* key, std::string_view expected = "1") {
+    const auto* value = std::getenv(key);
+    return value && std::string_view(value) == expected;
+  };
+  if (enabled("SUPERROC_MIXED_PREFILL") ||
+      enabled("SUPERROC_SHORT_STREAM_FIRST"))
+    return;
+  const bool pair = enabled("SUPERROC_WORKER_PAIR") &&
+                    enabled("SUPERROC_SHARED_PREFILL", "2");
+  auto run = [&](bool plain, std::size_t length, std::size_t budget,
+                 bool cache) {
+    auto c = std::make_shared<FakeControl>();
+    c->multi_token_decode = c->batched_multi_token_decode = true;
+    c->supports_batched_advance = c->record_turns = c->shared_prefill = true;
+    c->block_prefill_label = 1;
+    auto scheduler = MakeScheduler(c, 4);
+    TextRequestMetadata stream;
+    stream.cache_prompt = false;
+    auto chat = scheduler->Submit(std::vector<TextRunnerToken>(37, 1), 12, 0.0F,
+                                  {}, true, std::move(stream));
+    c->WaitForPrefill(1);
+    auto worker = [&](TextRunnerToken label, std::size_t n, bool eligible) {
+      TextRequestMetadata meta;
+      meta.cache_prompt = cache;
+      meta.prompt_context = std::make_shared<FakeWorkerContext>(eligible);
+      return scheduler->Submit(std::vector<TextRunnerToken>(n, label), budget,
+                               0.0F, {}, false, std::move(meta));
+    };
+    auto a = worker(2, 40, true);
+    auto b = worker(3, length, plain);
+    c->ReleasePrefill();
+    const auto first = chat.Wait([](std::string_view) { return true; });
+    const auto left = a.Wait();
+    const auto right = b.Wait();
+    Expect(first.tokens == ExpectedTokens(1, 12) &&
+               left.tokens == ExpectedTokens(2, budget) &&
+               right.tokens == ExpectedTokens(3, budget) &&
+               left.prefill_tokens == 40 && right.prefill_tokens == length,
+           "worker prefill preserves chat, worker trajectories and accounting");
+    const std::lock_guard<std::mutex> lock(c->mutex);
+    const bool allowed =
+        pair && plain && length + 40 < 96 && budget <= 32 && !cache;
+    Expect(c->shared_labels == (allowed ? std::vector<TextRunnerToken>{2, 3}
+                                        : std::vector<TextRunnerToken>{}),
+           "worker pairing requires two compatible cold worker contexts");
+  };
+  run(true, 55, 32, false);
+  run(false, 55, 32, false);
+  run(true, 56, 32, false);
+  run(true, 55, 33, false);
+  run(true, 55, 32, true);
+}
+
+void TestMixedPrefillTurns() {
+  auto control = std::make_shared<FakeControl>();
+  control->multi_token_decode = true;
+  control->batched_multi_token_decode = true;
+  control->supports_batched_advance = true;
+  control->block_prefill_label = 1;
+  auto scheduler =
+      MakeScheduler(control, 6, {}, {.max_pending_requests_per_client = 6});
+  auto a = scheduler->Submit({1}, 2, 0.0F);
+  control->WaitForPrefill(1);
+  auto b = scheduler->Submit({2}, 2, 0.0F);
+  auto c = scheduler->Submit({3}, 2, 0.0F);
+  auto d = scheduler->Submit({4}, 2, 0.0F);
+  auto e = scheduler->Submit({5}, 2, 0.0F, {}, true);
+  auto f = scheduler->Submit({6}, 2, 0.0F, {}, true);
+  control->ReleasePrefill();
+  auto accept = [](std::string_view) { return true; };
+  Expect(a.Wait().tokens == ExpectedTokens(1, 2) &&
+             b.Wait().tokens == ExpectedTokens(2, 2) &&
+             c.Wait().tokens == ExpectedTokens(3, 2) &&
+             d.Wait().tokens == ExpectedTokens(4, 2) &&
+             e.Wait(accept).tokens == ExpectedTokens(5, 2) &&
+             f.Wait(accept).tokens == ExpectedTokens(6, 2),
+         "mixed queue retains all six trajectories");
+  std::vector<int> order;
+  for (const auto& event : control->Events())
+    if (event.kind == EventKind::kPrefill)
+      order.push_back(event.label);
+  auto enabled = [](const char* name) {
+    const auto* value = std::getenv(name);
+    return value && std::string_view(value) == "1";
+  };
+  if (enabled("SUPERROC_SHORT_STREAM_FIRST"))
+    return;
+  const auto expected = enabled("SUPERROC_MIXED_PREFILL")
+                            ? std::vector<int>{1, 5, 2, 3, 6, 4}
+                            : std::vector<int>{1, 2, 3, 4, 5, 6};
+  Expect(order == expected,
+         "short prefill turns retain FIFO within each class");
+}
+
+void TestShortStreamPassesAreBounded() {
+  auto control = std::make_shared<FakeControl>();
+  control->block_advance_label = 1;
+  auto scheduler = MakeScheduler(control, 4);
+  auto first = scheduler->Submit({1}, 2, 0.0F);
+  control->WaitForAdvance(1);
+  auto buffered = scheduler->Submit({2}, 2, 0.0F);
+  auto a = scheduler->Submit({3}, 2, 0.0F, {}, true);
+  auto b = scheduler->Submit({4}, 2, 0.0F, {}, true);
+  auto c = scheduler->Submit({5}, 2, 0.0F, {}, true);
+  control->ReleaseAdvance();
+  auto accept = [](std::string_view) { return true; };
+  Expect(first.Wait().tokens == ExpectedTokens(1, 2) &&
+             buffered.Wait().tokens == ExpectedTokens(2, 2) &&
+             a.Wait(accept).tokens == ExpectedTokens(3, 2) &&
+             b.Wait(accept).tokens == ExpectedTokens(4, 2) &&
+             c.Wait(accept).tokens == ExpectedTokens(5, 2),
+         "reordering prefills preserves each trajectory");
+  const auto events = control->Events();
+  auto pos = [&](int label) {
+    return EventIndex(events, EventKind::kPrefill, label);
+  };
+  const char* flag = std::getenv("SUPERROC_SHORT_STREAM_FIRST");
+  if (flag && std::string_view(flag) == "1") {
+    Expect(pos(3) < pos(4) && pos(4) < pos(2) && pos(2) < pos(5),
+           "two short streams may pass a buffered prefill, never a third");
+  } else {
+    Expect(pos(2) < pos(3) && pos(3) < pos(4) && pos(4) < pos(5),
+           "default prefill order remains unchanged");
+  }
 }
 
 void TestPrefillYieldsToEveryDueDecoder(bool multi_token, bool batched) {
@@ -3711,6 +4087,12 @@ int main() {
   // Log assertions in this binary match the plain "[LEVEL] [component]" text
   // captured from a redirected sink; a TTY stderr would tint the level tag.
   ::setenv("NO_COLOR", "1", 1);
+  TestShortStreamPassesAreBounded();
+  TestColdAdmissionTurns();
+  TestColdTripleAdmission();
+  TestWorkerPrefillPair();
+  TestMixedPrefillTurns();
+  TestColdSharedPrefill();
   TestProgressLoggingIsOptInAndBounded();
   TestStructuredOutputIsPreparedBeforeServing();
   TestAdmissionLoggingIsDebugTierOnly();

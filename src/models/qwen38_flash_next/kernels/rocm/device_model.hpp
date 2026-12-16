@@ -48,6 +48,12 @@ struct DeviceMixer {
   DeviceTensor down;
   DeviceTensor up;
   DeviceTensor inject;
+  const void* down48{nullptr};
+  const void* down91{nullptr};
+  const void* up48{nullptr};
+  const void* up56{nullptr};
+  const void* up62{nullptr};
+  const void* inject85{nullptr};
 };
 
 struct DeviceLayer {
@@ -59,6 +65,20 @@ struct DeviceLayer {
   /// qkv and gate rows stacked ([hidden -> conv channels + value dim]) when
   /// both are Q8_0; then ssm_qkv/ssm_gate are empty.
   DeviceTensor ssm_in;
+  /// Optional Qwen4 FP4 verification view. ssm_qkv and ssm_gate remain
+  /// valid views into the same allocation for prefill and batched serving.
+  DeviceTensor ssm_verify;
+  /// Optional FAST QKV/gate copy for the dense verification kernel only.
+  const void* dense69{nullptr};
+  const void* ssm78{nullptr};
+  const void* out69{nullptr};
+  const void* down91{nullptr};
+  const void* dense47{nullptr};
+  const void* ssm48{nullptr};
+  const void* q48{nullptr};
+  const void* out48{nullptr};
+  const void* k48{nullptr};
+  const void* v48{nullptr};
   /// alpha and beta rows stacked: [hidden -> 2 * v_heads] F16.
   DeviceTensor ssm_alpha_beta;
   DeviceTensor attn_q, attn_k, attn_v, attn_out, attn_q_norm, attn_k_norm,
@@ -71,6 +91,15 @@ struct DeviceLayer {
   /// Router rows followed by the shared-expert gate row:
   /// [hidden -> num_experts + 1] F16.
   DeviceTensor router;
+  /// Optional read-only tile copy, populated after trunk row grouping.
+  void* pair74{nullptr};
+  void* down74{nullptr};
+  void* gu48{nullptr};
+  // Extra code-plane / scale-plane views. Original grouped tensors remain
+  // authoritative for prefill, MTP and unsupported verification widths.
+  const void* gate129{nullptr};
+  const void* up129{nullptr};
+  const void* down129{nullptr};
   DeviceTensor ffn_gate_exps, ffn_up_exps, ffn_down_exps, shexp_gate, shexp_up,
       shexp_down;
   DeviceTensor nextn_enorm, nextn_hnorm, nextn_fc_embedding, nextn_fc_hidden;

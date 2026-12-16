@@ -98,8 +98,9 @@ Environment variables, each read once per process (at load or at its first use):
 | `LFN_MTP_P_CHAIN=P` | unset | With `LFN_MTP_P_MIN`: a draft chain also ends when the product of its drafts' top probabilities falls below P. |
 | `LFN_MTP_SUBSET_PENALTIES=0` | on | Greedy requests with a presence, frequency or repeat penalty draft over the full head again instead of the smaller one. |
 | `SUPERROC_FN_DRAFT_HEAD=sidecar` | the model's head | Drafts read the MTP file's own output head when it has one. The model's head is the faster choice; replies do not change. |
-| `SUPERROC_FN_COPY_VERIFY_ROWS=N` | 8 rows | N = 16, 32, 64, 96 or 128. One session: a copy from the context may propose up to N tokens in one verify. |
+| `SUPERROC_FN_COPY_VERIFY_ROWS=N` | 8 rows | N = 16, 32, 64, 96 or 128. One session: a copy from the context may propose up to N − 1 tokens plus the anchor in one verify. |
 | `SUPERROC_FN_COPY_VERIFY_ADAPT=1` | off | With the row switch above: a request starts at 8 rows and widens only after a long accepted copy run. |
+| `SUPERROC_FN_COPY_VERIFY_ADAPT=cost` | off | Experimental. With a row limit above 8, greedy single-session copies choose a length from recent acceptance and estimated verification time. Batches, sampled requests and mixed proposals stay within 8 rows. |
 | `SUPERROC_FN_COPY_WIDE=0` | on | Copies stop at the `--draft-tokens` limit like neural drafts. |
 | `LFN_FP4_PREFILL=w8a8` | F16 matrix kernel | Dense ROCmFP4 prompt projections on the int8 W8A8 route instead. |
 | `LFN_MOE_R=N` | 2 | Row grouping of the ROCmFP4 routed experts, set up at load (1 keeps them row-major). |

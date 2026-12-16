@@ -4,6 +4,10 @@ Status: implemented subset, 2026-09-25
 
 ## Purpose
 
+The optional [AMD Loom text service](LOOM.md) has its own documented endpoint
+subset and delegates model execution to a local AMD SDK worker. The following
+native service documentation applies to the built-in model runtimes.
+
 The server exposes a focused OpenAI-compatible API while keeping inference,
 scheduling, and device execution in the C++ process. Compatibility is a
 versioned contract: supported fields behave as documented, and unsupported
@@ -195,8 +199,9 @@ Mini accepts its DSpark drafter (`--speculative dspark --dspark-model <file>
 (`inkling2_loop has no speculative decoding yet`); greedy output is
 token-identical to drafter-off serving, and sampled,
 penalized and constrained requests run without drafting, so a request needs `temperature` 0 to draft
-when the server default is sampled. Inkling 2 Mini refuses `--prompt-lookup` at
-load (`inkling2_loop does not support --prompt-lookup yet`). On the DFlash2
+when the server default is sampled. Inkling 2 Mini accepts `--prompt-lookup`, alone or composed with its
+drafters; copied tokens verify within the eight-row decode pass, so greedy
+output stays token-identical to plain serving. On the DFlash2
 route `SUPERROC_DRAFT_CONTEXT_LIMIT=N` stops drafting from position N, and the
 number of drafted slots kept per round follows the drafter's confidence
 (`SUPERROC_FLINT_DFLASH_WIDTH=fixed` or `SUPERROC_INK_DFLASH_WIDTH=fixed`

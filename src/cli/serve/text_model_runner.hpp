@@ -34,6 +34,8 @@ using TextRunnerToken = ContinuationToken;
 /// Cache identity supplements token IDs for inputs such as image embeddings.
 struct TextPromptContext {
   virtual ~TextPromptContext() = default;
+  /// A short text-only worker hint, never an image or cache prefix.
+  [[nodiscard]] virtual bool PlainWorker() const noexcept { return false; }
   std::vector<std::uint8_t> cache_identity;
   std::vector<ContinuationInputPrefix> cache_prefixes;
   [[nodiscard]] std::span<const std::uint8_t> CacheIdentity(
@@ -343,6 +345,12 @@ struct TextRunnerAdvance {
   std::exception_ptr* failure{nullptr};
 };
 
+struct TextRunnerColdInput {
+  std::reference_wrapper<TextRunnerState> state;
+  std::span<const TextRunnerToken> prompt;
+  const std::function<void()>* logits_ready = nullptr;
+};
+
 struct TextRunnerDecode {
   std::reference_wrapper<TextRunnerState> state;
   std::size_t max_tokens{0};
@@ -557,6 +565,12 @@ public:
   /// the batched path cannot consume.
   virtual void PrepareBatchExecution(TextRunnerState& state) const {
     (void)state;
+  }
+  /// Independent complete prompts only. False means no model state changed,
+  /// permitting scalar fallback. Throw on any failure after mutation.
+  [[nodiscard]] virtual bool TryPrefillCold(
+      std::span<const TextRunnerColdInput>) const {
+    return false;
   }
   /// Processes at most max_input_tokens, yielding after one model-owned
   /// chunk even when the scheduler grants the whole remaining prompt.
@@ -824,6 +838,9 @@ public:
     /// an already captured prompt snapshot. Does not advance or sample tokens.
     CommitMetrics Cancel() noexcept;
     [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken();
+    /// Read a greedy target frontier after a completed shared admission
+    /// step. Copy the sampler and leave the live decode cursor untouched.
+    [[nodiscard]] std::optional<TextDecodeSelection> PreviewVerifiedNext();
     /// PreviewFirstToken from inside the prefill step that ends the prompt.
     [[nodiscard]] std::optional<TextDecodeSelection> PreviewPromptLogits();
     /// Called during Prefill when the prompt's final logits are readable, if
@@ -861,6 +878,7 @@ public:
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<Request*> requests, std::span<const std::size_t> max_tokens,
       const TextExecutionPlan& plan);
+  [[nodiscard]] bool TryPrefillCold(std::span<Request*> requests);
   std::vector<std::exception_ptr> AdvanceBatch(std::span<Request*> requests,
                                                const TextExecutionPlan& plan);
   [[nodiscard]] Request Acquire(

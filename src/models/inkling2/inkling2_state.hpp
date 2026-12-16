@@ -63,7 +63,7 @@ static constexpr std::uint32_t kInkling2Rows2Control = 4u;
 /// Shared-tile verify attention switch (SUPERROC_INK_VATTN_SHARED, exact
 /// "1"): on the S2 attention path of a rows pass (windowed visits, and
 /// full-context visits up to 1024 cells) and on the V6 path (full-context
-/// visits past 1024 cells), 2..4 rows that share one split count run the
+/// visits past 1024 cells), rows that share one split count run the
 /// production kernel's arithmetic in one launch that stages the rows' K and V
 /// tiles once; each row's bits equal the one-row kernel's.
 /// Read once.

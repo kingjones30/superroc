@@ -334,9 +334,9 @@ std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
     }
   }
   if (inkling_target) {
-    // Greedy-only, as the Inkling DSpark drafter by default: sampled,
-    // penalized and constrained requests run target-only.
-    backend->sampled_proposals_ = false;
+    // Sampled drafting stays on, as on every other target: the verifier
+    // accepts each draft token with probability min(1, p_target/p_draft)
+    // and resamples the residual, so the output distribution is unchanged.
     backend->device_target_hidden_ = true;
     backend->cold_append_ = true;
     // Draft width by expected value (the Inkling DSpark rule) unless
@@ -345,6 +345,19 @@ std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
     backend->width_value_ =
         width == nullptr || std::string_view(width) != "fixed";
     if (backend->width_value_) {
+      backend->executor_->SetGreedySlotProbabilities(true);
+    }
+    // Calibrated width: per-bin calibration with live
+    // cycle costs. Env-gated, default off: the served path is unchanged
+    // without it.
+    const char* cal = ::superroc::core::GetEnv("SUPERROC_INK_DFLASH_WIDTH_CAL");
+    backend->width_cal_ = cal != nullptr && std::string_view(cal) == "1";
+    if (backend->width_cal_) {
+      for (unsigned d = 0; d < 4; ++d) {
+        backend->cal_plain_ms_[d] = kValueInitPlain[d];
+        std::copy_n(kValueInitVerify[d], 9, backend->cal_verify_ms_[d]);
+        std::copy_n(kValueInitDraft[d], 8, backend->cal_draft_ms_[d]);
+      }
       backend->executor_->SetGreedySlotProbabilities(true);
     }
   }
@@ -731,6 +744,14 @@ bool QwenDFlashGpuDraftBackend::AppendTargetContext(
       position + context.skip_tokens, static_cast<std::uint32_t>(inject));
 }
 
+// Host-clock nanoseconds for the calibrated width cycle accounting.
+[[nodiscard]] static std::uint64_t CalNowNs() {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
 speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
@@ -740,6 +761,28 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
   }
   if (proposal_active_) {
     throw std::logic_error("DFlash GPU proposal feedback is pending");
+  }
+  // Calibrated width): same eligibility as the value rule, plus
+  // the env gate. WIDTH=fixed keeps every drafted slot, CAL included.
+  const bool use_cal = width_cal_ && width_value_ && temperature == 0.0F &&
+                       executor_->GetModel().GetDFlashConfig().has_selector &&
+                       DsparkEnvFloat("SUPERROC_DSPARK_P_MIN", 0.0F) <= 0.0F;
+  if (width_cal_) {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      std::fprintf(stderr, "[ink dflash] width_cal engaged\n");
+    }
+  }
+  if (width_cal_ && cal_have_empty_) {
+    const double plain_sample =
+        static_cast<double>(CalNowNs() - cal_empty_ns_) / 1.0e6;
+    if (plain_sample > 0.0 && plain_sample < 1000.0) {
+      const unsigned pb = ValueBucketForDepth(cal_last_empty_depth_);
+      double& avg = cal_plain_ms_[pb];
+      avg += 0.1 * (plain_sample - avg);
+    }
+    cal_have_empty_ = false;
   }
 
   g_inject_prof.Ensure();
@@ -757,6 +800,9 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
   speculative::DraftProposal proposal;
   proposal.start_pos = current_pos;
   if (current_pos < draft_floor_) {
+    if (use_cal) {
+      CalMarkPlain(current_pos);
+    }
     return proposal;
   }
   const std::uint32_t context_budget =
@@ -765,7 +811,18 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
   const std::uint32_t count =
       controller_.Choose(std::min(max_tokens, context_budget), current_pos);
   if (count == 0) {
+    if (use_cal) {
+      CalMarkPlain(current_pos);
+    }
     return proposal;
+  }
+  // Calibrated backoff: drafting that stopped paying stays off for a while
+  // and probes again, without paying the draft cost meanwhile.
+  if (use_cal && !(cal_gain_ > kValueThr || cal_since_ >= kValueProbe)) {
+    CalMarkPlain(current_pos);
+    speculative::DraftProposal skipped;
+    skipped.start_pos = current_pos;
+    return skipped;
   }
 
   proposed_tokens_.clear();
@@ -799,13 +856,20 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
   const bool draft_subset =
       UseDraftSubset(prompt_tokens, current_pos,
                      DFlashDraftSubsetAllowed(temperature > 0.0F, true));
+  const auto draft_t0 = std::chrono::steady_clock::now();
   proposed_tokens_ = executor_->ForwardBlock(
       prompt_tokens.back(), current_pos, count, temperature, sample_uniforms,
-      (gate_confidence || gate_probability || value_width) ? &confidences
-                                                           : nullptr,
+      (gate_confidence || gate_probability || value_width || use_cal)
+          ? &confidences
+          : nullptr,
       temperature > 0.0F ? &proposal.candidate_ids : nullptr,
       temperature > 0.0F ? &proposal.candidate_probabilities : nullptr, {},
       draft_subset);
+  const double draft_ms = use_cal
+                              ? std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - draft_t0)
+                                    .count()
+                              : 0.0;
 
   // Keep the prefix up to the first slot below the threshold; an empty prefix
   // makes the round a plain decode step (SpeculativeVerifier::VerifyStep, the
@@ -837,13 +901,60 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
     }
   } else if (gate_probability) {
     keep_confident_prefix(p_min);
+  } else if (use_cal) {
+    // Calibrated width): DFlash2-prior calibration with the
+    // live-measured cycle costs. The draft EMA learns this round's count;
+    // the width maximises expected tokens per (draft + verify) ms.
+    const unsigned bucket = ValueBucketForDepth(current_pos);
+    const std::uint32_t cnt =
+        static_cast<std::uint32_t>(proposed_tokens_.size());
+    if (cnt >= 1 && cnt <= 7) {
+      double& avg = cal_draft_ms_[bucket][cnt];
+      avg += 0.1 * (std::min(draft_ms, 2.0 * avg) - avg);
+    }
+    const std::size_t keep =
+        value_cal_table_.Choose(confidences, cal_verify_ms_[bucket], draft_ms);
+    proposed_tokens_.resize(std::min(keep, proposed_tokens_.size()));
+    const std::size_t n = std::min(confidences.size(), proposed_tokens_.size());
+    double run = 1.0, exp_tok = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      run *=
+          value_cal_table_.Rate(i, DFlashCalibratedWidth::Bin(confidences[i]));
+      exp_tok += run;
+    }
+    const double plain = cal_plain_ms_[bucket];
+    const double lam = 1.0 / plain;
+    const double v =
+        1.0 + exp_tok -
+        lam * cal_verify_ms_[bucket][std::min(n + 1, std::size_t{8})];
+    const double g = v - lam * draft_ms - (1.0 - lam * plain);
+    cal_gain_ = (1.0 - kValueAlpha) * cal_gain_ + kValueAlpha * g;
+    cal_since_ = 0;
+    cal_last_p_.assign(confidences.begin(),
+                       confidences.begin() + static_cast<std::ptrdiff_t>(n));
+    cal_last_depth_ = current_pos;
+    cal_last_keep_ = n;
+    cal_propose_ns_ = CalNowNs();
+    cal_round_active_ = true;
   } else if (value_width) {
     // Verify costs per row count by depth: Flint's own table, else the
     // Inkling DSpark table.
     const unsigned bucket = ValueBucketForDepth(current_pos);
-    const std::size_t keep = value_table_.Choose(
-        confidences, flint_verify_costs_ ? kFlintVerifyMs[bucket]
-                                         : kValueInitVerify[bucket]);
+    const double* costs =
+        flint_verify_costs_ ? kFlintVerifyMs[bucket] : kValueInitVerify[bucket];
+    if (flint_verify_costs_ && bucket == 1U && count <= 5) {
+      static const bool price_round = [] {
+        const char* flag =
+            ::superroc::core::GetEnv("SUPERROC_FLINT_ROUND_COST");
+        if (!flag || std::string_view(flag) != "1")
+          return false;
+        std::fprintf(stderr, "SUPERROC_FLINT_ROUND_COST 1 (a2 depth five)\n");
+        return true;
+      }();
+      if (price_round)
+        costs = kFlint11RoundMs;
+    }
+    const std::size_t keep = value_table_.Choose(confidences, costs);
     proposed_tokens_.resize(std::min(keep, proposed_tokens_.size()));
     value_last_p_.assign(confidences.begin(),
                          confidences.begin() +
@@ -865,12 +976,38 @@ void QwenDFlashGpuDraftBackend::AcceptFeedback(
   }
 
   controller_.Observe(accepted.size(), proposed_tokens_.size());
-  if (width_value_) {
+  if (cal_round_active_) {
+    // Attribute the Propose->Feedback gap to the verified rows and train
+    // the calibrated table on the kept slots.
+    const unsigned bucket = ValueBucketForDepth(cal_last_depth_);
+    if (cal_propose_ns_ != 0) {
+      const double verify_ms =
+          static_cast<double>(CalNowNs() - cal_propose_ns_) / 1.0e6;
+      if (verify_ms > 0.0 && verify_ms < 1000.0) {
+        const std::size_t rows = std::min(cal_last_keep_ + 1, std::size_t{8});
+        double& avg = cal_verify_ms_[bucket][rows];
+        avg += 0.1 * (std::min(verify_ms, 2.0 * avg) - avg);
+      }
+    }
+    value_cal_table_.Train(cal_last_p_, accepted.size());
+    cal_last_p_.clear();
+    cal_round_active_ = false;
+    cal_propose_ns_ = 0;
+  } else if (width_value_) {
     value_table_.Train(value_last_p_, accepted.size());
     value_last_p_.clear();
   }
   proposal_active_ = false;
   proposed_tokens_.clear();
+}
+
+void QwenDFlashGpuDraftBackend::CalMarkPlain(std::uint32_t pos) noexcept {
+  cal_empty_ns_ = CalNowNs();
+  cal_last_empty_depth_ = pos;
+  cal_have_empty_ = true;
+  cal_propose_ns_ = 0;
+  cal_round_active_ = false;
+  ++cal_since_;
 }
 
 void QwenDFlashGpuDraftBackend::UpdateTargetHidden(
@@ -964,6 +1101,10 @@ void QwenDFlashGpuDraftBackend::RestoreSnapshot(
   draft_vocab_stale_ = true;
   draft_floor_ = dflash_snapshot->draft_floor;
   value_last_p_.clear();
+  cal_last_p_.clear();
+  cal_round_active_ = false;
+  cal_propose_ns_ = 0;
+  cal_have_empty_ = false;
 }
 
 void QwenDFlashGpuDraftBackend::RestorePersistentSnapshot(
@@ -1050,6 +1191,10 @@ void QwenDFlashGpuDraftBackend::RestorePersistentSnapshot(
   // is still the verifier's.
   draft_floor_ = 0;
   value_last_p_.clear();
+  cal_last_p_.clear();
+  cal_round_active_ = false;
+  cal_propose_ns_ = 0;
+  cal_have_empty_ = false;
   draft_vocab_stale_ = true;
 }
 
@@ -1063,6 +1208,16 @@ void QwenDFlashGpuDraftBackend::Reset() noexcept {
   draft_vocab_stale_ = true;
   draft_floor_ = 0;
   value_last_p_.clear();
+  // A reset starts a new session: reseed the calibrated tables and gain,
+  // keep the measured cost tables (they are hardware costs, not session).
+  value_cal_table_ = DFlashCalibratedWidth(false);
+  value_cal_sampled_ = DFlashCalibratedWidth(true);
+  cal_gain_ = 0.5;
+  cal_since_ = 0;
+  cal_last_p_.clear();
+  cal_round_active_ = false;
+  cal_propose_ns_ = 0;
+  cal_have_empty_ = false;
 }
 
 }  // namespace superroc::hip

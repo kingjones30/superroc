@@ -29,9 +29,6 @@ namespace superroc::hip {
 namespace {
 
 constexpr std::uint32_t kMaxPromptBatch = 4096;
-// Six taps: the pair mode captures the DFlash2 taps (five on Qwen3.8)
-// plus the final layer for its second drafter.
-constexpr std::size_t kMaxTargetLayerTaps = 6;
 constexpr std::array<std::uint8_t, 8> kCompactSnapshotMagic = {
     'G', 'Q', 'K', 'V', 'S', 'N', 'P', '1'};
 constexpr std::uint32_t kCompactSnapshotVersion = 1;
@@ -2139,8 +2136,10 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     HIP_CHECK(hipMalloc(&d_logits, vocab_size * sizeof(float)));
     HIP_CHECK(hipMalloc(&d_prompt_tokens, std::max<std::size_t>(batch, 2) *
                                               sizeof(std::uint32_t)));
-    HIP_CHECK(
-        hipMalloc(&d_target_layer_features, 5 * hidden_size * sizeof(float)));
+    // The paired chooser captures five draft taps plus the final MTP row.
+    // Match SetTargetLayerCapture and the arena memory estimate.
+    HIP_CHECK(hipMalloc(&d_target_layer_features,
+                        kMaxTargetLayerTaps * hidden_size * sizeof(float)));
 
     const std::size_t scratch_elements =
         batch * std::max<std::size_t>(

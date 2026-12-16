@@ -47,9 +47,14 @@ public:
   struct AppendCall {
     std::vector<TokenId> tokens;
     std::vector<float> hidden;
+    const float* hidden_device{nullptr};
     std::size_t hidden_size{0};
     TokenId first_token{0};
     std::uint32_t position{0};
+  };
+  struct DeviceRow {
+    const float* row{nullptr};
+    std::size_t width{0};
   };
 
   [[nodiscard]] std::string_view Name() const noexcept override {
@@ -115,11 +120,21 @@ public:
                        context.prompt_tokens.end());
     call.hidden.assign(context.prompt_hidden_states.begin(),
                        context.prompt_hidden_states.end());
+    call.hidden_device = context.hidden_device;
     call.hidden_size = context.hidden_size;
     call.first_token = context.first_token;
     call.position = position;
     appends.push_back(std::move(call));
     return true;
+  }
+
+  [[nodiscard]] bool SupportsDeviceTargetHidden() const noexcept override {
+    return true;
+  }
+
+  void UpdateTargetHiddenDevice(const float* device_row,
+                                std::size_t width) override {
+    device_rows.push_back({device_row, width});
   }
 
   void AcceptFeedback(std::span<const TokenId> accepted,
@@ -142,6 +157,7 @@ public:
   TokenId last_feedback_correction{0};
   std::size_t last_feedback_count{0};
   std::vector<AppendCall> appends;
+  std::vector<DeviceRow> device_rows;
 };
 
 std::vector<TokenId> Sequence() {
@@ -369,6 +385,58 @@ int main() {
     Expect(proposals[0].start_pos == 8 && proposals[1].start_pos == 8,
            "(h) batched proposals lost their start position");
     unsetenv("SUPERROC_LOOKUP_BATCH");
+  }
+
+  // (i) Device target rows forward to the inner drafter on a neural round,
+  // and the wrapper reports the inner drafter's device support.
+  {
+    auto inner = std::make_unique<RecordingDraftBackend>();
+    auto* inner_ptr = inner.get();
+    LookupDraftBackend backend(std::move(inner));
+    Expect(backend.SupportsDeviceTargetHidden(),
+           "(i) device support must follow the inner drafter");
+    const std::vector<float> device_buffer{1, 2, 3, 4, 5, 6};
+    backend.UpdateTargetHiddenDevice(device_buffer.data(), 2);
+    backend.UpdateTargetHiddenDevice(device_buffer.data() + 2, 2);
+    Expect(inner_ptr->device_rows.size() == 2 &&
+               inner_ptr->device_rows[0].row == device_buffer.data() &&
+               inner_ptr->device_rows[0].width == 2 &&
+               inner_ptr->device_rows[1].row == device_buffer.data() + 2,
+           "(i) device rows did not reach the inner drafter");
+    LookupDraftBackend plain(nullptr);
+    Expect(!plain.SupportsDeviceTargetHidden(),
+           "(i) no inner drafter means no device support");
+  }
+
+  // (j) On a copied round the device rows ride through to the inner
+  // drafter's committed-rows append instead of a host copy.
+  {
+    auto inner = std::make_unique<RecordingDraftBackend>();
+    auto* inner_ptr = inner.get();
+    LookupDraftBackend backend(std::move(inner));
+    backend.SetAdaptiveDraftLimit(5);
+    const std::vector<TokenId> first{10, 11, 12, 13, 14, 15,
+                                     16, 17, 18, 19, 20};
+    ProposeOnce(backend, first, 21);
+    const std::vector<TokenId> sequence = Sequence();
+    const auto proposal = backend.Propose(sequence, sequence.size(), 7);
+    Expect(proposal.tokens.size() == 3, "(j) a fresh match proposes 3 rows");
+    const std::vector<float> device_buffer{1, 2, 3, 4, 5, 6};
+    backend.UpdateTargetHiddenDevice(device_buffer.data(), 2);
+    backend.UpdateTargetHiddenDevice(device_buffer.data() + 2, 2);
+    backend.UpdateTargetHiddenDevice(device_buffer.data() + 4, 2);
+    Expect(inner_ptr->device_rows.empty(),
+           "(j) a copied round must hold its device rows");
+    const std::vector<TokenId> accepted{proposal.tokens.begin(),
+                                        proposal.tokens.begin() + 2};
+    backend.AcceptFeedback(accepted, 777);
+    Expect(inner_ptr->appends.size() == 1,
+           "(j) inner AppendTargetContext missing");
+    const auto& call = inner_ptr->appends.front();
+    Expect(call.tokens.size() == 3 && call.hidden.empty() &&
+               call.hidden_device == device_buffer.data() &&
+               call.hidden_size == 2 && call.first_token == 777,
+           "(j) append did not carry the device rows");
   }
 
   std::cout << "All prompt lookup draft backend tests passed.\n";

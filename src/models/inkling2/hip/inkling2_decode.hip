@@ -26,6 +26,7 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+#include "src/models/inkling2/hip/inkling2_bf16_shadow.hpp"
 #include "src/models/inkling2/hip/inkling2_ctrl_fused.hpp"
 #include "src/models/inkling2/hip/inkling2_decode_attention.hpp"
 #include "src/models/inkling2/hip/inkling2_kernels.hpp"
@@ -696,7 +697,8 @@ struct Inkling2StepCtx {
   std::size_t conv_slot_floats = 0;
   InkDecodeProfile* profile = nullptr;
   bool dump = false;
-  /// Multi-row verify: profile/dump/op-dump/slot-trace hooks stay off.
+  /// Multi-row verify: dump/op-dump/slot-trace hooks stay off; the op-group
+  /// profile is armed separately through ctx.profile (SUPERROC_INK_PROFILE).
   bool hooks_off = false;
   /// True inside ExecuteInkling2DecodeRows (sliced row loops share the
   /// quant slots, so single-row slot consumers must use slot-free paths).
@@ -1121,12 +1123,12 @@ static bool InkRowsFoldFfnFor(const models::QwenModelWeights& weights,
 static bool InkRowsFoldS4For(const Inkling2StepCtx& ctx, std::uint32_t nrows) {
   // The rows (>1) attention now runs the EXACT single-step V2 decode attention
   // once per row (see Inkling2RowsAttn) instead of the batched rows kernels,
-  // which were NOT byte-identical to the single launcher under the seat env
+  // which were NOT byte-identical to the single launcher under the served setup env
   // (DATTN_QKPAR reduces the score dot in a different FP order; the strict
   // rows-vs-single test fails for bit 64 only). That path writes no rows S4
   // fold buffer, so F3 must take its standalone-quant branch; reading the fold
   // slot here would be stale. The standalone quant is byte-identical to the
-  // folded slot (proven: masks 31/63/159/287 pass rows-vs-single under seat).
+  // folded slot (proven: masks 31/63/159/287 pass rows-vs-single under served).
   (void)ctx;
   (void)nrows;
   return false;
@@ -1168,6 +1170,622 @@ static void Inkling2RowsFallbackOnce(std::uint32_t family, const char* why) {
     printed[family] = true;
     std::fprintf(stderr, "P2B_FALLBACK family=%u reason=%s\n", family, why);
   }
+}
+
+// ---------------------------------------------------------------------------
+// SUPERROC_INK_DLC=1: no-MALL-allocate (DLC) buffer loads on the F3
+// attn_output weight reads. The kernels below are Inkling-only
+// copies of the two generic FP4 GEMV forms the F3 call sites run today --
+// the CTA-per-row single form (superroc_fp4_k_gemv_wide_q8_cta64) and the
+// wave-per-pair verify form (superroc_fp4_k_gemv_verify_mt), both in
+// src/core/rocm_fp4 -- with the same walk, the same per-thread accumulation
+// order and the same reductions, so every output is bit-identical to the
+// generic launch of the same Q8_1 input. The only change is how the weight
+// bytes arrive: two (rarely three) aligned 16-byte DLC buffer loads per
+// block instead of plain byte loads, the same policy as
+// the wide expert path. The generic LaunchGEMV and every core kernel are
+// untouched: each wrapper below declines (and the caller keeps today's
+// call) on any shape it does not serve, and the default (env off) launches
+// nothing. SUPERROC_INK_DLC_F3=0 turns this lever off alone for A/B.
+// ---------------------------------------------------------------------------
+static bool Inkling2DlcOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_DLC");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
+static bool Inkling2DlcF3() {
+  static const bool on = [] {
+    if (!Inkling2DlcOn()) {
+      return false;
+    }
+    const char* e = std::getenv("SUPERROC_INK_DLC_F3");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
+// Says so once per process, so a bench log proves the lever engaged.
+static void Inkling2DlcNote() {
+  static bool printed = false;
+  if (!printed) {
+    printed = true;
+    std::fprintf(stderr,
+                 "SUPERROC_INK_DLC: F3 attn_output reads on DLC (no-allocate) "
+                 "loads\n");
+  }
+}
+
+constexpr int kInkDlcPolicy = 4;  // cache policy: DLC (no MALL allocation)
+
+__device__ __forceinline__ __amdgpu_buffer_rsrc_t InkDlcRsrc(const void* base) {
+  return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(base), (short)0,
+                                           0x7FFFFFFF, 0x31004000);
+}
+
+__device__ __forceinline__ uint4 InkDlcLoad16(__amdgpu_buffer_rsrc_t r,
+                                              int off) {
+  return __builtin_bit_cast(
+      uint4, __builtin_amdgcn_raw_buffer_load_b128(r, off, 0, kInkDlcPolicy));
+}
+
+// The core codebook expansion (ls1_fp4_codebook16), copied so this file
+// needs nothing from the core translation unit.
+__device__ __forceinline__ int2 InkDlcCodebook16(std::uint32_t q4) {
+  constexpr std::uint32_t values0 = 0x03020100u;
+  constexpr std::uint32_t values1 = 0x0a080604u;
+  constexpr std::uint32_t values2 = 0xfdfeff00u;
+  constexpr std::uint32_t values3 = 0xf6f8fafcu;
+  const std::uint32_t q_even = q4;
+  const std::uint32_t q_odd = q4 >> 4;
+  const std::uint32_t v_even_low =
+      __builtin_amdgcn_perm(values1, values0, q_even & 0x07070707u);
+  const std::uint32_t v_odd_low =
+      __builtin_amdgcn_perm(values1, values0, q_odd & 0x07070707u);
+  const std::uint32_t v_even_high =
+      __builtin_amdgcn_perm(values3, values2, q_even & 0x07070707u);
+  const std::uint32_t v_odd_high =
+      __builtin_amdgcn_perm(values3, values2, q_odd & 0x07070707u);
+  const std::uint32_t mask_even = 0x03020100u | ((q_even & 0x08080808u) >> 1);
+  const std::uint32_t mask_odd = 0x03020100u | ((q_odd & 0x08080808u) >> 1);
+  return make_int2(
+      __builtin_amdgcn_perm(v_even_high, v_even_low, mask_even),
+      __builtin_amdgcn_perm(v_odd_high, v_odd_low, mask_odd));
+}
+
+// One FP4 weight block (32 values), decoded once: the two packed int8
+// halves and the two ue4m3 scales, the layout of the core ls1_blk32. The
+// bytes are cut out of the two (rarely three) aligned 16-byte DLC loads
+// that cover the block's 18 (17 for FAST) bytes; the cut is the moe_wide
+// cut8 ladder generalised to any block alignment inside the 32-byte
+// window. `bo` is the block's byte offset in the tensor; the host refuses
+// shapes whose rows do not start 16-byte aligned.
+struct InkDlcBlk32 {
+  std::int32_t vx[4];
+  std::int32_t vy[4];
+  float slo;
+  float shi;
+};
+
+__device__ __forceinline__ InkDlcBlk32 InkDlcLoadBlk32(
+    int qtype, __amdgpu_buffer_rsrc_t r, int bo) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const std::uint32_t off16 = static_cast<std::uint32_t>(bo & ~15);
+  const uint4 qa = InkDlcLoad16(r, static_cast<int>(off16));
+  const uint4 qb = InkDlcLoad16(r, static_cast<int>(off16) + 16);
+  std::uint32_t w[9] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w, 0u};
+  const int rpos = bo & 15;
+  if (rpos == 15) {
+    // The block's second scale byte sits past the second quad.
+    const uint4 qc = InkDlcLoad16(r, static_cast<int>(off16) + 32);
+    w[8] = qc.x;
+  }
+  const int kk = rpos >> 2;
+  const int sh = rpos & 3;
+  std::uint32_t a, b, c, d, s;
+  if (sh == 0) {
+    a = w[kk];
+    b = w[kk + 1];
+    c = w[kk + 2];
+    d = w[kk + 3];
+    s = w[kk + 4] & 0xffffu;
+  } else {
+    const int lo = 8 * sh;
+    const int hi = 32 - lo;
+    a = (w[kk] >> lo) | (w[kk + 1] << hi);
+    b = (w[kk + 1] >> lo) | (w[kk + 2] << hi);
+    c = (w[kk + 2] >> lo) | (w[kk + 3] << hi);
+    d = (w[kk + 3] >> lo) | (w[kk + 4] << hi);
+    s = ((w[kk + 4] >> lo) | (w[kk + 5] << hi)) & 0xffffu;
+  }
+  InkDlcBlk32 out;
+  const int2 v0 = InkDlcCodebook16(a);
+  const int2 v1 = InkDlcCodebook16(b);
+  const int2 v2 = InkDlcCodebook16(c);
+  const int2 v3 = InkDlcCodebook16(d);
+  out.vx[0] = v0.x;
+  out.vy[0] = v0.y;
+  out.vx[1] = v1.x;
+  out.vy[1] = v1.y;
+  out.vx[2] = v2.x;
+  out.vy[2] = v2.y;
+  out.vx[3] = v3.x;
+  out.vy[3] = v3.y;
+  out.slo = superroc_fp4_ue4m3_half((std::uint8_t)(s & 0xffu));
+  out.shi = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4)
+                ? superroc_fp4_ue4m3_half((std::uint8_t)((s >> 8) & 0xffu))
+                : out.slo;
+  return out;
+}
+
+// The decoded block dotted with one activation block: the core
+// ls1_dot_blk32, same sudot4 order, same float combine.
+__device__ __forceinline__ float InkDlcDotBlk32(const InkDlcBlk32& cblk,
+                                                const std::int8_t* xq32,
+                                                float xd) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const int* q8 = (const int*)xq32;
+  int sumi0 = 0;
+  int sumi1 = 0;
+#pragma unroll
+  for (int l = 0; l < 4; ++l) {
+    sumi0 = (int)__builtin_amdgcn_sudot4(true, cblk.vx[l], true, q8[l + 0],
+                                         sumi0, false);
+    sumi1 = (int)__builtin_amdgcn_sudot4(true, cblk.vy[l], true, q8[l + 4],
+                                         sumi1, false);
+  }
+  return xd * (cblk.slo * (float)sumi0 + cblk.shi * (float)sumi1);
+}
+
+// The core ls1_warp_sum / ls1_block_sum, copied verbatim (the CTA-wide
+// reduction of the single-row form).
+__device__ __forceinline__ float InkDlcWarpSum(float s) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    s += __shfl_down(s, off);
+  }
+  return s;
+}
+
+__device__ __forceinline__ float InkDlcBlockSum(float s, float* red) {
+  const int nw = (int)blockDim.x >> 5;
+  s = InkDlcWarpSum(s);
+  if ((int)(threadIdx.x & 31) == 0) {
+    red[threadIdx.x >> 5] = s;
+  }
+  __syncthreads();
+  float t = 0.f;
+  for (int i = 0; i < nw; ++i) {
+    t += red[i];
+  }
+  __syncthreads();
+  return t;
+}
+
+// The core ls1_lane0_sum: the 32-lane tree with lane permutes, copied
+// verbatim (the per-lane tree of the verify form).
+__device__ __forceinline__ float InkDlcLane0Sum(float s) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  union Bits {
+    float f;
+    unsigned u;
+  };
+  Bits a;
+  Bits b;
+  a.f = s;
+  b.u = __builtin_amdgcn_permlanex16(0u, a.u, 0x76543210u, 0xfedcba98u, false,
+                                     false);
+  a.f = a.f + b.f;
+  b.u = __builtin_amdgcn_permlane16(0u, a.u, 0xfedcba98u, 0x76543210u, false,
+                                    false);
+  a.f = a.f + b.f;
+  b.u = __builtin_amdgcn_permlane16(0u, a.u, 0xba987654u, 0x3210fedcu, false,
+                                    false);
+  a.f = a.f + b.f;
+  b.u = __builtin_amdgcn_permlane16(0u, a.u, 0x98765432u, 0x10fedcbau, false,
+                                    false);
+  a.f = a.f + b.f;
+  b.u = __builtin_amdgcn_permlane16(0u, a.u, 0x87654321u, 0x0fedcba9u, false,
+                                    false);
+  a.f = a.f + b.f;
+  return a.f;
+}
+
+// The m = 1 form: one 64-thread CTA per output row, the walk of
+// superroc_fp4_k_gemv_wide_q8_cta64 with DLC weight reads.
+__global__ void InkDlcGemvCta64(int qtype, const std::uint8_t* W,
+                                std::size_t row_bytes, const std::int8_t* xq,
+                                const float* xd, float* y, int k, int n) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const int row = (int)blockIdx.x;
+  if (row >= n) {
+    return;
+  }
+  const int tsz = superroc_fp4_type_size(qtype);
+  const int nblk = k / 32;
+  __shared__ float red[32];
+  const __amdgpu_buffer_rsrc_t r = InkDlcRsrc(W);
+  const int base = (int)((std::size_t)row * row_bytes);
+  float s = 0.f;
+  for (int qb = (int)threadIdx.x; qb < nblk; qb += (int)blockDim.x) {
+    const InkDlcBlk32 cblk = InkDlcLoadBlk32(qtype, r, base + qb * tsz);
+    s += InkDlcDotBlk32(cblk, xq + (std::size_t)qb * 32, xd[qb]);
+  }
+  s = InkDlcBlockSum(s, red);
+  if (threadIdx.x == 0) {
+    y[row] = s;
+  }
+}
+
+// The verify form: the walk of superroc_fp4_k_gemv_verify_mt, one wave per
+// pair of rows, the same even/odd step accumulators, the same two trees and
+// the same odd-row tail. bo0/bo1 are the pair's row-base byte offsets.
+template <int M>
+__device__ __forceinline__ void InkDlcVerifyDot2(
+    int qtype, __amdgpu_buffer_rsrc_t r, int bo0, int bo1, bool has1,
+    const std::int8_t* xq, const float* xd, int k, int nblk, int tsz, int qb,
+    float* s0, float* s1) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  {
+    const InkDlcBlk32 cblk = InkDlcLoadBlk32(qtype, r, bo0 + qb * tsz);
+    const std::size_t xo = (std::size_t)qb * 32;
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+      s0[t] += InkDlcDotBlk32(
+          cblk, xq + (std::size_t)t * (std::size_t)k + xo,
+          xd[(std::size_t)t * (std::size_t)nblk + (std::size_t)qb]);
+    }
+  }
+  if (has1) {
+    const InkDlcBlk32 cblk = InkDlcLoadBlk32(qtype, r, bo1 + qb * tsz);
+    const std::size_t xo = (std::size_t)qb * 32;
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+      s1[t] += InkDlcDotBlk32(
+          cblk, xq + (std::size_t)t * (std::size_t)k + xo,
+          xd[(std::size_t)t * (std::size_t)nblk + (std::size_t)qb]);
+    }
+  }
+}
+
+template <int M>
+__device__ __forceinline__ void InkDlcWaveWalk2(int qtype,
+                                                __amdgpu_buffer_rsrc_t r,
+                                                int bo0, int bo1, bool has1,
+                                                const std::int8_t* xq,
+                                                const float* xd, int k,
+                                                int nblk, int tsz, int lane,
+                                                float* even0, float* even1,
+                                                float* odd0, float* odd1) {
+  const int nsteps = nblk >> 5;
+  const int tail = nblk & 31;
+  int c = 0;
+  for (; c + 1 < nsteps; c += 2) {
+    InkDlcVerifyDot2<M>(qtype, r, bo0, bo1, has1, xq, xd, k, nblk, tsz,
+                        lane + (c << 5), even0, even1);
+    InkDlcVerifyDot2<M>(qtype, r, bo0, bo1, has1, xq, xd, k, nblk, tsz,
+                        lane + ((c + 1) << 5), odd0, odd1);
+  }
+  if (c < nsteps) {
+    InkDlcVerifyDot2<M>(qtype, r, bo0, bo1, has1, xq, xd, k, nblk, tsz,
+                        lane + (c << 5), even0, even1);
+    ++c;
+  }
+  if (tail != 0 && lane < tail) {
+    if ((c & 1) == 0) {
+      InkDlcVerifyDot2<M>(qtype, r, bo0, bo1, has1, xq, xd, k, nblk, tsz,
+                          lane + (c << 5), even0, even1);
+    } else {
+      InkDlcVerifyDot2<M>(qtype, r, bo0, bo1, has1, xq, xd, k, nblk, tsz,
+                          lane + (c << 5), odd0, odd1);
+    }
+  }
+}
+
+template <int M>
+__global__ void InkDlcVerifyMt(int qtype, const std::uint8_t* W,
+                               std::size_t row_bytes, const std::int8_t* xq,
+                               const float* xd, float* y, int k, int n) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const int tsz = superroc_fp4_type_size(qtype);
+  const int nblk = k >> 5;
+  const int lane = (int)threadIdx.x;
+  float even0[M];
+  float even1[M];
+  float odd0[M];
+  float odd1[M];
+  const __amdgpu_buffer_rsrc_t r = InkDlcRsrc(W);
+  const int npair = M <= 6 ? (n >> 1) : ((n + 1) >> 1);
+  for (int pair = (int)blockIdx.x; pair < npair; pair += (int)gridDim.x) {
+    const int row0 = pair << 1;
+    const int row1 = row0 + 1;
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+      even0[t] = 0.f;
+      even1[t] = 0.f;
+      odd0[t] = 0.f;
+      odd1[t] = 0.f;
+    }
+    const int bo0 = (int)((std::size_t)row0 * row_bytes);
+    if (M <= 6) {
+      InkDlcWaveWalk2<M>(qtype, r, bo0, bo0 + (int)row_bytes, true, xq, xd, k,
+                         nblk, tsz, lane, even0, even1, odd0, odd1);
+    } else {
+      const bool has1 = row1 < n;
+      InkDlcWaveWalk2<M>(qtype, r, bo0,
+                         has1 ? bo0 + (int)row_bytes : bo0, has1, xq, xd, k,
+                         nblk, tsz, lane, even0, even1, odd0, odd1);
+    }
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+      const float r0 =
+          (0.f + InkDlcLane0Sum(even0[t])) + InkDlcLane0Sum(odd0[t]);
+      if (lane == 0) {
+        y[(std::size_t)t * (std::size_t)n + (std::size_t)row0] = r0;
+      }
+      if (M <= 6 || row1 < n) {
+        const float r1 =
+            (0.f + InkDlcLane0Sum(even1[t])) + InkDlcLane0Sum(odd1[t]);
+        if (lane == 0) {
+          y[(std::size_t)t * (std::size_t)n + (std::size_t)row1] = r1;
+        }
+      }
+    }
+  }
+  if (M <= 6) {
+    const int last = n >> 1;
+    if ((n & 1) != 0 && (last % (int)gridDim.x) == (int)blockIdx.x) {
+#pragma unroll
+      for (int t = 0; t < M; ++t) {
+        even0[t] = 0.f;
+        even1[t] = 0.f;
+        odd0[t] = 0.f;
+        odd1[t] = 0.f;
+      }
+      const int row0 = last << 1;
+      const int bo0 = (int)((std::size_t)row0 * row_bytes);
+      InkDlcWaveWalk2<M>(qtype, r, bo0, bo0, false, xq, xd, k, nblk, tsz, lane,
+                         even0, even1, odd0, odd1);
+#pragma unroll
+      for (int t = 0; t < M; ++t) {
+        const float r0 =
+            (0.f + InkDlcLane0Sum(even0[t])) + InkDlcLane0Sum(odd0[t]);
+        if (lane == 0) {
+          y[(std::size_t)t * (std::size_t)n + (std::size_t)row0] = r0;
+        }
+      }
+    }
+  }
+}
+
+// The standalone Q8_1 quant of the rows path: the core
+// superroc_fp4_k_q8_1_quant, copied verbatim so the rows input can be
+// quantised into this file's own scratch (the core verify pair has no
+// public mapping). Same per-block arithmetic, so the codes are bit-identical
+// and the GEMV over them is too.
+__global__ void InkDlcQ8Quant(const float* x, std::int8_t* qs, float* ds,
+                              int nb) {
+  const int b = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (b >= nb) {
+    return;
+  }
+  const float* xb = x + (std::size_t)b * 32;
+  float amax = 0.f;
+  float max = 0.f;
+  for (int j = 0; j < 32; ++j) {
+    const float v = xb[j];
+    const float a = fabsf(v);
+    if (a > amax) {
+      amax = a;
+      max = v;
+    }
+  }
+  const float d = max / 127.f;
+  const float id = d != 0.f ? 1.0f / d : 0.f;
+  ds[b] = d;
+  std::int8_t* qb = qs + (std::size_t)b * 32;
+  for (int j = 0; j < 32; ++j) {
+    qb[j] = (std::int8_t)roundf(xb[j] * id);
+  }
+}
+
+// The rows path's [8][k] Q8_1 scratch, allocated once on first use (the
+// target decode step is never graph-captured; the file's other rows
+// scratch buffers follow the same pattern).
+static std::int8_t* g_ink_dlc_qs = nullptr;
+static float* g_ink_dlc_ds = nullptr;
+
+static bool InkDlcScratchEnsure(std::size_t k) {
+  static std::size_t kept = 0;
+  if (g_ink_dlc_qs != nullptr && kept >= k) {
+    return true;
+  }
+  if (k > (std::size_t)0x7FFFFFFF || (k % 32) != 0) {
+    return false;
+  }
+  const std::size_t codes = 8 * k;
+  const std::size_t scales = 8 * (k / 32);
+  std::int8_t* qs = nullptr;
+  float* ds = nullptr;
+  if (hipMalloc(&qs, codes + 64) != hipSuccess) {
+    return false;
+  }
+  if (hipMalloc(&ds, scales * sizeof(float) + 64) != hipSuccess) {
+    (void)hipFree(qs);
+    return false;
+  }
+  g_ink_dlc_qs = qs;
+  g_ink_dlc_ds = ds;
+  kept = k;
+  return true;
+}
+
+// Shape gate of every DLC GEMV below: refuse (caller keeps the generic
+// call) unless the tensor is a warmed FP4 form whose rows start 16-byte
+// aligned and whose DLC byte offsets stay below 2^31.
+static bool InkDlcShapeOk(core::GgmlType type, const void* w, std::size_t n,
+                          std::size_t k) {
+  if (SuperROCFp4ForceRefuse() || !IsRocmFp4(type) || !RocmFp4ShapeOk(n, k) ||
+      w == nullptr || n == 0) {
+    return false;
+  }
+  const int qtype = RocmFp4Qtype(type);
+  // Only the 18-byte Q4_0_ROCMFP4 form: its block offsets are always even,
+  // so the block ladder never takes the rpos==15 third quad, and every DLC
+  // load stays inside the row (the last block of a row ends exactly on the
+  // row's last byte). The 17-byte FAST form is refused (the generic call
+  // keeps serving it): its last-row rpos==15 block would read 16 bytes past
+  // the tensor, and the core pads FAST buffers only by contract.
+  if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4) {
+    return false;
+  }
+  const std::size_t rb = superroc_fp4_row_bytes(qtype, (int)k);
+  return rb != 0 && (rb % 16) == 0 && n * rb <= (std::size_t)0x7FFFFFFF;
+}
+
+// m = 1 against a Q8_1 pair the caller already holds.
+static bool Inkling2DlcGemv1Q(core::GgmlType type, const void* w,
+                              const std::int8_t* qs, const float* ds, float* y,
+                              std::size_t n, std::size_t k,
+                              hipStream_t stream) {
+  if (!Inkling2DlcF3() || qs == nullptr || ds == nullptr || y == nullptr ||
+      !InkDlcShapeOk(type, w, n, k) || n > 8192) {
+    return false;
+  }
+  Inkling2DlcNote();
+  const int qtype = RocmFp4Qtype(type);
+  InkDlcGemvCta64<<<(unsigned)n, 64, 0, stream>>>(
+      qtype, (const std::uint8_t*)w, superroc_fp4_row_bytes(qtype, (int)k),
+      qs, ds, y, (int)k, (int)n);
+  return hipGetLastError() == hipSuccess;
+}
+
+// m = 1 against the GENERIC slot's Q8_1 pair, when the attention kernel
+// already wrote it.
+static bool Inkling2DlcGemv1Slot(core::GgmlType type, const void* w, float* y,
+                                 std::size_t n, std::size_t k,
+                                 hipStream_t stream) {
+  if (!Inkling2DlcF3()) {
+    return false;
+  }
+  std::int8_t* qs = nullptr;
+  float* ds = nullptr;
+  if (superroc_fp4_slot_map(SUPERROC_FP4_Q8_SLOT_GENERIC, (int)k, stream, &qs,
+                            &ds) != SUPERROC_FP4_OK) {
+    return false;
+  }
+  return Inkling2DlcGemv1Q(type, w, qs, ds, y, n, k, stream);
+}
+
+// m = 1 from a float input: the GENERIC-slot quant (the same launch the
+// generic path would run), then the DLC CTA form.
+static bool Inkling2DlcGemv1(core::GgmlType type, const void* w, const float* x,
+                              float* y, std::size_t n, std::size_t k,
+                              hipStream_t stream) {
+  if (!Inkling2DlcF3() || x == nullptr || y == nullptr ||
+      !InkDlcShapeOk(type, w, n, k) || n > 8192) {
+    return false;
+  }
+  if (superroc_fp4_quant_q8(x, (int)k, SUPERROC_FP4_Q8_SLOT_GENERIC,
+                            stream) != SUPERROC_FP4_OK) {
+    return false;
+  }
+  return Inkling2DlcGemv1Slot(type, w, y, n, k, stream);
+}
+
+// Rows 2..8 against a caller-held contiguous [rows][k] Q8_1 pair (the
+// fold form of the rows path).
+static bool Inkling2DlcVerifyRowsQ(core::GgmlType type, const void* w,
+                                   const std::int8_t* xq, const float* xd,
+                                   float* y, std::size_t n, std::size_t k,
+                                   std::uint32_t rows, hipStream_t stream) {
+  if (!Inkling2DlcF3() || rows < 2 || rows > 8 || xq == nullptr ||
+      xd == nullptr || y == nullptr || !InkDlcShapeOk(type, w, n, k)) {
+    return false;
+  }
+  Inkling2DlcNote();
+  const int qtype = RocmFp4Qtype(type);
+  const int rb = (int)superroc_fp4_row_bytes(qtype, (int)k);
+  const int npair = ((int)n + 1) >> 1;
+  const int grid = npair < 8192 ? npair : 8192;
+  switch (rows) {
+    case 2:
+      InkDlcVerifyMt<2><<<(unsigned)grid, 32, 0, stream>>>(
+          qtype, (const std::uint8_t*)w, (std::size_t)rb, xq, xd, y, (int)k,
+          (int)n);
+      break;
+    case 3:
+      InkDlcVerifyMt<3><<<(unsigned)grid, 32, 0, stream>>>(
+          qtype, (const std::uint8_t*)w, (std::size_t)rb, xq, xd, y, (int)k,
+          (int)n);
+      break;
+    case 4:
+      InkDlcVerifyMt<4><<<(unsigned)grid, 32, 0, stream>>>(
+          qtype, (const std::uint8_t*)w, (std::size_t)rb, xq, xd, y, (int)k,
+          (int)n);
+      break;
+    case 5:
+      InkDlcVerifyMt<5><<<(unsigned)grid, 32, 0, stream>>>(
+          qtype, (const std::uint8_t*)w, (std::size_t)rb, xq, xd, y, (int)k,
+          (int)n);
+      break;
+    case 6:
+      InkDlcVerifyMt<6><<<(unsigned)grid, 32, 0, stream>>>(
+          qtype, (const std::uint8_t*)w, (std::size_t)rb, xq, xd, y, (int)k,
+          (int)n);
+      break;
+    case 7:
+      InkDlcVerifyMt<7><<<(unsigned)grid, 32, 0, stream>>>(
+          qtype, (const std::uint8_t*)w, (std::size_t)rb, xq, xd, y, (int)k,
+          (int)n);
+      break;
+    case 8:
+      InkDlcVerifyMt<8><<<(unsigned)grid, 32, 0, stream>>>(
+          qtype, (const std::uint8_t*)w, (std::size_t)rb, xq, xd, y, (int)k,
+          (int)n);
+      break;
+    default:
+      return false;
+  }
+  return hipGetLastError() == hipSuccess;
+}
+
+// Rows 2..8 from a float input: the standalone quant into this file's
+// scratch, then the DLC verify form. Bit-identical to the generic
+// verify_m of the same floats (same quant arithmetic, same GEMV walk).
+static bool Inkling2DlcVerifyRows(core::GgmlType type, const void* w,
+                                  const float* x, float* y, std::size_t n,
+                                  std::size_t k, std::uint32_t rows,
+                                  hipStream_t stream) {
+  if (!Inkling2DlcF3() || rows < 2 || rows > 8 || x == nullptr ||
+      y == nullptr || !InkDlcShapeOk(type, w, n, k)) {
+    return false;
+  }
+  if (!InkDlcScratchEnsure(k)) {
+    return false;
+  }
+  const int nb = (int)(((std::size_t)rows * k) / 32);
+  InkDlcQ8Quant<<<(unsigned)((nb + 255) / 256), 256, 0, stream>>>(
+      x, g_ink_dlc_qs, g_ink_dlc_ds, nb);
+  if (hipGetLastError() != hipSuccess) {
+    return false;
+  }
+  return Inkling2DlcVerifyRowsQ(type, w, g_ink_dlc_qs, g_ink_dlc_ds, y, n, k,
+                                rows, stream);
 }
 
 // Staged MoE router outputs for the batched expert FFN. The rows'
@@ -1452,6 +2070,25 @@ static bool RunF1Wide(QwenGpuArena& arena,
     return false;
   }
   InkProfKern(ctx.profile);
+  static const bool wide_count = [] {
+    const char* e = std::getenv("SUPERROC_INK_BENCH_WIDE_COUNT");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  if (wide_count) {
+    // Bench-only distinct-expert readback: plan[0] holds this visit's
+    // distinct count; the copy writes no device state, so outputs are
+    // unchanged with it on, only slower (one sync per visit).
+    int d = -1;
+    if (hipStreamSynchronize(stream) == hipSuccess &&
+        hipMemcpy(&d, g_ink_wide_plan, sizeof(int),
+                  hipMemcpyDeviceToHost) == hipSuccess) {
+      std::fprintf(stderr, "WIDE_COUNT slot=%u phys=%u rows=%u distinct=%d\n",
+                   static_cast<unsigned>(entry.slot),
+                   static_cast<unsigned>(entry.physical),
+                   static_cast<unsigned>(nrows), d);
+      std::fflush(stderr);
+    }
+  }
   if (ctx.dump && nrows == 1) {
     // The plain step's dump sums, as in RunF1Single.
     LaunchInkling2AccumulateSum(rows[0].s.weights, rows[0].s.dump,
@@ -3817,8 +4454,12 @@ static void RunF3Single(QwenGpuArena& arena,
   InkDecodeProfile* profile = ctx.profile;
   const bool dump = ctx.dump;
     InkProfOpen(profile, InkProfGroup::kProjections, static_cast<int>(entry.slot));
-    LaunchGEMV(layer.attn_output.data, layer.attn_output.type, s.attn, s.proj,
-               hidden, attn, arena.stream);
+    // SUPERROC_INK_DLC: the DLC form first; a refusal keeps today's call.
+    if (!Inkling2DlcGemv1(layer.attn_output.type, layer.attn_output.data,
+                          s.attn, s.proj, hidden, attn, arena.stream)) {
+      LaunchGEMV(layer.attn_output.data, layer.attn_output.type, s.attn, s.proj,
+                 hidden, attn, arena.stream);
+    }
     InkProfKern(profile);
     if (dump) {
       LaunchInkling2AccumulateSum(s.proj, s.dump, kInkling2DumpPerSlot * entry.slot + 11,
@@ -3841,18 +4482,32 @@ static void RunSite_F3(QwenGpuArena& arena,
   // QFOLD_ATTN S4: the rows attention wrote each row's S4 Q8_1 into the
   // per-row fold buffer; read it via verify_m_q (no standalone quant).
   const bool fold_s4 = InkRowsFoldS4For(ctx, nrows);
-  if ((mask & 4u) != 0u && nrows >= 2 && fold_s4 &&
-      Inkling2GemmVerifyRowsQ(layer.attn_output.type, layer.attn_output.data,
-                              g_ink_rows_q8_attn.qs, g_ink_rows_q8_attn.ds,
-                              rows[0].s.proj, hidden, attn, nrows, 2,
-                              stream)) {
-    return;
+  if ((mask & 4u) != 0u && nrows >= 2 && fold_s4) {
+    // SUPERROC_INK_DLC: the DLC form first; a refusal keeps today's call.
+    if (Inkling2DlcVerifyRowsQ(layer.attn_output.type,
+                               layer.attn_output.data,
+                               g_ink_rows_q8_attn.qs, g_ink_rows_q8_attn.ds,
+                               rows[0].s.proj, hidden, attn, nrows, stream)) {
+      return;
+    }
+    if (Inkling2GemmVerifyRowsQ(layer.attn_output.type,
+                                layer.attn_output.data,
+                                g_ink_rows_q8_attn.qs, g_ink_rows_q8_attn.ds,
+                                rows[0].s.proj, hidden, attn, nrows, 2,
+                                stream)) {
+      return;
+    }
   }
-  if ((mask & 4u) != 0u && nrows >= 2 &&
-      Inkling2GemmVerifyRows(layer.attn_output.type, layer.attn_output.data,
+  if ((mask & 4u) != 0u && nrows >= 2) {
+    // SUPERROC_INK_DLC: the DLC form first; a refusal keeps today's call.
+    if (Inkling2DlcVerifyRows(layer.attn_output.type, layer.attn_output.data,
                              rows[0].s.attn, rows[0].s.proj, hidden, attn,
-                             nrows, false, 2, stream)) {
-    return;
+                             nrows, stream) ||
+        Inkling2GemmVerifyRows(layer.attn_output.type, layer.attn_output.data,
+                               rows[0].s.attn, rows[0].s.proj, hidden, attn,
+                               nrows, false, 2, stream)) {
+      return;
+    }
   }
   if ((mask & 4u) != 0u && nrows >= 2) {
     Inkling2RowsFallbackOnce(2, "attn_out-single");
@@ -3868,16 +4523,25 @@ static void RunSite_F3(QwenGpuArena& arena,
     bool q8_done = false;
     if (rows[r].attn_q8_ready) {
       rows[r].attn_q8_ready = false;
-      q8_done = TryLaunchRocmFp4GemvSlot(
-          layer.attn_output.type, layer.attn_output.data,
-          SUPERROC_FP4_Q8_SLOT_GENERIC, rows[r].s.proj, hidden, attn, stream);
+      // SUPERROC_INK_DLC: the DLC form first; a refusal keeps today's call.
+      q8_done = Inkling2DlcGemv1Slot(layer.attn_output.type,
+                                      layer.attn_output.data,
+                                      rows[r].s.proj, hidden, attn, stream) ||
+                TryLaunchRocmFp4GemvSlot(
+                    layer.attn_output.type, layer.attn_output.data,
+                    SUPERROC_FP4_Q8_SLOT_GENERIC, rows[r].s.proj, hidden, attn,
+                    stream);
       if (q8_done) {
       }
     }
     if (!q8_done) {
-      LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
-                 rows[r].s.attn, rows[r].s.proj, hidden, attn, stream,
-                 models::qwen::QwenGemmMode::kHipDecode);
+      if (!Inkling2DlcGemv1(layer.attn_output.type, layer.attn_output.data,
+                            rows[r].s.attn, rows[r].s.proj, hidden, attn,
+                            stream)) {
+        LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
+                   rows[r].s.attn, rows[r].s.proj, hidden, attn, stream,
+                   models::qwen::QwenGemmMode::kHipDecode);
+      }
     }
     InkProfKern(profile);
   }
@@ -5281,6 +5945,54 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
       table_stride, kv_heads, head_dim, config.relative_dims, heads, extent,
       plane_rows, is_local ? 1U : 0U, rows[0].pos, nrows, eps, stream,
       k_rows_mut, v_rows_mut, pos_dev);
+  // Lazy int8 catch-up for the rows pass, exactly as the plain V6 site
+  // (the G3 V2 launch below): the shadow holds full-slot plane rows
+  // [0, q_s); quantize the rows committed since — [q_s, n_cells_last)
+  // were just written by the RelNormKv rows launch above on this stream —
+  // and advance q_s. Armed only for the single-arena rows pass (a
+  // cross-session batch reads per-row session planes the arena shadow does
+  // not mirror) and when the deepest row routes the int8 V6 path; rows that
+  // route S2 (n_cells <= 1024) keep the F16 S2 kernels, like the plain
+  // site. The armed pointers feed the V6 shared-rows groups and the
+  // leftover per-row V2 calls below; a rejected draft rewinds q_s via
+  // QwenGpuArena::RestoreState's clamp, so rewritten rows re-quantize.
+  const std::int8_t* rows_k8 = nullptr;
+  const std::int8_t* rows_v8 = nullptr;
+  const float* rows_k8s = nullptr;
+  const float* rows_v8s = nullptr;
+  const std::uint32_t n_cells_last =
+      ctx.multi_rows ? 0U
+                     : (rows[0].pos + nrows < plane_rows
+                            ? rows[0].pos + nrows
+                            : plane_rows);
+  if (arena.d_inkling_kv8 != nullptr && !ctx.multi_rows && !is_local &&
+      Inkling2DattnV2UsesKv8(n_cells_last, head_dim)) {
+    const std::uint32_t qs = arena.inkling_kv8_rows[entry.slot];
+    const std::uint32_t q_rows = qs < n_cells_last ? qs : n_cells_last;
+    const std::size_t slot_scale =
+        static_cast<std::size_t>(kv_heads) * max_context;
+    std::int8_t* const slot_k8 =
+        arena.d_inkling_kv8 +
+        static_cast<std::size_t>(ordinal) * slot_plane;
+    std::int8_t* const slot_v8 =
+        arena.d_inkling_kv8 + geometry.full_plane_elements +
+        static_cast<std::size_t>(ordinal) * slot_plane;
+    float* const slot_k8s =
+        arena.d_inkling_kv8_scales +
+        static_cast<std::size_t>(ordinal) * slot_scale;
+    float* const slot_v8s =
+        arena.d_inkling_kv8_scales +
+        static_cast<std::size_t>(geometry.full_slots) * slot_scale +
+        static_cast<std::size_t>(ordinal) * slot_scale;
+    LaunchInkling2FullKvQuantRows(
+        k_base, v_base, slot_k8, slot_v8, slot_k8s, slot_v8s, kv_heads,
+        head_dim, plane_rows, q_rows, n_cells_last, stream);
+    arena.inkling_kv8_rows[entry.slot] = n_cells_last;
+    rows_k8 = slot_k8;
+    rows_v8 = slot_v8;
+    rows_k8s = slot_k8s;
+    rows_v8s = slot_v8s;
+  }
   const bool fuse = Inkling2UseAttnFuse();
   const std::uint32_t q_stride =
       Inkling2RowsStride(rows[1].s.q, rows[0].s.q);
@@ -5296,22 +6008,28 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
     // Rows (>1): run the EXACT single-step V2 decode attention once per row,
     // each on its own KV plane at its own position. The batched S2Rows/M1Rows/
     // V6Rows kernels are NOT byte-identical to the single launcher under the
-    // seat env (DATTN_QKPAR reduces the score dot in a different FP order —
+    // served env (DATTN_QKPAR reduces the score dot in a different FP order —
     // proven: the strict rows-vs-single test passes for every bit except 64
-    // under the seat env), so a byte-exact rows pass needs the single kernel.
+    // under the served setup env), so a byte-exact rows pass needs the single kernel.
     // A cross-session batch (ctx.multi_rows) gives each row its own session
     // plane and staged position; the single-arena rows pass shares k_base/
     // v_base and walks positions pos0+r exactly as the removed batched launch
     // did. RelNormKv above already wrote each row's plane with per-row exact
     // math; the row projection and everything downstream stay batched.
     // Visits on the S2 path, and full-context visits on the V6 path, run
-    // 2..4 rows per launch on shared K/V tiles (same bits per row) when the
+    // 2..8 rows per launch on shared K/V tiles (same bits per row) when the
     // rows share one split count; the rest run per row.
     std::uint32_t r_begin = 0;
     if (!ctx.multi_rows && models::inkling2::Inkling2VattnSharedEnabled()) {
+      // Widest group tried per form (the launchers accept 2..8; the S2
+      // kernels spill scalar registers past 4 rows, the V6 kernels do not
+      // spill until 8, so production groups them differently).
+      constexpr std::uint32_t kS2GroupMax = 4U;
+      constexpr std::uint32_t kV6GroupMax = 8U;
       while (r_begin + 2U <= nrows) {
-        const std::uint32_t rc = std::min(nrows - r_begin, 4U);
+        const std::uint32_t rem = nrows - r_begin;
         const std::size_t rb = r_begin;
+        std::uint32_t rc = std::min(rem, kS2GroupMax);
         bool ran = LaunchInkling2DecodeAttentionS2SharedRows(
             rows[0].s.q + rb * q_stride, q_stride, k_base, v_base,
             rows[0].s.table + rb * table_stride, table_stride,
@@ -5323,6 +6041,7 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
             stream, fuse ? rows[0].s.gate + rb * gate_stride : nullptr,
             gate_stride, arena.d_inkling_s2_done);
         if (!ran && !is_local) {
+          rc = std::min(rem, kV6GroupMax);
           ran = LaunchInkling2DecodeAttentionV6SharedRows(
               rows[0].s.q + rb * q_stride, q_stride, k_base, v_base,
               rows[0].s.table + rb * table_stride, table_stride,
@@ -5333,7 +6052,7 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
               partials_row_stride, heads, kv_heads, head_dim, plane_rows,
               rows[0].pos + r_begin, extent, rc, stream,
               fuse ? rows[0].s.gate + rb * gate_stride : nullptr,
-              gate_stride);
+              gate_stride, rows_k8, rows_v8, rows_k8s, rows_v8s);
         }
         if (!ran) {
           break;
@@ -5365,7 +6084,7 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
           rows[0].s.dattn_partials + rr * partials_row_stride, heads,
           kv_heads, head_dim, n_cells_r, plane_rows, is_local ? 1U : 0U, pos_r,
           extent, stream, fuse ? rows[0].s.gate + rr * gate_stride : nullptr,
-          nullptr, nullptr);
+          nullptr, nullptr, rows_k8, rows_v8, rows_k8s, rows_v8s);
     }
   } else {
     HIP_CHECK(hipMemsetAsync(g_ink_rows_done, 0,
@@ -6286,6 +7005,173 @@ static void Inkling2RowsMixHead(QwenGpuArena& arena,
   }
 }
 
+// Decode weight prefetch (SUPERROC_INK_DECODE_PF=1, default off = no extra
+// launches, bit-identical behavior). MALL warm-up scheme: a side stream
+// reads weight ranges into the last-level cache while the main stream runs,
+// so the latency-bound GEMVs that follow find them there. P1 touches this
+// visit's attn_output projection and router (ffn_gate_inp) beside the rows
+// attention (consumed at the F3 projection and the G4 router right after);
+// it is skipped on deep full-context visits, where the KV
+// traffic saturates DRAM and evicts the cache (SUPERROC_INK_PF_CELLS,
+// default 8192; window visits always prefetch). P2 touches the NEXT visit's
+// G0 loop controllers (streams 0..2, down/gain/forget, through the same
+// lossy-BF16 shadow resolution the fused launchers use) beside the expert
+// GEMMs. SUPERROC_INK_PF_ATTN=0 / SUPERROC_INK_PF_NEXT=0 disable each point
+// for A/B attribution. The touch kernel only READS weights, so any output is
+// bit-identical to the prefetch-off step.
+static bool Inkling2DecodePf() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_DECODE_PF");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
+static bool Inkling2PfAttn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_PF_ATTN");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
+static bool Inkling2PfNext() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_PF_NEXT");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
+static std::uint32_t Inkling2PfCells() {
+  static const std::uint32_t cells = [] {
+    const char* e = std::getenv("SUPERROC_INK_PF_CELLS");
+    if (e == nullptr) {
+      return 8192U;
+    }
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 0);
+    if (end == e || v < 0 || v > 1000000000L) {
+      return 8192U;
+    }
+    return static_cast<std::uint32_t>(v);
+  }();
+  return cells;
+}
+
+struct Inkling2PfVec4 {
+  std::uint32_t x, y, z, w;
+};
+
+struct Inkling2PfRange {
+  const void* data;
+  std::size_t bytes;
+};
+
+struct Inkling2PfList {
+  static constexpr std::uint32_t kMax = 16;
+  Inkling2PfRange r[kMax];
+  std::uint32_t n = 0;
+  void Add(const void* data, std::size_t bytes) {
+    if (data == nullptr || bytes < 16 || n >= kMax ||
+        (reinterpret_cast<std::uintptr_t>(data) & 15U) != 0U) {
+      return;
+    }
+    r[n].data = data;
+    r[n].bytes = bytes & ~static_cast<std::size_t>(15U);
+    ++n;
+  }
+};
+
+// Reads every range of the list so a later kernel finds it in the
+// last-level cache; the loaded values only feed a store that never happens
+// (sink is null).
+__global__ void __launch_bounds__(256) Inkling2PfTouchKernel(
+    Inkling2PfList l, unsigned* sink) {
+  constexpr int U = 4;
+  std::uint32_t acc = 0;
+  for (std::uint32_t k = 0; k < l.n; ++k) {
+    const Inkling2PfVec4* p =
+        static_cast<const Inkling2PfVec4*>(l.r[k].data);
+    const std::size_t n16 = l.r[k].bytes >> 4;
+    std::size_t i =
+        static_cast<std::size_t>(blockIdx.x) * 256 * U + threadIdx.x;
+    for (; i + 256 * (U - 1) < n16;
+         i += static_cast<std::size_t>(gridDim.x) * 256 * U) {
+      Inkling2PfVec4 v[U];
+#pragma unroll
+      for (int u = 0; u < U; ++u) {
+        v[u] = p[i + 256 * u];
+      }
+#pragma unroll
+      for (int u = 0; u < U; ++u) {
+        acc ^= v[u].x ^ v[u].y ^ v[u].z ^ v[u].w;
+      }
+    }
+    for (; i < n16; i += 256) {
+      acc ^= p[i].x;
+    }
+  }
+  if (acc == 0x9e3779b9U && sink != nullptr) {
+    *sink = acc;
+  }
+}
+
+static hipStream_t g_ink_pf_stream = nullptr;
+static hipEvent_t g_ink_pf_fork = nullptr;
+static hipEvent_t g_ink_pf_join = nullptr;
+static bool g_ink_pf_open = false;
+
+static void Inkling2PfFork(hipStream_t main_stream, const Inkling2PfList& l,
+                           int point) {
+  if (l.n == 0) {
+    return;
+  }
+  if (g_ink_pf_stream == nullptr) {
+    HIP_CHECK(hipStreamCreate(&g_ink_pf_stream));
+    HIP_CHECK(hipEventCreate(&g_ink_pf_fork));
+    HIP_CHECK(hipEventCreate(&g_ink_pf_join));
+  }
+  HIP_CHECK(hipEventRecord(g_ink_pf_fork, main_stream));
+  HIP_CHECK(hipStreamWaitEvent(g_ink_pf_stream, g_ink_pf_fork, 0));
+  Inkling2PfTouchKernel<<<8, 256, 0, g_ink_pf_stream>>>(l, nullptr);
+  g_ink_pf_open = true;
+  static bool said[2] = {false, false};
+  if (point >= 0 && point < 2 && !said[point]) {
+    said[point] = true;
+    std::fprintf(stderr,
+                 "inkling2: decode weight prefetch engaged (%s)\n",
+                 point == 0 ? "P1 attn_out+router" : "P2 next ctrl");
+  }
+}
+
+static void Inkling2PfJoin(hipStream_t main_stream) {
+  if (!g_ink_pf_open) {
+    return;
+  }
+  HIP_CHECK(hipEventRecord(g_ink_pf_join, g_ink_pf_stream));
+  HIP_CHECK(hipStreamWaitEvent(main_stream, g_ink_pf_join, 0));
+  g_ink_pf_open = false;
+}
+
+// The touch target of a loop-controller tensor: the lossy BF16 shadow the
+// fused launchers read when engaged (the same cache entry their lookup
+// returns), else the F32 original.
+static void Inkling2PfAddCtrl(Inkling2PfList& l,
+                              const models::QwenTensorRef& t,
+                              hipStream_t stream) {
+  if (t.empty() || t.type != core::GgmlType::kF32) {
+    return;
+  }
+  const std::uint16_t* shadow =
+      Inkling2Bf16ShadowLossy(t.data, t.num_elements, stream);
+  if (shadow != nullptr) {
+    l.Add(shadow, t.num_elements * 2);
+  } else {
+    l.Add(t.data, t.EncodedSizeBytes());
+  }
+}
+
 static void ExecuteInkling2DecodeRowsImpl(
     QwenGpuArena& arena, const models::QwenModelWeights& weights,
     const tokenization::TokenId* tokens, QwenGpuArena* const* row_arenas,
@@ -6333,8 +7219,28 @@ static void ExecuteInkling2DecodeRowsImpl(
     throw std::runtime_error(
         "inkling2 decode rows exceed the GPU context length");
   }
+  // Q4 op-group profile of this rows pass (SUPERROC_INK_PROFILE=<pos>, the
+  // same instrument as the single-token step): armed when a row of this
+  // pass sits at the requested position. The per-stage brackets inside
+  // RunVisit_*/RunSite_* fire through ctx.profile below; the rows-family
+  // launches, which have no internal brackets, are bracketed at their
+  // call sites in the walk loop.
+  const int profile_pos = InkProfilePos();
+  bool profile_here = false;
+  if (profile_pos >= 0) {
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      profile_here = profile_here ||
+                     pos_of(r) == static_cast<std::uint32_t>(profile_pos);
+    }
+  }
+  InkProfileHold profile_hold(arena.stream, profile_here);
+  InkDecodeProfile* profile = profile_hold.get();
+  if (profile != nullptr) {
+    profile->Begin();
+  }
   // The same per-step constants ExecuteInkling2DecodeStep computes. Hooks
-  // stay off in this path (profile null, dump false, hooks_off true); taps
+  // stay off in this path (dump false, hooks_off true; the profile above is
+  // the one exception, it brackets only); taps
   // go to the caller's per-row host regions instead of the device features.
   const std::size_t hidden = config.hidden_size;
   const std::uint32_t heads = config.num_attention_heads;
@@ -6389,6 +7295,7 @@ static void ExecuteInkling2DecodeRowsImpl(
                                     : 0;
 
   std::vector<Inkling2RowState> row_states(rows);
+  InkProfOpen(profile, InkProfGroup::kOther, -1);
   for (std::uint32_t r = 0; r < rows; ++r) {
     row_states[r].s = models::inkling2::ScratchAtRows(config, max_context,
                                                       rows_base, rows, r);
@@ -6400,9 +7307,13 @@ static void ExecuteInkling2DecodeRowsImpl(
     LaunchEmbeddingLookup(weights.token_embd.data, weights.token_embd.type,
                           static_cast<std::uint32_t>(tokens[r]),
                           row_states[r].s.hidden, hidden, arena.stream);
+    InkProfKern(profile);
+    InkProfOpen(profile, InkProfGroup::kNormsMix, -1);
     LaunchRMSNorm(row_states[r].s.hidden,
                   static_cast<const float*>(weights.token_embd_norm.data),
                   row_states[r].s.hidden, hidden, eps, arena.stream);
+    InkProfKern(profile);
+    InkProfOpen(profile, InkProfGroup::kOther, -1);
   }
   Inkling2StepCtx ctx;
   ctx.hidden = hidden;
@@ -6439,6 +7350,9 @@ static void ExecuteInkling2DecodeRowsImpl(
   ctx.conv_slot_floats = conv_slot_floats;
   ctx.hooks_off = true;
   ctx.rows_mode = true;
+  // Op-group profile spans (no-ops unless armed above); the dump/op-dump/
+  // slot-trace hooks stay off via hooks_off.
+  ctx.profile = profile;
   if (multi) {
     // Each row's own session plane bases (identical offset layout, distinct
     // arena memory) and its position; the rows kernels read these per row.
@@ -6525,11 +7439,17 @@ static void ExecuteInkling2DecodeRowsImpl(
     }
     ctx.rows_skip = 0u;
     if (rows_mix) {
+      InkProfOpen(profile, InkProfGroup::kNormsMix,
+                  static_cast<int>(entry.slot));
       Inkling2RowsMixG0(arena, weights, entry, row_states.data(), rows, ctx);
     }
     if (rows_g0) {
+      InkProfOpen(profile, InkProfGroup::kControl,
+                  static_cast<int>(entry.slot));
       Inkling2RowsControlG0(arena, weights, entry, row_states.data(), rows,
                             ctx);
+      InkProfOpen(profile, InkProfGroup::kNormsMix,
+                  static_cast<int>(entry.slot));
       Inkling2RowsNormsG0(arena, weights, entry, row_states.data(), rows, ctx);
     }
     RunSite_F2(arena, weights, entry, row_states.data(), rows, ctx);
@@ -6541,6 +7461,8 @@ static void ExecuteInkling2DecodeRowsImpl(
         RunVisit_G1(arena, weights, entry, row_states[r], ctx);
       }
       ctx.rows_skip = 0u;
+      InkProfOpen(profile, InkProfGroup::kConvs,
+                  static_cast<int>(entry.slot));
       Inkling2RowsConvG1(arena, weights, entry, row_states.data(), rows, ctx,
                          row_conv_out == nullptr
                              ? nullptr
@@ -6557,6 +7479,9 @@ static void ExecuteInkling2DecodeRowsImpl(
           // 0..n-2 snapshots).
           const std::size_t kv_seg_floats =
               2 * kv * (static_cast<std::size_t>(width) - 1);
+          InkProfOpen(profile, InkProfGroup::kConvs,
+                      static_cast<int>(entry.slot));
+          InkProfCopy(profile);
           HIP_CHECK(hipMemcpyAsync(
               row_conv_out + static_cast<std::size_t>(r) * row_conv_stride +
                   static_cast<std::size_t>(entry.slot) * conv_slot_floats,
@@ -6574,6 +7499,8 @@ static void ExecuteInkling2DecodeRowsImpl(
         RunVisit_G2(arena, weights, entry, row_states[r], ctx);
       }
       ctx.rows_skip = 0u;
+      InkProfOpen(profile, InkProfGroup::kProjections,
+                  static_cast<int>(entry.slot));
       Inkling2RowsPrologue(arena, weights, entry, row_states.data(), rows,
                            ctx);
     } else {
@@ -6590,6 +7517,22 @@ static void ExecuteInkling2DecodeRowsImpl(
         RunVisit_G3(arena, weights, entry, row_states[r], ctx);
       }
       ctx.rows_skip = 0u;
+      if (Inkling2DecodePf() && Inkling2PfAttn() &&
+          (config.LayerIsInklingSwa(entry.physical) ||
+           std::min(pos_of(rows - 1U) + 1U, max_context) <
+               Inkling2PfCells())) {
+        // P1: this visit's attn_output projection and router, read by the
+        // latency-bound GEMVs right after the attention.
+        const auto& pf_layer = weights.layers[entry.physical];
+        Inkling2PfList pf;
+        pf.Add(pf_layer.attn_output.data,
+               pf_layer.attn_output.EncodedSizeBytes());
+        pf.Add(pf_layer.ffn_gate_inp.data,
+               pf_layer.ffn_gate_inp.EncodedSizeBytes());
+        Inkling2PfFork(arena.stream, pf, 0);
+      }
+      InkProfOpen(profile, InkProfGroup::kAttention,
+                  static_cast<int>(entry.slot));
       Inkling2RowsAttn(arena, weights, entry, row_states.data(), rows, ctx);
     } else {
       for (std::uint32_t r = 0; r < rows; ++r) {
@@ -6600,6 +7543,8 @@ static void ExecuteInkling2DecodeRowsImpl(
     if (rows_conv) {
       // s.proj already ran in F3; the rows convolution lands before the
       // residual/copy joins the stream in the per-row loop.
+      InkProfOpen(profile, InkProfGroup::kConvs,
+                  static_cast<int>(entry.slot));
       Inkling2RowsConvG4(arena, weights, entry, row_states.data(), rows, ctx,
                          row_conv_out == nullptr
                              ? nullptr
@@ -6623,6 +7568,9 @@ static void ExecuteInkling2DecodeRowsImpl(
         // convolution above wrote the full snapshots when it ran).
         const std::size_t hist = static_cast<std::size_t>(width) - 1;
         const std::size_t ao_off_floats = 2 * kv * hist;
+        InkProfOpen(profile, InkProfGroup::kConvs,
+                    static_cast<int>(entry.slot));
+        InkProfCopy(profile);
         HIP_CHECK(hipMemcpyAsync(
             row_conv_out + static_cast<std::size_t>(r) * row_conv_stride +
                 static_cast<std::size_t>(entry.slot) * conv_slot_floats +
@@ -6636,20 +7584,43 @@ static void ExecuteInkling2DecodeRowsImpl(
     }
     ctx.rows_skip = 0u;
     if (rows_mix) {
+      InkProfOpen(profile, InkProfGroup::kNormsMix,
+                  static_cast<int>(entry.slot));
       Inkling2RowsMixG4(arena, weights, entry, row_states.data(), rows, ctx);
     }
     if (rows_g4) {
+      InkProfOpen(profile, InkProfGroup::kControl,
+                  static_cast<int>(entry.slot));
       Inkling2RowsControlG4(arena, weights, entry, row_states.data(), rows,
                             ctx);
+      InkProfOpen(profile, InkProfGroup::kNormsMix,
+                  static_cast<int>(entry.slot));
       Inkling2RowsNormG4(arena, weights, entry, row_states.data(), rows, ctx);
+      InkProfOpen(profile, InkProfGroup::kRouter,
+                  static_cast<int>(entry.slot));
       Inkling2RowsRouterG4(arena, weights, entry, row_states.data(), rows,
                            ctx);
+    }
+    if (Inkling2DecodePf() && Inkling2PfNext() && vi + 1 < walk.count &&
+        walk.entries[vi + 1].pass >= 1) {
+      // P2: the next visit's G0 loop controllers (streams 0..2), read by
+      // the latency-bound control GEMVs while this visit's experts run.
+      const auto& pf_layer = weights.layers[walk.entries[vi + 1].physical];
+      Inkling2PfList pf;
+      for (int c = 0; c < 3; ++c) {
+        Inkling2PfAddCtrl(pf, pf_layer.loop_ctrl_down[c], arena.stream);
+        Inkling2PfAddCtrl(pf, pf_layer.loop_ctrl_gain[c], arena.stream);
+        Inkling2PfAddCtrl(pf, pf_layer.loop_ctrl_forget[c], arena.stream);
+      }
+      Inkling2PfFork(arena.stream, pf, 1);
     }
     RunSite_F1(arena, weights, entry, row_states.data(), rows, ctx);
     if (rows_conv) {
       // s.ffn_out already ran in F1; the rows convolution lands before the
       // residual joins the stream in the per-row loop, and it writes the
       // full per-row snapshots (no segment copies below).
+      InkProfOpen(profile, InkProfGroup::kConvs,
+                  static_cast<int>(entry.slot));
       Inkling2RowsConvG5(arena, weights, entry, row_states.data(), rows, ctx,
                          row_conv_out == nullptr
                              ? nullptr
@@ -6669,6 +7640,9 @@ static void ExecuteInkling2DecodeRowsImpl(
           // (a deferred copy would leak later rows into rows 0..n-2).
           const std::size_t hist = static_cast<std::size_t>(width) - 1;
           const std::size_t ffn_off_floats = (2 * kv + hidden) * hist;
+          InkProfOpen(profile, InkProfGroup::kConvs,
+                      static_cast<int>(entry.slot));
+          InkProfCopy(profile);
           HIP_CHECK(hipMemcpyAsync(
               row_conv_out + static_cast<std::size_t>(r) * row_conv_stride +
                   static_cast<std::size_t>(entry.slot) * conv_slot_floats +
@@ -6682,6 +7656,8 @@ static void ExecuteInkling2DecodeRowsImpl(
       }
     }
   }
+  // The decode prefetch side stream joins the main stream before the head.
+  Inkling2PfJoin(arena.stream);
   // QFOLD_ATTN S6: the rows head norm writes each row's S6 Q8_1 into the
   // per-row fold buffer exactly when the single row's head folds; the head
   // GEMV reads it via verify_m_q (FP4 head only).
@@ -6695,6 +7671,7 @@ static void ExecuteInkling2DecodeRowsImpl(
       RunInkling2HeadProd(arena, weights, row_states[r], ctx);
     }
     ctx.rows_skip = 0u;
+    InkProfOpen(profile, InkProfGroup::kNormsMix, -1);
     Inkling2RowsMixHead(arena, weights, row_states.data(), rows);
     for (std::uint32_t r = 0; r < rows; ++r) {
       if (tap_host_out_or_null != nullptr && tap_count > 0) {
@@ -6734,11 +7711,15 @@ static void ExecuteInkling2DecodeRowsImpl(
       RunInkling2HeadProd(arena, weights, row_states[r], ctx);
     }
   }
+  // Head GEMV(s) + softcap: one kHead span over the whole dispatch (the
+  // per-row head prod above opened its own kHead spans).
+  InkProfOpen(profile, InkProfGroup::kHead, -1);
   if ((rows_mask & 8u) != 0u && rows >= 2 &&
       weights.output.type == core::GgmlType::kQ8_0) {
     LaunchBatchedQuantGEMMFp32(weights.output.type, weights.output.data,
                                row_states[0].s.normed, logits_out, rows, vocab,
                                hidden, arena.stream);
+    InkProfKern(profile);
   } else if ((rows_mask & 8u) != 0u && rows >= 2 && fold_s6 &&
              IsRocmFp4(weights.output.type) &&
              Inkling2GemmVerifyRowsQ(weights.output.type, weights.output.data,
@@ -6746,6 +7727,7 @@ static void ExecuteInkling2DecodeRowsImpl(
                                      g_ink_rows_q8_head.ds, logits_out, vocab,
                                      hidden, rows, 3, arena.stream)) {
     // Folded FP4 head: one verify_m_q over all rows, no standalone quants.
+    InkProfKern(profile);
   } else {
     if ((rows_mask & 8u) != 0u && !fold_s6) {
       Inkling2RowsFallbackOnce(3, "head-single");
@@ -6758,20 +7740,24 @@ static void ExecuteInkling2DecodeRowsImpl(
                  logits_out + static_cast<std::size_t>(r) * vocab, vocab,
                  hidden, arena.stream,
                  models::qwen::QwenGemmMode::kHipDecode);
+      InkProfKern(profile);
     }
   }
   if ((rows_mask & 1024u) != 0u && rows >= 2) {
     // Family 11 (bit 1024): one softcap over all rows.
     LaunchInkling2SoftcapRows(logits_out, vocab, vocab,
                               config.final_softcap, rows, arena.stream);
+    InkProfKern(profile);
   } else {
     for (std::uint32_t r = 0; r < rows; ++r) {
       LaunchInkling2Softcap(logits_out + static_cast<std::size_t>(r) * vocab,
                             vocab, config.final_softcap, arena.stream);
+      InkProfKern(profile);
     }
   }
   ctx.tap_host_row = nullptr;
   ctx.tap_dev_row = nullptr;
+  InkProfEnd(profile);
   superroc_fp4_expert_split_flush();
 }
 

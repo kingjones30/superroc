@@ -32,7 +32,7 @@ SCHEMA = "superroc-recipe/1"
 ENGINE_KEY = re.compile(r"^(SUPERROC|LFN|LING3)_[A-Z0-9_]+$")
 # Mirrors src/cli/serve/recipe.cpp: what `files` may set, what a recipe may
 # never set, and what an `env` value may look like.
-INPUT_FILE_ENV = {"SUPERROC_INT4_WEIGHTS", "SUPERROC_TENSOR_OVERLAY"}
+INPUT_FILE_ENV = {"SUPERROC_INT4_WEIGHTS", "SUPERROC_TENSOR_OVERLAY", "SUPERROC_FN_DFLASH_MODEL"}
 LAUNCHER_ENV = {"SUPERROC_HOST", "SUPERROC_PORT"}
 REFUSED_ENV = {
     "LING3_KDA_CAPTURE",

@@ -982,6 +982,71 @@ public:
   }
 };
 
+void TestColdCopiesWithFixedCuts() {
+  {
+    auto stats = std::make_shared<FakeStats>();
+    auto runner = std::make_shared<InPassRunner>(stats);
+    TextRunnerPool pool(runner, 1);
+    auto req = pool.Acquire({1, 2, 3, 40, 41}, {}, {}, {}, false, 3);
+    Expect(req.Prefill(64).decode_ready && runner->through_calls == 1,
+           "in-pass shape changed on independent prompt");
+    const auto result = req.Commit();
+    Expect(!result.snapshot_bytes && !stats->snapshot_captures &&
+               !result.dropped_in_pass_captures,
+           "intentional cold skip retained or dropped a capture");
+  }
+  auto stats = std::make_shared<FakeStats>();
+  TextRunnerPool pool(std::make_shared<SnapshotRunner>(stats), 1);
+  for (int trial = 0; trial < 2; ++trial) {
+    auto cold = pool.Acquire({1, 2, 3, 40, 41}, {}, {}, {}, false, 3);
+    Expect(cold.cached_prompt_tokens() == 0, "cold prompt had a hit");
+    Expect(cold.Prefill(64).consumed_tokens == 3, "changed stable cut");
+    Expect(cold.Prefill(64).decode_ready, "lost final pass");
+    (void)cold.SelectNext();
+    cold.Advance();
+    const auto metrics = cold.Commit();
+    Expect(!metrics.snapshot_bytes && stats->snapshot_captures == 0,
+           "private cold copy still captured");
+  }
+  auto warm = pool.Acquire({4, 5, 6, 40, 41}, {}, {}, {}, true, 3);
+  Expect(warm.Prefill(64).consumed_tokens == 3, "warm stable cut");
+  Expect(warm.Prefill(64).decode_ready, "warm suffix");
+  warm.Commit();
+  Expect(stats->snapshot_captures > 0, "normal capture disabled");
+  auto next = pool.Acquire({4, 5, 6, 9}, {}, {}, {}, true, 3);
+  Expect(next.cached_prompt_tokens() == 3, "stable fallback unavailable");
+  next.Invalidate();
+}
+
+void TestIndependentColdText() {
+  auto runner = std::make_shared<ComponentInPassRunner>();
+  TextRunnerPool pool(runner, 1);
+  const std::vector<TextRunnerToken> prompt(1024, 1);
+  for (int i = 0; i != 2; ++i) {
+    auto cold = pool.Acquire(prompt, {}, {}, {}, false, 1016);
+    Expect(!cold.cache_hit() && cold.cached_prompt_tokens() == 0,
+           "independent prompt must not reuse an earlier frontier");
+    while (!cold.prefill_complete())
+      (void)cold.Prefill(2048);
+    const auto metrics = cold.Commit();
+    Expect(!metrics.snapshot_bytes && !runner->pair_byte_queries &&
+               !runner->boundary_byte_queries,
+           "independent cold text must not capture planned private state");
+  }
+  // Different tokens force cold prefill with reuse enabled. The normal
+  // late and stable checkpoints must still be published in this process.
+  const std::vector<TextRunnerToken> other(1024, 2);
+  auto normal = pool.Acquire(other, {}, {}, {}, true, 1016);
+  while (!normal.prefill_complete())
+    (void)normal.Prefill(2048);
+  normal.Commit();
+  Expect(runner->pair_through_calls == 1, "warm-capable path lost its pair");
+  auto next = pool.Acquire(std::vector<TextRunnerToken>(1016, 2), {}, {}, {},
+                           true, 1016);
+  Expect(next.cached_prompt_tokens() == 1016, "lost stable cache hit");
+  next.Invalidate();
+}
+
 void TestInPassPairPlumbing() {
   // Below the 2048-row grid interval so only the tail point is planned; the
   // stable boundary sits in the pass tail-8, P = (1024 - 192) rounded to 64.
@@ -3579,6 +3644,16 @@ void TestCanonicalCacheCutsOnAllowedRows() {
 }
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--independent-cold") {
+    if (::setenv("SUPERROC_COLD_NO_SNAPSHOTS", "1", 1) != 0 ||
+        ::setenv("SUPERROC_TAIL_CAPTURE", "192", 1) != 0)
+      return 2;
+    if (::setenv("SUPERROC_COLD_SKIP_COPIES", "1", 1) != 0)
+      return 2;
+    TestIndependentColdText();
+    TestColdCopiesWithFixedCuts();
+    return 0;
+  }
   if (argc == 2 && std::string_view(argv[1]) == "--canonical-cache") {
     // SUPERROC_CANONICAL_CACHE is read once, so arm it before the first
     // request in this process.

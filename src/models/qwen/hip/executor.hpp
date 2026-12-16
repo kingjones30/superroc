@@ -449,6 +449,9 @@ template<typename T>
 /// Preallocated, zero-allocation GPU execution arena on gfx1151.
 class QwenGpuArena {
 public:
+  // Five DFlash2 taps plus the final MTP layer when both stay current.
+  static constexpr std::size_t kMaxTargetLayerTaps = 6;
+
   explicit QwenGpuArena(
       const core::ModelConfig& config, std::uint32_t max_context = 4096,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
@@ -914,10 +917,12 @@ public:
   [[nodiscard]] std::vector<tokenization::TokenId> ForwardVerificationChunk(
       std::span<const tokenization::TokenId> candidate_tokens,
       std::uint32_t start_pos, bool capture_logits = false);
-  /// Rows the target verifies in one chunk: 64 for inkling2 (its verify
-  /// rows path takes up to 64), 8 for everything else (today's paths).
+  /// Rows the target verifies in one chunk: 8. The inkling2 verify pass
+  /// itself takes up to 64 rows, but rows above 8 run the prompt pass, not
+  /// the decode-rows pass plain serving uses, so borderline argmaxes could
+  /// differ there; advertise 8 until wide rows are proven decode-identical.
   [[nodiscard]] std::uint32_t MaxVerificationRows() const noexcept {
-    return GetConfig().inkling2 ? 64U : 8U;
+    return 8U;
   }
   /// Shares exact projections across independent speculative chunks. Each
   /// sequence retains its own causal attention, recurrence and replay state.

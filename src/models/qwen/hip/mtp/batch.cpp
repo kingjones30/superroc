@@ -119,18 +119,42 @@ void QwenMtpGpuExecutor::ForwardTargetChunk(
   }
 
   std::vector<std::uint32_t> host_tokens(tokens.begin(), tokens.end());
+  // The token vector and the caller's hidden rows outlive both terminal
+  // drains. If a launch or allocation throws first, keep the upload sources
+  // alive until the stream has finished with them, including partial enqueue.
+  struct UploadFence {
+    hipStream_t stream;
+    bool pending = true;
+    ~UploadFence() {
+      if (pending)
+        (void)hipStreamSynchronize(stream);
+    }
+  } upload{stream_};
   const auto token_error = hipMemcpyAsync(d_b_tokens_, host_tokens.data(),
                                           batch * sizeof(std::uint32_t),
                                           hipMemcpyHostToDevice, stream_);
   const auto hidden_error = hipMemcpyAsync(d_b_h_, hidden_rows.data(),
                                            hidden_rows.size() * sizeof(float),
                                            hipMemcpyHostToDevice, stream_);
-  // The host sources die (or get reused by the next chunk) when this
-  // returns. The copies are queued on stream_; wait for them before any
-  // kernel, so a pageable upload cannot race the next fill.
-  if (token_error != hipSuccess || hidden_error != hipSuccess ||
-      hipStreamSynchronize(stream_) != hipSuccess) {
+  if (token_error != hipSuccess || hidden_error != hipSuccess) {
     throw std::runtime_error("MTP batched prime upload failed");
+  }
+  static const bool defer_upload = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_27B_GREEDY_FAST");
+    return e && e[0] == '1' && e[1] == '\0';
+  }();
+  if (!defer_upload || layer.is_moe || config.vocab_size != 248320) {
+    if (hipStreamSynchronize(stream_) != hipSuccess)
+      throw std::runtime_error("MTP batched prime upload failed");
+    upload.pending = false;
+  } else {
+    static const bool logged = [] {
+      std::fprintf(
+          stderr,
+          "SUPERROC_27B_GREEDY_FAST 1 (defer MTP prime upload fence)\n");
+      return true;
+    }();
+    (void)logged;
   }
 
   LaunchBatchedEmbeddingLookup(weights.token_embedding.data,
@@ -206,11 +230,12 @@ void QwenMtpGpuExecutor::ForwardTargetChunk(
     }
     f16_prefix_packed_ = start_pos + static_cast<std::uint32_t>(batch);
     next_position_ += static_cast<std::uint32_t>(batch);
-    // Terminal drain (the :100 sync is ingress only).
+    // Terminal drain for the KV-only path.
     // Every drafter entry that queues a launch drains before returning.
     if (hipStreamSynchronize(stream_) != hipSuccess) {
       throw std::runtime_error("MTP batched prime completion failed");
     }
+    upload.pending = false;
     MaybeFreeQ4Scratch();
     return;
   }
@@ -263,6 +288,7 @@ void QwenMtpGpuExecutor::ForwardTargetChunk(
   if (hipStreamSynchronize(stream_) != hipSuccess) {
     throw std::runtime_error("MTP batched prime completion failed");
   }
+  upload.pending = false;
   MaybeFreeQ4Scratch();
 }
 

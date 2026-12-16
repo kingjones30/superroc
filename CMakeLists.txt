@@ -331,6 +331,7 @@ add_library(superroc_http STATIC
   src/cli/serve/asr_websocket.cpp
   src/cli/serve/tts_websocket.cpp
   src/cli/serve/openai_chat.cpp
+  src/cli/serve/subagent_api.cpp
   src/cli/serve/lfm2_tool_parse.cpp  # LFM2
   # The DeepSeek tool-call scanner lives with its model; its renderer stays in
   # the engine library, so no translation unit is linked twice.
@@ -384,6 +385,7 @@ add_executable(superroc
   src/cli/transcribe/transcribe.cpp
   src/cli/video/video.cpp
   src/cli/serve/serve.cpp
+  src/cli/serve/loom_runtime.cpp
   src/cli/serve/continuation_cache.cpp
   src/cli/serve/continuation_disk_store.cpp
   src/cli/serve/component_text_cache.cpp
@@ -686,6 +688,20 @@ if (BUILD_TESTING)
   set_tests_properties(openai_chat_cut_test PROPERTIES
     LABELS "cpu;server;api;openai;streaming;tools")
 
+  add_executable(subagent_api_test
+    tests/cli/subagent_api_test.cpp
+    src/cli/serve/logging.cpp
+    src/cli/serve/subagent_api.cpp
+    src/cli/serve/openai_chat.cpp
+    src/cli/serve/lfm2_tool_parse.cpp
+    src/models/deepseek_v4_flash/chat_template.cpp
+    src/models/deepseek_v4_flash/tool_calls.cpp
+  )
+  target_link_libraries(subagent_api_test PRIVATE superroc_core)
+  add_test(NAME subagent_api_test COMMAND subagent_api_test)
+  set_tests_properties(subagent_api_test PROPERTIES
+    LABELS "cpu;server;api;subagents")
+
   add_executable(quote_tracker_test tests/cli/quote_tracker_test.cpp)
   target_link_libraries(quote_tracker_test PRIVATE superroc_core)
   add_test(NAME quote_tracker_test COMMAND quote_tracker_test)
@@ -695,6 +711,13 @@ if (BUILD_TESTING)
   target_link_libraries(trace_test PRIVATE superroc_logging)
   add_test(NAME trace_test COMMAND trace_test)
   set_tests_properties(trace_test PROPERTIES LABELS "cpu;server;trace")
+
+  add_executable(loom_runtime_test tests/cli/loom_runtime_test.cpp
+    src/cli/serve/loom_runtime.cpp)
+  target_link_libraries(loom_runtime_test PRIVATE superroc_core CURL::libcurl Threads::Threads)
+  add_test(NAME loom_runtime_test COMMAND loom_runtime_test
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/loom_fake_worker.py)
+  set_tests_properties(loom_runtime_test PROPERTIES LABELS "cpu;server;loom" TIMEOUT 30)
 
   add_executable(http_server_test tests/cli/http_server_test.cpp)
   target_link_libraries(http_server_test PRIVATE superroc_http)
@@ -809,6 +832,10 @@ if (BUILD_TESTING)
     LABELS "cpu;server;runner;cache;state;lifecycle")
   # The late prompt checkpoint (SUPERROC_TAIL_CAPTURE) is read once per
   # process, so its pair plumbing runs as a second invocation.
+  add_test(NAME text_model_runner_independent_cold_test
+    COMMAND text_model_runner_test --independent-cold)
+  set_tests_properties(text_model_runner_independent_cold_test PROPERTIES
+    LABELS "cpu;server;runner;cache;state;lifecycle")
   add_test(NAME text_model_runner_tail_capture_test
     COMMAND text_model_runner_test --tail-capture)
   set_tests_properties(text_model_runner_tail_capture_test PROPERTIES
@@ -1478,6 +1505,24 @@ if (BUILD_TESTING)
   add_test(NAME kv_swap_test COMMAND kv_swap_test $<TARGET_FILE:kv_swap>)
   set_tests_properties(kv_swap_test PROPERTIES
     LABELS "cpu;tools;superroc-quant;kv-swap")
+
+  add_executable(draft_route_test tests/core/speculative/draft_route_test.cpp)
+  target_include_directories(draft_route_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_features(draft_route_test PRIVATE cxx_std_20)
+  add_test(NAME draft_route_test COMMAND draft_route_test)
+  set_tests_properties(draft_route_test PROPERTIES LABELS "cpu;speculative")
+
+  add_executable(draft_capability_test tests/core/speculative/draft_capability_test.cpp)
+  target_include_directories(draft_capability_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_features(draft_capability_test PRIVATE cxx_std_20)
+  add_test(NAME draft_capability_test COMMAND draft_capability_test)
+  set_tests_properties(draft_capability_test PROPERTIES LABELS "cpu;speculative")
+
+  add_executable(strict_lookup_test tests/core/speculative/strict_lookup_test.cpp)
+  target_link_libraries(strict_lookup_test PRIVATE superroc_core)
+  target_compile_features(strict_lookup_test PRIVATE cxx_std_20)
+  add_test(NAME strict_lookup_test COMMAND strict_lookup_test)
+  set_tests_properties(strict_lookup_test PROPERTIES LABELS "cpu;speculative")
 
   add_executable(exact_token_test tests/quality/exact_token_test.cpp)
   target_link_libraries(exact_token_test PRIVATE superroc_core)

@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -263,10 +264,141 @@ void RunCase(std::uint32_t n, std::uint32_t start, std::uint32_t seed) {
             << ": q, gate, key cache and value cache byte-identical\n";
 }
 
+void Run92(unsigned group, std::uint32_t n, std::uint32_t start,
+           std::uint32_t seed) {
+  constexpr unsigned heads92 = 16, width92 = heads92 * kDim,
+                     stride92 = 2 * width92;
+  const std::size_t q_count = static_cast<std::size_t>(n) * width92;
+  const std::size_t kv_count = static_cast<std::size_t>(n) * kKvWidth;
+  const std::size_t cache_rows = start + n + 2;
+  const std::size_t cache_count = cache_rows * kKvWidth;
+
+  // Projections in [-4, 4]: the interleaved [q|gate] rows and the separate
+  // K and V rows, plus per-head gammas around 1.
+  std::vector<float> qg =
+      MakeValues(static_cast<std::size_t>(n) * stride92, seed, 4.0F);
+  std::vector<float> k_values = MakeValues(kv_count, seed + 1, 4.0F);
+  std::vector<float> v_values = MakeValues(kv_count, seed + 2, 4.0F);
+  std::vector<float> q_gamma = MakeValues(kDim, seed + 3, 0.25F);
+  std::vector<float> k_gamma = MakeValues(kDim, seed + 4, 0.25F);
+  for (float& g : q_gamma)
+    g += 1.0F;
+  for (float& g : k_gamma)
+    g += 1.0F;
+
+  HipBuffer<float> qg_dev(qg.size());
+  // One pristine K/V copy per route: the executor norm- and rope-s the K
+  // row in place, so the fused launch must not observe the reference's
+  // overwritten buffer.
+  HipBuffer<float> k_fused(kv_count), v_fused(kv_count);
+  HipBuffer<float> k_ref(kv_count), v_ref(kv_count);
+  HipBuffer<float> q_gamma_dev(kDim), k_gamma_dev(kDim);
+  HipBuffer<float> q_fused(q_count), gate_fused(q_count);
+  HipBuffer<float> q_ref(q_count), gate_ref(q_count);
+  HipBuffer<__half> k_cache_fused(cache_count), v_cache_fused(cache_count);
+  HipBuffer<__half> k_cache_ref(cache_count), v_cache_ref(cache_count);
+  HipBuffer<std::uint32_t> pos(1);
+
+  Upload(&qg_dev, qg);
+  Upload(&k_fused, k_values);
+  Upload(&v_fused, v_values);
+  Upload(&k_ref, k_values);
+  Upload(&v_ref, v_values);
+  Upload(&q_gamma_dev, q_gamma);
+  Upload(&k_gamma_dev, k_gamma);
+  Upload(&pos, std::vector<std::uint32_t>{start});
+  for (HipBuffer<__half>* cache :
+       {&k_cache_fused, &v_cache_fused, &k_cache_ref, &v_cache_ref}) {
+    std::vector<__half> sentinel(cache_count);
+    std::memset(sentinel.data(), kSentinelByte,
+                sentinel.size() * sizeof(__half));
+    Upload(cache, sentinel);
+  }
+
+  q::UnpackQGate(qg_dev.get(), stride92, q_fused.get(), gate_fused.get(),
+                 nullptr, nullptr, n, heads92, kDim, 0, nullptr);
+  auto run = [&]() {
+    if (!q::Prepare92(k_fused.get(), v_fused.get(), q_gamma_dev.get(),
+                      k_gamma_dev.get(), q_fused.get(), k_cache_fused.get(),
+                      v_cache_fused.get(), n, pos.get(), kTheta, kEps, nullptr,
+                      nullptr, group))
+      throw std::runtime_error("Prepare92");
+  };
+  run();
+  q::UnpackQGate(qg_dev.get(), stride92, q_ref.get(), gate_ref.get(), nullptr,
+                 nullptr, n, heads92, kDim, 0, nullptr);
+  q::RmsNormRows(q_ref.get(), q_gamma_dev.get(), q_ref.get(), n * heads92, kDim,
+                 1, kEps, nullptr);
+  q::RmsNormRows(k_ref.get(), k_gamma_dev.get(), k_ref.get(), n * kKvHeads,
+                 kDim, 1, kEps, nullptr);
+  q::Rope(q_ref.get(), n, heads92, kDim, kRotary, pos.get(), kTheta, nullptr);
+  q::Rope(k_ref.get(), n, kKvHeads, kDim, kRotary, pos.get(), kTheta, nullptr);
+  q::StoreKv(k_ref.get(), k_cache_ref.get(), n, kKvWidth, pos.get(), nullptr);
+  q::StoreKv(v_ref.get(), v_cache_ref.get(), n, kKvWidth, pos.get(), nullptr);
+  CheckHip(hipDeviceSynchronize(), "reference preparation");
+
+  ExpectSame(Download(q_ref), Download(q_fused), "queries", n, start);
+  ExpectSame(Download(gate_ref), Download(gate_fused), "gates", n, start);
+  ExpectSame(Download(k_cache_ref), Download(k_cache_fused), "key cache", n,
+             start);
+  ExpectSame(Download(v_cache_ref), Download(v_cache_fused), "value cache", n,
+             start);
+  ExpectSentinel(Download(k_cache_fused), "fused key cache", n, start);
+  ExpectSentinel(Download(v_cache_fused), "fused value cache", n, start);
+  ExpectSentinel(Download(k_cache_ref), "reference key cache", n, start);
+  ExpectSentinel(Download(v_cache_ref), "reference value cache", n, start);
+  std::cout << "PREP92 exact n=" << n << " group=" << group
+            << " start=" << start << '\n';
+  if (n != 2048)
+    return;
+  auto ref = [&]() {
+    q::RmsNormRows(q_ref.get(), q_gamma_dev.get(), q_ref.get(), n * heads92,
+                   kDim, 1, kEps, nullptr);
+    q::RmsNormRows(k_ref.get(), k_gamma_dev.get(), k_ref.get(), n * kKvHeads,
+                   kDim, 1, kEps, nullptr);
+    q::Rope(q_ref.get(), n, heads92, kDim, kRotary, pos.get(), kTheta, nullptr);
+    q::Rope(k_ref.get(), n, kKvHeads, kDim, kRotary, pos.get(), kTheta,
+            nullptr);
+    q::StoreKv(k_ref.get(), k_cache_ref.get(), n, kKvWidth, pos.get(), nullptr);
+    q::StoreKv(v_ref.get(), v_cache_ref.get(), n, kKvWidth, pos.get(), nullptr);
+  };
+  hipEvent_t a, b;
+  CheckHip(hipEventCreate(&a), "a");
+  CheckHip(hipEventCreate(&b), "b");
+  for (int rep = 0; rep < 8; ++rep)
+    for (int leg = 0; leg < 2; ++leg) {
+      const bool fused = (rep + leg) % 2;
+      CheckHip(hipEventRecord(a, nullptr), "tick");
+      for (unsigned count = 0; count < 10; ++count) {
+        if (fused)
+          run();
+        else
+          ref();
+      }
+      CheckHip(hipEventRecord(b, nullptr), "tock");
+      CheckHip(hipEventSynchronize(b), "sync");
+      float ms = 0;
+      CheckHip(hipEventElapsedTime(&ms, a, b), "elapsed");
+      if (rep)
+        std::cout << "PREP92 group=" << group << " fused=" << fused
+                  << " rep=" << rep << " ms10=" << ms << '\n';
+    }
+  CheckHip(hipEventDestroy(a), "free a");
+  CheckHip(hipEventDestroy(b), "free b");
+}
+
 }  // namespace
 
 int main() {
   try {
+    if (const auto* opt = std::getenv("SUPERROC_TEST_PREP92")) {
+      const unsigned group = *opt - '0';
+      Run92(group, 96, 0, 45);
+      Run92(group, 131, 113, 46);
+      Run92(group, 2048, 0, 47);
+      std::cout << "PREP92_EQUAL group=" << group << std::endl;
+      return 0;
+    }
     const std::pair<std::uint32_t, std::uint32_t> cases[] = {
         {1, 0},    {2, 0},    {3, 0},    {7, 0},    {8, 0},    {64, 0},
         {1, 1000}, {2, 1000}, {3, 1000}, {7, 1000}, {8, 1000}, {64, 1000}};

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -91,8 +92,10 @@ void Upload(HipBuffer<float>* destination, const std::vector<float>& source) {
 }
 
 std::vector<float> Download(HipBuffer<float>* source, std::size_t count) {
+  if (count > source->bytes() / sizeof(float))
+    throw std::runtime_error("invalid test download size");
   std::vector<float> values(count);
-  CheckHip(hipMemcpy(values.data(), source->get(), source->bytes(),
+  CheckHip(hipMemcpy(values.data(), source->get(), count * sizeof(float),
                      hipMemcpyDeviceToHost),
            "download");
   return values;
@@ -126,7 +129,11 @@ double WorstOverRms(const std::vector<float>& reference,
   return worst / std::sqrt(ss / static_cast<double>(reference.size()));
 }
 
+template<unsigned VHeads = 48>
 int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
+  constexpr std::uint32_t kVHeads = VHeads;
+  constexpr std::uint32_t kChannels = (2 * kKHeads + VHeads) * kDim;
+  constexpr std::uint32_t kZ = VHeads * kDim;
   {
     const std::size_t kQkvCount = static_cast<std::size_t>(kTokens) * kChannels;
     const std::size_t kStateCount =
@@ -184,6 +191,7 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
     std::vector<float> states[2];
     std::vector<float> raws[2];
     std::vector<float> conv_out;
+    std::vector<float> ref_q, ref_k, ref_scratch;
     for (int route = 0; route < 2; ++route) {
       HipBuffer<float> d_conv_state(kConvState);
       HipBuffer<float> d_state(kStateCount);
@@ -200,6 +208,11 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
       outs[route] = Download(&d_out, kOut);
       states[route] = Download(&d_state, kStateCount);
       raws[route] = Download(&d_raw, kRaw);
+      if (route == 0 && kTokens <= 8) {
+        ref_q = Download(&d_qn, kQn);
+        ref_k = Download(&d_kn, kQn);
+        ref_scratch = Download(&d_scratch, kQkvCount);
+      }
       constexpr std::size_t kCheckpointGuard = 16;
       constexpr float kCheckpointSentinel = 12345.0F;
       HipBuffer<float> checkpoint_state(kStateCount + kCheckpointGuard);
@@ -500,6 +513,35 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           Download(&conv_snaps, saved * kConvState + kGuard);
       const auto final_state = Download(&current_state, kStateCount);
       const auto final_out = Download(&current_out, kOut);
+      if (kTokens <= 8) {
+        const auto inspect = [&](const char* name, const auto& ref,
+                                 const auto& got, bool v_only = false) {
+          std::size_t first = ref.size(), changed = 0;
+          for (std::size_t j = 0; j < ref.size(); ++j) {
+            if (v_only && j % kChannels < 2 * kKHeads * kDim)
+              continue;
+            if (std::memcmp(&ref[j], &got[j], sizeof(float))) {
+              if (!changed)
+                first = j;
+              ++changed;
+            }
+          }
+          if (changed)
+            std::cerr << "GDN_FUSE30_DIFF n=" << kTokens << " part=" << name
+                      << " count=" << changed << " first=" << first
+                      << " expected=" << std::hexfloat << ref[first]
+                      << " got=" << got[first] << std::defaultfloat << '\n';
+          return changed;
+        };
+        auto changed =
+            inspect("v", ref_scratch, Download(&d_scratch, kQkvCount), true);
+        changed += inspect("q", ref_q, Download(&d_qn, kQn));
+        changed += inspect("k", ref_k, Download(&d_kn, kQn));
+        changed += inspect("raw", raws[0], Download(&d_raw, kRaw));
+        if (changed)
+          throw std::runtime_error(
+              "GDN changed convolved V, Q/K norm or recurrence");
+      }
       if (std::memcmp(final_state.data(), states[0].data(),
                       kStateCount * sizeof(float)) ||
           std::memcmp(final_out.data(), outs[0].data(), kOut * sizeof(float))) {
@@ -598,6 +640,86 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
                         saved_convs.data() + (saved - keep) * kConvState,
                         kConvState * sizeof(float))) {
           throw std::runtime_error("GDN rollback prefix changed state");
+        }
+        if (kTokens == 8 && (keep == 1 || keep == 7)) {
+          // A misaligned prefix destination must select the scalar fallback.
+          // Compare it with the aligned result and guard both ends.
+          HipBuffer<float> shifted(kStateCount + 2);
+          std::vector<float> guarded(kStateCount + 2, kSentinel);
+          std::copy(state.begin(), state.end(), guarded.begin() + 1);
+          Upload(&shifted, guarded);
+          q::RestoreGdnState(shifted.get() + 1, replay, keep, kKHeads, kVHeads,
+                             nullptr);
+          const auto got = Download(&shifted, kStateCount + 2);
+          if (got.front() != kSentinel || got.back() != kSentinel ||
+              std::memcmp(got.data() + 1, restored_state.data(),
+                          kStateCount * sizeof(float)))
+            throw std::runtime_error("GDN misaligned state replay changed");
+        }
+        if constexpr (VHeads == 32) {
+          if (kTokens <= 8) {
+            HipBuffer<float> other_state(kStateCount), other_conv(kConvState);
+            Upload(&current_state, state);
+            Upload(&other_state, state);
+            q::GdnGroup79 g{};
+            g.count = 2;
+            g.layers[0].state = current_state.get();
+            g.layers[0].conv = current_conv.get();
+            g.layers[0].saved_conv =
+                conv_snaps.get() + (saved - keep) * kConvState;
+            for (unsigned j = 0; j < keep; ++j)
+              g.layers[0].rows[j] = replay.rows[j];
+            g.layers[1] = g.layers[0];
+            g.layers[1].state = other_state.get();
+            g.layers[1].conv = other_conv.get();
+            if (!q::Restore79(g, keep, nullptr))
+              throw std::runtime_error("replay declined");
+            for (auto* target : {&current_state, &other_state}) {
+              const auto got = Download(target, kStateCount);
+              if (std::memcmp(got.data(), expected_state.data(),
+                              kStateCount * sizeof(float)))
+                throw std::runtime_error("replay79 state");
+            }
+            for (auto* target : {&current_conv, &other_conv}) {
+              const auto got = Download(target, kConvState);
+              if (std::memcmp(got.data(), expected_conv.data(),
+                              kConvState * sizeof(float)))
+                throw std::runtime_error("replay79 conv");
+            }
+            if (kTokens == 8)
+              std::printf("REPLAY79 equal keep=%u\n", unsigned(keep));
+          }
+        }
+        if (keep <= 2 && kTokens <= 8) {
+          // Two distinct destinations exercise the layer axis. Compare to
+          // the fresh forward checked by the independent FMA oracle above.
+          HipBuffer<float> other_state(kStateCount), other_conv(kConvState);
+          Upload(&current_state, state);
+          Upload(&other_state, state);
+          q::GdnRestoreGroup group{};
+          group.count = 2;
+          group.layers[0] = {current_state.get(),
+                             {replay.rows[0], replay.rows[1]},
+                             current_conv.get(),
+                             conv_snaps.get() + (saved - keep) * kConvState};
+          group.layers[1] = group.layers[0];
+          group.layers[1].state = other_state.get();
+          group.layers[1].conv = other_conv.get();
+          if (!q::RestoreGdnGrouped(group, keep, kKHeads, kVHeads, kConvState,
+                                    nullptr))
+            throw std::runtime_error("GDN grouped rollback declined");
+          for (auto* target : {&current_state, &other_state}) {
+            const auto got = Download(target, kStateCount);
+            if (std::memcmp(got.data(), expected_state.data(),
+                            kStateCount * sizeof(float)))
+              throw std::runtime_error("GDN grouped rollback changed state");
+          }
+          for (auto* target : {&current_conv, &other_conv}) {
+            const auto got = Download(target, kConvState);
+            if (std::memcmp(got.data(), expected_conv.data(),
+                            kConvState * sizeof(float)))
+              throw std::runtime_error("GDN grouped rollback changed history");
+          }
         }
       }
 
@@ -756,12 +878,296 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
 
 }  // namespace
 
+static void CheckQ4Short82() {
+  constexpr unsigned heads = 32, keys = 16, d = 128, channels = 8192;
+  constexpr unsigned history = 3 * channels, state_size = heads * d * d;
+  constexpr unsigned record = q::GdnRollbackRowFloats(0, keys, heads, d);
+  constexpr unsigned guard = 32;
+  hipStream_t st{};
+  hipEvent_t begin, end;
+  CheckHip(hipStreamCreateWithFlags(&st, hipStreamNonBlocking), "stream");
+  CheckHip(hipEventCreate(&begin), "begin");
+  CheckHip(hipEventCreate(&end), "end");
+  for (unsigned id = 1; id <= 9; ++id) {
+    // Case 9 has no rollback rows, so both switches must fall back.
+    const unsigned n = id == 9 ? 4 : id;
+    const unsigned stride = n % 2 ? channels : 12288;
+    const unsigned zstride = n % 2 ? 4096 : stride;
+    const bool spec = id > 1 && id <= 8;
+    std::string name = "short82-" + std::to_string(id) + ".bin";
+    std::FILE* f = std::fopen(name.c_str(), "wb");
+    if (!f)
+      throw std::runtime_error(name);
+    HipBuffer<float> qkv(n * stride), z(n * zstride), ab(n * 2 * heads);
+    HipBuffer<float> conv_w(channels * 4), a(heads), dt(heads), norm(d);
+    HipBuffer<float> conv(history + guard), scratch((n + 4) * channels);
+    HipBuffer<float> qn(n * keys * d + guard), kn(n * keys * d + guard);
+    HipBuffer<float> raw(n * heads * d + guard), out(n * heads * d + guard);
+    HipBuffer<float> state(state_size + guard), next(state_size + guard);
+    HipBuffer<float> ss(n * (record + guard)), cs(n * (history + guard));
+    Upload(&qkv, MakeValues(n * stride, 821, .42f));
+    Upload(&z, MakeValues(n * zstride, 822, 1.7f));
+    Upload(&ab, MakeValues(n * 2 * heads, 823, .75f));
+    Upload(&conv_w, MakeValues(4 * channels, 824, .8f));
+    Upload(&a, MakeValues(heads, 825, .15f, -.2f));
+    Upload(&dt, MakeValues(heads, 826, .6f));
+    Upload(&norm, MakeValues(d, 827, .15f, 1.f));
+    const auto initial_history = MakeValues(history, 828, .3f);
+    const auto initial_state = MakeValues(state_size, 829, .1f);
+    q::RollbackRows states{}, convs{};
+    if (spec) {
+      for (unsigned t = 0; t < n; ++t) {
+        states.rows[t] = ss.get() + (n - 1 - t) * (record + guard);
+        convs.rows[t] = cs.get() + (n - 1 - t) * (history + guard);
+      }
+    }
+    auto reset = [&]() {
+      for (auto* buf :
+           {&state, &next, &conv, &qn, &kn, &raw, &out, &ss, &cs, &scratch})
+        CheckHip(hipMemsetAsync(buf->get(), 255, buf->bytes(), st), "poison");
+      CheckHip(hipMemcpyAsync(state.get(), initial_state.data(), state_size * 4,
+                              hipMemcpyHostToDevice, st),
+               "seed state");
+      CheckHip(hipMemcpyAsync(conv.get(), initial_history.data(), history * 4,
+                              hipMemcpyHostToDevice, st),
+               "seed history");
+    };
+    auto run = [&]() {
+      q::GatedDeltaNet(
+          qkv.get(), stride, z.get(), zstride, ab.get(), conv_w.get(), a.get(),
+          dt.get(), norm.get(), conv.get(), scratch.get(), qn.get(), kn.get(),
+          raw.get(), state.get(), out.get(), nullptr, states, convs, n, keys,
+          heads, d, 4, false, false, kEps, st, nullptr, {}, 0, nullptr, {},
+          nullptr, nullptr, spec ? next.get() : nullptr);
+      CheckHip(hipGetLastError(), "SHORT82 launch");
+    };
+    auto save = [&](const float* src, unsigned count, unsigned pad = 32,
+                    bool untouched = false) {
+      std::vector<std::uint32_t> v(count + pad);
+      CheckHip(hipMemcpy(v.data(), src, v.size() * 4, hipMemcpyDeviceToHost),
+               "save");
+      for (std::size_t i = 0; i < v.size(); ++i) {
+        if (untouched || i >= count) {
+          if (v[i] != 0xffffffffu)
+            throw std::runtime_error("SHORT82 guard");
+        } else if ((v[i] & 0x7f800000u) == 0x7f800000u) {
+          throw std::runtime_error("SHORT82 missing/nonfinite output");
+        }
+      }
+      if (!untouched && std::fwrite(v.data(), 4, count, f) != count)
+        throw std::runtime_error("SHORT82 write");
+    };
+    auto snapshot = [&]() {
+      CheckHip(hipStreamSynchronize(st), "snapshot");
+      if (spec) {
+        auto old = Download(&state, state_size + guard);
+        if (std::memcmp(old.data(), initial_state.data(), state_size * 4))
+          throw std::runtime_error("SHORT82 source state");
+        save(state.get() + state_size, 0, guard, true);
+      }
+      save(qn.get(), n * keys * d);
+      save(kn.get(), n * keys * d);
+      for (unsigned t = 0; t < n; ++t)
+        save(scratch.get() + t * channels + 2 * keys * d, heads * d, 0);
+      save(conv.get(), history);
+      save(spec ? next.get() : state.get(), state_size);
+      save(raw.get(), n * heads * d);
+      save(out.get(), n * heads * d);
+      if (spec) {
+        for (unsigned t = 0; t < n; ++t) {
+          save(states.rows[t], record, guard, t + 1 == n);
+          save(convs.rows[t], history, guard, t + 1 == n);
+        }
+      }
+    };
+    reset();
+    run();
+    snapshot();
+    hipGraph_t graph{};
+    hipGraphExec_t exec{};
+    CheckHip(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal),
+             "capture");
+    run();
+    CheckHip(hipStreamEndCapture(st, &graph), "end capture");
+    std::size_t nodes = 0;
+    CheckHip(hipGraphGetNodes(graph, nullptr, &nodes), "node count");
+    CheckHip(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+             "instantiate");
+    reset();
+    CheckHip(hipGraphLaunch(exec, st), "warm");
+    snapshot();
+    if (std::fclose(f))
+      throw std::runtime_error("SHORT82 close");
+    float times[9];
+    for (auto& ms : times) {
+      reset();
+      CheckHip(hipEventRecord(begin, st), "begin event");
+      for (int rep = 0; rep < 25; ++rep)
+        CheckHip(hipGraphLaunch(exec, st), "timed");
+      CheckHip(hipEventRecord(end, st), "end event");
+      CheckHip(hipEventSynchronize(end), "timing");
+      CheckHip(hipEventElapsedTime(&ms, begin, end), "elapsed");
+    }
+    std::sort(times, times + 9);
+    std::printf("SHORT82 case=%u n=%u nodes=%zu guards=ok median_us=%.3f\n", id,
+                n, nodes, times[4] * 40.f);
+    CheckHip(hipGraphExecDestroy(exec), "free graph exec");
+    CheckHip(hipGraphDestroy(graph), "free graph");
+  }
+  CheckHip(hipEventDestroy(begin), "free begin");
+  CheckHip(hipEventDestroy(end), "free end");
+  CheckHip(hipStreamDestroy(st), "free stream");
+}
+
+static void CheckQ4Gdn76() {
+  std::FILE* f = std::fopen("gdn76.bin", "wb");
+  if (!f)
+    throw std::runtime_error("open gdn76.bin");
+  constexpr unsigned heads = 32, keys = 16, d = 128, channels = 8192;
+  constexpr unsigned history = 3 * channels, state_size = heads * d * d;
+  constexpr unsigned guard = 32;
+  hipStream_t st{};
+  hipEvent_t begin, end;
+  CheckHip(hipStreamCreateWithFlags(&st, hipStreamNonBlocking), "stream");
+  CheckHip(hipEventCreate(&begin), "begin");
+  CheckHip(hipEventCreate(&end), "end");
+  for (unsigned n : {128u, 131u, 2048u}) {
+    const bool packed = (n % 16) == 0;
+    const bool convolved = n == 2048;
+    const unsigned rows = n * heads * d;
+    const unsigned zstride = convolved ? 12288 : 4096;
+    HipBuffer<float> qkv(n * channels), z(n * zstride), ab(n * 2 * heads);
+    HipBuffer<float> conv_w(channels * 4), a(heads), dt(heads), norm(d);
+    HipBuffer<float> conv(history + guard), scratch((n + 4) * channels);
+    HipBuffer<float> qn(n * keys * d), kn(n * keys * d);
+    HipBuffer<float> raw(rows + guard), state(state_size + guard);
+    HipBuffer<float> c0(history + guard), c1(history + guard);
+    HipBuffer<float> s0(state_size + guard), s1(state_size + guard);
+    HipBuffer<float> out(rows + guard);
+    HipBuffer<std::uint8_t> q8(q::Q8TiledBytes(n, 4096) + guard * 4);
+    Upload(&qkv, MakeValues(n * channels, 761, .42f));
+    Upload(&z, MakeValues(n * zstride, 762, 1.7f));
+    Upload(&ab, MakeValues(n * 2 * heads, 763, .75f));
+    Upload(&conv_w, MakeValues(4 * channels, 764, .8f));
+    Upload(&a, MakeValues(heads, 765, .15f, -.2f));
+    Upload(&dt, MakeValues(heads, 766, .6f));
+    Upload(&norm, MakeValues(d, 767, .15f, 1.f));
+    Upload(&scratch, MakeValues((n + 4) * channels, 768, .2f));
+    const auto initial_history = MakeValues(history, 769, .3f);
+    const auto initial_state = MakeValues(state_size, 770, .1f);
+    auto reset = [&]() {
+      for (auto* buffer : {&state, &conv, &raw, &out, &s0, &s1, &c0, &c1})
+        CheckHip(hipMemsetAsync(buffer->get(), 255, buffer->bytes(), st),
+                 "poison");
+      CheckHip(hipMemsetAsync(q8.get(), 255, q8.bytes(), st), "Q8 guard");
+      CheckHip(hipMemcpyAsync(state.get(), initial_state.data(), state_size * 4,
+                              hipMemcpyHostToDevice, st),
+               "seed state");
+      CheckHip(hipMemcpyAsync(conv.get(), initial_history.data(), history * 4,
+                              hipMemcpyHostToDevice, st),
+               "seed history");
+    };
+    auto run = [&]() {
+      const auto cp0 = convolved ? q::GdnCheckpoint{}
+                                 : q::GdnCheckpoint{s0.get(), c0.get(), n - 2};
+      const auto cp1 = convolved ? q::GdnCheckpoint{}
+                                 : q::GdnCheckpoint{s1.get(), c1.get(), 5};
+      q::GatedDeltaNet(qkv.get(), channels, z.get(), zstride, ab.get(),
+                       conv_w.get(), a.get(), dt.get(), norm.get(), conv.get(),
+                       scratch.get(), qn.get(), kn.get(), raw.get(),
+                       state.get(), out.get(), packed ? q8.get() : nullptr, {},
+                       {}, n, keys, heads, d, 4, true, convolved, kEps, st,
+                       nullptr, cp0, 0, nullptr, cp1);
+      CheckHip(hipGetLastError(), "GDN76 launch");
+    };
+    auto save = [&](const void* src, std::size_t bytes, bool floats) {
+      std::vector<std::uint32_t> v(bytes / 4);
+      CheckHip(hipMemcpy(v.data(), src, bytes, hipMemcpyDeviceToHost),
+               "download");
+      for (std::size_t i = 0; i < v.size(); ++i) {
+        if (i + guard >= v.size()) {
+          if (v[i] != 0xffffffffu)
+            throw std::runtime_error("GDN76 guard");
+        } else if (floats && (v[i] & 0x7f800000u) == 0x7f800000u) {
+          throw std::runtime_error("GDN76 missing or nonfinite output");
+        } else if (!floats && i % 144 >= 128 &&
+                   (v[i] & 0x7f800000u) == 0x7f800000u) {
+          throw std::runtime_error("GDN76 missing or nonfinite Q8 scale");
+        }
+      }
+      if (std::fwrite(v.data(), 1, bytes, f) != bytes)
+        throw std::runtime_error("write gdn76.bin");
+    };
+    auto snapshot = [&]() {
+      CheckHip(hipStreamSynchronize(st), "snapshot");
+      for (auto* buffer : {&state, &conv, &raw})
+        save(buffer->get(), buffer->bytes(), true);
+      if (!convolved)
+        for (auto* buffer : {&s0, &s1, &c0, &c1})
+          save(buffer->get(), buffer->bytes(), true);
+      if (packed)
+        save(q8.get(), q8.bytes(), false);
+      else
+        save(out.get(), out.bytes(), true);
+    };
+    reset();
+    run();
+    snapshot();
+    hipGraph_t graph{};
+    hipGraphExec_t exec{};
+    CheckHip(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal),
+             "capture");
+    run();
+    CheckHip(hipStreamEndCapture(st, &graph), "end capture");
+    std::size_t nodes = 0;
+    CheckHip(hipGraphGetNodes(graph, nullptr, &nodes), "node count");
+    CheckHip(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+             "instantiate");
+    reset();
+    CheckHip(hipGraphLaunch(exec, st), "warm");
+    snapshot();
+    float times[7];
+    for (auto& ms : times) {
+      CheckHip(hipEventRecord(begin, st), "begin event");
+      for (int rep = 0; rep < 5; ++rep)
+        CheckHip(hipGraphLaunch(exec, st), "timed");
+      CheckHip(hipEventRecord(end, st), "end event");
+      CheckHip(hipEventSynchronize(end), "timing");
+      CheckHip(hipEventElapsedTime(&ms, begin, end), "elapsed");
+    }
+    std::sort(times, times + 7);
+    std::printf("GDN76 n=%u nodes=%zu guards=ok median_us=%.3f\n", n, nodes,
+                times[3] * 200.f);
+    CheckHip(hipGraphExecDestroy(exec), "free graph exec");
+    CheckHip(hipGraphDestroy(graph), "free graph");
+  }
+  CheckHip(hipEventDestroy(begin), "free begin");
+  CheckHip(hipEventDestroy(end), "free end");
+  CheckHip(hipStreamDestroy(st), "free stream");
+  if (std::fclose(f))
+    throw std::runtime_error("close gdn76.bin");
+}
+
 int main() {
   try {
+    if (std::getenv("SUPERROC_TEST_Q4REPLAY79")) {
+      for (unsigned n = 2; n <= 8; ++n)
+        if (RunCase<32>(n))
+          return 1;
+      return RunCase<32>(8, true);
+    }
+    if (std::getenv("SUPERROC_TEST_Q4SHORT82")) {
+      CheckQ4Short82();
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_Q4GDN76")) {
+      CheckQ4Gdn76();
+      return 0;
+    }
     // Short batches cover every rollback prefix and the no-snapshot case;
     // 128 rows is the widest copy verify.
     // Longer batches exercise full and ragged recurrence windows.
-    for (std::uint32_t n : {1u, 8u, 37u, 99u, 128u}) {
+    for (std::uint32_t n : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 37u, 99u, 128u}) {
       std::cout << "n=" << n << '\n';
       if (RunCase(n) != 0) {
         return 1;

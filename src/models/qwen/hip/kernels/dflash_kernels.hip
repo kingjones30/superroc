@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
+#include "src/models/qwen/hip/dflash/path_confidence.hpp"
 #include "src/models/qwen/hip/quant_ops.hpp"
 #include "src/core/hip_launch_check.hpp"
 
@@ -63,6 +64,792 @@ void LaunchDFlashQuantizeBf16ToQ8_0(const void* bf16_source,
   SUPERROC_CHECK_LAUNCH("dflash_quantize_bf16_to_q8_0_kernel");
 }
 
+// Q8_0 -> Q4_K for the draft-only shortlist head, one workgroup per 256-value
+// superblock, one thread per value, with ggml's make_qkx3 per-32 scale
+// search. This copy only ranks head rows, so its error can change which
+// rows are shortlisted but never a score the selector uses (those are
+// rescored from Q8_0).
+__global__ void __launch_bounds__(256)
+    dflash_quantize_q8_0_to_q4k_kernel(const std::uint8_t* __restrict__ source,
+                                       std::uint8_t* __restrict__ destination,
+                                       uint32_t row_elements) {
+  __shared__ float values[256];
+  __shared__ std::uint8_t codes[256];
+  __shared__ float sub_scale[8];
+  __shared__ float sub_min[8];
+  __shared__ std::uint8_t scale_q[8];
+  __shared__ std::uint8_t min_q[8];
+  __shared__ float super_d[2];
+  const uint32_t superblocks_per_row = row_elements / 256U;
+  const uint64_t superblock = blockIdx.x;
+  const uint64_t row = superblock / superblocks_per_row;
+  const uint32_t sb = static_cast<uint32_t>(superblock % superblocks_per_row);
+  const uint32_t t = threadIdx.x;
+  const std::uint8_t* block8 =
+      source + ((row * (row_elements / 32U) + sb * 8U + t / 32U) * 34U);
+  __half d8;
+  __builtin_memcpy(&d8, block8, sizeof(d8));
+  values[t] = __half2float(d8) *
+              static_cast<float>(static_cast<std::int8_t>(block8[2U + t % 32U]));
+  __syncthreads();
+  if (t < 8U) {
+    // ggml's make_qkx3 scale search over this 32-value sub-block (weights
+    // x*x, rmin -0.9 step 0.05 over 36 trials, least-squares refit of
+    // scale and min per trial): plain (max-min)/15 rounding measured
+    // rel L2 0.061 on synthetic rows and lost draft acceptance at long
+    // context when served, so the copy earns its ranking here. Load-time
+    // only; one thread per sub-block.
+    const float* x = values + t * 32U;
+    float mn = x[0];
+    float mx = x[0];
+    float sum_w = x[0] * x[0];
+    float sum_x = sum_w * x[0];
+    for (uint32_t j = 1; j < 32U; ++j) {
+      mn = fminf(mn, x[j]);
+      mx = fmaxf(mx, x[j]);
+      const float w = x[j] * x[j];
+      sum_w += w;
+      sum_x += w * x[j];
+    }
+    mn = fminf(mn, 0.0F);
+    float scale = 0.0F;
+    float best_min = mn;
+    if (mx > mn) {
+      float iscale = 15.0F / (mx - mn);
+      scale = 1.0F / iscale;
+      float best_err = 0.0F;
+      for (uint32_t j = 0; j < 32U; ++j) {
+        const float l = fminf(
+            15.0F, fmaxf(0.0F, rintf(iscale * (x[j] - mn))));
+        const float diff = scale * l + mn - x[j];
+        best_err += x[j] * x[j] * diff * diff;
+      }
+      for (int step = 0; step <= 36; ++step) {
+        iscale = (-0.9F + 0.05F * static_cast<float>(step) + 15.0F) /
+                 (mx - mn);
+        float sum_l = 0.0F;
+        float sum_l2 = 0.0F;
+        float sum_xl = 0.0F;
+        float trial_codes[32];
+        for (uint32_t j = 0; j < 32U; ++j) {
+          const float l = fminf(
+              15.0F, fmaxf(0.0F, rintf(iscale * (x[j] - mn))));
+          trial_codes[j] = l;
+          const float w = x[j] * x[j];
+          sum_l += w * l;
+          sum_l2 += w * l * l;
+          sum_xl += w * l * x[j];
+        }
+        const float denom = sum_w * sum_l2 - sum_l * sum_l;
+        if (denom > 0.0F) {
+          float this_scale = (sum_w * sum_xl - sum_x * sum_l) / denom;
+          float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / denom;
+          if (this_min > 0.0F) {
+            this_min = 0.0F;
+            this_scale = sum_xl / sum_l2;
+          }
+          float err = 0.0F;
+          for (uint32_t j = 0; j < 32U; ++j) {
+            const float diff = this_scale * trial_codes[j] + this_min - x[j];
+            err += x[j] * x[j] * diff * diff;
+          }
+          if (err < best_err) {
+            best_err = err;
+            scale = this_scale;
+            best_min = this_min;
+          }
+        }
+      }
+    }
+    sub_scale[t] = scale;
+    sub_min[t] = -best_min;
+  }
+  __syncthreads();
+  if (t == 0U) {
+    float max_scale = 0.0F;
+    float max_min = 0.0F;
+    for (uint32_t j = 0; j < 8U; ++j) {
+      max_scale = fmaxf(max_scale, sub_scale[j]);
+      max_min = fmaxf(max_min, sub_min[j]);
+    }
+    const float d = __half2float(__float2half(max_scale / 63.0F));
+    const float dmin = __half2float(__float2half(max_min / 63.0F));
+    super_d[0] = d;
+    super_d[1] = dmin;
+    for (uint32_t j = 0; j < 8U; ++j) {
+      scale_q[j] = static_cast<std::uint8_t>(
+          d > 0.0F ? fminf(63.0F, rintf(sub_scale[j] / d)) : 0.0F);
+      min_q[j] = static_cast<std::uint8_t>(
+          dmin > 0.0F ? fminf(63.0F, rintf(sub_min[j] / dmin)) : 0.0F);
+    }
+  }
+  __syncthreads();
+  const uint32_t group = t / 32U;
+  const float effective_scale = super_d[0] * static_cast<float>(scale_q[group]);
+  const float effective_min = super_d[1] * static_cast<float>(min_q[group]);
+  const float q = effective_scale > 0.0F
+                      ? rintf((values[t] + effective_min) / effective_scale)
+                      : 0.0F;
+  codes[t] = static_cast<std::uint8_t>(fminf(15.0F, fmaxf(0.0F, q)));
+  __syncthreads();
+  std::uint8_t* out = destination + superblock * sizeof(Q4KBlock);
+  if (t == 0U) {
+    const __half d = __float2half(super_d[0]);
+    const __half dmin = __float2half(super_d[1]);
+    __builtin_memcpy(out, &d, sizeof(d));
+    __builtin_memcpy(out + 2U, &dmin, sizeof(dmin));
+    std::uint8_t packed[12] = {};
+    for (uint32_t j = 0; j < 8U; ++j) {
+      const std::uint8_t ls = scale_q[j];
+      const std::uint8_t lm = min_q[j];
+      if (j < 4U) {
+        packed[j] = ls;
+        packed[j + 4U] = lm;
+      } else {
+        packed[j + 4U] = static_cast<std::uint8_t>(
+            (ls & 0xFU) | static_cast<std::uint8_t>((lm & 0xFU) << 4U));
+        packed[j - 4U] |= static_cast<std::uint8_t>((ls >> 4U) << 6U);
+        packed[j] |= static_cast<std::uint8_t>((lm >> 4U) << 6U);
+      }
+    }
+    for (uint32_t j = 0; j < 12U; ++j) {
+      out[4U + j] = packed[j];
+    }
+  }
+  if (t < 128U) {
+    const uint32_t base = (t / 32U) * 64U + (t % 32U);
+    out[16U + t] = static_cast<std::uint8_t>(
+        codes[base] | static_cast<std::uint8_t>(codes[base + 32U] << 4U));
+  }
+}
+
+void LaunchDFlashQuantizeQ8_0ToQ4K(const void* q8_source, void* q4k_destination,
+                                   std::uint32_t rows,
+                                   std::uint32_t row_elements,
+                                   hipStream_t stream) {
+  if (q8_source == nullptr || q4k_destination == nullptr || rows == 0 ||
+      row_elements == 0 || row_elements % 256U != 0) {
+    throw std::invalid_argument(
+        "DFlash Q8_0 to Q4_K head copy needs rows of whole Q4_K superblocks");
+  }
+  const std::uint64_t superblocks =
+      static_cast<std::uint64_t>(rows) * (row_elements / 256U);
+  if (superblocks > std::numeric_limits<unsigned int>::max()) {
+    throw std::length_error("DFlash Q8_0 to Q4_K head copy is too large");
+  }
+  dflash_quantize_q8_0_to_q4k_kernel<<<static_cast<unsigned int>(superblocks),
+                                       256, 0, stream>>>(
+      static_cast<const std::uint8_t*>(q8_source),
+      static_cast<std::uint8_t*>(q4k_destination), row_elements);
+  SUPERROC_CHECK_LAUNCH("dflash_quantize_q8_0_to_q4k_kernel");
+}
+
+// Q8_0 -> Q2_K for the 2-bit shortlist head, one workgroup per 256-value
+// superblock, written in the standard ggml block_q2_K layout
+// (scales[16], qs[64], d, dmin), scales and minimums 4-bit against the
+// superblock d/dmin. Plain (max-min)/3 rounding per 16-value group
+// measured a tokens/step drop when served (measured:
+// the approximate distribution itself, its confidences included), so
+// each group now runs the same trial + least-squares scale/min search
+// as the Q4_K copy above, at load-time-only cost. The error weight is
+// 1, not x*x: logit mean-squared error tracks plain weight error, and
+// host simulation puts the searched copy at rel L2 0.223 vs plain
+// 0.277 unweighted (0.236 with x*x weights) on uniform rows.
+// kFp32Source reads row-major FP32 rows ffn_down pilot source,
+// dequantized on the host from the served setup file's Q6_K) instead of Q8_0 bytes;
+// the search and packing below are shared so both copies quantize alike.
+template <bool kFp32Source>
+__global__ void __launch_bounds__(256) dflash_quantize_to_q2k_kernel(
+    const void* __restrict__ source,
+    std::uint8_t* __restrict__ destination, uint32_t row_elements) {
+  __shared__ float values[256];
+  __shared__ std::uint8_t codes[256];
+  __shared__ float group_scale[16];
+  __shared__ float group_min[16];
+  __shared__ std::uint8_t scale_q[16];
+  __shared__ std::uint8_t min_q[16];
+  __shared__ float super_d[2];
+  const uint32_t superblocks_per_row = row_elements / 256U;
+  const uint64_t superblock = blockIdx.x;
+  const uint64_t row = superblock / superblocks_per_row;
+  const uint32_t sb = static_cast<uint32_t>(superblock % superblocks_per_row);
+  const uint32_t t = threadIdx.x;
+  if constexpr (kFp32Source) {
+    values[t] =
+        static_cast<const float*>(source)[row * row_elements + sb * 256U + t];
+  } else {
+    const std::uint8_t* block8 =
+        static_cast<const std::uint8_t*>(source) +
+        ((row * (row_elements / 32U) + sb * 8U + t / 32U) * 34U);
+    __half d8;
+    __builtin_memcpy(&d8, block8, sizeof(d8));
+    values[t] =
+        __half2float(d8) *
+        static_cast<float>(static_cast<std::int8_t>(block8[2U + t % 32U]));
+  }
+  __syncthreads();
+  if (t < 16U) {
+    // ggml's make_qkx scale search over this 16-value group, as in the
+    // Q4_K quantizer above (rmin -0.9 step 0.05 over 36 trials,
+    // least-squares refit of scale and min per trial), at nmax 3 with
+    // unit error weights. One thread per group, load time only.
+    const float* x = values + t * 16U;
+    float mn = x[0];
+    float mx = x[0];
+    float sum_x = x[0];
+    for (uint32_t j = 1; j < 16U; ++j) {
+      mn = fminf(mn, x[j]);
+      mx = fmaxf(mx, x[j]);
+      sum_x += x[j];
+    }
+    mn = fminf(mn, 0.0F);
+    float scale = 0.0F;
+    float best_min = mn;
+    if (mx > mn) {
+      float iscale = 3.0F / (mx - mn);
+      scale = 1.0F / iscale;
+      float best_err = 0.0F;
+      for (uint32_t j = 0; j < 16U; ++j) {
+        const float l =
+            fminf(3.0F, fmaxf(0.0F, rintf(iscale * (x[j] - mn))));
+        const float diff = scale * l + mn - x[j];
+        best_err += diff * diff;
+      }
+      constexpr float kSumW = 16.0F;
+      for (int step = 0; step <= 36; ++step) {
+        iscale = (-0.9F + 0.05F * static_cast<float>(step) + 3.0F) /
+                 (mx - mn);
+        float sum_l = 0.0F;
+        float sum_l2 = 0.0F;
+        float sum_xl = 0.0F;
+        float trial_codes[16];
+        for (uint32_t j = 0; j < 16U; ++j) {
+          const float l =
+              fminf(3.0F, fmaxf(0.0F, rintf(iscale * (x[j] - mn))));
+          trial_codes[j] = l;
+          sum_l += l;
+          sum_l2 += l * l;
+          sum_xl += l * x[j];
+        }
+        const float denom = kSumW * sum_l2 - sum_l * sum_l;
+        if (denom > 0.0F) {
+          float this_scale = (kSumW * sum_xl - sum_x * sum_l) / denom;
+          float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / denom;
+          if (this_min > 0.0F) {
+            this_min = 0.0F;
+            this_scale = sum_xl / sum_l2;
+          }
+          if (this_scale >= 0.0F) {
+            float err = 0.0F;
+            for (uint32_t j = 0; j < 16U; ++j) {
+              const float diff = this_scale * trial_codes[j] + this_min - x[j];
+              err += diff * diff;
+            }
+            if (err < best_err) {
+              best_err = err;
+              scale = this_scale;
+              best_min = this_min;
+            }
+          }
+        }
+      }
+    }
+    group_scale[t] = scale;
+    group_min[t] = -best_min;
+  }
+  __syncthreads();
+  if (t == 0U) {
+    float max_scale = 0.0F;
+    float max_min = 0.0F;
+    for (uint32_t j = 0; j < 16U; ++j) {
+      max_scale = fmaxf(max_scale, group_scale[j]);
+      max_min = fmaxf(max_min, group_min[j]);
+    }
+    const float d = __half2float(__float2half(max_scale / 15.0F));
+    const float dmin = __half2float(__float2half(max_min / 15.0F));
+    super_d[0] = d;
+    super_d[1] = dmin;
+    for (uint32_t j = 0; j < 16U; ++j) {
+      scale_q[j] = static_cast<std::uint8_t>(
+          d > 0.0F ? fminf(15.0F, rintf(group_scale[j] / d)) : 0.0F);
+      min_q[j] = static_cast<std::uint8_t>(
+          dmin > 0.0F ? fminf(15.0F, rintf(group_min[j] / dmin)) : 0.0F);
+    }
+  }
+  __syncthreads();
+  const uint32_t group = t / 16U;
+  const float effective_scale = super_d[0] * static_cast<float>(scale_q[group]);
+  const float effective_min = super_d[1] * static_cast<float>(min_q[group]);
+  const float q = effective_scale > 0.0F
+                      ? rintf((values[t] + effective_min) / effective_scale)
+                      : 0.0F;
+  codes[t] = static_cast<std::uint8_t>(fminf(3.0F, fmaxf(0.0F, q)));
+  __syncthreads();
+  std::uint8_t* out = destination + superblock * 84U;
+  if (t < 16U) {
+    out[t] = static_cast<std::uint8_t>(
+        scale_q[t] | static_cast<std::uint8_t>(min_q[t] << 4U));
+  }
+  if (t < 64U) {
+    const uint32_t n = t / 32U;
+    const uint32_t l = t % 32U;
+    std::uint8_t byte = 0;
+#pragma unroll
+    for (uint32_t j = 0; j < 4U; ++j) {
+      byte = static_cast<std::uint8_t>(
+          byte | static_cast<std::uint8_t>(
+                     codes[128U * n + 32U * j + l] << (2U * j)));
+    }
+    out[16U + t] = byte;
+  }
+  if (t == 0U) {
+    const __half d = __float2half(super_d[0]);
+    const __half dmin = __float2half(super_d[1]);
+    __builtin_memcpy(out + 80U, &d, sizeof(d));
+    __builtin_memcpy(out + 82U, &dmin, sizeof(dmin));
+  }
+}
+
+void LaunchDFlashQuantizeQ8_0ToQ2K(const void* q8_source, void* q2k_destination,
+                                   std::uint32_t rows,
+                                   std::uint32_t row_elements,
+                                   hipStream_t stream) {
+  if (q8_source == nullptr || q2k_destination == nullptr || rows == 0 ||
+      row_elements == 0 || row_elements % 256U != 0) {
+    throw std::invalid_argument(
+        "DFlash Q8_0 to Q2_K head copy needs rows of whole Q2_K superblocks");
+  }
+  const std::uint64_t superblocks =
+      static_cast<std::uint64_t>(rows) * (row_elements / 256U);
+  if (superblocks > std::numeric_limits<unsigned int>::max()) {
+    throw std::length_error("DFlash Q8_0 to Q2_K head copy is too large");
+  }
+  dflash_quantize_to_q2k_kernel<false><<<static_cast<unsigned int>(superblocks),
+                                          256, 0, stream>>>(
+      q8_source, static_cast<std::uint8_t*>(q2k_destination), row_elements);
+  SUPERROC_CHECK_LAUNCH("dflash_quantize_q8_0_to_q2k_kernel");
+}
+
+void LaunchDFlashQuantizeFp32ToQ2K(const void* fp32_source,
+                                   void* q2k_destination,
+                                   std::uint32_t rows,
+                                   std::uint32_t row_elements,
+                                   hipStream_t stream) {
+  if (fp32_source == nullptr || q2k_destination == nullptr || rows == 0 ||
+      row_elements == 0 || row_elements % 256U != 0) {
+    throw std::invalid_argument(
+        "DFlash FP32 to Q2_K copy needs rows of whole Q2_K superblocks");
+  }
+  const std::uint64_t superblocks =
+      static_cast<std::uint64_t>(rows) * (row_elements / 256U);
+  if (superblocks > std::numeric_limits<unsigned int>::max()) {
+    throw std::length_error("DFlash FP32 to Q2_K copy is too large");
+  }
+  dflash_quantize_to_q2k_kernel<true><<<static_cast<unsigned int>(superblocks),
+                                       256, 0, stream>>>(
+      fp32_source, static_cast<std::uint8_t*>(q2k_destination), row_elements);
+  SUPERROC_CHECK_LAUNCH("dflash_quantize_fp32_to_q2k_kernel");
+}
+
+// The 2-bit head GEMV, in the small-batch K-quant GEMMs' shape
+// (small_batch_gemm.hpp): a workgroup of 8 waves takes 32 vocabulary
+// rows (4 per wave), the hidden rows are staged in LDS in 16-element
+// sub-blocks - exactly Q2_K's scale groups - as float4s, and each lane
+// owns one sub-block per K tile, decoding its rows' 2-bit values once
+// for every proposal row. The affine minimum folds in through the
+// staged sub-block activation sums, so the inner loop is one FMA per
+// element. Per-lane sums reduce once at the end. (Two simpler forms
+// measured 8.6 and 5.6 ms when served shape: wave-per-vocab-row reads
+// of the hidden rows from L2, then per-superblock wave reductions with
+// scalar LDS loads.)
+__global__ void __launch_bounds__(256) dflash_q2k_head_gemv_kernel(
+    const std::uint8_t* __restrict__ head, const float* __restrict__ hidden,
+    float* __restrict__ logits, uint32_t rows, uint32_t vocab_size,
+    uint32_t hidden_size) {
+  constexpr uint32_t kMaxRows = 8;
+  constexpr uint32_t kRowsPerWave = 4;
+  constexpr uint32_t kSubsPerTile = 32;
+  constexpr uint32_t kStride = 16 + 4;
+  __shared__ float staged_x[kMaxRows][kSubsPerTile][kStride];
+  __shared__ float staged_sums[kMaxRows][kSubsPerTile];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid % 32U;
+  const uint32_t wave = tid / 32U;
+  const uint32_t row_base = (blockIdx.x * 8U + wave) * kRowsPerWave;
+  const uint32_t superblocks = hidden_size / 256U;
+  const uint32_t num_sub = hidden_size / 16U;
+  float sums[kRowsPerWave][kMaxRows] = {};
+  for (uint32_t tile_base = 0; tile_base < num_sub;
+       tile_base += kSubsPerTile) {
+    for (uint32_t flat = tid; flat < rows * kSubsPerTile; flat += blockDim.x) {
+      const uint32_t token = flat / kSubsPerTile;
+      const uint32_t sub = flat % kSubsPerTile;
+      const uint32_t source_sub = tile_base + sub;
+      float total = 0.0F;
+#pragma unroll
+      for (uint32_t group = 0; group < 4U; ++group) {
+        float4 value = {0.0F, 0.0F, 0.0F, 0.0F};
+        if (source_sub < num_sub) {
+          value = *reinterpret_cast<const float4*>(
+              hidden + static_cast<uint64_t>(token) * hidden_size +
+              source_sub * 16U + group * 4U);
+        }
+        *reinterpret_cast<float4*>(&staged_x[token][sub][group * 4U]) = value;
+        total += value.x + value.y + value.z + value.w;
+      }
+      staged_sums[token][sub] = total;
+    }
+    __syncthreads();
+    const uint32_t sub = tile_base + lane;
+    if (sub < num_sub) {
+      const uint32_t il = sub % 16U;
+      const uint32_t shift = ((il / 2U) & 3U) * 2U;
+      const uint32_t qs_offset = 16U + 32U * (il / 8U) + 16U * (il & 1U);
+      uint32_t qw[kRowsPerWave][4];
+      float dl[kRowsPerWave];
+      float ml[kRowsPerWave];
+#pragma unroll
+      for (uint32_t r = 0; r < kRowsPerWave; ++r) {
+        const uint32_t vocab_row = row_base + r;
+        const uint32_t safe_row =
+            vocab_row < vocab_size ? vocab_row : vocab_size - 1U;
+        const std::uint8_t* block =
+            head +
+            (static_cast<uint64_t>(safe_row) * superblocks + sub / 16U) *
+                84U;
+        __half d_half;
+        __half dmin_half;
+        __builtin_memcpy(&d_half, block + 80U, sizeof(d_half));
+        __builtin_memcpy(&dmin_half, block + 82U, sizeof(dmin_half));
+        const uint32_t sc = block[il];
+        dl[r] = __half2float(d_half) * static_cast<float>(sc & 0xFU);
+        ml[r] = __half2float(dmin_half) * static_cast<float>(sc >> 4U);
+        const auto* words =
+            reinterpret_cast<const uint32_t*>(block + qs_offset);
+#pragma unroll
+        for (uint32_t group = 0; group < 4U; ++group) {
+          qw[r][group] = words[group];
+        }
+      }
+#pragma unroll
+      for (uint32_t group = 0; group < 4U; ++group) {
+        float wq[kRowsPerWave][4];
+#pragma unroll
+        for (uint32_t r = 0; r < kRowsPerWave; ++r) {
+#pragma unroll
+          for (uint32_t t = 0; t < 4U; ++t) {
+            wq[r][t] =
+                dl[r] * static_cast<float>(
+                            (qw[r][group] >> (t * 8U + shift)) & 3U);
+          }
+        }
+#pragma unroll
+        for (uint32_t token = 0; token < kMaxRows; ++token) {
+          if (token < rows) {
+            const float4 xv = *reinterpret_cast<const float4*>(
+                &staged_x[token][lane][group * 4U]);
+#pragma unroll
+            for (uint32_t r = 0; r < kRowsPerWave; ++r) {
+              sums[r][token] = __builtin_fmaf(
+                  wq[r][0], xv.x,
+                  __builtin_fmaf(
+                      wq[r][1], xv.y,
+                      __builtin_fmaf(wq[r][2], xv.z,
+                                     __builtin_fmaf(wq[r][3], xv.w,
+                                                    sums[r][token]))));
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (uint32_t token = 0; token < kMaxRows; ++token) {
+        if (token < rows) {
+          const float x_sum = staged_sums[token][lane];
+#pragma unroll
+          for (uint32_t r = 0; r < kRowsPerWave; ++r) {
+            sums[r][token] -= ml[r] * x_sum;
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (uint32_t r = 0; r < kRowsPerWave; ++r) {
+#pragma unroll
+    for (uint32_t token = 0; token < kMaxRows; ++token) {
+      if (token < rows) {
+        float total = sums[r][token];
+#pragma unroll
+        for (uint32_t offset = 16U; offset > 0U; offset >>= 1U) {
+          total += __shfl_xor(total, offset, 32);
+        }
+        const uint32_t vocab_row = row_base + r;
+        if (lane == 0U && vocab_row < vocab_size) {
+          logits[static_cast<uint64_t>(token) * vocab_size + vocab_row] =
+              total;
+        }
+      }
+    }
+  }
+}
+
+void LaunchDFlashQ2KHeadGemv(const void* q2k_head, const float* hidden,
+                             float* logits, std::uint32_t rows,
+                             std::uint32_t vocab_size,
+                             std::uint32_t hidden_size, hipStream_t stream) {
+  if (q2k_head == nullptr || hidden == nullptr || logits == nullptr ||
+      rows == 0 || rows > 8U || vocab_size == 0 || hidden_size == 0 ||
+      hidden_size % 256U != 0) {
+    throw std::invalid_argument("invalid DFlash Q2_K head GEMV shape");
+  }
+  constexpr std::uint32_t kThreads = 256;
+  constexpr std::uint32_t kTileRows = 32;
+  const std::uint32_t blocks = (vocab_size + kTileRows - 1U) / kTileRows;
+  dflash_q2k_head_gemv_kernel<<<blocks, kThreads, 0, stream>>>(
+      static_cast<const std::uint8_t*>(q2k_head), hidden, logits, rows,
+      vocab_size, hidden_size);
+  SUPERROC_CHECK_LAUNCH("dflash_q2k_head_gemv_kernel");
+}
+
+// int8 WMMA form of the 2-bit head GEMV. The FP32 form above streams the
+// 151 MB served copy at only ~100 GB/s because decoding 2-bit values into
+// FP32 FMAs is instruction-bound; here each 2-bit code times its 4-bit
+// group scale (at most 45) becomes one byte of the WMMA B operand, and
+// the A operand is the activation row quantized per 32 values, so a
+// chained pair of 16x16x16 WMMAs covers one 32-value block. The affine
+// minimum term keeps the exact FP32 activation sums per 16 values.
+// Wave layout (gfx11 wave32 WMMA): lane & 15 is the weight row inside
+// the 16-row tile (and the activation row whose 16 int8 values the lane
+// presents); accumulator element i of a lane belongs to activation row
+// 2i + (lane >> 4), so i < 4 covers the 8 proposal rows this launcher
+// accepts. Per-row scales and sums are stored in that same order
+// (slot (r & 1) * 8 + (r >> 1) inside each block of 16), so one float4
+// load gives a lane its four rows' values. The weights stay in the
+// standard per-row Q2_K layout the FP32 form reads; a lane gathers its
+// row's half-superblock with 4-byte-aligned word loads (superblocks are
+// 84 bytes, never 16-byte aligned).
+using DFlashI32x4 =
+    __attribute__((__vector_size__(4 * sizeof(int)))) int;
+using DFlashI32x8 =
+    __attribute__((__vector_size__(8 * sizeof(int)))) int;
+using DFlashU16x8 =
+    __attribute__((__vector_size__(8 * sizeof(unsigned short))))
+    unsigned short;
+
+__device__ __forceinline__ DFlashI32x8 DFlashWmmaIu8(DFlashI32x4 a,
+                                                     DFlashI32x4 b,
+                                                     DFlashI32x8 c) {
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c,
+                                                    false);
+}
+
+// Bytes (codes <= 3) of x times sc (<= 15) per byte: each u16 lane holds
+// two code bytes and each product stays below 256, so the pairwise u16
+// multiply cannot carry between bytes.
+__device__ __forceinline__ DFlashI32x4 DFlashQ2Scaled(DFlashI32x4 x,
+                                                       std::uint32_t sc) {
+  DFlashU16x8 u;
+  __builtin_memcpy(&u, &x, sizeof(u));
+  u = u * static_cast<unsigned short>(sc);
+  DFlashI32x4 y;
+  __builtin_memcpy(&y, &u, sizeof(y));
+  return y;
+}
+
+// Per-32 int8 quantization of the FP32 proposal rows into WMMA tiles:
+// qa[(b * 32 + r) * 16 + k] is activation row r (0..15, zero-padded past
+// `rows`), 32-block b, value k of its first 16; the second 16 sit at
+// qa[(b * 32 + 16 + r) * 16 + k]. qs / xs16 use the slot order above.
+__global__ void __launch_bounds__(256) dflash_q2k_quant_act_kernel(
+    const float* __restrict__ hidden, std::int8_t* __restrict__ qa,
+    float* __restrict__ qs, float* __restrict__ xs16, uint32_t rows,
+    uint32_t hidden_size) {
+  const uint32_t nb = hidden_size / 32U;
+  const uint32_t wid = blockIdx.x * 8U + threadIdx.x / 32U;
+  const uint32_t lane = threadIdx.x % 32U;
+  if (wid >= 16U * nb) {
+    return;
+  }
+  const uint32_t b = wid % nb;
+  const uint32_t r = wid / nb;
+  const float v = r < rows
+                      ? hidden[static_cast<uint64_t>(r) * hidden_size +
+                               b * 32U + lane]
+                      : 0.0F;
+  float s16 = v;
+#pragma unroll
+  for (uint32_t o = 8U; o > 0U; o >>= 1U) {
+    s16 += __shfl_xor(s16, o, 32);
+  }
+  float mx = fabsf(v);
+#pragma unroll
+  for (uint32_t o = 16U; o > 0U; o >>= 1U) {
+    mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+  }
+  const float inv = mx > 0.0F ? 127.0F / mx : 0.0F;
+  qa[(static_cast<uint64_t>(b * 32U + r + (lane >> 4U) * 16U)) * 16U +
+     (lane & 15U)] = static_cast<std::int8_t>(__float2int_rn(v * inv));
+  const uint32_t half_in_block = (r & 1U) * 8U + (r >> 1U);
+  if (lane == 0U) {
+    qs[b * 16U + half_in_block] = mx > 0.0F ? mx / 127.0F : 0.0F;
+  }
+  if ((lane & 15U) == 0U) {
+    xs16[(2U * b + (lane >> 4U)) * 16U + half_in_block] = s16;
+  }
+}
+
+__global__ void __launch_bounds__(192) dflash_q2k_head_gemv_wmma_kernel(
+    const std::uint8_t* __restrict__ head,
+    const DFlashI32x4* __restrict__ qa, const float* __restrict__ qs,
+    const float* __restrict__ xs16, float* __restrict__ logits,
+    uint32_t rows, uint32_t vocab_size, uint32_t hidden_size) {
+  constexpr uint32_t kWaves = 6;
+  constexpr uint32_t kTiles = 2;
+  constexpr uint32_t kMaxI = 4;
+  const uint32_t wave = threadIdx.x / 32U;
+  const uint32_t lane = threadIdx.x % 32U;
+  const uint32_t c16 = lane & 15U;
+  const uint32_t half = lane >> 4U;
+  const uint32_t r0 = blockIdx.x * 16U * kTiles;
+  const uint32_t nsb = hidden_size / 256U;
+  float acc[kTiles][kMaxI] = {};
+  const DFlashI32x8 z = {0, 0, 0, 0, 0, 0, 0, 0};
+  const int mask = 0x03030303;
+  for (uint32_t u = wave; u < nsb * 2U; u += kWaves) {
+    const uint32_t sbk = u >> 1U;
+    const uint32_t n = u & 1U;
+    DFlashI32x4 q0[kTiles];
+    DFlashI32x4 q1[kTiles];
+    std::uint32_t sw0[kTiles];
+    std::uint32_t sw1[kTiles];
+    std::uint32_t dw[kTiles];
+#pragma unroll
+    for (uint32_t t = 0; t < kTiles; ++t) {
+      const uint32_t vocab_row = r0 + 16U * t + c16;
+      const uint32_t safe_row =
+          vocab_row < vocab_size ? vocab_row : vocab_size - 1U;
+      const std::uint8_t* block =
+          head + (static_cast<uint64_t>(safe_row) * nsb + sbk) * 84U;
+      const auto* words =
+          reinterpret_cast<const std::uint32_t*>(block + 16U + 32U * n);
+      __builtin_memcpy(&q0[t], words, sizeof(q0[t]));
+      __builtin_memcpy(&q1[t], words + 4U, sizeof(q1[t]));
+      const auto* scales =
+          reinterpret_cast<const std::uint32_t*>(block + 8U * n);
+      sw0[t] = scales[0];
+      sw1[t] = scales[1];
+      dw[t] = *reinterpret_cast<const std::uint32_t*>(block + 80U);
+    }
+#pragma unroll
+    for (uint32_t j = 0; j < 4U; ++j) {
+      const uint32_t b = sbk * 8U + 4U * n + j;
+      const DFlashI32x4 a0 = qa[b * 32U + c16];
+      const DFlashI32x4 a1 = qa[b * 32U + 16U + c16];
+      const float4 sa4 = *reinterpret_cast<const float4*>(
+          qs + b * 16U + half * 8U);
+      const float4 xa4 = *reinterpret_cast<const float4*>(
+          xs16 + 2U * b * 16U + half * 8U);
+      const float4 xb4 = *reinterpret_cast<const float4*>(
+          xs16 + (2U * b + 1U) * 16U + half * 8U);
+      const float sa[kMaxI] = {sa4.x, sa4.y, sa4.z, sa4.w};
+      const float xa[kMaxI] = {xa4.x, xa4.y, xa4.z, xa4.w};
+      const float xb[kMaxI] = {xb4.x, xb4.y, xb4.z, xb4.w};
+#pragma unroll
+      for (uint32_t t = 0; t < kTiles; ++t) {
+        const std::uint32_t swj = j < 2U ? sw0[t] : sw1[t];
+        const std::uint32_t sc0 = (swj >> (16U * (j & 1U))) & 0xFFU;
+        const std::uint32_t sc1 = (swj >> (16U * (j & 1U) + 8U)) & 0xFFU;
+        __half d_half;
+        __half dmin_half;
+        const std::uint16_t d_bits =
+            static_cast<std::uint16_t>(dw[t] & 0xFFFFU);
+        const std::uint16_t dmin_bits =
+            static_cast<std::uint16_t>(dw[t] >> 16U);
+        __builtin_memcpy(&d_half, &d_bits, sizeof(d_half));
+        __builtin_memcpy(&dmin_half, &dmin_bits, sizeof(dmin_half));
+        const float d = __half2float(d_half);
+        const float dmin = __half2float(dmin_half);
+        const float m0 = dmin * static_cast<float>(sc0 >> 4U);
+        const float m1 = dmin * static_cast<float>(sc1 >> 4U);
+        const DFlashI32x4 w0 =
+            DFlashQ2Scaled((q0[t] >> (2 * static_cast<int>(j))) & mask,
+                           sc0 & 15U);
+        const DFlashI32x4 w1 =
+            DFlashQ2Scaled((q1[t] >> (2 * static_cast<int>(j))) & mask,
+                           sc1 & 15U);
+        DFlashI32x8 c = DFlashWmmaIu8(a0, w0, z);
+        c = DFlashWmmaIu8(a1, w1, c);
+#pragma unroll
+        for (uint32_t i = 0; i < kMaxI; ++i) {
+          acc[t][i] += d * sa[i] * static_cast<float>(c[i]) -
+                       (m0 * xa[i] + m1 * xb[i]);
+        }
+      }
+    }
+  }
+  __shared__ float red[kWaves][kTiles][kMaxI * 2U][16];
+#pragma unroll
+  for (uint32_t t = 0; t < kTiles; ++t) {
+#pragma unroll
+    for (uint32_t i = 0; i < kMaxI; ++i) {
+      red[wave][t][2U * i + half][c16] = acc[t][i];
+    }
+  }
+  __syncthreads();
+  for (uint32_t e = threadIdx.x; e < kTiles * kMaxI * 2U * 16U;
+       e += kWaves * 32U) {
+    const uint32_t t = e / (kMaxI * 2U * 16U);
+    const uint32_t tr = (e / 16U) % (kMaxI * 2U);
+    const uint32_t c = e % 16U;
+    const uint32_t col = r0 + 16U * t + c;
+    if (tr < rows && col < vocab_size) {
+      float sum = 0.0F;
+#pragma unroll
+      for (uint32_t w = 0; w < kWaves; ++w) {
+        sum += red[w][t][tr][c];
+      }
+      logits[static_cast<uint64_t>(tr) * vocab_size + col] = sum;
+    }
+  }
+}
+
+std::size_t DFlashQ2KWmmaScratchBytes(std::uint32_t hidden_size) noexcept {
+  const std::size_t nb = hidden_size / 32U;
+  return nb * (32U * 16U + 16U * sizeof(float) + 32U * sizeof(float));
+}
+
+void LaunchDFlashQ2KHeadGemvWmma(const void* q2k_head, const float* hidden,
+                                 float* logits, std::uint32_t rows,
+                                 std::uint32_t vocab_size,
+                                 std::uint32_t hidden_size, void* scratch,
+                                 std::size_t scratch_bytes,
+                                 hipStream_t stream) {
+  if (q2k_head == nullptr || hidden == nullptr || logits == nullptr ||
+      scratch == nullptr || rows == 0 || rows > 8U || vocab_size == 0 ||
+      hidden_size == 0 || hidden_size % 256U != 0 ||
+      scratch_bytes < DFlashQ2KWmmaScratchBytes(hidden_size)) {
+    throw std::invalid_argument("invalid DFlash Q2_K WMMA head GEMV shape");
+  }
+  const std::uint32_t nb = hidden_size / 32U;
+  auto* qa = static_cast<std::int8_t*>(scratch);
+  auto* qs = reinterpret_cast<float*>(qa + static_cast<std::size_t>(nb) *
+                                               32U * 16U);
+  float* xs16 = qs + static_cast<std::size_t>(nb) * 16U;
+  const std::uint32_t quant_waves = 16U * nb;
+  dflash_q2k_quant_act_kernel<<<(quant_waves + 7U) / 8U, 256, 0, stream>>>(
+      hidden, qa, qs, xs16, rows, hidden_size);
+  SUPERROC_CHECK_LAUNCH("dflash_q2k_quant_act_kernel");
+  constexpr std::uint32_t kThreads = 192;
+  constexpr std::uint32_t kTileRows = 32;
+  const std::uint32_t blocks = (vocab_size + kTileRows - 1U) / kTileRows;
+  dflash_q2k_head_gemv_wmma_kernel<<<blocks, kThreads, 0, stream>>>(
+      static_cast<const std::uint8_t*>(q2k_head),
+      reinterpret_cast<const DFlashI32x4*>(qa), qs, xs16, logits, rows,
+      vocab_size, hidden_size);
+  SUPERROC_CHECK_LAUNCH("dflash_q2k_head_gemv_wmma_kernel");
+}
+
 __global__ void dflash_grouped_dynamic_conv_kernel(
     const float* __restrict__ input,
     const float* __restrict__ dynamic_coefficients,
@@ -114,14 +901,21 @@ __global__ void dflash_silu_mul_kernel(float* __restrict__ gate,
 
 // Coalesced QK loads and shared K/V reads for adjacent query heads. Each
 // head retains its original dot-product and 256-thread softmax reduction.
-template<uint32_t QueryHeads>
+template<uint32_t QueryHeads, bool Causal = false>
 __global__ void dflash_noncausal_attention_wave_kernel(
     const float* __restrict__ q, const float* __restrict__ injected_k,
     const float* __restrict__ injected_v, const float* __restrict__ block_k,
     const float* __restrict__ block_v, float* __restrict__ out,
     uint32_t current_pos, uint32_t history_length, uint32_t block_count,
     uint32_t sliding_window, uint32_t num_q_heads, uint32_t num_kv_heads,
-    uint32_t head_dim, float scale, uint32_t history_capacity) {
+    uint32_t head_dim, float scale, uint32_t history_capacity,
+    const uint32_t* __restrict__ d_current_pos) {
+  // Graph-captured form: the position (and with it the history length,
+  // which the executor keeps equal) comes from device memory.
+  if (d_current_pos != nullptr) {
+    current_pos = *d_current_pos;
+    history_length = current_pos;
+  }
   constexpr uint32_t kPrefetch = 32;
   const uint32_t tok = blockIdx.x, h = blockIdx.y * QueryHeads;
   if (tok >= block_count || h + QueryHeads > num_q_heads)
@@ -195,7 +989,8 @@ __global__ void dflash_noncausal_attention_wave_kernel(
 #pragma unroll
       for (unsigned g = 0; g < QueryHeads; ++g)
         scores[g * total_k + history_count + p] =
-            distance < sliding_window ? dot[g] * scale : -1e20F;
+            (!Causal || p <= tok) && distance < sliding_window
+                ? dot[g] * scale : -1e20F;
     }
   }
   __syncthreads();
@@ -829,6 +1624,370 @@ __global__ void dflash_noncausal_attention_split_combine_kernel(
   }
 }
 
+// Rows-shared split-K route: one K/V
+// load shared by the block rows. Grid is (num_q_heads / 4, splits) with no
+// token dimension: each workgroup owns the four query heads of one KV head
+// over one contiguous key range and scores every block row from that single
+// K/V stream (Q is re-read per row from L2-hot memory; scores LDS is
+// pass-rows x 4 x tile_keys). Rows run in passes of up to four so the
+// per-row online-softmax state stays small across workgroup barriers;
+// per-row partials match the split kernel bitwise and are written in its
+// exact (split * block_count + tok) layout, so the existing combine kernel
+// merges them unchanged. Block keys are visible to every row (the same
+// symmetric window the split kernel applies); history masking is per row
+// only at the window edge.
+constexpr uint32_t kDFlashSplitRowsMaxRows = 8;
+// Rows each pass of the kernel below scores together; four keeps the
+// per-row running state (max, sum, accumulator, rescale) small.
+constexpr uint32_t kDFlashSplitRowsPassRows = 4;
+// Score keys per workgroup tile of the rows route: 4 rows x 4 heads x 256
+// keys is 16 KiB of LDS.
+constexpr uint32_t kDFlashSplitRowsMaxTile = 256;
+
+__global__ void __launch_bounds__(kDFlashSplitThreads)
+    dflash_noncausal_attention_split_rows_kernel(
+        const float* __restrict__ q, const float* __restrict__ injected_k,
+        const float* __restrict__ injected_v, const float* __restrict__ block_k,
+        const float* __restrict__ block_v, float* __restrict__ partial_acc,
+        float* __restrict__ partial_ml, uint32_t current_pos,
+        uint32_t history_length, uint32_t block_count, uint32_t sliding_window,
+        uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim,
+        float scale, uint32_t history_capacity, uint32_t keys_per_split,
+        uint32_t tile_keys) {
+  constexpr uint32_t kHeads = kDFlashSplitQueryHeads;
+  constexpr uint32_t kWaves = kDFlashSplitThreads / 32U;
+  constexpr uint32_t kKeysPerWave = kDFlashSplitKeysPerWave;
+  constexpr uint32_t kPrefetch = kDFlashSplitPrefetch;
+  constexpr uint32_t kPass = kDFlashSplitRowsPassRows;
+  const uint32_t h = blockIdx.x * kHeads, split = blockIdx.y;
+  const uint32_t kv_h = h / (num_q_heads / num_kv_heads),
+                 q_dim = num_q_heads * head_dim,
+                 kv_dim = num_kv_heads * head_dim;
+  const uint32_t history_start = current_pos + 1U > sliding_window
+                                     ? current_pos + 1U - sliding_window
+                                     : 0U;
+  const uint32_t history_count = history_length > history_start
+                                     ? history_length - history_start
+                                     : 0U,
+                 total_k = history_count + block_count;
+  const uint32_t key_begin = split * keys_per_split,
+                 key_end = min(total_k, key_begin + keys_per_split);
+  const uint32_t num_vec = head_dim / 4U, lane = threadIdx.x & 31U,
+                 wave = threadIdx.x >> 5U;
+  extern __shared__ float scores[];
+  // Max and sum get separate slots: the split kernel's third barrier between
+  // the tile-max readers and the sums overwrite of one shared array is what
+  // keeps its stats race-free; this kernel runs per-lt bodies back to back,
+  // so instead of adding that barrier per (tile, row pass) the two values
+  // live in disjoint arrays - the existing two barriers per body still
+  // separate every write from every read of the same array.
+  __shared__ float wave_max[kWaves][kPass][kHeads];
+  __shared__ float wave_sum[kWaves][kPass][kHeads];
+
+  const uint32_t d_own = threadIdx.x;
+
+  for (uint32_t base_row = 0; base_row < block_count; base_row += kPass) {
+    const uint32_t pass_rows =
+        min(kPass, block_count - base_row);
+    float running_max[kPass][kHeads], running_sum[kPass][kHeads],
+        acc[kPass][kHeads], rescale[kPass][kHeads];
+#pragma unroll
+    for (unsigned lt = 0; lt < kPass; ++lt) {
+#pragma unroll
+      for (unsigned g = 0; g < kHeads; ++g) {
+        running_max[lt][g] = -1e20F;
+        running_sum[lt][g] = 0.0F;
+        acc[lt][g] = 0.0F;
+        rescale[lt][g] = 1.0F;
+      }
+    }
+
+    for (uint32_t tile_start = key_begin; tile_start < key_end;
+         tile_start += tile_keys) {
+      const uint32_t tile_count = min(tile_keys, key_end - tile_start);
+      // Each wave scores kKeysPerWave keys per pass; the K rows are loaded
+      // once and every pass row dots them against its own Q.
+      for (uint32_t base = wave * kKeysPerWave; base < tile_count;
+           base += kWaves * kKeysPerWave) {
+        float4 kv[kKeysPerWave][kDFlashSplitMaxVec];
+        const float* key_row[kKeysPerWave];
+        bool live[kKeysPerWave];
+#pragma unroll
+        for (unsigned u = 0; u < kKeysPerWave; ++u) {
+          const uint32_t key_index = tile_start + base + u;
+          live[u] = base + u < tile_count;
+          if (key_index < history_count) {
+            const uint32_t position = history_start + key_index;
+            key_row[u] =
+                injected_k + uint64_t(position % history_capacity) * kv_dim;
+          } else {
+            const uint32_t p = live[u] ? key_index - history_count : 0U;
+            key_row[u] = block_k + uint64_t(p) * kv_dim;
+          }
+          const float4* key = reinterpret_cast<const float4*>(
+              key_row[u] + uint64_t(kv_h) * head_dim);
+#pragma unroll
+          for (unsigned v = 0; v < kDFlashSplitMaxVec; ++v) {
+            const uint32_t d = lane + v * 32U;
+            kv[u][v] = live[u] && d < num_vec ? key[d]
+                                              : make_float4(0.F, 0.F, 0.F, 0.F);
+          }
+        }
+#pragma unroll
+        for (unsigned lt = 0; lt < kPass; ++lt) {
+          if (lt >= pass_rows) {
+            continue;
+          }
+          const uint32_t tok = base_row + lt;
+          float4 q_reg[kHeads][kDFlashSplitMaxVec];
+#pragma unroll
+          for (unsigned g = 0; g < kHeads; ++g) {
+            const float4* q_vec = reinterpret_cast<const float4*>(
+                q + uint64_t(tok) * q_dim + uint64_t(h + g) * head_dim);
+#pragma unroll
+            for (unsigned v = 0; v < kDFlashSplitMaxVec; ++v) {
+              const uint32_t d = lane + v * 32U;
+              q_reg[g][v] =
+                  d < num_vec ? q_vec[d] : make_float4(0.F, 0.F, 0.F, 0.F);
+            }
+          }
+          const uint32_t query_position = current_pos + tok;
+          float dot[kKeysPerWave][kHeads];
+#pragma unroll
+          for (unsigned u = 0; u < kKeysPerWave; ++u) {
+#pragma unroll
+            for (unsigned g = 0; g < kHeads; ++g) {
+              float sum = 0.0F;
+#pragma unroll
+              for (unsigned v = 0; v < kDFlashSplitMaxVec; ++v) {
+                const float4 qv = q_reg[g][v];
+                sum += (qv.x * kv[u][v].x) + (qv.y * kv[u][v].y) +
+                       (qv.z * kv[u][v].z) + (qv.w * kv[u][v].w);
+              }
+              dot[u][g] = sum;
+            }
+          }
+          for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+            for (unsigned u = 0; u < kKeysPerWave; ++u) {
+#pragma unroll
+              for (unsigned g = 0; g < kHeads; ++g)
+                dot[u][g] += __shfl_xor(dot[u][g], offset);
+            }
+          }
+          if (lane == 0) {
+#pragma unroll
+            for (unsigned u = 0; u < kKeysPerWave; ++u) {
+              if (base + u >= tile_count) {
+                continue;
+              }
+              const uint32_t key_index = tile_start + base + u;
+              bool visible = false;
+              if (key_index < history_count) {
+                const uint32_t position = history_start + key_index;
+                visible = query_position >= position &&
+                          query_position - position < sliding_window;
+              } else {
+                const uint32_t p = key_index - history_count;
+                const uint32_t key_position = current_pos + p;
+                const uint32_t distance =
+                    query_position > key_position
+                        ? query_position - key_position
+                        : key_position - query_position;
+                visible = distance < sliding_window;
+              }
+#pragma unroll
+              for (unsigned g = 0; g < kHeads; ++g)
+                scores[(uint64_t(lt) * kHeads + g) * tile_keys + base + u] =
+                    visible && live[u] ? dot[u][g] * scale : -1e20F;
+            }
+          }
+        }
+      }
+      __syncthreads();
+
+      for (unsigned lt = 0; lt < kPass; ++lt) {
+        if (lt >= pass_rows) {
+          continue;
+        }
+        float tile_max[kHeads];
+#pragma unroll
+        for (unsigned g = 0; g < kHeads; ++g)
+          tile_max[g] = -1e20F;
+        for (uint32_t p = threadIdx.x; p < tile_count;
+             p += kDFlashSplitThreads) {
+#pragma unroll
+          for (unsigned g = 0; g < kHeads; ++g)
+            tile_max[g] = fmaxf(
+                tile_max[g],
+                scores[(uint64_t(lt) * kHeads + g) * tile_keys + p]);
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+          for (unsigned g = 0; g < kHeads; ++g)
+            tile_max[g] = fmaxf(tile_max[g], __shfl_xor(tile_max[g], offset));
+        }
+        if (lane == 0) {
+#pragma unroll
+          for (unsigned g = 0; g < kHeads; ++g)
+            wave_max[wave][lt][g] = tile_max[g];
+        }
+        __syncthreads();
+        float correction[kHeads];
+#pragma unroll
+        for (unsigned g = 0; g < kHeads; ++g) {
+          float maximum = wave_max[0][lt][g];
+#pragma unroll
+          for (unsigned w = 1; w < kWaves; ++w)
+            maximum = fmaxf(maximum, wave_max[w][lt][g]);
+          const float next_max = fmaxf(running_max[lt][g], maximum);
+          correction[g] = expf(running_max[lt][g] - next_max);
+          running_max[lt][g] = next_max;
+          rescale[lt][g] = correction[g];
+        }
+        float sums[kHeads] = {};
+        for (uint32_t p = threadIdx.x; p < tile_count;
+             p += kDFlashSplitThreads) {
+#pragma unroll
+          for (unsigned g = 0; g < kHeads; ++g) {
+            const float e =
+                expf(scores[(uint64_t(lt) * kHeads + g) * tile_keys + p] -
+                     running_max[lt][g]);
+            scores[(uint64_t(lt) * kHeads + g) * tile_keys + p] = e;
+            sums[g] += e;
+          }
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+          for (unsigned g = 0; g < kHeads; ++g)
+            sums[g] += __shfl_xor(sums[g], offset);
+        }
+        if (lane == 0) {
+#pragma unroll
+          for (unsigned g = 0; g < kHeads; ++g)
+            wave_sum[wave][lt][g] = sums[g];
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned g = 0; g < kHeads; ++g) {
+          float total = 0.0F;
+#pragma unroll
+          for (unsigned w = 0; w < kWaves; ++w)
+            total += wave_sum[w][lt][g];
+          running_sum[lt][g] = running_sum[lt][g] * correction[g] + total;
+        }
+      }
+      __syncthreads();
+
+      // The history keys of this tile, then its block keys, in ascending
+      // order. Value rows are pass-independent; only the per-row scores
+      // differ.
+      if (d_own < head_dim) {
+        const uint32_t tile_history =
+            tile_start < history_count
+                ? min(history_count, tile_start + tile_count) - tile_start
+                : 0U;
+        uint32_t slot = tile_history > 0
+                            ? (history_start + tile_start) % history_capacity
+                            : 0U;
+        const float* value_column =
+            injected_v + uint64_t(kv_h) * head_dim + d_own;
+        float tile_acc[kPass][kHeads] = {};
+        uint32_t local = 0;
+        for (; tile_history - local >= kPrefetch; local += kPrefetch) {
+          float values[kPrefetch];
+#pragma unroll
+          for (unsigned j = 0; j < kPrefetch; ++j) {
+            values[j] = value_column[uint64_t(slot) * kv_dim];
+            slot = slot + 1 == history_capacity ? 0 : slot + 1;
+          }
+#pragma unroll
+          for (unsigned j = 0; j < kPrefetch; ++j) {
+#pragma unroll
+            for (unsigned lt = 0; lt < kPass; ++lt) {
+              if (lt >= pass_rows) {
+                continue;
+              }
+#pragma unroll
+              for (unsigned g = 0; g < kHeads; ++g)
+                tile_acc[lt][g] +=
+                    scores[(uint64_t(lt) * kHeads + g) * tile_keys + local +
+                           j] *
+                    values[j];
+            }
+          }
+        }
+        for (; local < tile_history; ++local) {
+          const float value = value_column[uint64_t(slot) * kv_dim];
+#pragma unroll
+          for (unsigned lt = 0; lt < kPass; ++lt) {
+            if (lt >= pass_rows) {
+              continue;
+            }
+#pragma unroll
+            for (unsigned g = 0; g < kHeads; ++g)
+              tile_acc[lt][g] +=
+                  scores[(uint64_t(lt) * kHeads + g) * tile_keys + local] *
+                  value;
+          }
+          slot = slot + 1 == history_capacity ? 0 : slot + 1;
+        }
+        for (; local < tile_count; ++local) {
+          const uint32_t p = tile_start + local - history_count;
+#pragma unroll
+          for (unsigned lt = 0; lt < kPass; ++lt) {
+            if (lt >= pass_rows) {
+              continue;
+            }
+            const float value =
+                block_v[uint64_t(p) * kv_dim + uint64_t(kv_h) * head_dim +
+                        d_own];
+#pragma unroll
+            for (unsigned g = 0; g < kHeads; ++g)
+              tile_acc[lt][g] +=
+                  scores[(uint64_t(lt) * kHeads + g) * tile_keys + local] *
+                  value;
+          }
+        }
+        // Per-row online accumulators, rescaled by this tile's correction
+        // (kept per row above because the stats run on every thread while
+        // only head-dimension owners weight values, as in the split
+        // kernel).
+#pragma unroll
+        for (unsigned lt = 0; lt < kPass; ++lt) {
+          if (lt >= pass_rows) {
+            continue;
+          }
+#pragma unroll
+          for (unsigned g = 0; g < kHeads; ++g)
+            acc[lt][g] = acc[lt][g] * rescale[lt][g] + tile_acc[lt][g];
+        }
+      }
+      // The next tile overwrites the scores and statistics this one read.
+      __syncthreads();
+    }
+
+#pragma unroll
+    for (unsigned lt = 0; lt < kPass; ++lt) {
+      if (lt >= pass_rows) {
+        continue;
+      }
+      const uint32_t tok = base_row + lt;
+#pragma unroll
+      for (unsigned g = 0; g < kHeads; ++g) {
+        const uint64_t slot_index =
+            (uint64_t(split) * block_count + tok) * num_q_heads + h + g;
+        if (d_own < head_dim)
+          partial_acc[slot_index * head_dim + d_own] = acc[lt][g];
+        if (threadIdx.x == 0) {
+          partial_ml[slot_index * 2U] = running_max[lt][g];
+          partial_ml[slot_index * 2U + 1U] = running_sum[lt][g];
+        }
+      }
+    }
+  }
+}
+
 __global__ void dflash_noncausal_attention_kernel(
     const float* __restrict__ q, const float* __restrict__ injected_k,
     const float* __restrict__ injected_v, const float* __restrict__ block_k,
@@ -1153,7 +2312,9 @@ __device__ __forceinline__ void FinalizeSelector(
     float* __restrict__ candidate_probabilities, uint32_t partial_count,
     uint32_t selector_rank, uint32_t selector_top_k,
     const float* __restrict__ partial_max,
-    const float* __restrict__ partial_sumexp, float softcap) {
+    const float* __restrict__ partial_sumexp, uint32_t lse_count,
+    float softcap, bool path_share = false, const uint32_t* seen84 = nullptr,
+    float bias84 = 0.F, const uint32_t* chain84 = nullptr, unsigned n84 = 0) {
   // Threads that cooperate on one candidate's low-rank transition score.
   constexpr uint32_t kTransitionLanes = kSelectorThreads / MaxTopK;
   __shared__ float shared_scores[kSelectorThreads * MaxTopK];
@@ -1233,7 +2394,13 @@ __device__ __forceinline__ void FinalizeSelector(
           shared_transition[(candidate_index * kTransitionLanes) +
                             part];
     }
-    const float score = top_scores[candidate_index] + transition;
+    float score = top_scores[candidate_index] + transition;
+    if (seen84 && path_share && temperature==0.F) {
+      const uint32_t id=top_ids[candidate_index];
+      bool used=id<248320 && (seen84[id>>5] & (1U<<(id&31)));
+      for(unsigned i=0;i<n84;++i) used |= chain84[i]==id;
+      if (used) score-=bias84;
+    }
     path_scores[candidate_index] = score;
     if (score > best_score) {
       best_score = score;
@@ -1291,13 +2458,20 @@ __device__ __forceinline__ void FinalizeSelector(
         candidate_probabilities[index] = index == best_index ? 1.0F : 0.0F;
     }
     if (output_confidence != nullptr) {
-      if (partial_max != nullptr && partial_sumexp != nullptr) {
+      if (path_share) {
+        *output_confidence =
+            DFlashPathShare(path_scores, selector_top_k, best_index);
+      } else if (partial_max != nullptr && partial_sumexp != nullptr) {
         // Top-1 softmax probability of the slot over the whole scanned
         // vocabulary: 1 / sum(exp(logit - max)). The chosen token stays the
         // one selected above; this only fills the confidence output.
         float global_max = -INFINITY;
         float total = 0.0F;
-        for (uint32_t index = 0; index < partial_count; ++index) {
+        // A capped shortlist finalizes fewer candidate chunks than the
+        // log-sum-exp accumulated (lse_count), which still spans every
+        // scanned chunk; zero keeps the two counts the same.
+        const uint32_t lse_total = lse_count != 0U ? lse_count : partial_count;
+        for (uint32_t index = 0; index < lse_total; ++index) {
           MergeLogSumExp(partial_max[index], partial_sumexp[index], &global_max,
                          &total);
         }
@@ -1324,7 +2498,7 @@ __global__ void dflash_selector_finalize_kernel(
                    predecessor_codebook, successor_codebook, predecessor_token,
                    output_token, output_confidence, temperature, sample_uniform,
                    candidate_ids, candidate_probabilities, partial_count,
-                   selector_rank, selector_top_k, nullptr, nullptr, 0.0F);
+                   selector_rank, selector_top_k, nullptr, nullptr, 0U, 0.0F);
 }
 
 struct SelectorBatch {
@@ -1341,7 +2515,8 @@ __global__ void dflash_selector_finalize_batch_kernel(
     float* confidences, const float* uniforms, uint32_t* candidate_ids,
     float* candidate_probabilities, SelectorBatch batch, uint32_t partial_count,
     uint32_t selector_rank, uint32_t selector_top_k,
-    const float* partial_max, const float* partial_sumexp) {
+    const float* partial_max, const float* partial_sumexp,
+    uint32_t lse_count) {
   const auto sequence = batch.sequences[blockIdx.x];
   __shared__ uint32_t predecessor;
   if (threadIdx.x == 0U)
@@ -1352,7 +2527,8 @@ __global__ void dflash_selector_finalize_batch_kernel(
     const uint32_t token = batch.token_offsets[blockIdx.x] + step;
     const uint64_t partial = uint64_t(row) * partial_count * selector_top_k;
     const uint64_t candidate = uint64_t(row) * selector_top_k;
-    const uint64_t lse_row = uint64_t(row) * partial_count;
+    const uint64_t lse_row =
+        uint64_t(row) * (lse_count != 0U ? lse_count : partial_count);
     FinalizeSelector<MaxTopK>(
         partial_scores + partial, partial_ids + partial,
         projected_hidden + uint64_t(row) * selector_rank, predecessor_codebook,
@@ -1366,7 +2542,8 @@ __global__ void dflash_selector_finalize_batch_kernel(
         partial_count, selector_rank, selector_top_k,
         partial_max == nullptr ? nullptr : partial_max + lse_row,
         partial_sumexp == nullptr ? nullptr : partial_sumexp + lse_row,
-        sequence.softcap);
+        lse_count, sequence.softcap, sequence.path_share, sequence.seen84,
+        sequence.bias84, tokens + batch.token_offsets[blockIdx.x] + 1U, step);
     // Thread zero publishes the predecessor for this sequence's next step.
     // Other sequences own separate token, probability and partial buffers.
     if (threadIdx.x == 0U)
@@ -1393,6 +2570,87 @@ void LaunchDFlashSiLUMul(float* gate, const float* up,
   const uint32_t blocks = (total_elements + 255u) / 256u;
   dflash_silu_mul_kernel<<<blocks, 256, 0, stream>>>(gate, up, total_elements);
   SUPERROC_CHECK_LAUNCH("dflash_silu_mul_kernel");
+}
+
+__global__ void dflash_conv_residual_rmsnorm_kernel(
+    const float* __restrict__ conv_input,
+    const float* __restrict__ dynamic_coefficients,
+    const float* __restrict__ base_kernel,
+    const float* __restrict__ residual_in, float* __restrict__ residual_out,
+    const float* __restrict__ norm_weight, float* __restrict__ normed_out,
+    uint32_t num_tokens, uint32_t hidden_size, uint32_t kernel_size,
+    uint32_t group_size, uint32_t side, float eps) {
+  const uint32_t token = blockIdx.x;
+  if (token >= num_tokens) {
+    return;
+  }
+  const uint32_t tid = threadIdx.x;
+  const uint32_t block = blockDim.x;
+  const uint32_t groups = hidden_size / group_size;
+  const uint32_t coefficients_per_token = 2U * kernel_size * groups;
+  // Pass 1: conv + add in the separate launches' tap order, residual write,
+  // sum of squares in the generic RMSNorm kernel's strided order.
+  float sum_sq = 0.0F;
+  for (uint32_t channel = tid; channel < hidden_size; channel += block) {
+    const uint32_t group = channel / group_size;
+    float sum = 0.0F;
+    for (uint32_t tap = 0; tap < kernel_size; ++tap) {
+      if (token < tap) {
+        continue;
+      }
+      const uint64_t dynamic_index =
+          static_cast<uint64_t>(token) * coefficients_per_token +
+          (side * kernel_size + tap) * groups + group;
+      const uint64_t base_index =
+          static_cast<uint64_t>(side * kernel_size + tap) * hidden_size +
+          channel;
+      const uint64_t input_index =
+          static_cast<uint64_t>(token - tap) * hidden_size + channel;
+      sum += (base_kernel[base_index] + dynamic_coefficients[dynamic_index]) *
+             conv_input[input_index];
+    }
+    const uint64_t idx = static_cast<uint64_t>(token) * hidden_size + channel;
+    const float added = residual_in[idx] + sum;
+    residual_out[idx] = added;
+    sum_sq += added * added;
+  }
+  __shared__ float s_sum[256];
+  s_sum[tid] = sum_sq;
+  __syncthreads();
+  for (uint32_t stride = block / 2U; stride > 0U; stride /= 2U) {
+    if (tid < stride) {
+      s_sum[tid] += s_sum[tid + stride];
+    }
+    __syncthreads();
+  }
+  const float mean_sq = s_sum[0] / static_cast<float>(hidden_size);
+  const float inv_rms = rsqrtf(mean_sq + eps);
+  for (uint32_t channel = tid; channel < hidden_size; channel += block) {
+    const uint64_t idx = static_cast<uint64_t>(token) * hidden_size + channel;
+    const float w = norm_weight != nullptr ? norm_weight[channel] : 1.0F;
+    normed_out[idx] = (residual_out[idx] * inv_rms) * w;
+  }
+}
+
+void LaunchDFlashConvResidualRMSNorm(
+    const float* conv_input, const float* dynamic_coefficients,
+    const float* base_kernel, const float* residual_in, float* residual_out,
+    const float* norm_weight, float* normed_out, std::uint32_t num_tokens,
+    std::uint32_t hidden_size, std::uint32_t kernel_size,
+    std::uint32_t group_size, std::uint32_t side, float eps,
+    hipStream_t stream) {
+  if (conv_input == nullptr || dynamic_coefficients == nullptr ||
+      base_kernel == nullptr || residual_in == nullptr ||
+      residual_out == nullptr || normed_out == nullptr || num_tokens == 0U ||
+      hidden_size == 0U || kernel_size == 0U || group_size == 0U ||
+      hidden_size % group_size != 0U) {
+    throw std::invalid_argument("invalid DFlash conv+add+norm shape");
+  }
+  dflash_conv_residual_rmsnorm_kernel<<<num_tokens, 256, 0, stream>>>(
+      conv_input, dynamic_coefficients, base_kernel, residual_in, residual_out,
+      norm_weight, normed_out, num_tokens, hidden_size, kernel_size,
+      group_size, side, eps);
+  SUPERROC_CHECK_LAUNCH("dflash_conv_residual_rmsnorm_kernel");
 }
 
 namespace {
@@ -1465,7 +2723,7 @@ void LaunchDFlashNonCausalAttentionWave(
         <<<grid, 256, 2U * geometry.shared_bytes, stream>>>(
             q, injected_k, injected_v, block_k, block_v, out, current_pos,
             history_length, block_count, sliding_window, num_q_heads,
-            num_kv_heads, head_dim, scale, history_capacity);
+            num_kv_heads, head_dim, scale, history_capacity, nullptr);
     SUPERROC_CHECK_LAUNCH("dflash_noncausal_attention_wave_kernel<2>");
     return;
   }
@@ -1482,7 +2740,7 @@ void LaunchDFlashNonCausalAttentionWave(
       <<<geometry.grid, 256, geometry.shared_bytes, stream>>>(
           q, injected_k, injected_v, block_k, block_v, out, current_pos,
           history_length, block_count, sliding_window, num_q_heads,
-          num_kv_heads, head_dim, scale, history_capacity);
+          num_kv_heads, head_dim, scale, history_capacity, nullptr);
   SUPERROC_CHECK_LAUNCH("dflash_noncausal_attention_wave_kernel<1>");
 }
 
@@ -1605,6 +2863,80 @@ void LaunchDFlashNonCausalAttentionSplit(
   SUPERROC_CHECK_LAUNCH("dflash_noncausal_attention_split_combine_kernel");
 }
 
+bool DFlashAttentionSplitRowsFits(std::uint32_t block_count,
+                                  std::uint32_t num_q_heads,
+                                  std::uint32_t num_kv_heads,
+                                  std::uint32_t head_dim) noexcept {
+  return block_count > 0 && block_count <= kDFlashSplitRowsMaxRows &&
+         num_q_heads > 0 && num_kv_heads > 0 &&
+         (num_q_heads % num_kv_heads) == 0U &&
+         ((num_q_heads / num_kv_heads) % kDFlashSplitQueryHeads) == 0U &&
+         head_dim > 0 && (head_dim % 4U) == 0U &&
+         head_dim <= kDFlashSplitThreads;
+}
+
+void LaunchDFlashNonCausalAttentionSplitRows(
+    const float* q, const float* injected_k, const float* injected_v,
+    const float* block_k, const float* block_v, float* out,
+    std::uint32_t current_pos, std::uint32_t history_length,
+    std::uint32_t block_count, std::uint32_t sliding_window,
+    std::uint32_t num_q_heads, std::uint32_t num_kv_heads,
+    std::uint32_t head_dim, float scale, hipStream_t stream,
+    std::uint32_t history_capacity, float* split_scratch,
+    std::size_t split_scratch_elements, std::uint32_t keys_per_split) {
+  if (split_scratch == nullptr ||
+      !DFlashAttentionSplitRowsFits(block_count, num_q_heads, num_kv_heads,
+                                    head_dim) ||
+      head_dim > kDFlashSplitMaxVec * 4U * 32U) {
+    throw std::invalid_argument("invalid DFlash split-rows attention shape");
+  }
+  if (keys_per_split == 0) {
+    keys_per_split = kDFlashSplitRowsKeysPerSplit;
+  }
+  const uint32_t history_start = current_pos + 1U > sliding_window
+                                     ? current_pos + 1U - sliding_window
+                                     : 0U;
+  const uint32_t history_count = history_length > history_start
+                                     ? history_length - history_start
+                                     : 0U;
+  const auto plan =
+      DFlashSplitGeometry(history_count + block_count, keys_per_split);
+  if (plan.splits > kDFlashSplitMaxSplits) {
+    throw std::invalid_argument(
+        "DFlash split-rows attention needs too many ranges");
+  }
+  const std::size_t rows = std::size_t{block_count} * num_q_heads;
+  if (plan.splits * rows * (std::size_t{head_dim} + 2U) >
+      split_scratch_elements) {
+    throw std::invalid_argument(
+        "DFlash split-rows attention scratch too small");
+  }
+  // Scores LDS is pass-rows x 4 heads x tile_keys (rows run in passes of
+  // kDFlashSplitRowsPassRows); cap the tile so the launch stays well under
+  // the 64 KiB a workgroup can address.
+  const std::uint32_t tile_keys =
+      std::min(plan.keys_per_split, kDFlashSplitRowsMaxTile);
+  const std::size_t shared_bytes = std::size_t{kDFlashSplitRowsPassRows} *
+                                   kDFlashSplitQueryHeads * tile_keys *
+                                   sizeof(float);
+  float* partial_acc = split_scratch;
+  float* partial_ml = split_scratch + plan.splits * rows * head_dim;
+  dflash_noncausal_attention_split_rows_kernel<<<
+      dim3(num_q_heads / kDFlashSplitQueryHeads, plan.splits),
+      kDFlashSplitThreads, shared_bytes, stream>>>(
+      q, injected_k, injected_v, block_k, block_v, partial_acc, partial_ml,
+      current_pos, history_length, block_count, sliding_window, num_q_heads,
+      num_kv_heads, head_dim, scale, history_capacity, plan.keys_per_split,
+      tile_keys);
+  SUPERROC_CHECK_LAUNCH("dflash_noncausal_attention_split_rows_kernel");
+  dflash_noncausal_attention_split_combine_kernel<<<
+      dim3(block_count, num_q_heads), kDFlashSplitThreads, 0, stream>>>(
+      partial_acc, partial_ml, out, block_count, num_q_heads, head_dim,
+      plan.splits);
+  SUPERROC_CHECK_LAUNCH(
+      "dflash_noncausal_attention_split_combine_kernel (rows)");
+}
+
 void LaunchDFlashNonCausalAttention(
     const float* q, const float* injected_k, const float* injected_v,
     const float* block_k, const float* block_v, float* out,
@@ -1613,7 +2945,22 @@ void LaunchDFlashNonCausalAttention(
     std::uint32_t num_q_heads, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, float scale, hipStream_t stream,
     std::uint32_t history_capacity, float* split_scratch,
-    std::size_t split_scratch_elements) {
+    std::size_t split_scratch_elements, bool causal) {
+  // Qwen4's eight-row block sees only positions through each query row.
+  // The model loader restricts this route to GQA 16:2, dim 128, SWA 2048.
+  if (causal) {
+    const auto geometry = DFlashAttentionGeometry(
+        current_pos, history_length, block_count, sliding_window, num_q_heads);
+    auto grid = geometry.grid;
+    grid.y /= 2U;
+    dflash_noncausal_attention_wave_kernel<2, true>
+        <<<grid, 256, 2U * geometry.shared_bytes, stream>>>(
+            q, injected_k, injected_v, block_k, block_v, out, current_pos,
+            history_length, block_count, sliding_window, num_q_heads,
+            num_kv_heads, head_dim, scale, history_capacity, nullptr);
+    SUPERROC_CHECK_LAUNCH("dflash_attention_wave_kernel<2, true>");
+    return;
+  }
   // Long histories spread their keys across the GPU; shorter ones keep the
   // routes below unchanged.
   if (split_scratch != nullptr && (head_dim % 4U) == 0U &&
@@ -1650,6 +2997,159 @@ void LaunchDFlashNonCausalAttention(
       q, injected_k, injected_v, block_k, block_v, out, current_pos,
       history_length, block_count, sliding_window, num_q_heads, num_kv_heads,
       head_dim, scale, stream, history_capacity);
+}
+
+bool DFlashAttentionDevicePosFits(std::uint32_t block_count,
+                                  std::uint32_t sliding_window,
+                                  std::uint32_t num_q_heads,
+                                  std::uint32_t num_kv_heads,
+                                  std::uint32_t head_dim) noexcept {
+  if (block_count == 0 || sliding_window < 2 || num_q_heads == 0 ||
+      num_kv_heads == 0 || (num_q_heads % num_kv_heads) != 0 ||
+      head_dim == 0 || (head_dim % 4U) != 0U) {
+    return false;
+  }
+  // Attended keys at the longest position: window-1 history keys plus the
+  // block. Past the split route's threshold the direct entry point would
+  // not take the wave kernel, so the device-position form cannot stand in.
+  const std::uint64_t max_total =
+      static_cast<std::uint64_t>(sliding_window - 1U) + block_count;
+  if (max_total >= kDFlashSplitMinKeys) {
+    return false;
+  }
+  const std::uint64_t max_shared = max_total * sizeof(float);
+  if (block_count >= 4 && ((num_q_heads / num_kv_heads) % 2U) == 0U &&
+      max_shared <=
+          (kDFlashMaxSharedBytes - 2U * 256U * sizeof(float)) / 2U) {
+    return true;
+  }
+  return max_shared + 256U * sizeof(float) <= kDFlashMaxSharedBytes;
+}
+
+void LaunchDFlashNonCausalAttentionDevicePos(
+    const float* q, const float* injected_k, const float* injected_v,
+    const float* block_k, const float* block_v, float* out,
+    const std::uint32_t* d_current_pos, std::uint32_t block_count,
+    std::uint32_t sliding_window, std::uint32_t num_q_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, float scale,
+    hipStream_t stream, std::uint32_t history_capacity) {
+  if (d_current_pos == nullptr ||
+      !DFlashAttentionDevicePosFits(block_count, sliding_window, num_q_heads,
+                                    num_kv_heads, head_dim)) {
+    throw std::invalid_argument(
+        "DFlash device-position attention shape is unsupported");
+  }
+  const std::size_t max_shared =
+      static_cast<std::size_t>(sliding_window - 1U + block_count) *
+      sizeof(float);
+  const auto heads_per_kv = num_q_heads / num_kv_heads;
+  if (block_count >= 4 && (heads_per_kv % 2U) == 0U &&
+      max_shared <=
+          (kDFlashMaxSharedBytes - 2U * 256U * sizeof(float)) / 2U) {
+    dflash_noncausal_attention_wave_kernel<2>
+        <<<dim3(block_count, num_q_heads / 2U), 256, 2U * max_shared,
+           stream>>>(q, injected_k, injected_v, block_k, block_v, out, 0, 0,
+                     block_count, sliding_window, num_q_heads, num_kv_heads,
+                     head_dim, scale, history_capacity, d_current_pos);
+    SUPERROC_CHECK_LAUNCH(
+        "dflash_noncausal_attention_wave_kernel<2> (device pos)");
+    return;
+  }
+  dflash_noncausal_attention_wave_kernel<1>
+      <<<dim3(block_count, num_q_heads), 256, max_shared, stream>>>(
+          q, injected_k, injected_v, block_k, block_v, out, 0, 0, block_count,
+          sliding_window, num_q_heads, num_kv_heads, head_dim, scale,
+          history_capacity, d_current_pos);
+  SUPERROC_CHECK_LAUNCH(
+      "dflash_noncausal_attention_wave_kernel<1> (device pos)");
+}
+
+// In-place per-head Q/K RMSNorm + RoPE with the row position read from the
+// device: the arithmetic of BatchedFusedQKNormRoPEKvWriteKernel's
+// cache-free use (same 256-thread reduction, same pair rotation), for
+// graph capture. One workgroup per (head, row); Q heads first, then KV.
+__launch_bounds__(256, 4) __global__
+    void dflash_qk_norm_rope_device_pos_kernel(
+        float* __restrict__ q, float* __restrict__ k,
+        const float* __restrict__ q_weight,
+        const float* __restrict__ k_weight,
+        const uint32_t* __restrict__ d_start_pos, uint32_t num_heads,
+        uint32_t num_kv_heads, uint32_t head_dim, uint32_t rotary_dim,
+        float rope_theta, float eps) {
+  const uint32_t b = blockIdx.y;
+  const uint32_t block = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+  const bool is_q = block < num_heads;
+  const uint32_t h = is_q ? block : block - num_heads;
+  if (!is_q && h >= num_kv_heads) {
+    return;
+  }
+  const uint32_t cur_pos = *d_start_pos + b;
+  const uint32_t half_rot = rotary_dim / 2U;
+  __shared__ float s_norm[256];
+  float* x_head = (is_q ? q : k) +
+                  (static_cast<uint64_t>(b) *
+                       (is_q ? num_heads : num_kv_heads) +
+                   h) *
+                      head_dim;
+  const float* weight = is_q ? q_weight : k_weight;
+
+  float sum_sq = 0.0F;
+  for (uint32_t i = tid; i < head_dim; i += blockDim.x) {
+    const float val = x_head[i];
+    sum_sq += val * val;
+  }
+  s_norm[tid] = sum_sq;
+  __syncthreads();
+  for (uint32_t stride = blockDim.x / 2U; stride > 0U; stride /= 2U) {
+    if (tid < stride) {
+      s_norm[tid] += s_norm[tid + stride];
+    }
+    __syncthreads();
+  }
+  const float inv_rms = rsqrtf(s_norm[0] / static_cast<float>(head_dim) + eps);
+  __syncthreads();
+
+  for (uint32_t i = tid; i < head_dim; i += blockDim.x) {
+    const float w = (weight != nullptr) ? weight[i] : 1.0F;
+    s_norm[i] = (x_head[i] * inv_rms) * w;
+  }
+  __syncthreads();
+
+  for (uint32_t p = tid; p < half_rot; p += blockDim.x) {
+    const float x0 = s_norm[p];
+    const float x1 = s_norm[p + half_rot];
+    const float exponent =
+        static_cast<float>(2U * p) / static_cast<float>(rotary_dim);
+    const float inv_freq = 1.0F / powf(rope_theta, exponent);
+    const float angle = static_cast<float>(cur_pos) * inv_freq;
+    const float cos_val = cosf(angle);
+    const float sin_val = sinf(angle);
+    x_head[p] = (x0 * cos_val) - (x1 * sin_val);
+    x_head[p + half_rot] = (x0 * sin_val) + (x1 * cos_val);
+  }
+  for (uint32_t i = rotary_dim + tid; i < head_dim; i += blockDim.x) {
+    x_head[i] = s_norm[i];
+  }
+}
+
+void LaunchDFlashQKNormRoPEDevicePos(
+    float* q, float* k, const float* q_weight, const float* k_weight,
+    const std::uint32_t* d_start_pos, std::uint32_t rows,
+    std::uint32_t num_heads, std::uint32_t num_kv_heads,
+    std::uint32_t head_dim, std::uint32_t rotary_dim, float rope_theta,
+    float eps, hipStream_t stream) {
+  if (q == nullptr || k == nullptr || d_start_pos == nullptr || rows == 0 ||
+      num_heads == 0 || num_kv_heads == 0 || head_dim == 0 ||
+      head_dim > 256U || rotary_dim > head_dim || (rotary_dim % 2U) != 0U) {
+    throw std::invalid_argument(
+        "DFlash device-position QK norm/RoPE shape is unsupported");
+  }
+  dflash_qk_norm_rope_device_pos_kernel<<<dim3(num_heads + num_kv_heads, rows),
+                                          256, 0, stream>>>(
+      q, k, q_weight, k_weight, d_start_pos, num_heads, num_kv_heads,
+      head_dim, rotary_dim, rope_theta, eps);
+  SUPERROC_CHECK_LAUNCH("dflash_qk_norm_rope_device_pos_kernel");
 }
 
 std::size_t DFlashSelectorScratchElements(std::uint32_t vocab_size) noexcept {
@@ -1724,6 +3224,448 @@ std::uint32_t DFlashSelectorPartialBlocks(std::uint32_t vocab_size,
   const std::uint32_t tail =
       tail_start < vocab_size ? vocab_size - tail_start : 0U;
   return blocks(head_rows) + blocks(tail);
+}
+
+// Exact rescore of shortlisted head rows: one 32-lane wave per (proposal
+// row, partial candidate) dots the candidate's Q8_0 head row with the row's
+// hidden state and overwrites the approximate partial score in place, so
+// the unchanged finalize kernel above sees exact scores for every id it
+// can pick. Slots the partial scan left at -infinity (a chunk shorter
+// than the top-k) keep that score instead of gaining id zero's logit.
+__global__ void __launch_bounds__(256)
+    dflash_selector_rescore_q8_kernel(const std::uint8_t* __restrict__ head,
+                                      const float* __restrict__ hidden,
+                                      const uint32_t* __restrict__ partial_ids,
+                                      float* __restrict__ partial_scores,
+                                      uint32_t candidates_per_row,
+                                      uint32_t hidden_size, uint64_t total) {
+  const uint64_t wave =
+      static_cast<uint64_t>(blockIdx.x) * (blockDim.x / 32U) + threadIdx.x / 32U;
+  if (wave >= total) {
+    return;
+  }
+  const uint32_t lane = threadIdx.x % 32U;
+  const uint64_t row = wave / candidates_per_row;
+  const uint32_t id = partial_ids[wave];
+  const std::uint8_t* weights =
+      head + static_cast<uint64_t>(id) * (hidden_size / 32U) * 34U;
+  const float* x = hidden + row * hidden_size;
+  float acc = 0.0F;
+  for (uint32_t blk = 0; blk < hidden_size / 32U; ++blk) {
+    const std::uint8_t* block = weights + blk * 34U;
+    __half d;
+    __builtin_memcpy(&d, block, sizeof(d));
+    acc += __half2float(d) *
+           static_cast<float>(static_cast<std::int8_t>(block[2U + lane])) *
+           x[blk * 32U + lane];
+  }
+#pragma unroll
+  for (uint32_t offset = 16U; offset > 0U; offset >>= 1U) {
+    acc += __shfl_xor(acc, offset, 32);
+  }
+  if (lane == 0U && partial_scores[wave] != -INFINITY) {
+    partial_scores[wave] = acc;
+  }
+}
+
+// Top-`cap` merge of one proposal row's approximate partials, in place at
+// the row's own partial offset: the partials are staged in shared memory
+// and every candidate counts how many partials beat it (ties keep the
+// earlier slot), so candidates ranked below the cap write themselves to
+// the row front in parallel. A serial thread-zero fold over per-thread
+// lists measured +1.1 ms of selection time when served (its capped list
+// lives in local memory and every shift is a dependent load), hence the
+// rank count. The compact kernel below then packs the rows at the
+// capped stride the finalize kernel strides by; two launches, so no
+// row's writes can meet another row's reads. The launcher only caps
+// when the partials fit the shared staging bound below.
+__global__ void dflash_selector_shortlist_merge_kernel(
+    float* __restrict__ partial_scores, uint32_t* __restrict__ partial_ids,
+    uint32_t candidates_per_row, uint32_t cap) {
+  constexpr uint32_t kMaxPartials = kSelectorThreads * kMaxSelectorTopK;
+  __shared__ float shared_scores[kMaxPartials];
+  __shared__ uint32_t shared_ids[kMaxPartials];
+  float* row_scores =
+      partial_scores + uint64_t(blockIdx.x) * candidates_per_row;
+  uint32_t* row_ids = partial_ids + uint64_t(blockIdx.x) * candidates_per_row;
+  for (uint32_t index = threadIdx.x; index < candidates_per_row;
+       index += blockDim.x) {
+    shared_scores[index] = row_scores[index];
+    shared_ids[index] = row_ids[index];
+  }
+  __syncthreads();
+  for (uint32_t index = threadIdx.x; index < candidates_per_row;
+       index += blockDim.x) {
+    const float score = shared_scores[index];
+    uint32_t rank = 0;
+    // No early exit at the cap: lanes of a wave scan together anyway,
+    // and the branch measured slower than the full count.
+    for (uint32_t other = 0; other < candidates_per_row; ++other) {
+      rank += (shared_scores[other] > score ||
+               (shared_scores[other] == score && other < index))
+                  ? 1U
+                  : 0U;
+    }
+    if (rank < cap) {
+      row_scores[rank] = score;
+      row_ids[rank] = shared_ids[index];
+    }
+  }
+}
+
+// One thread per capped slot (cap <= 256, the launcher validates): read
+// every slot before any write, because row r's destination can sit on a
+// slot another thread still has to read when the cap is close to the
+// partial count.
+__global__ void __launch_bounds__(256)
+    dflash_selector_shortlist_compact_kernel(
+        float* __restrict__ partial_scores, uint32_t* __restrict__ partial_ids,
+        uint32_t candidates_per_row, uint32_t cap) {
+  float score = 0.0F;
+  uint32_t id = 0;
+  if (threadIdx.x < cap) {
+    score =
+        partial_scores[uint64_t(blockIdx.x) * candidates_per_row +
+                       threadIdx.x];
+    id = partial_ids[uint64_t(blockIdx.x) * candidates_per_row +
+                     threadIdx.x];
+  }
+  __syncthreads();
+  if (threadIdx.x < cap) {
+    partial_scores[uint64_t(blockIdx.x) * cap + threadIdx.x] = score;
+    partial_ids[uint64_t(blockIdx.x) * cap + threadIdx.x] = id;
+  }
+}
+
+// Radix top-cap select: the exact global top-cap of the
+// approximate logits per proposal row, replacing the per-chunk partial
+// scan + merge + compact above on the capped route. A timing split
+// puts the selector-hidden GEMM at 0.021 ms of the 0.938 ms markov span
+// and the select kernels at 0.917, with the partial scan instruction-
+// bound (per-element sorted-list inserts in local memory); streamed
+// 8-bit-digit histogram passes over the monotonic float-bit key read
+// the same logits at memory speed. Four digit passes narrow to the
+// threshold key, then one gather pass writes the capped layout the
+// rescore and finalize kernels already consume (cap slots per row at
+// the row front, any order). Elements tied exactly at the threshold
+// key fill the remaining slots in atomic arrival order; tied logits
+// are interchangeable candidates and drafting stays lossless. The
+// first pass also writes the per-chunk log-sum-exp pairs, grouped by
+// the radix chunk instead of the partial scan's narrower one.
+// Per-row scratch (uint32): [0,256) digit histogram, then the select
+// state (prefix key, remaining fills, count above threshold, gather
+// counters); zeroed by the launcher before every call.
+constexpr uint32_t kRadixThreads = 256;
+constexpr uint32_t kRadixChunkTokens = 8192;
+constexpr uint32_t kRadixSubHists = 8;
+constexpr uint32_t kRadixRowUints = 288;
+constexpr uint32_t kRadixPrefixAt = 256;
+constexpr uint32_t kRadixRemainingAt = 257;
+constexpr uint32_t kRadixCountGtAt = 258;
+constexpr uint32_t kRadixOutGtAt = 259;
+constexpr uint32_t kRadixOutEqAt = 260;
+
+__device__ __forceinline__ uint32_t DFlashRadixKey(float value) {
+  const uint32_t bits = __float_as_uint(value);
+  return bits ^ ((bits & 0x80000000U) != 0U ? 0xFFFFFFFFU : 0x80000000U);
+}
+
+__global__ void __launch_bounds__(kRadixThreads)
+    dflash_selector_radix_hist_kernel(const float* __restrict__ logits,
+                                      uint32_t* __restrict__ scratch,
+                                      uint32_t vocab_size, uint32_t shift,
+                                      uint32_t chunk_count,
+                                      float* __restrict__ partial_max,
+                                      float* __restrict__ partial_sumexp) {
+  __shared__ uint32_t shared_hist[kRadixSubHists * 256U];
+  __shared__ float shared_lse_max[kRadixThreads];
+  __shared__ float shared_lse_sum[kRadixThreads];
+  for (uint32_t index = threadIdx.x; index < kRadixSubHists * 256U;
+       index += kRadixThreads) {
+    shared_hist[index] = 0U;
+  }
+  uint32_t* row_scratch = scratch + uint64_t(blockIdx.y) * kRadixRowUints;
+  const uint32_t prefix = row_scratch[kRadixPrefixAt];
+  const float* row_logits = logits + uint64_t(blockIdx.y) * vocab_size;
+  const bool want_lse = shift == 24U && partial_max != nullptr;
+  __syncthreads();
+  float thread_max = -INFINITY;
+  float thread_sum = 0.0F;
+  const uint32_t begin = blockIdx.x * kRadixChunkTokens;
+  const uint32_t end =
+      begin + kRadixChunkTokens < vocab_size ? begin + kRadixChunkTokens
+                                             : vocab_size;
+  const uint32_t sub_hist = (threadIdx.x >> 5U) * 256U;
+  for (uint32_t token = begin + threadIdx.x; token < end;
+       token += kRadixThreads) {
+    const float value = row_logits[token];
+    const uint32_t key = DFlashRadixKey(value);
+    if (shift == 24U || (key >> (shift + 8U)) == prefix) {
+      atomicAdd(&shared_hist[sub_hist + ((key >> shift) & 0xFFU)], 1U);
+    }
+    if (want_lse && value != -INFINITY) {
+      if (value > thread_max) {
+        thread_sum = thread_sum * __expf(thread_max - value) + 1.0F;
+        thread_max = value;
+      } else {
+        thread_sum += __expf(value - thread_max);
+      }
+    }
+  }
+  __syncthreads();
+  {
+    uint32_t total = 0U;
+#pragma unroll
+    for (uint32_t sub = 0; sub < kRadixSubHists; ++sub) {
+      total += shared_hist[sub * 256U + threadIdx.x];
+    }
+    if (total != 0U) {
+      atomicAdd(&row_scratch[threadIdx.x], total);
+    }
+  }
+  if (!want_lse) {
+    return;
+  }
+  shared_lse_max[threadIdx.x] = thread_max;
+  shared_lse_sum[threadIdx.x] = thread_sum;
+  __syncthreads();
+  for (uint32_t stride = kRadixThreads / 2U; stride > 0U; stride >>= 1U) {
+    if (threadIdx.x < stride) {
+      MergeLogSumExp(shared_lse_max[threadIdx.x + stride],
+                     shared_lse_sum[threadIdx.x + stride],
+                     &shared_lse_max[threadIdx.x],
+                     &shared_lse_sum[threadIdx.x]);
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0U) {
+    const uint64_t at = uint64_t(blockIdx.y) * chunk_count + blockIdx.x;
+    partial_max[at] = shared_lse_max[0];
+    partial_sumexp[at] = shared_lse_sum[0];
+  }
+}
+
+__global__ void __launch_bounds__(kRadixThreads)
+    dflash_selector_radix_threshold_kernel(uint32_t* __restrict__ scratch,
+                                           uint32_t cap, uint32_t shift) {
+  __shared__ uint32_t shared_hist[256];
+  uint32_t* row_scratch = scratch + uint64_t(blockIdx.x) * kRadixRowUints;
+  shared_hist[threadIdx.x] = row_scratch[threadIdx.x];
+  __syncthreads();
+  row_scratch[threadIdx.x] = 0U;
+  if (threadIdx.x != 0U) {
+    return;
+  }
+  uint32_t prefix = row_scratch[kRadixPrefixAt];
+  uint32_t remaining =
+      shift == 24U ? cap : row_scratch[kRadixRemainingAt];
+  uint32_t count_gt = row_scratch[kRadixCountGtAt];
+  uint32_t above = 0U;
+  for (int digit = 255; digit >= 0; --digit) {
+    const uint32_t count = shared_hist[digit];
+    if (above + count >= remaining) {
+      prefix = shift == 24U ? static_cast<uint32_t>(digit)
+                             : (prefix << 8U) | static_cast<uint32_t>(digit);
+      count_gt += above;
+      remaining -= above;
+      break;
+    }
+    above += count;
+  }
+  row_scratch[kRadixPrefixAt] = prefix;
+  row_scratch[kRadixRemainingAt] = remaining;
+  row_scratch[kRadixCountGtAt] = count_gt;
+}
+
+__global__ void __launch_bounds__(kRadixThreads)
+    dflash_selector_radix_gather_kernel(const float* __restrict__ logits,
+                                        uint32_t* __restrict__ scratch,
+                                        float* __restrict__ partial_scores,
+                                        uint32_t* __restrict__ partial_ids,
+                                        uint32_t vocab_size, uint32_t cap) {
+  uint32_t* row_scratch = scratch + uint64_t(blockIdx.y) * kRadixRowUints;
+  const uint32_t threshold = row_scratch[kRadixPrefixAt];
+  const uint32_t count_gt = row_scratch[kRadixCountGtAt];
+  const uint32_t remaining = row_scratch[kRadixRemainingAt];
+  const float* row_logits = logits + uint64_t(blockIdx.y) * vocab_size;
+  float* out_scores = partial_scores + uint64_t(blockIdx.y) * cap;
+  uint32_t* out_ids = partial_ids + uint64_t(blockIdx.y) * cap;
+  const uint32_t begin = blockIdx.x * kRadixChunkTokens;
+  const uint32_t end =
+      begin + kRadixChunkTokens < vocab_size ? begin + kRadixChunkTokens
+                                             : vocab_size;
+  for (uint32_t token = begin + threadIdx.x; token < end;
+       token += kRadixThreads) {
+    const float value = row_logits[token];
+    const uint32_t key = DFlashRadixKey(value);
+    if (key > threshold) {
+      const uint32_t at = atomicAdd(&row_scratch[kRadixOutGtAt], 1U);
+      out_scores[at] = value;
+      out_ids[at] = token;
+    } else if (key == threshold) {
+      const uint32_t at = atomicAdd(&row_scratch[kRadixOutEqAt], 1U);
+      if (at < remaining) {
+        out_scores[count_gt + at] = value;
+        out_ids[count_gt + at] = token;
+      }
+    }
+  }
+}
+
+std::size_t DFlashSelectorRadixScratchBytes(std::uint32_t rows) noexcept {
+  return static_cast<std::size_t>(rows) * kRadixRowUints *
+         sizeof(std::uint32_t);
+}
+
+void LaunchDFlashSelectorShortlistBatch(
+    const float* approx_logits, const void* exact_head_q8_0,
+    const float* logit_hidden, const float* projected_hidden,
+    const void* predecessor_codebook_bf16, const void* successor_codebook_bf16,
+    std::uint32_t* tokens, float* confidences, float* partial_scores,
+    std::uint32_t* partial_ids, const float* uniforms,
+    std::uint32_t* candidate_ids, float* candidate_probabilities,
+    std::span<const DFlashSelectorSequence> sequences, std::uint32_t vocab_size,
+    std::uint32_t hidden_size, std::uint32_t selector_rank,
+    std::uint32_t selector_top_k, hipStream_t stream, float* partial_max,
+    float* partial_sumexp, std::uint32_t shortlist_cap, void* radix_scratch,
+    std::size_t radix_scratch_bytes) {
+  if (sequences.empty() || sequences.size() > 8 || approx_logits == nullptr ||
+      exact_head_q8_0 == nullptr || logit_hidden == nullptr ||
+      projected_hidden == nullptr || predecessor_codebook_bf16 == nullptr ||
+      successor_codebook_bf16 == nullptr || tokens == nullptr ||
+      partial_scores == nullptr || partial_ids == nullptr || vocab_size == 0 ||
+      hidden_size == 0 || hidden_size % 32U != 0 || selector_rank == 0 ||
+      selector_top_k == 0 || selector_top_k > kMaxSelectorTopK ||
+      selector_top_k > vocab_size ||
+      (shortlist_cap != 0U &&
+       (shortlist_cap < selector_top_k || shortlist_cap > 256U ||
+        shortlist_cap % selector_top_k != 0U)))
+    throw std::invalid_argument(
+        "invalid DFlash selector shortlist batch or scratch");
+  SelectorBatch batch{};
+  std::uint32_t rows = 0;
+  for (std::size_t index = 0; index < sequences.size(); ++index) {
+    const auto sequence = sequences[index];
+    if (sequence.count == 0 ||
+        sequence.count >
+            std::numeric_limits<std::uint32_t>::max() - 8U - rows ||
+        !std::isfinite(sequence.temperature) || sequence.temperature < 0.0F ||
+        !std::isfinite(sequence.softcap) || sequence.softcap < 0.0F ||
+        (sequence.temperature > 0.0F && uniforms == nullptr))
+      throw std::invalid_argument("invalid DFlash selector sequence");
+    batch.sequences[index] = sequence;
+    batch.row_offsets[index] = rows;
+    batch.token_offsets[index] = rows + static_cast<std::uint32_t>(index);
+    rows += sequence.count;
+  }
+  const std::uint32_t partial_count = static_cast<std::uint32_t>(
+      (static_cast<std::uint64_t>(vocab_size) + kSelectorTokensPerBlock - 1U) /
+      kSelectorTokensPerBlock);
+  const std::uint32_t partials_per_row = partial_count * selector_top_k;
+  // The merge stages every partial in shared memory (so the capped list
+  // is the exact top-cap of the partials) only while they fit its bound;
+  // larger vocabularies keep the uncapped rescore instead of an
+  // approximate cap.
+  const bool capped =
+      shortlist_cap != 0U && partials_per_row > shortlist_cap &&
+      partials_per_row <= kSelectorThreads * kMaxSelectorTopK;
+  // Radix form of the same cap (scratch provided by the caller): no
+  // partial scan, merge or compact; its chunk count strides the
+  // log-sum-exp pairs it writes instead.
+  const std::uint32_t radix_chunk_count = static_cast<std::uint32_t>(
+      (static_cast<std::uint64_t>(vocab_size) + kRadixChunkTokens - 1U) /
+      kRadixChunkTokens);
+  const bool radix_capped =
+      shortlist_cap != 0U && partials_per_row > shortlist_cap &&
+      shortlist_cap < vocab_size && radix_scratch != nullptr &&
+      radix_scratch_bytes >= DFlashSelectorRadixScratchBytes(rows);
+  if (radix_capped) {
+    auto* scratch = static_cast<std::uint32_t*>(radix_scratch);
+    if (hipMemsetAsync(radix_scratch, 0,
+                       DFlashSelectorRadixScratchBytes(rows), stream) !=
+        hipSuccess) {
+      throw std::runtime_error("DFlash radix scratch clear failed");
+    }
+    for (std::uint32_t shift = 24U;; shift -= 8U) {
+      dflash_selector_radix_hist_kernel<<<dim3(radix_chunk_count, rows),
+                                          kRadixThreads, 0, stream>>>(
+          approx_logits, scratch, vocab_size, shift, radix_chunk_count,
+          partial_max, partial_sumexp);
+      SUPERROC_CHECK_LAUNCH("dflash_selector_radix_hist_kernel");
+      dflash_selector_radix_threshold_kernel<<<rows, kRadixThreads, 0,
+                                               stream>>>(
+          scratch, shortlist_cap, shift);
+      SUPERROC_CHECK_LAUNCH("dflash_selector_radix_threshold_kernel");
+      if (shift == 0U) {
+        break;
+      }
+    }
+    dflash_selector_radix_gather_kernel<<<dim3(radix_chunk_count, rows),
+                                          kRadixThreads, 0, stream>>>(
+        approx_logits, scratch, partial_scores, partial_ids, vocab_size,
+        shortlist_cap);
+    SUPERROC_CHECK_LAUNCH("dflash_selector_radix_gather_kernel");
+  } else {
+    const auto launch_partials = [&]<std::uint32_t MaxTopK>() {
+      dflash_selector_partial_topk_kernel<MaxTopK>
+          <<<dim3(partial_count, rows), kSelectorThreads, 0, stream>>>(
+              approx_logits, partial_scores, partial_ids, vocab_size,
+              selector_top_k, partial_count, 0U, 0U, partial_max,
+              partial_sumexp, nullptr);
+    };
+    if (selector_top_k <= 16U) {
+      launch_partials.template operator()<16U>();
+    } else {
+      launch_partials.template operator()<32U>();
+    }
+    SUPERROC_CHECK_LAUNCH("dflash_selector_partial_topk_kernel (shortlist)");
+    if (capped) {
+      dflash_selector_shortlist_merge_kernel<<<rows, kSelectorThreads, 0,
+                                               stream>>>(
+          partial_scores, partial_ids, partials_per_row, shortlist_cap);
+      SUPERROC_CHECK_LAUNCH("dflash_selector_shortlist_merge_kernel");
+      dflash_selector_shortlist_compact_kernel<<<rows, 256, 0, stream>>>(
+          partial_scores, partial_ids, partials_per_row, shortlist_cap);
+      SUPERROC_CHECK_LAUNCH("dflash_selector_shortlist_compact_kernel");
+    }
+  }
+  const bool any_capped = radix_capped || capped;
+  const std::uint32_t candidates_per_row =
+      any_capped ? shortlist_cap : partials_per_row;
+  const std::uint32_t finalize_partial_count =
+      any_capped ? shortlist_cap / selector_top_k : partial_count;
+  const std::uint32_t lse_count =
+      radix_capped ? radix_chunk_count : (capped ? partial_count : 0U);
+  const std::uint64_t total_candidates =
+      static_cast<std::uint64_t>(rows) * candidates_per_row;
+  constexpr std::uint32_t kRescoreThreads = 256;
+  const std::uint64_t rescore_blocks =
+      (total_candidates + (kRescoreThreads / 32U) - 1U) /
+      (kRescoreThreads / 32U);
+  dflash_selector_rescore_q8_kernel<<<static_cast<unsigned int>(
+                                           rescore_blocks),
+                                       kRescoreThreads, 0, stream>>>(
+      static_cast<const std::uint8_t*>(exact_head_q8_0), logit_hidden,
+      partial_ids, partial_scores, candidates_per_row, hidden_size,
+      total_candidates);
+  SUPERROC_CHECK_LAUNCH("dflash_selector_rescore_q8_kernel");
+  const auto launch_finalize = [&]<std::uint32_t MaxTopK>() {
+    dflash_selector_finalize_batch_kernel<MaxTopK>
+        <<<sequences.size(), kSelectorThreads, 0, stream>>>(
+            partial_scores, partial_ids, projected_hidden,
+            static_cast<const hip_bfloat16*>(predecessor_codebook_bf16),
+            static_cast<const hip_bfloat16*>(successor_codebook_bf16), tokens,
+            confidences, uniforms, candidate_ids, candidate_probabilities,
+            batch, finalize_partial_count, selector_rank, selector_top_k,
+            partial_max, partial_sumexp, lse_count);
+  };
+  if (selector_top_k <= 16U) {
+    launch_finalize.template operator()<16U>();
+  } else {
+    launch_finalize.template operator()<32U>();
+  }
+  SUPERROC_CHECK_LAUNCH(
+      "dflash_selector_finalize_batch_kernel (shortlist)");
 }
 
 void LaunchDFlashSelectorBatch(
@@ -1828,7 +3770,7 @@ void LaunchDFlashSelectorBatch(
         static_cast<const hip_bfloat16*>(successor_codebook_bf16), tokens,
         confidences, uniforms, candidate_ids, candidate_probabilities, batch,
         partial_count, selector_rank, selector_top_k, partial_max,
-        partial_sumexp);
+        partial_sumexp, 0U);
   } else {
     dflash_selector_finalize_batch_kernel<32U><<<sequences.size(),
                                                  kSelectorThreads, 0, stream>>>(
@@ -1837,7 +3779,7 @@ void LaunchDFlashSelectorBatch(
         static_cast<const hip_bfloat16*>(successor_codebook_bf16), tokens,
         confidences, uniforms, candidate_ids, candidate_probabilities, batch,
         partial_count, selector_rank, selector_top_k, partial_max,
-        partial_sumexp);
+        partial_sumexp, 0U);
   }
   SUPERROC_CHECK_LAUNCH("dflash_selector_finalize_batch_kernel");
 }

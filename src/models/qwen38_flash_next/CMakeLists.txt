@@ -30,7 +30,12 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_MMQ_DIR}/mmid.hip.cpp
     ${QFN_MMQ_DIR}/mmvq.hip.cpp
     ${QFN_MMQ_DIR}/moe_wave64.hip.cpp
-    ${QFN_MMQ_DIR}/quantize.hip.cpp)
+    ${QFN_MMQ_DIR}/quantize.hip.cpp
+    ${QFN_MMQ_DIR}/hc50.hip.cpp
+    ${QFN_MMQ_DIR}/hc55.hip.cpp
+    ${QFN_MMQ_DIR}/hc56.hip.cpp
+    ${QFN_MMQ_DIR}/hc59.hip.cpp
+    ${QFN_MMQ_DIR}/q4mix62.hip.cpp)
 
   add_library(superroc_qwen38_flash_next_mmq STATIC ${QFN_MMQ_SOURCES})
   set_source_files_properties(${QFN_MMQ_SOURCES} PROPERTIES LANGUAGE HIP)
@@ -64,12 +69,16 @@ if (ENGINE_ENABLE_HIP)
   set(QFN_HIP_SOURCES
     continuation_adapter.cpp
     ${QFN_ROCM_DIR}/kernels.hip.cpp
+    ${QFN_ROCM_DIR}/norm60.hip
+    ${QFN_ROCM_DIR}/pack63.hip
+    ${QFN_ROCM_DIR}/q4norm62.hip
     ${QFN_ROCM_DIR}/snapshot_copy.hip
     ${QFN_ROCM_DIR}/w8a8_wave64.hip
     ${QFN_ROCM_DIR}/blaslt.cpp
     ${QFN_ROCM_DIR}/device_model.cpp
     ${QFN_ROCM_DIR}/executor.cpp
     ${QFN_ROCM_DIR}/batch.cpp
+    dflash_bridge.cpp
     engine.cpp)
   target_sources(superroc_qwen38_flash_next PRIVATE ${QFN_HIP_SOURCES})
   set_source_files_properties(${QFN_ROCM_DIR}/kernels.hip.cpp PROPERTIES LANGUAGE HIP)

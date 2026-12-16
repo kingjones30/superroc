@@ -8,6 +8,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +19,18 @@
 
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/xpert_moe.hpp"
+
+extern "C" int superroc_fp4_plan33_compare(const int*, int, int,
+                                           unsigned long long*,
+                                           unsigned long long*, int*,
+                                           hipStream_t);
+
+extern "C" int superroc_fp4_plan65_compare(const int*, int, int,
+                                           unsigned long long*,
+                                           unsigned long long*, int*,
+                                           hipStream_t);
 
 namespace {
 
@@ -90,7 +102,48 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
   uint8_t* up = Upload(MakeWeights(qtype, gu_rows, sh.k, seed + 2));
   uint8_t* down = Upload(MakeWeights(qtype, d_rows, sh.n_ff, seed + 3));
 
-  const int max_m = 3;
+  const char* opt50 = std::getenv("SUPERROC_FN_MOE50");
+  const bool fusion = opt50 && std::strcmp(opt50, "1") == 0 && group == 2 &&
+                      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && sh.k == 2560 &&
+                      sh.used == 7 && sh.n_ff == 640 && sh.experts == 32;
+  std::uint8_t* w50 = nullptr;
+  float *in50 = nullptr, *ref50 = nullptr, *out50 = nullptr;
+  void* q50 = nullptr;
+  const int stride50 = static_cast<int>(qfn_mmq_q8_1_bytes(1, 640) / 36);
+  constexpr int size50 = 3 * 2560 + 8;
+  if (fusion) {
+    std::uint32_t seed50 = 0x50fc430bu;
+    std::vector<std::uint8_t> raw(2560 * 20 * 34);
+    for (int i = 0; i < 2560 * 20; ++i) {
+      const std::uint16_t scale = 0x1800 + NextRandom(&seed50) % 0x1000;
+      std::memcpy(raw.data() + 34 * i, &scale, 2);
+      for (int j = 2; j < 34; ++j)
+        raw[34 * i + j] = static_cast<std::uint8_t>(NextRandom(&seed50));
+    }
+    std::vector<float> input(3 * 640);
+    for (auto& v : input)
+      v = (UnitRandom(&seed50) - 0.5f) * 5.f;
+    w50 = Upload(raw);
+    in50 = Upload(input);
+    CheckHip(hipMalloc(&q50, qfn_mmq_q8_1_bytes(3, 640)), "MOE50 Q8 input");
+    CheckHip(hipMalloc(&ref50, 4 * size50), "MOE50 reference");
+    CheckHip(hipMalloc(&out50, 4 * size50), "MOE50 output");
+    if (qfn_mmq_quantize_q8_1(in50, q50, 3, 640, stream))
+      throw std::runtime_error("MOE50 quantize");
+  }
+  void* gu48 = nullptr;
+  const char* mode = std::getenv("SUPERROC_FN_EXPERT48");
+  if (mode && std::strcmp(mode, "1") == 0 && group == 2 &&
+      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && sh.k == 2560 && sh.used == 7 &&
+      sh.n_ff == 640 && sh.experts == 32) {
+    CheckHip(hipMalloc(&gu48, gu_rows * 80 * 34), "EXPERT48 weights");
+    if (superroc_xpert_pack48(gate, up, gu48, sh.experts, stream))
+      throw std::runtime_error("EXPERT48 pack");
+  }
+
+  const bool wide = std::getenv("SUPERROC_TEST_WIDE27") && group == 2 &&
+                    sh.used == 7 && sh.experts == 32 && sh.k == 2560;
+  const int max_m = wide ? 8 : 3;
   std::vector<float> x(static_cast<std::size_t>(max_m) * sh.k);
   for (auto& v : x) {
     v = (UnitRandom(&seed) - 0.5f) * 4.0f;
@@ -117,6 +170,18 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
       weights[static_cast<std::size_t>(t) * sh.used + i] =
           0.02f + UnitRandom(&seed) * 0.3f;
     }
+  }
+  const char* pair = std::getenv("SUPERROC_FN_XPERT_PAIR");
+  const char* permuted = std::getenv("SUPERROC_TEST_RANK31");
+  const bool pair_fixture = ((pair && std::strcmp(pair, "1") == 0) ||
+                             (permuted && std::strcmp(permuted, "1") == 0)) &&
+                            group == 2 && sh.k == 2560 && sh.n_ff == 640 &&
+                            sh.used == 7 && sh.experts == 32;
+  if (pair_fixture && !wide) {
+    // ID 0 appears in every token, 1 and 2 skip the middle token,
+    // 3 and 4 match only in the first pair, 7 and 8 only in the second.
+    // Exercise permuted slots, singleton owners and slot 20 as a partner.
+    ids = {0, 1, 2, 3, 4, 5, 6, 7, 4, 8, 0, 9, 10, 3, 8, 11, 7, 2, 12, 0, 1};
   }
   float* x_d = Upload(x);
   int* ids_d = Upload(ids);
@@ -158,11 +223,51 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
     CheckHip(hipMemcpy(a.data(), y_ref, static_cast<std::size_t>(m) * sh.k * 4,
                        hipMemcpyDeviceToHost),
              "download ref");
+    if (wide) {
+      if (m >= 4) {
+        auto* f = std::fopen("wide27.bin", m == 4 ? "wx" : "ab");
+        const auto count = static_cast<std::size_t>(m) * sh.k;
+        if (!f || std::fwrite(a.data(), sizeof(float), count, f) != count ||
+            std::fclose(f))
+          throw std::runtime_error("wide output");
+      }
+      continue;
+    }
     for (const int gu : kVariants) {
       CheckHip(hipMemsetAsync(y_new, 0xff, x.size() * 4, stream), "memset");
-      if (superroc_xpert_moe_ffn(qtype, gate, up, down, xq, xd, ids_d, w_d, m,
-                                 sh.used, sh.experts, sh.k, sh.n_ff, 0.0f,
-                                 y_new, hq, hd, rc, group, gu, stream) != 0) {
+      if (fusion && gu == 2) {
+        CheckHip(hipMemsetAsync(ref50, 0xa5, 4 * size50, stream),
+                 "MOE50 ref guards");
+        CheckHip(hipMemsetAsync(out50, 0xa5, 4 * size50, stream),
+                 "MOE50 output guards");
+        if (qfn_mmq_q8_0_dense_vec_preq(w50, nullptr, q50, ref50 + 4, 2560, m,
+                                        640, stream) ||
+            superroc_xpert_moe50(gate, up, down, xq, xd, ids_d, w_d, m,
+                                 sh.experts, y_new, hq, hd, rc, w50, q50,
+                                 stride50, out50 + 4, stream))
+          throw std::runtime_error("MOE50 launch");
+        CheckHip(hipStreamSynchronize(stream), "MOE50 sync");
+        std::vector<std::uint32_t> before(size50), after(size50);
+        CheckHip(
+            hipMemcpy(before.data(), ref50, 4 * size50, hipMemcpyDeviceToHost),
+            "MOE50 oracle");
+        CheckHip(
+            hipMemcpy(after.data(), out50, 4 * size50, hipMemcpyDeviceToHost),
+            "MOE50 candidate");
+        for (int i = 0; i < size50; ++i) {
+          if (before[i] != after[i] ||
+              ((i < 4 || i >= 4 + m * 2560) && after[i] != 0xa5a5a5a5u)) {
+            std::fprintf(stderr, "MOE50 mismatch m=%d i=%d ref=%08x new=%08x\n",
+                         m, i, unsigned(before[i]), unsigned(after[i]));
+            throw std::runtime_error("MOE50 shared mismatch");
+          }
+        }
+        std::printf("MOE50 shared exact m=%d floats=%d guards=ok\n", m,
+                    m * 2560);
+      } else if (superroc_xpert_moe_ffn48(qtype, gate, up, down, xq, xd, ids_d,
+                                          w_d, m, sh.used, sh.experts, sh.k,
+                                          sh.n_ff, 0.0f, y_new, hq, hd, rc,
+                                          group, gu, stream, gu48) != 0) {
         throw std::runtime_error("xpert launch");
       }
       CheckHip(hipStreamSynchronize(stream), "xpert sync");
@@ -178,6 +283,24 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
             first = i;
           ++diff;
         }
+      }
+      if (std::getenv("SUPERROC_TEST_NARROW34") && group == 2 && gu == 2 &&
+          sh.k == 2560 && sh.experts == 32 && sh.used == 7 && m >= 2) {
+        auto* file = std::fopen("narrow34.bin", m == 2 ? "wx" : "ab");
+        const auto count = static_cast<std::size_t>(m) * sh.k;
+        if (!file ||
+            std::fwrite(b.data(), sizeof(float), count, file) != count ||
+            std::fclose(file))
+          throw std::runtime_error("narrow34 output");
+      }
+      if (std::getenv("SUPERROC_TEST_SLOTS34") && group == 2 && gu == 2 &&
+          sh.k == 2560 && sh.experts == 32 && sh.used == 7 && m <= 3) {
+        auto* file = std::fopen("slots34.bin", m == 1 ? "wx" : "ab");
+        const auto count = static_cast<std::size_t>(m) * sh.k;
+        if (!file ||
+            std::fwrite(b.data(), sizeof(float), count, file) != count ||
+            std::fclose(file))
+          throw std::runtime_error("slots34 output");
       }
       const bool ok = diff == 0 && *rc == 0;
       std::printf("%s %-10s qtype=%d group=%d m=%d gu_rows=%d: %s",
@@ -258,13 +381,22 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
   {
     std::vector<int> bad(ids);
     bad[1] = sh.experts + 5;
+    if (pair_fixture)
+      bad[20] = bad[1];
     CheckHip(
         hipMemcpy(ids_d, bad.data(), bad.size() * 4, hipMemcpyHostToDevice),
         "bad ids");
     *rc = 0;
-    if (superroc_xpert_moe_ffn(qtype, gate, up, down, xq, xd, ids_d, w_d, 1,
-                               sh.used, sh.experts, sh.k, sh.n_ff, 0.0f, y_new,
-                               hq, hd, rc, group, 4, stream) != 0) {
+    if (fusion) {
+      if (superroc_xpert_moe50(gate, up, down, xq, xd, ids_d, w_d,
+                               pair_fixture ? 3 : 1, sh.experts, y_new, hq, hd,
+                               rc, w50, q50, stride50, out50 + 4, stream))
+        throw std::runtime_error("MOE50 invalid id launch");
+    } else if (superroc_xpert_moe_ffn48(
+                   qtype, gate, up, down, xq, xd, ids_d, w_d,
+                   pair_fixture ? 3 : 1, sh.used, sh.experts, sh.k, sh.n_ff,
+                   0.0f, y_new, hq, hd, rc, group,
+                   (pair_fixture || gu48) ? 2 : 4, stream, gu48) != 0) {
       throw std::runtime_error("xpert launch");
     }
     CheckHip(hipStreamSynchronize(stream), "bad id sync");
@@ -273,6 +405,15 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
                 ok ? "PASS" : "FAIL", sh.name, qtype, group);
     failures += ok ? 0 : 1;
   }
+  if (fusion) {
+    CheckHip(hipFree(w50), "MOE50 weights");
+    CheckHip(hipFree(in50), "MOE50 input");
+    CheckHip(hipFree(q50), "MOE50 Q8 input");
+    CheckHip(hipFree(out50), "MOE50 output");
+    CheckHip(hipFree(ref50), "MOE50 reference");
+  }
+  if (gu48)
+    CheckHip(hipFree(gu48), "free EXPERT48 weights");
   for (void* p : {static_cast<void*>(gate), static_cast<void*>(up),
                   static_cast<void*>(down), static_cast<void*>(x_d),
                   static_cast<void*>(ids_d), static_cast<void*>(w_d),
@@ -285,12 +426,468 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
   return failures;
 }
 
+void CheckPlan33(hipStream_t stream) {
+  using Word = unsigned long long;
+  constexpr int cap = 121;
+  int* ids = nullptr;
+  int* errors = nullptr;
+  Word* rec = nullptr;
+  CheckHip(hipMalloc(&ids, 56 * sizeof(int)), "plan IDs");
+  CheckHip(hipMalloc(&errors, 2 * sizeof(int)), "plan errors");
+  CheckHip(hipMalloc(&rec, 2 * cap * sizeof(Word)), "plan records");
+  std::uint32_t seed = 0x33A11CEu;
+  for (int m = 4; m <= 8; ++m) {
+    const int slots = 7 * m;
+    for (int j = 0; j < 64; ++j) {
+      const int experts = j % 3 == 0 ? 1024 : j % 3 == 1 ? 512 : 32;
+      int host[56] = {};
+      for (int s = 0; s < slots; ++s) {
+        const unsigned r = NextRandom(&seed);
+        switch (j % 8) {
+          case 0:
+            host[s] = experts - 1;
+            break;
+          case 1:
+            host[s] = s % experts;
+            break;
+          case 2:
+            host[s] = (s + s / 7) % 7;
+            break;
+          case 3:
+            host[s] = r % 9;
+            break;
+          case 4:
+            host[s] = (s == slots - 1) ? -1 : int(r % experts);
+            break;
+          case 5:
+            host[s] = (s & 1) ? experts : 0;
+            break;
+          case 6:
+            host[s] = (s == 31 || s == 32) ? 0 : 1 + int(r % (experts - 1));
+            break;
+          default:
+            host[s] = r % experts;
+            break;
+        }
+      }
+      CheckHip(hipMemcpyAsync(ids, host, slots * sizeof(int),
+                              hipMemcpyHostToDevice, stream),
+               "plan input");
+      CheckHip(hipMemsetAsync(errors, 0, 2 * sizeof(int), stream),
+               "plan reset");
+      CheckHip(hipMemsetAsync(rec, 0xA5, 2 * cap * sizeof(Word), stream),
+               "plan guard");
+      if (superroc_fp4_plan33_compare(ids, slots, experts, rec, rec + cap,
+                                      errors, stream))
+        throw std::runtime_error("planner launch");
+      CheckHip(hipStreamSynchronize(stream), "plan sync");
+      Word got[2 * cap];
+      int status[2];
+      CheckHip(hipMemcpy(got, rec, sizeof(got), hipMemcpyDeviceToHost),
+               "plan output");
+      CheckHip(hipMemcpy(status, errors, sizeof(status), hipMemcpyDeviceToHost),
+               "plan status");
+      const int expected = j % 8 == 4 || j % 8 == 5 ? SUPERROC_FP4_ERR_ARG : 0;
+      if (status[0] != expected || status[1] != expected || !got[0] ||
+          got[0] > static_cast<Word>(slots) ||
+          std::memcmp(got, got + cap, (1 + got[0]) * sizeof(Word)) ||
+          got[cap + 1 + got[0]] != 0xA5A5A5A5A5A5A5A5ull)
+        throw std::runtime_error("planner mismatch m=" + std::to_string(m) +
+                                 " case=" + std::to_string(j));
+    }
+    std::printf("PLAN33 rows=%d records and status exact 64/64\n", m);
+  }
+  CheckHip(hipFree(ids), "plan IDs free");
+  CheckHip(hipFree(errors), "plan errors free");
+  CheckHip(hipFree(rec), "plan records free");
+}
+
+void CheckPlan65(hipStream_t stream) {
+  using Word = unsigned long long;
+  constexpr int cap = 121;
+  int* ids = nullptr;
+  int* errors = nullptr;
+  Word* rec = nullptr;
+  CheckHip(hipMalloc(&ids, 64 * sizeof(int)), "plan IDs");
+  CheckHip(hipMalloc(&errors, 2 * sizeof(int)), "plan errors");
+  CheckHip(hipMalloc(&rec, 2 * cap * sizeof(Word)), "plan records");
+  std::uint32_t seed = 0x33A11CEu;
+  for (int m = 4; m <= 8; ++m) {
+    const int slots = 8 * m;
+    for (int j = 0; j < 64; ++j) {
+      const int experts = 256;
+      int host[64] = {};
+      for (int s = 0; s < slots; ++s) {
+        const unsigned r = NextRandom(&seed);
+        switch (j % 8) {
+          case 0:
+            host[s] = experts - 1;
+            break;
+          case 1:
+            host[s] = s % experts;
+            break;
+          case 2:
+            host[s] = (s + s / 8) % 8;
+            break;
+          case 3:
+            host[s] = r % 9;
+            break;
+          case 4:
+            host[s] = (s == slots - 1) ? -1 : int(r % experts);
+            break;
+          case 5:
+            host[s] = (s & 1) ? experts : 0;
+            break;
+          case 6:
+            host[s] = (s == 31 || s == 32) ? 0 : 1 + int(r % (experts - 1));
+            break;
+          default:
+            host[s] = r % experts;
+            break;
+        }
+      }
+      CheckHip(hipMemcpyAsync(ids, host, slots * sizeof(int),
+                              hipMemcpyHostToDevice, stream),
+               "plan input");
+      CheckHip(hipMemsetAsync(errors, 0, 2 * sizeof(int), stream),
+               "plan reset");
+      CheckHip(hipMemsetAsync(rec, 0xA5, 2 * cap * sizeof(Word), stream),
+               "plan guard");
+      if (superroc_fp4_plan65_compare(ids, slots, experts, rec, rec + cap,
+                                      errors, stream))
+        throw std::runtime_error("planner launch");
+      CheckHip(hipStreamSynchronize(stream), "plan sync");
+      Word got[2 * cap];
+      int status[2];
+      CheckHip(hipMemcpy(got, rec, sizeof(got), hipMemcpyDeviceToHost),
+               "plan output");
+      CheckHip(hipMemcpy(status, errors, sizeof(status), hipMemcpyDeviceToHost),
+               "plan status");
+      const int expected = j % 8 == 4 || j % 8 == 5 ? SUPERROC_FP4_ERR_ARG : 0;
+      if (status[0] != expected || status[1] != expected || !got[0] ||
+          got[0] > static_cast<Word>(slots) ||
+          std::memcmp(got, got + cap, (1 + got[0]) * sizeof(Word)) ||
+          got[cap + 1 + got[0]] != 0xA5A5A5A5A5A5A5A5ull)
+        throw std::runtime_error("planner mismatch m=" + std::to_string(m) +
+                                 " case=" + std::to_string(j));
+    }
+    std::printf("PLAN65 rows=%d records and status exact 64/64\n", m);
+  }
+  CheckHip(hipFree(ids), "plan IDs free");
+  CheckHip(hipFree(errors), "plan errors free");
+  CheckHip(hipFree(rec), "plan records free");
+}
+
+void CheckQ4Wide65(hipStream_t stream) {
+  constexpr int type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
+  constexpr int k = 2048, ff = 512, experts = 256, banks = 8;
+  std::uint32_t seed = 0x6500ab1u;
+  auto* gate = Upload(MakeWeights(type, experts * ff, k, seed + 1));
+  auto* up = Upload(MakeWeights(type, experts * ff, k, seed + 2));
+  auto* down = Upload(MakeWeights(type, experts * k, ff, seed + 3));
+  std::vector<float> x(8 * k);
+  for (auto& v : x)
+    v = 5.f * (UnitRandom(&seed) - 0.5f);
+  auto* in = Upload(x);
+  auto* q = Upload(std::vector<std::int8_t>(x.size()));
+  auto* d = Upload(std::vector<float>(x.size() / 32));
+  std::vector<int> ids(banks * 64);
+  std::vector<float> weights(banks * 64);
+  for (int bank = 0; bank < banks; ++bank) {
+    for (int i = 0; i < 64; ++i) {
+      const int t = i / 8, s = i % 8, idx = 64 * bank + i;
+      // Cyclic routes, 64 singletons, crossing waves, then changing overlap.
+      if (bank == 0)
+        ids[idx] = (s + t) % 8;
+      else if (bank == 1)
+        ids[idx] = 255 - i;
+      else if (bank == 2)
+        ids[idx] = (i == 31 || i == 32) ? 255 : i + 80;
+      else
+        ids[idx] = (37 * bank + (i + 5 * t) % (11 * bank - 13)) % experts;
+      weights[idx] = 0.002f + 0.26f * UnitRandom(&seed);
+    }
+  }
+  auto* routes = Upload(ids);
+  auto* w = Upload(weights);
+  auto* y = Upload(std::vector<float>(banks * (8 * k + 8)));
+  if (superroc_fp4_quant_to(in, 8, k, q, d, stream))
+    throw std::runtime_error("wide65 quant");
+  hipEvent_t start, end;
+  CheckHip(hipEventCreate(&start), "start event");
+  CheckHip(hipEventCreate(&end), "end event");
+  auto* file = std::fopen("wide65.bin", "wb");
+  if (!file)
+    throw std::runtime_error("wide65 file");
+  for (int m = 8; m >= 4; --m) {
+    const int stride = m * k + 8;
+    const int bytes = banks * stride * int(sizeof(float));
+    auto run = [&]() {
+      for (int b = 0; b < banks; ++b) {
+        if (superroc_fp4_expert_ffn_grouped(type, gate, up, down, in,
+                                            routes + 64 * b, w + 64 * b, m, 8,
+                                            experts, k, ff, (b & 1) ? 0.f : 7.f,
+                                            y + b * stride, q, d, 2, stream))
+          throw std::runtime_error("wide65 grouped");
+      }
+    };
+    auto read = [&]() {
+      CheckHip(hipStreamSynchronize(stream), "wide65 sync");
+      if (superroc_fp4_expert_ffn_m_check())
+        throw std::runtime_error("wide65 status");
+      std::vector<float> got(banks * stride);
+      CheckHip(hipMemcpy(got.data(), y, bytes, hipMemcpyDeviceToHost),
+               "wide65 read");
+      for (int i = 0; i < banks * stride; ++i) {
+        if (i % stride < m * k) {
+          if (!std::isfinite(got[i]))
+            throw std::runtime_error("wide65 missing or nonfinite output");
+        } else {
+          std::uint32_t bits;
+          std::memcpy(&bits, &got[i], 4);
+          if (bits != 0xffffffffu)
+            throw std::runtime_error("wide65 guard");
+        }
+      }
+      return got;
+    };
+    CheckHip(hipMemsetAsync(y, 0xff, bytes, stream), "wide65 sentinel");
+    run();
+    const auto ref = read();
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
+             "wide65 capture");
+    run();
+    CheckHip(hipStreamEndCapture(stream, &graph), "wide65 end capture");
+    CheckHip(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+             "wide65 graph instantiate");
+    CheckHip(hipMemsetAsync(y, 0xff, bytes, stream), "wide65 graph sentinel");
+    CheckHip(hipGraphLaunch(exec, stream), "wide65 graph launch");
+    if (std::memcmp(ref.data(), read().data(), bytes))
+      throw std::runtime_error("wide65 graph drift");
+    float times[7];
+    for (auto& ms : times) {
+      CheckHip(hipEventRecord(start, stream), "wide65 start");
+      for (int rep = 0; rep < 3; ++rep)
+        CheckHip(hipGraphLaunch(exec, stream), "wide65 replay");
+      CheckHip(hipEventRecord(end, stream), "wide65 stop");
+      CheckHip(hipEventSynchronize(end), "wide65 elapsed");
+      CheckHip(hipEventElapsedTime(&ms, start, end), "wide65 time");
+    }
+    if (std::memcmp(ref.data(), read().data(), bytes))
+      throw std::runtime_error("wide65 replay drift");
+    std::sort(times, times + 7);
+    std::printf("Q4WIDE65 rows=%d graph exact median_us_per_layer=%.4f\n", m,
+                times[3] * 1000.f / (3 * banks));
+    if (std::fwrite(ref.data(), sizeof(float), ref.size(), file) != ref.size())
+      throw std::runtime_error("write wide65");
+    CheckHip(hipGraphExecDestroy(exec), "wide65 free graph exec");
+    CheckHip(hipGraphDestroy(graph), "wide65 free graph");
+  }
+  if (std::fclose(file))
+    throw std::runtime_error("close wide65");
+  CheckHip(hipEventDestroy(start), "wide65 destroy start");
+  CheckHip(hipEventDestroy(end), "wide65 destroy end");
+  for (void* p : std::vector<void*>{gate, up, down, in, q, d, routes, w, y})
+    CheckHip(hipFree(p), "wide65 free");
+}
+
+extern "C" int superroc_xpert_control93(const uint8_t*, const uint8_t*,
+                                        const uint8_t*, const int8_t*,
+                                        const float*, const int*, const float*,
+                                        int, float, float*, int8_t*, float*,
+                                        int*, hipStream_t);
+
+void CheckNarrow93(hipStream_t stream) {
+  constexpr int type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
+  constexpr int k = 2048, ff = 512, experts = 256, layers = 40;
+  const char* flag = std::getenv("SUPERROC_Q4_NARROW93");
+  const int mode = flag ? std::atoi(flag) : 0;
+  std::uint32_t seed = 0x93a35c7u;
+  auto* gate = Upload(MakeWeights(type, experts * ff, k, seed + 1));
+  auto* up = Upload(MakeWeights(type, experts * ff, k, seed + 2));
+  auto* down = Upload(MakeWeights(type, experts * k, ff, seed + 3));
+  std::vector<float> x(3 * k);
+  for (auto& v : x)
+    v = 5.f * (UnitRandom(&seed) - 0.5f);
+  auto* in = Upload(x);
+  auto* q = Upload(std::vector<int8_t>(x.size()));
+  auto* d = Upload(std::vector<float>(x.size() / 32));
+  auto* hq = Upload(std::vector<int8_t>(24 * ff));
+  auto* hd = Upload(std::vector<float>(24 * ff / 32));
+  int* rc = nullptr;
+  CheckHip(hipHostMalloc(reinterpret_cast<void**>(&rc), sizeof(int)),
+           "narrow status");
+  *rc = 0;
+  std::vector<int> ids(layers * 24);
+  std::vector<float> weights(layers * 24);
+  for (int b = 0; b < layers; ++b) {
+    for (int i = 0; i < 24; ++i) {
+      const int t = i / 8, slot = i % 8;
+      const int shared = 2 * (b % 5);
+      const int index = slot < shared ? (slot + t) % shared : i;
+      ids[24 * b + i] = (67 * b + 31 * index + 255) % experts;
+      weights[24 * b + i] = 0.002f + 0.26f * UnitRandom(&seed);
+    }
+  }
+  auto* routes = Upload(ids);
+  auto* w = Upload(weights);
+  auto* y = Upload(std::vector<float>(layers * (3 * k + 8)));
+  if (superroc_fp4_quant_to(in, 3, k, q, d, stream))
+    throw std::runtime_error("narrow quant");
+  hipEvent_t start, end;
+  CheckHip(hipEventCreate(&start), "start");
+  CheckHip(hipEventCreate(&end), "end");
+  auto* file = std::fopen("narrow93.bin", "wb");
+  if (!file)
+    throw std::runtime_error("narrow file");
+  for (int m : {3, 2}) {
+    const int stride = m * k + 8, bytes = layers * stride * int(sizeof(float));
+    auto run = [&](int arm) {
+      for (int b = 0; b < layers; ++b) {
+        auto* r = routes + 24 * b;
+        auto* a = w + 24 * b;
+        auto* out = y + stride * b;
+        const float limit = (b % 7 == 0) ? 7.f : 0.f;
+        int code = 0;
+        if (arm == 0)
+          code = superroc_fp4_expert_ffn_grouped(type, gate, up, down, in, r, a,
+                                                 m, 8, experts, k, ff, limit,
+                                                 out, q, d, 2, stream);
+        else if (arm == 1)
+          code = superroc_xpert_control93(gate, up, down, q, d, r, a, m, limit,
+                                          out, hq, hd, rc, stream);
+        else
+          code = superroc_xpert_moe_ffn48(type, gate, up, down, q, d, r, a, m,
+                                          8, experts, k, ff, limit, out, hq, hd,
+                                          rc, 2, 4, stream, nullptr);
+        if (code)
+          throw std::runtime_error("narrow launch");
+      }
+    };
+    auto read = [&]() {
+      CheckHip(hipStreamSynchronize(stream), "narrow sync");
+      if (*rc || superroc_fp4_expert_ffn_m_check())
+        throw std::runtime_error("narrow status");
+      std::vector<float> got(layers * stride);
+      CheckHip(hipMemcpy(got.data(), y, bytes, hipMemcpyDeviceToHost),
+               "narrow read");
+      for (int i = 0; i < layers * stride; ++i) {
+        if (i % stride < m * k) {
+          if (!std::isfinite(got[i]))
+            throw std::runtime_error("missing narrow output");
+        } else {
+          std::uint32_t bits;
+          std::memcpy(&bits, &got[i], 4);
+          if (bits != 0xffffffffu)
+            throw std::runtime_error("narrow guard");
+        }
+      }
+      return got;
+    };
+    auto clear = [&]() {
+      CheckHip(hipMemsetAsync(y, 0xff, bytes, stream), "narrow sentinel");
+    };
+    clear();
+    run(0);
+    const auto ref = read();
+    auto compare = [&]() {
+      auto got = read();
+      if (std::memcmp(ref.data(), got.data(), bytes)) {
+        int i = 0;
+        while (i < bytes / 4 && !std::memcmp(&ref[i], &got[i], 4))
+          ++i;
+        throw std::runtime_error("narrow mismatch m=" + std::to_string(m) +
+                                 " i=" + std::to_string(i));
+      }
+    };
+    hipGraph_t graph[2]{};
+    hipGraphExec_t exec[2]{};
+    for (int a = 0; a < 2; ++a) {
+      clear();
+      run(a + 1);
+      compare();
+      CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
+               "narrow capture");
+      run(a + 1);
+      CheckHip(hipStreamEndCapture(stream, &graph[a]), "narrow capture end");
+      CheckHip(hipGraphInstantiate(&exec[a], graph[a], nullptr, nullptr, 0),
+               "narrow graph");
+      clear();
+      CheckHip(hipGraphLaunch(exec[a], stream), "narrow graph launch");
+      compare();
+    }
+    float times[2][9]{};
+    for (int j = 0; j < 9; ++j) {
+      for (int order = 0; order < 2; ++order) {
+        const int a = order ^ (j & 1);
+        clear();
+        CheckHip(hipEventRecord(start, stream), "narrow start");
+        CheckHip(hipGraphLaunch(exec[a], stream), "narrow replay");
+        CheckHip(hipEventRecord(end, stream), "narrow stop");
+        CheckHip(hipEventSynchronize(end), "narrow elapsed");
+        CheckHip(hipEventElapsedTime(&times[a][j], start, end), "narrow time");
+        compare();
+      }
+      std::printf(
+          "NARROW93 mode=%d rows=%d trial=%d base_ms=%.6f new_ms=%.6f\n", mode,
+          m, j, times[0][j], times[1][j]);
+    }
+    for (int a = 0; a < 2; ++a) {
+      std::sort(times[a], times[a] + 9);
+      CheckHip(hipGraphExecDestroy(exec[a]), "narrow exec free");
+      CheckHip(hipGraphDestroy(graph[a]), "narrow graph free");
+    }
+    std::printf(
+        "NARROW93 mode=%d rows=%d exact layers=40 base_ms=%.6f new_ms=%.6f\n",
+        mode, m, times[0][4], times[1][4]);
+    if (std::fwrite(ref.data(), sizeof(float), ref.size(), file) != ref.size())
+      throw std::runtime_error("write narrow93");
+  }
+  if (std::fclose(file))
+    throw std::runtime_error("close narrow93");
+  CheckHip(hipEventDestroy(start), "free start");
+  CheckHip(hipEventDestroy(end), "free end");
+  CheckHip(hipHostFree(rc), "free narrow status");
+  for (void* p :
+       std::vector<void*>{gate, up, down, in, q, d, hq, hd, routes, w, y})
+    CheckHip(hipFree(p), "free narrow");
+}
+
 }  // namespace
 
 int main() {
   try {
     hipStream_t stream = nullptr;
     CheckHip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
+    if (std::getenv("SUPERROC_TEST_NARROW93")) {
+      CheckNarrow93(stream);
+      CheckHip(hipStreamDestroy(stream), "destroy narrow93 stream");
+      return 0;
+    }
+    if (const char* v = std::getenv("SUPERROC_TEST_Q4WIDE65");
+        v && std::strcmp(v, "1") == 0) {
+      CheckPlan65(stream);
+      CheckQ4Wide65(stream);
+      CheckHip(hipStreamDestroy(stream), "destroy Qwen4 test stream");
+      return 0;
+    }
+    if (const char* v = std::getenv("SUPERROC_TEST_PLAN33");
+        v && std::strcmp(v, "1") == 0) {
+      CheckPlan33(stream);
+      CheckHip(hipStreamDestroy(stream), "destroy planner stream");
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_THIN_ONLY") != nullptr) {
+      const Shape thin{"flashnext-7", 2560, 640, 32, 7};
+      int errors = 0;
+      for (int group : {1, 2, 4})
+        errors += RunShape(thin, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, group, stream);
+      CheckHip(hipStreamDestroy(stream), "destroy stream");
+      std::printf("Thin FFN failures=%d\n", errors);
+      return errors == 0 ? 0 : 1;
+    }
     const Shape shapes[] = {{"qwen4", 2048, 512, 256, 8},
                             {"flashnext", 2560, 640, 512, 10},
                             {"qwen4-7", 2048, 512, 256, 7},

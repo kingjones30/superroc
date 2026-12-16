@@ -59,6 +59,69 @@ constexpr std::size_t kDFlashGpuPersistentHeaderBytes = 64;
   return enabled;
 }
 
+// SUPERROC_DFLASH_SHORTLIST_CAP (read once): rows rescored per proposal
+// row on the 2-bit shortlist route. Unset keeps 64; 0 rescues
+// every per-chunk partial; a value that is not a multiple of the
+// selector top-k within [top-k, 256] also keeps 64.
+[[nodiscard]] std::uint32_t ShortlistCap(std::uint32_t selector_top_k) {
+  static const long raw = [] {
+    const char* value =
+        ::superroc::core::GetEnv("SUPERROC_DFLASH_SHORTLIST_CAP");
+    if (value == nullptr || value[0] == '\0') {
+      return -1L;
+    }
+    char* end = nullptr;
+    const long parsed = std::strtol(value, &end, 10);
+    return (end == value || *end != '\0' || parsed < 0 || parsed > 256)
+               ? -1L
+               : parsed;
+  }();
+  if (raw < 0) {
+    return 64U;
+  }
+  const auto cap = static_cast<std::uint32_t>(raw);
+  return cap == 0U || (cap >= selector_top_k && cap % selector_top_k == 0U)
+             ? cap
+             : 64U;
+}
+
+// SUPERROC_DFLASH_RADIX (read once): the capped 2-bit shortlist forms
+// its top-cap by radix select; =0 keeps the per-chunk
+// partial scan + merge form for same-binary A/B runs.
+[[nodiscard]] bool RadixShortlistEnabled() {
+  static const bool enabled = !DsparkEnvOff("SUPERROC_DFLASH_RADIX");
+  return enabled;
+}
+
+// Bench-only layers sub-split:
+// SUPERROC_DFLASH_BENCH_NO_ATTN=1 skips the wave attention launch,
+// SUPERROC_DFLASH_BENCH_NO_GEMM=1 makes RunBlockGemm a no-op. Both
+// default off (env unset) so production legs are untouched; the bench
+// legs that set them draft garbage and are timing-only, never gated.
+[[nodiscard]] bool BenchSkipDflashAttn() {
+  static const bool skip = DsparkEnvOn("SUPERROC_DFLASH_BENCH_NO_ATTN");
+  return skip;
+}
+
+// Rows-shared split-K attention:
+// SUPERROC_DFLASH_ATTN_ROWS=1 routes block attention through
+// LaunchDFlashNonCausalAttentionSplitRows (one K/V load shared by the block
+// rows) wherever the shape fits and the history is window-truncated. The
+// An A/B sized it: below the window the rows route loses (layers d=7
+// +0.124 ms at 1,615 tok: the wave's L2-hot re-reads are already near the
+// floor), at the full window it wins (d=7 -0.78 ms at 28,640 tok).
+// Default off so a binary built with this change behaves exactly as before
+// until the served setup sets the env.
+[[nodiscard]] bool UseDflashAttnRows() {
+  static const bool on = DsparkEnvOn("SUPERROC_DFLASH_ATTN_ROWS");
+  return on;
+}
+
+[[nodiscard]] bool BenchSkipDflashGemm() {
+  static const bool skip = DsparkEnvOn("SUPERROC_DFLASH_BENCH_NO_GEMM");
+  return skip;
+}
+
 [[nodiscard]] float DsparkEnvFloat(const char* name, float fallback) {
   const char* value = ::superroc::core::GetEnv(name);
   if (value == nullptr || value[0] == '\0') {
@@ -88,11 +151,16 @@ void DsparkProfAtexit();
 struct DsparkStepProf {
   bool on{false};
   bool inited{false};
-  hipEvent_t ev[5]{};
+  hipEvent_t ev[6]{};
   double layers_ms{0};
   double unembed_ms{0};
   double markov_ms{0};
   double d2h_ms{0};
+  // Sub-split of the markov span: ev[5] sits
+  // between the selector-hidden GEMM and the selector batch, so
+  // selgemm = ev[2]->ev[5] and select = ev[5]->ev[3].
+  double selgemm_ms{0};
+  double select_ms{0};
   std::uint64_t steps{0};
   std::uint64_t drafts{0};
 
@@ -119,11 +187,13 @@ struct DsparkStepProf {
     std::fprintf(stderr,
                  "[DsparkProf] steps=%llu drafts=%llu layers_ms=%.1f "
                  "unembed_ms=%.1f markov_ms=%.1f d2h_ms=%.1f layers_per=%.2f "
-                 "unembed_per=%.2f markov_per=%.2f d2h_per=%.2f fwd_per=%.2f\n",
+                 "unembed_per=%.2f markov_per=%.2f d2h_per=%.2f fwd_per=%.2f "
+                 "selgemm_per=%.2f select_per=%.2f\n",
                  static_cast<unsigned long long>(steps),
                  static_cast<unsigned long long>(drafts), layers_ms, unembed_ms,
                  markov_ms, d2h_ms, layers_ms / n, unembed_ms / n,
-                 markov_ms / n, d2h_ms / n, (layers_ms + unembed_ms) / n);
+                 markov_ms / n, d2h_ms / n, (layers_ms + unembed_ms) / n,
+                 selgemm_ms / n, select_ms / n);
     std::fflush(stderr);
   }
 
@@ -135,21 +205,27 @@ struct DsparkStepProf {
     float unembed = 0.0F;
     float markov = 0.0F;
     float d2h = 0.0F;
+    float selgemm = 0.0F;
+    float select = 0.0F;
     HIP_CHECK(hipEventElapsedTime(&layers, ev[0], ev[1]));
     HIP_CHECK(hipEventElapsedTime(&unembed, ev[1], ev[2]));
     HIP_CHECK(hipEventElapsedTime(&markov, ev[2], ev[3]));
     HIP_CHECK(hipEventElapsedTime(&d2h, ev[3], ev[4]));
+    HIP_CHECK(hipEventElapsedTime(&selgemm, ev[2], ev[5]));
+    HIP_CHECK(hipEventElapsedTime(&select, ev[5], ev[3]));
     layers_ms += static_cast<double>(layers);
     unembed_ms += static_cast<double>(unembed);
     markov_ms += static_cast<double>(markov);
     d2h_ms += static_cast<double>(d2h);
+    selgemm_ms += static_cast<double>(selgemm);
+    select_ms += static_cast<double>(select);
     ++steps;
     drafts += draft_count;
     std::fprintf(stderr,
                  "[DsparkProfStep] n=%llu d=%u layers=%.3f unembed=%.3f "
-                 "markov=%.3f d2h=%.3f\n",
+                 "markov=%.3f d2h=%.3f selgemm=%.3f select=%.3f\n",
                  static_cast<unsigned long long>(steps), draft_count, layers,
-                 unembed, markov, d2h);
+                 unembed, markov, d2h, selgemm, select);
     std::fflush(stderr);
     if ((steps % 16U) == 0U) {
       Dump();
@@ -258,6 +334,16 @@ void TraceTensor(const DFlashTrace& trace, std::string_view name,
 }
 
 }  // namespace
+
+bool QwenDflashFfnDownInt8Eligible(core::GgmlType type, std::size_t batch,
+                                   std::size_t k) noexcept {
+  // The prefill reads_q8_act gate (Q8_0 or a natively decoded K-quant
+  // weight) plus the draft-width and tiled-Q8_1 shape limits.
+  const bool weight_ok =
+      type == core::GgmlType::kQ8_0 || detail::IsNativeWmmaQuant(type);
+  return weight_ok && batch <= kDFlashMaxSharedBatch && batch != 0 && k != 0 &&
+         k % 32U == 0U;
+}
 
 QwenDFlashGpuSnapshot::~QwenDFlashGpuSnapshot() {
   if (ready_ != nullptr) {
@@ -653,7 +739,8 @@ void QwenDFlashGpuExecutor::Allocate() {
   allocate_scratch(
       d_selector_candidate_probabilities_,
       block_size * std::max<std::uint32_t>(df_cfg.selector_top_k, 1));
-  allocate_scratch(d_selector_uniforms_, block_size);
+  allocate_scratch(d_selector_uniforms_,
+                   block_size + (cfg.vocab_size == 248320 ? 7760 : 0));
   // Top-1 probability gate scratch (SUPERROC_DFLASH_P_MIN): one (max,
   // sum-of-exp) pair per (proposal row, scanned vocabulary block). Sized for
   // the untrimmed scan plus one block; the greedy vocabulary trim only removes
@@ -665,10 +752,19 @@ void QwenDFlashGpuExecutor::Allocate() {
        1U);
   allocate_scratch(d_selector_lse_max_, selector_lse_elements);
   allocate_scratch(d_selector_lse_sum_, selector_lse_elements);
+  q2_act_scratch_bytes_ = kernels::DFlashQ2KWmmaScratchBytes(
+      static_cast<std::uint32_t>(hidden_size));
+  allocate_scratch(d_q2_act_scratch_, q2_act_scratch_bytes_);
+  radix_scratch_bytes_ = kernels::DFlashSelectorRadixScratchBytes(
+      static_cast<std::uint32_t>(block_size));
+  allocate_scratch(d_radix_scratch_, radix_scratch_bytes_);
   allocate_scratch(d_out_token_, 2 * block_size);
   d_confidences_ = reinterpret_cast<float*>(d_out_token_ + block_size);
-  HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&h_block_io_),
-                          3 * block_size * sizeof(std::uint32_t), 0));
+  HIP_CHECK(
+      hipHostMalloc(reinterpret_cast<void**>(&h_block_io_),
+                    (3 * block_size + (cfg.vocab_size == 248320 ? 7760 : 0)) *
+                        sizeof(std::uint32_t),
+                    0));
   // BF16 conversion scratch: large decode blocks round-trip FFN activations,
   // batched context injection converts whole prompt-sized feature blocks.
   allocate_scratch(d_bf16_input_,
@@ -756,6 +852,9 @@ void QwenDFlashGpuExecutor::RunBlockGemm(const models::QwenTensorRef& weight,
                                          std::size_t batch_size,
                                          std::size_t output_size,
                                          std::size_t input_size) {
+  if (BenchSkipDflashGemm()) {
+    return;
+  }
   // opt-q4kxl: the Q4_K_M DFlash-2 companion keeps its K-quant weights packed
   // (PackBlockMatrix), so they must take a quant-aware route. The dense
   // LaunchBatchedGEMM below reads its operand as F32 or BF16 and would walk far
@@ -982,6 +1081,10 @@ void QwenDFlashGpuExecutor::Free() noexcept {
     (void)hipFree(d_selector_lse_max_);
   if (d_selector_lse_sum_ != nullptr)
     (void)hipFree(d_selector_lse_sum_);
+  if (d_q2_act_scratch_ != nullptr)
+    (void)hipFree(d_q2_act_scratch_);
+  if (d_radix_scratch_ != nullptr)
+    (void)hipFree(d_radix_scratch_);
   if (d_out_token_ != nullptr)
     (void)hipFree(d_out_token_);
   if (d_bf16_input_ != nullptr)
@@ -1328,6 +1431,34 @@ bool QwenDFlashGpuExecutor::SkipTargetContext(std::uint32_t position,
   return true;
 }
 
+bool QwenDFlashGpuExecutor::InjectDeviceRows(std::span<const float> features,
+                                             std::uint32_t position,
+                                             std::uint32_t rows) {
+  const auto width = GetTargetFeaturesSize();
+  if (!rows || features.empty() || position != injected_context_len_ ||
+      position > max_context_ || rows > max_context_ - position ||
+      features.size() != std::size_t{rows} * width)
+    return false;
+  const auto expired = rows > history_capacity_ ? rows - history_capacity_ : 0U;
+  bool ok = true;
+  try {
+    for (auto i = expired / injection_capacity_ * injection_capacity_;
+         ok && i < rows;) {
+      const auto count = std::min(injection_capacity_, rows - i);
+      const auto chunk =
+          features.subspan(std::size_t{i} * width, std::size_t{count} * width);
+      ok = InjectTargetContextChunk(chunk, position + i, count, {},
+                                    chunk.data());
+      i += count;
+    }
+  } catch (...) {
+    (void)hipStreamSynchronize(stream_);
+    throw;
+  }
+  HIP_CHECK(hipStreamSynchronize(stream_));
+  return ok;
+}
+
 bool QwenDFlashGpuExecutor::InjectTargetContext(
     std::span<const float> target_features, std::uint32_t position,
     std::uint32_t num_tokens, const DFlashTrace& trace) {
@@ -1567,16 +1698,7 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
   const auto& weights = model_->GetWeights();
   const auto& cfg = model_->GetConfig();
   const auto& df_cfg = model_->GetDFlashConfig();
-  const std::size_t hidden_size = cfg.hidden_size;
-  const std::size_t intermediate_size = cfg.intermediate_size;
-  const std::size_t num_q_heads = cfg.num_attention_heads;
-  const std::size_t num_kv_heads = cfg.num_key_value_heads;
-  const std::size_t head_dim = cfg.head_dim;
-  const std::size_t q_dim = cfg.AttentionSize();
-  const std::size_t kv_dim = static_cast<std::size_t>(num_kv_heads) * head_dim;
   const std::size_t vocab_size = cfg.vocab_size;
-  const float scale = 1.0F / std::sqrt(static_cast<float>(head_dim));
-  const std::size_t dynamic_size = df_cfg.DynamicCoefficientCount(hidden_size);
 
   const bool dspark_anchor = DsparkAnchorLayout(df_cfg);
   // d_out_token_[1, block_size) holds the drafts and d_confidences_ starts at
@@ -1614,6 +1736,42 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
   const std::uint32_t block_count =
       dspark_anchor ? draft_count : draft_count + 1U;
 
+  // Greedy, untraced blocks draft over the trimmed vocabulary; every other
+  // block keeps the full unembed. The head rows land slot-major with stride
+  // H in d_logits_, the tail rows slot-major with stride (V - T) in
+  // d_logits_tail_. Opt-in fallback: with the switch on, a greedy block
+  // trims only when the backend's per-request table fits this cycle
+  // (draft_subset); a miss keeps the full unembed. With the switch off
+  // draft_subset is ignored and the trim decision is exactly the old one.
+  const bool vocab_fallback = DraftVocabFallbackEnabled();
+  const bool trimmed = draft_rows_ != 0 && temperature == 0.0F &&
+                       trace == nullptr && (!vocab_fallback || draft_subset);
+  // Shortlist route (SUPERROC_DFLASH_SHORTLIST at load built the copy):
+  // rank the full vocabulary with the draft-only low-precision head,
+  // then rescore the shortlisted rows exactly against the Q8_0 head
+  // inside the selector launch. Traced and trimmed blocks keep today's
+  // route, as does any drafter without a selector. The Q2_K copy's
+  // custom GEMV serves at most 8 proposal rows, so wider blocks keep
+  // the full head.
+  // Path-share confidences keep the full head: the two were never combined.
+  const bool path_share =
+      greedy_path_share_ && out_confidences != nullptr && temperature == 0.0F;
+  const bool use_shortlist =
+      !weights.output_shortlist.empty() && df_cfg.has_selector && !trimmed &&
+      !path_share && trace == nullptr &&
+      (weights.output_shortlist.type != core::GgmlType::kQ2_K ||
+       draft_count <= 8U);
+  const bool use_table = trimmed && vocab_fallback && d_draft_ids_ != nullptr;
+  // SUPERROC_DFLASH_P_MIN (greedy only): the selector's vocabulary scan also
+  // accumulates each chunk's log-sum-exp, so the greedy finalize stores each
+  // slot's top-1 softmax probability as the confidence. Unset, or sampled,
+  // keeps today's 1.0 (greedy) and path probability (sampled) exactly.
+  const float p_min_gate = DsparkEnvFloat("SUPERROC_DFLASH_P_MIN", 0.0F);
+  const bool selector_p_gate =
+      df_cfg.has_selector && out_confidences != nullptr &&
+      temperature == 0.0F && !path_share &&
+      (p_min_gate > 0.0F || greedy_slot_probabilities_);
+
   // Slot zero stays the selector's predecessor until its first step. Proposal
   // slots start as masks and are overwritten only after the embedding lookup.
   // Keep the upload source alive through the final stream synchronization.
@@ -1627,213 +1785,27 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
   if (block_tokens.size() > df_cfg.block_size) {
     throw std::logic_error("DFlash block exceeds the block size");
   }
+  // Reuse the pinned per-executor transfer lifetime. Recreate all
+  // bits from live sampler state each cycle to avoid stale sessions.
+  const std::uint32_t* presence84 = nullptr;
+  if (greedy_path_share_ && bias84_ > 0.F && temperature == 0.F &&
+      vocab_size == 248320 && !seen84_.empty()) {
+    auto* bits = h_block_io_ + 3 * df_cfg.block_size;
+    std::fill_n(bits, 7760, 0U);
+    for (auto id : seen84_)
+      if (id < vocab_size)
+        bits[id >> 5] |= 1U << (id & 31);
+    auto* dst = reinterpret_cast<std::uint32_t*>(d_selector_uniforms_ +
+                                                 df_cfg.block_size);
+    HIP_CHECK(hipMemcpyAsync(dst, bits, 7760 * sizeof(*bits),
+                             hipMemcpyHostToDevice, stream_));
+    presence84 = dst;
+  }
   std::memcpy(h_block_io_, block_tokens.data(),
               block_tokens.size() * sizeof(block_tokens.front()));
   HIP_CHECK(hipMemcpyAsync(d_out_token_, h_block_io_,
                            block_tokens.size() * sizeof(block_tokens.front()),
                            hipMemcpyHostToDevice, stream_));
-  if (weights.token_embedding.data != nullptr) {
-    LaunchBatchedEmbeddingLookup(
-        weights.token_embedding.data, weights.token_embedding.type,
-        d_out_token_, d_block_hidden_, block_count, hidden_size, stream_);
-  }
-  if (!weights.embedding_norm.empty()) {
-    // A target that normalizes its token embedding (Inkling 2): every block
-    // row, anchor and masks, enters the stack normalized.
-    LaunchBatchedRMSNorm(d_block_hidden_,
-                         static_cast<const float*>(weights.embedding_norm.data),
-                         d_block_normed_, nullptr, block_count, hidden_size,
-                         weights.config.norm_eps_pre, stream_);
-    HIP_CHECK(hipMemcpyAsync(d_block_hidden_, d_block_normed_,
-                             block_count * hidden_size * sizeof(float),
-                             hipMemcpyDeviceToDevice, stream_));
-  }
-  TraceTensor(trace, "embedding", d_block_hidden_, block_count * hidden_size,
-              stream_);
-
-  // Five DFlash-2 decoder blocks.
-  for (std::size_t i = 0; i < df_cfg.num_layers; ++i) {
-    const auto& dflash_layer = weights.layers[i];
-    const auto& layer = dflash_layer.transformer;
-    const auto emit = [&](std::string_view stage, const float* data,
-                          std::size_t width) {
-      if (trace)
-        TraceTensor(trace,
-                    "layer." + std::to_string(i) + "." + std::string(stage),
-                    data, block_count * width, stream_);
-    };
-
-    LaunchBatchedRMSNorm(d_block_hidden_,
-                         static_cast<const float*>(layer.attn_norm.data),
-                         d_block_normed_, nullptr, block_count, hidden_size,
-                         weights.config.norm_eps_pre, stream_);
-    emit("attn_norm", d_block_normed_, hidden_size);
-
-    const float* attn_in = d_block_normed_;
-    if (df_cfg.has_dynamic_conv) {
-      RunBlockGemm(dflash_layer.attention_conv_projection, d_block_normed_,
-                   d_dynamic_coefficients_, block_count, dynamic_size,
-                   hidden_size);
-      kernels::LaunchDFlashGroupedDynamicConv(
-          d_block_normed_, d_dynamic_coefficients_,
-          static_cast<const float*>(dflash_layer.attention_conv_base.data),
-          d_conv_hidden_, block_count, hidden_size, df_cfg.conv_kernel_size,
-          df_cfg.conv_group_size, 0, stream_);
-      emit("attn_conv_in", d_conv_hidden_, hidden_size);
-      attn_in = d_conv_hidden_;
-    }
-
-    RunBlockGemm(layer.attn_q, attn_in, d_q_, block_count, q_dim, hidden_size);
-    RunBlockGemm(layer.attn_k, attn_in, d_k_block_, block_count, kv_dim,
-                 hidden_size);
-    RunBlockGemm(layer.attn_v, attn_in, d_v_block_, block_count, kv_dim,
-                 hidden_size);
-
-    NormalizeAndRotateQK(d_q_, d_k_block_,
-                         static_cast<const float*>(layer.attn_q_norm.data),
-                         static_cast<const float*>(layer.attn_k_norm.data), cfg,
-                         num_q_heads, block_count, current_pos, stream_);
-    emit("q", d_q_, q_dim);
-    emit("k", d_k_block_, kv_dim);
-    emit("v", d_v_block_, kv_dim);
-
-    kernels::LaunchDFlashNonCausalAttention(
-        d_q_, d_injected_k_[i], d_injected_v_[i], d_k_block_, d_v_block_,
-        d_attn_out_, current_pos, std::min(current_pos, injected_context_len_),
-        block_count, df_cfg.sliding_window,
-        static_cast<std::uint32_t>(num_q_heads),
-        static_cast<std::uint32_t>(num_kv_heads),
-        static_cast<std::uint32_t>(head_dim), scale, stream_, history_capacity_,
-        d_attn_split_, attn_split_elements_);
-    emit("attention", d_attn_out_, q_dim);
-
-    RunBlockGemm(layer.attn_output, d_attn_out_, d_fused_features_, block_count,
-                 hidden_size, q_dim);
-    emit("attn_output", d_fused_features_, hidden_size);
-    const float* attn_residual_in = d_fused_features_;
-    if (df_cfg.has_dynamic_conv) {
-      kernels::LaunchDFlashGroupedDynamicConv(
-          d_fused_features_, d_dynamic_coefficients_,
-          static_cast<const float*>(dflash_layer.attention_conv_base.data),
-          d_conv_hidden_, block_count, hidden_size, df_cfg.conv_kernel_size,
-          df_cfg.conv_group_size, 1, stream_);
-      emit("attn_conv_out", d_conv_hidden_, hidden_size);
-      attn_residual_in = d_conv_hidden_;
-    }
-
-    LaunchBatchedResidualAdd(d_block_hidden_, attn_residual_in, d_block_hidden_,
-                             block_count, hidden_size, stream_);
-    emit("attn_residual", d_block_hidden_, hidden_size);
-
-    LaunchBatchedRMSNorm(d_block_hidden_,
-                         static_cast<const float*>(layer.ffn_norm.data),
-                         d_block_normed_, nullptr, block_count, hidden_size,
-                         weights.config.norm_eps_pre, stream_);
-    emit("ffn_norm", d_block_normed_, hidden_size);
-
-    const float* ffn_in = d_block_normed_;
-    if (df_cfg.has_dynamic_conv) {
-      RunBlockGemm(dflash_layer.ffn_conv_projection, d_block_normed_,
-                   d_dynamic_coefficients_, block_count, dynamic_size,
-                   hidden_size);
-      kernels::LaunchDFlashGroupedDynamicConv(
-          d_block_normed_, d_dynamic_coefficients_,
-          static_cast<const float*>(dflash_layer.ffn_conv_base.data),
-          d_conv_hidden_, block_count, hidden_size, df_cfg.conv_kernel_size,
-          df_cfg.conv_group_size, 0, stream_);
-      emit("ffn_conv_in", d_conv_hidden_, hidden_size);
-      ffn_in = d_conv_hidden_;
-    }
-
-    RunBlockGemm(layer.ffn_gate, ffn_in, d_ffn_gate_, block_count,
-                 intermediate_size, hidden_size);
-    RunBlockGemm(layer.ffn_up, ffn_in, d_ffn_up_, block_count,
-                 intermediate_size, hidden_size);
-    kernels::LaunchDFlashSiLUMul(d_ffn_gate_, d_ffn_up_,
-                                 block_count * intermediate_size, stream_);
-    RunBlockGemm(layer.ffn_down, d_ffn_gate_, d_ffn_down_, block_count,
-                 hidden_size, intermediate_size);
-    emit("ffn_down", d_ffn_down_, hidden_size);
-
-    const float* ffn_residual_in = d_ffn_down_;
-    if (df_cfg.has_dynamic_conv) {
-      kernels::LaunchDFlashGroupedDynamicConv(
-          d_ffn_down_, d_dynamic_coefficients_,
-          static_cast<const float*>(dflash_layer.ffn_conv_base.data),
-          d_conv_hidden_, block_count, hidden_size, df_cfg.conv_kernel_size,
-          df_cfg.conv_group_size, 1, stream_);
-      emit("ffn_conv_out", d_conv_hidden_, hidden_size);
-      ffn_residual_in = d_conv_hidden_;
-    }
-
-    LaunchBatchedResidualAdd(d_block_hidden_, ffn_residual_in, d_block_hidden_,
-                             block_count, hidden_size, stream_);
-    emit("output", d_block_hidden_, hidden_size);
-  }
-
-  LaunchBatchedRMSNorm(d_block_hidden_,
-                       static_cast<const float*>(weights.output_norm.data),
-                       d_block_normed_, nullptr, block_count, hidden_size,
-                       weights.config.norm_eps_pre, stream_);
-  TraceTensor(trace, "normalized", d_block_normed_, block_count * hidden_size,
-              stream_);
-  if (g_dspark_prof.on) {
-    HIP_CHECK(hipEventRecord(g_dspark_prof.ev[1], stream_));
-  }
-
-  std::vector<tokenization::TokenId> tokens(draft_count, 0);
-  const float* logit_hidden =
-      dspark_anchor ? d_block_normed_ : d_block_normed_ + hidden_size;
-  // Greedy, untraced blocks draft over the trimmed vocabulary; every other
-  // block keeps the full unembed. The head
-  // rows land slot-major with stride H in d_logits_, the tail rows
-  // slot-major with stride (V - T) in d_logits_tail_.
-  // Opt-in fallback: with the switch on, a greedy block trims only when
-  // the backend's per-request table fits this cycle (draft_subset); a miss
-  // keeps the full unembed below. With the switch off draft_subset is
-  // ignored and the trim decision is exactly the old one.
-  const bool vocab_fallback = DraftVocabFallbackEnabled();
-  const bool trimmed = draft_rows_ != 0 && temperature == 0.0F &&
-                       trace == nullptr && (!vocab_fallback || draft_subset);
-  const bool use_table = trimmed && vocab_fallback && d_draft_ids_ != nullptr;
-  if (trimmed) {
-    RunBlockGemm(weights.output, logit_hidden, d_logits_, draft_count,
-                 draft_head_rows_, hidden_size);
-    models::QwenTensorRef tail_weight = weights.output;
-    const std::size_t tail_offset =
-        static_cast<std::size_t>(draft_tail_start_) * draft_row_bytes_;
-    tail_weight.data =
-        static_cast<const std::uint8_t*>(weights.output.data) + tail_offset;
-    tail_weight.num_elements -=
-        static_cast<std::size_t>(draft_tail_start_) * hidden_size;
-    if (tail_weight.available_bytes !=
-        std::numeric_limits<std::size_t>::max()) {
-      tail_weight.available_bytes -= tail_offset;
-    }
-    RunBlockGemm(tail_weight, logit_hidden, d_logits_tail_, draft_count,
-                 vocab_size - draft_tail_start_, hidden_size);
-    if (use_table) {
-      // The request's gathered rare-token rows land slot-major with stride
-      // kDFlashDraftTableRows in d_draft_logits_; empty slots keep id -1
-      // and are masked by the selection scans.
-      models::QwenTensorRef table_weight = weights.output;
-      table_weight.data = d_draft_rows_;
-      table_weight.num_elements =
-          std::size_t{kDFlashDraftTableRows} * hidden_size;
-      table_weight.available_bytes =
-          std::size_t{kDFlashDraftTableRows} * draft_row_bytes_;
-      RunBlockGemm(table_weight, logit_hidden, d_draft_logits_, draft_count,
-                   kDFlashDraftTableRows, hidden_size);
-    }
-  } else {
-    RunBlockGemm(weights.output, logit_hidden, d_logits_, draft_count,
-                 vocab_size, hidden_size);
-  }
-  TraceTensor(trace, "logits", d_logits_, draft_count * vocab_size, stream_);
-  if (g_dspark_prof.on) {
-    HIP_CHECK(hipEventRecord(g_dspark_prof.ev[2], stream_));
-  }
-
   if (temperature > 0.0F) {
     const auto uniform_copy = hipMemcpyAsync(
         d_selector_uniforms_, sample_uniforms.data(),
@@ -1842,106 +1814,22 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
       throw std::runtime_error("DFlash GPU sampling upload failed");
     }
   }
-  if (df_cfg.has_selector) {
-    RunBlockGemm(weights.selector_hidden, d_block_normed_ + hidden_size,
-                 d_selector_hidden_, draft_count, df_cfg.selector_rank,
-                 hidden_size);
-    TraceTensor(trace, "selector_hidden", d_selector_hidden_,
-                draft_count * df_cfg.selector_rank, stream_);
-    const std::array sequences{kernels::DFlashSelectorSequence{
-        draft_count, temperature, df_cfg.selector_softcap}};
-    // SUPERROC_DFLASH_P_MIN (greedy only): the selector's vocabulary scan also
-    // accumulates each chunk's log-sum-exp, so the greedy finalize stores each
-    // slot's top-1 softmax probability as the confidence. Unset, or sampled,
-    // keeps today's 1.0 (greedy) and path probability (sampled) exactly.
-    const float p_min_gate = DsparkEnvFloat("SUPERROC_DFLASH_P_MIN", 0.0F);
-    const bool selector_p_gate =
-        out_confidences != nullptr && temperature == 0.0F &&
-        (p_min_gate > 0.0F || greedy_slot_probabilities_);
-    kernels::LaunchDFlashSelectorBatch(
-        d_logits_, d_selector_hidden_, weights.selector_predecessor.data,
-        weights.selector_successor.data, d_out_token_, d_confidences_,
-        d_ffn_gate_, reinterpret_cast<std::uint32_t*>(d_ffn_up_),
-        temperature > 0.0F ? d_selector_uniforms_ : nullptr,
-        out_candidate_ids != nullptr ? d_selector_candidate_ids_ : nullptr,
-        out_candidate_probabilities != nullptr
-            ? d_selector_candidate_probabilities_
-            : nullptr,
-        sequences, vocab_size, df_cfg.selector_rank, df_cfg.selector_top_k,
-        stream_, trimmed ? draft_head_rows_ : 0U,
-        trimmed ? d_logits_tail_ : nullptr, trimmed ? draft_tail_start_ : 0U,
-        selector_p_gate ? d_selector_lse_max_ : nullptr,
-        selector_p_gate ? d_selector_lse_sum_ : nullptr,
-        use_table ? d_draft_logits_ : nullptr,
-        use_table ? d_draft_ids_ : nullptr,
-        use_table ? kDFlashDraftTableRows : 0U);
-  } else {
-    const float slot_temperature =
-        df_cfg.sample_from_anchor ? temperature : 0.0F;
-    const float* markov_hidden =
-        dspark_anchor ? d_block_normed_ : d_block_normed_ + hidden_size;
-    {
-      const float p_min = df_cfg.has_confidence_head
-                              ? DsparkEnvFloat("SUPERROC_DSPARK_CONF_MIN", 0.5F)
-                              : 0.0F;
-      std::uint32_t kept = 0;
-      for (std::uint32_t slot = 0; slot < draft_count; ++slot) {
-        kernels::LaunchDSparkMarkovSelect(
-            d_logits_ + static_cast<std::size_t>(slot) *
-                            (trimmed ? draft_head_rows_ : vocab_size),
-            trimmed ? draft_head_rows_ : 0U, trimmed ? draft_tail_start_ : 0U,
-            trimmed ? d_logits_tail_ + static_cast<std::size_t>(slot) *
-                                           (vocab_size - draft_tail_start_)
-                    : nullptr,
-            markov_hidden + slot * hidden_size, weights.markov_w1.data,
-            weights.markov_w2.data,
-            weights.conf_proj.empty()
-                ? nullptr
-                : static_cast<const float*>(weights.conf_proj.data),
-            weights.conf_proj_bias.empty()
-                ? nullptr
-                : static_cast<const float*>(weights.conf_proj_bias.data),
-            d_out_token_ + slot, d_confidences_ + slot, d_ffn_gate_,
-            reinterpret_cast<std::uint32_t*>(d_ffn_up_),
-            slot_temperature > 0.0F ? d_selector_uniforms_ + slot : nullptr,
-            out_candidate_ids != nullptr
-                ? d_selector_candidate_ids_ +
-                      static_cast<std::size_t>(slot) * df_cfg.selector_top_k
-                : nullptr,
-            out_candidate_probabilities != nullptr
-                ? d_selector_candidate_probabilities_ +
-                      static_cast<std::size_t>(slot) * df_cfg.selector_top_k
-                : nullptr,
-            1, static_cast<std::uint32_t>(vocab_size),
-            static_cast<std::uint32_t>(hidden_size), df_cfg.markov_rank,
-            df_cfg.selector_top_k, slot_temperature, stream_,
-            use_table ? d_draft_logits_ + static_cast<std::size_t>(slot) *
-                                              kDFlashDraftTableRows
-                      : nullptr,
-            use_table ? d_draft_ids_ : nullptr,
-            use_table ? kDFlashDraftTableRows : 0U);
-        ++kept;
-        if (p_min > 0.0F) {
-          float slot_conf = 1.0F;
-          HIP_CHECK(hipMemcpyAsync(&slot_conf, d_confidences_ + slot,
-                                   sizeof(float), hipMemcpyDeviceToHost,
-                                   stream_));
-          HIP_CHECK(hipStreamSynchronize(stream_));
-          if (slot_conf < p_min) {
-            --kept;
-            break;
-          }
-        }
-      }
-      draft_count = kept;
-    }
-  }
-  tokens.resize(draft_count);
+
+  const bool want_candidates = out_candidate_ids != nullptr;
+  const bool want_candidate_probabilities =
+      out_candidate_probabilities != nullptr;
+  draft_count = EnqueueBlock(
+      block_count, draft_count, current_pos, temperature, dspark_anchor,
+      trimmed, use_shortlist, use_table, selector_p_gate, want_candidates,
+      want_candidate_probabilities, path_share, presence84, trace);
+
+  std::vector<tokenization::TokenId> tokens(draft_count, 0);
   if (g_dspark_prof.on) {
     HIP_CHECK(hipEventRecord(g_dspark_prof.ev[3], stream_));
   }
   if (draft_count == 0) {
     if (g_dspark_prof.on) {
+      HIP_CHECK(hipEventRecord(g_dspark_prof.ev[5], stream_));
       HIP_CHECK(hipEventRecord(g_dspark_prof.ev[4], stream_));
     }
     if (hipStreamSynchronize(stream_) != hipSuccess) {
@@ -2011,6 +1899,412 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
   g_dspark_prof.Record(draft_count);
 
   return tokens;
+}
+
+std::uint32_t QwenDFlashGpuExecutor::EnqueueBlock(
+    std::uint32_t block_count, std::uint32_t draft_count,
+    std::uint32_t current_pos, float temperature, bool dspark_anchor,
+    bool trimmed, bool use_shortlist, bool use_table, bool selector_p_gate,
+    bool want_candidates, bool want_candidate_probabilities, bool path_share,
+    const std::uint32_t* presence84, const DFlashTrace& trace) {
+  const auto& weights = model_->GetWeights();
+  const auto& cfg = model_->GetConfig();
+  const auto& df_cfg = model_->GetDFlashConfig();
+  const std::size_t hidden_size = cfg.hidden_size;
+  const std::size_t intermediate_size = cfg.intermediate_size;
+  const std::size_t num_q_heads = cfg.num_attention_heads;
+  const std::size_t num_kv_heads = cfg.num_key_value_heads;
+  const std::size_t head_dim = cfg.head_dim;
+  const std::size_t q_dim = cfg.AttentionSize();
+  const std::size_t kv_dim = static_cast<std::size_t>(num_kv_heads) * head_dim;
+  const std::size_t vocab_size = cfg.vocab_size;
+  const float scale = 1.0F / std::sqrt(static_cast<float>(head_dim));
+  const std::size_t dynamic_size = df_cfg.DynamicCoefficientCount(hidden_size);
+
+  if (weights.token_embedding.data != nullptr) {
+    LaunchBatchedEmbeddingLookup(
+        weights.token_embedding.data, weights.token_embedding.type,
+        d_out_token_, d_block_hidden_, block_count, hidden_size, stream_);
+  }
+  if (!weights.embedding_norm.empty()) {
+    // A target that normalizes its token embedding (Inkling 2): every block
+    // row, anchor and masks, enters the stack normalized.
+    LaunchBatchedRMSNorm(d_block_hidden_,
+                         static_cast<const float*>(weights.embedding_norm.data),
+                         d_block_normed_, nullptr, block_count, hidden_size,
+                         weights.config.norm_eps_pre, stream_);
+    HIP_CHECK(hipMemcpyAsync(d_block_hidden_, d_block_normed_,
+                             block_count * hidden_size * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream_));
+  }
+  TraceTensor(trace, "embedding", d_block_hidden_, block_count * hidden_size,
+              stream_);
+
+  // Borrow the BF16 conversion buffer on this same draft stream. Allocate()
+  // guarantees at least block_size * intermediate_size elements. The callback
+  // checks the padded Q8_1 size and reserves group storage after the input.
+  // This scope excludes context injection, batching, traces and sampling.
+  const auto project77 = [&](unsigned bit, const models::QwenTensorRef& w,
+                             const models::QwenTensorRef* up, const float* x,
+                             float* y, std::size_t n, std::size_t m,
+                             std::size_t k) {
+    if (!(draft77_mode_ & bit) || !draft77_op_ || trace || temperature != 0.F ||
+        want_candidates || want_candidate_probabilities)
+      return false;
+    const auto bytes = std::size_t(df_cfg.block_size) * intermediate_size *
+                       sizeof(hip_bfloat16);
+    const bool used =
+        draft77_op_(bit, w, up, x, y, n, m, k, d_bf16_input_, bytes, stream_);
+    if (used && !(draft77_seen_ & bit)) {
+      draft77_seen_ |= bit;
+      std::fprintf(stderr, "Q4_DRAFT77 op=%u type=%u rows=%zu m=%zu k=%zu\n",
+                   bit, unsigned(w.type), n, m, k);
+    }
+    return used;
+  };
+
+  // Five DFlash-2 decoder blocks.
+  for (std::size_t i = 0; i < df_cfg.num_layers; ++i) {
+    const auto& dflash_layer = weights.layers[i];
+    const auto& layer = dflash_layer.transformer;
+    const auto emit = [&](std::string_view stage, const float* data,
+                          std::size_t width) {
+      if (trace)
+        TraceTensor(trace,
+                    "layer." + std::to_string(i) + "." + std::string(stage),
+                    data, block_count * width, stream_);
+    };
+
+    LaunchBatchedRMSNorm(d_block_hidden_,
+                         static_cast<const float*>(layer.attn_norm.data),
+                         d_block_normed_, nullptr, block_count, hidden_size,
+                         weights.config.norm_eps_pre, stream_);
+    emit("attn_norm", d_block_normed_, hidden_size);
+
+    const float* attn_in = d_block_normed_;
+    if (df_cfg.has_dynamic_conv) {
+      RunBlockGemm(dflash_layer.attention_conv_projection, d_block_normed_,
+                   d_dynamic_coefficients_, block_count, dynamic_size,
+                   hidden_size);
+      kernels::LaunchDFlashGroupedDynamicConv(
+          d_block_normed_, d_dynamic_coefficients_,
+          static_cast<const float*>(dflash_layer.attention_conv_base.data),
+          d_conv_hidden_, block_count, hidden_size, df_cfg.conv_kernel_size,
+          df_cfg.conv_group_size, 0, stream_);
+      emit("attn_conv_in", d_conv_hidden_, hidden_size);
+      attn_in = d_conv_hidden_;
+    }
+
+    RunBlockGemm(layer.attn_q, attn_in, d_q_, block_count, q_dim, hidden_size);
+    RunBlockGemm(layer.attn_k, attn_in, d_k_block_, block_count, kv_dim,
+                 hidden_size);
+    RunBlockGemm(layer.attn_v, attn_in, d_v_block_, block_count, kv_dim,
+                 hidden_size);
+
+    NormalizeAndRotateQK(d_q_, d_k_block_,
+                         static_cast<const float*>(layer.attn_q_norm.data),
+                         static_cast<const float*>(layer.attn_k_norm.data), cfg,
+                         num_q_heads, block_count, current_pos, stream_);
+    emit("q", d_q_, q_dim);
+    emit("k", d_k_block_, kv_dim);
+    emit("v", d_v_block_, kv_dim);
+
+    if (!BenchSkipDflashAttn()) {
+      const std::uint32_t history_length =
+          std::min(current_pos, injected_context_len_);
+      // Rows route only past the drafter window edge: untruncated histories
+      // stay on the wave route (it measured slower below the window).
+      const bool rows_route =
+          UseDflashAttnRows() && !df_cfg.causal && df_cfg.sliding_window != 0 &&
+          current_pos + static_cast<std::uint32_t>(block_count) >
+              df_cfg.sliding_window &&
+          kernels::DFlashAttentionSplitRowsFits(
+              static_cast<std::uint32_t>(block_count),
+              static_cast<std::uint32_t>(num_q_heads),
+              static_cast<std::uint32_t>(num_kv_heads),
+              static_cast<std::uint32_t>(head_dim));
+      if (rows_route) {
+        kernels::LaunchDFlashNonCausalAttentionSplitRows(
+            d_q_, d_injected_k_[i], d_injected_v_[i], d_k_block_, d_v_block_,
+            d_attn_out_, current_pos, history_length,
+            static_cast<std::uint32_t>(block_count), df_cfg.sliding_window,
+            static_cast<std::uint32_t>(num_q_heads),
+            static_cast<std::uint32_t>(num_kv_heads),
+            static_cast<std::uint32_t>(head_dim), scale, stream_,
+            history_capacity_, d_attn_split_, attn_split_elements_, 0);
+      } else {
+        kernels::LaunchDFlashNonCausalAttention(
+            d_q_, d_injected_k_[i], d_injected_v_[i], d_k_block_, d_v_block_,
+            d_attn_out_, current_pos, history_length,
+            static_cast<std::uint32_t>(block_count), df_cfg.sliding_window,
+            static_cast<std::uint32_t>(num_q_heads),
+            static_cast<std::uint32_t>(num_kv_heads),
+            static_cast<std::uint32_t>(head_dim), scale, stream_,
+            history_capacity_, d_attn_split_, attn_split_elements_,
+            df_cfg.causal);
+      }
+    }
+    emit("attention", d_attn_out_, q_dim);
+
+    RunBlockGemm(layer.attn_output, d_attn_out_, d_fused_features_, block_count,
+                 hidden_size, q_dim);
+    emit("attn_output", d_fused_features_, hidden_size);
+    const float* attn_residual_in = d_fused_features_;
+    if (df_cfg.has_dynamic_conv) {
+      kernels::LaunchDFlashGroupedDynamicConv(
+          d_fused_features_, d_dynamic_coefficients_,
+          static_cast<const float*>(dflash_layer.attention_conv_base.data),
+          d_conv_hidden_, block_count, hidden_size, df_cfg.conv_kernel_size,
+          df_cfg.conv_group_size, 1, stream_);
+      emit("attn_conv_out", d_conv_hidden_, hidden_size);
+      attn_residual_in = d_conv_hidden_;
+    }
+
+    LaunchBatchedResidualAdd(d_block_hidden_, attn_residual_in, d_block_hidden_,
+                             block_count, hidden_size, stream_);
+    emit("attn_residual", d_block_hidden_, hidden_size);
+
+    LaunchBatchedRMSNorm(d_block_hidden_,
+                         static_cast<const float*>(layer.ffn_norm.data),
+                         d_block_normed_, nullptr, block_count, hidden_size,
+                         weights.config.norm_eps_pre, stream_);
+    emit("ffn_norm", d_block_normed_, hidden_size);
+
+    const float* ffn_in = d_block_normed_;
+    if (df_cfg.has_dynamic_conv) {
+      RunBlockGemm(dflash_layer.ffn_conv_projection, d_block_normed_,
+                   d_dynamic_coefficients_, block_count, dynamic_size,
+                   hidden_size);
+      kernels::LaunchDFlashGroupedDynamicConv(
+          d_block_normed_, d_dynamic_coefficients_,
+          static_cast<const float*>(dflash_layer.ffn_conv_base.data),
+          d_conv_hidden_, block_count, hidden_size, df_cfg.conv_kernel_size,
+          df_cfg.conv_group_size, 0, stream_);
+      emit("ffn_conv_in", d_conv_hidden_, hidden_size);
+      ffn_in = d_conv_hidden_;
+    }
+
+    if (!project77(2, layer.ffn_gate, &layer.ffn_up, ffn_in, d_ffn_gate_,
+                   block_count, intermediate_size, hidden_size)) {
+      RunBlockGemm(layer.ffn_gate, ffn_in, d_ffn_gate_, block_count,
+                   intermediate_size, hidden_size);
+      RunBlockGemm(layer.ffn_up, ffn_in, d_ffn_up_, block_count,
+                   intermediate_size, hidden_size);
+      kernels::LaunchDFlashSiLUMul(d_ffn_gate_, d_ffn_up_,
+                                   block_count * intermediate_size, stream_);
+    }
+    if (!project77(4, layer.ffn_down, nullptr, d_ffn_gate_, d_ffn_down_,
+                   block_count, hidden_size, intermediate_size)) {
+      RunBlockGemm(layer.ffn_down, d_ffn_gate_, d_ffn_down_, block_count,
+                   hidden_size, intermediate_size);
+    }
+    emit("ffn_down", d_ffn_down_, hidden_size);
+
+    const float* ffn_residual_in = d_ffn_down_;
+    if (df_cfg.has_dynamic_conv) {
+      kernels::LaunchDFlashGroupedDynamicConv(
+          d_ffn_down_, d_dynamic_coefficients_,
+          static_cast<const float*>(dflash_layer.ffn_conv_base.data),
+          d_conv_hidden_, block_count, hidden_size, df_cfg.conv_kernel_size,
+          df_cfg.conv_group_size, 1, stream_);
+      emit("ffn_conv_out", d_conv_hidden_, hidden_size);
+      ffn_residual_in = d_conv_hidden_;
+    }
+
+    LaunchBatchedResidualAdd(d_block_hidden_, ffn_residual_in, d_block_hidden_,
+                             block_count, hidden_size, stream_);
+    emit("output", d_block_hidden_, hidden_size);
+  }
+
+  LaunchBatchedRMSNorm(d_block_hidden_,
+                       static_cast<const float*>(weights.output_norm.data),
+                       d_block_normed_, nullptr, block_count, hidden_size,
+                       weights.config.norm_eps_pre, stream_);
+  TraceTensor(trace, "normalized", d_block_normed_, block_count * hidden_size,
+              stream_);
+  if (g_dspark_prof.on) {
+    HIP_CHECK(hipEventRecord(g_dspark_prof.ev[1], stream_));
+  }
+
+  const float* logit_hidden =
+      dspark_anchor ? d_block_normed_ : d_block_normed_ + hidden_size;
+  // `trimmed`, `use_shortlist` and `use_table` are the route flags
+  // ForwardBlock computed for this block (see there for their meaning).
+  if (trimmed) {
+    if (!project77(1, weights.output, nullptr, logit_hidden, d_logits_,
+                   draft_count, draft_head_rows_, hidden_size)) {
+      RunBlockGemm(weights.output, logit_hidden, d_logits_, draft_count,
+                   draft_head_rows_, hidden_size);
+    }
+    models::QwenTensorRef tail_weight = weights.output;
+    const std::size_t tail_offset =
+        static_cast<std::size_t>(draft_tail_start_) * draft_row_bytes_;
+    tail_weight.data =
+        static_cast<const std::uint8_t*>(weights.output.data) + tail_offset;
+    tail_weight.num_elements -=
+        static_cast<std::size_t>(draft_tail_start_) * hidden_size;
+    if (tail_weight.available_bytes !=
+        std::numeric_limits<std::size_t>::max()) {
+      tail_weight.available_bytes -= tail_offset;
+    }
+    RunBlockGemm(tail_weight, logit_hidden, d_logits_tail_, draft_count,
+                 vocab_size - draft_tail_start_, hidden_size);
+    if (use_table) {
+      // The request's gathered rare-token rows land slot-major with stride
+      // kDFlashDraftTableRows in d_draft_logits_; empty slots keep id -1
+      // and are masked by the selection scans.
+      models::QwenTensorRef table_weight = weights.output;
+      table_weight.data = d_draft_rows_;
+      table_weight.num_elements =
+          std::size_t{kDFlashDraftTableRows} * hidden_size;
+      table_weight.available_bytes =
+          std::size_t{kDFlashDraftTableRows} * draft_row_bytes_;
+      RunBlockGemm(table_weight, logit_hidden, d_draft_logits_, draft_count,
+                   kDFlashDraftTableRows, hidden_size);
+    }
+  } else {
+    if (use_shortlist &&
+        weights.output_shortlist.type == core::GgmlType::kQ2_K) {
+      kernels::LaunchDFlashQ2KHeadGemvWmma(
+          weights.output_shortlist.data, logit_hidden, d_logits_, draft_count,
+          static_cast<std::uint32_t>(vocab_size),
+          static_cast<std::uint32_t>(hidden_size), d_q2_act_scratch_,
+          q2_act_scratch_bytes_, stream_);
+    } else {
+      RunBlockGemm(use_shortlist ? weights.output_shortlist : weights.output,
+                   logit_hidden, d_logits_, draft_count, vocab_size,
+                   hidden_size);
+    }
+  }
+  TraceTensor(trace, "logits", d_logits_, draft_count * vocab_size, stream_);
+  if (g_dspark_prof.on) {
+    HIP_CHECK(hipEventRecord(g_dspark_prof.ev[2], stream_));
+  }
+
+  // Sampling uniforms were uploaded by ForwardBlock before this enqueue.
+  if (df_cfg.has_selector) {
+    RunBlockGemm(weights.selector_hidden, d_block_normed_ + hidden_size,
+                 d_selector_hidden_, draft_count, df_cfg.selector_rank,
+                 hidden_size);
+    TraceTensor(trace, "selector_hidden", d_selector_hidden_,
+                draft_count * df_cfg.selector_rank, stream_);
+    if (g_dspark_prof.on) {
+      HIP_CHECK(hipEventRecord(g_dspark_prof.ev[5], stream_));
+    }
+    const std::array sequences{kernels::DFlashSelectorSequence{
+        draft_count, temperature, df_cfg.selector_softcap, path_share,
+        presence84, bias84_}};
+    // `selector_p_gate` (SUPERROC_DFLASH_P_MIN, greedy only) is computed
+    // by ForwardBlock; see there.
+    if (use_shortlist) {
+      kernels::LaunchDFlashSelectorShortlistBatch(
+          d_logits_, weights.output.data, logit_hidden, d_selector_hidden_,
+          weights.selector_predecessor.data, weights.selector_successor.data,
+          d_out_token_, d_confidences_, d_ffn_gate_,
+          reinterpret_cast<std::uint32_t*>(d_ffn_up_),
+          temperature > 0.0F ? d_selector_uniforms_ : nullptr,
+          want_candidates ? d_selector_candidate_ids_ : nullptr,
+          want_candidate_probabilities ? d_selector_candidate_probabilities_
+                                       : nullptr,
+          sequences, static_cast<std::uint32_t>(vocab_size),
+          static_cast<std::uint32_t>(hidden_size), df_cfg.selector_rank,
+          df_cfg.selector_top_k, stream_,
+          selector_p_gate ? d_selector_lse_max_ : nullptr,
+          selector_p_gate ? d_selector_lse_sum_ : nullptr,
+          weights.output_shortlist.type == core::GgmlType::kQ2_K
+              ? ShortlistCap(df_cfg.selector_top_k)
+              : 0U,
+          weights.output_shortlist.type == core::GgmlType::kQ2_K &&
+                  RadixShortlistEnabled()
+              ? static_cast<void*>(d_radix_scratch_)
+              : nullptr,
+          weights.output_shortlist.type == core::GgmlType::kQ2_K &&
+                  RadixShortlistEnabled()
+              ? radix_scratch_bytes_
+              : 0U);
+    } else {
+      kernels::LaunchDFlashSelectorBatch(
+          d_logits_, d_selector_hidden_, weights.selector_predecessor.data,
+          weights.selector_successor.data, d_out_token_, d_confidences_,
+          d_ffn_gate_, reinterpret_cast<std::uint32_t*>(d_ffn_up_),
+          temperature > 0.0F ? d_selector_uniforms_ : nullptr,
+          want_candidates ? d_selector_candidate_ids_ : nullptr,
+          want_candidate_probabilities ? d_selector_candidate_probabilities_
+                                       : nullptr,
+          sequences, vocab_size, df_cfg.selector_rank, df_cfg.selector_top_k,
+          stream_, trimmed ? draft_head_rows_ : 0U,
+          trimmed ? d_logits_tail_ : nullptr, trimmed ? draft_tail_start_ : 0U,
+          selector_p_gate ? d_selector_lse_max_ : nullptr,
+          selector_p_gate ? d_selector_lse_sum_ : nullptr,
+          use_table ? d_draft_logits_ : nullptr,
+          use_table ? d_draft_ids_ : nullptr,
+          use_table ? kDFlashDraftTableRows : 0U);
+    }
+  } else {
+    if (g_dspark_prof.on) {
+      HIP_CHECK(hipEventRecord(g_dspark_prof.ev[5], stream_));
+    }
+    const float slot_temperature =
+        df_cfg.sample_from_anchor ? temperature : 0.0F;
+    const float* markov_hidden =
+        dspark_anchor ? d_block_normed_ : d_block_normed_ + hidden_size;
+    {
+      const float p_min = df_cfg.has_confidence_head
+                              ? DsparkEnvFloat("SUPERROC_DSPARK_CONF_MIN", 0.5F)
+                              : 0.0F;
+      std::uint32_t kept = 0;
+      for (std::uint32_t slot = 0; slot < draft_count; ++slot) {
+        kernels::LaunchDSparkMarkovSelect(
+            d_logits_ + static_cast<std::size_t>(slot) *
+                            (trimmed ? draft_head_rows_ : vocab_size),
+            trimmed ? draft_head_rows_ : 0U, trimmed ? draft_tail_start_ : 0U,
+            trimmed ? d_logits_tail_ + static_cast<std::size_t>(slot) *
+                                           (vocab_size - draft_tail_start_)
+                    : nullptr,
+            markov_hidden + slot * hidden_size, weights.markov_w1.data,
+            weights.markov_w2.data,
+            weights.conf_proj.empty()
+                ? nullptr
+                : static_cast<const float*>(weights.conf_proj.data),
+            weights.conf_proj_bias.empty()
+                ? nullptr
+                : static_cast<const float*>(weights.conf_proj_bias.data),
+            d_out_token_ + slot, d_confidences_ + slot, d_ffn_gate_,
+            reinterpret_cast<std::uint32_t*>(d_ffn_up_),
+            slot_temperature > 0.0F ? d_selector_uniforms_ + slot : nullptr,
+            want_candidates
+                ? d_selector_candidate_ids_ +
+                      static_cast<std::size_t>(slot) * df_cfg.selector_top_k
+                : nullptr,
+            want_candidate_probabilities
+                ? d_selector_candidate_probabilities_ +
+                      static_cast<std::size_t>(slot) * df_cfg.selector_top_k
+                : nullptr,
+            1, static_cast<std::uint32_t>(vocab_size),
+            static_cast<std::uint32_t>(hidden_size), df_cfg.markov_rank,
+            df_cfg.selector_top_k, slot_temperature, stream_,
+            use_table ? d_draft_logits_ + static_cast<std::size_t>(slot) *
+                                              kDFlashDraftTableRows
+                      : nullptr,
+            use_table ? d_draft_ids_ : nullptr,
+            use_table ? kDFlashDraftTableRows : 0U);
+        ++kept;
+        if (p_min > 0.0F) {
+          float slot_conf = 1.0F;
+          HIP_CHECK(hipMemcpyAsync(&slot_conf, d_confidences_ + slot,
+                                   sizeof(float), hipMemcpyDeviceToHost,
+                                   stream_));
+          HIP_CHECK(hipStreamSynchronize(stream_));
+          if (slot_conf < p_min) {
+            --kept;
+            break;
+          }
+        }
+      }
+      draft_count = kept;
+    }
+  }
+  return draft_count;
 }
 
 }  // namespace superroc::hip

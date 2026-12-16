@@ -341,6 +341,105 @@ void WriteBinaryFile(const std::filesystem::path& path,
   Expect(out.good(), "Write GGUF test shard");
 }
 
+void TestLoomGgufImport() {
+  namespace fs = std::filesystem;
+  using Reader = superroc::core::GgufReader;
+  const auto root =
+      fs::temp_directory_path() /
+      ("superroc-loom-gguf-" + std::to_string(static_cast<long>(getpid())));
+  const auto package = root / "local package";
+  const auto path = package / "model.json";
+  const auto request = "loom-gguf:" + package.string();
+  Expect(fs::create_directory(root), "Create new temporary package root");
+  fs::create_directories(package / "parameter");
+
+  auto weight = [&](const fs::path& dst, const std::string& arch, int index) {
+    GgufBuilder builder;
+    builder.AddMetadataString("general.architecture", arch);
+    if (index >= 0) {
+      builder.AddMetadataUint32("split.no", index);
+      builder.AddMetadataUint32("split.count", 2);
+      builder.AddMetadataInt32("split.tensors.count", 2);
+    }
+    builder.AddTensor(index == 1 ? "b" : "a", {4},
+                      superroc::core::GgmlType::kF32, 0);
+    WriteBinaryFile(dst, builder.Build(128));
+  };
+  const auto target = package / "parameter/model.gguf";
+  weight(target, "llama", -1);
+  weight(package / "parameter/model-00001.gguf", "qwen35", 0);
+  weight(package / "parameter/model-00002.gguf", "qwen35", 1);
+  weight(package / "unknown.gguf", "unknown", -1);
+  weight(root / "outside.gguf", "llama", -1);
+  fs::create_symlink(root / "outside.gguf", package / "escape.gguf");
+
+  const std::string one =
+      R"([{"path":"parameter/model.gguf","format":"gguf"}])";
+  const std::string split =
+      R"(["parameter/model-00001.gguf","parameter/model-00002.gguf"])";
+  auto card = [&](const std::string& files, const std::string& kind = "text",
+                  const std::string& other = "") {
+    const auto variant = [](const std::string& list) {
+      return R"({"services":{"language":{"parameters":{"model":{"files":)" +
+             list + R"(},"draft":{"files":["absent.gguf"]}}}}})";
+    };
+    std::ofstream out(path);
+    out << R"({"schema_version":1,"services":{"language":{"kind":")" << kind
+        << R"("}},"variants":{"a":)" << variant(files);
+    if (!other.empty())
+      out << R"(,"b":)" << variant(other);
+    out << R"(},"presets":{"p":{"variant":"a","service":"language"}}})";
+    Expect(out.good(), "Write model card");
+  };
+  std::string error;
+  auto reject = [&](const std::string& spec, std::string_view reason) {
+    error.clear();
+    Expect(!Reader::OpenFile(spec, &error) && error.find(reason) != error.npos,
+           "Expected rejection " + std::string(reason) + ", got " + error);
+  };
+  card(one, "text", one);
+  auto single = Reader::OpenFile(request, &error);
+  Expect(single &&
+             single->GetMetadataString("general.architecture") == "llama" &&
+             single->FindTensor("a"),
+         "Read unique target across variants: " + error);
+  Expect(!Reader::OpenFile(request, nullptr, Reader::FileRole::kSidecar),
+         "Do not silently use targets as sidecars");
+  Expect(
+      !Reader::OpenFile(path) && !Reader::OpenFile("loom:" + package.string()),
+      "Leave raw cards and Loom programs alone");
+  card(split, "text", one);
+  reject(request, "multiple text targets");
+  auto parts = Reader::OpenFile(request + "/model.json#p", &error,
+                                Reader::FileRole::kMetadata);
+  Expect(parts && parts->GetMappedRegions().size() == 2 &&
+             parts->FindTensor("a") && parts->FindTensor("b"),
+         "Load declared shards in order: " + error);
+  reject(request + "#missing", "missing");
+  card(one, "embedding");
+  reject(request, "no text");
+  card(R"(["parameter/model-00001.gguf"])");
+  reject(request, "count");
+  card(R"(["parameter/model-00002.gguf","parameter/model-00001.gguf"])");
+  reject(request, "order");
+  card(R"(["parameter/model.gguf","parameter/model.gguf"])");
+  reject(request, "duplicate");
+  card(R"(["unknown.gguf"])");
+  reject(request, "unsupported target architecture");
+  card(R"(["../outside.gguf"])");
+  reject(request, "package-relative");
+  card(R"(["escape.gguf"])");
+  reject(request, "inside the package");
+  card(R"([{"path":"parameter/model.gguf","format":"safetensors"}])");
+  reject(request, "directly readable GGUF");
+  card(R"(["missing.gguf"])");
+  reject(request, "missing.gguf");
+  std::ofstream(path) << R"({"schema_version":1,"schema_version":1})";
+  reject(request, "duplicate");
+  Expect(Reader::OpenFile(target) != nullptr, "Raw GGUF still works");
+  fs::remove_all(root);
+}
+
 void TestSplitGgufDiscovery() {
   const auto temp_dir =
       std::filesystem::temp_directory_path() /
@@ -761,6 +860,7 @@ int main() {
   TestBasicGgufParsing();
   TestQwen38_27BParsing();
   TestSplitGgufDiscovery();
+  TestLoomGgufImport();
   TestTensorOverlay();
   TestVisionExclusionValidation();
   TestQuantizationLabel();

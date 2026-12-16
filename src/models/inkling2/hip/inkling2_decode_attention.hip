@@ -4374,11 +4374,18 @@ __global__ void __launch_bounds__(kV2MThreads)
 // unit does not return the same bits for a zero weight times a nonzero
 // value), so a row's scores and partials are the one-row kernel's bits. The
 // combine runs per row after it.
-template <int kR>
+// kI8 reads the int8 shadow planes instead of the F16 planes: each staged
+// row expands to halves exactly as the one-row Inkling2DecodeAttentionV2Split
+// KernelV6I8 does (x * the row's [head][row] float scale), so a row's bits
+// equal the one-row int8 V6 path's bits — the same contract the F16 form
+// holds vs the F16 V6. The F16 instantiation keeps the old body.
+template <int kR, bool kI8>
 __global__ void __launch_bounds__(kV4Threads)
     Inkling2DecodeAttentionV6SharedRowsKernel(
         const float* q, std::uint32_t q_stride, const __half* k_base,
-        const __half* v_base, const float* table, std::uint32_t table_stride,
+        const __half* v_base, const std::int8_t* k8, const std::int8_t* v8,
+        const float* k8_scales, const float* v8_scales, const float* table,
+        std::uint32_t table_stride,
         float* scores, std::uint32_t scores_stride,
         std::uint32_t scores_row_stride, float* partials,
         std::uint32_t partials_row_stride, std::uint32_t heads,
@@ -4487,11 +4494,21 @@ __global__ void __launch_bounds__(kV4Threads)
     for (std::uint32_t i = tid; i < nu * k_vec_row; i += kV4Threads) {
       const std::uint32_t u = i / k_vec_row;
       const std::uint32_t vi = i % k_vec_row;
-      const __half* row = k_base + (kv_head_base + (hi - u)) * head_dim;
-      const float4 k4 = reinterpret_cast<const float4*>(row)[vi];
-      const __half* kh = reinterpret_cast<const __half*>(&k4);
-      for (std::uint32_t w = 0; w < 8U; ++w) {
-        k_lds[u * 136U + 8U * vi + w] = kh[w];
+      const std::size_t prow = kv_head_base + (hi - u);
+      if (kI8) {
+        const std::int8_t* src = k8 + prow * head_dim + 8U * vi;
+        const float s = k8_scales[prow];
+        for (std::uint32_t w = 0; w < 8U; ++w) {
+          k_lds[u * 136U + 8U * vi + w] =
+              __float2half(static_cast<float>(src[w]) * s);
+        }
+      } else {
+        const float4 k4 =
+            reinterpret_cast<const float4*>(k_base + prow * head_dim)[vi];
+        const __half* kh = reinterpret_cast<const __half*>(&k4);
+        for (std::uint32_t w = 0; w < 8U; ++w) {
+          k_lds[u * 136U + 8U * vi + w] = kh[w];
+        }
       }
     }
     __syncthreads();
@@ -4580,9 +4597,18 @@ __global__ void __launch_bounds__(kV4Threads)
       const std::uint32_t slice = (i % 16U) * 8U;
       uint4 v = make_uint4(0U, 0U, 0U, 0U);
       if (u < nu) {
-        const __half* row =
-            v_base + (kv_head_base + (hi - u)) * head_dim;
-        v = reinterpret_cast<const uint4*>(row + slice)[0];
+        const std::size_t prow = kv_head_base + (hi - u);
+        if (kI8) {
+          const std::int8_t* src = v8 + prow * head_dim + slice;
+          const float s = v8_scales[prow];
+          __half* vh8 = reinterpret_cast<__half*>(&v);
+          for (std::uint32_t w = 0; w < 8U; ++w) {
+            vh8[w] = __float2half(static_cast<float>(src[w]) * s);
+          }
+        } else {
+          v = reinterpret_cast<const uint4*>(v_base + prow * head_dim +
+                                             slice)[0];
+        }
       }
       const __half* vh = reinterpret_cast<const __half*>(&v);
       for (std::uint32_t w = 0; w < 8U; ++w) {
@@ -4683,6 +4709,1133 @@ __global__ void __launch_bounds__(kV4Threads)
   }
 }
 
+// Wave-per-row variant of the shared-rows kernel (selected by
+// SUPERROC_INK_DATTN_V6_WAVROW=1, default off). The default form runs the
+// rows serially per tile: kR WMMA + score + weight passes between barriers,
+// ~25 barriers per tile, and the per-row score loop uses 48 of 256 threads.
+// Here each 32-lane wave owns ONE row for all eight 16-dim slices: the row's
+// Q fragments live in registers, so per tile every wave runs its own row's
+// eight WMMA slices, score stores and weights in parallel, with five
+// barriers per tile. The s_frag / p_lds / s_red shared round-trips of the
+// default form disappear (per-row P slices and lane shuffles instead).
+// Bit contract: per (row, slice) the WMMA operands are the default form's,
+// each slice's C starts at zero and the d-ascending score adds match the
+// default form's wave-ascending s_frag reduce, so scores, m (an
+// order-free max) and the per-(row, slice) P x V accumulation chains are
+// bit-identical to the default kernel. Only l's partial grouping changes
+// (same w multiset summed per fixed (h, jj) then across the 16 jj lanes
+// ascending, instead of the 48-slot thread reduce), a rounding-level move
+// carried into out by the combine.
+template <int kR, bool kI8>
+__global__ void __launch_bounds__(kV4Threads)
+    Inkling2DecodeAttentionV6SharedRowsKernelWr(
+        const float* q, std::uint32_t q_stride, const __half* k_base,
+        const __half* v_base, const std::int8_t* k8, const std::int8_t* v8,
+        const float* k8_scales, const float* v8_scales, const float* table,
+        std::uint32_t table_stride,
+        float* scores, std::uint32_t scores_stride,
+        std::uint32_t scores_row_stride, float* partials,
+        std::uint32_t partials_row_stride, std::uint32_t heads,
+        std::uint32_t group, std::uint32_t head_dim, std::uint32_t plane_rows,
+        std::uint32_t pos0, std::uint32_t extent, std::uint32_t n_splits) {
+  static_assert(kR >= 2 && kR <= 8, "one wave per row");
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wave = tid >> 5U;
+  const std::uint32_t sub = lane & 15U;
+  const std::uint32_t half_id = lane >> 4U;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+  constexpr float kV6ScoreScale = 1.4142135623730951F;
+  constexpr std::uint32_t kKeys = 16U + kR - 1U;
+
+  std::uint32_t c0[kR], nc[kR], base[kR];
+  std::uint32_t nc_max = 0;
+#pragma unroll
+  for (int r = 0; r < kR; ++r) {
+    const std::uint32_t pos_r = pos0 + static_cast<std::uint32_t>(r);
+    const std::uint32_t n_r = pos_r + 1U < plane_rows ? pos_r + 1U : plane_rows;
+    c0[r] = (split * n_r) / n_splits;
+    nc[r] = ((split + 1) * n_r) / n_splits - c0[r];
+    base[r] = pos_r - c0[r];
+    nc_max = nc[r] > nc_max ? nc[r] : nc_max;
+  }
+
+  __shared__ __half s_qh[16][128];
+  __shared__ __half k_lds[kKeys * 136U];
+  __shared__ __half v_lds[128 * 24];
+  __shared__ __half p_wr[kR][16][24];
+  __shared__ float s_lred[kR][3][16];
+  __shared__ float s_mred[kR][3];
+
+  // This wave's row: all eight 16-dim Q fragments in registers, staged row
+  // by row through the one-row kernel's Q tile (live rows scaled by the
+  // f16-exact 2^-4, dead rows zero — the default form's staging).
+  inkling2_dattn_v6_v16h q_fr[8];
+#pragma unroll
+  for (int d = 0; d < 8; ++d) {
+    q_fr[d] = inkling2_dattn_v6_v16h{};
+  }
+#pragma unroll
+  for (int r = 0; r < kR; ++r) {
+    for (std::uint32_t i = tid; i < 16U * head_dim; i += kV4Threads) {
+      const std::uint32_t hr = i / head_dim;
+      const std::uint32_t d = i % head_dim;
+      float v = 0.0F;
+      if (hr < group) {
+        v = q[static_cast<std::size_t>(r) * q_stride +
+              (static_cast<std::size_t>(kv_head * group + hr)) * head_dim +
+              d] *
+            0.0625F;
+      }
+      s_qh[hr][d] = __float2half(v);
+    }
+    __syncthreads();
+    if (wave == r) {
+#pragma unroll
+      for (int d = 0; d < 8; ++d) {
+        q_fr[d] = Inkling2DattnV6LoadFrag(&s_qh[sub][d * 16U]);
+      }
+    }
+    __syncthreads();
+  }
+  // Dead head rows of this wave's P slice stay zero for the whole split
+  // (live rows are rewritten per tile before the P x V WMMA reads them).
+  if (wave < kR) {
+    for (std::uint32_t i = lane; i < (16U - group) * 16U; i += 32U) {
+      p_wr[wave][group + i / 16U][i % 16U] = __float2half(0.0F);
+    }
+  }
+
+  auto tile_jt = [&](int r, std::uint32_t t0) -> std::uint32_t {
+    return t0 >= nc[r] ? 0U : (t0 + 16U < nc[r] ? 16U : nc[r] - t0);
+  };
+  auto tile_hi = [&](std::uint32_t t0) -> std::uint32_t {
+    std::uint32_t hi = 0;
+#pragma unroll
+    for (int r = 0; r < kR; ++r) {
+      if (t0 < nc[r] && base[r] - t0 > hi) {
+        hi = base[r] - t0;
+      }
+    }
+    return hi;
+  };
+  auto tile_keys = [&](std::uint32_t t0, std::uint32_t hi) -> std::uint32_t {
+    std::uint32_t nu = 0;
+#pragma unroll
+    for (int r = 0; r < kR; ++r) {
+      const std::uint32_t jt = tile_jt(r, t0);
+      if (jt != 0) {
+        const std::uint32_t last = hi - (base[r] - t0) + jt;
+        nu = last > nu ? last : nu;
+      }
+    }
+    return nu;
+  };
+  const std::uint32_t k_vec_row = head_dim / 8U;
+  const std::uint32_t n_tiles = (nc_max + 15U) / 16U;
+
+  // Lane L owns the score pairs (h = 2i + L/16, jj = L%16), i = 0..7 — the
+  // WMMA C-fragment positions; the running max and sum below cover only
+  // the live ones (h < group, jj < jt).
+  float m_run[8];
+  float l_run[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    m_run[i] = kV2NegInf;
+    l_run[i] = 0.0F;
+  }
+
+  // Phase A: per tile, the union K rows once (all threads), then each
+  // wave scores its own row over all eight dim slices from registers.
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * 16U;
+    const std::uint32_t hi = tile_hi(t0);
+    const std::uint32_t nu = tile_keys(t0, hi);
+    for (std::uint32_t i = tid; i < nu * k_vec_row; i += kV4Threads) {
+      const std::uint32_t u = i / k_vec_row;
+      const std::uint32_t vi = i % k_vec_row;
+      const std::size_t prow = kv_head_base + (hi - u);
+      if (kI8) {
+        const std::int8_t* src = k8 + prow * head_dim + 8U * vi;
+        const float s = k8_scales[prow];
+        for (std::uint32_t w = 0; w < 8U; ++w) {
+          k_lds[u * 136U + 8U * vi + w] =
+              __float2half(static_cast<float>(src[w]) * s);
+        }
+      } else {
+        const float4 k4 =
+            reinterpret_cast<const float4*>(k_base + prow * head_dim)[vi];
+        const __half* kh = reinterpret_cast<const __half*>(&k4);
+        for (std::uint32_t w = 0; w < 8U; ++w) {
+          k_lds[u * 136U + 8U * vi + w] = kh[w];
+        }
+      }
+    }
+    __syncthreads();
+    if (wave < kR) {
+      const std::uint32_t jt = tile_jt(static_cast<int>(wave), t0);
+      if (jt != 0U) {
+        const std::uint32_t off = hi - (base[wave] - t0);
+        float sc[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          sc[i] = 0.0F;
+        }
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+          const inkling2_dattn_v6_v16h k_frag =
+              Inkling2DattnV6LoadFrag(&k_lds[(sub + off) * 136U + d * 16U]);
+          const inkling2_dattn_v6_v8f part =
+              Inkling2DattnV6Wmma(q_fr[d], k_frag, inkling2_dattn_v6_v8f{});
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            sc[i] += part[i];
+          }
+        }
+        const float* trow =
+            table + static_cast<std::size_t>(wave) * table_stride;
+        float* srow =
+            scores + static_cast<std::size_t>(wave) * scores_row_stride;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const std::uint32_t h =
+              2U * static_cast<std::uint32_t>(i) + half_id;
+          if (h < group && sub < jt) {
+            const std::uint32_t head = kv_head * group + h;
+            const std::uint32_t cell = c0[wave] + t0 + sub;
+            const std::uint32_t bucket = cell < extent ? cell : extent;
+            const float score =
+                sc[i] * kV6ScoreScale + trow[bucket * heads + head];
+            srow[static_cast<std::size_t>(head) * scores_stride + cell] =
+                score;
+            m_run[i] = score > m_run[i] ? score : m_run[i];
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Per-row maxima: reduce the 16 lanes that own head h's keys (xor masks
+  // below 16 keep the two half-wave head groups apart; max is order-free).
+  if (wave < kR) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float m = m_run[i];
+      m = fmaxf(m, __shfl_xor(m, 1U, 32U));
+      m = fmaxf(m, __shfl_xor(m, 2U, 32U));
+      m = fmaxf(m, __shfl_xor(m, 4U, 32U));
+      m = fmaxf(m, __shfl_xor(m, 8U, 32U));
+      m_run[i] = m;
+    }
+  }
+
+  // Phase B: per tile, the union V keys transposed once (all threads, keys
+  // past the union zero), then each wave writes its row's weights into its
+  // own P slice and runs its row's eight P x V slices.
+  inkling2_dattn_v6_v8f o_acc[8];
+#pragma unroll
+  for (int d = 0; d < 8; ++d) {
+    o_acc[d] = inkling2_dattn_v6_v8f{};
+  }
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * 16U;
+    const std::uint32_t hi = tile_hi(t0);
+    const std::uint32_t nu = tile_keys(t0, hi);
+    for (std::uint32_t i = tid; i < 24U * 16U; i += kV4Threads) {
+      const std::uint32_t u = i / 16U;
+      const std::uint32_t slice = (i % 16U) * 8U;
+      uint4 v = make_uint4(0U, 0U, 0U, 0U);
+      if (u < nu) {
+        const std::size_t prow = kv_head_base + (hi - u);
+        if (kI8) {
+          const std::int8_t* src = v8 + prow * head_dim + slice;
+          const float s = v8_scales[prow];
+          __half* vh8 = reinterpret_cast<__half*>(&v);
+          for (std::uint32_t w = 0; w < 8U; ++w) {
+            vh8[w] = __float2half(static_cast<float>(src[w]) * s);
+          }
+        } else {
+          v = reinterpret_cast<const uint4*>(v_base + prow * head_dim +
+                                             slice)[0];
+        }
+      }
+      const __half* vh = reinterpret_cast<const __half*>(&v);
+      for (std::uint32_t w = 0; w < 8U; ++w) {
+        v_lds[(slice + w) * 24U + u] = vh[w];
+      }
+    }
+    __syncthreads();
+    if (wave < kR) {
+      const std::uint32_t jt = tile_jt(static_cast<int>(wave), t0);
+      const std::uint32_t off = hi - (base[wave] - t0);
+      for (std::uint32_t qq = lane; qq < group * 16U; qq += 32U) {
+        const std::uint32_t h = qq / 16U;
+        const std::uint32_t jj = qq % 16U;
+        if (jj >= jt) {
+          p_wr[wave][h][jj] = __float2half(0.0F);
+        }
+      }
+      float* srow =
+          scores + static_cast<std::size_t>(wave) * scores_row_stride;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const std::uint32_t h =
+            2U * static_cast<std::uint32_t>(i) + half_id;
+        if (h < group && sub < jt) {
+          const std::uint32_t head = kv_head * group + h;
+          const std::uint32_t cell = c0[wave] + t0 + sub;
+          const float w = expf(
+              srow[static_cast<std::size_t>(head) * scores_stride + cell] -
+              m_run[i]);
+          p_wr[wave][h][sub] = __float2half(w);
+          l_run[i] += w;
+        }
+      }
+    }
+    __syncthreads();
+    if (wave < kR) {
+      const std::uint32_t jt = tile_jt(static_cast<int>(wave), t0);
+      if (jt != 0U) {
+        const std::uint32_t off = hi - (base[wave] - t0);
+        const inkling2_dattn_v6_v16h p_frag =
+            Inkling2DattnV6LoadFrag(&p_wr[wave][sub][0]);
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+          union {
+            inkling2_dattn_v6_v16h f;
+            __half hv[16];
+          } vf;
+          const __half* vrow = &v_lds[(static_cast<std::uint32_t>(d) * 16U +
+                                       sub) * 24U + off];
+#pragma unroll
+          for (std::uint32_t k = 0; k < 16U; ++k) {
+            vf.hv[k] = k < jt ? vrow[k] : __float2half(0.0F);
+          }
+          o_acc[d] = Inkling2DattnV6Wmma(p_frag, vf.f, o_acc[d]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Epilogue: per-row head maxima and lane-partial sums to shared; one
+  // thread per (row, head) sums the 16 jj lanes ascending, exactly the
+  // default form's partial order up to the grouping change above.
+  if (wave < kR) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const std::uint32_t h =
+          2U * static_cast<std::uint32_t>(i) + half_id;
+      if (h < group) {
+        s_lred[wave][h][sub] = l_run[i];
+        if (sub == 0U) {
+          s_mred[wave][h] = m_run[i];
+        }
+      }
+    }
+  }
+  __syncthreads();
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  if (tid < static_cast<std::uint32_t>(kR) * group) {
+    const std::uint32_t r = tid / group;
+    const std::uint32_t h = tid % group;
+    float l = 0.0F;
+    for (std::uint32_t jj = 0; jj < 16U; ++jj) {
+      l += s_lred[r][h][jj];
+    }
+    const std::uint32_t head = kv_head * group + h;
+    float* prow = partials + static_cast<std::size_t>(r) * partials_row_stride +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      row_elems;
+    prow[0] = s_mred[r][h];
+    prow[1] = l;
+  }
+  if (wave < kR) {
+#pragma unroll
+    for (int d = 0; d < 8; ++d) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const std::uint32_t hr =
+            2U * static_cast<std::uint32_t>(i) + half_id;
+        if (hr < group) {
+          const std::uint32_t head = kv_head * group + hr;
+          float* prow =
+              partials +
+              static_cast<std::size_t>(wave) * partials_row_stride +
+              (static_cast<std::size_t>(head) * n_splits + split) *
+                  row_elems;
+          prow[2 + static_cast<std::uint32_t>(d) * 16U + sub] = o_acc[d][i];
+        }
+      }
+    }
+  }
+}
+
+
+// Fused-phase variant of the wave-per-row kernel (SUPERROC_INK_DATTN_V6_WAVROW=1
+// plus SUPERROC_INK_DATTN_V6_FUSED=1, both default off). The Wr form above
+// writes every raw score to the global scores plane in Phase A and reads it
+// back in a second per-tile pass in Phase B, after a global max reduction:
+// ~350 MB of scores round-trip per 8-row step at 29K cells, five barriers per
+// tile, two passes over the staged tiles. This variant runs ONE pass: per
+// tile it stages the union K rows and the transposed union V tile together,
+// then each wave scores its row, folds the tile into the running softmax
+// state ONLINE (per-(row, head) tile max over the same xor masks, l and o
+// rescaled by exp(old_max - new_max)) and runs the same tile's P x V slices.
+// Raw scores never leave the kernel; three barriers per tile. Contract vs
+// the default kernel: m stays exact (order-free max of the same scores);
+// l and o carry the online rescale rounding, so out is not bit-identical -
+// the gates are the tolerance mode of inkling2_verify_shared_test
+// (SUPERROC_INK_TEST_ATOL for out, SUPERROC_INK_TEST_POATOL for the
+// partials' o slots) and greedy texts.
+template <int kR, bool kI8>
+__global__ void __launch_bounds__(kV4Threads)
+    Inkling2DecodeAttentionV6SharedRowsKernelWrF(
+        const float* q, std::uint32_t q_stride, const __half* k_base,
+        const __half* v_base, const std::int8_t* k8, const std::int8_t* v8,
+        const float* k8_scales, const float* v8_scales, const float* table,
+        std::uint32_t table_stride, float* /*scores*/,
+        std::uint32_t /*scores_stride*/, std::uint32_t /*scores_row_stride*/,
+        float* partials, std::uint32_t partials_row_stride,
+        std::uint32_t heads, std::uint32_t group, std::uint32_t head_dim,
+        std::uint32_t plane_rows, std::uint32_t pos0, std::uint32_t extent,
+        std::uint32_t n_splits) {
+  static_assert(kR >= 2 && kR <= 8, "one wave per row");
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wave = tid >> 5U;
+  const std::uint32_t sub = lane & 15U;
+  const std::uint32_t half_id = lane >> 4U;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+  constexpr float kV6ScoreScale = 1.4142135623730951F;
+  constexpr std::uint32_t kKeys = 16U + kR - 1U;
+
+  std::uint32_t c0[kR], nc[kR], base[kR];
+  std::uint32_t nc_max = 0;
+#pragma unroll
+  for (int r = 0; r < kR; ++r) {
+    const std::uint32_t pos_r = pos0 + static_cast<std::uint32_t>(r);
+    const std::uint32_t n_r = pos_r + 1U < plane_rows ? pos_r + 1U : plane_rows;
+    c0[r] = (split * n_r) / n_splits;
+    nc[r] = ((split + 1) * n_r) / n_splits - c0[r];
+    base[r] = pos_r - c0[r];
+    nc_max = nc[r] > nc_max ? nc[r] : nc_max;
+  }
+
+  __shared__ __half s_qh[16][128];
+  __shared__ __half k_lds[kKeys * 136U];
+  __shared__ __half v_lds[128 * 24];
+  __shared__ __half p_wr[kR][16][24];
+  __shared__ float s_lred[kR][3][16];
+  __shared__ float s_mred[kR][3];
+
+  inkling2_dattn_v6_v16h q_fr[8];
+#pragma unroll
+  for (int d = 0; d < 8; ++d) {
+    q_fr[d] = inkling2_dattn_v6_v16h{};
+  }
+#pragma unroll
+  for (int r = 0; r < kR; ++r) {
+    for (std::uint32_t i = tid; i < 16U * head_dim; i += kV4Threads) {
+      const std::uint32_t hr = i / head_dim;
+      const std::uint32_t d = i % head_dim;
+      float v = 0.0F;
+      if (hr < group) {
+        v = q[static_cast<std::size_t>(r) * q_stride +
+              (static_cast<std::size_t>(kv_head * group + hr)) * head_dim +
+              d] *
+            0.0625F;
+      }
+      s_qh[hr][d] = __float2half(v);
+    }
+    __syncthreads();
+    if (wave == r) {
+#pragma unroll
+      for (int d = 0; d < 8; ++d) {
+        q_fr[d] = Inkling2DattnV6LoadFrag(&s_qh[sub][d * 16U]);
+      }
+    }
+    __syncthreads();
+  }
+  if (wave < kR) {
+    for (std::uint32_t i = lane; i < (16U - group) * 16U; i += 32U) {
+      p_wr[wave][group + i / 16U][i % 16U] = __float2half(0.0F);
+    }
+  }
+
+  auto tile_jt = [&](int r, std::uint32_t t0) -> std::uint32_t {
+    return t0 >= nc[r] ? 0U : (t0 + 16U < nc[r] ? 16U : nc[r] - t0);
+  };
+  auto tile_hi = [&](std::uint32_t t0) -> std::uint32_t {
+    std::uint32_t hi = 0;
+#pragma unroll
+    for (int r = 0; r < kR; ++r) {
+      if (t0 < nc[r] && base[r] - t0 > hi) {
+        hi = base[r] - t0;
+      }
+    }
+    return hi;
+  };
+  auto tile_keys = [&](std::uint32_t t0, std::uint32_t hi) -> std::uint32_t {
+    std::uint32_t nu = 0;
+#pragma unroll
+    for (int r = 0; r < kR; ++r) {
+      const std::uint32_t jt = tile_jt(r, t0);
+      if (jt != 0) {
+        const std::uint32_t last = hi - (base[r] - t0) + jt;
+        nu = last > nu ? last : nu;
+      }
+    }
+    return nu;
+  };
+  const std::uint32_t k_vec_row = head_dim / 8U;
+  const std::uint32_t n_tiles = (nc_max + 15U) / 16U;
+
+  float m_run[8];
+  float l_run[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    m_run[i] = kV2NegInf;
+    l_run[i] = 0.0F;
+  }
+  inkling2_dattn_v6_v8f o_acc[8];
+#pragma unroll
+  for (int d = 0; d < 8; ++d) {
+    o_acc[d] = inkling2_dattn_v6_v8f{};
+  }
+
+  // One pass over the tiles: K and V staged together, then per wave the
+  // online softmax update (tile max, rescale, weights) and the same tile's
+  // P x V slices. Empty tiles (jt == 0) leave the running state untouched.
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * 16U;
+    const std::uint32_t hi = tile_hi(t0);
+    const std::uint32_t nu = tile_keys(t0, hi);
+    for (std::uint32_t i = tid; i < nu * k_vec_row; i += kV4Threads) {
+      const std::uint32_t u = i / k_vec_row;
+      const std::uint32_t vi = i % k_vec_row;
+      const std::size_t prow = kv_head_base + (hi - u);
+      if (kI8) {
+        const std::int8_t* src = k8 + prow * head_dim + 8U * vi;
+        const float s = k8_scales[prow];
+        for (std::uint32_t w = 0; w < 8U; ++w) {
+          k_lds[u * 136U + 8U * vi + w] =
+              __float2half(static_cast<float>(src[w]) * s);
+        }
+      } else {
+        const float4 k4 =
+            reinterpret_cast<const float4*>(k_base + prow * head_dim)[vi];
+        const __half* kh = reinterpret_cast<const __half*>(&k4);
+        for (std::uint32_t w = 0; w < 8U; ++w) {
+          k_lds[u * 136U + 8U * vi + w] = kh[w];
+        }
+      }
+    }
+    for (std::uint32_t i = tid; i < 24U * 16U; i += kV4Threads) {
+      const std::uint32_t u = i / 16U;
+      const std::uint32_t slice = (i % 16U) * 8U;
+      uint4 v = make_uint4(0U, 0U, 0U, 0U);
+      if (u < nu) {
+        const std::size_t prow = kv_head_base + (hi - u);
+        if (kI8) {
+          const std::int8_t* src = v8 + prow * head_dim + slice;
+          const float s = v8_scales[prow];
+          __half* vh8 = reinterpret_cast<__half*>(&v);
+          for (std::uint32_t w = 0; w < 8U; ++w) {
+            vh8[w] = __float2half(static_cast<float>(src[w]) * s);
+          }
+        } else {
+          v = reinterpret_cast<const uint4*>(v_base + prow * head_dim +
+                                             slice)[0];
+        }
+      }
+      const __half* vh = reinterpret_cast<const __half*>(&v);
+      for (std::uint32_t w = 0; w < 8U; ++w) {
+        v_lds[(slice + w) * 24U + u] = vh[w];
+      }
+    }
+    __syncthreads();
+    if (wave < kR) {
+      const std::uint32_t jt = tile_jt(static_cast<int>(wave), t0);
+      if (jt != 0U) {
+        const std::uint32_t off = hi - (base[wave] - t0);
+        float sc[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          sc[i] = 0.0F;
+        }
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+          const inkling2_dattn_v6_v16h k_frag =
+              Inkling2DattnV6LoadFrag(&k_lds[(sub + off) * 136U + d * 16U]);
+          const inkling2_dattn_v6_v8f part =
+              Inkling2DattnV6Wmma(q_fr[d], k_frag, inkling2_dattn_v6_v8f{});
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            sc[i] += part[i];
+          }
+        }
+        const float* trow =
+            table + static_cast<std::size_t>(wave) * table_stride;
+        float score[8];
+        float m_t[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          score[i] = 0.0F;
+          m_t[i] = kV2NegInf;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const std::uint32_t h =
+              2U * static_cast<std::uint32_t>(i) + half_id;
+          if (h < group && sub < jt) {
+            const std::uint32_t head = kv_head * group + h;
+            const std::uint32_t cell = c0[wave] + t0 + sub;
+            const std::uint32_t bucket = cell < extent ? cell : extent;
+            score[i] = sc[i] * kV6ScoreScale + trow[bucket * heads + head];
+            m_t[i] = score[i] > m_t[i] ? score[i] : m_t[i];
+          }
+        }
+        // Per-(row, head) tile max across the 16 jj lanes (xor masks below
+        // 16 keep the two half-wave head groups apart; max is order-free),
+        // then the online rescale factors. Dead heads keep corr = 1 so the
+        // accumulators below never see exp(-inf - -inf) = NaN.
+        float corr[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const std::uint32_t h =
+              2U * static_cast<std::uint32_t>(i) + half_id;
+          if (h < group) {
+            float m = m_t[i];
+            m = fmaxf(m, __shfl_xor(m, 1U, 32U));
+            m = fmaxf(m, __shfl_xor(m, 2U, 32U));
+            m = fmaxf(m, __shfl_xor(m, 4U, 32U));
+            m = fmaxf(m, __shfl_xor(m, 8U, 32U));
+            const float next = m > m_run[i] ? m : m_run[i];
+            corr[i] = expf(m_run[i] - next);
+            m_run[i] = next;
+          } else {
+            corr[i] = 1.0F;
+          }
+        }
+        for (std::uint32_t qq = lane; qq < group * 16U; qq += 32U) {
+          const std::uint32_t h = qq / 16U;
+          const std::uint32_t jj = qq % 16U;
+          if (jj >= jt) {
+            p_wr[wave][h][jj] = __float2half(0.0F);
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const std::uint32_t h =
+              2U * static_cast<std::uint32_t>(i) + half_id;
+          if (h < group) {
+            if (sub < jt) {
+              const float w = expf(score[i] - m_run[i]);
+              p_wr[wave][h][sub] = __float2half(w);
+              l_run[i] = l_run[i] * corr[i] + w;
+            } else {
+              l_run[i] = l_run[i] * corr[i];
+            }
+          }
+        }
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            o_acc[d][i] = o_acc[d][i] * corr[i];
+          }
+        }
+      }
+    }
+    __syncthreads();
+    if (wave < kR) {
+      const std::uint32_t jt = tile_jt(static_cast<int>(wave), t0);
+      if (jt != 0U) {
+        const std::uint32_t off = hi - (base[wave] - t0);
+        const inkling2_dattn_v6_v16h p_frag =
+            Inkling2DattnV6LoadFrag(&p_wr[wave][sub][0]);
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+          union {
+            inkling2_dattn_v6_v16h f;
+            __half hv[16];
+          } vf;
+          const __half* vrow = &v_lds[(static_cast<std::uint32_t>(d) * 16U +
+                                       sub) * 24U + off];
+#pragma unroll
+          for (std::uint32_t k = 0; k < 16U; ++k) {
+            vf.hv[k] = k < jt ? vrow[k] : __float2half(0.0F);
+          }
+          o_acc[d] = Inkling2DattnV6Wmma(p_frag, vf.f, o_acc[d]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Epilogue: the Wr form's (m exact from the online max, l summed across
+  // the 16 jj lanes ascending, o per (row, dim slice)).
+  if (wave < kR) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const std::uint32_t h =
+          2U * static_cast<std::uint32_t>(i) + half_id;
+      if (h < group) {
+        s_lred[wave][h][sub] = l_run[i];
+        if (sub == 0U) {
+          s_mred[wave][h] = m_run[i];
+        }
+      }
+    }
+  }
+  __syncthreads();
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  if (tid < static_cast<std::uint32_t>(kR) * group) {
+    const std::uint32_t r = tid / group;
+    const std::uint32_t h = tid % group;
+    float l = 0.0F;
+    for (std::uint32_t jj = 0; jj < 16U; ++jj) {
+      l += s_lred[r][h][jj];
+    }
+    const std::uint32_t head = kv_head * group + h;
+    float* prow = partials + static_cast<std::size_t>(r) * partials_row_stride +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      row_elems;
+    prow[0] = s_mred[r][h];
+    prow[1] = l;
+  }
+  if (wave < kR) {
+#pragma unroll
+    for (int d = 0; d < 8; ++d) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const std::uint32_t hr =
+            2U * static_cast<std::uint32_t>(i) + half_id;
+        if (hr < group) {
+          const std::uint32_t head = kv_head * group + hr;
+          float* prow =
+              partials +
+              static_cast<std::size_t>(wave) * partials_row_stride +
+              (static_cast<std::size_t>(head) * n_splits + split) *
+                  row_elems;
+          prow[2 + static_cast<std::uint32_t>(d) * 16U + sub] = o_acc[d][i];
+        }
+      }
+    }
+  }
+}
+
+// M-pack variant of the shared-rows kernel (SUPERROC_INK_DATTN_V6_MPACK=1,
+// default off; rows >= the SUPERROC_INK_DATTN_V6_MPACK_MIN floor, default 5
+// like the wave-per-row form). The default and
+// wave-per-row forms put one row's 16 head slots in the WMMA M dimension, so
+// every 16x16x16 issue carries only `group` (3) live M rows and the block
+// issues kR x 8 score + kR x 8 P x V instructions per tile. This form packs
+// the (row, head) PAIRS of all rows into M - npairs = kR x group pairs,
+// h-major (pair = h * kR + r), in ceil(npairs / 16) packs of 16 M slots (24
+// of 32 live at 8 rows x group 3) - and walks the staged key union in two
+// 16-key windows, because the rows' cell windows sit at different offsets
+// inside the union (spread <= kR - 1, so the union spans at most
+// 16 + kR - 1 <= 23 staged keys). Per tile, each of the first 2 * npacks
+// waves owns one (window, pack): the pack's pair tile is the WMMA A side
+// for all eight dim slices, so one score issue covers up to 16 pairs x 16
+// keys and one P x V issue up to 16 pairs x 16 dims - half the MFMA issues
+// of the wave-per-row form at 8 rows.
+// Window masking: row r's cells are staged keys [off, off + jt), which can
+// cross the window boundary; every (pair, staged key) outside its row's
+// window is masked (no score store, zero weight) - the per-row masking of
+// the older forms moved to pair granularity. Staged keys past the union
+// stay zero in the V tile (a live pair's zero weight must meet a zero
+// value); keys inside the union but outside a pair's window meet that
+// pair's zero weight with a live value, which is the one place this form
+// knowingly leaves the wave-per-row bit contract (see below).
+// Bit contract vs the wave-per-row form: per (pair, staged key) the WMMA
+// operands hold the same values, the eight dim slices sum in registers in
+// the same ascending order and the table bias applies the same way, so
+// every stored score is bit-identical and m (an order-free max) is
+// bit-identical. l's partial grouping moves (per (window, key column)
+// across tiles instead of per (head, key) across tiles) and o's per-tile
+// key contraction splits at the window boundary, so l and o move at
+// rounding level; the gates are the tolerance mode of
+// inkling2_verify_shared_test (ATOL / POATOL; m stays byte-identical) and
+// greedy texts.
+template <int kR, bool kI8>
+__global__ void __launch_bounds__(kV4Threads)
+    Inkling2DecodeAttentionV6SharedRowsKernelWm(
+        const float* q, std::uint32_t q_stride, const __half* k_base,
+        const __half* v_base, const std::int8_t* k8, const std::int8_t* v8,
+        const float* k8_scales, const float* v8_scales, const float* table,
+        std::uint32_t table_stride,
+        float* scores, std::uint32_t scores_stride,
+        std::uint32_t scores_row_stride, float* partials,
+        std::uint32_t partials_row_stride, std::uint32_t heads,
+        std::uint32_t group, std::uint32_t head_dim, std::uint32_t plane_rows,
+        std::uint32_t pos0, std::uint32_t extent, std::uint32_t n_splits) {
+  static_assert(kR >= 2 && kR <= 8, "pairs tile");
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wave = tid >> 5U;
+  const std::uint32_t sub = lane & 15U;
+  const std::uint32_t half_id = lane >> 4U;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t kv_head = blockIdx.y;
+  const std::size_t kv_head_base =
+      static_cast<std::size_t>(kv_head) * plane_rows;
+  constexpr float kV6ScoreScale = 1.4142135623730951F;
+
+  // Pair tile: npairs = kR x group (row, head) pairs, pair = h * kR + r;
+  // pack p holds pairs 16p..16p+15 as the WMMA A rows (the launcher caps
+  // group at 3, so npairs <= 24 and npacks <= 2).
+  const std::uint32_t npairs = static_cast<std::uint32_t>(kR) * group;
+  const std::uint32_t npacks = (npairs + 15U) / 16U;
+
+  std::uint32_t c0[kR], nc[kR], base[kR];
+  std::uint32_t nc_max = 0;
+#pragma unroll
+  for (int r = 0; r < kR; ++r) {
+    const std::uint32_t pos_r = pos0 + static_cast<std::uint32_t>(r);
+    const std::uint32_t n_r = pos_r + 1U < plane_rows ? pos_r + 1U : plane_rows;
+    c0[r] = (split * n_r) / n_splits;
+    nc[r] = ((split + 1) * n_r) / n_splits - c0[r];
+    base[r] = pos_r - c0[r];
+    nc_max = nc[r] > nc_max ? nc[r] : nc_max;
+  }
+
+  // k_lds holds 32 staged rows because window 1's fragment loads read rows
+  // 16..31 (rows past the union are stale; their key columns are always
+  // masked, so their scores are never stored); v_lds holds 32 key columns
+  // for the same reason, but every column past the union is re-zeroed each
+  // tile - a live pair's zero weight meets a zero value there, never a
+  // stale one (a stale inf would turn the zero product into a NaN that
+  // poisons the pair's o).
+  __shared__ __half s_qh[16][128];
+  __shared__ __half k_lds[32 * 136U];
+  __shared__ __half v_lds[128 * 32];
+  __shared__ __half p_pack[2][2][16][16];
+  __shared__ float s_mwin[2][24];
+  __shared__ float s_lred[4][256];
+
+  // Combo wave w < 2 * npacks owns window (w & 1) x pack (w >> 1) and holds
+  // its pack's eight Q slices in registers, staged pack by pack through
+  // the one-row kernel's Q tile (live pairs scaled by the f16-exact 2^-4,
+  // dead pair rows zero - the older forms' staging).
+  inkling2_dattn_v6_v16h q_fr[8];
+#pragma unroll
+  for (int d = 0; d < 8; ++d) {
+    q_fr[d] = inkling2_dattn_v6_v16h{};
+  }
+  for (std::uint32_t p = 0; p < npacks; ++p) {
+    for (std::uint32_t i = tid; i < 16U * head_dim; i += kV4Threads) {
+      const std::uint32_t mr = i / head_dim;
+      const std::uint32_t d = i % head_dim;
+      float v = 0.0F;
+      const std::uint32_t pair = p * 16U + mr;
+      if (pair < npairs) {
+        const std::uint32_t h = pair / kR;
+        const std::uint32_t r = pair % kR;
+        v = q[static_cast<std::size_t>(r) * q_stride +
+              (static_cast<std::size_t>(kv_head * group + h)) * head_dim +
+              d] *
+            0.0625F;
+      }
+      s_qh[mr][d] = __float2half(v);
+    }
+    __syncthreads();
+    if (wave >= 2U * p && wave < 2U * p + 2U) {
+#pragma unroll
+      for (int d = 0; d < 8; ++d) {
+        q_fr[d] = Inkling2DattnV6LoadFrag(&s_qh[sub][d * 16U]);
+      }
+    }
+    __syncthreads();
+  }
+
+  auto tile_jt = [&](int r, std::uint32_t t0) -> std::uint32_t {
+    return t0 >= nc[r] ? 0U : (t0 + 16U < nc[r] ? 16U : nc[r] - t0);
+  };
+  auto tile_hi = [&](std::uint32_t t0) -> std::uint32_t {
+    std::uint32_t hi = 0;
+#pragma unroll
+    for (int r = 0; r < kR; ++r) {
+      if (t0 < nc[r] && base[r] - t0 > hi) {
+        hi = base[r] - t0;
+      }
+    }
+    return hi;
+  };
+  auto tile_keys = [&](std::uint32_t t0, std::uint32_t hi) -> std::uint32_t {
+    std::uint32_t nu = 0;
+#pragma unroll
+    for (int r = 0; r < kR; ++r) {
+      const std::uint32_t jt = tile_jt(r, t0);
+      if (jt != 0) {
+        const std::uint32_t last = hi - (base[r] - t0) + jt;
+        nu = last > nu ? last : nu;
+      }
+    }
+    return nu;
+  };
+  const std::uint32_t k_vec_row = head_dim / 8U;
+  const std::uint32_t n_tiles = (nc_max + 15U) / 16U;
+
+  const std::uint32_t win = wave & 1U;
+  const std::uint32_t pack = wave >> 1U;
+  float m_run[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    m_run[i] = kV2NegInf;
+  }
+
+  // Phase A: per tile, the union K rows once (all threads), then each combo
+  // wave scores its pack's pairs against its 16-key window over all eight
+  // dim slices from registers; the slice partials sum in the same ascending
+  // order as the wave-per-row form, so the stored scores are its bits.
+  // Window 1 is skipped while the union fits one window.
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * 16U;
+    const std::uint32_t hi = tile_hi(t0);
+    const std::uint32_t nu = tile_keys(t0, hi);
+    for (std::uint32_t i = tid; i < nu * k_vec_row; i += kV4Threads) {
+      const std::uint32_t u = i / k_vec_row;
+      const std::uint32_t vi = i % k_vec_row;
+      const std::size_t prow = kv_head_base + (hi - u);
+      if (kI8) {
+        const std::int8_t* src = k8 + prow * head_dim + 8U * vi;
+        const float s = k8_scales[prow];
+        for (std::uint32_t w = 0; w < 8U; ++w) {
+          k_lds[u * 136U + 8U * vi + w] =
+              __float2half(static_cast<float>(src[w]) * s);
+        }
+      } else {
+        const float4 k4 =
+            reinterpret_cast<const float4*>(k_base + prow * head_dim)[vi];
+        const __half* kh = reinterpret_cast<const __half*>(&k4);
+        for (std::uint32_t w = 0; w < 8U; ++w) {
+          k_lds[u * 136U + 8U * vi + w] = kh[w];
+        }
+      }
+    }
+    __syncthreads();
+    if (wave < 2U * npacks && (win == 0U || nu > 16U)) {
+      const std::uint32_t w0 = win * 16U;
+      float sc[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        sc[i] = 0.0F;
+      }
+#pragma unroll
+      for (int d = 0; d < 8; ++d) {
+        const inkling2_dattn_v6_v16h k_frag =
+            Inkling2DattnV6LoadFrag(&k_lds[(w0 + sub) * 136U + d * 16U]);
+        const inkling2_dattn_v6_v8f part = Inkling2DattnV6Wmma(
+            q_fr[d], k_frag, inkling2_dattn_v6_v8f{});
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          sc[i] += part[i];
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const std::uint32_t pair =
+            pack * 16U + 2U * static_cast<std::uint32_t>(i) + half_id;
+        if (pair < npairs) {
+          const std::uint32_t h = pair / kR;
+          const std::uint32_t r = pair % kR;
+          const std::uint32_t jt = tile_jt(static_cast<int>(r), t0);
+          const std::uint32_t off = hi - (base[r] - t0);
+          const std::uint32_t u = w0 + sub;
+          if (jt != 0U && u >= off && u - off < jt) {
+            const std::uint32_t head = kv_head * group + h;
+            const std::uint32_t cell = c0[r] + t0 + (u - off);
+            const std::uint32_t bucket = cell < extent ? cell : extent;
+            const float* trow =
+                table + static_cast<std::size_t>(r) * table_stride;
+            float* srow =
+                scores + static_cast<std::size_t>(r) * scores_row_stride;
+            const float score =
+                sc[i] * kV6ScoreScale + trow[bucket * heads + head];
+            srow[static_cast<std::size_t>(head) * scores_stride + cell] =
+                score;
+            m_run[i] = score > m_run[i] ? score : m_run[i];
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Per (window, pair) maxima: each pair's 16 key lanes reduce with the xor
+  // masks below 16 (the two half-wave pair groups stay apart, as in the
+  // wave-per-row form), then lane 0 of each pair row writes the window
+  // partial; the pair max is the order-free max of the two window partials.
+  if (wave < 2U * npacks) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float m = m_run[i];
+      m = fmaxf(m, __shfl_xor(m, 1U, 32U));
+      m = fmaxf(m, __shfl_xor(m, 2U, 32U));
+      m = fmaxf(m, __shfl_xor(m, 4U, 32U));
+      m = fmaxf(m, __shfl_xor(m, 8U, 32U));
+      m_run[i] = m;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const std::uint32_t pair =
+          pack * 16U + 2U * static_cast<std::uint32_t>(i) + half_id;
+      if (pair < npairs && sub == 0U) {
+        s_mwin[win][pair] = m_run[i];
+      }
+    }
+  }
+  __syncthreads();
+
+  // Phase B: per tile, stage the union V keys transposed once (columns past
+  // the union zero - see the shared declaration note), write every pack's
+  // weights for both windows (thread t owns pair row t/16, key column t%16
+  // of each combo; out-of-window slots get zero), then all eight waves run
+  // the P x V slices for their own 16-dim tile, windows ascending so the
+  // per-pair o accumulation order stays fixed.
+  float l_acc[4];
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    l_acc[c] = 0.0F;
+  }
+  inkling2_dattn_v6_v8f o_acc[2];
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    o_acc[p] = inkling2_dattn_v6_v8f{};
+  }
+  const std::uint32_t slot_m = tid / 16U;
+  const std::uint32_t slot_k = tid % 16U;
+  for (std::uint32_t tt = 0; tt < n_tiles; ++tt) {
+    const std::uint32_t t0 = tt * 16U;
+    const std::uint32_t hi = tile_hi(t0);
+    const std::uint32_t nu = tile_keys(t0, hi);
+    for (std::uint32_t i = tid; i < 32U * 16U; i += kV4Threads) {
+      const std::uint32_t u = i / 16U;
+      const std::uint32_t slice = (i % 16U) * 8U;
+      uint4 v = make_uint4(0U, 0U, 0U, 0U);
+      if (u < nu) {
+        const std::size_t prow = kv_head_base + (hi - u);
+        if (kI8) {
+          const std::int8_t* src = v8 + prow * head_dim + slice;
+          const float s = v8_scales[prow];
+          __half* vh8 = reinterpret_cast<__half*>(&v);
+          for (std::uint32_t w = 0; w < 8U; ++w) {
+            vh8[w] = __float2half(static_cast<float>(src[w]) * s);
+          }
+        } else {
+          v = reinterpret_cast<const uint4*>(v_base + prow * head_dim +
+                                             slice)[0];
+        }
+      }
+      const __half* vh = reinterpret_cast<const __half*>(&v);
+      for (std::uint32_t w = 0; w < 8U; ++w) {
+        v_lds[(slice + w) * 32U + u] = vh[w];
+      }
+    }
+    // Weights: combo c = window (c & 1) + 2 x pack (c >> 1). Window 1 has
+    // no live keys while the union fits one window, and the P x V pass
+    // below skips it on the same condition, so its pack slice is never
+    // read stale.
+    for (std::uint32_t c = 0; c < 2U * npacks; ++c) {
+      const std::uint32_t cw = c & 1U;
+      const std::uint32_t cp = c >> 1U;
+      if (cw == 1U && nu <= 16U) {
+        continue;
+      }
+      const std::uint32_t w0 = cw * 16U;
+      const std::uint32_t pair = cp * 16U + slot_m;
+      __half w16 = __float2half(0.0F);
+      if (pair < npairs) {
+        const std::uint32_t h = pair / kR;
+        const std::uint32_t r = pair % kR;
+        const std::uint32_t jt = tile_jt(static_cast<int>(r), t0);
+        const std::uint32_t off = hi - (base[r] - t0);
+        const std::uint32_t u = w0 + slot_k;
+        if (jt != 0U && u >= off && u - off < jt) {
+          const std::uint32_t head = kv_head * group + h;
+          const std::uint32_t cell = c0[r] + t0 + (u - off);
+          float* srow =
+              scores + static_cast<std::size_t>(r) * scores_row_stride;
+          const float s =
+              srow[static_cast<std::size_t>(head) * scores_stride + cell];
+          const float m = fmaxf(s_mwin[0][pair], s_mwin[1][pair]);
+          const float wgt = expf(s - m);
+          w16 = __float2half(wgt);
+          l_acc[c] += wgt;
+        }
+      }
+      p_pack[cw][cp][slot_m][slot_k] = w16;
+    }
+    __syncthreads();
+    const std::uint32_t n_win = nu > 16U ? 2U : 1U;
+    for (std::uint32_t w = 0; w < n_win; ++w) {
+      for (std::uint32_t p = 0; p < npacks; ++p) {
+        const inkling2_dattn_v6_v16h p_frag =
+            Inkling2DattnV6LoadFrag(&p_pack[w][p][sub][0]);
+        const inkling2_dattn_v6_v16h v_frag = Inkling2DattnV6LoadFrag(
+            &v_lds[(wave * 16U + sub) * 32U + w * 16U]);
+        o_acc[p] = Inkling2DattnV6Wmma(p_frag, v_frag, o_acc[p]);
+      }
+    }
+    __syncthreads();
+  }
+
+  // Epilogue: l partials per (combo, slot) to shared, then one thread per
+  // pair sums the pair's (window, key column) slots in window-major
+  // ascending order and writes the pair max and sum; the o slices go back
+  // per (pair, dim tile) from the P x V waves' registers.
+  for (std::uint32_t c = 0; c < 2U * npacks; ++c) {
+    s_lred[c][tid] = l_acc[c];
+  }
+  __syncthreads();
+  const std::size_t row_elems = static_cast<std::size_t>(head_dim) + 2;
+  if (tid < npairs) {
+    const std::uint32_t pair = tid;
+    const std::uint32_t p = pair / 16U;
+    const std::uint32_t mr = pair % 16U;
+    const std::uint32_t h = pair / kR;
+    const std::uint32_t r = pair % kR;
+    const std::uint32_t head = kv_head * group + h;
+    float l = 0.0F;
+    for (std::uint32_t w2 = 0; w2 < 2U; ++w2) {
+      const float* lrow = s_lred[w2 + 2U * p];
+      for (std::uint32_t k = 0; k < 16U; ++k) {
+        l += lrow[mr * 16U + k];
+      }
+    }
+    float* prow = partials + static_cast<std::size_t>(r) * partials_row_stride +
+                  (static_cast<std::size_t>(head) * n_splits + split) *
+                      row_elems;
+    prow[0] = fmaxf(s_mwin[0][pair], s_mwin[1][pair]);
+    prow[1] = l;
+  }
+  for (std::uint32_t p = 0; p < npacks; ++p) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const std::uint32_t pair =
+          p * 16U + 2U * static_cast<std::uint32_t>(i) + half_id;
+      if (pair < npairs) {
+        const std::uint32_t h = pair / kR;
+        const std::uint32_t r = pair % kR;
+        const std::uint32_t head = kv_head * group + h;
+        float* prow =
+            partials + static_cast<std::size_t>(r) * partials_row_stride +
+            (static_cast<std::size_t>(head) * n_splits + split) * row_elems;
+        prow[2 + wave * 16U + sub] = o_acc[p][i];
+      }
+    }
+  }
+}
 }  // namespace
 
 // S2 split geometry knobs (read once; unset or malformed = today's
@@ -4754,6 +5907,83 @@ int DattnS2Qkpar() {
     return 0;
   }();
   return kQkpar;
+}
+
+// wave-per-row V6 shared-rows form (read once; =1 routes the full-context
+// shared-rows launch to Inkling2DecodeAttentionV6SharedRowsKernelWr — for
+// rows >= 5 only, where the form wins; see the launcher): each 32-lane
+// wave owns one row's eight dim slices, so the per-tile row loop's serial
+// WMMA/score/weight passes and their barriers become parallel wave passes.
+// Scores, m and the P x V chains stay bit-identical to the default kernel;
+// only l's partial grouping moves (rounding-level). Default 0 = the
+// default kernel. Opt-in, microbench/quality-gated.
+int DattnV6WaveRow() {
+  static const int kWr = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_V6_WAVROW");
+    if (e != nullptr && e[0] == '1' && e[1] == '\0') {
+      return 1;
+    }
+    return 0;
+  }();
+  return kWr;
+}
+
+// Fused-phase opt-in (read once; =1 replaces the wave-per-row kernel with
+// the one-pass online-softmax form — raw scores never touch the global
+// scores plane and the per-tile barrier count drops from five to three).
+// l and o carry the online rescale rounding, so out is not bit-identical to
+// the default kernel; quality-gated (tolerance test + greedy texts), never
+// production until those pass. Requires SUPERROC_INK_DATTN_V6_WAVROW=1.
+int DattnV6Fused() {
+  static const int kFused = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_V6_FUSED");
+    if (e != nullptr && e[0] == '1' && e[1] == '\0') {
+      return 1;
+    }
+    return 0;
+  }();
+  return kFused;
+}
+
+// M-pack opt-in (read once; =1 routes the full-context shared-rows launch
+// to Inkling2DecodeAttentionV6SharedRowsKernelWm - rows >= the
+// SUPERROC_INK_DATTN_V6_MPACK_MIN floor, default 5 like the wave-per-row
+// form): all rows' (row, head) pairs pack into the WMMA M
+// dimension (24 of 32 slots live at 8 rows), halving the MFMA issues per
+// tile; scores and m stay bit-identical, l and o move at rounding level
+// (window-split key contraction, shared V tile), so the gates are the
+// tolerance test + greedy texts. Independent of
+// SUPERROC_INK_DATTN_V6_WAVROW; SUPERROC_INK_DATTN_V6_FUSED wins if both
+// are set. Default 0 = the wave-per-row/default route.
+int DattnV6Mpack() {
+  static const int kMp = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_V6_MPACK");
+    if (e != nullptr && e[0] == '1' && e[1] == '\0') {
+      return 1;
+    }
+    return 0;
+  }();
+  return kMp;
+}
+
+// M-pack rows floor (read once; the minimum row count at which the M-pack
+// form engages when SUPERROC_INK_DATTN_V6_MPACK=1). Default 5 = the
+// measured win set (the wave-per-row form's n=2 regression set that gate);
+// 2..4 engage the served setup's low-row verify mix (verify rows ~2.8 at 29K) and
+// is a bench A/B first - the form has never been measured below 5.
+// Out-of-range or unparsable values fall back to 5.
+int DattnV6MpackMin() {
+  static const int kMin = [] {
+    const char* e = std::getenv("SUPERROC_INK_DATTN_V6_MPACK_MIN");
+    if (e != nullptr) {
+      const int v = std::atoi(e);
+      if (v >= 2 && v <= 8) {
+        return v;
+      }
+    }
+    return 5;
+  }();
+  return kMin;
 }
 
 // Wide combine opt-in (read once; =1 launches the combine over
@@ -5552,8 +6782,10 @@ bool LaunchInkling2DecodeAttentionV6SharedRows(
     float* partials, std::uint32_t partials_row_stride, std::uint32_t heads,
     std::uint32_t kv_heads, std::uint32_t head_dim, std::uint32_t plane_rows,
     std::uint32_t pos0, std::uint32_t extent, std::uint32_t rows,
-    hipStream_t stream, const float* gate, std::uint32_t gate_stride) {
-  if (rows < 2 || rows > 4 || kv_heads == 0 || heads % kv_heads != 0 ||
+    hipStream_t stream, const float* gate, std::uint32_t gate_stride,
+    const std::int8_t* k8, const std::int8_t* v8, const float* k8_scales,
+    const float* v8_scales) {
+  if (rows < 2 || rows > 8 || kv_heads == 0 || heads % kv_heads != 0 ||
       head_dim != 128U || plane_rows == 0) {
     return false;
   }
@@ -5581,12 +6813,57 @@ bool LaunchInkling2DecodeAttentionV6SharedRows(
     n_splits = s_r;
   }
   const dim3 grid(n_splits, kv_heads);
-#define INK_V6_ROWS(RR)                                                       \
-  Inkling2DecodeAttentionV6SharedRowsKernel<RR>                               \
-      <<<grid, kV4Threads, 0, stream>>>(                                      \
-          q, q_stride, k_base, v_base, table, table_stride, scores,           \
-          scores_stride, scores_row_stride, partials, partials_row_stride,    \
-          heads, group, head_dim, plane_rows, pos0, extent, n_splits)
+  // All four shadow pointers (the caller's lazy catch-up covered
+  // [0, pos0 + rows) of the shared plane) select the int8 variant; any null
+  // keeps the F16 kernel. Same checks and refusals either way.
+  const bool use_i8 = k8 != nullptr && v8 != nullptr && k8_scales != nullptr &&
+                      v8_scales != nullptr;
+  // Rows-gated: the form wins at n=8 (88.7 -> 81.3 ms at 28,640 cells,
+  // attention 34.95 -> 27.91 event-ms) and ties at n=4, but loses at n<=3
+  // (38.8 -> 43.0 at n=2, 28,640): few active waves leave the SIMDs idle
+  // against the default form's one-row-per-issue spread. 5+ rows saturate
+  // the waves, so the form engages only there.
+  const bool wr = DattnV6WaveRow() != 0 && rows >= 5U;
+  // Fused one-pass form on top of the wave-per-row form (same rows gate;
+  // SUPERROC_INK_DATTN_V6_FUSED selects it only when the wave-per-row form
+  // is already selected).
+  const bool fused = wr && DattnV6Fused() != 0;
+  // M-pack form on the same rows gate (floor = DattnV6MpackMin, default 5):
+  // all rows' (row, head) pairs in the
+  // WMMA M dimension, about half the MFMA issues per tile at 8 rows
+  // (SUPERROC_INK_DATTN_V6_MPACK selects it; the fused form wins if both
+  // are set).
+  const bool mp = !fused && DattnV6Mpack() != 0 &&
+                  rows >= static_cast<std::uint32_t>(DattnV6MpackMin());
+#define INK_V6_ROWS_LAUNCH(RR, I8, KERN)                                       \
+  KERN<RR, I8><<<grid, kV4Threads, 0, stream>>>(                               \
+      q, q_stride, k_base, v_base, (I8) ? k8 : nullptr,                        \
+      (I8) ? v8 : nullptr, (I8) ? k8_scales : nullptr,                         \
+      (I8) ? v8_scales : nullptr, table, table_stride, scores,                \
+      scores_stride, scores_row_stride, partials, partials_row_stride,          \
+      heads, group, head_dim, plane_rows, pos0, extent, n_splits);
+#define INK_V6_ROWS(RR)                                                        \
+  if (use_i8) {                                                                \
+    if (fused) {                                                               \
+      INK_V6_ROWS_LAUNCH(RR, true, Inkling2DecodeAttentionV6SharedRowsKernelWrF) \
+    } else if (mp) {                                                           \
+      INK_V6_ROWS_LAUNCH(RR, true, Inkling2DecodeAttentionV6SharedRowsKernelWm) \
+    } else if (wr) {                                                           \
+      INK_V6_ROWS_LAUNCH(RR, true, Inkling2DecodeAttentionV6SharedRowsKernelWr) \
+    } else {                                                                   \
+      INK_V6_ROWS_LAUNCH(RR, true, Inkling2DecodeAttentionV6SharedRowsKernel)  \
+    }                                                                          \
+  } else {                                                                     \
+    if (fused) {                                                               \
+      INK_V6_ROWS_LAUNCH(RR, false, Inkling2DecodeAttentionV6SharedRowsKernelWrF) \
+    } else if (mp) {                                                           \
+      INK_V6_ROWS_LAUNCH(RR, false, Inkling2DecodeAttentionV6SharedRowsKernelWm) \
+    } else if (wr) {                                                           \
+      INK_V6_ROWS_LAUNCH(RR, false, Inkling2DecodeAttentionV6SharedRowsKernelWr) \
+    } else {                                                                   \
+      INK_V6_ROWS_LAUNCH(RR, false, Inkling2DecodeAttentionV6SharedRowsKernel) \
+    }                                                                          \
+  }
   switch (rows) {
     case 2:
       INK_V6_ROWS(2);
@@ -5594,19 +6871,34 @@ bool LaunchInkling2DecodeAttentionV6SharedRows(
     case 3:
       INK_V6_ROWS(3);
       break;
-    default:
+    case 4:
       INK_V6_ROWS(4);
+      break;
+    case 5:
+      INK_V6_ROWS(5);
+      break;
+    case 6:
+      INK_V6_ROWS(6);
+      break;
+    case 7:
+      INK_V6_ROWS(7);
+      break;
+    default:
+      INK_V6_ROWS(8);
       break;
   }
 #undef INK_V6_ROWS
+#undef INK_V6_ROWS_LAUNCH
   V2CheckLaunch("Inkling2DecodeAttentionV6SharedRowsKernel");
   static bool said = false;
   if (!said) {
     said = true;
     std::fprintf(stderr,
                  "inkling2: shared-tile full-context verify attention ran "
-                 "(rows=%u, pos0=%u)\n",
-                 static_cast<unsigned>(rows), static_cast<unsigned>(pos0));
+                 "(rows=%u, pos0=%u, form=%s)\n",
+                 static_cast<unsigned>(rows), static_cast<unsigned>(pos0),
+                 fused ? "wavrow-fused"
+                       : (mp ? "mpack" : (wr ? "wavrow" : "rowloop")));
   }
   for (std::uint32_t r = 0; r < rows; ++r) {
     (void)LaunchV2Combine(
@@ -5630,7 +6922,7 @@ bool LaunchInkling2DecodeAttentionS2SharedRows(
     std::uint32_t window, std::uint32_t pos0, std::uint32_t extent,
     std::uint32_t rows, hipStream_t stream, const float* gate,
     std::uint32_t gate_stride, std::uint32_t* owned_done) {
-  if (rows < 2 || rows > 4 || kv_heads == 0 || heads % kv_heads != 0 ||
+  if (rows < 2 || rows > 8 || kv_heads == 0 || heads % kv_heads != 0 ||
       head_dim != kV2MaxHeadDim || window == 0 || window > plane_rows) {
     return false;
   }
@@ -5690,8 +6982,20 @@ bool LaunchInkling2DecodeAttentionS2SharedRows(
     case 3:
       INK_S2_ROWS_R(3);
       break;
-    default:
+    case 4:
       INK_S2_ROWS_R(4);
+      break;
+    case 5:
+      INK_S2_ROWS_R(5);
+      break;
+    case 6:
+      INK_S2_ROWS_R(6);
+      break;
+    case 7:
+      INK_S2_ROWS_R(7);
+      break;
+    default:
+      INK_S2_ROWS_R(8);
       break;
   }
 #undef INK_S2_ROWS_R

@@ -256,6 +256,17 @@ void CheckBatchProfitability() {
     b.Observe(7, 7);
   }
   qfn::MtpBatchController policy;
+  std::array<qfn::MtpBatchController::Row, 8> cohort{};
+  cohort.fill({&a, 2});
+  cohort.back().budget = 0;
+  Require(policy.Choose(cohort, 0) == 0, "default exceeded tail budget");
+  const auto wide = policy.Choose(cohort, 0, true);
+  Require(wide > 0 && wide <= 2, "finishing peer blocked ragged batch");
+  cohort.fill({&b, 0});
+  Require(policy.Choose(cohort, 0, true) == 0, "empty draft budgets");
+  cohort.fill({&a, 1});
+  Require(policy.Choose(cohort, 0, true) == policy.Choose(cohort, 0),
+          "uniform budget changed");
   std::array<qfn::MtpBatchController::Row, 2> rows{{{&a, 7}, {&b, 7}}};
   Require(policy.Choose(rows, 0) > 0,
           "transient occupancy paid an unnecessary plain control");

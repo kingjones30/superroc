@@ -5,15 +5,21 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/hc85.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-
+#include "src/models/qwen38_flash_next/kernels/rocm/pack63.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/q4mix62.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/q4mix62_api.hpp"
 namespace q = superroc::models::qwen38_flash_next::rocm;
 namespace {
 
@@ -184,6 +190,34 @@ void CheckFusedProjection(std::uint32_t tokens, std::size_t hidden,
     throw std::runtime_error("HC F16-only projection rejected");
   exact(d_ref_half, d_out_half, "F16-only mixed row");
   exact(d_ref_inject, d_out_inject, "F16-only inject partials");
+  if (std::getenv("SUPERROC_TEST_HC90") && tokens == 2048) {
+    hipEvent_t start, stop;
+    CheckHip(hipEventCreate(&start), "start");
+    CheckHip(hipEventCreate(&stop), "stop");
+    for (int variant = 0; variant < 2; ++variant) {
+      for (int round = 0; round < 8; ++round) {
+        CheckHip(hipEventRecord(start, nullptr), "begin");
+        for (int rep = 0; rep < 15; ++rep)
+          if (!q::HcMixF16Gemm(d_up.get(), d_low.get(), d_norm.get(), nullptr,
+                               nullptr, d_out_half.get(),
+                               variant ? d_out_q8.get() : nullptr, nullptr,
+                               tokens, hidden, rank, nullptr))
+            throw std::runtime_error("HC90 timing rejected");
+        CheckHip(hipEventRecord(stop, nullptr), "end");
+        CheckHip(hipEventSynchronize(stop), "sync");
+        float ms{};
+        CheckHip(hipEventElapsedTime(&ms, start, stop), "duration");
+        if (round)
+          std::printf("HC90 case=%d rep=%d us=%.4f\n", variant, round,
+                      ms * 1000 / 15);
+      }
+      exact(d_ref_half, d_out_half, "HC90 half");
+      if (variant)
+        exact(d_ref_q8, d_out_q8, "HC90 quant");
+    }
+    CheckHip(hipEventDestroy(start), "drop");
+    CheckHip(hipEventDestroy(stop), "drop");
+  }
   std::cerr << "HC projection fusion exact at " << tokens << " tokens\n";
 }
 
@@ -396,8 +430,539 @@ void CheckMixFp4Rows(std::uint32_t tokens, std::uint32_t hidden,
   }
 }
 
+// Export residual, normalized activation and every byte of the activation
+// pack. Compare both the ordinary and the one-slot expert cases.
+void CheckNorm34(bool fused) {
+  std::ofstream file("norm.bin", std::ios::binary);
+  for (unsigned n = 1; n <= 8; ++n) {
+    const auto count = n * 10240;
+    HipBuffer<float> res(count), xn(count), gamma(10240), y(n * 2560),
+        x(n * 2560), shared(n * 2560), gate(n * 513), inj(n * 40), ones(n);
+    HipBuffer<unsigned char> q8(count / 32 * 36 + 128);
+    Upload(&gamma, MakeValues(10240, 41, 1.f));
+    Upload(&x, MakeValues(n * 2560, 42 + n, 0.5f));
+    Upload(&shared, MakeValues(n * 2560, 43 + n, 0.5f));
+    Upload(&inj, MakeValues(n * 40, 44 + n, 0.7f));
+    Upload(&gate, MakeValues(n * 513, 45 + n, 3.f));
+    Upload(&ones, std::vector<float>(n, 1.f));
+    for (int expert = 0; expert < 2; expert++) {
+      Upload(&res, MakeValues(count, 22 + n, 0.25f));
+      CheckHip(hipMemset(q8.get(), 0xa5, q8.bytes()), "guard");
+      if (expert && fused) {
+        q::HcCombineMoeQ8_1(res.get(), x.get(), shared.get(), gate.get(), 513,
+                            inj.get(), 10, gamma.get(), xn.get(), q8.get(), n,
+                            2560, 4, 1e-6f, nullptr);
+      } else {
+        if (expert)
+          q::MoeEpilogue(x.get(), ones.get(), shared.get(), gate.get(), 513,
+                         y.get(), n, 1, 2560, nullptr);
+        if (!q::HcCombineQ8_1(res.get(), expert ? y.get() : x.get(), inj.get(),
+                              10, gamma.get(), xn.get(), q8.get(), n, 2560, 4,
+                              1e-6f, nullptr))
+          throw std::runtime_error("norm declined");
+      }
+      CheckHip(hipGetLastError(), "NORM34 launch");
+      auto dump = [&](auto& buf) {
+        std::vector<char> data(buf.bytes());
+        CheckHip(hipMemcpy(data.data(), buf.get(), buf.bytes(),
+                           hipMemcpyDeviceToHost),
+                 "dump");
+        file.write(data.data(), data.size());
+      };
+      dump(res);
+      dump(xn);
+      dump(q8);
+    }
+    if (fused && std::getenv("SUPERROC_TEST_NORM60")) {
+      hipStream_t stream;
+      hipEvent_t a, b;
+      CheckHip(hipStreamCreate(&stream), "stream");
+      CheckHip(hipEventCreate(&a), "a");
+      CheckHip(hipEventCreate(&b), "b");
+      hipGraph_t graph;
+      hipGraphExec_t exec;
+      // Warm captured loops mimic 48 alternating attention and FFN
+      // combines. The prior one-shot exports are the byte reference.
+      CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal),
+               "capture");
+      for (int layer = 0; layer < 48; ++layer) {
+        if (!q::HcCombineQ8_1(res.get(), x.get(), inj.get(), 10, gamma.get(),
+                              xn.get(), q8.get(), n, 2560, 4, 1e-6f, stream))
+          throw std::runtime_error("NORM60 declined");
+        q::HcCombineMoeQ8_1(res.get(), x.get(), shared.get(), gate.get(), 513,
+                            inj.get(), 10, gamma.get(), xn.get(), q8.get(), n,
+                            2560, 4, 1e-6f, stream);
+      }
+      CheckHip(hipStreamEndCapture(stream, &graph), "end capture");
+      size_t nodes = 0;
+      CheckHip(hipGraphGetNodes(graph, nullptr, &nodes), "nodes");
+      if (nodes != 96)
+        throw std::runtime_error("NORM60 graph count");
+      CheckHip(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+               "instantiate");
+      for (int i = 0; i < 3; ++i)
+        CheckHip(hipGraphLaunch(exec, stream), "warm");
+      float samples[5];
+      for (auto& ms : samples) {
+        CheckHip(hipEventRecord(a, stream), "start");
+        for (int i = 0; i < 12; ++i)
+          CheckHip(hipGraphLaunch(exec, stream), "replay");
+        CheckHip(hipEventRecord(b, stream), "stop");
+        CheckHip(hipEventSynchronize(b), "sync");
+        CheckHip(hipEventElapsedTime(&ms, a, b), "timer");
+        ms /= 12;
+      }
+      std::sort(samples, samples + 5);
+      std::printf("NORM60 n=%u nodes=%zu median_ms=%.6f low=%.6f high=%.6f\n",
+                  n, nodes, samples[2], samples[0], samples[4]);
+      CheckHip(hipGraphExecDestroy(exec), "exec");
+      CheckHip(hipGraphDestroy(graph), "graph");
+      CheckHip(hipEventDestroy(a), "a");
+      CheckHip(hipEventDestroy(b), "b");
+      CheckHip(hipStreamDestroy(stream), "stream");
+    }
+  }
+  file.close();
+  if (!file)
+    throw std::runtime_error("norm write");
+}
+
+void CheckQ4Norm62() {
+  std::ofstream file("q4norm62.bin", std::ios::binary);
+  for (unsigned n = 1; n <= 8; ++n) {
+    const auto count = n * 8192;
+    HipBuffer<float> res(count), xn(count), gamma(8192), y(n * 2048),
+        x(n * 2048), shared(n * 2048), gate(n * 257), inj(n * 32), ones(n);
+    HipBuffer<unsigned char> q8(count / 32 * 36 + 128);
+    Upload(&gamma, MakeValues(8192, 41, 1.f));
+    Upload(&x, MakeValues(n * 2048, 42 + n, 0.5f));
+    Upload(&shared, MakeValues(n * 2048, 43 + n, 0.5f));
+    Upload(&inj, MakeValues(n * 32, 44 + n, 0.7f));
+    Upload(&gate, MakeValues(n * 257, 45 + n, 3.f));
+    Upload(&ones, std::vector<float>(n, 1.f));
+    auto run = [&](bool expert, hipStream_t stream) {
+      if (q4mix62::Norm(n)) {
+        if (!q::Q4Norm62(res.get(), x.get(), inj.get(), gamma.get(), xn.get(),
+                         q8.get(), 1e-6f, expert ? shared.get() : nullptr,
+                         expert ? gate.get() : nullptr, expert, n, stream))
+          throw std::runtime_error("Q4NORM62 declined");
+      } else if (expert) {
+        q::HcCombineMoeQ8_1(res.get(), x.get(), shared.get(), gate.get(), 257,
+                            inj.get(), 8, gamma.get(), xn.get(), q8.get(), n,
+                            2048, 4, 1e-6f, stream);
+      } else if (!q::HcCombineQ8_1(res.get(), x.get(), inj.get(), 8,
+                                   gamma.get(), xn.get(), q8.get(), n, 2048, 4,
+                                   1e-6f, stream))
+        throw std::runtime_error("Q4NORM62 baseline declined");
+    };
+    for (int expert = 0; expert < 2; expert++) {
+      Upload(&res, MakeValues(count, 22 + n, 0.25f));
+      CheckHip(hipMemset(q8.get(), 0xa5, q8.bytes()), "guard");
+      run(expert, nullptr);
+      CheckHip(hipGetLastError(), "Q4NORM62 launch");
+      auto dump = [&](auto& buf) {
+        std::vector<char> data(buf.bytes());
+        CheckHip(hipMemcpy(data.data(), buf.get(), buf.bytes(),
+                           hipMemcpyDeviceToHost),
+                 "dump");
+        file.write(data.data(), data.size());
+      };
+      dump(res);
+      dump(xn);
+      dump(q8);
+    }
+    {
+      hipStream_t stream;
+      hipEvent_t a, b;
+      CheckHip(hipStreamCreate(&stream), "stream");
+      CheckHip(hipEventCreate(&a), "a");
+      CheckHip(hipEventCreate(&b), "b");
+      hipGraph_t graph;
+      hipGraphExec_t exec;
+      // Warm captured loops mimic 40 alternating attention and FFN
+      // combines. The prior one-shot exports are the byte reference.
+      CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal),
+               "capture");
+      for (int layer = 0; layer < 40; ++layer) {
+        run(false, stream);
+        run(true, stream);
+      }
+      CheckHip(hipStreamEndCapture(stream, &graph), "end capture");
+      size_t nodes = 0;
+      CheckHip(hipGraphGetNodes(graph, nullptr, &nodes), "nodes");
+      if (nodes != 80)
+        throw std::runtime_error("Q4NORM62 graph count");
+      CheckHip(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+               "instantiate");
+      for (int i = 0; i < 3; ++i)
+        CheckHip(hipGraphLaunch(exec, stream), "warm");
+      float samples[5];
+      for (auto& ms : samples) {
+        CheckHip(hipEventRecord(a, stream), "start");
+        for (int i = 0; i < 12; ++i)
+          CheckHip(hipGraphLaunch(exec, stream), "replay");
+        CheckHip(hipEventRecord(b, stream), "stop");
+        CheckHip(hipEventSynchronize(b), "sync");
+        CheckHip(hipEventElapsedTime(&ms, a, b), "timer");
+        ms /= 12;
+      }
+      std::sort(samples, samples + 5);
+      std::printf("Q4NORM62 n=%u nodes=%zu median_ms=%.6f low=%.6f high=%.6f\n",
+                  n, nodes, samples[2], samples[0], samples[4]);
+      CheckHip(hipGraphExecDestroy(exec), "exec");
+      CheckHip(hipGraphDestroy(graph), "graph");
+      CheckHip(hipEventDestroy(a), "a");
+      CheckHip(hipEventDestroy(b), "b");
+      CheckHip(hipStreamDestroy(stream), "stream");
+    }
+  }
+  file.close();
+  if (!file)
+    throw std::runtime_error("norm write");
+}
+
+// Exact private transport and activation checks. The two input arms share the
+// same buffers, but restore all overwritten values before the second call.
+void Check95() {
+  std::vector<float4> x = {{0.f, -0.f, 127.f, -127.f},
+                           {0.5f, -0.5f, 1.5f, -1.5f}};
+  for (int i = -127; i < 127; ++i) {
+    float m = float(i) + 0.5f;
+    x.push_back(float4{std::nextafter(m, -128.f), m, std::nextafter(m, 128.f),
+                       float(i)});
+  }
+  HipBuffer<float4> a(x.size());
+  HipBuffer<unsigned> b(x.size());
+  CheckHip(hipMemcpy(a.get(), x.data(), a.bytes(), hipMemcpyHostToDevice),
+           "edge values");
+  q::pack63::Edge95(a.get(), b.get(), static_cast<unsigned>(x.size()));
+  CheckHip(hipGetLastError(), "edge kernel");
+  CheckHip(hipDeviceSynchronize(), "edge sync");
+  std::vector<unsigned> y(x.size());
+  CheckHip(hipMemcpy(y.data(), b.get(), b.bytes(), hipMemcpyDeviceToHost),
+           "edge copy");
+  for (unsigned i = 0; i < x.size(); ++i) {
+    const auto q8 = [](float v) { return unsigned(int(std::round(v))) & 255u; };
+    unsigned want = q8(x[i].x) | (q8(x[i].y) << 8) | (q8(x[i].z) << 16) |
+                    (q8(x[i].w) << 24);
+    if (want != y[i])
+      throw std::runtime_error("PF96 edge mismatch at word " +
+                               std::to_string(i));
+  }
+  std::puts("PF96 all 256 edge words exact");
+  std::vector<float4> points;
+  std::vector<float> inv;
+  for (unsigned j = 0; j < 128; ++j) {
+    const float reciprocal = 0.25f + float((j * 2269u) % 1021u) * 0.137217f;
+    for (int i = -127; i < 127; ++i) {
+      const float center = (float(i) + 0.5f) / reciprocal;
+      points.push_back(float4{std::nextafter(center, -1024.f), center,
+                              std::nextafter(center, 1024.f), -center});
+      inv.push_back(reciprocal);
+    }
+  }
+  const unsigned count = static_cast<unsigned>(inv.size());
+  HipBuffer<float4> px(count);
+  HipBuffer<float> pi(count);
+  HipBuffer<unsigned> pred(count), native(count), prior(count);
+  CheckHip(
+      hipMemcpy(px.get(), points.data(), px.bytes(), hipMemcpyHostToDevice),
+      "scaled values");
+  Upload(&pi, inv);
+  q::pack63::Scaled96(px.get(), pi.get(), pred.get(), native.get(), prior.get(),
+                      count);
+  CheckHip(hipGetLastError(), "scaled kernel");
+  CheckHip(hipDeviceSynchronize(), "scaled sync");
+  auto read = [](HipBuffer<unsigned>& src, unsigned n) {
+    std::vector<unsigned> v(n);
+    CheckHip(hipMemcpy(v.data(), src.get(), src.bytes(), hipMemcpyDeviceToHost),
+             "scaled copy");
+    return v;
+  };
+  const auto goal = read(native, count), got = read(pred, count),
+             old = read(prior, count);
+  unsigned changed = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    changed += old[i] != goal[i];
+    if (got[i] != goal[i])
+      throw std::runtime_error("PF96 scaled mismatch at word " +
+                               std::to_string(i));
+  }
+  std::printf("PF96 scaled words=%u exact old_mismatches=%u\n", count, changed);
+}
+
+void CheckPack63(unsigned n, bool moe, bool q8 = false, bool pf95 = false) {
+  constexpr unsigned H = 2048, K = H * 4, used = 8, stride = 257;
+  const std::size_t nc = std::size_t(n) * K;
+  const auto res = MakeValues(nc, 0x1a, 0.5f);
+  const auto inject = MakeValues(n * 8, 0x2b, 0.5f);
+  HipBuffer<float> r(nc), b(n * H), inj(n * 8), gm(K), iw(4 * K), defer(n * 4);
+  HipBuffer<float> route(n * 8), sh(n * H), gate(n * stride);
+  HipBuffer<__half> experts(n * 8 * H), xn(nc), y(n * 256);
+  HipBuffer<unsigned char> act(nc / 32 * 36), weights(256 * 256 * 34);
+  Upload(&b, MakeValues(n * H, 42, 0.25f));
+  Upload(&gm, MakeValues(K, 27, 1.0f));
+  HipBuffer<unsigned char> packed85(q8 ? q::hc85::kBytes : 1);
+  if (q8) {
+    std::vector<unsigned char> src(q::hc85::kBytes), dst(src.size());
+    std::vector<float> expanded(4 * K);
+    std::uint32_t seed85 = 8501;
+    for (unsigned k = 0; k < 4 * K / 32; ++k) {
+      float val = (k % 2 ? -1.f : 1.f) * ((k % 31) + 1) * 0.000013f;
+      if (k % 53 == 0)
+        val = 0;
+      const auto scale = __float2half(val);
+      std::memcpy(src.data() + 34 * k, &scale, 2);
+      for (unsigned i = 0; i < 32; ++i) {
+        const auto code = static_cast<std::int8_t>(NextRandom(&seed85));
+        src[k * 34 + 2 + i] = static_cast<unsigned char>(code);
+        expanded[32 * k + i] = __half2float(scale) * float(code);
+      }
+    }
+    if (!q::hc85::Pack(dst.data(), src.data()))
+      throw std::runtime_error("HC85 pack");
+    Upload(&iw, expanded);
+    CheckHip(hipMemcpy(packed85.get(), dst.data(), dst.size(),
+                       hipMemcpyHostToDevice),
+             "HC85 view");
+  } else {
+    Upload(&iw, MakeValues(4 * K, 58, 0.025f));
+  }
+  Upload(&route, MakeValues(n * 8, 99, 0.2f));
+  Upload(&sh, MakeValues(n * H, 95, 0.2f));
+  Upload(&gate, MakeValues(n * stride, 22, 0.2f));
+  auto seed = std::uint32_t{997};
+  std::vector<__half> ex(n * 8 * H);
+  for (auto& x : ex)
+    x = __float2half(static_cast<float>(NextRandom(&seed) % 2048) / 1024.f -
+                     1.f);
+  CheckHip(hipMemcpy(experts.get(), ex.data(), experts.bytes(),
+                     hipMemcpyHostToDevice),
+           "pack63 experts");
+  std::vector<unsigned char> raw(weights.bytes());
+  for (unsigned i = 0; i < 256 * 256; ++i) {
+    auto scale = __float2half(0.001f * float(i % 11 + 1));
+    std::memcpy(raw.data() + 34 * i, &scale, 2);
+    for (unsigned j = 0; j < 32; j++)
+      raw[34 * i + 2 + j] = static_cast<unsigned char>(NextRandom(&seed));
+  }
+  CheckHip(hipMemcpy(weights.get(), raw.data(), weights.bytes(),
+                     hipMemcpyHostToDevice),
+           "pack63 weights");
+  const auto bytes = [](auto& buf) {
+    std::vector<unsigned char> x(buf.bytes());
+    CheckHip(hipMemcpy(x.data(), buf.get(), x.size(), hipMemcpyDeviceToHost),
+             "pack63 result");
+    return x;
+  };
+  auto run = [&](bool packed, bool reference95 = false) {
+    Upload(&r, res);
+    Upload(&inj, inject);
+    Upload(&defer, MakeValues(n * 4, 101, 0.5f));
+    CheckHip(hipMemset(act.get(), packed ? 0xAA : 0x55, act.bytes()), "poison");
+    CheckHip(hipMemset(y.get(), packed ? 0xAA : 0x55, y.bytes()),
+             "poison result");
+    CheckHip(hipMemset(xn.get(), packed ? 0xAA : 0x55, xn.bytes()),
+             "poison xn");
+    if (moe) {
+      if (packed)
+        q::pack63::Moe(r.get(), experts.get(), route.get(), sh.get(),
+                       gate.get(), inj.get(), gm.get(), xn.get(), act.get(), n,
+                       1e-5f, nullptr, b.get(), defer.get(), iw.get(),
+                       inj.get(), q8 && !pf95 ? packed85.get() : nullptr,
+                       reference95);
+      else if (!q::HcCombineMoeF16(r.get(), experts.get(), route.get(),
+                                   sh.get(), gate.get(), stride, used,
+                                   inj.get(), 2, gm.get(), xn.get(), act.get(),
+                                   n, H, 4, 1e-5f, nullptr, b.get(),
+                                   defer.get(), inj.get(), iw.get()))
+        throw std::runtime_error("control moe");
+    } else {
+      if (packed)
+        q::pack63::Vec(r.get(), b.get(), inj.get(), gm.get(), xn.get(),
+                       act.get(), n, 1e-5f, nullptr, defer.get(), inj.get(),
+                       iw.get(), q8 && !pf95 ? packed85.get() : nullptr,
+                       reference95);
+      else if (!q::HcCombineF16(r.get(), b.get(), inj.get(), 2, gm.get(),
+                                xn.get(), act.get(), n, H, 4, 1e-5f, nullptr,
+                                defer.get(), inj.get(), iw.get()))
+        throw std::runtime_error("control vec");
+    }
+    if (packed)
+      q::pack63::Down(weights.get(), act.get(), y.get(), n, nullptr);
+    else if (!q::HcDownF16Gemm(weights.get(), act.get(), y.get(), n, nullptr,
+                               256, K))
+      throw std::runtime_error("control down");
+    CheckHip(hipDeviceSynchronize(), "pack63 sync");
+    const auto copy = bytes(act);
+    auto normal = copy;
+    if (packed) {
+      for (unsigned t = 0; t < n; t++)
+        for (unsigned k = 0; k < 256; k++) {
+          auto* dest = normal.data() + ((t / 16) * 256 + k) * 576;
+          const auto* src = copy.data() + ((t / 16) * 256 + (k & ~3u)) * 576;
+          const auto rec = (t % 16) * 4 + (k % 4);
+          for (unsigned i = 0; i < 2; i++)
+            std::memcpy(dest + (t % 16) * 16 + i * 256, src + 32 * rec + 16 * i,
+                        16);
+          std::memcpy(dest + 512 + (t % 16) * 4, src + 2048 + rec * 4, 4);
+        }
+    }
+    return std::vector<std::vector<unsigned char>>{
+        bytes(r), bytes(inj), bytes(defer), bytes(xn), normal, bytes(y)};
+  };
+  auto ref = run(false);
+  if (pf95 && ref != run(true, true))
+    throw std::runtime_error("PF96 joint92 reference mismatch");
+  auto got = run(true);
+  const char* names[] = {"res", "inject", "defer", "F16", "Q8 codes and scales",
+                         "down"};
+  bool failed = false;
+  for (unsigned i = 0; i < 6; i++) {
+    const auto& x = ref[i];
+    const auto& z = got[i];
+    if (x.size() != z.size())
+      throw std::runtime_error("pack63 length mismatch");
+    if (x == z)
+      continue;
+    failed = true;
+    std::size_t changed = 0;
+    for (std::size_t j = 0; j < x.size(); j++)
+      changed += x[j] != z[j];
+    auto first = std::size_t(
+        std::mismatch(x.begin(), x.end(), z.begin()).first - x.begin());
+    std::cerr << "HC73 " << names[i] << " first_byte=" << first
+              << " changed_bytes=" << changed;
+    if (i == 1 || i == 2) {
+      const auto k = first / 4;
+      float want, gotValue;
+      std::memcpy(&want, x.data() + 4 * k, 4);
+      std::memcpy(&gotValue, z.data() + 4 * k, 4);
+      std::cerr << " token=" << k / (i == 1 ? 8 : 4)
+                << " stream=" << ((i == 1 ? k / 2 : k) % 4);
+      if (i == 1)
+        std::cerr << " part=" << k % 2;
+      std::cerr << " expected=" << std::hexfloat << want << " got=" << gotValue
+                << std::defaultfloat;
+    } else if (i == 3) {
+      const auto k = first / 2;
+      unsigned want = x[2 * k] + 256u * x[2 * k + 1],
+               actual = z[2 * k] + 256u * z[2 * k + 1];
+      std::cerr << " token=" << k / K << " stream=" << (k / H) % 4
+                << " channel=" << k % H << " part=" << (k % H) / 1024
+                << " expected_bits=" << want << " got_bits=" << actual;
+    } else if (i == 4) {
+      auto k = first / 576;
+      auto b = first % 576;
+      auto t = (k / 256) * 16 + (b >= 512 ? (b - 512) / 4 : (b % 256) / 16);
+      std::cerr << " token=" << t << " stream=" << (k % 256) / 64
+                << " k32=" << k % 64
+                << " field=" << (b >= 512 ? "scale" : "code");
+    }
+    std::cerr << "\n";
+  }
+  if (failed)
+    throw std::runtime_error("pack63 buffer mismatch");
+  if (q8 && n == 2048) {
+    // Refresh in-place inputs between samples, outside the timed interval.
+    HipBuffer<float> saved(nc), logits(n * 8);
+    Upload(&saved, res);
+    Upload(&logits, inject);
+    hipEvent_t start, end;
+    CheckHip(hipEventCreate(&start), "start");
+    CheckHip(hipEventCreate(&end), "end");
+    auto sample = [&](bool compact) {
+      const void* view = compact && !pf95 ? packed85.get() : nullptr;
+      CheckHip(hipMemcpyAsync(r.get(), saved.get(), r.bytes(),
+                              hipMemcpyDeviceToDevice, nullptr),
+               "reset r");
+      CheckHip(hipMemcpyAsync(inj.get(), logits.get(), inj.bytes(),
+                              hipMemcpyDeviceToDevice, nullptr),
+               "reset inject");
+      CheckHip(hipEventRecord(start, nullptr), "start");
+      if (moe)
+        q::pack63::Moe(r.get(), experts.get(), route.get(), sh.get(),
+                       gate.get(), inj.get(), gm.get(), xn.get(), act.get(), n,
+                       1e-5f, nullptr, b.get(), defer.get(), iw.get(),
+                       inj.get(), view, pf95 && !compact);
+      else
+        q::pack63::Vec(r.get(), b.get(), inj.get(), gm.get(), xn.get(),
+                       act.get(), n, 1e-5f, nullptr, defer.get(), inj.get(),
+                       iw.get(), view, pf95 && !compact);
+      CheckHip(hipGetLastError(), "timed combine");
+      CheckHip(hipEventRecord(end, nullptr), "end");
+      CheckHip(hipEventSynchronize(end), "sync");
+      float ms = 0;
+      CheckHip(hipEventElapsedTime(&ms, start, end), "elapsed");
+      return ms * 1000.f;
+    };
+    sample(false);
+    sample(true);
+    float base[9], trial[9];
+    for (unsigned i = 0; i < 9; ++i) {
+      if (i & 1) {
+        trial[i] = sample(true);
+        base[i] = sample(false);
+      } else {
+        base[i] = sample(false);
+        trial[i] = sample(true);
+      }
+      std::printf("%s %s n=%u pair=%u base_us=%.3f view_us=%.3f\n",
+                  pf95 ? "PF96" : "HC85", moe ? "moe" : "vec", n, i, base[i],
+                  trial[i]);
+    }
+    std::sort(base, base + 9);
+    std::sort(trial, trial + 9);
+    std::printf("%s %s n=%u median base_us=%.3f view_us=%.3f\n",
+                pf95 ? "PF96" : "HC85", moe ? "moe" : "vec", n, base[4],
+                trial[4]);
+    CheckHip(hipEventDestroy(start), "destroy start");
+    CheckHip(hipEventDestroy(end), "destroy end");
+  }
+  std::cerr << "PASS pack63 " << (moe ? "moe" : "vec") << " n=" << n
+            << " 6 buffers exact\n";
+}
+
 int main() {
   try {
+    if (const auto* arm = std::getenv("SUPERROC_TEST_PF96")) {
+      if ((*arm != 'v' && *arm != 'm') || arm[1])
+        return 2;
+      Check95();
+      for (unsigned n : {128u, 384u, 2048u})
+        CheckPack63(n, *arm == 'm', true, true);
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_HC90")) {
+      for (auto n : {96U, 131U, 2048U})
+        CheckFusedProjection(n, 2048, 256);
+      std::puts("HC90_EQUAL");
+      return 0;
+    }
+    if (const auto* v = std::getenv("SUPERROC_TEST_HC85")) {
+      if ((v[0] != 'm' && v[0] != 'v') || v[1] || !q::hc85::Mode(v[0]))
+        return 2;
+      for (unsigned n : {128u, 384u, 2048u})
+        CheckPack63(n, *v == 'm', true);
+      return 0;
+    }
+    if (const auto* arm = std::getenv("SUPERROC_TEST_PACK63")) {
+      for (unsigned n : {128U, 384U}) {
+        if (*arm != '3')
+          CheckPack63(n, true);
+        if (*arm != '1')
+          CheckPack63(n, false);
+      }
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_Q4MIX62")) {
+      CheckQ4Norm62();
+      return 0;
+    }
+    if (std::getenv("SUPERROC_TEST_NORM34")) {
+      CheckNorm34(std::getenv("SUPERROC_TEST_FUSED34") != nullptr);
+      return 0;
+    }
     CheckFp4LaneQuantExhaustive();
     // Qwen4 (2048 wide, a three-row verify) and the 2560-wide profile.
     CheckMixFp4Rows(3, 2048, 0x11U);

@@ -1536,9 +1536,9 @@ void LaunchInkling2ControlFused(const float* const* down,
     batch.forget_w[c] = forget_w[c];
     batch.cur[c] = cur[c];
     batch.message[c] = message[c];
-    batch.down16[c] = Inkling2Bf16Shadow(down[c], down_n, stream);
-    batch.gain16[c] = Inkling2Bf16Shadow(gain_w[c], gain_n, stream);
-    batch.forget16[c] = Inkling2Bf16Shadow(forget_w[c], gain_n, stream);
+    batch.down16[c] = Inkling2Bf16ShadowLossy(down[c], down_n, stream);
+    batch.gain16[c] = Inkling2Bf16ShadowLossy(gain_w[c], gain_n, stream);
+    batch.forget16[c] = Inkling2Bf16ShadowLossy(forget_w[c], gain_n, stream);
     if (batch.down16[c] == nullptr || batch.gain16[c] == nullptr ||
         batch.forget16[c] == nullptr) {
       use_bf16 = false;
@@ -1631,9 +1631,9 @@ void LaunchInkling2ControlFusedRows(
     batch.forget_w[c] = forget_w[c];
     batch.cur[c] = cur_rows[c];
     batch.message[c] = message_rows[c];
-    batch.down16[c] = Inkling2Bf16Shadow(down[c], down_n, stream);
-    batch.gain16[c] = Inkling2Bf16Shadow(gain_w[c], gain_n, stream);
-    batch.forget16[c] = Inkling2Bf16Shadow(forget_w[c], gain_n, stream);
+    batch.down16[c] = Inkling2Bf16ShadowLossy(down[c], down_n, stream);
+    batch.gain16[c] = Inkling2Bf16ShadowLossy(gain_w[c], gain_n, stream);
+    batch.forget16[c] = Inkling2Bf16ShadowLossy(forget_w[c], gain_n, stream);
     if (batch.down16[c] == nullptr || batch.gain16[c] == nullptr ||
         batch.forget16[c] == nullptr) {
       use_bf16 = false;

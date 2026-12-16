@@ -14,9 +14,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -4663,94 +4666,157 @@ void Inkling2PromptPass(QwenGpuArena& arena,
   void* d_f16_wide = nullptr;
   int* d_ids = nullptr;
   std::uint32_t* d_tok = nullptr;
+  // The mix kernels read lists of device pointers, not snapshots of the
+  // activations. A chunk reuses the same six prefixes and the bank pair
+  // across all visits. Upload these once in stream order. Reserve one
+  // independent scratch list for any future non-prefix block ordering.
+  static const bool cache_mix = [] {
+    const char* value = std::getenv("SUPERROC_INK_MIX_TABLE");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  constexpr std::size_t kList = 6;
+  constexpr std::size_t kBank = kList * kList;
+  constexpr std::size_t kTable = kBank + 2;
+  const float* mix_host[kTable]{};
+  const float** mix_base = nullptr;
   const float** d_mix_ptrs = nullptr;
-  auto alloc = [&](std::size_t floats, void** ptr, std::size_t elem_size) {
-    if (floats == 0) {
-      *ptr = nullptr;
-      return;
-    }
-    HIP_CHECK(hipMalloc(ptr, floats * elem_size));
-  };
-  try {
-    alloc(static_cast<std::size_t>(n) * hidden, (void**)&d_hidden,
+  // Keep the sizes and ordering in one place. The optional sizing pass
+  // sees the same conditional buffers as the binding pass. Every slice is
+  // private to this prompt pass and starts on a 256-byte boundary.
+  const auto layout = [&](auto alloc) {
+    alloc(static_cast<std::size_t>(n) * hidden, &d_hidden,
           sizeof(float));
-    alloc(5 * static_cast<std::size_t>(n) * hidden, (void**)&d_blocks,
+    alloc(5 * static_cast<std::size_t>(n) * hidden, &d_blocks,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, (void**)&d_prelude,
+    alloc(static_cast<std::size_t>(n) * hidden, &d_prelude,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, (void**)&d_bank,
+    alloc(static_cast<std::size_t>(n) * hidden, &d_bank,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, (void**)&d_bank_out,
+    alloc(static_cast<std::size_t>(n) * hidden, &d_bank_out,
           sizeof(float));
-    alloc(3 * static_cast<std::size_t>(n) * hidden, (void**)&d_mix,
+    alloc(3 * static_cast<std::size_t>(n) * hidden, &d_mix,
           sizeof(float));
-    alloc(4 * static_cast<std::size_t>(n) * hidden, (void**)&d_msg,
+    alloc(4 * static_cast<std::size_t>(n) * hidden, &d_msg,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * attn, (void**)&d_q, sizeof(float));
-    alloc(static_cast<std::size_t>(n) * kv, (void**)&d_k, sizeof(float));
-    alloc(static_cast<std::size_t>(n) * kv, (void**)&d_v, sizeof(float));
-    alloc(static_cast<std::size_t>(n) * rel_dim, (void**)&d_rel,
+    alloc(static_cast<std::size_t>(n) * attn, &d_q, sizeof(float));
+    alloc(static_cast<std::size_t>(n) * kv, &d_k, sizeof(float));
+    alloc(static_cast<std::size_t>(n) * kv, &d_v, sizeof(float));
+    alloc(static_cast<std::size_t>(n) * rel_dim, &d_rel,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * attn, (void**)&d_attn, sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, (void**)&d_proj,
+    alloc(static_cast<std::size_t>(n) * attn, &d_attn, sizeof(float));
+    alloc(static_cast<std::size_t>(n) * hidden, &d_proj,
           sizeof(float));
     alloc(static_cast<std::size_t>(n) * width * kv_heads,
-          (void**)&d_conv_tap, sizeof(float));
+          &d_conv_tap, sizeof(float));
     // Conv snapshot: the parallel chunk kernel must not overwrite its inputs
     // (all call sites run it in place), so it computes into this scratch and
     // the launch copies back. Largest channel count of the six call sites.
     alloc(static_cast<std::size_t>(n) * std::max(hidden, kv),
-          (void**)&d_conv_snap, sizeof(float));
-    alloc(static_cast<std::size_t>(n) * attn, (void**)&d_gate, sizeof(float));
-    alloc(2 * static_cast<std::size_t>(n) * hidden, (void**)&d_gate_pair,
+          &d_conv_snap, sizeof(float));
+    alloc(static_cast<std::size_t>(n) * attn, &d_gate, sizeof(float));
+    alloc(2 * static_cast<std::size_t>(n) * hidden, &d_gate_pair,
           sizeof(float));
     alloc(static_cast<std::size_t>(n) * config.loop_gate_rank,
-          (void**)&d_gate_ranked, sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, (void**)&d_gain,
+          &d_gate_ranked, sizeof(float));
+    alloc(static_cast<std::size_t>(n) * hidden, &d_gain,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, (void**)&d_forget,
+    alloc(static_cast<std::size_t>(n) * hidden, &d_forget,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, (void**)&d_ffn_in,
+    alloc(static_cast<std::size_t>(n) * hidden, &d_ffn_in,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, (void**)&d_ffn_out,
+    alloc(static_cast<std::size_t>(n) * hidden, &d_ffn_out,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * heads, (void**)&d_sinks,
+    alloc(static_cast<std::size_t>(n) * heads, &d_sinks,
           sizeof(float));
-    alloc(n, (void**)&d_taus, sizeof(float));
+    alloc(n, &d_taus, sizeof(float));
     if (use_fp16_proj) {
       // One F16 copy per live activation: in0/in1/in2 are n*hidden, wide
       // covers d_attn / d_ffn_in at n*max(hidden, attn).
-      alloc(static_cast<std::size_t>(n) * hidden, (void**)&d_f16_in0,
+      alloc(static_cast<std::size_t>(n) * hidden, &d_f16_in0,
             sizeof(__half));
-      alloc(static_cast<std::size_t>(n) * hidden, (void**)&d_f16_in1,
+      alloc(static_cast<std::size_t>(n) * hidden, &d_f16_in1,
             sizeof(__half));
-      alloc(static_cast<std::size_t>(n) * hidden, (void**)&d_f16_in2,
+      alloc(static_cast<std::size_t>(n) * hidden, &d_f16_in2,
             sizeof(__half));
       alloc(static_cast<std::size_t>(n) *
                 std::max(hidden, attn),
-            (void**)&d_f16_wide, sizeof(__half));
+            &d_f16_wide, sizeof(__half));
     }
     if (use_batched_router) {
       // Scores GEMM output doubles as the prob buffer (sigmoid in place);
       // sel needs its own buffer. n_expert is known here (128 on this
       // model); both are n * n_expert floats.
       alloc(static_cast<std::size_t>(n) * n_expert,
-            (void**)&d_router_scores, sizeof(float));
-      alloc(static_cast<std::size_t>(n) * n_expert, (void**)&d_router_sel,
+            &d_router_scores, sizeof(float));
+      alloc(static_cast<std::size_t>(n) * n_expert, &d_router_sel,
             sizeof(float));
     }
-    alloc(static_cast<std::size_t>(n) * n_used, (void**)&d_weights,
+    alloc(static_cast<std::size_t>(n) * n_used, &d_weights,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * n_used, (void**)&d_ids, sizeof(int));
-    alloc(n, (void**)&d_tok, sizeof(std::uint32_t));
-    alloc(6, (void**)&d_mix_ptrs, sizeof(const float*));
-    if (want_all_logits) {
-      d_logits_all = logits_all_out_or_null;
+    alloc(static_cast<std::size_t>(n) * n_used, &d_ids, sizeof(int));
+    alloc(n, &d_tok, sizeof(std::uint32_t));
+    alloc(kList + (cache_mix ? kTable : 0), &mix_base,
+          sizeof(const float*));
+  };
+  if (want_all_logits) d_logits_all = logits_all_out_or_null;
+
+  static const bool use_slab = [] {
+    const char* value = std::getenv("SUPERROC_INK_PF_SLAB");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  // Both ownership modes release device memory on every exit, including a
+  // failed allocation or a failed upload before the layer walk begins.
+  auto release = [](void* ptr) { (void)hipFree(ptr); };
+  using Allocation = std::unique_ptr<void, decltype(release)>;
+  Allocation slab(nullptr, release);
+  std::vector<Allocation> separate;
+  constexpr std::size_t alignment = 256;
+  auto bytes_for = [](std::size_t count, std::size_t element) {
+    constexpr auto limit = std::numeric_limits<std::size_t>::max();
+    if (count > (limit - (alignment - 1)) / element)
+      throw std::overflow_error("inkling2 prefill buffer size overflow");
+    return count * element;
+  };
+  auto padded = [](std::size_t bytes) {
+    return (bytes + alignment - 1) & ~(alignment - 1);
+  };
+  if (use_slab) {
+    std::size_t total = 0;
+    layout([&](std::size_t count, auto**, std::size_t element) {
+      const auto bytes = padded(bytes_for(count, element));
+      if (bytes > std::numeric_limits<std::size_t>::max() - total)
+        throw std::overflow_error("inkling2 prefill workspace size overflow");
+      total += bytes;
+    });
+    void* base = nullptr;
+    const auto status = hipMalloc(&base, total);
+    if (status == hipErrorOutOfMemory) {
+      // Fragmentation may still allow the original separate allocations.
+      (void)hipGetLastError();
+    } else {
+      HIP_CHECK(status);
+      slab.reset(base);
+      static const bool logged = [total] {
+        std::fprintf(stderr, "SUPERROC_INK_PF_SLAB 1 (first pass %zu bytes)\n",
+                     total);
+        return true;
+      }();
+      (void)logged;
     }
-  } catch (...) {
-    if (d_hidden) hipFree(d_hidden);
-    throw;
   }
+  std::size_t offset = 0;
+  layout([&](std::size_t count, auto** ptr, std::size_t element) {
+    const auto bytes = bytes_for(count, element);
+    void* data = nullptr;
+    if (bytes && slab) {
+      data = static_cast<std::byte*>(slab.get()) + offset;
+      offset += padded(bytes);
+    } else if (bytes) {
+      HIP_CHECK(hipMalloc(&data, bytes));
+      separate.push_back(Allocation(data, release));
+    }
+    *ptr = static_cast<std::remove_pointer_t<decltype(ptr)>>(data);
+  });
 
   // Copy token ids to device and run the batched embedding + token norm.
   {
@@ -4807,44 +4873,34 @@ void Inkling2PromptPass(QwenGpuArena& arena,
     HIP_CHECK(hipMemcpyAsync(d_taus, h_taus.data(), n * sizeof(float),
                              hipMemcpyHostToDevice, stream));
   }
-  auto free_all = [&] {
-    if (d_hidden) hipFree(d_hidden);
-    if (d_blocks) hipFree(d_blocks);
-    if (d_prelude) hipFree(d_prelude);
-    if (d_bank) hipFree(d_bank);
-    if (d_bank_out) hipFree(d_bank_out);
-    if (d_mix) hipFree(d_mix);
-    if (d_msg) hipFree(d_msg);
-    if (d_q) hipFree(d_q);
-    if (d_k) hipFree(d_k);
-    if (d_v) hipFree(d_v);
-    if (d_rel) hipFree(d_rel);
-    if (d_attn) hipFree(d_attn);
-    if (d_proj) hipFree(d_proj);
-    if (d_conv_tap) hipFree(d_conv_tap);
-    if (d_conv_snap) hipFree(d_conv_snap);
-    if (d_gate) hipFree(d_gate);
-    if (d_gate_pair) hipFree(d_gate_pair);
-    if (d_gate_ranked) hipFree(d_gate_ranked);
-    if (d_gain) hipFree(d_gain);
-    if (d_forget) hipFree(d_forget);
-    if (d_ffn_in) hipFree(d_ffn_in);
-    if (d_ffn_out) hipFree(d_ffn_out);
-    if (d_sinks) hipFree(d_sinks);
-    if (d_taus) hipFree(d_taus);
-    if (d_f16_in0) hipFree(d_f16_in0);
-    if (d_f16_in1) hipFree(d_f16_in1);
-    if (d_f16_in2) hipFree(d_f16_in2);
-    if (d_f16_wide) hipFree(d_f16_wide);
-    if (d_router_scores) hipFree(d_router_scores);
-    if (d_router_sel) hipFree(d_router_sel);
-    if (d_weights) hipFree(d_weights);
-    if (d_ids) hipFree(d_ids);
-    if (d_tok) hipFree(d_tok);
-    if (d_mix_ptrs) hipFree(d_mix_ptrs);
-  };
-
-  try {
+  {
+    if (cache_mix) {
+      for (std::size_t b = 0; b < kList; ++b) {
+        auto* dst = mix_host + b * kList;
+        for (std::size_t i = 0; i < b; ++i)
+          dst[i] = d_blocks + i * static_cast<std::size_t>(n) * hidden;
+        dst[b] = d_hidden;
+      }
+      mix_host[kBank] = d_bank;
+      mix_host[kBank + 1] = d_bank_out;
+      HIP_CHECK(hipMemcpyAsync(mix_base, mix_host, sizeof(mix_host),
+                               hipMemcpyHostToDevice, stream));
+    }
+    const auto select_mix = [&](const float* const* states, std::size_t count,
+                                bool banks = false) -> const float** {
+      if (count == 0 || count > kList)
+        throw std::runtime_error("inkling2: invalid depth mix count");
+      if (cache_mix) {
+        const auto offset = banks ? kBank : (count - 1) * kList;
+        if ((!banks || count == 2) &&
+            std::equal(states, states + count, mix_host + offset))
+          return mix_base + offset;
+      }
+      auto** scratch = mix_base + (cache_mix ? kTable : 0);
+      HIP_CHECK(hipMemcpyAsync(scratch, states, count * sizeof(const float*),
+                               hipMemcpyHostToDevice, stream));
+      return scratch;
+    };
     std::uint32_t visit = 0;
     for (const auto& entry : walk) {
       const auto& layer = weights.layers[entry.physical];
@@ -4881,8 +4937,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
           throw std::runtime_error("inkling2: loop layer has no message query");
         }
         const float* st[2] = {d_bank, d_bank_out};
-        HIP_CHECK(hipMemcpyAsync(d_mix_ptrs, st, 2 * sizeof(const float*),
-                                 hipMemcpyHostToDevice, stream));
+        d_mix_ptrs = select_mix(st, 2, true);
         const float* mq =
             static_cast<const float*>(layer.loop_msg_query.data);
         // multi-query mix (LOOP_FUSE2=1): the 4 message queries in ONE kernel (one pass
@@ -4966,9 +5021,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
           h_states.push_back(d_blocks + b * static_cast<std::size_t>(n) * hidden);
         }
         h_states.push_back(d_hidden);
-        HIP_CHECK(hipMemcpyAsync(d_mix_ptrs, h_states.data(),
-                                 h_states.size() * sizeof(const float*),
-                                 hipMemcpyHostToDevice, stream));
+        d_mix_ptrs = select_mix(h_states.data(), h_states.size());
         const float* rq = static_cast<const float*>(layer.attn_res_query.data);
         const std::uint32_t mix_count =
             static_cast<std::uint32_t>(h_states.size());
@@ -5575,9 +5628,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
           h_states.push_back(d_blocks + b * static_cast<std::size_t>(n) * hidden);
         }
         h_states.push_back(d_hidden);
-        HIP_CHECK(hipMemcpyAsync(d_mix_ptrs, h_states.data(),
-                                 h_states.size() * sizeof(const float*),
-                                 hipMemcpyHostToDevice, stream));
+        d_mix_ptrs = select_mix(h_states.data(), h_states.size());
         const std::uint32_t ffn_count =
             static_cast<std::uint32_t>(h_states.size());
         f4_ffn_done = loop_fuse && !loop && !op_armed &&
@@ -5837,9 +5888,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
         h_states.push_back(d_blocks + b * static_cast<std::size_t>(n) * hidden);
       }
       h_states.push_back(d_hidden);
-      HIP_CHECK(hipMemcpyAsync(d_mix_ptrs, h_states.data(),
-                               h_states.size() * sizeof(const float*),
-                               hipMemcpyHostToDevice, stream));
+      d_mix_ptrs = select_mix(h_states.data(), h_states.size());
       LaunchPrefillDepthMix(d_mix_ptrs,
                             static_cast<std::uint32_t>(h_states.size()),
                             static_cast<const float*>(
@@ -5907,14 +5956,10 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                                   stream);
     }
     if (tap_host_out != nullptr) {
-      // The tap copies read d_hidden / d_ffn_in, which free_all releases;
+      // The tap copies read d_hidden / d_ffn_in from the workspace;
       // they must land in host memory before the pass returns too.
       HIP_CHECK(hipStreamSynchronize(stream));
     }
-    free_all();
-  } catch (...) {
-    free_all();
-    throw;
   }
 }
 

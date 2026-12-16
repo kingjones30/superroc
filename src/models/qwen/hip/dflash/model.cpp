@@ -4,11 +4,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "src/core/env.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/mapped_prefetch.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
@@ -171,9 +173,11 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
                                       std::vector<void*>& allocations,
                                       std::size_t& packed_bytes) {
   // Keep the quantized formats accepted by the DFlash loader packed: draft
-  // matrices are read on every speculation step.
+  // matrices are read on every speculation step. The shared Qwen4 and
+  // Flash-Next embeddings use the Q5_K reader in BatchedEmbeddingLookup.
   const bool native_block = source.type == core::GgmlType::kQ8_0 ||
                             source.type == core::GgmlType::kQ4_K ||
+                            source.type == core::GgmlType::kQ5_K ||
                             source.type == core::GgmlType::kQ6_K;
   if (!native_block) {
     return PackMatrixBf16(source, rows, columns, allocations, packed_bytes);
@@ -215,6 +219,58 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
   return {
       .data = device,
       .type = core::GgmlType::kQ8_0,
+      .num_elements = source.num_elements,
+  };
+}
+
+/// SUPERROC_DFLASH_SHORTLIST builds the draft-only low-precision head
+/// copy the shortlist selector ranks with (read once per model load):
+/// 1 (or any other enabled value) is the Q4_K copy, 2 is the
+/// Q2_K copy with the custom GEMV and the top-64 rescore.
+[[nodiscard]] int ShortlistHeadLevel() {
+  const char* value = core::GetEnv("SUPERROC_DFLASH_SHORTLIST");
+  if (value == nullptr || value[0] == '\0' ||
+      (value[0] == '0' && value[1] == '\0')) {
+    return 0;
+  }
+  return (value[0] == '2' && value[1] == '\0') ? 2 : 1;
+}
+
+/// Builds the shortlist copy of a Q8_0 draft head on the device (Q4_K at
+/// level 1, Q2_K at level 2). Returns an empty ref when the shape cannot
+/// take whole 256-value superblocks; the executor then keeps the
+/// full-head route.
+[[nodiscard]] models::QwenTensorRef BuildShortlistHead(
+    const models::QwenTensorRef& source, std::size_t hidden,
+    std::vector<void*>& allocations, std::size_t& packed_bytes, int level) {
+  if (source.empty() || hidden == 0 || hidden % 256U != 0 ||
+      source.num_elements % hidden != 0) {
+    return {};
+  }
+  const core::GgmlType copy_type =
+      level >= 2 ? core::GgmlType::kQ2_K : core::GgmlType::kQ4_K;
+  const std::size_t rows = source.num_elements / hidden;
+  const std::size_t row_bytes = quant::QuantizedRowBytes(copy_type, hidden);
+  if (row_bytes == 0 || rows > std::numeric_limits<std::uint32_t>::max()) {
+    return {};
+  }
+  const std::size_t total_bytes = rows * row_bytes;
+  void* device = detail::AllocateDevice(total_bytes);
+  allocations.push_back(device);
+  if (level >= 2) {
+    kernels::LaunchDFlashQuantizeQ8_0ToQ2K(
+        source.data, device, static_cast<std::uint32_t>(rows),
+        static_cast<std::uint32_t>(hidden), nullptr);
+  } else {
+    kernels::LaunchDFlashQuantizeQ8_0ToQ4K(
+        source.data, device, static_cast<std::uint32_t>(rows),
+        static_cast<std::uint32_t>(hidden), nullptr);
+  }
+  HIP_CHECK(hipDeviceSynchronize());
+  packed_bytes += total_bytes;
+  return {
+      .data = device,
+      .type = copy_type,
       .num_elements = source.num_elements,
   };
 }
@@ -418,6 +474,13 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
       weights.output =
           QuantizeDraftHead(weights.output, allocations, packed_bytes);
     }
+    if (const int shortlist_level = ShortlistHeadLevel();
+        shortlist_level > 0 && weights.dflash_config.has_selector &&
+        weights.output.type == core::GgmlType::kQ8_0) {
+      weights.output_shortlist =
+          BuildShortlistHead(weights.output, weights.config.hidden_size,
+                             allocations, packed_bytes, shortlist_level);
+    }
 
     return std::shared_ptr<const QwenDFlashGpuModel>(new QwenDFlashGpuModel(
         std::move(dflash_reader), nullptr, std::move(target_model),
@@ -446,8 +509,9 @@ QwenDFlashGpuModel::CreateWithSharedTarget(
     return nullptr;
   }
 
-  auto raw_weights =
-      speculative::QwenDFlashWeights::LoadFromGguf(*dflash_reader, error_msg);
+  auto raw_weights = speculative::QwenDFlashWeights::LoadFromGguf(
+      *dflash_reader, error_msg,
+      target_reader->GetMetadataString("general.architecture") == "qwen4exp");
   if (!raw_weights.has_value()) {
     return nullptr;
   }
@@ -501,6 +565,12 @@ QwenDFlashGpuModel::CreateWithSharedTarget(
             0) {
       weights.output =
           QuantizeDraftHead(weights.output, allocations, packed_bytes);
+    }
+    if (const int shortlist_level = ShortlistHeadLevel();
+        shortlist_level > 0 && weights.dflash_config.has_selector &&
+        weights.output.type == core::GgmlType::kQ8_0) {
+      weights.output_shortlist = BuildShortlistHead(
+          weights.output, hidden, allocations, packed_bytes, shortlist_level);
     }
 
     return std::shared_ptr<const QwenDFlashGpuModel>(new QwenDFlashGpuModel(

@@ -122,6 +122,9 @@ struct ChatRequest {
   std::vector<std::string> stop_sequences;
   std::shared_ptr<const sampling::JsonConstraint> response_format;
   std::string response_format_description;
+  /// Private dispatch hint. It does not change the rendered prompt.
+  bool subagent{false};
+  std::size_t output_budget{0};
 };
 
 /// Model-agnostic text generation boundary used by the HTTP transport.

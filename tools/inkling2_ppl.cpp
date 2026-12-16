@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "tools/ppl_ref.hpp"
 #include "src/models/inkling2/hip/inkling2_prefill_attention.hpp"
 #include "src/models/inkling2/inkling2_state.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -136,6 +137,11 @@ int main(int argc, char** argv) {
         throw std::runtime_error(std::string("cannot write ") + path);
       }
     }
+    // SUPERROC_PPL_REF pairs two files on the same scored positions (KL,
+    // top-1 agreement, paired NLL). Prompt and decode legs feed it in
+    // position order; the rows leg does not.
+    superroc::tools::PplRef ppl_ref;
+    ppl_ref.Open();
     const std::size_t pass_rows =
         superroc::models::inkling2::Inkling2PrefillChunk();
     for (int chunk = 0; chunk < n_chunk; ++chunk) {
@@ -198,6 +204,8 @@ int main(int argc, char** argv) {
               continue;
             }
             const double nll = row_nll[i];
+            ppl_ref.Add(std::span<const float>(all).subspan(i * vocab, vocab),
+                        nll);
             sum_nll += nll;
             sum_nll2 += nll * nll;
             ++count;
@@ -243,6 +251,7 @@ int main(int argc, char** argv) {
             const std::vector<float> logits = executor->CopyInkling2Logits();
             const double nll =
                 TokenNll(logits, ids[static_cast<std::size_t>(pos + 1)]);
+            ppl_ref.Add(logits, nll);
             sum_nll += nll;
             sum_nll2 += nll * nll;
             ++count;
@@ -263,6 +272,7 @@ int main(int argc, char** argv) {
       band = second * ppl;
     }
     std::printf("Final estimate: PPL = %.4f +/- %.5f\n", ppl, band);
+    ppl_ref.Report();
     if (nll_out != nullptr) {
       std::fclose(nll_out);
     }

@@ -31,8 +31,92 @@ void Expect(bool ok, const char* what) {
   } while (0)
 }  // namespace
 
+// Compare every output bit to the two separate projections. Padded guards
+// also check that a row or token never lands in the other destination.
+static int Dense31Test() {
+  constexpr int k = 2560, a = 10240, b = 6144, guard = 32;
+  constexpr int type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
+  const auto rb = superroc_fp4_row_bytes(type, k);
+  if (rb != 1360)
+    return 1;
+  hipStream_t s = nullptr;
+  CHECK_HIP(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
+  std::vector<std::uint8_t> w((a + b) * rb + 64);
+  std::vector<std::int8_t> q(8 * k + 64);
+  std::vector<float> d(8 * k / 32 + 16);
+  std::uint32_t seed = 314159;
+  auto next = [&] {
+    seed = seed * 1664525U + 1013904223U;
+    return seed >> 16;
+  };
+  for (std::size_t j = 0; j < w.size(); ++j)
+    w[j] = j % 17 == 16 ? 10 + next() % 94 : next() & 255;
+  for (auto& v : q)
+    v = static_cast<int>(next() % 255) - 127;
+  for (auto& v : d)
+    v = (1 + next() % 255) / 8192.f;
+  std::uint8_t* dw = nullptr;
+  std::int8_t* dq = nullptr;
+  float *dd = nullptr, *ref = nullptr, *got = nullptr;
+  const int capacity = (a + b) * 8 + 3 * guard;
+  const auto bytes = capacity * sizeof(float);
+  CHECK_HIP(hipMalloc(&dw, w.size()));
+  CHECK_HIP(hipMalloc(&dq, q.size()));
+  CHECK_HIP(hipMalloc(&dd, d.size() * sizeof(float)));
+  CHECK_HIP(hipMalloc(&ref, bytes));
+  CHECK_HIP(hipMalloc(&got, bytes));
+  CHECK_HIP(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice));
+  CHECK_HIP(hipMemcpy(dq, q.data(), q.size(), hipMemcpyHostToDevice));
+  CHECK_HIP(
+      hipMemcpy(dd, d.data(), d.size() * sizeof(float), hipMemcpyHostToDevice));
+  auto* gate = dw + a * rb;
+  for (int m : {0, 9})
+    if (superroc_fp4_dense31(dw, gate, dq, dd, got, got + a, m, s) !=
+        SUPERROC_FP4_ERR_ARG)
+      return 1;
+  std::vector<float> x(capacity), y(capacity);
+  for (int m = 1; m <= 8; ++m) {
+    const int z = 2 * guard + a * m;
+    CHECK_HIP(hipMemsetAsync(ref, 0xa5, bytes, s));
+    CHECK_HIP(hipMemsetAsync(got, 0xa5, bytes, s));
+    if (superroc_fp4_gemv_q8_m(type, dw, dq, dd, ref + guard, k, a, m, s) !=
+            SUPERROC_FP4_OK ||
+        superroc_fp4_gemv_q8_m(type, gate, dq, dd, ref + z, k, b, m, s) !=
+            SUPERROC_FP4_OK ||
+        superroc_fp4_dense31(dw, gate, dq, dd, got + guard, got + z, m, s) !=
+            SUPERROC_FP4_OK)
+      return 1;
+    CHECK_HIP(hipStreamSynchronize(s));
+    CHECK_HIP(hipMemcpy(x.data(), ref, bytes, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(y.data(), got, bytes, hipMemcpyDeviceToHost));
+    if (std::memcmp(x.data(), y.data(), bytes)) {
+      for (int i = 0; i < capacity; ++i) {
+        if (!std::memcmp(&x[i], &y[i], sizeof(float)))
+          continue;
+        std::printf("DENSE31 FAIL m=%d index=%d ref=%a got=%a\n", m, i, x[i],
+                    y[i]);
+        return 1;
+      }
+    }
+    std::printf("DENSE31 exact m=%d floats=%d guards=ok\n", m, (a + b) * m);
+  }
+  CHECK_HIP(hipFree(dw));
+  CHECK_HIP(hipFree(dq));
+  CHECK_HIP(hipFree(dd));
+  CHECK_HIP(hipFree(ref));
+  CHECK_HIP(hipFree(got));
+  CHECK_HIP(hipStreamDestroy(s));
+  return 0;
+}
+
 int main() {
-  const int k = 2048, n1 = 512, n2 = 96, m = 4;
+  if (std::getenv("SUPERROC_TEST_DENSE31"))
+    return Dense31Test();
+  const char* probe = std::getenv("SUPERROC_TEST_VERIFY80");
+  const int k = probe ? 2560 : 2048, n1 = 512, n2 = probe ? 10242 : 96;
+  const int m = probe ? std::atoi(probe) : 4;
+  if (m < 2 || m > 5)
+    return 2;
   const int qtype = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
   const std::size_t rb = superroc_fp4_row_bytes(qtype, k);
   if (rb == 0) {
@@ -104,13 +188,22 @@ int main() {
                       hipMemcpyDeviceToHost));
   Expect(std::memcmp(ref.data(), xq.data(), ref.size() * sizeof(float)) == 0,
          "reuse is bit-identical to quantising again");
+  if (probe) {
+    auto* file = std::fopen("verify80.bin", "wx");
+    if (!file ||
+        std::fwrite(ref.data(), sizeof(float), ref.size(), file) !=
+            ref.size() ||
+        std::fclose(file))
+      return 1;
+  }
   // Refusals: a different x, m or k than the held copy.
   Expect(superroc_fp4_gemv_verify_m_xq(qtype, dw2, dx2, dy_xq, k, n2, m, s) ==
              SUPERROC_FP4_ERR_ARG,
          "refuses another x");
-  Expect(superroc_fp4_gemv_verify_m_xq(qtype, dw2, dx, dy_xq, k, n2, 3, s) ==
-             SUPERROC_FP4_ERR_ARG,
-         "refuses another m");
+  Expect(
+      superroc_fp4_gemv_verify_m_xq(qtype, dw2, dx, dy_xq, k, n2,
+                                    m == 3 ? 2 : 3, s) == SUPERROC_FP4_ERR_ARG,
+      "refuses another m");
   Expect(superroc_fp4_gemv_verify_m_xq(qtype, dw2, dx, dy_xq, 1024, n2, m, s) ==
              SUPERROC_FP4_ERR_ARG,
          "refuses another k");

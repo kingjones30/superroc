@@ -19,6 +19,7 @@
 #include "src/core/env.hpp"
 #include "src/core/speculative/draft_backend.hpp"
 #include "src/core/speculative/draft_chooser.hpp"
+#include "src/core/speculative/request_draft_choice.hpp"
 
 namespace superroc::speculative {
 
@@ -178,13 +179,10 @@ public:
       }
       return;  // per-step keeps the chooser; unknown total keeps the latch.
     }
-    std::uint32_t chosen = total_prompt_tokens >= mtp_min_prompt_ ? 1U : 0U;
-    bool fell_back = false;
-    if (prefix_position > 0 && !InSyncAt(chosen, prefix_position) &&
-        InSyncAt(1U - chosen, prefix_position)) {
-      chosen = 1U - chosen;
-      fell_back = true;
-    }
+    const auto [chosen, fell_back] = SelectRequestChild(
+        total_prompt_tokens, mtp_min_prompt_, prefix_position,
+        prefix_position == 0 || InSyncAt(0, prefix_position),
+        prefix_position == 0 || InSyncAt(1, prefix_position));
     latched_ = true;
     request_child_ = chosen;
     if (TraceEnabled()) {

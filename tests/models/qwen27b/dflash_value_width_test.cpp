@@ -25,7 +25,10 @@ constexpr std::array<double, 9> kVerify{0.0,  20.0, 27.0, 34.0, 41.0,
 // Flint's verify table: a plain step first, every further row costs more,
 // deeper buckets cost more, and a confident block keeps its slots.
 void TestFlintTable() {
+  using superroc::hip::kFlint11RoundMs;
   using superroc::hip::kFlintVerifyMs;
+  for (int i = 1; i <= 8; ++i)
+    Expect(kFlint11RoundMs[i] > kFlint11RoundMs[i - 1], "round cost increases");
   for (int b = 0; b < 4; ++b) {
     for (int r = 2; r <= 8; ++r) {
       Expect(kFlintVerifyMs[b][r] > kFlintVerifyMs[b][r - 1],
@@ -43,6 +46,12 @@ void TestFlintTable() {
   const std::vector<float> unsure(7, 0.01F);
   Expect(table.Choose(unsure, kFlintVerifyMs[3]) == 0U,
          "unsure Flint slots make a plain step");
+  Expect(table.Choose(sure, kFlint11RoundMs) == 7U, "keep sure slots");
+  Expect(table.Choose(unsure, kFlint11RoundMs) == 0U, "drop weak slots");
+  const std::array<float, 1> mid{0.16F};
+  Expect(table.Choose(mid, kFlint11RoundMs) == 1U &&
+             table.Choose(mid, kFlintVerifyMs[1]) == 0U,
+         "round price changes width");
   std::cout << "PASS flint table\n";
 }
 
@@ -99,6 +108,90 @@ void TestTraining() {
   std::cout << "PASS training\n";
 }
 
+void TestCalibratedBins() {
+  using superroc::hip::DFlashCalibratedWidth;
+  Expect(DFlashCalibratedWidth::Bin(0.0F) == 0U, "cal zero is bin 0");
+  Expect(DFlashCalibratedWidth::Bin(0.05F) == 0U, "cal 0.05 is bin 0");
+  Expect(DFlashCalibratedWidth::Bin(0.5F) == 5U, "cal 0.5 is bin 5");
+  Expect(DFlashCalibratedWidth::Bin(0.89F) == 8U, "cal 0.89 is bin 8");
+  Expect(DFlashCalibratedWidth::Bin(0.9F) == 9U, "cal 0.9 is bin 9");
+  Expect(DFlashCalibratedWidth::Bin(0.95F) == 10U, "cal 0.95 is bin 10");
+  Expect(DFlashCalibratedWidth::Bin(0.98F) == 11U, "cal 0.98 is bin 11");
+  Expect(DFlashCalibratedWidth::Bin(0.99F) == 12U, "cal 0.99 is bin 12");
+  Expect(DFlashCalibratedWidth::Bin(0.999F) == 13U, "cal 0.999 is bin 13");
+  Expect(DFlashCalibratedWidth::Bin(1.0F) == 13U, "cal 1.0 is bin 13");
+  std::cout << "PASS calibrated bins\n";
+}
+
+void TestCalibratedPriors() {
+  using superroc::hip::DFlashCalibratedWidth;
+  DFlashCalibratedWidth greedy;
+  DFlashCalibratedWidth coupled(true);
+  // The DFlash2 greedy prior rates a 0.4-0.5 proposal at 0.44, where the
+  // old Laplace-toward-center prior sat near 0.04-0.46 off.
+  Expect(greedy.Rate(0, DFlashCalibratedWidth::Bin(0.05F)) == 0.10,
+         "cal greedy low-p prior is 0.10");
+  Expect(greedy.Rate(3, DFlashCalibratedWidth::Bin(0.45F)) == 0.44,
+         "cal greedy mid-p prior is 0.44");
+  Expect(greedy.Rate(0, DFlashCalibratedWidth::Bin(0.99F)) == 0.98,
+         "cal greedy top prior is 0.98");
+  Expect(coupled.Rate(0, DFlashCalibratedWidth::Bin(0.45F)) == 0.53,
+         "cal coupled mid-p prior is 0.53");
+  Expect(coupled.Rate(0, DFlashCalibratedWidth::Bin(0.05F)) == 0.18,
+         "cal coupled low-p prior is 0.18");
+  Expect(greedy.Weight(0, 0) == 16.0, "cal prior weight is 16");
+  std::cout << "PASS calibrated priors\n";
+}
+
+void TestCalibratedDraftCost() {
+  using superroc::hip::DFlashCalibratedWidth;
+  DFlashCalibratedWidth table;
+  const std::vector<float> sure(7, 0.999F);
+  Expect(table.Choose(sure, kVerify.data(), 0.0) == 7U,
+         "cal sure slots keep the block when drafting is free");
+  Expect(table.Choose(sure, kVerify.data(), 1000.0) == 7U,
+         "cal sure slots keep the block when drafting is already spent");
+  const std::vector<float> unsure(7, 0.01F);
+  Expect(table.Choose(unsure, kVerify.data(), 0.0) == 0U,
+         "cal unsure slots make a plain step");
+  const std::vector<float> mixed{0.999F, 0.01F, 0.01F};
+  Expect(table.Choose(mixed, kVerify.data(), 0.0) == 1U,
+         "cal free draft keeps one sure slot");
+  Expect(table.Choose(mixed, kVerify.data(), 1000.0) == 2U,
+         "cal sunk draft cost verifies a further cheap row");
+  std::cout << "PASS calibrated draft cost\n";
+}
+
+void TestCalibratedLearning() {
+  using superroc::hip::DFlashCalibratedWidth;
+  DFlashCalibratedWidth table;
+  const std::size_t bin = DFlashCalibratedWidth::Bin(0.5F);
+  const std::vector<float> kept(3, 0.5F);
+  for (int round = 0; round < 100; ++round) {
+    table.Train(kept, 3);
+  }
+  Expect(table.Rate(0, bin) > 0.9 && table.Rate(2, bin) > 0.9,
+         "cal accepted links learn a high rate");
+  Expect(std::abs(table.Rate(3, bin) - 0.50) < 1e-12,
+         "cal an unkept link stays at the prior");
+  DFlashCalibratedWidth rejecting;
+  for (int round = 0; round < 200; ++round) {
+    rejecting.Train(kept, 0);
+  }
+  Expect(rejecting.Rate(0, bin) < 0.1, "cal a rejected link learns low");
+  Expect(rejecting.Rate(1, bin) == 0.50,
+         "cal links past the first rejection are never judged");
+  // Past 1024 observations the bin halves: 1100 trains stay bounded.
+  DFlashCalibratedWidth windowed;
+  const std::vector<float> one(1, 0.5F);
+  for (int round = 0; round < 1100; ++round) {
+    windowed.Train(one, 1);
+  }
+  Expect(windowed.Weight(0, bin) <= 1040.0, "cal old observations halve");
+  Expect(windowed.Weight(0, bin) > 16.0, "cal recent observations remain");
+  std::cout << "PASS calibrated learning\n";
+}
+
 }  // namespace
 
 int main() {
@@ -107,6 +200,10 @@ int main() {
     TestFlintTable();
     TestChoosePrior();
     TestTraining();
+    TestCalibratedBins();
+    TestCalibratedPriors();
+    TestCalibratedDraftCost();
+    TestCalibratedLearning();
     return 0;
   } catch (const std::exception& ex) {
     std::cerr << "FAIL " << ex.what() << "\n";

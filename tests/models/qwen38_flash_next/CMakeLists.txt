@@ -22,6 +22,7 @@ add_qwen38_flash_next_test(ssm_out_route superroc_core "cpu")
 add_qwen38_flash_next_test(ssm_fused_route superroc_core "cpu")
 add_qwen38_flash_next_test(draft_vocab superroc_core "cpu")
 add_qwen38_flash_next_test(prompt_lookup superroc_core "cpu")
+add_qwen38_flash_next_test(copy_width superroc_core "cpu")
 
 add_executable(qwen38_flash_next_reference_probe EXCLUDE_FROM_ALL reference_probe.cpp)
 target_link_libraries(qwen38_flash_next_reference_probe PRIVATE
