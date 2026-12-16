@@ -4488,6 +4488,158 @@ void InkDebugNoiseApply(float* x, std::size_t n, std::uint32_t visit,
   HIP_CHECK(hipGetLastError());
 }
 
+// One line per prompt chunk when SUPERROC_INK_PF_TIMES=1. Unset (or any
+// other value) records nothing and does not synchronize. Spans sit on the
+// main stream, so a side-stream projection is inside the span that waits
+// for it. This family has no shared-expert tensors; that stage stays 0.
+struct InkPfTimes {
+  enum Bucket : int {
+    kOther = 0,
+    kEmbed,
+    kCtrl,
+    kNorm,
+    kGemm,
+    kAConv,
+    kKern,
+    kRouter,
+    kRouted,
+    kFConv,
+    kHead,
+    kCount
+  };
+  static constexpr int kPool = 2048;
+
+  bool on = false;
+  bool truncated = false;
+  int n = 0;
+  int cur = kOther;
+  hipStream_t stream = nullptr;
+  hipEvent_t* ev = nullptr;
+  int closed[kPool]{};
+
+  static bool Wanted() {
+    static const bool on = [] {
+      const char* e = std::getenv("SUPERROC_INK_PF_TIMES");
+      return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+  }
+
+  static hipEvent_t* Pool() {
+    static hipEvent_t pool[kPool]{};
+    static int ready = 0;
+    if (ready == 0) {
+      ready = 1;
+      for (int i = 0; i < kPool; ++i) {
+        if (hipEventCreate(&pool[i]) != hipSuccess) {
+          pool[i] = nullptr;
+        }
+      }
+    }
+    return pool;
+  }
+
+  void Begin(hipStream_t s, int bucket) {
+    if (!Wanted()) {
+      return;
+    }
+    stream = s;
+    ev = Pool();
+    if (ev == nullptr || ev[0] == nullptr) {
+      truncated = true;
+      return;
+    }
+    on = true;
+    n = 0;
+    cur = bucket;
+    truncated = false;
+    if (hipEventRecord(ev[0], stream) != hipSuccess) {
+      on = false;
+      truncated = true;
+      return;
+    }
+    n = 1;
+  }
+
+  void Set(int bucket) {
+    if (!on || bucket == cur) {
+      return;
+    }
+    if (n >= kPool || ev[n] == nullptr ||
+        hipEventRecord(ev[n], stream) != hipSuccess) {
+      truncated = true;
+      on = false;
+      return;
+    }
+    closed[n] = cur;
+    ++n;
+    cur = bucket;
+  }
+
+  void End(std::uint32_t ntok, std::uint32_t pos0) {
+    if (!Wanted() || stream == nullptr) {
+      return;
+    }
+    if (on) {
+      if (n >= kPool || ev[n] == nullptr ||
+          hipEventRecord(ev[n], stream) != hipSuccess) {
+        truncated = true;
+      } else {
+        closed[n] = cur;
+        ++n;
+      }
+      on = false;
+    }
+    if (n < 2) {
+      std::fprintf(stderr, "INK_PF_TIMES event_fail=1 n=%u pos0=%u\n", ntok,
+                   pos0);
+      std::fflush(stderr);
+      return;
+    }
+    if (hipStreamSynchronize(stream) != hipSuccess) {
+      std::fprintf(stderr, "INK_PF_TIMES sync_fail=1 n=%u pos0=%u\n", ntok,
+                   pos0);
+      std::fflush(stderr);
+      return;
+    }
+    double ms[kCount] = {};
+    for (int i = 1; i < n; ++i) {
+      float dt = 0.0F;
+      if (ev[i - 1] == nullptr || ev[i] == nullptr ||
+          hipEventElapsedTime(&dt, ev[i - 1], ev[i]) != hipSuccess) {
+        continue;
+      }
+      const int b = closed[i];
+      if (b >= 0 && b < kCount) {
+        ms[b] += static_cast<double>(dt);
+      }
+    }
+    const double gemm = ms[kGemm];
+    const double kern = ms[kKern];
+    const double aconv = ms[kAConv];
+    const double attn = gemm + kern + aconv;
+    const double routed = ms[kRouted];
+    const double ctrl = ms[kCtrl];
+    const double embed = ms[kEmbed];
+    const double norm = ms[kNorm];
+    const double router = ms[kRouter];
+    const double fconv = ms[kFConv];
+    const double head = ms[kHead];
+    const double gap = ms[kOther];
+    const double other = embed + norm + router + fconv + head + gap;
+    const double wall = attn + routed + ctrl + other;
+    std::fprintf(
+        stderr,
+        "INK_PF_TIMES n=%u pos0=%u attn_ms=%.3f routed_ms=%.3f shared_ms=%.3f "
+        "ctrl_ms=%.3f other_ms=%.3f wall_ms=%.3f gemm_ms=%.3f kern_ms=%.3f "
+        "aconv_ms=%.3f norm_ms=%.3f router_ms=%.3f fconv_ms=%.3f head_ms=%.3f "
+        "embed_ms=%.3f gap_ms=%.3f truncated=%d\n",
+        ntok, pos0, attn, routed, 0.0, ctrl, other, wall, gemm, kern, aconv,
+        norm, router, fconv, head, embed, gap, truncated ? 1 : 0);
+    std::fflush(stderr);
+  }
+};
+
 }  // namespace
 
 void Inkling2PromptPass(QwenGpuArena& arena,
@@ -4573,6 +4725,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
   const std::size_t row_conv_stride =
       static_cast<std::size_t>(config.LoopSlotCount()) * conv_slot_floats;
   hipStream_t stream = arena.stream;
+  InkPfTimes pf_times;
   // Copy the requested tap rows, skipping leading rows the consumer will not
   // read (the drafter prime only injects its window tail). Row r keeps its
   // absolute host offset r * tap_count * hidden.
@@ -4827,6 +4980,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
     HIP_CHECK(hipMemcpyAsync(d_tok, h_tok.data(), n * sizeof(std::uint32_t),
                              hipMemcpyHostToDevice, stream));
   }
+  pf_times.Begin(stream, InkPfTimes::kEmbed);
   const int prof_prelude = Inkling2ProfileBegin(stream);
   LaunchBatchedEmbeddingLookup(weights.token_embd.data,
                                weights.token_embd.type, d_tok, d_hidden, n,
@@ -4855,6 +5009,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
     }
   }
   Inkling2ProfileEnd(prof_prelude, kInkling2ProfileNormsMix, stream);
+  pf_times.Set(InkPfTimes::kOther);
 
   const models::inkling2::Walk walk = models::inkling2::WalkOrder(config);
   std::vector<std::size_t> blocks;
@@ -4932,6 +5087,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       }
       int prof_msg = -1;
       if (loop) {
+        pf_times.Set(InkPfTimes::kCtrl);
         prof_msg = Inkling2ProfileBegin(stream);
         if (layer.loop_msg_query.empty()) {
           throw std::runtime_error("inkling2: loop layer has no message query");
@@ -4961,6 +5117,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
         }
       }
       Inkling2ProfileEnd(prof_msg, kInkling2ProfileControl, stream);
+      pf_times.Set(InkPfTimes::kOther);
       // tap: the residual entering this visit (d_hidden after the
       // re-entered-pass reset above; the message mix writes d_msg only).
       // This is the capture point, batched over every row.
@@ -5013,6 +5170,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
           loop_fuse && !op_armed && (loop || use_pf_fusecast);
       const bool f4_attn = loop_fuse && !loop && !op_armed;
       bool f4_attn_done = false;
+      pf_times.Set(InkPfTimes::kNorm);
       const int prof_mix = Inkling2ProfileBegin(stream);
       if (!layer.attn_res_query.empty()) {
         std::vector<const float*> h_states;
@@ -5149,6 +5307,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       SnapOpStage(op_sink, op_armed, 2, d_in2, hidden32, hidden32, stream);
       int prof_actrl = -1;
       if (loop) {
+        pf_times.Set(InkPfTimes::kCtrl);
         prof_actrl = Inkling2ProfileBegin(stream);
         // copy skip (LOOP_FUSE=1): a swa loop visit's three controllers start
         // from the same blend, which sits in d_in0 (the two copies above are
@@ -5179,6 +5338,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
         SnapOpStage(op_sink, op_armed, 28, d_in0, hidden32, hidden32, stream);
       }
       Inkling2ProfileEnd(prof_actrl, kInkling2ProfileControl, stream);
+      pf_times.Set(InkPfTimes::kNorm);
       const int prof_norm = Inkling2ProfileBegin(stream);
       // dual-store norms write the F16 copy inline (no separate casts
       // below); in swa && !loop the two D2D copies are dropped and k / v
@@ -5323,6 +5483,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
         HIP_CHECK(hipEventRecord(pf_side.e0, stream));
         HIP_CHECK(hipStreamWaitEvent(qrs_stream, pf_side.e0, 0));
       }
+      pf_times.Set(InkPfTimes::kGemm);
       const int prof_qkv = Inkling2ProfileBegin(stream);
       PrefillDenseGemm(layer.attn_q, d_in0, d_q, n,
                        static_cast<std::uint32_t>(attn),
@@ -5381,6 +5542,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       const bool f2 = loop_fuse2 && !op_armed && !dump &&
                       256u % head_dim == 0 && kv32 % 256u == 0;
       if (swa) {
+        pf_times.Set(InkPfTimes::kAConv);
         const int prof_kvconv = Inkling2ProfileBegin(stream);
         if (f2) {
           LaunchPrefillConvChunkKv(
@@ -5409,11 +5571,13 @@ void Inkling2PromptPass(QwenGpuArena& arena,
         }
         Inkling2ProfileEnd(prof_kvconv, kInkling2ProfileConv, stream);
       } else {
+        pf_times.Set(InkPfTimes::kGemm);
         const int prof_ck = Inkling2ProfileBegin(stream);
         PrefillDenseGemm(layer.attn_k_conv_proj, d_in1, d_conv_tap, n,
                          width * kv_heads, static_cast<std::uint32_t>(hidden),
                          stream, f16_in1);
         Inkling2ProfileEnd(prof_ck, kInkling2ProfileProj, stream);
+        pf_times.Set(InkPfTimes::kAConv);
         const int prof_ckv = Inkling2ProfileBegin(stream);
         if (f2) {
           LaunchPrefillConvChunkKv(
@@ -5430,11 +5594,13 @@ void Inkling2PromptPass(QwenGpuArena& arena,
               n, stream, row_slot_out, row_conv_stride, d_conv_snap);
         }
         Inkling2ProfileEnd(prof_ckv, kInkling2ProfileConv, stream);
+        pf_times.Set(InkPfTimes::kGemm);
         const int prof_cv = Inkling2ProfileBegin(stream);
         PrefillDenseGemm(layer.attn_v_conv_proj, d_in2, d_conv_tap, n,
                          width * kv_heads, static_cast<std::uint32_t>(hidden),
                          stream, f16_in2);
         Inkling2ProfileEnd(prof_cv, kInkling2ProfileProj, stream);
+        pf_times.Set(InkPfTimes::kAConv);
         const int prof_cvv = Inkling2ProfileBegin(stream);
         if (f2) {
           LaunchPrefillConvChunkKv(
@@ -5458,6 +5624,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
         // q/rel/sink are done (E1); the prologue rewrites d_q/d_rel on main.
         HIP_CHECK(hipStreamWaitEvent(stream, pf_side.e1, 0));
       }
+      pf_times.Set(InkPfTimes::kKern);
       const int prof_clip = Inkling2ProfileBegin(stream);
       if (InkPfPrologueOn()) {
         LaunchPrefillAttnPrologue(
@@ -5493,6 +5660,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       SnapOpStage(op_sink, op_armed, 13, d_k, kv32, kv32, stream);
       SnapOpStage(op_sink, op_armed, 14, d_v, kv32, kv32, stream);
       SnapOpStage(op_sink, op_armed, 15, d_rel, rel32, rel32, stream);
+      pf_times.Set(InkPfTimes::kGemm);
       const int prof_sink = Inkling2ProfileBegin(stream);
       if (!use_side) {
         // Today's position; with the side stream the sink ran early above.
@@ -5500,6 +5668,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                          static_cast<std::uint32_t>(hidden), stream, f16_in0);
       }
       Inkling2ProfileEnd(prof_sink, kInkling2ProfileProj, stream);
+      pf_times.Set(InkPfTimes::kKern);
       const int prof_attn = Inkling2ProfileBegin(stream);
       if (!f2) {
         LaunchPrefillKvWriteF16(d_k, d_v, k_base, v_base, kv_heads, head_dim,
@@ -5514,6 +5683,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                          pos0, stream);
       Inkling2ProfileEnd(prof_attn, kInkling2ProfileAttn, stream);
       SnapOpStage(op_sink, op_armed, 16, d_attn, attn32, attn32, stream);
+      pf_times.Set(InkPfTimes::kGemm);
       const int prof_gate = Inkling2ProfileBegin(stream);
       PrefillDenseGemm(layer.attn_gate, d_in0, d_gate, n,
                        static_cast<std::uint32_t>(attn),
@@ -5534,6 +5704,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
         // The gate projection is done (E2) before SigmoidMul reads d_gate.
         HIP_CHECK(hipStreamWaitEvent(stream, pf_side.e2, 0));
       }
+      pf_times.Set(InkPfTimes::kKern);
       const int prof_sig = Inkling2ProfileBegin(stream);
       // the F16 copy of d_attn is stored inline; the separate cast goes
       // away when fused. FUSECAST=0 keeps today's two launches exactly.
@@ -5566,12 +5737,14 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                           static_cast<std::size_t>(n) * attn, stream);
         f16_attn = d_f16_wide;
       }
+      pf_times.Set(InkPfTimes::kGemm);
       const int prof_out = Inkling2ProfileBegin(stream);
       PrefillDenseGemm(layer.attn_output, d_attn, d_proj, n,
                        static_cast<std::uint32_t>(hidden),
                        static_cast<std::uint32_t>(attn), stream, f16_attn);
       Inkling2ProfileEnd(prof_out, kInkling2ProfileProj, stream);
       SnapOpStage(op_sink, op_armed, 19, d_proj, hidden32, hidden32, stream);
+      pf_times.Set(InkPfTimes::kAConv);
       const int prof_aconv = Inkling2ProfileBegin(stream);
       // conv + residual (LOOP_FUSE=1): the attn-out conv stores straight into the
       // residual stream, d_hidden = d_hidden + y (a block start: d_hidden =
@@ -5616,6 +5789,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                                  stream);
       }
       // FFN input depth mix over blocks + cur.
+      pf_times.Set(InkPfTimes::kNorm);
       const int prof_ffnmix = Inkling2ProfileBegin(stream);
       // mix + norm (LOOP_FUSE=1): a non-loop visit has nothing between the FFN
       // mix and the FFN norm, so the mix runs the norm in the same kernel
@@ -5650,6 +5824,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       SnapOpStage(op_sink, op_armed, 21, d_ffn_in, hidden32, hidden32, stream);
       int prof_fctrl = -1;
       if (loop) {
+        pf_times.Set(InkPfTimes::kCtrl);
         prof_fctrl = Inkling2ProfileBegin(stream);
         // the FFN mix always writes d_ffn_in (no copies exist here), so
         // the controller keeps today's in-place update (src == out).
@@ -5661,6 +5836,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
         SnapOpStage(op_sink, op_armed, 29, d_ffn_in, hidden32, hidden32, stream);
       }
       Inkling2ProfileEnd(prof_fctrl, kInkling2ProfileControl, stream);
+      pf_times.Set(InkPfTimes::kNorm);
       const int prof_ffnnorm = Inkling2ProfileBegin(stream);
       if (!f4_ffn_done) {
         LaunchBatchedRMSNorm(d_ffn_in,
@@ -5669,6 +5845,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       }
       Inkling2ProfileEnd(prof_ffnnorm, kInkling2ProfileNormsMix, stream);
       SnapOpStage(op_sink, op_armed, 22, d_ffn_in, hidden32, hidden32, stream);
+      pf_times.Set(InkPfTimes::kRouter);
       const int prof_route = Inkling2ProfileBegin(stream);
       const float* router_bias =
           layer.exp_probs_b.empty()
@@ -5727,6 +5904,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
         throw std::runtime_error(
             "inkling2 prefill: routed experts must be Q8_0 or ROCmFP4");
       }
+      pf_times.Set(InkPfTimes::kRouted);
       const int prof_exp = Inkling2ProfileBegin(stream);
       {
         const int qtype = PrefillMoeQtype(layer.ffn_gate_up_exps.type);
@@ -5800,6 +5978,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                                         static_cast<std::size_t>(n) * hidden),
                                     stream);
       }
+      pf_times.Set(InkPfTimes::kFConv);
       const int prof_fconv = Inkling2ProfileBegin(stream);
       // conv + residual: the FFN-out conv stores d_hidden = d_hidden + y directly
       // (same two roundings as the snap copy-back + residual add).
@@ -5822,6 +6001,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
         LaunchBatchedResidualAdd(d_hidden, d_ffn_out, d_hidden, n, hidden,
                                  stream);
       }
+      pf_times.Set(InkPfTimes::kOther);
       SnapOpStage(op_sink, op_armed, 27, d_hidden, hidden32, hidden32, stream);
       // Q3 slot profile: last row's layer-out after the FFN residual.
       if (float* trace = GetInkling2SlotTrace()) {
@@ -5880,6 +6060,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       }
     }  // walk
     // Output head: block mix over the final stream.
+    pf_times.Set(InkPfTimes::kHead);
     const int prof_head = Inkling2ProfileBegin(stream);
     {
       std::vector<const float*> h_states;
@@ -5947,6 +6128,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       LaunchGPUArgmax(s.logits, s.sampled, vocab, stream);
     }
     Inkling2ProfileEnd(prof_head, kInkling2ProfileHead, stream);
+    pf_times.End(n, pos0);
     if (dump) {
       const std::uint32_t per = models::inkling2::kInkling2DumpPerSlot;
       const std::uint32_t slots = config.LoopSlotCount();
