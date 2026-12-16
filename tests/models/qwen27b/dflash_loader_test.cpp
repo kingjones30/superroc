@@ -113,6 +113,8 @@ struct DrafterExtras {
   // Empty: no sliding_window_pattern key.
   std::vector<bool> window_pattern;
   std::vector<std::uint32_t> target_layers{2};
+  // 0 keeps the synthetic vocabulary of 16.
+  std::uint32_t vocab{0};
 };
 
 struct Tensor {
@@ -187,6 +189,7 @@ std::vector<std::uint8_t> SyntheticDrafter(bool with_target_hidden_key,
   constexpr std::uint32_t kKv = 1;
   constexpr std::uint32_t kHeadDim = 16;
   constexpr std::uint32_t kVocab = 16;
+  const std::uint32_t vocab = extras.vocab == 0 ? kVocab : extras.vocab;
   constexpr std::uint32_t kRank = 8;
   constexpr std::uint32_t kTopK = 4;
   constexpr std::uint32_t kConvK = 2;
@@ -243,8 +246,8 @@ std::vector<std::uint8_t> SyntheticDrafter(bool with_target_hidden_key,
   }
 
   std::vector<Tensor> ts;
-  ts.push_back(F32Tensor("selector_predecessor.weight", {kRank, kVocab}));
-  ts.push_back(F32Tensor("selector_successor.weight", {kRank, kVocab}));
+  ts.push_back(F32Tensor("selector_predecessor.weight", {kRank, vocab}));
+  ts.push_back(F32Tensor("selector_successor.weight", {kRank, vocab}));
   ts.push_back(F32Tensor("selector_hidden.weight", {kHidden, kRank}));
   ts.push_back(F32Tensor("fc.weight", {fc_in, kHidden}));
   ts.push_back(F32Tensor("enc.output_norm.weight", {kHidden}));
@@ -384,6 +387,20 @@ void TestEmbeddingNormSoftcapAndTaps() {
   Expect(plain->dflash_config.every_layer_windowed,
          "no pattern key windows every layer");
   std::cout << "PASS plain drafter keeps no norm and no cap\n";
+
+  error.clear();
+  DrafterExtras capture_ids;
+  capture_ids.target_layers = {0, 2};
+  auto capture =
+      LoadSynth(SyntheticDrafter(false, 2 * 32, 0, capture_ids), error);
+  Expect(capture.has_value(), "a tap list containing 0 must load: " + error);
+  Expect(capture->dflash_config.stored_target_layer_ids ==
+             std::vector<std::uint32_t>({0, 2}),
+         "stored ids keep the embedding-row tap");
+  Expect(capture->dflash_config.target_layer_ids ==
+             std::vector<std::uint32_t>({0, 2}),
+         "a tap list containing 0 is kept as stored");
+  std::cout << "PASS tap list 0,2 stays 0,2\n";
 }
 
 superroc::core::ModelConfig InklingTarget() {
@@ -433,6 +450,17 @@ void TestBindInklingTarget() {
   auto wide_vocab = target;
   wide_vocab.vocab_size_unpadded = 20;
   refused("an unpadded vocabulary mismatch", load(ink), wide_vocab);
+  DrafterExtras padded = ink;
+  padded.vocab = target.vocab_size;
+  error.clear();
+  auto padded_weights = load(padded);
+  Expect(padded_weights.BindInklingTarget(target, &error),
+         "a draft vocabulary equal to the padded target vocabulary binds: " +
+             error);
+  std::cout << "PASS padded draft vocabulary binds\n";
+  DrafterExtras neither = ink;
+  neither.vocab = 18;
+  refused("a draft vocabulary matching neither width", load(neither), target);
   auto plain_target = target;
   plain_target.inkling2 = false;
   refused("a non-Inkling target", load(ink), plain_target);
@@ -444,7 +472,13 @@ void TestBindInklingTarget() {
   refused("an epsilon mismatch", load(ink), eps);
   DrafterExtras no_norm = ink;
   no_norm.embedding_norm = false;
-  refused("a drafter without token_embd_norm", load(no_norm), target);
+  error.clear();
+  auto raw_embed = load(no_norm);
+  Expect(raw_embed.BindInklingTarget(target, &error),
+         "a drafter without token_embd_norm binds: " + error);
+  Expect(raw_embed.embedding_norm.empty(),
+         "a missing token_embd_norm leaves the raw token table");
+  std::cout << "PASS missing token_embd_norm binds\n";
   DrafterExtras before = ink;
   before.softcap_mode = 2;
   refused("a before-correction cap", load(before), target);

@@ -758,8 +758,11 @@ void QwenDFlashGpuExecutor::Allocate() {
   radix_scratch_bytes_ = kernels::DFlashSelectorRadixScratchBytes(
       static_cast<std::uint32_t>(block_size));
   allocate_scratch(d_radix_scratch_, radix_scratch_bytes_);
-  allocate_scratch(d_out_token_, 2 * block_size);
-  d_confidences_ = reinterpret_cast<float*>(d_out_token_ + block_size);
+  // One extra slot so a draft id at index block_size does not alias
+  // the first confidence.
+  allocate_scratch(d_out_token_, 2 * block_size + 1);
+  d_confidences_ =
+      reinterpret_cast<float*>(d_out_token_ + block_size + 1);
   HIP_CHECK(
       hipHostMalloc(reinterpret_cast<void**>(&h_block_io_),
                     (3 * block_size + (cfg.vocab_size == 248320 ? 7760 : 0)) *
@@ -1700,11 +1703,15 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
   const auto& df_cfg = model_->GetDFlashConfig();
   const std::size_t vocab_size = cfg.vocab_size;
 
-  const bool dspark_anchor = DsparkAnchorLayout(df_cfg);
-  // d_out_token_[1, block_size) holds the drafts and d_confidences_ starts at
-  // d_out_token_[block_size], so no layout may draft more than block_size - 1.
+  // Selector anchor sampling emits the anchor row as a draft, so the cap
+  // is the whole block. Confidences start one past that last id.
+  const bool selector_anchor =
+      df_cfg.has_selector && df_cfg.sample_from_anchor;
+  const bool dspark_anchor = DsparkAnchorLayout(df_cfg) || selector_anchor;
   const std::uint32_t draft_cap =
-      df_cfg.block_size == 0 ? 0U : df_cfg.block_size - 1U;
+      df_cfg.block_size == 0
+          ? 0U
+          : (selector_anchor ? df_cfg.block_size : df_cfg.block_size - 1U);
   draft_count = std::min(draft_count, draft_cap);
   if (anchor_token >= vocab_size || df_cfg.mask_token_id >= vocab_size ||
       current_pos != injected_context_len_ || current_pos >= max_context_) {
@@ -1848,18 +1855,24 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
     return {};
   }
 
-  // One copy: tokens [1, 1 + draft_count) and, when asked, the confidences
-  // [block_size, block_size + draft_count) of the shared allocation.
+  // Tokens are d_out_token_[1, 1 + draft_count). Confidences are a separate
+  // span at d_confidences_, one slot past the last token index.
   const std::size_t block_size = df_cfg.block_size;
   std::uint32_t* readback = h_block_io_ + block_size;
-  const std::size_t readback_elements = out_confidences != nullptr
-                                            ? block_size - 1U + draft_count
-                                            : std::size_t{draft_count};
   const auto token_copy = hipMemcpyAsync(
-      readback, d_out_token_ + 1U, readback_elements * sizeof(std::uint32_t),
+      readback, d_out_token_ + 1U, draft_count * sizeof(std::uint32_t),
       hipMemcpyDeviceToHost, stream_);
   if (token_copy != hipSuccess) {
     throw std::runtime_error("DFlash GPU selector download failed");
+  }
+  if (out_confidences != nullptr) {
+    out_confidences->resize(draft_count);
+    const auto confidence_copy = hipMemcpyAsync(
+        out_confidences->data(), d_confidences_, draft_count * sizeof(float),
+        hipMemcpyDeviceToHost, stream_);
+    if (confidence_copy != hipSuccess) {
+      throw std::runtime_error("DFlash GPU selector download failed");
+    }
   }
   const std::size_t candidate_count =
       static_cast<std::size_t>(draft_count) * df_cfg.selector_top_k;
@@ -1891,11 +1904,6 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
     throw std::runtime_error("DFlash GPU block synchronization failed");
   }
   std::memcpy(tokens.data(), readback, draft_count * sizeof(std::uint32_t));
-  if (out_confidences != nullptr) {
-    out_confidences->resize(draft_count);
-    std::memcpy(out_confidences->data(), readback + (block_size - 1U),
-                draft_count * sizeof(float));
-  }
   g_dspark_prof.Record(draft_count);
 
   return tokens;
@@ -2183,9 +2191,8 @@ std::uint32_t QwenDFlashGpuExecutor::EnqueueBlock(
 
   // Sampling uniforms were uploaded by ForwardBlock before this enqueue.
   if (df_cfg.has_selector) {
-    RunBlockGemm(weights.selector_hidden, d_block_normed_ + hidden_size,
-                 d_selector_hidden_, draft_count, df_cfg.selector_rank,
-                 hidden_size);
+    RunBlockGemm(weights.selector_hidden, logit_hidden, d_selector_hidden_,
+                 draft_count, df_cfg.selector_rank, hidden_size);
     TraceTensor(trace, "selector_hidden", d_selector_hidden_,
                 draft_count * df_cfg.selector_rank, stream_);
     if (g_dspark_prof.on) {

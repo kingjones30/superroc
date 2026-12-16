@@ -21,10 +21,11 @@ struct QwenDFlashConfig {
 
   /// `dflash.target_layers` exactly as stored. Every stored id N names the
   /// target hidden state N in the trainer's numbering (0 = the embedding
-  /// row). A target whose capture id N already means that state (an
-  /// Inkling 2 loop slot input, its final-norm row at the slot count) takes
-  /// these ids unchanged; the Qwen capture (the OUTPUT of layer id) takes
-  /// `target_layer_ids`, the selector path's N - 1 rewrite of them.
+  /// row). A list that contains 0 is already in capture-id numbering and is
+  /// kept as written in both vectors. Any other selector list is rewritten
+  /// N to N - 1 into `target_layer_ids` (that layer's output). A target whose
+  /// capture id N already means the stored state copies the stored ids back
+  /// over that rewrite when it binds.
   std::vector<std::uint32_t> stored_target_layer_ids;
 
   /// Width of one extracted target layer's state, i.e. the second dimension

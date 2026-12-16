@@ -352,7 +352,10 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
     }
     // 27B selector path keeps block_size-1. DSpark honouring sample_from_anchor
     // may use the full block (slot 0 is a draft) when
-    // SUPERROC_DSPARK_ANCHOR_LAYOUT=1.
+    // SUPERROC_DSPARK_ANCHOR_LAYOUT=1. A selector file with sample_from_anchor
+    // emits the anchor row on the single-request path. This fused cap stays
+    // at block_size-1: raising it without growing the block would change the
+    // first positions.
     const std::uint32_t draft_cap =
         !draft.has_selector && draft.sample_from_anchor &&
                 !DsparkEnvOff("SUPERROC_DSPARK_ANCHOR_LAYOUT")

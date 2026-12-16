@@ -451,11 +451,14 @@ private:
   // SUPERROC_DFLASH_RADIX=0.
   std::uint8_t* d_radix_scratch_{nullptr};
   std::size_t radix_scratch_bytes_{0};
-  // [block_size] proposal tokens followed by [block_size] confidences
-  // (d_confidences_ points into this allocation), so one copy reads both.
+  // Draft ids occupy [1, block_size]. Confidences start at [block_size + 1]
+  // (d_confidences_ points into this allocation). The extra slot lets a
+  // block that drafts every row, including the anchor row, store that last
+  // id without overlapping the confidence span. Readback copies the two
+  // spans separately.
   std::uint32_t* d_out_token_{nullptr};
-  // Pinned host mirror: [block_size] upload slots, then [2 * block_size]
-  // for the readback of d_out_token_.
+  // Pinned host mirror: [block_size] upload slots, then room for a
+  // block_size token readback. The presence bitset, when used, follows.
   std::uint32_t* h_block_io_{nullptr};
   hip_bfloat16* d_bf16_input_{nullptr};
   unsigned draft77_mode_{0};

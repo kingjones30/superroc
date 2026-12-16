@@ -391,11 +391,10 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
     }
   }
 
-  // GGUF target_layers are layer-input indices (llama.cpp converter writes
-  // HF id + 1). SuperROC captures layer OUTPUT of the stored id. The selector
-  // (27B) path always rewrites N → N−1. DSpark pdk-1 stored GGUF as-is;
-  // SUPERROC_DSPARK_TAP_MINUS1=1 applies the same N−1 rewrite (HF
-  // 3,11,19,27,35).
+  // Stored ids name trainer states. The selector path rewrites each id N to
+  // N - 1 so capture reads that layer's output. A list containing 0 is already
+  // capture ids (0 is the embedding row) and is kept as stored. Sidecars
+  // without a selector keep the stored ids unless SUPERROC_DSPARK_TAP_MINUS1=1.
   const auto encoded_target_layers =
       GetNonnegativeIntegerArray(reader, prefix + "target_layers");
   if (!encoded_target_layers.has_value()) {
@@ -410,6 +409,15 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
   }
   df_cfg.target_layer_ids.reserve(encoded_target_layers->size());
   df_cfg.stored_target_layer_ids.reserve(encoded_target_layers->size());
+  bool keep_capture_ids = false;
+  if (df_cfg.has_selector) {
+    for (const std::uint64_t encoded_layer : *encoded_target_layers) {
+      if (encoded_layer == 0) {
+        keep_capture_ids = true;
+        break;
+      }
+    }
+  }
   for (const std::uint64_t encoded_layer : *encoded_target_layers) {
     if (!std::in_range<std::uint32_t>(encoded_layer)) {
       SetError(error_msg, "DFlash-2 target layer indices are out of range");
@@ -418,7 +426,7 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
     df_cfg.stored_target_layer_ids.push_back(
         static_cast<std::uint32_t>(encoded_layer));
     std::uint32_t normalized = 0;
-    if (df_cfg.has_selector) {
+    if (df_cfg.has_selector && !keep_capture_ids) {
       if (encoded_layer == 0 ||
           !std::in_range<std::uint32_t>(encoded_layer - 1U)) {
         SetError(error_msg,
@@ -427,7 +435,8 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
         return std::nullopt;
       }
       normalized = static_cast<std::uint32_t>(encoded_layer - 1U);
-    } else if (DsparkEnvOn("SUPERROC_DSPARK_TAP_MINUS1")) {
+    } else if (!df_cfg.has_selector &&
+               DsparkEnvOn("SUPERROC_DSPARK_TAP_MINUS1")) {
       if (encoded_layer == 0 ||
           !std::in_range<std::uint32_t>(encoded_layer - 1U)) {
         SetError(error_msg,
@@ -739,10 +748,8 @@ bool QwenDFlashWeights::BindInklingTarget(const core::ModelConfig& target,
         "an Inkling 2 DFlash-2 drafter must cap its selector after the "
         "correction");
   }
-  if (embedding_norm.empty()) {
-    return fail(
-        "an Inkling 2 DFlash-2 drafter must carry token_embd_norm.weight");
-  }
+  // token_embd_norm.weight is optional. Present: every block row is
+  // RMS-normalized with it. Absent: the block uses the raw token table.
   if (config.hidden_size != target.hidden_size ||
       df_cfg.target_hidden_size != target.hidden_size) {
     return fail(
@@ -752,8 +759,13 @@ bool QwenDFlashWeights::BindInklingTarget(const core::ModelConfig& target,
   const std::uint32_t real_vocab = target.vocab_size_unpadded != 0
                                        ? target.vocab_size_unpadded
                                        : target.vocab_size;
-  if (config.vocab_size != real_vocab ||
-      config.vocab_size > target.vocab_size ||
+  // The draft table is either the unpadded target vocabulary or the padded
+  // one (the same width as the target embedding). A mask must land inside
+  // the draft table, and the table must fit in the target embedding.
+  const bool vocab_ok = config.vocab_size == real_vocab ||
+                        (target.vocab_size != 0 &&
+                         config.vocab_size == target.vocab_size);
+  if (!vocab_ok || config.vocab_size > target.vocab_size ||
       df_cfg.mask_token_id >= config.vocab_size) {
     return fail(
         "DFlash-2 draft vocabulary or mask token does not match the Inkling 2 "
