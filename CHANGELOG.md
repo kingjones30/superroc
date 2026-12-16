@@ -6,6 +6,62 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-16
+
+### Added
+
+- Qwen4-35B-A3B drafts with a DFlash2 drafter next to its MTP head:
+  `SUPERROC_FN_DFLASH_MODEL=<file>` with `--speculative mtp`. The engine picks
+  the drafter per request by prompt length. The setup, with its decode and prompt switches, is
+  a recipe file beside the model (`--recipe auto`); without it nothing
+  changes.
+- Eight requests at once on Qwen4-35B-A3B: the `eight-sessions.json` recipe
+  shares prompt and verify passes between sessions and drafts in all of them.
+- `POST /v1/subagents` (`--enable-subagents`, off by default): a bounded batch
+  of independent tasks over one shared context, one result per task
+  ([docs/API-SUBAGENTS.md](docs/API-SUBAGENTS.md)).
+- `superroc serve loom` runs a local AMD Loom text package through the AMD SDK
+  ([docs/LOOM.md](docs/LOOM.md)); `loom-gguf:<package>` reads the GGUF target
+  weights of such a package with the native engine
+  ([docs/loom-gguf.md](docs/loom-gguf.md)). Both are experimental.
+- Inkling 2 Mini: sampled requests draft with the DFlash2 drafter (exact
+  acceptance, the output distribution is the target's), `--prompt-lookup` is
+  accepted, and `--speculative dflash2+dspark` with `--dspark-threshold N`
+  picks one of two drafters by prompt length.
+- Recipe files take `SUPERROC_FN_DFLASH_MODEL` as an input file.
+
+### Performance
+
+Measured on a Ryzen AI Max+ 395 (gfx1151, 128 GB, ROCm 7.2.4), one request,
+temperature 0, cold prompt cache, 256 generated tokens.
+
+- Qwen4-35B-A3B, ROCmFP4 file with the recipe: generation 114.3 / 123.1 /
+  141.3 tok/s after prompts of 1,576 / 13,394 / 26,831 tokens (102.1 / 99.3 /
+  97.9 on 0.25.0 with the MTP head alone), code 126.0 tok/s (99.5), prompt
+  processing 3,255 / 3,160 / 3,202 tok/s (3,180 / 3,130 / 3,110). Replies are
+  identical with and without the drafters (8 of 8).
+- The same model, eight requests at once, up to 384 tokens each: 222 tok/s in
+  total (168 on 0.25.0). Every reply equals the one sent alone.
+- Inkling 2 Mini with the DFlash2 drafter and three drafting switches
+  ([model page](docs/models/inkling-2-mini/README.md)): generation 55.5 /
+  45.8 / 42.4 tok/s after prompts of 1,615 / 14,255 / 28,640 tokens, code 68.7
+  tok/s (55.3 / 44.1 / 39.3 and 66.3 on 0.25.0 with the same drafter). Prompt
+  processing is 1,880 / 1,986 / 1,908 tok/s (1,651 / 1,992 / 1,908). Requests
+  at temperature 1.0 generate at 58.8 tok/s with the drafter and 46.7 without
+  (120 replies each, same reply lengths).
+- Inkling 2 Mini warms up its drafted path before the port opens, so the first
+  request no longer pays for it (`SUPERROC_WARMUP=0` turns it off).
+
+### Fixed
+
+- Kernels use the BF16 fragment type of the matrix instructions, a device
+  `memcpy` builtin and the missing `<exception>` include (contributed by
+  waltercool).
+
+With default settings, greedy replies and logprobs of Qwen4, Flash-Next,
+Qwen3.8-27B, Flint, MiniCPM5, Ling, North and Inkling 2 Mini (both drafters)
+are identical to 0.25.0 (12 prompts each).
+
 ## [0.25.0] - 2026-12-14
 
 ### Added

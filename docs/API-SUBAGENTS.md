@@ -1,6 +1,6 @@
 # Subagents API (`POST /v1/subagents`)
 
-Status: implemented, opt-in, Super Roc 0.25.0
+Status: opt-in, Super Roc 0.26.0 and later
 
 `POST /v1/subagents` runs a bounded batch of independent named tasks
 over one shared conversation context and returns one structured result

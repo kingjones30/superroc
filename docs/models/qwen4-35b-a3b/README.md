@@ -50,7 +50,7 @@ superroc serve --host 127.0.0.1 --port 8080 llm \
   checked against the model's own next token before it is kept.
 - The overlay is optional (quality table below). For the official Q4_K_M file leave out the overlay line. Leave out
   `--mmproj` for text-only use and the `--speculative` line to run without a drafter.
-- `qwen4exp` accepts only the MTP drafter: any other `--speculative` value is refused at load (`Qwen3.8-Flash-Next HTTP
+- `qwen4exp` accepts only the MTP drafter on the command line (the DFlash2 drafter is added through the recipe below): any other `--speculative` value is refused at load (`Qwen3.8-Flash-Next HTTP
   models support only MTP speculative decoding (--speculative mtp --mtp-model)`), `--mtp-model` is required with it, at
   most 7 draft tokens are allowed and `--min-draft-tokens` must stay 1. `--prompt-lookup` is accepted and has no effect:
   the engine has its own copy drafting.
@@ -59,6 +59,37 @@ superroc serve --host 127.0.0.1 --port 8080 llm \
   spend more than 900 tokens thinking; give sampled requests room.
 - Checked with this command on 0.22.5 (release checks, 2026-12-06): a follow-up turn reused 3,231 of 3,295 prompt tokens
   (98 %), tool calls (required and auto) and image input with a follow-up question passed with the drafter loaded.
+
+### DFlash2 and MTP drafting, 0.26.0
+
+Release 0.26.0 drafts with two drafters on this model and picks one per request by prompt length: a DFlash2 drafter for
+shorter prompts and the MTP head for longer ones. The setup is the recipe file
+[`superroc-recipe.json`](superroc-recipe.json), also in the Hugging Face repository. Put these files in one folder:
+
+| File | Repository |
+|---|---|
+| the ROCmFP4 model, the overlay, `mmproj-Qwen4-35B-A3B-BF16.gguf`, `superroc-recipe.json` | [kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) |
+| `mtp-Qwen4-35B-A3B-Q8_0-ROCmFP4-head.gguf`, the official Q8_0 MTP file with its output head stored in ROCmFP4 (1,736,634,016 bytes) | the same repository |
+| `Qwen4-35B-A3B-DFlash2-Agent-Q4_K_M.gguf`, the DFlash2 drafter (336,753,056 bytes, revision `d52abbfb`) | [agentionai/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/agentionai/Qwen4-35B-A3B-DFlash2-GGUF) |
+
+```sh
+superroc serve --host 127.0.0.1 --port 8080 llm --recipe auto \
+  -m /path/to/folder/Qwen4-35B-A3B-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf \
+  --served-model-name qwen4-35b-a3b --context 65536
+```
+
+The official `mtp-Qwen4-35B-A3B-Q8_0.gguf` works in place of the ROCmFP4-head file (change the name in the recipe);
+it generated 4 to 11 % slower after the three prompts below and at the same speed on code. The official Q4_0 MTP file does
+not load (`hc_ffn_down_inject` in Q4_0 is not supported).
+
+For several users at once, serve with `-j 8` and [`eight-sessions.json`](eight-sessions.json), which shares prompt and
+verify passes between sessions:
+
+```sh
+superroc serve --host 127.0.0.1 --port 8080 -j 8 llm --recipe /path/to/folder/eight-sessions.json \
+  -m /path/to/folder/Qwen4-35B-A3B-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf \
+  --served-model-name qwen4-35b-a3b --context 4096
+```
 
 ## Memory
 
@@ -73,7 +104,29 @@ one session of the full `--context` and minus the table, stays at or above a flo
 
 AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache.
 
-Release 0.22.8 (2026-12-09), the release checks, the command above, thinking off, 256 generated tokens, mean of 2 runs, on
+Release 0.26.0 (2026-12-16), the recipe above, the template's default thinking effort, 256 generated tokens, against
+release 0.25.0 with the official Q8_0 MTP head of 2026-12-04 and `--draft-tokens 2`, same prompts:
+
+| prompt tokens | 0.25.0: prompt | generation | 0.26.0: prompt | generation |
+|---:|---:|---:|---:|---:|
+| 1,576 | 3,180.0 tok/s | 102.1 tok/s | 3,255.0 tok/s | 114.3 tok/s |
+| 13,394 | 3,130.1 tok/s | 99.3 tok/s | 3,159.9 tok/s | 123.1 tok/s |
+| 26,831 | 3,109.6 tok/s | 97.9 tok/s | 3,202.3 tok/s | 141.3 tok/s |
+| six coding prompts, mean (range) | | 99.5 tok/s (91.4-104.6) | | 126.0 tok/s (106.6-159.8) |
+
+The 0.25.0 column is its published setup; with the official MTP file of 2026-12-13 and 5 draft tokens, 0.25.0 generated
+97.4 / 102.0 / 115.3 tok/s after the same prompts and 106.6 on code.
+Generation speed depends on how many drafted tokens a reply accepts (1,014 of 1,546 on the coding prompts). With thinking
+off, eight greedy replies of up to 400 tokens were identical with the drafters and without any.
+
+Eight requests at once with `eight-sessions.json` and thinking off, prompts already cached, three bursts each:
+
+| up to | 0.25.0, `-j 8`, MTP head | 0.26.0, `eight-sessions.json` | replies equal to the same request sent alone |
+|---:|---:|---:|---:|
+| 96 tokens | 161 to 165 tok/s in total | 219 to 220 tok/s in total | 8 of 8 |
+| 384 tokens | 166 to 170 tok/s in total | 221 to 222 tok/s in total | 8 of 8 |
+
+Release 0.22.8 (2026-12-09), the release checks, the first command, thinking off, 256 generated tokens, mean of 2 runs, on
 prompts of new text, with the 0.22.8 defaults:
 
 | prompt tokens | ROCmFP4 file + overlay: prompt | generation | official Q4_K_M: prompt | generation |

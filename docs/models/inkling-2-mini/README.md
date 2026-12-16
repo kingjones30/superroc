@@ -36,14 +36,14 @@ GPU_MAX_HW_QUEUES=2 superroc serve --host 127.0.0.1 --port 8080 llm --recipe tun
 Add `--mmproj /path/to/mmproj-F16.gguf` for image input; the 0.22.5 release checks passed the image check with the
 tuned recipe and a drafter loaded.
 
-- Both drafters draft for greedy requests (temperature 0) only; sampled requests, and requests with a penalty or a
-  grammar constraint, run the plain decode step. The command
-  above sets `-t 1.0` as the server default, so a request that does not send `"temperature": 0` runs without drafting.
+- From 0.26.0 on the DFlash2 drafter drafts for sampled requests as well as greedy ones: each drafted token is accepted
+  with the probability that keeps the model's own output distribution. The DSpark drafter drafts for greedy requests
+  (temperature 0) only, as both drafters did before 0.26.0.
   Greedy replies are identical with either drafter and without one (15 of 15 greedy requests with each drafter in the
   0.22.5 release checks).
 - Inkling 2 Mini accepts `--speculative dspark` and `--speculative dflash2`; any other drafter is refused at load
-  (`inkling2_loop has no speculative decoding yet`), and so is `--prompt-lookup` (`inkling2_loop does not support
-  --prompt-lookup yet`).
+  (`inkling2_loop has no speculative decoding yet`). `--prompt-lookup` is accepted from 0.26.0 on, alone or with either
+  drafter; releases before 0.26.0 refuse it.
 - With the DFlash2 drafter the number of drafted slots kept per round follows the drafter's confidence;
   `SUPERROC_INK_DFLASH_WIDTH=fixed` keeps every slot.
 - With `--recipe tuned`, release 0.22.5 changed rounding in the prompt pass, so replies can differ from 0.22.4
@@ -72,6 +72,26 @@ It is not the same as `--recipe tuned`: the tuned recipe also sets `SUPERROC_INK
 ## Measured on Super Roc
 
 AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache.
+
+Release 0.26.0 (2026-12-16): `--recipe tuned`, reasoning strength `none`, the DFlash2 drafter with `-d 7 --draft-policy
+fixed --prompt-lookup`, and `SUPERROC_DFLASH_SHORTLIST=2 SUPERROC_DFLASH_ATTN_ROWS=1 SUPERROC_INK_KV8_FULL=1`; 256 generated
+tokens, greedy. Release 0.25.0 ran the same drafter at the same settings without the three switches and prompt lookup:
+
+| prompt tokens | 0.25.0: prompt | generation | 0.26.0: prompt | generation |
+|---:|---:|---:|---:|---:|
+| 1,615 | 1,651.2 tok/s | 55.3 tok/s | 1,879.5 tok/s | 55.5 tok/s |
+| 14,255 | 1,992.2 tok/s | 44.1 tok/s | 1,985.6 tok/s | 45.8 tok/s |
+| 28,640 | 1,908.2 tok/s | 39.3 tok/s | 1,908.4 tok/s | 42.4 tok/s |
+| six coding prompts, mean (range) | | 66.3 tok/s (60.6-72.6) | | 68.7 tok/s (63.1-75.8) |
+
+The 1,615-token prompt was each server's first long request: 0.26.0 warms up the drafted path before the port opens. With the
+DSpark drafter release 0.25.0 ran these prompts at 1,892.5 / 2,042.3 / 1,937.5 tok/s and generated 46.2 / 41.9 / 39.6 tok/s, 59.6 on
+code.
+
+Requests at temperature 1.0 (120 short replies per setup, the drafter without the three switches): 58.8 tok/s with the DFlash2
+drafter, 46.7 without; reply lengths did not differ.
+
+Six greedy replies were identical in the 0.25.0 DSpark run and the 0.26.0 run. Tool calls were right in 6 of 8 cases in both.
 
 Release 0.22.7 (2026-12-07), the first serve command (`--recipe tuned`, reasoning strength `none`), greedy. Generation
 tok/s, mean of 3 runs per request:

@@ -74,14 +74,28 @@ Without Lemonade, build it ([Build from source](#build-from-source)) and serve a
 
 ## Top performers
 
-Release 0.22.8 figures for Qwen4-35B-A3B (release checks of 2026-12-09) and release 0.22.7 figures for Inkling 2 Mini,
+Release 0.26.0 figures for Qwen4-35B-A3B (2026-12-16), release 0.22.8 figures for its official file (release checks of
+2026-12-09) and release 0.22.7 figures for Inkling 2 Mini,
 Flint 1.1 and Flint (release checks of 2026-12-07), on a Ryzen AI Max+ 395 with 128 GB and ROCm 7.2.4: one request at a time, temperature 0, cold prompt cache, prompt and
 generation rates from the client's own timing. Each table names its prompt sizes, drafter and recipe. Older comparisons
 keep their own release and date. Rows where another engine is faster stay in.
 
 ### Qwen4-35B-A3B
 
-MTP drafter `mtp-Qwen4-35B-A3B-Q8_0.gguf` with `--draft-tokens 2`, thinking off, 256 generated tokens, mean of 2 runs. From the 0.22.8
+Release 0.26.0, measured 2026-12-16: the ROCmFP4 file + overlay with the recipe on its
+[card](docs/models/qwen4-35b-a3b/README.md#dflash2-and-mtp-drafting-0260) (DFlash2 and MTP drafting), against release
+0.25.0 with the MTP head alone. One request, temperature 0, cold cache, 256 generated tokens.
+
+| Prompt tokens | 0.25.0: prompt tok/s | generation tok/s | 0.26.0: prompt tok/s | generation tok/s |
+|---:|---:|---:|---:|---:|
+| 1,576 | 3,180.0 | 102.1 | 3,255.0 | **114.3** |
+| 13,394 | 3,130.1 | 99.3 | 3,159.9 | **123.1** |
+| 26,831 | 3,109.6 | 97.9 | 3,202.3 | **141.3** |
+| six coding prompts, mean | — | 99.5 | — | **126.0** |
+
+Eight requests at once (up to 384 tokens each, prompts cached) generate **222 tok/s** in total, 168 on 0.25.0.
+
+Release 0.22.8, both files: MTP drafter `mtp-Qwen4-35B-A3B-Q8_0.gguf` with `--draft-tokens 2`, thinking off, 256 generated tokens, mean of 2 runs. From the 0.22.8
 release checks of 2026-12-09, on the requests of the 0.22.5 checks, with the 0.22.8 defaults.
 
 | Prompt tokens | Official Q4_K_M: prompt tok/s | generation tok/s | ROCmFP4 file + overlay: prompt tok/s | generation tok/s |
@@ -108,7 +122,20 @@ generated faster after the 36K prompt. The no-drafter runs and an earlier synthe
 
 ### Inkling 2 Mini
 
-ROCmFP4 A4H8X file, `--recipe tuned`, reasoning strength `none`, greedy, mean of 3 runs. From the 0.22.7 release checks
+Release 0.26.0, measured 2026-12-16: `--recipe tuned`, the DFlash2 drafter and the three drafting switches on the
+[card](docs/models/inkling-2-mini/README.md#measured-on-super-roc), against release 0.25.0 with the same drafter.
+Reasoning strength `none`, one request, temperature 0, cold cache, 256 generated tokens.
+
+| Prompt tokens | 0.25.0: prompt tok/s | generation tok/s | 0.26.0: prompt tok/s | generation tok/s |
+|---:|---:|---:|---:|---:|
+| 1,615 | 1,651.2 | 55.3 | 1,879.5 | **55.5** |
+| 14,255 | 1,992.2 | 44.1 | 1,985.6 | **45.8** |
+| 28,640 | 1,908.2 | 39.3 | 1,908.4 | **42.4** |
+| six coding prompts, mean | — | 66.3 | — | **68.7** |
+
+With the DSpark drafter release 0.25.0 generated 46.2 / 41.9 / 39.6 tok/s after these prompts and 59.6 on code.
+
+Earlier measurements: ROCmFP4 A4H8X file, `--recipe tuned`, reasoning strength `none`, greedy, mean of 3 runs. From the 0.22.7 release checks
 of 2026-12-07. Generation tok/s:
 
 | Prompts | No drafter | DSpark drafter | DFlash2 drafter |
@@ -213,12 +240,13 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | LFM2.5-8B-A1B | 8B-A1B MoE | [LEAN](https://huggingface.co/kingjones777/LFM2.5-8B-A1B-ROCmFP4-LEAN-GGUF) | none | 4,037.2 | 153.4 | 158.5 | [card](docs/models/lfm2.5/README.md) |
 | LFM2.5-2.6B | 2.6B dense | [LEAN](https://huggingface.co/kingjones777/LFM2.5-2.6B-ROCmFP4-LEAN-GGUF) | none | 3,317.9 | 104.9 | 108.6 | [card](docs/models/lfm2.5/README.md) |
 | LFM2.5-1.2B-Instruct | 1.2B dense | [LEAN](https://huggingface.co/kingjones777/LFM2.5-1.2B-Instruct-ROCmFP4-GGUF) | none | 6,992.6 | 210.7 | 223.3 | [card](docs/models/lfm2.5/README.md) |
-| Qwen4-35B-A3B | 35B-A3B MoE, vision | [ROCmFP4 STRIX_LEAN imatrix + shared-expert overlay](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | MTP Q8_0, 2 draft tokens | 3,255.3 ⁴ | 93.8 ⁴ | — | [card](docs/models/qwen4-35b-a3b/README.md) |
+| Qwen4-35B-A3B | 35B-A3B MoE, vision | [ROCmFP4 STRIX_LEAN imatrix + shared-expert overlay](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | DFlash2 + MTP (recipe file) | 3,255.0 ⁷ | 114.3 ⁷ | 126.0 ⁷ | [card](docs/models/qwen4-35b-a3b/README.md) |
+| Qwen4-35B-A3B-Cyber | 35B-A3B MoE, vision | [ROCmFP4 STRIX_LEAN imatrix + shared-expert overlay](https://huggingface.co/kingjones777/Qwen4-35B-A3B-Cyber-ROCmFP4-GGUF) | DFlash2 + MTP (recipe file) | 3,293.8 ⁷ | 118.7 ⁷ | 121.6 ⁷ | [model page](https://huggingface.co/kingjones777/Qwen4-35B-A3B-Cyber-ROCmFP4-GGUF) |
 | Qwen4-35B-A3B | 35B-A3B MoE, vision | [official Q4_K_M](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) | MTP Q8_0, 2 draft tokens | 2,797.6 ⁴ | 88.5 ⁴ | — | [card](docs/models/qwen4-35b-a3b/README.md) |
 | North Mini Code 1.0 | 49-layer MoE, 128 experts | [ROCmFP4 STRIX](https://huggingface.co/kingjones777/North-Mini-Code-1.0-ROCmFP4-STRIX-GGUF) | none | 2,504.8 ⁶ | 67.1 ⁶ | 71.5 ⁶ | [card](docs/models/north-mini-code/README.md) |
 | Flint 1.1 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,825 ¹ | 69.9 ¹ | — | [card](docs/models/flint-1.1/README.md) |
 | Flint 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,753 ¹ | 69.2 ¹ | — | [card](docs/models/flint/README.md) |
-| Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DFlash2 Q8_0 (`--recipe tuned`) | — | 52.7 ¹ | — | [card](docs/models/inkling-2-mini/README.md) |
+| Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DFlash2 Q8_0 (`--recipe tuned`) | 1,879.5 ⁷ | 55.5 ⁷ | 68.7 ⁷ | [card](docs/models/inkling-2-mini/README.md) |
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 (`--recipe tuned`) | 1,997.4 ¹ | 51.6 ¹ | — | [card](docs/models/inkling-2-mini/README.md) |
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 | 1,592.2 ² | 42.0 ² | 49.2 ² | [card](docs/models/inkling-2-mini/README.md) |
 
@@ -238,6 +266,9 @@ answer, six coding prompts), the serve command in the card.
 
 ⁶ Release 0.25.0, measured 2026-12-14 with the requests and method of the unmarked rows (the document question, its
 answer, six coding prompts), the serve command in the card.
+
+⁷ Release 0.26.0, measured 2026-12-16 with the requests and method of the unmarked rows (the document question, its
+answer, six coding prompts), the recipe file or the switches in the card.
 
 ² Release 0.21.2, 2026-12-01: a 1,617-token prompt, 256 generated tokens, the DSpark serve command in the card.
 
@@ -262,10 +293,19 @@ Also supported, with the upstream project's guides (its measurements, not re-mea
 [Qwen3.8 27B](docs/models/qwen3.8-27b/README.md) is kept next to the Super Roc card for that model; the
 [Qwen3.8 Flash-Next guide](docs/models/qwen3.8-flash-next/README.md) covers running that model with this release.
 
-## New in 0.23 to 0.25
+## New in 0.23 to 0.26
 
 Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); the short version:
 
+- **Qwen4-35B-A3B drafts with DFlash2 and MTP** (0.26.0): a recipe file beside the model turns it on (`--recipe auto`);
+  generation after a prompt is 12 to 44 % faster than 0.25.0, code 27 %, and replies are the same with and without the
+  drafters. A second recipe serves eight requests at once at 222 tok/s in total (168 on 0.25.0).
+- **Inkling 2 Mini** (0.26.0): sampled requests draft with the DFlash2 drafter, `--prompt-lookup` is accepted, and the
+  server warms up before the port opens.
+- **Sub-agent endpoint** (0.26.0): `POST /v1/subagents` runs a bounded batch of tasks over one shared context; off unless
+  `--enable-subagents` is given ([docs/API-SUBAGENTS.md](docs/API-SUBAGENTS.md)).
+- **AMD Loom packages** (0.26.0, experimental): `superroc serve loom` ([docs/LOOM.md](docs/LOOM.md)) and `loom-gguf:`
+  model paths ([docs/loom-gguf.md](docs/loom-gguf.md)).
 - **North Mini Code 1.0 and MiniCPM5 MoE** (0.25.0): two new families on the Flint chassis
   ([North card](docs/models/north-mini-code/README.md)).
 - **Inkling 2 Mini keeps drafting after a prompt-cache hit** (0.25.0): the second turn of a chat generates at the speed
@@ -275,8 +315,8 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Server** (0.23.0): `x-api-key` accepted, `/health` and `/ready` answer without a key, community qwen35moe files with
   BF16 / F16 / Q3_K expert tensors load (re-encoded to Q8_0 at load), Raon-1 mini and Ling 3.x serve JSON-schema
   replies and required tool calls.
-- **Prebuilt package**: `superroc-0.25.0-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.25.0 release](https://github.com/kingjones30/superroc/releases/tag/v0.25.0) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Prebuilt package**: `superroc-0.26.0-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.26.0 release](https://github.com/kingjones30/superroc/releases/tag/v0.26.0) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## New in 0.22
 
@@ -292,7 +332,7 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
   serving after a 32K prompt. `SUPERROC_DRAFT_CONTEXT_LIMIT=N` stops drafting from position N.
 - **Inkling 2 Mini, DFlash2 drafting** (0.22.5): `--speculative dflash2 --dflash-model <file> -d 7` with the public
   [Inkling DFlash2 drafter](https://huggingface.co/loom-fun/Inkling-2-Mini-inco-dflash2-GGUF). Greedy replies are
-  identical to `--speculative off`; sampled requests run without drafting.
+  identical to `--speculative off`; sampled requests draft from 0.26.0 on.
 - **Qwen3.8-Flash-Next** (0.22.3 to 0.22.6): the n-gram table is held in host memory only when at least 24 GiB of host
   memory stay free after the table and one full-context session are counted; otherwise it is read from the model file
   per prompt (`SUPERROC_FN_PLE_RESIDENT`); the ROCmFP4 STRIX_LEAN
@@ -462,7 +502,6 @@ troubleshooting: [docs/LEMONADE.md](docs/LEMONADE.md).
 - Muse Glimmer loads, but its DFlash drafter does not yet, and without it Super Roc generates more slowly than
   llama.cpp (ROCmFPX build) on that model.
 - Several GPU tests and tools read a model file; they take its path from an environment variable, and the tests skip (exit 77) without it.
-- Inkling 2 Mini refuses `--prompt-lookup` at load (`inkling2_loop does not support --prompt-lookup yet`).
 - The Flint DFlash2 drafter without `--recipe tuned` gains 6 to 10 % up to 2K tokens of prompt but is 13 to 14 % slower
   than plain serving after a 32K prompt on both Flint files (and 6 % slower after 8K on Flint 1.1).
 - Flint 1.0 and 1.1: since 0.22.7 a repeat of a prompt gives the same reply as its first serving, but a turn that

@@ -197,9 +197,10 @@ Mini accepts its DSpark drafter (`--speculative dspark --dspark-model <file>
 -d 7`) and a DFlash2 drafter (`--speculative dflash2 --dflash-model <file>
 -d 7`); any other backend keeps the family's old refusal text
 (`inkling2_loop has no speculative decoding yet`); greedy output is
-token-identical to drafter-off serving, and sampled,
-penalized and constrained requests run without drafting, so a request needs `temperature` 0 to draft
-when the server default is sampled. Inkling 2 Mini accepts `--prompt-lookup`, alone or composed with its
+token-identical to drafter-off serving. With the DFlash2 drafter sampled
+requests draft too (0.26.0 and later; exact acceptance, so the output
+distribution is the target's). With DSpark, sampled, penalized and constrained
+requests run without drafting. Inkling 2 Mini accepts `--prompt-lookup`, alone or composed with its
 drafters; copied tokens verify within the eight-row decode pass, so greedy
 output stays token-identical to plain serving. On the DFlash2
 route `SUPERROC_DRAFT_CONTEXT_LIMIT=N` stops drafting from position N, and the
