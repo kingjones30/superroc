@@ -73,6 +73,218 @@ bool LfnEnvExact1(const char* name) {
   return env != nullptr && env[0] == '1' && env[1] == '\0';
 }
 
+/// SUPERROC_FN_PF_TIMES=1: GPU time of one prompt chunk, split by stage.
+/// hipEventRecord brackets each stage. The stream is synchronized once,
+/// after the chunk, and one line is printed. Unset, no event is created
+/// or recorded and nothing is printed.
+enum class PfStage : int {
+  kAttn = 0,
+  kSsm,
+  kRouted,
+  kShared,
+  kHc,
+  kHead,
+  kCount,
+};
+
+bool PfTimesOn() {
+  static const bool on = LfnEnvExact1("SUPERROC_FN_PF_TIMES");
+  return on;
+}
+
+struct PfTimesState {
+  static constexpr int kMaxSpans = 768;
+  bool armed = false;
+  bool ready = false;
+  bool failed = false;
+  bool wall_begun = false;
+  bool wall_ended = false;
+  hipStream_t stream = nullptr;
+  hipEvent_t ev[kMaxSpans * 2]{};
+  hipEvent_t wall[2]{};
+  int nspans = 0;
+  struct Span {
+    int stage = 0;
+    int begin = 0;
+    int end = 0;
+    bool closed = false;
+  };
+  Span spans[kMaxSpans]{};
+};
+
+PfTimesState& PfTimesGet() {
+  static thread_local PfTimesState state;
+  return state;
+}
+
+bool PfTimesEnsure(PfTimesState& state) {
+  if (state.ready) {
+    return true;
+  }
+  if (state.failed) {
+    return false;
+  }
+  for (int i = 0; i < PfTimesState::kMaxSpans * 2; ++i) {
+    if (hipEventCreate(&state.ev[i]) != hipSuccess) {
+      state.failed = true;
+      return false;
+    }
+  }
+  if (hipEventCreate(&state.wall[0]) != hipSuccess ||
+      hipEventCreate(&state.wall[1]) != hipSuccess) {
+    state.failed = true;
+    return false;
+  }
+  state.ready = true;
+  return true;
+}
+
+bool PfTimesArm(hipStream_t stream) {
+  auto& state = PfTimesGet();
+  if (stream == nullptr || !PfTimesEnsure(state)) {
+    return false;
+  }
+  state.stream = stream;
+  state.nspans = 0;
+  state.wall_begun = false;
+  state.wall_ended = false;
+  state.armed = true;
+  return true;
+}
+
+void PfTimesDisarm() { PfTimesGet().armed = false; }
+
+/// One stage interval. Stop records the end event. The destructor stops.
+class PfSpan {
+ public:
+  PfSpan(PfStage stage, hipStream_t stream) : idx_(-1) {
+    auto& state = PfTimesGet();
+    if (!state.armed || stream == nullptr ||
+        state.nspans >= PfTimesState::kMaxSpans) {
+      return;
+    }
+    idx_ = state.nspans++;
+    auto& span = state.spans[idx_];
+    span.stage = static_cast<int>(stage);
+    span.begin = idx_ * 2;
+    span.end = span.begin + 1;
+    span.closed = false;
+    (void)hipEventRecord(state.ev[span.begin], stream);
+  }
+
+  void Stop() {
+    if (idx_ < 0) {
+      return;
+    }
+    auto& state = PfTimesGet();
+    auto& span = state.spans[idx_];
+    idx_ = -1;
+    if (span.closed) {
+      return;
+    }
+    span.closed = true;
+    (void)hipEventRecord(state.ev[span.end], state.stream);
+  }
+
+  ~PfSpan() { Stop(); }
+
+  PfSpan(const PfSpan&) = delete;
+  PfSpan& operator=(const PfSpan&) = delete;
+
+ private:
+  int idx_;
+};
+
+void PfTimesWallBegin() {
+  auto& state = PfTimesGet();
+  if (!state.armed || state.wall_begun) {
+    return;
+  }
+  state.wall_begun = hipEventRecord(state.wall[0], state.stream) == hipSuccess;
+}
+
+void PfTimesWallEnd() {
+  auto& state = PfTimesGet();
+  if (!state.armed || !state.wall_begun || state.wall_ended) {
+    return;
+  }
+  state.wall_ended = hipEventRecord(state.wall[1], state.stream) == hipSuccess;
+}
+
+void PfTimesReport(std::uint32_t tokens) {
+  auto& state = PfTimesGet();
+  if (!state.armed) {
+    return;
+  }
+  state.armed = false;
+  if (hipStreamSynchronize(state.stream) != hipSuccess || !state.wall_begun ||
+      !state.wall_ended) {
+    std::fprintf(stderr, "FN_PF_TIMES tokens=%u event_fail=1\n", tokens);
+    std::fflush(stderr);
+    return;
+  }
+  double ms[static_cast<int>(PfStage::kCount)] = {};
+  bool ok = true;
+  for (int i = 0; i < state.nspans; ++i) {
+    const auto& span = state.spans[i];
+    if (!span.closed || span.stage < 0 ||
+        span.stage >= static_cast<int>(PfStage::kCount)) {
+      ok = false;
+      continue;
+    }
+    float v = 0.F;
+    if (hipEventElapsedTime(&v, state.ev[span.begin], state.ev[span.end]) !=
+        hipSuccess) {
+      ok = false;
+      continue;
+    }
+    ms[span.stage] += static_cast<double>(v);
+  }
+  float wall = 0.F;
+  if (hipEventElapsedTime(&wall, state.wall[0], state.wall[1]) != hipSuccess) {
+    ok = false;
+  }
+  if (!ok) {
+    std::fprintf(stderr, "FN_PF_TIMES tokens=%u event_fail=1\n", tokens);
+    std::fflush(stderr);
+    return;
+  }
+  const double sum = ms[0] + ms[1] + ms[2] + ms[3] + ms[4] + ms[5];
+  const auto pct = [&](double part) {
+    return sum > 0.0 ? 100.0 * part / sum : 0.0;
+  };
+  std::fprintf(stderr,
+               "FN_PF_TIMES tokens=%u attn_ms=%.3f ssm_ms=%.3f routed_ms=%.3f "
+               "shared_ms=%.3f hc_ms=%.3f head_ms=%.3f wall_ms=%.3f "
+               "attn_pct=%.1f ssm_pct=%.1f routed_pct=%.1f shared_pct=%.1f "
+               "hc_pct=%.1f head_pct=%.1f\n",
+               tokens, ms[0], ms[1], ms[2], ms[3], ms[4], ms[5],
+               static_cast<double>(wall), pct(ms[0]), pct(ms[1]), pct(ms[2]),
+               pct(ms[3]), pct(ms[4]), pct(ms[5]));
+  std::fflush(stderr);
+}
+
+struct PfTimesPass {
+  bool armed = false;
+  PfTimesPass(bool enable, hipStream_t stream) {
+    if (enable && PfTimesOn()) {
+      armed = PfTimesArm(stream);
+    }
+  }
+  void Report(std::uint32_t tokens) {
+    if (!armed) {
+      return;
+    }
+    PfTimesReport(tokens);
+    armed = false;
+  }
+  ~PfTimesPass() {
+    if (armed) {
+      PfTimesDisarm();
+    }
+  }
+};
+
 bool LfnMtpHnormGrouped(std::uint32_t hidden_size) {
   static const bool grouped = [hidden_size] {
     // LFN_MTP_HNORM_GROUPED=1 is one RMS per hyper-connection stream (the
@@ -5654,6 +5866,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // routing. Queue its GEMMs after the count download, then prepare the
   // routed dispatch on the CPU without waiting for these GEMMs to finish.
   shexp_half_ready_ = false;
+  PfSpan shared_span(PfStage::kShared, stream_);
   if (!shared31 && !GatedDense(l.shexp_up, l.shexp_gate, x, s_.shexp_up,
                                n_tokens, &l.shexp_down, error_msg)) {
     return false;
@@ -5737,6 +5950,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
         l.ffn_gate_exps.experts == c.num_experts &&
         l.ffn_gate_exps.row_group == 2 && l.ffn_up_exps.row_group == 2 &&
         l.ffn_down_exps.row_group == 2) {
+      shared_span.Stop();
+      PfSpan routed_span(PfStage::kRouted, stream_);
       return MoeExperts(l, x, out, n_tokens, error_msg, packed33);
     }
     const Q8Input q{s_.shexp_up, packed33, n_tokens, 640};
@@ -5746,6 +5961,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                     error_msg)) {
     return false;
   }
+  shared_span.Stop();
   if (prof_il_ >= 0) {
     ProfMark(prof_il_, 5);
   }
@@ -5761,7 +5977,11 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     try {
       const std::size_t offset =
           static_cast<std::size_t>(n_tokens - 1) * c.hidden_size;
-      const bool ok = MoeExperts(l, x + offset, out + offset, 1, error_msg);
+      bool ok = false;
+      {
+        PfSpan routed_span(PfStage::kRouted, stream_);
+        ok = MoeExperts(l, x + offset, out + offset, 1, error_msg);
+      }
       UseScratch(base);
       return ok;
     } catch (...) {
@@ -5769,7 +5989,10 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       throw;
     }
   }
-  return MoeExperts(l, x, out, n_tokens, error_msg, nullptr, device_tiles);
+  {
+    PfSpan routed_span(PfStage::kRouted, stream_);
+    return MoeExperts(l, x, out, n_tokens, error_msg, nullptr, device_tiles);
+  }
 }
 
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
@@ -7366,6 +7589,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     LfnLaunchReset();
     LfnLaunchArm(true);
   }
+  PfTimesPass pf_times(mode == ForwardMode::kPrefill, stream_);
   if (first_layer > 0) {
     const auto prefix = [&] {
       return ForwardBody(session, n, 0, false, speculative, sparse, start_pos,
@@ -7399,6 +7623,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     }
     return false;
   }
+  pf_times.Report(n);
   if (prof_token) {
     LfnLaunchArm(false);
     prof_launches_ = LfnLaunchTotal().load(std::memory_order_relaxed);
@@ -7476,6 +7701,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   inject_fused_ = nullptr;
   const bool mark = decode_prof_ && n == 1 && !speculative && !prefill_phase;
   if (first_layer == 0) {
+    PfTimesWallBegin();
     if (mark) {
       ProfEmbed(0);
     }
@@ -7542,9 +7768,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const bool capture_mixed = tap < dflash_taps_ && dflash_mixed_;
     // A fused wide attention mixer can normally omit its F32 output.
     // Require it only when the sidecar reads that exact projection.
-    if (!HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
-               half_only && !capture_mixed)) {
-      return false;
+    {
+      PfSpan hc_span(PfStage::kHc, stream_);
+      if (!HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
+                 half_only && !capture_mixed)) {
+        return false;
+      }
     }
     // Bridge layers are completed zero-based blocks. The live residual
     // entering the next block includes any PLE injection. HcMix does not
@@ -7578,19 +7807,24 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                               checkpoint2->state->linear_[il].conv_state,
                               checkpoint2->tokens}
               : GdnCheckpoint{};
-      if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
-                           speculative, error_msg, false, true, capture,
-                           capture2)) {
+      {
+        PfSpan ssm_span(PfStage::kSsm, stream_);
+        if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
+                             speculative, error_msg, false, true, capture,
+                             capture2)) {
+          return false;
+        }
+      }
+    } else {
+      PfSpan attn_span(PfStage::kAttn, stream_);
+      if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
+                     &session.control_->position, &session.control_->blocks,
+                     start_pos, pool_grid, session.max_context_, sparse,
+                     error_msg, last_attention, false, true,
+                     checkpoint ? checkpoint->tokens : 0,
+                     checkpoint2 ? checkpoint2->tokens : 0)) {
         return false;
       }
-    } else if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
-                          &session.control_->position,
-                          &session.control_->blocks, start_pos, pool_grid,
-                          session.max_context_, sparse, error_msg,
-                          last_attention, false, true,
-                          checkpoint ? checkpoint->tokens : 0,
-                          checkpoint2 ? checkpoint2->tokens : 0)) {
-      return false;
     }
     if (mark) {
       ProfMark(static_cast<int>(il), 2);
@@ -7628,11 +7862,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                           l.shexp_gate.type == GgmlType::kQ8_0 &&
                           l.shexp_up.type == GgmlType::kQ8_0;
       const bool ffn_half_only = prefill_phase && Fp4FfnHalfOnly(l, rows);
-      Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
-              &l.hc_ffn);
-      if (!HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
-                 ffn_half_only, no_f32))
-        return false;
+      {
+        PfSpan hc_span(PfStage::kHc, stream_);
+        Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
+                &l.hc_ffn);
+        if (!HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
+                   ffn_half_only, no_f32))
+          return false;
+      }
       if (mark) {
         ProfMark(static_cast<int>(il), 3);
       }
@@ -7641,9 +7878,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       if (mark) {
         ProfMark(static_cast<int>(il), 6);
       }
-      Combine(
-          s_.res, next_norm, rows, next_inject,
-          next_norm && il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
+      // The combine after the experts folds their epilogue on the wide
+      // route. That kernel is counted with the hyper-connections.
+      {
+        PfSpan hc_span(PfStage::kHc, stream_);
+        Combine(s_.res, next_norm, rows, next_inject,
+                next_norm && il + 1 < end_layer ? &layers[il + 1].hc_attn
+                                                : nullptr);
+      }
       if (mark) {
         ProfMark(static_cast<int>(il), 7);
         prof_il_ = -1;
@@ -7696,11 +7938,15 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                "checkpoint hidden rows", error_msg))
       return false;
     PrefillPhase head_phase(false);
-    if (!HcMix(model_->hc_head(),
-               s_.res + std::size_t{ckpt->tokens - 1} * c.HcDim(), false,
-               s_.mixed, nullptr, 1, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg) ||
-        !Check(hipMemcpyAsync(ckpt->logits.data(), s_.logits,
+    {
+      PfSpan head_span(PfStage::kHead, stream_);
+      if (!HcMix(model_->hc_head(),
+                 s_.res + std::size_t{ckpt->tokens - 1} * c.HcDim(), false,
+                 s_.mixed, nullptr, 1, error_msg) ||
+          !Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg))
+        return false;
+    }
+    if (!Check(hipMemcpyAsync(ckpt->logits.data(), s_.logits,
                               std::size_t{c.vocab_size} * sizeof(float),
                               hipMemcpyDeviceToHost, stream_),
                "checkpoint logits", error_msg))
@@ -7728,20 +7974,23 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     if (mark) {
       ProfHead(0);
     }
-    if (!HcMix(head, s_.res + skip * c.HcDim(), false, s_.mixed, nullptr,
-               n_logits, error_msg)) {
-      return false;
-    }
-    // the Q6_K output head is GEMV-only up to kVecBatch rows. A wide copy
-    // verify runs the same <= 8-row kernel in chunks (DenseBatch) instead of
-    // failing; narrower head calls keep the direct Dense route.
-    const auto& out_head = model_->output();
-    const bool head_ok =
-        out_head.type == GgmlType::kQ6_K && n_logits > kVecBatch
-            ? DenseBatch(out_head, s_.mixed, s_.logits, n_logits, error_msg)
-            : Dense(out_head, s_.mixed, s_.logits, n_logits, error_msg);
-    if (!head_ok) {
-      return false;
+    {
+      PfSpan head_span(PfStage::kHead, stream_);
+      if (!HcMix(head, s_.res + skip * c.HcDim(), false, s_.mixed, nullptr,
+                 n_logits, error_msg)) {
+        return false;
+      }
+      // the Q6_K output head is GEMV-only up to kVecBatch rows. A wide copy
+      // verify runs the same <= 8-row kernel in chunks (DenseBatch) instead of
+      // failing; narrower head calls keep the direct Dense route.
+      const auto& out_head = model_->output();
+      const bool head_ok =
+          out_head.type == GgmlType::kQ6_K && n_logits > kVecBatch
+              ? DenseBatch(out_head, s_.mixed, s_.logits, n_logits, error_msg)
+              : Dense(out_head, s_.mixed, s_.logits, n_logits, error_msg);
+      if (!head_ok) {
+        return false;
+      }
     }
     if (mark) {
       ProfHead(1);
@@ -7755,6 +8004,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     }
   }
+  PfTimesWallEnd();
   return true;
 }
 
