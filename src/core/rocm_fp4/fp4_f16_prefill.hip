@@ -1586,6 +1586,15 @@ bool Fp4DenseF16GemmTile(int tile, const void* w, const __half* x, float* out,
 bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
                      std::size_t batch, std::size_t m, std::size_t k, bool fast,
                      hipStream_t stream, std::uint32_t order) {
+  static const bool kNarrowWide = [] {
+    const char* e = std::getenv("SUPERROC_Q4_NARROW_WIDE");
+    if (e != nullptr && std::strcmp(e, "1") == 0) {
+      std::fprintf(stderr,
+                   "SUPERROC_Q4_NARROW_WIDE 1 (narrow FP4 prompt projections on the wide tile)\n");
+      return true;
+    }
+    return false;
+  }();
   if (m == 0 || k == 0 || batch == 0 || k % 32 != 0) {
     return false;
   }
@@ -1612,6 +1621,29 @@ bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
   // The shared-expert down projection (2560 rows, K below 6144) keeps the
   // (4, 2) tile.
   if (batch >= kF16WideRows && m == 2560 && k != 6144) {
+    return LaunchFp4DenseF16<256, 128, 1, 4, 2>(w, x, out, batch, m, k, fast,
+                                                stream, order);
+  }
+  if (kNarrowWide && batch >= 1024 && m % 256 == 0 && m <= 1024) {
+    struct Mk {
+      std::size_t m;
+      std::size_t k;
+    };
+    static Mk seen[8];
+    static int nseen = 0;
+    bool known = false;
+    for (int i = 0; i < nseen; ++i) {
+      if (seen[i].m == m && seen[i].k == k) {
+        known = true;
+        break;
+      }
+    }
+    if (!known && nseen < 8) {
+      seen[nseen].m = m;
+      seen[nseen].k = k;
+      ++nseen;
+      std::fprintf(stderr, "SUPERROC_Q4_NARROW_WIDE m=%zu k=%zu\n", m, k);
+    }
     return LaunchFp4DenseF16<256, 128, 1, 4, 2>(w, x, out, batch, m, k, fast,
                                                 stream, order);
   }
