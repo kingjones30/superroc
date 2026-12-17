@@ -74,7 +74,7 @@ Without Lemonade, build it ([Build from source](#build-from-source)) and serve a
 
 ## Top performers
 
-Release 0.26.1 figures for Qwen3.8-Flash-Next (2026-12-17), release 0.26.0 figures for Qwen4-35B-A3B (2026-12-16), release 0.22.8 figures for its official file (release checks of
+Release 0.26.2 and 0.26.1 figures for Qwen3.8-Flash-Next (2026-12-17), release 0.26.0 figures for Qwen4-35B-A3B (2026-12-16), release 0.22.8 figures for its official file (release checks of
 2026-12-09) and release 0.22.7 figures for Inkling 2 Mini,
 Flint 1.1 and Flint (release checks of 2026-12-07), on a Ryzen AI Max+ 395 with 128 GB and ROCm 7.2.4: one request at a time, temperature 0, cold prompt cache, prompt and
 generation rates from the client's own timing. Each table names its prompt sizes, drafter and recipe. Older comparisons
@@ -172,6 +172,20 @@ are the same with and without the drafter.
 | 1,626 to 2,484 | 1,470 | 28.5 | 52.4 |
 | 7,181 to 8,308 | 1,633 | 28.4 | 52.2 |
 | 27,461 to 34,728 | 1,557 | 28.3 | 49.5 |
+
+Release 0.26.2, 2026-12-17, same machine, MTP head, one request at a time, generation after a 13,414-token prompt;
+0.26.1 and 0.26.2 measured in one session with alternating runs. `family` replies are identical to 0.26.1; `tuned` routes
+seven of the ten experts, so its replies differ (GSM8K-200 0.815 at seven against 0.810 at ten).
+
+| File | Recipe | Generation tok/s, 0.26.1 → 0.26.2 | Code, six prompts | Prose | Prompt tok/s |
+|---|---|---:|---:|---:|---:|
+| Uncensored ROCmFP4 + Q8_0 overlay, six experts | family | 67.6 → **74.2** | 75.9 → **83.6** | 60.7 → **66.8** | 1,940 → 1,938 |
+| Uncensored ROCmFP4 | family | 63.7 → **65.6** | 69.7 → **71.6** | 53.6 → **55.1** | 1,748 → 1,740 |
+| Uncensored ROCmFP4 | tuned | 63.4 → **72.0** | 69.6 → **83.5** | 53.7 → **67.3** | 1,740 → **1,848** |
+| UD-Q4_K_XL | family | 57.8 → **58.8** | 57.8 → **58.6** | 46.2 → **47.2** | 1,717 → 1,693 |
+| UD-Q4_K_XL | tuned | 58.0 → **69.0** | 57.8 → **69.7** | 46.2 → **58.0** | 1,720 → **1,815** |
+
+0.26.1 has no tuned tier for this family; its `tuned` rows are its family recipe at ten experts.
 
 Release 0.26.1, 2026-12-17, same machine: our ROCmFP4 build with its MTP head and Q8_0 overlay, `--recipe family`, no
 other settings, 256 generated tokens, one request at a time. Replies are identical to 0.26.0.

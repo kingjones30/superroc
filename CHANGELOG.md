@@ -6,6 +6,54 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.26.2] - 2026-12-17
+
+### Added
+
+- Qwen3.8-Flash-Next and Qwen4-35B-A3B have a tuned tier: `--recipe tuned`
+  adds the drafting policy, seven of Flash-Next's ten routed experts
+  (`SUPERROC_FN_TUNED_EXPERTS=1`; GSM8K-200 0.815 at seven against 0.810 at
+  ten) and a draft-length controller (`SUPERROC_SPEC_CTRL=1`) that sets each
+  round's draft length from measured verify and draft costs. Drafts only: the
+  target verifies every token. `SUPERROC_SPEC_TRACE`, `SUPERROC_SPEC_PRIOR`,
+  `SUPERROC_SPEC_ACCEPT` and `SUPERROC_FN_COSTS` trace and tune the controller
+  ([docs/recipes.md](docs/recipes.md)).
+
+### Changed
+
+- `--recipe family` turns on 22 more exact switches for Qwen3.8-Flash-Next and
+  Qwen4-35B-A3B (attention, dense, hyper-connection, norm, state and head
+  kernels, and the cache layout). Replies are identical to 0.26.1 (12 of 12
+  texts and log-probabilities per model).
+- The fast verify-expert kernels serve six routed experts as well as seven and
+  ten.
+
+### Performance
+
+Measured on a Ryzen AI Max+ 395 (gfx1151, 128 GB, ROCm 7.2.4), one request,
+temperature 0, Qwen3.8-Flash-Next with its MTP head, generation after a
+13,414-token prompt; 0.26.1 in brackets, alternating runs in one session.
+
+- Our Uncensored ROCmFP4 build with its Q8_0 overlay at six routed experts
+  (its card's setting), `--recipe family`: generation 74.2 tok/s (67.6), code
+  83.6 (75.9), prose 66.8 (60.7). Replies identical.
+- The same file at ten experts, `--recipe family`: 65.6 (63.7), code 71.6
+  (69.7). `--recipe tuned`: 72.0, code 83.5, prose 67.3 (63.4, 69.6, 53.7 with
+  0.26.1's family recipe); prompt 1,848 tok/s (1,740).
+- The UD-Q4_K_XL file, `--recipe tuned`: 69.0 (58.0), code 69.7 (57.8), prose
+  58.0 (46.2); prompt 1,815 tok/s (1,720).
+- Prompt processing with `--recipe family` is within 1.5 % of 0.26.1.
+
+### Fixed
+
+- Inkling 2: `response_format` requests (JSON schema) no longer fail with
+  "JSON constraint vocabulary differs from logits"; ids past the tokenizer's
+  vocabulary are masked off.
+- Ling 3 honours a request's thinking setting (the default stays off) and
+  starts in reasoning when thinking is on.
+- Reasoning budgets close with each model's own tags on North, MiniCPM5 and
+  Nanbeige; North's budget was ignored before.
+
 ## [0.26.1] - 2026-12-17
 
 ### Changed

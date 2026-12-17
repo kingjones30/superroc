@@ -145,8 +145,8 @@ the switches this process set. `held` means the exact switches were not
 applied because the file's storage layout is not one they were checked with.
 
 Families with built-in switches in this release: Inkling 2 (`inkling2_loop`),
-Flint (`flint`), Ling 3 (`bailingmoe3`) and LFM2 (`lfm2`, `lfm2moe`) have both
-tiers; Qwen4 and Qwen3.8-Flash-Next (`qwen4exp`) have an exact tier only; MoE
+Flint (`flint`), Ling 3 (`bailingmoe3`), LFM2 (`lfm2`, `lfm2moe`) and Qwen4 /
+Qwen3.8-Flash-Next (`qwen4exp`) have both tiers; MoE
 models on the Qwen chassis (`qwen35moe`) and Raon-1 (`raon1`) have a tuned
 tier only. The
 other families run their fastest exact paths without switches. The exact
@@ -164,8 +164,8 @@ token-by-token steps of generation, not in the prompt pass
 (`SUPERROC_FN_PF_SSM_2048`, `SUPERROC_FN_PF_QSPLIT_2048`) act in the prompt
 pass of Qwen4's 2048-wide layers and do nothing on Flash-Next. Thirteen
 more act on Flash-Next's ROCmFP4 FAST experts (2560 -> 640, 512 experts)
-during verification, at seven or ten routed experts (the file's own count is
-ten): `SUPERROC_FN_XPERT_THIN`, `SUPERROC_FN_ROUTED31`, `SUPERROC_FN_PACK32`,
+during verification, at six, seven or ten routed experts (the file's own count
+is ten): `SUPERROC_FN_XPERT_THIN`, `SUPERROC_FN_ROUTED31`, `SUPERROC_FN_PACK32`,
 `SUPERROC_FN_PACK33`, `SUPERROC_FN_HALF37=3`, `SUPERROC_FN_SLOTS34=7` and
 `SUPERROC_FN_MOE50` (rows 1 to 3: fused expert kernels with the shared expert
 folded in), `SUPERROC_FN_SHARED31` (the router and the shared expert's
@@ -179,6 +179,20 @@ not a checked layout either, so it holds them unless `--recipe family` is given;
 same replies and a generation rate within one run's variation (52.5 / 53.1 / 50.2 against 52.4 / 52.2 / 49.5 tok/s
 after about 2K, 8K and 32K prompt tokens, MTP drafter;
 [Flash-Next settings](models/qwen3.8-flash-next/README.md#settings)).
+
+Release 0.26.2 adds 22 more `qwen4exp` switches to the exact tier: the rest of
+the Flash-Next attention, dense, hyper-connection, norm, state and head kernels
+(prompt pass and generation) and its cache layout; each gave identical texts and
+log-probabilities on the reference file at ten and at seven routed experts. Its
+tuned tier adds the drafting policy (drafts only: the target verifies every
+token), seven of Flash-Next's ten routed experts (`SUPERROC_FN_TUNED_EXPERTS=1`;
+GSM8K-200 0.815 at seven against 0.810 at ten, perplexity within a one-ulp noise
+control at 2K and 8K windows; it acts only on a 512-expert, ten-routed file and
+never overrides `SUPERROC_ROUTED_EXPERTS`) and the draft-length controller
+(`SUPERROC_SPEC_CTRL=1`), which sets each round's draft length from measured
+verify and draft costs. The controller has a cost prior for six, seven and ten
+routed experts; any other count keeps the default draft policy, so on Qwen4
+the controller leaves the draft length as it was.
 
 Release 0.22.7 adds four Inkling 2 prompt-pass switches to the exact tier:
 `SUPERROC_INK_MOE_DOWN_REG` (the expert down GEMM on 256-row blocks with its

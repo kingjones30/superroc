@@ -77,6 +77,8 @@ Environment variables, each read once per process (at load or at its first use):
 | Variable | Default | What it does |
 |---|---|---|
 | `SUPERROC_ROUTED_EXPERTS=N` | the file's count, 10 | Routes N experts per token in the main layers; the MTP head keeps the file's count. Fewer experts run faster and cost quality: check perplexity before relying on a value. |
+| `SUPERROC_FN_TUNED_EXPERTS=1` | tuned tier | Routes seven of the file's ten experts in the main layers. Acts only on a 512-expert, ten-routed file and never overrides `SUPERROC_ROUTED_EXPERTS`. Replies change (quality-checked: GSM8K-200 0.815 at seven, 0.810 at ten). |
+| `SUPERROC_SPEC_CTRL=1` | tuned tier | One greedy request with the MTP drafter: picks each round's draft length from measured verify and draft costs (a cost prior for six, seven and ten routed experts; other counts keep the default policy). Drafts only: the same replies as without it. |
 | `SUPERROC_TENSOR_OVERLAY=FILE` | none | Reads the tensors of a small GGUF in place of the model's tensors of the same name and shape. Use an overlay only with the model file it was made for. |
 | `SUPERROC_FN_PLE_RESIDENT` | automatic | Where the n-gram table lives: `1` in host memory, `0` read from the model file for each prompt, unset decides at load (see [Memory](#memory)). Replies are the same either way. |
 | `SUPERROC_FN_PLE_RESIDENT_FLOOR_GB=N` | 24 | The memory floor of the automatic rule, in GiB. |
