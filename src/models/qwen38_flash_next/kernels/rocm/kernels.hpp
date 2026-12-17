@@ -672,6 +672,25 @@ void GatedDeltaNet(
     float* out_fp4_d = nullptr, float* state_out = nullptr,
     const GdnCheckpoint* grid = nullptr, std::uint32_t grid_count = 0);
 
+/// Chunked prompt-pass form of the GatedDeltaNet recurrence on F16 matrix
+/// instructions (SUPERROC_FN_GDN_WMMA): chunks of 32 rows, F32 state carried
+/// across chunks. `conv_out` holds the convolved rows [n][channels] with
+/// channels = 2 * k_heads * 128 + v_heads * 128 (q | k | v), `alpha_beta`
+/// [n][alpha(v_heads) | beta(v_heads)]. Writes the unnormalized output rows
+/// `raw` [n][v_heads][128] (GdnEpilogueKernel's input) and updates `state`
+/// [v_heads][128][128] in place. A checkpoint with a non-null state and a
+/// token count in 1..n_tokens receives the state after that many rows; it
+/// does not change any other output. `mode` 1: F16 operands. Returns false
+/// without device work for shapes it does not take (d != 128, k_heads != 16,
+/// v_heads not 32 or 48, n_tokens 0, mode not 1).
+bool GdnWmmaRecurrence(const float* conv_out, const float* alpha_beta,
+                       const float* a, const float* dt, float* state,
+                       float* raw, std::uint32_t n_tokens,
+                       std::uint32_t k_heads, std::uint32_t v_heads,
+                       std::uint32_t d, float eps, GdnCheckpoint checkpoint,
+                       GdnCheckpoint checkpoint2, unsigned mode,
+                       hipStream_t stream);
+
 /// Private rows for one request in a decode batch. Scratch regions and all
 /// recurrent/history/rollback buffers must be disjoint between requests.
 struct GdnBatchItem {
