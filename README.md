@@ -74,7 +74,7 @@ Without Lemonade, build it ([Build from source](#build-from-source)) and serve a
 
 ## Top performers
 
-Release 0.26.0 figures for Qwen4-35B-A3B (2026-12-16), release 0.22.8 figures for its official file (release checks of
+Release 0.26.1 figures for Qwen3.8-Flash-Next (2026-12-17), release 0.26.0 figures for Qwen4-35B-A3B (2026-12-16), release 0.22.8 figures for its official file (release checks of
 2026-12-09) and release 0.22.7 figures for Inkling 2 Mini,
 Flint 1.1 and Flint (release checks of 2026-12-07), on a Ryzen AI Max+ 395 with 128 GB and ROCm 7.2.4: one request at a time, temperature 0, cold prompt cache, prompt and
 generation rates from the client's own timing. Each table names its prompt sizes, drafter and recipe. Older comparisons
@@ -172,6 +172,18 @@ are the same with and without the drafter.
 | 1,626 to 2,484 | 1,470 | 28.5 | 52.4 |
 | 7,181 to 8,308 | 1,633 | 28.4 | 52.2 |
 | 27,461 to 34,728 | 1,557 | 28.3 | 49.5 |
+
+Release 0.26.1, 2026-12-17, same machine: our ROCmFP4 build with its MTP head and Q8_0 overlay, `--recipe family`, no
+other settings, 256 generated tokens, one request at a time. Replies are identical to 0.26.0.
+
+| Routed experts | Prompt tokens | 0.26.0: generation tok/s | 0.26.1: generation tok/s |
+|---|---:|---:|---:|
+| 10 (the file's default) | 1,596 | 60.3 | **67.8** |
+| 10 | 13,414 | 54.0 | **60.1** |
+| 10 | six coding prompts, mean | 68.3 | **77.0** |
+| 7 | 1,596 | 72.5 | **80.8** |
+| 7 | 13,414 | 73.3 | **81.2** |
+| 7 | six coding prompts, mean | 69.7 | **77.8** |
 
 Commands, settings, memory and follow-up turn times are in the [Flash-Next guide](docs/models/qwen3.8-flash-next/README.md).
 The ROCmFP4 builds have no 0.22.x measurement yet; the figures below and in [Models](#models) carry their own release

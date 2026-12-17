@@ -6,6 +6,42 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-17
+
+### Changed
+
+- The prompt cache takes its host memory from GPU driver buffers by default,
+  which the kernel never migrates, so long conversations no longer pause the
+  GPU queues while memory is compacted (`SUPERROC_BACKING_GTT=0` restores the
+  registered-page layout). One log line names the backing in use.
+- The server raises its soft locked-memory limit at start to what its GPU
+  queues need (about 18.3 MiB each, one more than planned), up to the hard
+  limit; it never lowers it. A service with a lower hard limit gets one warning
+  naming the setting to use (`LimitMEMLOCK=96M`)
+  ([docs/SERVER.md](docs/SERVER.md)).
+- Qwen3.8-Flash-Next and Qwen4-35B-A3B: the fast verify-expert kernels serve
+  ten routed experts (the files' default) as well as seven, and
+  `--recipe family` turns on 13 more exact switches for this family. Replies
+  are identical to 0.26.0 (12 of 12 texts and log-probabilities per model).
+
+### Performance
+
+Measured on a Ryzen AI Max+ 395 (gfx1151, 128 GB, ROCm 7.2.4), one request,
+temperature 0, `--recipe family`, no other settings, our ROCmFP4 build of
+Qwen3.8-Flash-Next with its MTP head and Q8_0 overlay; 0.26.0 in brackets.
+
+- Ten routed experts: generation 67.8 / 60.1 tok/s after prompts of 1,596 /
+  13,414 tokens (60.3 / 54.0), code 77.0 tok/s (68.3), prose 55.7 (51.0).
+- Seven routed experts: generation 80.8 / 81.2 (72.5 / 73.3), code 77.8
+  (69.7), prose 61.6 (57.0).
+- Prompt processing and Qwen4-35B-A3B are unchanged within noise.
+
+### Fixed
+
+- docs/KV-CACHE.md no longer claims that a disk-only restore keeps greedy
+  replies unchanged; it can change them, and `SUPERROC_CANONICAL_CACHE=1`
+  keeps them.
+
 ## [0.26.0] - 2026-12-16
 
 ### Added
