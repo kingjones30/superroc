@@ -627,6 +627,19 @@ struct Uploader {
   }
 
   // Optional side views. Charge every allocation in the normal two-pass pool.
+  // SUPERROC_Q4_ATTN91=1: attention layers pack their output projection
+  // (2048 x 4096 FAST, the SSM output's shape) for the same int8 route.
+  static bool AttnOut91() {
+    static const bool on = [] {
+      const char* e = std::getenv("SUPERROC_Q4_ATTN91");
+      const bool set = e != nullptr && e[0] == '1' && e[1] == '\0';
+      if (set)
+        std::fprintf(stderr, "SUPERROC_Q4_ATTN91 1 (attention output on the packed int8 route)\n");
+      return set;
+    }();
+    return on;
+  }
+
   void Upload91(const TensorRef& t, const void*& dest, bool hc) {
     if (!ok || t.empty() || t.experts != 1 ||
         t.type !=
@@ -1200,6 +1213,8 @@ struct Uploader {
       u.layers.push_back(Layer(l, mask48, mode69));
       if ((mask91 & 1u) && l.linear)
         Upload91(l.ssm_out, u.layers.back().down91, false);
+      if ((mask91 & 1u) && !l.linear && AttnOut91())
+        Upload91(l.attn_out, u.layers.back().down91, false);
       if (mask91 & 2u) {
         Upload91(l.hc_attn.down, u.layers.back().hc_attn.down91, true);
         Upload91(l.hc_ffn.down, u.layers.back().hc_ffn.down91, true);

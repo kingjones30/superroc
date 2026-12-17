@@ -5453,6 +5453,19 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                          std::uint32_t checkpoint_tokens2,
                          std::span<const std::uint32_t> grid_tokens) const {
   const Config& c = config();
+  // An attention layer's down91 holds its packed output projection
+  // (SUPERROC_Q4_ATTN91): prompt passes of whole 128-row panels quantize
+  // the context rows to the tiled Q8 layout and take the int8 kernel.
+  const auto project_out = [&](float* dst) {
+    if (l.down91 && prefill_phase && n_tokens >= 128 && n_tokens % 128 == 0 &&
+        l.attn_out.cols <= model_->max_q8_cols()) {
+      QuantizeQ8Tiled(s_.ctx, s_.x_q8t, n_tokens, l.attn_out.cols, stream_);
+      q8t_src_ = nullptr;
+      if (Q4Down91(l.down91, s_.x_q8t, dst, n_tokens, false, stream_))
+        return true;
+    }
+    return Dense(l.attn_out, s_.ctx, dst, n_tokens, error_msg);
+  };
   const std::uint32_t kv_row = c.AttentionKvDim();
   const std::uint32_t index_capacity =
       IndexerCapacity(c, options_.max_batch, max_context);
@@ -5822,7 +5835,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       served = served && attend_to(checkpoint_tokens);
     if (served && attend_to(n_tokens)) {
       return !project_output ||
-             Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+             project_out(out);
     }
     // Refused: as below, the per-row kernel rewrites every row.
   }
@@ -5834,14 +5847,14 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     if (attend(0, checkpoint_tokens, false) &&
         attend(checkpoint_tokens, n_tokens - checkpoint_tokens, false)) {
       return !project_output ||
-             Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+             project_out(out);
     }
     // Refused (a pass past the tiles' union-mask capacity): the per-row
     // kernel below rewrites every row and has no query grouping to keep.
   }
   if (MatrixRows(n_tokens) && attend(0, n_tokens, last_only)) {
     return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+           project_out(out);
   }
   // Narrow batches split each row's key tiles over kAttnSplits blocks so a
   // decode step at depth fills the device.
