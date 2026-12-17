@@ -18,6 +18,12 @@ if (ENGINE_ENABLE_HIP)
     LABELS "hip;gpu;gfx1151;cache" TIMEOUT 60)
 endif()
 target_link_libraries(superroc_cache_fake PUBLIC superroc_cache)
+# Soft locked-memory limit raised for the GPU queues' save areas (CPU only).
+add_executable(cache_memlock_test memlock_test.cpp)
+target_link_libraries(cache_memlock_test PRIVATE superroc_diagnostics)
+add_test(NAME cache_memlock_test COMMAND cache_memlock_test)
+set_tests_properties(cache_memlock_test PROPERTIES LABELS "cpu;cache")
+
 add_executable(cache_adapter_test adapter_test.cpp)
 target_link_libraries(cache_adapter_test PRIVATE superroc_cache_fake)
 add_test(NAME cache_adapter_test COMMAND cache_adapter_test)

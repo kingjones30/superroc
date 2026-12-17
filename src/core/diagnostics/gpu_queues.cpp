@@ -1,16 +1,57 @@
 #include "src/core/diagnostics/gpu_queues.h"
 
+#include <sys/resource.h>
+
+#include <algorithm>
 #include <charconv>
 #include <cstdlib>
 #include <fstream>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace superroc::diagnostics {
 namespace {
 
 constexpr const char* kQueueCapEnvironment = "GPU_MAX_HW_QUEUES";
+
+/// gfx1151: cwsr_size 19,185,664 + 80 SIMDs x 16 waves x 32 bytes.
+constexpr std::uint64_t kFallbackSaveAreaBytes = 19'226'624;
+/// Room for the runtime's smaller registrations beside the save areas.
+constexpr std::uint64_t kMemlockMarginBytes = 8ULL << 20;
+
+/// Reads `key value` from a KFD node's properties file. Zero when absent.
+std::uint64_t NodeProperty(const std::string& properties,
+                           std::string_view key) {
+  std::size_t pos = 0;
+  while (pos < properties.size()) {
+    std::size_t end = properties.find('\n', pos);
+    if (end == std::string::npos) {
+      end = properties.size();
+    }
+    const std::string_view line(properties.data() + pos, end - pos);
+    pos = end + 1;
+    if (line.size() > key.size() && line.starts_with(key) &&
+        line[key.size()] == ' ') {
+      std::uint64_t value = 0;
+      const char* first = line.data() + key.size() + 1;
+      const auto result = std::from_chars(first, line.data() + line.size(),
+                                          value);
+      return result.ec == std::errc{} ? value : 0;
+    }
+  }
+  return 0;
+}
+
+std::uint64_t LimitBytes(rlim_t value) {
+  return value == RLIM_INFINITY ? UINT64_MAX
+                                : static_cast<std::uint64_t>(value);
+}
+
+std::string BytesText(std::uint64_t value) {
+  return value == UINT64_MAX ? std::string("unlimited") : std::to_string(value);
+}
 
 /// KFD writes a bare "0" or "1" with no trailing newline, so the file is read
 /// whole and trimmed rather than parsed a line at a time.
@@ -41,6 +82,88 @@ std::uint32_t PreferredCap(QueueProfile profile) {
 }
 
 }  // namespace
+
+std::uint64_t QueueSaveAreaBytes(const std::filesystem::path& sys_root) {
+  const auto nodes = sys_root / "class" / "kfd" / "kfd" / "topology" / "nodes";
+  std::error_code error;
+  if (!std::filesystem::is_directory(nodes, error)) {
+    return kFallbackSaveAreaBytes;
+  }
+  std::vector<std::filesystem::path> paths;
+  for (const auto& node : std::filesystem::directory_iterator(
+           nodes, std::filesystem::directory_options::skip_permission_denied,
+           error)) {
+    paths.push_back(node.path());
+  }
+  // Node numbers order the devices; CPU nodes report a zero save area.
+  std::sort(paths.begin(), paths.end());
+  for (const auto& node : paths) {
+    const std::string properties = ReadTrimmed(node / "properties");
+    const std::uint64_t cwsr = NodeProperty(properties, "cwsr_size");
+    if (cwsr == 0) {
+      continue;
+    }
+    constexpr std::uint64_t kPage = 4096;
+    const std::uint64_t debug = NodeProperty(properties, "simd_count") *
+                                NodeProperty(properties, "max_waves_per_simd") *
+                                32;
+    return cwsr + (debug + kPage - 1) / kPage * kPage;
+  }
+  return kFallbackSaveAreaBytes;
+}
+
+std::uint64_t MemlockNeedBytes(std::uint32_t queues,
+                               std::uint64_t save_area_bytes) {
+  return std::uint64_t{queues} * save_area_bytes + kMemlockMarginBytes;
+}
+
+MemlockRaise RaiseMemlockSoftLimit(std::uint64_t needed) {
+  MemlockRaise raise;
+  raise.needed = needed;
+  rlimit limit{};
+  if (::getrlimit(RLIMIT_MEMLOCK, &limit) != 0) {
+    raise.failed = true;
+    return raise;
+  }
+  raise.before = LimitBytes(limit.rlim_cur);
+  raise.hard = LimitBytes(limit.rlim_max);
+  raise.after = raise.before;
+  raise.capped = raise.hard < needed;
+  const std::uint64_t target = std::min(raise.hard, needed);
+  if (raise.before >= target) {
+    return raise;
+  }
+  rlimit wanted = limit;
+  wanted.rlim_cur = static_cast<rlim_t>(target);
+  if (::setrlimit(RLIMIT_MEMLOCK, &wanted) != 0) {
+    raise.failed = true;
+    return raise;
+  }
+  raise.after = target;
+  raise.raised = true;
+  return raise;
+}
+
+std::string DescribeMemlockRaise(const MemlockRaise& raise,
+                                 std::uint32_t queues) {
+  std::string message = "event=memlock action=";
+  message += raise.failed   ? "failed"
+             : raise.raised ? "raised"
+                            : "kept";
+  message += " before_bytes=" + BytesText(raise.before);
+  message += " after_bytes=" + BytesText(raise.after);
+  message += " hard_bytes=" + BytesText(raise.hard);
+  message += " needed_bytes=" + BytesText(raise.needed);
+  message += " queues=" + std::to_string(queues);
+  if (raise.capped && raise.after < raise.needed) {
+    message +=
+        " detail=the hard limit is below the need; GPU queue save areas "
+        "(about 18.3 MiB each) stay unpinned and the GPU pauses when the "
+        "kernel moves them. Raise LimitMEMLOCK (64 MiB covers a text "
+        "model's three queues)";
+  }
+  return message;
+}
 
 QueueCensus QueryQueueCensus(const std::filesystem::path& sys_root) {
   QueueCensus census;

@@ -565,8 +565,9 @@ void PinRuntimeMemory(std::string_view stage) {
           "; this memory could be neither pinned (io_uring unavailable, or "
           "the locked-memory limit is too small) nor put in huge pages. The "
           "kernel may move it, and GPU work pauses each time it does. Raise "
-          "the limit (ulimit -l, LimitMEMLOCK) or enable transparent huge "
-          "pages to avoid that");
+          "the locked-memory limit (LimitMEMLOCK, ulimit -l): each GPU queue "
+          "needs about 18.3 MiB, and 64 MiB covers a text model's three "
+          "queues");
 #else
   (void)stage;
 #endif
@@ -1154,6 +1155,22 @@ int RunServe(std::span<const char* const> args) {
                          diagnostics::DescribeQueuePlan(subcommand, plan));
     if (plan.may_exceed_budget) {
       server::Logger::Warn("gpu", diagnostics::DescribeQueuePressure(plan));
+    }
+    // Each compute queue's save area is pinned while the model loads (see
+    // PinRuntimeMemory); a soft limit below the need is raised now, up to the
+    // hard limit, which needs no privilege.
+    const std::uint32_t queues = plan.expected_queues != 0
+                                     ? plan.expected_queues
+                                     : diagnostics::kRuntimeDefaultCap + 1;
+    const auto memlock = diagnostics::RaiseMemlockSoftLimit(
+        diagnostics::MemlockNeedBytes(queues,
+                                      diagnostics::QueueSaveAreaBytes()));
+    if (memlock.failed || (memlock.capped && memlock.after < memlock.needed)) {
+      server::Logger::Warn("gpu",
+                           diagnostics::DescribeMemlockRaise(memlock, queues));
+    } else {
+      server::Logger::Info("gpu",
+                           diagnostics::DescribeMemlockRaise(memlock, queues));
     }
     // Deliberately emitted before the model opens: a load that fails or hangs
     // never reaches the INFO `event=listening` banner in HttpServer::run, so

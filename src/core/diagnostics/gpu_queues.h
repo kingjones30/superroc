@@ -94,6 +94,46 @@ void ApplyQueuePlan(const QueuePlan& plan);
 /// Renders the warning shown when the device is already at its budget.
 [[nodiscard]] std::string DescribeQueuePressure(const QueuePlan& plan);
 
+/// Host bytes the GPU runtime registers for each compute queue it opens: the
+/// queue's wave context save area plus its debugger area. The driver lets the
+/// kernel move these pages unless they are pinned, and each move pauses every
+/// queue of the process, so pinning them is what the locked-memory limit pays
+/// for. Read from the first GPU node of the KFD topology (`cwsr_size`, plus 32
+/// bytes per wave slot rounded up to a page); the gfx1151 value, 19,226,624
+/// bytes (about 18.3 MiB), when the topology cannot be read.
+[[nodiscard]] std::uint64_t QueueSaveAreaBytes(
+    const std::filesystem::path& sys_root = "/sys");
+
+/// Locked memory the server asks for: one save area per expected queue plus a
+/// margin for the runtime's smaller registrations. Three queues (a text
+/// model) need 66,068,480 bytes of the 67,108,864 in a 64 MiB limit.
+[[nodiscard]] std::uint64_t MemlockNeedBytes(std::uint32_t queues,
+                                             std::uint64_t save_area_bytes);
+
+/// Outcome of raising the soft RLIMIT_MEMLOCK. Byte values use UINT64_MAX for
+/// "unlimited".
+struct MemlockRaise {
+  std::uint64_t before{0};
+  std::uint64_t after{0};
+  std::uint64_t hard{0};
+  std::uint64_t needed{0};
+  /// The soft limit was changed.
+  bool raised{false};
+  /// The hard limit is below the need, so the soft limit stops short of it.
+  bool capped{false};
+  /// getrlimit or setrlimit failed; nothing was changed.
+  bool failed{false};
+};
+
+/// Raises the soft RLIMIT_MEMLOCK to min(hard limit, `needed`). Needs no
+/// privilege: a process may move its soft limit anywhere up to its hard limit.
+/// Never lowers the soft limit and never touches the hard limit.
+[[nodiscard]] MemlockRaise RaiseMemlockSoftLimit(std::uint64_t needed);
+
+/// Renders the raise as a log line with the limit before and after.
+[[nodiscard]] std::string DescribeMemlockRaise(const MemlockRaise& raise,
+                                               std::uint32_t queues);
+
 }  // namespace superroc::diagnostics
 
 #endif  // SUPERROC_CORE_DIAGNOSTICS_GPU_QUEUES_H_
