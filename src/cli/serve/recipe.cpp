@@ -1054,6 +1054,10 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_COPY_RAMP", "1", kTuned}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_PERIODIC_COPY", "1", kTuned}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_TUNED_EXPERTS", "1", kTuned}},
+    // Draft length from measured verify and draft costs (single-request
+    // greedy MTP rounds; a prior per routed count 6, 7 or 10, today's policy
+    // for any other count, so Qwen4 keeps it). Drafts only: texts identical.
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_SPEC_CTRL", "1", kTuned}},
     // Prompt pass on the 2048-wide profile (Qwen4): the linear-attention
     // projection fused with its convolution, and the attention query and
     // gate written by one split projection. Both reproduce the separate
