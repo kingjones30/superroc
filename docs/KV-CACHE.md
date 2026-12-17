@@ -440,17 +440,22 @@ prepare the next segment before a prefill with at least 512 tokens remaining
 or when assigning backing to completed append rows. Private-state and partial-tail copies do not request speculative
 growth; a capture still commits any backing it needs.
 
-Backing excludes transparent huge pages before population and attempts a Linux
-long-term page pin before GPU registration. GPU registration alone leaves
-anonymous pages movable: ordinary memory compaction can invalidate their GPU
-mappings and pause the process's queues. Registered `io_uring` buffers supply
-the extra pin without submitting I/O or running polling threads. Their
-lifetime follows the backing, including blocks that outlive the pool facade;
-cleanup unregisters the GPU mapping and releases the pin before unmapping.
-If `io_uring` or the process's memory-lock limit refuses the pin, the existing
-registered base-page path remains available with the same cache capacity.
+Backing comes from GPU driver buffers by default (`hipHostMalloc` while the
+runtime's host buffers come from the driver, which the server sets). The kernel
+neither migrates nor reclaims these pages, so they need no memory-lock limit,
+no page pin and no huge-page layout, and compaction or swap never pauses the
+process's GPU queues because of them. The server logs the path at the first
+commit (`cache backing: GPU driver buffers ...`). `SUPERROC_BACKING_GTT=0`, or
+any other setting of `HSA_USERPTR_FOR_PAGED_MEM`, selects the older registered
+layout: anonymous pages without transparent huge pages, a Linux long-term
+page pin through registered `io_uring` buffers, then GPU registration. GPU
+registration alone leaves anonymous pages movable: ordinary memory compaction
+can invalidate their GPU mappings and pause the process's queues. If
+`io_uring` or the process's memory-lock limit refuses the pin, the registered
+base-page path remains available with the same cache capacity.
 `event=backing_prepared` and `event=backing_grown` report
-`long_term_pinned_bytes` alongside committed bytes, making that fallback visible.
+`long_term_pinned_bytes` alongside committed bytes; driver buffers count as
+pinned.
 
 Container seccomp profiles may block `io_uring_setup` and `io_uring_register`.
 An unlimited `memlock` setting alone does not enable them. Check the pin-byte

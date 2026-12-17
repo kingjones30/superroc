@@ -10,6 +10,9 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -24,6 +27,8 @@ namespace {
 struct CommittedPages {
   void* data{};
   int pin{-1};
+  // True when the pages are a GPU-driver buffer (the default backing).
+  bool gtt{false};
   explicit operator bool() const { return data != nullptr; }
 };
 
@@ -106,6 +111,67 @@ void* MapPopulated(std::size_t bytes, bool huge) {
   return data;
 }
 
+// Driver buffers are the default backing: hipHostMalloc returns memory the
+// GPU driver owns when the runtime's host buffers come from the driver
+// (HSA_USERPTR_FOR_PAGED_MEM=0, set by gpu_runtime_environment.hpp). The
+// kernel neither migrates nor reclaims those pages, so no long-term pin,
+// memory lock or huge-page layout is needed. SUPERROC_BACKING_GTT=0 selects
+// registered anonymous pages; any other runtime setting selects them too,
+// because hipHostMalloc memory is then movable.
+bool BackingFromDriver() {
+  static const bool on = [] {
+    const char* choice = std::getenv("SUPERROC_BACKING_GTT");
+    const char* runtime = std::getenv("HSA_USERPTR_FOR_PAGED_MEM");
+    const bool refused = choice != nullptr && std::strcmp(choice, "0") == 0;
+    const bool driver = runtime != nullptr && std::strcmp(runtime, "0") == 0;
+    const bool use = !refused && driver;
+    std::fprintf(stderr,
+                 "cache backing: %s (SUPERROC_BACKING_GTT=%s, "
+                 "HSA_USERPTR_FOR_PAGED_MEM=%s)\n",
+                 use ? "GPU driver buffers" : "registered host pages",
+                 choice != nullptr ? choice : "unset",
+                 runtime != nullptr ? runtime : "unset");
+    return use;
+  }();
+  return on;
+}
+// Allocates `bytes` from the driver and zeroes it, which also maps every page for
+// the CPU now instead of on first use (same worker split as MapPopulated). Empty on
+// failure.
+CommittedPages CommitDriverPages(std::size_t bytes) {
+  void* data = nullptr;
+  if (hipHostMalloc(&data, bytes, hipHostMallocDefault) != hipSuccess ||
+      data == nullptr) {
+    (void)hipGetLastError();
+    return {};
+  }
+  constexpr std::size_t page = 4096;
+  const auto workers = std::min<std::size_t>(4, bytes / (128ULL << 20));
+  const auto zero = [data](std::size_t begin, std::size_t end) {
+    std::memset(static_cast<std::byte*>(data) + begin, 0, end - begin);
+  };
+  if (workers >= 2) {
+    std::array<std::jthread, 3> threads;
+    std::size_t next = 0;
+    for (std::size_t i = 0; i + 1 < workers; ++i) {
+      const auto end = (bytes / page) * (i + 1) / workers * page;
+      try {
+        threads[i] = std::jthread(zero, next, end);
+      } catch (...) {
+        break;
+      }
+      next = end;
+    }
+    zero(next, bytes);
+  } else {
+    zero(0, bytes);
+  }
+  CommittedPages pages;
+  pages.data = data;
+  pages.gtt = true;
+  return pages;
+}
+
 // Anonymous pages, then registered with the GPU. With a long-term pin:
 // ordinary pages, opted out of THP before population, because a later
 // huge-page promotion would invalidate the GPU mapping. Without one (a
@@ -115,6 +181,7 @@ void* MapPopulated(std::size_t bytes, bool huge) {
 // from huge pages from its first touch and locked against swap where the
 // limit allows.
 CommittedPages CommitPages(std::size_t bytes) {
+  if (BackingFromDriver()) return CommitDriverPages(bytes);
   void* data = nullptr;
   int pin = -1;
   if (LongTermPinsAvailable()) {
@@ -146,6 +213,10 @@ CommittedPages CommitPages(std::size_t bytes) {
   return {data, pin};
 }
 void ReleasePages(CommittedPages pages, std::size_t bytes) {
+  if (pages.gtt) {
+    (void)hipHostFree(pages.data);
+    return;
+  }
   (void)hipHostUnregister(pages.data);
   UnpinHostPages(pages.pin);
   munmap(pages.data, bytes);
@@ -216,7 +287,7 @@ struct BackingState {
         blocks[first + i] = {};
       return false;
     }
-    if (data.pin >= 0)
+    if (data.pin >= 0 || data.gtt)
       pinned_bytes.fetch_add(count * block_bytes, std::memory_order_relaxed);
     committed.store(first + count, std::memory_order_release);
     return true;
@@ -358,7 +429,7 @@ CommittedBackingPool::CommittedBackingPool(cache::ResourceLedger& ledger,
         state->blocks[i] = {};
       throw;
     }
-    if (data.pin >= 0)
+    if (data.pin >= 0 || data.gtt)
       state->pinned_bytes.store(count * config.block_bytes,
                                 std::memory_order_relaxed);
     state->committed.store(count, std::memory_order_release);
