@@ -1013,6 +1013,48 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_WIDE38", "2", kExact}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_DOWN27", "1", kExact}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_WIDE34", "1", kExact}},
+    // The rest of the Flash-Next seat's arithmetic switches (attention,
+    // dense, hyper-connection, norm, state and head kernels; prompt pass and
+    // decode) and its cache layout: each keeps every value (served A/B on
+    // the reference file at ten and at seven routed experts, short and long
+    // prompts: identical texts and log-probabilities).
+    {ModelFamilyId::kQwen4Exp, {"LFN_VERIFY_ATTN_SHARED", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_ALPHA32", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_ATTN48", "2", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_DENSE31", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_DENSE47", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_FUSE30", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_FUSE50", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_FUSE55", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_FUSE56", "5", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_HC31", "4", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_HEAD30", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_KV32", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_MIX38", "2", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_NORM34", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_NORM60", "2", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_PF_DOWN_HALF2", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_ROUTER38", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_STATE33", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_SSM_REG", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_TAIL_CAPTURE", "64", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_CACHE_INPASS_GRID", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"GPU_MAX_HW_QUEUES", "2", kExact}},
+    // Tuned tier: the seat's drafting policy (drafts only; the target verifies
+    // every token) and seven of Flash-Next's ten routed experts (GSM8K-200
+    // 0.815 at seven vs 0.810 at ten; perplexity within a one-ulp noise
+    // control at 2K and 8K windows). SUPERROC_FN_TUNED_EXPERTS acts only on
+    // a 512-expert, ten-routed file and never overrides SUPERROC_ROUTED_EXPERTS.
+    {ModelFamilyId::kQwen4Exp, {"LFN_MTP_P_MIN", "0.6", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_MTP_POLICY", "adaptive", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_MTP_SINGLE_GATE10", "1", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_MTP_WIDE", "1", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_MTP_REUSE_SELECT", "1", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_COPY_KV_ONLY", "1", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_COPY_RAMP", "1", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_PERIODIC_COPY", "1", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_DRAFT_HEAD", "sidecar", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_TUNED_EXPERTS", "1", kTuned}},
     // Prompt pass on the 2048-wide profile (Qwen4): the linear-attention
     // projection fused with its convolution, and the attention query and
     // gate written by one split projection. Both reproduce the separate
