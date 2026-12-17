@@ -8210,4 +8210,202 @@ extern "C" int superroc_fp4_slots_warm_moe(int hs_elems, int hs_m_elems, int m_t
     return SUPERROC_FP4_OK;
 }
 
+
+// ---------------------------------------------------------------------------
+// Compact draft head. A narrow copy of the draft head (rows x r, r << k) ranks
+// every row; only the best `count` rows are then scored exactly, with the same
+// arithmetic as superroc_fp4_k_gemv_wide_q8_gs / _cta64, and every other row
+// is -infinity. With count == rows the result is the full head's, bit for bit.
+// ---------------------------------------------------------------------------
+
+// Approximate scores: one group of G lanes per row, one 32-value block per lane.
+// Also writes -infinity to fill[row] (the logits the exact pass fills in).
+// Block 0 also clears the selection state the next kernels accumulate into.
+template <int G>
+__global__ void superroc_fp4_k_compact_scores(int qtype, const uint8_t * W, size_t row_bytes,
+                                              const int8_t * xq, const float * xd,
+                                              float * y, float * fill, int k, int n,
+                                              unsigned * sel) {
+    if (blockIdx.x == 0) {
+        for (int i = (int) threadIdx.x; i < SUPERROC_FP4_COMPACT_SEL_WORDS; i += (int) blockDim.x) {
+            sel[i] = 0u;
+        }
+    }
+    const int lane = (int) (threadIdx.x % G);
+    const int row = (int) ((blockIdx.x * blockDim.x + threadIdx.x) / G);
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k / 32;
+    float s = 0.f;
+    if (row < n) {
+        const uint8_t * w = W + (size_t) row * row_bytes;
+        for (int qb = lane; qb < nblk; qb += G) {
+            s += ls1_dot_fp4_blk32_q8(qtype, w + (size_t) qb * (size_t) tsz,
+                                      xq + (size_t) qb * 32, xd[qb]);
+        }
+    }
+#pragma unroll
+    for (int off = G / 2; off > 0; off >>= 1) {
+        s += __shfl_xor(s, off, G);
+    }
+    if (row < n && lane == 0) {
+        y[row] = s;
+        fill[row] = __uint_as_float(0xff800000u);
+    }
+}
+
+__device__ __forceinline__ unsigned compact_key(float v) {
+    const unsigned u = __float_as_uint(v);
+    return u ^ ((u >> 31) ? 0xffffffffu : 0x80000000u);
+}
+
+// Threshold select over all CUs. State words: [0, 2048) level-1 histogram of
+// key >> 21, [2048, 4096) level-2 histogram of (key >> 10) & 2047 inside the
+// level-1 cut bin, then b1, rows still needed in b1, the 22-bit edge and the
+// list length. Every row whose key is at or above the edge is listed: at least
+// `count` rows, a superset of the best `count`, and the same set every run
+// (the list order follows the atomics; only the set reaches the logits).
+__global__ void __launch_bounds__(256) superroc_fp4_k_compact_hist(const float * s, int n,
+                                                                   unsigned * sel, int level) {
+    __shared__ unsigned h[2048];
+    for (int i = (int) threadIdx.x; i < 2048; i += (int) blockDim.x) {
+        h[i] = 0u;
+    }
+    __syncthreads();
+    const unsigned b1 = level ? sel[4096] : 0u;
+    for (int i = (int) (blockIdx.x * blockDim.x + threadIdx.x); i < n;
+         i += (int) (gridDim.x * blockDim.x)) {
+        const unsigned key = compact_key(s[i]);
+        if (level == 0) {
+            atomicAdd(&h[key >> 21], 1u);
+        } else if ((key >> 21) == b1) {
+            atomicAdd(&h[(key >> 10) & 2047u], 1u);
+        }
+    }
+    __syncthreads();
+    unsigned * g = sel + (level ? 2048 : 0);
+    for (int i = (int) threadIdx.x; i < 2048; i += (int) blockDim.x) {
+        if (h[i] != 0u) {
+            atomicAdd(&g[i], h[i]);
+        }
+    }
+}
+
+// One CTA: the bin holding the need-th largest key, scanning from the top.
+__global__ void __launch_bounds__(1024) superroc_fp4_k_compact_cut(unsigned * sel, int count,
+                                                                  int level) {
+    __shared__ unsigned scan[1024];
+    const int t = (int) threadIdx.x;
+    const unsigned * h = sel + (level ? 2048 : 0);
+    const unsigned need = level ? sel[4097] : (unsigned) count;
+    const int hi = 2047 - 2 * t;
+    const unsigned own = h[hi] + h[hi - 1];
+    scan[t] = own;
+    __syncthreads();
+    for (int off = 1; off < 1024; off <<= 1) {
+        const unsigned v = t >= off ? scan[t - off] : 0u;
+        __syncthreads();
+        scan[t] += v;
+        __syncthreads();
+    }
+    const unsigned above = scan[t] - own;
+    if (above < need && above + own >= need) {
+        const bool top = above + h[hi] >= need;
+        const unsigned b = (unsigned) (top ? hi : hi - 1);
+        const unsigned rem = need - above - (top ? 0u : h[hi]);
+        if (level == 0) {
+            sel[4096] = b;
+            sel[4097] = rem;
+        } else {
+            sel[4098] = (sel[4096] << 21) | (b << 10);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) superroc_fp4_k_compact_collect(const float * s, int n,
+                                                                      unsigned * sel, int cap,
+                                                                      int * ids) {
+    const unsigned edge = sel[4098];
+    for (int i = (int) (blockIdx.x * blockDim.x + threadIdx.x); i < n;
+         i += (int) (gridDim.x * blockDim.x)) {
+        if (compact_key(s[i]) >= edge) {
+            const unsigned j = atomicAdd(&sel[4099], 1u);
+            if (j < (unsigned) cap) {
+                ids[j] = i;
+            }
+        }
+    }
+}
+
+// y[ids[b]] = row ids[b] of W against the Q8_1 activation: the cta64 body.
+__global__ void superroc_fp4_k_gemv_q8_listed(int qtype, const uint8_t * W, size_t row_bytes,
+                                              const int8_t * xq, const float * xd,
+                                              const int * ids, float * y, int k,
+                                              const unsigned * listed) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    if (listed != nullptr && blockIdx.x >= *listed) {
+        return;
+    }
+    const int row = ids[blockIdx.x];
+    const uint8_t * w = W + (size_t) row * row_bytes;
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k / 32;
+    __shared__ float red[32];
+
+    float s = 0.f;
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        s += ls1_dot_fp4_blk32_q8(qtype, w + (size_t) qb * (size_t) tsz,
+                                  xq + (size_t) qb * 32, xd[qb]);
+    }
+    s = ls1_block_sum(s, red);
+    if (threadIdx.x == 0) {
+        y[row] = s;
+    }
+}
+
+extern "C" int superroc_fp4_compact_logits(int qtype, const void * head, const void * compact,
+                                           const float * x, const float * z, int k, int r,
+                                           int rows, int count, int8_t * xq, float * xd,
+                                           int8_t * zq, float * zd, float * scores, int * ids,
+                                           float * logits, hipStream_t stream) {
+    if (!head || !compact || !x || !z || !xq || !xd || !zq || !zd || !scores || !ids || !logits)
+        return SUPERROC_FP4_ERR_ARG;
+    if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST)
+        return SUPERROC_FP4_ERR_ARG;
+    if (k <= 0 || k % 32 || r <= 0 || r % 32 || r > 32 * 32 || rows <= 0 || count < 1 ||
+        count > rows)
+        return SUPERROC_FP4_ERR_ARG;
+    const size_t rb = superroc_fp4_row_bytes(qtype, k);
+    const size_t crb = superroc_fp4_row_bytes(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, r);
+    const int nblk = r / 32;
+    int rc = superroc_fp4_quant_to(z, 1, r, zq, zd, stream);
+    if (rc != SUPERROC_FP4_OK) return rc;
+    const auto * cw = (const uint8_t *) compact;
+    auto * sel = reinterpret_cast<unsigned *>(ids);
+    int * list = ids + SUPERROC_FP4_COMPACT_SEL_WORDS;
+    const int cap = SUPERROC_FP4_COMPACT_CAP(rows, count);
+    if (nblk <= 8) {
+        superroc_fp4_k_compact_scores<8><<<(rows + 31) / 32, 256, 0, stream>>>(
+            SUPERROC_FP4_Q4_0_ROCMFP4_FAST, cw, crb, zq, zd, scores, logits, r, rows, sel);
+    } else if (nblk <= 16) {
+        superroc_fp4_k_compact_scores<16><<<(rows + 15) / 16, 256, 0, stream>>>(
+            SUPERROC_FP4_Q4_0_ROCMFP4_FAST, cw, crb, zq, zd, scores, logits, r, rows, sel);
+    } else {
+        superroc_fp4_k_compact_scores<32><<<(rows + 7) / 8, 256, 0, stream>>>(
+            SUPERROC_FP4_Q4_0_ROCMFP4_FAST, cw, crb, zq, zd, scores, logits, r, rows, sel);
+    }
+    const int grid = (rows + 1023) / 1024 < 160 ? (rows + 1023) / 1024 : 160;
+    superroc_fp4_k_compact_hist<<<grid, 256, 0, stream>>>(scores, rows, sel, 0);
+    superroc_fp4_k_compact_cut<<<1, 1024, 0, stream>>>(sel, count, 0);
+    superroc_fp4_k_compact_hist<<<grid, 256, 0, stream>>>(scores, rows, sel, 1);
+    superroc_fp4_k_compact_cut<<<1, 1024, 0, stream>>>(sel, count, 1);
+    superroc_fp4_k_compact_collect<<<grid, 256, 0, stream>>>(scores, rows, sel, cap, list);
+    rc = superroc_fp4_quant_to(x, 1, k, xq, xd, stream);
+    if (rc != SUPERROC_FP4_OK) return rc;
+    superroc_fp4_k_gemv_q8_listed<<<cap, 64, 0, stream>>>(qtype, (const uint8_t *) head, rb, xq,
+                                                          xd, list, logits, k, sel + 4099);
+    return ls1_chk("compact draft logits");
+}
+
 }  // namespace superroc_fp4_ks

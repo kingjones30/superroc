@@ -160,6 +160,10 @@ public:
     return mtp_token_embd_;
   }
   const DeviceTensor& mtp_output() const noexcept { return mtp_output_; }
+  /// The sidecar's compact draft head (compact_head.hpp); empty unless
+  /// SUPERROC_FN_COMPACT_HEAD=1 and the sidecar carries it.
+  const DeviceTensor& compact_proj() const noexcept { return compact_proj_; }
+  const DeviceTensor& compact_head() const noexcept { return compact_head_; }
   [[nodiscard]] std::size_t resident_bytes() const noexcept { return bytes_; }
   /// Widest K among the BF16/F16 matrices (activation staging for hipBLAS).
   [[nodiscard]] std::size_t max_half_cols() const noexcept {
@@ -185,6 +189,8 @@ private:
   DeviceLayer mtp_;
   DeviceTensor mtp_token_embd_;
   DeviceTensor mtp_output_;
+  DeviceTensor compact_proj_;
+  DeviceTensor compact_head_;
   bool has_mtp_{false};
   std::vector<void*> allocations_;
   std::size_t bytes_{0};

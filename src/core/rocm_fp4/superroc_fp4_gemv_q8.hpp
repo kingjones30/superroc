@@ -304,6 +304,28 @@ int superroc_fp4_gemv_q8_m(int qtype, const void* W, const int8_t* xq,
                            const float* xd, float* y, int k, int n, int m,
                            hipStream_t stream = nullptr);
 
+/// Compact draft head. head: the draft head's first `rows` rows (types 100/101,
+/// k columns); compact: rows x r type 101; z: the head input projected to r
+/// values (r a multiple of 32, at most 1024). Ranks every row by the compact
+/// copy, writes -infinity to logits[0..rows), then the exact score of the best
+/// `count` rows (same arithmetic as superroc_fp4_gemv_q8_m at m = 1) to their
+/// slots. The scored set is every row at or above a 22-bit key edge that has at
+/// least `count` rows above it: a superset of the best `count` (at most
+/// min(rows, 2 count) rows). count == rows gives superroc_fp4_gemv_m's logits
+/// bit for bit. Scratch: xq[k], xd[k/32], zq[r], zd[r/32], scores[rows],
+/// ids[SUPERROC_FP4_COMPACT_IDS_WORDS(rows, count)] (selection state, then the
+/// list). No host round trip; graph capture safe.
+#define SUPERROC_FP4_COMPACT_SEL_WORDS 4100
+#define SUPERROC_FP4_COMPACT_CAP(rows, count) \
+  ((rows) < 2 * (count) ? (rows) : 2 * (count))
+#define SUPERROC_FP4_COMPACT_IDS_WORDS(rows, count) \
+  (SUPERROC_FP4_COMPACT_SEL_WORDS + SUPERROC_FP4_COMPACT_CAP(rows, count))
+int superroc_fp4_compact_logits(int qtype, const void* head, const void* compact,
+                                const float* x, const float* z, int k, int r,
+                                int rows, int count, int8_t* xq, float* xd,
+                                int8_t* zq, float* zd, float* scores, int* ids,
+                                float* logits, hipStream_t stream);
+
 /// Flash Next FAST QKV [10240,2560] and gate [6144,2560], with one
 /// prequantized input, m = 1..8. Writes two separate token-major outputs.
 int superroc_fp4_dense31(const void* qkv, const void* gate, const int8_t* xq,

@@ -902,8 +902,18 @@ private:
     std::uint32_t* mtp_ids;
     std::uint32_t* mtp_scratch_ids;
     float* mtp_scores;
+    // compact draft head (compact_head.hpp); null unless it is loaded
+    float* compact_z;
+    std::int8_t* compact_zq;
+    float* compact_zd;
+    std::int8_t* compact_xq;
+    float* compact_xd;
+    float* compact_scores;
+    std::int32_t* compact_ids;
   };
   mutable Scratch s_{};
+  /// Rows the compact draft head scores exactly (0: compact head not loaded).
+  std::uint32_t compact_count_{0};
   // FLASHNEXT: S7 -- device all-ones router weights so the MoE epilogue can
   // fold the superroc_fp4 expert path's already-weighted expert sum with
   // used=1. Sized for max_batch (S8 prefill folds a whole chunk through it).

@@ -283,6 +283,8 @@ struct Uploaded {
   DeviceTensor token_embd;
   DeviceTensor output;
   DeviceTensor mtp_output;
+  DeviceTensor mtp_compact_proj;
+  DeviceTensor mtp_compact_head;
   DeviceMixer hc_head;
   std::vector<DeviceLayer> layers;
   DeviceLayer mtp;
@@ -1317,6 +1319,9 @@ struct Uploader {
       if (!mtp->output.empty()) {
         u.mtp_output = copy_embedding(mtp->output, true);
       }
+      // Bound only under SUPERROC_FN_COMPACT_HEAD=1 (weights.cpp).
+      u.mtp_compact_proj = Copy(mtp->compact_proj);
+      u.mtp_compact_head = Copy(mtp->compact_head);
     }
     return u;
   }
@@ -1475,6 +1480,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   m->layers_ = std::move(uploaded.layers);
   m->mtp_ = uploaded.mtp;
   m->mtp_output_ = uploaded.mtp_output;
+  m->compact_proj_ = uploaded.mtp_compact_proj;
+  m->compact_head_ = uploaded.mtp_compact_head;
   m->draft_row_bytes_ = (m->mtp_output_.empty() || !DraftHeadSidecar())
                             ? m->output_row_bytes_
                             : DeviceRowBytes(m->mtp_output_);

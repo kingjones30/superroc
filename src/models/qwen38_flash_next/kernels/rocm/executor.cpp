@@ -27,6 +27,7 @@
 #include "qfn_mmq.h"
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/hip/snapshot_transfer.hpp"
+#include "src/models/qwen38_flash_next/compact_head.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/hc55.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/hc56.hpp"
@@ -2464,6 +2465,23 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     std::construct_at(e->mtp_candidates_host_);
     e->mtp_candidates_host_->size =
         std::min<std::size_t>(c.vocab_size, kMtpCandidates);
+    // The compact draft head's scratch exists only when its tensors loaded.
+    const auto& proj = model.compact_proj();
+    const auto& compact = model.compact_head();
+    if (!proj.empty() && !compact.empty()) {
+      const std::size_t r = proj.rows;
+      e->compact_count_ = std::min<std::uint32_t>(CompactHeadK(), compact.rows);
+      s.compact_z = Alloc<float>(a, r, error_msg);
+      s.compact_zq = Alloc<std::int8_t>(a, r, error_msg);
+      s.compact_zd = Alloc<float>(a, r / 32, error_msg);
+      s.compact_xq = Alloc<std::int8_t>(a, proj.cols, error_msg);
+      s.compact_xd = Alloc<float>(a, proj.cols / 32, error_msg);
+      s.compact_scores = Alloc<float>(a, compact.rows, error_msg);
+      s.compact_ids = Alloc<std::int32_t>(
+          a, SUPERROC_FP4_COMPACT_IDS_WORDS(std::size_t{compact.rows},
+                                            std::size_t{e->compact_count_}),
+          error_msg);
+    }
   }
   if (!BuildInt4(model, e->options_.max_batch, e->stream_, &e->int4_,
                  error_msg)) {
@@ -2644,8 +2662,38 @@ bool Executor::DraftLogits(const Session& session, const float* x,
   auto prefix = model_->draft_output();
   if (rows64)
     prefix.rows = rows64;
-  if (!Dense(prefix, x, logits, 1, error_msg) ||
-      !Dense(DraftTable(session), x, logits + prefix.rows, 1, error_msg))
+  const auto& proj = model_->compact_proj();
+  const auto& compact = model_->compact_head();
+  // The compact head ranks the prefix rows; only the best compact_count_
+  // are scored exactly, the rest read -infinity (compact_head.hpp).
+  if (compact_count_ != 0 && compact.rows == prefix.rows &&
+      proj.cols == prefix.cols && compact.cols == proj.rows &&
+      (prefix.type == GgmlType::kQ4_0_ROCMFP4 ||
+       prefix.type == GgmlType::kQ4_0_ROCMFP4_FAST)) {
+    static const bool said = [&] {
+      std::fprintf(stderr,
+                   "SUPERROC_FN_COMPACT_HEAD 1 rows=%u r=%u K=%u "
+                   "(the other draft prefix rows read -inf)\n",
+                   prefix.rows, compact.cols, compact_count_);
+      return true;
+    }();
+    (void)said;
+    if (!Dense(proj, x, s_.compact_z, 1, error_msg))
+      return false;
+    if (superroc_fp4_compact_logits(
+            static_cast<int>(prefix.type), prefix.data, compact.data, x,
+            s_.compact_z, static_cast<int>(prefix.cols),
+            static_cast<int>(compact.cols), static_cast<int>(prefix.rows),
+            static_cast<int>(compact_count_), s_.compact_xq, s_.compact_xd,
+            s_.compact_zq, s_.compact_zd, s_.compact_scores, s_.compact_ids,
+            logits, stream_) != SUPERROC_FP4_OK) {
+      AssignError(error_msg, "compact draft head failed");
+      return false;
+    }
+  } else if (!Dense(prefix, x, logits, 1, error_msg)) {
+    return false;
+  }
+  if (!Dense(DraftTable(session), x, logits + prefix.rows, 1, error_msg))
     return false;
   MaskDraftLogits(logits + prefix.rows, session.mtp_.draft_ids,
                   kMtpDraftExtraRows, stream_,
@@ -9147,7 +9195,13 @@ bool Executor::MtpForward(Session& session,
   const auto complete = (pos + n) / c.compress_ratio;
   const auto pool = sparse ? complete - session.mtp_.blocks : 0;
   const auto graph_pool = n / c.compress_ratio + 1;
-  const bool graph = output.trace == nullptr && hidden_source == nullptr &&
+  // LFN_MTP_HEAD_DUMP=<file>: append the draft head's input row (F32) and the
+  // token it chose, for offline study of the head. Runs without graphs.
+  static std::FILE* const head_dump = [] {
+    const char* path = std::getenv("LFN_MTP_HEAD_DUMP");
+    return path != nullptr && *path != '\0' ? std::fopen(path, "wb") : nullptr;
+  }();
+  const bool graph = head_dump == nullptr && output.trace == nullptr && hidden_source == nullptr &&
                      n <= kVecBatch && pool <= graph_pool &&
                      pos + 1 >= session.VisionLayout().PrefixLength();
   // A chain step (one row continuing the previous drafter row) of a session
@@ -9202,6 +9256,17 @@ bool Executor::MtpForward(Session& session,
     session.mtp_mask_at_ = pos + n - 1;
   if (output.token != nullptr) {
     *output.token = *mtp_token_host_;
+  }
+  if (head_dump != nullptr && output.token != nullptr) {
+    std::vector<float> row(c.hidden_size);
+    if (!Check(hipMemcpy(row.data(), s_.mixed, row.size() * sizeof(float),
+                         hipMemcpyDeviceToHost),
+               "draft head dump", error_msg)) {
+      return false;
+    }
+    std::fwrite(row.data(), sizeof(float), row.size(), head_dump);
+    std::fwrite(mtp_token_host_, sizeof(std::int32_t), 1, head_dump);
+    std::fflush(head_dump);
   }
   if (output.candidates != nullptr) {
     if (gate_only) {
