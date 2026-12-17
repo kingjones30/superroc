@@ -205,7 +205,9 @@ bool SpecCtrlOn() {
 /// SUPERROC_SPEC_PRIOR="v1,per_row,c0,per_draft" sets the controller's cost
 /// prior (verify ms of one row, ms per further row, catch-up ms with the first
 /// draft, ms per further draft). Unset, the prior comes from the routed expert
-/// count (gfx1151, 2026-12-17): 7 -> 22.6,3.0,1.3,1.46; 10 -> 24.4,4.2,2.4,1.2.
+/// count (gfx1151, 2026-12-17): 7 -> 22.6,3.0,1.3,1.46; 10 -> 24.4,4.2,2.4,1.2;
+/// 6 -> 23.4,2.6,2.2,2.0 (measured with the full Q8 draft head). Draft costs
+/// are learned per run, so another head moves them within [0.5, 2] x prior.
 /// Another count without SUPERROC_SPEC_PRIOR leaves the controller off, so
 /// the model keeps today's draft policy. Returns false in that case.
 bool SpecCtrlConfig(std::uint32_t experts,
@@ -226,6 +228,10 @@ bool SpecCtrlConfig(std::uint32_t experts,
   }
   if (!known && experts == 10) {
     prior = {24.4F, 4.2F, 2.4F, 1.2F, 0.F};
+    known = true;
+  }
+  if (!known && experts == 6) {
+    prior = {23.4F, 2.6F, 2.2F, 2.0F, 0.F};
     known = true;
   }
   if (!known) {
