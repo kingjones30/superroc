@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <stdexcept>
 #include <utility>
@@ -63,6 +64,22 @@ private:
   bool owned_{true};
   std::function<void(hipStream_t)> release_;
 };
+
+struct CopyDesc {
+  void* destination;
+  const void* source;
+  std::uint32_t words;
+  std::uint32_t unused;
+};
+
+using GatherLauncher = hipError_t (*)(const CopyDesc* descs_host_mapped,
+                                      std::uint32_t count, hipStream_t);
+
+void BeginGather(hipStream_t stream);
+bool GatherCopy(hipStream_t stream, void* dst_host, const void* src_device,
+                std::size_t bytes);
+hipError_t EndGather();
+void SetGatherLauncher(GatherLauncher launcher);
 
 }  // namespace superroc::hip
 
