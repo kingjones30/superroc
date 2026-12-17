@@ -515,10 +515,13 @@ from 6.97 GiB to 1.37 GiB **(measured)**.
 The trade-off is what a disk-only restore resumes from. After a restart, or
 once RAM evicted the conversation, a request restores the nearest stored entry
 and re-prefills up to 2048 tokens plus its own turn, instead of resuming
-exactly at the previous frontier. Greedy output is unchanged. Sampled output can
-differ from the pre-restart response, because the re-prefilled gap follows
-different chunk shapes, as with any partial hit. Plain continuation from RAM is
-unaffected.
+exactly at the previous frontier. The re-prefilled gap follows different chunk
+shapes, as with any partial hit, so the reply can differ from a cold run of the
+same prompt, at temperature 0 too wherever two candidates are nearly tied: on
+Qwen4-35B-A3B a 27,402-token prompt restored from disk 4 tokens short of its end
+and its reply parted from the cold one after 46 characters **(measured)**.
+`SUPERROC_CANONICAL_CACHE=1` makes the reply the same (see "The same reply for
+the same history"). Plain continuation from RAM is unaffected.
 
 Disk entries are evicted by global LRU on last access, so one active run whose
 checkpoints are all recent will displace every other conversation in age order
