@@ -429,6 +429,174 @@ __launch_bounds__(WavesPerBlock * 32, 1) __global__
   }
 }
 
+// One launch for two or three Q8_0 projections that share one activation
+// (the drafted-verification q/k/v and the shared gate/up). The grid is the
+// workgroups of every matrix joined: each workgroup reads its matrix and
+// output-row base from its block index, then runs the same body as
+// SmallBatchQ8_0ExactFp32VecGEMMKernel instantiated at RowsPerWave = 2,
+// TokenGroups = 1, TokensPerStep = Batch, NarrowIndex = false, XorStage =
+// false, Ragged = false, DistributedOutput = false, HardwareWaveSize = 32 --
+// the same staging, the same block order and the same in-wave reduction, so
+// every output row is bit-identical to its separate launch. m2 == 0 means
+// two matrices (no third segment).
+template<std::uint32_t WavesPerBlock, std::size_t Batch>
+__launch_bounds__(WavesPerBlock * 32, 1) __global__
+    void SmallBatchQ8_0ExactFp32VecGEMMGroupKernel(
+        const void* __restrict__ w0, float* __restrict__ y0, std::size_t m0,
+        const void* __restrict__ w1, float* __restrict__ y1, std::size_t m1,
+        const void* __restrict__ w2, float* __restrict__ y2, std::size_t m2,
+        const float* __restrict__ x, std::size_t k) {
+  constexpr std::size_t RowsPerWave = 2;
+  using Index = std::size_t;
+  const Index rows_per_block = static_cast<Index>(WavesPerBlock) * RowsPerWave;
+  const Index blocks0 = (m0 + rows_per_block - 1) / rows_per_block;
+  const Index blocks1 = (m1 + rows_per_block - 1) / rows_per_block;
+  const Index blocks2 = m2 == 0 ? 0 : (m2 + rows_per_block - 1) / rows_per_block;
+  Index matrix_block = blockIdx.x;
+  const void* __restrict__ w = w0;
+  float* __restrict__ y = y0;
+  Index m = m0;
+  if (matrix_block < blocks0) {
+    // First matrix.
+  } else if (matrix_block < blocks0 + blocks1) {
+    matrix_block -= blocks0;
+    w = w1;
+    y = y1;
+    m = m1;
+  } else {
+    matrix_block -= blocks0 + blocks1;
+    w = w2;
+    y = y2;
+    m = m2;
+  }
+  const Index xs = k;
+  const Index ys = m;
+  // TokenGroups = 1 with a 1-D grid: blockIdx.y == 0, blockIdx.x % 1 == 0.
+  const Index token_group = static_cast<Index>(blockIdx.y);
+  x += token_group * Batch * xs;
+  y += token_group * Batch * ys;
+  constexpr Index kBlocksPerTile = 32;
+  constexpr Index kVectorsPerBlock = kQ8_0BlockSize / 4;
+  constexpr Index kStride = kQ8_0BlockSize + 4;
+  constexpr Index kTileStride = kBlocksPerTile * kStride;
+  __shared__ float staged_x[Batch * kTileStride];
+
+  const Index lane = threadIdx.x & 31u;
+  const Index warp_id = threadIdx.x >> 5u;
+  const Index row_base = ((matrix_block * WavesPerBlock) + warp_id) *
+                         RowsPerWave;
+  const Index num_blocks = k / kQ8_0BlockSize;
+  const auto* base = static_cast<const Q8_0Block*>(w);
+  float sums[RowsPerWave][Batch] = {};
+
+  for (Index tile_base = 0; tile_base < num_blocks;
+       tile_base += kBlocksPerTile) {
+    constexpr Index kTileVectors = Batch * kBlocksPerTile * kVectorsPerBlock;
+    for (Index flat = threadIdx.x; flat < kTileVectors; flat += blockDim.x) {
+      const Index token = flat / (kBlocksPerTile * kVectorsPerBlock);
+      const Index within = flat % (kBlocksPerTile * kVectorsPerBlock);
+      const Index block = within / kVectorsPerBlock;
+      const Index vector = within % kVectorsPerBlock;
+      const Index source_block = tile_base + block;
+      float4 value = {0.0F, 0.0F, 0.0F, 0.0F};
+      if (source_block < num_blocks) {
+        value = *reinterpret_cast<const float4*>(
+            x + (token * xs) + (source_block * kQ8_0BlockSize) + (vector * 4));
+      }
+      *reinterpret_cast<float4*>(staged_x + (token * kTileStride) +
+                                 (block * kStride + vector * 4)) = value;
+    }
+    __syncthreads();
+
+    const Index block = tile_base + lane;
+    if (block < num_blocks) {
+      const Q8_0Block* rows[RowsPerWave];
+      float scale[RowsPerWave];
+#pragma unroll
+      for (Index r = 0; r < RowsPerWave; ++r) {
+        const Index row = row_base + r;
+        const Index safe_row = row < m ? row : m - 1;
+        rows[r] = &base[(safe_row * num_blocks) + block];
+        scale[r] = __half2float(rows[r]->d);
+      }
+      // kPreloadWeights = false (TokensPerStep == Batch): one packed word per
+      // row, refilled per coefficient group.
+      std::uint32_t packed[RowsPerWave][1];
+#pragma unroll
+      for (Index token_base = 0; token_base < Batch;
+           token_base += Batch) {
+        float block_dots[RowsPerWave][Batch] = {};
+#pragma unroll
+        for (Index group = 0; group < kVectorsPerBlock; ++group) {
+#pragma unroll
+          for (Index r = 0; r < RowsPerWave; ++r) {
+            __builtin_memcpy(&packed[r][0], rows[r]->qs + group * 4,
+                             sizeof(std::uint32_t));
+          }
+#pragma unroll
+          for (Index local_token = 0; local_token < Batch;
+               ++local_token) {
+            const Index token = token_base + local_token;
+            const float4 xv = *reinterpret_cast<const float4*>(
+                staged_x + token * kTileStride + lane * kStride + group * 4);
+#pragma unroll
+            for (Index r = 0; r < RowsPerWave; ++r) {
+              const std::uint32_t p = packed[r][0];
+              block_dots[r][local_token] +=
+                  static_cast<float>(static_cast<std::int8_t>(p & 0xFFU)) *
+                  xv.x;
+              block_dots[r][local_token] +=
+                  static_cast<float>(
+                      static_cast<std::int8_t>((p >> 8U) & 0xFFU)) *
+                  xv.y;
+              block_dots[r][local_token] +=
+                  static_cast<float>(
+                      static_cast<std::int8_t>((p >> 16U) & 0xFFU)) *
+                  xv.z;
+              block_dots[r][local_token] +=
+                  static_cast<float>(
+                      static_cast<std::int8_t>((p >> 24U) & 0xFFU)) *
+                  xv.w;
+            }
+          }
+        }
+#pragma unroll
+        for (Index r = 0; r < RowsPerWave; ++r) {
+#pragma unroll
+          for (Index local_token = 0; local_token < Batch; ++local_token) {
+            sums[r][token_base + local_token] +=
+                scale[r] * block_dots[r][local_token];
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (Index r = 0; r < RowsPerWave; ++r) {
+#pragma unroll
+    for (Index token = 0; token < Batch; ++token) {
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        sums[r][token] += __shfl_xor(sums[r][token], offset);
+      }
+    }
+  }
+  if (lane == 0) {
+#pragma unroll
+    for (Index r = 0; r < RowsPerWave; ++r) {
+      const Index row = row_base + r;
+      if (row >= m) {
+        continue;
+      }
+#pragma unroll
+      for (Index token = 0; token < Batch; ++token) {
+        y[(token * ys) + row] = sums[r][token];
+      }
+    }
+  }
+}
+
 template<std::uint32_t WavesPerBlock, std::size_t Batch,
          std::size_t RowsPerWave, core::GgmlType WType,
          std::size_t TilesPerStage = 1, std::uint32_t MinWaves = 12,

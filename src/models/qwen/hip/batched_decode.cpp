@@ -1824,6 +1824,16 @@ bool FlintVerifyRowsSharedExpertOn() {
   return on;
 }
 
+// SUPERROC_FLINT_VROWS_GROUP (default off): one launch for the Q8_0 q/k/v
+// group and one for the shared gate/up pair in the rows pass. Read once.
+bool FlintVrowsGroupEnabled() {
+  static const bool on = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_FLINT_VROWS_GROUP");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
 }  // namespace
 
 // LFM2: speculative verification for lfm2moe, rows 2..8. The projections run
@@ -2319,18 +2329,36 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
                     {&layer.attn_k, scratch.attention.k.data(), kv},
                     {&layer.attn_v, scratch.attention.v.data(), kv}},
                    scratch.decode.normed.data(), rows, H, arena_.stream)) {
-      LaunchVerifyProjection(layer.attn_q, scratch.decode.normed.data(),
-                             scratch.attention.q.data(), rows, attn, H,
-                             arena_.stream,
-                             DecodeSingleIntegerPath(layer.attn_q, attn, H));
-      LaunchVerifyProjection(layer.attn_k, scratch.decode.normed.data(),
-                             scratch.attention.k.data(), rows, kv, H,
-                             arena_.stream,
-                             DecodeSingleIntegerPath(layer.attn_k, kv, H));
-      LaunchVerifyProjection(layer.attn_v, scratch.decode.normed.data(),
-                             scratch.attention.v.data(), rows, kv, H,
-                             arena_.stream,
-                             DecodeSingleIntegerPath(layer.attn_v, kv, H));
+      // SUPERROC_FLINT_VROWS_GROUP: the Q8_0 q/k/v projections share one
+      // normed activation and the small-batch Q8_0 route the three calls
+      // below take; the grouped form writes the same rows in one launch.
+      if (FlintVrowsGroupEnabled() &&
+          layer.attn_q.type == core::GgmlType::kQ8_0 &&
+          layer.attn_k.type == core::GgmlType::kQ8_0 &&
+          layer.attn_v.type == core::GgmlType::kQ8_0 &&
+          SupportsExactSharedProjection(layer.attn_q.type) &&
+          SupportsExactSharedProjection(layer.attn_k.type) &&
+          SupportsExactSharedProjection(layer.attn_v.type) &&
+          TryLaunchFlintVerifyQ8Group(
+              layer.attn_q.data, scratch.attention.q.data(), attn,
+              layer.attn_k.data, scratch.attention.k.data(), kv,
+              layer.attn_v.data, scratch.attention.v.data(), kv,
+              scratch.decode.normed.data(), rows, H, arena_.stream)) {
+        // Grouped: q, k and v written by the one launch above.
+      } else {
+        LaunchVerifyProjection(layer.attn_q, scratch.decode.normed.data(),
+                               scratch.attention.q.data(), rows, attn, H,
+                               arena_.stream,
+                               DecodeSingleIntegerPath(layer.attn_q, attn, H));
+        LaunchVerifyProjection(layer.attn_k, scratch.decode.normed.data(),
+                               scratch.attention.k.data(), rows, kv, H,
+                               arena_.stream,
+                               DecodeSingleIntegerPath(layer.attn_k, kv, H));
+        LaunchVerifyProjection(layer.attn_v, scratch.decode.normed.data(),
+                               scratch.attention.v.data(), rows, kv, H,
+                               arena_.stream,
+                               DecodeSingleIntegerPath(layer.attn_v, kv, H));
+      }
     }
     // Row order matters: row r reads the K/V rows the rows before it wrote.
     // With the rows attention every row's K/V is written first; row r still
@@ -2674,12 +2702,30 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
           layer.ffn_up_shexp.type == core::GgmlType::kQ8_0 &&
           layer.ffn_down_shexp.type == core::GgmlType::kQ8_0;
       if (shexp_rows) {
-        LaunchVerifyProjection(
-            layer.ffn_gate_shexp, scratch.decode.normed.data(),
-            scratch.ffn.gate.data(), rows, S, H, arena_.stream, false);
-        LaunchVerifyProjection(layer.ffn_up_shexp, scratch.decode.normed.data(),
-                               scratch.ffn.up.data(), rows, S, H, arena_.stream,
-                               false);
+        // SUPERROC_FLINT_VROWS_GROUP: the shared gate/up Q8_0 projections
+        // share one normed activation and the small-batch Q8_0 route the two
+        // calls below take; the grouped form writes the same rows in one
+        // launch (m2 = 0: two matrices).
+        if (FlintVrowsGroupEnabled() &&
+            layer.ffn_gate_shexp.type == core::GgmlType::kQ8_0 &&
+            layer.ffn_up_shexp.type == core::GgmlType::kQ8_0 &&
+            SupportsExactSharedProjection(layer.ffn_gate_shexp.type) &&
+            SupportsExactSharedProjection(layer.ffn_up_shexp.type) &&
+            TryLaunchFlintVerifyQ8Group(
+                layer.ffn_gate_shexp.data, scratch.ffn.gate.data(), S,
+                layer.ffn_up_shexp.data, scratch.ffn.up.data(), S, nullptr,
+                nullptr, 0, scratch.decode.normed.data(), rows, H,
+                arena_.stream)) {
+          // Grouped: gate and up written by the one launch above.
+        } else {
+          LaunchVerifyProjection(
+              layer.ffn_gate_shexp, scratch.decode.normed.data(),
+              scratch.ffn.gate.data(), rows, S, H, arena_.stream, false);
+          LaunchVerifyProjection(layer.ffn_up_shexp,
+                                 scratch.decode.normed.data(),
+                                 scratch.ffn.up.data(), rows, S, H,
+                                 arena_.stream, false);
+        }
         LaunchBatchedSwiGLUActivation(
             scratch.ffn.gate.data(), scratch.ffn.up.data(),
             scratch.ffn.activation.data(), nullptr, rows * S, arena_.stream);

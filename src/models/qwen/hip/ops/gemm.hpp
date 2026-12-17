@@ -211,6 +211,18 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
                                 std::size_t batch, std::size_t m, std::size_t k,
                                 hipStream_t stream = nullptr);
 
+/// One launch for two or three Q8_0 projections that share one FP32
+/// activation: Y0[B, M0] = X[B, K] * W0^T, Y1[B, M1] = X * W1^T and, when
+/// m2 != 0, Y2[B, M2] = X * W2^T. Same per-row arithmetic as the Q8_0
+/// small-batch route above at two rows per wave; every output row is
+/// bit-identical to the projections' separate launches. Returns false
+/// (nothing launched) unless batch is 2..4, k <= 4096 and every m <= 4096.
+bool TryLaunchFlintVerifyQ8Group(const void* w0, float* y0, std::size_t m0,
+                                 const void* w1, float* y1, std::size_t m1,
+                                 const void* w2, float* y2, std::size_t m2,
+                                 const float* x, std::size_t batch,
+                                 std::size_t k, hipStream_t stream);
+
 // Strided Q8_0 batch GEMV, no staging launch.
 void LaunchBatchedQuantGEMMFp32Strided(const void* w, const float* x,
                                        std::size_t x_stride, float* y,

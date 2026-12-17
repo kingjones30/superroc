@@ -934,6 +934,18 @@ __launch_bounds__(WavesPerBlock * 32, 4) __global__
 
 namespace {
 
+// SUPERROC_FLINT_VROWS_WAVES (default off): fewer waves per workgroup for the
+// drafted-verification rows at batch 2..4 (every wave stages the same x tile
+// and owns its own 2 rows, so the wave count does not touch the per-row
+// arithmetic). Read once.
+bool FlintVrowsWavesEnabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FLINT_VROWS_WAVES");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
 template<bool StoreActivationSum>
 void LaunchZeroQ8ActTail(void* q8_1_out, std::size_t batch, std::size_t k,
                          hipStream_t stream) {
@@ -2024,6 +2036,31 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
         SUPERROC_CHECK_LAUNCH("SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 8, 3>");
         return;
       }
+      // SUPERROC_FLINT_VROWS_WAVES: at these narrow widths the narrow verify
+      // projections underfill 16 waves per workgroup; 4 waves x 2 rows keeps
+      // the same rows-per-wave geometry and launch arguments.
+      if (FlintVrowsWavesEnabled() && batch >= 2 && batch <= 4 &&
+          m <= 4096 && k <= 4096) {
+        switch (batch) {
+          case 2:
+            SmallBatchQ8_0ExactFp32VecGEMMKernel<4, 2, 2>
+                <<<(m + 7) / 8, 4 * 32, 0, stream>>>(w, fp32_x, y, m, k);
+            SUPERROC_CHECK_LAUNCH("SmallBatchQ8_0ExactFp32VecGEMMKernel<4, 2, 2>");
+            return;
+          case 3:
+            SmallBatchQ8_0ExactFp32VecGEMMKernel<4, 3, 2>
+                <<<(m + 7) / 8, 4 * 32, 0, stream>>>(w, fp32_x, y, m, k);
+            SUPERROC_CHECK_LAUNCH("SmallBatchQ8_0ExactFp32VecGEMMKernel<4, 3, 2>");
+            return;
+          case 4:
+            SmallBatchQ8_0ExactFp32VecGEMMKernel<4, 4, 2>
+                <<<(m + 7) / 8, 4 * 32, 0, stream>>>(w, fp32_x, y, m, k);
+            SUPERROC_CHECK_LAUNCH("SmallBatchQ8_0ExactFp32VecGEMMKernel<4, 4, 2>");
+            return;
+          default:
+            break;
+        }
+      }
       constexpr std::size_t kVecRowsPerWave = 2;
       constexpr std::size_t kVecRowsPerBlock =
           kVecWarpsPerBlock * kVecRowsPerWave;
@@ -2114,6 +2151,51 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
   BatchedQuantGEMVKernel<float>
       <<<grid, block, 0, stream>>>(type, w, fp32_x, y, m, k);
   SUPERROC_CHECK_LAUNCH("BatchedQuantGEMVKernel<float>");
+}
+
+// The drafted-verification rows run two or three narrow Q8_0 projections on
+// the same normed activation; one launch instead of two or three removes the
+// launch boundaries between them. The rows per workgroup stay
+// WavesPerBlock * 2, the per-row arithmetic stays the small-batch vector
+// GEMM's, so every row is bit-identical to the separate launches.
+bool TryLaunchFlintVerifyQ8Group(const void* w0, float* y0, std::size_t m0,
+                                 const void* w1, float* y1, std::size_t m1,
+                                 const void* w2, float* y2, std::size_t m2,
+                                 const float* x, std::size_t batch,
+                                 std::size_t k, hipStream_t stream) {
+  if (batch < 2 || batch > 4 || k > 4096 || m0 > 4096 || m1 > 4096 ||
+      m2 > 4096) {
+    return false;
+  }
+  const auto launch = [&]<std::size_t Batch, std::size_t Waves>() {
+    constexpr std::size_t rows_per_block = Waves * 2;
+    const std::size_t blocks0 = (m0 + rows_per_block - 1) / rows_per_block;
+    const std::size_t blocks1 = (m1 + rows_per_block - 1) / rows_per_block;
+    const std::size_t blocks2 =
+        m2 == 0 ? 0 : (m2 + rows_per_block - 1) / rows_per_block;
+    SmallBatchQ8_0ExactFp32VecGEMMGroupKernel<Waves, Batch>
+        <<<static_cast<unsigned int>(blocks0 + blocks1 + blocks2),
+           Waves * 32, 0, stream>>>(w0, y0, m0, w1, y1, m1, w2, y2, m2, x, k);
+    SUPERROC_CHECK_LAUNCH("SmallBatchQ8_0ExactFp32VecGEMMGroupKernel");
+  };
+  const auto launch_batch = [&]<std::size_t Batch>() {
+    if (FlintVrowsWavesEnabled()) {
+      launch.template operator()<Batch, 4>();
+    } else {
+      launch.template operator()<Batch, 16>();
+    }
+  };
+  switch (batch) {
+    case 2:
+      launch_batch.template operator()<2>();
+      return true;
+    case 3:
+      launch_batch.template operator()<3>();
+      return true;
+    default:
+      launch_batch.template operator()<4>();
+      return true;
+  }
 }
 
 // Strided Q8_0 batch GEMV for the rows pass.
