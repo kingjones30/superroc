@@ -566,8 +566,8 @@ void PinRuntimeMemory(std::string_view stage) {
           "the locked-memory limit is too small) nor put in huge pages. The "
           "kernel may move it, and GPU work pauses each time it does. Raise "
           "the locked-memory limit (LimitMEMLOCK, ulimit -l): each GPU queue "
-          "needs about 18.3 MiB, and 64 MiB covers a text model's three "
-          "queues");
+          "needs about 18.3 MiB, and 96 MiB covers four queues (a model "
+          "with a vision projector or a drafter)");
 #else
   (void)stage;
 #endif
@@ -1159,9 +1159,12 @@ int RunServe(std::span<const char* const> args) {
     // Each compute queue's save area is pinned while the model loads (see
     // PinRuntimeMemory); a soft limit below the need is raised now, up to the
     // hard limit, which needs no privilege.
-    const std::uint32_t queues = plan.expected_queues != 0
-                                     ? plan.expected_queues
-                                     : diagnostics::kRuntimeDefaultCap + 1;
+    // One queue more than planned: a vision projector or a drafter can open
+    // a fourth (measured on Qwen4 with its projector and MTP head).
+    const std::uint32_t queues = (plan.expected_queues != 0
+                                      ? plan.expected_queues
+                                      : diagnostics::kRuntimeDefaultCap + 1) +
+                                 1;
     const auto memlock = diagnostics::RaiseMemlockSoftLimit(
         diagnostics::MemlockNeedBytes(queues,
                                       diagnostics::QueueSaveAreaBytes()));

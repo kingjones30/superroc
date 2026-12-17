@@ -430,7 +430,9 @@ is also how to get the runtime's defaults back (`HSA_USERPTR_FOR_PAGED_MEM=1`,
 `GPU_PINNED_MIN_XFER_SIZE=128`). Pins need io_uring and a locked-memory limit
 that covers them (`ulimit -l`, `LimitMEMLOCK`): the number of queues times
 18.3 MiB, so 64 MiB covers a text model's three queues **(measured: 57,679,872
-bytes pinned and no queue pauses over two seven-request sessions)**. Where a
+bytes pinned and no queue pauses over two seven-request sessions)**. A model
+with a vision projector or a drafter can open a fourth queue (85 MB), so 96 MiB
+is the setting to use; the server asks for one queue more than it plans. Where a
 pin is refused (a container without io_uring, a small limit) the memory is
 gathered into huge pages and locked against swap where the limit allows. The
 kernel can still move huge pages, and each move pauses the GPU queues: 17 to

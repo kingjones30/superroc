@@ -110,7 +110,7 @@ void RaiseSoftLimit() {
   Expect(raise.after == small_hard && Current().rlim_cur == small_hard,
          "soft limit raised to the hard limit");
   Expect(diagnostics::DescribeMemlockRaise(raise, 3).find(
-             "64 MiB covers a text model's three queues") != std::string::npos,
+             "96 MiB covers four queues") != std::string::npos,
          "capped line names the measured need");
   // Soft already at the hard limit: nothing to do.
   raise = diagnostics::RaiseMemlockSoftLimit(64 * kMiB);

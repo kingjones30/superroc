@@ -159,8 +159,8 @@ std::string DescribeMemlockRaise(const MemlockRaise& raise,
     message +=
         " detail=the hard limit is below the need; GPU queue save areas "
         "(about 18.3 MiB each) stay unpinned and the GPU pauses when the "
-        "kernel moves them. Raise LimitMEMLOCK (64 MiB covers a text "
-        "model's three queues)";
+        "kernel moves them. Raise LimitMEMLOCK (96 MiB covers four "
+        "queues: a model with a vision projector or a drafter)";
   }
   return message;
 }
