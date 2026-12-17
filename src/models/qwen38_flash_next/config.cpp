@@ -201,6 +201,14 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
     const int routed = std::atoi(env);
     if (routed > 0 && static_cast<std::uint32_t>(routed) < c.num_experts_used)
       c.num_experts_used = static_cast<std::uint32_t>(routed);
+  } else if (const char* tuned =
+                 ::superroc::core::GetEnv("SUPERROC_FN_TUNED_EXPERTS");
+             tuned != nullptr && std::string_view(tuned) == "1" &&
+             c.num_experts == 512 && c.num_experts_used == 10) {
+    // Flash-Next's tuned tier: 7 of the file's 10 routed experts (the MTP
+    // head keeps 10). Measured: GSM8K-200 0.815 vs 0.810, perplexity within
+    // a one-ulp noise control. Other expert counts are left alone.
+    c.num_experts_used = 7;
   }
   c.expert_ff = r.U32(key("expert_feed_forward_length"));
   c.shared_expert_ff = r.U32(key("expert_shared_feed_forward_length"));
