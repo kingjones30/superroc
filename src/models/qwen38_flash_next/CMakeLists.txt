@@ -71,6 +71,7 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/kernels.hip.cpp
     ${QFN_ROCM_DIR}/norm60.hip
     ${QFN_ROCM_DIR}/pack63.hip
+    ${QFN_ROCM_DIR}/gdn_wmma.hip
     ${QFN_ROCM_DIR}/q4norm62.hip
     ${QFN_ROCM_DIR}/snapshot_copy.hip
     ${QFN_ROCM_DIR}/w8a8_wave64.hip

@@ -13444,6 +13444,10 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
     const char* p = std::getenv("SUPERROC_Q4_GDN76");
     return p && p[0] >= '1' && p[0] <= '3' && !p[1] ? p[0] - '0' : 0;
   }();
+  static const unsigned wmma_mode = []() -> unsigned {
+    const char* p = std::getenv("SUPERROC_FN_GDN_WMMA");
+    return p && p[0] == '1' && !p[1] ? 1u : 0u;
+  }();
   const bool split =
       row_split && d == kGdnDim && !state_snapshots.rows[0] && !state_out;
   const bool q476 = mode76 && split && n_tokens >= 128 && k_heads == 16 &&
@@ -13476,7 +13480,36 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
       first = last;
     }
   };
-  if (split) {
+  const bool wmma = wmma_mode == 1 && split && convolved && d == kGdnDim &&
+                    kernel == kSsmConvTaps && k_heads == 16 &&
+                    (v_heads == 32 || v_heads == 48) && n_tokens >= 64;
+  if (wmma) {
+    static const bool logged = [] {
+      std::fprintf(stderr, "SUPERROC_FN_GDN_WMMA mode=1\n");
+      return true;
+    }();
+    (void)logged;
+    std::uint32_t first = 0;
+    for (std::uint32_t i = 0; i <= grid_count; ++i) {
+      const std::uint32_t last = i < grid_count ? grid[i].tokens : n_tokens;
+      const auto within = [&](GdnCheckpoint view) {
+        if (view.state == nullptr || view.tokens <= first || view.tokens > last)
+          return GdnCheckpoint{};
+        view.tokens -= first;
+        return view;
+      };
+      if (!GdnWmmaRecurrence(
+              conv_scratch + std::size_t{first} * channels,
+              alpha_beta + std::size_t{first} * 2 * v_heads, a, dt, state,
+              raw + std::size_t{first} * v_heads * d, last - first, k_heads,
+              v_heads, d, eps,
+              within(i < grid_count ? grid[i] : checkpoint),
+              within(i < grid_count ? GdnCheckpoint{} : checkpoint2),
+              wmma_mode, stream))
+        throw std::logic_error("GDN WMMA declined a checked shape");
+      first = last;
+    }
+  } else if (split) {
     if (!q476 || !(mode76 & 1)) {
       hipLaunchKernelGGL(GdnPrepKqKernel, dim3(k_heads, n_tokens), dim3(32), 0,
                          stream, conv_scratch, qn, n_tokens, k_heads, channels,

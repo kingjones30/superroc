@@ -76,7 +76,7 @@ if (ENGINE_ENABLE_HIP)
 endif()
 
 if (ENGINE_ENABLE_HIP)
-  foreach(name IN ITEMS mtp_ops blaslt_ops hc_mix_ops gdn_ops
+  foreach(name IN ITEMS mtp_ops blaslt_ops hc_mix_ops gdn_ops gdn_wmma_ops
       attention_ops verify_attn_shared prep_attn_split_ops moe_epilogue_ops
       moe_ids_ops projection_ops routed_wmma_ops select_ops snapshot_copy
       xpert_moe_ops kq_routed_ops launch_order_ops residual16_ops)
