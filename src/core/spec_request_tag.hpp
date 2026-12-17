@@ -9,7 +9,8 @@ namespace superroc::core {
 
 /// The request id this thread is decoding for, empty when none. The text
 /// scheduler binds it around a request's decode step; speculative round traces
-/// (SUPERROC_SPEC_TRACE) print it so they join the server's per-request records.
+/// (SUPERROC_SPEC_TRACE) print it so they join the server's per-request
+/// records.
 inline std::string& SpecRequestTagSlot() {
   thread_local std::string tag;
   return tag;

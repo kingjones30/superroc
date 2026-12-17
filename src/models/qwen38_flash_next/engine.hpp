@@ -14,6 +14,7 @@
 
 #include "src/core/sampling.hpp"
 #include "src/core/session_mode.hpp"
+#include "src/core/speculative/spec_controller.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen/vision/encoder.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
@@ -27,7 +28,6 @@
 #include "src/models/qwen38_flash_next/prompt_lookup.hpp"
 #include "src/models/qwen38_flash_next/timed_router.hpp"
 #include "src/models/qwen38_flash_next/tool_route.hpp"
-#include "src/core/speculative/spec_controller.hpp"
 
 namespace superroc::hip {
 class QwenDFlashGpuModel;

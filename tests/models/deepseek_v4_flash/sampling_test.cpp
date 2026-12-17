@@ -292,7 +292,8 @@ int main() {
     const auto* hook = fast.hook();
     Expect(hook->try_accept_argmax != nullptr,
            "greedy constraints can use exact target argmaxes");
-    ExpectThrows([&] { hook->try_accept_argmax(hook->ctx, 3); });
+    Expect(!hook->try_accept_argmax(hook->ctx, 3),
+           "an argmax past the constraint vocabulary is not selectable");
     Expect(!hook->try_accept_argmax(hook->ctx, -1) &&
                !hook->try_accept_argmax(hook->ctx, 2),
            "invalid and forbidden argmaxes leave the grammar unchanged");

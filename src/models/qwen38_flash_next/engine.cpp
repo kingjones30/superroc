@@ -174,10 +174,10 @@ void LfnMtpTrace(std::uint32_t position, std::uint32_t drafts,
   last = now;
 }
 
-/// SUPERROC_SPEC_TRACE: "1" prints one SPECROUND line per decode cycle after its
-/// FN_STAGE line (needs SUPERROC_FN_PHASES=1): the confidences of the drafts
-/// this cycle computed, in order, and whether the gate cut the chain. "2" also
-/// drafts every cycle to the full --draft-tokens depth (run it with
+/// SUPERROC_SPEC_TRACE: "1" prints one SPECROUND line per decode cycle after
+/// its FN_STAGE line (needs SUPERROC_FN_PHASES=1): the confidences of the
+/// drafts this cycle computed, in order, and whether the gate cut the chain.
+/// "2" also drafts every cycle to the full --draft-tokens depth (run it with
 /// LFN_MTP_P_MIN=0 and SUPERROC_MTP_POLICY unset so no gate stops the chain).
 /// Measurement only: "2" changes how many rows a cycle verifies.
 unsigned SpecTraceMode() {
@@ -2420,7 +2420,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
                                     pending->policy_concurrency))
           : cap;
   if (SpecTraceMode() == 2 && MtpEnabled() && cap > 1 && !batch_drafts)
-    width = 1 + std::min<std::size_t>(cap - 1, model_->options_.max_draft_tokens);
+    width =
+        1 + std::min<std::size_t>(cap - 1, model_->options_.max_draft_tokens);
   if (width == 0) {
     result->stop = true;
     return true;
@@ -2873,8 +2874,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     if (pending->ctl && spec_ctrl_state_ == 0) {
       ::superroc::speculative::SpecConfig config{};
       if (SpecCtrlConfig(model_->config().num_experts_used, &config)) {
-        spec_ctrl_ = std::make_unique<::superroc::speculative::SpecController>(
-            config);
+        spec_ctrl_ =
+            std::make_unique<::superroc::speculative::SpecController>(config);
         spec_ctrl_state_ = 1;
       } else {
         spec_ctrl_state_ = -1;
@@ -3088,10 +3089,9 @@ bool Session::PrepareDecode(const DecodeRequest& request,
       if (pending->chain.size() < width) {
         // Price only another neural draft, after giving lookup its usual
         // opportunity. Stop before warming a row that will never be used.
-        if (pending->ctl &&
-            !spec_ctrl_->DraftNext(pending->chain.size() - 2,
-                                   pending->ctl_survival, pending->ctl_last_p,
-                                   base)) {
+        if (pending->ctl && !spec_ctrl_->DraftNext(pending->chain.size() - 2,
+                                                   pending->ctl_survival,
+                                                   pending->ctl_last_p, base)) {
           pending->width = pending->chain.size();
           break;
         }
@@ -3644,9 +3644,9 @@ bool Session::DecodeStep(std::size_t max_tokens,
       const std::size_t accepted =
           pending.speculative && emitted > 0 ? emitted - 1 : 0;
       spec_ctrl_->ObserveRound(
-          std::span<const float>(pending.ctl_p.data(), pending.ctl_n),
-          accepted, emitted, pending.chain.size(), pending.trace_n, draft_ms,
-          verify_ms, pending.base);
+          std::span<const float>(pending.ctl_p.data(), pending.ctl_n), accepted,
+          emitted, pending.chain.size(), pending.trace_n, draft_ms, verify_ms,
+          pending.base);
       spec_ctrl_->ObserveChain(
           std::span<const float>(pending.trace_p.data(), pending.trace_n));
     } else {
@@ -3676,11 +3676,12 @@ bool Session::DecodeStep(std::size_t max_tokens,
                  pending.lookup, ms(start26, prep26), ms(prep26, target26),
                  ms(target26, end26));
     if (SpecTraceMode()) {
-      std::fprintf(stderr,
-                   "SPECROUND fam=mtp req=%s pos=%u n=%u cut=%d ctl=%d lam=%.5f p=",
-                   ::superroc::core::SpecRequestTag(), pending.base,
-                   pending.trace_n, int(pending.trace_cut), int(pending.ctl),
-                   spec_ctrl_ ? spec_ctrl_->Lambda() : 0.0);
+      std::fprintf(
+          stderr,
+          "SPECROUND fam=mtp req=%s pos=%u n=%u cut=%d ctl=%d lam=%.5f p=",
+          ::superroc::core::SpecRequestTag(), pending.base, pending.trace_n,
+          int(pending.trace_cut), int(pending.ctl),
+          spec_ctrl_ ? spec_ctrl_->Lambda() : 0.0);
       for (std::uint32_t i = 0; i < pending.trace_n; ++i)
         std::fprintf(stderr, i ? ",%.5f" : "%.5f", pending.trace_p[i]);
       std::fputc('\n', stderr);

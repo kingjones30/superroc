@@ -30,7 +30,8 @@ struct Rng {
   }
 };
 
-std::size_t BrutePrefix(std::span<const double> a, std::span<const double> V, double lam) {
+std::size_t BrutePrefix(std::span<const double> a, std::span<const double> V,
+                        double lam) {
   double best = -lam * V[1];
   std::size_t best_k = 0;
   double survival = 1.0;
@@ -47,7 +48,8 @@ std::size_t BrutePrefix(std::span<const double> a, std::span<const double> V, do
   return best_k;
 }
 
-double BruteBlock(std::span<const double> a, std::span<const double> V, double lam) {
+double BruteBlock(std::span<const double> a, std::span<const double> V,
+                  double lam) {
   double best = 0.0;
   double survival = 1.0;
   double sum_s = 0.0;
@@ -68,9 +70,9 @@ using superroc::speculative::kSpecBinCenters;
 using superroc::speculative::kSpecBins;
 using superroc::speculative::kSpecDFlash2Prior;
 using superroc::speculative::kSpecMtpPrior;
-using superroc::speculative::SpecAcceptPrior;
 using superroc::speculative::SeqDraftNext;
 using superroc::speculative::SpecAcceptance;
+using superroc::speculative::SpecAcceptPrior;
 using superroc::speculative::SpecBin;
 using superroc::speculative::SpecConfig;
 using superroc::speculative::SpecController;
@@ -80,8 +82,18 @@ using superroc::speculative::SpecRate;
 using superroc::speculative::SpecSkipTable;
 
 void CheckBins() {
-  const float inputs[] = {0.f,  0.05f, 0.1f, 0.89f, 0.9f, 0.95f, 0.98f,
-                          0.99f, 0.998f, 1.f,  std::numeric_limits<float>::quiet_NaN(), -1.f};
+  const float inputs[] = {0.f,
+                          0.05f,
+                          0.1f,
+                          0.89f,
+                          0.9f,
+                          0.95f,
+                          0.98f,
+                          0.99f,
+                          0.998f,
+                          1.f,
+                          std::numeric_limits<float>::quiet_NaN(),
+                          -1.f};
   const std::size_t expect[] = {0, 0, 1, 8, 9, 10, 11, 12, 13, 13, 0, 0};
   std::string detail;
   bool ok = true;
@@ -89,8 +101,8 @@ void CheckBins() {
     const std::size_t got = SpecBin(inputs[i]);
     if (got != expect[i]) {
       ok = false;
-      detail = "i=" + std::to_string(i) + " got " + std::to_string(got) + " expected " +
-               std::to_string(expect[i]);
+      detail = "i=" + std::to_string(i) + " got " + std::to_string(got) +
+               " expected " + std::to_string(expect[i]);
       break;
     }
   }
@@ -127,8 +139,9 @@ RandomCase RunRandomCases(Rng& rng) {
       const std::size_t expect = BrutePrefix(a_span, v_span, lam);
       if (got != expect) {
         out.prefix_ok = false;
-        out.prefix_detail = "case " + std::to_string(case_i) + " got " + std::to_string(got) +
-                            " expected " + std::to_string(expect);
+        out.prefix_detail = "case " + std::to_string(case_i) + " got " +
+                            std::to_string(got) + " expected " +
+                            std::to_string(expect);
       }
     }
     if (out.block_ok) {
@@ -137,8 +150,10 @@ RandomCase RunRandomCases(Rng& rng) {
       const double diff = std::fabs(got - expect);
       if (!(diff < 1e-12)) {
         out.block_ok = false;
-        out.block_detail = "case " + std::to_string(case_i) + " got " + std::to_string(got) +
-                           " expected " + std::to_string(expect) + " diff " + std::to_string(diff);
+        out.block_detail = "case " + std::to_string(case_i) + " got " +
+                           std::to_string(got) + " expected " +
+                           std::to_string(expect) + " diff " +
+                           std::to_string(diff);
       }
     }
   }
@@ -169,8 +184,9 @@ void CheckObjective() {
   const bool ok = at_005 == 4 && at_01 == 3 && ratio_k == 3;
   std::string detail;
   if (!ok) {
-    detail = "lam0.05 got " + std::to_string(at_005) + " expected 4; lam0.1 got " +
-             std::to_string(at_01) + " expected 3; ratio got " + std::to_string(ratio_k) +
+    detail = "lam0.05 got " + std::to_string(at_005) +
+             " expected 4; lam0.1 got " + std::to_string(at_01) +
+             " expected 3; ratio got " + std::to_string(ratio_k) +
              " expected 3";
   }
   Report(ok, "objective", detail);
@@ -213,8 +229,9 @@ void CheckSeqDraft(Rng& rng) {
     const bool got = SeqDraftNext(survival, prob, rate, dV, per_draft, lam);
     if (got != expect) {
       ok = false;
-      detail = "case " + std::to_string(case_i) + " got " + std::to_string(got ? 1 : 0) +
-               " expected " + std::to_string(expect ? 1 : 0);
+      detail = "case " + std::to_string(case_i) + " got " +
+               std::to_string(got ? 1 : 0) + " expected " +
+               std::to_string(expect ? 1 : 0);
     }
   }
   Report(ok, "seqdraft", detail);
@@ -232,14 +249,15 @@ void CheckCensoring() {
   const double w2 = model.Weight(2, 10);
   const double r0 = model.Rate(0, 10);
   const double r1 = model.Rate(1, 10);
-  const bool ok = w0 == 17.0 && w1 == 17.0 && w2 == 16.0 && std::fabs(r0 - rate0) < 1e-12 &&
+  const bool ok = w0 == 17.0 && w1 == 17.0 && w2 == 16.0 &&
+                  std::fabs(r0 - rate0) < 1e-12 &&
                   std::fabs(r1 - rate1) < 1e-12;
   std::string detail;
   if (!ok) {
     detail = "W0 " + std::to_string(w0) + " W1 " + std::to_string(w1) + " W2 " +
              std::to_string(w2) + " R0 " + std::to_string(r0) + " expected " +
-             std::to_string(rate0) + " R1 " + std::to_string(r1) + " expected " +
-             std::to_string(rate1);
+             std::to_string(rate0) + " R1 " + std::to_string(r1) +
+             " expected " + std::to_string(rate1);
   }
   Report(ok, "censoring", detail);
 }
@@ -268,9 +286,11 @@ void CheckCost() {
   const float before_outlier = model.Verify(3, 1000);
   model.ObserveVerify(3, 1000, 100.f);
   const float censored = model.Verify(3, 1000);
-  if (ok && !(std::fabs(static_cast<double>(censored) - static_cast<double>(before_outlier)) < 1e-6)) {
+  if (ok && !(std::fabs(static_cast<double>(censored) -
+                        static_cast<double>(before_outlier)) < 1e-6)) {
     ok = false;
-    detail = "outlier got " + std::to_string(censored) + " expected " + std::to_string(before_outlier);
+    detail = "outlier got " + std::to_string(censored) + " expected " +
+             std::to_string(before_outlier);
   }
   for (int i = 0; i < 40; ++i) {
     model.ObserveVerify(2, 1000, 25.f);
@@ -279,7 +299,8 @@ void CheckCost() {
   double ratio_sum = 0.0;
   int ratio_n = 0;
   for (std::size_t r : {2u, 3u, 4u}) {
-    ratio_sum += static_cast<double>(model.Verify(r, 1000)) / model.PriorVerify(r);
+    ratio_sum +=
+        static_cast<double>(model.Verify(r, 1000)) / model.PriorVerify(r);
     ++ratio_n;
   }
   const double scale = std::clamp(ratio_sum / ratio_n, 0.5, 2.0);
@@ -287,13 +308,15 @@ void CheckCost() {
   const float got6 = model.Verify(6, 1000);
   if (ok && !(std::fabs(static_cast<double>(got6) - expected6) < 1e-3)) {
     ok = false;
-    detail = "width6 got " + std::to_string(got6) + " expected " + std::to_string(expected6);
+    detail = "width6 got " + std::to_string(got6) + " expected " +
+             std::to_string(expected6);
   }
   const float other = model.Verify(6, 20000);
   const double other_expect = model.PriorVerify(6);
   if (ok && !(std::fabs(static_cast<double>(other) - other_expect) < 1e-3)) {
     ok = false;
-    detail = "other ctx got " + std::to_string(other) + " expected " + std::to_string(other_expect);
+    detail = "other ctx got " + std::to_string(other) + " expected " +
+             std::to_string(other_expect);
   }
   SpecCostModel cold(prior, false);
   cold.ObserveVerify(2, 1000, 150.f);
@@ -301,7 +324,8 @@ void CheckCost() {
   const double cold_expect = cold.PriorVerify(2);
   if (ok && !(std::fabs(static_cast<double>(cold_got) - cold_expect) < 1e-3)) {
     ok = false;
-    detail = "cold got " + std::to_string(cold_got) + " expected " + std::to_string(cold_expect);
+    detail = "cold got " + std::to_string(cold_got) + " expected " +
+             std::to_string(cold_expect);
   }
   Report(ok, "cost", detail);
 }
@@ -316,7 +340,8 @@ void CheckFrozen() {
   const bool ok = std::fabs(static_cast<double>(got) - expect) < 1e-3;
   std::string detail;
   if (!ok) {
-    detail = "got " + std::to_string(got) + " expected " + std::to_string(expect);
+    detail =
+        "got " + std::to_string(got) + " expected " + std::to_string(expect);
   }
   Report(ok, "frozen", detail);
 }
@@ -332,12 +357,13 @@ void CheckRate() {
     rate.Observe(10.0, 10.0);
   }
   const double fast = rate.Lambda();
-  const bool ok =
-      std::fabs(seed - 0.05) < 1e-12 && std::fabs(slow - 0.05) < 1e-12 && std::fabs(fast - 0.1) < 1e-12;
+  const bool ok = std::fabs(seed - 0.05) < 1e-12 &&
+                  std::fabs(slow - 0.05) < 1e-12 &&
+                  std::fabs(fast - 0.1) < 1e-12;
   std::string detail;
   if (!ok) {
-    detail = "seed " + std::to_string(seed) + " slow " + std::to_string(slow) + " fast " +
-             std::to_string(fast) + " expected 0.05 0.05 0.1";
+    detail = "seed " + std::to_string(seed) + " slow " + std::to_string(slow) +
+             " fast " + std::to_string(fast) + " expected 0.05 0.05 0.1";
   }
   Report(ok, "rate", detail);
 }
@@ -367,24 +393,26 @@ void CheckSkip() {
   const bool ok = pattern_ok && same;
   std::string detail;
   if (!ok) {
-    detail = "bits " + bits + " expected 0000000100000001 same " + std::to_string(same ? 1 : 0);
+    detail = "bits " + bits + " expected 0000000100000001 same " +
+             std::to_string(same ? 1 : 0);
   }
   Report(ok, "skip", detail);
 }
 
 void CheckController() {
-  const SpecController controller(
-      SpecConfig{7, SpecCostPrior{22.4f, 6.1f, 1.3f, 1.46f, 5.4f}, 0.054, false});
+  const SpecController controller(SpecConfig{
+      7, SpecCostPrior{22.4f, 6.1f, 1.3f, 1.46f, 5.4f}, 0.054, false});
   const float p[] = {0.99f, 0.99f, 0.2f};
-  const std::size_t prefix = controller.ChoosePrefix(std::span<const float>(p, 3), 1000u);
+  const std::size_t prefix =
+      controller.ChoosePrefix(std::span<const float>(p, 3), 1000u);
   const bool high = controller.VerifyDraft(0, 1.0, 0.99f, 1000u);
   const bool low = controller.VerifyDraft(0, 1.0, 0.05f, 1000u);
   const bool ok = prefix == 2 && high && !low;
   std::string detail;
   if (!ok) {
     detail = "prefix got " + std::to_string(prefix) + " expected 2; high " +
-             std::to_string(high ? 1 : 0) + " expected 1; low " + std::to_string(low ? 1 : 0) +
-             " expected 0";
+             std::to_string(high ? 1 : 0) + " expected 1; low " +
+             std::to_string(low ? 1 : 0) + " expected 0";
   }
   Report(ok, "controller", detail);
 }
@@ -415,12 +443,14 @@ void CheckExplore() {
     frozen.BeginRound();
   }
   const bool frozen_exploring = frozen.Exploring();
-  const bool ok = explore_n == 2 && explore_at && at32 && !at33 && !frozen_exploring;
+  const bool ok =
+      explore_n == 2 && explore_at && at32 && !at33 && !frozen_exploring;
   std::string detail;
   if (!ok) {
     detail = "bits " + bits + " n " + std::to_string(explore_n) + " at32 " +
-             std::to_string(at32 ? 1 : 0) + " at33 " + std::to_string(at33 ? 1 : 0) +
-             " frozen " + std::to_string(frozen_exploring ? 1 : 0);
+             std::to_string(at32 ? 1 : 0) + " at33 " +
+             std::to_string(at33 ? 1 : 0) + " frozen " +
+             std::to_string(frozen_exploring ? 1 : 0);
   }
   Report(ok, "explore", detail);
 }
@@ -433,14 +463,14 @@ void CheckPrior() {
   const SpecController controller(SpecConfig{
       7, {22.4f, 6.1f, 1.3f, 1.46f, 5.4f}, 0.054, false, kSpecDFlash2Prior});
   const double rate = controller.RateFor(0, 0.85f);
-  const bool ok = nil[7] == 0.573 && parsed[13] == 0.5 && rejected[13] == 0.990 &&
-                  std::fabs(rate - 0.534) < 1e-9;
+  const bool ok = nil[7] == 0.573 && parsed[13] == 0.5 &&
+                  rejected[13] == 0.990 && std::fabs(rate - 0.534) < 1e-9;
   std::string detail;
   if (!ok) {
     detail = "nil7 " + std::to_string(nil[7]) + " expected 0.573; parsed13 " +
              std::to_string(parsed[13]) + " expected 0.5; rejected13 " +
-             std::to_string(rejected[13]) + " expected 0.990; rate " + std::to_string(rate) +
-             " expected 0.534";
+             std::to_string(rejected[13]) + " expected 0.990; rate " +
+             std::to_string(rate) + " expected 0.534";
   }
   Report(ok, "prior", detail);
 }

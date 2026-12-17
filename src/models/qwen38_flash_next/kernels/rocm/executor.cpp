@@ -5731,8 +5731,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
         XpertSlotWalkRows(n_tokens) && XpertGuRows() == 2 &&
         c.hidden_size == 2560 && c.expert_ff == 640 && c.num_experts == 512 &&
         (ActiveExperts() == 6 || ActiveExperts() == 7 ||
-         ActiveExperts() == 10) && !l.gu48 &&
-        l.shexp_down.experts == 1 && l.shexp_down.row_group == 1 &&
+         ActiveExperts() == 10) &&
+        !l.gu48 && l.shexp_down.experts == 1 && l.shexp_down.row_group == 1 &&
         l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
         l.ffn_up_exps.type == l.ffn_gate_exps.type &&
         l.ffn_down_exps.type == l.ffn_gate_exps.type &&

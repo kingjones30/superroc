@@ -929,7 +929,16 @@ constexpr std::string_view kKnownKeys[] = {
 #include "src/cli/serve/recipe_env_keys.inc"
 };
 
+// Runtime variables the build reads by name outside the generated list
+// (src/core/diagnostics/gpu_queues.cpp sets and reads the queue cap).
+constexpr std::string_view kRuntimeKeys[] = {"GPU_MAX_HW_QUEUES"};
+
 bool KnownKey(std::string_view key) {
+  for (const std::string_view known : kRuntimeKeys) {
+    if (known == key) {
+      return true;
+    }
+  }
   for (const std::string_view known : kKnownKeys) {
     if (known == key) {
       return true;
@@ -1465,8 +1474,8 @@ void TestCheckedLayouts() {
       qsplit = qsplit || (sw.key == "SUPERROC_FN_PF_QSPLIT_2048" && exact_on);
       tuned = tuned || sw.tier == cli::FamilyTier::kTuned;
     }
-    Check(fuse && overlap && combine && prep && ssm && qsplit && !tuned,
-          "qwen4exp has the six exact switches and no tuned tier");
+    Check(fuse && overlap && combine && prep && ssm && qsplit && tuned,
+          "qwen4exp keeps the six exact switches and has a tuned tier");
   }
   const fs::path qfn = dir / "qfn.gguf";
   WriteTinyGguf(qfn, "qwen4exp", {0, 2});

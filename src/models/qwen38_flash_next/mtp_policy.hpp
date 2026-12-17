@@ -29,8 +29,9 @@ inline constexpr float kMtpRowPriceAlone = 0.5F;
       return kMtpRowPriceAlone;
     char* end = nullptr;
     const float v = std::strtof(env, &end);
-    return end != env && *end == '\0' && v > 0.F && v <= 1.F ? v
-                                                             : kMtpRowPriceAlone;
+    return end != env && *end == '\0' && v > 0.F && v <= 1.F
+               ? v
+               : kMtpRowPriceAlone;
   }();
   return value;
 }

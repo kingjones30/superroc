@@ -1044,7 +1044,8 @@ constexpr FamilyRow kFamilyRows[] = {
     // every token) and seven of Flash-Next's ten routed experts (GSM8K-200
     // 0.815 at seven vs 0.810 at ten; perplexity within a one-ulp noise
     // control at 2K and 8K windows). SUPERROC_FN_TUNED_EXPERTS acts only on
-    // a 512-expert, ten-routed file and never overrides SUPERROC_ROUTED_EXPERTS.
+    // a 512-expert, ten-routed file and never overrides
+    // SUPERROC_ROUTED_EXPERTS.
     {ModelFamilyId::kQwen4Exp, {"LFN_MTP_P_MIN", "0.6", kTuned}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_MTP_POLICY", "adaptive", kTuned}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_MTP_SINGLE_GATE10", "1", kTuned}},
