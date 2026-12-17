@@ -1,5 +1,6 @@
 #include "src/core/speculative/spec_controller.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -65,6 +66,9 @@ using superroc::speculative::BlockValue;
 using superroc::speculative::DinkelbachPrefix;
 using superroc::speculative::kSpecBinCenters;
 using superroc::speculative::kSpecBins;
+using superroc::speculative::kSpecDFlash2Prior;
+using superroc::speculative::kSpecMtpPrior;
+using superroc::speculative::SpecAcceptPrior;
 using superroc::speculative::SeqDraftNext;
 using superroc::speculative::SpecAcceptance;
 using superroc::speculative::SpecBin;
@@ -245,42 +249,59 @@ SpecCostPrior TestPrior() {
 }
 
 void CheckCost() {
-  SpecCostModel model(TestPrior(), false);
+  const SpecCostPrior prior{22.4f, 6.1f, 1.3f, 1.46f, 5.4f};
+  SpecCostModel model(prior, false);
   const float before = model.Verify(3, 1000);
-  const double before_expect = 22.4 + 12.2;
-  bool ok = std::fabs(static_cast<double>(before) - before_expect) < 1e-3;
+  bool ok = std::fabs(static_cast<double>(before) - 34.6) < 1e-3;
   std::string detail;
   if (!ok) {
-    detail = "before got " + std::to_string(before) + " expected " + std::to_string(before_expect);
+    detail = "before got " + std::to_string(before) + " expected 34.6";
   }
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < 40; ++i) {
     model.ObserveVerify(3, 1000, 30.f);
   }
   const float measured = model.Verify(3, 1000);
-  if (ok && measured != 30.f) {
+  if (ok && !(std::fabs(static_cast<double>(measured) - 30.0) < 0.05)) {
     ok = false;
-    detail = "after3 got " + std::to_string(measured) + " expected 30";
+    detail = "after40 got " + std::to_string(measured) + " expected 30";
   }
+  const float before_outlier = model.Verify(3, 1000);
   model.ObserveVerify(3, 1000, 100.f);
   const float censored = model.Verify(3, 1000);
-  if (ok && censored != 30.f) {
+  if (ok && !(std::fabs(static_cast<double>(censored) - static_cast<double>(before_outlier)) < 1e-6)) {
     ok = false;
-    detail = "outlier got " + std::to_string(censored) + " expected 30";
+    detail = "outlier got " + std::to_string(censored) + " expected " + std::to_string(before_outlier);
   }
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < 40; ++i) {
     model.ObserveVerify(2, 1000, 25.f);
     model.ObserveVerify(4, 1000, 35.f);
   }
-  const float line = model.Verify(6, 1000);
-  if (ok && !(std::fabs(static_cast<double>(line) - 45.0) < 1e-3)) {
+  double ratio_sum = 0.0;
+  int ratio_n = 0;
+  for (std::size_t r : {2u, 3u, 4u}) {
+    ratio_sum += static_cast<double>(model.Verify(r, 1000)) / model.PriorVerify(r);
+    ++ratio_n;
+  }
+  const double scale = std::clamp(ratio_sum / ratio_n, 0.5, 2.0);
+  const double expected6 = scale * model.PriorVerify(6);
+  const float got6 = model.Verify(6, 1000);
+  if (ok && !(std::fabs(static_cast<double>(got6) - expected6) < 1e-3)) {
     ok = false;
-    detail = "line got " + std::to_string(line) + " expected 45";
+    detail = "width6 got " + std::to_string(got6) + " expected " + std::to_string(expected6);
   }
   const float other = model.Verify(6, 20000);
-  const double other_expect = 22.4 + 6.1 * 5.0;
+  const double other_expect = model.PriorVerify(6);
   if (ok && !(std::fabs(static_cast<double>(other) - other_expect) < 1e-3)) {
     ok = false;
     detail = "other ctx got " + std::to_string(other) + " expected " + std::to_string(other_expect);
+  }
+  SpecCostModel cold(prior, false);
+  cold.ObserveVerify(2, 1000, 150.f);
+  const float cold_got = cold.Verify(2, 1000);
+  const double cold_expect = cold.PriorVerify(2);
+  if (ok && !(std::fabs(static_cast<double>(cold_got) - cold_expect) < 1e-3)) {
+    ok = false;
+    detail = "cold got " + std::to_string(cold_got) + " expected " + std::to_string(cold_expect);
   }
   Report(ok, "cost", detail);
 }
@@ -368,6 +389,62 @@ void CheckController() {
   Report(ok, "controller", detail);
 }
 
+void CheckExplore() {
+  const SpecCostPrior prior{22.4f, 6.1f, 1.3f, 1.46f, 5.4f};
+  SpecController controller(SpecConfig{7, prior, 0.054, false});
+  int explore_n = 0;
+  bool explore_at = true;
+  std::string bits;
+  for (int call = 1; call <= 32; ++call) {
+    controller.BeginRound();
+    const bool exploring = controller.Exploring();
+    const bool expect = call == 16 || call == 32;
+    if (exploring) {
+      ++explore_n;
+    }
+    if (exploring != expect) {
+      explore_at = false;
+    }
+    bits.push_back(exploring ? '1' : '0');
+  }
+  const bool at32 = controller.VerifyDraft(0, 1.0, 0.25f, 1000u);
+  controller.BeginRound();
+  const bool at33 = controller.VerifyDraft(0, 1.0, 0.25f, 1000u);
+  SpecController frozen(SpecConfig{7, prior, 0.054, true});
+  for (int call = 0; call < 16; ++call) {
+    frozen.BeginRound();
+  }
+  const bool frozen_exploring = frozen.Exploring();
+  const bool ok = explore_n == 2 && explore_at && at32 && !at33 && !frozen_exploring;
+  std::string detail;
+  if (!ok) {
+    detail = "bits " + bits + " n " + std::to_string(explore_n) + " at32 " +
+             std::to_string(at32 ? 1 : 0) + " at33 " + std::to_string(at33 ? 1 : 0) +
+             " frozen " + std::to_string(frozen_exploring ? 1 : 0);
+  }
+  Report(ok, "explore", detail);
+}
+
+void CheckPrior() {
+  const auto nil = SpecAcceptPrior(nullptr, kSpecMtpPrior);
+  const auto parsed = SpecAcceptPrior(
+      "0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.5", kSpecMtpPrior);
+  const auto rejected = SpecAcceptPrior("0.1,2", kSpecMtpPrior);
+  const SpecController controller(SpecConfig{
+      7, {22.4f, 6.1f, 1.3f, 1.46f, 5.4f}, 0.054, false, kSpecDFlash2Prior});
+  const double rate = controller.RateFor(0, 0.85f);
+  const bool ok = nil[7] == 0.573 && parsed[13] == 0.5 && rejected[13] == 0.990 &&
+                  std::fabs(rate - 0.534) < 1e-9;
+  std::string detail;
+  if (!ok) {
+    detail = "nil7 " + std::to_string(nil[7]) + " expected 0.573; parsed13 " +
+             std::to_string(parsed[13]) + " expected 0.5; rejected13 " +
+             std::to_string(rejected[13]) + " expected 0.990; rate " + std::to_string(rate) +
+             " expected 0.534";
+  }
+  Report(ok, "prior", detail);
+}
+
 }  // namespace
 
 int main() {
@@ -384,5 +461,7 @@ int main() {
   CheckRate();
   CheckSkip();
   CheckController();
+  CheckExplore();
+  CheckPrior();
   return g_fails == 0 ? 0 : 1;
 }

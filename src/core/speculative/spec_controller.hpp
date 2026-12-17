@@ -1,10 +1,12 @@
 #ifndef SUPERROC_CORE_SPECULATIVE_SPEC_CONTROLLER_HPP_
 #define SUPERROC_CORE_SPECULATIVE_SPEC_CONTROLLER_HPP_
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 
 namespace superroc::speculative {
@@ -17,6 +19,16 @@ inline constexpr std::size_t kSpecCtxBins = 4;
 inline constexpr std::array<double, kSpecBins> kSpecBinCenters{{
     0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85,
     0.925, 0.965, 0.985, 0.994, 0.999}};
+
+/// Acceptance by confidence bin measured with every draft verified
+/// (2026-12-17): the sequential MTP drafter (top-10 confidence) and the
+/// DFlash2 block drafter. Both are overconfident in the middle bins.
+inline constexpr std::array<double, kSpecBins> kSpecMtpPrior = {
+    0.050, 0.055, 0.186, 0.196, 0.334, 0.373, 0.397,
+    0.573, 0.650, 0.750, 0.812, 0.895, 0.906, 0.990};
+inline constexpr std::array<double, kSpecBins> kSpecDFlash2Prior = {
+    0.040, 0.329, 0.275, 0.355, 0.396, 0.454, 0.514,
+    0.488, 0.534, 0.592, 0.652, 0.645, 0.832, 0.952};
 
 inline std::size_t SpecBin(float p) noexcept {
   if (!std::isfinite(p) || p <= 0.f) {
@@ -59,6 +71,27 @@ inline std::size_t SpecCtxBin(std::uint32_t ctx) noexcept {
     return 2;
   }
   return 3;
+}
+
+/// SUPERROC_SPEC_ACCEPT="a0,...,a13" (14 numbers in [0, 1]) replaces a
+/// family's acceptance prior; anything else keeps `fallback`.
+inline std::array<double, kSpecBins> SpecAcceptPrior(
+    const char* env, const std::array<double, kSpecBins>& fallback) noexcept {
+  if (env == nullptr) return fallback;
+  std::array<double, kSpecBins> out{};
+  const char* s = env;
+  for (std::size_t i = 0; i < kSpecBins; ++i) {
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    if (end == s || !(v >= 0.0 && v <= 1.0)) return fallback;
+    out[i] = v;
+    s = end;
+    if (i + 1 < kSpecBins) {
+      if (*s != ',') return fallback;
+      ++s;
+    }
+  }
+  return *s == '\0' ? out : fallback;
 }
 
 inline std::size_t DinkelbachPrefix(std::span<const double> a, std::span<const double> V,
@@ -141,108 +174,83 @@ struct SpecCostPrior {
   float block;
 };
 
+// Measured costs start at the prior and move 1/8 of the way to each accepted
+// sample. A sample outside [0.5, 2] x the prior is a stall or a one-off (the
+// round after a prompt, a cache capture) and is dropped, so one slow first
+// round cannot price a width out of use. Unmeasured widths take the prior
+// scaled by the measured/prior ratio of the measured widths of the same
+// context bin.
 class SpecCostModel {
  public:
-  SpecCostModel(SpecCostPrior prior, bool frozen) noexcept : prior_(prior), frozen_(frozen) {}
+  SpecCostModel(SpecCostPrior prior, bool frozen) noexcept
+      : prior_(prior), frozen_(frozen) {}
 
   void ObserveVerify(std::size_t rows, std::uint32_t ctx, float ms) noexcept {
-    if (frozen_ || rows < 1u || rows > kSpecRows) {
-      return;
-    }
-    Touch(verify_[SpecCtxBin(ctx)][rows - 1u], ms);
+    if (frozen_ || rows < 1u || rows > kSpecRows) return;
+    Touch(verify_[SpecCtxBin(ctx)][rows - 1u], ms, PriorVerify(rows));
   }
 
   void ObserveDraftSeq(std::size_t drafted, float ms) noexcept {
-    if (frozen_ || drafted < 1u || drafted > kSpecLinks) {
-      return;
-    }
-    Touch(draft_[drafted - 1u], ms);
+    if (frozen_ || drafted < 1u || drafted > kSpecLinks) return;
+    Touch(draft_[drafted - 1u], ms, PriorDraft(drafted));
   }
 
   void ObserveBlock(float ms) noexcept {
-    if (frozen_) {
-      return;
-    }
-    Touch(block_cell_, ms);
+    if (frozen_) return;
+    Touch(block_cell_, ms, prior_.block);
   }
 
   float Verify(std::size_t rows, std::uint32_t ctx) const noexcept {
-    if (rows < 1u) {
-      rows = 1u;
-    }
-    if (rows > kSpecRows) {
-      rows = kSpecRows;
-    }
-    const std::size_t ctx_bin = SpecCtxBin(ctx);
-    const Cell& self = verify_[ctx_bin][rows - 1u];
-    if (self.count >= 3u) {
-      return self.estimate;
-    }
-    int fit_n = 0;
-    double sum_x = 0.0;
-    double sum_y = 0.0;
+    rows = rows < 1u ? 1u : rows > kSpecRows ? kSpecRows : rows;
+    const std::size_t bin = SpecCtxBin(ctx);
+    const Cell& self = verify_[bin][rows - 1u];
+    if (self.count >= 3u) return self.estimate;
+    double ratio = 0.0;
+    int n = 0;
     for (std::size_t r = 1; r <= kSpecRows; ++r) {
-      const Cell& cell = verify_[ctx_bin][r - 1u];
+      const Cell& cell = verify_[bin][r - 1u];
       if (cell.count >= 3u) {
-        fit_n += 1;
-        sum_x += static_cast<double>(r);
-        sum_y += static_cast<double>(cell.estimate);
+        ratio += static_cast<double>(cell.estimate) / PriorVerify(r);
+        ++n;
       }
     }
-    if (fit_n >= 2) {
-      const double mean_x = sum_x / static_cast<double>(fit_n);
-      const double mean_y = sum_y / static_cast<double>(fit_n);
-      double num = 0.0;
-      double den = 0.0;
-      for (std::size_t r = 1; r <= kSpecRows; ++r) {
-        const Cell& cell = verify_[ctx_bin][r - 1u];
-        if (cell.count >= 3u) {
-          const double dx = static_cast<double>(r) - mean_x;
-          num += dx * (static_cast<double>(cell.estimate) - mean_y);
-          den += dx * dx;
-        }
-      }
-      const double slope = den > 0.0 ? num / den : 0.0;
-      const double intercept = mean_y - slope * mean_x;
-      return static_cast<float>(intercept + slope * static_cast<double>(rows));
-    }
-    return prior_.v1 + prior_.per_row * static_cast<float>(rows - 1u);
+    const double scale = n ? std::clamp(ratio / n, 0.5, 2.0) : 1.0;
+    return static_cast<float>(scale * PriorVerify(rows));
   }
 
   float DraftSeq(std::size_t drafted) const noexcept {
-    if (drafted == 0u) {
-      return 0.f;
-    }
-    if (drafted <= kSpecLinks) {
-      const Cell& cell = draft_[drafted - 1u];
-      if (cell.count >= 3u) {
-        return cell.estimate;
-      }
-    }
-    return prior_.c0 + prior_.per_draft * static_cast<float>(drafted - 1u);
+    if (drafted == 0u) return 0.f;
+    if (drafted <= kSpecLinks && draft_[drafted - 1u].count >= 3u)
+      return draft_[drafted - 1u].estimate;
+    return static_cast<float>(PriorDraft(drafted));
   }
 
   float PerDraft() const noexcept {
-    if (draft_[0].count >= 3u && draft_[1].count >= 3u) {
-      return DraftSeq(2) - DraftSeq(1);
-    }
+    if (draft_[0].count >= 3u && draft_[1].count >= 3u)
+      return std::max(0.f, DraftSeq(2) - DraftSeq(1));
     return prior_.per_draft;
   }
 
   float Block() const noexcept {
-    if (block_cell_.count >= 3u) {
-      return block_cell_.estimate;
-    }
-    return prior_.block;
+    return block_cell_.count >= 3u ? block_cell_.estimate : prior_.block;
   }
 
   std::array<double, kSpecRows + 1> VerifyTable(std::uint32_t ctx) const noexcept {
     std::array<double, kSpecRows + 1> table{};
-    table[0] = 0.0;
-    for (std::size_t r = 1; r <= kSpecRows; ++r) {
+    for (std::size_t r = 1; r <= kSpecRows; ++r)
       table[r] = static_cast<double>(Verify(r, ctx));
-    }
     return table;
+  }
+
+  double PriorVerify(std::size_t rows) const noexcept {
+    return static_cast<double>(prior_.v1) +
+           static_cast<double>(prior_.per_row) * static_cast<double>(rows - 1u);
+  }
+
+  double PriorDraft(std::size_t drafted) const noexcept {
+    return static_cast<double>(prior_.c0) +
+           static_cast<double>(prior_.per_draft) *
+               static_cast<double>(drafted - 1u);
   }
 
  private:
@@ -251,21 +259,18 @@ class SpecCostModel {
     std::uint32_t count = 0;
   };
 
-  static void Touch(Cell& cell, float ms) noexcept {
-    if (!std::isfinite(ms) || !(ms > 0.f)) {
-      return;
-    }
-    if (cell.count >= 3u && ms > 2.f * cell.estimate) {
-      return;
-    }
-    if (cell.count == 0u) {
-      cell.estimate = ms;
-    } else {
+  static void Touch(Cell& cell, float ms, double prior) noexcept {
+    if (!std::isfinite(ms) || !(ms > 0.f)) return;
+    if (prior > 0.0) {
+      if (ms > 2.0 * prior || ms < 0.5 * prior) return;
+      if (cell.count == 0u) cell.estimate = static_cast<float>(prior);
       cell.estimate += 0.125f * (ms - cell.estimate);
+    } else {
+      // No prior (a cost this family does not have): first sample, then 1/8.
+      if (cell.count >= 3u && ms > 2.f * cell.estimate) return;
+      cell.estimate = cell.count == 0u ? ms : cell.estimate + 0.125f * (ms - cell.estimate);
     }
-    if (cell.count < 1000000u) {
-      cell.count += 1u;
-    }
+    if (cell.count < 1000000u) cell.count += 1u;
   }
 
   SpecCostPrior prior_;
@@ -483,15 +488,28 @@ struct SpecConfig {
   SpecCostPrior prior;
   double lam_seed;
   bool frozen;
+  std::array<double, kSpecBins> accept_prior = kSpecBinCenters;
 };
 
 class SpecController {
  public:
   explicit SpecController(const SpecConfig& config) noexcept
       : cost_(config.prior, config.frozen),
-        acceptance_(kSpecBinCenters),
+        acceptance_(config.accept_prior),
         rate_(config.lam_seed),
-        limit_(config.limit) {}
+        limit_(config.limit),
+        frozen_(config.frozen) {}
+
+  /// One call per decode round. Every 16th round explores: the rate used for
+  /// pricing is halved, so a slightly wider width is tried and measured
+  /// (greedy only: frozen controllers never explore).
+  void BeginRound() noexcept { ++round_; }
+  bool Exploring() const noexcept {
+    return !frozen_ && round_ != 0u && round_ % 16u == 0u;
+  }
+  double PricingRate() const noexcept {
+    return Exploring() ? 0.5 * rate_.Lambda() : rate_.Lambda();
+  }
 
   double RateFor(std::size_t link, float p) const noexcept {
     return acceptance_.Rate(link, SpecBin(p));
@@ -504,7 +522,7 @@ class SpecController {
       return 0;
     }
     const std::array<double, kSpecRows + 1> table = cost_.VerifyTable(ctx);
-    return DinkelbachPrefix(std::span<const double>(a.data(), n), table, rate_.Lambda());
+    return DinkelbachPrefix(std::span<const double>(a.data(), n), table, PricingRate());
   }
 
   double PrefixValue(std::span<const float> p, std::uint32_t ctx) const noexcept {
@@ -521,7 +539,7 @@ class SpecController {
                    std::uint32_t ctx) const noexcept {
     const double dV = static_cast<double>(cost_.Verify(link + 2, ctx)) -
                       static_cast<double>(cost_.Verify(link + 1, ctx));
-    return SeqVerify(survival_before, RateFor(link, p), dV, rate_.Lambda());
+    return SeqVerify(survival_before, RateFor(link, p), dV, PricingRate());
   }
 
   bool DraftNext(std::size_t link, double survival, float p, std::uint32_t ctx) const noexcept {
@@ -536,7 +554,7 @@ class SpecController {
     const double dV = static_cast<double>(cost_.Verify(link + 3, ctx)) -
                       static_cast<double>(cost_.Verify(link + 2, ctx));
     return SeqDraftNext(survival, next, rates, dV, static_cast<double>(cost_.PerDraft()),
-                        rate_.Lambda());
+                        PricingRate());
   }
 
   bool CallDrafter(std::size_t cell) noexcept {
@@ -587,6 +605,8 @@ class SpecController {
   SpecRate rate_;
   SpecSkipTable skip_;
   std::size_t limit_ = 0;
+  std::uint64_t round_ = 0;
+  bool frozen_ = false;
 };
 
 }  // namespace superroc::speculative

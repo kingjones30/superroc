@@ -214,7 +214,10 @@ bool SpecCtrlOn() {
                "SUPERROC_SPEC_CTRL 1 (prior v1=%.2f row=%.2f c0=%.2f "
                "draft=%.2f lam_seed=0.080)\n",
                prior.v1, prior.per_row, prior.c0, prior.per_draft);
-  return {kMaxMtpDraftTokens, prior, 0.080, false};
+  return {kMaxMtpDraftTokens, prior, 0.080, false,
+          ::superroc::speculative::SpecAcceptPrior(
+              std::getenv("SUPERROC_SPEC_ACCEPT"),
+              ::superroc::speculative::kSpecMtpPrior)};
 }
 
 bool LfnPromptDump() {
@@ -2385,7 +2388,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
                                     pending->policy_concurrency))
           : cap;
   if (SpecTraceMode() == 2 && MtpEnabled() && cap > 1 && !batch_drafts)
-    width = cap;
+    width = 1 + std::min<std::size_t>(cap - 1, model_->options_.max_draft_tokens);
   if (width == 0) {
     result->stop = true;
     return true;
@@ -2839,6 +2842,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
       if (!spec_ctrl_)
         spec_ctrl_ = std::make_unique<::superroc::speculative::SpecController>(
             SpecCtrlConfig());
+      spec_ctrl_->BeginRound();
       pending->adaptive = false;
       pending->local_price = 0;
       width = cap;
