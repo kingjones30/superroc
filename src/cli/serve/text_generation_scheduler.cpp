@@ -30,6 +30,7 @@
 #include "src/cli/serve/trace.hpp"
 #include "src/core/cache_timeline.hpp"
 #include "src/core/env.hpp"
+#include "src/core/spec_request_tag.hpp"
 
 namespace superroc::server {
 namespace {
@@ -84,6 +85,8 @@ struct SessionTable {
 
 struct ScheduledRequest {
   std::uint64_t id{0};
+  /// The HTTP request id bound when the request was submitted (trace join key).
+  std::string trace_request_id;
   std::string client_id{"anonymous"};
   std::vector<TextRunnerToken> prompt;
   std::shared_ptr<const TextPromptContext> prompt_context;
@@ -1528,7 +1531,11 @@ struct TextGenerationScheduler::Impl {
       }
       const auto start = Clock::now();
       const bool first_token_pending = !request->previous_token.has_value();
-      const auto step = request->runner_request.Prefill(budget);
+      const auto step = [&] {
+        const ::superroc::core::SpecRequestTagScope spec_tag(
+            request->trace_request_id);
+        return request->runner_request.Prefill(budget);
+      }();
       request->runner_request.SetPromptLogitsHook({});
       if (request->first_token_failure) {
         CompleteFailure(request,
@@ -1800,7 +1807,11 @@ struct TextGenerationScheduler::Impl {
       if (!decode_start.has_value()) {
         return;
       }
-      request->runner_request.Advance();
+      {
+        const ::superroc::core::SpecRequestTagScope spec_tag(
+            request->trace_request_id);
+        request->runner_request.Advance();
+      }
       FinishAdvanced(request, *decode_start);
     } catch (...) {
       // Classify before the stop check (see StepPrefill's catch).
@@ -1826,7 +1837,11 @@ struct TextGenerationScheduler::Impl {
       const std::size_t remaining =
           request->token_limit - request->result.tokens.size() +
           (request->preview_token.has_value() ? 1 : 0);
-      const auto step = request->runner_request.DecodeStep(remaining);
+      const auto step = [&] {
+        const ::superroc::core::SpecRequestTagScope spec_tag(
+            request->trace_request_id);
+        return request->runner_request.DecodeStep(remaining);
+      }();
       request->result.draft_rounds += step.draft_rounds;
       request->result.draft_tokens += step.draft_tokens;
       request->result.draft_accepted_tokens += step.draft_accepted_tokens;
@@ -3352,6 +3367,7 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   request->sessions = impl_->sessions;
 
   // Decoded before the enqueue below hands the prompt to the scheduler thread.
+  request->trace_request_id = Trace::CurrentRequest();
   std::optional<GenerationTrace> trace;
   if (Trace::Enabled()) {
     trace = StartGenerationTrace(*request, impl_->runner_pool->runner());

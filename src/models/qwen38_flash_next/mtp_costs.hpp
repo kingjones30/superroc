@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <string_view>
 
 namespace superroc::models::qwen38_flash_next {
 
@@ -44,6 +45,25 @@ inline constexpr float kMtpCycleMilliseconds[3][5][8] = {
     },
 };
 
+// SUPERROC_FN_COSTS=1217: the single-request (C1) rows re-measured on
+// 2026-12-17 (gfx1151, 7 routed experts, compact draft head): verify ms by
+// rows 22.6 25.8 28.3 31.7 34.7 37.4 41.0 43.9 plus 1.3 ms catch-up and
+// 1.46 ms per draft after the first. The 4096 and 32768 rows keep the old
+// table's context growth (each entry scaled by the context-0 ratio).
+inline constexpr float kMtpCycleMs1217[3][8] = {
+    {23.90F, 27.10F, 31.06F, 35.92F, 40.38F, 44.54F, 49.60F, 53.96F},
+    {24.64F, 28.25F, 33.11F, 38.11F, 43.10F, 48.28F, 54.52F, 60.65F},
+    {26.38F, 29.74F, 34.05F, 38.87F, 44.96F, 50.12F, 57.29F, 62.77F},
+};
+
+[[nodiscard]] inline bool MtpCosts1217() noexcept {
+  static const bool on = [] {
+    const char* env = std::getenv("SUPERROC_FN_COSTS");
+    return env != nullptr && std::string_view(env) == "1217";
+  }();
+  return on;
+}
+
 // Sampled policy uses fixed configured capacity for reproducibility; greedy
 // batch policy uses these curves to bootstrap each physical occupancy, and a
 // greedy request decoding alone or beside sampled ones uses the row for the
@@ -63,6 +83,8 @@ inline constexpr float kMtpCycleMilliseconds[3][5][8] = {
           ? static_cast<float>(context) / 4096.0F
           : static_cast<float>(std::min(context, 262144U) - 4096) / 28672.0F;
   const auto cost = [&](int bin, std::size_t i) {
+    if (cohort == 0 && MtpCosts1217())
+      return kMtpCycleMs1217[bin][i];
     return kMtpCycleMilliseconds[bin][cohort][i];
   };
   std::array<float, 8> costs{};

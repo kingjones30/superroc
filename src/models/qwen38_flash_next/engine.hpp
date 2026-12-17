@@ -27,6 +27,7 @@
 #include "src/models/qwen38_flash_next/prompt_lookup.hpp"
 #include "src/models/qwen38_flash_next/timed_router.hpp"
 #include "src/models/qwen38_flash_next/tool_route.hpp"
+#include "src/core/speculative/spec_controller.hpp"
 
 namespace superroc::hip {
 class QwenDFlashGpuModel;
@@ -490,6 +491,9 @@ private:
   Q4Chain66 chain66_policy_;
   MtpLocalPrice local_price_;
   MtpSpeedPolicy speed_policy_;  // Ephemeral, never serialized.
+  /// SUPERROC_SPEC_CTRL=1: draft length by expected tokens minus the long-run
+  /// rate times the measured cost (single request, greedy). Ephemeral.
+  std::unique_ptr<::superroc::speculative::SpecController> spec_ctrl_;
   /// SUPERROC_FN_COPY_VERIFY_ADAPT: the copy-verify width this request may use
   /// (rows; anchor + proposals), its ceiling, and whether adapting.
   std::uint32_t copy_verify_rows_{8};

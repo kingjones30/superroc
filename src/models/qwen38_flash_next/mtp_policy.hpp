@@ -20,6 +20,20 @@ inline constexpr std::uint32_t kMaxMtpDraftTokens = 7;
 /// second: 1.0 54.0, 0.7 55.2, 0.5 56.1, 0.3 55.6. Greedy words do not depend
 /// on the width, so this moves speed only.
 inline constexpr float kMtpRowPriceAlone = 0.5F;
+/// SUPERROC_FN_ROW_PRICE=<number in (0, 1]> replaces kMtpRowPriceAlone in the
+/// length controller's width choice; unset or invalid keeps 0.5.
+[[nodiscard]] inline float MtpRowPriceAlone() noexcept {
+  static const float value = [] {
+    const char* env = std::getenv("SUPERROC_FN_ROW_PRICE");
+    if (env == nullptr || env[0] == '\0')
+      return kMtpRowPriceAlone;
+    char* end = nullptr;
+    const float v = std::strtof(env, &end);
+    return end != env && *end == '\0' && v > 0.F && v <= 1.F ? v
+                                                             : kMtpRowPriceAlone;
+  }();
+  return value;
+}
 /// Plain tokens a request in a shared batch decodes after its drafts stop
 /// paying.
 inline constexpr std::uint32_t kMtpSharedRetryTokens = 16;
@@ -193,7 +207,7 @@ private:
       std::uint32_t concurrency) const noexcept {
     const auto sharing = concurrency == 0 ? concurrency_ : concurrency;
     const auto costs = MtpCycleCosts(context, sharing);
-    const float row_price = sharing <= 1 ? kMtpRowPriceAlone : 1.0F;
+    const float row_price = sharing <= 1 ? MtpRowPriceAlone() : 1.0F;
     float survival = 1.0F;
     float expected_tokens = 1.0F;  // The sampled target anchor.
     float best_score = 1.0F;       // Ordinary target decoding.

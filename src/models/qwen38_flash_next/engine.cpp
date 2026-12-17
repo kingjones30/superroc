@@ -17,6 +17,7 @@
 #include "src/core/canonical.hpp"
 #include "src/core/env.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/spec_request_tag.hpp"
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
 #include "src/models/qwen38_flash_next/copy_width.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
@@ -171,6 +172,49 @@ void LfnMtpTrace(std::uint32_t position, std::uint32_t drafts,
                position, drafts, accepted, lookup,
                std::chrono::duration<double, std::milli>(now - last).count());
   last = now;
+}
+
+/// SUPERROC_SPEC_TRACE: "1" prints one SPECROUND line per decode cycle after its
+/// FN_STAGE line (needs SUPERROC_FN_PHASES=1): the confidences of the drafts
+/// this cycle computed, in order, and whether the gate cut the chain. "2" also
+/// drafts every cycle to the full --draft-tokens depth (run it with
+/// LFN_MTP_P_MIN=0 and SUPERROC_MTP_POLICY unset so no gate stops the chain).
+/// Measurement only: "2" changes how many rows a cycle verifies.
+unsigned SpecTraceMode() {
+  static const unsigned mode = [] {
+    const char* env = std::getenv("SUPERROC_SPEC_TRACE");
+    const unsigned m = env && env[0] == '1' && env[1] == '\0'   ? 1U
+                       : env && env[0] == '2' && env[1] == '\0' ? 2U
+                                                                : 0U;
+    if (m)
+      std::fprintf(stderr, "SUPERROC_SPEC_TRACE %u\n", m);
+    return m;
+  }();
+  return mode;
+}
+
+/// SUPERROC_SPEC_CTRL=1 turns the controller on for single-request greedy MTP
+/// cycles. SUPERROC_SPEC_PRIOR="v1,per_row,c0,per_draft" seeds its cost model
+/// (verify ms of one row, ms per further row, catch-up ms with the first draft,
+/// ms per further draft); unset = the 7-expert seat numbers of 2026-12-17.
+bool SpecCtrlOn() {
+  static const bool on = MtpFlagEnabled(std::getenv("SUPERROC_SPEC_CTRL"));
+  return on;
+}
+
+::superroc::speculative::SpecConfig SpecCtrlConfig() {
+  ::superroc::speculative::SpecCostPrior prior{22.6F, 3.0F, 1.3F, 1.46F, 0.F};
+  if (const char* env = std::getenv("SUPERROC_SPEC_PRIOR")) {
+    float v[4];
+    if (std::sscanf(env, "%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3]) == 4 &&
+        v[0] > 0.F && v[1] >= 0.F && v[2] >= 0.F && v[3] >= 0.F)
+      prior = {v[0], v[1], v[2], v[3], 0.F};
+  }
+  std::fprintf(stderr,
+               "SUPERROC_SPEC_CTRL 1 (prior v1=%.2f row=%.2f c0=%.2f "
+               "draft=%.2f lam_seed=0.080)\n",
+               prior.v1, prior.per_row, prior.c0, prior.per_draft);
+  return {kMaxMtpDraftTokens, prior, 0.080, false};
 }
 
 bool LfnPromptDump() {
@@ -2161,6 +2205,18 @@ struct Session::PendingDecode {
   TimedRoute timed_route{TimedRoute::kDFlash};
   bool timed_sample{false};
   std::uint32_t policy_concurrency{0};
+  /// SUPERROC_SPEC_TRACE: this cycle's draft confidences in order, and
+  /// whether the gate cut the chain.
+  std::array<float, 8> trace_p{};
+  std::uint32_t trace_n{0};
+  bool trace_cut{false};
+  /// SUPERROC_SPEC_CTRL: this cycle is priced by the controller; the
+  /// confidences of the drafts it verifies, their survival, the last one.
+  bool ctl{false};
+  std::array<float, 8> ctl_p{};
+  std::uint32_t ctl_n{0};
+  double ctl_survival{1.0};
+  float ctl_last_p{0.F};
 };
 
 void Session::AppendDraft(PendingDecode& pending) {
@@ -2328,6 +2384,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
                                     static_cast<std::uint32_t>(tokens_.size()),
                                     pending->policy_concurrency))
           : cap;
+  if (SpecTraceMode() == 2 && MtpEnabled() && cap > 1 && !batch_drafts)
+    width = cap;
   if (width == 0) {
     result->stop = true;
     return true;
@@ -2774,6 +2832,18 @@ bool Session::PrepareDecode(const DecodeRequest& request,
         gate && !dump && !adapt && !speed && !verify_boundary &&
         !first_verify && deep_minimum == 0.F &&
         MtpSingleGreedy(adaptive_enabled, gpu_greedy && !sampled, occupancy);
+    pending->ctl = SpecCtrlOn() && gate && !dump && !batch_drafts &&
+                   !deferred && !dflash_ &&
+                   MtpSingleGreedy(true, gpu_greedy && !sampled, occupancy);
+    if (pending->ctl) {
+      if (!spec_ctrl_)
+        spec_ctrl_ = std::make_unique<::superroc::speculative::SpecController>(
+            SpecCtrlConfig());
+      pending->adaptive = false;
+      pending->local_price = 0;
+      width = cap;
+      pending->width = width;
+    }
     static const unsigned chain_mode =
         Q4Chain66::Mode(std::getenv("SUPERROC_Q4_CHAIN66"));
     const auto chain_limit =
@@ -2869,8 +2939,28 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     float chain_p = 1.f;
     while (pending->chain.size() < width) {
       bool last = false;
-      if (gate || dump) {
+      if (pending->ctl) {
         const float p = ForkDraftTopProbability(pending->candidates, 10);
+        if (pending->trace_n < pending->trace_p.size())
+          pending->trace_p[pending->trace_n++] = p;
+        const std::size_t link = pending->chain.size() - 1;
+        const bool take =
+            link < kMaxMtpDraftTokens &&
+            spec_ctrl_->VerifyDraft(link, pending->ctl_survival, p, base);
+        LfnTraceDraft(pending->draft, pending->candidates, p, !take);
+        if (!take) {
+          pending->trace_cut = true;
+          pending->width = pending->chain.size();
+          break;
+        }
+        pending->ctl_p[pending->ctl_n++] = p;
+        pending->ctl_survival *= spec_ctrl_->RateFor(link, p);
+        pending->ctl_last_p = p;
+      }
+      if ((gate || dump) && !pending->ctl) {
+        const float p = ForkDraftTopProbability(pending->candidates, 10);
+        if (pending->trace_n < pending->trace_p.size())
+          pending->trace_p[pending->trace_n++] = p;
         chain_p *= p;
         if (speed)
           ++pending->speed_attempts;
@@ -2923,6 +3013,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
                        pending->candidates, p, skip);
         }
         if (skip) {
+          pending->trace_cut = true;
           if (deep && action != MtpGateAction::kSkip)
             pending->width = pending->chain.size();
           break;
@@ -2952,6 +3043,13 @@ bool Session::PrepareDecode(const DecodeRequest& request,
       if (pending->chain.size() < width) {
         // Price only another neural draft, after giving lookup its usual
         // opportunity. Stop before warming a row that will never be used.
+        if (pending->ctl &&
+            !spec_ctrl_->DraftNext(pending->chain.size() - 2,
+                                   pending->ctl_survival, pending->ctl_last_p,
+                                   base)) {
+          pending->width = pending->chain.size();
+          break;
+        }
         if (deep && cut_deep(chain_p, false)) {
           pending->width = pending->chain.size();
           break;
@@ -3433,6 +3531,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
   static const bool meter = MtpFlagEnabled(std::getenv("SUPERROC_FN_PHASES"));
   using Clock = std::chrono::steady_clock;
   const auto start26 = meter ? Clock::now() : Clock::time_point{};
+  const auto ctl_t0 = SpecCtrlOn() ? Clock::now() : Clock::time_point{};
   if (meter)
     std::fprintf(stderr, "FN_BEGIN pos=%zu\n", tokens_.size());
   timed_append_ns_ = 0;
@@ -3466,6 +3565,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
     return true;
   }
   const auto prep26 = meter ? Clock::now() : Clock::time_point{};
+  const auto ctl_t1 = SpecCtrlOn() ? Clock::now() : Clock::time_point{};
   if (pending.lookup != 0 || pending.dflash)
     model_->batch_policy_.SkipCycle();
   float* logits = !pending.speculative       ? logits_.data()
@@ -3488,6 +3588,28 @@ bool Session::DecodeStep(std::size_t max_tokens,
   logits_pending_ = false;
   const auto target26 = meter ? Clock::now() : Clock::time_point{};
   const bool ok = FinishDecode(request, pending, error_msg);
+  if (ok && pending.ctl && spec_ctrl_) {
+    const auto ctl_t2 = Clock::now();
+    const double draft_ms =
+        std::chrono::duration<double, std::milli>(ctl_t1 - ctl_t0).count();
+    const double verify_ms =
+        std::chrono::duration<double, std::milli>(ctl_t2 - ctl_t1).count();
+    const std::size_t emitted = result->tokens.size();
+    if (pending.lookup == 0) {
+      const std::size_t accepted =
+          pending.speculative && emitted > 0 ? emitted - 1 : 0;
+      spec_ctrl_->ObserveRound(
+          std::span<const float>(pending.ctl_p.data(), pending.ctl_n),
+          accepted, emitted, pending.chain.size(), pending.trace_n, draft_ms,
+          verify_ms, pending.base);
+      spec_ctrl_->ObserveChain(
+          std::span<const float>(pending.trace_p.data(), pending.trace_n));
+    } else {
+      // Copy rounds count toward the long-run rate only.
+      spec_ctrl_->ObserveRound({}, 0, emitted, 0, 0, draft_ms, verify_ms,
+                               pending.base);
+    }
+  }
   if (pending.exact72 && ok)
     std::fprintf(stderr,
                  "Q4_PASS72 base=%u width=%zu emitted=%zu route=%s copy=%u\n",
@@ -3508,6 +3630,16 @@ bool Session::DecodeStep(std::size_t max_tokens,
                  pending.base, pending.chain.size() - 1, result->tokens.size(),
                  pending.lookup, ms(start26, prep26), ms(prep26, target26),
                  ms(target26, end26));
+    if (SpecTraceMode()) {
+      std::fprintf(stderr,
+                   "SPECROUND fam=mtp req=%s pos=%u n=%u cut=%d ctl=%d lam=%.5f p=",
+                   ::superroc::core::SpecRequestTag(), pending.base,
+                   pending.trace_n, int(pending.trace_cut), int(pending.ctl),
+                   spec_ctrl_ ? spec_ctrl_->Lambda() : 0.0);
+      for (std::uint32_t i = 0; i < pending.trace_n; ++i)
+        std::fprintf(stderr, i ? ",%.5f" : "%.5f", pending.trace_p[i]);
+      std::fputc('\n', stderr);
+    }
   }
   if (ok && model_->price75_ && pending.dflash && dflash_sync_ &&
       !result->stop && !pending.lookup && result->tokens.size() < max_tokens &&
