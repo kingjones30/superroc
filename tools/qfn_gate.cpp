@@ -5,6 +5,7 @@
 // The second half is scored with a sync of the first part, then prompt passes
 // (Session::PrefillLogits). Only corpus targets in that half are written.
 // QFN_GATE_PASS is the prompt-pass row count (default 1024, allowed 256..1024).
+// QFN_GATE_ONEPASS=1 scores that half from one prompt pass of the whole window.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -70,6 +71,11 @@ std::uint32_t PassRows() {
   return static_cast<std::uint32_t>(value);
 }
 
+bool OnePass() {
+  const char* env = std::getenv("QFN_GATE_ONEPASS");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
 std::vector<std::int32_t> EncodeIds(
     const superroc::tokenization::QwenTokenizer& tokenizer,
     std::string_view text, bool add_bos, bool parse_special) {
@@ -99,6 +105,7 @@ int main(int argc, char** argv) {
     const std::uint32_t max_windows =
         static_cast<std::uint32_t>(std::stoul(argv[4]));
     const std::uint32_t pass_rows = PassRows();
+    const bool one_pass = OnePass();
     if (window < 2)
       throw std::runtime_error("window must be >= 2");
 
@@ -120,7 +127,8 @@ int main(int argc, char** argv) {
     namespace qfn = superroc::models::qwen38_flash_next;
     auto model = qfn::Model::Load(
         argv[1],
-        qfn::ModelOptions{.max_context = window, .max_logit_rows = pass_rows},
+        qfn::ModelOptions{.max_context = window,
+                          .max_logit_rows = one_pass ? window : pass_rows},
         &error);
     if (model == nullptr)
       throw std::runtime_error(error);
@@ -153,8 +161,12 @@ int main(int argc, char** argv) {
           std::to_string(corpus_per) + ")");
     std::cerr << "tokens=" << tokens.size() << " prefix=" << prefix_len
               << " window=" << window << " corpus_per=" << corpus_per
-              << " windows=" << n_win << " pass=" << pass_rows
-              << " scored_per=" << scored_per
+              << " windows=" << n_win << " pass=";
+    if (one_pass)
+      std::cerr << "onepass";
+    else
+      std::cerr << pass_rows;
+    std::cerr << " scored_per=" << scored_per
               << " add_bos=" << (add_bos ? 1 : 0) << "\n";
 
     auto session = model->CreateSession(
@@ -184,10 +196,6 @@ int main(int argc, char** argv) {
         throw std::runtime_error("window length mismatch");
 
       session->Reset();
-      if (!session->Sync(
-              std::span<const std::int32_t>(seen).subspan(0, first + 1),
-              &error))
-        throw std::runtime_error("window prefill failed: " + error);
 
       double chunk_nll = 0.0;
       std::size_t chunk_scored = 0;
@@ -211,31 +219,50 @@ int main(int argc, char** argv) {
                     << (count + chunk_scored) << "\n";
       };
 
-      take_view(session->Logits(), first + 1);
-      std::vector<float> rows;
-      for (std::size_t pos = first + 1; pos + 1 < window;) {
-        const auto w = static_cast<std::uint32_t>(
-            std::min<std::size_t>(pass_rows, window - 1 - pos));
-        rows.resize(static_cast<std::size_t>(w) * model->VocabSize());
-        if (!session->PrefillLogits(
-                std::span<const std::int32_t>(seen).subspan(pos, w), w, rows,
-                &error))
+      if (one_pass) {
+        std::vector<float> rows(static_cast<std::size_t>(window) *
+                                model->VocabSize());
+        if (!session->PrefillLogits(std::span<const std::int32_t>(seen),
+                                    window, rows, &error))
           throw std::runtime_error("prompt pass failed: " + error);
-        for (std::uint32_t r = 0; r < w; ++r)
+        for (std::size_t r = first; r + 1 < window; ++r)
           take_view(std::span<const float>(rows).subspan(
-                        static_cast<std::size_t>(r) * model->VocabSize(),
-                        model->VocabSize()),
-                    pos + r + 1);
-        pos += w;
+                        r * model->VocabSize(), model->VocabSize()),
+                    r + 1);
+      } else {
+        if (!session->Sync(
+                std::span<const std::int32_t>(seen).subspan(0, first + 1),
+                &error))
+          throw std::runtime_error("window prefill failed: " + error);
+        take_view(session->Logits(), first + 1);
+        std::vector<float> rows;
+        for (std::size_t pos = first + 1; pos + 1 < window;) {
+          const auto w = static_cast<std::uint32_t>(
+              std::min<std::size_t>(pass_rows, window - 1 - pos));
+          rows.resize(static_cast<std::size_t>(w) * model->VocabSize());
+          if (!session->PrefillLogits(
+                  std::span<const std::int32_t>(seen).subspan(pos, w), w, rows,
+                  &error))
+            throw std::runtime_error("prompt pass failed: " + error);
+          for (std::uint32_t r = 0; r < w; ++r)
+            take_view(std::span<const float>(rows).subspan(
+                          static_cast<std::size_t>(r) * model->VocabSize(),
+                          model->VocabSize()),
+                      pos + r + 1);
+          pos += w;
+        }
       }
       if (chunk_scored != scored_per)
         throw std::runtime_error(
             "window scored " + std::to_string(chunk_scored) +
             " tokens, expected " + std::to_string(scored_per));
-      if (session->Tokens().size() != window - 1)
+      const std::size_t consumed_expect =
+          one_pass ? static_cast<std::size_t>(window)
+                   : static_cast<std::size_t>(window) - 1;
+      if (session->Tokens().size() != consumed_expect)
         throw std::runtime_error(
             "window consumed " + std::to_string(session->Tokens().size()) +
-            " tokens, expected " + std::to_string(window - 1));
+            " tokens, expected " + std::to_string(consumed_expect));
       nll += chunk_nll;
       count += chunk_scored;
       argmax_hits += chunk_hits;
