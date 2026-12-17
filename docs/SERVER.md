@@ -420,17 +420,21 @@ The server keeps that memory out of the kernel's reach in three ways:
   copy from ordinary memory goes through the runtime's staging buffer instead
   of registering the source in 32 MiB windows.
 - While a model loads and until the warm-up is done it pins what the runtime
-  registers by itself, such as the loaded GPU code
-  (`event=runtime_memory_pinned` in the log). The prompt-cache backing is
-  held the same way where it is allocated.
+  registers by itself: one save area per GPU compute queue (the queue's wave
+  context and debugger area, about 18.3 MiB each; a text model opens three
+  queues) (`event=runtime_memory_pinned` in the log). The prompt-cache
+  backing comes from driver buffers, which need no pin (docs/KV-CACHE.md).
 
 A value of either variable that is already in the environment is kept, which
 is also how to get the runtime's defaults back (`HSA_USERPTR_FOR_PAGED_MEM=1`,
 `GPU_PINNED_MIN_XFER_SIZE=128`). Pins need io_uring and a locked-memory limit
-that covers them (`ulimit -l`, `LimitMEMLOCK`). Where a pin is refused (a
-container without io_uring, a small limit) the memory is gathered into huge
-pages, which compaction does not move, and locked against swap where the
-limit allows. The log line gives the bytes in each state: `pinned_bytes`,
+that covers them (`ulimit -l`, `LimitMEMLOCK`): the number of queues times
+18.3 MiB, so 64 MiB covers a text model's three queues **(measured: 57,679,872
+bytes pinned and no queue pauses over two seven-request sessions)**. Where a
+pin is refused (a container without io_uring, a small limit) the memory is
+gathered into huge pages and locked against swap where the limit allows. The
+kernel can still move huge pages, and each move pauses the GPU queues: 17 to
+725 ms per seven-request session at an 8 MiB limit **(measured)**. The log line gives the bytes in each state: `pinned_bytes`,
 `huge_bytes`, `unlocked_bytes` (huge pages whose lock was refused, so swap can
 still take them) and `refused_bytes` (neither pinned nor in huge pages); the
 server warns only when `refused_bytes` is not zero. With driver host buffers
