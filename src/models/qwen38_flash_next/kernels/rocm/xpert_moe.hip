@@ -495,7 +495,7 @@ __global__ void __launch_bounds__(32 * Waves)
   hq[dst + lane] = (int8_t)roundf(vals[lane] * inv);
 }
 
-template<int Waves, int Finish40 = 0>
+template<int Waves, int Finish40 = 0, int Used = 7>
 __global__ void __launch_bounds__(32 * Waves)
     xp_k_moe_half37(const uint8_t* __restrict__ gate,
                     const uint8_t* __restrict__ up,
@@ -508,7 +508,7 @@ __global__ void __launch_bounds__(32 * Waves)
   static_assert(Waves == 2 || Waves == 4 || Waves == 8 || Waves == 16);
   constexpr int type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
   constexpr int ff = 640, nb = 80, tsz = 17, stride = tsz * 2;
-  const int t = (int)blockIdx.x, s = t * 7 + (int)blockIdx.y;
+  const int t = (int)blockIdx.x, s = t * Used + (int)blockIdx.y;
   const int tile = (int)blockIdx.z * 32;
   const int id = ids[s];
   const bool ok = id >= 0 && id < n_expert;
@@ -1464,10 +1464,10 @@ __device__ __forceinline__ void xp_shared50_row(xp_shared50 a, int row, int lane
   }
 }
 
-// One CTA per output pair. Distribute the 7 * Rows slots across
+// One CTA per output pair. Distribute the Used * Rows slots across
 // waves in rank order. Only the two unweighted sums per slot pass
-// through LDS, then one lane per token folds all seven in order.
-template<int Rows, bool Int35 = false, bool Shared50 = false>
+// through LDS, then one lane per token folds all Used in order.
+template<int Rows, bool Int35 = false, bool Shared50 = false, int Used = 7>
 __global__ void xp_k_moe_slots34(
     const uint8_t* __restrict__ down, const int* __restrict__ ids,
     const float* __restrict__ weights, const int8_t* __restrict__ hq,
@@ -1482,7 +1482,7 @@ __global__ void xp_k_moe_slots34(
       return;
     }
   }
-  constexpr int k = 2560, ff = 640, nb = 20, used = 7, tsz = 17;
+  constexpr int k = 2560, ff = 640, nb = 20, used = Used, tsz = 17;
   constexpr int type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
   constexpr int slots = Rows * used;
   __shared__ float parts[2 * slots];
@@ -2119,33 +2119,58 @@ extern "C" int superroc_xpert_moe50(const void* gate, const void* up, const void
                          const float* weights, int rows, int experts, float* y,
                          int8_t* hq, float* hd, int* rc, const void* shared_w,
                          const void* shared_q, int stride, float* shared_out,
-                         hipStream_t stream) {
+                         int used, hipStream_t stream) {
   if (!gate || !up || !down || !xq || !xd || !ids || !weights || !y ||
       !hq || !hd || !rc || !shared_w || !shared_q || !shared_out ||
       shared_out == y || rows < 1 || rows > 3 || stride < 20 ||
+      (used != 7 && used != 10) ||
       experts < 1 || experts > 512 ||
       ((reinterpret_cast<uintptr_t>(shared_w) |
         reinterpret_cast<uintptr_t>(shared_q)) & 1u)) return SUPERROC_FP4_ERR_ARG;
   const xp_shared50 shared{static_cast<const uint8_t*>(shared_w),
                            static_cast<const uint8_t*>(shared_q), shared_out, stride};
   const auto* d = static_cast<const uint8_t*>(down);
-  const dim3 by_rank(static_cast<unsigned>(rows), 7, 20);
-  xp_k_moe_half37<4><<<by_rank,128,0,stream>>>(
-      static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
-      xq, xd, ids, hq, hd, 0.0f, experts, rc);
+  const dim3 by_rank(static_cast<unsigned>(rows), static_cast<unsigned>(used), 20);
+  if (used == 10) {
+    xp_k_moe_half37<4, 0, 10><<<by_rank,128,0,stream>>>(
+        static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
+        xq, xd, ids, hq, hd, 0.0f, experts, rc);
+  } else {
+    xp_k_moe_half37<4><<<by_rank,128,0,stream>>>(
+        static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
+        xq, xd, ids, hq, hd, 0.0f, experts, rc);
+  }
   switch (rows) {
-    case 1: xp_k_moe_slots34<1, false, true><<<1646, 224, 0, stream>>>(
-        d, ids, weights, hq, hd, y, experts, rc, shared); break;
-    case 2: xp_k_moe_slots34<2, false, true><<<1646, 224, 0, stream>>>(
-        d, ids, weights, hq, hd, y, experts, rc, shared); break;
-    case 3: xp_k_moe_slots34<3, false, true><<<1646, 224, 0, stream>>>(
-        d, ids, weights, hq, hd, y, experts, rc, shared); break;
+    case 1:
+      if (used == 10)
+        xp_k_moe_slots34<1, false, true, 10><<<1646, 224, 0, stream>>>(
+            d, ids, weights, hq, hd, y, experts, rc, shared);
+      else
+        xp_k_moe_slots34<1, false, true><<<1646, 224, 0, stream>>>(
+            d, ids, weights, hq, hd, y, experts, rc, shared);
+      break;
+    case 2:
+      if (used == 10)
+        xp_k_moe_slots34<2, false, true, 10><<<1646, 224, 0, stream>>>(
+            d, ids, weights, hq, hd, y, experts, rc, shared);
+      else
+        xp_k_moe_slots34<2, false, true><<<1646, 224, 0, stream>>>(
+            d, ids, weights, hq, hd, y, experts, rc, shared);
+      break;
+    case 3:
+      if (used == 10)
+        xp_k_moe_slots34<3, false, true, 10><<<1646, 224, 0, stream>>>(
+            d, ids, weights, hq, hd, y, experts, rc, shared);
+      else
+        xp_k_moe_slots34<3, false, true><<<1646, 224, 0, stream>>>(
+            d, ids, weights, hq, hd, y, experts, rc, shared);
+      break;
   }
   if (hipPeekAtLastError() != hipSuccess) return 1;
   static thread_local unsigned seen = 0;
   if (!(seen & (1u << rows))) {
-    std::fprintf(stderr, "SUPERROC_FN_MOE50 rows=%d shared=2560 slots=7 stride=%d\n",
-                 rows, stride);
+    std::fprintf(stderr, "SUPERROC_FN_MOE50 rows=%d shared=2560 slots=%d stride=%d\n",
+                 rows, used, stride);
     seen |= 1u << rows;
   }
   return 0;

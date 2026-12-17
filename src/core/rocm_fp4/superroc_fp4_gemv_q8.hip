@@ -5326,14 +5326,15 @@ __global__ void superroc_fp4_k_moe_down_once(int qtype, const uint8_t * down, si
     }
 }
 
-// DOWN27 specialized to 640 FAST weights per row, seven slots per token
+// DOWN27 specialized to 640 FAST weights per row, seven or ten slots per token
 // and two interleaved rows. A CTA owns one output pair. The PLAN33 or
 // serial records partition the slots, so the waves can fill parts in any
 // order. Only the final accumulation must run in the original slot order.
-template<bool Int35>
+template<bool Int35, int Used = 7>
 __global__ void fn_wide34_down(const uint8_t* down, const unsigned long long* recs,
                                const float* weights_d, const int8_t* hq,
                                const float* hd, float* y, int m) {
+    static_assert(Used == 7 || Used == 10, "slots per token");
     constexpr int type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
     constexpr int k = 2560, ff = 640, nb = 20, tsz = 17, group = 2;
     constexpr int stride = tsz * group, rb = tsz * nb;
@@ -5367,11 +5368,11 @@ __global__ void fn_wide34_down(const uint8_t* down, const unsigned long long* re
     __syncthreads();
     if (int(threadIdx.x) < m) {
         const int t = int(threadIdx.x);
-        int s = t * 7;
+        int s = t * Used;
         float a0 = 0.f;
         float a1 = 0.f;
 #pragma unroll
-        for (int slot = 0; slot < 7; ++slot, ++s) {
+        for (int slot = 0; slot < Used; ++slot, ++s) {
             const float wv = weights_d[s];
             a0 += wv * parts[s];
             a1 += wv * parts[SUPERROC_FP4_ONCE_MAX_SLOTS + s];
@@ -6000,7 +6001,7 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
         if (q465) {
             launch_plan65(ids_d, n_slots, n_expert, rec, moe_rc_m, stream);
         } else if (enable_plan33 && qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
-            k == 2560 && n_ff == 640 && n_used == 7 && group == 2 &&
+            k == 2560 && n_ff == 640 && (n_used == 7 || (n_used == 10 && n_slots <= 64)) && group == 2 &&
             n_expert > 0 && n_expert <= 1024 && n_tokens >= 4 && n_tokens <= 8) {
             launch_plan33(ids_d, n_slots, n_expert, rec, moe_rc_m, stream);
             static thread_local unsigned logged33 = 0;
@@ -6026,7 +6027,7 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
             return value && strcmp(value, "1") == 0;
         }();
         const bool eligible_gu = enable_fn_gu && k == 2560 && n_ff == 640 && rb_k == 1360 &&
-            n_used == 7 && group == 2 && n_tokens >= 4 && n_tokens <= 8 &&
+            (n_used == 7 || n_used == 10) && group == 2 && n_tokens >= 4 && n_tokens <= 8 &&
             qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
         static const int gu35 = [] {
             const char* v = ::superroc::core::GetEnv("SUPERROC_FN_GU35");
@@ -6181,7 +6182,7 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
             return value && strcmp(value, "1") == 0;
         }();
         const bool fn_lanes = enable_fn_lanes && k == 2560 && n_ff == 640 &&
-            n_used == 7 && group == 2 && n_tokens >= 4 && n_tokens <= 8 &&
+            (n_used == 7 || n_used == 10) && group == 2 && n_tokens >= 4 && n_tokens <= 8 &&
             qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
         static const int waves34 = [] {
             const char* v = ::superroc::core::GetEnv("SUPERROC_FN_WIDE34");
@@ -6196,11 +6197,21 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
         }();
         if (fn_lanes && waves34 && rb_ff == 340) {
             if (int35) {
-              fn_wide34_down<true><<<1280, 32 * waves34, 0, stream>>>(
-                  static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
+              if (n_used == 10) {
+                fn_wide34_down<true, 10><<<1280, 32 * waves34, 0, stream>>>(
+                    static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
+              } else {
+                fn_wide34_down<true><<<1280, 32 * waves34, 0, stream>>>(
+                    static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
+              }
             } else {
-              fn_wide34_down<false><<<1280, 32 * waves34, 0, stream>>>(
-                  static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
+              if (n_used == 10) {
+                fn_wide34_down<false, 10><<<1280, 32 * waves34, 0, stream>>>(
+                    static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
+              } else {
+                fn_wide34_down<false><<<1280, 32 * waves34, 0, stream>>>(
+                    static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
+              }
             }
             if ((rc = ls1_chk("Flash Next parallel down")) != SUPERROC_FP4_OK) return rc;
             static thread_local unsigned seen = 0;
