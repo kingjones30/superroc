@@ -654,6 +654,8 @@ private:
   /// BF16 (narrowing the pass's rows first if they are F32); null when the
   /// F32 rows are to be used.
   void* Res16(const float* res, std::uint32_t n_tokens) const;
+  /// `inv_rms` row for `res` (4 floats per token); null when the buffer is off.
+  float* InvRmsAt(const float* res) const;
   /// Widens the BF16 residual back into the F32 rows if it is current.
   void SettleRes16() const;
   /// Hashes the batch's n-gram rows and starts reading them from disk, so
@@ -813,6 +815,10 @@ private:
     /// null otherwise). Indexed from the pass's first row: RowScratch does
     /// not move it.
     void* res16;
+    /// One F32 inverse RMS per token and stream (max_batch * 4). Null unless
+    /// the BF16 residual and the inverse-RMS switch are both on. Not moved
+    /// by a row view: callers add the residual's row.
+    float* inv_rms{nullptr};
     float* xn;
     __half* xn_half;  ///< xn as F16 on the F16 mixer input route
     void* xn_q8t;     ///< xn as tiled Q8 for the W8A8 mixer down projection
@@ -1176,6 +1182,14 @@ private:
   mutable bool res16_live_{false};
   mutable float* res16_base_{nullptr};
   mutable std::uint32_t res16_rows_{0};
+  /// The last fast combine skipped F16 norm rows and wrote s_.inv_rms for
+  /// the fused mixer that follows. `block` is set when that update was deferred.
+  mutable bool inv_rms_ready_{false};
+  mutable float* inv_rms_ptr_{nullptr};
+  mutable const void* inv_rms_res_{nullptr};
+  mutable const float* inv_rms_gamma_{nullptr};
+  mutable const float* inv_rms_block_{nullptr};
+  mutable const float* inv_rms_w_{nullptr};
   /// Set by GatedDense when s_.shexp_half holds the SwiGLU rows its F16
   /// down projection reads.
   mutable bool shexp_half_ready_{false};

@@ -542,6 +542,21 @@ bool PfResBf16() {
   }();
   return on;
 }
+/// SUPERROC_FN_PF_INVRMS=1: the fast BF16 combines skip the F16 norm rows
+/// and write one inverse RMS per token and stream. The fused mixer rebuilds
+/// those samples. Applies only on that combine path.
+bool PfInvRms() {
+  static const bool on = [] {
+    const bool set = LfnEnvExact1("SUPERROC_FN_PF_INVRMS");
+    if (set) {
+      std::fprintf(stderr,
+                   "SUPERROC_FN_PF_INVRMS 1 (combines hand on inverse RMS; "
+                   "mixer rebuilds rows)\n");
+    }
+    return set;
+  }();
+  return on;
+}
 /// The attention-prep fusion answers to either its original name
 /// (SUPERROC_FN_PREP_ATTN_SPLIT) or SUPERROC_FN_FUSE_ATTN_PREP; both enable
 /// the same bit-identical PrepareAttentionSplit path.
@@ -2206,6 +2221,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.res = f32(T * hc_dim);
   s.res16 =
       PfResBf16() ? Alloc<std::uint16_t>(a, T * hc_dim, error_msg) : nullptr;
+  const bool inv_on = PfInvRms();
+  s.inv_rms = (s.res16 != nullptr && inv_on) ? Alloc<float>(a, T * 4, error_msg)
+                                             : nullptr;
   s.xn = f32(T * hc_dim);
   s.xn_half = Alloc<__half>(a, T * hc_dim, error_msg);
   s.xn_q8t = Alloc<std::uint8_t>(a, Q8TiledBytes(T, hc_dim), error_msg);
@@ -4297,6 +4315,14 @@ void* Executor::Res16(const float* res, std::uint32_t n_tokens) const {
   return static_cast<std::uint16_t*>(s_.res16) + (row * c.HcDim());
 }
 
+float* Executor::InvRmsAt(const float* res) const {
+  if (s_.inv_rms == nullptr || res16_base_ == nullptr || res < res16_base_)
+    return nullptr;
+  const auto row =
+      static_cast<std::size_t>(res - res16_base_) / config().HcDim();
+  return s_.inv_rms + row * 4;
+}
+
 void Executor::SettleRes16() const {
   if (!res16_live_) {
     return;
@@ -4311,6 +4337,12 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   const Config& c = config();
   packed63_ = nullptr;
   inject_fused_ = nullptr;
+  inv_rms_ready_ = false;
+  inv_rms_ptr_ = nullptr;
+  inv_rms_res_ = nullptr;
+  inv_rms_gamma_ = nullptr;
+  inv_rms_block_ = nullptr;
+  inv_rms_w_ = nullptr;
   // Wide batches hand the next mixer an F16 norm for its epilogue and the
   // same norm quantized into the tiled Q8 layout for its W8A8 down
   // projection: half the bytes for the combine and the epilogue, and no
@@ -4407,12 +4439,16 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
         return true;
       }();
       (void)log;
-      pack63::Moe(res, down, s_.weights, s_.shexp_out,
-                  s_.router + c.num_experts, s_.inject, gamma, s_.xn_half,
-                  s_.xn_q8t, full106, c.rms_eps, stream_, s_.block_out,
-                  s_.hc_defer_w, fused_w, s_.inject,
-                  fused_w == next63->inject.f32() ? next63->inject85 : nullptr,
-                  false, res16);
+      // A ragged tail still needs the F16 rows, so the handoff covers a call
+      // only when every token is in this launch.
+      float* const inv = tail106 == 0 ? InvRmsAt(res) : nullptr;
+      const bool handed =
+          pack63::Moe(res, down, s_.weights, s_.shexp_out,
+                      s_.router + c.num_experts, s_.inject, gamma, s_.xn_half,
+                      s_.xn_q8t, full106, c.rms_eps, stream_, s_.block_out,
+                      s_.hc_defer_w, fused_w, s_.inject,
+                      fused_w == next63->inject.f32() ? next63->inject85 : nullptr,
+                      false, res16, inv);
       if (tail106) {
         // The final 1..127 rows use the original one-token kernel in Moe.
         // Start on a full Q8 tile so the local row indices stay aligned.
@@ -4426,6 +4462,12 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                     res16 == nullptr
                         ? nullptr
                         : static_cast<std::uint16_t*>(res16) + i * 8192);
+      }
+      if (handed) {
+        inv_rms_ready_ = true;
+        inv_rms_ptr_ = inv;
+        inv_rms_res_ = res16;
+        inv_rms_gamma_ = gamma;
       }
       publish63();
       return;
@@ -4501,11 +4543,12 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
       (void)log;
       if (res16 == nullptr)
         SettleRes16();
-      pack63::Vec(
+      float* const inv = tail106 == 0 ? InvRmsAt(res) : nullptr;
+      const bool handed = pack63::Vec(
           res, s_.block_out, s_.inject, gamma, s_.xn_half, s_.xn_q8t, full106,
           c.rms_eps, stream_, s_.hc_defer_w, s_.inject, fused_inject,
           fused_inject == next63->inject.f32() ? next63->inject85 : nullptr,
-          false, res16);
+          false, res16, inv);
       if (tail106) {
         const std::size_t i = full106;
         pack63::Vec(res + i * 8192, s_.block_out + i * 2048, s_.inject + i * 8,
@@ -4517,6 +4560,14 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                         : static_cast<std::uint16_t*>(res16) + i * 8192);
       }
       res_deferred_ = true;
+      if (handed) {
+        inv_rms_ready_ = true;
+        inv_rms_ptr_ = inv;
+        inv_rms_res_ = res16;
+        inv_rms_gamma_ = gamma;
+        inv_rms_block_ = s_.block_out;
+        inv_rms_w_ = s_.hc_defer_w;
+      }
       publish63();
       return;
     }
@@ -4599,6 +4650,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       half_src_ = nullptr;
   };
   if (!normed) {
+    inv_rms_ready_ = false;
     xn_half_ = false;
     xn_q8_ready_ = {};
     xn_rewritten();
@@ -4842,17 +4894,44 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   const bool want_q8 = extras && m.up.type == GgmlType::kQ8_0;
   if (xn_half_) {
     if (fused_projection) {
-      if (!HcMixF16Gemm(m.up.data, reinterpret_cast<const __half*>(s_.hc_gate),
-                        s_.xn_half,
-                        fused_inject && !inject_done ? m.inject.f32() : nullptr,
-                        half_only || no_f32 ? nullptr : mixed,
-                        static_cast<__half*>(s_.x_half),
-                        half_only ? nullptr : s_.x_q8t, inject, n_tokens,
-                        c.hidden_size, c.hc_low_rank, stream_)) {
+      const bool use_inv = inv_rms_ready_;
+      const float* inv_ptr = inv_rms_ptr_;
+      const void* inv_res = inv_rms_res_;
+      const float* inv_gamma = inv_rms_gamma_;
+      const float* inv_block = inv_rms_block_;
+      const float* inv_w = inv_rms_w_;
+      inv_rms_ready_ = false;
+      if (use_inv) {
+        // Inject partials were written by the combine, so this projection is
+        // the only reader of the norm rows.
+        if (!inject_done || inv_ptr == nullptr || inv_res == nullptr ||
+            inv_gamma == nullptr ||
+            !HcMixF16Gemm(
+                m.up.data, reinterpret_cast<const __half*>(s_.hc_gate), nullptr,
+                nullptr, half_only || no_f32 ? nullptr : mixed,
+                static_cast<__half*>(s_.x_half),
+                half_only ? nullptr : s_.x_q8t, inject, n_tokens, c.hidden_size,
+                c.hc_low_rank, stream_, kTokGroupDefault, inv_res, inv_ptr,
+                inv_gamma, inv_block, inv_w)) {
+          AssignError(error_msg, "fused HC projection failed");
+          return false;
+        }
+      } else if (!HcMixF16Gemm(
+                     m.up.data, reinterpret_cast<const __half*>(s_.hc_gate),
+                     s_.xn_half,
+                     fused_inject && !inject_done ? m.inject.f32() : nullptr,
+                     half_only || no_f32 ? nullptr : mixed,
+                     static_cast<__half*>(s_.x_half),
+                     half_only ? nullptr : s_.x_q8t, inject, n_tokens,
+                     c.hidden_size, c.hc_low_rank, stream_)) {
         AssignError(error_msg, "fused HC projection failed");
         return false;
       }
     } else {
+      if (inv_rms_ready_) {
+        AssignError(error_msg, "inverse RMS rows have no fused mixer");
+        return false;
+      }
       HcMixEpilogueVec4F16(s_.xn_half, s_.hc_gate,
                            fused_inject ? m.inject.f32() : nullptr, mixed,
                            extras ? static_cast<__half*>(s_.x_half) : nullptr,
@@ -7052,7 +7131,9 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
             shexp_half_ready_, q8t_src_, q8t_rows_, q8t_cols_, half_src_,
             half_rows_, half_cols_, half_bf16_, xn_half_, inject_parts_,
             inject_fused_, q8_slot_, xn_q8_ready_, mixed_q8_ready_,
-            moe_fuse_pending_, mixed_fp4_src_, mixed_fp4_n_);
+            moe_fuse_pending_, mixed_fp4_src_, mixed_fp4_n_, inv_rms_ready_,
+            inv_rms_ptr_, inv_rms_res_, inv_rms_gamma_, inv_rms_block_,
+            inv_rms_w_);
         const auto before = std::apply(
             [](const auto&... fields) { return std::make_tuple(fields...); },
             dispatch);
@@ -7997,6 +8078,8 @@ bool Executor::ForwardBody(
   res16_live_ = false;
   res16_base_ = s_.res;
   res16_rows_ = n;
+  if (first_layer == 0)
+    inv_rms_ready_ = false;
   bool normed = false;  ///< xn holds the next mixer's grouped norm of res
   for (std::uint32_t il = first_layer; il < end_layer; ++il) {
     if (!session.CheckCancellation(error_msg))

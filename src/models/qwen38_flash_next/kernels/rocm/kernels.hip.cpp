@@ -12097,7 +12097,7 @@ struct AttentionProjectionOutput {
 template<int BM, int BN, int BK, int WM, int WN, bool kHcMix = false,
          bool kSsmConv = false, bool kAttention = false,
          bool kHalfWeights = false, bool kBf16 = false, bool kStrided = false,
-         bool kFixedOrder = false, bool kReg90 = false>
+         bool kFixedOrder = false, bool kReg90 = false, bool kInvRms = false>
 __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ y, std::size_t batch, std::size_t m, std::size_t k,
@@ -12105,7 +12105,9 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     void* mixed_q8 = nullptr, const float* conv_w = nullptr,
     float* conv_out = nullptr, AttentionProjectionOutput attention = {},
     std::uint32_t checkpoint_tokens = 0, std::size_t input_stride = 0,
-    std::uint32_t order = 0) {
+    std::uint32_t order = 0, const void* res16 = nullptr,
+    const float* inv_rms = nullptr, const float* gamma = nullptr,
+    const float* block = nullptr, const float* defer_w = nullptr) {
   static_assert(WM * WN == 8, "256 threads is 8 waves");
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   static_assert(!(kBf16 && kHalfWeights));
@@ -12537,9 +12539,38 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     const auto load_xn = [&](int j, int token_group, float4(&rows)[4]) {
       const std::size_t token = token_at(j, token_group);
       if (token < batch) {
+        if constexpr (kInvRms) {
+          const auto* bits = static_cast<const Bf16Bits*>(res16);
+          const bool deferred = block != nullptr;
+          float4 b{0.0F, 0.0F, 0.0F, 0.0F};
+          if (deferred)
+            b = *reinterpret_cast<const float4*>(block + token * hidden + h);
 #pragma unroll
-        for (unsigned stream = 0; stream < 4; ++stream)
-          rows[stream] = Load4(xn + token * m + stream * hidden + h);
+          for (unsigned stream = 0; stream < 4; ++stream) {
+            float4 r = LoadRes4(bits + token * m + stream * hidden + h);
+            const float sc = inv_rms[token * 4 + stream];
+            const float4 gm = *reinterpret_cast<const float4*>(
+                gamma + stream * hidden + h);
+            // A deferred combine normalized res + block * w and did not store
+            // that sum. The stored residual uses the rounded value directly.
+            if (deferred) {
+              const float ws = defer_w[token * 4 + stream];
+              r = float4{r.x + b.x * ws, r.y + b.y * ws, r.z + b.z * ws,
+                         r.w + b.w * ws};
+              rows[stream] = float4{r.x * sc * gm.x, r.y * sc * gm.y,
+                                    r.z * sc * gm.z, r.w * sc * gm.w};
+            } else {
+              rows[stream] = float4{__fmul_rn(r.x, __fmul_rn(gm.x, sc)),
+                                    __fmul_rn(r.y, __fmul_rn(gm.y, sc)),
+                                    __fmul_rn(r.z, __fmul_rn(gm.z, sc)),
+                                    __fmul_rn(r.w, __fmul_rn(gm.w, sc))};
+            }
+          }
+        } else {
+#pragma unroll
+          for (unsigned stream = 0; stream < 4; ++stream)
+            rows[stream] = Load4(xn + token * m + stream * hidden + h);
+        }
       }
     };
     load_xn(0, 0, xn_rows[0]);
@@ -12789,10 +12820,16 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
-                  std::uint32_t order) {
+                  std::uint32_t order, const void* res16, const float* inv_rms,
+                  const float* gamma, const float* block,
+                  const float* defer_w) {
+  const bool rebuild = xn == nullptr && res16 != nullptr &&
+                       inv_rms != nullptr && gamma != nullptr &&
+                       (block == nullptr || defer_w != nullptr);
   if (n_tokens < 96 ||
       !((hidden == 2560 && rank == 320) || (hidden == 2048 && rank == 256)) ||
-      up == nullptr || low_rank == nullptr || xn == nullptr ||
+      up == nullptr || low_rank == nullptr || (xn == nullptr && !rebuild) ||
+      (rebuild && inject_w != nullptr) ||
       (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
       (inject_w != nullptr && inject == nullptr)) {
     return false;
@@ -12817,35 +12854,83 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
         (n_tokens + (mode90 == 1 ? 127 : 63)) / (mode90 == 1 ? 128 : 64),
         4 * hidden / 256);
     if (mode90 == 1) {
-      hipLaunchKernelGGL(
-          (DenseF16GEMMKernel<256, 128, 2, 8, 1, true, false, false, false,
-                              false, false, false, true>),
-          alt, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-          4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
-          AttentionProjectionOutput{}, 0U, std::size_t{0}, order);
+      if (rebuild) {
+        hipLaunchKernelGGL(
+            (DenseF16GEMMKernel<256, 128, 2, 8, 1, true, false, false, false,
+                                false, false, false, true, true>),
+            alt, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+            4 * hidden, rank, nullptr, mixed_half, mixed_q8, nullptr, nullptr,
+            AttentionProjectionOutput{}, 0U, std::size_t{0}, order, res16,
+            inv_rms, gamma, block, defer_w);
+      } else {
+        hipLaunchKernelGGL(
+            (DenseF16GEMMKernel<256, 128, 2, 8, 1, true, false, false, false,
+                                false, false, false, true>),
+            alt, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+            4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
+            AttentionProjectionOutput{}, 0U, std::size_t{0}, order);
+      }
     } else if (mode90 == 2) {
-      hipLaunchKernelGGL(
-          (DenseF16GEMMKernel<256, 64, 2, 8, 1, true, false, false, false,
-                              false, false, false, true>),
-          alt, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-          4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
-          AttentionProjectionOutput{}, 0U, std::size_t{0}, order);
+      if (rebuild) {
+        hipLaunchKernelGGL(
+            (DenseF16GEMMKernel<256, 64, 2, 8, 1, true, false, false, false,
+                                false, false, false, true, true>),
+            alt, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+            4 * hidden, rank, nullptr, mixed_half, mixed_q8, nullptr, nullptr,
+            AttentionProjectionOutput{}, 0U, std::size_t{0}, order, res16,
+            inv_rms, gamma, block, defer_w);
+      } else {
+        hipLaunchKernelGGL(
+            (DenseF16GEMMKernel<256, 64, 2, 8, 1, true, false, false, false,
+                                false, false, false, true>),
+            alt, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+            4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
+            AttentionProjectionOutput{}, 0U, std::size_t{0}, order);
+      }
     } else if (mode90 == 3) {
-      hipLaunchKernelGGL(
-          (DenseF16GEMMKernel<256, 64, 2, 8, 1, true, false, false, false,
-                              false, false, false, false>),
-          alt, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-          4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
-          AttentionProjectionOutput{}, 0U, std::size_t{0}, order);
+      if (rebuild) {
+        hipLaunchKernelGGL(
+            (DenseF16GEMMKernel<256, 64, 2, 8, 1, true, false, false, false,
+                                false, false, false, false, true>),
+            alt, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+            4 * hidden, rank, nullptr, mixed_half, mixed_q8, nullptr, nullptr,
+            AttentionProjectionOutput{}, 0U, std::size_t{0}, order, res16,
+            inv_rms, gamma, block, defer_w);
+      } else {
+        hipLaunchKernelGGL(
+            (DenseF16GEMMKernel<256, 64, 2, 8, 1, true, false, false, false,
+                                false, false, false, false>),
+            alt, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+            4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
+            AttentionProjectionOutput{}, 0U, std::size_t{0}, order);
+      }
     }
   } else if ((Q4F16Bk2Mode() & 2u) != 0) {
     // Two K blocks per stage, eight row waves. Each step still walks K in
     // order, so every mixed row keeps its accumulation.
-    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 2, 8, 1, true>), grid,
-                       dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-                       4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr,
-                       nullptr, AttentionProjectionOutput{}, 0U, std::size_t{0},
-                       order);
+    if (rebuild) {
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<256, 128, 2, 8, 1, true, false, false, false,
+                              false, false, false, false, true>),
+          grid, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+          4 * hidden, rank, nullptr, mixed_half, mixed_q8, nullptr, nullptr,
+          AttentionProjectionOutput{}, 0U, std::size_t{0}, order, res16,
+          inv_rms, gamma, block, defer_w);
+    } else {
+      hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 2, 8, 1, true>), grid,
+                         dim3(kThreads), 0, stream, up, low_rank, mixed,
+                         n_tokens, 4 * hidden, rank, xn, mixed_half, mixed_q8,
+                         nullptr, nullptr, AttentionProjectionOutput{}, 0U,
+                         std::size_t{0}, order);
+    }
+  } else if (rebuild) {
+    hipLaunchKernelGGL(
+        (DenseF16GEMMKernel<256, 128, 1, 4, 2, true, false, false, false, false,
+                            false, false, false, true>),
+        grid, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+        4 * hidden, rank, nullptr, mixed_half, mixed_q8, nullptr, nullptr,
+        AttentionProjectionOutput{}, 0U, std::size_t{0}, order, res16, inv_rms,
+        gamma, block, defer_w);
   } else {
     hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, true>), grid,
                        dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
@@ -12935,7 +13020,8 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
   const auto launch = [&](auto kernel_fn, dim3 grid) {
     hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w, x, out,
                        batch, m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
-                       AttentionProjectionOutput{}, 0U, std::size_t{0}, order);
+                       AttentionProjectionOutput{}, 0U, std::size_t{0}, order,
+                       nullptr, nullptr, nullptr, nullptr, nullptr);
   };
   if (m <= 512 && batch >= 96) {
     constexpr int kBN = 128;
