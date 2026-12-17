@@ -1053,7 +1053,6 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_COPY_KV_ONLY", "1", kTuned}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_COPY_RAMP", "1", kTuned}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_PERIODIC_COPY", "1", kTuned}},
-    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_DRAFT_HEAD", "sidecar", kTuned}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_TUNED_EXPERTS", "1", kTuned}},
     // Prompt pass on the 2048-wide profile (Qwen4): the linear-attention
     // projection fused with its convolution, and the attention query and
