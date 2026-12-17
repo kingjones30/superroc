@@ -20,6 +20,8 @@ fail=0
 for e in "${SETS[@]}"; do
   name=${e%%|*}; vars=${e#*|}; mkdir -p "$W/$name"
   ( cd "$W/$name" && env $vars SUPERROC_TEST_THIN_ONLY=1 SUPERROC_TEST_WIDE27=1 "$T" > run.log 2>&1 ) || { echo "RUN-FAIL $name (exit $?)"; tail -3 "$W/$name/run.log"; fail=1; continue; }
+  # Which specialised routes ran (each prints one line per row count the first time).
+  echo "ROUTES $name: $(grep -o -E 'SUPERROC_FN_(WIDE38|WIDE34|GU27|GU35|INT35|EXPERT32|PLAN33|DOWN27)[^,(]*' "$W/$name/run.log" | sort | uniq -c | tr -s ' ' | tr '\n' ';')"
   for f in wide27.bin wide27-10.bin; do
     [ -s "$W/$name/$f" ] || { echo "MISSING $name $f"; fail=1; continue; }
     [ "$name" = base ] && continue
