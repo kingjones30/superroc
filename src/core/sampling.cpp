@@ -313,8 +313,12 @@ bool SamplerState::CanSelectArgmax(TokenId token,
     return false;
   if (!config_.constraint)
     return true;
+  // Padded vocabularies (Inkling 2) can argmax a token the constraint
+  // vocabulary has no entry for. It is never legal output, so report it as
+  // not selectable: every caller diverts to a masked host selection instead
+  // of failing the request.
   if (token >= config_.constraint->vocabulary->size())
-    throw std::out_of_range("target argmax exceeds the constraint vocabulary");
+    return false;
   // Keep full masks for closed JSON outputs: subsequent sampled requests
   // reuse them. Tool/prose grammars can reuse an already legal target argmax.
   return !config_.constraint->grammar->stop_only_when_complete_ &&
@@ -614,16 +618,18 @@ bool SamplerState::NeedsConstraintMask() const {
 std::vector<float> SamplerState::ConstrainedLogits(
     std::span<const float> logits, std::span<const TokenId> ids) const {
   const auto mask = config_.constraint->Allowed(constraint_state_);
+  // Padded models (Inkling 2) run logits rows wider than the tokenizer the
+  // constraint vocabulary was built from; the extra ids map to no text, so
+  // masking them off is exact. A narrower row would hide legal tokens, so it
+  // stays a hard error.
   if ((!ids.empty() && ids.size() != logits.size()) ||
-      (ids.empty() && logits.size() != mask->size()))
+      (ids.empty() && logits.size() < mask->size()))
     throw std::invalid_argument(
         "JSON constraint vocabulary differs from logits");
   std::vector<float> masked(logits.begin(), logits.end());
   for (std::size_t i = 0; i < masked.size(); ++i) {
     const auto token = ids.empty() ? static_cast<TokenId>(i) : ids[i];
-    if (token >= mask->size())
-      throw std::invalid_argument("invalid compact token ID");
-    if (!(*mask)[token] || IsBanned(token))
+    if (token >= mask->size() || !(*mask)[token] || IsBanned(token))
       masked[i] = -std::numeric_limits<float>::infinity();
   }
   return masked;
@@ -1085,9 +1091,14 @@ TokenId SamplerState::Sample(std::span<const float> logits) {
       throw std::invalid_argument("pending sample exceeds vocabulary");
     }
     const auto token = pending_sample_->token;
-    if (config_.constraint &&
-        !config_.constraint->Allowed(constraint_state_)->at(token))
-      throw std::runtime_error("pending sample violates JSON constraint");
+    if (config_.constraint) {
+      const auto mask = config_.constraint->Allowed(constraint_state_);
+      // A padded vocabulary can defer a token the constraint vocabulary has
+      // no entry for; it can never be legal output, so it violates the
+      // grammar exactly like a mask-rejected token.
+      if (token >= mask->size() || !(*mask)[token])
+        throw std::runtime_error("pending sample violates JSON constraint");
+    }
     pending_sample_.reset();
     return token;
   }
@@ -1206,7 +1217,10 @@ TokenId SamplerState::SampleGreedy(std::span<const float> logits) const {
 TokenId SamplerState::SampleConstrainedGreedy(
     std::span<const float> logits) const {
   const auto mask = config_.constraint->Allowed(constraint_state_);
-  if (logits.size() != mask->size())
+  // Padded models (Inkling 2) run logits rows wider than the constraint mask;
+  // the tail ids map to no text and can never be legal output, so the loop
+  // skips them. A narrower row would hide legal tokens: hard error.
+  if (logits.size() < mask->size())
     throw std::invalid_argument(
         "JSON constraint vocabulary differs from logits");
   // Read the mask directly: greedy constraints need neither a copied vocabulary
@@ -1215,8 +1229,8 @@ TokenId SamplerState::SampleConstrainedGreedy(
   TokenId best_token = 0;
   bool found = false;
   for (std::size_t index = 0; index < logits.size(); ++index) {
-    if (!(*mask)[index] || !std::isfinite(logits[index]) ||
-        IsBanned(static_cast<TokenId>(index)))
+    if (index >= mask->size() || !(*mask)[index] ||
+        !std::isfinite(logits[index]) || IsBanned(static_cast<TokenId>(index)))
       continue;
     const double value = penalty_counts_.empty()
                              ? static_cast<double>(logits[index])

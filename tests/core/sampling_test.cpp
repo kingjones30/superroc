@@ -628,6 +628,114 @@ void TestReasoningBudgetWithGrammar() {
 
 }  // namespace
 
+// A vocabulary of six pieces plus a logits row of twelve, as a padded model
+// (Inkling 2) hands them to the sampler: ids past the vocabulary are padding
+// and must be masked off, never sampled, and never a hard error.
+void TestConstraintToleratesPaddedLogits() {
+  const std::vector<std::string> pieces{
+      "thinking", "</think>", "{\"x\":", "true}", "prose", ""};
+  const std::size_t vocabulary = pieces.size();
+  auto binding = std::make_shared<TokenConstraint>();
+  binding->grammar = JsonConstraint::WithReasoning(JsonConstraint::Object());
+  binding->vocabulary = std::make_shared<ConstraintVocabulary>(
+      pieces.size(), [&](std::uint32_t i) {
+        return ConstraintVocabulary::Piece{pieces[i], i == 5};
+      });
+  SamplingConfig config;
+  config.constraint = binding;
+
+  // Greedy: the two largest logits sit on padding ids, so the winner is the
+  // best legal token, not the row argmax.
+  std::vector<float> wide(12, 0.0F);
+  wide[0] = 3.0F;
+  wide[9] = 9.0F;
+  wide[11] = 8.0F;
+  SamplerState greedy(config);
+  const TokenId greedy_token = greedy.Sample(wide);
+  Expect(greedy_token == 0,
+         "greedy constrained sampling never returns a padding id");
+
+  // Equal sizes keep today's selection exactly.
+  SamplerState equal(config);
+  Expect(equal.Sample(std::vector<float>{3, 0, 0, 0, 0, 0}) == greedy_token,
+         "an equal-size row keeps the unchanged greedy result");
+
+  // Sampled with a fixed seed: padding logits tower over the row, and the
+  // draw is still the token the equal-size row draws.
+  SamplingConfig sampled_config = config;
+  sampled_config.temperature = 0.8F;
+  sampled_config.seed = 7;
+  std::vector<float> sampled_wide(12, 0.5F);
+  sampled_wide[0] = 2.0F;
+  sampled_wide[4] = 1.0F;
+  sampled_wide[7] = 6.0F;
+  sampled_wide[10] = 5.0F;
+  SamplerState padded(sampled_config);
+  const TokenId drawn = padded.Sample(sampled_wide);
+  Expect(drawn < vocabulary,
+         "sampled constrained requests never draw a padding id");
+  SamplerState exact(sampled_config);
+  const std::vector<float> sampled_exact(sampled_wide.begin(),
+                                         sampled_wide.begin() + 6);
+  Expect(exact.Sample(sampled_exact) == drawn,
+         "a fixed seed draws the same token with and without padding");
+
+  // A compact proposal carrying a padding id is masked, not rejected.
+  SamplerState compact(config);
+  const std::vector<TokenId> ids{0, static_cast<TokenId>(vocabulary + 3)};
+  const std::vector<float> shortlist{1.0F, 5.0F};
+  Expect(compact.Distribution(shortlist, ids).best_token() == 0,
+         "a padding shortlist entry is dropped, not an error");
+
+  // A padding argmax is refused so the caller selects host-side instead.
+  SamplerState gate(config);
+  bool gate_threw = false;
+  bool padding_selectable = true;
+  try {
+    padding_selectable =
+        gate.CanSelectArgmax(static_cast<TokenId>(vocabulary + 3));
+  } catch (const std::out_of_range&) {
+    gate_threw = true;
+  }
+  Expect(!gate_threw && !padding_selectable,
+         "a padding argmax is rejected, not an error");
+
+  // A deferred padding token can never be legal output.
+  SamplerState deferred(config);
+  deferred.DeferSample(static_cast<TokenId>(vocabulary + 1));
+  bool deferred_threw = false;
+  try {
+    (void)deferred.Sample(wide);
+  } catch (const std::runtime_error& error) {
+    const std::string_view what(error.what());
+    deferred_threw = what.find("pending sample violates JSON constraint") !=
+                     std::string_view::npos;
+  }
+  Expect(deferred_threw, "a deferred padding token violates the grammar");
+
+  // Narrower rows than the mask stay a hard error, with the same message.
+  bool greedy_narrow = false;
+  try {
+    (void)SamplerState(config).Sample(std::vector<float>(5, 0.0F));
+  } catch (const std::invalid_argument& error) {
+    greedy_narrow =
+        std::string_view(error.what())
+            .find("JSON constraint vocabulary differs from logits") !=
+        std::string_view::npos;
+  }
+  Expect(greedy_narrow, "a greedy row narrower than the mask still throws");
+  bool sampled_narrow = false;
+  try {
+    (void)SamplerState(sampled_config).Sample(std::vector<float>(5, 0.0F));
+  } catch (const std::invalid_argument& error) {
+    sampled_narrow =
+        std::string_view(error.what())
+            .find("JSON constraint vocabulary differs from logits") !=
+        std::string_view::npos;
+  }
+  Expect(sampled_narrow, "a sampled row narrower than the mask still throws");
+}
+
 int main() {
   TestReasoningBudgetForcesTheEnd();
   TestEarlyEndAndNoBudget();
@@ -652,6 +760,7 @@ int main() {
   TestReasoningWordBanEmptyMatchSet();
   TestReasoningWordBanDraftRejected();
   TestReasoningBudgetGuardMessageBanCombined();
+  TestConstraintToleratesPaddedLogits();
   std::cout << "sampling_test passed\n";
   return 0;
 }
