@@ -1,7 +1,7 @@
 #!/bin/bash
 # wide_routes_check.sh TEST_BINARY : the 4-8-row expert routes at 7 and 10 slots per token, byte for byte against the generic
 # route. Runs the expert ops test (SUPERROC_TEST_THIN_ONLY=1 SUPERROC_TEST_WIDE27=1) once per switch set in its own folder and
-# compares wide27.bin (7 slots) and wide27-10.bin (10 slots) with the run without switches. Needs a GPU.
+# compares wide27.bin (7 slots), wide27-10.bin (10) and wide27-6.bin (6) with the run without switches. Needs a GPU.
 set -u
 T=$(readlink -f "${1:?test binary}"); W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 SETS=(
@@ -22,7 +22,7 @@ for e in "${SETS[@]}"; do
   ( cd "$W/$name" && env $vars SUPERROC_TEST_THIN_ONLY=1 SUPERROC_TEST_WIDE27=1 "$T" > run.log 2>&1 ) || { echo "RUN-FAIL $name (exit $?)"; tail -3 "$W/$name/run.log"; fail=1; continue; }
   # Which specialised routes ran (each prints one line per row count the first time).
   echo "ROUTES $name: $(grep -o -E 'SUPERROC_FN_(WIDE38|WIDE34|GU27|GU35|INT35|EXPERT32|PLAN33|DOWN27)[^,(]*' "$W/$name/run.log" | sort | uniq -c | tr -s ' ' | tr '\n' ';')"
-  for f in wide27.bin wide27-10.bin; do
+  for f in wide27.bin wide27-10.bin wide27-6.bin; do
     [ -s "$W/$name/$f" ] || { echo "MISSING $name $f"; fail=1; continue; }
     [ "$name" = base ] && continue
     if cmp -s "$W/base/$f" "$W/$name/$f"; then echo "EQUAL $name $f"; else echo "DIFF $name $f"; fail=1; fi

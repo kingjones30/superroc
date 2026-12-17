@@ -5093,7 +5093,7 @@ __device__ __forceinline__ void fn_gu_body38(
 #pragma clang fp contract(off)
 #endif
     static_assert(F >= 1 && F <= 4);
-    static_assert(Used == 7 || Used == 10, "slots per token");
+    static_assert(Used == 6 || Used == 7 || Used == 10, "slots per token");
     int token[F];
 #pragma unroll
     for (int m = 0; m < F; ++m) token[m] = (f[m] * ((65536 + Used - 1) / Used)) >> 16;
@@ -5335,7 +5335,7 @@ template<bool Int35, int Used = 7>
 __global__ void fn_wide34_down(const uint8_t* down, const unsigned long long* recs,
                                const float* weights_d, const int8_t* hq,
                                const float* hd, float* y, int m) {
-    static_assert(Used == 7 || Used == 10, "slots per token");
+    static_assert(Used == 6 || Used == 7 || Used == 10, "slots per token");
     constexpr int type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
     constexpr int k = 2560, ff = 640, nb = 20, tsz = 17, group = 2;
     constexpr int stride = tsz * group, rb = tsz * nb;
@@ -6002,7 +6002,7 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
         if (q465) {
             launch_plan65(ids_d, n_slots, n_expert, rec, moe_rc_m, stream);
         } else if (enable_plan33 && qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
-            k == 2560 && n_ff == 640 && (n_used == 7 || (n_used == 10 && n_slots <= 64)) && group == 2 &&
+            k == 2560 && n_ff == 640 && (n_used == 6 || n_used == 7 || (n_used == 10 && n_slots <= 64)) && group == 2 &&
             n_expert > 0 && n_expert <= 1024 && n_tokens >= 4 && n_tokens <= 8) {
             launch_plan33(ids_d, n_slots, n_expert, rec, moe_rc_m, stream);
             static thread_local unsigned logged33 = 0;
@@ -6028,7 +6028,7 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
             return value && strcmp(value, "1") == 0;
         }();
         const bool eligible_gu = enable_fn_gu && k == 2560 && n_ff == 640 && rb_k == 1360 &&
-            (n_used == 7 || n_used == 10) && group == 2 && n_tokens >= 4 && n_tokens <= 8 &&
+            (n_used == 6 || n_used == 7 || n_used == 10) && group == 2 && n_tokens >= 4 && n_tokens <= 8 &&
             qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
         static const int gu35 = [] {
             const char* v = ::superroc::core::GetEnv("SUPERROC_FN_GU35");
@@ -6105,10 +6105,14 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
                 const auto* u = static_cast<const uint8_t*>(up);
                 if (wide38 == 1 && n_used == 10) {
                     fn_once_gu38<4, 10><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
+                } else if (wide38 == 1 && n_used == 6) {
+                    fn_once_gu38<4, 6><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
                 } else if (wide38 == 1) {
                     fn_once_gu38<4><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
                 } else if (n_used == 10) {
                     fn_once_gu38<2, 10><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
+                } else if (n_used == 6) {
+                    fn_once_gu38<2, 6><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
                 } else {
                     fn_once_gu38<2><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
                 }
@@ -6192,7 +6196,7 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
             return value && strcmp(value, "1") == 0;
         }();
         const bool fn_lanes = enable_fn_lanes && k == 2560 && n_ff == 640 &&
-            (n_used == 7 || n_used == 10) && group == 2 && n_tokens >= 4 && n_tokens <= 8 &&
+            (n_used == 6 || n_used == 7 || n_used == 10) && group == 2 && n_tokens >= 4 && n_tokens <= 8 &&
             qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
         static const int waves34 = [] {
             const char* v = ::superroc::core::GetEnv("SUPERROC_FN_WIDE34");
@@ -6210,6 +6214,9 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
               if (n_used == 10) {
                 fn_wide34_down<true, 10><<<1280, 32 * waves34, 0, stream>>>(
                     static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
+              } else if (n_used == 6) {
+                fn_wide34_down<true, 6><<<1280, 32 * waves34, 0, stream>>>(
+                    static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
               } else {
                 fn_wide34_down<true><<<1280, 32 * waves34, 0, stream>>>(
                     static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
@@ -6217,6 +6224,9 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
             } else {
               if (n_used == 10) {
                 fn_wide34_down<false, 10><<<1280, 32 * waves34, 0, stream>>>(
+                    static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
+              } else if (n_used == 6) {
+                fn_wide34_down<false, 6><<<1280, 32 * waves34, 0, stream>>>(
                     static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
               } else {
                 fn_wide34_down<false><<<1280, 32 * waves34, 0, stream>>>(

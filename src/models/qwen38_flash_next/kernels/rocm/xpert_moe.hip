@@ -2123,7 +2123,7 @@ extern "C" int superroc_xpert_moe50(const void* gate, const void* up, const void
   if (!gate || !up || !down || !xq || !xd || !ids || !weights || !y ||
       !hq || !hd || !rc || !shared_w || !shared_q || !shared_out ||
       shared_out == y || rows < 1 || rows > 3 || stride < 20 ||
-      (used != 7 && used != 10) ||
+      (used != 6 && used != 7 && used != 10) ||
       experts < 1 || experts > 512 ||
       ((reinterpret_cast<uintptr_t>(shared_w) |
         reinterpret_cast<uintptr_t>(shared_q)) & 1u)) return SUPERROC_FP4_ERR_ARG;
@@ -2133,6 +2133,10 @@ extern "C" int superroc_xpert_moe50(const void* gate, const void* up, const void
   const dim3 by_rank(static_cast<unsigned>(rows), static_cast<unsigned>(used), 20);
   if (used == 10) {
     xp_k_moe_half37<4, 0, 10><<<by_rank,128,0,stream>>>(
+        static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
+        xq, xd, ids, hq, hd, 0.0f, experts, rc);
+  } else if (used == 6) {
+    xp_k_moe_half37<4, 0, 6><<<by_rank,128,0,stream>>>(
         static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
         xq, xd, ids, hq, hd, 0.0f, experts, rc);
   } else {
@@ -2145,6 +2149,9 @@ extern "C" int superroc_xpert_moe50(const void* gate, const void* up, const void
       if (used == 10)
         xp_k_moe_slots34<1, false, true, 10><<<1646, 224, 0, stream>>>(
             d, ids, weights, hq, hd, y, experts, rc, shared);
+      else if (used == 6)
+        xp_k_moe_slots34<1, false, true, 6><<<1646, 224, 0, stream>>>(
+            d, ids, weights, hq, hd, y, experts, rc, shared);
       else
         xp_k_moe_slots34<1, false, true><<<1646, 224, 0, stream>>>(
             d, ids, weights, hq, hd, y, experts, rc, shared);
@@ -2153,6 +2160,9 @@ extern "C" int superroc_xpert_moe50(const void* gate, const void* up, const void
       if (used == 10)
         xp_k_moe_slots34<2, false, true, 10><<<1646, 224, 0, stream>>>(
             d, ids, weights, hq, hd, y, experts, rc, shared);
+      else if (used == 6)
+        xp_k_moe_slots34<2, false, true, 6><<<1646, 224, 0, stream>>>(
+            d, ids, weights, hq, hd, y, experts, rc, shared);
       else
         xp_k_moe_slots34<2, false, true><<<1646, 224, 0, stream>>>(
             d, ids, weights, hq, hd, y, experts, rc, shared);
@@ -2160,6 +2170,9 @@ extern "C" int superroc_xpert_moe50(const void* gate, const void* up, const void
     case 3:
       if (used == 10)
         xp_k_moe_slots34<3, false, true, 10><<<1646, 224, 0, stream>>>(
+            d, ids, weights, hq, hd, y, experts, rc, shared);
+      else if (used == 6)
+        xp_k_moe_slots34<3, false, true, 6><<<1646, 224, 0, stream>>>(
             d, ids, weights, hq, hd, y, experts, rc, shared);
       else
         xp_k_moe_slots34<3, false, true><<<1646, 224, 0, stream>>>(

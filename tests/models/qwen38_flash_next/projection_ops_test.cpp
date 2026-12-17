@@ -1280,7 +1280,7 @@ void CheckMtpOutputHead(float input_scale) {
 
 void CheckPack33() {
   std::uint32_t seed = 4103;
-  for (const int used : {7, 10})
+  for (const int used : {6, 7, 10})
     for (int m = 1; m <= 8; ++m)
       for (int p = 0; p < 6; ++p) {
         std::vector<float> logits(513 * m), values(640 * m);

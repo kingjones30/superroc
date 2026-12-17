@@ -5569,7 +5569,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   if (enable_shared31 && !last_only && !MatrixRows(n_tokens) &&
       !ExpertMatrixRows(n_tokens) && n_tokens >= 1 && n_tokens <= 8 &&
       c.hidden_size == 2560 && c.num_experts == 512 &&
-      (used == 7 || used == 10) &&
+      (used == 6 || used == 7 || used == 10) &&
       l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
       l.router.type == GgmlType::kQ8_0 && l.router.rows == 513 &&
       l.shexp_gate.type == GgmlType::kQ8_0 && l.shexp_gate.rows == 640 &&
@@ -5730,7 +5730,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
         !MatrixRows(n_tokens) && !last_only && XpertFuse() &&
         XpertSlotWalkRows(n_tokens) && XpertGuRows() == 2 &&
         c.hidden_size == 2560 && c.expert_ff == 640 && c.num_experts == 512 &&
-        (ActiveExperts() == 7 || ActiveExperts() == 10) && !l.gu48 &&
+        (ActiveExperts() == 6 || ActiveExperts() == 7 ||
+         ActiveExperts() == 10) && !l.gu48 &&
         l.shexp_down.experts == 1 && l.shexp_down.row_group == 1 &&
         l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
         l.ffn_up_exps.type == l.ffn_gate_exps.type &&

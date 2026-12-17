@@ -105,7 +105,7 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
   const char* opt50 = std::getenv("SUPERROC_FN_MOE50");
   const bool fusion = opt50 && std::strcmp(opt50, "1") == 0 && group == 2 &&
                       qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && sh.k == 2560 &&
-                      (sh.used == 7 || sh.used == 10) && sh.n_ff == 640 &&
+                      (sh.used == 6 || sh.used == 7 || sh.used == 10) && sh.n_ff == 640 &&
                       sh.experts == 32;
   std::uint8_t* w50 = nullptr;
   float *in50 = nullptr, *ref50 = nullptr, *out50 = nullptr;
@@ -143,10 +143,10 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
   }
 
   // SUPERROC_TEST_WIDE27=1: rows 1-8 through the grouped route, rows 4-8
-  // written to wide27.bin (7 slots) or wide27-10.bin (10 slots) for a
+  // written to wide27.bin (7 slots), wide27-10.bin (10) or wide27-6.bin (6) for a
   // byte comparison across switch sets (wide_routes_check.sh).
   const bool wide = std::getenv("SUPERROC_TEST_WIDE27") && group == 2 &&
-                    (sh.used == 7 || sh.used == 10) && sh.experts == 32 &&
+                    (sh.used == 6 || sh.used == 7 || sh.used == 10) && sh.experts == 32 &&
                     sh.k == 2560;
   const int max_m = wide ? 8 : 3;
   std::vector<float> x(static_cast<std::size_t>(max_m) * sh.k);
@@ -230,7 +230,7 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
              "download ref");
     if (wide) {
       if (m >= 4) {
-        auto* f = std::fopen(sh.used == 10 ? "wide27-10.bin" : "wide27.bin",
+        auto* f = std::fopen(sh.used == 10 ? "wide27-10.bin" : sh.used == 6 ? "wide27-6.bin" : "wide27.bin",
                              m == 4 ? "wx" : "ab");
         const auto count = static_cast<std::size_t>(m) * sh.k;
         if (!f || std::fwrite(a.data(), sizeof(float), count, f) != count ||
@@ -889,11 +889,14 @@ int main() {
     if (std::getenv("SUPERROC_TEST_THIN_ONLY") != nullptr) {
       const Shape thin{"flashnext-7", 2560, 640, 32, 7};
       const Shape thin10{"flashnext-10t", 2560, 640, 32, 10};
+      const Shape thin6{"flashnext-6t", 2560, 640, 32, 6};
       int errors = 0;
       for (int group : {1, 2, 4}) {
         errors += RunShape(thin, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, group, stream);
         errors +=
             RunShape(thin10, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, group, stream);
+        errors +=
+            RunShape(thin6, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, group, stream);
       }
       CheckHip(hipStreamDestroy(stream), "destroy stream");
       std::printf("Thin FFN failures=%d\n", errors);
