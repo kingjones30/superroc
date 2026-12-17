@@ -51,9 +51,11 @@ inline constexpr std::array<ModelFamily, 14> kModelFamilies{{
     {ModelFamilyId::kQwen4Exp, "qwen4exp", false, "", ""},
     {ModelFamilyId::kDeepSeek4, "deepseek4", false, "", ""},
     {ModelFamilyId::kBailingMoe3, "bailingmoe3", false, "", ""},
+    // Muse Glimmer accepts only DFlash2 drafting via --speculative dflash2;
+    // the serve loader enforces that backend-by-backend (there is no MTP
+    // head), so the blanket refusal stays empty.
     {ModelFamilyId::kMuseGlimmer, "muse-glimmer", false,
-     "muse-glimmer does not support vision",
-     "muse-glimmer speculative decoding is not in S0/S1 (no MTP)"},
+     "muse-glimmer does not support vision", ""},
     // LFM2 families accept only DSpark drafting via --speculative dflash2;
     // the serve loader enforces that backend-by-backend (there is no MTP
     // head), so the blanket refusal stays empty.

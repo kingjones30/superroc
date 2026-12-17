@@ -3,6 +3,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -83,6 +85,46 @@ struct GlimmerLaunchStatus {
                                                             float scale,
                                                             float cap,
                                                             hipStream_t stream);
+
+/// SUPERROC_GLIMMER_SPLITK=1 takes the split-K flash-decoding
+/// attention kernel; unset and every other value keep the one-block-per-head
+/// kernel. Opt-in because split-K sums in a different order: greedy text
+/// differs from the old kernel (2/6 text, 3/6 code identical), so it needs a
+/// decode-path quality check and King's OK before it can be the default.
+/// Read once (static), so A/B needs a restart.
+inline bool GlimmerSplitKEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_GLIMMER_SPLITK");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+  }();
+  return enabled;
+}
+
+/// SUPERROC_GLIMMER_VERIFY_ATTN_ROWS=0 takes the per-row verify
+/// attention loop; unset and every other value take the one-launch rows form
+/// (FlintSplitKernelRowsA + FlintCombineKernelRowsB). The rows form is
+/// bitwise the per-row loop, so this only trades launch count, never bits.
+/// Read once (static), so A/B needs a restart.
+inline bool GlimmerVerifyAttnRowsOn() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_GLIMMER_VERIFY_ATTN_ROWS");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+  }();
+  return enabled;
+}
+
+/// out[i] *= sigmoid(gate[i]) over num_heads * head_dim.
+/// The flint split-K kernel has no gate input, so glimmer folds its
+/// attention-output gate (GlimmerAttendQuery's exact op) after the combine.
+/// A null gate is a no-op success.
+[[nodiscard]] GlimmerLaunchStatus LaunchGlimmerApplyAttnGate(
+    float* out, const float* gate, std::uint32_t num_heads,
+    std::uint32_t head_dim, hipStream_t stream);
+
+/// true when this config can decode through the flint split-K
+/// kernel (fixed head_dim 128, group width 16). Anything else keeps the old
+/// one-block-per-head kernel.
+[[nodiscard]] bool GlimmerUseSplitK(const models::QwenModelWeights& weights);
 
 /// GLIMMER: one decode step. Throws before any kernel if an index is illegal.
 /// Does not enter HIP graph capture.

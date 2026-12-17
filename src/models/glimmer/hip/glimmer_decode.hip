@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "src/models/flint/hip/flint_attention.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
@@ -356,6 +357,20 @@ __global__ void GlimmerPrefillAttentionKernel(
                      num_kv_heads, head_dim, s_scores, s_scratch);
 }
 
+// glimmer's attention-output gate (GlimmerAttendQuery's exact
+// op: ctx *= sigmoid(g)) folded after the flint split-K combine, which has
+// no gate input.
+__global__ void GlimmerAttnGateKernel(float* __restrict__ out,
+                                      const float* __restrict__ gate,
+                                      std::size_t elems) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= elems) {
+    return;
+  }
+  out[idx] *= 1.0F / (1.0F + expf(-gate[idx]));
+}
+
 __global__ void GlimmerScaleSoftcapKernel(float* __restrict__ logits,
                                           std::size_t count, float scale,
                                           float cap) {
@@ -567,6 +582,36 @@ GlimmerLaunchStatus LaunchGlimmerScaleSoftcap(float* logits, std::size_t count,
   return CheckLaunch("glimmer scale softcap launch failed");
 }
 
+GlimmerLaunchStatus LaunchGlimmerApplyAttnGate(float* out, const float* gate,
+                                               std::uint32_t num_heads,
+                                               std::uint32_t head_dim,
+                                               hipStream_t stream) {
+  if (out == nullptr || num_heads == 0 || head_dim == 0) {
+    return Bad("glimmer attention gate refused by host audit");
+  }
+  if (gate == nullptr) {
+    return Ok();
+  }
+  std::size_t elems = 0;
+  if (!Mul(num_heads, head_dim, &elems)) {
+    return Bad("glimmer attention gate index overflow");
+  }
+  const std::size_t grid = (elems + kBlock - 1U) / kBlock;
+  GlimmerAttnGateKernel<<<grid, kBlock, 0, stream>>>(out, gate, elems);
+  return CheckLaunch("glimmer attention gate launch failed");
+}
+
+// true when this config can decode through the flint split-K
+// kernel (fixed head_dim 128, group width 16). Anything else keeps the old
+// one-block-per-head kernel.
+bool GlimmerUseSplitK(const models::QwenModelWeights& weights) {
+  const auto& config = weights.config;
+  return GlimmerSplitKEnabled() && config.head_dim == 128 &&
+         config.num_key_value_heads != 0 &&
+         (config.num_attention_heads % config.num_key_value_heads) == 0 &&
+         config.num_attention_heads / config.num_key_value_heads <= 16;
+}
+
 void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
                               const models::QwenModelWeights& weights,
                               tokenization::TokenId token_id, std::uint32_t pos,
@@ -659,12 +704,38 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
         scratch.attention.k.data(), scratch.attention.v.data(), arena.d_kv_cache,
         v_cache, layer_index, pos, arena.GetMaxContext(),
         config.num_key_value_heads, config.head_dim, kv, plane, arena.stream));
-    Require(LaunchGlimmerWindowAttention(
-        scratch.attention.q.data(), scratch.ssm.gate.data(), arena.d_kv_cache,
-        v_cache, scratch.ssm.out.data(), layer_index, pos,
-        config.LayerSwaWindow(layer_index), arena.GetMaxContext(),
-        config.num_attention_heads, config.num_key_value_heads, config.head_dim,
-        attention, attention, plane, attention, arena.stream));
+    // split-K flash-decoding attention for sliding (window
+    // 2048) and full layers. d_pos reuses the position word the step already
+    // copied to prompt_tokens[1] (the flint_decode.hip:166 trick). Glimmer
+    // has no sinks; the gate folds after the combine.
+    if (GlimmerUseSplitK(weights)) {
+      const std::uint32_t* d_pos = scratch.decode.prompt_tokens.data() + 1;
+      const std::uint32_t n_splits =
+          config.LayerSwaWindow(layer_index) == 0U ? 32U : 16U;
+      const auto split = LaunchFlintDecodeAttention(
+          scratch.attention.q.data(), arena.d_kv_cache, v_cache,
+          scratch.ssm.out.data(), layer_index, d_pos,
+          config.LayerSwaWindow(layer_index), arena.GetMaxContext(),
+          config.num_attention_heads, config.num_key_value_heads,
+          config.head_dim, n_splits, arena.d_lfm2_attn_partial, nullptr,
+          arena.stream);
+      if (!split.ok) {
+        throw std::runtime_error(split.error != nullptr
+                                     ? split.error
+                                     : "glimmer split-K attention failed");
+      }
+      Require(LaunchGlimmerApplyAttnGate(
+          scratch.ssm.out.data(), scratch.ssm.gate.data(),
+          config.num_attention_heads, config.head_dim, arena.stream));
+    } else {
+      Require(LaunchGlimmerWindowAttention(
+          scratch.attention.q.data(), scratch.ssm.gate.data(),
+          arena.d_kv_cache, v_cache, scratch.ssm.out.data(), layer_index, pos,
+          config.LayerSwaWindow(layer_index), arena.GetMaxContext(),
+          config.num_attention_heads, config.num_key_value_heads,
+          config.head_dim, attention, attention, plane, attention,
+          arena.stream));
+    }
     LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
                scratch.ssm.out.data(), scratch.attention.output.data(), hidden,
                attention, arena.stream);
@@ -692,6 +763,16 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
                   arena.stream);
     LaunchResidualAdd(scratch.decode.hidden.data(), scratch.decode.normed.data(),
                       scratch.decode.hidden.data(), hidden, arena.stream);
+    // DFlash2 target-layer tap, same point as the Flint/Llama decode
+    // step (layer output after the FFN residual add).
+    if (const auto tap = arena.GetTargetLayerCaptureIndex(layer_index);
+        tap.has_value()) {
+      if (hipMemcpyAsync(arena.d_target_layer_features + (*tap * hidden),
+                         scratch.decode.hidden.data(), hidden * sizeof(float),
+                         hipMemcpyDeviceToDevice, arena.stream) != hipSuccess) {
+        throw std::runtime_error("glimmer target-layer tap copy failed");
+      }
+    }
   }
 
   if (!compute_logits) {

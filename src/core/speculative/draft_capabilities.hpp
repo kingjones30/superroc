@@ -41,6 +41,8 @@ namespace superroc::speculative {
       // The standalone serial lookup experiment is separately gated.
       return {.dflash2 = true, .dspark = true, .dflash2_dspark = true};
     case Family::kMuseGlimmer:
+      // DFlash2 drafter (taps after each layer's FFN residual add).
+      return {.dflash2 = true};
     case Family::kRaon1:
     case Family::kMiniCpm5Moe:
     case Family::kCohere2Moe:

@@ -559,6 +559,9 @@ public:
   // KAT S3/S4: qwen35moe MoE scratch (allocated only when config_.is_moe).
   float* d_moe_logits{nullptr};
   float* d_lfm2_attn_partial{nullptr};
+  // Muse Glimmer split-K verify: one device position word per verify row (8
+  // words; allocated only when config_.attention_only).
+  std::uint32_t* d_glimmer_split_pos{nullptr};
   // Flint: load-time F16 copy of every layer's MoE router matrix,
   // [num_layers][expert_count][hidden_size] halves (layer l at byte offset
   // l * expert_count * hidden_size * 2). Filled once by
@@ -1221,6 +1224,14 @@ private:
   // Flint: rows 2..8 through the exact single-token decode arithmetic with
   // shared weight reads; each row writes its KV at its final position, and
   // there is no recurrent state to roll back.
+  // Muse Glimmer rows 2..8 through the exact single-token decode
+  // arithmetic (ExecuteGlimmerDecodeStep ops): FP4 projections share weight
+  // reads through superroc_fp4_gemv_verify_m; norms, rope, KV writes and
+  // attention match decode row by row. Commit is bookkeeping only.
+  [[nodiscard]] std::vector<tokenization::TokenId>
+  ForwardGlimmerVerificationChunk(
+      std::span<const tokenization::TokenId> candidate_tokens,
+      std::uint32_t start_pos, bool capture_logits);
   [[nodiscard]] std::vector<tokenization::TokenId> ForwardFlintVerificationRows(
       std::span<const tokenization::TokenId> tokens, std::uint32_t start_pos,
       bool capture_logits);

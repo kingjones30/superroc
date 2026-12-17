@@ -2417,19 +2417,31 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardVerificationChunk(
     return ForwardInkling2VerificationRows(candidate_tokens, start_pos,
                                            capture_logits);
   }
-  if (!weights_.config.lfm2 && !weights_.config.flint) {
+  // Muse Glimmer (attention_only): rows 2..8 run the exact batched
+  // ForwardGlimmerVerificationChunk (shared FP4 weight reads, decode's
+  // kernels per row); other sizes take the exact per-row loop below.
+  if (weights_.config.attention_only && candidate_tokens.size() >= 2 &&
+      candidate_tokens.size() <= 8 &&
+      candidate_tokens.size() <= arena_.GetMaxBatch()) {
+    return ForwardGlimmerVerificationChunk(candidate_tokens, start_pos,
+                                           capture_logits);
+  }
+  if (!weights_.config.lfm2 && !weights_.config.flint &&
+      !weights_.config.attention_only) {
     return ForwardDecodeEquivalentVerificationChunk(candidate_tokens, start_pos,
                                                     capture_logits);
   }
-  // LFM2 and Flint: the batched verifier kernels assume the Qwen DeltaNet
-  // layer stack. Verify with the exact single-token decode arithmetic instead;
-  // acceptance still decides which of these rows stay committed, and the
-  // conv-state rollback in SaveState/RestoreState undoes the rest.
+  // LFM2, Flint and Muse Glimmer: the batched verifier kernels assume the
+  // Qwen DeltaNet layer stack. Verify with the exact single-token decode
+  // arithmetic instead; acceptance still decides which of these rows stay
+  // committed, and the conv-state rollback in SaveState/RestoreState undoes
+  // the rest.
   lfm2_rows_verified_ = false;
   // MiniCPM5 on the Flint chassis verifies with the single-token steps below:
   // the Flint rows pass has no attention gate.
-  if (candidate_tokens.size() >= 2 && candidate_tokens.size() <= 8 &&
-      Lfm2VerifyBatchOn() && !weights_.config.minicpm5) {
+  if (!weights_.config.attention_only && candidate_tokens.size() >= 2 &&
+      candidate_tokens.size() <= 8 && Lfm2VerifyBatchOn() &&
+      !weights_.config.minicpm5) {
     return weights_.config.flint
                ? ForwardFlintVerificationRows(candidate_tokens, start_pos,
                                               capture_logits)
@@ -2479,14 +2491,15 @@ void QwenGpuExecutor::CommitVerificationChunk(
     inkling_rows_verified_ = false;
     return;
   }
-  // llama and Flint have no recurrent state to rebuild, and their
-  // verification forward already wrote the committed rows' KV at their final
-  // positions (the same state a fully-accepted chunk keeps). Rejected rows sit
-  // beyond the committed position and are overwritten by the next forward,
-  // which writes KV before reading it. Re-forwarding the committed prefix
-  // through single-token decode would cost one full weight pass per token and
-  // erase the speculation gain, so commit is bookkeeping only here.
-  if (weights_.config.llama || weights_.config.flint) {
+  // llama, Flint and Muse Glimmer have no recurrent state to rebuild, and
+  // their verification forward already wrote the committed rows' KV at their
+  // final positions (the same state a fully-accepted chunk keeps). Rejected
+  // rows sit beyond the committed position and are overwritten by the next
+  // forward, which writes KV before reading it. Re-forwarding the committed
+  // prefix through single-token decode would cost one full weight pass per
+  // token and erase the speculation gain, so commit is bookkeeping only here.
+  if (weights_.config.llama || weights_.config.flint ||
+      weights_.config.attention_only) {
     replaying_ssm_state_ = false;
     arena_.DisableSsmReplayCapture();
     HIP_CHECK(hipStreamSynchronize(arena_.stream));

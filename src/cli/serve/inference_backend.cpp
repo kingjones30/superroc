@@ -5782,12 +5782,14 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                           "drafter (--dflash-model); it has no MTP head");
       return false;
     }
-    // plain Llama and Flint accept only DFlash2 drafting, for the same
-    // reason as LFM2 (no MTP head in the target file).
+    // plain Llama, Flint and Muse Glimmer accept only DFlash2 drafting, for
+    // the same reason as LFM2 (no MTP head in the target file).
     if ((superroc::core::IsModelFamily(arch,
                                        superroc::core::ModelFamilyId::kLlama) ||
          superroc::core::IsModelFamily(
-             arch, superroc::core::ModelFamilyId::kFlint)) &&
+             arch, superroc::core::ModelFamilyId::kFlint) ||
+         superroc::core::IsModelFamily(
+             arch, superroc::core::ModelFamilyId::kMuseGlimmer)) &&
         speculative_config.backend != TextSpeculativeBackend::kDisabled &&
         speculative_config.backend != TextSpeculativeBackend::kDFlash) {
       SetError(error, std::string(arch) +

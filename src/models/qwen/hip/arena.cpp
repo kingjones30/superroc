@@ -2190,12 +2190,23 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     // LFM2 / Flint: split-K decode-attention scratch (n_splits max 128;
     // K3 sweeps SUPERROC_FLINT_SPLITS_FULL up to 128 on the F16 reader).
     // Flint's verify rows keep up to eight rows' partials at once.
-    if (config_.lfm2 || config_.flint || config_.llama) {
-      const std::size_t splits = config_.flint ? kFlintAttnPartialSplits : 128U;
+    // Muse Glimmer decodes and verifies through the same fp32 split-K
+    // kernel when SUPERROC_GLIMMER_SPLITK=1; its verify rows keep up to
+    // eight rows' partials at once too.
+    if (config_.lfm2 || config_.flint || config_.llama ||
+        config_.attention_only) {
+      const std::size_t splits = (config_.flint || config_.attention_only)
+                                     ? kFlintAttnPartialSplits
+                                     : 128U;
       HIP_CHECK(
           hipMalloc(&d_lfm2_attn_partial,
                     static_cast<std::size_t>(config_.num_attention_heads) *
                         splits * (head_dim + 2) * sizeof(float)));
+    }
+    // Muse Glimmer split-K verify: one device position word per verify row
+    // (8), copied once before the layer loop.
+    if (config_.attention_only) {
+      HIP_CHECK(hipMalloc(&d_glimmer_split_pos, 8 * sizeof(std::uint32_t)));
     }
 
     const std::size_t total_kv = GetAttentionKvPlaneElements();
@@ -2502,6 +2513,7 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   d_weights_bf16 = other.d_weights_bf16;
   d_moe_logits = other.d_moe_logits;
   d_lfm2_attn_partial = other.d_lfm2_attn_partial;
+  d_glimmer_split_pos = other.d_glimmer_split_pos;
   d_flint_router_f16 = other.d_flint_router_f16;
   d_flint_f16_scratch = other.d_flint_f16_scratch;
   flint_f16_scratch_elems = other.flint_f16_scratch_elems;
@@ -2591,6 +2603,7 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   other.d_weights_bf16 = nullptr;
   other.d_moe_logits = nullptr;
   other.d_lfm2_attn_partial = nullptr;
+  other.d_glimmer_split_pos = nullptr;
   other.d_flint_router_f16 = nullptr;
   other.d_flint_f16_scratch = nullptr;
   other.flint_f16_scratch_elems = 0;
@@ -2694,6 +2707,7 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     d_weights_bf16 = other.d_weights_bf16;
     d_moe_logits = other.d_moe_logits;
     d_lfm2_attn_partial = other.d_lfm2_attn_partial;
+    d_glimmer_split_pos = other.d_glimmer_split_pos;
     d_flint_router_f16 = other.d_flint_router_f16;
     d_flint_f16_scratch = other.d_flint_f16_scratch;
     flint_f16_scratch_elems = other.flint_f16_scratch_elems;
@@ -2781,6 +2795,7 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     other.d_weights_bf16 = nullptr;
     other.d_moe_logits = nullptr;
     other.d_lfm2_attn_partial = nullptr;
+    other.d_glimmer_split_pos = nullptr;
     other.d_flint_router_f16 = nullptr;
     other.d_flint_f16_scratch = nullptr;
     other.flint_f16_scratch_elems = 0;
@@ -2997,6 +3012,8 @@ void QwenGpuArena::FreeAll() noexcept {
     LogCleanupError(hipFree(d_weights_bf16));
   LogCleanupError(hipFree(d_moe_logits));
   LogCleanupError(hipFree(d_lfm2_attn_partial));
+  if (d_glimmer_split_pos != nullptr)
+    LogCleanupError(hipFree(d_glimmer_split_pos));
   LogCleanupError(hipFree(d_flint_router_f16));
   LogCleanupError(hipFree(d_moe_ids));
   LogCleanupError(hipFree(d_moe_weights));

@@ -431,6 +431,21 @@ inline bool FlintFuseResAddEnabled() {
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t n_splits,
     float* partial, const float* sinks, hipStream_t stream);
 
+// Verification rows: LaunchFlintDecodeAttention (fp32 head-major KV) for
+// `rows` (1..8) consecutive positions start_pos .. start_pos + rows - 1 in
+// one split launch and one combine launch. q and out are row-major
+// (rows * num_heads * head_dim); row r's partials sit at partial + r *
+// num_heads * n_splits * (head_dim + 2), so rows * n_splits must fit
+// kFlintAttnPartialSplits. Every row runs the one-token kernel bodies with
+// the same split count, so each row is bit-identical to its own launch at
+// position start_pos + r. The caller writes all rows' K/V first.
+[[nodiscard]] FlintLaunchStatus LaunchFlintDecodeAttentionRows(
+    const float* q, const float* k_cache, const float* v_cache, float* out,
+    std::uint32_t layer, std::uint32_t start_pos, std::uint32_t rows,
+    std::uint32_t window, std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t n_splits,
+    float* partial, const float* sinks, hipStream_t stream);
+
 // Flint: F16 split-K decode attention. Same splits, same online softmax,
 // same combine and sinks as LaunchFlintDecodeAttention; K/V loads read
 // __half from the token-major F16 plane (index above, __half2float).
