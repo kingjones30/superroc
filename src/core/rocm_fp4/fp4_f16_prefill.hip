@@ -735,7 +735,9 @@ __device__ __forceinline__ float* Fp4SplitOut(float* q, float* gate,
   return (j < 256 ? q : gate) + off;
 }
 
-template<int BM, int BN, int BK, int WM, int WN, bool kFast>
+// kPlain stores one [batch][m] matrix through `q`. Default false keeps the
+// split q|gate store of every existing instantiation.
+template<int BM, int BN, int BK, int WM, int WN, bool kFast, bool kPlain = false>
 __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ q, float* __restrict__ gate, std::size_t batch,
@@ -968,6 +970,29 @@ __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
       const int tok_l = lane_id >> 1;
       const int row_l = (lane_id & 1) * 16;
       const std::size_t tok = t0 + static_cast<std::size_t>(tok_l);
+      if constexpr (kPlain) {
+        (void)gate;
+        const auto* src = reinterpret_cast<const float4*>(
+            tile_scratch + (tok_l * kOutputStride) + row_l);
+        if (tok < batch && r0 + 32 <= m) {
+          auto* f0 = reinterpret_cast<float4*>(
+              q + tok * m + r0 + static_cast<std::size_t>(row_l));
+#pragma unroll
+          for (int v = 0; v < 4; ++v) {
+            f0[v] = src[v];
+          }
+        } else if (tok < batch) {
+          for (int v = 0; v < 16; ++v) {
+            const std::size_t r = r0 + static_cast<std::size_t>(row_l + v);
+            if (r >= m) {
+              continue;
+            }
+            q[tok * m + r] =
+                tile_scratch[(tok_l * kOutputStride) + row_l + v];
+          }
+        }
+        __builtin_amdgcn_wave_barrier();
+      } else {
       const std::size_t width = m / 2;
       const auto* src = reinterpret_cast<const float4*>(
           tile_scratch + (tok_l * kOutputStride) + row_l);
@@ -995,6 +1020,7 @@ __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
         }
       }
       __builtin_amdgcn_wave_barrier();
+      }
     }
   }
 }
@@ -1684,6 +1710,29 @@ bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
     hipLaunchKernelGGL((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, false>), grid,
                        dim3(kThreads), 0, stream, w, x, q, gate, batch, m, k,
                        tg);
+  }
+  return true;
+}
+
+bool Fp4DenseRegF16Gemm(const void* w, const __half* x, float* out,
+                        std::uint32_t n_tokens, std::uint32_t m,
+                        std::uint32_t k, bool fast, hipStream_t stream) {
+  if (m != 2048u || k != 4096u || n_tokens == 0u || n_tokens % 128u != 0u) {
+    return false;
+  }
+  const dim3 grid(n_tokens / 128u, m / 256u);
+  if (fast) {
+    hipLaunchKernelGGL((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, true, true>),
+                       grid, dim3(kThreads), 0, stream, w, x, out, nullptr,
+                       static_cast<std::size_t>(n_tokens),
+                       static_cast<std::size_t>(m), static_cast<std::size_t>(k),
+                       1u);
+  } else {
+    hipLaunchKernelGGL((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, false, true>),
+                       grid, dim3(kThreads), 0, stream, w, x, out, nullptr,
+                       static_cast<std::size_t>(n_tokens),
+                       static_cast<std::size_t>(m), static_cast<std::size_t>(k),
+                       1u);
   }
   return true;
 }

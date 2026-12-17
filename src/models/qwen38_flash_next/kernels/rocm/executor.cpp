@@ -355,6 +355,35 @@ bool GdnFp4Q8() {
   static const bool on = LfnEnvDefaultOn("SUPERROC_FN_GDN_FP4Q8");
   return on;
 }
+// SUPERROC_Q4_F16OUT: bit 1 attention output, bit 2 SSM output. Exactly
+// "1", "2" or "3"; anything else is off. Read once.
+unsigned Q4F16OutMode() {
+  static const unsigned mode = [] {
+    const char* env = ::superroc::core::GetEnv("SUPERROC_Q4_F16OUT");
+    unsigned m = 0;
+    if (env != nullptr && env[1] == '\0' &&
+        (env[0] == '1' || env[0] == '2' || env[0] == '3'))
+      m = static_cast<unsigned>(env[0] - '0');
+    std::fprintf(stderr, "SUPERROC_Q4_F16OUT mode=%u\n", m);
+    return m;
+  }();
+  return mode;
+}
+// In-pass SSM output writes F16 rows into gdn_out instead of tiled Q8.
+thread_local bool gdn_f16_panel = false;
+// F16 rows, max_batch x 4096, allocated once when x_half cannot hold them.
+__half* F16OutScratch(std::size_t max_batch) {
+  static __half* buf = nullptr;
+  static std::size_t cap = 0;
+  if (buf != nullptr)
+    return cap >= max_batch ? buf : nullptr;
+  if (hipMalloc(&buf, max_batch * 4096 * sizeof(__half)) != hipSuccess) {
+    buf = nullptr;
+    return nullptr;
+  }
+  cap = max_batch;
+  return buf;
+}
 /// SUPERROC_FN_KQ_EXPERTS (default on; =0 turns it off): wide batches of a
 /// stock K-quant file (Q4_K gate/up, Q4_K or Q6_K down) take the F16
 /// matrix-core routed route (F16 activations, F32 accumulation) instead of
@@ -5336,16 +5365,26 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
       SsmOutTakesTiledQ8(l.ssm_out.type, l.ssm_out.cols, model_->max_q8_cols(),
                          Fp4PrefillF16()) &&
       n_tokens <= options_.max_batch;
+  // Bit 2: 2048x4096 FAST reads F16 rows from the epilogue. Packed, no pad.
+  const bool ssm_f16 =
+      (Q4F16OutMode() & 2u) != 0 &&
+      l.ssm_out.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
+      l.ssm_out.rows == 2048 && l.ssm_out.cols == 4096 &&
+      c.ssm_head_dim == 128 && c.SsmValueDim() == 4096 &&
+      ((project_output && n_tokens % 128 == 0) || gdn_f16_panel);
   // The F16-output arm stays Q8_0-only (FP4 ssm_out takes tiled-int8).
-  const bool half_output = tiled && l.ssm_out.rows == 2560 &&
-                           l.ssm_out.cols == 6144 &&
-                           l.ssm_out.type == GgmlType::kQ8_0;
+  const bool half_output = ssm_f16 ||
+                           (tiled && l.ssm_out.rows == 2560 &&
+                            l.ssm_out.cols == 6144 &&
+                            l.ssm_out.type == GgmlType::kQ8_0);
   auto* out_half =
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.
   // The existing F32 scratch has room for these slightly padded F16 rows.
   const std::uint32_t half_stride =
-      half_output && n_tokens >= kWidePrefillRows ? l.ssm_out.cols + 32 : 0;
+      half_output && !ssm_f16 && n_tokens >= kWidePrefillRows
+          ? l.ssm_out.cols + 32
+          : 0;
   // A decode batch's output projection reads the epilogue's Q8_1 rows.
   const std::uint32_t value_dim = c.SsmValueDim();
   const bool out_q8_1 = project_output && !tiled && !MatrixRows(n_tokens) &&
@@ -5371,6 +5410,14 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
       out_fp4 ? s_.gdn_fp4_d : nullptr, speculative ? s.state_next : nullptr,
       grid.data(), static_cast<std::uint32_t>(grid.size()));
   if (!project_output) {
+    return true;
+  }
+  if (ssm_f16) {
+    if (!Fp4DenseRegF16Gemm(l.ssm_out.data, out_half, out, n_tokens, 2048,
+                            4096, true, stream_)) {
+      AssignError(error_msg, "SSM output F16 GEMM failed");
+      return false;
+    }
     return true;
   }
   if (half_output) {
@@ -5466,6 +5513,26 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   // (SUPERROC_Q4_ATTN91): prompt passes of whole 128-row panels quantize
   // the context rows to the tiled Q8 layout and take the int8 kernel.
   const auto project_out = [&](float* dst) {
+    if ((Q4F16OutMode() & 1u) != 0 && n_tokens % 128 == 0 &&
+        l.attn_out.rows == 2048 && l.attn_out.cols == 4096 &&
+        l.attn_out.type == GgmlType::kQ4_0_ROCMFP4_FAST) {
+      const std::size_t need = static_cast<std::size_t>(n_tokens) * 4096;
+      const std::size_t have = static_cast<std::size_t>(options_.max_batch) *
+                               model_->max_half_cols();
+      __half* rows = nullptr;
+      if (s_.x_half != nullptr && need <= have) {
+        rows = static_cast<__half*>(s_.x_half);
+        half_src_ = nullptr;
+      } else {
+        rows = F16OutScratch(options_.max_batch);
+      }
+      if (rows != nullptr) {
+        NarrowActivations(s_.ctx, rows, false, need, stream_);
+        if (Fp4DenseRegF16Gemm(l.attn_out.data, rows, dst, n_tokens, 2048,
+                               4096, true, stream_))
+          return true;
+      }
+    }
     if (l.down91 && prefill_phase && n_tokens >= 128 && n_tokens % 128 == 0 &&
         l.attn_out.cols <= model_->max_q8_cols()) {
       QuantizeQ8Tiled(s_.ctx, s_.x_q8t, n_tokens, l.attn_out.cols, stream_);
@@ -7433,6 +7500,16 @@ bool Executor::ForwardPromptBatch(std::span<const PromptItem> items,
         return false;
       }
     }
+    const std::uint32_t gdn_gemm =
+        ((full_gdn ? panel : padded) + 127u) & ~127u;
+    __half* f16_panel = nullptr;
+    if (join_gdn && (Q4F16OutMode() & 2u) && gdn_gemm <= options_.max_batch &&
+        l.ssm_out.rows == 2048 && c.ssm_head_dim == 128)
+      f16_panel = F16OutScratch(options_.max_batch);
+    struct GdnF16Guard {
+      explicit GdnF16Guard(bool on) { gdn_f16_panel = on; }
+      ~GdnF16Guard() { gdn_f16_panel = false; }
+    } gdn_f16_guard(f16_panel != nullptr);
     for (std::size_t i = 0; i < items.size(); ++i) {
       auto& session = *items[i].session;
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
@@ -7443,6 +7520,9 @@ bool Executor::ForwardPromptBatch(std::span<const PromptItem> items,
         view.x_q8t =
             static_cast<std::uint8_t*>(base.xn_q8t) +
             (i ? Q8TiledBytes(128, c.SsmValueDim()) * second_row / 128 : 0);
+      if (f16_panel != nullptr)
+        view.gdn_out = reinterpret_cast<float*>(
+            f16_panel + (i ? std::size_t{second_row} : 0) * 4096);
       UseScratch(view);
       DropReadyQ8();
       if (session.Cancelled()) {
@@ -7474,7 +7554,21 @@ bool Executor::ForwardPromptBatch(std::span<const PromptItem> items,
     if (join_ctx &&
         !project(l.attn_out, base.ctx, base.block_out, c.hidden_size))
       return false;
-    if (join_gdn) {
+    if (join_gdn && f16_panel != nullptr) {
+      if (!Fp4DenseRegF16Gemm(l.ssm_out.data, f16_panel, base.gdn_out, gdn_gemm,
+                              2048, 4096, true, stream_)) {
+        AssignError(error_msg, "paired SSM output F16 GEMM failed");
+        return false;
+      }
+      for (std::size_t i = 0; i < items.size(); ++i)
+        if (!Check(hipMemcpyAsync(
+                       base.block_out + std::size_t{offsets[i]} * c.hidden_size,
+                       base.gdn_out + (i ? second_row : 0) * c.hidden_size,
+                       items[i].tokens.size() * c.hidden_size * sizeof(float),
+                       hipMemcpyDeviceToDevice, stream_),
+                   "compact paired SSM output", error_msg))
+          return false;
+    } else if (join_gdn) {
       auto* dst = padded == rows ? base.block_out : base.gdn_out;
       const auto dispatch = full_gdn ? panel : padded;
       if (!(l.down91 &&
