@@ -122,6 +122,17 @@ bool MixFp4Q8() {
   static const bool on = LfnEnvDefaultOn("SUPERROC_FN_MIX_FP4Q8");
   return on;
 }
+/// SUPERROC_FN_Q8FOLD=1 (exact; off by default): the FP4 shared expert reads
+/// x's rows from the mix epilogue instead of quantizing x again, and its
+/// SwiGLU writes the Q8_1 rows its down projection reads.
+bool Q8Fold() {
+  static const bool on = [] {
+    const bool v = LfnEnvExact1("SUPERROC_FN_Q8FOLD");
+    if (v) std::fprintf(stderr, "SUPERROC_FN_Q8FOLD 1\n");
+    return v;
+  }();
+  return on;
+}
 bool GdnFp4Q8() {
   static const bool on = LfnEnvDefaultOn("SUPERROC_FN_GDN_FP4Q8");
   return on;
@@ -2144,6 +2155,10 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   }
   s.shexp_gate = f32(T * c.shared_expert_ff);
   s.shexp_up = f32(T * c.shared_expert_ff);
+  s.shexp_fp4_q =
+      Alloc<std::int8_t>(a, kVecBatch * c.shared_expert_ff + 64, error_msg);
+  s.shexp_fp4_d =
+      Alloc<float>(a, kVecBatch * (c.shared_expert_ff / 32) + 16, error_msg);
   s.shexp_out = f32(T * hidden);
   s.shexp_half = Alloc<__half>(a, T * c.shared_expert_ff, error_msg);
   s.logits =
@@ -2741,21 +2756,37 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
       up.cols % 32 == 0 && up.rows == gate.rows) {
     const int n = static_cast<int>(n_tokens);
     const int k = static_cast<int>(up.cols);
-    if (superroc_fp4_quant_to(x, n, k, s_.fp4_x_q, s_.fp4_x_d, stream_) !=
-            SUPERROC_FP4_OK ||
-        superroc_fp4_gemv_q8_m(
-            static_cast<int>(gate.type), gate.data, s_.fp4_x_q, s_.fp4_x_d, out,
-            k, static_cast<int>(gate.rows), n, stream_) != SUPERROC_FP4_OK ||
-        superroc_fp4_gemv_q8_m(static_cast<int>(up.type), up.data, s_.fp4_x_q,
-                               s_.fp4_x_d, s_.shexp_gate, k,
-                               static_cast<int>(up.rows), n,
+    // SUPERROC_FN_Q8FOLD: the mix epilogue already wrote x's FP4 rows; the
+    // routed experts then read the same rows (fp4_x_ready_ stays null).
+    const bool mixed =
+        Q8Fold() && MixFp4Q8() && ReadyFp4Mixed(x, n_tokens, up.cols);
+    const std::int8_t* xq = mixed ? s_.mixed_fp4_q : s_.fp4_x_q;
+    const float* xd = mixed ? s_.mixed_fp4_d : s_.fp4_x_d;
+    if ((!mixed && superroc_fp4_quant_to(x, n, k, s_.fp4_x_q, s_.fp4_x_d,
+                                         stream_) != SUPERROC_FP4_OK) ||
+        superroc_fp4_gemv_q8_m(static_cast<int>(gate.type), gate.data, xq, xd,
+                               out, k, static_cast<int>(gate.rows), n,
+                               stream_) != SUPERROC_FP4_OK ||
+        superroc_fp4_gemv_q8_m(static_cast<int>(up.type), up.data, xq, xd,
+                               s_.shexp_gate, k, static_cast<int>(up.rows), n,
                                stream_) != SUPERROC_FP4_OK) {
       AssignError(error_msg, "FP4 gated GEMV failed");
       return false;
     }
-    fp4_x_ready_ = x;
-    Swiglu(out, s_.shexp_gate, static_cast<std::size_t>(n_tokens) * up.rows,
-           stream_);
+    fp4_x_ready_ = mixed ? nullptr : x;
+    const std::size_t count = static_cast<std::size_t>(n_tokens) * up.rows;
+    // SUPERROC_FN_Q8FOLD: the SwiGLU also writes the Q8_1 rows the FP4
+    // down projection reads (Moe hands them to Dense).
+    if (Q8Fold() && out == s_.shexp_up && down != nullptr &&
+        IsFp4(down->type) && down->cols == up.rows && up.rows % 32 == 0 &&
+        !FnInt4Applies(*down, n_tokens) &&
+        SwigluFp4Q8(out, s_.shexp_gate, count, s_.shexp_fp4_q, s_.shexp_fp4_d,
+                    stream_)) {
+      shexp_fp4_src_ = out;
+      shexp_fp4_n_ = n_tokens;
+    } else {
+      Swiglu(out, s_.shexp_gate, count, stream_);
+    }
     return true;
   }
   // The 4-bit route's pair form, when the down projection that follows
@@ -5561,6 +5592,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                    bool last_only, bool shared_prompt) const {
   const Config& c = config();
   const std::uint32_t used = ActiveExperts();
+  shexp_fp4_src_ = nullptr;
   // Router logits and the shared-expert gate come out of one GEMM.
   // Only target decode using the mixer's exact prequantized Q8 rows.
   // The draft block's routed tensors have a different storage type.
@@ -5744,6 +5776,17 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     const Q8Input q{s_.shexp_up, packed33, n_tokens, 640};
     if (!Dense(l.shexp_down, q, s_.shexp_out, error_msg))
       return false;
+  } else if (shexp_fp4_src_ == s_.shexp_up && shexp_fp4_n_ == n_tokens &&
+             IsFp4(l.shexp_down.type) &&
+             l.shexp_down.cols == l.shexp_up.rows) {
+    // SUPERROC_FN_Q8FOLD: the SwiGLU already wrote these rows' Q8_1 form.
+    shexp_fp4_src_ = nullptr;
+    Q8Input q{s_.shexp_up, nullptr, n_tokens, l.shexp_down.cols};
+    q.fp4_q = s_.shexp_fp4_q;
+    q.fp4_d = s_.shexp_fp4_d;
+    if (!Dense(l.shexp_down, q, s_.shexp_out, error_msg)) {
+      return false;
+    }
   } else if (!Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens,
                     error_msg)) {
     return false;
