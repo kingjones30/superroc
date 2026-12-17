@@ -364,6 +364,99 @@ void TestOptionsAndAntiInjection() {
   std::cout << "PASS options + anti-injection checks\n";
 }
 
+// Golden renders through the option resolver the serve path uses, so the
+// prompt bytes a Qwen4 request produces are frozen: no reasoning fields,
+// thinking off, the low and high effort spellings, and the tool loop with a
+// follow-up user turn.
+void TestGoldenReasoningAndToolLoop() {
+  using superroc::ReasoningEffort;
+  using superroc::ReasoningOptions;
+
+  const auto golden = [&](const std::string& name,
+                          const std::vector<ChatMessage>& messages,
+                          const std::vector<ChatTool>& tools,
+                          const ReasoningOptions& reasoning,
+                          std::string_view expected) {
+    const ChatTemplateOptions options = ResolveQwenChatOptions(
+        reasoning, false, QwenChatTemplate::Profile::kQwen4);
+    std::string error;
+    const auto rendered = QwenChatTemplate::RenderForProfile(
+        QwenChatTemplate::Profile::kQwen4, messages, tools, options, &error);
+    Expect(rendered.has_value(),
+           std::string(name) + " render failed: " + error);
+    Expect(*rendered == expected, name +
+                                      " golden mismatch:\n got:  " + *rendered +
+                                      "\n want: " + std::string(expected));
+  };
+
+  const std::vector<ChatMessage> chat = {
+      {ChatRole::kSystem, "Be concise."},
+      {ChatRole::kUser, "What is 2+2?"},
+  };
+
+  // (a) A request that sets no reasoning field: Qwen4's own default effort
+  // (high) applies.
+  golden("golden-default", chat, {}, {},
+         "<|im_start|>system\nReasoning effort is set to high.<|im_end"
+         "|>\n<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>u"
+         "ser\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>");
+  // (b) Thinking explicitly off.
+  golden("golden-think-off", chat, {}, {.enabled = false},
+         "<|im_start|>system\nReasoning effort is set to off.<|im_end|"
+         ">\n<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>us"
+         "er\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think></"
+         "think>");
+  // (c) Effort low and high.
+  golden("golden-effort-low", chat, {}, {.effort = ReasoningEffort::kLow},
+         "<|im_start|>system\nReasoning effort is set to low.<|im_end|"
+         ">\n<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>us"
+         "er\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>");
+  golden("golden-effort-high", chat, {}, {.effort = ReasoningEffort::kHigh},
+         "<|im_start|>system\nReasoning effort is set to high.<|im_end"
+         "|>\n<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>u"
+         "ser\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>");
+
+  // (d) Tools declared, an assistant tool call, the tool result and a
+  // follow-up user turn.
+  ChatMessage assistant{ChatRole::kAssistant, "Checking."};
+  assistant.tool_calls.push_back(
+      {"call_1", "get_weather", {{"city", "Rome", true}}});
+  const std::vector<ChatMessage> tool_loop = {
+      {ChatRole::kSystem, "Be concise."},
+      {ChatRole::kUser, "Weather in Rome?"},
+      assistant,
+      {ChatRole::kTool, "22 C, sunny", "get_weather"},
+      {ChatRole::kUser, "Thanks, summarize."},
+  };
+  const std::vector<ChatTool> tools = {
+      {
+          .name = "get_weather",
+          .description = "Get weather",
+          .parameters_json =
+              R"({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]})",
+      },
+  };
+  golden("golden-tool-loop", tool_loop, tools, {},
+         "<|im_start|>system\nReasoning effort is set to high.\n\n# To"
+         "ols\n\nYou may call one or more functions to assist with the"
+         " user query.\n\nYou are provided with function signatures wi"
+         "thin <tools></tools> XML tags:\n<tools>\n{\"type\": \"functi"
+         "on\", \"function\": {\"name\": \"get_weather\", \"descriptio"
+         "n\": \"Get weather\", \"parameters\": {\"type\": \"object\","
+         " \"properties\": {\"city\": {\"type\": \"string\"}}, \"requi"
+         "red\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a fu"
+         "nction, use exactly this format:\n<tool_call>\n<function={fu"
+         "nction-name}>\n<parameter={parameter-name}>\n{parameter-valu"
+         "e}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_"
+         "start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nWeat"
+         "her in Rome?<|im_end|>\n<|im_start|>assistant\n<think></thin"
+         "k>Checking.<tool_call>\n<function=get_weather>\n<parameter=c"
+         "ity>\nRome\n</parameter>\n</function>\n</tool_call><|im_end|"
+         ">\n<|im_start|>tool\n22 C, sunny\n<|im_end|>\n<|im_start|>us"
+         "er\nThanks, summarize.<|im_end|>\n<|im_start|>assistant\n<th"
+         "ink>");
+}
+
 }  // namespace
 
 int main() {
@@ -371,6 +464,7 @@ int main() {
   TestJinja2RenderParity();
   TestGgufPinAndValidation();
   TestOptionsAndAntiInjection();
+  TestGoldenReasoningAndToolLoop();
   std::cout << "All Qwen4 chat template tests passed (12/12 render cases).\n";
   return 0;
 }

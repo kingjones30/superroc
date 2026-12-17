@@ -1261,6 +1261,119 @@ void TestStableBoundaryPrecedesReplacedFinalUserTurn() {
          "opening turn keeps the boundary before the generation prompt");
 }
 
+// Golden renders through the option resolver the serve path uses, so the
+// prompt bytes a request produces are frozen: no reasoning fields, thinking
+// off, the low and high effort spellings, and the tool loop with a follow-up
+// user turn.
+void TestGoldenReasoningAndToolLoop() {
+  using superroc::ReasoningEffort;
+  using superroc::ReasoningOptions;
+  using superroc::tokenization::ChatMessage;
+  using superroc::tokenization::ChatRole;
+  using superroc::tokenization::ChatTool;
+  using superroc::tokenization::ResolveQwenChatOptions;
+
+  auto tpl = superroc::tokenization::QwenChatTemplate::CreateDefault();
+  const auto golden = [&](const std::string& name,
+                          const std::vector<ChatMessage>& messages,
+                          const std::vector<ChatTool>& tools,
+                          const ReasoningOptions& reasoning,
+                          std::string_view expected) {
+    std::string err;
+    const auto rendered =
+        tpl->Render(messages, tools, ResolveQwenChatOptions(reasoning), &err);
+    Expect(rendered.has_value(), std::string(name) + " render: " + err);
+    Expect(*rendered == expected, name +
+                                      " golden mismatch:\n got:  " + *rendered +
+                                      "\n want: " + std::string(expected));
+  };
+
+  const std::vector<ChatMessage> chat = {
+      {ChatRole::kSystem, "Be concise.", "", ""},
+      {ChatRole::kUser, "What is 2+2?", "", ""},
+  };
+
+  // (a) A request that sets no reasoning field.
+  golden("golden-default", chat, {}, {},
+         "<|im_start|>system\nReasoning effort is set to xhigh. Please"
+         " think carefully through the task, validate key assumptions,"
+         " consider plausible alternatives, and prioritize correctness"
+         ", consistency, and clarity in the final answer.\n\nBe concis"
+         "e.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im"
+         "_start|>assistant\n<think>\n");
+  // (b) Thinking explicitly off.
+  golden("golden-think-off", chat, {}, {.enabled = false},
+         "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user"
+         "\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n"
+         "</think>\n\n");
+  // (c) Effort low and high.
+  golden("golden-effort-low", chat, {}, {.effort = ReasoningEffort::kLow},
+         "<|im_start|>system\nReasoning effort is set to low. Keep you"
+         "r thinking brief and focused, moving directly to the conclus"
+         "ion without unnecessary elaboration.\n\nBe concise.<|im_end|"
+         ">\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>ass"
+         "istant\n<think>\n");
+  golden("golden-effort-high", chat, {}, {.effort = ReasoningEffort::kHigh},
+         "<|im_start|>system\nReasoning effort is set to xhigh. Please"
+         " think carefully through the task, validate key assumptions,"
+         " consider plausible alternatives, and prioritize correctness"
+         ", consistency, and clarity in the final answer.\n\nBe concis"
+         "e.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im"
+         "_start|>assistant\n<think>\n");
+
+  // (d) Tools declared, an assistant tool call, the tool result and a
+  // follow-up user turn.
+  ChatMessage assistant{ChatRole::kAssistant, "Checking.", "", ""};
+  assistant.tool_calls.push_back(
+      {"call_1", "get_weather", {{"city", "Rome", true}}});
+  const std::vector<ChatMessage> tool_loop = {
+      {ChatRole::kSystem, "Be concise.", "", ""},
+      {ChatRole::kUser, "Weather in Rome?", "", ""},
+      assistant,
+      {ChatRole::kTool, "22 C, sunny", "", "get_weather"},
+      {ChatRole::kUser, "Thanks, summarize.", "", ""},
+  };
+  const std::vector<ChatTool> tools = {
+      {
+          .name = "get_weather",
+          .description = "Get weather",
+          .parameters_json =
+              R"({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]})",
+      },
+  };
+  golden("golden-tool-loop", tool_loop, tools, {},
+         "<|im_start|>system\nReasoning effort is set to xhigh. Please"
+         " think carefully through the task, validate key assumptions,"
+         " consider plausible alternatives, and prioritize correctness"
+         ", consistency, and clarity in the final answer.\n\n# Tools\n"
+         "\nYou have access to the following functions:\n\n<tools>\n{"
+         "\"type\": \"function\", \"function\": {\"name\": \"get_weath"
+         "er\", \"description\": \"Get weather\", \"parameters\": {\"t"
+         "ype\": \"object\", \"properties\": {\"city\": {\"type\": \"s"
+         "tring\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you c"
+         "hoose to call a function ONLY reply in the following format "
+         "with NO suffix:\n\n<tool_call>\n<function=example_function_n"
+         "ame>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>"
+         "\n<parameter=example_parameter_2>\nThis is the value for the"
+         " second parameter\nthat can span\nmultiple lines\n</paramete"
+         "r>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- F"
+         "unction calls MUST follow the specified format: an inner <fu"
+         "nction=...></function> block must be nested within <tool_cal"
+         "l></tool_call> XML tags\n- Required parameters MUST be speci"
+         "fied\n- You may provide optional reasoning for your function"
+         " call in natural language BEFORE the function call, but NOT "
+         "after\n- If there is no function call available, answer the "
+         "question like normal with your current knowledge and do not "
+         "tell the user about function calls\n</IMPORTANT>\n\nBe conci"
+         "se.<|im_end|>\n<|im_start|>user\nWeather in Rome?<|im_end|>"
+         "\n<|im_start|>assistant\n<think>\n\n</think>\n\nChecking.\n"
+         "\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRom"
+         "e\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_s"
+         "tart|>user\n<tool_response>\n22 C, sunny\n</tool_response><|"
+         "im_end|>\n<|im_start|>user\nThanks, summarize.<|im_end|>\n<|"
+         "im_start|>assistant\n<think>\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1283,6 +1396,7 @@ int main() {
   TestChatCorpusConformance();
   TestToolImageRendering();
   TestToolRendering();
+  TestGoldenReasoningAndToolLoop();
   TestToolReplayPreservesGeneratedPrefix();
   TestEmptyReasoningReplayChangesThinkingSuffixTokens();
   TestStableBoundaryPrecedesReplacedFinalUserTurn();

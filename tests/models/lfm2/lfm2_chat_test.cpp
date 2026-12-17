@@ -20,10 +20,12 @@ namespace {
 
 namespace fs = std::filesystem;
 namespace json = superroc::json;
+using superroc::ReasoningEffort;
 using superroc::tokenization::ChatMessage;
 using superroc::tokenization::ChatRole;
 using superroc::tokenization::ChatTemplateOptions;
 using superroc::tokenization::ChatTool;
+using superroc::tokenization::ResolveQwenChatOptions;
 
 std::string ReadFile(const fs::path& path) {
   std::ifstream input(path, std::ios::binary);
@@ -117,9 +119,109 @@ void PrintDiffContext(const std::string& expected, const std::string& actual,
             << "\n";
 }
 
+// Golden renders through the option resolver the serve path uses, so the
+// prompt bytes a request produces are frozen: no reasoning fields, thinking
+// off, the low and high effort spellings, and the tool loop with a follow-up
+// user turn. Runs without a GGUF: the variant comes straight from the pinned
+// variant table. Returns the number of failed cases.
+int GoldenReasoningCases() {
+  using superroc::tokenization::kLfm2TemplateVariants;
+  int failures = 0;
+  const auto golden = [&](const std::string& name,
+                          const std::vector<ChatMessage>& messages,
+                          const std::vector<ChatTool>& tools,
+                          const superroc::ReasoningOptions& reasoning,
+                          std::string_view expected) {
+    const ChatTemplateOptions options = ResolveQwenChatOptions(reasoning);
+    std::string error;
+    const auto rendered = superroc::tokenization::Lfm2Render(
+        std::span<const ChatMessage>(messages.data(), messages.size()),
+        std::span<const ChatTool>(tools.data(), tools.size()), options, &error,
+        nullptr, kLfm2TemplateVariants[0]);
+    if (!rendered.has_value()) {
+      std::cout << "FAIL " << name << ": render failed: " << error << "\n";
+      ++failures;
+      return;
+    }
+    if (*rendered == expected) {
+      std::cout << "PASS " << name << "\n";
+      return;
+    }
+    ++failures;
+    std::cout << "FAIL " << name << "\n  got:  [" << *rendered << "]\n  want: ["
+              << expected << "]\n";
+  };
+
+  const std::vector<ChatMessage> chat = {
+      {ChatRole::kSystem, "Be concise."},
+      {ChatRole::kUser, "What is 2+2?"},
+  };
+
+  // (a) A request that sets no reasoning field.
+  golden("golden-default", chat, {}, {},
+         "<|startoftext|><|im_start|>system\nBe concise.<|im_end|>\n<|"
+         "im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistan"
+         "t\n<think>");
+  // (b) Thinking explicitly off.
+  golden("golden-think-off", chat, {}, {.enabled = false},
+         "<|startoftext|><|im_start|>system\nBe concise.<|im_end|>\n<|"
+         "im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistan"
+         "t\n<think></think>");
+  // (c) Effort low and high.
+  golden("golden-effort-low", chat, {}, {.effort = ReasoningEffort::kLow},
+         "<|startoftext|><|im_start|>system\nBe concise.<|im_end|>\n<|"
+         "im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistan"
+         "t\n<think>");
+  golden("golden-effort-high", chat, {}, {.effort = ReasoningEffort::kHigh},
+         "<|startoftext|><|im_start|>system\nBe concise.<|im_end|>\n<|"
+         "im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistan"
+         "t\n<think>");
+
+  // (d) Tools declared, an assistant tool call, the tool result and a
+  // follow-up user turn.
+  ChatMessage assistant{ChatRole::kAssistant, "Checking."};
+  assistant.tool_calls.push_back(
+      {"call_1", "get_weather", {{"city", "Rome", true}}});
+  const std::vector<ChatMessage> tool_loop = {
+      {ChatRole::kSystem, "Be concise."},
+      {ChatRole::kUser, "Weather in Rome?"},
+      assistant,
+      {ChatRole::kTool, "22 C, sunny"},
+      {ChatRole::kUser, "Thanks, summarize."},
+  };
+  const std::vector<ChatTool> tools = {
+      {
+          .name = "get_weather",
+          .description = "Get weather",
+          .parameters_json =
+              R"({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]})",
+      },
+  };
+  golden("golden-tool-loop", tool_loop, tools, {},
+         "<|startoftext|><|im_start|>system\nBe concise.\nList of tool"
+         "s: [{\"type\": \"function\", \"function\": {\"name\": \"get_"
+         "weather\", \"description\": \"Get weather\", \"parameters\":"
+         " {\"type\": \"object\", \"properties\": {\"city\": {\"type\""
+         ": \"string\"}}, \"required\": [\"city\"]}}}]<|im_end|>\n<|im"
+         "_start|>user\nWeather in Rome?<|im_end|>\n<|im_start|>assist"
+         "ant\nChecking.<|tool_call_start|>[get_weather(city='Rome')]<"
+         "|tool_call_end|><|im_end|>\n<|im_start|>tool\n22 C, sunny<|i"
+         "m_end|>\n<|im_start|>user\nThanks, summarize.<|im_end|>\n<|i"
+         "m_start|>assistant\n<think>");
+  return failures;
+}
+
 }  // namespace
 
 int main() {
+  // The golden renders need no model file, so they run before the skip checks
+  // below and fail the run when they differ.
+  if (const int golden_failures = GoldenReasoningCases();
+      golden_failures != 0) {
+    std::cout << "FAIL lfm2_chat_test: " << golden_failures
+              << " golden render case(s) differ\n";
+    return 1;
+  }
   const char* gguf = std::getenv("LFM2_GGUF");
   if (gguf == nullptr || gguf[0] == '\0') {
     std::cout << "SKIP lfm2_chat_test: LFM2_GGUF is unset\n";

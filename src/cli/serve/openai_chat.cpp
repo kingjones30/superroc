@@ -925,8 +925,8 @@ bool ParseReasoningOptions(const json::Value& body, ReasoningOptions* options,
           !AssignReasoningEnabled(options, enabled, error)) {
         if (error->empty()) {
           *error =
-              "'chat_template_kwargs.thinking_mode' must be auto, thinking, "
-              "or chat";
+              "'chat_template_kwargs.thinking_mode' must be one of auto, "
+              "thinking, on, chat, off, none";
         }
         return false;
       }

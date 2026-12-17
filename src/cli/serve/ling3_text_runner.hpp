@@ -100,6 +100,11 @@ public:
       std::string_view text) const override;
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override;
+  /// Thinking on renders a generation prompt that opens <think>, so the reply
+  /// starts inside reasoning; off closes the block in the prompt and keeps the
+  /// base runner's auto state.
+  [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
+      const ChatRequest& request) const override;
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override;
   void SetPromptContext(

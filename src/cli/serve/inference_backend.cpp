@@ -2136,11 +2136,23 @@ public:
   }
 
   // llama.cpp's Qwen3-Coder format forces "\n</think>" and also ends
-  // reasoning at a tool call.
+  // reasoning at a tool call. North and MiniCPM5 open their own reasoning
+  // blocks in the generation prompt and close with their own tags, so a
+  // reasoning budget is only counted and forced against the tags the family
+  // actually writes. Nanbeige opens the block with Qwen's <think> but closes
+  // it with "\n</think>\n\n" before content.
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    if (model_->GetConfig().cohere2moe) {
+      return {"<|START_THINKING|>",
+              "<|END_THINKING|>",
+              {"<|END_THINKING|>", "<|START_ACTION|>"}};
+    }
+    if (model_->GetConfig().minicpm5) {
+      return {"<think>", "\n</think>\n\n", {"</think>"}};
+    }
     if (nanbeige_chat_) {
       // The template closes reasoning with "\n</think>\n\n" before content.
-      return {"", "\n</think>\n\n", {"</think>"}};
+      return {"<think>", "\n</think>\n\n", {"</think>"}};
     }
     return {"<think>", "\n</think>", {"</think>", "<tool_call>"}};
   }
@@ -4631,7 +4643,7 @@ public:
         request.tool_choice == ChatRequest::ToolChoice::kNone
             ? std::span<const tokenization::ChatTool>{}
             : std::span<const tokenization::ChatTool>{request.tools},
-        QwenChatOptions(request, max_context_));
+        QwenChatOptions(request, max_context_, &model_->tokenizer()));
   }
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(

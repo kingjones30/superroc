@@ -191,6 +191,17 @@ std::vector<TextRunnerToken> Ling3TextRunner::Tokenize(
   return std::vector<TextRunnerToken>(ids.begin(), ids.end());
 }
 
+TextGenerationBackend::InitialOutputState Ling3TextRunner::InitialOutputState(
+    const ChatRequest& request) const {
+  // The thinking-on generation prompt ends in an open <think>, so the reply
+  // starts in reasoning and the API surface routes that text to
+  // reasoning_content until the block closes. Off keeps the base runner's
+  // auto state.
+  return request.reasoning.enabled.value_or(false)
+             ? TextGenerationBackend::InitialOutputState::kReasoning
+             : TextGenerationBackend::InitialOutputState::kAuto;
+}
+
 std::optional<std::vector<TextRunnerToken>> Ling3TextRunner::RenderAndTokenize(
     const ChatRequest& request) const {
   std::vector<lgchat::Message> messages;
@@ -221,10 +232,10 @@ std::optional<std::vector<TextRunnerToken>> Ling3TextRunner::RenderAndTokenize(
   // overlaps a special spelling is encoded with special parsing off.
   // Ordinary prompts encode exactly as before (see content_spans.hpp).
   std::vector<core::TextSpan> spans;
-  auto rendered =
-      lgchat::RenderChat(messages, tools,
-                         /*enable_thinking=*/false,
-                         /*add_generation_prompt=*/true, &error, &spans);
+  auto rendered = lgchat::RenderChat(
+      messages, tools,
+      /*enable_thinking=*/request.reasoning.enabled.value_or(false),
+      /*add_generation_prompt=*/true, &error, &spans);
   if (!rendered.has_value()) {
     return std::nullopt;
   }
@@ -732,8 +743,10 @@ std::optional<TextPreparedPrompt> Ling3TextRunner::PreparePrompt(
     tools.push_back(std::move(out));
   }
   std::string error;
-  auto rendered = lgchat::RenderChat(messages, tools, /*enable_thinking=*/false,
-                                     /*add_generation_prompt=*/true, &error);
+  auto rendered = lgchat::RenderChat(
+      messages, tools,
+      /*enable_thinking=*/request.reasoning.enabled.value_or(false),
+      /*add_generation_prompt=*/true, &error);
   if (!rendered.has_value()) {
     throw std::invalid_argument(error.empty() ? "Ling chat render failed"
                                               : error);

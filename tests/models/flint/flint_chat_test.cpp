@@ -13,10 +13,12 @@
 namespace {
 
 namespace json = superroc::json;
+using superroc::ReasoningEffort;
 using superroc::tokenization::ChatMessage;
 using superroc::tokenization::ChatRole;
 using superroc::tokenization::ChatTemplateOptions;
 using superroc::tokenization::ChatTool;
+using superroc::tokenization::ResolveQwenChatOptions;
 
 std::string ReadFile(const std::string& path) {
   std::ifstream input(path, std::ios::binary);
@@ -110,6 +112,92 @@ void PrintDiffContext(const std::string& expected, const std::string& actual,
             << "\n";
 }
 
+// Golden renders through the option resolver the serve path uses, so the
+// prompt bytes a request produces are frozen: no reasoning fields, thinking
+// off, the low and high effort spellings, and the tool loop with a follow-up
+// user turn. Returns the number of failed cases.
+int GoldenReasoningCases() {
+  int failures = 0;
+  const auto golden = [&](const std::string& name,
+                          const std::vector<ChatMessage>& messages,
+                          const std::vector<ChatTool>& tools,
+                          const superroc::ReasoningOptions& reasoning,
+                          std::string_view expected) {
+    ChatTemplateOptions options = ResolveQwenChatOptions(reasoning);
+    options.add_generation_prompt = true;
+    std::string error;
+    const auto rendered = superroc::tokenization::FlintRender(
+        std::span<const ChatMessage>(messages.data(), messages.size()),
+        std::span<const ChatTool>(tools.data(), tools.size()), options, &error);
+    if (!rendered.has_value()) {
+      std::cout << "FAIL " << name << ": render failed: " << error << "\n";
+      ++failures;
+      return;
+    }
+    if (*rendered == expected) {
+      std::cout << "PASS " << name << "\n";
+      return;
+    }
+    ++failures;
+    std::cout << "FAIL " << name << "\n  got:  [" << *rendered << "]\n  want: ["
+              << expected << "]\n";
+  };
+
+  const std::vector<ChatMessage> chat = {
+      {ChatRole::kSystem, "Be concise."},
+      {ChatRole::kUser, "What is 2+2?"},
+  };
+
+  // (a) A request that sets no reasoning field.
+  golden("golden-default", chat, {}, {},
+         "<|system|>Be concise.<|user|>What is 2+2?<|assistant|>");
+  // (b) Thinking explicitly off.
+  golden("golden-think-off", chat, {}, {.enabled = false},
+         "<|system|>Be concise.<|user|>What is 2+2?<|assistant|>");
+  // (c) Effort low and high.
+  golden("golden-effort-low", chat, {}, {.effort = ReasoningEffort::kLow},
+         "<|system|>Be concise.<|user|>What is 2+2?<|assistant|>");
+  golden("golden-effort-high", chat, {}, {.effort = ReasoningEffort::kHigh},
+         "<|system|>Be concise.<|user|>What is 2+2?<|assistant|>");
+
+  // (d) Tools declared, an assistant tool call, the tool result and a
+  // follow-up user turn.
+  ChatMessage assistant{ChatRole::kAssistant, "Checking."};
+  assistant.tool_calls.push_back(
+      {"call_1", "get_weather", {{"city", "Rome", true}}});
+  const std::vector<ChatMessage> tool_loop = {
+      {ChatRole::kSystem, "Be concise."},
+      {ChatRole::kUser, "Weather in Rome?"},
+      assistant,
+      {ChatRole::kTool, "22 C, sunny"},
+      {ChatRole::kUser, "Thanks, summarize."},
+  };
+  const std::vector<ChatTool> tools = {
+      {
+          .name = "get_weather",
+          .description = "Get weather",
+          .parameters_json =
+              R"({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]})",
+      },
+  };
+  golden("golden-tool-loop", tool_loop, tools, {},
+         "<|system|>Be concise.<|system|>\n# Tools\n\nYou may call one"
+         " or more functions to assist with the user query.\n\nYou are"
+         " provided with function signatures within <tools></tools> XM"
+         "L tags:\n<tools>\n{\"name\": \"get_weather\", \"description"
+         "\": \"Get weather\", \"parameters\": {\"type\": \"object\", "
+         "\"properties\": {\"city\": {\"type\": \"string\"}}, \"requir"
+         "ed\": [\"city\"]}}\n</tools>\n\nFor each function call, outp"
+         "ut the function name and arguments within the following XML "
+         "format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg"
+         "_key><arg_value>{arg-value-1}</arg_value>...</tool_call>\n<|"
+         "user|>Weather in Rome?<|assistant|>Checking.<tool_call>get_w"
+         "eather<arg_key>city</arg_key><arg_value>Rome</arg_value></to"
+         "ol_call><|observation|><tool_response>22 C, sunny</tool_resp"
+         "onse><|user|>Thanks, summarize.<|assistant|>");
+  return failures;
+}
+
 }  // namespace
 
 int main() {
@@ -132,6 +220,7 @@ int main() {
 
   int failures = 0;
   int count = 0;
+  failures += GoldenReasoningCases();
   for (const json::Value& entry : cases.items()) {
     ++count;
     const json::Value* messages_node = entry.find("messages");

@@ -28,6 +28,7 @@ using superroc::tokenization::ChatMessage;
 using superroc::tokenization::ChatRole;
 using superroc::tokenization::ChatTemplateOptions;
 using superroc::tokenization::ChatTool;
+using superroc::tokenization::ResolveQwenChatOptions;
 
 using superroc::tokenization::TokenId;
 
@@ -65,9 +66,100 @@ ChatTemplateOptions Options(std::string effort) {
   return options;
 }
 
+// The option path the serve layer takes: resolve the request's reasoning
+// fields the Qwen way, then let the Inkling mapping translate them into the
+// template's effort spellings.
+ChatTemplateOptions ServeOptions(const ReasoningOptions& reasoning) {
+  ChatTemplateOptions options = ResolveQwenChatOptions(reasoning);
+  options.add_generation_prompt = true;
+  superroc::tokenization::Inkling2ApplyReasoning(reasoning, &options);
+  return options;
+}
+
+// Golden renders through ServeOptions, so the prompt bytes a request produces
+// are frozen: no reasoning fields, thinking off, the low and high effort
+// spellings, and the tool loop with a follow-up user turn.
+void TestGoldenReasoningAndToolLoop() {
+  const auto golden =
+      [&](const std::string& label, const std::vector<ChatMessage>& messages,
+          const std::vector<ChatTool>& tools, const ReasoningOptions& reasoning,
+          const std::string& expected) {
+        ExpectRender(label, expected,
+                     superroc::tokenization::Inkling2Render(
+                         messages, tools, ServeOptions(reasoning)));
+      };
+
+  const std::vector<ChatMessage> chat = {
+      {ChatRole::kSystem, "Be concise."},
+      {ChatRole::kUser, "What is 2+2?"},
+  };
+
+  // (a) A request that sets no reasoning field: the template's own default
+  // effort line stands.
+  golden("golden-default", chat, {}, ReasoningOptions{},
+         "<|message_system|><|content_text|>Be concise.<|end_message|>"
+         "<|message_system|><|content_text|>Thinking effort level: 0.9"
+         "<|end_message|><|message_user|><|content_text|>What is 2+2?<"
+         "|end_message|>");
+  // (b) Thinking explicitly off.
+  golden("golden-think-off", chat, {}, ReasoningOptions{.enabled = false},
+         "<|message_system|><|content_text|>Be concise.<|end_message|>"
+         "<|message_system|><|content_text|>Thinking effort level: 0<|"
+         "end_message|><|message_user|><|content_text|>What is 2+2?<|e"
+         "nd_message|>");
+  // (c) Effort low and high.
+  golden("golden-effort-low", chat, {},
+         ReasoningOptions{.effort = ReasoningEffort::kLow},
+         "<|message_system|><|content_text|>Be concise.<|end_message|>"
+         "<|message_system|><|content_text|>Thinking effort level: 0.2"
+         "<|end_message|><|message_user|><|content_text|>What is 2+2?<"
+         "|end_message|>");
+  golden("golden-effort-high", chat, {},
+         ReasoningOptions{.effort = ReasoningEffort::kHigh},
+         "<|message_system|><|content_text|>Be concise.<|end_message|>"
+         "<|message_system|><|content_text|>Thinking effort level: 0.9"
+         "<|end_message|><|message_user|><|content_text|>What is 2+2?<"
+         "|end_message|>");
+
+  // (d) Tools declared, an assistant tool call, the tool result and a
+  // follow-up user turn.
+  ChatTool tool;
+  tool.name = "get_weather";
+  tool.description = "Get weather";
+  tool.parameters_json =
+      R"({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]})";
+  ChatMessage assistant{ChatRole::kAssistant, "Checking."};
+  assistant.tool_calls.push_back(
+      {"call_1", "get_weather", {{"city", "Rome", true}}});
+  const std::vector<ChatMessage> tool_loop = {
+      {ChatRole::kSystem, "Be concise."},
+      {ChatRole::kUser, "Weather in Rome?"},
+      assistant,
+      {ChatRole::kTool, "22 C, sunny"},
+      {ChatRole::kUser, "Thanks, summarize."},
+  };
+  golden("golden-tool-loop", tool_loop, {tool}, ReasoningOptions{},
+         "<|message_system|>tool_declare<|content_xml|>[{\"description"
+         "\":\"Get weather\",\"name\":\"get_weather\",\"parameters\":{"
+         "\"properties\":{\"city\":{\"type\":\"string\"}},\"required\""
+         ":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|en"
+         "d_message|><|message_system|><|content_text|>Be concise.<|en"
+         "d_message|><|message_system|><|content_text|>Thinking effort"
+         " level: 0.9<|end_message|><|message_user|><|content_text|>We"
+         "ather in Rome?<|end_message|><|message_model|><|content_text"
+         "|>Checking.<|end_message|><|message_model|>get_weather<|cont"
+         "ent_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\""
+         "city\":\"Rome\"}}<|end_message|><|content_model_end_sampling"
+         "|><|message_tool|><|content_text|>22 C, sunny<|end_message|>"
+         "<|message_user|><|content_text|>Thanks, summarize.<|end_mess"
+         "age|>");
+}
+
 }  // namespace
 
 int main() {
+  TestGoldenReasoningAndToolLoop();
+
   // -- golden: one user message, default effort -----------------------
   {
     const std::vector<ChatMessage> messages{

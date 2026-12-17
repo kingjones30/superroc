@@ -24,12 +24,14 @@
 
 namespace {
 
+using superroc::ReasoningEffort;
 using superroc::server::IsNanbeigeChat;
 using superroc::server::NanbeigeRender;
 using superroc::tokenization::ChatMessage;
 using superroc::tokenization::ChatRole;
 using superroc::tokenization::ChatTemplateOptions;
 using superroc::tokenization::ChatTool;
+using superroc::tokenization::ResolveQwenChatOptions;
 
 void Fail(const std::string& msg) {
   std::cerr << "FAIL nanbeige_chat_render_test: " << msg << "\n";
@@ -190,6 +192,78 @@ void TestThinkingOff() {
       "sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
 }
 
+// Golden renders through the option resolver the serve path uses, so the
+// prompt bytes a request produces are frozen: no reasoning fields, thinking
+// off, the low and high effort spellings, and the tool loop with a follow-up
+// user turn.
+void TestGoldenReasoningAndToolLoop() {
+  const auto golden =
+      [&](std::string_view name, const std::vector<ChatMessage>& messages,
+          const std::vector<ChatTool>& tools,
+          const ChatTemplateOptions& options, std::string_view expected) {
+        ExpectRender(name, messages, tools, options, expected);
+      };
+
+  const std::vector<ChatMessage> chat = {
+      ChatMessage(ChatRole::kSystem, "Be concise."),
+      ChatMessage(ChatRole::kUser, "What is 2+2?")};
+
+  // (a) A request that sets no reasoning field: the resolver keeps the
+  // template's thinking-on default.
+  golden("golden-default", chat, {}, ResolveQwenChatOptions({}),
+         "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user"
+         "\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n");
+
+  // (b) Thinking explicitly off.
+  golden("golden-think-off", chat, {},
+         ResolveQwenChatOptions({.enabled = false}),
+         "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user"
+         "\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n"
+         "</think>\n\n");
+
+  // (c) Effort low and high.
+  golden("golden-effort-low", chat, {},
+         ResolveQwenChatOptions({.effort = ReasoningEffort::kLow}),
+         "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user"
+         "\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n");
+  golden("golden-effort-high", chat, {},
+         ResolveQwenChatOptions({.effort = ReasoningEffort::kHigh}),
+         "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user"
+         "\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n");
+
+  // (d) Tools declared, an assistant tool call, the tool result and a
+  // follow-up user turn.
+  ChatMessage assistant(ChatRole::kAssistant, "Checking.");
+  assistant.tool_calls.push_back(WeatherCall("call_1", "Rome"));
+  const std::vector<ChatMessage> tool_loop = {
+      ChatMessage(ChatRole::kSystem, "Be concise."),
+      ChatMessage(ChatRole::kUser, "Weather in Rome?"), assistant,
+      ChatMessage(ChatRole::kTool, "22 C, sunny"),
+      ChatMessage(ChatRole::kUser, "Thanks, summarize.")};
+  golden("golden-tool-loop", tool_loop, {WeatherTool()},
+         ResolveQwenChatOptions({}),
+         "<|im_start|>system\nBe concise.\n\n# Tools\n\nYou may call o"
+         "ne or more functions to assist with the user query.\n\nYou a"
+         "re provided with function signatures within <tools></tools> "
+         "XML tags:\n<tools>\n{\"function\": {\"description\": \"Look "
+         "up the weather\", \"name\": \"get_weather\", \"parameters\":"
+         " {\"properties\": {\"city\": {\"type\": \"string\"}}, \"requ"
+         "ired\": [\"city\"], \"type\": \"object\"}}, \"type\": \"func"
+         "tion\"}\n</tools>\n\nFor each function call, output the func"
+         "tion name and arguments within the following XML format:\n<t"
+         "ool_call>\n<function=example_function_name>\n<parameter=exam"
+         "ple_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_"
+         "parameter_2>\nThis is the value for the second parameter\nth"
+         "at can span\nmultiple lines\n</parameter>\n</function>\n</to"
+         "ol_call><|im_end|>\n<|im_start|>user\nWeather in Rome?<|im_e"
+         "nd|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nChecking"
+         ".\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\n"
+         "Rome\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|i"
+         "m_start|>user\n<tool_response>\n22 C, sunny\n</tool_response"
+         "><|im_end|>\n<|im_start|>user\nThanks, summarize.<|im_end|>"
+         "\n<|im_start|>assistant\n<think>\n");
+}
+
 // The template refuses a system turn that is not first.
 void TestLateSystemRefused() {
   const std::vector<ChatMessage> messages = {
@@ -279,6 +353,7 @@ int main() {
   TestSystem();
   TestTools();
   TestThinkingOff();
+  TestGoldenReasoningAndToolLoop();
   TestLateSystemRefused();
   TestDetection();
   std::cout << "PASS nanbeige_chat_render_test\n";

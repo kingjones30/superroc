@@ -365,6 +365,127 @@ void TestPinnedArtifactTemplateValidation() {
          "DeepSeek look-alike template is rejected by hash");
 }
 
+// Golden renders through the option resolver the serve path uses, so the
+// prompt bytes a request produces are frozen: no reasoning fields, thinking
+// off, the low and high effort spellings, and the tool loop with a follow-up
+// user turn.
+void TestGoldenReasoningAndToolLoop() {
+  using superroc::models::deepseek_v4_flash::RenderChat;
+  using superroc::models::deepseek_v4_flash::ResolveDeepSeekChatOptions;
+  const auto golden = [&](const std::string& name,
+                          const std::vector<ChatMessage>& messages,
+                          const std::vector<ChatTool>& tools,
+                          const superroc::ReasoningOptions& reasoning,
+                          std::string_view expected) {
+    const auto options = ResolveDeepSeekChatOptions(reasoning);
+    const std::string rendered = tools.empty()
+                                     ? RenderChat(messages, options)
+                                     : RenderChat(messages, tools, options);
+    Expect(rendered == expected, name +
+                                     " golden mismatch:\n got:  " + rendered +
+                                     "\n want: " + std::string(expected));
+  };
+
+  const std::vector<ChatMessage> chat = {
+      {.role = "system", .content = "Be concise.", .reasoning_content = {}},
+      {.role = "user", .content = "What is 2+2?", .reasoning_content = {}}};
+
+  // (a) A request that sets no reasoning field: DeepSeek's serving default
+  // (thinking on, high effort) applies.
+  golden("a-default", chat, {}, {},
+         "<｜begin▁of▁sentence｜>Reasoning Effort: Absolute maximum with"
+         " no shortcuts permitted.\nYou MUST be very thorough in your "
+         "thinking and comprehensively decompose the problem to resolv"
+         "e the root cause, rigorously stress-testing your logic again"
+         "st all potential paths, edge cases, and adversarial scenario"
+         "s.\nExplicitly write out your entire deliberation process, d"
+         "ocumenting every intermediate step, considered alternative, "
+         "and rejected hypothesis to ensure absolutely no assumption i"
+         "s left unchecked.\n\nBe concise.<｜User｜>What is 2+2?<｜Assist"
+         "ant｜><think>");
+  // (b) Thinking explicitly off.
+  golden("b-think-off", chat, {}, {.enabled = false},
+         "<｜begin▁of▁sentence｜>Be concise.<｜User｜>What is 2+2?<｜Assist"
+         "ant｜></think>");
+  // (c) Effort low and high.
+  golden("c-effort-low", chat, {}, {.effort = ReasoningEffort::kLow},
+         "<｜begin▁of▁sentence｜>Be concise.<｜User｜>What is 2+2?<｜Assist"
+         "ant｜><think>");
+  golden("c-effort-high", chat, {}, {.effort = ReasoningEffort::kHigh},
+         "<｜begin▁of▁sentence｜>Reasoning Effort: Absolute maximum with"
+         " no shortcuts permitted.\nYou MUST be very thorough in your "
+         "thinking and comprehensively decompose the problem to resolv"
+         "e the root cause, rigorously stress-testing your logic again"
+         "st all potential paths, edge cases, and adversarial scenario"
+         "s.\nExplicitly write out your entire deliberation process, d"
+         "ocumenting every intermediate step, considered alternative, "
+         "and rejected hypothesis to ensure absolutely no assumption i"
+         "s left unchecked.\n\nBe concise.<｜User｜>What is 2+2?<｜Assist"
+         "ant｜><think>");
+
+  // (d) Tools declared, an assistant tool call, the tool result and a
+  // follow-up user turn.
+  ChatMessage assistant{
+      .role = "assistant", .content = "Checking.", .reasoning_content = {}};
+  assistant.tool_calls.push_back({
+      .name = "get_weather",
+      .arguments = {{.name = "city", .value = "Rome", .is_string = true}},
+  });
+  const std::vector<ChatMessage> tool_loop = {
+      {.role = "system", .content = "Be concise.", .reasoning_content = {}},
+      {.role = "user", .content = "Weather in Rome?", .reasoning_content = {}},
+      assistant,
+      {.role = "tool",
+       .content = "{\"temperature\":22}",
+       .reasoning_content = {}},
+      {.role = "user",
+       .content = "Thanks, summarize.",
+       .reasoning_content = {}},
+  };
+  const std::vector<ChatTool> tools = {{
+      .name = "get_weather",
+      .description = "Get weather",
+      .parameters_json = "{\"type\":\"object\",\"properties\":{\"city\":{"
+                         "\"type\":\"string\"}},"
+                         "\"required\":[\"city\"]}",
+  }};
+  golden("d-tool-loop", tool_loop, tools, {},
+         "<｜begin▁of▁sentence｜>Reasoning Effort: Absolute maximum with"
+         " no shortcuts permitted.\nYou MUST be very thorough in your "
+         "thinking and comprehensively decompose the problem to resolv"
+         "e the root cause, rigorously stress-testing your logic again"
+         "st all potential paths, edge cases, and adversarial scenario"
+         "s.\nExplicitly write out your entire deliberation process, d"
+         "ocumenting every intermediate step, considered alternative, "
+         "and rejected hypothesis to ensure absolutely no assumption i"
+         "s left unchecked.\n\nBe concise.\n\n## Tools\n\nYou have acc"
+         "ess to a set of tools to help answer the user's question. Yo"
+         "u can invoke tools by writing a \"<｜DSML｜tool_calls>\" block"
+         " like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke na"
+         "me=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME"
+         "\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>"
+         "\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">"
+         "\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parame"
+         "ters should be specified as is and set `string=\"true\"`. Fo"
+         "r all other types (numbers, booleans, arrays, objects), pass"
+         " the value in JSON format and set `string=\"false\"`.\n\nIf "
+         "thinking_mode is enabled (triggered by <think>), you MUST ou"
+         "tput your complete reasoning inside <think>...</think> BEFOR"
+         "E any tool calls or final response.\n\nOtherwise, output dir"
+         "ectly after </think> with tool calls or final response.\n\n#"
+         "## Available Tool Schemas\n\n{\"name\": \"get_weather\", \"d"
+         "escription\": \"Get weather\", \"parameters\": {\"type\": \""
+         "object\", \"properties\": {\"city\": {\"type\": \"string\"}}"
+         ", \"required\": [\"city\"]}}\n\nYou MUST strictly follow the"
+         " above defined tool name and parameter schemas to invoke too"
+         "l calls.\n<｜User｜>Weather in Rome?<｜Assistant｜><think></thin"
+         "k>Checking.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_"
+         "weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">R"
+         "ome</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><"
+         "｜end▁of▁sentence｜><｜User｜><tool_result>{\"temperature\":22}<"
+         "/tool_result>\n\nThanks, summarize.<｜Assistant｜><think>");
+}
+
 }  // namespace
 
 void TestClientTextSpans() {
@@ -409,6 +530,7 @@ int main() {
   TestHistoricalThinkingPolicy();
   TestEffortMappingAndToolResults();
   TestOfficialDsmlToolLoop();
+  TestGoldenReasoningAndToolLoop();
   TestHuggingFaceRenderedGoldens();
   TestPinnedArtifactTemplateValidation();
   std::cout << "DeepSeek V4 Flash chat template tests passed\n";
