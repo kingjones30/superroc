@@ -4371,7 +4371,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
         wide_mixer_ && MatrixRows(n_tokens) ? Res16(res, n_tokens) : nullptr;
     // A missing inject matrix (e.g. final layer) still uses the original
     // fused epilogue. Falling back to a separate sum changes rounding.
-    if (pack_ok && pack_mode != 3 && !striped && res16 == nullptr && fused_w &&
+    if (pack_ok && pack_mode != 3 && !striped && fused_w &&
         clear_panel()) {
       static const bool log = [] {
         std::fprintf(stderr, "Q4_PACK63 moe down=Q8_0 rows=multiple128\n");
@@ -4382,7 +4382,8 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                   s_.router + c.num_experts, s_.inject, gamma, s_.xn_half,
                   s_.xn_q8t, full106, c.rms_eps, stream_, s_.block_out,
                   s_.hc_defer_w, fused_w, s_.inject,
-                  fused_w == next63->inject.f32() ? next63->inject85 : nullptr);
+                  fused_w == next63->inject.f32() ? next63->inject85 : nullptr,
+                  false, res16);
       if (tail106) {
         // The final 1..127 rows use the original one-token kernel in Moe.
         // Start on a full Q8 tile so the local row indices stay aligned.
@@ -4392,7 +4393,10 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                     s_.inject + i * 8, gamma, s_.xn_half + i * 8192,
                     tail_buffer(), tail106, c.rms_eps, stream_,
                     s_.block_out + i * 2048, s_.hc_defer_w + i * 4, fused_w,
-                    s_.inject + i * 8);
+                    s_.inject + i * 8, nullptr, false,
+                    res16 == nullptr
+                        ? nullptr
+                        : static_cast<std::uint16_t*>(res16) + i * 8192);
       }
       publish63();
       return;
@@ -4459,24 +4463,29 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     // 4,096 tokens) instead of this combine writing the residual and the
     // next reading it back (168 MB each).
     const bool defer_now = defer && c.hc_count == 4;
-    if (pack_ok && pack_mode != 1 && defer_now && res16 == nullptr &&
+    if (pack_ok && pack_mode != 1 && defer_now &&
         clear_panel()) {
       static const bool log = [] {
         std::fprintf(stderr, "Q4_PACK63 vec down=Q8_0 rows=multiple128\n");
         return true;
       }();
       (void)log;
-      SettleRes16();
+      if (res16 == nullptr)
+        SettleRes16();
       pack63::Vec(
           res, s_.block_out, s_.inject, gamma, s_.xn_half, s_.xn_q8t, full106,
           c.rms_eps, stream_, s_.hc_defer_w, s_.inject, fused_inject,
-          fused_inject == next63->inject.f32() ? next63->inject85 : nullptr);
+          fused_inject == next63->inject.f32() ? next63->inject85 : nullptr,
+          false, res16);
       if (tail106) {
         const std::size_t i = full106;
         pack63::Vec(res + i * 8192, s_.block_out + i * 2048, s_.inject + i * 8,
                     gamma, s_.xn_half + i * 8192, tail_buffer(), tail106,
                     c.rms_eps, stream_, s_.hc_defer_w + i * 4,
-                    s_.inject + i * 8, fused_inject);
+                    s_.inject + i * 8, fused_inject, nullptr, false,
+                    res16 == nullptr
+                        ? nullptr
+                        : static_cast<std::uint16_t*>(res16) + i * 8192);
       }
       res_deferred_ = true;
       publish63();

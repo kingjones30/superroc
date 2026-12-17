@@ -893,6 +893,12 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
 
 #include "src/models/qwen38_flash_next/kernels/rocm/hc71.inc"
 
+void NoteFastRes16() {
+  static const int once =
+      std::fprintf(stderr, "SUPERROC_FN_PF_RES_BF16 fast combines\n");
+  (void)once;
+}
+
 }  // namespace
 void Scaled96(const float4* values, const float* inv, unsigned* packed,
               unsigned* native, unsigned* prior, unsigned count) {
@@ -908,7 +914,7 @@ void Edge95(const float4* x, unsigned* out, unsigned count) {
 void Vec(float* res, const float* block, const float* inject,
          const float* gamma, __half* xn, void* packed, unsigned n, float eps,
          hipStream_t stream, float* defer, float* out, const float* w,
-         const void* view85, bool reference95) {
+         const void* view85, bool reference95, void* res16) {
   static const unsigned rows85 = hc85::Mode('v');
   if (view85 && rows85 && n >= 128 && n % 128 == 0) {
     static const bool marker = [] {
@@ -917,13 +923,29 @@ void Vec(float* res, const float* block, const float* inject,
     }();
     (void)marker;
     if (rows85 == 1) {
+      if (res16 != nullptr) {
+        NoteFastRes16();
+        hipLaunchKernelGGL((Vec73<1, true, 0, true>), dim3(n),
+                           dim3(256), 0, stream, static_cast<Bf16Bits*>(res16),
+                           block, inject, 2u, gamma, xn, packed, 2048u, eps,
+                           defer, static_cast<const float*>(view85), out);
+      } else {
       hipLaunchKernelGGL((Vec73<1, true>), dim3(n),
                          dim3(256), 0, stream, res, block, inject, 2u, gamma,
                      xn, packed, 2048u, eps, defer, static_cast<const float*>(view85), out);
+      }
     } else {
+      if (res16 != nullptr) {
+        NoteFastRes16();
+        hipLaunchKernelGGL((Vec73<2, true, 0, true>), dim3(n / 2),
+                           dim3(256), 0, stream, static_cast<Bf16Bits*>(res16),
+                           block, inject, 2u, gamma, xn, packed, 2048u, eps,
+                           defer, static_cast<const float*>(view85), out);
+      } else {
       hipLaunchKernelGGL((Vec73<2, true>), dim3(n / 2),
                          dim3(256), 0, stream, res, block, inject, 2u, gamma,
                      xn, packed, 2048u, eps, defer, static_cast<const float*>(view85), out);
+      }
     }
     return;
   }
@@ -939,13 +961,29 @@ void Vec(float* res, const float* block, const float* inject,
     }();
     (void)logged;
     if (rows73 == 4) {
+      if (res16 != nullptr) {
+        NoteFastRes16();
+        hipLaunchKernelGGL((Vec73<4, false, 0, true>), dim3(n / 4),
+                           dim3(256), 0, stream, static_cast<Bf16Bits*>(res16),
+                           block, inject, 2u, gamma, xn, packed, 2048u, eps,
+                           defer, w, out);
+      } else {
       hipLaunchKernelGGL(Vec73<4>, dim3(n / 4),
                          dim3(256), 0, stream, res, block, inject, 2u, gamma,
                      xn, packed, 2048u, eps, defer, w, out);
+      }
     } else {
+      if (res16 != nullptr) {
+        NoteFastRes16();
+        hipLaunchKernelGGL((Vec73<2, false, 0, true>), dim3(n / 2),
+                           dim3(256), 0, stream, static_cast<Bf16Bits*>(res16),
+                           block, inject, 2u, gamma, xn, packed, 2048u, eps,
+                           defer, w, out);
+      } else {
       hipLaunchKernelGGL(Vec73<2>, dim3(n / 2),
                          dim3(256), 0, stream, res, block, inject, 2u, gamma,
                      xn, packed, 2048u, eps, defer, w, out);
+      }
     }
     return;
   }
@@ -960,14 +998,30 @@ void Vec(float* res, const float* block, const float* inject,
                          xn, packed, 2048u, eps, defer, w, out);
     }
     else if (mode95 == 2) {
+      if (res16 != nullptr) {
+        NoteFastRes16();
+        hipLaunchKernelGGL((Vec73<1, false, 2, true>), dim3(n),
+                           dim3(256), 0, stream, static_cast<Bf16Bits*>(res16),
+                           block, inject, 2u, gamma, xn, packed, 2048u, eps,
+                           defer, w, out);
+      } else {
       hipLaunchKernelGGL((Vec73<1, false, 2>), dim3(n),
                          dim3(256), 0, stream, res, block, inject, 2u, gamma,
                          xn, packed, 2048u, eps, defer, w, out);
+      }
     }
     else {
+      if (res16 != nullptr) {
+        NoteFastRes16();
+        hipLaunchKernelGGL((Vec73<1, false, 3, true>), dim3(n),
+                           dim3(256), 0, stream, static_cast<Bf16Bits*>(res16),
+                           block, inject, 2u, gamma, xn, packed, 2048u, eps,
+                           defer, w, out);
+      } else {
       hipLaunchKernelGGL((Vec73<1, false, 3>), dim3(n),
                          dim3(256), 0, stream, res, block, inject, 2u, gamma,
                          xn, packed, 2048u, eps, defer, w, out);
+      }
     }
     return;
   }
@@ -997,7 +1051,7 @@ void Moe(float* res, const __half* rows, const float* weights, const float* sh,
          const float* gate, const float* inject, const float* gamma, __half* xn,
          void* packed, unsigned n, float eps, hipStream_t stream,
          const float* prior, const float* prior_w, const float* w, float* out,
-         const void* view85, bool reference95) {
+         const void* view85, bool reference95, void* res16) {
   static const unsigned rows85 = hc85::Mode('m');
   if (view85 && rows85 && n >= 128 && n % 128 == 0) {
     static const bool marker = [] {
@@ -1006,15 +1060,33 @@ void Moe(float* res, const __half* rows, const float* weights, const float* sh,
     }();
     (void)marker;
     if (rows85 == 1) {
+      if (res16 != nullptr) {
+        NoteFastRes16();
+        hipLaunchKernelGGL((Moe71<1, true, 0, true>), dim3(n),
+                           dim3(256), 0, stream, static_cast<Bf16Bits*>(res16),
+                           rows, weights, sh, gate, 257u, 8u, inject, 2u, gamma,
+                           xn, packed, 2048u, eps, prior, prior_w,
+                           static_cast<const float*>(view85), out);
+      } else {
       hipLaunchKernelGGL((Moe71<1, true>), dim3(n),
                          dim3(256), 0, stream, res, rows, weights, sh, gate, 257u,
                      8u, inject, 2u, gamma, xn, packed, 2048u, eps, prior,
                      prior_w, static_cast<const float*>(view85), out);
+      }
     } else {
+      if (res16 != nullptr) {
+        NoteFastRes16();
+        hipLaunchKernelGGL((Moe71<2, true, 0, true>), dim3(n / 2),
+                           dim3(256), 0, stream, static_cast<Bf16Bits*>(res16),
+                           rows, weights, sh, gate, 257u, 8u, inject, 2u, gamma,
+                           xn, packed, 2048u, eps, prior, prior_w,
+                           static_cast<const float*>(view85), out);
+      } else {
       hipLaunchKernelGGL((Moe71<2, true>), dim3(n / 2),
                          dim3(256), 0, stream, res, rows, weights, sh, gate, 257u,
                      8u, inject, 2u, gamma, xn, packed, 2048u, eps, prior,
                      prior_w, static_cast<const float*>(view85), out);
+      }
     }
     return;
   }
@@ -1024,22 +1096,46 @@ void Moe(float* res, const __half* rows, const float* weights, const float* sh,
     static const int log95 = std::fprintf(stderr, "Q4_PF96 moe mode=%u\n", mode95);
     (void)log95;
     if (mode95 == 1) {
+      if (res16 != nullptr) {
+        NoteFastRes16();
+        hipLaunchKernelGGL((Moe71<2, false, 1, true>), dim3(n / 2),
+                           dim3(256), 0, stream, static_cast<Bf16Bits*>(res16),
+                           rows, weights, sh, gate, 257u, 8u, inject, 2u, gamma,
+                           xn, packed, 2048u, eps, prior, prior_w, w, out);
+      } else {
       hipLaunchKernelGGL((Moe71<2, false, 1>), dim3(n / 2),
                          dim3(256), 0, stream, res, rows, weights, sh, gate,
                          257u, 8u, inject, 2u, gamma, xn, packed, 2048u,
                          eps, prior, prior_w, w, out);
+      }
     }
     else if (mode95 == 2) {
+      if (res16 != nullptr) {
+        NoteFastRes16();
+        hipLaunchKernelGGL((Moe71<2, false, 2, true>), dim3(n / 2),
+                           dim3(256), 0, stream, static_cast<Bf16Bits*>(res16),
+                           rows, weights, sh, gate, 257u, 8u, inject, 2u, gamma,
+                           xn, packed, 2048u, eps, prior, prior_w, w, out);
+      } else {
       hipLaunchKernelGGL((Moe71<2, false, 2>), dim3(n / 2),
                          dim3(256), 0, stream, res, rows, weights, sh, gate,
                          257u, 8u, inject, 2u, gamma, xn, packed, 2048u,
                          eps, prior, prior_w, w, out);
+      }
     }
     else {
+      if (res16 != nullptr) {
+        NoteFastRes16();
+        hipLaunchKernelGGL((Moe71<2, false, 3, true>), dim3(n / 2),
+                           dim3(256), 0, stream, static_cast<Bf16Bits*>(res16),
+                           rows, weights, sh, gate, 257u, 8u, inject, 2u, gamma,
+                           xn, packed, 2048u, eps, prior, prior_w, w, out);
+      } else {
       hipLaunchKernelGGL((Moe71<2, false, 3>), dim3(n / 2),
                          dim3(256), 0, stream, res, rows, weights, sh, gate,
                          257u, 8u, inject, 2u, gamma, xn, packed, 2048u,
                          eps, prior, prior_w, w, out);
+      }
     }
     return;
   }
@@ -1050,15 +1146,31 @@ void Moe(float* res, const __half* rows, const float* weights, const float* sh,
     }();
     (void)logged;
     if (rows71 == 4) {
+      if (res16 != nullptr) {
+        NoteFastRes16();
+        hipLaunchKernelGGL((Moe71<4, false, 0, true>), dim3(n / 4),
+                           dim3(256), 0, stream, static_cast<Bf16Bits*>(res16),
+                           rows, weights, sh, gate, 257u, 8u, inject, 2u, gamma,
+                           xn, packed, 2048u, eps, prior, prior_w, w, out);
+      } else {
       hipLaunchKernelGGL(Moe71<4>, dim3(n / 4),
                          dim3(256), 0, stream, res, rows, weights, sh, gate, 257u,
                      8u, inject, 2u, gamma, xn, packed, 2048u, eps, prior,
                      prior_w, w, out);
+      }
     } else {
+      if (res16 != nullptr) {
+        NoteFastRes16();
+        hipLaunchKernelGGL((Moe71<2, false, 0, true>), dim3(n / 2),
+                           dim3(256), 0, stream, static_cast<Bf16Bits*>(res16),
+                           rows, weights, sh, gate, 257u, 8u, inject, 2u, gamma,
+                           xn, packed, 2048u, eps, prior, prior_w, w, out);
+      } else {
       hipLaunchKernelGGL(Moe71<2>, dim3(n / 2),
                          dim3(256), 0, stream, res, rows, weights, sh, gate, 257u,
                      8u, inject, 2u, gamma, xn, packed, 2048u, eps, prior,
                      prior_w, w, out);
+      }
     }
     return;
   }
