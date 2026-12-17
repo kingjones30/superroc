@@ -278,14 +278,16 @@ __device__ __forceinline__ void StoreRes4(Bf16Bits* p, float4 v) {
 }
 
 template<unsigned Rows, bool Compact85 = false, unsigned Variant95 = 0,
-         bool kRes16 = false>
+         bool kRes16 = false, bool kInvRms = false>
 __global__ void Vec73(
     std::conditional_t<kRes16, Bf16Bits*, float*> res, const float* block_out,
     const float* inject,
     std::uint32_t inject_parts, const float* gamma, __half* xn, void* xn_q8,
     std::uint32_t hidden, float eps, float* defer_w,
-    const float* inject_w = nullptr, float* inject_out = nullptr) {
+    const float* inject_w = nullptr, float* inject_out = nullptr,
+    float* __restrict__ inv_rms = nullptr) {
   static_assert(Rows == 1 || Rows == 2 || Rows == 4);
+  static_assert(!kInvRms || kRes16);
   constexpr unsigned kStreams = 4;
   // As in HcCombineVec4Kernel, keep hidden and inject_parts as runtime
   // parameters. A literal changes the optimizer's RMS accumulation tree.
@@ -376,6 +378,12 @@ __global__ void Vec73(
       }
       scale[k] = rsqrtf(total / static_cast<float>(hidden) + eps);
     }
+    // One lane per stream writes the inverse RMS this row was normalized by.
+    if constexpr (kInvRms) {
+      if (threadIdx.x < kStreams)
+        inv_rms[static_cast<std::size_t>(t) * kStreams + threadIdx.x] =
+            scale[threadIdx.x];
+    }
     const std::size_t num_blocks = hc_dim / 32;
 #pragma unroll
     for (std::uint32_t c = 0; c < (Variant95 ? 8 : kMaxChunks); ++c) {
@@ -389,14 +397,20 @@ __global__ void Vec73(
         const float4 gm = *reinterpret_cast<const float4*>(gamma + e);
         n = float4{v[c].x * sc * gm.x, v[c].y * sc * gm.y, v[c].z * sc * gm.z,
                    v[c].w * sc * gm.w};
-        XnT* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
-        if constexpr (std::is_same_v<XnT, float>) {
-          *reinterpret_cast<float4*>(out) = n;
+        if constexpr (!kInvRms) {
+          XnT* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
+          if constexpr (std::is_same_v<XnT, float>) {
+            *reinterpret_cast<float4*>(out) = n;
+          } else {
+            const __half2 lo = __floats2half2_rn(n.x, n.y);
+            const __half2 hi = __floats2half2_rn(n.z, n.w);
+            *reinterpret_cast<__half2*>(out) = lo;
+            *reinterpret_cast<__half2*>(out + 2) = hi;
+            if (c < 8) norms[row71].bytes[c >> 1][c & 1] = Pack71(lo, hi);
+          }
         } else {
           const __half2 lo = __floats2half2_rn(n.x, n.y);
           const __half2 hi = __floats2half2_rn(n.z, n.w);
-          *reinterpret_cast<__half2*>(out) = lo;
-          *reinterpret_cast<__half2*>(out + 2) = hi;
           if (c < 8) norms[row71].bytes[c >> 1][c & 1] = Pack71(lo, hi);
         }
       }
@@ -445,7 +459,7 @@ __global__ void Vec73(
 }
 
 template<unsigned Rows, bool Compact85 = false, unsigned Variant95 = 0,
-         bool kRes16 = false>
+         bool kRes16 = false, bool kInvRms = false>
 __global__ void Moe71(
     std::conditional_t<kRes16, Bf16Bits*, float*> res, const __half* expert_out,
     const float* weights,
@@ -453,8 +467,10 @@ __global__ void Moe71(
     std::uint32_t used, const float* inject, std::uint32_t inject_parts,
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t hidden,
     float eps, const float* prior_out, const float* prior_w,
-    const float* inject_w, float* inject_out) {
+    const float* inject_w, float* inject_out,
+    float* __restrict__ inv_rms = nullptr) {
   static_assert(Rows == 1 || Rows == 2 || Rows == 4);
+  static_assert(!kInvRms || kRes16);
   constexpr unsigned kStreams = 4;
   constexpr unsigned kMaxChunks = 2;
   hidden = 2048;
@@ -635,6 +651,12 @@ __global__ void Moe71(
       }
       scale[k] = rsqrtf(total / static_cast<float>(hidden) + eps);
     }
+    // One lane per stream writes the inverse RMS this row was normalized by.
+    if constexpr (kInvRms) {
+      if (threadIdx.x < kStreams)
+        inv_rms[static_cast<std::size_t>(t) * kStreams + threadIdx.x] =
+            scale[threadIdx.x];
+    }
     const std::size_t num_blocks = hc_dim / 32;
 #pragma unroll
     for (std::uint32_t s = 0; s < kStreams; ++s) {
@@ -652,11 +674,13 @@ __global__ void Moe71(
                      __fmul_rn(gm.z, scale[s]), __fmul_rn(gm.w, scale[s])};
           n = float4{__fmul_rn(v[s][c].x, g.x), __fmul_rn(v[s][c].y, g.y),
                      __fmul_rn(v[s][c].z, g.z), __fmul_rn(v[s][c].w, g.w)};
-          __half* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
           const __half2 lo = __floats2half2_rn(n.x, n.y);
           const __half2 hi = __floats2half2_rn(n.z, n.w);
-          *reinterpret_cast<__half2*>(out) = lo;
-          *reinterpret_cast<__half2*>(out + 2) = hi;
+          if constexpr (!kInvRms) {
+            __half* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
+            *reinterpret_cast<__half2*>(out) = lo;
+            *reinterpret_cast<__half2*>(out + 2) = hi;
+          }
           norms[row71].bytes[s][c] = Pack71(lo, hi);
         }
         // Eight lanes hold one 32-wide block: absmax over them, then each

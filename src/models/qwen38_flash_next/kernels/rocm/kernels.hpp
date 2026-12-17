@@ -371,11 +371,18 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
 /// shapes. low_rank must not overlap mixed_half; side outputs are optional.
 /// `order`: the launch order (grid_tile.hpp); every order gives the same
 /// bits.
+/// A null `xn` with `res16`, `inv_rms` and `gamma` rebuilds each epilogue
+/// sample as residual * inv_rms[token * 4 + stream] * gamma[stream * hidden + h].
+/// `block` and `defer_w` supply a deferred residual update (res + block * w).
+/// A non-null `xn` ignores those pointers.
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
-                  std::uint32_t order = kTokGroupDefault);
+                  std::uint32_t order = kTokGroupDefault,
+                  const void* res16 = nullptr, const float* inv_rms = nullptr,
+                  const float* gamma = nullptr, const float* block = nullptr,
+                  const float* defer_w = nullptr);
 
 /// F16 activation rows [batch][k], Q8_0 weights dequantized to F16 in LDS,
 /// F32 accumulation. out is [batch][m]. Unsupported shapes launch nothing.
