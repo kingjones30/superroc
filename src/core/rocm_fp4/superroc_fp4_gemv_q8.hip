@@ -5085,7 +5085,7 @@ __device__ __forceinline__ void fn_gu_step38(
     }
 }
 
-template<int F>
+template<int F, int Used = 7>
 __device__ __forceinline__ void fn_gu_body38(
         const uint8_t* gate, const uint8_t* up, const int8_t* xq, const float* xd,
         float* hs, float limit, const int* f, int j, int l) {
@@ -5093,9 +5093,10 @@ __device__ __forceinline__ void fn_gu_body38(
 #pragma clang fp contract(off)
 #endif
     static_assert(F >= 1 && F <= 4);
+    static_assert(Used == 7 || Used == 10, "slots per token");
     int token[F];
 #pragma unroll
-    for (int m = 0; m < F; ++m) token[m] = (f[m] * ((65536 + 6) / 7)) >> 16;
+    for (int m = 0; m < F; ++m) token[m] = (f[m] * ((65536 + Used - 1) / Used)) >> 16;
 
     // Keep only the reduced gate across projections. Trade a second read of
     // the small Q8 input for shorter live ranges of the unpacked weight data.
@@ -5118,7 +5119,7 @@ __device__ __forceinline__ void fn_gu_body38(
     }
 }
 
-template<int Cap>
+template<int Cap, int Used = 7>
 __global__ void fn_once_gu38(const uint8_t* gate, const uint8_t* up,
                              const unsigned long long* recs, const int8_t* xq,
                              const float* xd, float* hs, float limit) {
@@ -5142,17 +5143,17 @@ __global__ void fn_once_gu38(const uint8_t* gate, const uint8_t* up,
 #pragma unroll 1
         for (int base = 0; base < cnt; base += 2) {
             const int pair[2] = {base ? f[2] : f[0], base ? f[3] : f[1]};
-            if (cnt - base == 1) fn_gu_body38<1>(gate, up, xq, xd, hs, limit, pair, j, l);
-            else fn_gu_body38<2>(gate, up, xq, xd, hs, limit, pair, j, l);
+            if (cnt - base == 1) fn_gu_body38<1, Used>(gate, up, xq, xd, hs, limit, pair, j, l);
+            else fn_gu_body38<2, Used>(gate, up, xq, xd, hs, limit, pair, j, l);
         }
     } else if (cnt == 1) {
-        fn_gu_body38<1>(gate, up, xq, xd, hs, limit, f, j, l);
+        fn_gu_body38<1, Used>(gate, up, xq, xd, hs, limit, f, j, l);
     } else if (cnt == 2) {
-        fn_gu_body38<2>(gate, up, xq, xd, hs, limit, f, j, l);
+        fn_gu_body38<2, Used>(gate, up, xq, xd, hs, limit, f, j, l);
     } else if (cnt == 3) {
-        fn_gu_body38<3>(gate, up, xq, xd, hs, limit, f, j, l);
+        fn_gu_body38<3, Used>(gate, up, xq, xd, hs, limit, f, j, l);
     } else {
-        fn_gu_body38<4>(gate, up, xq, xd, hs, limit, f, j, l);
+        fn_gu_body38<4, Used>(gate, up, xq, xd, hs, limit, f, j, l);
     }
 }
 
@@ -6044,7 +6045,7 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
             const char* e = ::superroc::core::GetEnv("SUPERROC_FN_INT35");
             return e && (e[0] == '1' || e[0] == '2') && !e[1];
         }();
-        if (eligible_gu && expert32 && xq_ready && xd_ready) {
+        if (eligible_gu && n_used == 7 && expert32 && xq_ready && xd_ready) {
             rc = superroc_fp4_slots_grow_q8m(set, static_cast<int>(nn), stream, &hq1, &hd1);
             if (rc != SUPERROC_FP4_OK) return rc;
             const size_t nx = static_cast<size_t>(n_tokens) * k;
@@ -6076,7 +6077,7 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
                 fprintf(stderr, "SUPERROC_FN_EXPERT32 rows=%d grouped gate/up + quant\n", n_tokens);
                 seen |= 1u << n_tokens;
             }
-        } else if (eligible_gu && gu35) {
+        } else if (eligible_gu && gu35 && n_used == 7) {
             const dim3 grid(320 / gu35, n_slots);
             if (int35) {
               superroc_fp4_k_moe_gu_once<true, true, true><<<grid, 32 * gu35, 0, stream>>>(
@@ -6102,8 +6103,12 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
                 const dim3 grid(80, n_slots);
                 const auto* g = static_cast<const uint8_t*>(gate);
                 const auto* u = static_cast<const uint8_t*>(up);
-                if (wide38 == 1) {
+                if (wide38 == 1 && n_used == 10) {
+                    fn_once_gu38<4, 10><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
+                } else if (wide38 == 1) {
                     fn_once_gu38<4><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
+                } else if (n_used == 10) {
+                    fn_once_gu38<2, 10><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
                 } else {
                     fn_once_gu38<2><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
                 }
@@ -6112,6 +6117,11 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
                     fprintf(stderr, "SUPERROC_FN_WIDE38 rows=%d mode=%d\n", n_tokens, wide38);
                     seen38 |= 1u << n_tokens;
                 }
+            } else if (n_used != 7) {
+              // The specialized gate/up below is seven-slot only.
+              superroc_fp4_k_moe_gu_once<false><<<dim3((unsigned) (n_ff >> 1), (unsigned) n_slots), 32, 0, stream>>>(
+                  qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k, rec, qs, ds, moe_hs_m, limit, n_used,
+                  recip, n_ff, k, group);
             } else if (int35) {
               superroc_fp4_k_moe_gu_once<true, false, true><<<dim3((unsigned) (n_ff >> 1), (unsigned) n_slots), 32, 0, stream>>>(
                   qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k, rec, qs, ds, moe_hs_m, limit, n_used,
