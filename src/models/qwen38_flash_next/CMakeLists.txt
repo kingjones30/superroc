@@ -106,6 +106,12 @@ if (ENGINE_ENABLE_HIP)
   set_source_files_properties(${PROJECT_SOURCE_DIR}/tools/qfn_ppl.cpp
     PROPERTIES COMPILE_OPTIONS "-O2")
 
+  add_executable(qfn_gate EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/qfn_gate.cpp)
+  target_link_libraries(qfn_gate PRIVATE superroc_qwen38_flash_next)
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/tools/qfn_gate.cpp
+    PROPERTIES COMPILE_OPTIONS "-O2")
+
   # Checkpoint top-2 gaps (the arbiter tie clause).
   # Sibling of qfn_ppl; qfn_ppl itself is untouched.
   add_executable(qfn_argmax EXCLUDE_FROM_ALL
