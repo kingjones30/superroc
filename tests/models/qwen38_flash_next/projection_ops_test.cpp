@@ -1280,6 +1280,7 @@ void CheckMtpOutputHead(float input_scale) {
 
 void CheckPack33() {
   std::uint32_t seed = 4103;
+  for (const int used : {7, 10})
   for (int m = 1; m <= 8; ++m)
     for (int p = 0; p < 6; ++p) {
       std::vector<float> logits(513 * m), values(640 * m);
@@ -1313,7 +1314,7 @@ void CheckPack33() {
       CheckHip(
           hipMemcpy(l, logits.data(), 4 * logits.size(), hipMemcpyHostToDevice),
           "logits");
-      const auto stride = 7 * m * 4 + 64;
+      const auto stride = used * m * 4 + 64;
       std::vector<unsigned char> result[2];
       for (int mode = 0; mode <= 1; ++mode) {
         auto& host = result[mode];
@@ -1324,12 +1325,15 @@ void CheckPack33() {
         auto* ids = reinterpret_cast<std::int32_t*>(y + n + 64);
         auto* w = reinterpret_cast<float*>(y + n + 64 + stride);
         int k = p == 1 ? 7 : (p == 3 ? 32 : 10);
+        if (k < used)
+          k = used;  // the selection depth is never below the routed count
         if (!mode) {
-          q::RouterTopK(l, 513, ids, w, m, 512, 7, k, nullptr);
+          q::RouterTopK(l, 513, ids, w, m, 512, used, k, nullptr);
           if (qfn_mmq_quantize_q8_1(x, y, m, 640, nullptr))
             throw std::runtime_error("PACK33 reference");
         } else {
-          q::RouterPack33(l, ids, w, m, k, x, y, n / m / 36 * 32, nullptr);
+          q::RouterPack33(l, ids, w, m, used, k, x, y, n / m / 36 * 32,
+                          nullptr);
         }
         CheckHip(hipGetLastError(), "PACK33 launch");
         CheckHip(hipMemcpy(host.data(), y, host.size(), hipMemcpyDeviceToHost),
@@ -1340,7 +1344,7 @@ void CheckPack33() {
         throw std::runtime_error("PACK33 mismatch");
       CheckHip(hipFree(x), "free x");
       CheckHip(hipFree(l), "free l");
-      std::printf("PACK33 exact m=%d pattern=%d\n", m, p);
+      std::printf("PACK33 exact used=%d m=%d pattern=%d\n", used, m, p);
     }
 }
 

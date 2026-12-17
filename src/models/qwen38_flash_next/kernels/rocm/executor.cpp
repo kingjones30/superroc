@@ -5600,7 +5600,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       !FnInt4Applies(l.shexp_down, n_tokens)) {
     packed33 = s_.x_q8[q8_slot_];
     q8_slot_ ^= 1u;
-    RouterPack33(s_.router, s_.ids, s_.weights, n_tokens, c.num_experts_file,
+    RouterPack33(s_.router, s_.ids, s_.weights, n_tokens, used,
+                 c.num_experts_file,
                  s_.shexp_up, packed33, qfn_mmq_q8_1_bytes(1, 640) / 36 * 32,
                  stream_);
     static const bool logged = [] {

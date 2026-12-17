@@ -902,7 +902,7 @@ void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
 /// 512 experts, stride 513, seven outputs. Pack independent shared rows
 /// of width 640 into an alternating buffer with padded Q8_1 stride.
 void RouterPack33(const float* logits, std::int32_t* ids, float* weights,
-                  std::uint32_t rows, std::uint32_t k_select,
+                  std::uint32_t rows, std::uint32_t k, std::uint32_t k_select,
                   const float* values, void* packed, unsigned padded,
                   hipStream_t stream);
 

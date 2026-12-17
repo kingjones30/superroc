@@ -13904,7 +13904,7 @@ __global__ void ExpertCountsKernel(const std::int32_t* ids,
 }
 
 void RouterPack33(const float* logits, std::int32_t* ids, float* weights,
-                  std::uint32_t rows, std::uint32_t k_select,
+                  std::uint32_t rows, std::uint32_t k, std::uint32_t k_select,
                   const float* values, void* packed, unsigned padded,
                   hipStream_t stream) {
   static const bool router38 = [] {
@@ -13919,13 +13919,13 @@ void RouterPack33(const float* logits, std::int32_t* ids, float* weights,
     (void)logged;
     hipLaunchKernelGGL((RouterTopKKernel<512, true, true>),
                        dim3(rows + Blocks(rows * padded)), dim3(kThreads), 0,
-                       stream, logits, 513, ids, weights, 512, 7, k_select,
+                       stream, logits, 513, ids, weights, 512, k, k_select,
                        rows, values, packed, padded);
     return;
   }
   hipLaunchKernelGGL((RouterTopKKernel<512, true>),
                      dim3(rows + Blocks(rows * padded)), dim3(kThreads), 0,
-                     stream, logits, 513, ids, weights, 512, 7, k_select, rows,
+                     stream, logits, 513, ids, weights, 512, k, k_select, rows,
                      values, packed, padded);
 }
 
