@@ -141,8 +141,12 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
       throw std::runtime_error("EXPERT48 pack");
   }
 
+  // SUPERROC_TEST_WIDE27=1: rows 1-8 through the grouped route, rows 4-8
+  // written to wide27.bin (7 slots) or wide27-10.bin (10 slots) for a
+  // byte comparison across switch sets (wide_routes_check.sh).
   const bool wide = std::getenv("SUPERROC_TEST_WIDE27") && group == 2 &&
-                    sh.used == 7 && sh.experts == 32 && sh.k == 2560;
+                    (sh.used == 7 || sh.used == 10) && sh.experts == 32 &&
+                    sh.k == 2560;
   const int max_m = wide ? 8 : 3;
   std::vector<float> x(static_cast<std::size_t>(max_m) * sh.k);
   for (auto& v : x) {
@@ -225,7 +229,8 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
              "download ref");
     if (wide) {
       if (m >= 4) {
-        auto* f = std::fopen("wide27.bin", m == 4 ? "wx" : "ab");
+        auto* f = std::fopen(sh.used == 10 ? "wide27-10.bin" : "wide27.bin",
+                             m == 4 ? "wx" : "ab");
         const auto count = static_cast<std::size_t>(m) * sh.k;
         if (!f || std::fwrite(a.data(), sizeof(float), count, f) != count ||
             std::fclose(f))
