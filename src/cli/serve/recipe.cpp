@@ -994,6 +994,25 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_ROUND_OVERLAP", "1", kExact}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_FUSE_MOE_COMBINE", "1", kExact}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_FUSE_ATTN_PREP", "1", kExact}},
+    // Flash-Next verify batches on ROCmFP4 FAST experts (2560 -> 640, 512
+    // experts, seven or ten routed): rows 1-3 on the fused small-batch expert
+    // kernels with the shared expert folded in, rows 4-8 on the planned
+    // gate/up and paired-row down kernels, and the router with the shared
+    // expert's projection in one GEMM. Each equals the generic route bit for
+    // bit; other shapes and weight types keep the generic route.
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_XPERT_THIN", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_ROUTED31", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_PACK32", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_PACK33", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_HALF37", "3", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_SLOTS34", "7", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_MOE50", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_SHARED31", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_PLAN33", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_GU27", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_WIDE38", "2", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_DOWN27", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_WIDE34", "1", kExact}},
     // Prompt pass on the 2048-wide profile (Qwen4): the linear-attention
     // projection fused with its convolution, and the attention query and
     // gate written by one split projection. Both reproduce the separate

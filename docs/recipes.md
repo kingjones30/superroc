@@ -162,7 +162,17 @@ switches (`SUPERROC_FN_XPERT_FUSE`, `SUPERROC_FN_ROUND_OVERLAP`,
 token-by-token steps of generation, not in the prompt pass
 (`SUPERROC_FN_ROUND_OVERLAP` only while the MTP drafter drafts); two more
 (`SUPERROC_FN_PF_SSM_2048`, `SUPERROC_FN_PF_QSPLIT_2048`) act in the prompt
-pass of Qwen4's 2048-wide layers and do nothing on Flash-Next. A
+pass of Qwen4's 2048-wide layers and do nothing on Flash-Next. Thirteen
+more act on Flash-Next's ROCmFP4 FAST experts (2560 -> 640, 512 experts)
+during verification, at seven or ten routed experts (the file's own count is
+ten): `SUPERROC_FN_XPERT_THIN`, `SUPERROC_FN_ROUTED31`, `SUPERROC_FN_PACK32`,
+`SUPERROC_FN_PACK33`, `SUPERROC_FN_HALF37=3`, `SUPERROC_FN_SLOTS34=7` and
+`SUPERROC_FN_MOE50` (rows 1 to 3: fused expert kernels with the shared expert
+folded in), `SUPERROC_FN_SHARED31` (the router and the shared expert's
+projection in one GEMM), and `SUPERROC_FN_PLAN33`, `SUPERROC_FN_GU27`,
+`SUPERROC_FN_WIDE38=2`, `SUPERROC_FN_DOWN27`, `SUPERROC_FN_WIDE34=1` (rows 4
+to 8). Each leaves every value as the generic route computes it; other
+expert counts, shapes and weight types keep the generic route. A
 Qwen4 Q4_K_M file holds all of them by default, since they gain nothing
 measurable there. The Flash-Next stock UD-Q4_K_XL file (layout `0c3a663962f4c3cc`) is
 not a checked layout either, so it holds them unless `--recipe family` is given; on release 0.22.6 that gave the
