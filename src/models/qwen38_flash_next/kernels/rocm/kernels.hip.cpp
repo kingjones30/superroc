@@ -12769,6 +12769,22 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
   return true;
 }
 
+// "1", "2" or "3". Bit 1 is the 2048 x 512 down; bit 2 is the mixer projection.
+namespace {
+unsigned Q4F16Bk2Mode() {
+  static const unsigned mode = [] {
+    const char* p = std::getenv("SUPERROC_Q4_F16BK2");
+    const unsigned m = (p != nullptr && p[0] >= '1' && p[0] <= '3' && !p[1])
+                           ? static_cast<unsigned>(p[0] - '0')
+                           : 0U;
+    if (m != 0)
+      std::fprintf(stderr, "SUPERROC_Q4_F16BK2 mode=%u\n", m);
+    return m;
+  }();
+  return mode;
+}
+}  // namespace
+
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
@@ -12822,6 +12838,14 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
           4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
           AttentionProjectionOutput{}, 0U, std::size_t{0}, order);
     }
+  } else if ((Q4F16Bk2Mode() & 2u) != 0) {
+    // Two K blocks per stage, eight row waves. Each step still walks K in
+    // order, so every mixed row keeps its accumulation.
+    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 2, 8, 1, true>), grid,
+                       dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+                       4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr,
+                       nullptr, AttentionProjectionOutput{}, 0U, std::size_t{0},
+                       order);
   } else {
     hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, true>), grid,
                        dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
@@ -12931,6 +12955,10 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
       // Eight row-wave groups reuse each weight fragment across the token
       // tile and keep fewer weight fragments live. K accumulation is
       // unchanged.
+      launch(DenseF16GEMMKernel<kWideBM, kBN, 2, 8, 1>, grid);
+    } else if ((Q4F16Bk2Mode() & 1u) != 0 && batch >= kF16WideRows &&
+               m == 2048 && k == 512) {
+      // Same eight-by-one tile: two K blocks per step, same K order.
       launch(DenseF16GEMMKernel<kWideBM, kBN, 2, 8, 1>, grid);
     } else {
       launch(DenseF16GEMMKernel<kWideBM, kBN, 1, 4, 2>, grid);
