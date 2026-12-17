@@ -202,22 +202,48 @@ bool SpecCtrlOn() {
   return on;
 }
 
-::superroc::speculative::SpecConfig SpecCtrlConfig() {
-  ::superroc::speculative::SpecCostPrior prior{22.6F, 3.0F, 1.3F, 1.46F, 0.F};
+/// SUPERROC_SPEC_PRIOR="v1,per_row,c0,per_draft" sets the controller's cost
+/// prior (verify ms of one row, ms per further row, catch-up ms with the first
+/// draft, ms per further draft). Unset, the prior comes from the routed expert
+/// count (gfx1151, 2026-12-17): 7 -> 22.6,3.0,1.3,1.46; 10 -> 24.4,4.2,2.4,1.2.
+/// Another count without SUPERROC_SPEC_PRIOR leaves the controller off, so
+/// the model keeps today's draft policy. Returns false in that case.
+bool SpecCtrlConfig(std::uint32_t experts,
+                    ::superroc::speculative::SpecConfig* out) {
+  ::superroc::speculative::SpecCostPrior prior{0.F, 0.F, 0.F, 0.F, 0.F};
+  bool known = false;
   if (const char* env = std::getenv("SUPERROC_SPEC_PRIOR")) {
     float v[4];
     if (std::sscanf(env, "%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3]) == 4 &&
-        v[0] > 0.F && v[1] >= 0.F && v[2] >= 0.F && v[3] >= 0.F)
+        v[0] > 0.F && v[1] >= 0.F && v[2] >= 0.F && v[3] >= 0.F) {
       prior = {v[0], v[1], v[2], v[3], 0.F};
+      known = true;
+    }
+  }
+  if (!known && experts == 7) {
+    prior = {22.6F, 3.0F, 1.3F, 1.46F, 0.F};
+    known = true;
+  }
+  if (!known && experts == 10) {
+    prior = {24.4F, 4.2F, 2.4F, 1.2F, 0.F};
+    known = true;
+  }
+  if (!known) {
+    std::fprintf(stderr,
+                 "SUPERROC_SPEC_CTRL off: no cost prior for %u routed experts "
+                 "(set SUPERROC_SPEC_PRIOR)\n",
+                 experts);
+    return false;
   }
   std::fprintf(stderr,
-               "SUPERROC_SPEC_CTRL 1 (prior v1=%.2f row=%.2f c0=%.2f "
-               "draft=%.2f lam_seed=0.080)\n",
-               prior.v1, prior.per_row, prior.c0, prior.per_draft);
-  return {kMaxMtpDraftTokens, prior, 0.080, false,
+               "SUPERROC_SPEC_CTRL 1 (experts=%u prior v1=%.2f row=%.2f "
+               "c0=%.2f draft=%.2f lam_seed=0.080)\n",
+               experts, prior.v1, prior.per_row, prior.c0, prior.per_draft);
+  *out = {kMaxMtpDraftTokens, prior, 0.080, false,
           ::superroc::speculative::SpecAcceptPrior(
               std::getenv("SUPERROC_SPEC_ACCEPT"),
               ::superroc::speculative::kSpecMtpPrior)};
+  return true;
 }
 
 bool LfnPromptDump() {
@@ -2838,10 +2864,19 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     pending->ctl = SpecCtrlOn() && gate && !dump && !batch_drafts &&
                    !deferred && !dflash_ &&
                    MtpSingleGreedy(true, gpu_greedy && !sampled, occupancy);
-    if (pending->ctl) {
-      if (!spec_ctrl_)
+    if (pending->ctl && spec_ctrl_state_ == 0) {
+      ::superroc::speculative::SpecConfig config{};
+      if (SpecCtrlConfig(model_->config().num_experts_used, &config)) {
         spec_ctrl_ = std::make_unique<::superroc::speculative::SpecController>(
-            SpecCtrlConfig());
+            config);
+        spec_ctrl_state_ = 1;
+      } else {
+        spec_ctrl_state_ = -1;
+      }
+    }
+    if (spec_ctrl_state_ < 0)
+      pending->ctl = false;
+    if (pending->ctl) {
       spec_ctrl_->BeginRound();
       pending->adaptive = false;
       pending->local_price = 0;

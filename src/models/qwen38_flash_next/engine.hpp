@@ -494,6 +494,9 @@ private:
   /// SUPERROC_SPEC_CTRL=1: draft length by expected tokens minus the long-run
   /// rate times the measured cost (single request, greedy). Ephemeral.
   std::unique_ptr<::superroc::speculative::SpecController> spec_ctrl_;
+  /// SUPERROC_SPEC_CTRL: 0 = not decided yet, 1 = on, -1 = off for this
+  /// model (no cost prior for its routed expert count).
+  int spec_ctrl_state_{0};
   /// SUPERROC_FN_COPY_VERIFY_ADAPT: the copy-verify width this request may use
   /// (rows; anchor + proposals), its ceiling, and whether adapting.
   std::uint32_t copy_verify_rows_{8};
