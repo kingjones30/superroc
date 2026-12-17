@@ -1,8 +1,6 @@
 // The server raises its soft locked-memory limit to what the GPU queues' save
 // areas need, never above the hard limit and never down. Process-local limits
 // only: no privilege needed, nothing outlives the test process.
-#include "src/core/diagnostics/gpu_queues.h"
-
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -15,6 +13,8 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+
+#include "src/core/diagnostics/gpu_queues.h"
 
 namespace diagnostics = superroc::diagnostics;
 

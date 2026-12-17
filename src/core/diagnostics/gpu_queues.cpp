@@ -36,8 +36,8 @@ std::uint64_t NodeProperty(const std::string& properties,
         line[key.size()] == ' ') {
       std::uint64_t value = 0;
       const char* first = line.data() + key.size() + 1;
-      const auto result = std::from_chars(first, line.data() + line.size(),
-                                          value);
+      const auto result =
+          std::from_chars(first, line.data() + line.size(), value);
       return result.ec == std::errc{} ? value : 0;
     }
   }
@@ -147,9 +147,7 @@ MemlockRaise RaiseMemlockSoftLimit(std::uint64_t needed) {
 std::string DescribeMemlockRaise(const MemlockRaise& raise,
                                  std::uint32_t queues) {
   std::string message = "event=memlock action=";
-  message += raise.failed   ? "failed"
-             : raise.raised ? "raised"
-                            : "kept";
+  message += raise.failed ? "failed" : raise.raised ? "raised" : "kept";
   message += " before_bytes=" + BytesText(raise.before);
   message += " after_bytes=" + BytesText(raise.after);
   message += " hard_bytes=" + BytesText(raise.hard);

@@ -108,7 +108,8 @@ public:
   // Linux long-term pins prevent page migration in addition to GPU
   // registration. Zero when io_uring or the caller's memlock limit refuses
   // them; the existing registered-page path remains usable in that case.
-  // Driver buffers (the default backing) count too: the kernel cannot move them.
+  // Driver buffers (the default backing) count too: the kernel cannot move
+  // them.
   [[nodiscard]] std::size_t LongTermPinnedBytes() const noexcept;
 
 private:

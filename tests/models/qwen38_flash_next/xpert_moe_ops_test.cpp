@@ -105,7 +105,8 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
   const char* opt50 = std::getenv("SUPERROC_FN_MOE50");
   const bool fusion = opt50 && std::strcmp(opt50, "1") == 0 && group == 2 &&
                       qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && sh.k == 2560 &&
-                      (sh.used == 7 || sh.used == 10) && sh.n_ff == 640 && sh.experts == 32;
+                      (sh.used == 7 || sh.used == 10) && sh.n_ff == 640 &&
+                      sh.experts == 32;
   std::uint8_t* w50 = nullptr;
   float *in50 = nullptr, *ref50 = nullptr, *out50 = nullptr;
   void* q50 = nullptr;
@@ -395,7 +396,8 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
     if (fusion) {
       if (superroc_xpert_moe50(gate, up, down, xq, xd, ids_d, w_d,
                                pair_fixture ? 3 : 1, sh.experts, y_new, hq, hd,
-                               rc, w50, q50, stride50, out50 + 4, sh.used, stream))
+                               rc, w50, q50, stride50, out50 + 4, sh.used,
+                               stream))
         throw std::runtime_error("MOE50 invalid id launch");
     } else if (superroc_xpert_moe_ffn48(
                    qtype, gate, up, down, xq, xd, ids_d, w_d,
@@ -890,7 +892,8 @@ int main() {
       int errors = 0;
       for (int group : {1, 2, 4}) {
         errors += RunShape(thin, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, group, stream);
-        errors += RunShape(thin10, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, group, stream);
+        errors +=
+            RunShape(thin10, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, group, stream);
       }
       CheckHip(hipStreamDestroy(stream), "destroy stream");
       std::printf("Thin FFN failures=%d\n", errors);

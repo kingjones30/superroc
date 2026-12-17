@@ -1161,13 +1161,13 @@ int RunServe(std::span<const char* const> args) {
     // hard limit, which needs no privilege.
     // One queue more than planned: a vision projector or a drafter can open
     // a fourth (measured on Qwen4 with its projector and MTP head).
-    const std::uint32_t queues = (plan.expected_queues != 0
-                                      ? plan.expected_queues
-                                      : diagnostics::kRuntimeDefaultCap + 1) +
-                                 1;
-    const auto memlock = diagnostics::RaiseMemlockSoftLimit(
-        diagnostics::MemlockNeedBytes(queues,
-                                      diagnostics::QueueSaveAreaBytes()));
+    const std::uint32_t queues =
+        (plan.expected_queues != 0 ? plan.expected_queues
+                                   : diagnostics::kRuntimeDefaultCap + 1) +
+        1;
+    const auto memlock =
+        diagnostics::RaiseMemlockSoftLimit(diagnostics::MemlockNeedBytes(
+            queues, diagnostics::QueueSaveAreaBytes()));
     if (memlock.failed || (memlock.capped && memlock.after < memlock.needed)) {
       server::Logger::Warn("gpu",
                            diagnostics::DescribeMemlockRaise(memlock, queues));

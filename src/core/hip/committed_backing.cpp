@@ -135,9 +135,9 @@ bool BackingFromDriver() {
   }();
   return on;
 }
-// Allocates `bytes` from the driver and zeroes it, which also maps every page for
-// the CPU now instead of on first use (same worker split as MapPopulated). Empty on
-// failure.
+// Allocates `bytes` from the driver and zeroes it, which also maps every page
+// for the CPU now instead of on first use (same worker split as MapPopulated).
+// Empty on failure.
 CommittedPages CommitDriverPages(std::size_t bytes) {
   void* data = nullptr;
   if (hipHostMalloc(&data, bytes, hipHostMallocDefault) != hipSuccess ||
@@ -181,7 +181,8 @@ CommittedPages CommitDriverPages(std::size_t bytes) {
 // from huge pages from its first touch and locked against swap where the
 // limit allows.
 CommittedPages CommitPages(std::size_t bytes) {
-  if (BackingFromDriver()) return CommitDriverPages(bytes);
+  if (BackingFromDriver())
+    return CommitDriverPages(bytes);
   void* data = nullptr;
   int pin = -1;
   if (LongTermPinsAvailable()) {

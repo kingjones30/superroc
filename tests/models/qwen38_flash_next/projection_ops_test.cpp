@@ -1281,71 +1281,72 @@ void CheckMtpOutputHead(float input_scale) {
 void CheckPack33() {
   std::uint32_t seed = 4103;
   for (const int used : {7, 10})
-  for (int m = 1; m <= 8; ++m)
-    for (int p = 0; p < 6; ++p) {
-      std::vector<float> logits(513 * m), values(640 * m);
-      for (auto& v : logits)
-        v = p == 0   ? 0.f
-            : p == 1 ? Uniform(&seed, 5.f)
-                     : float(NextRandom(&seed) % 4);
-      if (p >= 3) {
-        for (int t = 0; t < m; ++t) {
-          auto* row = logits.data() + t * 513;
-          for (int e = 0; e < 512; ++e) {
-            if (p == 3)
-              row[e] = (e >= 496 ? 7.f : -7.f);
-            if (p == 4)
-              row[e] = (e + 1) % 16 <= 1 ? 1.f : -2.f;
-            if (p == 5)
-              row[e] = e == 511 ? 100.f : -100.f;
+    for (int m = 1; m <= 8; ++m)
+      for (int p = 0; p < 6; ++p) {
+        std::vector<float> logits(513 * m), values(640 * m);
+        for (auto& v : logits)
+          v = p == 0   ? 0.f
+              : p == 1 ? Uniform(&seed, 5.f)
+                       : float(NextRandom(&seed) % 4);
+        if (p >= 3) {
+          for (int t = 0; t < m; ++t) {
+            auto* row = logits.data() + t * 513;
+            for (int e = 0; e < 512; ++e) {
+              if (p == 3)
+                row[e] = (e >= 496 ? 7.f : -7.f);
+              if (p == 4)
+                row[e] = (e + 1) % 16 <= 1 ? 1.f : -2.f;
+              if (p == 5)
+                row[e] = e == 511 ? 100.f : -100.f;
+            }
+            row[512] = 500.f;  // shared gate is never a routed expert
           }
-          row[512] = 500.f;  // shared gate is never a routed expert
         }
-      }
-      for (auto& v : values)
-        v = p ? Uniform(&seed, 2.f) : 0.f;
-      const auto n = qfn_mmq_q8_1_bytes(m, 640);
-      float *x, *l;
-      CheckHip(hipMalloc(&x, 4 * values.size()), "alloc x");
-      CheckHip(hipMalloc(&l, 4 * logits.size()), "alloc l");
-      CheckHip(
-          hipMemcpy(x, values.data(), 4 * values.size(), hipMemcpyHostToDevice),
-          "values");
-      CheckHip(
-          hipMemcpy(l, logits.data(), 4 * logits.size(), hipMemcpyHostToDevice),
-          "logits");
-      const auto stride = used * m * 4 + 64;
-      std::vector<unsigned char> result[2];
-      for (int mode = 0; mode <= 1; ++mode) {
-        auto& host = result[mode];
-        host.resize(n + 64 + 2 * stride);
-        unsigned char* y;
-        CheckHip(hipMalloc(&y, host.size()), "alloc results");
-        CheckHip(hipMemset(y, 0xa5, host.size()), "guards");
-        auto* ids = reinterpret_cast<std::int32_t*>(y + n + 64);
-        auto* w = reinterpret_cast<float*>(y + n + 64 + stride);
-        int k = p == 1 ? 7 : (p == 3 ? 32 : 10);
-        if (k < used)
-          k = used;  // the selection depth is never below the routed count
-        if (!mode) {
-          q::RouterTopK(l, 513, ids, w, m, 512, used, k, nullptr);
-          if (qfn_mmq_quantize_q8_1(x, y, m, 640, nullptr))
-            throw std::runtime_error("PACK33 reference");
-        } else {
-          q::RouterPack33(l, ids, w, m, used, k, x, y, n / m / 36 * 32,
-                          nullptr);
+        for (auto& v : values)
+          v = p ? Uniform(&seed, 2.f) : 0.f;
+        const auto n = qfn_mmq_q8_1_bytes(m, 640);
+        float *x, *l;
+        CheckHip(hipMalloc(&x, 4 * values.size()), "alloc x");
+        CheckHip(hipMalloc(&l, 4 * logits.size()), "alloc l");
+        CheckHip(hipMemcpy(x, values.data(), 4 * values.size(),
+                           hipMemcpyHostToDevice),
+                 "values");
+        CheckHip(hipMemcpy(l, logits.data(), 4 * logits.size(),
+                           hipMemcpyHostToDevice),
+                 "logits");
+        const auto stride = used * m * 4 + 64;
+        std::vector<unsigned char> result[2];
+        for (int mode = 0; mode <= 1; ++mode) {
+          auto& host = result[mode];
+          host.resize(n + 64 + 2 * stride);
+          unsigned char* y;
+          CheckHip(hipMalloc(&y, host.size()), "alloc results");
+          CheckHip(hipMemset(y, 0xa5, host.size()), "guards");
+          auto* ids = reinterpret_cast<std::int32_t*>(y + n + 64);
+          auto* w = reinterpret_cast<float*>(y + n + 64 + stride);
+          int k = p == 1 ? 7 : (p == 3 ? 32 : 10);
+          if (k < used)
+            k = used;  // the selection depth is never below the routed count
+          if (!mode) {
+            q::RouterTopK(l, 513, ids, w, m, 512, used, k, nullptr);
+            if (qfn_mmq_quantize_q8_1(x, y, m, 640, nullptr))
+              throw std::runtime_error("PACK33 reference");
+          } else {
+            q::RouterPack33(l, ids, w, m, used, k, x, y, n / m / 36 * 32,
+                            nullptr);
+          }
+          CheckHip(hipGetLastError(), "PACK33 launch");
+          CheckHip(
+              hipMemcpy(host.data(), y, host.size(), hipMemcpyDeviceToHost),
+              "download");
+          CheckHip(hipFree(y), "free results");
         }
-        CheckHip(hipGetLastError(), "PACK33 launch");
-        CheckHip(hipMemcpy(host.data(), y, host.size(), hipMemcpyDeviceToHost),
-                 "download");
-        CheckHip(hipFree(y), "free results");
+        if (result[0] != result[1])
+          throw std::runtime_error("PACK33 mismatch");
+        CheckHip(hipFree(x), "free x");
+        CheckHip(hipFree(l), "free l");
+        std::printf("PACK33 exact used=%d m=%d pattern=%d\n", used, m, p);
       }
-      if (result[0] != result[1])
-        throw std::runtime_error("PACK33 mismatch");
-      CheckHip(hipFree(x), "free x");
-      CheckHip(hipFree(l), "free l");
-      std::printf("PACK33 exact used=%d m=%d pattern=%d\n", used, m, p);
-    }
 }
 
 // Two fresh processes, one per switch state, write raw outputs for
