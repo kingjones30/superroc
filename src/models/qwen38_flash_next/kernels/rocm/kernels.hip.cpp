@@ -2115,6 +2115,22 @@ __global__ void SwigluKernel(float* gate, const float* up, std::size_t count) {
   }
 }
 
+/// SwigluKernel that also writes the result's FP4 GEMV Q8_1 form (codes in
+/// qs[i], one scale per 32 in ds[i / 32]) with QuantizeFp4Q8Lane, as the mix
+/// epilogue does. count % 32 == 0: whole 32-lane groups are live or not
+/// together.
+__global__ void SwigluFp4Q8Kernel(float* gate, const float* up,
+                                  std::size_t count, std::int8_t* qs,
+                                  float* ds) {
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i < count) {
+    const float v = SiluF(gate[i]) * up[i];
+    gate[i] = v;
+    QuantizeFp4Q8Lane(v, qs, ds, i);
+  }
+}
+
 __global__ void SigmoidMulKernel(float* x, const float* g, std::size_t count) {
   const std::size_t i =
       blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
@@ -10402,6 +10418,16 @@ void Swiglu(float* gate, const float* up, std::size_t count,
             hipStream_t stream) {
   hipLaunchKernelGGL(SwigluKernel, dim3(Blocks(count)), dim3(kThreads), 0,
                      stream, gate, up, count);
+}
+
+bool SwigluFp4Q8(float* gate, const float* up, std::size_t count,
+                 std::int8_t* qs, float* ds, hipStream_t stream) {
+  if (count == 0 || count % 32 != 0 || qs == nullptr || ds == nullptr) {
+    return false;
+  }
+  hipLaunchKernelGGL(SwigluFp4Q8Kernel, dim3(Blocks(count)), dim3(kThreads), 0,
+                     stream, gate, up, count, qs, ds);
+  return true;
 }
 
 void SwigluHalf(const float* gate, const float* up, __half* out,

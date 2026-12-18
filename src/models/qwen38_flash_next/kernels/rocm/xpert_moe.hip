@@ -1738,6 +1738,22 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
                         k == 2560 && n_ff == 640 && n_used == 7 && n_tokens <= 3;
   const bool thin_gu = eligible && (thin & 1) && pack && !wave && gu_rows == 2;
   const bool thin_down = eligible && (thin & 2);
+  // SUPERROC_FN_XPERT_SLOTS: 6 or 10 slots at 1-3 rows without the shared
+  // overlay take the slot-parallel kernels the MOE50 route uses (same
+  // bytes). 1 = gate/up and down, 2 = gate/up only, 3 = down only.
+  static const int xslots = [] {
+    const char* e = std::getenv("SUPERROC_FN_XPERT_SLOTS");
+    const int v = e && e[0] >= '1' && e[0] <= '3' && !e[1] ? e[0] - '0' : 0;
+    if (v) std::fprintf(stderr, "SUPERROC_FN_XPERT_SLOTS %d\n", v);
+    return v;
+  }();
+  const bool slots_route = xslots && gu48 == nullptr &&
+                           qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
+                           k == 2560 && n_ff == 640 && group == 2 &&
+                           n_tokens >= 1 && n_tokens <= 3 &&
+                           (n_used == 6 || n_used == 10);
+  const bool slots_gu = slots_route && xslots != 3;
+  const bool slots_down = slots_route && xslots != 2;
   static const bool pair = [] {
     const char* e = std::getenv("SUPERROC_FN_XPERT_PAIR");
     return e && e[0] == '1' && !e[1];
@@ -1819,7 +1835,15 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
       seen93 |= 1u << n_tokens;
     }
   }
-  if (gu93) {
+  if (slots_gu) {
+    const dim3 by_rank((unsigned)n_tokens, (unsigned)n_used, 20);
+    if (n_used == 10)
+      xp_k_moe_half37<4, 0, 10><<<by_rank, 128, 0, stream>>>(
+          g, u, xq, xd, ids_d, hq, hd, limit, n_expert, rc);
+    else
+      xp_k_moe_half37<4, 0, 6><<<by_rank, 128, 0, stream>>>(
+          g, u, xq, xd, ids_d, hq, hd, limit, n_expert, rc);
+  } else if (gu93) {
     const dim3 rank((unsigned)n_tokens, 8, 16);
     if (gu93 & 1)
       xp_gu93<4><<<rank,128,0,stream>>>(g,u,xq,xd,ids_d,hq,hd,limit,n_expert,rc);
@@ -2021,7 +2045,28 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
     const char* v = std::getenv("SUPERROC_FN_SLOTS34");
     return v && (v[0] == '4' || v[0] == '7') && !v[1] ? v[0]-'0' : 0;
   }();
-  if (down93) {
+  if (slots_down) {
+    const unsigned threads = 32u * (unsigned)n_used;
+    if (n_used == 10) {
+      switch (n_tokens) {
+        case 1: xp_k_moe_slots34<1, false, false, 10><<<grid, threads, 0, stream>>>(
+            d, ids_d, weights_d, hq, hd, y, n_expert, rc, xp_shared50{}); break;
+        case 2: xp_k_moe_slots34<2, false, false, 10><<<grid, threads, 0, stream>>>(
+            d, ids_d, weights_d, hq, hd, y, n_expert, rc, xp_shared50{}); break;
+        case 3: xp_k_moe_slots34<3, false, false, 10><<<grid, threads, 0, stream>>>(
+            d, ids_d, weights_d, hq, hd, y, n_expert, rc, xp_shared50{}); break;
+      }
+    } else {
+      switch (n_tokens) {
+        case 1: xp_k_moe_slots34<1, false, false, 6><<<grid, threads, 0, stream>>>(
+            d, ids_d, weights_d, hq, hd, y, n_expert, rc, xp_shared50{}); break;
+        case 2: xp_k_moe_slots34<2, false, false, 6><<<grid, threads, 0, stream>>>(
+            d, ids_d, weights_d, hq, hd, y, n_expert, rc, xp_shared50{}); break;
+        case 3: xp_k_moe_slots34<3, false, false, 6><<<grid, threads, 0, stream>>>(
+            d, ids_d, weights_d, hq, hd, y, n_expert, rc, xp_shared50{}); break;
+      }
+    }
+  } else if (down93) {
     const dim3 rows(1024, (unsigned)n_tokens);
     if (down93 == 4)
       xp_down93<4><<<rows,128,0,stream>>>(d,ids_d,weights_d,hq,hd,y,rc);

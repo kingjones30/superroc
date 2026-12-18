@@ -385,6 +385,59 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
       (void)hipFree(ds[c]);
     }
   }
+  // XPERT_BENCH1=1: one decode row through the grouped route (two rows per
+  // gate/up wave) over 8 weight copies taken in turn, so the weights come
+  // from memory. Prints the time per call and the weight bytes read per
+  // second. Not a check; a guide.
+  if (const char* bench1 = std::getenv("XPERT_BENCH1");
+      bench1 != nullptr && bench1[0] == '1' && group == 2 &&
+      sh.n_ff == 640 && sh.experts == 32) {
+    constexpr int kCopies = 8;
+    std::vector<uint8_t*> gs{gate}, us{up}, ds{down};
+    for (int c = 1; c < kCopies; ++c) {
+      gs.push_back(
+          Upload(MakeWeights(qtype, gu_rows, sh.k, seed + 10 * c + 1)));
+      us.push_back(
+          Upload(MakeWeights(qtype, gu_rows, sh.k, seed + 10 * c + 2)));
+      ds.push_back(
+          Upload(MakeWeights(qtype, d_rows, sh.n_ff, seed + 10 * c + 3)));
+    }
+    hipEvent_t e0 = nullptr;
+    hipEvent_t e1 = nullptr;
+    CheckHip(hipEventCreate(&e0), "event");
+    CheckHip(hipEventCreate(&e1), "event");
+    const int iters = 400;
+    const double bytes =
+        static_cast<double>(sh.used) *
+        (2.0 * sh.n_ff * (sh.k / 32) + static_cast<double>(sh.k) * (sh.n_ff / 32)) *
+        superroc_fp4_type_size(qtype);
+    for (int pass = 0; pass < 3; ++pass) {
+      CheckHip(hipEventRecord(e0, stream), "record");
+      for (int i = 0; i < iters; ++i) {
+        const int c = i % kCopies;
+        (void)superroc_xpert_moe_ffn(qtype, gs[c], us[c], ds[c], xq, xd, ids_d,
+                                     w_d, 1, sh.used, sh.experts, sh.k,
+                                     sh.n_ff, 0.0f, y_new, hq, hd, rc, group, 2,
+                                     stream);
+      }
+      CheckHip(hipEventRecord(e1, stream), "record");
+      CheckHip(hipEventSynchronize(e1), "sync");
+      float ms = 0.f;
+      CheckHip(hipEventElapsedTime(&ms, e0, e1), "elapsed");
+      if (pass > 0) {
+        const double us_call = ms * 1000.0 / iters;
+        std::printf("BENCH1 %-13s qtype=%d used=%d m=1 pass=%d: %.2f us per call, %.1f GB/s\n",
+                    sh.name, qtype, sh.used, pass, us_call, bytes / (us_call * 1e3));
+      }
+    }
+    (void)hipEventDestroy(e0);
+    (void)hipEventDestroy(e1);
+    for (int c = 1; c < kCopies; ++c) {
+      (void)hipFree(gs[c]);
+      (void)hipFree(us[c]);
+      (void)hipFree(ds[c]);
+    }
+  }
   // A bad expert id is reported, not read.
   {
     std::vector<int> bad(ids);

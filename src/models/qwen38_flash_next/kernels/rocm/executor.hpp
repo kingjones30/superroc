@@ -861,6 +861,8 @@ private:
     float* down_e;
     float* shexp_gate;
     float* shexp_up;
+    std::int8_t* shexp_fp4_q;  ///< shexp_up in the FP4 GEMV's Q8_1 form
+    float* shexp_fp4_d;
     float* shexp_out;
     /// Shared-expert SwiGLU rows narrowed for the F16 down projection, so
     /// s_.x_half keeps the routed experts' token rows.
@@ -1179,6 +1181,10 @@ private:
   /// or null. Width is always the hidden size.
   mutable const float* mixed_fp4_src_{nullptr};
   mutable std::uint32_t mixed_fp4_n_{0};
+  /// The shared-expert SwiGLU rows s_.shexp_fp4_q/d currently quantize
+  /// (source and rows), or null (SUPERROC_FN_Q8FOLD).
+  mutable const float* shexp_fp4_src_{nullptr};
+  mutable std::uint32_t shexp_fp4_n_{0};
   /// The 4-bit prefill route state; null unless a route file was given.
   std::unique_ptr<Int4State> int4_;
 };

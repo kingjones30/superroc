@@ -290,6 +290,10 @@ bool SiluScaleQ8_1(float* x, float scale, std::uint32_t rows, std::uint32_t k,
 /// gate[i] = silu(gate[i]) * up[i], in place in `gate`.
 void Swiglu(float* gate, const float* up, std::size_t count,
             hipStream_t stream);
+/// Swiglu that also writes gate's FP4 GEMV Q8_1 rows (codes qs, one scale per
+/// 32 in ds). False, with nothing launched, unless count % 32 == 0.
+bool SwigluFp4Q8(float* gate, const float* up, std::size_t count,
+                 std::int8_t* qs, float* ds, hipStream_t stream);
 /// out[i] = silu(gate[i]) * up[i] as F16 (`count` elements).
 void SwigluHalf(const float* gate, const float* up, __half* out,
                 std::size_t count, hipStream_t stream);
