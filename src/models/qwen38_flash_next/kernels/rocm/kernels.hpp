@@ -376,9 +376,9 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
 /// `order`: the launch order (grid_tile.hpp); every order gives the same
 /// bits.
 /// A null `xn` with `res16`, `inv_rms` and `gamma` rebuilds each epilogue
-/// sample as residual * inv_rms[token * 4 + stream] * gamma[stream * hidden + h].
-/// `block` and `defer_w` supply a deferred residual update (res + block * w).
-/// A non-null `xn` ignores those pointers.
+/// sample as residual * inv_rms[token * 4 + stream] * gamma[stream * hidden +
+/// h]. `block` and `defer_w` supply a deferred residual update (res + block *
+/// w). A non-null `xn` ignores those pointers.
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,

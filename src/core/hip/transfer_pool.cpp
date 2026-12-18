@@ -218,9 +218,15 @@ struct GatherState {
   bool active{};
   std::uintptr_t base_host{}, base_dev{}, base_end{};
   std::chrono::steady_clock::time_point started{};
-  ~GatherState() { if (descs) (void)hipHostFree(descs); }
+  ~GatherState() {
+    if (descs)
+      (void)hipHostFree(descs);
+  }
 };
-GatherState& Gather() { thread_local GatherState state; return state; }
+GatherState& Gather() {
+  thread_local GatherState state;
+  return state;
+}
 GatherLauncher& Launcher() {
   static GatherLauncher launcher = nullptr;
   return launcher;
@@ -293,9 +299,9 @@ bool GatherCopy(hipStream_t stream, void* dst_host, const void* src_device,
     g.descs = next;
     g.capacity = cap;
   }
-  g.descs[g.count++] = CopyDesc{alias, src_device,
-                                static_cast<std::uint32_t>(bytes >> 4),
-                                static_cast<std::uint32_t>(bytes & 15)};
+  g.descs[g.count++] =
+      CopyDesc{alias, src_device, static_cast<std::uint32_t>(bytes >> 4),
+               static_cast<std::uint32_t>(bytes & 15)};
   g.bytes += bytes;
   return true;
 }
@@ -306,10 +312,9 @@ hipError_t EndGather() {
   g.active = false;
   const auto submit_end = std::chrono::steady_clock::now();
   std::atomic_thread_fence(std::memory_order_release);
-  hipError_t status =
-      !g.count ? hipSuccess
-      : Launcher() ? Launcher()(g.descs, g.count, g.stream)
-                   : hipErrorInvalidValue;
+  hipError_t status = !g.count     ? hipSuccess
+                      : Launcher() ? Launcher()(g.descs, g.count, g.stream)
+                                   : hipErrorInvalidValue;
   const auto synced = hipStreamSynchronize(g.stream);
   if (status == hipSuccess)
     status = synced;
@@ -331,6 +336,8 @@ hipError_t EndGather() {
   }
   return status;
 }
-void SetGatherLauncher(GatherLauncher launcher) { Launcher() = launcher; }
+void SetGatherLauncher(GatherLauncher launcher) {
+  Launcher() = launcher;
+}
 
 }  // namespace superroc::hip

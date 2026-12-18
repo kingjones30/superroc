@@ -1185,7 +1185,8 @@ private:
   mutable float* res16_base_{nullptr};
   mutable std::uint32_t res16_rows_{0};
   /// The last fast combine skipped F16 norm rows and wrote s_.inv_rms for
-  /// the fused mixer that follows. `block` is set when that update was deferred.
+  /// the fused mixer that follows. `block` is set when that update was
+  /// deferred.
   mutable bool inv_rms_ready_{false};
   mutable float* inv_rms_ptr_{nullptr};
   mutable const void* inv_rms_res_{nullptr};

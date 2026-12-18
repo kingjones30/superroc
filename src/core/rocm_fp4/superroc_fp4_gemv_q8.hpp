@@ -320,10 +320,11 @@ int superroc_fp4_gemv_q8_m(int qtype, const void* W, const int8_t* xq,
   ((rows) < 2 * (count) ? (rows) : 2 * (count))
 #define SUPERROC_FP4_COMPACT_IDS_WORDS(rows, count) \
   (SUPERROC_FP4_COMPACT_SEL_WORDS + SUPERROC_FP4_COMPACT_CAP(rows, count))
-int superroc_fp4_compact_logits(int qtype, const void* head, const void* compact,
-                                const float* x, const float* z, int k, int r,
-                                int rows, int count, int8_t* xq, float* xd,
-                                int8_t* zq, float* zd, float* scores, int* ids,
+int superroc_fp4_compact_logits(int qtype, const void* head,
+                                const void* compact, const float* x,
+                                const float* z, int k, int r, int rows,
+                                int count, int8_t* xq, float* xd, int8_t* zq,
+                                float* zd, float* scores, int* ids,
                                 float* logits, hipStream_t stream);
 
 /// Flash Next FAST QKV [10240,2560] and gate [6144,2560], with one

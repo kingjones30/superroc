@@ -95,8 +95,8 @@ std::vector<float> MakeValues(std::size_t count, std::uint32_t seed,
 
 // Uniform in [-1, 1).
 float Unit(std::uint32_t* state) noexcept {
-  return static_cast<float>(
-             static_cast<int>(NextRandom(state) & 0xFFFFU) - 32768) /
+  return static_cast<float>(static_cast<int>(NextRandom(state) & 0xFFFFU) -
+                            32768) /
          32768.0F;
 }
 
@@ -145,15 +145,17 @@ void ResetState(HipBuffer<float>* buffer, const std::vector<float>& initial) {
 }
 
 bool GuardIntact(const std::vector<float>& values, std::size_t live) {
-  if (values.size() < live + kGuard) return false;
+  if (values.size() < live + kGuard)
+    return false;
   for (std::size_t i = live; i < live + kGuard; ++i) {
-    if (std::memcmp(&values[i], &kPoison, sizeof(kPoison)) != 0) return false;
+    if (std::memcmp(&values[i], &kPoison, sizeof(kPoison)) != 0)
+      return false;
   }
   return true;
 }
 
-bool SameBytes(const std::vector<float>& left,
-               const std::vector<float>& right, std::size_t count) {
+bool SameBytes(const std::vector<float>& left, const std::vector<float>& right,
+               std::size_t count) {
   return left.size() >= count && right.size() >= count &&
          std::memcmp(left.data(), right.data(), count * sizeof(float)) == 0;
 }
@@ -241,9 +243,8 @@ struct ReferenceBuffers {
     Upload(&qkv, in.conv);
     Upload(&z, in.z);
     Upload(&alpha_beta, in.alpha_beta);
-    Upload(&conv_w,
-           MakeValues(static_cast<std::size_t>(in.channels) * kKernel,
-                      0xDEADBEEFU, 0.5F));
+    Upload(&conv_w, MakeValues(static_cast<std::size_t>(in.channels) * kKernel,
+                               0xDEADBEEFU, 0.5F));
     Upload(&a, in.a);
     Upload(&dt, in.dt);
     Upload(&norm_w, in.norm_w);
@@ -301,15 +302,13 @@ struct WmmaBuffers {
     const float* conv_rows = conv.get() + offset * in.channels;
     const float* gate_rows = alpha_beta.get() + offset * 2 * in.v_heads;
     float* raw_rows = raw.get() + offset * in.v_heads * kDim;
-    return q::GdnWmmaRecurrence(conv_rows, gate_rows, a.get(), dt.get(),
-                                state.get(), raw_rows, rows, kKHeads,
-                                in.v_heads, kDim, kEps, checkpoint,
-                                checkpoint2, 1, stream);
+    return q::GdnWmmaRecurrence(
+        conv_rows, gate_rows, a.get(), dt.get(), state.get(), raw_rows, rows,
+        kKHeads, in.v_heads, kDim, kEps, checkpoint, checkpoint2, 1, stream);
   }
 
-  bool Run(std::uint32_t rows, std::uint32_t first,
-           q::GdnCheckpoint checkpoint, q::GdnCheckpoint checkpoint2,
-           const Inputs& in, hipStream_t stream) {
+  bool Run(std::uint32_t rows, std::uint32_t first, q::GdnCheckpoint checkpoint,
+           q::GdnCheckpoint checkpoint2, const Inputs& in, hipStream_t stream) {
     const bool taken = Launch(rows, first, checkpoint, checkpoint2, in, stream);
     CheckHip(hipDeviceSynchronize(), "recurrence synchronization");
     return taken;
@@ -353,9 +352,11 @@ Metrics Measure(const Inputs& in, const std::vector<float>& ref_raw,
   const std::size_t state_count = in.state.size();
   Metrics metrics;
   for (std::size_t i = 0; i < raw_count; ++i)
-    if (!std::isfinite(raw[i])) ++metrics.nonfinite;
+    if (!std::isfinite(raw[i]))
+      ++metrics.nonfinite;
   for (std::size_t i = 0; i < state_count; ++i)
-    if (!std::isfinite(state[i])) ++metrics.nonfinite;
+    if (!std::isfinite(state[i]))
+      ++metrics.nonfinite;
 
   double state_scale = 0.0;
   double state_diff = 0.0;
@@ -392,17 +393,17 @@ Metrics Measure(const Inputs& in, const std::vector<float>& ref_raw,
   std::sort(errors.begin(), errors.end());
   metrics.raw_rel_max = errors.back();
   // Nearest-rank 99.9th percentile of the sorted row errors.
-  const std::size_t rank = std::min(
-      errors.size(),
-      static_cast<std::size_t>(
-          std::ceil(0.999 * static_cast<double>(errors.size()))));
+  const std::size_t rank =
+      std::min(errors.size(), static_cast<std::size_t>(std::ceil(
+                                  0.999 * static_cast<double>(errors.size()))));
   metrics.raw_rel_p999 = errors[rank == 0 ? 0 : rank - 1];
   return metrics;
 }
 
 void ReportGuard(const char* context, std::uint32_t v_heads, std::uint32_t n,
                  bool ok) {
-  if (ok) return;
+  if (ok)
+    return;
   std::printf("GDNW-GUARD vh=%u n=%u %s FAIL\n", v_heads, n, context);
   ++g_failures;
 }
@@ -440,12 +441,11 @@ void AccuracyCase(std::uint32_t v_heads, std::uint32_t n, bool zero_state,
     std::printf("GDNW-CALL vh=%u n=%u refused the shape\n", v_heads, n);
     ++g_failures;
   }
-  ReportGuard("reference", v_heads, n,
-              GuardIntact(ref_raw, raw_count) &&
-                  GuardIntact(ref_state, state_count));
+  ReportGuard(
+      "reference", v_heads, n,
+      GuardIntact(ref_raw, raw_count) && GuardIntact(ref_state, state_count));
   ReportGuard("recurrence", v_heads, n,
-              GuardIntact(raw, raw_count) &&
-                  GuardIntact(state, state_count));
+              GuardIntact(raw, raw_count) && GuardIntact(state, state_count));
   if (metrics.nonfinite > 0 || metrics.state_rel > 5e-3 ||
       metrics.raw_rel_p999 > 2e-2 || metrics.raw_rel_max > 6e-2)
     ++g_failures;
@@ -453,7 +453,8 @@ void AccuracyCase(std::uint32_t v_heads, std::uint32_t n, bool zero_state,
 
 void ReportBit(const char* name, bool ok) {
   std::printf("GDNW-BIT %s %s\n", name, ok ? "ok" : "FAIL");
-  if (!ok) ++g_failures;
+  if (!ok)
+    ++g_failures;
 }
 
 // Bit properties of the chunked recurrence: splitting the rows, capturing a
@@ -528,8 +529,8 @@ void BitProperties(hipStream_t stream) {
     for (std::size_t k = 0; k < state_count; ++k) {
       cap_err = std::max(cap_err, std::abs(static_cast<double>(captured[k]) -
                                            boundary_state[i][k]));
-      cap_max = std::max(
-          cap_max, std::abs(static_cast<double>(boundary_state[i][k])));
+      cap_max = std::max(cap_max,
+                         std::abs(static_cast<double>(boundary_state[i][k])));
     }
     ok = ok && std::isfinite(cap_err) && cap_err <= 1e-6 * cap_max &&
          SameBytes(pass_raw, base_raw, raw_count) &&
@@ -541,28 +542,29 @@ void BitProperties(hipStream_t stream) {
     double cap_ref = 0.0;
     std::size_t cap_count = 0;
     for (std::size_t k = 0; k < state_count; ++k) {
-      const double d = std::abs(static_cast<double>(captured[k]) -
-                                boundary_state[i][k]);
-      cap_ref = std::max(cap_ref, std::abs(static_cast<double>(
-                                      boundary_state[i][k])));
-      if (d > cap_diff) cap_diff = d;
+      const double d =
+          std::abs(static_cast<double>(captured[k]) - boundary_state[i][k]);
+      cap_ref = std::max(cap_ref,
+                         std::abs(static_cast<double>(boundary_state[i][k])));
+      if (d > cap_diff)
+        cap_diff = d;
       if (std::memcmp(&captured[k], &boundary_state[i][k], 4) != 0)
         ++cap_count;
     }
-    std::printf("GDNW-BIT-DETAIL capture e=%u differing=%zu max_abs=%.3e "
-                "max_ref=%.3e\n",
-                rows, cap_count, cap_diff, cap_ref);
-    std::printf("GDNW-BIT-DETAIL capture e=%u taken=%d state=%d raw_same=%d "
-                "state_same=%d guards=%d\n",
-                rows, static_cast<int>(ok),
-                static_cast<int>(
-                    SameBytes(captured, boundary_state[i], state_count)),
-                static_cast<int>(SameBytes(pass_raw, base_raw, raw_count)),
-                static_cast<int>(
-                    SameBytes(pass_state, base_state, state_count)),
-                static_cast<int>(GuardIntact(captured, state_count) &&
-                                 GuardIntact(pass_raw, raw_count) &&
-                                 GuardIntact(pass_state, state_count)));
+    std::printf(
+        "GDNW-BIT-DETAIL capture e=%u differing=%zu max_abs=%.3e "
+        "max_ref=%.3e\n",
+        rows, cap_count, cap_diff, cap_ref);
+    std::printf(
+        "GDNW-BIT-DETAIL capture e=%u taken=%d state=%d raw_same=%d "
+        "state_same=%d guards=%d\n",
+        rows, static_cast<int>(ok),
+        static_cast<int>(SameBytes(captured, boundary_state[i], state_count)),
+        static_cast<int>(SameBytes(pass_raw, base_raw, raw_count)),
+        static_cast<int>(SameBytes(pass_state, base_state, state_count)),
+        static_cast<int>(GuardIntact(captured, state_count) &&
+                         GuardIntact(pass_raw, raw_count) &&
+                         GuardIntact(pass_state, state_count)));
     capture = capture && ok;
   }
 
@@ -598,13 +600,12 @@ void BitProperties(hipStream_t stream) {
          GuardIntact(dual_second, state_count) &&
          GuardIntact(dual_raw, raw_count) &&
          GuardIntact(dual_state, state_count);
-  std::printf("GDNW-BIT-DETAIL dual first=%d second=%d raw=%d state=%d\n",
-              static_cast<int>(
-                  SameBytes(dual_first, boundary_state[3], state_count)),
-              static_cast<int>(
-                  SameBytes(dual_second, boundary_state[0], state_count)),
-              static_cast<int>(SameBytes(dual_raw, base_raw, raw_count)),
-              static_cast<int>(SameBytes(dual_state, base_state, state_count)));
+  std::printf(
+      "GDNW-BIT-DETAIL dual first=%d second=%d raw=%d state=%d\n",
+      static_cast<int>(SameBytes(dual_first, boundary_state[3], state_count)),
+      static_cast<int>(SameBytes(dual_second, boundary_state[0], state_count)),
+      static_cast<int>(SameBytes(dual_raw, base_raw, raw_count)),
+      static_cast<int>(SameBytes(dual_state, base_state, state_count)));
   ReportBit("capture", capture && dual);
 
   // repeat: the same pass twice gives the same bytes.
@@ -632,7 +633,8 @@ void BitProperties(hipStream_t stream) {
 int RunDefault(hipStream_t stream) {
   for (const std::uint32_t n : {7U, 31U, 32U, 33U, 300U, 2048U})
     AccuracyCase(32, n, false, stream);
-  for (const std::uint32_t n : {33U, 300U}) AccuracyCase(48, n, false, stream);
+  for (const std::uint32_t n : {33U, 300U})
+    AccuracyCase(48, n, false, stream);
   AccuracyCase(32, 300, true, stream);
   BitProperties(stream);
   return g_failures == 0 ? 0 : 1;
@@ -640,14 +642,15 @@ int RunDefault(hipStream_t stream) {
 
 // Median over seven timings of three back-to-back calls, reported per call.
 // `prepare` runs before each timing, outside the measured region.
-template <typename Prepare, typename Callable>
+template<typename Prepare, typename Callable>
 float MedianCallMs(hipStream_t stream, hipEvent_t begin, hipEvent_t end,
                    Prepare&& prepare, Callable&& call) {
   std::array<float, 7> times{};
   for (float& ms : times) {
     prepare();
     CheckHip(hipEventRecord(begin, stream), "begin event");
-    for (int rep = 0; rep < 3; ++rep) call();
+    for (int rep = 0; rep < 3; ++rep)
+      call();
     CheckHip(hipEventRecord(end, stream), "end event");
     CheckHip(hipEventSynchronize(end), "timing");
     CheckHip(hipEventElapsedTime(&ms, begin, end), "elapsed");
@@ -680,13 +683,12 @@ int RunBench(hipStream_t stream) {
           taken = taken && wmma.Launch(n, 0, {}, {}, in, stream);
         };
         const float ms = MedianCallMs(stream, begin, end, prepare, call);
-        const double bytes =
-            static_cast<double>(n) * in.channels * 4.0 +
-            static_cast<double>(n) * v_heads * kDim * 4.0 +
-            2.0 * v_heads * kDim * kDim * 4.0;
+        const double bytes = static_cast<double>(n) * in.channels * 4.0 +
+                             static_cast<double>(n) * v_heads * kDim * 4.0 +
+                             2.0 * v_heads * kDim * kDim * 4.0;
         const double gbps = bytes / (static_cast<double>(ms) * 1e-3) / 1.0e9;
-        std::printf("BENCH wmma vh=%u n=%u ms=%.3f gbps=%.1f\n", v_heads, n,
-                    ms, gbps);
+        std::printf("BENCH wmma vh=%u n=%u ms=%.3f gbps=%.1f\n", v_heads, n, ms,
+                    gbps);
         if (!taken) {
           std::printf("BENCH wmma vh=%u n=%u refused the shape\n", v_heads, n);
           ++g_failures;

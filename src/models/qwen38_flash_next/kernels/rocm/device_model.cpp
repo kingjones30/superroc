@@ -634,7 +634,9 @@ struct Uploader {
       const char* e = std::getenv("SUPERROC_Q4_ATTN91");
       const bool set = e != nullptr && e[0] == '1' && e[1] == '\0';
       if (set)
-        std::fprintf(stderr, "SUPERROC_Q4_ATTN91 1 (attention output on the packed int8 route)\n");
+        std::fprintf(stderr,
+                     "SUPERROC_Q4_ATTN91 1 (attention output on the packed "
+                     "int8 route)\n");
       return set;
     }();
     return on;

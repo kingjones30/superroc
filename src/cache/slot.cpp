@@ -5,15 +5,15 @@
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
-#include <cstdlib>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <list>
 #include <mutex>
-#include <vector>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace superroc::cache {
 namespace detail {
@@ -132,8 +132,9 @@ struct LeaseState final : MutationGuard {
       const char* text = std::getenv("SUPERROC_CACHE_FG_WHOLE");
       const bool set = text != nullptr && text[0] == '1' && text[1] == '\0';
       if (set)
-        std::fprintf(stderr, "SUPERROC_CACHE_FG_WHOLE 1 (foreground row "
-                             "preservation in one transfer)\n");
+        std::fprintf(stderr,
+                     "SUPERROC_CACHE_FG_WHOLE 1 (foreground row "
+                     "preservation in one transfer)\n");
       return set;
     }();
     return on;
@@ -143,7 +144,9 @@ struct LeaseState final : MutationGuard {
       const char* text = std::getenv("SUPERROC_CACHE_FG_BATCH");
       const bool set = text != nullptr && text[0] == '1' && text[1] == '\0';
       if (set)
-        std::fprintf(stderr, "SUPERROC_CACHE_FG_BATCH 1 (foreground preservation waits once)\n");
+        std::fprintf(
+            stderr,
+            "SUPERROC_CACHE_FG_BATCH 1 (foreground preservation waits once)\n");
       return set;
     }();
     return on;
@@ -153,7 +156,9 @@ struct LeaseState final : MutationGuard {
       const char* text = std::getenv("SUPERROC_CACHE_FG_GATHER");
       const bool set = text != nullptr && text[0] == '1' && text[1] == '\0';
       if (set)
-        std::fprintf(stderr, "SUPERROC_CACHE_FG_GATHER 1 (foreground preservation as one gather copy)\n");
+        std::fprintf(stderr,
+                     "SUPERROC_CACHE_FG_GATHER 1 (foreground preservation as "
+                     "one gather copy)\n");
       return set;
     }();
     return on;
@@ -215,7 +220,8 @@ struct LeaseState final : MutationGuard {
     auto charge = d.rows->reservation.Convert();
     d.rows->charge = std::move(charge);
     d.rows->category = d.rows->charge.Info().category;
-    d.rows->completion.fetch_or(RowState::kMaterialized, std::memory_order_release);
+    d.rows->completion.fetch_or(RowState::kMaterialized,
+                                std::memory_order_release);
     d.rows->idle_copy_failed = false;
     d.rows->closing = false;
     d.rows->changed.notify_all();
@@ -300,7 +306,8 @@ struct LeaseState final : MutationGuard {
         gather_open_ = true;
         gather_stream_ = &out;
       }
-      auto copy = adapter.CopyRowsOut(*raw, r->component, first, end, buffer, out);
+      auto copy =
+          adapter.CopyRowsOut(*raw, r->component, first, end, buffer, out);
       if (fg_defer_) {
         Deferred d;
         d.hold = std::make_shared<Hold>();

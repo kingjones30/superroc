@@ -476,9 +476,8 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
       b.Fail("compact draft head: width must be a multiple of 32 up to 1024");
       return std::nullopt;
     }
-    m.compact_proj =
-        b.Get("nextn_compact_proj.weight", m.config.hidden_size, r, 1,
-              {GgmlType::kQ8_0, GgmlType::kF16});
+    m.compact_proj = b.Get("nextn_compact_proj.weight", m.config.hidden_size, r,
+                           1, {GgmlType::kQ8_0, GgmlType::kF16});
     m.compact_head = b.Get("nextn_compact_head.weight", r, rows, 1,
                            {GgmlType::kQ4_0_ROCMFP4_FAST});
     if (!b.ok) {

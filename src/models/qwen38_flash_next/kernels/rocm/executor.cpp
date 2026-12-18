@@ -328,7 +328,9 @@ bool MtpWideCatchUp() {
   static const bool on = [] {
     const bool set = LfnEnvExact1("SUPERROC_FN_MTP_WIDE");
     if (set)
-      std::fprintf(stderr, "SUPERROC_FN_MTP_WIDE 1 (long drafter passes on the prompt-pass projections)\n");
+      std::fprintf(stderr,
+                   "SUPERROC_FN_MTP_WIDE 1 (long drafter passes on the "
+                   "prompt-pass projections)\n");
     return set;
   }();
   return on;
@@ -357,7 +359,8 @@ bool MixFp4Q8() {
 bool Q8Fold() {
   static const bool on = [] {
     const bool v = LfnEnvExact1("SUPERROC_FN_Q8FOLD");
-    if (v) std::fprintf(stderr, "SUPERROC_FN_Q8FOLD 1\n");
+    if (v)
+      std::fprintf(stderr, "SUPERROC_FN_Q8FOLD 1\n");
     return v;
   }();
   return on;
@@ -393,7 +396,9 @@ unsigned Q4Pad128Mode() {
   return mode;
 }
 // The prompt panel size: rows are padded up to the next multiple of 128.
-std::uint32_t PadRows(std::uint32_t n) { return (n + 127U) & ~127U; }
+std::uint32_t PadRows(std::uint32_t n) {
+  return (n + 127U) & ~127U;
+}
 // The row count the aligned (128-row) prompt routes use. An already aligned
 // pass keeps today's count; an unaligned one keeps it too unless PAD128 is
 // on and the padded rows fit in the batch buffers (max_batch rows). Narrow
@@ -405,7 +410,9 @@ std::uint32_t AlignedRows(std::uint32_t n, std::uint32_t max_batch) {
   const std::uint32_t padded = PadRows(n);
   return padded <= max_batch ? padded : n;
 }
-bool F16OutShape(std::uint64_t rows, std::uint64_t cols) { return (rows == 2048 && cols == 4096) || (rows == 2560 && cols == 6144); }
+bool F16OutShape(std::uint64_t rows, std::uint64_t cols) {
+  return (rows == 2048 && cols == 4096) || (rows == 2560 && cols == 6144);
+}
 // In-pass SSM output writes F16 rows into gdn_out instead of tiled Q8.
 thread_local bool gdn_f16_panel = false;
 // F16 rows, max_batch x 6144, allocated once when x_half cannot hold them.
@@ -2581,8 +2588,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       s.compact_xd = Alloc<float>(a, proj.cols / 32, error_msg);
       s.compact_scores = Alloc<float>(a, compact.rows, error_msg);
       s.compact_ids = Alloc<std::int32_t>(
-          a, SUPERROC_FP4_COMPACT_IDS_WORDS(std::size_t{compact.rows},
-                                            std::size_t{e->compact_count_}),
+          a,
+          SUPERROC_FP4_COMPACT_IDS_WORDS(std::size_t{compact.rows},
+                                         std::size_t{e->compact_count_}),
           error_msg);
     }
   }
@@ -4494,8 +4502,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
         wide_mixer_ && MatrixRows(n_tokens) ? Res16(res, n_tokens) : nullptr;
     // A missing inject matrix (e.g. final layer) still uses the original
     // fused epilogue. Falling back to a separate sum changes rounding.
-    if (pack_ok && pack_mode != 3 && !striped && fused_w &&
-        clear_panel()) {
+    if (pack_ok && pack_mode != 3 && !striped && fused_w && clear_panel()) {
       static const bool log = [] {
         std::fprintf(stderr, "Q4_PACK63 moe down=Q8_0 rows=multiple128\n");
         return true;
@@ -4504,26 +4511,24 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
       // A ragged tail still needs the F16 rows, so the handoff covers a call
       // only when every token is in this launch.
       float* const inv = tail106 == 0 ? InvRmsAt(res) : nullptr;
-      const bool handed =
-          pack63::Moe(res, down, s_.weights, s_.shexp_out,
-                      s_.router + c.num_experts, s_.inject, gamma, s_.xn_half,
-                      s_.xn_q8t, full106, c.rms_eps, stream_, s_.block_out,
-                      s_.hc_defer_w, fused_w, s_.inject,
-                      fused_w == next63->inject.f32() ? next63->inject85 : nullptr,
-                      false, res16, inv);
+      const bool handed = pack63::Moe(
+          res, down, s_.weights, s_.shexp_out, s_.router + c.num_experts,
+          s_.inject, gamma, s_.xn_half, s_.xn_q8t, full106, c.rms_eps, stream_,
+          s_.block_out, s_.hc_defer_w, fused_w, s_.inject,
+          fused_w == next63->inject.f32() ? next63->inject85 : nullptr, false,
+          res16, inv);
       if (tail106) {
         // The final 1..127 rows use the original one-token kernel in Moe.
         // Start on a full Q8 tile so the local row indices stay aligned.
         const std::size_t i = full106;
-        pack63::Moe(res + i * 8192, down + i * 8 * 2048, s_.weights + i * 8,
-                    s_.shexp_out + i * 2048, s_.router + 256 + i * 257,
-                    s_.inject + i * 8, gamma, s_.xn_half + i * 8192,
-                    tail_buffer(), tail106, c.rms_eps, stream_,
-                    s_.block_out + i * 2048, s_.hc_defer_w + i * 4, fused_w,
-                    s_.inject + i * 8, nullptr, false,
-                    res16 == nullptr
-                        ? nullptr
-                        : static_cast<std::uint16_t*>(res16) + i * 8192);
+        pack63::Moe(
+            res + i * 8192, down + i * 8 * 2048, s_.weights + i * 8,
+            s_.shexp_out + i * 2048, s_.router + 256 + i * 257,
+            s_.inject + i * 8, gamma, s_.xn_half + i * 8192, tail_buffer(),
+            tail106, c.rms_eps, stream_, s_.block_out + i * 2048,
+            s_.hc_defer_w + i * 4, fused_w, s_.inject + i * 8, nullptr, false,
+            res16 == nullptr ? nullptr
+                             : static_cast<std::uint16_t*>(res16) + i * 8192);
       }
       if (handed) {
         inv_rms_ready_ = true;
@@ -4596,8 +4601,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     // 4,096 tokens) instead of this combine writing the residual and the
     // next reading it back (168 MB each).
     const bool defer_now = defer && c.hc_count == 4;
-    if (pack_ok && pack_mode != 1 && defer_now &&
-        clear_panel()) {
+    if (pack_ok && pack_mode != 1 && defer_now && clear_panel()) {
       static const bool log = [] {
         std::fprintf(stderr, "Q4_PACK63 vec down=Q8_0 rows=multiple128\n");
         return true;
@@ -4971,10 +4975,10 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
             !HcMixF16Gemm(
                 m.up.data, reinterpret_cast<const __half*>(s_.hc_gate), nullptr,
                 nullptr, half_only || no_f32 ? nullptr : mixed,
-                static_cast<__half*>(s_.x_half),
-                half_only ? nullptr : s_.x_q8t, inject, n_tokens, c.hidden_size,
-                c.hc_low_rank, stream_, kTokGroupDefault, inv_res, inv_ptr,
-                inv_gamma, inv_block, inv_w)) {
+                static_cast<__half*>(s_.x_half), half_only ? nullptr : s_.x_q8t,
+                inject, n_tokens, c.hidden_size, c.hc_low_rank, stream_,
+                kTokGroupDefault, inv_res, inv_ptr, inv_gamma, inv_block,
+                inv_w)) {
           AssignError(error_msg, "fused HC projection failed");
           return false;
         }
@@ -5511,19 +5515,17 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   // too: ssm_rows is the row count padded up to the next multiple of 128
   // and the padded rows are zeroed before the GEMM (they are never read
   // back). The recurrence itself still runs over the real rows only.
-  const std::uint32_t ssm_rows =
-      AlignedRows(n_tokens, options_.max_batch);
+  const std::uint32_t ssm_rows = AlignedRows(n_tokens, options_.max_batch);
   const bool ssm_f16 =
       (Q4F16OutMode() & 2u) != 0 &&
       l.ssm_out.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
-      F16OutShape(l.ssm_out.rows, l.ssm_out.cols) &&
-      c.ssm_head_dim == 128 && c.SsmValueDim() == l.ssm_out.cols &&
+      F16OutShape(l.ssm_out.rows, l.ssm_out.cols) && c.ssm_head_dim == 128 &&
+      c.SsmValueDim() == l.ssm_out.cols &&
       ((project_output && ssm_rows % 128 == 0) || gdn_f16_panel);
   // The F16-output arm stays Q8_0-only (FP4 ssm_out takes tiled-int8).
-  const bool half_output = ssm_f16 ||
-                           (tiled && l.ssm_out.rows == 2560 &&
-                            l.ssm_out.cols == 6144 &&
-                            l.ssm_out.type == GgmlType::kQ8_0);
+  const bool half_output =
+      ssm_f16 || (tiled && l.ssm_out.rows == 2560 && l.ssm_out.cols == 6144 &&
+                  l.ssm_out.type == GgmlType::kQ8_0);
   auto* out_half =
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.
@@ -5694,15 +5696,14 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       }
       if (rows != nullptr) {
         if (out_rows > n_tokens &&
-            !Check(hipMemsetAsync(
-                       s_.ctx + static_cast<std::size_t>(n_tokens) *
-                                    l.attn_out.cols,
-                       0,
-                       static_cast<std::size_t>(out_rows - n_tokens) *
-                           l.attn_out.cols *
-                           sizeof(float),
-                       stream_),
-                   "pad attention source rows", error_msg)) {
+            !Check(
+                hipMemsetAsync(s_.ctx + static_cast<std::size_t>(n_tokens) *
+                                            l.attn_out.cols,
+                               0,
+                               static_cast<std::size_t>(out_rows - n_tokens) *
+                                   l.attn_out.cols * sizeof(float),
+                               stream_),
+                "pad attention source rows", error_msg)) {
           return false;
         }
         NarrowActivations(s_.ctx, rows, false, need, stream_);
@@ -5716,13 +5717,12 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     if (l.down91 && prefill_phase && out_rows >= 128 && out_rows % 128 == 0 &&
         l.attn_out.cols <= model_->max_q8_cols()) {
       if (out_rows > n_tokens &&
-          !Check(hipMemsetAsync(
-                     s_.ctx + static_cast<std::size_t>(n_tokens) *
-                                  l.attn_out.cols,
-                     0,
-                     static_cast<std::size_t>(out_rows - n_tokens) *
-                         l.attn_out.cols * sizeof(float),
-                     stream_),
+          !Check(hipMemsetAsync(s_.ctx + static_cast<std::size_t>(n_tokens) *
+                                             l.attn_out.cols,
+                                0,
+                                static_cast<std::size_t>(out_rows - n_tokens) *
+                                    l.attn_out.cols * sizeof(float),
+                                stream_),
                  "pad attention source rows", error_msg)) {
         return false;
       }
@@ -6101,8 +6101,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     if (checkpoint_tokens != 0 && checkpoint_tokens < n_tokens)
       served = served && attend_to(checkpoint_tokens);
     if (served && attend_to(n_tokens)) {
-      return !project_output ||
-             project_out(out);
+      return !project_output || project_out(out);
     }
     // Refused: as below, the per-row kernel rewrites every row.
   }
@@ -6113,15 +6112,13 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     // Keep the checkpoint's query grouping identical to a pass ending there.
     if (attend(0, checkpoint_tokens, false) &&
         attend(checkpoint_tokens, n_tokens - checkpoint_tokens, false)) {
-      return !project_output ||
-             project_out(out);
+      return !project_output || project_out(out);
     }
     // Refused (a pass past the tiles' union-mask capacity): the per-row
     // kernel below rewrites every row and has no query grouping to keep.
   }
   if (MatrixRows(n_tokens) && attend(0, n_tokens, last_only)) {
-    return !project_output ||
-           project_out(out);
+    return !project_output || project_out(out);
   }
   // Narrow batches split each row's key tiles over kAttnSplits blocks so a
   // decode step at depth fills the device.
@@ -6365,8 +6362,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     if (!Dense(l.shexp_down, q, s_.shexp_out, error_msg))
       return false;
   } else if (shexp_fp4_src_ == s_.shexp_up && shexp_fp4_n_ == n_tokens &&
-             IsFp4(l.shexp_down.type) &&
-             l.shexp_down.cols == l.shexp_up.rows) {
+             IsFp4(l.shexp_down.type) && l.shexp_down.cols == l.shexp_up.rows) {
     // SUPERROC_FN_Q8FOLD: the SwiGLU already wrote these rows' Q8_1 form.
     shexp_fp4_src_ = nullptr;
     Q8Input q{s_.shexp_up, nullptr, n_tokens, l.shexp_down.cols};
@@ -7252,14 +7248,14 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
       // record identical commands while the GPU executes it. Short prefix
       // and draft graphs keep their existing route. No second pass is launched.
       if (synchronize && (key & (std::uint64_t{1} << 40)) == 0) {
-        auto dispatch = std::tie(
-            moe_pending_, moe_striped_, defer_residual_, res_deferred_,
-            shexp_half_ready_, q8t_src_, q8t_rows_, q8t_cols_, half_src_,
-            half_rows_, half_cols_, half_bf16_, xn_half_, inject_parts_,
-            inject_fused_, q8_slot_, xn_q8_ready_, mixed_q8_ready_,
-            moe_fuse_pending_, mixed_fp4_src_, mixed_fp4_n_, inv_rms_ready_,
-            inv_rms_ptr_, inv_rms_res_, inv_rms_gamma_, inv_rms_block_,
-            inv_rms_w_);
+        auto dispatch =
+            std::tie(moe_pending_, moe_striped_, defer_residual_, res_deferred_,
+                     shexp_half_ready_, q8t_src_, q8t_rows_, q8t_cols_,
+                     half_src_, half_rows_, half_cols_, half_bf16_, xn_half_,
+                     inject_parts_, inject_fused_, q8_slot_, xn_q8_ready_,
+                     mixed_q8_ready_, moe_fuse_pending_, mixed_fp4_src_,
+                     mixed_fp4_n_, inv_rms_ready_, inv_rms_ptr_, inv_rms_res_,
+                     inv_rms_gamma_, inv_rms_block_, inv_rms_w_);
         const auto before = std::apply(
             [](const auto&... fields) { return std::make_tuple(fields...); },
             dispatch);
@@ -7707,8 +7703,7 @@ bool Executor::ForwardPromptBatch(std::span<const PromptItem> items,
         return false;
       }
     }
-    const std::uint32_t gdn_gemm =
-        ((full_gdn ? panel : padded) + 127u) & ~127u;
+    const std::uint32_t gdn_gemm = ((full_gdn ? panel : padded) + 127u) & ~127u;
     __half* f16_panel = nullptr;
     if (join_gdn && (Q4F16OutMode() & 2u) && gdn_gemm <= options_.max_batch &&
         F16OutShape(l.ssm_out.rows, l.ssm_out.cols) && c.ssm_head_dim == 128)
@@ -7763,10 +7758,10 @@ bool Executor::ForwardPromptBatch(std::span<const PromptItem> items,
         !project(l.attn_out, base.ctx, base.block_out, c.hidden_size))
       return false;
     if (join_gdn && f16_panel != nullptr) {
-      if (!Fp4DenseRegF16Gemm(
-              l.ssm_out.data, f16_panel, base.gdn_out, gdn_gemm,
-              static_cast<std::uint32_t>(l.ssm_out.rows),
-              static_cast<std::uint32_t>(l.ssm_out.cols), true, stream_)) {
+      if (!Fp4DenseRegF16Gemm(l.ssm_out.data, f16_panel, base.gdn_out, gdn_gemm,
+                              static_cast<std::uint32_t>(l.ssm_out.rows),
+                              static_cast<std::uint32_t>(l.ssm_out.cols), true,
+                              stream_)) {
         AssignError(error_msg, "paired SSM output F16 GEMM failed");
         return false;
       }
@@ -9543,8 +9538,9 @@ bool Executor::MtpForward(Session& session,
     const char* path = std::getenv("LFN_MTP_HEAD_DUMP");
     return path != nullptr && *path != '\0' ? std::fopen(path, "wb") : nullptr;
   }();
-  const bool graph = head_dump == nullptr && output.trace == nullptr && hidden_source == nullptr &&
-                     n <= kVecBatch && pool <= graph_pool &&
+  const bool graph = head_dump == nullptr && output.trace == nullptr &&
+                     hidden_source == nullptr && n <= kVecBatch &&
+                     pool <= graph_pool &&
                      pos + 1 >= session.VisionLayout().PrefixLength();
   // A chain step (one row continuing the previous drafter row) of a session
   // past the depth gate reuses that row's selection, kept per session. Reuse
@@ -9692,7 +9688,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   if (trace && !copy_trace(s_.mtp_h + final_row, trace->normalized_hidden))
     return false;
   const bool wide = MtpWideCatchUp() && n >= 128;
-  // Wide pieces of at most 4096 rows keep every scratch inside its prompt-pass size.
+  // Wide pieces of at most 4096 rows keep every scratch inside its prompt-pass
+  // size.
   const auto project = [&](const DeviceTensor& w, const float* x, float* y,
                            std::uint32_t rows) {
     if (!wide)

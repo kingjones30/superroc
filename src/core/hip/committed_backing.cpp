@@ -1,7 +1,5 @@
 #include "src/core/hip/committed_backing.hpp"
 
-#include <cstdlib>
-#include <cstdio>
 #include <hip/hip_runtime.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -215,12 +213,14 @@ CommittedPages CommitPages(std::size_t bytes) {
     const char* v = std::getenv("SUPERROC_CACHE_MAPPED");
     const bool set = v != nullptr && v[0] == '1' && v[1] == '\0';
     if (set)
-      std::fprintf(stderr, "SUPERROC_CACHE_MAPPED 1 (cache backing mapped for kernel writes)\n");
+      std::fprintf(
+          stderr,
+          "SUPERROC_CACHE_MAPPED 1 (cache backing mapped for kernel writes)\n");
     return set;
   }();
   if (hipHostRegister(data, bytes,
-                      mapped ? hipHostRegisterMapped : hipHostRegisterDefault) !=
-      hipSuccess) {
+                      mapped ? hipHostRegisterMapped
+                             : hipHostRegisterDefault) != hipSuccess) {
     UnpinHostPages(pin);
     munmap(data, bytes);
     return {};

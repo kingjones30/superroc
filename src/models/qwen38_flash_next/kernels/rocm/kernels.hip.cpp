@@ -12575,8 +12575,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           for (unsigned stream = 0; stream < 4; ++stream) {
             float4 r = LoadRes4(bits + token * m + stream * hidden + h);
             const float sc = inv_rms[token * 4 + stream];
-            const float4 gm = *reinterpret_cast<const float4*>(
-                gamma + stream * hidden + h);
+            const float4 gm =
+                *reinterpret_cast<const float4*>(gamma + stream * hidden + h);
             // A deferred combine normalized res + block * w and did not store
             // that sum. The stored residual uses the rounded value directly.
             if (deferred) {
@@ -13528,10 +13528,9 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
               conv_scratch + std::size_t{first} * channels,
               alpha_beta + std::size_t{first} * 2 * v_heads, a, dt, state,
               raw + std::size_t{first} * v_heads * d, last - first, k_heads,
-              v_heads, d, eps,
-              within(i < grid_count ? grid[i] : checkpoint),
-              within(i < grid_count ? GdnCheckpoint{} : checkpoint2),
-              wmma_mode, stream))
+              v_heads, d, eps, within(i < grid_count ? grid[i] : checkpoint),
+              within(i < grid_count ? GdnCheckpoint{} : checkpoint2), wmma_mode,
+              stream))
         throw std::logic_error("GDN WMMA declined a checked shape");
       first = last;
     }

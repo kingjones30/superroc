@@ -2470,7 +2470,8 @@ static void CheckCompactHead(int r) {
   for (std::size_t b = 0; b < head.size() / 17; ++b) {
     for (int j = 0; j < 16; ++j)
       head[b * 17 + j] = static_cast<std::uint8_t>(NextRandom(&seed));
-    head[b * 17 + 16] = static_cast<std::uint8_t>(0x30 + NextRandom(&seed) % 32);
+    head[b * 17 + 16] =
+        static_cast<std::uint8_t>(0x30 + NextRandom(&seed) % 32);
   }
   // The compact rows are each row's first r columns, so the compact score is
   // a partial sum of the full one and the ranking follows it loosely.
@@ -2479,11 +2480,13 @@ static void CheckCompactHead(int r) {
     std::memcpy(compact.data() + row * cb * 17,
                 head.data() + row * (k / 32) * 17, std::size_t(cb) * 17);
   std::vector<float> x(k);
-  for (auto& v : x) v = Uniform(&seed, 2.0F);
+  for (auto& v : x)
+    v = Uniform(&seed, 2.0F);
   struct Storage {
     std::vector<void*> ptrs;
     ~Storage() {
-      for (void* p : ptrs) (void)hipFree(p);
+      for (void* p : ptrs)
+        (void)hipFree(p);
     }
   } st;
   auto dev = [&](std::size_t bytes, const void* host) {
@@ -2491,7 +2494,8 @@ static void CheckCompactHead(int r) {
     CheckHip(hipMalloc(&p, bytes), "COMPACT allocate");
     st.ptrs.push_back(p);
     if (host)
-      CheckHip(hipMemcpy(p, host, bytes, hipMemcpyHostToDevice), "COMPACT copy");
+      CheckHip(hipMemcpy(p, host, bytes, hipMemcpyHostToDevice),
+               "COMPACT copy");
     return p;
   };
   auto* dh = dev(head.size(), head.data());
@@ -2501,7 +2505,8 @@ static void CheckCompactHead(int r) {
   auto* dout = static_cast<float*>(dev(rows * 4, nullptr));
   auto* dref = static_cast<float*>(dev(rows * 4, nullptr));
   auto* dscore = static_cast<float*>(dev(rows * 4, nullptr));
-  auto* dids = static_cast<int*>(dev(SUPERROC_FP4_COMPACT_IDS_WORDS(rows, rows) * 4, nullptr));
+  auto* dids = static_cast<int*>(
+      dev(SUPERROC_FP4_COMPACT_IDS_WORDS(rows, rows) * 4, nullptr));
   auto* xq = static_cast<std::int8_t*>(dev(k, nullptr));
   auto* xd = static_cast<float*>(dev(k / 8, nullptr));
   auto* zq = static_cast<std::int8_t*>(dev(r, nullptr));
@@ -2512,66 +2517,85 @@ static void CheckCompactHead(int r) {
     throw std::runtime_error("COMPACT reference launch");
   std::vector<float> full(rows), out(rows), ref(rows), score(rows);
   std::vector<int> ids(rows);
-  CheckHip(hipMemcpy(full.data(), dfull, rows * 4, hipMemcpyDeviceToHost), "COMPACT full");
-  CheckHip(hipMemcpy(ref.data(), dref, rows * 4, hipMemcpyDeviceToHost), "COMPACT ref");
+  CheckHip(hipMemcpy(full.data(), dfull, rows * 4, hipMemcpyDeviceToHost),
+           "COMPACT full");
+  CheckHip(hipMemcpy(ref.data(), dref, rows * 4, hipMemcpyDeviceToHost),
+           "COMPACT ref");
   const auto key = [](float v) {
     const auto u = std::bit_cast<std::uint32_t>(v);
     return u ^ ((u >> 31) ? 0xffffffffU : 0x80000000U);
   };
   int full_best = 0;
   for (int i = 1; i < rows; ++i)
-    if (full[i] > full[full_best]) full_best = i;
+    if (full[i] > full[full_best])
+      full_best = i;
   for (const int count : {1, 1024, 4096, rows}) {
     CheckHip(hipMemset(dout, 0x5a, rows * 4), "COMPACT clear");
-    if (superroc_fp4_compact_logits(fast, dh, dc, dx, dx, k, r, rows, count, xq, xd,
-                                    zq, zd, dscore, dids, dout, nullptr))
+    if (superroc_fp4_compact_logits(fast, dh, dc, dx, dx, k, r, rows, count, xq,
+                                    xd, zq, zd, dscore, dids, dout, nullptr))
       throw std::runtime_error("COMPACT launch");
     CheckHip(hipDeviceSynchronize(), "COMPACT sync");
-    CheckHip(hipMemcpy(out.data(), dout, rows * 4, hipMemcpyDeviceToHost), "COMPACT out");
-    CheckHip(hipMemcpy(score.data(), dscore, rows * 4, hipMemcpyDeviceToHost), "COMPACT score");
+    CheckHip(hipMemcpy(out.data(), dout, rows * 4, hipMemcpyDeviceToHost),
+             "COMPACT out");
+    CheckHip(hipMemcpy(score.data(), dscore, rows * 4, hipMemcpyDeviceToHost),
+             "COMPACT score");
     unsigned listed = 0;
-    CheckHip(hipMemcpy(&listed, dids + 4099, 4, hipMemcpyDeviceToHost), "COMPACT n");
+    CheckHip(hipMemcpy(&listed, dids + 4099, 4, hipMemcpyDeviceToHost),
+             "COMPACT n");
     const int cap = SUPERROC_FP4_COMPACT_CAP(rows, count);
-    if (listed < static_cast<unsigned>(count) || listed > static_cast<unsigned>(cap))
+    if (listed < static_cast<unsigned>(count) ||
+        listed > static_cast<unsigned>(cap))
       throw std::runtime_error("COMPACT list length " + std::to_string(listed));
-    CheckHip(hipMemcpy(ids.data(), dids + SUPERROC_FP4_COMPACT_SEL_WORDS, listed * 4,
-                       hipMemcpyDeviceToHost), "COMPACT ids");
+    CheckHip(hipMemcpy(ids.data(), dids + SUPERROC_FP4_COMPACT_SEL_WORDS,
+                       listed * 4, hipMemcpyDeviceToHost),
+             "COMPACT ids");
     // Compact scores agree with the plain GEMV on the compact copy.
     double worst = 0;
     for (int i = 0; i < rows; ++i)
       worst = std::max(worst, std::abs(double(score[i]) - ref[i]) /
                                   (1e-3 + std::abs(double(ref[i]))));
-    if (worst > 1e-4) throw std::runtime_error("COMPACT score mismatch");
+    if (worst > 1e-4)
+      throw std::runtime_error("COMPACT score mismatch");
     // The list holds the count largest scores (and possibly a few more).
     std::vector<int> order(rows);
-    for (int i = 0; i < rows; ++i) order[i] = i;
-    std::partial_sort(order.begin(), order.begin() + count, order.end(),
-                      [&](int a, int b) {
-                        return key(score[a]) != key(score[b]) ? key(score[a]) > key(score[b])
-                                                              : a < b;
-                      });
+    for (int i = 0; i < rows; ++i)
+      order[i] = i;
+    std::partial_sort(
+        order.begin(), order.begin() + count, order.end(), [&](int a, int b) {
+          return key(score[a]) != key(score[b]) ? key(score[a]) > key(score[b])
+                                                : a < b;
+        });
     std::vector<char> want(rows, 0), got(rows, 0);
-    for (int i = 0; i < count; ++i) want[order[i]] = 1;
+    for (int i = 0; i < count; ++i)
+      want[order[i]] = 1;
     for (unsigned i = 0; i < listed; ++i) {
       if (ids[i] < 0 || ids[i] >= rows || got[ids[i]])
         throw std::runtime_error("COMPACT bad or repeated id");
       got[ids[i]] = 1;
     }
     for (int i = 0; i < rows; ++i)
-      if (want[i] && !got[i]) throw std::runtime_error("COMPACT list misses a top row");
+      if (want[i] && !got[i])
+        throw std::runtime_error("COMPACT list misses a top row");
     int best = 0;
     for (int i = 0; i < rows; ++i) {
       const bool listed = got[i] != 0;
-      if (listed ? std::bit_cast<std::uint32_t>(out[i]) != std::bit_cast<std::uint32_t>(full[i])
+      if (listed ? std::bit_cast<std::uint32_t>(out[i]) !=
+                       std::bit_cast<std::uint32_t>(full[i])
                  : !(std::isinf(out[i]) && out[i] < 0))
-        throw std::runtime_error("COMPACT logit mismatch at " + std::to_string(i));
-      if (out[i] > out[best]) best = i;
+        throw std::runtime_error("COMPACT logit mismatch at " +
+                                 std::to_string(i));
+      if (out[i] > out[best])
+        best = i;
     }
     const bool inside = got[full_best] != 0;
-    if (inside && best != full_best) throw std::runtime_error("COMPACT argmax differs");
-    std::printf("COMPACT r=%d count=%d listed=%u rows exact, others -inf, full best %s list, "
-                "argmax %s\n",
-                r, count, listed, inside ? "in" : "outside", best == full_best ? "same" : "differs");
+    if (inside && best != full_best)
+      throw std::runtime_error("COMPACT argmax differs");
+    std::printf(
+        "COMPACT r=%d count=%d listed=%u rows exact, others -inf, full best %s "
+        "list, "
+        "argmax %s\n",
+        r, count, listed, inside ? "in" : "outside",
+        best == full_best ? "same" : "differs");
   }
 }
 
