@@ -183,6 +183,13 @@ jobs:
             --pattern 'superroc-*.tar.gz' --pattern 'SHA256SUMS' --dir "$RUNNER_TEMP/out"
           (cd "$RUNNER_TEMP/out" && sha256sum -c SHA256SUMS)
 
+      # The ROCm runtime makes a ~7 GB image; hosted runners start with ~14 GB
+      # free, so remove preinstalled SDKs this job never uses first.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Build the image
         run: podman build -t superroc:ci -f packaging/Containerfile "$RUNNER_TEMP/out"
 
