@@ -38,7 +38,8 @@ class Gemma4RunnerState final : public TextRunnerState {
 public:
   Gemma4RunnerState(std::shared_ptr<models::gemma4::gpu::Engine> engine,
                     std::vector<float> logits, std::vector<float> verify_logits)
-      : engine_(std::move(engine)), logits_(std::move(logits)),
+      : engine_(std::move(engine)),
+        logits_(std::move(logits)),
         verify_logits_(std::move(verify_logits)) {}
 
   [[nodiscard]] models::gemma4::gpu::Engine& engine() noexcept {
@@ -114,8 +115,10 @@ struct Gemma4RunnerSnapshot final : public TextRunnerSnapshot {
   Gemma4RunnerSnapshot(std::shared_ptr<models::gemma4::gpu::Engine> engine,
                        std::vector<std::uint8_t> bytes, std::uint32_t position,
                        std::vector<float> frontier_logits)
-      : engine(std::move(engine)), bytes(std::move(bytes)),
-        position(position), logits(std::move(frontier_logits)) {}
+      : engine(std::move(engine)),
+        bytes(std::move(bytes)),
+        position(position),
+        logits(std::move(frontier_logits)) {}
 
   [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
     return bytes.size() + logits.size() * sizeof(float);
@@ -229,10 +232,9 @@ public:
   /// the RNG consumption match plain serving exactly (greedy replies are
   /// identical; sampled requests draw in the same order). Without a drafter
   /// this is the base one-token step.
-  [[nodiscard]] TextDecodeStep DecodeStep(TextRunnerState& state,
-                                          std::size_t max_tokens,
-                                          sampling::SamplerState& sampler)
-      const override;
+  [[nodiscard]] TextDecodeStep DecodeStep(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override;
   /// A stop sequence can land inside a published drafted block (the
   /// scheduler publishes the committed tokens and stops partway): roll the
   /// engine back to where the cycle started, so the retained state never
@@ -264,8 +266,8 @@ public:
       const TextRunnerSnapshot& snapshot,
       std::span<std::uint8_t> destination) const override;
   void RestorePersistentSnapshot(
-      TextRunnerState& state, std::span<const std::uint8_t> payload)
-      const override;
+      TextRunnerState& state,
+      std::span<const std::uint8_t> payload) const override;
 
   [[nodiscard]] const models::gemma4::gpu::Engine& engine() const noexcept {
     return *engine_;

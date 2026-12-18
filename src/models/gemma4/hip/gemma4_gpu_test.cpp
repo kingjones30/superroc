@@ -1811,25 +1811,26 @@ int SplitCheck(const std::string& model, const std::string& ids_path,
     if (capture_on) {
       ::setenv("SUPERROC_G4_PROMPT_CAPTURE", "", 1);
     }
-    const bool snap_restored = engine->RestoreSnapshot(snap_head, &error) &&
-                               engine->Position() == cut;
+    const bool snap_restored =
+        engine->RestoreSnapshot(snap_head, &error) && engine->Position() == cut;
     std::vector<float> logits_snap(v);
     const bool snap_tail =
-        snap_restored && engine->Prefill(ids.data() + cut, n - cut,
-                                         logits_snap.data(), &error);
+        snap_restored &&
+        engine->Prefill(ids.data() + cut, n - cut, logits_snap.data(), &error);
     if (capture_on) {
       ::setenv("SUPERROC_G4_PROMPT_CAPTURE", base_dir.c_str(), 1);
     }
     const bool snap_same =
         snap_tail && std::memcmp(logits_snap.data(), logits_one.data(),
                                  v * sizeof(float)) == 0;
-    std::printf("SPLIT_SNAPSHOT cut %u poison %s: restore %s, tail "
-                "logits bit-identical %s\n",
-                cut, g_ring_poison ? "on" : "off",
-                snap_restored ? "ok" : "no", snap_same ? "yes" : "no");
+    std::printf(
+        "SPLIT_SNAPSHOT cut %u poison %s: restore %s, tail "
+        "logits bit-identical %s\n",
+        cut, g_ring_poison ? "on" : "off", snap_restored ? "ok" : "no",
+        snap_same ? "yes" : "no");
     if (!snap_restored && !error.empty()) {
-      std::printf("RESULT split-check: snapshot restore at cut %u: %s\n",
-                  cut, error.c_str());
+      std::printf("RESULT split-check: snapshot restore at cut %u: %s\n", cut,
+                  error.c_str());
       rc = 1;
     }
     if (!snap_tail && snap_restored && !error.empty()) {
@@ -1876,14 +1877,14 @@ int SnapshotCont(const std::string& model, const std::string& ids_path,
   }
   const std::size_t n = ids.size();
   if (n < 2 || ps.empty()) {
-    std::printf("RESULT snapshot-cont: %zu ids, %zu Ps (need ids and P)\n",
-                n, ps.size());
+    std::printf("RESULT snapshot-cont: %zu ids, %zu Ps (need ids and P)\n", n,
+                ps.size());
     return 1;
   }
   for (const auto p : ps) {
     if (p == 0 || p >= n || p % 16 == 0) {
-      std::printf(
-          "RESULT snapshot-cont: P %u (need 0 < P < n, P %% 16 != 0)\n", p);
+      std::printf("RESULT snapshot-cont: P %u (need 0 < P < n, P %% 16 != 0)\n",
+                  p);
       return 1;
     }
   }
@@ -1909,8 +1910,7 @@ int SnapshotCont(const std::string& model, const std::string& ids_path,
     }
     std::vector<std::uint8_t> snap;
     if (!engine->SaveSnapshot(snap, &error)) {
-      std::printf("RESULT snapshot-cont: save at P %u: %s\n", p,
-                  error.c_str());
+      std::printf("RESULT snapshot-cont: save at P %u: %s\n", p, error.c_str());
       return 1;
     }
     // The restore must land in a fresh engine: release this one first, so
@@ -1924,9 +1924,8 @@ int SnapshotCont(const std::string& model, const std::string& ids_path,
     const bool restored =
         fresh->RestoreSnapshot(snap, &error) && fresh->Position() == p;
     std::vector<float> logits_res(v);
-    const bool tail =
-        restored && fresh->Prefill(ids.data() + p, n - p, logits_res.data(),
-                                   &error);
+    const bool tail = restored && fresh->Prefill(ids.data() + p, n - p,
+                                                 logits_res.data(), &error);
     // The cold run: the same ids, one pass, a freshly loaded engine.
     fresh.reset();
     auto cold = g4::Engine::Load(model, opt, &error);
@@ -1940,9 +1939,10 @@ int SnapshotCont(const std::string& model, const std::string& ids_path,
     const bool same = tail && full &&
                       std::memcmp(logits_res.data(), logits_cold.data(),
                                   v * sizeof(float)) == 0;
-    std::printf("SNAPSHOT_CONT P %u n %zu: restore %s, continuation logits "
-                "bit-identical %s\n",
-                p, n, restored ? "ok" : "no", same ? "yes" : "no");
+    std::printf(
+        "SNAPSHOT_CONT P %u n %zu: restore %s, continuation logits "
+        "bit-identical %s\n",
+        p, n, restored ? "ok" : "no", same ? "yes" : "no");
     if (!restored && !error.empty()) {
       std::printf("RESULT snapshot-cont: restore at P %u: %s\n", p,
                   error.c_str());
@@ -1958,8 +1958,7 @@ int SnapshotCont(const std::string& model, const std::string& ids_path,
       rc = 1;
     }
   }
-  std::printf("RESULT snapshot-cont: %zu Ps over %zu ids done\n", ps.size(),
-              n);
+  std::printf("RESULT snapshot-cont: %zu Ps over %zu ids done\n", ps.size(), n);
   return rc;
 }
 

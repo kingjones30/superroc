@@ -10,14 +10,14 @@
 #ifndef SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_ENGINE_HPP_
 #define SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_ENGINE_HPP_
 
+#include <hip/hip_runtime.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
-
-#include <hip/hip_runtime.h>
 
 #include "src/models/gemma4/config.hpp"
 

@@ -245,8 +245,7 @@ bool Truthy(const Json* value) {
 
 /// A non-empty object or array (the Jinja truthiness of a container).
 bool NonEmptyContainer(const Json* value) {
-  return value != nullptr && value->is_object() &&
-         !value->members().empty();
+  return value != nullptr && value->is_object() && !value->members().empty();
 }
 
 /// The interpolated value inside `description:<|"|>...<|"|>`: strings go in
@@ -258,8 +257,9 @@ std::string Interpolated(const Json& value) {
 
 std::string Upper(const std::string& text) {
   std::string out = text;
-  std::transform(out.begin(), out.end(), out.begin(),
-                 [](unsigned char c) { return static_cast<char>(::toupper(c)); });
+  std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+    return static_cast<char>(::toupper(c));
+  });
   return out;
 }
 
@@ -277,8 +277,8 @@ std::string FormatRequiredList(const Json& required) {
     if (i != 0) {
       out.push_back(',');
     }
-    out += "<|\"|>" + (items[i].is_string() ? items[i].str() : items[i].dump()) +
-           "<|\"|>";
+    out += "<|\"|>" +
+           (items[i].is_string() ? items[i].str() : items[i].dump()) + "<|\"|>";
   }
   out.push_back(']');
   return out;
@@ -289,9 +289,8 @@ std::string FormatProperty(const std::string& key, const Json& value,
                            bool filter_keys) {
   constexpr std::array<std::string_view, 5> kStandardKeys{
       "description", "type", "properties", "required", "nullable"};
-  if (filter_keys &&
-      std::find(kStandardKeys.begin(), kStandardKeys.end(), key) !=
-          kStandardKeys.end()) {
+  if (filter_keys && std::find(kStandardKeys.begin(), kStandardKeys.end(),
+                               key) != kStandardKeys.end()) {
     return {};
   }
   std::string out = key + ":{";
@@ -389,16 +388,20 @@ std::string FormatProperty(const std::string& key, const Json& value,
         properties_value != nullptr && properties_value->is_object();
     if (properties_object) {
       comma();
-      out += "properties:{" + FormatParameters(*properties_value,
-                                               /*filter_keys=*/false) + "}";
+      out += "properties:{" +
+             FormatParameters(*properties_value,
+                              /*filter_keys=*/false) +
+             "}";
     } else if (value.is_object()) {
       // The template's elif: no properties member at all, so the property's
       // own members (standard keys stripped) are its sub-properties.
       comma();
-      out += "properties:{" + FormatParameters(value, /*filter_keys=*/true) + "}";
+      out +=
+          "properties:{" + FormatParameters(value, /*filter_keys=*/true) + "}";
     }
     const Json* required = value.find("required");
-    if (Truthy(required) && required->is_array() && !required->items().empty()) {
+    if (Truthy(required) && required->is_array() &&
+        !required->items().empty()) {
       comma();
       out += FormatRequiredList(*required);
     }
@@ -460,8 +463,10 @@ std::string FormatFunctionDeclaration(const Json& tool) {
     out += ",parameters:{";
     const Json* properties = parameters->find("properties");
     if (NonEmptyContainer(properties)) {
-      out += "properties:{" + FormatParameters(*properties,
-                                               /*filter_keys=*/false) + "},";
+      out += "properties:{" +
+             FormatParameters(*properties,
+                              /*filter_keys=*/false) +
+             "},";
     }
     const Json* required = parameters->find("required");
     if (required != nullptr && required->is_array() &&
@@ -484,7 +489,8 @@ std::string FormatFunctionDeclaration(const Json& tool) {
       out += "description:<|\"|>" + Interpolated(*description) + "<|\"|>,";
     }
     const Json* type = response->find("type");
-    if (type != nullptr && type->is_string() && Upper(type->str()) == "OBJECT") {
+    if (type != nullptr && type->is_string() &&
+        Upper(type->str()) == "OBJECT") {
       out += "type:<|\"|>OBJECT<|\"|>}";
     }
     out.push_back('}');

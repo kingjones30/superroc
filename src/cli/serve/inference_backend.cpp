@@ -5957,17 +5957,16 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     // Gemma 4 accepts its MTP drafter via --speculative mtp (--mtp-model,
     // loaded with models::gemma4::gpu::MtpGpu). No sidecar drafter exists
     // for this family, and prompt lookup has no backend here.
-    if (superroc::core::IsModelFamily(
-            arch, superroc::core::ModelFamilyId::kGemma4) &&
+    if (superroc::core::IsModelFamily(arch,
+                                      superroc::core::ModelFamilyId::kGemma4) &&
         speculative_config.backend != TextSpeculativeBackend::kDisabled &&
         speculative_config.backend != TextSpeculativeBackend::kMtp) {
-      SetError(error,
-               std::string(arch) +
-                   " supports only --speculative mtp (--mtp-model)");
+      SetError(error, std::string(arch) +
+                          " supports only --speculative mtp (--mtp-model)");
       return false;
     }
-    if (superroc::core::IsModelFamily(
-            arch, superroc::core::ModelFamilyId::kGemma4) &&
+    if (superroc::core::IsModelFamily(arch,
+                                      superroc::core::ModelFamilyId::kGemma4) &&
         speculative_config.backend != TextSpeculativeBackend::kDisabled &&
         speculative_config.prompt_lookup) {
       SetError(error, "gemma4 does not support --prompt-lookup yet");
@@ -6011,20 +6010,18 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     // every other family resolves them here.
     if (DiskCacheEnabled(resolved_disk_cache_config) &&
         resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
-        !FingerprintArtifact("Gemma 4", *reader,
-                             &resolved_disk_cache_config
-                                 .model_artifact_fingerprint,
-                             error)) {
+        !FingerprintArtifact(
+            "Gemma 4", *reader,
+            &resolved_disk_cache_config.model_artifact_fingerprint, error)) {
       return false;
     }
     if (DiskCacheEnabled(resolved_disk_cache_config) &&
         speculative_config.backend == TextSpeculativeBackend::kMtp &&
         resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
-        !FingerprintArtifactFile("Gemma 4 MTP",
-                                 speculative_config.draft_model_path,
-                                 &resolved_disk_cache_config
-                                     .draft_model_artifact_fingerprint,
-                                 error)) {
+        !FingerprintArtifactFile(
+            "Gemma 4 MTP", speculative_config.draft_model_path,
+            &resolved_disk_cache_config.draft_model_artifact_fingerprint,
+            error)) {
       return false;
     }
     auto tokenizer =
@@ -6052,9 +6049,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     }
     models::gemma4::gpu::EngineOptions engine_options;
     engine_options.max_context = max_context;
-    auto engine =
-        models::gemma4::gpu::Engine::Load(model_path, engine_options,
-                                          &load_error);
+    auto engine = models::gemma4::gpu::Engine::Load(model_path, engine_options,
+                                                    &load_error);
     if (engine == nullptr) {
       SetError(error, "Failed to create the gemma4 engine: " + load_error);
       return false;
@@ -6973,7 +6969,8 @@ bool InferenceBackend::load(std::shared_ptr<Gemma4TextRunner> runner,
   if (max_context == 0) {
     max_context = runner->engine().config().context_length;
   }
-  if (max_context < 2 || max_context > runner->engine().config().context_length) {
+  if (max_context < 2 ||
+      max_context > runner->engine().config().context_length) {
     SetError(error, "HTTP context exceeds the loaded Gemma 4 context");
     return false;
   }
@@ -6981,8 +6978,7 @@ bool InferenceBackend::load(std::shared_ptr<Gemma4TextRunner> runner,
   // path loader already refused every other backend for this family.
   if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
       speculative_config.backend != TextSpeculativeBackend::kMtp) {
-    SetError(error,
-             "gemma4 supports only --speculative mtp (--mtp-model)");
+    SetError(error, "gemma4 supports only --speculative mtp (--mtp-model)");
     return false;
   }
   if (DiskCacheEnabled(disk_cache_config) &&
@@ -6995,7 +6991,8 @@ bool InferenceBackend::load(std::shared_ptr<Gemma4TextRunner> runner,
   }
   try {
     auto new_state = std::make_shared<Impl::State>();
-    new_state->sampling_defaults.model = sampling::TextModelPreset::kUnspecified;
+    new_state->sampling_defaults.model =
+        sampling::TextModelPreset::kUnspecified;
     new_state->sampling_defaults.supplied = {};
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;

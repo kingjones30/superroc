@@ -42,20 +42,18 @@ constexpr std::uint32_t kGemma4PersistentLogitsFlag = 1U << 0U;
 void PutU32(std::span<std::uint8_t> out, std::size_t offset,
             std::uint32_t value) {
   for (std::size_t i = 0; i < 4; ++i) {
-    out[offset + i] =
-        static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFU);
+    out[offset + i] = static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFU);
   }
 }
 
 void PutU64(std::span<std::uint8_t> out, std::size_t offset,
             std::uint64_t value) {
   for (std::size_t i = 0; i < 8; ++i) {
-    out[offset + i] =
-        static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFU);
+    out[offset + i] = static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFU);
   }
 }
 
-template <typename T>
+template<typename T>
 T GetU(std::span<const std::uint8_t> in, std::size_t offset) {
   T value = 0;
   for (std::size_t i = 0; i < sizeof(T); ++i) {
@@ -73,8 +71,7 @@ std::size_t CheckedAdd(std::size_t left, std::size_t right) {
 }
 
 bool IsSha256Hex(std::string_view value) {
-  return value.size() == 64 &&
-         std::ranges::all_of(value, [](char character) {
+  return value.size() == 64 && std::ranges::all_of(value, [](char character) {
            return (character >= '0' && character <= '9') ||
                   (character >= 'a' && character <= 'f');
          });
@@ -282,8 +279,8 @@ bool Gemma4TextRunner::IsStop(const Gemma4RunnerState& s,
 TextRunnerResourceClaim Gemma4TextRunner::ResourceClaim() const {
   TextRunnerResourceClaim c;
   c.resident_weights_bytes =
-      engine_->WeightBytes() + (drafter_ != nullptr ? drafter_->WeightBytes()
-                                                    : 0);
+      engine_->WeightBytes() +
+      (drafter_ != nullptr ? drafter_->WeightBytes() : 0);
   // The engine does not expose a per-session capacity estimate beyond
   // StateBytes of the one built-in session, so the capacity and scratch
   // claims stay "not yet measurable" (the std::nullopt contract): the pool
@@ -352,12 +349,12 @@ std::optional<std::vector<TextRunnerToken>> Gemma4TextRunner::RenderAndTokenize(
         try {
           value = superroc::json::parse(a.value);
         } catch (const std::exception& error) {
-          throw std::invalid_argument("tool call argument '" + a.name +
-                                      "' is not valid JSON: " +
-                                      std::string(error.what()));
+          throw std::invalid_argument(
+              "tool call argument '" + a.name +
+              "' is not valid JSON: " + std::string(error.what()));
         }
-        arguments[a.name] = value.is_null() ? superroc::json::Value(a.value)
-                                            : std::move(value);
+        arguments[a.name] =
+            value.is_null() ? superroc::json::Value(a.value) : std::move(value);
       }
       call.arguments = std::move(arguments);
       out.tool_calls.push_back(std::move(call));
@@ -381,8 +378,8 @@ std::optional<std::vector<TextRunnerToken>> Gemma4TextRunner::RenderAndTokenize(
                                     std::string(error.what()));
       }
       if (!definition.is_object() || definition.find("function") == nullptr) {
-        throw std::invalid_argument(
-            "tool '" + tool.name + "': the definition has no function object");
+        throw std::invalid_argument("tool '" + tool.name +
+                                    "': the definition has no function object");
       }
       options.tools.push_back(std::move(definition));
       continue;
@@ -594,10 +591,9 @@ std::optional<TextDecodeSelection> Gemma4TextRunner::PreviewFirstToken(
   return SelectNext(state, sampler);
 }
 
-TextDecodeStep Gemma4TextRunner::DecodeStep(TextRunnerState& state,
-                                            std::size_t max_tokens,
-                                            sampling::SamplerState& sampler)
-    const {
+TextDecodeStep Gemma4TextRunner::DecodeStep(
+    TextRunnerState& state, std::size_t max_tokens,
+    sampling::SamplerState& sampler) const {
   if (max_tokens == 0) {
     throw std::invalid_argument(
         "text runner decode step budget must be at least one token");
@@ -615,29 +611,27 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(TextRunnerState& state,
   // only the RNG state is copied back (the histories then agree token for
   // token).
   sampling::SamplerState working = sampler;
-  auto copy_rng_back = [&] {
-    sampler.SetRngState(working.rng_state());
-  };
+  auto copy_rng_back = [&] { sampler.SetRngState(working.rng_state()); };
   auto capture_for = [&](std::span<const float> row, TextRunnerToken token)
       -> std::optional<sampling::CapturedTokenLogprobs> {
     if (!working.logprobs_enabled()) {
       return std::nullopt;
     }
-    auto logprobs = working.CaptureLogprobs(row, token,
-                                            working.logprobs_top_n());
+    auto logprobs =
+        working.CaptureLogprobs(row, token, working.logprobs_top_n());
     logprobs.text = tokenizer_->DecodeTokenCopy(token);
     return logprobs;
   };
-  auto make_selection = [&](std::span<const float> row, TextRunnerToken token,
-                            std::optional<sampling::CapturedTokenLogprobs>
-                                logprobs) {
-    if (!logprobs) {
-      logprobs = capture_for(row, token);
-    }
-    return TextDecodeSelection{false, token,
-                               tokenizer_->DecodeTokenCopy(token),
-                               std::move(logprobs)};
-  };
+  auto make_selection =
+      [&](std::span<const float> row, TextRunnerToken token,
+          std::optional<sampling::CapturedTokenLogprobs> logprobs) {
+        if (!logprobs) {
+          logprobs = capture_for(row, token);
+        }
+        return TextDecodeSelection{false, token,
+                                   tokenizer_->DecodeTokenCopy(token),
+                                   std::move(logprobs)};
+      };
   auto store_pending = [&](TextRunnerToken token, std::span<const float> row,
                            std::uint32_t chain_row) {
     pending.valid = true;
@@ -701,8 +695,8 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(TextRunnerState& state,
   if (drafter_ != nullptr && chain_hidden != nullptr && max_tokens >= 2 &&
       s.engine().DrafterView(&view)) {
     std::string error;
-    depth = std::min<std::uint32_t>(
-        max_draft_tokens_, static_cast<std::uint32_t>(max_tokens - 1));
+    depth = std::min<std::uint32_t>(max_draft_tokens_,
+                                    static_cast<std::uint32_t>(max_tokens - 1));
     if (!drafter_->Draft(view, static_cast<std::int32_t>(frontier),
                          chain_hidden, s.engine().Position(), depth, drafts,
                          s.engine().Stream(), &error)) {
@@ -921,10 +915,11 @@ std::size_t Gemma4TextRunner::PersistentSnapshotPayloadBytes(
         "gemma4 persistent snapshot does not belong to this runner");
   }
   const std::size_t engine_bytes = gemma_snapshot->bytes.size();
-  const std::size_t logits_bytes = gemma_snapshot->logits.size() * sizeof(float);
-  return CheckedAdd(CheckedAdd(kGemma4PersistentSnapshotHeaderBytes,
-                               engine_bytes),
-                    logits_bytes);
+  const std::size_t logits_bytes =
+      gemma_snapshot->logits.size() * sizeof(float);
+  return CheckedAdd(
+      CheckedAdd(kGemma4PersistentSnapshotHeaderBytes, engine_bytes),
+      logits_bytes);
 }
 
 std::size_t Gemma4TextRunner::SerializePersistentSnapshot(
@@ -938,7 +933,8 @@ std::size_t Gemma4TextRunner::SerializePersistentSnapshot(
         "gemma4 persistent snapshot destination size is invalid");
   }
   const std::size_t engine_bytes = gemma_snapshot->bytes.size();
-  const std::size_t logits_bytes = gemma_snapshot->logits.size() * sizeof(float);
+  const std::size_t logits_bytes =
+      gemma_snapshot->logits.size() * sizeof(float);
   // Zero first so the reserved words stay zero without clearing the large
   // payload the copies below overwrite.
   std::fill_n(destination.begin(), kGemma4PersistentSnapshotHeaderBytes,
@@ -948,8 +944,7 @@ std::size_t Gemma4TextRunner::SerializePersistentSnapshot(
   PutU32(destination, 8, kGemma4PersistentPayloadVersion);
   PutU32(destination, 12,
          static_cast<std::uint32_t>(kGemma4PersistentSnapshotHeaderBytes));
-  PutU64(destination, 16,
-         static_cast<std::uint64_t>(gemma_snapshot->position));
+  PutU64(destination, 16, static_cast<std::uint64_t>(gemma_snapshot->position));
   PutU64(destination, 24, static_cast<std::uint64_t>(engine_bytes));
   PutU64(destination, 32,
          static_cast<std::uint64_t>(gemma_snapshot->logits.size()));
@@ -961,8 +956,8 @@ std::size_t Gemma4TextRunner::SerializePersistentSnapshot(
       CheckedAdd(kGemma4PersistentSnapshotHeaderBytes, engine_bytes);
   std::memcpy(destination.data() + kGemma4PersistentSnapshotHeaderBytes,
               gemma_snapshot->bytes.data(), engine_bytes);
-  std::memcpy(destination.data() + logits_offset,
-              gemma_snapshot->logits.data(), logits_bytes);
+  std::memcpy(destination.data() + logits_offset, gemma_snapshot->logits.data(),
+              logits_bytes);
   return destination.size();
 }
 
@@ -990,15 +985,15 @@ void Gemma4TextRunner::RestorePersistentSnapshot(
       (flags & ~kGemma4PersistentLogitsFlag) != 0 ||
       (flags & kGemma4PersistentLogitsFlag) == 0 ||
       GetU<std::uint32_t>(payload, 56) != 0 ||
-      GetU<std::uint32_t>(payload, 60) != 0 ||
-      vocab_size != vocab || logits_count != vocab || engine_bytes == 0) {
+      GetU<std::uint32_t>(payload, 60) != 0 || vocab_size != vocab ||
+      logits_count != vocab || engine_bytes == 0) {
     throw std::invalid_argument(
         "gemma4 persistent snapshot metadata is invalid");
   }
   const std::size_t logits_bytes = logits_count * sizeof(float);
-  if (engine_bytes != Gemma4SnapshotBytes(
-                          engine_->config(),
-                          static_cast<std::uint32_t>(position)) ||
+  if (engine_bytes !=
+          Gemma4SnapshotBytes(engine_->config(),
+                              static_cast<std::uint32_t>(position)) ||
       total_bytes != payload.size() ||
       CheckedAdd(CheckedAdd(kGemma4PersistentSnapshotHeaderBytes, engine_bytes),
                  logits_bytes) != payload.size()) {

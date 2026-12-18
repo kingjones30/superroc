@@ -60,7 +60,8 @@ int main(int argc, char** argv) {
   for (int i = 4; i < argc; ++i) {
     const bool has = i + 1 < argc;
     if (std::strcmp(argv[i], "--ctx") == 0 && has) {
-      ctx_extra = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+      ctx_extra =
+          static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
     } else {
       std::printf("SUMS FAIL unknown argument %s\n%s\n", argv[i], kUsage);
       return 64;
@@ -88,9 +89,8 @@ int main(int argc, char** argv) {
     std::printf("SUMS FAIL open %s: %s\n", model, error.c_str());
     return 1;
   }
-  const auto tokenizer =
-      superroc::tokenization::QwenTokenizer::CreateFromGguf(*tok_reader,
-                                                            &error);
+  const auto tokenizer = superroc::tokenization::QwenTokenizer::CreateFromGguf(
+      *tok_reader, &error);
   if (tokenizer == nullptr) {
     std::printf("SUMS FAIL tokenizer: %s\n", error.c_str());
     return 1;

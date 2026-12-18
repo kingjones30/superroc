@@ -30,8 +30,10 @@ using superroc::models::gemma4::chat::RenderChat;
 using superroc::models::gemma4::chat::RenderOptions;
 using superroc::models::gemma4::chat::ToolCall;
 
-constexpr std::string_view kShellJson = R"g4({"type":"function","function":{"name":"shell","description":"Run a shell command","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Run a shell command"}},"required":["command"]}}})g4";
-constexpr std::string_view kWriteJson = R"g4({"type":"function","function":{"name":"write_file","description":"Write a file","parameters":{"type":"object","properties":{"zz_default":{"default":3,"type":"integer"},"path":{"description":"Target path","type":"string","nullable":true},"mode":{"type":"string","enum":["write","append"]},"rows":{"type":"array","items":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},"options":{"type":"object","properties":{"create_parents":{"type":"boolean"},"encoding":{"type":"string"}},"required":["encoding"]}},"required":["path","rows"]}}})g4";
+constexpr std::string_view kShellJson =
+    R"g4({"type":"function","function":{"name":"shell","description":"Run a shell command","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Run a shell command"}},"required":["command"]}}})g4";
+constexpr std::string_view kWriteJson =
+    R"g4({"type":"function","function":{"name":"write_file","description":"Write a file","parameters":{"type":"object","properties":{"zz_default":{"default":3,"type":"integer"},"path":{"description":"Target path","type":"string","nullable":true},"mode":{"type":"string","enum":["write","append"]},"rows":{"type":"array","items":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},"options":{"type":"object","properties":{"create_parents":{"type":"boolean"},"encoding":{"type":"string"}},"required":["encoding"]}},"required":["path","rows"]}}})g4";
 
 constexpr std::string_view kGoldenA = R"g4(<|turn>system
 <|tool>declaration:shell{description:<|"|>Run a shell command<|"|>,parameters:{properties:{command:{description:<|"|>Run a shell command<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>command<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><turn|>
@@ -76,8 +78,7 @@ Message TextMessage(const std::string& role, const std::string& content) {
 }
 
 void ExpectRender(std::string_view name, const std::vector<Message>& messages,
-                  const RenderOptions& options,
-                  std::string_view expected) {
+                  const RenderOptions& options, std::string_view expected) {
   std::string error;
   const auto got = RenderChat(messages, options, &error);
   if (!got.has_value()) {
@@ -87,7 +88,8 @@ void ExpectRender(std::string_view name, const std::vector<Message>& messages,
     return;
   }
   std::size_t at = 0;
-  while (at < got->size() && at < expected.size() && (*got)[at] == expected[at]) {
+  while (at < got->size() && at < expected.size() &&
+         (*got)[at] == expected[at]) {
     ++at;
   }
   constexpr std::size_t kWindow = 48;
@@ -141,8 +143,9 @@ void FixtureB() {
   mkdir.id = "call_1";
   mkdir.arguments = Parse(R"({"command":"mkdir -p /work"})");
   const std::vector<Message> messages = {
-      TextMessage("user", "Create the directory /work using the shell tool. "
-                          "Use the tool."),
+      TextMessage("user",
+                  "Create the directory /work using the shell tool. "
+                  "Use the tool."),
       AssistantWithCalls("", {mkdir}),
       ToolResult("call_1", "shell", ""),
       TextMessage("assistant", "The directory /work is ready."),
@@ -158,7 +161,8 @@ void FixtureC() {
   ToolCall write;
   write.name = "write_file";
   write.id = "call_b";
-  write.arguments = Parse(R"({"mode":"write","path":"/work/notes.txt","rows":[{"text":"first"},{"text":"second"}],"options":{"encoding":"utf-8","create_parents":true},"zz_default":3})");
+  write.arguments = Parse(
+      R"({"mode":"write","path":"/work/notes.txt","rows":[{"text":"first"},{"text":"second"}],"options":{"encoding":"utf-8","create_parents":true},"zz_default":3})");
   Message user = TextMessage("user", "");
   user.content = Value::array();
   Value part = Value::object();
@@ -177,8 +181,8 @@ void FixtureC() {
       ToolResult("call_a", "shell", "done"),
       TextMessage("assistant", "Both tools finished."),
   };
-  ExpectRender("C two calls", messages,
-               OptionsWith({kShellJson, kWriteJson}), kGoldenC);
+  ExpectRender("C two calls", messages, OptionsWith({kShellJson, kWriteJson}),
+               kGoldenC);
 }
 
 }  // namespace
@@ -187,7 +191,8 @@ int main() {
   FixtureA();
   FixtureB();
   FixtureC();
-  std::printf("gemma4 tool render: 3/3 byte-identical to the official "
-              "template\n");
+  std::printf(
+      "gemma4 tool render: 3/3 byte-identical to the official "
+      "template\n");
   return 0;
 }

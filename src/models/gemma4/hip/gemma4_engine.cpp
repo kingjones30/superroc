@@ -24,7 +24,6 @@
 #include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_wmma.hpp"
-#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
 #include "src/models/gemma4/hip/gemma4_attention.hpp"
 #include "src/models/gemma4/hip/gemma4_kernels.hpp"
 #include "src/models/gemma4/hip/gemma4_moe.hpp"
@@ -35,6 +34,7 @@
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 
 namespace superroc::models::gemma4::gpu {
@@ -745,9 +745,8 @@ struct Engine::Impl {
     const std::size_t H = config.hidden_size;
     std::size_t unused = 0;
     trace_head = Alloc<float>(static_cast<std::size_t>(rows) * H, &unused);
-    trace_logits =
-        Alloc<float>(static_cast<std::size_t>(rows) * config.vocab_size,
-                     &unused);
+    trace_logits = Alloc<float>(
+        static_cast<std::size_t>(rows) * config.vocab_size, &unused);
     if (trace_head == nullptr || trace_logits == nullptr) {
       if (error != nullptr) {
         *error = "trace head allocation failed";
@@ -784,8 +783,8 @@ struct Engine::Impl {
       return;
     }
     constexpr std::size_t kSlabFloats = 4u << 20;
-    const std::size_t slab_rows = std::max<std::size_t>(
-        1, std::min(rows, kSlabFloats / width));
+    const std::size_t slab_rows =
+        std::max<std::size_t>(1, std::min(rows, kSlabFloats / width));
     std::vector<float> host(slab_rows * width);
     for (std::size_t done = 0; done < rows; done += slab_rows) {
       const std::size_t part = std::min(slab_rows, rows - done);
@@ -927,8 +926,8 @@ struct Engine::Impl {
             std::max<std::size_t>(config.expert_used_count, 1),
         &sb);
     pq8 = Alloc<std::uint8_t>(Q8TileBytes(n, std::max(qw, H)), &sb);
-    pxh_cols = std::max({qw, H,
-                         static_cast<std::size_t>(config.feed_forward_length)});
+    pxh_cols =
+        std::max({qw, H, static_cast<std::size_t>(config.feed_forward_length)});
     pxh = Alloc<__half>(static_cast<std::size_t>(n) * pxh_cols, &sb);
     for (void* ptr :
          {static_cast<void*>(px), static_cast<void*>(ph),
@@ -939,8 +938,7 @@ struct Engine::Impl {
           static_cast<void*>(prouter_in), static_cast<void*>(prouter_logits),
           static_cast<void*>(proute_w), static_cast<void*>(pmoe_in),
           static_cast<void*>(pmoe), static_cast<void*>(pf),
-          static_cast<void*>(proute_ids), pq8,
-          static_cast<void*>(pxh)}) {
+          static_cast<void*>(proute_ids), pq8, static_cast<void*>(pxh)}) {
       if (ptr == nullptr) {
         if (error != nullptr) {
           *error = "prompt-pass scratch allocation failed";
@@ -978,7 +976,7 @@ struct Engine::Impl {
           // unset = the launcher default, byte for byte today.
           const std::uint32_t down_order =
               G4DownOrder() != ::superroc::models::qwen38_flash_next::rocm::
-                                       kTokGroupDefault &&
+                                   kTokGroupDefault &&
                       t.cols > t.rows
                   ? G4DownOrder()
                   : ::superroc::models::qwen38_flash_next::rocm::
@@ -987,16 +985,18 @@ struct Engine::Impl {
           // F16 activations when every dimension is a whole tile multiple;
           // any other value, shape or kernel stays on Fp4DenseF16Gemm. The
           // register tile takes the same GridTile order (its trailing
-          // kernel argument) the dense kernel takes here: SUPERROC_G4_DOWN_ORDER
-          // for the down-type calls (cols > rows), 1 for the wide ones.
+          // kernel argument) the dense kernel takes here:
+          // SUPERROC_G4_DOWN_ORDER for the down-type calls (cols > rows), 1 for
+          // the wide ones.
           ok = km != 0 && (n % 128) == 0 && (t.rows % 256) == 0 &&
                        (t.cols % 256) == 0
                    ? ::superroc::models::qwen38_flash_next::rocm::
                          Fp4DenseRegF16Gemm(
                              t.p, pxh, y, n, t.rows, t.cols, fast, stream,
                              km == 1,
-                             down_order != ::superroc::models::qwen38_flash_next::
-                                               rocm::kTokGroupDefault
+                             down_order !=
+                                     ::superroc::models::qwen38_flash_next::
+                                         rocm::kTokGroupDefault
                                  ? down_order
                                  : 1u)
                    : ::superroc::models::qwen38_flash_next::rocm::
@@ -1172,8 +1172,7 @@ struct Engine::Impl {
       }
     }
     const std::size_t qw = nq * static_cast<std::size_t>(l.head_dim);
-    const std::size_t kw =
-        static_cast<std::size_t>(l.kv_heads) * l.head_dim;
+    const std::size_t kw = static_cast<std::size_t>(l.kv_heads) * l.head_dim;
     EmitRows(il, "Qcur_pos", pq, qw, n);
     if (!l.full) {
       // A full block's K projection holds the V-hat after the write (K is
@@ -1474,11 +1473,10 @@ struct Engine::Impl {
       // Feed-forward tail in one launch (bit-identical to the shared norm,
       // residual and add-scale kernels); x is the output and the second norm's
       // scratch, distinct from the traced outputs.
-      if (!Check(Gemma4FfnTail(moe, m, attn_out, l.post_ffw_norm_2,
-                               l.post_ffw_norm, out_scale, eps, H,
-                               tracing ? moe_in : nullptr,
-                               tracing ? f : nullptr, tracing ? h : nullptr, x,
-                               stream),
+      if (!Check(Gemma4FfnTail(
+                     moe, m, attn_out, l.post_ffw_norm_2, l.post_ffw_norm,
+                     out_scale, eps, H, tracing ? moe_in : nullptr,
+                     tracing ? f : nullptr, tracing ? h : nullptr, x, stream),
                  "Gemma4FfnTail", error)) {
         return false;
       }
@@ -1796,12 +1794,12 @@ struct Engine::Impl {
       const std::size_t K = config.expert_used_count;
       VRecBlock(il, 6);
       if (l.gate_inp.type == GgmlType::kF32) {
-        if (!Check(Gemma4RouterVerifyRows(
-                       static_cast<const float*>(l.gate_inp.p), vrouter_in,
-                       static_cast<std::uint32_t>(H),
-                       static_cast<std::uint32_t>(E), n, vrouter_logits,
-                       stream),
-                   "Gemma4RouterVerifyRows", error)) {
+        if (!Check(
+                Gemma4RouterVerifyRows(
+                    static_cast<const float*>(l.gate_inp.p), vrouter_in,
+                    static_cast<std::uint32_t>(H),
+                    static_cast<std::uint32_t>(E), n, vrouter_logits, stream),
+                "Gemma4RouterVerifyRows", error)) {
           return false;
         }
       } else {
@@ -1821,7 +1819,8 @@ struct Engine::Impl {
       if (vstats_active &&
           hipMemcpyAsync(
               vids_host.data() + static_cast<std::size_t>(il) * kVerifyRows * K,
-              vroute_ids, static_cast<std::size_t>(n) * K * sizeof(std::int32_t),
+              vroute_ids,
+              static_cast<std::size_t>(n) * K * sizeof(std::int32_t),
               hipMemcpyDeviceToHost, stream) != hipSuccess) {
         vstats_ids_ok = false;
       }
@@ -1832,8 +1831,7 @@ struct Engine::Impl {
       VRecBlock(il, 9);
       if (!Check(Gemma4FfnTailRows(vmoe, vm, vattn_out, l.post_ffw_norm_2,
                                    l.post_ffw_norm, l.layer_output_scale, eps,
-                                   H, n, nullptr, nullptr, nullptr, vx,
-                                   stream),
+                                   H, n, nullptr, nullptr, nullptr, vx, stream),
                  "Gemma4FfnTailRows", error)) {
         return false;
       }
@@ -2128,8 +2126,7 @@ bool Engine::RestoreSnapshot(const std::vector<std::uint8_t>& in,
         static_cast<std::size_t>(c.HeadCountKv(b)) * c.HeadDim(b);
     const Gemma4RingView& r = e.rings[b];
     for (std::uint16_t* plane : {r.k, r.v}) {
-      if (hipMemset(plane, 0,
-                    r.rows * ring_row * sizeof(std::uint16_t)) !=
+      if (hipMemset(plane, 0, r.rows * ring_row * sizeof(std::uint16_t)) !=
           hipSuccess) {
         return fail("snapshot ring clear failed");
       }
@@ -2175,8 +2172,7 @@ void Engine::PoisonRingForTest() {
     const Gemma4RingView& r = e.rings[b];
     for (std::uint16_t* plane : {r.k, r.v}) {
       // 0x7e7e is a NaN in half; a byte-wise memset value.
-      (void)hipMemset(plane, 0x7e,
-                      r.rows * ring_row * sizeof(std::uint16_t));
+      (void)hipMemset(plane, 0x7e, r.rows * ring_row * sizeof(std::uint16_t));
     }
   }
 }
@@ -2268,12 +2264,12 @@ std::unique_ptr<Engine> Engine::Load(const std::string& path,
          e.UploadVec(w.post_attention_norm, &d.post_attention_norm, &error) &&
          e.UploadVec(w.ffn_norm, &d.ffn_norm, &error) &&
          e.UploadVec(w.post_ffw_norm, &d.post_ffw_norm, &error) &&
-         (!moe || (e.UploadVec(w.pre_ffw_norm_2, &d.pre_ffw_norm_2, &error) &&
-                   e.UploadVec(w.post_ffw_norm_1, &d.post_ffw_norm_1, &error) &&
-                   e.UploadVec(w.post_ffw_norm_2, &d.post_ffw_norm_2, &error) &&
-                   e.UploadVec(w.ffn_gate_inp_scale, &d.gate_inp_scale, &error) &&
-                   e.UploadVec(w.ffn_down_exps_scale, &d.down_exps_scale,
-                               &error))) &&
+         (!moe ||
+          (e.UploadVec(w.pre_ffw_norm_2, &d.pre_ffw_norm_2, &error) &&
+           e.UploadVec(w.post_ffw_norm_1, &d.post_ffw_norm_1, &error) &&
+           e.UploadVec(w.post_ffw_norm_2, &d.post_ffw_norm_2, &error) &&
+           e.UploadVec(w.ffn_gate_inp_scale, &d.gate_inp_scale, &error) &&
+           e.UploadVec(w.ffn_down_exps_scale, &d.down_exps_scale, &error))) &&
          e.UploadVec(w.layer_output_scale, &d.layer_output_scale, &error);
     if (!ok) {
       return fail(error);

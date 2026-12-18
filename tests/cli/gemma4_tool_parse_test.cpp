@@ -107,9 +107,8 @@ public:
         return result;
       }
       result.text += piece;
-      result.tokens.push_back(static_cast<
-                              superroc::tokenization::TokenId>(
-          result.tokens.size()));
+      result.tokens.push_back(
+          static_cast<superroc::tokenization::TokenId>(result.tokens.size()));
     }
     result.completion_tokens = result.tokens.size();
     result.finish_reason = finish;
@@ -142,8 +141,7 @@ HttpRequest Post(std::string body) {
 }
 
 const superroc::json::Value& Choice(const superroc::json::Value& body) {
-  static const superroc::json::Value empty =
-      superroc::json::Value::object();
+  static const superroc::json::Value empty = superroc::json::Value::object();
   if (!body.is_object() || body.find("choices") == nullptr ||
       !body.find("choices")->is_array() ||
       body.find("choices")->items().empty()) {
@@ -183,9 +181,9 @@ void CheckCalls(const superroc::json::Value& message,
         superroc::json::parse(function->member_str("arguments"));
     const superroc::json::Value wanted =
         superroc::json::parse(expected[i].arguments_json);
-    Expect(arguments.dump() == wanted.dump(),
-           tag + ": call arguments (got " + arguments.dump() + ", want " +
-               wanted.dump() + ")");
+    Expect(arguments.dump() == wanted.dump(), tag + ": call arguments (got " +
+                                                  arguments.dump() + ", want " +
+                                                  wanted.dump() + ")");
   }
 }
 
@@ -197,17 +195,15 @@ void CheckBuffered(std::string_view reply,
   FakeBackend backend;
   backend.pieces = {std::string(reply)};
   backend.finish = Finish::kStop;
-  const HttpResponse response =
-      superroc::server::HandleOpenAiChat(Post(RequestBody(reply, false,
-                                                       thinking)),
-                                         backend);
+  const HttpResponse response = superroc::server::HandleOpenAiChat(
+      Post(RequestBody(reply, false, thinking)), backend);
   Expect(response.status == 200, tag + ": accepted");
   const superroc::json::Value body = superroc::json::parse(response.body);
   const superroc::json::Value& choice = Choice(body);
-  Expect(choice.member_str("finish_reason") ==
-             (expected_calls.empty() ? "stop" : "tool_calls"),
-         tag + ": finish_reason (got " + choice.member_str("finish_reason") +
-             ")");
+  Expect(
+      choice.member_str("finish_reason") ==
+          (expected_calls.empty() ? "stop" : "tool_calls"),
+      tag + ": finish_reason (got " + choice.member_str("finish_reason") + ")");
   const superroc::json::Value& message = *choice.find("message");
   CheckCalls(message, expected_calls, tag);
   const superroc::json::Value* content = message.find("content");
@@ -239,13 +235,10 @@ Streamed CheckStreaming(std::string_view reply, std::size_t piece_bytes,
     backend.pieces.push_back(std::string(
         reply.substr(at, std::min(piece_bytes, reply.size() - at))));
   }
-  HttpResponse response =
-      superroc::server::HandleOpenAiChat(Post(RequestBody(reply, true,
-                                                       thinking)),
-                                         backend);
+  HttpResponse response = superroc::server::HandleOpenAiChat(
+      Post(RequestBody(reply, true, thinking)), backend);
   Expect(response.status == 200, tag + ": accepted");
-  Expect(static_cast<bool>(response.streaming_body),
-         tag + ": streaming body");
+  Expect(static_cast<bool>(response.streaming_body), tag + ": streaming body");
   Streamed out;
   response.streaming_body([&](std::string_view part) {
     if (part == "data: [DONE]\n\n") {
@@ -269,7 +262,8 @@ Streamed CheckStreaming(std::string_view reply, std::size_t piece_bytes,
       if (const superroc::json::Value* calls = delta->find("tool_calls")) {
         for (const superroc::json::Value& delta_call : calls->items()) {
           const std::size_t index = delta_call.member_size("index");
-          Expect(index <= out.calls.size(), tag + ": call indexes have no gaps");
+          Expect(index <= out.calls.size(),
+                 tag + ": call indexes have no gaps");
           if (index == out.calls.size()) {
             out.calls.push_back(superroc::json::Value::object());
           }
@@ -294,8 +288,8 @@ Streamed CheckStreaming(std::string_view reply, std::size_t piece_bytes,
     }
     return true;
   });
-  Expect(out.finish == expected_finish, tag + ": streamed finish_reason (got " +
-                                         out.finish + ")");
+  Expect(out.finish == expected_finish,
+         tag + ": streamed finish_reason (got " + out.finish + ")");
   return out;
 }
 
@@ -308,27 +302,26 @@ constexpr std::string_view kRecordedReply =
 void TestRecordedSingleCall() {
   // The reply ends at `<|tool_response>`: the model's own framing of the tool
   // result it expects next is never content (Step T6).
-  CheckBuffered(kRecordedReply,
-                {{"shell", R"({"command":"mkdir /work"})"}},
-                "", "", "recorded single");
+  CheckBuffered(kRecordedReply, {{"shell", R"({"command":"mkdir /work"})"}}, "",
+                "", "recorded single");
   // The streaming reply of the same run, split inside the markers and the
   // arguments: same call, same content, same finish.
   const Streamed streamed = CheckStreaming(kRecordedReply, 3, "recorded split");
   Expect(streamed.calls.size() == 1, "recorded split: one folded call");
   const superroc::json::Value* function = streamed.calls[0].find("function");
-  Expect(function != nullptr &&
-             function->dump() ==
-                 superroc::json::parse(
-                     R"({"name":"shell","arguments":"{\"command\":\"mkdir /work\"}"})")
-                     .dump(),
-         "recorded split: folded call (got " +
-             (function != nullptr ? function->dump() : std::string("null")) +
-             ")");
+  Expect(
+      function != nullptr &&
+          function->dump() ==
+              superroc::json::parse(
+                  R"({"name":"shell","arguments":"{\"command\":\"mkdir /work\"}"})")
+                  .dump(),
+      "recorded split: folded call (got " +
+          (function != nullptr ? function->dump() : std::string("null")) + ")");
   Expect(streamed.content.empty(),
          "recorded split: streamed content (got '" + streamed.content + "')");
-  Expect(streamed.reasoning.empty(),
-         "recorded split: streamed reasoning (got '" + streamed.reasoning +
-             "')");
+  Expect(
+      streamed.reasoning.empty(),
+      "recorded split: streamed reasoning (got '" + streamed.reasoning + "')");
 }
 
 void TestTwoCallsWithProse() {
@@ -350,11 +343,12 @@ void TestNestedArguments() {
       "<|tool_call>call:shell{path:<|\"|>/notes.txt<|\"|>,rows:[{text:<|\"|>"
       "first<|\"|>},{text:<|\"|>second<|\"|>}],opts:{enc:<|\"|>utf-8<|\"|>,"
       "create_parents:true},n:3}<tool_call|>";
-  CheckBuffered(reply,
-                {{"shell",
-                  R"({"path":"/notes.txt","rows":[{"text":"first"},{"text":"second"}],)"
-                  R"("opts":{"enc":"utf-8","create_parents":true},"n":3})"}},
-                "", "", "nested args");
+  CheckBuffered(
+      reply,
+      {{"shell",
+        R"({"path":"/notes.txt","rows":[{"text":"first"},{"text":"second"}],)"
+        R"("opts":{"enc":"utf-8","create_parents":true},"n":3})"}},
+      "", "", "nested args");
   CheckStreaming(reply, 4, "nested args split");
 }
 
@@ -369,18 +363,17 @@ void TestThoughtChannelThenCall() {
                                            /*thinking=*/true);
   // The buffered parse trims the channel bodies; the stream emits them as
   // they are classified, so the comparison trims too.
-  std::string streamed_reasoning =
-      streamed.reasoning.substr(streamed.reasoning.find_first_not_of(" \t\r\n"));
-  while (!streamed_reasoning.empty() &&
-         (streamed_reasoning.back() == '\n' ||
-          streamed_reasoning.back() == '\r' ||
-          streamed_reasoning.back() == ' ' ||
-          streamed_reasoning.back() == '\t')) {
+  std::string streamed_reasoning = streamed.reasoning.substr(
+      streamed.reasoning.find_first_not_of(" \t\r\n"));
+  while (!streamed_reasoning.empty() && (streamed_reasoning.back() == '\n' ||
+                                         streamed_reasoning.back() == '\r' ||
+                                         streamed_reasoning.back() == ' ' ||
+                                         streamed_reasoning.back() == '\t')) {
     streamed_reasoning.pop_back();
   }
-  Expect(streamed_reasoning == "I will create the directory.",
-         "thought split: streamed reasoning (got '" + streamed.reasoning +
-             "')");
+  Expect(
+      streamed_reasoning == "I will create the directory.",
+      "thought split: streamed reasoning (got '" + streamed.reasoning + "')");
   Expect(streamed.content.empty(), "thought split: streamed content empty");
 }
 
@@ -411,18 +404,17 @@ void TestToolResponseEndsReply() {
   CheckBuffered(reply, {{"shell", R"({"command":"mkdir -p /work"})"}}, "", "",
                 "tool response ends reply");
   for (const std::size_t piece : {1u, 2u, 5u, 11u}) {
-    const Streamed streamed =
-        CheckStreaming(reply, piece,
-                       "tool response ends reply split " +
-                           std::to_string(piece));
+    const Streamed streamed = CheckStreaming(
+        reply, piece,
+        "tool response ends reply split " + std::to_string(piece));
     Expect(streamed.calls.size() == 1,
            "tool response split: one folded call (piece " +
                std::to_string(piece) + ")");
     Expect(streamed.content.empty(),
            "tool response split: no content (got '" + streamed.content + "')");
-    Expect(streamed.reasoning.empty(),
-           "tool response split: no reasoning (got '" + streamed.reasoning +
-               "')");
+    Expect(
+        streamed.reasoning.empty(),
+        "tool response split: no reasoning (got '" + streamed.reasoning + "')");
   }
   // The marker inside the thought channel ends the reply too: the reasoning
   // keeps what precedes it and neither channel carries a marker.
@@ -468,17 +460,17 @@ void TestControlMarkersNeverLeak() {
   // Prose that only looks like the start of a marker stays prose.
   CheckBuffered("a < b and c > d", {}, "a < b and c > d", "",
                 "angle brackets are prose");
-  const Streamed prose = CheckStreaming("a < b and c > d", 2,
-                                        "angle brackets split",
-                                        /*thinking=*/false,
-                                        /*expected_finish=*/"stop");
-  Expect(prose.content == "a < b and c > d",
-         "angle brackets split: streamed content (got '" + prose.content + "')");
+  const Streamed prose =
+      CheckStreaming("a < b and c > d", 2, "angle brackets split",
+                     /*thinking=*/false,
+                     /*expected_finish=*/"stop");
+  Expect(
+      prose.content == "a < b and c > d",
+      "angle brackets split: streamed content (got '" + prose.content + "')");
 }
 
 void TestPlainTextStillPlain() {
-  const std::string_view reply =
-      "<|channel>thought\n9 * 6 = 54.\n<channel|>54";
+  const std::string_view reply = "<|channel>thought\n9 * 6 = 54.\n<channel|>54";
   CheckBuffered(reply, {}, "54", "9 * 6 = 54.", "plain thinking reply",
                 /*thinking=*/true);
 }
@@ -496,13 +488,13 @@ void TestPromptOpenedChannel() {
   const Streamed streamed =
       CheckStreaming(reply, 3, "prompt-opened split", /*thinking=*/true,
                      /*expected_finish=*/"stop");
-  Expect(streamed.content ==
-             "The directory `/work` has been successfully created.",
-         "prompt-opened split: streamed content (got '" + streamed.content +
-             "')");
-  Expect(streamed.reasoning.empty(),
-         "prompt-opened split: no reasoning (got '" + streamed.reasoning +
-             "')");
+  Expect(
+      streamed.content ==
+          "The directory `/work` has been successfully created.",
+      "prompt-opened split: streamed content (got '" + streamed.content + "')");
+  Expect(
+      streamed.reasoning.empty(),
+      "prompt-opened split: no reasoning (got '" + streamed.reasoning + "')");
   const std::string_view with_opener =
       "<|channel>thought\nWorking on it.\n<channel|>The directory `/work` has "
       "been successfully created.";
@@ -524,9 +516,10 @@ int main() {
   TestPromptOpenedChannel();
   TestToolResponseEndsReply();
   TestControlMarkersNeverLeak();
-  std::printf("gemma4 tool parse: 9 cases (recorded, two calls, nested args, "
-              "thought channel, malformed, plain, prompt-opened channel, "
-              "tool_response ends reply, control markers) "
-              "buffered + streaming pass\n");
+  std::printf(
+      "gemma4 tool parse: 9 cases (recorded, two calls, nested args, "
+      "thought channel, malformed, plain, prompt-opened channel, "
+      "tool_response ends reply, control markers) "
+      "buffered + streaming pass\n");
   return 0;
 }
