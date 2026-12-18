@@ -1,0 +1,57 @@
+# Super Roc container image: the release archive plus the AMD ROCm 7.2 runtime
+# it links, on Ubuntu 24.04.
+#
+# The release archive carries its own libraries in lib/ next to bin/, so the
+# image only adds what a package cannot carry: the ROCm runtime and the
+# packages it depends on. Nothing else is installed, and nothing is downloaded
+# beyond the AMD repository metadata and those packages.
+#
+# README
+#   Build, with CONTEXT = a directory holding the release archive and SHA256SUMS:
+#     podman build -t superroc:<version> -f packaging/Containerfile CONTEXT
+#   Run (gfx1151 GPU; rootless podman on SELinux):
+#     podman run --rm --device /dev/kfd --device /dev/dri --group-add keep-groups \
+#       --security-opt label=disable -p 8080:8080 \
+#       -v /path/to/models:/models:Z superroc:<version> \
+#       serve -i 127.0.0.1 -p 8080 -m /models/model.gguf
+#   The default command prints `serve --help`; mount the models under /models.
+FROM ubuntu:24.04
+
+# The ROCm libraries bin/superroc links, and the packages that ship them in the
+# AMD 7.2 repository:
+#   libamdhip64.so.7           hip-runtime-amd  (pulls hsa-rocr -> libhsa-runtime64.so.1,
+#                                                comgr -> libamd_comgr.so.3,
+#                                                rocminfo, rocprofiler-register -> librocprofiler-register.so.0,
+#                                                rocm-core)
+#   libhipblas.so.3            hipblas          (pulls rocblas, rocsolver -> librocsolver.so.0)
+#   librocblas.so.5            rocblas
+#   libhipblaslt.so.1          hipblaslt        (ships librocroller.so.1; pulls roctracer -> libroctx64.so.4)
+# hsa-rocr also brings libdrm_amdgpu.so.1 and libnuma1. libcurl4t64 and libgomp1
+# are the two base-system libraries the archive does not carry; the minimal
+# Ubuntu base image lacks them (a normal desktop install has both).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
+ && install -d /etc/apt/keyrings \
+ && curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor --output /etc/apt/keyrings/rocm.gpg \
+ && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/7.2.4 noble main" \
+      > /etc/apt/sources.list.d/rocm.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      hip-runtime-amd hipblas rocblas hipblaslt \
+      libcurl4t64 libgomp1 \
+ && apt-get purge -y --auto-remove curl gnupg \
+ && apt-get purge -y --auto-remove curl gnupg \
+ && rm -rf /var/lib/apt/lists/*
+
+# The release archive, unpacked where $ORIGIN/../lib lands next to bin/.
+COPY superroc-*.tar.gz SHA256SUMS /tmp/
+RUN tar -xzf /tmp/superroc-*.tar.gz -C /tmp \
+ && mv /tmp/superroc-*-linux-x86_64-rocm7.2-gfx1151 /opt/superroc \
+ && rm -f /tmp/superroc-*.tar.gz /tmp/SHA256SUMS
+
+ENV PATH=/opt/superroc/bin:$PATH \
+    LD_LIBRARY_PATH=/opt/rocm/lib
+WORKDIR /models
+EXPOSE 8080
+ENTRYPOINT ["superroc"]
+CMD ["serve","--help"]

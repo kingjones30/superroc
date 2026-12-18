@@ -1,0 +1,98 @@
+# Installing Super Roc
+
+Super Roc ships as a Linux x86_64 archive for AMD gfx1151 hardware (AMD ROCm
+7.2), attached to every release with a `SHA256SUMS`, and as a container image
+published with every release at `ghcr.io/kingjones30/superroc`. The archive
+itself documents its own unpacking in `INSTALL.md`; this page covers the parts
+that depend on the distribution you run.
+
+## Check an install before you start a server
+
+Every release carries `install.sh` at the repository root, and the archive
+runs it against its own `bin`:
+
+```bash
+./install.sh /path/to/archive/bin
+```
+
+It prints one PASS or FAIL line for each of four checks - the GPU is an
+AMD gfx1151 part and the kernel driver is up, the ROCm runtime is 7.2 and its
+libraries resolve, every library `bin/superroc` needs is found, and total
+memory - and for every FAIL it prints the fix command for Ubuntu/Debian,
+Fedora and Arch, or the one-line container command. It checks only: it never
+installs, configures or downloads anything.
+
+## Other Linux distributions (Fedora, Arch, ...)
+
+The release archive carries the libraries a distribution may name differently
+in its own `lib/`, next to `bin/`: ICU 74, libjpeg 8, libpng 16, libwebp and
+libcrypto 3, as the Ubuntu 24.04 sonames. `bin/superroc` finds them through an
+old-style run path relative to itself, so the archive runs where it is
+unpacked and a system-wide install copies the three directories together:
+
+```bash
+sudo cp -r superroc-X.Y.Z-linux-x86_64-rocm7.2-gfx1151/{bin,lib,share} /usr/local/
+```
+
+What is still the distribution's job:
+
+- The ROCm 7.2 runtime. On Ubuntu and Debian it comes from AMD's package
+  repository (the commands are in `INSTALL.md` inside the archive); Fedora and
+  Arch have no distribution package for it, so the container below is the
+  supported way to run there.
+- `libcurl.so.4`, `libgomp.so.1` and `libz.so.1`. Every desktop install has
+  them; a minimal container or a server image may not
+  (`sudo apt install libcurl4t64 libgomp1 zlib1g`,
+  `sudo dnf install libcurl libgomp zlib`,
+  `sudo pacman -S --needed curl zlib`).
+
+`install.sh` above is the fastest way to see which of the two it is on your
+system: it names the exact missing library rather than the usual
+"cannot open shared object file" line.
+
+## The container
+
+The image holds the release archive plus the ROCm 7.2 runtime packages the
+binary links, on Ubuntu 24.04. It needs the GPU devices, a models volume and,
+for rootless podman on SELinux, two extra flags.
+
+Rootless podman (SELinux enforcing, models in `./models`):
+
+```bash
+podman run --rm --device /dev/kfd --device /dev/dri --group-add keep-groups \
+  --userns=keep-id --security-opt label=disable \
+  -p 127.0.0.1:8080:8080 \
+  -v ./models:/models:Z \
+  ghcr.io/kingjones30/superroc:X.Y.Z \
+  serve -i 127.0.0.1 -p 8080 llm -m /models/model.gguf --context 32768
+```
+
+Rootful `docker run` (the daemon runs as root, so no SELinux or user
+namespace flags; add the render group if the video group is not enough):
+
+```bash
+docker run --rm --device /dev/kfd --device /dev/dri --group-add video --group-add render \
+  -p 8080:8080 \
+  -v "$PWD/models:/models" \
+  ghcr.io/kingjones30/superroc:X.Y.Z \
+  serve -i 127.0.0.1 -p 8080 llm -m /models/model.gguf --context 32768
+```
+
+Notes:
+
+- `--device /dev/kfd --device /dev/dri` are the GPU; without them the image
+  starts but sees no GPU.
+- `--group-add keep-groups` (rootless podman) or `--group-add video
+  --group-add render` (rootful) carry the host's device groups into the
+  container; rootless podman cannot add a group by name, hence `keep-groups`.
+- `--userns=keep-id` and `--security-opt label=disable` are rootless-podman
+  flags for SELinux systems: the first keeps your uid, the second skips
+  relabelling the models volume (a `:Z` suffix on the volume does the same
+  job for that volume alone).
+- `-p 8080:8080` publishes the server. With rootless podman the forwarding
+  runs in your own network namespace: use `127.0.0.1` and not `localhost` in
+  `-p 127.0.0.1:8080:8080` and in `-i 127.0.0.1`, because `localhost` may
+  resolve to `::1` inside the container while the server listens on IPv4.
+- The default command of the image is `serve --help`, so
+  `podman run --rm ... ghcr.io/kingjones30/superroc:X.Y.Z` prints the server
+  options.

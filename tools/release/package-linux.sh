@@ -25,6 +25,40 @@ mkdir -p "$tmp/$name"
 cp -a "$prefix/bin" "$prefix/share" "$tmp/$name/"
 strip --strip-unneeded "$tmp/$name/bin/superroc"
 "$tmp/$name/bin/superroc" --version > /dev/null
+
+# ICU 74 and libjpeg 8 ship as library directories the build machine already has,
+# but a distribution can ship a different soname of the same library (Fedora has
+# neither soname). Copy the four libraries the binary links as real files (cp -L,
+# not the symlink chains) into lib/, so the unpacked archive is self-contained
+# except for ROCm. The binary finds them through the $ORIGIN/../lib run path the
+# release build sets as old-style DT_RPATH, which is searched for the ICU data
+# library too (it is a dependency of libicuuc, not of the binary); the check
+# below fails the package if any of the four is not taken from lib/.
+syslib=${SUPERROC_SYSLIB_DIR:-/usr/lib/x86_64-linux-gnu}
+mkdir -p "$tmp/$name/lib"
+# libsharpyuv is a dependency of libwebp, not of the binary; the rest are the
+# binary's own dependencies whose sonames a distribution can lack.
+packed="libicuuc.so.74 libicui18n.so.74 libicudata.so.74 libjpeg.so.8 \
+libpng16.so.16 libwebp.so.7 libsharpyuv.so.0 libcrypto.so.3"
+for lib in $packed; do
+  [ -e "$syslib/$lib" ] || { echo "no $syslib/$lib to copy into lib/" >&2; exit 1; }
+  cp -L "$syslib/$lib" "$tmp/$name/lib/$lib"
+done
+pick=$(printf '%s\n' $packed | sed 's/^/ -e /' | tr -d '\n')
+missing=$(env -u LD_LIBRARY_PATH ldd "$tmp/$name/bin/superroc" | awk '/not found/ {print $1}')
+if [ -n "$missing" ]; then
+  echo "the unpacked archive would not start on a machine without the build" >&2
+  echo "machine's libraries; these are not found and not in lib/:" >&2
+  printf '%s\n' "$missing" >&2
+  exit 1
+fi
+outside=$(env -u LD_LIBRARY_PATH ldd "$tmp/$name/bin/superroc" | grep -F $pick |
+  grep -Fv -e "$tmp/$name/bin/../lib/" -e "$tmp/$name/lib/" || true)
+if [ -n "$outside" ]; then
+  echo "bin/superroc does not take the packaged libraries from lib/:" >&2
+  printf '%s\n' "$outside" >&2
+  exit 1
+fi
 cp "$prefix/share/licenses/superroc/LICENSE" "$prefix/share/licenses/superroc/NOTICE" \
   "$prefix/share/licenses/superroc/THIRD_PARTY_NOTICES.md" "$tmp/$name/"
 sed -e "s/@VERSION@/$version/g" -e "s/@NAME@/$name/g" -e "s/@REVISION@/${revision:-unknown}/g" \

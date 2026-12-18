@@ -84,7 +84,11 @@ maintainer:
    with `tools/release/package-linux.sh` and attaches
    `superroc-X.Y.Z-linux-x86_64-rocm7.2-gfx1151.tar.gz` and `SHA256SUMS` to the
    release (if the release does not exist yet, the workflow creates it from the
-   changelog section). Download the archive on Strix Halo and check that it
+   changelog section). A second job of the same workflow then downloads that
+   archive from the release, builds `packaging/Containerfile` from it and pushes
+   `ghcr.io/kingjones30/superroc:X.Y.Z` and `:latest` (version tags only). The
+   image can therefore never drift from the tarball of the same release.
+   Download the archive on Strix Halo and check that it
    serves a model before announcing the release.
 
 ## Nightly builds
@@ -104,8 +108,9 @@ tools/release/build-linux.sh . ../build ../stage X.Y.Z
 tools/release/package-linux.sh ../stage ../out X.Y.Z
 ```
 
-The archive holds the stripped `superroc` binary, its data files under `share/`,
-`INSTALL.md`, the license and the third-party notices. `package-linux.sh`
+The archive holds the stripped `superroc` binary, the libraries a distribution
+may name differently under `lib/`, its data files under `share/`, `INSTALL.md`,
+the license and the third-party notices. `package-linux.sh`
 refuses a binary whose `--version` does not report the expected version, and
 `build-linux.sh` refuses a binary that still names its source or build
 directory.

@@ -6,8 +6,9 @@
 # `Super Roc development (<revision>)`, as nightly builds do. The build uses the
 # `release` preset; file names in diagnostics and debug information are mapped
 # to `superroc/...`, so the binary carries no paths of the build machine. The
-# installed binary looks for the ROCm libraries in /opt/rocm/lib, the standard
-# ROCm location; LD_LIBRARY_PATH still takes precedence.
+# installed binary looks for its own ICU/libjpeg libraries in ../lib relative to
+# the binary (the package's lib/), then for the ROCm libraries in /opt/rocm/lib,
+# the standard ROCm location; LD_LIBRARY_PATH still takes precedence.
 # ROCM_PATH (default /opt/rocm) selects ROCm; JOBS sets the build parallelism;
 # CCACHE=1 compiles through ccache.
 set -euo pipefail
@@ -27,7 +28,12 @@ export ROCM_PATH=$rocm
 map="-ffile-prefix-map=$src=superroc -ffile-prefix-map=$build=superroc/build"
 args=(-S "$src" -B "$build" --preset release -DSUPERROC_RELOCATABLE=ON -DCMAKE_INSTALL_PREFIX=/usr/local
   "-DCMAKE_HIP_COMPILER=$rocm/lib/llvm/bin/clang++" "-DCMAKE_PREFIX_PATH=$rocm"
-  "-DCMAKE_INSTALL_RPATH=/opt/rocm/lib"
+  '-DCMAKE_INSTALL_RPATH=$ORIGIN/../lib:/opt/rocm/lib'
+  # Old-style DT_RPATH, not the default DT_RUNPATH: the run path is only searched
+  # for the direct dependencies of the binary, and the ICU data library is a
+  # dependency of libicuuc, not of the binary. DT_RPATH is searched for the whole
+  # dependency tree, which is what makes the package's lib/ work as a unit.
+  '-DCMAKE_EXE_LINKER_FLAGS=-Wl,--disable-new-dtags'
   "-DCMAKE_C_FLAGS=$map" "-DCMAKE_CXX_FLAGS=$map" "-DCMAKE_HIP_FLAGS=$map")
 [ -n "$version" ] && args+=("-DSUPERROC_RELEASE_VERSION=$version")
 [ "${CCACHE:-0}" = 1 ] && args+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache

@@ -1,8 +1,9 @@
 name: Binaries
 
 # Builds the Linux x86-64 gfx1151 archive. A vX.Y.Z tag attaches it to that
-# release; the nightly schedule publishes main as the `nightly` pre-release
-# when main has changed since the last nightly build.
+# release and publishes the container image built from that archive; the
+# nightly schedule publishes main as the `nightly` pre-release when main has
+# changed since the last nightly build.
 on:
   push:
     tags: [ 'v*.*.*' ]
@@ -153,3 +154,46 @@ jobs:
               --notes-file "$RUNNER_TEMP/notes.md"
           fi
           gh release upload nightly "$RUNNER_TEMP"/out/*.tar.gz "$RUNNER_TEMP"/out/SHA256SUMS --clobber
+
+  # The image is built from the archive that the job above just attached to the
+  # release, so the image and the tarball can never drift apart. Version tags
+  # only: nightlies are not published as images.
+  container-image:
+    name: Container image (ghcr.io)
+    needs: linux-x86_64
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the archive from the release
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'superroc-*.tar.gz' --pattern 'SHA256SUMS' --dir "$RUNNER_TEMP/out"
+          (cd "$RUNNER_TEMP/out" && sha256sum -c SHA256SUMS)
+
+      - name: Build the image
+        run: podman build -t superroc:ci -f packaging/Containerfile "$RUNNER_TEMP/out"
+
+      - name: Push ghcr.io/<repository>:<version> and :latest
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          image=ghcr.io/${GITHUB_REPOSITORY}
+          printf '%s\n' "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          podman tag superroc:ci "$image:$version"
+          podman tag superroc:ci "$image:latest"
+          podman push "$image:$version"
+          podman push "$image:latest"
+          podman logout ghcr.io
