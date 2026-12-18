@@ -1059,6 +1059,22 @@ constexpr FamilyRow kFamilyRows[] = {
     // greedy MTP rounds; a prior per routed count 6, 7 or 10, today's policy
     // for any other count, so Qwen4 keeps it). Drafts only: texts identical.
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_SPEC_CTRL", "1", kTuned}},
+    // 0.26.3: decode, same bytes (Q8FOLD reuses the mix rows for the shared
+    // expert input; XPERT_SLOTS takes the slot-parallel expert kernels).
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_Q8FOLD", "1", kExact}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_XPERT_SLOTS", "1", kExact}},
+    // 0.26.3: prompt passes. Checkpoints captured inside one pass instead of
+    // one pass per checkpoint, the chunked matrix-instruction GDN
+    // recurrence and the F16 output projections (2048x4096 and 2560x6144).
+    // A different pass layout rounds differently, so these are tuned.
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_COLD_NO_SNAPSHOTS", "1", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_CACHE_MAPPED", "1", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_CACHE_FG_WHOLE", "1", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_CACHE_FG_BATCH", "1", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_CACHE_FG_GATHER", "1", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_Q4_CATCHUP_GRID", "1", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_GDN_WMMA", "1", kTuned}},
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_Q4_F16OUT", "3", kTuned}},
     // Prompt pass on the 2048-wide profile (Qwen4): the linear-attention
     // projection fused with its convolution, and the attention query and
     // gate written by one split projection. Both reproduce the separate
