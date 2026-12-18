@@ -89,6 +89,11 @@ Qwen3.8-Flash-Next with its MTP head and Q8_0 overlay; 0.26.0 in brackets.
 - docs/KV-CACHE.md no longer claims that a disk-only restore keeps greedy
   replies unchanged; it can change them, and `SUPERROC_CANONICAL_CACHE=1`
   keeps them.
+- Qwen4-35B-A3B and Flash-Next with an MTP drafter can take the checkpoints
+  inside a long prompt without ending the prompt pass
+  (`SUPERROC_CACHE_INPASS_GRID=1`; the default on Qwen4-35B-A3B). A
+  13,400-token prompt runs as one pass instead of five, with the same
+  checkpoints and the same reply.
 
 ## [0.26.0] - 2026-12-16
 

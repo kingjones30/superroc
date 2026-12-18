@@ -735,7 +735,9 @@ __device__ __forceinline__ float* Fp4SplitOut(float* q, float* gate,
   return (j < 256 ? q : gate) + off;
 }
 
-template<int BM, int BN, int BK, int WM, int WN, bool kFast>
+// kPlain stores one [batch][m] matrix through `q`. Default false keeps the
+// split q|gate store of every existing instantiation.
+template<int BM, int BN, int BK, int WM, int WN, bool kFast, bool kPlain = false>
 __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ q, float* __restrict__ gate, std::size_t batch,
@@ -968,6 +970,29 @@ __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
       const int tok_l = lane_id >> 1;
       const int row_l = (lane_id & 1) * 16;
       const std::size_t tok = t0 + static_cast<std::size_t>(tok_l);
+      if constexpr (kPlain) {
+        (void)gate;
+        const auto* src = reinterpret_cast<const float4*>(
+            tile_scratch + (tok_l * kOutputStride) + row_l);
+        if (tok < batch && r0 + 32 <= m) {
+          auto* f0 = reinterpret_cast<float4*>(
+              q + tok * m + r0 + static_cast<std::size_t>(row_l));
+#pragma unroll
+          for (int v = 0; v < 4; ++v) {
+            f0[v] = src[v];
+          }
+        } else if (tok < batch) {
+          for (int v = 0; v < 16; ++v) {
+            const std::size_t r = r0 + static_cast<std::size_t>(row_l + v);
+            if (r >= m) {
+              continue;
+            }
+            q[tok * m + r] =
+                tile_scratch[(tok_l * kOutputStride) + row_l + v];
+          }
+        }
+        __builtin_amdgcn_wave_barrier();
+      } else {
       const std::size_t width = m / 2;
       const auto* src = reinterpret_cast<const float4*>(
           tile_scratch + (tok_l * kOutputStride) + row_l);
@@ -995,6 +1020,7 @@ __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
         }
       }
       __builtin_amdgcn_wave_barrier();
+      }
     }
   }
 }
@@ -1010,7 +1036,8 @@ __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
 template<int BM, int BN, int BK, int WM, int WN, bool kFastQkv,
          bool kFastGate, int kSplitT = 10240,
          int kChannelsT = 10240, bool kCompact = false, bool kReg43 = false,
-         bool kPlane78 = false, bool kView86 = false, unsigned kPipe94 = 0>
+         bool kPlane78 = false, bool kView86 = false, unsigned kPipe94 = 0,
+         bool kRegWide = false>
 __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
     const void* __restrict__ w0, const void* __restrict__ w1,
     const __half* __restrict__ x, float* __restrict__ y, std::size_t batch,
@@ -1038,10 +1065,18 @@ __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
   static_assert(!kReg43 || (BM == 256 && WM == 8 && WN == 1 && BN == 128 &&
                             BK == 2 && !kFastQkv && !kFastGate &&
                             kSplitT == 8192 && kChannelsT == 8192));
+  // Same register-held weight tiles as kReg43, for the 16384-by-2560
+  // projection (split and channels 10240). The K trip count is constant
+  // so the peer exchange stays the one already used at width 2048.
+  static_assert(!kRegWide || (BM == 256 && WM == 8 && WN == 1 && BN == 128 &&
+                              BK == 2 && !kCompact && !kPlane78 && !kView86 &&
+                              kPipe94 == 0 && !kReg43 && kSplitT == 10240 &&
+                              kChannelsT == 10240));
+  constexpr bool kReg = kReg43 || kRegWide;
   static_assert(!kPipe94 || kView86);
   constexpr bool ping94 = (kPipe94 & 1) != 0;
   constexpr bool both94 = (kPipe94 & 2) != 0;
-  constexpr int kWeightChunks = kReg43 ? 0 : BK * BM * 4;
+  constexpr int kWeightChunks = kReg ? 0 : BK * BM * 4;
   constexpr int kLdsChunks = kWeightChunks + BK * BN * 4 * (ping94 ? 2 : 1);
   static_assert(kLdsChunks * 16 >= 8 * 512 * 4, "epilogue transposes 16 KB");
   constexpr int kTransposeChunks = 8 * kSsmProjectionTileTokens * (kCompact ? 32 : 36) * sizeof(float) / sizeof(uint4);
@@ -1063,6 +1098,9 @@ __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
   if constexpr (kReg43) {
     k = 2048;
     m = 12288;
+  } else if constexpr (kRegWide) {
+    k = 2560;
+    m = 16384;
   }
   const int num_kb = static_cast<int>(k / 32);
   const int m_i = static_cast<int>(m);
@@ -1102,7 +1140,7 @@ __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
 #pragma unroll
   for (int p = 0; p < kAPer; ++p) {
     const int idx = (p * 256) + tid;
-    const int r = r_block + (kReg43 ? owned_row(p) : idx / BK);
+    const int r = r_block + (kReg ? owned_row(p) : idx / BK);
     a_live[p] = idx < kAUnits && r < m_i;
     const int rc = a_live[p] ? r : (m_i - 1);
     a_qkv[p] = static_cast<std::size_t>(rc) < kSplit;
@@ -1153,7 +1191,7 @@ __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
     } else {
 #pragma unroll
       for (int p = 0; p < kAPer; ++p) {
-        const int kb = kb0 + (kReg43 ? owned_k : ((p * 256) + tid) % BK);
+        const int kb = kb0 + (kReg ? owned_k : ((p * 256) + tid) % BK);
         const bool live = a_live[p] && kb < num_kb;
         const std::size_t tsz = a_qkv[p] ? kTszQkv : kTszGate;
         const std::uint8_t* blk =
@@ -1184,7 +1222,7 @@ __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
 
   // Every half2 travels as its exact 32-bit payload. Preserve it across
   // the next global prefetch and the first two K16 matrix operations.
-  std::uint32_t owned[kReg43 ? kAPer : 1][16];
+  std::uint32_t owned[kReg ? kAPer : 1][16];
   const auto commit_stage = [&](int stage_k) {
     if constexpr (kView86) {
       static_assert(kAPer == 2 && kBPer == 1 && BM == 256 && BN == 128);
@@ -1207,7 +1245,7 @@ __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
       const int kk = idx % BK;
       __half2 h[16];
       fp4_f16::Fp4DecodeBlock(a_packed[p], a_s0[p], a_s1[p], h);
-      if constexpr (kReg43) {
+      if constexpr (kReg) {
         __builtin_memcpy(owned[p], h, sizeof(h));
       } else {
 #pragma unroll
@@ -1260,7 +1298,7 @@ __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
       v16h a_hi[kWaveRowTiles];
 #pragma unroll
       for (int i = 0; i < kWaveRowTiles; ++i) {
-        if constexpr (kReg43) {
+        if constexpr (kReg) {
           if (kb == 0) {
             __builtin_memcpy(&a_lo[i], owned[i], 32);
             __builtin_memcpy(&a_hi[i], owned[i] + 8, 32);
@@ -1574,6 +1612,15 @@ bool Fp4DenseF16GemmTile(int tile, const void* w, const __half* x, float* out,
 bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
                      std::size_t batch, std::size_t m, std::size_t k, bool fast,
                      hipStream_t stream, std::uint32_t order) {
+  static const bool kNarrowWide = [] {
+    const char* e = std::getenv("SUPERROC_Q4_NARROW_WIDE");
+    if (e != nullptr && std::strcmp(e, "1") == 0) {
+      std::fprintf(stderr,
+                   "SUPERROC_Q4_NARROW_WIDE 1 (narrow FP4 prompt projections on the wide tile)\n");
+      return true;
+    }
+    return false;
+  }();
   if (m == 0 || k == 0 || batch == 0 || k % 32 != 0) {
     return false;
   }
@@ -1600,6 +1647,29 @@ bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
   // The shared-expert down projection (2560 rows, K below 6144) keeps the
   // (4, 2) tile.
   if (batch >= kF16WideRows && m == 2560 && k != 6144) {
+    return LaunchFp4DenseF16<256, 128, 1, 4, 2>(w, x, out, batch, m, k, fast,
+                                                stream, order);
+  }
+  if (kNarrowWide && batch >= 1024 && m % 256 == 0 && m <= 1024) {
+    struct Mk {
+      std::size_t m;
+      std::size_t k;
+    };
+    static Mk seen[8];
+    static int nseen = 0;
+    bool known = false;
+    for (int i = 0; i < nseen; ++i) {
+      if (seen[i].m == m && seen[i].k == k) {
+        known = true;
+        break;
+      }
+    }
+    if (!known && nseen < 8) {
+      seen[nseen].m = m;
+      seen[nseen].k = k;
+      ++nseen;
+      std::fprintf(stderr, "SUPERROC_Q4_NARROW_WIDE m=%zu k=%zu\n", m, k);
+    }
     return LaunchFp4DenseF16<256, 128, 1, 4, 2>(w, x, out, batch, m, k, fast,
                                                 stream, order);
   }
@@ -1640,6 +1710,29 @@ bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
     hipLaunchKernelGGL((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, false>), grid,
                        dim3(kThreads), 0, stream, w, x, q, gate, batch, m, k,
                        tg);
+  }
+  return true;
+}
+
+bool Fp4DenseRegF16Gemm(const void* w, const __half* x, float* out,
+                        std::uint32_t n_tokens, std::uint32_t m,
+                        std::uint32_t k, bool fast, hipStream_t stream) {
+  if (m != 2048u || k != 4096u || n_tokens == 0u || n_tokens % 128u != 0u) {
+    return false;
+  }
+  const dim3 grid(n_tokens / 128u, m / 256u);
+  if (fast) {
+    hipLaunchKernelGGL((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, true, true>),
+                       grid, dim3(kThreads), 0, stream, w, x, out, nullptr,
+                       static_cast<std::size_t>(n_tokens),
+                       static_cast<std::size_t>(m), static_cast<std::size_t>(k),
+                       1u);
+  } else {
+    hipLaunchKernelGGL((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, false, true>),
+                       grid, dim3(kThreads), 0, stream, w, x, out, nullptr,
+                       static_cast<std::size_t>(n_tokens),
+                       static_cast<std::size_t>(m), static_cast<std::size_t>(k),
+                       1u);
   }
   return true;
 }
@@ -1785,10 +1878,46 @@ bool Fp4SsmF16Gemm78(const void* packed78, const void* w0, const void* w1, const
     }
   } else if (!fast_gate) {
     return false;  // the 16384-row geometry keeps its type-101 gate
-  } else if (fast_qkv) {
-    launch(Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, true, true>);
   } else {
-    launch(Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, true>);
+    // SUPERROC_FN_SSM_REG=1: hold the weight tiles in registers, the same
+    // staging the 12288-row projection uses. Off keeps the shared-memory
+    // staging. gfx1151 only; the peer exchange is that device's layout.
+    static const bool asked = [] {
+      const char* v = std::getenv("SUPERROC_FN_SSM_REG");
+      return v && v[0] == '1' && !v[1];
+    }();
+    const auto gfx1151 = [] {
+      int device = 0;
+      if (hipGetDevice(&device) != hipSuccess) return false;
+      static thread_local int cached = -1;
+      static thread_local bool ok = false;
+      if (device != cached) {
+        hipDeviceProp_t props{};
+        if (hipGetDeviceProperties(&props, device) != hipSuccess) return false;
+        ok = std::strncmp(props.gcnArchName, "gfx1151", 7) == 0 &&
+             (props.gcnArchName[7] == '\0' || props.gcnArchName[7] == ':');
+        cached = device;
+      }
+      return ok;
+    };
+    const bool reg_wide = asked && gfx1151();
+    if (reg_wide) {
+      static const bool shown = [] {
+        std::fprintf(stderr, "SUPERROC_FN_SSM_REG 1 rows=256 k=2560\n");
+        return true;
+      }();
+      (void)shown;
+    }
+    if (reg_wide && fast_qkv)
+      launch(Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, true, true, 10240, 10240,
+                                 false, false, false, false, 0, true>);
+    else if (reg_wide)
+      launch(Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, true, 10240, 10240,
+                                 false, false, false, false, 0, true>);
+    else if (fast_qkv)
+      launch(Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, true, true>);
+    else
+      launch(Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, true>);
   }
   hipLaunchKernelGGL(
       SsmConvBoundaryKernel,
@@ -1822,6 +1951,8 @@ int Fp4F16PrefillMinWavesPerSimd(char* report, std::size_t report_bytes) {
       {"split<256,128,2,8,1,t>", (const void*)Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, true>},
       {"ssm<256,128,2,8,1,f,t>", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, true>},
       {"ssm<256,128,2,8,1,t,t>", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, true, true>},
+      {"ssm-regw-f", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, true, 10240, 10240, false, false, false, false, 0, true>},
+      {"ssm-regw-t", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, true, true, 10240, 10240, false, false, false, false, 0, true>},
       {"ssm<256,128,2,8,1,f,f,8192>", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 8192, 8192>},
       {"ssm-reg43", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 8192, 8192, false, true>},
       {"ssm-view86", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 8192, 8192, false, true, false, true>},

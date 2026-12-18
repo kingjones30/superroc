@@ -375,11 +375,18 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
 /// shapes. low_rank must not overlap mixed_half; side outputs are optional.
 /// `order`: the launch order (grid_tile.hpp); every order gives the same
 /// bits.
+/// A null `xn` with `res16`, `inv_rms` and `gamma` rebuilds each epilogue
+/// sample as residual * inv_rms[token * 4 + stream] * gamma[stream * hidden + h].
+/// `block` and `defer_w` supply a deferred residual update (res + block * w).
+/// A non-null `xn` ignores those pointers.
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
-                  std::uint32_t order = kTokGroupDefault);
+                  std::uint32_t order = kTokGroupDefault,
+                  const void* res16 = nullptr, const float* inv_rms = nullptr,
+                  const float* gamma = nullptr, const float* block = nullptr,
+                  const float* defer_w = nullptr);
 
 /// F16 activation rows [batch][k], Q8_0 weights dequantized to F16 in LDS,
 /// F32 accumulation. out is [batch][m]. Unsupported shapes launch nothing.
@@ -627,6 +634,12 @@ struct GdnCheckpoint {
   float* history = nullptr;
   std::uint32_t tokens = 0;
 };
+// GatedDeltaNet's `grid` names further rows of the same chunk whose state
+// and history are kept: ascending, multiples of 32 (the fused projection
+// leaves the raw rows its history needs there), all before `checkpoint2`
+// and `checkpoint`. They need the row-split recurrence (a wide chunk). The
+// recurrence runs once per span between them, on the same state and in the
+// same token order, so no row's arithmetic depends on them.
 
 /// Gated DeltaNet over a chunk of tokens for one layer. Runs the causal
 /// conv (with rolling `conv_state`, [kernel-1][channels]) and the recurrence
@@ -655,21 +668,39 @@ struct GdnCheckpoint {
 /// count and `checkpoint`'s in the same scan, and the host wrapper copies both
 /// conv-history prefixes before the conv; empty keeps single-capture
 /// behaviour.
-void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
-                   std::uint32_t z_stride, const float* alpha_beta,
-                   const float* conv_w, const float* a, const float* dt,
-                   const float* norm_w, float* conv_state, float* conv_scratch,
-                   float* qn, float* kn, float* raw, float* state, float* out,
-                   void* out_q8, RollbackRows state_snapshots,
-                   RollbackRows conv_snapshots, std::uint32_t n_tokens,
-                   std::uint32_t k_heads, std::uint32_t v_heads,
-                   std::uint32_t d, std::uint32_t kernel, bool row_split,
-                   bool convolved, float eps, hipStream_t stream,
-                   __half* out_half = nullptr, GdnCheckpoint checkpoint = {},
-                   std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
-                   GdnCheckpoint checkpoint2 = {},
-                   std::int8_t* out_fp4_q = nullptr, float* out_fp4_d = nullptr,
-                   float* state_out = nullptr);
+void GatedDeltaNet(
+    const float* qkv, std::uint32_t qkv_stride, const float* z,
+    std::uint32_t z_stride, const float* alpha_beta, const float* conv_w,
+    const float* a, const float* dt, const float* norm_w, float* conv_state,
+    float* conv_scratch, float* qn, float* kn, float* raw, float* state,
+    float* out, void* out_q8, RollbackRows state_snapshots,
+    RollbackRows conv_snapshots, std::uint32_t n_tokens, std::uint32_t k_heads,
+    std::uint32_t v_heads, std::uint32_t d, std::uint32_t kernel,
+    bool row_split, bool convolved, float eps, hipStream_t stream,
+    __half* out_half = nullptr, GdnCheckpoint checkpoint = {},
+    std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
+    GdnCheckpoint checkpoint2 = {}, std::int8_t* out_fp4_q = nullptr,
+    float* out_fp4_d = nullptr, float* state_out = nullptr,
+    const GdnCheckpoint* grid = nullptr, std::uint32_t grid_count = 0);
+
+/// Chunked prompt-pass form of the GatedDeltaNet recurrence on F16 matrix
+/// instructions (SUPERROC_FN_GDN_WMMA): chunks of 32 rows, F32 state carried
+/// across chunks. `conv_out` holds the convolved rows [n][channels] with
+/// channels = 2 * k_heads * 128 + v_heads * 128 (q | k | v), `alpha_beta`
+/// [n][alpha(v_heads) | beta(v_heads)]. Writes the unnormalized output rows
+/// `raw` [n][v_heads][128] (GdnEpilogueKernel's input) and updates `state`
+/// [v_heads][128][128] in place. A checkpoint with a non-null state and a
+/// token count in 1..n_tokens receives the state after that many rows; it
+/// does not change any other output. `mode` 1: F16 operands. Returns false
+/// without device work for shapes it does not take (d != 128, k_heads != 16,
+/// v_heads not 32 or 48, n_tokens 0, mode not 1).
+bool GdnWmmaRecurrence(const float* conv_out, const float* alpha_beta,
+                       const float* a, const float* dt, float* state,
+                       float* raw, std::uint32_t n_tokens,
+                       std::uint32_t k_heads, std::uint32_t v_heads,
+                       std::uint32_t d, float eps, GdnCheckpoint checkpoint,
+                       GdnCheckpoint checkpoint2, unsigned mode,
+                       hipStream_t stream);
 
 /// Private rows for one request in a decode batch. Scratch regions and all
 /// recurrent/history/rollback buffers must be disjoint between requests.

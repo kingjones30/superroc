@@ -18,6 +18,8 @@ public:
   Stream(Stream&&) = delete;
   Stream& operator=(Stream&&) = delete;
   [[nodiscard]] virtual TransferResult Synchronize() noexcept = 0;
+  virtual void BeginGather() {}
+  [[nodiscard]] virtual bool EndGather() { return true; }
 };
 
 }  // namespace superroc::cache

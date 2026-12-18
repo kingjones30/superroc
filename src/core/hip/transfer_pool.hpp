@@ -24,6 +24,8 @@ class TransferStream final : public cache::Stream {
 public:
   ~TransferStream() override;
   [[nodiscard]] hipStream_t Native() const;
+  void BeginGather() override;
+  [[nodiscard]] bool EndGather() override;
   [[nodiscard]] cache::TransferResult Synchronize() noexcept override;
   [[nodiscard]] cache::Completion Complete();
   [[nodiscard]] cache::Completion Copy(void* destination, const void* source,

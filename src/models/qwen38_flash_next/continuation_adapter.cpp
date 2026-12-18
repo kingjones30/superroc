@@ -386,6 +386,51 @@ void ContinuationAdapter::PrefillThroughBoundary(
                                                     &error))
     throw std::runtime_error("component in-pass prefill failed: " + error);
 }
+void ContinuationAdapter::PrefillThroughGrid(
+    cache::Slot& slot, std::span<const std::int32_t> prompt,
+    std::span<const std::uint32_t> grid, std::uint32_t boundary_first,
+    std::uint32_t boundary, std::span<const std::int32_t> next,
+    const std::function<void(std::uint32_t)>& capture) {
+  auto& state = As(slot);
+  state.BeforeExecution();
+  if (!capture)
+    throw std::invalid_argument("missing component checkpoint consumer");
+  std::string error;
+  // Grid in-pass capture: the consumer runs once per frozen view in
+  // ascending boundary order, each in its own BoundaryScope that drains that
+  // view's transfers before the next one is exposed.
+  const auto consume = [&](const rocm::PrefillCheckpoint& checkpoint,
+                           std::uint32_t at) {
+    struct BoundaryScope {
+      State& state;
+      std::size_t index;
+      bool guarding;
+      BoundaryScope(State& state, const rocm::PrefillCheckpoint& checkpoint,
+                    std::size_t index)
+          : state(state),
+            index(index),
+            guarding(std::exchange(state.guarding, true)) {
+        state.checkpoints[index] = &checkpoint;
+        state.active = index;
+      }
+      ~BoundaryScope() {
+        {
+          const std::lock_guard lock(state.jobs_mutex);
+          for (const auto& job : state.jobs)
+            (void)job->Wait();
+        }
+        state.checkpoints[index] = nullptr;
+        state.guarding = guarding;
+      }
+    } scope(state, checkpoint, 0U);
+    capture(at);
+    if (state.pending)
+      throw std::logic_error("in-pass capture returned with pending transfers");
+  };
+  if (!state.session->SyncThroughComponentsGrid(
+          prompt, grid, boundary_first, boundary, consume, next, &error))
+    throw std::runtime_error("component grid in-pass prefill failed: " + error);
+}
 cache::Capabilities ContinuationAdapter::GetCapabilities() const {
   return {.continuation = true, .persistent_encoding = true};
 }

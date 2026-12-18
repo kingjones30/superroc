@@ -1707,7 +1707,8 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
                    double* capture_ms, std::span<const std::int32_t> after,
                    const PrefillCapture& consume, std::uint32_t boundary2,
                    const PrefillCapturePair& capture_pair,
-                   std::unique_ptr<SessionSnapshot>* checkpoint2) {
+                   std::unique_ptr<SessionSnapshot>* checkpoint2,
+                   std::span<const std::uint32_t> grid) {
   rocm::Executor& exec = *model_->executor_;
   // A feed landing at long length routes to MTP outright; skipping its tap
   // reads also bounds every append below to short-context row counts.
@@ -1779,6 +1780,25 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
       if (!capture)
         return false;
     }
+    std::array<std::unique_ptr<rocm::PrefillCheckpoint>, rocm::kMaxGridViews>
+        grid_storage;
+    std::array<rocm::PrefillCheckpoint*, rocm::kMaxGridViews> grid_views{};
+    std::uint32_t grid_count = 0;
+    for (const auto row : grid) {
+      if (row <= tokens_.size() || row >= tokens_.size() + n)
+        continue;
+      if (grid_count == grid_views.size()) {
+        AssignError(error_msg, "too many grid checkpoints in one pass");
+        return false;
+      }
+      auto& view = grid_storage[grid_count];
+      view = exec.MakeGridCheckpoint(
+          *session_, chunk, static_cast<std::uint32_t>(row - tokens_.size()),
+          grid_count, error_msg);
+      if (!view)
+        return false;
+      grid_views[grid_count++] = view.get();
+    }
     // The chunk this loop, or the following Sync, takes next.
     const auto rest = off + n < tokens.size() ? tokens.subspan(off + n) : after;
     const auto next = rest.first(std::min<std::size_t>(
@@ -1799,7 +1819,9 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
       exec.CaptureDFlash(dflash_sync_ && !dflash_slow_);
     if (!exec.Forward(*session_, chunk, 1, logits_.data(), mode, error_msg,
                       capture.get(), capture2.get(), next,
-                      hooked ? &logits_ready : nullptr)) {
+                      hooked ? &logits_ready : nullptr,
+                      std::span<rocm::PrefillCheckpoint* const>(grid_views)
+                          .first(grid_count))) {
       return false;
     }
     // The pass waited for the stream, so an earlier row copy has landed; the
@@ -1813,7 +1835,11 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
     hidden_base_ = static_cast<std::uint32_t>(
         tokens_.size() + n -
         std::min<std::size_t>(kept, exec.max_speculative()));
+    const auto chunk_base = static_cast<std::uint32_t>(tokens_.size());
     tokens_.insert(tokens_.end(), chunk.begin(), chunk.end());
+    // Ascending order: the grid views precede the pair's P and S.
+    for (std::uint32_t i = 0; i < grid_count; ++i)
+      capture_pair(*grid_views[i], chunk_base + grid_views[i]->tokens);
     if (capture) {
       const auto started = std::chrono::steady_clock::now();
       if (boundary_view) {
@@ -2116,13 +2142,54 @@ bool Session::SyncThroughComponentsPair(std::span<const std::int32_t> prompt,
                   boundary_first, capture, nullptr);
 }
 
+static_assert(Session::kMaxGridViews == rocm::kMaxGridViews &&
+              Session::kGridViewRows == rocm::kGridViewRows &&
+              Session::kMinGridPassRows == rocm::kMinGridPassRows);
+
+bool Session::SyncThroughComponentsGrid(std::span<const std::int32_t> prompt,
+                                        std::span<const std::uint32_t> grid,
+                                        std::uint32_t boundary_first,
+                                        std::uint32_t boundary,
+                                        const PrefillCapturePair& capture,
+                                        std::span<const std::int32_t> next,
+                                        std::string* error_msg) {
+  if (continuation_hooks_)
+    continuation_hooks_->BeforeExecution();
+  bool valid = capture && !grid.empty() && grid.size() <= rocm::kMaxGridViews &&
+               !prompt.empty() && (boundary_first == 0 || boundary != 0);
+  std::size_t previous = tokens_.size();
+  for (const auto row : grid) {
+    valid = valid && row > previous && row < prompt.size();
+    previous = row;
+  }
+  // The pair keeps the rules of SyncThroughComponentsPair.
+  if (boundary_first != 0) {
+    valid = valid && boundary_first > previous && boundary_first < boundary &&
+            prompt.size() - boundary_first <= rocm::kPairTailRows;
+    previous = boundary_first;
+  }
+  if (boundary != 0) {
+    valid = valid && boundary > previous && boundary <= prompt.size() &&
+            prompt.size() - boundary <= 8;
+  }
+  if (!valid) {
+    AssignError(error_msg,
+                "grid checkpoints must extend the frontier in ascending order "
+                "inside the pass");
+    return false;
+  }
+  return SyncImpl(prompt, error_msg, boundary, nullptr, nullptr, next, {},
+                  boundary_first, capture, nullptr, grid);
+}
+
 bool Session::SyncImpl(std::span<const std::int32_t> prompt,
                        std::string* error_msg, std::uint32_t boundary,
                        std::unique_ptr<SessionSnapshot>* checkpoint,
                        double* capture_ms, std::span<const std::int32_t> next,
                        const PrefillCapture& capture, std::uint32_t boundary2,
                        const PrefillCapturePair& capture_pair,
-                       std::unique_ptr<SessionSnapshot>* checkpoint2) {
+                       std::unique_ptr<SessionSnapshot>* checkpoint2,
+                       std::span<const std::uint32_t> grid) {
   if (prompt.empty()) {
     AssignError(error_msg, "prompt is empty");
     return false;
@@ -2156,9 +2223,9 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
     common = 0;
   }
   valid_ = false;
-  const bool ok =
-      Feed(prompt.subspan(common), error_msg, true, boundary, checkpoint,
-           capture_ms, next, capture, boundary2, capture_pair, checkpoint2);
+  const bool ok = Feed(prompt.subspan(common), error_msg, true, boundary,
+                       checkpoint, capture_ms, next, capture, boundary2,
+                       capture_pair, checkpoint2, grid);
   valid_ = ok;
   if (ok) {
     dflash_prompt_ = static_cast<std::uint32_t>(prompt.size());

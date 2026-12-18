@@ -7,6 +7,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/models/qwen38_flash_next/compact_head.hpp"
+
 namespace superroc::models::qwen38_flash_next {
 namespace {
 
@@ -458,6 +460,27 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
         GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
     m.output = b.Get("output.weight", m.config.hidden_size, trunk.vocab_size, 1,
                      head_types);
+    if (!b.ok) {
+      return std::nullopt;
+    }
+  }
+  // The compact draft head binds only when switched on, so an off switch
+  // leaves the run exactly as it was (no upload, no memory).
+  const auto* proj = reader.FindTensor("nextn_compact_proj.weight");
+  const auto* head = reader.FindTensor("nextn_compact_head.weight");
+  if (CompactHeadOn() && proj != nullptr && head != nullptr &&
+      proj->dimensions.size() == 2 && head->dimensions.size() == 2) {
+    const std::uint64_t r = proj->dimensions[1];
+    const std::uint64_t rows = head->dimensions[1];
+    if (r == 0 || r % 32 != 0 || r > 1024 || head->dimensions[0] != r) {
+      b.Fail("compact draft head: width must be a multiple of 32 up to 1024");
+      return std::nullopt;
+    }
+    m.compact_proj =
+        b.Get("nextn_compact_proj.weight", m.config.hidden_size, r, 1,
+              {GgmlType::kQ8_0, GgmlType::kF16});
+    m.compact_head = b.Get("nextn_compact_head.weight", r, rows, 1,
+                           {GgmlType::kQ4_0_ROCMFP4_FAST});
     if (!b.ok) {
       return std::nullopt;
     }

@@ -442,6 +442,28 @@ void CheckExact72() {
           "FP64 near tie");
 }
 
+void CheckCacheInPassGridDefaults() {
+  // The 2048-wide profile takes its interior grid checkpoints as views of
+  // one pass; the 2560-wide profile keeps every grid cut. "1" and "0"
+  // override the profile's default in both directions.
+  Require(qfn::CacheInPassGridOn(nullptr, 2048),
+          "unset grid on the 2048-wide profile kept the cuts");
+  Require(!qfn::CacheInPassGridOn(nullptr, 2560),
+          "unset grid on the 2560-wide profile took the views");
+  Require(qfn::CacheInPassGridOn("", 2048),
+          "empty grid text on the 2048-wide profile kept the cuts");
+  Require(qfn::CacheInPassGridOn("1", 2048),
+          "grid=1 did not take the views on the 2048-wide profile");
+  Require(!qfn::CacheInPassGridOn("0", 2048),
+          "grid=0 did not keep the cuts on the 2048-wide profile");
+  Require(qfn::CacheInPassGridOn("1", 2560),
+          "grid=1 did not take the views on the 2560-wide profile");
+  Require(!qfn::CacheInPassGridOn("0", 2560),
+          "grid=0 did not keep the cuts on the 2560-wide profile");
+  Require(!qfn::CacheInPassGridOn("x", 2048),
+          "grid text other than 1 or 0 took the views");
+}
+
 int main() {
   try {
     CheckQ4Chain66();
@@ -457,6 +479,7 @@ int main() {
     CheckBoundary();
     CheckHnormDefaults();
     CheckProposalGateDefaults();
+    CheckCacheInPassGridDefaults();
     std::cout << "MTP drafter defaults: per-profile hnorm norm and proposal "
                  "gate, adaptive extension, speed policy, deep guard, copy "
                  "credit and adaptive policy pass\n";

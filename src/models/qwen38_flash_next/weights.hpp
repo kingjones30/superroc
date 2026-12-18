@@ -151,6 +151,10 @@ struct MtpWeights {
   LayerWeights block;
   TensorRef token_embd;
   TensorRef output;
+  /// SUPERROC_FN_COMPACT_HEAD=1 only (compact_head.hpp): r x hidden
+  /// projection and draft-prefix-rows x r compact head. Empty otherwise.
+  TensorRef compact_proj;
+  TensorRef compact_head;
 
   [[nodiscard]] static std::optional<MtpWeights> Bind(
       const core::GgufReader& reader, const Config& trunk,

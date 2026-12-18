@@ -159,6 +159,10 @@ struct TextRunnerCapabilities {
   std::size_t batched_multi_token_decode_max_width{0};
   bool prefix_reuse{true};
   bool in_pass_checkpoint{false};
+  /// The planner's grid checkpoints ride inside prompt passes: the runner's
+  /// profile default (mtp_defaults.hpp) with the SUPERROC_CACHE_INPASS_GRID
+  /// override applied. False keeps every grid point a pass end.
+  bool in_pass_grid{false};
   /// Prompt copies are standalone device allocations: evicting one returns
   /// its memory to the box, so the host-memory floor may govern retention.
   /// Runners whose copies share session rows leave this false and keep
@@ -639,6 +643,28 @@ public:
       std::size_t, std::size_t, std::unique_ptr<TextRunnerSnapshot>*,
       const std::function<std::unique_ptr<TextRunnerSnapshot>()>&) const {
     throw std::logic_error("runner does not support boundary checkpoints");
+  }
+  /// Grid in-pass checkpoints. `rows` is the length of the step this budget
+  /// gives when no planned cut ends it, `views` how many leading `points`
+  /// (ascending, past `offset`) that pass can freeze strictly inside it. The
+  /// points after them stay cuts. Unsupported runners claim nothing.
+  struct PrefillGridClaim {
+    std::size_t rows{0}, views{0};
+  };
+  [[nodiscard]] virtual PrefillGridClaim PrefillCheckpointGrid(
+      const TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
+      std::size_t, std::span<const std::size_t>) const {
+    return {};
+  }
+  /// Runs one pass that freezes the claimed `grid` rows and, when nonzero,
+  /// the pair's `boundary_first` (P) and `boundary` (S). `capture` is invoked
+  /// synchronously once per frozen view, ascending, while it is readable; an
+  /// exception it throws drops that copy, never the pass.
+  [[nodiscard]] virtual TextPrefillStep PrefillThroughGrid(
+      TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
+      std::size_t, std::span<const std::size_t>, std::size_t, std::size_t,
+      const std::function<void(std::size_t)>&) const {
+    throw std::logic_error("runner does not support grid checkpoints");
   }
   [[nodiscard]] virtual TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const = 0;

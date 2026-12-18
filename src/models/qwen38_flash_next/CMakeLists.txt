@@ -71,6 +71,7 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/kernels.hip.cpp
     ${QFN_ROCM_DIR}/norm60.hip
     ${QFN_ROCM_DIR}/pack63.hip
+    ${QFN_ROCM_DIR}/gdn_wmma.hip
     ${QFN_ROCM_DIR}/q4norm62.hip
     ${QFN_ROCM_DIR}/snapshot_copy.hip
     ${QFN_ROCM_DIR}/w8a8_wave64.hip
@@ -104,6 +105,12 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/tools/qfn_ppl.cpp)
   target_link_libraries(qfn_ppl PRIVATE superroc_qwen38_flash_next)
   set_source_files_properties(${PROJECT_SOURCE_DIR}/tools/qfn_ppl.cpp
+    PROPERTIES COMPILE_OPTIONS "-O2")
+
+  add_executable(qfn_gate EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/qfn_gate.cpp)
+  target_link_libraries(qfn_gate PRIVATE superroc_qwen38_flash_next)
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/tools/qfn_gate.cpp
     PROPERTIES COMPILE_OPTIONS "-O2")
 
   # Checkpoint top-2 gaps (the arbiter tie clause).

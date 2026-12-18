@@ -253,13 +253,41 @@ __global__ void Vec71(
   Inject71(norms, inject_w, inject_out, base71);
 }
 
-template<unsigned Rows, bool Compact85 = false, unsigned Variant95 = 0>
+// Nearest-even BF16 residual word. Same bit pattern as the narrow/widen path.
+struct Bf16Bits {
+  std::uint16_t bits;
+};
+
+__device__ __forceinline__ std::uint32_t Bf16Round(float x) {
+  const std::uint32_t u = __float_as_uint(x);
+  if ((u & 0x7fffffffu) > 0x7f800000u) {
+    return (u >> 16) | 0x40u;
+  }
+  return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+}
+
+__device__ __forceinline__ float4 LoadRes4(const Bf16Bits* p) {
+  const uint2 w = *reinterpret_cast<const uint2*>(p);
+  return float4{__uint_as_float(w.x << 16), __uint_as_float(w.x & 0xffff0000u),
+                __uint_as_float(w.y << 16), __uint_as_float(w.y & 0xffff0000u)};
+}
+
+__device__ __forceinline__ void StoreRes4(Bf16Bits* p, float4 v) {
+  *reinterpret_cast<uint2*>(p) = uint2{Bf16Round(v.x) | (Bf16Round(v.y) << 16),
+                                       Bf16Round(v.z) | (Bf16Round(v.w) << 16)};
+}
+
+template<unsigned Rows, bool Compact85 = false, unsigned Variant95 = 0,
+         bool kRes16 = false, bool kInvRms = false>
 __global__ void Vec73(
-    float* res, const float* block_out, const float* inject,
+    std::conditional_t<kRes16, Bf16Bits*, float*> res, const float* block_out,
+    const float* inject,
     std::uint32_t inject_parts, const float* gamma, __half* xn, void* xn_q8,
     std::uint32_t hidden, float eps, float* defer_w,
-    const float* inject_w = nullptr, float* inject_out = nullptr) {
+    const float* inject_w = nullptr, float* inject_out = nullptr,
+    float* __restrict__ inv_rms = nullptr) {
   static_assert(Rows == 1 || Rows == 2 || Rows == 4);
+  static_assert(!kInvRms || kRes16);
   constexpr unsigned kStreams = 4;
   // As in HcCombineVec4Kernel, keep hidden and inject_parts as runtime
   // parameters. A literal changes the optimizer's RMS accumulation tree.
@@ -293,7 +321,7 @@ __global__ void Vec73(
             w[threadIdx.x];
       }
     }
-    float* dst = res + static_cast<std::size_t>(t) * hc_dim;
+    auto* dst = res + static_cast<std::size_t>(t) * hc_dim;
     const float* src = block_out + static_cast<std::size_t>(t) * hidden;
     const std::uint32_t chunks = static_cast<std::uint32_t>(hc_dim / 4);
     float4 v[kMaxChunks];
@@ -306,12 +334,19 @@ __global__ void Vec73(
         const std::uint32_t s = e / hidden;
         const std::uint32_t i = e - (s * hidden);
         const float ws = w[s];
-        const float4 r = *reinterpret_cast<const float4*>(dst + e);
+        float4 r;
+        if constexpr (kRes16)
+          r = LoadRes4(dst + e);
+        else
+          r = *reinterpret_cast<const float4*>(dst + e);
         const float4 b = *reinterpret_cast<const float4*>(src + i);
         v[c] = float4{r.x + b.x * ws, r.y + b.y * ws, r.z + b.z * ws,
                       r.w + b.w * ws};
         if constexpr (!kDefer) {
-          *reinterpret_cast<float4*>(dst + e) = v[c];
+          if constexpr (kRes16)
+            StoreRes4(dst + e, v[c]);
+          else
+            *reinterpret_cast<float4*>(dst + e) = v[c];
         }
         const float sq =
             v[c].x * v[c].x + v[c].y * v[c].y + v[c].z * v[c].z + v[c].w * v[c].w;
@@ -343,6 +378,12 @@ __global__ void Vec73(
       }
       scale[k] = rsqrtf(total / static_cast<float>(hidden) + eps);
     }
+    // One lane per stream writes the inverse RMS this row was normalized by.
+    if constexpr (kInvRms) {
+      if (threadIdx.x < kStreams)
+        inv_rms[static_cast<std::size_t>(t) * kStreams + threadIdx.x] =
+            scale[threadIdx.x];
+    }
     const std::size_t num_blocks = hc_dim / 32;
 #pragma unroll
     for (std::uint32_t c = 0; c < (Variant95 ? 8 : kMaxChunks); ++c) {
@@ -356,14 +397,20 @@ __global__ void Vec73(
         const float4 gm = *reinterpret_cast<const float4*>(gamma + e);
         n = float4{v[c].x * sc * gm.x, v[c].y * sc * gm.y, v[c].z * sc * gm.z,
                    v[c].w * sc * gm.w};
-        XnT* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
-        if constexpr (std::is_same_v<XnT, float>) {
-          *reinterpret_cast<float4*>(out) = n;
+        if constexpr (!kInvRms) {
+          XnT* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
+          if constexpr (std::is_same_v<XnT, float>) {
+            *reinterpret_cast<float4*>(out) = n;
+          } else {
+            const __half2 lo = __floats2half2_rn(n.x, n.y);
+            const __half2 hi = __floats2half2_rn(n.z, n.w);
+            *reinterpret_cast<__half2*>(out) = lo;
+            *reinterpret_cast<__half2*>(out + 2) = hi;
+            if (c < 8) norms[row71].bytes[c >> 1][c & 1] = Pack71(lo, hi);
+          }
         } else {
           const __half2 lo = __floats2half2_rn(n.x, n.y);
           const __half2 hi = __floats2half2_rn(n.z, n.w);
-          *reinterpret_cast<__half2*>(out) = lo;
-          *reinterpret_cast<__half2*>(out + 2) = hi;
           if (c < 8) norms[row71].bytes[c >> 1][c & 1] = Pack71(lo, hi);
         }
       }
@@ -411,15 +458,19 @@ __global__ void Vec73(
   Inject71<Rows, Compact85>(norms, inject_w, inject_out, base71);
 }
 
-template<unsigned Rows, bool Compact85 = false, unsigned Variant95 = 0>
+template<unsigned Rows, bool Compact85 = false, unsigned Variant95 = 0,
+         bool kRes16 = false, bool kInvRms = false>
 __global__ void Moe71(
-    float* res, const __half* expert_out, const float* weights,
+    std::conditional_t<kRes16, Bf16Bits*, float*> res, const __half* expert_out,
+    const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
     std::uint32_t used, const float* inject, std::uint32_t inject_parts,
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t hidden,
     float eps, const float* prior_out, const float* prior_w,
-    const float* inject_w, float* inject_out) {
+    const float* inject_w, float* inject_out,
+    float* __restrict__ inv_rms = nullptr) {
   static_assert(Rows == 1 || Rows == 2 || Rows == 4);
+  static_assert(!kInvRms || kRes16);
   constexpr unsigned kStreams = 4;
   constexpr unsigned kMaxChunks = 2;
   hidden = 2048;
@@ -447,7 +498,7 @@ __global__ void Moe71(
       }
       w[s] = 2.0f * SigmoidF(logit / static_cast<float>(kStreams));
     }
-    float* dst = res + static_cast<std::size_t>(t) * hc_dim;
+    auto* dst = res + static_cast<std::size_t>(t) * hc_dim;
     // The block output: sum of the weighted expert rows plus the gated shared
     // expert, per hidden chunk.
     const float g = SigmoidF(gate[static_cast<std::size_t>(t) * gate_stride]);
@@ -475,8 +526,12 @@ __global__ void Moe71(
       float4 cached[kStreams];
       if constexpr (kLoadRes) {
 #pragma unroll
-        for (unsigned s = 0; s < kStreams; ++s)
-          cached[s] = *reinterpret_cast<const float4*>(dst + s * hidden + i);
+        for (unsigned s = 0; s < kStreams; ++s) {
+          if constexpr (kRes16)
+            cached[s] = LoadRes4(dst + s * hidden + i);
+          else
+            cached[s] = *reinterpret_cast<const float4*>(dst + s * hidden + i);
+        }
       }
       float4 b{0.0F, 0.0F, 0.0F, 0.0F};
       if (i < hidden) {
@@ -527,7 +582,11 @@ __global__ void Moe71(
         v[s][c] = float4{0.0F, 0.0F, 0.0F, 0.0F};
         if (i < hidden) {
           const std::size_t e = (static_cast<std::size_t>(s) * hidden) + i;
-          float4 r = kLoadRes ? cached[s] : *reinterpret_cast<const float4*>(dst + e);
+          float4 r;
+          if constexpr (kRes16)
+            r = kLoadRes ? cached[s] : LoadRes4(dst + e);
+          else
+            r = kLoadRes ? cached[s] : *reinterpret_cast<const float4*>(dst + e);
           if constexpr (kPrior) {
             const float pw = prior_w[static_cast<std::size_t>(t) * kStreams + s];
             r = float4{__fmaf_rn(prior.x, pw, r.x), __fmaf_rn(prior.y, pw, r.y),
@@ -538,7 +597,10 @@ __global__ void Moe71(
           }
           v[s][c] = float4{r.x + b.x * w[s], r.y + b.y * w[s], r.z + b.z * w[s],
                            r.w + b.w * w[s]};
-          *reinterpret_cast<float4*>(dst + e) = v[s][c];
+          if constexpr (kRes16)
+            StoreRes4(dst + e, v[s][c]);
+          else
+            *reinterpret_cast<float4*>(dst + e) = v[s][c];
           {
             // One square-accumulation order for every instantiation. The
             // deferred path must stay bit-identical to the separate-store
@@ -589,6 +651,12 @@ __global__ void Moe71(
       }
       scale[k] = rsqrtf(total / static_cast<float>(hidden) + eps);
     }
+    // One lane per stream writes the inverse RMS this row was normalized by.
+    if constexpr (kInvRms) {
+      if (threadIdx.x < kStreams)
+        inv_rms[static_cast<std::size_t>(t) * kStreams + threadIdx.x] =
+            scale[threadIdx.x];
+    }
     const std::size_t num_blocks = hc_dim / 32;
 #pragma unroll
     for (std::uint32_t s = 0; s < kStreams; ++s) {
@@ -606,11 +674,13 @@ __global__ void Moe71(
                      __fmul_rn(gm.z, scale[s]), __fmul_rn(gm.w, scale[s])};
           n = float4{__fmul_rn(v[s][c].x, g.x), __fmul_rn(v[s][c].y, g.y),
                      __fmul_rn(v[s][c].z, g.z), __fmul_rn(v[s][c].w, g.w)};
-          __half* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
           const __half2 lo = __floats2half2_rn(n.x, n.y);
           const __half2 hi = __floats2half2_rn(n.z, n.w);
-          *reinterpret_cast<__half2*>(out) = lo;
-          *reinterpret_cast<__half2*>(out + 2) = hi;
+          if constexpr (!kInvRms) {
+            __half* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
+            *reinterpret_cast<__half2*>(out) = lo;
+            *reinterpret_cast<__half2*>(out + 2) = hi;
+          }
           norms[row71].bytes[s][c] = Pack71(lo, hi);
         }
         // Eight lanes hold one 32-wide block: absmax over them, then each

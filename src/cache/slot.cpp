@@ -5,9 +5,12 @@
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstdio>
 #include <limits>
 #include <list>
 #include <mutex>
+#include <vector>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -124,6 +127,105 @@ struct LeaseState final : MutationGuard {
   }
   // Execution is exclusive: either a foreground lease or one idle piece.
   // Row metadata remains independently synchronized for readers/persistence.
+  static bool ForegroundWhole() {
+    static const bool on = [] {
+      const char* text = std::getenv("SUPERROC_CACHE_FG_WHOLE");
+      const bool set = text != nullptr && text[0] == '1' && text[1] == '\0';
+      if (set)
+        std::fprintf(stderr, "SUPERROC_CACHE_FG_WHOLE 1 (foreground row "
+                             "preservation in one transfer)\n");
+      return set;
+    }();
+    return on;
+  }
+  static bool ForegroundBatch() {
+    static const bool on = [] {
+      const char* text = std::getenv("SUPERROC_CACHE_FG_BATCH");
+      const bool set = text != nullptr && text[0] == '1' && text[1] == '\0';
+      if (set)
+        std::fprintf(stderr, "SUPERROC_CACHE_FG_BATCH 1 (foreground preservation waits once)\n");
+      return set;
+    }();
+    return on;
+  }
+  static bool ForegroundGather() {
+    static const bool on = [] {
+      const char* text = std::getenv("SUPERROC_CACHE_FG_GATHER");
+      const bool set = text != nullptr && text[0] == '1' && text[1] == '\0';
+      if (set)
+        std::fprintf(stderr, "SUPERROC_CACHE_FG_GATHER 1 (foreground preservation as one gather copy)\n");
+      return set;
+    }();
+    return on;
+  }
+  struct Hold {
+    std::shared_ptr<RowState> rows;
+    ~Hold() {
+      std::lock_guard lock(rows->mutex);
+      --rows->readers;
+      rows->changed.notify_all();
+    }
+  };
+  struct Deferred {
+    std::shared_ptr<Hold> hold;
+    std::unique_ptr<Stream> leased;
+    std::optional<Completion> copy;
+    std::shared_ptr<RowState> rows;
+    Rows count{};
+    std::size_t bytes{};
+    Clock::time_point start{};
+  };
+  std::vector<Deferred> fg_open_;
+  std::vector<std::shared_ptr<RowState>> fg_rows_;
+  std::unique_ptr<Stream> fg_stream_;
+  bool fg_defer_{};
+  bool fg_release_{};
+  bool gather_on_{};
+  bool gather_open_{};
+  Stream* gather_stream_{};
+  void EndForegroundGather() {
+    gather_on_ = false;
+    if (!gather_open_ || !gather_stream_)
+      return;
+    auto* done = gather_stream_;
+    gather_open_ = false;
+    gather_stream_ = nullptr;
+    (void)done->EndGather();
+  }
+  void FinishDeferred(Deferred& d, bool release) {
+    if (!d.copy)
+      return;
+    if (d.copy->Wait() != TransferResult::kSucceeded)
+      throw std::runtime_error("borrowed row preservation failed");
+    d.copy.reset();
+    {
+      std::lock_guard lock(metrics_mutex);
+      metrics.foreground_bytes += d.bytes;
+      metrics.foreground_copy_ns += Nanoseconds(d.start);
+    }
+    {
+      std::lock_guard lock(d.rows->mutex);
+      d.rows->copied += d.count;
+    }
+    if (!release)
+      CheckStop();
+    std::lock_guard lock(d.rows->mutex);
+    if (d.rows->copied != d.rows->end - d.rows->first)
+      return;
+    auto charge = d.rows->reservation.Convert();
+    d.rows->charge = std::move(charge);
+    d.rows->category = d.rows->charge.Info().category;
+    d.rows->completion.fetch_or(RowState::kMaterialized, std::memory_order_release);
+    d.rows->idle_copy_failed = false;
+    d.rows->closing = false;
+    d.rows->changed.notify_all();
+  }
+  void DrainOpen() {
+    auto batch = std::move(fg_open_);
+    for (auto& d : batch)
+      if (d.copy)
+        FinishDeferred(d, fg_release_);
+  }
   bool CopyPiece(const std::shared_ptr<RowState>& r, bool idle, bool release) {
     Rows first, end;
     std::span<std::byte> buffer;
@@ -132,8 +234,12 @@ struct LeaseState final : MutationGuard {
       if (r->Materialized() || r->Retired())
         return true;
       first = r->first + r->copied;
-      const auto count =
-          spill ? spill->piece_bytes / r->row_bytes : r->end - first;
+      // SUPERROC_CACHE_FG_WHOLE=1: a foreground preservation (an admission or
+      // an overwrite waiting on it) copies the remaining rows in one transfer
+      // and one wait instead of idle-sized pieces. The bytes are the same.
+      const auto count = spill && (idle || !ForegroundWhole())
+                             ? spill->piece_bytes / r->row_bytes
+                             : r->end - first;
       end = first + std::min<Rows>(count, r->end - first);
       buffer = r->buffer.subspan(r->copied * r->row_bytes,
                                  (end - first) * r->row_bytes);
@@ -147,7 +253,10 @@ struct LeaseState final : MutationGuard {
     // Always drop it, including submission, wait and conversion failures.
     struct SourcePin {
       std::shared_ptr<RowState> rows;
+      bool active{true};
       ~SourcePin() {
+        if (!active)
+          return;
         std::lock_guard lock(rows->mutex);
         --rows->readers;
         rows->changed.notify_all();
@@ -155,7 +264,19 @@ struct LeaseState final : MutationGuard {
     } pin{r};
     if (first != end) {
       std::unique_ptr<Stream> leased_stream;
-      if (spill) {
+      if (fg_defer_ && spill && !fg_stream_) {
+        const auto stream_start = Clock::now();
+        do {
+          fg_stream_ = spill->acquire_stream();
+          if (fg_stream_)
+            break;
+          if (!release)
+            CheckStop();
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (true);
+        std::lock_guard metrics_lock(metrics_mutex);
+        metrics.stream_wait_ns += Nanoseconds(stream_start);
+      } else if (spill && !fg_defer_) {
         const auto stream_start = Clock::now();
         do {
           leased_stream = spill->acquire_stream();
@@ -171,8 +292,29 @@ struct LeaseState final : MutationGuard {
         metrics.stream_wait_ns += Nanoseconds(stream_start);
       }
       const auto start = Clock::now();
-      auto copy = adapter.CopyRowsOut(*raw, r->component, first, end, buffer,
-                                      leased_stream ? *leased_stream : stream);
+      Stream& out = fg_defer_ && fg_stream_ ? *fg_stream_
+                    : leased_stream         ? *leased_stream
+                                            : stream;
+      if (fg_defer_ && gather_on_ && !gather_open_) {
+        out.BeginGather();
+        gather_open_ = true;
+        gather_stream_ = &out;
+      }
+      auto copy = adapter.CopyRowsOut(*raw, r->component, first, end, buffer, out);
+      if (fg_defer_) {
+        Deferred d;
+        d.hold = std::make_shared<Hold>();
+        d.hold->rows = r;
+        pin.active = false;
+        d.leased = std::move(leased_stream);
+        d.copy.emplace(std::move(copy));
+        d.rows = r;
+        d.count = end - first;
+        d.bytes = buffer.size();
+        d.start = start;
+        fg_open_.push_back(std::move(d));
+        return true;
+      }
       if (copy.Wait() != TransferResult::kSucceeded)
         throw std::runtime_error("borrowed row preservation failed");
       {
@@ -212,6 +354,11 @@ struct LeaseState final : MutationGuard {
       r->changed.notify_all();
     }
     if (!r->Materialized() && !r->Retired()) {
+      if (ForegroundBatch()) {
+        fg_rows_.push_back(r);
+        r->closing = true;
+        return;
+      }
       r->closing = true;
       lock.unlock();
       try {
@@ -241,6 +388,71 @@ struct LeaseState final : MutationGuard {
     else if (!r->changed.wait(lock, stop, [&] { return r->readers == 0; }))
       throw std::runtime_error(
           "slot lease cancelled while waiting for readers");
+  }
+  void FlushBatch(bool release) {
+    auto list = std::move(fg_rows_);
+    fg_release_ = release;
+    struct Reset {
+      bool& defer;
+      ~Reset() { defer = false; }
+    } reset{fg_defer_};
+    fg_defer_ = true;
+    try {
+      for (;;) {
+        bool more = false;
+        gather_on_ = ForegroundGather();
+        for (const auto& r : list) {
+          if (!release)
+            CheckStop();
+          bool live;
+          {
+            std::lock_guard lock(r->mutex);
+            live = !r->Materialized() && !r->Retired();
+          }
+          if (!live)
+            continue;
+          (void)CopyPiece(r, false, release);
+          std::lock_guard lock(r->mutex);
+          if (!r->Materialized() && !r->Retired())
+            more = true;
+        }
+        EndForegroundGather();
+        if (fg_open_.empty())
+          break;
+        DrainOpen();
+        if (!more)
+          break;
+      }
+    } catch (...) {
+      fg_defer_ = false;
+      EndForegroundGather();
+      try {
+        DrainOpen();
+      } catch (...) {
+        fg_open_.clear();
+      }
+      fg_stream_.reset();
+      for (const auto& r : list) {
+        std::lock_guard lock(r->mutex);
+        if (r->Materialized())
+          continue;
+        r->closing = false;
+        if (release)
+          r->completion.fetch_or(RowState::kRetired, std::memory_order_release);
+        r->changed.notify_all();
+      }
+      if (!release)
+        throw;
+    }
+    fg_stream_.reset();
+    for (const auto& r : list) {
+      std::unique_lock lock(r->mutex);
+      if (release)
+        r->changed.wait(lock, [&] { return r->readers == 0; });
+      else if (!r->changed.wait(lock, stop, [&] { return r->readers == 0; }))
+        throw std::runtime_error(
+            "slot lease cancelled while waiting for readers");
+    }
   }
   void RunIdle(std::stop_token cancelled) {
     std::unique_lock lock(mutex);
@@ -328,6 +540,8 @@ struct LeaseState final : MutationGuard {
       ++it;
       Preserve(r, release);
     }
+    if (!fg_rows_.empty())
+      FlushBatch(release);
   }
   void PrepareReassignment() {
     CheckStop();
@@ -342,6 +556,8 @@ struct LeaseState final : MutationGuard {
       ++it;
       Preserve(r, false);
     }
+    if (!fg_rows_.empty())
+      FlushBatch(false);
     // Every registered range is now preserved; later guards need no scan.
     borrowed_end.clear();
     CheckStop();

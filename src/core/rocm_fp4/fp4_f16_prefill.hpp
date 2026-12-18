@@ -327,6 +327,12 @@ bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
                      hipStream_t stream,
                      std::uint32_t order = kTokGroupDefault);
 
+/// Register-weight FP4 GEMM with one plain F32 output (no q|gate split).
+/// Accepts only m == 2048, k == 4096 and a positive multiple of 128 tokens.
+bool Fp4DenseRegF16Gemm(const void* w, const __half* x, float* out,
+                        std::uint32_t n_tokens, std::uint32_t m,
+                        std::uint32_t k, bool fast, hipStream_t stream);
+
 bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
                    const float* conv_w, const float* history, float* qkvz,
                    float* convolved, std::uint32_t n_tokens, std::uint32_t m,

@@ -713,6 +713,20 @@ public:
   mutable ct::FakeAdapter* adapter{};
   bool refuse_pair{false};
   bool refuse_boundary{false};
+  bool in_pass_grid{false};
+  /// Rows the fake cannot freeze: off this alignment, or past this count.
+  std::size_t grid_alignment{128};
+  std::size_t grid_limit{4};
+  std::size_t pass_rows{16384};
+  /// Two-row blocks in the fake's pool: 4096 rows unless a test needs more.
+  std::size_t row_blocks{2048};
+  mutable std::size_t prefill_calls{0};
+  struct GridPass {
+    std::size_t first, last;
+    std::vector<std::size_t> views;
+    std::size_t late, stable;
+  };
+  mutable std::vector<GridPass> grid_passes;
   std::size_t canonical_min_pass_rows{0};
   bool partial_retention{false};
   mutable std::size_t pair_byte_queries{0};
@@ -737,6 +751,7 @@ public:
                          .final_token_advance_required = false,
                          .prefix_reuse = true,
                          .in_pass_checkpoint = true,
+                         .in_pass_grid = in_pass_grid,
                          .partial_prefill_retention = partial_retention,
                          .canonical_min_pass_rows = canonical_min_pass_rows},
         .persistence = std::nullopt};
@@ -777,11 +792,12 @@ public:
     };
     const std::size_t private_blocks = 128;
     auto blocks = std::make_shared<std::vector<Block>>();
-    auto data = std::make_shared<std::vector<std::byte>>(2048 * 16 +
+    const std::size_t rows = row_blocks;
+    auto data = std::make_shared<std::vector<std::byte>>(rows * 16 +
                                                          private_blocks * 64);
-    for (std::size_t i = 0; i < 2048 + private_blocks; ++i) {
-      const auto size = i < 2048 ? std::size_t{16} : std::size_t{64};
-      const auto offset = i < 2048 ? i * 16 : 2048 * 16 + (i - 2048) * 64;
+    for (std::size_t i = 0; i < rows + private_blocks; ++i) {
+      const auto size = i < rows ? std::size_t{16} : std::size_t{64};
+      const auto offset = i < rows ? i * 16 : rows * 16 + (i - rows) * 64;
       auto reservation =
           ledger.Reserve(cc::ResourceCategory::kBackingFree, size);
       auto bytes = std::span(*data).subspan(offset, size);
@@ -796,14 +812,21 @@ public:
       return std::make_unique<ct::FakeStream>(true);
     };
     resources->transfer_batch_size = 4;
-    resources->allocate = [blocks, data](const cc::PayloadRequest& request) {
-      for (const auto& block : *blocks) {
+    // Next fit: a scan from the first block makes a large pool quadratic.
+    auto cursor = std::make_shared<std::size_t>(0);
+    resources->allocate = [blocks, data,
+                           cursor](const cc::PayloadRequest& request) {
+      for (std::size_t n = 0; n < blocks->size(); ++n) {
+        const auto index = (*cursor + n) % blocks->size();
+        const auto& block = (*blocks)[index];
         if ((request.category == cc::ResourceCategory::kPrivateState) !=
             (block.data.size() == 64))
           continue;
         try {
           auto reservation = std::make_shared<cc::ResourceReservation>(
               block.pool.ReserveBacking(request.category));
+          if (request.category != cc::ResourceCategory::kPrivateState)
+            *cursor = index + 1;
           return ComponentCaptureBuffer{
               block.data,
               [reservation, owner = block.owner] {
@@ -851,9 +874,52 @@ public:
                           std::size_t offset,
                           std::size_t budget) const override {
     auto& s = dynamic_cast<ComponentFakeState&>(state);
-    const auto count = std::min(budget, prompt.size() - offset);
+    ++prefill_calls;
+    const auto count = std::min({budget, prompt.size() - offset, pass_rows});
     s.adapter.Append(s.slot, prompt.subspan(offset, count),
                      prompt.subspan(offset, count));
+    return {count, offset + count == prompt.size()};
+  }
+  PrefillGridClaim PrefillCheckpointGrid(
+      const TextRunnerState&, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t budget,
+      std::span<const std::size_t> points) const override {
+    PrefillGridClaim claim{
+        .rows = std::min({budget, prompt.size() - offset, pass_rows})};
+    for (const auto point : points) {
+      if (claim.views == grid_limit || point <= offset ||
+          point >= offset + claim.rows || (point - offset) % grid_alignment)
+        break;
+      ++claim.views;
+    }
+    return claim;
+  }
+  TextPrefillStep PrefillThroughGrid(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t budget, std::span<const std::size_t> grid,
+      std::size_t late, std::size_t stable,
+      const std::function<void(std::size_t)>& capture) const override {
+    auto& s = dynamic_cast<ComponentFakeState&>(state);
+    const auto count = std::min({budget, prompt.size() - offset, pass_rows});
+    grid_passes.push_back(
+        {offset, offset + count, {grid.begin(), grid.end()}, late, stable});
+    auto at = offset;
+    const auto run_to = [&](std::size_t row) {
+      const auto span = prompt.subspan(at, row - at);
+      s.adapter.Append(s.slot, span, span);
+      at = row;
+    };
+    for (const auto row : grid) {
+      run_to(row);
+      capture(row);
+    }
+    for (const auto row : {late, stable}) {
+      if (row == 0)
+        continue;
+      run_to(row);
+      capture(row);
+    }
+    run_to(offset + count);
     return {count, offset + count == prompt.size()};
   }
   std::optional<std::size_t> PrefillCheckpointBytes(
@@ -1132,6 +1198,99 @@ void TestInPassPairPlumbing() {
     Expect(at_p.cached_prompt_tokens() == tail_point,
            "the short last step published the tail point");
     at_p.Invalidate();
+  }
+}
+
+void TestGridCheckpointsRideInsideThePass() {
+  const bool late = superroc::server::SuperrocTailCaptureTokens() != 0;
+  const auto cached_at = [](TextRunnerPool& pool,
+                            const std::vector<TextRunnerToken>& prompt,
+                            std::size_t rows) {
+    // An edit right after `rows`: only a checkpoint there can serve it.
+    std::vector<TextRunnerToken> edited(prompt.begin(), prompt.begin() + rows);
+    edited.push_back(77);
+    auto request = pool.Acquire(edited, {}, {}, {}, true, rows);
+    const auto cached = request.cached_prompt_tokens();
+    request.Invalidate();
+    return cached;
+  };
+  const std::size_t size = 13384, stable = 13379;
+  std::vector<TextRunnerToken> prompt(size);
+  for (std::size_t i = 0; i < size; ++i)
+    prompt[i] = static_cast<TextRunnerToken>(1 + i % 50);
+  std::vector<std::vector<std::size_t>> reuse;
+  for (const bool in_pass : {false, true}) {
+    auto runner = std::make_shared<ComponentInPassRunner>();
+    runner->row_blocks = 16384;
+    runner->in_pass_grid = in_pass;
+    TextRunnerPool pool(runner, 1);
+    auto request = pool.Acquire(prompt, {}, {}, {}, true, stable);
+    std::size_t steps = 0;
+    while (!request.prefill_complete()) {
+      (void)request.Prefill(size);
+      ++steps;
+    }
+    if (in_pass) {
+      Expect(steps == 1 && runner->grid_passes.size() == 1 &&
+                 runner->prefill_calls == 0,
+             "grid points still cut a prompt that fits one pass");
+      const auto& pass = runner->grid_passes.front();
+      Expect(pass.first == 0 && pass.last == size && !pass.views.empty() &&
+                 std::ranges::is_sorted(pass.views) &&
+                 pass.views.back() < stable && pass.stable == stable &&
+                 (pass.late != 0) == late,
+             "the grid pass lost a view or the pair");
+    } else {
+      Expect(steps > 1 && runner->grid_passes.empty(),
+             "a runner without the capability took grid views");
+    }
+    const auto metrics = request.Commit();
+    Expect(metrics.dropped_in_pass_captures == 0, "a grid copy was dropped");
+    auto& rows = reuse.emplace_back();
+    for (const std::size_t edit :
+         {2048U, 5000U, 6144U, 8192U, 12288U, 13312U, 13379U})
+      rows.push_back(cached_at(pool, prompt, edit));
+  }
+  Expect(reuse[0] == reuse[1],
+         "in-pass grid checkpoints serve other rows than cut ones");
+  {
+    // Two passes: the first stops at the pass limit, the second starts there
+    // and still carries the rows it covers.
+    auto runner = std::make_shared<ComponentInPassRunner>();
+    runner->row_blocks = 16384;
+    runner->in_pass_grid = true;
+    runner->pass_rows = 8192;
+    TextRunnerPool pool(runner, 1);
+    auto request = pool.Acquire(prompt, {}, {}, {}, true, stable);
+    std::size_t steps = 0;
+    while (!request.prefill_complete()) {
+      (void)request.Prefill(size);
+      ++steps;
+    }
+    request.Commit();
+    Expect(steps == 2 && runner->grid_passes.size() == 2 &&
+               runner->grid_passes.front().last == 8192 &&
+               runner->grid_passes.back().first == 8192 &&
+               runner->grid_passes.back().stable == stable,
+           "a pass-row limit must be the only cut of a grid prompt");
+  }
+  {
+    // A row the runner cannot freeze stays a cut; the rows before it ride.
+    auto runner = std::make_shared<ComponentInPassRunner>();
+    runner->row_blocks = 16384;
+    runner->in_pass_grid = true;
+    runner->grid_limit = 1;
+    TextRunnerPool pool(runner, 1);
+    auto request = pool.Acquire(prompt, {}, {}, {}, true, stable);
+    while (!request.prefill_complete())
+      (void)request.Prefill(size);
+    request.Commit();
+    for (const auto& pass : runner->grid_passes)
+      Expect(pass.views.size() == 1 && pass.views.front() > pass.first &&
+                 pass.views.front() < pass.last,
+             "a refused grid row was not left to its cut");
+    Expect(cached_at(pool, prompt, 12288) == 12288,
+           "a cut behind a grid pass lost its checkpoint");
   }
 }
 
@@ -3675,6 +3834,7 @@ int main(int argc, char** argv) {
     if (::setenv("SUPERROC_TAIL_CAPTURE", "192", 1) != 0)
       return 2;
     TestInPassPairPlumbing();
+    TestGridCheckpointsRideInsideThePass();
     return 0;
   }
   TestLlamaRenderPrompt();
@@ -3692,6 +3852,7 @@ int main(int argc, char** argv) {
   TestInPassRefusalKeepsThePassShape();
   TestInPassFailureRetainsOnlyCompletedCheckpoints();
   TestInPassPairPlumbing();
+  TestGridCheckpointsRideInsideThePass();
   TestNewImageGetsAStableCheckpoint();
   TestGeneratedFrontierForksBeforeMutation();
   TestGeneratedFrontierPersistsForForks();

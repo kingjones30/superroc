@@ -283,6 +283,8 @@ struct Uploaded {
   DeviceTensor token_embd;
   DeviceTensor output;
   DeviceTensor mtp_output;
+  DeviceTensor mtp_compact_proj;
+  DeviceTensor mtp_compact_head;
   DeviceMixer hc_head;
   std::vector<DeviceLayer> layers;
   DeviceLayer mtp;
@@ -625,6 +627,19 @@ struct Uploader {
   }
 
   // Optional side views. Charge every allocation in the normal two-pass pool.
+  // SUPERROC_Q4_ATTN91=1: attention layers pack their output projection
+  // (2048 x 4096 FAST, the SSM output's shape) for the same int8 route.
+  static bool AttnOut91() {
+    static const bool on = [] {
+      const char* e = std::getenv("SUPERROC_Q4_ATTN91");
+      const bool set = e != nullptr && e[0] == '1' && e[1] == '\0';
+      if (set)
+        std::fprintf(stderr, "SUPERROC_Q4_ATTN91 1 (attention output on the packed int8 route)\n");
+      return set;
+    }();
+    return on;
+  }
+
   void Upload91(const TensorRef& t, const void*& dest, bool hc) {
     if (!ok || t.empty() || t.experts != 1 ||
         t.type !=
@@ -1198,6 +1213,8 @@ struct Uploader {
       u.layers.push_back(Layer(l, mask48, mode69));
       if ((mask91 & 1u) && l.linear)
         Upload91(l.ssm_out, u.layers.back().down91, false);
+      if ((mask91 & 1u) && !l.linear && AttnOut91())
+        Upload91(l.attn_out, u.layers.back().down91, false);
       if (mask91 & 2u) {
         Upload91(l.hc_attn.down, u.layers.back().hc_attn.down91, true);
         Upload91(l.hc_ffn.down, u.layers.back().hc_ffn.down91, true);
@@ -1317,6 +1334,9 @@ struct Uploader {
       if (!mtp->output.empty()) {
         u.mtp_output = copy_embedding(mtp->output, true);
       }
+      // Bound only under SUPERROC_FN_COMPACT_HEAD=1 (weights.cpp).
+      u.mtp_compact_proj = Copy(mtp->compact_proj);
+      u.mtp_compact_head = Copy(mtp->compact_head);
     }
     return u;
   }
@@ -1475,6 +1495,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   m->layers_ = std::move(uploaded.layers);
   m->mtp_ = uploaded.mtp;
   m->mtp_output_ = uploaded.mtp_output;
+  m->compact_proj_ = uploaded.mtp_compact_proj;
+  m->compact_head_ = uploaded.mtp_compact_head;
   m->draft_row_bytes_ = (m->mtp_output_.empty() || !DraftHeadSidecar())
                             ? m->output_row_bytes_
                             : DeviceRowBytes(m->mtp_output_);

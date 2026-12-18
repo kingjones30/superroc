@@ -211,6 +211,11 @@ each model.
   `SUPERROC_CANONICAL_CACHE=1` there is one restore point, and N moves it
   that many rows further from the prompt end; values up to 176 keep it
   inside the last pass on Flash-Next.
+- `SUPERROC_CACHE_INPASS_GRID=1` — Qwen4-35B-A3B and Flash-Next with an MTP
+  drafter: the checkpoints inside a long prompt are taken without ending the
+  prompt pass, so a prompt of up to 16,896 tokens runs as one pass. The
+  checkpoints and the reply stay the same. On by default for Qwen4-35B-A3B;
+  `0` ends a pass at each checkpoint.
 - `SUPERROC_CANONICAL_CACHE=1` — a conversation gets the same reply whether
   the server saw it turn by turn or reads it in one request: a finished
   request leaves only prompt checkpoints, the next one reads the previous

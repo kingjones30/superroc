@@ -430,6 +430,67 @@ void CheckInPassPair(const std::shared_ptr<qfn::Model>& model, bool mtp,
           "pair boundary restore sampled continuation differs");
   std::cout << (mtp ? "MTP" : "AR") << ",in_pass_pair,PASS\n";
 }
+// Grid in-pass capture against the layout it replaces: a pass ending at each
+// grid row, then the pair's pass. One pass freezes the same rows. Every view
+// holds the bytes the cut layout stores there, both reach the same frontier,
+// and a conversation restored from a grid view continues like the cut one.
+void CheckInPassGrid(const std::shared_ptr<qfn::Model>& model,
+                     std::span<const std::int32_t> prompt) {
+  superroc::hip::TransferPool streams(2);
+  qfn::ContinuationAdapter adapter(model,
+                                   superroc::core::SessionMode::kSpeculative,
+                                   16384, {'g', 'r', 'i', 'd'});
+  Guard source_guard, reference_guard;
+  auto source = adapter.CreateSlot(source_guard);
+  auto reference = adapter.CreateSlot(reference_guard);
+  auto& a = adapter.GetSession(*source);
+  auto& b = adapter.GetSession(*reference);
+  std::string error;
+  const std::vector<std::uint32_t> grid{2048, 4096, 6144, 8192};
+  const std::uint32_t p = 9600, s = 9739;
+  const auto whole = prompt.first(s + 5);
+  std::vector<std::uint32_t> boundaries(grid);
+  boundaries.insert(boundaries.end(), {p, s});
+  std::vector<Checkpoint> inside, cut;
+  std::vector<std::uint32_t> order;
+  adapter.PrefillThroughGrid(
+      *source, whole, grid, p, s, {}, [&](std::uint32_t boundary) {
+        order.push_back(boundary);
+        inside.push_back(Capture(adapter, *source, streams));
+      });
+  Require(order == boundaries, "grid consumers ran out of order");
+  Require(a.Position() == whole.size(), "grid capture changed the frontier");
+  for (const auto row : grid) {
+    Require(b.Sync(prompt.first(row), &error), error);
+    cut.push_back(Capture(adapter, *reference, streams));
+  }
+  adapter.PrefillThroughPair(*reference, whole, p, s, [&](std::uint32_t) {
+    cut.push_back(Capture(adapter, *reference, streams));
+  });
+  Require(inside.size() == boundaries.size() && cut.size() == inside.size(),
+          "a grid view is missing");
+  for (std::size_t i = 0; i < inside.size(); ++i) {
+    const auto at = " at row " + std::to_string(boundaries[i]);
+    Require(inside[i].positions == cut[i].positions,
+            "grid view positions differ from the cut layout" + at);
+    Require(inside[i].bytes == cut[i].bytes,
+            "grid view bytes differ from the cut layout" + at);
+  }
+  SameLogits(a, b);
+  Require(Decode(a, 24, true) == Decode(b, 24, true),
+          "the reply after a grid pass differs from the cut layout");
+  // The third grid row, restored on both sides, then the rest of the prompt.
+  Load(adapter, *source, inside[2], streams);
+  Load(adapter, *reference, cut[2], streams);
+  Require(adapter.Validate(*source, inside[2].positions) &&
+              adapter.Validate(*reference, cut[2].positions),
+          "component grid restore rejected");
+  Require(a.Sync(whole, &error) && b.Sync(whole, &error), error);
+  SameLogits(a, b);
+  Require(Decode(a, 24, true) == Decode(b, 24, true),
+          "the reply after a grid restore differs from the cut layout");
+  std::cout << "MTP,in_pass_grid,PASS\n";
+}
 void CheckTransferAndGuardLifetime(const std::shared_ptr<qfn::Model>& model,
                                    bool mtp,
                                    std::span<const std::int32_t> prompt) {
@@ -975,17 +1036,20 @@ int main(int argc, char** argv) {
       argc == 6 && std::string_view(argv[5]) == "--image-only";
   const bool in_pass_only =
       argc == 6 && std::string_view(argv[5]) == "--in-pass-only";
+  const bool grid_only =
+      argc == 6 && std::string_view(argv[5]) == "--grid-only";
   const bool policy_only =
       argc == 6 && std::string_view(argv[5]) == "--policy-only";
   const bool reuse_only =
       argc == 6 && std::string_view(argv[5]) == "--reuse-only";
-  if ((argc != 5 && !guard_only && !image_only && !in_pass_only &&
+  if ((argc != 5 && !guard_only && !image_only && !in_pass_only && !grid_only &&
        !policy_only && !reuse_only) ||
       std::string_view(argv[1]) != "--model" ||
       std::string_view(argv[3]) != "--mtp-model") {
     std::cerr << "Usage: continuation_adapter_test --model FIRST.gguf "
                  "--mtp-model MTP.gguf "
-                 "[--guard-only|--image-only|--in-pass-only|--policy-only|"
+                 "[--guard-only|--image-only|--in-pass-only|--grid-only|"
+                 "--policy-only|"
                  "--reuse-only]\n";
     return 77;
   }
@@ -1023,6 +1087,10 @@ int main(int argc, char** argv) {
     Require(sampled_tail && sampled_tail->size() < 8203, error);
     std::copy(sampled_tail->begin(), sampled_tail->end(),
               prompt.begin() + 8203 - sampled_tail->size());
+    if (grid_only) {
+      CheckInPassGrid(model, prompt);
+      return 0;
+    }
     if (!image_only && !in_pass_only) {
       CheckTransferAndGuardLifetime(model, false, prompt);
       CheckTransferAndGuardLifetime(model, true, prompt);
@@ -1034,6 +1102,7 @@ int main(int argc, char** argv) {
       CheckInPass(model, true, prompt);
       CheckInPassPair(model, false, prompt);
       CheckInPassPair(model, true, prompt);
+      CheckInPassGrid(model, prompt);
     }
     if (in_pass_only)
       return 0;
