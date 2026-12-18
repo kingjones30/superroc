@@ -479,6 +479,9 @@ public:
   }
   /// Muse Glimmer channel parse (to=self / to=user / tool), not <think>.
   [[nodiscard]] virtual bool MuseChannelParse() const { return false; }
+  /// Gemma 4 thought channel parse (<|channel>thought ... <channel|>), not
+  /// <think>.
+  [[nodiscard]] virtual bool Gemma4ChannelParse() const { return false; }
   /// LFM2: LFM2.5 pythonic tool-call parse, not <tool_call> XML.
   [[nodiscard]] virtual bool Lfm2PythonicTools() const { return false; }
   /// Inkling 2: <|message_model|> block-stream parse, not <tool_call> XML.

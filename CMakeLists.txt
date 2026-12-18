@@ -328,6 +328,20 @@ if(ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/cli/serve/raon1_text_runner.cpp)
 endif()
 
+# Gemma 4 (dense). Its engine, like Raon-1 mini's, is ROCm-only
+# (src/models/gemma4/CMakeLists.txt builds superroc_gemma4_gpu only under
+# ENGINE_ENABLE_HIP, EXCLUDE_FROM_ALL: linking it here is what pulls it into
+# the default build now that the server reaches it). The runner joins the
+# serve text sources beside the Raon-1 runner, the same way.
+set(SUPERROC_GEMMA4_TEXT_RUNNER_SOURCE)
+if(ENGINE_ENABLE_HIP)
+  list(APPEND SUPERROC_SERVE_TEXT_SOURCES
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/gemma4_text_runner.cpp)
+  list(APPEND SUPERROC_SERVE_TEXT_LIBRARIES superroc_gemma4_gpu)
+  set(SUPERROC_GEMMA4_TEXT_RUNNER_SOURCE
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/gemma4_text_runner.cpp)
+endif()
+
 add_executable(superroc
   src/cli/main.cpp
   src/cli/banner.cpp
@@ -344,6 +358,7 @@ add_executable(superroc
   src/cli/serve/nanbeige_chat.cpp
   ${PROJECT_SOURCE_DIR}/src/cli/serve/ling3_text_runner.cpp
   ${SUPERROC_RAON1_TEXT_RUNNER_SOURCE}
+  ${SUPERROC_GEMMA4_TEXT_RUNNER_SOURCE}
   src/eval/http_client.cpp
 )
 target_link_libraries(superroc PRIVATE superroc_cache superroc_diagnostics superroc_core superroc_llm_cli superroc_http superroc_recipe CURL::libcurl)
@@ -624,6 +639,23 @@ if (BUILD_TESTING)
   add_test(NAME openai_chat_cut_test COMMAND openai_chat_cut_test)
   set_tests_properties(openai_chat_cut_test PROPERTIES
     LABELS "cpu;server;api;openai;streaming;tools")
+
+  # Gemma 4: the template's tool_call blocks become OpenAI tool_calls.
+  # Recorded and handwritten gemma4 replies, buffered and split across
+  # streaming pieces, against the OpenAI reply JSON.
+  add_executable(gemma4_tool_parse_test
+    tests/cli/gemma4_tool_parse_test.cpp
+    src/cli/serve/logging.cpp
+    src/cli/serve/openai_chat.cpp
+    src/cli/serve/lfm2_tool_parse.cpp
+    src/models/gemma4/reasoning.cpp
+    src/models/deepseek_v4_flash/chat_template.cpp
+    src/models/deepseek_v4_flash/tool_calls.cpp
+  )
+  target_link_libraries(gemma4_tool_parse_test PRIVATE superroc_core)
+  add_test(NAME gemma4_tool_parse_test COMMAND gemma4_tool_parse_test)
+  set_tests_properties(gemma4_tool_parse_test PROPERTIES
+    LABELS "cpu;server;api;openai;streaming;tools;gemma4")
 
   add_executable(quote_tracker_test tests/cli/quote_tracker_test.cpp)
   target_link_libraries(quote_tracker_test PRIVATE superroc_core)

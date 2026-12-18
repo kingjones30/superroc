@@ -26,8 +26,11 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
+#include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/models/gemma4/hip/gemma4_ops.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
 
@@ -77,6 +80,23 @@ public:
   }
   DeviceBuffer(const DeviceBuffer&) = delete;
   DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+  DeviceBuffer(DeviceBuffer&& other) noexcept
+      : ptr_(other.ptr_), count_(other.count_) {
+    other.ptr_ = nullptr;
+    other.count_ = 0;
+  }
+  DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
+    if (this != &other) {
+      if (ptr_ != nullptr) {
+        (void)hipFree(ptr_);
+      }
+      ptr_ = other.ptr_;
+      count_ = other.count_;
+      other.ptr_ = nullptr;
+      other.count_ = 0;
+    }
+    return *this;
+  }
   [[nodiscard]] T* get() const { return static_cast<T*>(ptr_); }
   [[nodiscard]] bool valid() const { return ptr_ != nullptr; }
   bool Upload(const std::vector<T>& h) {
@@ -477,6 +497,171 @@ void TestCost() {
               kTimedLaunches, kDim);
 }
 
+/// Grouped q/k/v verify against three separate verify_m_xq launches.
+/// Activations are random floats; both sides quantise them to Q8_1 with the
+/// same per-32 recipe, then the grouped launch's y is compared byte for byte.
+/// Weights are the real projection shapes (sliding q 4096, k/v 2048; full q
+/// 8192, k 1024; every matrix is 2816 wide). N runs from 2 to 16.
+void TestQkvGroup() {
+  const int before = g_failures;
+  constexpr int kK = 2816;
+  constexpr int kQtype = SUPERROC_FP4_Q4_0_ROCMFP4;
+  const std::size_t rb = superroc_fp4_row_bytes(kQtype, kK);
+  Check(rb == static_cast<std::size_t>(kK / 32) * 18, "fp4 row bytes");
+  if (superroc_fp4_verify_m_reserve(16 * kK) != SUPERROC_FP4_OK) {
+    Check(false, "verify reserve");
+    return;
+  }
+  const auto refused = gpu::Gemma4Status::kBadArgument;
+  Check(gpu::Gemma4QkvVerifyGroup(kQtype, nullptr, 3, nullptr, nullptr, nullptr,
+                                  kK, 4, nullptr) == refused,
+        "qkv group refuses null arguments");
+  Check(gpu::Gemma4QkvVerifyGroup(kQtype, nullptr, 3, nullptr, nullptr, nullptr,
+                                  kK, 1, nullptr) == refused,
+        "qkv group refuses m outside 2..16");
+
+  struct Shape {
+    const char* name;
+    int nq;
+    int nk;
+    int nv;
+  };
+  const Shape shapes[] = {
+      {"sliding", 4096, 2048, 2048},
+      {"full", 8192, 1024, 0},
+  };
+  Rng rng(0x514B5601ULL);
+  for (const Shape& shape : shapes) {
+    const int outs[3] = {shape.nq, shape.nk, shape.nv};
+    const int count = shape.nv > 0 ? 3 : 2;
+    std::vector<std::uint8_t> host_w[3];
+    DeviceBuffer<std::uint8_t> dev_w[3] = {
+        DeviceBuffer<std::uint8_t>(1),
+        DeviceBuffer<std::uint8_t>(1),
+        DeviceBuffer<std::uint8_t>(1),
+    };
+    bool weights_ok = true;
+    for (int i = 0; i < count; ++i) {
+      host_w[i].assign(static_cast<std::size_t>(outs[i]) * rb + 64, 0);
+      for (std::size_t b = 0; b < static_cast<std::size_t>(outs[i]) * rb; ++b) {
+        host_w[i][b] = static_cast<std::uint8_t>(rng.Next());
+      }
+      DeviceBuffer<std::uint8_t> uploaded(host_w[i].size());
+      if (!uploaded.valid() || !uploaded.Upload(host_w[i])) {
+        weights_ok = false;
+        break;
+      }
+      dev_w[i] = std::move(uploaded);
+    }
+    if (!weights_ok) {
+      Check(false, std::string("qkv weights ") + shape.name);
+      return;
+    }
+    DeviceBuffer<float> x(static_cast<std::size_t>(16) * kK);
+    DeviceBuffer<std::int8_t> xq(static_cast<std::size_t>(16) * kK);
+    DeviceBuffer<float> xd(static_cast<std::size_t>(16) * (kK / 32));
+    const std::size_t yv_n =
+        shape.nv > 0 ? static_cast<std::size_t>(16) * outs[2] : 1;
+    DeviceBuffer<float> y_ref[3] = {
+        DeviceBuffer<float>(static_cast<std::size_t>(16) * outs[0]),
+        DeviceBuffer<float>(static_cast<std::size_t>(16) * outs[1]),
+        DeviceBuffer<float>(yv_n),
+    };
+    DeviceBuffer<float> y_got[3] = {
+        DeviceBuffer<float>(static_cast<std::size_t>(16) * outs[0]),
+        DeviceBuffer<float>(static_cast<std::size_t>(16) * outs[1]),
+        DeviceBuffer<float>(yv_n),
+    };
+    DeviceBuffer<float> y_slot(static_cast<std::size_t>(16) * outs[0]);
+    if (!x.valid() || !xq.valid() || !xd.valid() || !y_slot.valid()) {
+      Check(false, std::string("qkv buffers ") + shape.name);
+      return;
+    }
+    for (int i = 0; i < count; ++i) {
+      if (!y_ref[i].valid() || !y_got[i].valid()) {
+        Check(false, std::string("qkv y buffers ") + shape.name);
+        return;
+      }
+    }
+    for (int n = 2; n <= 16; ++n) {
+      std::vector<float> hx(static_cast<std::size_t>(n) * kK);
+      for (std::size_t i = 0; i < hx.size(); ++i) {
+        const double exponent = 8.0 * (2.0 * rng.Uniform() - 1.0);
+        hx[i] = static_cast<float>(static_cast<double>(rng.Normal()) *
+                                   std::exp2(exponent));
+      }
+      hx[0] = 0.0F;
+      hx[1] = -4.0F;
+      hx[31] = 3.0e3F;
+      if (n > 1) {
+        hx[static_cast<std::size_t>(kK) + 7] = -2.0e3F;
+      }
+      if (!x.Upload(hx)) {
+        return;
+      }
+      const std::string tag =
+          std::string("qkv-group ") + shape.name + " N=" + std::to_string(n);
+      const int qrc =
+          superroc_fp4_gemv_verify_m(kQtype, dev_w[0].get(), x.get(),
+                                     y_slot.get(), kK, outs[0], n, nullptr);
+      if (qrc != SUPERROC_FP4_OK) {
+        Check(false, tag + " verify_m rc " + std::to_string(qrc));
+        return;
+      }
+      bool ref_ok = true;
+      for (int i = 0; i < count; ++i) {
+        const int rc = superroc_fp4_gemv_verify_m_xq(kQtype, dev_w[i].get(),
+                                                     x.get(), y_ref[i].get(),
+                                                     kK, outs[i], n, nullptr);
+        if (rc != SUPERROC_FP4_OK) {
+          Check(false, tag + " verify_m_xq " + std::to_string(i) + " rc " +
+                           std::to_string(rc));
+          ref_ok = false;
+          break;
+        }
+      }
+      if (!ref_ok) {
+        return;
+      }
+      gpu::Gemma4QkvDesc desc[3];
+      for (int i = 0; i < count; ++i) {
+        desc[i] = {dev_w[i].get(), rb, outs[i], y_got[i].get()};
+      }
+      const gpu::Gemma4Status st = gpu::Gemma4QkvVerifyGroup(
+          kQtype, desc, count, x.get(), xq.get(), xd.get(), kK, n, nullptr);
+      Check(st == gpu::Gemma4Status::kOk, tag + " launch");
+      if (st != gpu::Gemma4Status::kOk) {
+        return;
+      }
+      if (!HipOk(hipDeviceSynchronize(), "qkv group sync")) {
+        return;
+      }
+      for (int i = 0; i < count; ++i) {
+        const std::size_t nout = static_cast<std::size_t>(n) * outs[i];
+        std::vector<float> href(nout);
+        std::vector<float> hgot(nout);
+        if (!HipOk(hipMemcpy(href.data(), y_ref[i].get(), nout * sizeof(float),
+                             hipMemcpyDeviceToHost),
+                   "qkv ref download") ||
+            !HipOk(hipMemcpy(hgot.data(), y_got[i].get(), nout * sizeof(float),
+                             hipMemcpyDeviceToHost),
+                   "qkv got download")) {
+          return;
+        }
+        const char* which = i == 0 ? "q" : (i == 1 ? "k" : "v");
+        CheckSameBits(tag + " " + which, href, hgot);
+      }
+      if (g_failures == before) {
+        std::printf("%s: byte-identical (%d matrices)\n", tag.c_str(), count);
+      } else {
+        return;
+      }
+    }
+  }
+  std::printf("%s qkv group N=2..16 sliding and full\n",
+              g_failures == before ? "PASS" : "FAIL");
+}
+
 void TestArgumentChecks() {
   const int before = g_failures;
   Check(gpu::Gemma4AttnTail(nullptr, nullptr, nullptr, nullptr, nullptr, 1.0F,
@@ -510,6 +695,7 @@ int main() {
   }
   TestArgumentChecks();
   TestBitIdentity();
+  TestQkvGroup();
   TestCost();
   std::printf("RESULT %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;

@@ -323,6 +323,19 @@ bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
                      hipStream_t stream,
                      std::uint32_t order = kTokGroupDefault);
 
+/// Register-weight FP4 GEMM with one plain F32 output (no q|gate split):
+/// the same tile as Fp4SplitF16Gemm launched with the plain epilogue.
+/// Shapes: a positive multiple of 128 tokens, m and k multiples of 256.
+/// plain=false selects the kernel's split-store epilogue, which is not a
+/// dense output; only plain=true is a valid dense GEMM.
+/// order is the GridTile launch order the kernel's trailing argument takes
+/// (every order returns the same bits); 1 = the order this launcher passed
+/// before the parameter existed.
+bool Fp4DenseRegF16Gemm(const void* w, const __half* x, float* out,
+                        std::uint32_t n_tokens, std::uint32_t m,
+                        std::uint32_t k, bool fast, hipStream_t stream,
+                        bool plain = true, std::uint32_t order = 1u);
+
 bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
                    const float* conv_w, const float* history, float* qkvz,
                    float* convolved, std::uint32_t n_tokens, std::uint32_t m,

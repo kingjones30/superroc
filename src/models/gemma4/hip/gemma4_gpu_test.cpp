@@ -39,6 +39,13 @@
 //   gemma4_gpu_test FILE --prompt-vs-step IDS.bin --lens "64 1024 2049"
 //       per length, the last row's logits of the prompt pass against the
 //       same ids through decode steps (KL, relative error, top-1).
+//   gemma4_gpu_test FILE --split-check IDS.bin --cut K
+//                   [--cuts "K1 K2 ..."]
+//       one Prefill over all ids against Prefill(0..cut) + Prefill(cut..end)
+//       per cut; the final logits comparison reports bit-identical yes or no,
+//       and with the prompt capture on also every block and stage. Exit 1
+//       on any difference. --plant-split-diff flips one bit of the split
+//       pass's first logit (a test of the check itself: must exit 1).
 //   gemma4_gpu_test FILE --state IDS.bin [--starts "300 1100 2100"]
 //       snapshot, restore (cold and over a warm session) and rollback must
 //       replay bit-identical logits; refusals fail closed.
@@ -107,6 +114,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -139,6 +147,10 @@ constexpr double kBlockTolerance = 1e-4;
 
 /// --inject NAME: a deliberate defect (gate calibration, CONTRACT 9.1).
 g4::EngineInject g_inject = g4::EngineInject::kNone;
+// --ring-poison: PoisonRingForTest before the split check's snapshot
+// restore, so rows the snapshot does not carry are NaN instead of
+// stale-but-plausible memory.
+bool g_ring_poison = false;
 
 /// --draft-fallback off disables the miss window (measurement only).
 bool g_draft_fallback = true;
@@ -1439,6 +1451,518 @@ int Perplexity(const std::string& model, const std::string& ids_path,
   return 0;
 }
 
+/// Split prefill check (diagnostic only): one Prefill over all ids against
+/// Prefill(0..cut) + Prefill(cut..end) per cut, both with the engine trace
+/// on. Every traced tensor is compared over the rows at and after cut; the
+/// final logits are compared for bit-identical yes or no. With the prompt
+/// capture on, the capture files of the one-pass and the split pass are also
+/// compared per block and stage for bit-identical yes or no. Exit 1 when any
+/// final-logit bit or any capture stage differs, else 0.
+int SplitCheck(const std::string& model, const std::string& ids_path,
+               const std::vector<std::uint32_t>& cuts, bool plant_diff) {
+  std::vector<std::int32_t> ids;
+  {
+    File f = Open(ids_path, "rb");
+    std::int32_t v = 0;
+    while (f && std::fread(&v, sizeof(v), 1, f.get()) == 1) {
+      ids.push_back(v);
+    }
+  }
+  const std::size_t n = ids.size();
+  if (n < 2 || cuts.empty()) {
+    std::printf("RESULT split-check: %zu ids, %zu cuts (need ids and cuts)\n",
+                n, cuts.size());
+    return 1;
+  }
+  for (const auto cut : cuts) {
+    if (cut == 0 || cut >= n) {
+      std::printf("RESULT split-check: %zu ids, cut %u (need 0 < cut < n)\n", n,
+                  cut);
+      return 1;
+    }
+  }
+  ids[0] = 2;
+  std::string error;
+  g4::EngineOptions opt;
+  opt.max_context =
+      std::max<std::uint32_t>(static_cast<std::uint32_t>(n), 1024);
+  opt.inject = g_inject;
+  auto engine = g4::Engine::Load(model, opt, &error);
+  if (!engine) {
+    std::printf("RESULT split-check: load: %s\n", error.c_str());
+    return 1;
+  }
+  const char* orig_dir = ::getenv("SUPERROC_G4_PROMPT_CAPTURE");
+  const std::string base_dir = (orig_dir != nullptr) ? orig_dir : "";
+  const bool capture_on = !base_dir.empty();
+  const char* orig_from = ::getenv("SUPERROC_G4_PROMPT_CAPTURE_FROM");
+  const std::string orig_from_str = (orig_from != nullptr) ? orig_from : "";
+  const bool have_orig_from = orig_from != nullptr;
+  const std::size_t v = engine->config().vocab_size;
+  const std::uint32_t blocks = engine->config().block_count;
+  const std::size_t hidden = engine->config().hidden_size;
+  const std::uint32_t heads = engine->config().num_heads;
+  int rc = 0;
+  for (const auto cut : cuts) {
+    std::string one_dir;
+    std::string split_dir;
+    bool capture_this_cut = false;
+    if (capture_on) {
+      one_dir = base_dir + "/one_" + std::to_string(cut);
+      split_dir = base_dir + "/split_" + std::to_string(cut);
+      std::error_code ec;
+      std::filesystem::remove_all(one_dir, ec);
+      std::filesystem::remove_all(split_dir, ec);
+      std::filesystem::create_directories(one_dir, ec);
+      if (!ec) {
+        std::filesystem::create_directories(split_dir, ec);
+      }
+      if (!ec) {
+        capture_this_cut = true;
+        ::setenv("SUPERROC_G4_PROMPT_CAPTURE_FROM", std::to_string(cut).c_str(),
+                 1);
+      } else {
+        std::printf("SPLIT_CHECK cut %u: capture mkdir failed, per-block off\n",
+                    cut);
+      }
+    }
+    std::vector<float> logits_one(v), logits_split(v);
+    std::map<std::string, std::vector<float>> trace_one, trace_split;
+    std::map<std::string, std::size_t> width_one, width_split;
+    auto collector = [](std::map<std::string, std::vector<float>>* out,
+                        std::map<std::string, std::size_t>* widths) {
+      return [out, widths](std::int32_t blk, const char* name, const float* d,
+                           std::size_t w, std::size_t r) {
+        const std::string key =
+            std::to_string(blk) + ":" + (name != nullptr ? name : "?");
+        auto& vec = (*out)[key];
+        vec.insert(vec.end(), d, d + w * r);
+        if (!widths->count(key)) {
+          (*widths)[key] = w;
+        }
+      };
+    };
+    if (capture_this_cut) {
+      ::setenv("SUPERROC_G4_PROMPT_CAPTURE", one_dir.c_str(), 1);
+    }
+    engine->Reset();
+    engine->SetTrace(collector(&trace_one, &width_one));
+    if (!engine->Prefill(ids.data(), n, logits_one.data(), &error)) {
+      engine->SetTrace(nullptr);
+      std::printf("RESULT split-check: one-pass prefill: %s\n", error.c_str());
+      rc = 1;
+      break;
+    }
+    engine->SetTrace(nullptr);
+    engine->Reset();
+    if (!engine->Prefill(ids.data(), cut, nullptr, &error)) {
+      std::printf("RESULT split-check: head prefill(0..%u): %s\n", cut,
+                  error.c_str());
+      rc = 1;
+      break;
+    }
+    // Snapshot at the cut: the round trip below restores into a fresh
+    // session and prefills the tail from the restored state, which reads
+    // ring rows the snapshot does not carry (16-aligned tiles start up to
+    // 15 rows below the restored window start).
+    std::vector<std::uint8_t> snap_head;
+    if (!engine->SaveSnapshot(snap_head, &error)) {
+      std::printf("RESULT split-check: snapshot save at cut %u: %s\n", cut,
+                  error.c_str());
+      rc = 1;
+      break;
+    }
+    if (capture_this_cut) {
+      ::setenv("SUPERROC_G4_PROMPT_CAPTURE", split_dir.c_str(), 1);
+    }
+    engine->SetTrace(collector(&trace_split, &width_split));
+    if (!engine->Prefill(ids.data() + cut, n - cut, logits_split.data(),
+                         &error)) {
+      engine->SetTrace(nullptr);
+      std::printf("RESULT split-check: tail prefill(%u..%zu): %s\n", cut, n,
+                  error.c_str());
+      rc = 1;
+      break;
+    }
+    engine->SetTrace(nullptr);
+    std::size_t traced_tensors = 0;
+    double worst_rel = 0.0;
+    std::string worst_key;
+    bool first_reported = false;
+    std::string first_key;
+    double first_rel = 0.0;
+    for (const auto& [key, one] : trace_one) {
+      const auto it = trace_split.find(key);
+      if (it == trace_split.end()) {
+        std::printf("SPLIT_CHECK cut %u %s: missing in the split pass\n", cut,
+                    key.c_str());
+        continue;
+      }
+      const std::size_t w = width_one[key];
+      if (w == 0 || w != width_split[key]) {
+        std::printf("SPLIT_CHECK cut %u %s: width %zu vs %zu\n", cut,
+                    key.c_str(), w, width_split[key]);
+        continue;
+      }
+      const std::size_t rows_one = one.size() / w;
+      const std::size_t rows_split = it->second.size() / w;
+      if (rows_one != n || rows_split != n - cut) {
+        std::printf("SPLIT_CHECK cut %u %s: rows %zu vs %zu (n %zu)\n", cut,
+                    key.c_str(), rows_one, rows_split, n);
+        continue;
+      }
+      ++traced_tensors;
+      double sq_c = 0.0, sq_d = 0.0;
+      for (std::size_t i = 0; i < it->second.size(); ++i) {
+        const double a = one[static_cast<std::size_t>(cut) * w + i];
+        const double b = it->second[i];
+        sq_c += a * a;
+        const double d = b - a;
+        sq_d += d * d;
+      }
+      const double rel = std::sqrt(sq_d / std::max(sq_c, 1e-30));
+      std::printf("SPLIT_CHECK cut %u %s: max rel %.3e over %zu rows\n", cut,
+                  key.c_str(), rel, rows_split);
+      if (rel > worst_rel) {
+        worst_rel = rel;
+        worst_key = key;
+      }
+      if (!first_reported && rel > 0.0) {
+        first_reported = true;
+        first_key = key;
+        first_rel = rel;
+      }
+    }
+    for (const auto& kv : trace_split) {
+      if (!trace_one.count(kv.first)) {
+        std::printf("SPLIT_CHECK cut %u %s: missing in the one-pass\n", cut,
+                    kv.first.c_str());
+      }
+    }
+    if (plant_diff && v > 0) {
+      // Test of this check itself: one flipped low bit in the split pass's
+      // first logit, before the comparison, must be reported as a
+      // difference by the comparison below.
+      std::uint32_t bits = 0;
+      std::memcpy(&bits, &logits_split[0], sizeof(bits));
+      bits ^= 1U;
+      std::memcpy(&logits_split[0], &bits, sizeof(bits));
+    }
+    double sq_c = 0.0, sq_d = 0.0;
+    std::size_t first_idx = v;
+    for (std::size_t i = 0; i < v; ++i) {
+      const double a = logits_one[i];
+      const double b = logits_split[i];
+      sq_c += a * a;
+      const double d = b - a;
+      sq_d += d * d;
+      if (first_idx == v &&
+          std::memcmp(&logits_one[i], &logits_split[i], sizeof(float)) != 0) {
+        first_idx = i;
+      }
+    }
+    const double logits_rel = std::sqrt(sq_d / std::max(sq_c, 1e-30));
+    std::printf("SPLIT_CHECK cut %u: traced tensors %zu\n", cut,
+                traced_tensors);
+    if (traced_tensors == 0) {
+      std::printf(
+          "SPLIT_CHECK cut %u: no traced tensors in either pass (the "
+          "prefill path is untraced)\n",
+          cut);
+    } else if (!worst_key.empty()) {
+      std::printf("SPLIT_CHECK cut %u: worst %s rel %.3e\n", cut,
+                  worst_key.c_str(), worst_rel);
+    }
+    if (first_reported) {
+      std::printf("SPLIT_CHECK cut %u: first differs %s rel %.3e\n", cut,
+                  first_key.c_str(), first_rel);
+    }
+    const bool logits_identical = first_idx >= v;
+    std::printf("SPLIT_CHECK cut %u: final logits rel %.3e top1 %s\n", cut,
+                logits_rel,
+                Argmax(logits_one.data(), v) == Argmax(logits_split.data(), v)
+                    ? "same"
+                    : "DIFFERS");
+    if (logits_identical) {
+      std::printf("SPLIT_CHECK cut %u: final logits bit-identical yes\n", cut);
+    } else {
+      std::printf(
+          "SPLIT_CHECK cut %u: final logits bit-identical no, first index %zu "
+          "%.8g vs %.8g\n",
+          cut, first_idx, logits_one[first_idx], logits_split[first_idx]);
+      rc = 1;
+    }
+    if (!capture_this_cut) {
+      std::printf("SPLIT_CHECK cut %u: capture off, per-block skipped\n", cut);
+    } else {
+      auto read_floats = [](const std::string& path,
+                            std::vector<float>* out) -> bool {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (f == nullptr) {
+          return false;
+        }
+        if (std::fseek(f, 0, SEEK_END) != 0) {
+          std::fclose(f);
+          return false;
+        }
+        const long end = std::ftell(f);
+        if (end < 0) {
+          std::fclose(f);
+          return false;
+        }
+        std::rewind(f);
+        out->resize(static_cast<std::size_t>(end) / sizeof(float));
+        const std::size_t got =
+            std::fread(out->data(), sizeof(float), out->size(), f);
+        std::fclose(f);
+        return got == out->size();
+      };
+      const char* stages[3] = {"pattn", "pattn_out", "pf"};
+      std::size_t stage_total = 0;
+      std::size_t stage_identical = 0;
+      std::string first_stage_key;
+      double first_stage_rel = 0.0;
+      double first_stage_max = 0.0;
+      for (std::uint32_t il = 0; il < blocks; ++il) {
+        const std::size_t qw =
+            static_cast<std::size_t>(heads) * engine->config().HeadDim(il);
+        for (int s = 0; s < 3; ++s) {
+          const char* st = stages[s];
+          const std::size_t w =
+              (s == 0) ? qw : static_cast<std::size_t>(hidden);
+          const std::string one_path =
+              one_dir + "/b" + std::to_string(il) + "-" + st + ".f32";
+          const std::string split_path =
+              split_dir + "/b" + std::to_string(il) + "-" + st + ".f32";
+          ++stage_total;
+          std::vector<float> a;
+          std::vector<float> b;
+          const bool ok_a = read_floats(one_path, &a);
+          const bool ok_b = read_floats(split_path, &b);
+          if (!ok_a || !ok_b) {
+            std::printf(
+                "SPLIT_CHECK cut %u block %u stage %s: bit-identical no "
+                "(missing %s%s%s)\n",
+                cut, il, st, ok_a ? "" : "one", (!ok_a && !ok_b) ? "+" : "",
+                ok_b ? "" : "split");
+            continue;
+          }
+          if (a.size() != b.size()) {
+            std::printf(
+                "SPLIT_CHECK cut %u block %u stage %s: bit-identical no "
+                "(size %zu vs %zu)\n",
+                cut, il, st, a.size(), b.size());
+            continue;
+          }
+          double c2 = 0.0, d2 = 0.0, mx = 0.0;
+          bool same = true;
+          for (std::size_t i = 0; i < a.size(); ++i) {
+            const double av = a[i];
+            const double bv = b[i];
+            c2 += av * av;
+            const double dd = bv - av;
+            if (dd != 0.0) {
+              same = false;
+            }
+            d2 += dd * dd;
+            const double ad = dd < 0 ? -dd : dd;
+            if (ad > mx) {
+              mx = ad;
+            }
+          }
+          const double rel = std::sqrt(d2 / std::max(c2, 1e-30));
+          const std::size_t rows = (w == 0) ? 0 : a.size() / w;
+          if (same) {
+            ++stage_identical;
+          } else if (first_stage_key.empty()) {
+            first_stage_key = "block " + std::to_string(il) + " stage " + st;
+            first_stage_rel = rel;
+            first_stage_max = mx;
+          }
+          std::printf(
+              "SPLIT_CHECK cut %u block %u stage %s: bit-identical %s rel "
+              "%.3e max %.3e rows %zu\n",
+              cut, il, st, same ? "yes" : "no", rel, mx, rows);
+        }
+      }
+      const bool all_same = stage_identical == stage_total && stage_total > 0;
+      if (!all_same) {
+        rc = 1;
+      }
+      std::printf(
+          "SPLIT_CHECK cut %u: capture blocks %u stages 3 bit-identical %s "
+          "(%zu/%zu)\n",
+          cut, blocks, all_same ? "yes" : "no", stage_identical, stage_total);
+      if (!all_same && !first_stage_key.empty()) {
+        std::printf(
+            "SPLIT_CHECK cut %u: first capture diff %s rel %.3e max "
+            "%.3e\n",
+            cut, first_stage_key.c_str(), first_stage_rel, first_stage_max);
+      }
+    }
+    // The snapshot tail: restore at the cut (with the poison hook when
+    // --ring-poison) and prefill the rest with the capture off, so the
+    // one-pass files stay untouched. Rows below the restored window start
+    // are not uploaded; the tail logits must not depend on them.
+    engine->Reset();
+    if (g_ring_poison) {
+      engine->PoisonRingForTest();
+    }
+    if (capture_on) {
+      ::setenv("SUPERROC_G4_PROMPT_CAPTURE", "", 1);
+    }
+    const bool snap_restored = engine->RestoreSnapshot(snap_head, &error) &&
+                               engine->Position() == cut;
+    std::vector<float> logits_snap(v);
+    const bool snap_tail =
+        snap_restored && engine->Prefill(ids.data() + cut, n - cut,
+                                         logits_snap.data(), &error);
+    if (capture_on) {
+      ::setenv("SUPERROC_G4_PROMPT_CAPTURE", base_dir.c_str(), 1);
+    }
+    const bool snap_same =
+        snap_tail && std::memcmp(logits_snap.data(), logits_one.data(),
+                                 v * sizeof(float)) == 0;
+    std::printf("SPLIT_SNAPSHOT cut %u poison %s: restore %s, tail "
+                "logits bit-identical %s\n",
+                cut, g_ring_poison ? "on" : "off",
+                snap_restored ? "ok" : "no", snap_same ? "yes" : "no");
+    if (!snap_restored && !error.empty()) {
+      std::printf("RESULT split-check: snapshot restore at cut %u: %s\n",
+                  cut, error.c_str());
+      rc = 1;
+    }
+    if (!snap_tail && snap_restored && !error.empty()) {
+      std::printf("RESULT split-check: snapshot tail at cut %u: %s\n", cut,
+                  error.c_str());
+      rc = 1;
+    }
+    if (!snap_same) {
+      rc = 1;
+    }
+    std::printf("RESULT split-check: cut %u over %zu ids done\n", cut, n);
+  }
+  if (capture_on) {
+    ::setenv("SUPERROC_G4_PROMPT_CAPTURE", base_dir.c_str(), 1);
+    if (have_orig_from) {
+      ::setenv("SUPERROC_G4_PROMPT_CAPTURE_FROM", orig_from_str.c_str(), 1);
+    } else {
+      ::unsetenv("SUPERROC_G4_PROMPT_CAPTURE_FROM");
+    }
+  } else if (have_orig_from) {
+    ::setenv("SUPERROC_G4_PROMPT_CAPTURE_FROM", orig_from_str.c_str(), 1);
+  }
+  std::printf("RESULT split-check: %zu cuts over %zu ids done\n", cuts.size(),
+              n);
+  return rc;
+}
+
+/// --snapshot-cont IDS.bin --snapshot-ps P...: continuation proof for a
+/// snapshot restore. Prefills ids[0..P) on one engine, saves, restores the
+/// snapshot into a fresh engine, prefills ids[P..n) there, and compares the
+/// continuation's final logits bytewise with the same ids run cold (one
+/// pass over all n ids on a freshly loaded engine). P % 16 != 0 is required
+/// so the 16-aligned key tiles can start below the restored window start.
+/// Exit 0 when every P is bit-identical.
+int SnapshotCont(const std::string& model, const std::string& ids_path,
+                 const std::vector<std::uint32_t>& ps) {
+  std::vector<std::int32_t> ids;
+  {
+    File f = Open(ids_path, "rb");
+    std::int32_t v = 0;
+    while (f && std::fread(&v, sizeof(v), 1, f.get()) == 1) {
+      ids.push_back(v);
+    }
+  }
+  const std::size_t n = ids.size();
+  if (n < 2 || ps.empty()) {
+    std::printf("RESULT snapshot-cont: %zu ids, %zu Ps (need ids and P)\n",
+                n, ps.size());
+    return 1;
+  }
+  for (const auto p : ps) {
+    if (p == 0 || p >= n || p % 16 == 0) {
+      std::printf(
+          "RESULT snapshot-cont: P %u (need 0 < P < n, P %% 16 != 0)\n", p);
+      return 1;
+    }
+  }
+  ids[0] = 2;
+  std::string error;
+  g4::EngineOptions opt;
+  opt.max_context =
+      std::max<std::uint32_t>(static_cast<std::uint32_t>(n), 1024);
+  std::size_t v = 0;
+  int rc = 0;
+  for (const auto p : ps) {
+    auto engine = g4::Engine::Load(model, opt, &error);
+    if (!engine) {
+      std::printf("RESULT snapshot-cont: load: %s\n", error.c_str());
+      return 1;
+    }
+    v = engine->config().vocab_size;
+    engine->Reset();
+    if (!engine->Prefill(ids.data(), p, nullptr, &error)) {
+      std::printf("RESULT snapshot-cont: head prefill(0..%u): %s\n", p,
+                  error.c_str());
+      return 1;
+    }
+    std::vector<std::uint8_t> snap;
+    if (!engine->SaveSnapshot(snap, &error)) {
+      std::printf("RESULT snapshot-cont: save at P %u: %s\n", p,
+                  error.c_str());
+      return 1;
+    }
+    // The restore must land in a fresh engine: release this one first, so
+    // the two never share the device state.
+    engine.reset();
+    auto fresh = g4::Engine::Load(model, opt, &error);
+    if (!fresh) {
+      std::printf("RESULT snapshot-cont: fresh load: %s\n", error.c_str());
+      return 1;
+    }
+    const bool restored =
+        fresh->RestoreSnapshot(snap, &error) && fresh->Position() == p;
+    std::vector<float> logits_res(v);
+    const bool tail =
+        restored && fresh->Prefill(ids.data() + p, n - p, logits_res.data(),
+                                   &error);
+    // The cold run: the same ids, one pass, a freshly loaded engine.
+    fresh.reset();
+    auto cold = g4::Engine::Load(model, opt, &error);
+    if (!cold) {
+      std::printf("RESULT snapshot-cont: cold load: %s\n", error.c_str());
+      return 1;
+    }
+    cold->Reset();
+    std::vector<float> logits_cold(v);
+    const bool full = cold->Prefill(ids.data(), n, logits_cold.data(), &error);
+    const bool same = tail && full &&
+                      std::memcmp(logits_res.data(), logits_cold.data(),
+                                  v * sizeof(float)) == 0;
+    std::printf("SNAPSHOT_CONT P %u n %zu: restore %s, continuation logits "
+                "bit-identical %s\n",
+                p, n, restored ? "ok" : "no", same ? "yes" : "no");
+    if (!restored && !error.empty()) {
+      std::printf("RESULT snapshot-cont: restore at P %u: %s\n", p,
+                  error.c_str());
+    }
+    if (!tail && restored && !error.empty()) {
+      std::printf("RESULT snapshot-cont: continuation at P %u: %s\n", p,
+                  error.c_str());
+    }
+    if (!full && !error.empty()) {
+      std::printf("RESULT snapshot-cont: cold prefill: %s\n", error.c_str());
+    }
+    if (!restored || !tail || !full || !same) {
+      rc = 1;
+    }
+  }
+  std::printf("RESULT snapshot-cont: %zu Ps over %zu ids done\n", ps.size(),
+              n);
+  return rc;
+}
+
 /// Prompt pass against decode steps on the same ids: for each length L,
 /// the last row's logits of Prefill(L) and of L decode steps, KL and top-1.
 int PromptVsStep(const std::string& model, const std::string& ids_path,
@@ -1810,7 +2334,10 @@ bool DraftViewCheck(g4::Engine& engine, g4::MtpGpu& drafter,
   if (snap.size() < header_bytes) {
     return fail("snapshot or blocks missing");
   }
-  const std::uint32_t first = p + 1 > window ? p + 1 - window : 0;
+  // Layout 3: the sliding rows start at the window start floored to 16,
+  // matching SaveSnapshot's SnapshotFirst.
+  const std::uint32_t first =
+      (p + 1 > window ? p + 1 - window : 0) & ~std::uint32_t{15};
   const std::uint8_t* swa_k = nullptr;
   const std::uint8_t* swa_v = nullptr;
   const std::uint8_t* vhat = nullptr;
@@ -2725,27 +3252,33 @@ int StateCheckSnapshotGeometryRefused(g4::Engine& engine,
   forged(12, 0xFF, "ring_rows");
   forged(24, 0x01, "geometry tail");
   {
-    std::vector<std::uint8_t> f = snap;
-    const std::uint32_t old_layout = 1;
-    std::memcpy(f.data() + 4, &old_layout, sizeof(old_layout));
-    engine.Reset();
-    std::string why;
-    if (engine.RestoreSnapshot(f, &why)) {
-      std::printf(
-          "STATE-CHECK snapshot-geometry: old layout version accepted: FAIL\n");
-      bad = 1;
-    } else if (why.find("layout 1") == std::string::npos) {
-      std::printf(
-          "STATE-CHECK snapshot-geometry: old layout refused without the "
-          "layout-1 message (%s): FAIL\n",
-          why.c_str());
-      bad = 1;
-    } else {
-      std::printf(
-          "STATE-CHECK snapshot-geometry: old layout version refused (%s): "
-          "PASS\n",
-          why.c_str());
-    }
+    const auto old_layout_refused = [&](std::uint32_t old_layout) {
+      std::vector<std::uint8_t> f = snap;
+      std::memcpy(f.data() + 4, &old_layout, sizeof(old_layout));
+      engine.Reset();
+      std::string why;
+      if (engine.RestoreSnapshot(f, &why)) {
+        std::printf(
+            "STATE-CHECK snapshot-geometry: old layout version %u accepted: "
+            "FAIL\n",
+            old_layout);
+        bad = 1;
+      } else if (why.find("layout " + std::to_string(old_layout)) ==
+                 std::string::npos) {
+        std::printf(
+            "STATE-CHECK snapshot-geometry: old layout %u refused without "
+            "the layout-%u message (%s): FAIL\n",
+            old_layout, old_layout, why.c_str());
+        bad = 1;
+      } else {
+        std::printf(
+            "STATE-CHECK snapshot-geometry: old layout version %u refused "
+            "(%s): PASS\n",
+            old_layout, why.c_str());
+      }
+    };
+    old_layout_refused(1);
+    old_layout_refused(2);
   }
   return bad;
 }
@@ -3391,6 +3924,11 @@ int main(int argc, char** argv) {
   std::string gate, floor_path, ppl_ids;
   std::uint32_t ppl_ctx = 4096, ppl_chunks = 1;
   std::string pvs_ids, state_ids, bench_ids, verify_ids, dump_ids, dump_out;
+  std::string split_ids;
+  std::vector<std::uint32_t> split_cuts;
+  bool split_plant = false;
+  std::string snapcont_ids;
+  std::vector<std::uint32_t> snapcont_ps;
   std::string state_check_ids;
   std::uint32_t dump_rows = 1024;
   std::string draft_bench_ids, drafter_path, head_spec, draft_modes_ids;
@@ -3446,6 +3984,28 @@ int main(int argc, char** argv) {
       ppl_ids = argv[++i];
     } else if (a == "--prompt-vs-step" && has) {
       pvs_ids = argv[++i];
+    } else if (a == "--ring-poison") {
+      g_ring_poison = true;
+    } else if (a == "--split-check" && has) {
+      split_ids = argv[++i];
+    } else if (a == "--plant-split-diff") {
+      split_plant = true;
+    } else if (a == "--cut" && has) {
+      split_cuts.push_back(static_cast<std::uint32_t>(std::atoi(argv[++i])));
+    } else if (a == "--cuts" && has) {
+      std::istringstream list(argv[++i]);
+      std::uint32_t v = 0;
+      while (list >> v) {
+        split_cuts.push_back(v);
+      }
+    } else if (a == "--snapshot-cont" && has) {
+      snapcont_ids = argv[++i];
+    } else if (a == "--snapshot-ps" && has) {
+      std::istringstream list(argv[++i]);
+      std::uint32_t w = 0;
+      while (list >> w) {
+        snapcont_ps.push_back(w);
+      }
     } else if (a == "--bench" && has) {
       bench_ids = argv[++i];
     } else if (a == "--draft-bench" && has) {
@@ -3559,7 +4119,8 @@ int main(int argc, char** argv) {
         !bench_ids.empty() || !draft_bench_ids.empty() ||
         !draft_prompt_paths.empty() || !draft_id_paths.empty() ||
         !draft_modes_ids.empty() || !state_ids.empty() || !pvs_ids.empty() ||
-        !ppl_ids.empty() || !teachers.empty();
+        !ppl_ids.empty() || !teachers.empty() || !split_ids.empty() ||
+        !snapcont_ids.empty();
     if (other || !chat_mode || !have_max_new) {
       std::fprintf(stderr,
                    "gemma4_gpu_test: --chat TEXT --max-new N "
@@ -3600,6 +4161,12 @@ int main(int argc, char** argv) {
   }
   if (!state_ids.empty()) {
     return State(model, state_ids, state_starts);
+  }
+  if (!snapcont_ids.empty()) {
+    return SnapshotCont(model, snapcont_ids, snapcont_ps);
+  }
+  if (!split_ids.empty()) {
+    return SplitCheck(model, split_ids, split_cuts, split_plant);
   }
   if (!pvs_ids.empty()) {
     return PromptVsStep(model, pvs_ids, pvs_lens);

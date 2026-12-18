@@ -32,6 +32,30 @@ public:
   /// Releases the held-back suffix into the stream that is open at the end.
   [[nodiscard]] Delta Finish();
 
+  /// True while the parser is inside a thought block: a Push whose delta has
+  /// both channels released the reasoning first (the block closed), otherwise
+  /// the content first (the block opened).
+  [[nodiscard]] bool in_reasoning() const noexcept {
+    return state_ == State::kReasoning;
+  }
+
+  /// The PROMPT opened the thought channel (thinking on: the template's
+  /// generation prompt writes `<|channel>thought\n`), so the reply starts
+  /// inside the reasoning phase. The model sometimes re-emits its own
+  /// opening marker; those first bytes are skipped once. Call before the
+  /// first Push.
+  void StartInThought() noexcept {
+    state_ = State::kReasoning;
+    start_in_thought_ = true;
+  }
+
+  /// Longest proper prefix of `marker` that is a suffix of `text` -- the
+  /// bytes a streaming caller must keep back so a marker that splits across
+  /// chunks is never mistaken for prose. Exposed for the streaming filter,
+  /// which feeds the parser only the bytes it can already classify.
+  [[nodiscard]] static std::size_t HeldBackLength(std::string_view text,
+                                                  std::string_view marker);
+
 private:
   enum class State : unsigned char {
     kBefore,     ///< before the opening marker: text is content
@@ -41,6 +65,9 @@ private:
 
   State state_{State::kBefore};
   std::string pending_;
+  /// Set by StartInThought: the first Push resolves a possibly re-emitted
+  /// leading opening marker before the reasoning scan starts.
+  bool start_in_thought_{false};
 };
 
 }  // namespace superroc::models::gemma4

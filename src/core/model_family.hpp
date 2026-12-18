@@ -80,10 +80,12 @@ inline constexpr std::array<ModelFamily, 13> kModelFamilies{{
      "raon1 has no speculative decoding yet"},
     // Gemma 4: the package in src/models/gemma4 (config and weight binding
     // first; the CPU reference, tokenizer mode and the state contract follow).
-    // Vision and drafting are refused until they are wired.
+    // Vision is refused until it is wired. Drafting: MTP only (--speculative
+    // mtp with the gemma4 drafter file); the serve loader enforces that
+    // backend-by-backend like LFM2/Flint/Llama, so the blanket refusal
+    // stays empty.
     {ModelFamilyId::kGemma4, "gemma4", false,
-     "gemma4 does not support vision yet",
-     "gemma4 has no speculative decoding yet"},
+     "gemma4 does not support vision yet", ""},
     {ModelFamilyId::kQwen35, "qwen", true, "", ""},
 }};
 

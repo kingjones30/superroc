@@ -91,6 +91,29 @@ Gemma4Status Gemma4FfnTailRows(const float* moe, const float* m,
                                float* post_norm_out, float* x_out,
                                hipStream_t stream);
 
+/// One matrix of a grouped verify GEMV. `w` is the FP4 weight, `row_bytes`
+/// is the stored stride of one output row, `rows` is the output length and
+/// `y` is token-major `[m][rows]`.
+struct Gemma4QkvDesc {
+  const void* w{nullptr};
+  std::size_t row_bytes{0};
+  int rows{0};
+  float* y{nullptr};
+};
+
+/// One Q8_1 quantisation of `x` (`m` rows of `k` floats) and one grouped
+/// verify GEMV over `count` matrices (1..3) that share that copy. `xq`
+/// receives `m * k` int8 codes and `xd` receives `m * (k / 32)` scales;
+/// both are caller scratch. Each wave runs the per-pair body of the verify
+/// GEMV the existing rows dispatch launches for this `m` (the 32-thread
+/// pair kernel for 2..8, the two-wave form for 9..16), so every output row
+/// matches `superroc_fp4_gemv_verify_m_xq` of the same floats. Refuses
+/// (`kBadArgument`) outside that dispatch: `m` is 2..16, `k` is a positive
+/// multiple of 32, and the type is 100 or 101.
+Gemma4Status Gemma4QkvVerifyGroup(int qtype, const Gemma4QkvDesc* desc,
+                                  int count, const float* x, std::int8_t* xq,
+                                  float* xd, int k, int m, hipStream_t stream);
+
 }  // namespace superroc::models::gemma4::gpu
 
 #endif  // SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_OPS_HPP_

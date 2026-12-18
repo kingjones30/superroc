@@ -10,6 +10,10 @@
 //    not compared (there the two kernels' own error is the tie).
 //  * The cost of both forms at 2048 rows: mean of 10 launches after 3
 //    warm-ups on one stream.
+//  * Gemma4RouterVerifyRows (the verify pass's grouped F32 router GEMV,
+//    one launch for n rows) against n separate LaunchGEMV calls at
+//    n = 1, 2, 3, 4, 5, 8, 16: the output bytes must be identical
+//    (memcmp == 0) for every n.
 // Inputs are fixed-seed (splitmix64): x and gate are uniform in [-1, 1).
 //
 // Exit 0 = every check passed, 1 = a check failed, 77 = no GPU.
@@ -23,9 +27,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <vector>
 
+#include "src/models/gemma4/hip/gemma4_kernels.hpp"
 #include "src/models/gemma4/hip/gemma4_router.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 
@@ -299,6 +305,66 @@ void TestRows(std::uint32_t rows) {
   G4_HIP(hipStreamDestroy(stream));
 }
 
+/// The verify pass's grouped router GEMV: the bytes of Gemma4RouterVerifyRows
+/// (one launch for n input rows) against n separate LaunchGEMV calls, for
+/// n = 1, 2, 3, 4, 5, 8, 16.
+void TestVerifyRowsBytes(hipStream_t stream) {
+  const std::size_t w_elems = kWidth * kExperts;
+  const std::size_t x_elems = kWidth * 16;
+  const std::size_t y_elems = kExperts * 16;
+
+  std::vector<float> w_host(w_elems);
+  std::vector<float> x_host(x_elems);
+  Rng rng{0x5EED5EEDULL};
+  for (float& v : w_host) {
+    v = rng.Signed();
+  }
+  for (float& v : x_host) {
+    v = rng.Signed();
+  }
+
+  float* dw = DevAlloc(w_elems);
+  float* dx = DevAlloc(x_elems);
+  float* dy_grouped = DevAlloc(y_elems);
+  float* dy_gemv = DevAlloc(y_elems);
+  G4_HIP(hipMemcpy(dw, w_host.data(), w_elems * sizeof(float),
+                   hipMemcpyHostToDevice));
+  G4_HIP(hipMemcpy(dx, x_host.data(), x_elems * sizeof(float),
+                   hipMemcpyHostToDevice));
+
+  for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 5U, 8U, 16U}) {
+    const std::size_t y_bytes =
+        static_cast<std::size_t>(rows) * kExperts * sizeof(float);
+    const gpu::Gemma4Status st =
+        gpu::Gemma4RouterVerifyRows(dw, dx, static_cast<std::uint32_t>(kWidth),
+                                    kExperts, rows, dy_grouped, stream);
+    G4_CHECK(st == gpu::Gemma4Status::kOk,
+             "n=%u grouped router launch refused (%d)", rows,
+             static_cast<int>(st));
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      superroc::hip::LaunchGEMV(
+          dw, superroc::core::GgmlType::kF32, dx + r * kWidth,
+          dy_gemv + static_cast<std::size_t>(r) * kExperts, kExperts, kWidth,
+          stream);
+    }
+    G4_HIP(hipStreamSynchronize(stream));
+    std::vector<float> grouped(static_cast<std::size_t>(rows) * kExperts);
+    std::vector<float> gemv(static_cast<std::size_t>(rows) * kExperts);
+    G4_HIP(
+        hipMemcpy(grouped.data(), dy_grouped, y_bytes, hipMemcpyDeviceToHost));
+    G4_HIP(hipMemcpy(gemv.data(), dy_gemv, y_bytes, hipMemcpyDeviceToHost));
+    const int equal = std::memcmp(grouped.data(), gemv.data(), y_bytes);
+    G4_CHECK(equal == 0, "n=%u grouped router bytes differ from LaunchGEMV",
+             rows);
+    std::printf("VERIFYROWS n=%u %s\n", rows, equal == 0 ? "PASS" : "FAIL");
+  }
+
+  DevFree(dw);
+  DevFree(dx);
+  DevFree(dy_grouped);
+  DevFree(dy_gemv);
+}
+
 }  // namespace
 
 int main() {
@@ -310,6 +376,7 @@ int main() {
   hipStream_t stream = nullptr;
   G4_HIP(hipStreamCreate(&stream));
   TestRefusals(stream);
+  TestVerifyRowsBytes(stream);
   G4_HIP(hipStreamDestroy(stream));
   for (const std::uint32_t rows : {1U, 7U, 64U, 2048U}) {
     TestRows(rows);

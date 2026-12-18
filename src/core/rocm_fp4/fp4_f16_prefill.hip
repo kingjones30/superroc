@@ -730,7 +730,9 @@ __device__ __forceinline__ float* Fp4SplitOut(float* q, float* gate,
   return (j < 256 ? q : gate) + off;
 }
 
-template<int BM, int BN, int BK, int WM, int WN, bool kFast>
+// kPlain stores one [batch][m] matrix through `q`. Default false keeps the
+// split q|gate store of every existing instantiation.
+template<int BM, int BN, int BK, int WM, int WN, bool kFast, bool kPlain = false>
 __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ q, float* __restrict__ gate, std::size_t batch,
@@ -963,6 +965,29 @@ __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
       const int tok_l = lane_id >> 1;
       const int row_l = (lane_id & 1) * 16;
       const std::size_t tok = t0 + static_cast<std::size_t>(tok_l);
+      if constexpr (kPlain) {
+        (void)gate;
+        const auto* src = reinterpret_cast<const float4*>(
+            tile_scratch + (tok_l * kOutputStride) + row_l);
+        if (tok < batch && r0 + 32 <= m) {
+          auto* f0 = reinterpret_cast<float4*>(
+              q + tok * m + r0 + static_cast<std::size_t>(row_l));
+#pragma unroll
+          for (int v = 0; v < 4; ++v) {
+            f0[v] = src[v];
+          }
+        } else if (tok < batch) {
+          for (int v = 0; v < 16; ++v) {
+            const std::size_t r = r0 + static_cast<std::size_t>(row_l + v);
+            if (r >= m) {
+              continue;
+            }
+            q[tok * m + r] =
+                tile_scratch[(tok_l * kOutputStride) + row_l + v];
+          }
+        }
+        __builtin_amdgcn_wave_barrier();
+      } else {
       const std::size_t width = m / 2;
       const auto* src = reinterpret_cast<const float4*>(
           tile_scratch + (tok_l * kOutputStride) + row_l);
@@ -990,6 +1015,7 @@ __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
         }
       }
       __builtin_amdgcn_wave_barrier();
+      }
     }
   }
 }
@@ -1438,8 +1464,26 @@ bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
   if (m == 0 || k == 0 || batch == 0 || k % 32 != 0) {
     return false;
   }
-  if (order == kTokGroupDefault)
-    order = 1;  // one token tile walks every row tile (GridTile)
+  if (order == kTokGroupDefault) {
+    // SUPERROC_F16_GEMM_ORDER replaces the launcher's own walk with an
+    // explicit GridTile order (decimal or 0x hex; every order returns the
+    // same bits). Unset = today's walk exactly. Read and printed once.
+    static const std::uint32_t kEnvOrder = [] {
+      const char* e = std::getenv("SUPERROC_F16_GEMM_ORDER");
+      if (e == nullptr || *e == '\0')
+        return kTokGroupDefault;
+      const unsigned long v = std::strtoul(e, nullptr, 0);
+      if (v >= kTokGroupUpward)
+        std::printf("SUPERROC_F16_GEMM_ORDER order=0x%lX\n", v);
+      else
+        std::printf("SUPERROC_F16_GEMM_ORDER order=%lu\n", v);
+      std::fflush(stdout);
+      return static_cast<std::uint32_t>(v);
+    }();
+    order = kEnvOrder != kTokGroupDefault
+                ? kEnvOrder
+                : 1u;  // one token tile walks every row tile (GridTile)
+  }
   // Inkling's wide dense shapes (q/gate m 3072 k 2304, output m 2304
   // k 3072) on the (2,8,1) FP4 tile. Narrow (m,k) conditions so no other
   // model's shape changes route. SUPERROC_FP4_DENSE_INKTILE=0 falls through
@@ -1501,6 +1545,38 @@ bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
     hipLaunchKernelGGL((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, false>), grid,
                        dim3(kThreads), 0, stream, w, x, q, gate, batch, m, k,
                        tg);
+  }
+  return true;
+}
+
+bool Fp4DenseRegF16Gemm(const void* w, const __half* x, float* out,
+                        std::uint32_t n_tokens, std::uint32_t m,
+                        std::uint32_t k, bool fast, hipStream_t stream,
+                        bool plain, std::uint32_t order) {
+  if (out == nullptr || n_tokens == 0u || (n_tokens % 128u) != 0u ||
+      (m % 256u) != 0u || (k % 256u) != 0u) {
+    return false;
+  }
+  const dim3 grid(n_tokens / 128u, m / 256u);
+  // plain=false is the kernel's split q|gate store (the rows of one 512-row
+  // group alternate between `out` and the null `gate`), not a dense output:
+  // only the plain=true instantiations are valid dense GEMMs, and callers
+  // gate the false variant off before any launch.
+  // The trailing kernel argument is the GridTile launch order (the kernel
+  // feeds it to GridTile), default 1 = the order every call passed before
+  // this parameter existed.
+  const auto launch = [&](auto kernel_fn) {
+    hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w, x, out,
+                       nullptr, static_cast<std::size_t>(n_tokens),
+                       static_cast<std::size_t>(m), static_cast<std::size_t>(k),
+                       order);
+  };
+  if (fast) {
+    plain ? launch((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, true, true>))
+          : launch((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, true, false>));
+  } else {
+    plain ? launch((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, false, true>))
+          : launch((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, false, false>));
   }
   return true;
 }

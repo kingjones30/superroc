@@ -12,11 +12,13 @@
 #ifndef SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_MOE_HPP_
 #define SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_MOE_HPP_
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
 
+#include "src/core/rocm_fp4/grid_tile.hpp"
 #include "src/models/gemma4/hip/gemma4_kernels.hpp"
 
 namespace superroc::models::gemma4::gpu {
@@ -81,11 +83,30 @@ Gemma4Status Gemma4DenseGeluDecode(Gemma4WeightType type, const void* gate,
                                    hipStream_t stream);
 
 /// The same for n_rows rows (3.3c): x [n][k], y [n][k], n_rows <= 2048.
+/// f16 opts into the F16-activation route (SUPERROC_G4_F16_PROMPT=2): the
+/// input and the GELU output are cast F32 -> F16 into f16 (f16_row halves
+/// per row, >= max(k, n_ff); the two casts reuse it in stream order) and
+/// the three projections run as F16 dense GEMMs on the caller's stream,
+/// with no q8_quant and no null-stream drains; null keeps today's code.
+/// kernel_mode (SUPERROC_G4_F16_KERNEL, read by the engine): 1 = split, 2 =
+/// split2 — the projections use Fp4DenseRegF16Gemm (the register-weight
+/// tile) when n_rows, m and k are whole tile multiples, else the dense
+/// kernel; 0 or any other value = the dense kernel everywhere.
+/// down_order (SUPERROC_G4_DOWN_ORDER, read by the engine) is the GridTile
+/// launch order the down-type projections (k > m) take, on the register tile
+/// as well as on the dense kernel; kTokGroupDefault = the launcher's own
+/// order.
 Gemma4Status Gemma4DenseGeluPrefill(Gemma4WeightType type, const void* gate,
                                     const void* up, const void* down,
                                     const float* x, std::uint32_t n_rows,
                                     std::uint32_t k, std::uint32_t n_ff,
-                                    float* y, hipStream_t stream);
+                                    float* y, hipStream_t stream,
+                                    __half* f16 = nullptr,
+                                    std::size_t f16_row = 0,
+                                    int kernel_mode = 0,
+                                    std::uint32_t down_order =
+                                        ::superroc::models::qwen38_flash_next::
+                                            rocm::kTokGroupDefault);
 
 }  // namespace superroc::models::gemma4::gpu
 

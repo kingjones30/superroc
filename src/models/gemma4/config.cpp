@@ -45,6 +45,18 @@ struct Reader {
     return *value;
   }
 
+  /// An integer key that may be absent: 0 when the file does not carry it
+  /// (the routed-expert keys of a dense model), the value when it does. The
+  /// key only counts as read when it is present.
+  std::uint32_t U32Opt(std::string_view key) {
+    const auto value = gguf.GetMetadataUint32(Key(key));
+    if (!value.has_value()) {
+      return 0;
+    }
+    ++keys;
+    return *value;
+  }
+
   float F32(std::string_view key) {
     ++keys;
     const auto value = gguf.GetMetadataFloat32(Key(key));
@@ -201,9 +213,9 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
   c.rope_freq_base = r.F32("rope.freq_base");
   c.rope_freq_base_swa = r.F32("rope.freq_base_swa");
   c.final_logit_softcapping = r.F32("final_logit_softcapping");
-  c.expert_count = r.U32("expert_count");
-  c.expert_used_count = r.U32("expert_used_count");
-  c.expert_feed_forward_length = r.U32("expert_feed_forward_length");
+  c.expert_count = r.U32Opt("expert_count");
+  c.expert_used_count = r.U32Opt("expert_used_count");
+  c.expert_feed_forward_length = r.U32Opt("expert_feed_forward_length");
   c.vocab_size = r.TokenCount();
   c.bos_token_id = r.U32At("tokenizer.ggml.bos_token_id");
   c.eos_token_id = r.U32At("tokenizer.ggml.eos_token_id");
@@ -288,9 +300,16 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
         "gemma4.expert_used_count " + std::to_string(c.expert_used_count) +
         " is larger than expert_count " + std::to_string(c.expert_count));
   }
-  if (c.expert_count == 0 || c.expert_used_count == 0) {
-    return fail(
-        "gemma4.expert_count and expert_used_count must both be positive");
+  if (c.expert_count == 0) {
+    // Dense: the file carries no expert keys. A routed count without the
+    // expert count has no meaning.
+    if (c.expert_used_count != 0) {
+      return fail("gemma4.expert_used_count " +
+                  std::to_string(c.expert_used_count) +
+                  " without gemma4.expert_count");
+    }
+  } else if (c.expert_used_count == 0) {
+    return fail("gemma4.expert_count without gemma4.expert_used_count");
   }
   if (c.num_heads == 0 || c.hidden_size == 0 || c.context_length == 0 ||
       c.vocab_size == 0) {
@@ -298,7 +317,8 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
         "attention.head_count, embedding_length, context_length and the "
         "token list must all be positive");
   }
-  if (c.feed_forward_length == 0 || c.expert_feed_forward_length == 0) {
+  if (c.feed_forward_length == 0 ||
+      (c.expert_count != 0 && c.expert_feed_forward_length == 0)) {
     return fail(
         "feed_forward_length and expert_feed_forward_length must be "
         "positive");

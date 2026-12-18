@@ -84,7 +84,9 @@
 #include "src/models/qwen/state.hpp"                   // KAT:
 // Raon-1 mini: the engine exists only in the ROCm build, so the runner and its
 // loader are HIP-guarded like the other GPU-only families.
+#include "src/cli/serve/gemma4_text_runner.hpp"
 #include "src/cli/serve/raon1_text_runner.hpp"
+#include "src/models/gemma4/hip/gemma4_engine.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
@@ -5389,6 +5391,25 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       SetError(error, "inkling2_loop has no speculative decoding yet");
       return false;
     }
+    // Gemma 4 accepts its MTP drafter via --speculative mtp (--mtp-model,
+    // loaded with models::gemma4::gpu::MtpGpu). No sidecar drafter exists
+    // for this family, and prompt lookup has no backend here.
+    if (superroc::core::IsModelFamily(
+            arch, superroc::core::ModelFamilyId::kGemma4) &&
+        speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+        speculative_config.backend != TextSpeculativeBackend::kMtp) {
+      SetError(error,
+               std::string(arch) +
+                   " supports only --speculative mtp (--mtp-model)");
+      return false;
+    }
+    if (superroc::core::IsModelFamily(
+            arch, superroc::core::ModelFamilyId::kGemma4) &&
+        speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+        speculative_config.prompt_lookup) {
+      SetError(error, "gemma4 does not support --prompt-lookup yet");
+      return false;
+    }
     // Prompt lookup verifies copied tokens through this family's multi-row
     // verify pass, which does not serve them exactly yet: with the tuned
     // recipe every greedy request failed, without it replies could differ
@@ -5399,6 +5420,93 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       SetError(error, "inkling2_loop does not support --prompt-lookup yet");
       return false;
     }
+  }
+  // Gemma 4 (dense): the package in src/models/gemma4 has its own GPU engine
+  // (gemma4_engine.hpp), so the file must not fall through into the Qwen
+  // loader below -- the Qwen weight binder reads a gemma4 file as a Qwen
+  // hybrid and refuses at blk.0 ("Unexpected Qwen layer kind"). Load it
+  // exactly as gemma4_gpu_test loads it: Engine::Load on the file plus the
+  // shared Qwen tokenizer built from the same GGUF. The registry gate above
+  // already refused vision and every speculative backend but MTP for this
+  // family.
+  if (superroc::core::IsModelFamily(
+          reader->GetMetadataString("general.architecture").value_or(""),
+          superroc::core::ModelFamilyId::kGemma4)) {
+    // The engine owns the single session state (rings and V-hat planes are
+    // built into the Engine), so the pool holds exactly one state.
+    if (session_count != 1) {
+      SetError(error,
+               "gemma4 serves one session (its engine owns the single session "
+               "state); use --sessions 1");
+      return false;
+    }
+    // The disk tier serializes the engine snapshot bytes verbatim under a
+    // versioned header; the identity needs the artifact fingerprints, as
+    // every other family resolves them here.
+    if (DiskCacheEnabled(resolved_disk_cache_config) &&
+        resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
+        !FingerprintArtifact("Gemma 4", *reader,
+                             &resolved_disk_cache_config
+                                 .model_artifact_fingerprint,
+                             error)) {
+      return false;
+    }
+    if (DiskCacheEnabled(resolved_disk_cache_config) &&
+        speculative_config.backend == TextSpeculativeBackend::kMtp &&
+        resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
+        !FingerprintArtifactFile("Gemma 4 MTP",
+                                 speculative_config.draft_model_path,
+                                 &resolved_disk_cache_config
+                                     .draft_model_artifact_fingerprint,
+                                 error)) {
+      return false;
+    }
+    auto tokenizer =
+        tokenization::QwenTokenizer::CreateFromGguf(*reader, &load_error);
+    if (tokenizer == nullptr) {
+      SetError(error, "Unsupported gemma4 tokenizer: " + load_error);
+      return false;
+    }
+    // The MTP drafter (--speculative mtp --mtp-model FILE), loaded exactly
+    // as gemma4_gpu_test loads it: models::gemma4::gpu::MtpGpu::Load on the
+    // sidecar file.
+    std::shared_ptr<models::gemma4::gpu::MtpGpu> drafter;
+    if (speculative_config.backend == TextSpeculativeBackend::kMtp) {
+      if (speculative_config.draft_model_path.empty()) {
+        SetError(error, "gemma4 --speculative mtp needs --mtp-model FILE");
+        return false;
+      }
+      auto loaded = models::gemma4::gpu::MtpGpu::Load(
+          speculative_config.draft_model_path, max_context, &load_error);
+      if (loaded == nullptr) {
+        SetError(error, "Failed to create the gemma4 drafter: " + load_error);
+        return false;
+      }
+      drafter = std::move(loaded);
+    }
+    models::gemma4::gpu::EngineOptions engine_options;
+    engine_options.max_context = max_context;
+    auto engine =
+        models::gemma4::gpu::Engine::Load(model_path, engine_options,
+                                          &load_error);
+    if (engine == nullptr) {
+      SetError(error, "Failed to create the gemma4 engine: " + load_error);
+      return false;
+    }
+    std::string model_name = std::string(
+        reader->GetMetadataString("general.name").value_or("gemma4"));
+    auto runner = std::make_shared<server::Gemma4TextRunner>(
+        std::shared_ptr<models::gemma4::gpu::Engine>(std::move(engine)),
+        std::move(drafter),
+        static_cast<std::uint32_t>(speculative_config.max_draft_tokens),
+        std::shared_ptr<const tokenization::QwenTokenizer>(
+            std::move(tokenizer)),
+        std::move(model_name), max_context,
+        resolved_disk_cache_config.model_artifact_fingerprint,
+        resolved_disk_cache_config.draft_model_artifact_fingerprint);
+    return load(std::move(runner), error, max_context, session_count,
+                prefill_policy, scheduler_policy, speculative_config,
+                std::move(resolved_disk_cache_config), ram_cache_config);
   }
   // KAT: qwen35moe binds on the Qwen chassis. Refuse vision, the DeepSeek
   // DSpark enumerator, and a sidecar MTP draft. `--speculative dflash2` is
@@ -6157,6 +6265,92 @@ bool InferenceBackend::load(
   }
 }
 
+bool InferenceBackend::load(std::shared_ptr<Gemma4TextRunner> runner,
+                            std::string* error, std::uint32_t max_context,
+                            std::size_t session_count,
+                            TextPrefillPolicy prefill_policy,
+                            TextSchedulerPolicy scheduler_policy,
+                            TextSpeculativeConfig speculative_config,
+                            TextDiskCacheConfig disk_cache_config,
+                            TextRunnerRamCacheOptions ram_cache_config) {
+  if (runner == nullptr) {
+    SetError(error, "Gemma 4 runner must not be null");
+    return false;
+  }
+  if (session_count == 0) {
+    SetError(error, "HTTP session count must be at least one");
+    return false;
+  }
+  // The engine owns the single session state; the load path that builds the
+  // runner already refuses a larger pool.
+  if (session_count != 1) {
+    SetError(error,
+             "gemma4 serves one session (its engine owns the single session "
+             "state); use --sessions 1");
+    return false;
+  }
+  if (max_context == 0) {
+    max_context = runner->engine().config().context_length;
+  }
+  if (max_context < 2 || max_context > runner->engine().config().context_length) {
+    SetError(error, "HTTP context exceeds the loaded Gemma 4 context");
+    return false;
+  }
+  // Drafting is wired for MTP (the runner's drafted decode cycle); the
+  // path loader already refused every other backend for this family.
+  if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+      speculative_config.backend != TextSpeculativeBackend::kMtp) {
+    SetError(error,
+             "gemma4 supports only --speculative mtp (--mtp-model)");
+    return false;
+  }
+  if (DiskCacheEnabled(disk_cache_config) &&
+      (!IsSha256Hex(disk_cache_config.model_artifact_fingerprint) ||
+       (speculative_config.backend == TextSpeculativeBackend::kMtp &&
+        !IsSha256Hex(disk_cache_config.draft_model_artifact_fingerprint)) ||
+       disk_cache_config.capacity_bytes == 0)) {
+    SetError(error, "gemma4 persistent disk cache configuration is invalid");
+    return false;
+  }
+  try {
+    auto new_state = std::make_shared<Impl::State>();
+    new_state->sampling_defaults.model = sampling::TextModelPreset::kUnspecified;
+    new_state->sampling_defaults.supplied = {};
+    new_state->model_id = runner->Descriptor().model_id;
+    new_state->max_context = max_context;
+    if (speculative_config.backend == TextSpeculativeBackend::kMtp) {
+      new_state->speculative_status =
+          SpeculativeStatus(speculative_config, /*moe_block=*/false);
+      new_state->speculative_draft_limit = speculative_config.max_draft_tokens;
+    }
+    // The disk tier rides the runner's persistence descriptor (set from the
+    // artifact fingerprints the path loader resolved): the pool refuses to
+    // build a disk store without one.
+    std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
+    if (DiskCacheEnabled(disk_cache_config)) {
+      runner_disk_cache = TextRunnerDiskCacheOptions{
+          .directory = std::move(disk_cache_config.directory),
+          .capacity_bytes = disk_cache_config.capacity_bytes,
+          .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
+      };
+    }
+    auto runner_pool = std::make_shared<TextRunnerPool>(
+        std::move(runner), session_count, std::move(runner_disk_cache),
+        ram_cache_config);
+    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
+        std::move(runner_pool), prefill_policy, scheduler_policy);
+    {
+      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+      impl_->state = std::move(new_state);
+    }
+    LogFp4SlotRefusals("load_end");
+    return true;
+  } catch (const std::exception& exception) {
+    SetError(error, exception.what());
+    return false;
+  }
+}
+
 bool InferenceBackend::load(
     std::shared_ptr<models::ling3::Model> model, std::string* error,
     std::uint32_t max_context, std::size_t session_count,
@@ -6396,6 +6590,17 @@ bool InferenceBackend::inkling_block_parse() const {
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();
   return state != nullptr && state->scheduler->runner().InklingBlockParse();
+#else
+  return false;
+#endif
+}
+
+// Gemma 4: the runner overrides Gemma4ChannelParse when a gemma4 model is
+// loaded.
+bool InferenceBackend::gemma4_channel_parse() const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  return state != nullptr && state->scheduler->runner().Gemma4ChannelParse();
 #else
   return false;
 #endif
