@@ -1717,7 +1717,8 @@ bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
 bool Fp4DenseRegF16Gemm(const void* w, const __half* x, float* out,
                         std::uint32_t n_tokens, std::uint32_t m,
                         std::uint32_t k, bool fast, hipStream_t stream) {
-  if (m != 2048u || k != 4096u || n_tokens == 0u || n_tokens % 128u != 0u) {
+  if (!((m == 2048u && k == 4096u) || (m == 2560u && k == 6144u)) ||
+      n_tokens == 0u || n_tokens % 128u != 0u) {
     return false;
   }
   const dim3 grid(n_tokens / 128u, m / 256u);

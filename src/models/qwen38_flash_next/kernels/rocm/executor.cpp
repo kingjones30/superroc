@@ -405,15 +405,17 @@ std::uint32_t AlignedRows(std::uint32_t n, std::uint32_t max_batch) {
   const std::uint32_t padded = PadRows(n);
   return padded <= max_batch ? padded : n;
 }
+bool F16OutShape(std::uint64_t rows, std::uint64_t cols) { return (rows == 2048 && cols == 4096) || (rows == 2560 && cols == 6144); }
 // In-pass SSM output writes F16 rows into gdn_out instead of tiled Q8.
 thread_local bool gdn_f16_panel = false;
-// F16 rows, max_batch x 4096, allocated once when x_half cannot hold them.
+// F16 rows, max_batch x 6144, allocated once when x_half cannot hold them.
 __half* F16OutScratch(std::size_t max_batch) {
   static __half* buf = nullptr;
   static std::size_t cap = 0;
   if (buf != nullptr)
     return cap >= max_batch ? buf : nullptr;
-  if (hipMalloc(&buf, max_batch * 4096 * sizeof(__half)) != hipSuccess) {
+  // x 6144
+  if (hipMalloc(&buf, max_batch * 6144 * sizeof(__half)) != hipSuccess) {
     buf = nullptr;
     return nullptr;
   }
@@ -5514,8 +5516,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   const bool ssm_f16 =
       (Q4F16OutMode() & 2u) != 0 &&
       l.ssm_out.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
-      l.ssm_out.rows == 2048 && l.ssm_out.cols == 4096 &&
-      c.ssm_head_dim == 128 && c.SsmValueDim() == 4096 &&
+      F16OutShape(l.ssm_out.rows, l.ssm_out.cols) &&
+      c.ssm_head_dim == 128 && c.SsmValueDim() == l.ssm_out.cols &&
       ((project_output && ssm_rows % 128 == 0) || gdn_f16_panel);
   // The F16-output arm stays Q8_0-only (FP4 ssm_out takes tiled-int8).
   const bool half_output = ssm_f16 ||
@@ -5569,8 +5571,10 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                "pad SSM F16 rows", error_msg)) {
       return false;
     }
-    if (!Fp4DenseRegF16Gemm(l.ssm_out.data, out_half, out, ssm_rows, 2048,
-                            4096, true, stream_)) {
+    if (!Fp4DenseRegF16Gemm(l.ssm_out.data, out_half, out, ssm_rows,
+                            static_cast<std::uint32_t>(l.ssm_out.rows),
+                            static_cast<std::uint32_t>(l.ssm_out.cols), true,
+                            stream_)) {
       AssignError(error_msg, "SSM output F16 GEMM failed");
       return false;
     }
@@ -5675,9 +5679,10 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   const std::uint32_t out_rows = AlignedRows(n_tokens, options_.max_batch);
   const auto project_out = [&](float* dst) {
     if ((Q4F16OutMode() & 1u) != 0 && out_rows % 128 == 0 &&
-        l.attn_out.rows == 2048 && l.attn_out.cols == 4096 &&
+        F16OutShape(l.attn_out.rows, l.attn_out.cols) &&
         l.attn_out.type == GgmlType::kQ4_0_ROCMFP4_FAST) {
-      const std::size_t need = static_cast<std::size_t>(out_rows) * 4096;
+      const std::size_t need =
+          static_cast<std::size_t>(out_rows) * l.attn_out.cols;
       const std::size_t have = static_cast<std::size_t>(options_.max_batch) *
                                model_->max_half_cols();
       __half* rows = nullptr;
@@ -5690,16 +5695,21 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       if (rows != nullptr) {
         if (out_rows > n_tokens &&
             !Check(hipMemsetAsync(
-                       s_.ctx + static_cast<std::size_t>(n_tokens) * 4096, 0,
-                       static_cast<std::size_t>(out_rows - n_tokens) * 4096 *
+                       s_.ctx + static_cast<std::size_t>(n_tokens) *
+                                    l.attn_out.cols,
+                       0,
+                       static_cast<std::size_t>(out_rows - n_tokens) *
+                           l.attn_out.cols *
                            sizeof(float),
                        stream_),
                    "pad attention source rows", error_msg)) {
           return false;
         }
         NarrowActivations(s_.ctx, rows, false, need, stream_);
-        if (Fp4DenseRegF16Gemm(l.attn_out.data, rows, dst, out_rows, 2048,
-                               4096, true, stream_))
+        if (Fp4DenseRegF16Gemm(l.attn_out.data, rows, dst, out_rows,
+                               static_cast<std::uint32_t>(l.attn_out.rows),
+                               static_cast<std::uint32_t>(l.attn_out.cols),
+                               true, stream_))
           return true;
       }
     }
@@ -7701,7 +7711,7 @@ bool Executor::ForwardPromptBatch(std::span<const PromptItem> items,
         ((full_gdn ? panel : padded) + 127u) & ~127u;
     __half* f16_panel = nullptr;
     if (join_gdn && (Q4F16OutMode() & 2u) && gdn_gemm <= options_.max_batch &&
-        l.ssm_out.rows == 2048 && c.ssm_head_dim == 128)
+        F16OutShape(l.ssm_out.rows, l.ssm_out.cols) && c.ssm_head_dim == 128)
       f16_panel = F16OutScratch(options_.max_batch);
     struct GdnF16Guard {
       explicit GdnF16Guard(bool on) { gdn_f16_panel = on; }
@@ -7719,7 +7729,8 @@ bool Executor::ForwardPromptBatch(std::span<const PromptItem> items,
             (i ? Q8TiledBytes(128, c.SsmValueDim()) * second_row / 128 : 0);
       if (f16_panel != nullptr)
         view.gdn_out = reinterpret_cast<float*>(
-            f16_panel + (i ? std::size_t{second_row} : 0) * 4096);
+            f16_panel + (i ? std::size_t{second_row} : 0) *
+                            static_cast<std::size_t>(l.ssm_out.cols));
       UseScratch(view);
       DropReadyQ8();
       if (session.Cancelled()) {
@@ -7752,8 +7763,10 @@ bool Executor::ForwardPromptBatch(std::span<const PromptItem> items,
         !project(l.attn_out, base.ctx, base.block_out, c.hidden_size))
       return false;
     if (join_gdn && f16_panel != nullptr) {
-      if (!Fp4DenseRegF16Gemm(l.ssm_out.data, f16_panel, base.gdn_out, gdn_gemm,
-                              2048, 4096, true, stream_)) {
+      if (!Fp4DenseRegF16Gemm(
+              l.ssm_out.data, f16_panel, base.gdn_out, gdn_gemm,
+              static_cast<std::uint32_t>(l.ssm_out.rows),
+              static_cast<std::uint32_t>(l.ssm_out.cols), true, stream_)) {
         AssignError(error_msg, "paired SSM output F16 GEMM failed");
         return false;
       }
