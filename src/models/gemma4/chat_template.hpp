@@ -12,11 +12,12 @@
 ///
 /// Transcribed from the artifact's Jinja source because superroc does not
 /// embed a Jinja engine. The text paths are implemented: the system /
-/// developer preamble, user, assistant ("model") and tool turns, preserved
-/// reasoning (the `<|channel>thought ... <channel|>` channel), assistant tool
-/// calls in the template's `call:name{key:value}` framing, standalone
-/// `role: "tool"` responses, multi-part text content and the image / audio /
-/// video markers.
+/// developer preamble (including the `<|tool>` tool-declaration block the
+/// template writes there, byte for byte), user, assistant ("model") and tool
+/// turns, preserved reasoning (the `<|channel>thought ... <channel|>`
+/// channel), assistant tool calls in the template's `call:name{key:value}`
+/// framing, standalone `role: "tool"` responses, multi-part text content and
+/// the image / audio / video markers.
 ///
 /// Two byte-significant details:
 ///   * the template's `bos_token` prefix is NOT emitted here: the artifact
@@ -74,6 +75,12 @@ struct RenderOptions {
   bool enable_thinking{false};
   /// The template's `preserve_thinking`.
   bool preserve_thinking{false};
+  /// The request's declared tools: each entry is the client's tool object
+  /// (`{"type":"function","function":{...}}`), rendered as one
+  /// `<|tool>declaration:...<tool|>` inside the system preamble, exactly
+  /// where the template puts them. Declaring tools alone opens that preamble
+  /// even with no system message and thinking off.
+  std::vector<Json> tools;
 };
 
 /// Renders `messages` into the prompt text the model expects (without BOS).

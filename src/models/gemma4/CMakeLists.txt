@@ -53,6 +53,16 @@ function(superroc_gemma4_register_tests)
   set_tests_properties(gemma4_tokenizer_test PROPERTIES
     LABELS "gemma4_model" SKIP_RETURN_CODE 77)
 
+  # gemma4_tool_render_test checks the tool-declaration block of the chat
+  # template byte for byte against jinja2 renders of the official template
+  # (tools only; a call and its result; two tools and two calls). No model
+  # file is needed, so it always runs.
+  add_executable(gemma4_tool_render_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tests/models/gemma4/tool_render_test.cpp)
+  target_link_libraries(gemma4_tool_render_test PRIVATE superroc_gemma4)
+  add_test(NAME gemma4_tool_render_test COMMAND gemma4_tool_render_test)
+  set_tests_properties(gemma4_tool_render_test PROPERTIES LABELS "cpu")
+
   # gemma4_reference_test runs the CPU reference forward over prompts whose
   # next-token logits were recorded from the reference engine on the same
   # file, and scores every row (KL, top-1) and the greedy continuation. It
@@ -210,4 +220,11 @@ if(ENGINE_ENABLE_HIP)
   set_source_files_properties(hip/gemma4_gpu_test.cpp
     PROPERTIES COMPILE_OPTIONS "-O2")
   target_link_libraries(gemma4_gpu_test PRIVATE superroc_gemma4_gpu)
+
+  # The prompt-pass sums recorder for the record comparison a correctness
+  # gate runs. Needs the artifact and a free GPU: built by name, no test.
+  add_executable(gemma4_sums EXCLUDE_FROM_ALL hip/gemma4_sums_tool.cpp)
+  set_source_files_properties(hip/gemma4_sums_tool.cpp
+    PROPERTIES COMPILE_OPTIONS "-O2")
+  target_link_libraries(gemma4_sums PRIVATE superroc_gemma4_gpu)
 endif()

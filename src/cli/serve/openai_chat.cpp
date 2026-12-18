@@ -41,6 +41,7 @@
 #include "src/models/deepseek_v4_flash/tool_calls.hpp"
 #include "src/models/minicpm5/minicpm5_chat.hpp"
 #include "src/models/north/north_chat.hpp"
+#include "src/models/gemma4/reasoning.hpp"
 #include "src/models/qwen/chat_template.hpp"
 
 namespace superroc::server {
@@ -2274,6 +2275,13 @@ ParsedGeneration ParseNorthGeneration(
     std::span<const tokenization::ChatTool> tools,
     ChatRequest::ToolChoice choice, bool enforce_required,
     bool partial = false);
+// Gemma 4: defined after ParseGeneration; forward-declared for the flag
+// branch. The thought channel needs no markers, closers or quote tracking;
+// tool calls are read from the content channel by the family parse below.
+ParsedGeneration ParseGemma4Generation(
+    std::string_view raw, std::span<const tokenization::ChatTool> tools,
+    ChatRequest::ToolChoice choice, bool enforce_required,
+    bool starts_in_thought, bool partial = false);
 
 ParsedGeneration ParseGeneration(
     std::string_view raw,
@@ -2282,7 +2290,19 @@ ParsedGeneration ParseGeneration(
     ChatRequest::ToolChoice choice, bool enforce_required,
     ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
     bool partial = false, bool muse_channels = false,
-    bool lfm2_pythonic = false, bool inkling = false, bool north = false) {
+    bool lfm2_pythonic = false, bool inkling = false, bool north = false,
+    bool gemma4_channels = false) {
+  if (gemma4_channels) {
+    // Gemma 4 thought channel (see ParseGemma4Generation): the reply splits
+    // into the two channels and the template's `<|tool_call>` blocks in the
+    // content channel become tool_calls. Thinking on opens the channel in
+    // the prompt, so the reply starts inside the reasoning phase.
+    return ParseGemma4Generation(raw, tools, choice, enforce_required,
+                                 initial_output_state ==
+                                     TextGenerationBackend::InitialOutputState::
+                                         kReasoning,
+                                 partial);
+  }
   if (muse_channels) {
     return ParseMuseGeneration(raw, initial_output_state, tools, choice,
                                enforce_required, markers, closers, quotes,
@@ -2558,6 +2578,13 @@ constexpr std::string_view kMuseEom = "<|eom|>";
 constexpr std::string_view kMuseEot = "<|eot|>";
 constexpr std::string_view kMuseTo = " to=";
 constexpr std::string_view kAtemMarker = "<atem:function_calls>";
+
+// Gemma 4 thought channel markers (models/gemma4/reasoning.hpp). The reply
+// opens `<|channel>thought\n` and closes `<channel|>`; with thinking off the
+// template closes an empty block in the prompt itself, so the reply carries
+// neither.
+constexpr std::string_view kGemma4Open = "<|channel>thought\n";
+constexpr std::string_view kGemma4Close = "<channel|>";
 
 // Inkling 2 assistant block stream (llama.cpp's
 // common/parsers/inkling.cpp): every block opens with <|message_model|> and
@@ -3197,6 +3224,525 @@ ParsedGeneration ParseNorthGeneration(
       cursor = cursor.substr(close + kNorthCallClose.size());
     }
     (void)partial;
+// Gemma 4 tool-call DSL, the values the template's format_argument writes
+// with escape_keys=false: bare keys, `<|"|>`-quoted strings, bare numbers,
+// true/false/null and nested {} / []. Strings carry no escape sequence, so
+// they run to the next `<|"|>`. Whitespace around the framing is tolerated;
+// anything else fails the parse.
+struct Gemma4DslCursor {
+  std::string_view text;
+  std::size_t pos{0};
+
+  void SkipSpace() {
+    while (pos < text.size() &&
+           (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' ||
+            text[pos] == '\r')) {
+      ++pos;
+    }
+  }
+  bool Consume(std::string_view token) {
+    SkipSpace();
+    if (text.substr(pos).starts_with(token)) {
+      pos += token.size();
+      return true;
+    }
+    return false;
+  }
+  std::optional<std::string> Quoted() {
+    if (!Consume("<|\"|>")) {
+      return std::nullopt;
+    }
+    const std::size_t end = text.find("<|\"|>", pos);
+    if (end == std::string_view::npos) {
+      return std::nullopt;
+    }
+    std::string value(text.substr(pos, end - pos));
+    pos = end + 5;
+    return value;
+  }
+  std::optional<std::string> BareKey() {
+    SkipSpace();
+    if (const auto quoted = Quoted()) {
+      return quoted;
+    }
+    const std::size_t start = pos;
+    while (pos < text.size() && text[pos] != ':' && text[pos] != ',' &&
+           text[pos] != '}' && text[pos] != ']' &&
+           text[pos] != ' ' && text[pos] != '\t' && text[pos] != '\n' &&
+           text[pos] != '\r') {
+      ++pos;
+    }
+    if (pos == start) {
+      return std::nullopt;
+    }
+    std::string key(text.substr(start, pos - start));
+    SkipSpace();
+    return key;
+  }
+  std::optional<json::Value> Number() {
+    SkipSpace();
+    const std::size_t start = pos;
+    if (pos < text.size() && text[pos] == '-') {
+      ++pos;
+    }
+    bool digits = false;
+    while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+      ++pos;
+      digits = true;
+    }
+    if (digits && pos < text.size() && text[pos] == '.') {
+      ++pos;
+      bool fraction = false;
+      while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+        ++pos;
+        fraction = true;
+      }
+      if (!fraction) {
+        return std::nullopt;
+      }
+    }
+    if (digits && pos < text.size() && (text[pos] == 'e' || text[pos] == 'E')) {
+      ++pos;
+      if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
+        ++pos;
+      }
+      bool exponent = false;
+      while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+        ++pos;
+        exponent = true;
+      }
+      if (!exponent) {
+        return std::nullopt;
+      }
+    }
+    if (!digits) {
+      pos = start;
+      return std::nullopt;
+    }
+    try {
+      return json::parse(text.substr(start, pos - start));
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  }
+
+  std::optional<json::Value> Value(int depth) {
+    if (depth > 32) {
+      return std::nullopt;
+    }
+    SkipSpace();
+    if (Consume("true")) {
+      return json::Value(true);
+    }
+    if (Consume("false")) {
+      return json::Value(false);
+    }
+    if (Consume("null")) {
+      return json::Value();
+    }
+    if (const auto quoted = Quoted()) {
+      return json::Value(std::move(*quoted));
+    }
+    if (Consume("{")) {
+      json::Value object = json::Value::object();
+      SkipSpace();
+      if (Consume("}")) {
+        return object;
+      }
+      while (true) {
+        const auto key = BareKey();
+        if (!key || !Consume(":")) {
+          return std::nullopt;
+        }
+        auto value = Value(depth + 1);
+        if (!value) {
+          return std::nullopt;
+        }
+        object[*key] = std::move(*value);
+        if (Consume(",")) {
+          continue;
+        }
+        if (Consume("}")) {
+          return object;
+        }
+        return std::nullopt;
+      }
+    }
+    if (Consume("[")) {
+      json::Value array = json::Value::array();
+      SkipSpace();
+      if (Consume("]")) {
+        return array;
+      }
+      while (true) {
+        auto item = Value(depth + 1);
+        if (!item) {
+          return std::nullopt;
+        }
+        array.push_back(std::move(*item));
+        if (Consume(",")) {
+          continue;
+        }
+        if (Consume("]")) {
+          return array;
+        }
+        return std::nullopt;
+      }
+    }
+    return Number();
+  }
+};
+
+constexpr std::string_view kGemma4CallOpen = "<|tool_call>call:";
+constexpr std::string_view kGemma4CallClose = "<tool_call|>";
+
+/// The template's tool-RESULT opener. The model writes it after a call when
+/// it expects the result next (`<|tool_response>...<tool_response|>` is the
+/// frame the caller fills), so it ends the reply: everything from here on is
+/// framing for a result the server has not produced.
+constexpr std::string_view kGemma4ToolResponseOpen = "<|tool_response>";
+
+/// Longest marker name accepted between the angle bars; a longer run is prose.
+constexpr std::size_t kGemma4MarkerNameMax = 32;
+
+bool Gemma4MarkerNameStart(char character) noexcept {
+  return (character >= 'a' && character <= 'z') ||
+         (character >= 'A' && character <= 'Z') || character == '_';
+}
+
+bool Gemma4MarkerNameChar(char character) noexcept {
+  return Gemma4MarkerNameStart(character) ||
+         (character >= '0' && character <= '9');
+}
+
+/// The template's control markers: `<|name>` openers (`<|tool_call>`,
+/// `<|tool_response>`, `<|channel>`, `<|turn>`, the `<|"|>` string delimiter)
+/// and `<name|>` closers (`<tool_call|>`, `<tool_response|>`, `<channel|>`,
+/// `<turn|>`). They are framing and never belong in content or reasoning.
+/// Returns the marker's length when one starts at `at`, 0 otherwise; with
+/// `*undecided` set when the bytes at `at` could still grow into one (a
+/// streaming caller holds them back until the next piece resolves them).
+std::size_t Gemma4ControlMarkerAt(std::string_view text, std::size_t at,
+                                  bool* undecided) {
+  *undecided = false;
+  if (at >= text.size() || text[at] != '<') {
+    return 0;
+  }
+  const std::string_view rest = text.substr(at);
+  if (rest.starts_with("<|")) {
+    for (std::size_t i = 2; i < rest.size() && i - 2 < kGemma4MarkerNameMax;
+         ++i) {
+      const char character = rest[i];
+      if (character == '>') {
+        return i + 1;
+      }
+      if (character == '<' || character == '\n' || character == '\r') {
+        return 0;
+      }
+    }
+    *undecided = rest.size() < kGemma4MarkerNameMax + 2;
+    return 0;
+  }
+  if (rest.size() < 2) {
+    *undecided = true;  // A bare `<` at the end of the text.
+    return 0;
+  }
+  if (!Gemma4MarkerNameStart(rest[1])) {
+    return 0;
+  }
+  for (std::size_t i = 1; i < rest.size() && i - 1 < kGemma4MarkerNameMax;
+       ++i) {
+    const char character = rest[i];
+    if (character == '|') {
+      if (i + 1 >= rest.size()) {
+        *undecided = true;  // `|` at the end: `|>` may follow.
+        return 0;
+      }
+      return rest[i + 1] == '>' ? i + 2 : 0;
+    }
+    if (!Gemma4MarkerNameChar(character)) {
+      return 0;
+    }
+  }
+  *undecided = rest.size() < kGemma4MarkerNameMax + 1;
+  return 0;
+}
+
+/// Drops every control marker from `text` (the buffered rule; the streaming
+/// twin is Gemma4ControlFilter).
+std::string Gemma4StripControlMarkers(std::string_view text) {
+  std::string out;
+  std::size_t cursor = 0;
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    const std::size_t at = text.find('<', pos);
+    if (at == std::string_view::npos) {
+      break;
+    }
+    bool undecided = false;
+    const std::size_t length = Gemma4ControlMarkerAt(text, at, &undecided);
+    if (length == 0) {
+      pos = at + 1;  // Prose, or a run that never became a marker.
+      continue;
+    }
+    out.append(text.substr(cursor, at - cursor));
+    cursor = at + length;
+    pos = cursor;
+  }
+  out.append(text.substr(cursor));
+  return out;
+}
+
+/// Streaming twin of Gemma4StripControlMarkers plus the reply's end at
+/// `<|tool_response>`: a marker never reaches the reply, a tail that could
+/// still become one is held back until the next piece resolves it, and once
+/// the tool-response opener is seen `*cut` is set and every later byte is
+/// dropped (both channel filters share the flag, so the reply ends in the
+/// reasoning phase exactly as it does in the content phase).
+class Gemma4ControlFilter {
+public:
+  explicit Gemma4ControlFilter(bool* cut) : cut_(cut) {}
+
+  std::string Push(std::string_view text, bool final) {
+    std::string emit;
+    if (cut_ != nullptr && *cut_) {
+      return emit;
+    }
+    held_.append(text);
+    const std::size_t stop = held_.find(kGemma4ToolResponseOpen);
+    const bool cut = stop != std::string::npos;
+    const std::string_view view =
+        cut ? std::string_view(held_).substr(0, stop) : std::string_view(held_);
+    // A cut resolves every held byte, like the final flush does.
+    const bool decide_all = final || cut;
+    std::size_t cursor = 0;
+    std::size_t pos = 0;
+    std::size_t hold_at = std::string_view::npos;
+    while (pos < view.size()) {
+      const std::size_t at = view.find('<', pos);
+      if (at == std::string_view::npos) {
+        break;
+      }
+      bool undecided = false;
+      const std::size_t length = Gemma4ControlMarkerAt(view, at, &undecided);
+      if (length != 0) {
+        emit.append(view.substr(cursor, at - cursor));
+        cursor = at + length;
+        pos = cursor;
+        continue;
+      }
+      if (undecided && !decide_all) {
+        hold_at = at;
+        break;
+      }
+      pos = at + 1;
+    }
+    const std::size_t decided =
+        hold_at == std::string_view::npos ? view.size() : hold_at;
+    emit.append(view.substr(cursor, decided - cursor));
+    if (cut) {
+      held_.clear();
+      if (cut_ != nullptr) {
+        *cut_ = true;
+      }
+    } else {
+      held_.erase(0, decided);
+    }
+    return emit;
+  }
+
+private:
+  std::string held_;
+  bool* cut_{nullptr};
+};
+
+/// One complete `<|tool_call>call:NAME{ARGS}<tool_call|>` block of the
+/// content channel. `args` spans the DSL text between the braces.
+struct Gemma4ToolCallBlock {
+  std::size_t start{0};  // at the `<|tool_call>` opener
+  std::string_view name;
+  std::string_view args;
+  std::size_t end{0};  // one past the closing tag
+};
+
+/// Finds the first complete call block at or after `from`. The args braces
+/// are matched with `<|"|>` spans skipped, so a quoted `{` never ends the
+/// arguments. Nullopt when there is no complete block (the opener may be
+/// unterminated or the framing malformed).
+std::optional<Gemma4ToolCallBlock> FindGemma4ToolCall(std::string_view content,
+                                                      std::size_t from) {
+  std::size_t at = content.find(kGemma4CallOpen, from);
+  while (at != std::string_view::npos) {
+    const std::size_t name_start = at + kGemma4CallOpen.size();
+    const std::size_t brace = content.find('{', name_start);
+    if (brace == std::string_view::npos) {
+      return std::nullopt;
+    }
+    std::string_view name = content.substr(name_start, brace - name_start);
+    if (name.find_first_of(" \t\r\n") != std::string_view::npos) {
+      // Not `call:NAME{`: not a tool call the template would have written.
+      at = content.find(kGemma4CallOpen, at + 1);
+      continue;
+    }
+    std::size_t depth = 0;
+    std::size_t close = brace;
+    bool in_string = false;
+    for (std::size_t i = brace; i < content.size(); ++i) {
+      if (in_string) {
+        if (content.substr(i).starts_with("<|\"|>")) {
+          in_string = false;
+          i += 4;
+        }
+        continue;
+      }
+      if (content.substr(i).starts_with("<|\"|>")) {
+        in_string = true;
+        i += 4;
+        continue;
+      }
+      if (content[i] == '{') {
+        ++depth;
+      } else if (content[i] == '}') {
+        --depth;
+        if (depth == 0) {
+          close = i;
+          break;
+        }
+      }
+    }
+    if (depth != 0) {
+      return std::nullopt;  // Unterminated arguments.
+    }
+    if (!content.substr(close + 1).starts_with(kGemma4CallClose)) {
+      return std::nullopt;
+    }
+    return Gemma4ToolCallBlock{at, name,
+                               content.substr(brace + 1, close - brace - 1),
+                               close + 1 + kGemma4CallClose.size()};
+  }
+  return std::nullopt;
+}
+
+/// The arguments DSL text as OpenAI arguments: the template writes the
+/// member list INSIDE the call's braces (`key:VALUE,key:VALUE`, no enclosing
+/// braces of its own), so this parses one `key:value` pair per member,
+/// strings kept as strings and everything else carried as its JSON text.
+std::optional<std::vector<tokenization::ChatMessage::ToolArgument>>
+Gemma4Arguments(const std::string_view args) {
+  Gemma4DslCursor cursor{args, 0};
+  json::Value object = json::Value::object();
+  cursor.SkipSpace();
+  while (cursor.pos < args.size()) {
+    const auto key = cursor.BareKey();
+    if (!key.has_value() || !cursor.Consume(":")) {
+      return std::nullopt;
+    }
+    auto value = cursor.Value(1);
+    if (!value.has_value()) {
+      return std::nullopt;
+    }
+    object[*key] = std::move(*value);
+    if (cursor.Consume(",")) {
+      continue;
+    }
+    break;
+  }
+  cursor.SkipSpace();
+  if (cursor.pos != args.size()) {
+    return std::nullopt;
+  }
+  std::vector<tokenization::ChatMessage::ToolArgument> arguments;
+  for (const auto& member : object.members()) {
+    tokenization::ChatMessage::ToolArgument argument;
+    argument.name = member.first;
+    if (member.second.is_string()) {
+      argument.value = member.second.str();
+      argument.is_string = true;
+    } else {
+      argument.value = member.second.dump();
+      argument.is_string = false;
+    }
+    arguments.push_back(std::move(argument));
+  }
+  return arguments;
+}
+
+// Gemma 4 thought channel (see models/gemma4/reasoning.hpp): text before
+// `<|channel>thought\n` and after `<channel|>` is content, the block body is
+// reasoning. With thinking off the template closes an empty thought block in
+// the prompt itself, so the reply carries no channel at all and splits as
+// content; with thinking on the prompt OPENS the channel and the reply
+// starts inside it (starts_in_thought: the model sometimes re-emits its own
+// opening marker, which is skipped). The content channel's
+// `<|tool_call>call:NAME{ARGS}<tool_call|>` blocks become OpenAI tool_calls
+// (UnconstrainedNativeTools, no grammar); their bytes leave the content,
+// everything between them stays content, and a block that never closes stays
+// content byte for byte (the framing the model wrote but did not finish).
+// Partial mode parses complete blocks only, so a streaming piece never
+// reports a call the final parse would reject.
+ParsedGeneration ParseGemma4Generation(
+    std::string_view raw, std::span<const tokenization::ChatTool> tools,
+    ChatRequest::ToolChoice choice, bool enforce_required,
+    bool starts_in_thought, bool partial) {
+  // The reply ends at the tool-response opener (the model asking for the
+  // result it expects next): nothing after it is part of the answer.
+  if (const std::size_t stop = raw.find(kGemma4ToolResponseOpen);
+      stop != std::string_view::npos) {
+    raw = raw.substr(0, stop);
+  }
+  models::gemma4::ReasoningChannelParser parser;
+  if (starts_in_thought) {
+    parser.StartInThought();
+  }
+  ParsedGeneration parsed;
+  std::string reasoning;
+  std::string content;
+  const auto classify = [&reasoning, &content](
+                            const models::gemma4::ReasoningChannelParser::Delta&
+                                delta) {
+    reasoning.append(delta.reasoning);
+    content.append(delta.content);
+  };
+  classify(parser.Push(raw));
+  classify(parser.Finish());
+
+  std::string content_text;
+  std::size_t scanned = 0;
+  while (true) {
+    const auto block = FindGemma4ToolCall(content, scanned);
+    if (!block.has_value()) {
+      content_text.append(content.substr(scanned));
+      break;
+    }
+    content_text.append(content.substr(scanned, block->start - scanned));
+    auto arguments = Gemma4Arguments(block->args);
+    if (!arguments.has_value()) {
+      // Malformed arguments fail closed to content, never a partial call.
+      content_text.append(content.substr(block->start,
+                                         block->end - block->start));
+      scanned = block->end;
+      continue;
+    }
+    ParsedToolCall call;
+    call.id = RandomId("call_");
+    call.name = std::string(block->name);
+    call.arguments = std::move(*arguments);
+    parsed.tool_calls.push_back(std::move(call));
+    scanned = block->end;
+  }
+  // The template's control markers (`<|tool_call>`, `<tool_call|>`,
+  // `<|channel>`, `<|"|>` ...) are framing: whatever is left of them after
+  // the channel split and the call scan leaves the reply.
+  parsed.reasoning_content =
+      std::string(Trim(Gemma4StripControlMarkers(reasoning)));
+  parsed.text = std::string(Trim(Gemma4StripControlMarkers(content_text)));
+
+  std::erase_if(parsed.tool_calls, [&](const auto& call) {
+    return std::ranges::none_of(
+        tools, [&](const auto& tool) { return tool.name == call.name; });
+  });
+  if (!parsed.tool_calls.empty()) {
+    parsed.hide_tool_markup = true;
   }
   if (enforce_required && choice == ChatRequest::ToolChoice::kRequired &&
       parsed.tool_calls.empty()) {
@@ -3565,6 +4111,77 @@ private:
   std::vector<sampling::CapturedTokenLogprobs> last_emitted_;
 };
 
+// Gemma 4 content-channel tool-call hiding (see ParseGemma4Generation and
+// PushInkling): a complete, well-formed `<|tool_call>call:...<tool_call|>`
+// block leaves the streamed content, a malformed one fail-closes back to
+// content byte for byte, and a block that never completes stays content.
+// The filter holds back any tail that could still grow into the opener and
+// everything from an opener whose block is not closed yet, so a call never
+// streams half-parsed; the per-piece and final parses read raw_, which keeps
+// every byte.
+class Gemma4ToolCallStream {
+public:
+  /// Returns the bytes of `content` safe to emit now. `final` releases
+  /// everything still held as content.
+  std::string Push(std::string_view content, bool final) {
+    std::string emit;
+    held_.append(content);
+    std::size_t scanned = 0;
+    while (true) {
+      const std::size_t open = held_.find(kGemma4CallOpen, scanned);
+      if (open == std::string::npos) {
+        // Everything except a tail that could still complete the opener is
+        // decided prose.
+        std::size_t undecided = 0;
+        if (!final) {
+          undecided = TailPrefixLength(std::string_view(held_).substr(scanned),
+                                       kGemma4CallOpen);
+        }
+        emit.append(held_, scanned, held_.size() - scanned - undecided);
+        scanned = held_.size() - undecided;
+        break;
+      }
+      emit.append(held_, scanned, open - scanned);
+      const auto block = FindGemma4ToolCall(held_, open);
+      if (!block.has_value()) {
+        scanned = open;  // Hold from the opener on; final flushes it below.
+        break;
+      }
+      if (Gemma4Arguments(block->args).has_value()) {
+        // The block is a call: drop its bytes from the content stream.
+        scanned = block->end;
+      } else {
+        // Malformed arguments fail closed to content, exactly as the final
+        // parse keeps them.
+        scanned = block->end;
+        emit.append(held_, block->start, block->end - block->start);
+      }
+    }
+    if (final && scanned < held_.size()) {
+      emit.append(held_, scanned, std::string::npos);
+      scanned = held_.size();
+    }
+    held_.erase(0, scanned);
+    return emit;
+  }
+
+private:
+  /// Length of the longest suffix of `text` that is a proper prefix of
+  /// `marker` (the bytes that could still complete it).
+  static std::size_t TailPrefixLength(std::string_view text,
+                                      std::string_view marker) {
+    const std::size_t max = std::min(text.size(), marker.size() - 1);
+    for (std::size_t length = max; length > 0; --length) {
+      if (marker.starts_with(text.substr(text.size() - length))) {
+        return length;
+      }
+    }
+    return 0;
+  }
+
+  std::string held_;
+};
+
 class StreamingTextFilter {
 public:
   using EmitCallback =
@@ -3576,13 +4193,15 @@ public:
       bool recognize_tools, ToolMarkerSet markers, ToolCloserSet closers,
       std::span<const tokenization::ChatTool> tools, bool muse_channels = false,
       std::optional<sampling::JsonConstraint::ToolFormat> format = {},
-      bool inkling = false, bool start_in_tools = false)
+      bool inkling = false, bool start_in_tools = false,
+      bool gemma4_channels = false)
       : emit_piece_(std::move(emit_piece)),
         raw_content_(structured || tool_only),
         tool_only_(tool_only),
         recognize_tools_(recognize_tools),
         markers_(markers),
         inkling_(inkling),
+        gemma4_channels_(gemma4_channels),
         closers_(closers),
         tools_(tools),
         muse_channels_(muse_channels),
@@ -3602,6 +4221,14 @@ public:
       state_ = State::kContent;
       tool_mode_ = true;
       hidden_.assign(kLfm2CallStart);
+    } else if (gemma4_channels_) {
+      // The thought channel decides the phase. Thinking on opens the channel
+      // in the prompt (the template's generation prompt, and the
+      // after-a-tool-response branch): the reply starts inside it.
+      state_ = State::kGemma4Channel;
+      if (extract_reasoning_) {
+        gemma4_parser_.StartInThought();
+      }
     } else if (inkling_) {
       // The block tags decide the channel; the prompt's output state is
       // irrelevant, exactly as for the Muse channels.
@@ -3627,13 +4254,15 @@ public:
   /// it. Reasoning keeps its last bytes as written, and the block stream
   /// has its own rule for a cut block. Set before the last Push, which
   /// carries no bytes.
-  void SetCut(bool cut) noexcept { cut_ = cut && !inkling_ && !north_; }
+  void SetCut(bool cut) noexcept {
+    cut_ = cut && !inkling_ && !north_ && !gemma4_channels_;
+  }
 
   /// For a cut generation that did not end inside a call: the bytes of
   /// content Finish drops (see SetCut). A buffered reply strips the same
   /// bytes, so both transports agree.
   [[nodiscard]] std::string CutFraming() const {
-    if (tool_mode_ || inkling_ || north_)
+    if (tool_mode_ || inkling_ || north_ || gemma4_channels_)
       return {};
     const std::string_view held = pending_;
     return std::string(held.substr(held.size() - CutFramingBytes()));
@@ -3659,6 +4288,9 @@ public:
     pending_.NotePiece(piece.size(), std::move(meta));
     if (muse_channels_) {
       return PushMuse(final);
+    }
+    if (gemma4_channels_) {
+      return PushGemma4(final);
     }
     if (inkling_) {
       return PushInkling(final);
@@ -3834,6 +4466,14 @@ public:
       pending_.clear();
       hidden_.clear();
       tool_mode_ = false;
+      return true;
+    }
+    if (gemma4_channels_) {
+      // PushGemma4(true) already classified every byte: the channels were
+      // emitted as the parser decided them, exactly as ParseGemma4Generation
+      // reads them from raw_. Nothing remains to flush; there is no tool
+      // parse for this family.
+      pending_.clear();
       return true;
     }
     if (tool_mode_ && state_ == State::kThinking) {
@@ -4127,6 +4767,99 @@ private:
     if (end) {
       north_reason_pending_.clear();
       north_reason_started_ = false;
+  // Gemma 4 thought channel (see ParseGemma4Generation): classify the text
+  // incrementally through the model's own parser, emit reasoning and content
+  // as they are decided. Only bytes that cannot still complete the next
+  // channel marker are fed, so a marker never splits across pieces into the
+  // reply; the held suffix stays in pending_ with its piece reports and
+  // leaves on a later emission. Within one delta the channels keep the
+  // parser's phase order: content precedes reasoning only when the block
+  // opens inside the chunk. Content goes through the tool-call stream, which
+  // drops complete `<|tool_call>` blocks from what the reply streams, and
+  // both channels go through their control-marker filter, which drops the
+  // template's `<|...>` / `<...|>` markers and ends the reply at
+  // `<|tool_response>` exactly as the buffered parse does.
+  bool PushGemma4(bool final) {
+    const bool in_reasoning = gemma4_parser_.in_reasoning();
+    const std::string_view marker = in_reasoning ? kGemma4Close : kGemma4Open;
+    const std::size_t hold = std::min(
+        models::gemma4::ReasoningChannelParser::HeldBackLength(pending_,
+                                                               marker),
+        pending_.size());
+    const std::size_t safe = pending_.size() - hold;
+    const auto delta =
+        gemma4_parser_.Push(std::string_view(pending_).substr(0, safe));
+    pending_.NoteEmitted(safe);
+    pending_.erase(0, safe);
+    const auto emit_reasoning = [&](std::string_view text) {
+      const std::string visible = gemma4_reasoning_markers_.Push(text, false);
+      return visible.empty() || Emit(visible, true);
+    };
+    const auto emit_content = [&](std::string_view text) {
+      const std::string visible =
+          gemma4_content_markers_.Push(gemma4_tool_stream_.Push(text, false),
+                                       false);
+      return visible.empty() || Emit(visible, false);
+    };
+    if (in_reasoning) {
+      if (!delta.reasoning.empty() && !emit_reasoning(delta.reasoning)) {
+        return false;
+      }
+      if (!delta.content.empty() && !emit_content(delta.content)) {
+        return false;
+      }
+    } else {
+      if (!delta.content.empty() && !emit_content(delta.content)) {
+        return false;
+      }
+      if (!delta.reasoning.empty() && !emit_reasoning(delta.reasoning)) {
+        return false;
+      }
+    }
+    if (final) {
+      if (!pending_.empty()) {
+        // The held suffix can no longer complete a marker. Feed it and
+        // release whatever the parser still holds back itself.
+        const std::size_t rest = pending_.size();
+        const auto tail = gemma4_parser_.Push(pending_);
+        pending_.NoteEmitted(rest);
+        pending_.clear();
+        if (!tail.reasoning.empty() && !emit_reasoning(tail.reasoning)) {
+          return false;
+        }
+        if (!tail.content.empty() && !emit_content(tail.content)) {
+          return false;
+        }
+        const auto tail_end = gemma4_parser_.Finish();
+        if (!tail_end.reasoning.empty() && !emit_reasoning(tail_end.reasoning)) {
+          return false;
+        }
+        if (!tail_end.content.empty() && !emit_content(tail_end.content)) {
+          return false;
+        }
+      } else {
+        const auto tail_end = gemma4_parser_.Finish();
+        if (!tail_end.reasoning.empty() && !emit_reasoning(tail_end.reasoning)) {
+          return false;
+        }
+        if (!tail_end.content.empty() && !emit_content(tail_end.content)) {
+          return false;
+        }
+      }
+      // The tool-call stream releases what it still holds (an unterminated
+      // block is the content the final parse also keeps) and the marker
+      // filters release their own undecided tails.
+      const std::string flushed =
+          gemma4_content_markers_.Push(gemma4_tool_stream_.Push({}, true),
+                                       true);
+      if (!flushed.empty() && !Emit(flushed, false)) {
+        return false;
+      }
+      const std::string flushed_reasoning =
+          gemma4_reasoning_markers_.Push({}, true);
+      if (!flushed_reasoning.empty() && !Emit(flushed_reasoning, true)) {
+        return false;
+      }
     }
     return true;
   }
@@ -4546,6 +5279,7 @@ private:
     kNorthContent,
     kNorthAction,
     kNorthDone,
+    kGemma4Channel,
   };
 
   EmitCallback emit_piece_;
@@ -4572,6 +5306,21 @@ private:
   std::string north_reason_pending_;
   bool north_reason_started_{false};
   bool north_in_text_block_{false};
+  bool gemma4_channels_{false};
+  // Gemma 4 thought channel: the parser owns the open/closed phase and the
+  // held-back marker bytes; pending_ holds the same bytes for their reports.
+  models::gemma4::ReasoningChannelParser gemma4_parser_;
+  // Hides the content channel's complete tool-call blocks from the streamed
+  // content (the parse reads raw_, which keeps them).
+  Gemma4ToolCallStream gemma4_tool_stream_;
+  // Set once `<|tool_response>` has been seen: the reply ends there and both
+  // channel filters drop every later byte (the buffered parse cuts the raw
+  // reply at the same marker).
+  bool gemma4_cut_{false};
+  // Drops the template's control markers from each channel and ends the reply
+  // at `<|tool_response>`.
+  Gemma4ControlFilter gemma4_content_markers_{&gemma4_cut_};
+  Gemma4ControlFilter gemma4_reasoning_markers_{&gemma4_cut_};
   // Offset of the current tool block's header in raw_, for exact re-emission
   // when the final parse fail-closes it to content. npos outside a tool block.
   std::size_t inkling_block_start_{std::string_view::npos};
@@ -4666,7 +5415,7 @@ ParsedGeneration StreamingGeneration(
     bool partial = false, bool muse_channels = false,
     bool lfm2_pythonic = false, bool inkling = false,
     std::optional<sampling::JsonConstraint::ToolFormat> format = {},
-    bool north = false) {
+    bool north = false, bool gemma4_channels = false) {
   // Inkling 2 parses complete blocks only, whatever the marker set is; the
   // clamp below is for the marker-driven stock path.
   if (inkling) {
@@ -4676,6 +5425,15 @@ ParsedGeneration StreamingGeneration(
   if (north) {
     return ParseNorthGeneration(filter.raw(), initial, chat.tools,
                                 chat.tool_choice, enforce_required, partial);
+  }
+  // Gemma 4 reads the thought channel from the whole raw text, so the clamp
+  // below is for the marker-driven stock path too.
+  if (gemma4_channels) {
+    return ParseGemma4Generation(filter.raw(), chat.tools, chat.tool_choice,
+                                 enforce_required,
+                                 initial == TextGenerationBackend::
+                                                InitialOutputState::kReasoning,
+                                 partial);
   }
   // Native grammars establish argument framing before the value completes.
   // Recovery from unconstrained/JSON fallback text still requires a full call.
@@ -4689,7 +5447,7 @@ ParsedGeneration StreamingGeneration(
              : ParseGeneration(filter.raw(), initial, chat.tools,
                                chat.tool_choice, enforce_required, markers,
                                closers, quotes, partial, muse_channels,
-                               lfm2_pythonic);
+                               lfm2_pythonic, inkling, north, gemma4_channels);
 }
 
 // Responses uses semantic SSE events, rather than Chat Completions chunks.
@@ -4983,13 +5741,14 @@ HttpResponse NonStreamingResponse(
   const bool inkling = backend.inkling_block_parse();
   const bool north =
       format && *format == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
+  const bool gemma4 = backend.gemma4_channel_parse();
   // The token limit can end a reply inside a framing tag. The streamed reply
   // never shows those bytes (StreamingTextFilter::SetCut): run the same
   // filter over the text, parse what it kept and drop what it would drop, so
   // both transports report the same reply.
   const bool cut =
       result.finish_reason == TextGenerationBackend::FinishReason::kLength &&
-      !inkling;
+      !inkling && !gemma4;
   std::optional<StreamingTextFilter> probe;
   std::string decoded;
   if (cut) {
@@ -4999,7 +5758,8 @@ HttpResponse NonStreamingResponse(
         request.chat.constrained_tools && !request.chat.response_format,
         !request.chat.tools.empty() &&
             request.chat.tool_choice != ChatRequest::ToolChoice::kNone,
-        markers, closers, request.chat.tools, muse, format, inkling);
+        markers, closers, request.chat.tools, muse, format, inkling, false,
+        gemma4);
     probe->Push(result.text);
     probe->SetCut(true);
     probe->Push({}, true);
@@ -5023,7 +5783,7 @@ HttpResponse NonStreamingResponse(
                             result.finish_reason ==
                                 TextGenerationBackend::FinishReason::kStop,
                             markers, closers, quotes, false, muse, lfm2,
-                            inkling, north);
+                            inkling, north, gemma4);
   if (cut) {
     const auto tail = probe->CutFraming();
     if (!tail.empty() && generated.text.ends_with(tail))
@@ -5125,7 +5885,8 @@ HttpResponse StreamingResponse(
            lfm2_required =
                lfm2_tools_offered &&
                request.chat.tool_choice == ChatRequest::ToolChoice::kRequired,
-           inkling = backend.inkling_block_parse(), markers, closers, format,
+           inkling = backend.inkling_block_parse(),
+           gemma4 = backend.gemma4_channel_parse(), markers, closers, format,
            north, stream_log](const HttpResponse::BodyWriter& writer) {
             bool connected = true;
             bool started = false;
@@ -5174,7 +5935,7 @@ HttpResponse StreamingResponse(
                 !request.chat.tools.empty() &&
                     request.chat.tool_choice != ChatRequest::ToolChoice::kNone,
                 markers, closers, request.chat.tools, muse, format, inkling,
-                /*start_in_tools=*/lfm2_required);
+                /*start_in_tools=*/lfm2_required, gemma4);
             StreamingToolCalls tools([&](const ToolDelta& call) {
               // Completion without additional arguments needs no Chat delta.
               if (call.id.empty() && call.arguments.empty())
@@ -5229,7 +5990,7 @@ HttpResponse StreamingResponse(
                                             filter, request.chat,
                                             initial_output_state, markers,
                                             closers, quotes, false, true, false,
-                                            lfm2, inkling, format, north)
+                                            lfm2, inkling, format, north, gemma4)
                                             .tool_calls);
                   },
                   on_progress, begin);
@@ -5251,7 +6012,7 @@ HttpResponse StreamingResponse(
               auto generated = StreamingGeneration(
                   filter, request.chat, initial_output_state, markers, closers,
                   quotes, !interrupted, false, muse, lfm2, inkling, format,
-                  north);
+                  north, gemma4);
               if (result.finish_reason ==
                       TextGenerationBackend::FinishReason::kLength &&
                   !inkling && filter.in_tools())
@@ -5995,6 +6756,7 @@ HttpResponse CreateCompatibilityResponse(
                                     chat_local.tool_choice ==
                                         ChatRequest::ToolChoice::kRequired,
                     inkling = backend.inkling_block_parse(),
+                    gemma4 = backend.gemma4_channel_parse(),
                     model = backend.model_id(), format, north, stream_log,
                     timing, cancelled](const HttpResponse::BodyWriter& writer) {
     Output output(model, writer, chat_local);
@@ -6023,7 +6785,7 @@ HttpResponse CreateCompatibilityResponse(
         !chat_local.tools.empty() &&
             chat_local.tool_choice != ChatRequest::ToolChoice::kNone,
         markers, closers, chat_local.tools, muse, format, inkling,
-        /*start_in_tools=*/lfm2_required);
+        /*start_in_tools=*/lfm2_required, gemma4);
     StreamingToolCalls tools([&](const ToolDelta& call) {
       if (output.Tool(call))
         return true;
@@ -6048,7 +6810,7 @@ HttpResponse CreateCompatibilityResponse(
                                                  filter, chat_local, initial,
                                                  markers, closers, quotes,
                                                  false, true, false, lfm2,
-                                                 inkling, format, north)
+                                                 inkling, format, north, gemma4)
                                                  .tool_calls);
                        },
                        on_progress, begin)
@@ -6081,7 +6843,7 @@ HttpResponse CreateCompatibilityResponse(
           result.finish_reason != TextGenerationBackend::FinishReason::kStop;
       auto generated = StreamingGeneration(filter, chat_local, initial, markers,
                                            closers, quotes, !interrupted, false,
-                                           muse, lfm2, inkling, format, north);
+                                           muse, lfm2, inkling, format, north, gemma4);
       if (result.finish_reason ==
               TextGenerationBackend::FinishReason::kLength &&
           !inkling && filter.in_tools())

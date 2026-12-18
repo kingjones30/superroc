@@ -15,6 +15,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -905,6 +906,456 @@ void TestSlidingPrefill(std::uint32_t pos0, std::uint32_t n_rows,
   Check(ok, name);
 }
 
+/// The same tail rows computed in one chunk and in two chunks split at
+/// `cut`: the bytes must match. The two-chunk path runs the head chunk then
+/// the tail chunk at the shifted start.
+void TestSlidingPrefillSplit(std::uint32_t pos0, std::uint32_t cut,
+                             std::uint32_t n_rows, std::uint64_t seed) {
+  const std::uint32_t last = pos0 + n_rows - 1;
+  const std::uint32_t first = pos0 + 1 > kWindow ? pos0 + 1 - kWindow : 0;
+  const std::size_t row_elems = kSlidingKv * kSlidingDim;
+  std::vector<std::uint16_t> ring_k(kRingRows * row_elems, kHalfNan);
+  std::vector<std::uint16_t> ring_v(kRingRows * row_elems, kHalfNan);
+  std::vector<std::uint16_t> rk;
+  std::vector<std::uint16_t> rv;
+  for (std::uint32_t p = first; p <= last; ++p) {
+    SlidingRow(p, rk, rv);
+    const std::size_t row = p % kRingRows;
+    std::copy(rk.begin(), rk.end(), ring_k.begin() + row * row_elems);
+    std::copy(rv.begin(), rv.end(), ring_v.begin() + row * row_elems);
+  }
+  const std::size_t qrow = static_cast<std::size_t>(kQHeads) * kSlidingDim;
+  const std::vector<float> q = Normals(seed, n_rows * qrow, 1.0F);
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<std::uint16_t> dk(ring_k.size());
+  DeviceBuffer<std::uint16_t> dv(ring_v.size());
+  DeviceBuffer<float> done(n_rows * qrow);
+  DeviceBuffer<float> dhead(static_cast<std::size_t>(cut) * qrow);
+  DeviceBuffer<float> dtail(static_cast<std::size_t>(n_rows - cut) * qrow);
+  if (!dq.Upload(q) || !dk.Upload(ring_k) || !dv.Upload(ring_v)) {
+    Check(false, "sliding split buffers");
+    return;
+  }
+  gpu::Gemma4RingView ring;
+  ring.k = dk.get();
+  ring.v = dv.get();
+  ring.rows = kRingRows;
+  ring.kv_heads = kSlidingKv;
+  ring.head_dim = kSlidingDim;
+  ring.window = kWindow;
+  const gpu::Gemma4Status s1 = gpu::Gemma4AttnSlidingPrefill(
+      dq.get(), ring, pos0, n_rows, kQHeads, done.get(), nullptr);
+  const gpu::Gemma4Status s2 = gpu::Gemma4AttnSlidingPrefill(
+      dq.get(), ring, pos0, cut, kQHeads, dhead.get(), nullptr);
+  const gpu::Gemma4Status s3 = gpu::Gemma4AttnSlidingPrefill(
+      dq.get() + static_cast<std::size_t>(cut) * qrow, ring, pos0 + cut,
+      n_rows - cut, kQHeads, dtail.get(), nullptr);
+  std::vector<float> one;
+  std::vector<float> two;
+  if (!HipOk(hipDeviceSynchronize(), "sliding split") || !done.Download(one) ||
+      !dtail.Download(two)) {
+    Check(false, "sliding split run");
+    return;
+  }
+  const bool same =
+      s1 == gpu::Gemma4Status::kOk && s2 == gpu::Gemma4Status::kOk &&
+      s3 == gpu::Gemma4Status::kOk &&
+      std::memcmp(one.data() + static_cast<std::size_t>(cut) * qrow, two.data(),
+                  two.size() * sizeof(float)) == 0;
+  double max_diff = 0.0;
+  if (!same && s1 == gpu::Gemma4Status::kOk && s3 == gpu::Gemma4Status::kOk) {
+    const float* a = one.data() + static_cast<std::size_t>(cut) * qrow;
+    for (std::size_t i = 0; i < two.size(); ++i) {
+      max_diff = std::max(max_diff, std::fabs(static_cast<double>(a[i]) -
+                                              static_cast<double>(two[i])));
+    }
+  }
+  char name[200];
+  std::snprintf(
+      name, sizeof(name),
+      "sliding_prefill_split pos0=%u cut=%u rows=%u: status %d/%d/%d, "
+      "tail bits %s, max diff %.3e",
+      pos0, cut, n_rows, static_cast<int>(s1), static_cast<int>(s2),
+      static_cast<int>(s3), same ? "equal" : "DIFFER", max_diff);
+  std::printf("%s %s\n", same ? "PASS" : "FAIL", name);
+  Check(same, name);
+}
+
+/// Rows [pos0, pos0 + n_a) computed by a launch of n_a rows and by a launch of
+/// n_b > n_a rows from the same start: the shared rows must match byte for
+/// byte (a launch that ends inside a query block must not change its rows).
+void TestSlidingPrefillEndShape(std::uint32_t pos0, std::uint32_t n_a,
+                                std::uint32_t n_b, std::uint64_t seed,
+                                bool neg_future = false) {
+  const std::uint32_t last = pos0 + n_b - 1;
+  const std::uint32_t first = pos0 + 1 > kWindow ? pos0 + 1 - kWindow : 0;
+  const std::size_t row_elems = kSlidingKv * kSlidingDim;
+  std::vector<std::uint16_t> ring_k(kRingRows * row_elems, kHalfNan);
+  std::vector<std::uint16_t> ring_v(kRingRows * row_elems, kHalfNan);
+  std::vector<std::uint16_t> rk;
+  std::vector<std::uint16_t> rv;
+  for (std::uint32_t p = first; p <= last; ++p) {
+    SlidingRow(p, rk, rv);
+    const std::size_t row = p % kRingRows;
+    std::copy(rk.begin(), rk.end(), ring_k.begin() + row * row_elems);
+    std::copy(rv.begin(), rv.end(), ring_v.begin() + row * row_elems);
+  }
+  if (neg_future) {
+    // The first key tile's slots after n_a are masked for every compared
+    // row: loaded in the n_b launch, absent or clamped in the n_a launch.
+    // Make their V strictly negative so a zero-weight product would be -0.
+    Rng r(seed + 7);
+    const std::uint32_t block_end = pos0 / 16 * 16 + 16;
+    for (std::uint32_t p = pos0 + n_a; p < block_end && p <= last; ++p) {
+      const std::size_t row = (p % kRingRows) * row_elems;
+      for (std::size_t i = 0; i < row_elems; ++i) {
+        const float v = -(0.5F + 9999.0F * static_cast<float>(r.Uniform()));
+        ring_v[row + i] = FloatToFp16(v);
+      }
+    }
+  }
+  const std::size_t qrow = static_cast<std::size_t>(kQHeads) * kSlidingDim;
+  const std::vector<float> q = Normals(seed, n_b * qrow, 1.0F);
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<std::uint16_t> dk(ring_k.size());
+  DeviceBuffer<std::uint16_t> dv(ring_v.size());
+  DeviceBuffer<float> da(static_cast<std::size_t>(n_a) * qrow);
+  DeviceBuffer<float> db(static_cast<std::size_t>(n_b) * qrow);
+  if (!dq.Upload(q) || !dk.Upload(ring_k) || !dv.Upload(ring_v)) {
+    Check(false, "sliding end-shape buffers");
+    return;
+  }
+  gpu::Gemma4RingView ring;
+  ring.k = dk.get();
+  ring.v = dv.get();
+  ring.rows = kRingRows;
+  ring.kv_heads = kSlidingKv;
+  ring.head_dim = kSlidingDim;
+  ring.window = kWindow;
+  const gpu::Gemma4Status sa = gpu::Gemma4AttnSlidingPrefill(
+      dq.get(), ring, pos0, n_a, kQHeads, da.get(), nullptr);
+  const gpu::Gemma4Status sb = gpu::Gemma4AttnSlidingPrefill(
+      dq.get(), ring, pos0, n_b, kQHeads, db.get(), nullptr);
+  std::vector<float> a;
+  std::vector<float> b;
+  if (!HipOk(hipDeviceSynchronize(), "sliding end-shape") || !da.Download(a) ||
+      !db.Download(b)) {
+    Check(false, "sliding end-shape run");
+    return;
+  }
+  std::size_t first_diff = a.size();
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+      first_diff = i;
+      break;
+    }
+  }
+  const bool same = sa == gpu::Gemma4Status::kOk &&
+                    sb == gpu::Gemma4Status::kOk && first_diff == a.size();
+  char name[200];
+  const char* label =
+      neg_future ? "sliding_prefill_own_tile_neg" : "sliding_prefill_end_shape";
+  if (first_diff < a.size()) {
+    std::snprintf(name, sizeof(name),
+                  "%s pos0=%u rows=%u/%u: first "
+                  "difference row %zu head %zu dim %zu (%.9g vs %.9g)",
+                  label, pos0, n_a, n_b, first_diff / qrow,
+                  (first_diff % qrow) / kSlidingDim, first_diff % kSlidingDim,
+                  static_cast<double>(a[first_diff]),
+                  static_cast<double>(b[first_diff]));
+  } else {
+    std::snprintf(name, sizeof(name),
+                  "%s pos0=%u rows=%u/%u: status "
+                  "%d/%d, shared rows %s",
+                  label, pos0, n_a, n_b, static_cast<int>(sa),
+                  static_cast<int>(sb), same ? "equal" : "DIFFER");
+  }
+  std::printf("%s %s\n", same ? "PASS" : "FAIL", name);
+  Check(same, name);
+}
+
+/// The same sliding launch run twice: once with the ring row of the first
+/// tile's first below-window key holding that position's real row, once
+/// holding negative garbage. That key is below every live row's window
+/// start, so the output rows must be byte-identical: the value tile must
+/// load +0.0 there by position (a negative value half would turn the +0
+/// weight product into -0 and the matrix-unit sum would drift), and the
+/// row must be read nowhere else. `pos0` must be a multiple of 16 so the
+/// poisoned ring row aliases no live key of the launch.
+void TestSlidingPrefillBelowWindow(std::uint32_t pos0, std::uint32_t n_rows,
+                                   std::uint64_t seed) {
+  const std::uint32_t block_start = pos0 / 16 * 16;
+  const std::uint32_t ws_first =
+      block_start + 1 > kWindow ? block_start + 1 - kWindow : 0;
+  const std::uint32_t last = pos0 + n_rows - 1;
+  const std::uint32_t first = pos0 + 1 > kWindow ? pos0 + 1 - kWindow : 0;
+  const std::size_t row_elems = kSlidingKv * kSlidingDim;
+  std::vector<std::uint16_t> ring_k(kRingRows * row_elems, kHalfNan);
+  std::vector<std::uint16_t> ring_v(kRingRows * row_elems, kHalfNan);
+  std::vector<std::uint16_t> rk;
+  std::vector<std::uint16_t> rv;
+  for (std::uint32_t p = first; p <= last; ++p) {
+    SlidingRow(p, rk, rv);
+    const std::size_t row = p % kRingRows;
+    std::copy(rk.begin(), rk.end(), ring_k.begin() + row * row_elems);
+    std::copy(rv.begin(), rv.end(), ring_v.begin() + row * row_elems);
+  }
+  std::vector<std::uint16_t> bad_k = ring_k;
+  std::vector<std::uint16_t> bad_v = ring_v;
+  if (ws_first > 0) {
+    // The poisoned row: the first block's first tile, key 0. Run A keeps
+    // the position's real row there; run B overwrites it with values that
+    // are finite and strictly negative, mixed magnitude, every half: each
+    // zero-weight product becomes -0, the pattern the H39/H39b probe
+    // showed moves a matrix-unit sum.
+    const std::uint32_t poison = block_start - kWindow;
+    const std::size_t base = (poison % kRingRows) * row_elems;
+    SlidingRow(poison, rk, rv);
+    std::copy(rk.begin(), rk.end(), ring_k.begin() + base);
+    std::copy(rv.begin(), rv.end(), ring_v.begin() + base);
+    Rng r(seed);
+    for (std::size_t i = 0; i < row_elems; ++i) {
+      const float k = -(0.5F + 9999.0F * static_cast<float>(r.Uniform()));
+      const float v = -(0.5F + 9999.0F * static_cast<float>(r.Uniform()));
+      bad_k[base + i] = FloatToFp16(k);
+      bad_v[base + i] = FloatToFp16(v);
+    }
+  }
+  const std::size_t qrow = static_cast<std::size_t>(kQHeads) * kSlidingDim;
+  const std::vector<float> q = Normals(seed + 1, n_rows * qrow, 1.0F);
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<std::uint16_t> dk(ring_k.size());
+  DeviceBuffer<std::uint16_t> dv(ring_v.size());
+  DeviceBuffer<float> da(static_cast<std::size_t>(n_rows) * qrow);
+  DeviceBuffer<float> db(static_cast<std::size_t>(n_rows) * qrow);
+  gpu::Gemma4RingView ring;
+  ring.k = dk.get();
+  ring.v = dv.get();
+  ring.rows = kRingRows;
+  ring.kv_heads = kSlidingKv;
+  ring.head_dim = kSlidingDim;
+  ring.window = kWindow;
+  bool up = dq.Upload(q) && dk.Upload(ring_k) && dv.Upload(ring_v);
+  const gpu::Gemma4Status sa =
+      up ? gpu::Gemma4AttnSlidingPrefill(dq.get(), ring, pos0, n_rows, kQHeads,
+                                         da.get(), nullptr)
+         : gpu::Gemma4Status::kBadArgument;
+  up = up && dk.Upload(bad_k) && dv.Upload(bad_v);
+  const gpu::Gemma4Status sb =
+      up ? gpu::Gemma4AttnSlidingPrefill(dq.get(), ring, pos0, n_rows, kQHeads,
+                                         db.get(), nullptr)
+         : gpu::Gemma4Status::kBadArgument;
+  std::vector<float> a;
+  std::vector<float> b;
+  if (!up || !HipOk(hipDeviceSynchronize(), "sliding below-window") ||
+      !da.Download(a) || !db.Download(b)) {
+    Check(false, "sliding below-window run");
+    return;
+  }
+  std::size_t first_diff = a.size();
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+      first_diff = i;
+      break;
+    }
+  }
+  const bool same = sa == gpu::Gemma4Status::kOk &&
+                    sb == gpu::Gemma4Status::kOk && first_diff == a.size();
+  char name[200];
+  if (first_diff < a.size()) {
+    std::snprintf(name, sizeof(name),
+                  "sliding_prefill_below_window pos0=%u rows=%u ws=%u: first "
+                  "difference row %zu head %zu dim %zu (%.9g vs %.9g)",
+                  pos0, n_rows, ws_first, first_diff / qrow,
+                  (first_diff % qrow) / kSlidingDim, first_diff % kSlidingDim,
+                  static_cast<double>(a[first_diff]),
+                  static_cast<double>(b[first_diff]));
+  } else {
+    std::snprintf(name, sizeof(name),
+                  "sliding_prefill_below_window pos0=%u rows=%u ws=%u: "
+                  "status %d/%d, rows %s",
+                  pos0, n_rows, ws_first, static_cast<int>(sa),
+                  static_cast<int>(sb), same ? "equal" : "DIFFER");
+  }
+  std::printf("%s %s\n", same ? "PASS" : "FAIL", name);
+  Check(same, name);
+}
+
+/// The full prompt path's rows [pos0, pos0 + n_a) from a launch of n_a rows
+/// and from a launch of n_b > n_a rows: byte-identical.
+void TestFullPrefillEndShape(std::uint32_t pos0, std::uint32_t n_a,
+                             std::uint32_t n_b, std::uint64_t seed,
+                             bool neg_future = false) {
+  const std::vector<float> factors = ModelFactors();
+  const std::uint32_t n_keys = pos0 + n_b;
+  const std::vector<float> q =
+      Normals(seed, static_cast<std::size_t>(n_b) * kQHeads * kFullDim, 1.0F);
+  const std::vector<float> kn = Normals(seed + 1, kFullDim, 0.0125F, 0.125F);
+  std::vector<std::uint16_t> plane = RandomPlane(seed + 2, n_keys);
+  if (neg_future) {
+    // The first key tile's slots after n_a are masked for every compared
+    // row: loaded in the n_b launch, absent or clamped in the n_a launch.
+    // Make their V strictly negative so a zero-weight product would be -0.
+    Rng r(seed + 7);
+    const std::uint32_t block_end = pos0 / 16 * 16 + 16;
+    const std::size_t row_elems = static_cast<std::size_t>(kFullKv) * kFullDim;
+    for (std::uint32_t p = pos0 + n_a; p < block_end && p < n_keys; ++p) {
+      for (std::size_t i = 0; i < row_elems; ++i) {
+        const float v = -(0.5F + 9999.0F * static_cast<float>(r.Uniform()));
+        plane[static_cast<std::size_t>(p) * row_elems + i] = FloatToFp16(v);
+      }
+    }
+  }
+  constexpr std::uint32_t kTail = 64;
+  plane.resize(plane.size() + kTail * kFullKv * kFullDim, kHalfNan);
+  const std::size_t qrow = static_cast<std::size_t>(kQHeads) * kFullDim;
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<float> dkn(kn.size());
+  DeviceBuffer<float> dfac(factors.size());
+  DeviceBuffer<std::uint16_t> dplane(plane.size());
+  DeviceBuffer<float> da(static_cast<std::size_t>(n_a) * qrow);
+  DeviceBuffer<float> db(q.size());
+  if (!dq.Upload(q) || !dkn.Upload(kn) || !dfac.Upload(factors) ||
+      !dplane.Upload(plane)) {
+    Check(false, "full end-shape buffers");
+    return;
+  }
+  gpu::Gemma4FullPlaneView view;
+  view.vhat = dplane.get();
+  view.capacity = n_keys + kTail;
+  view.kv_heads = kFullKv;
+  view.head_dim = kFullDim;
+  gpu::Gemma4RopeParams rope;
+  rope.base = kFullBase;
+  rope.factors = dfac.get();
+  rope.head_dim = kFullDim;
+  const std::uint32_t rot = RotatingPairCount(factors);
+  const std::size_t scratch_bytes =
+      gpu::Gemma4AttnFullPrefillScratchBytes(n_keys, kFullKv, rot);
+  DeviceBuffer<std::uint16_t> dscratch(scratch_bytes / sizeof(std::uint16_t));
+  const gpu::Gemma4Status sa = gpu::Gemma4AttnFullPrefill(
+      dq.get(), view, dkn.get(), rope, pos0, n_a, kQHeads, da.get(),
+      dscratch.get(), scratch_bytes, rot, nullptr);
+  const gpu::Gemma4Status sb = gpu::Gemma4AttnFullPrefill(
+      dq.get(), view, dkn.get(), rope, pos0, n_b, kQHeads, db.get(),
+      dscratch.get(), scratch_bytes, rot, nullptr);
+  std::vector<float> a;
+  std::vector<float> b;
+  if (!HipOk(hipDeviceSynchronize(), "full end-shape") || !da.Download(a) ||
+      !db.Download(b)) {
+    Check(false, "full end-shape run");
+    return;
+  }
+  std::size_t first_diff = a.size();
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+      first_diff = i;
+      break;
+    }
+  }
+  const bool same = sa == gpu::Gemma4Status::kOk &&
+                    sb == gpu::Gemma4Status::kOk && first_diff == a.size();
+  const char* label =
+      neg_future ? "full_prefill_own_tile_neg" : "full_prefill_end_shape";
+  char name[200];
+  if (first_diff < a.size()) {
+    std::snprintf(name, sizeof(name),
+                  "%s pos0=%u rows=%u/%u: first "
+                  "difference row %zu head %zu dim %zu (%.9g vs %.9g)",
+                  label, pos0, n_a, n_b, first_diff / qrow,
+                  (first_diff % qrow) / kFullDim, first_diff % kFullDim,
+                  static_cast<double>(a[first_diff]),
+                  static_cast<double>(b[first_diff]));
+  } else {
+    std::snprintf(name, sizeof(name),
+                  "%s pos0=%u rows=%u/%u: status %d/%d, "
+                  "shared rows %s",
+                  label, pos0, n_a, n_b, static_cast<int>(sa),
+                  static_cast<int>(sb), same ? "equal" : "DIFFER");
+  }
+  std::printf("%s %s\n", same ? "PASS" : "FAIL", name);
+  Check(same, name);
+}
+
+/// The same tail rows of the full prompt path computed in one chunk and in
+/// two chunks split at `cut`: the bytes must match.
+void TestFullPrefillSplit(std::uint32_t pos0, std::uint32_t cut,
+                          std::uint32_t n_rows, std::uint64_t seed) {
+  const std::vector<float> factors = ModelFactors();
+  const std::uint32_t n_keys = pos0 + n_rows;
+  const std::vector<float> q = Normals(
+      seed, static_cast<std::size_t>(n_rows) * kQHeads * kFullDim, 1.0F);
+  const std::vector<float> kn = Normals(seed + 1, kFullDim, 0.0125F, 0.125F);
+  std::vector<std::uint16_t> plane = RandomPlane(seed + 2, n_keys);
+  constexpr std::uint32_t kTail = 64;
+  plane.resize(plane.size() + kTail * kFullKv * kFullDim, kHalfNan);
+  DeviceBuffer<float> dq(q.size());
+  DeviceBuffer<float> dkn(kn.size());
+  DeviceBuffer<float> dfac(factors.size());
+  DeviceBuffer<std::uint16_t> dplane(plane.size());
+  DeviceBuffer<float> done(q.size());
+  DeviceBuffer<float> dhead(static_cast<std::size_t>(cut) * kQHeads * kFullDim);
+  DeviceBuffer<float> dtail(static_cast<std::size_t>(n_rows - cut) * kQHeads *
+                            kFullDim);
+  if (!dq.Upload(q) || !dkn.Upload(kn) || !dfac.Upload(factors) ||
+      !dplane.Upload(plane)) {
+    Check(false, "full split buffers");
+    return;
+  }
+  gpu::Gemma4FullPlaneView view;
+  view.vhat = dplane.get();
+  view.capacity = n_keys + kTail;
+  view.kv_heads = kFullKv;
+  view.head_dim = kFullDim;
+  gpu::Gemma4RopeParams rope;
+  rope.base = kFullBase;
+  rope.factors = dfac.get();
+  rope.head_dim = kFullDim;
+  const std::uint32_t rot = RotatingPairCount(factors);
+  const std::size_t scratch_bytes =
+      gpu::Gemma4AttnFullPrefillScratchBytes(n_keys, kFullKv, rot);
+  DeviceBuffer<std::uint16_t> dscratch(scratch_bytes / sizeof(std::uint16_t));
+  const std::size_t qrow = static_cast<std::size_t>(kQHeads) * kFullDim;
+  const gpu::Gemma4Status s1 = gpu::Gemma4AttnFullPrefill(
+      dq.get(), view, dkn.get(), rope, pos0, n_rows, kQHeads, done.get(),
+      dscratch.get(), scratch_bytes, rot, nullptr);
+  const gpu::Gemma4Status s2 = gpu::Gemma4AttnFullPrefill(
+      dq.get(), view, dkn.get(), rope, pos0, cut, kQHeads, dhead.get(),
+      dscratch.get(), scratch_bytes, rot, nullptr);
+  const gpu::Gemma4Status s3 = gpu::Gemma4AttnFullPrefill(
+      dq.get() + static_cast<std::size_t>(cut) * qrow, view, dkn.get(), rope,
+      pos0 + cut, n_rows - cut, kQHeads, dtail.get(), dscratch.get(),
+      scratch_bytes, rot, nullptr);
+  std::vector<float> one;
+  std::vector<float> two;
+  if (!HipOk(hipDeviceSynchronize(), "full split") || !done.Download(one) ||
+      !dtail.Download(two)) {
+    Check(false, "full split run");
+    return;
+  }
+  const bool same =
+      s1 == gpu::Gemma4Status::kOk && s2 == gpu::Gemma4Status::kOk &&
+      s3 == gpu::Gemma4Status::kOk &&
+      std::memcmp(one.data() + static_cast<std::size_t>(cut) * qrow, two.data(),
+                  two.size() * sizeof(float)) == 0;
+  double max_diff = 0.0;
+  if (!same && s1 == gpu::Gemma4Status::kOk && s3 == gpu::Gemma4Status::kOk) {
+    const float* a = one.data() + static_cast<std::size_t>(cut) * qrow;
+    for (std::size_t i = 0; i < two.size(); ++i) {
+      max_diff = std::max(max_diff, std::fabs(static_cast<double>(a[i]) -
+                                              static_cast<double>(two[i])));
+    }
+  }
+  char name[200];
+  std::snprintf(name, sizeof(name),
+                "full_prefill_split pos0=%u cut=%u rows=%u: status %d/%d/%d, "
+                "tail bits %s, max diff %.3e",
+                pos0, cut, n_rows, static_cast<int>(s1), static_cast<int>(s2),
+                static_cast<int>(s3), same ? "equal" : "DIFFER", max_diff);
+  std::printf("%s %s\n", same ? "PASS" : "FAIL", name);
+  Check(same, name);
+}
+
 // ----------------------------- norm + rope + write -------------------------
 
 /// Sliding: n rows from pos0; the ring rows written must be the F16 of the
@@ -1488,6 +1939,37 @@ int main(int argc, char** argv) {
   TestSlidingPrefill(1024, 2048, seed++);
   TestSlidingPrefill(32768, 2048, seed++);
   TestSlidingPrefill(100000, 17, seed++);
+
+  for (std::uint32_t pos0 : {0U, 3000U}) {
+    for (std::uint32_t cut :
+         {1U, 17U, 31U, 32U, 33U, 1000U, 1023U, 1024U, 1025U, 2047U}) {
+      TestSlidingPrefillSplit(pos0, cut, 2048, seed++);
+      TestFullPrefillSplit(pos0, cut, 2048, seed++);
+    }
+  }
+  for (const auto& c : {std::array<std::uint32_t, 3>{0, 17, 32},
+                        std::array<std::uint32_t, 3>{0, 2033, 2048},
+                        std::array<std::uint32_t, 3>{17, 2032, 2047},
+                        std::array<std::uint32_t, 3>{3000, 1, 16},
+                        std::array<std::uint32_t, 3>{3000, 33, 48},
+                        std::array<std::uint32_t, 3>{0, 32, 48}}) {
+    TestSlidingPrefillEndShape(c[0], c[1], c[2], seed++);
+    TestFullPrefillEndShape(c[0], c[1], c[2], seed++);
+  }
+
+  // Own tile with strictly negative V in the masked future slots: a launch
+  // that ends inside the first key tile vs one that runs past it. The matrix
+  // unit must not let the masked slots reach the shared rows' sums (H46).
+  TestSlidingPrefillEndShape(1040, 5, 32, seed++, true);
+  TestSlidingPrefillEndShape(3072, 9, 48, seed++, true);
+  TestFullPrefillEndShape(1040, 5, 32, seed++, true);
+  TestFullPrefillEndShape(3072, 9, 48, seed++, true);
+
+  // The first tile's below-window key: its ring row holding the position's
+  // real row vs holding negative garbage must give byte-identical rows.
+  TestSlidingPrefillBelowWindow(1040, 16, seed++);
+  TestSlidingPrefillBelowWindow(3072, 2048, seed++);
+  TestSlidingPrefillBelowWindow(5120, 64, seed++);
 
   std::printf("RESULT %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;

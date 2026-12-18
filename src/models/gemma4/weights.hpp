@@ -48,9 +48,10 @@ struct VectorRef {
   [[nodiscard]] bool empty() const noexcept { return tensor.empty(); }
 };
 
-/// Weights of one block. Every block carries the sandwich norms, the dense
-/// GELU-gated FFN and the routed experts; only the attention differs between
-/// sliding-window and full-attention layers.
+/// Weights of one block. Every block carries the sandwich norms and the
+/// dense GELU-gated FFN; a routed-expert model adds the routed branch, a
+/// dense model ends the FFN at post_ffw_norm. Only the attention differs
+/// between sliding-window and full-attention layers.
 struct LayerWeights {
   bool full{false};                ///< Full attention: K = V, no attn_v.
   std::uint32_t head_dim{0};       ///< 256 (sliding) or 512 (full).

@@ -63,6 +63,29 @@ struct Gemma4RopeParams {
   std::uint32_t head_dim{0};
 };
 
+/// Router GEMV of n input rows against one F32 weight matrix [m][k]
+/// (m = experts, k = hidden), one launch: y[r][i] = dot(w[i], x[r]).
+/// Every row is bit-identical to superroc::hip::LaunchGEMV of that row
+/// with an F32 tensor (the FastGEMVBlockKernel F32 path, launched with the
+/// block size of the qwen decode baseline route for k).
+Gemma4Status Gemma4RouterVerifyRows(const float* w, const float* x,
+                                    std::uint32_t k, std::uint32_t m,
+                                    std::uint32_t n, float* y,
+                                    hipStream_t stream);
+
+/// Dense GELU feed-forward of n_rows rows (1..16) reading gate, up and down
+/// once per chunk of up to 8 rows, with the union plan and combine launches
+/// removed: the plan of the one pseudo-expert (id 0, weight 1) is a constant
+/// identity map and the down kernel writes y directly. Every row is
+/// bit-identical to Gemma4DenseGeluVerify of that row. kBadArgument
+/// (nothing queued) when the geometry is not covered, so the caller can
+/// fall back to Gemma4DenseGeluVerify / Gemma4DenseGeluDecode.
+Gemma4Status Gemma4DenseGeluVerifyFast(Gemma4WeightType type, const void* gate,
+                                       const void* up, const void* down,
+                                       const float* x, std::uint32_t n_rows,
+                                       std::uint32_t k, std::uint32_t n_ff,
+                                       float* y, hipStream_t stream);
+
 }  // namespace superroc::models::gemma4::gpu
 
 #endif  // SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_KERNELS_HPP_

@@ -200,16 +200,20 @@ std::optional<Weights> Weights::Bind(const core::GgufReader& gguf,
     out->ffn_down = b.Get(p + "ffn_down.weight", {F, H});
     out->post_ffw_norm = b.Vec(p + "post_ffw_norm.weight", H);
 
-    // The routed branch: gate | up fused per expert.
-    out->pre_ffw_norm_2 = b.Vec(p + "pre_ffw_norm_2.weight", H);
-    out->post_ffw_norm_1 = b.Vec(p + "post_ffw_norm_1.weight", H);
-    out->post_ffw_norm_2 = b.Vec(p + "post_ffw_norm_2.weight", H);
-    out->ffn_gate_inp = b.Get(p + "ffn_gate_inp.weight", {H, E});
-    out->ffn_gate_inp_scale = b.Vec(p + "ffn_gate_inp.scale", H);
-    out->ffn_gate_up_exps =
-        b.Get(p + "ffn_gate_up_exps.weight", {H, 2 * EF, E});
-    out->ffn_down_exps = b.Get(p + "ffn_down_exps.weight", {EF, H, E});
-    out->ffn_down_exps_scale = b.Vec(p + "ffn_down_exps.scale", E);
+    // The routed branch: gate | up fused per expert. A dense model carries
+    // none of these tensors; Bind's every-tensor-bound loop keeps an
+    // unknown file tensor a failure either way.
+    if (c.expert_count != 0) {
+      out->pre_ffw_norm_2 = b.Vec(p + "pre_ffw_norm_2.weight", H);
+      out->post_ffw_norm_1 = b.Vec(p + "post_ffw_norm_1.weight", H);
+      out->post_ffw_norm_2 = b.Vec(p + "post_ffw_norm_2.weight", H);
+      out->ffn_gate_inp = b.Get(p + "ffn_gate_inp.weight", {H, E});
+      out->ffn_gate_inp_scale = b.Vec(p + "ffn_gate_inp.scale", H);
+      out->ffn_gate_up_exps =
+          b.Get(p + "ffn_gate_up_exps.weight", {H, 2 * EF, E});
+      out->ffn_down_exps = b.Get(p + "ffn_down_exps.weight", {EF, H, E});
+      out->ffn_down_exps_scale = b.Vec(p + "ffn_down_exps.scale", E);
+    }
 
     out->layer_output_scale = b.Vec(p + "layer_output_scale.weight", 1);
   }

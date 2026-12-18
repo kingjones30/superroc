@@ -52,6 +52,7 @@ class QwenTokenizer;
 }
 
 namespace superroc::server {
+class Gemma4TextRunner;
 
 enum class TextSpeculativeBackend : std::uint8_t {
   kDisabled,
@@ -176,6 +177,18 @@ public:
             TextSpeculativeConfig speculative_config = {},
             TextDiskCacheConfig disk_cache_config = {},
             TextRunnerRamCacheOptions ram_cache_config = {});
+  /// Installs the Gemma 4 engine (its own GPU engine, not the Qwen loader)
+  /// with the shared Qwen tokenizer built from the same GGUF. Serial plan,
+  /// one session state built into the engine, live continuation reuse and
+  /// RAM snapshots; no draft backend and no disk persistence.
+  bool load(std::shared_ptr<server::Gemma4TextRunner> runner,
+            std::string* error, std::uint32_t max_context = 0,
+            std::size_t session_count = 1,
+            TextPrefillPolicy prefill_policy = {},
+            TextSchedulerPolicy scheduler_policy = {},
+            TextSpeculativeConfig speculative_config = {},
+            TextDiskCacheConfig disk_cache_config = {},
+            TextRunnerRamCacheOptions ram_cache_config = {});
 #endif
 
   /// Installs a previously loaded Ling-3.0-flash (bailingmoe3) model with
@@ -207,6 +220,7 @@ public:
   [[nodiscard]] bool lfm2_pythonic_tools() const override;
   [[nodiscard]] bool unconstrained_native_tools() const override;  // Ling3
   [[nodiscard]] bool inkling_block_parse() const override;         // Inkling 2
+  [[nodiscard]] bool gemma4_channel_parse() const override;        // Gemma 4
   [[nodiscard]] std::string speculative_status() const override;
   /// The draft length the loaded drafter uses when it chose it itself (a
   /// model file's own MTP block, or no --draft-tokens); zero otherwise.

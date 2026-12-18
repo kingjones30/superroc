@@ -11,8 +11,10 @@ namespace {
 constexpr std::string_view kOpen = "<|channel>thought\n";
 constexpr std::string_view kClose = "<channel|>";
 
-/// Longest proper prefix of `marker` that is a suffix of `text`.
-std::size_t HeldBackLength(std::string_view text, std::string_view marker) {
+}  // namespace
+
+std::size_t ReasoningChannelParser::HeldBackLength(std::string_view text,
+                                                   std::string_view marker) {
   const std::size_t limit = std::min(text.size(), marker.size() - 1);
   for (std::size_t length = limit; length > 0; --length) {
     if (text.substr(text.size() - length) == marker.substr(0, length)) {
@@ -22,12 +24,24 @@ std::size_t HeldBackLength(std::string_view text, std::string_view marker) {
   return 0;
 }
 
-}  // namespace
-
 ReasoningChannelParser::Delta ReasoningChannelParser::Push(
     std::string_view chunk) {
   pending_.append(chunk);
   Delta delta;
+  if (start_in_thought_) {
+    // The prompt opened the channel. A re-emitted opening marker is
+    // skipped; a marker still split across pieces holds the whole pending
+    // text until it resolves (a partial one that never completes releases
+    // as reasoning at Finish, kept as written).
+    if (pending_.starts_with(kOpen)) {
+      pending_.erase(0, kOpen.size());
+      start_in_thought_ = false;
+    } else if (kOpen.starts_with(pending_)) {
+      return delta;
+    } else {
+      start_in_thought_ = false;
+    }
+  }
   while (true) {
     switch (state_) {
       case State::kBefore: {

@@ -3,6 +3,8 @@
 #include <unicode/uchar.h>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -228,6 +230,269 @@ std::string ResolveToolResponseName(const Message& assistant,
   return name;
 }
 
+/// A member as the template's truthiness reads it: present, not null, not
+/// false, not an empty string (the `|trim`ed description of a declaration is
+/// skipped when it says nothing).
+bool Truthy(const Json* value) {
+  if (value == nullptr || value->is_null()) {
+    return false;
+  }
+  if (value->is_string()) {
+    return !value->str().empty();
+  }
+  return true;
+}
+
+/// A non-empty object or array (the Jinja truthiness of a container).
+bool NonEmptyContainer(const Json* value) {
+  return value != nullptr && value->is_object() &&
+         !value->members().empty();
+}
+
+/// The interpolated value inside `description:<|"|>...<|"|>`: strings go in
+/// as written, anything else is dumped (the template would print its Python
+/// form).
+std::string Interpolated(const Json& value) {
+  return value.is_string() ? value.str() : value.dump();
+}
+
+std::string Upper(const std::string& text) {
+  std::string out = text;
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(::toupper(c)); });
+  return out;
+}
+
+/// The template's format_parameters macro: one `key:{...}` group per
+/// property, keys in `|dictsort` order. Only description, the STRING enum,
+/// the ARRAY items mapping, nullable and the OBJECT properties/required
+/// survive inside a property, then `,type:<|"|>UPPER<|"|>}`. The macro's
+/// `required` argument is never read by its body, so it is not carried here.
+std::string FormatParameters(const Json& properties, bool filter_keys);
+
+std::string FormatRequiredList(const Json& required) {
+  std::string out = "required:[";
+  const auto& items = required.items();
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (i != 0) {
+      out.push_back(',');
+    }
+    out += "<|\"|>" + (items[i].is_string() ? items[i].str() : items[i].dump()) +
+           "<|\"|>";
+  }
+  out.push_back(']');
+  return out;
+}
+
+/// One property of format_parameters's loop body.
+std::string FormatProperty(const std::string& key, const Json& value,
+                           bool filter_keys) {
+  constexpr std::array<std::string_view, 5> kStandardKeys{
+      "description", "type", "properties", "required", "nullable"};
+  if (filter_keys &&
+      std::find(kStandardKeys.begin(), kStandardKeys.end(), key) !=
+          kStandardKeys.end()) {
+    return {};
+  }
+  std::string out = key + ":{";
+  bool add_comma = false;
+  const auto comma = [&out, &add_comma] {
+    if (add_comma) {
+      out.push_back(',');
+    }
+    add_comma = true;
+  };
+  const Json* description = value.find("description");
+  if (Truthy(description)) {
+    comma();
+    out += "description:<|\"|>" + Interpolated(*description) + "<|\"|>";
+  }
+  std::string type;
+  const Json* type_value = value.find("type");
+  if (type_value != nullptr && type_value->is_string()) {
+    type = Upper(type_value->str());
+  } else if (type_value != nullptr && !type_value->is_null()) {
+    // A non-string type (a union) has no Jinja-spelled form; keep it
+    // readable rather than dropping the property.
+    type = Upper(type_value->dump());
+  }
+  if (type == "STRING") {
+    const Json* enum_value = value.find("enum");
+    if (Truthy(enum_value)) {
+      comma();
+      out += "enum:" + JsonArgument(*enum_value, true);
+    }
+  } else if (type == "ARRAY") {
+    const Json* items = value.find("items");
+    if (NonEmptyContainer(items)) {
+      comma();
+      out += "items:{";
+      bool found_first = false;
+      std::vector<const Json::Member*> members;
+      members.reserve(items->members().size());
+      for (const auto& member : items->members()) {
+        members.push_back(&member);
+      }
+      std::sort(members.begin(), members.end(),
+                [](const Json::Member* a, const Json::Member* b) {
+                  return a->first < b->first;
+                });
+      for (const Json::Member* member : members) {
+        if (member->second.is_null()) {
+          continue;
+        }
+        if (found_first) {
+          out.push_back(',');
+        }
+        found_first = true;
+        const std::string& item_key = member->first;
+        const Json& item_value = member->second;
+        if (item_key == "properties") {
+          out += "properties:{";
+          if (item_value.is_object()) {
+            out += FormatParameters(item_value, /*filter_keys=*/false);
+          }
+          out.push_back('}');
+        } else if (item_key == "required") {
+          if (item_value.is_array()) {
+            out += FormatRequiredList(item_value);
+          }
+        } else if (item_key == "type") {
+          out += "type:";
+          if (item_value.is_string()) {
+            out += JsonArgument(Json(Upper(item_value.str())), true);
+          } else if (item_value.is_array()) {
+            Json upper_list = Json::array();
+            for (const Json& item : item_value.items()) {
+              upper_list.push_back(
+                  Json(item.is_string() ? Upper(item.str()) : item.dump()));
+            }
+            out += JsonArgument(upper_list, true);
+          } else {
+            out += JsonArgument(item_value, true);
+          }
+        } else {
+          out += item_key + ":" + JsonArgument(item_value, true);
+        }
+      }
+      out.push_back('}');
+    }
+  }
+  const Json* nullable = value.find("nullable");
+  if (Truthy(nullable)) {
+    comma();
+    out += "nullable:true";
+  }
+  if (type == "OBJECT") {
+    const Json* properties_value = value.find("properties");
+    const bool properties_object =
+        properties_value != nullptr && properties_value->is_object();
+    if (properties_object) {
+      comma();
+      out += "properties:{" + FormatParameters(*properties_value,
+                                               /*filter_keys=*/false) + "}";
+    } else if (value.is_object()) {
+      // The template's elif: no properties member at all, so the property's
+      // own members (standard keys stripped) are its sub-properties.
+      comma();
+      out += "properties:{" + FormatParameters(value, /*filter_keys=*/true) + "}";
+    }
+    const Json* required = value.find("required");
+    if (Truthy(required) && required->is_array() && !required->items().empty()) {
+      comma();
+      out += FormatRequiredList(*required);
+    }
+  }
+  if (add_comma) {
+    out.push_back(',');
+  }
+  out += "type:<|\"|>" + type + "<|\"|>}";
+  return out;
+}
+
+std::string FormatParameters(const Json& properties, bool filter_keys) {
+  if (!properties.is_object()) {
+    return {};
+  }
+  std::vector<const Json::Member*> members;
+  members.reserve(properties.members().size());
+  for (const auto& member : properties.members()) {
+    members.push_back(&member);
+  }
+  std::sort(members.begin(), members.end(),
+            [](const Json::Member* a, const Json::Member* b) {
+              return a->first < b->first;
+            });
+  std::string out;
+  bool found_first = false;
+  for (const Json::Member* member : members) {
+    const std::string part =
+        FormatProperty(member->first, member->second, filter_keys);
+    if (part.empty()) {
+      continue;
+    }
+    if (found_first) {
+      out.push_back(',');
+    }
+    found_first = true;
+    out += part;
+  }
+  return out;
+}
+
+/// The template's format_function_declaration macro:
+/// `declaration:NAME{description:<|"|>...<|"|>,parameters:{...}}` with the
+/// parameters group's properties/required/type in that order.
+std::string FormatFunctionDeclaration(const Json& tool) {
+  const Json* function = tool.find("function");
+  if (function == nullptr || !function->is_object()) {
+    return {};
+  }
+  std::string out = "declaration:" + function->member_str("name");
+  out += "{description:<|\"|>";
+  const Json* description = function->find("description");
+  if (description != nullptr) {
+    out += Interpolated(*description);
+  }
+  out += "<|\"|>";
+  const Json* parameters = function->find("parameters");
+  if (NonEmptyContainer(parameters)) {
+    out += ",parameters:{";
+    const Json* properties = parameters->find("properties");
+    if (NonEmptyContainer(properties)) {
+      out += "properties:{" + FormatParameters(*properties,
+                                               /*filter_keys=*/false) + "},";
+    }
+    const Json* required = parameters->find("required");
+    if (required != nullptr && required->is_array() &&
+        !required->items().empty()) {
+      out += FormatRequiredList(*required) + ",";
+    }
+    const Json* type = parameters->find("type");
+    if (Truthy(type) && type->is_string()) {
+      // The type group's closing brace is the parameters group's own close,
+      // exactly as the macro writes it; without a type the macro leaves the
+      // parameters brace open and its final brace closes it instead.
+      out += "type:<|\"|>" + Upper(type->str()) + "<|\"|>}";
+    }
+  }
+  const Json* response = function->find("response");
+  if (response != nullptr) {
+    out += ",response:{";
+    const Json* description = response->find("description");
+    if (Truthy(description)) {
+      out += "description:<|\"|>" + Interpolated(*description) + "<|\"|>,";
+    }
+    const Json* type = response->find("type");
+    if (type != nullptr && type->is_string() && Upper(type->str()) == "OBJECT") {
+      out += "type:<|\"|>OBJECT<|\"|>}";
+    }
+    out.push_back('}');
+  }
+  out.push_back('}');
+  return out;
+}
+
 }  // namespace
 
 std::string TrimSpace(std::string_view text) {
@@ -285,6 +550,10 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
   std::string out;
   const bool enable_thinking = options.enable_thinking;
   const bool preserve_thinking = options.preserve_thinking;
+  // The template's ns.prev_message_type, live from the preamble on (the
+  // tools block marks it, and the generation prompt reads it when no message
+  // follows).
+  const char* prev_message_type = nullptr;
 
   std::vector<const Message*> loop_messages;
   loop_messages.reserve(messages.size());
@@ -297,7 +566,10 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
                             messages.front().role == "developer");
 
   // ----- setup: the system/tool definitions block -----
-  if (enable_thinking || first_is_system) {
+  // The template opens it for thinking, for declared tools, or for a leading
+  // system/developer message; tools alone open it with no content of their
+  // own.
+  if (enable_thinking || first_is_system || !options.tools.empty()) {
     out += "<|turn>system\n";
     if (enable_thinking) {
       out += "<|think|>\n";
@@ -317,6 +589,14 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
       }
       loop_messages.erase(loop_messages.begin());
     }
+    if (!options.tools.empty()) {
+      for (const Json& tool : options.tools) {
+        out += "<|tool>";
+        out += TrimSpace(FormatFunctionDeclaration(tool));
+        out += "<tool|>";
+      }
+      prev_message_type = "tool";
+    }
     out += "<turn|>\n";
   }
 
@@ -328,7 +608,6 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
     }
   }
 
-  const char* prev_message_type = nullptr;  // "think", "tool", ...
   std::string prev_non_tool_role;
 
   // ----- message loop -----

@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include <hip/hip_runtime.h>
+
 #include "src/models/gemma4/config.hpp"
 
 namespace superroc::models::gemma4::gpu {
@@ -96,6 +98,10 @@ using EngineTrace = std::function<void(std::int32_t, const char*, const float*,
 
 class Engine {
 public:
+  /// Rows one Verify commits (the drafted cycle verifies depth + 1 of them,
+  /// so a drafter chain holds at most kVerifyRows - 1 proposals).
+  static constexpr std::uint32_t kVerifyRows = 16;
+
   ~Engine();
   Engine(const Engine&) = delete;
   Engine& operator=(const Engine&) = delete;
@@ -115,6 +121,17 @@ public:
   [[nodiscard]] std::size_t WeightBytes() const noexcept;
   /// Device bytes of the session state (rings, planes, scratch).
   [[nodiscard]] std::size_t StateBytes() const noexcept;
+  /// The session's work stream. The serve runner submits the drafter's
+  /// chains on it, the same stream Engine::GenerateDrafted uses, so a
+  /// drafted cycle and a bench cycle are ordered identically.
+  [[nodiscard]] hipStream_t Stream() const noexcept;
+  /// The prompt prefill numerics routes this process runs (the
+  /// SUPERROC_G4_F16_PROMPT / SUPERROC_G4_F16_KERNEL / SUPERROC_G4_DOWN_ORDER
+  /// switches, read once at first use):
+  /// "prompt=<0|1|2> kernel=<dense|split|split2> down_order=<0x..>". The
+  /// continuation snapshots hold rows those routes wrote, so a cache names
+  /// this and refuses to restore into a server running other routes.
+  [[nodiscard]] static std::string PromptRouteIdentity();
 
   // State entry points (CONTRACT section 3).
   void Reset() noexcept;
@@ -125,7 +142,9 @@ public:
   /// (magic, layout version, P, ring rows, window, block count, the
   /// sliding/full pattern and the per-layer KV heads and head dims), then
   /// per sliding block the K and V rows of positions max(0, P - window
-  /// + 1) .. P - 1 in position order, then per full block V-hat rows 0 ..
+  /// + 1) floored to a multiple of 16 .. P - 1 in position order (the
+  /// 16-aligned first key tile a later prefill reads from the restored
+  /// ring; layout version 3), then per full block V-hat rows 0 ..
   /// P - 1. F16 as stored.
   [[nodiscard]] bool SaveSnapshot(std::vector<std::uint8_t>& out,
                                   std::string* error_msg = nullptr) const;
@@ -135,6 +154,12 @@ public:
   /// and head dims) differs, including older layout versions.
   [[nodiscard]] bool RestoreSnapshot(const std::vector<std::uint8_t>& in,
                                      std::string* error_msg = nullptr);
+  /// Tests only: fills both planes of every sliding block's ring with the
+  /// half pattern 0x7e7e (a NaN) so that a read of a row RestoreSnapshot
+  /// does not upload surfaces as a NaN in the outputs instead of stale or
+  /// uninitialized memory. Synchronous; the next Prefill, DecodeStep or
+  /// RestoreSnapshot overwrites the rows it uses.
+  void PoisonRingForTest();
 
   /// One token at Position(); writes the vocabulary's softcapped logits to
   /// `logits` (host) when it is non-null, then commits the position.

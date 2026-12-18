@@ -1071,6 +1071,58 @@ void TestExpertVerify(int qtype, const std::vector<int>& row_counts) {
   G4_HIP(hipStreamDestroy(stream));
 }
 
+// ---------------------------------------------------------------------------
+// GELU feed-forward, multi-row verify dense fast path (RT2)
+// ---------------------------------------------------------------------------
+
+// The dense fast path (Gemma4DenseGeluVerifyFast: the plan and combine
+// launches removed, the down kernel writing y directly) must be
+// byte-identical to the union dense path (Gemma4DenseGeluVerify) on the real
+// dense shapes (hidden 2816, dense FFN 2112), for every row count 1..16.
+void TestDenseVerifyBytes(int qtype) {
+  Mat g;
+  Mat u;
+  Mat dd;
+  g.Fill(qtype, 1, kDenseFf, kHidden, 0xEA00ULL + qtype);
+  u.Fill(qtype, 1, kDenseFf, kHidden, 0xEB00ULL + qtype);
+  dd.Fill(qtype, 1, kHidden, kDenseFf, 0xEC00ULL + qtype);
+  Dev<std::uint8_t> d_g(g.bytes.size());
+  Dev<std::uint8_t> d_u(u.bytes.size());
+  Dev<std::uint8_t> d_d(dd.bytes.size());
+  d_g.Put(g.bytes);
+  d_u.Put(u.bytes);
+  d_d.Put(dd.bytes);
+  hipStream_t stream = nullptr;
+  G4_HIP(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  for (int n = 1; n <= 16; ++n) {
+    const std::vector<float> x =
+        ExactQ8Rows(n, kHidden, 0xED00ULL + qtype * 4096 + n);
+    Dev<float> d_x(x.size());
+    Dev<float> d_old(x.size());
+    Dev<float> d_fast(x.size());
+    d_x.Put(x);
+    g4::Gemma4Status st = g4::Gemma4DenseGeluVerify(
+        WType(qtype), d_g.p, d_u.p, d_d.p, d_x.p, static_cast<std::uint32_t>(n),
+        kHidden, kDenseFf, d_old.p, stream);
+    G4_CHECK(st == g4::Gemma4Status::kOk, "dense old status %d rows %d",
+             static_cast<int>(st), n);
+    st = g4::Gemma4DenseGeluVerifyFast(WType(qtype), d_g.p, d_u.p, d_d.p, d_x.p,
+                                       static_cast<std::uint32_t>(n), kHidden,
+                                       kDenseFf, d_fast.p, stream);
+    G4_CHECK(st == g4::Gemma4Status::kOk, "dense fast status %d rows %d",
+             static_cast<int>(st), n);
+    G4_HIP(hipStreamSynchronize(stream));
+    const std::vector<float> old_y = d_old.Get();
+    const std::vector<float> fast_y = d_fast.Get();
+    const bool same = std::memcmp(old_y.data(), fast_y.data(),
+                                  old_y.size() * sizeof(float)) == 0;
+    std::printf("DENSE-FAST type=%d rows=%d memcmp=%s\n", qtype, n,
+                same ? "yes" : "NO");
+    G4_CHECK(same, "dense fast bytes differ type %d rows %d", qtype, n);
+  }
+  G4_HIP(hipStreamDestroy(stream));
+}
+
 #endif  // !defined(GEMMA4_MOE_SHARED_ONLY)
 
 // ---------------------------------------------------------------------------
@@ -1227,6 +1279,9 @@ int main() {
                    {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
   TestExpertVerify(SUPERROC_FP4_Q8_0,
                    {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
+  TestDenseVerifyBytes(SUPERROC_FP4_Q4_0_ROCMFP4);
+  TestDenseVerifyBytes(SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
+  TestDenseVerifyBytes(SUPERROC_FP4_Q8_0);
 #else
   HashLog log;
   TestShared(log);

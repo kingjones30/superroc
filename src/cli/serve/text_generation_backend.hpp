@@ -358,6 +358,9 @@ public:
   /// Inkling 2: true when the model emits the <|message_model|> block
   /// stream, parsed after generation with no grammar.
   [[nodiscard]] virtual bool inkling_block_parse() const { return false; }
+  /// Gemma 4: true when the model emits the <|channel>thought ... <channel|>
+  /// thought channel instead of the Qwen <think> block.
+  [[nodiscard]] virtual bool gemma4_channel_parse() const { return false; }
   /// Ling3: true when tool calls are parsed after generation with no grammar.
   [[nodiscard]] virtual bool unconstrained_native_tools() const {
     return false;

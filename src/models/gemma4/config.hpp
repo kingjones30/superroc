@@ -40,9 +40,12 @@ struct Config {
   float rope_freq_base_swa{0.0F};  ///< 1e4, the sliding layers' theta.
   float rms_eps{0.0F};             ///< attention.layer_norm_rms_epsilon, 1e-6.
 
-  // Mixture of experts (the routed branch of every layer).
-  std::uint32_t expert_count{0};                ///< 128.
-  std::uint32_t expert_used_count{0};           ///< 8.
+  // Mixture of experts (the routed branch of every layer). expert_count 0
+  // is a dense model: the file carries no expert keys and no expert
+  // tensors, the layer FFN is the dense GELU branch alone, and its output
+  // goes through post_ffw_norm without the routed sum.
+  std::uint32_t expert_count{0};                ///< 128; 0 = dense.
+  std::uint32_t expert_used_count{0};           ///< 8; 0 when dense.
   std::uint32_t expert_feed_forward_length{0};  ///< 704, per expert.
 
   std::uint32_t shared_kv_layers{0};  ///< 0: no layer reads another layer's KV.

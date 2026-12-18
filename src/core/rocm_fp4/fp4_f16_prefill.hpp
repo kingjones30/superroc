@@ -272,10 +272,6 @@ __device__ __forceinline__ void Fp4NibblesToInt8(std::uint32_t nib,
 
 namespace superroc::models::qwen38_flash_next::rocm {
 
-// Private full tiles only. HC accepts precisely the four-block PACK63 view.
-bool Q4Down91(const void* packed, const void* x, void* y, std::uint32_t batch,
-              bool hc, hipStream_t stream);
-
 /// `order` of the launchers below is the launch order (grid_tile.hpp:
 /// kTokGroupDefault = the launcher's measured order, 0 = the grid order,
 /// n [| kTokGroupUpward] = groups of n token tiles that walk every row tile).
@@ -327,11 +323,18 @@ bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
                      hipStream_t stream,
                      std::uint32_t order = kTokGroupDefault);
 
-/// Register-weight FP4 GEMM with one plain F32 output (no q|gate split).
-/// Accepts only m == 2048, k == 4096 and a positive multiple of 128 tokens.
+/// Register-weight FP4 GEMM with one plain F32 output (no q|gate split):
+/// the same tile as Fp4SplitF16Gemm launched with the plain epilogue.
+/// Shapes: a positive multiple of 128 tokens, m and k multiples of 256.
+/// plain=false selects the kernel's split-store epilogue, which is not a
+/// dense output; only plain=true is a valid dense GEMM.
+/// order is the GridTile launch order the kernel's trailing argument takes
+/// (every order returns the same bits); 1 = the order this launcher passed
+/// before the parameter existed.
 bool Fp4DenseRegF16Gemm(const void* w, const __half* x, float* out,
                         std::uint32_t n_tokens, std::uint32_t m,
-                        std::uint32_t k, bool fast, hipStream_t stream);
+                        std::uint32_t k, bool fast, hipStream_t stream,
+                        bool plain = true, std::uint32_t order = 1u);
 
 bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
                    const float* conv_w, const float* history, float* qkvz,
@@ -342,17 +345,6 @@ bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
                    std::uint32_t checkpoint_tokens = 0,
                    std::uint32_t checkpoint2_tokens = 0,
                    std::uint32_t order = kTokGroupDefault);
-
-// Optional SSM projection view. Keep the original launcher ABI.
-bool Fp4SsmF16Gemm78(const void* packed78, const void* w0, const void* w1,
-                     const __half* x, const float* conv_w, const float* history,
-                     float* qkvz, float* convolved, std::uint32_t n_tokens,
-                     std::uint32_t m, std::uint32_t k, std::uint32_t channels,
-                     std::uint32_t kernel, hipStream_t stream,
-                     bool fast_qkv = false, bool fast_gate = true,
-                     std::uint32_t checkpoint_tokens = 0,
-                     std::uint32_t checkpoint2_tokens = 0,
-                     std::uint32_t order = kTokGroupDefault);
 
 // Occupancy proof hook: every ported
 // instantiation must hold >= 2 waves/SIMD. Returns the minimum
