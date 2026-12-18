@@ -83,7 +83,8 @@ it generated 4 to 11 % slower after the three prompts below and at the same spee
 not load (`hc_ffn_down_inject` in Q4_0 is not supported).
 
 For several users at once, serve with `-j 8` and [`eight-sessions.json`](eight-sessions.json), which shares prompt and
-verify passes between sessions:
+verify passes between sessions. It sets aside memory for eight sessions when it loads, and each request runs slower than
+it would alone (see the table below); for one user, the default recipe is faster:
 
 ```sh
 superroc serve --host 127.0.0.1 --port 8080 -j 8 llm --recipe /path/to/folder/eight-sessions.json \
@@ -104,7 +105,8 @@ one session of the full `--context` and minus the table, stays at or above a flo
 
 AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache.
 
-Release 0.26.0 (2026-12-16), the recipe above, the template's default thinking effort, 256 generated tokens, against
+Release 0.26.0 (2026-12-16), the recipe above, the template's default thinking effort (thinking on: the 256 generated tokens are mostly reasoning),
+one request (`-j 1`), each prompt a long technical document followed by a request for a five-sentence summary, against
 release 0.25.0 with the official Q8_0 MTP head of 2026-12-04 and `--draft-tokens 2`, same prompts:
 
 | prompt tokens | 0.25.0: prompt | generation | 0.26.0: prompt | generation |

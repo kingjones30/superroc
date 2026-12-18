@@ -84,7 +84,9 @@ keep their own release and date. Rows where another engine is faster stay in.
 
 Release 0.26.0, measured 2026-12-16: the ROCmFP4 file + overlay with the recipe on its
 [card](docs/models/qwen4-35b-a3b/README.md#dflash2-and-mtp-drafting-0260) (DFlash2 and MTP drafting), against release
-0.25.0 with the MTP head alone. One request, temperature 0, cold cache, 256 generated tokens.
+0.25.0 with the MTP head alone. One request (`-j 1`), temperature 0, cold cache, thinking on (the model's default), 256
+generated tokens, which are mostly reasoning; each prompt is a long technical document followed by a request for a
+five-sentence summary.
 
 | Prompt tokens | 0.25.0: prompt tok/s | generation tok/s | 0.26.0: prompt tok/s | generation tok/s |
 |---:|---:|---:|---:|---:|
@@ -93,7 +95,9 @@ Release 0.26.0, measured 2026-12-16: the ROCmFP4 file + overlay with the recipe 
 | 26,831 | 3,109.6 | 97.9 | 3,202.3 | **141.3** |
 | six coding prompts, mean | — | 99.5 | — | **126.0** |
 
-Eight requests at once (up to 384 tokens each, prompts cached) generate **222 tok/s** in total, 168 on 0.25.0.
+Eight requests at once with `-j 8` and the card's `eight-sessions.json` (thinking off, up to 384 tokens each, prompts
+cached) generate **222 tok/s** in total, 168 on 0.25.0: about 28 tok/s per request. That recipe sets aside memory for eight
+sessions when it loads; for one user, serve with the default recipe.
 
 Release 0.22.8, both files: MTP drafter `mtp-Qwen4-35B-A3B-Q8_0.gguf` with `--draft-tokens 2`, thinking off, 256 generated tokens, mean of 2 runs. From the 0.22.8
 release checks of 2026-12-09, on the requests of the 0.22.5 checks, with the 0.22.8 defaults.
