@@ -15,8 +15,8 @@ inline constexpr std::string_view kGlimmerChatTemplateSha256 =
     "114f55ebdc1804c1af371197b9fdf2d6bb925966c9dfe46b73782a71bc07965e";
 
 /// GLIMMER: Onyx ATEM render. Tool definitions are rendered (the pinned
-/// template's render_tool_defs macro); tool-role messages and assistant
-/// tool_calls fail closed, since their history is not rendered.
+/// template's render_tool_defs macro), as are tool-role messages and
+/// assistant tool_calls; only image history fails closed.
 /// Encode must keep add_bos false: the template already emits bos_token.
 [[nodiscard]] std::optional<std::string> GlimmerRender(  // audit J1
     const QwenTokenizer& tokenizer, std::span<const ChatMessage> messages,

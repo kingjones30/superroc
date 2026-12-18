@@ -106,10 +106,16 @@ add_qwen_cpu_test(lfm2_render_spans_test
 add_qwen_cpu_test(glimmer_chat_spans_test
   tests/models/glimmer/glimmer_chat_spans_test.cpp
   "cpu;models;qwen;audit")
+# GLIMTOOL T3: GlimmerRender tool history byte-identical to the pinned
+# template (SKIP when GLIMMER_GGUF is unset).
+add_qwen_cpu_test(glimmer_tool_render_test
+  tests/models/glimmer/glimmer_tool_render_test.cpp
+  "cpu;models;qwen;tools")
 add_qwen_cpu_test(kat_expert_types_test
   tests/models/qwen/kat_expert_types_test.cpp
   "cpu;models;qwen;audit")
-set_tests_properties(glimmer_chat_spans_test kat_expert_types_test PROPERTIES
+set_tests_properties(glimmer_chat_spans_test kat_expert_types_test
+  glimmer_tool_render_test PROPERTIES
   SKIP_RETURN_CODE 77)
 
 if (ENGINE_ENABLE_HIP)

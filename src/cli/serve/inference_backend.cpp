@@ -1809,7 +1809,25 @@ public:
   // Inkling 2: the grid follows the prompt-pass width, so a pass of
   // SUPERROC_INK_PREFILL_CHUNK rows is not cut at every 2048 rows. A cut
   // point never changes a value (each pass continues the same state).
+  // Muse-glimmer with the F16 prompt route: SUPERROC_GLIMMER_PROMPT_ROWS
+  // widens the pass (4096 = the widest pass the arena plans). Only honoured
+  // while SUPERROC_GLIMMER_F16_PREFILL=1, whose reader this mirrors; the
+  // switch is read once in glimmer_prefill.hip, so both need a restart.
   [[nodiscard]] std::size_t PromptCheckpointInterval() const override {
+    if (model_->GetConfig().attention_only) {
+      static const bool f16 = [] {
+        const char* e = std::getenv("SUPERROC_GLIMMER_F16_PREFILL");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+      }();
+      static const std::size_t rows = [] {
+        const char* e = std::getenv("SUPERROC_GLIMMER_PROMPT_ROWS");
+        const long v = e != nullptr ? std::strtol(e, nullptr, 10) : 2048;
+        return v == 4096 ? std::size_t{4096} : std::size_t{2048};
+      }();
+      if (f16 && rows != 2048) {
+        return rows;
+      }
+    }
     return model_->GetConfig().inkling2
                ? models::inkling2::Inkling2PrefillChunk()
                : HipTextModelRunner::PromptCheckpointInterval();
@@ -2191,8 +2209,8 @@ public:
 
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override {
-    // GLIMMER: pinned Onyx ATEM template, including tool definitions.
-    // Tool-role history still fails closed inside GlimmerRender.
+    // GLIMMER: pinned Onyx ATEM template, including tool definitions and
+    // tool-role / assistant tool-call history inside GlimmerRender.
     if (model_->GetConfig().attention_only) {
       // C++20 span has no range constructor. Build it from pointer and size.
       const auto messages = std::span<const tokenization::ChatMessage>(
@@ -2671,6 +2689,11 @@ public:
     }
     if (model_->GetConfig().flint)
       return TextGenerationBackend::InitialOutputState::kAuto;
+    // Muse-Glimmer always reasons on its to=self channel and its template has
+    // no thinking switch, so that channel is reasoning even when a request
+    // turns thinking off.
+    if (model_->GetConfig().attention_only)
+      return TextGenerationBackend::InitialOutputState::kReasoning;
     // Thinking on means the first Glimmer channel is reasoning. The
     // OpenAI layer splits to=self / to=user; it does not look for <think>.
     // LFM2: a required tool call prefills past </think>, so parsing starts
@@ -2714,8 +2737,9 @@ public:
 
   // North Mini Code: the action-block JSON has no constraint grammar;
   // calls are parsed after generation.
+  // Muse-Glimmer: ATEM calls, parsed after generation (no Qwen grammar).
   [[nodiscard]] bool UnconstrainedNativeTools() const override {
-    return model_->GetConfig().cohere2moe;
+    return model_->GetConfig().cohere2moe || model_->GetConfig().attention_only;
   }
 
   [[nodiscard]] std::string Decode(

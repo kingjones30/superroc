@@ -8,8 +8,25 @@
 namespace superroc::tokenization {
 namespace {
 
-constexpr std::string_view kToolError =
-    "muse-glimmer tool-result and assistant tool-call history are not rendered";
+constexpr std::string_view kImageError =
+    "muse-glimmer image history is not rendered";
+
+// Pinned template's render_atem macro. Argument values arrive pre-rendered by
+// the API layer: strings raw, every other JSON type as the template's tojson
+// (booleans true/false, null, objects/arrays and numbers as JSON literals).
+void AppendAtemCall(std::string& out, const ChatMessage::ToolCall& call) {
+  out.append("<atem:function_calls>\n<atem:invoke name=\"");
+  out.append(call.name);
+  out.append("\">\n");
+  for (const auto& argument : call.arguments) {
+    out.append("<atem:parameter name=\"");
+    out.append(argument.name);
+    out.append("\">");
+    out.append(argument.value);
+    out.append("</atem:parameter>\n");
+  }
+  out.append("</atem:invoke>\n</atem:function_calls>");
+}
 
 void AppendJsonString(std::string* out, std::string_view value) {
   out->push_back('"');
@@ -121,7 +138,13 @@ std::string_view ReasoningStrength(QwenReasoningEffort effort) noexcept {
 }
 
 // llama.cpp's strftime_now('%Y-%m-%d') on the default system message.
-void AppendCurrentDate(std::string* out) {
+void AppendCurrentDate(std::string* out, const ChatTemplateOptions& options) {
+  if (!options.current_date.empty()) {
+    out->append("\nCurrent date: ");
+    out->append(options.current_date);
+    out->push_back('.');
+    return;
+  }
   const std::time_t now = std::time(nullptr);
   std::tm local{};
   if (localtime_r(&now, &local) == nullptr) {
@@ -180,10 +203,9 @@ std::optional<std::string> GlimmerRender(  // audit J1
     std::span<const ChatTool> tools, const ChatTemplateOptions& options,
     std::string* error_msg, std::vector<ContentSpan>* content_spans) {
   for (const ChatMessage& message : messages) {
-    if (!message.tool_calls.empty() || message.role == ChatRole::kTool ||
-        !message.images.empty()) {
+    if (!message.images.empty()) {
       if (error_msg != nullptr) {
-        *error_msg = std::string(kToolError);
+        *error_msg = std::string(kImageError);
       }
       return std::nullopt;
     }
@@ -214,11 +236,12 @@ std::optional<std::string> GlimmerRender(  // audit J1
         "<|start|>system<|message|>You are a helpful AI assistant.\n"
         "Knowledge cutoff: 2026-01-04.");
     // The pinned template inserts today's date before the strength line.
-    AppendCurrentDate(&out);
+    AppendCurrentDate(&out, options);
     AppendSystemTail(&out, options, tools);
   }
 
-  for (const ChatMessage& message : messages) {
+  for (std::size_t i = 0; i < messages.size(); ++i) {
+    const ChatMessage& message = messages[i];
     if (message.role == ChatRole::kSystem ||
         message.role == ChatRole::kDeveloper) {
       out.append("<|start|>system<|message|>");
@@ -232,7 +255,55 @@ std::optional<std::string> GlimmerRender(  // audit J1
       out.append("<|eot|>");
       continue;
     }
+    if (message.role == ChatRole::kTool) {
+      // Pinned template: message.name, else the name of the tool_call whose
+      // id matches tool_call_id.
+      std::string tool_name = message.name;
+      if (tool_name.empty() && !message.tool_call_id.empty()) {
+        for (const ChatMessage& earlier : messages) {
+          for (const auto& call : earlier.tool_calls) {
+            if (call.id == message.tool_call_id) {
+              tool_name = call.name;
+            }
+          }
+        }
+      }
+      out.append("<|start|>tool ");
+      out.append(tool_name);
+      out.append("<|message|><tool_output name=\"");
+      out.append(tool_name);
+      out.append("\">\n");
+      AppendContent(out, content_spans, message.content);  // audit J1
+      out.append("\n</tool_output><|eot|>");
+      continue;
+    }
     if (message.role == ChatRole::kAssistant) {
+      if (!message.tool_calls.empty()) {
+        // Pinned template: optional to=self reasoning, then one turn per
+        // call; the last call takes <|eom|> when the next message is also
+        // assistant, else <|eot|>. Content beside calls is not rendered.
+        if (!message.thought.empty()) {
+          out.append("<|start|>assistant to=self<|message|>");
+          AppendContent(out, content_spans, message.thought);  // audit J1
+          out.append("<|eom|>");
+        }
+        for (std::size_t c = 0; c < message.tool_calls.size(); ++c) {
+          const auto& call = message.tool_calls[c];
+          out.append("<|start|>assistant to=");
+          out.append(call.name);
+          out.append("<|message|>");
+          AppendAtemCall(out, call);
+          if (c + 1 < message.tool_calls.size()) {
+            out.append("<|eom|>");
+          } else if (i + 1 < messages.size() &&
+                     messages[i + 1].role == ChatRole::kAssistant) {
+            out.append("<|eom|>");
+          } else {
+            out.append("<|eot|>");
+          }
+        }
+        continue;
+      }
       if (!message.thought.empty()) {
         out.append("<|start|>assistant to=self<|message|>");
         AppendContent(out, content_spans, message.thought);  // audit J1

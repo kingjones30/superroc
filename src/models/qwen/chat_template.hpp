@@ -169,6 +169,9 @@ struct ChatTemplateOptions {
   /// Pinned Glimmer template's `reasoning_strength`. Empty uses the
   /// effort map (xhigh -> "high", the template's own default).
   std::string reasoning_strength;
+  /// GLIMMER: pinned template's `current_date`. Empty uses the system date;
+  /// tests pin a fixed date for byte-identical renders.
+  std::string current_date;
   bool preserve_thinking{true};
   bool add_vision_id{false};
   bool require_tool_call{false};

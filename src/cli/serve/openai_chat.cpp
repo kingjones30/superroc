@@ -2479,7 +2479,9 @@ ParsedGeneration ParseGeneration(
 //   <atem:parameter name="KEY">VALUE</atem:parameter>
 //   </atem:invoke>
 //   </atem:function_calls>
-void ParseAtemCalls(std::string_view text, std::vector<ParsedToolCall>* calls) {
+void ParseAtemCalls(std::string_view text,
+                   std::span<const tokenization::ChatTool> tools,
+                   std::vector<ParsedToolCall>* calls) {
   constexpr std::string_view kInvoke = "<atem:invoke name=\"";
   constexpr std::string_view kInvokeEnd = "</atem:invoke>";
   constexpr std::string_view kParam = "<atem:parameter name=\"";
@@ -2501,6 +2503,17 @@ void ParseAtemCalls(std::string_view text, std::vector<ParsedToolCall>* calls) {
     ParsedToolCall call;
     call.id = RandomId("call_");
     call.name = std::string(text.substr(name_begin, name_end - name_begin));
+    // ATEM carries no type marker; the declared schema decides whether a
+    // value stays a string, as for Qwen's XML-like arguments.
+    std::optional<json::Value> schema;
+    for (const auto& tool : tools) {
+      if (tool.name == call.name) {
+        schema = TryParseJson(tool.parameters_json);
+        break;
+      }
+    }
+    const auto* object = schema ? ResolveToolSchema(*schema, *schema) : nullptr;
+    const auto* properties = object ? object->find("properties") : nullptr;
     const auto body = text.substr(body_begin + 1, body_end - (body_begin + 1));
     std::size_t parameter = 0;
     while ((parameter = body.find(kParam, parameter)) !=
@@ -2514,11 +2527,20 @@ void ParseAtemCalls(std::string_view text, std::vector<ParsedToolCall>* calls) {
           value_end == std::string_view::npos || value_begin > value_end) {
         break;
       }
-      call.arguments.push_back(
-          {.name = std::string(body.substr(key_begin, key_end - key_begin)),
-           .value = std::string(
-               body.substr(value_begin + 1, value_end - (value_begin + 1))),
-           .is_string = true});
+      tokenization::ChatMessage::ToolArgument argument{
+          .name = std::string(body.substr(key_begin, key_end - key_begin)),
+          .value = std::string(
+              body.substr(value_begin + 1, value_end - (value_begin + 1))),
+          .is_string = true};
+      const tokenization::QwenToolCallParameter scanned{
+          .name = argument.name, .value = argument.value};
+      tokenization::ChatMessage::ToolArgument typed = argument;
+      if (schema && InterpretQwenParameter(schema, properties, scanned,
+                                           &typed)) {
+        argument = std::move(typed);
+      }
+      // A value the schema rejects keeps its raw text (fail open).
+      call.arguments.push_back(std::move(argument));
       parameter = value_end + kParamEnd.size();
     }
     if (!call.name.empty()) {
@@ -2709,7 +2731,7 @@ ParsedGeneration ParseMuseGeneration(
     } else if (self || user || !tools_offered) {
       parsed.text.append(body);
     } else {
-      ParseAtemCalls(body, &parsed.tool_calls);
+      ParseAtemCalls(body, tools, &parsed.tool_calls);
     }
     if (cut.kind != MuseEnd::kEom) {
       break;

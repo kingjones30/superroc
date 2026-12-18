@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/models/flint/hip/flint_attention.hpp"
 #include "src/models/glimmer/hip/glimmer_attention.hpp"
@@ -18,6 +19,7 @@
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 
@@ -74,6 +76,26 @@ std::size_t W8A8MaxBatch() {
 
 bool UseW8A8ForChunk(std::size_t batch) {
   return UseW8A8() && batch <= W8A8MaxBatch();
+}
+
+// The F16 prompt route: activations in F16, ROCmFP4 weights (types 100/101)
+// dequantized to F16 in LDS inside the WMMA GEMM, every other quant type
+// through the stock F16 launcher. Output stays F32, so the residual stream,
+// attention and every norm downstream are untouched. Off by default; the
+// route also wins over the W8A8 route whenever it is on, so the two never
+// mix inside one chunk.
+constexpr std::size_t kF16PrefillMinRows = 256;
+
+bool F16PrefillOn() {
+  static const bool on = [] {
+    const char* env = std::getenv("SUPERROC_GLIMMER_F16_PREFILL");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return on;
+}
+
+bool UseF16ForChunk(std::size_t batch) {
+  return F16PrefillOn() && batch >= kF16PrefillMinRows;
 }
 
 bool ProfOn() {
@@ -316,6 +338,32 @@ void ProjectQ8(QwenGpuArena& arena, const models::QwenTensorRef& weight,
   LaunchBatchedQuantGEMMPreQuantized(weight.type, weight.data, q8, y, batch, m,
                                      k, arena.stream);
   CheckGpu("glimmer prefill w8a8 gemm failed");
+}
+
+// F16-activation projection of the F16 prompt route. ROCmFP4 weights (types
+// 100/101) decode in LDS inside the F16 WMMA kernel; every other quant type
+// the F16 launcher supports goes there. Output is F32 as today.
+namespace fp4w = ::superroc::models::qwen38_flash_next::rocm;
+
+void ProjectF16(QwenGpuArena& arena, const models::QwenTensorRef& weight,
+                const void* f16, float* y, std::size_t batch, std::size_t m,
+                std::size_t k) {
+  if (m == 0 || k == 0 || batch == 0 || f16 == nullptr) {
+    throw std::runtime_error("glimmer prefill f16 projection is empty");
+  }
+  if (weight.type == core::GgmlType::kQ4_0_ROCMFP4 ||
+      weight.type == core::GgmlType::kQ4_0_ROCMFP4_FAST) {
+    const bool fast = weight.type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+    if (!fp4w::Fp4DenseF16Gemm(weight.data, static_cast<const __half*>(f16), y,
+                               batch, m, k, fast, arena.stream)) {
+      throw std::runtime_error("glimmer prefill f16 fp4 gemm declined");
+    }
+    CheckGpu("glimmer prefill f16 fp4 gemm failed");
+    return;
+  }
+  LaunchBatchedQuantGEMMFp16(weight.type, weight.data, f16, y, batch, m, k,
+                             arena.stream);
+  CheckGpu("glimmer prefill f16 gemm failed");
 }
 
 // exact-verify integer path. Copied from the 27B's
@@ -570,8 +618,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
   const std::size_t plane = arena_.GetAttentionKvPlaneElements();
   float* v_cache = arena_.d_kv_cache + plane;
   auto* bf16 = static_cast<hip_bfloat16*>(arena_.d_scratch_bf16);
+  // The F16 route keeps its activations in the same scratch the BF16 route
+  // uses (2 bytes per element there too); every write lands after the
+  // previous reader is done, per layer.
+  void* act_f16 = arena_.d_scratch_bf16;
+  const bool f16 = UseF16ForChunk(batch);
   const bool w8 =
-      UseW8A8ForChunk(batch) && !weights_.layers.empty() &&
+      !f16 && UseW8A8ForChunk(batch) && !weights_.layers.empty() &&
       detail::IsNativeWmmaQuant(weights_.layers.front().attn_q.type);
   if (w8) {
     const std::size_t q_projection = 2 * attention;
@@ -631,14 +684,28 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
         layer.ffn_post_norm.data == nullptr) {
       throw std::runtime_error("glimmer prefill layer is missing a norm tensor");
     }
-    LaunchBatchedRMSNorm(arena_.d_hidden,
-                         static_cast<const float*>(layer.attn_norm.data),
-                         arena_.d_normed, bf16, batch, hidden,
-                         config.norm_eps_pre, arena_.stream);
+    if (f16) {
+      LaunchBatchedRMSNormFp16(arena_.d_hidden, nullptr,
+                               static_cast<const float*>(layer.attn_norm.data),
+                               nullptr, act_f16, batch, hidden,
+                               config.norm_eps_pre, arena_.stream);
+    } else {
+      LaunchBatchedRMSNorm(arena_.d_hidden,
+                           static_cast<const float*>(layer.attn_norm.data),
+                           arena_.d_normed, bf16, batch, hidden,
+                           config.norm_eps_pre, arena_.stream);
+    }
     CheckGpu("glimmer prefill attn norm failed");
     // One Q8_1 activation shared by q/k/v/gate.
     prof.Begin(prof.gemm);
-    if (w8) {
+    if (f16) {
+      ProjectF16(arena_, layer.attn_q, act_f16, arena_.d_q, batch, attention,
+                 hidden);
+      ProjectF16(arena_, layer.attn_k, act_f16, arena_.d_k, batch, kv, hidden);
+      ProjectF16(arena_, layer.attn_v, act_f16, arena_.d_v, batch, kv, hidden);
+      ProjectF16(arena_, layer.attn_gate, act_f16, arena_.d_ssm_gate, batch,
+                 attention, hidden);
+    } else if (w8) {
       LaunchQuantizeActivationQ8_1(bf16, arena_.d_scratch_q8_act, batch, hidden,
                                    arena_.stream);
       CheckGpu("glimmer prefill attn q8 failed");
@@ -785,6 +852,14 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
     if (batch == 1) {
       Project(arena_, layer.attn_output, arena_.d_ssm_out, bf16, arena_.d_attn_out,
               batch, hidden, attention, weight_elems);
+    } else if (f16) {
+      prof.Begin(prof.gemm);
+      LaunchFloatToFp16(arena_.d_ssm_out, act_f16, batch * attention,
+                        arena_.stream);
+      CheckGpu("glimmer prefill attn f16 cast failed");
+      ProjectF16(arena_, layer.attn_output, act_f16, arena_.d_attn_out, batch,
+                 hidden, attention);
+      prof.End(prof.gemm);
     } else if (w8) {
       // Quantize the fp32 attention output. No bf16 cast.
       prof.Begin(prof.gemm);
@@ -810,14 +885,36 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
     LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_normed, arena_.d_hidden,
                              batch, hidden, arena_.stream);
     CheckGpu("glimmer prefill attn residual failed");
-    LaunchBatchedRMSNorm(arena_.d_hidden,
-                         static_cast<const float*>(layer.ffn_norm.data),
-                         arena_.d_normed, bf16, batch, hidden,
-                         config.norm_eps_pre, arena_.stream);
+    if (f16) {
+      LaunchBatchedRMSNormFp16(arena_.d_hidden, nullptr,
+                               static_cast<const float*>(layer.ffn_norm.data),
+                               nullptr, act_f16, batch, hidden,
+                               config.norm_eps_pre, arena_.stream);
+    } else {
+      LaunchBatchedRMSNorm(arena_.d_hidden,
+                           static_cast<const float*>(layer.ffn_norm.data),
+                           arena_.d_normed, bf16, batch, hidden,
+                           config.norm_eps_pre, arena_.stream);
+    }
     CheckGpu("glimmer prefill ffn norm failed");
     // One Q8_1 activation, dual gate/up, fused SwiGLU-quantize, then down.
     prof.Begin(prof.gemm);
-    if (w8) {
+    if (f16) {
+      ProjectF16(arena_, layer.ffn_gate, act_f16, arena_.d_ffn_gate, batch,
+                 intermediate, hidden);
+      ProjectF16(arena_, layer.ffn_up, act_f16, arena_.d_ffn_up, batch,
+                 intermediate, hidden);
+      // SwiGLU stays F32, then the batched F16 cast ffn_down reads.
+      LaunchBatchedSwiGLUActivation(arena_.d_ffn_gate, arena_.d_ffn_up,
+                                    arena_.d_ffn_act, nullptr,
+                                    batch * intermediate, arena_.stream);
+      CheckGpu("glimmer prefill swiglu failed");
+      LaunchFloatToFp16(arena_.d_ffn_act, act_f16, batch * intermediate,
+                        arena_.stream);
+      CheckGpu("glimmer prefill swiglu f16 cast failed");
+      ProjectF16(arena_, layer.ffn_down, act_f16, arena_.d_ffn_out, batch,
+                 hidden, intermediate);
+    } else if (w8) {
       LaunchQuantizeActivationQ8_1(bf16, arena_.d_scratch_q8_act, batch, hidden,
                                    arena_.stream);
       CheckGpu("glimmer prefill ffn q8 failed");
