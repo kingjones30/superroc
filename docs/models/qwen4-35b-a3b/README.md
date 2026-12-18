@@ -69,7 +69,8 @@ shorter prompts and the MTP head for longer ones. The setup is the recipe file
 | File | Repository |
 |---|---|
 | the ROCmFP4 model, the overlay, `mmproj-Qwen4-35B-A3B-BF16.gguf`, `superroc-recipe.json` | [kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) |
-| `mtp-Qwen4-35B-A3B-Q8_0-ROCmFP4-head.gguf`, the official Q8_0 MTP file with its output head stored in ROCmFP4 (1,736,634,016 bytes) | the same repository |
+| `mtp-Qwen4-35B-A3B-Q8_0-ROCmFP4-head-compact512.gguf`, the same MTP file plus a compact draft head (a rank-512 projection of the draft step's output head; 1,764,486,944 bytes), used by the recipe from release 0.26.3 | the same repository |
+| `mtp-Qwen4-35B-A3B-Q8_0-ROCmFP4-head.gguf`, the official Q8_0 MTP file with its output head stored in ROCmFP4 (1,736,634,016 bytes), used by `eight-sessions.json` and by the recipe of releases 0.26.0 to 0.26.2 | the same repository |
 | `Qwen4-35B-A3B-DFlash2-Agent-Q4_K_M.gguf`, the DFlash2 drafter (336,753,056 bytes, revision `d52abbfb`) | [agentionai/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/agentionai/Qwen4-35B-A3B-DFlash2-GGUF) |
 
 ```sh
