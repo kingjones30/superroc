@@ -9,6 +9,7 @@
     "SUPERROC_CACHE_MAPPED": "1",
     "SUPERROC_COLD_NO_SNAPSHOTS": "1",
     "SUPERROC_DFLASH_DRAFT_VOCAB": "49152",
+    "SUPERROC_FN_COMPACT_HEAD": "1",
     "SUPERROC_FN_COPY_VERIFY_ADAPT": "cost",
     "SUPERROC_FN_DFLASH_KV_ONLY": "1",
     "SUPERROC_FN_DFLASH_SHORT": "1",
@@ -56,6 +57,7 @@
     "SUPERROC_Q4_REPLAY79": "1",
     "SUPERROC_Q4_ROUTE67": "2",
     "SUPERROC_Q4_SHORT82": "1",
+    "SUPERROC_Q4_SSM115": "1",
     "SUPERROC_Q4_SSM86": "4",
     "SUPERROC_Q4_SSM_REG43": "1",
     "SUPERROC_Q4_VEC96": "2",
@@ -67,7 +69,7 @@
     "SUPERROC_FN_DFLASH_MODEL": "Qwen4-35B-A3B-DFlash2-Agent-Q4_K_M.gguf"
   },
   "file_args": {
-    "--mtp-model": "mtp-Qwen4-35B-A3B-Q8_0-ROCmFP4-head.gguf",
+    "--mtp-model": "mtp-Qwen4-35B-A3B-Q8_0-ROCmFP4-head-compact512.gguf",
     "--mmproj": "mmproj-Qwen4-35B-A3B-BF16.gguf"
   },
   "args": [
@@ -77,5 +79,5 @@
     "5"
   ],
   "context": 65536,
-  "notes": "Super Roc 0.26.0 or later: Qwen4 DFlash2 + MTP setup; every name is relative to this file's directory"
+  "notes": "Super Roc 0.26.3 or later: Qwen4 DFlash2 + MTP setup; every name is relative to this file's directory"
 }
