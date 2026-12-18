@@ -98,6 +98,13 @@ public:
         }
       }
     }
+    if (pre_tokenizer_ == PreTokenizer::kGemma4) {
+      for (TokenId id : gemma4_stop_ids_) {
+        if (token == id) {
+          return true;
+        }
+      }
+    }
     // <|eot|> ends a Muse Glimmer turn. <|eom|> is only a channel boundary.
     // Qwen pre-tokenizers do not consult eot_token_id_.
     return pre_tokenizer_ == PreTokenizer::kLlama4 && token == eot_token_id_;
@@ -105,6 +112,9 @@ public:
 
   [[nodiscard]] std::optional<TokenId> FindSpecialToken(
       std::string_view token_str) const noexcept;
+  /// Whole-vocabulary lookup by exact piece text, any token type.
+  [[nodiscard]] std::optional<TokenId> FindVocabToken(
+      std::string_view text) const;
   [[nodiscard]] bool IsSpecialToken(TokenId id) const noexcept;
 
   // GLIMMER: tokenizer.ggml.pre == "llama4" is the GPT-4o splitter.
@@ -118,6 +128,11 @@ public:
   /// Qwen4: same Unicode split as qwen35, with ignore_merges=true and no NFC.
   [[nodiscard]] bool UsesQwen4PreTokenizer() const noexcept {
     return pre_tokenizer_ == PreTokenizer::kQwen4;
+  }
+  /// Gemma 4: SPM-style BPE on raw UTF-8 (spaces escaped to U+2581, split on
+  /// newline runs, `<0xXX>` byte fallback).
+  [[nodiscard]] bool UsesGemma4PreTokenizer() const noexcept {
+    return pre_tokenizer_ == PreTokenizer::kGemma4;
   }
   [[nodiscard]] bool AddBosToken() const noexcept { return add_bos_token_; }
   /// The BOS id a RAW prompt (no chat template) has to start with, or nullopt
@@ -165,6 +180,11 @@ private:
     // Raon-1 mini (tokenizer.ggml.pre "raon"): NFC, CJK runs apart, letter runs
     // that may span one space, digits in groups of three from the right.
     kRaon,
+    // Gemma 4 (tokenizer.ggml.model "gemma4"): SPM-style BPE. Every ASCII
+    // space becomes U+2581, the normalized text is split only on newline
+    // runs, merging starts from UTF-8 code points, and an unmatched symbol
+    // falls back to its `<0xXX>` tokens.
+    kGemma4,
   };
 
   struct PairHash {
@@ -187,6 +207,10 @@ private:
   void InitializeByteTokens(bool eager_decoded_tokens = true);
   std::optional<TokenId> TryIgnoreMergesToken(std::string_view piece) const;
   std::vector<TokenId> BpeMergeChunk(std::string_view chunk) const;
+  /// Gemma 4: merge one already-escaped, newline-free piece from its UTF-8
+  /// code points and fall back to `<0xXX>` for a symbol the vocabulary lacks.
+  std::vector<TokenId> BpeMergeGemma4Piece(std::string_view piece) const;
+  std::vector<TokenId> BpeEncodeGemma4(std::string_view text) const;
   std::vector<TokenId> BpeEncodeText(std::string_view text) const;
 
   std::vector<std::string> id_to_token_;
@@ -199,6 +223,8 @@ private:
   std::unordered_map<TokenId, bool> is_special_token_;
 
   std::array<TokenId, 256> byte_tokens_{};
+  /// Gemma 4 only: byte token id -> byte value, for Decode.
+  std::unordered_map<TokenId, std::uint8_t> byte_token_values_;
   TokenId bos_token_id_{kInvalidTokenId};
   TokenId eos_token_id_{kInvalidTokenId};
   TokenId eot_token_id_{kInvalidTokenId};  // tokenizer.ggml.eot_token_id
@@ -212,6 +238,8 @@ private:
                                          kInvalidTokenId};
   // MiniCPM5 eos list: <|im_end|> and </s>.
   std::array<TokenId, 2> minicpm5_stop_ids_{kInvalidTokenId, kInvalidTokenId};
+  // Gemma 4 stops on <eos> and <turn|>, looked up when the file is read.
+  std::array<TokenId, 2> gemma4_stop_ids_{kInvalidTokenId, kInvalidTokenId};
 };
 
 }  // namespace superroc::tokenization

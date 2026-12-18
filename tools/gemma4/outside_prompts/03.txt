@@ -1,0 +1,1 @@
+Return a JSON array of 20 objects with the fields id, name, and tags. id is an integer starting at 1. name is a short product name. tags is an array of two or three short strings. No markdown and no prose, only the JSON array.

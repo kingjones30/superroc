@@ -1,0 +1,96 @@
+// gemma4_ops.hpp — the small elementwise operators of the gemma4 step that no
+// shared kernel provides: the embedding scale, the router input scaling, the
+// residual + per-block output scale and the final logit soft cap.
+
+#ifndef SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_OPS_HPP_
+#define SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_OPS_HPP_
+
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+#include "src/models/gemma4/hip/gemma4_kernels.hpp"
+
+namespace superroc::models::gemma4::gpu {
+
+/// x[i] = x[i] * s for n elements.
+Gemma4Status Gemma4Scale(float* x, std::size_t n, float s, hipStream_t stream);
+
+/// Router input of `rows` rows of width `dim`: out = (rms(x) * s) * vec,
+/// the norm without a weight, eps from the config.
+Gemma4Status Gemma4RouterInput(const float* x, const float* vec, float s,
+                               float eps, std::size_t dim, std::size_t rows,
+                               float* out, hipStream_t stream);
+
+/// out[i] = (a[i] + b[i]) * (*scale) for n elements (`scale` is a device
+/// pointer to one float: the block's layer_output_scale).
+Gemma4Status Gemma4AddScale(const float* a, const float* b, const float* scale,
+                            std::size_t n, float* out, hipStream_t stream);
+
+/// x[i] = tanhf(x[i] * (1 / cap)) * cap for n elements.
+Gemma4Status Gemma4Softcap(float* x, std::size_t n, float cap,
+                           hipStream_t stream);
+
+/// The attention tail of one decode row in one launch: the post-attention
+/// norm of `o` (weight `w_post_attn`), the residual `attn_out = normed + x`,
+/// then one square sum of `attn_out` that feeds three outputs: `m_out` = the
+/// norm with `w_ffn_norm`, `moe_in_out` = the norm with `w_pre_ffw2`, and
+/// `router_in_out` = ((attn_out * 1 / sqrt(mean + eps)) * router_s) *
+/// w_router_scale (the router input formula). Every output equals the
+/// unfused sequence -- the shared RMS norm, the shared residual add, the
+/// router input -- bit for bit. `attn_post_norm_out` is optional (a trace);
+/// the other outputs are required. The output buffers must not alias the
+/// inputs.
+Gemma4Status Gemma4AttnTail(const float* o, const float* x,
+                            const float* w_post_attn, const float* w_ffn_norm,
+                            const float* w_router_scale, float router_s,
+                            const float* w_pre_ffw2, float eps, std::size_t dim,
+                            float* attn_post_norm_out, float* attn_out,
+                            float* m_out, float* router_in_out,
+                            float* moe_in_out, hipStream_t stream);
+
+/// The attention tail of `rows` rows in one launch (one block per row):
+/// every row runs Gemma4AttnTail's exact body on its own row (bit-identical
+/// per row). All row pointers are [rows][dim]; `attn_post_norm_out` may be
+/// null.
+Gemma4Status Gemma4AttnTailRows(
+    const float* o, const float* x, const float* w_post_attn,
+    const float* w_ffn_norm, const float* w_router_scale, float router_s,
+    const float* w_pre_ffw2, float eps, std::size_t dim, std::uint32_t rows,
+    float* attn_post_norm_out, float* attn_out, float* m_out,
+    float* router_in_out, float* moe_in_out, hipStream_t stream);
+
+/// The feed-forward tail of one decode row in one launch: the norm of `moe`
+/// (weight `w_post_ffw2`) into `ffn_moe_out`, the residual
+/// `combined = m + normed_moe`, the norm of `combined` (weight `w_post_ffw`)
+/// into `post_norm_out`, and `x_out = (post_norm + attn_out) * layer_scale`
+/// (`layer_scale` is a device pointer to one float). Every output equals the
+/// unfused sequence -- the shared RMS norm, the shared residual add, the
+/// shared add-and-scale -- bit for bit. The three traced outputs may be
+/// null; `x_out` is required. `x_out` is also used as the second norm's
+/// scratch, so no output may alias an input and `ffn_moe_out`,
+/// `combined_out` and `post_norm_out` must each be distinct from `x_out`.
+Gemma4Status Gemma4FfnTail(const float* moe, const float* m,
+                           const float* attn_out, const float* w_post_ffw2,
+                           const float* w_post_ffw, const float* layer_scale,
+                           float eps, std::size_t dim, float* ffn_moe_out,
+                           float* combined_out, float* post_norm_out,
+                           float* x_out, hipStream_t stream);
+
+/// The feed-forward tail of `rows` rows in one launch (one block per row):
+/// every row runs Gemma4FfnTail's exact body on its own row (bit-identical
+/// per row). All row pointers are [rows][dim]; the three traced outputs may
+/// be null.
+Gemma4Status Gemma4FfnTailRows(const float* moe, const float* m,
+                               const float* attn_out, const float* w_post_ffw2,
+                               const float* w_post_ffw,
+                               const float* layer_scale, float eps,
+                               std::size_t dim, std::uint32_t rows,
+                               float* ffn_moe_out, float* combined_out,
+                               float* post_norm_out, float* x_out,
+                               hipStream_t stream);
+
+}  // namespace superroc::models::gemma4::gpu
+
+#endif  // SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_OPS_HPP_

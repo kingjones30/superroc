@@ -1,0 +1,1 @@
+Respond with one function call encoded as a JSON object. Use the name schedule_delivery and nested arguments: address as an object with street, city, and postal_code; items as an array of objects with sku and quantity; and window as an object with start and end as ISO-8601 timestamps. Emit only that JSON object.

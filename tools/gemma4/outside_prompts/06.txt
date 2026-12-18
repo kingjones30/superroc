@@ -1,0 +1,1 @@
+Implement a Rust function fn binary_search(haystack: &[i64], needle: i64) -> Option<usize> that returns the index of needle in a sorted slice, or None when it is absent. Keep the search iterative and add a short comment on how the midpoint is computed so it cannot overflow.

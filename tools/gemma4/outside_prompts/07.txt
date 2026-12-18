@@ -1,0 +1,1 @@
+Implement a Go function func Dijkstra(graph map[string][]Edge, start string) map[string]int for a directed graph with non-negative weights. Define type Edge struct { To string; Weight int } and select the unsettled node by scanning for the smallest distance.

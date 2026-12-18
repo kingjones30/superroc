@@ -33,6 +33,8 @@ enum class ModelFamilyId : std::uint8_t {
   // North Mini Code: the Flint chassis with a parallel block, RoPE on every
   // layer, a 4096 window on the windowed layers, no shared expert.
   kCohere2Moe,
+  // Gemma 4: sliding/full hybrid, head 256/512, K=V full layers, GELU MoE
+  kGemma4,
 };
 
 struct ModelFamily {
@@ -46,7 +48,7 @@ struct ModelFamily {
   std::string_view speculative_refusal;
 };
 
-inline constexpr std::array<ModelFamily, 14> kModelFamilies{{
+inline constexpr std::array<ModelFamily, 15> kModelFamilies{{
     {ModelFamilyId::kQwen35Moe, "qwen35moe", false, "", ""},
     {ModelFamilyId::kQwen4Exp, "qwen4exp", false, "", ""},
     {ModelFamilyId::kDeepSeek4, "deepseek4", false, "", ""},
@@ -90,6 +92,12 @@ inline constexpr std::array<ModelFamily, 14> kModelFamilies{{
     {ModelFamilyId::kCohere2Moe, "cohere2moe", false,
      "cohere2moe does not support vision",
      "cohere2moe has no speculative decoding yet"},
+    // Gemma 4: the package in src/models/gemma4 (config and weight binding
+    // first; the CPU reference, tokenizer mode and the state contract follow).
+    // Vision and drafting are refused until they are wired.
+    {ModelFamilyId::kGemma4, "gemma4", false,
+     "gemma4 does not support vision yet",
+     "gemma4 has no speculative decoding yet"},
     {ModelFamilyId::kQwen35, "qwen", true, "", ""},
 }};
 

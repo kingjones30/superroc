@@ -60,6 +60,15 @@ int superroc_fp4_moe_prefill_situ_ex(
     SuperrocFp4GateUpFn gate_up_fn, void* gate_up_ctx,
     SuperrocFp4DownFn down_fn, void* down_ctx);
 
+// gemma4: the same grouped pipeline with the GELU-tanh epilogue
+// h = 0.5*g*(1 + tanh(0.7978845608*g*(1 + 0.044715*g*g))) * u (f32) in place
+// of SITU. Same shape rules, scratch and return codes; no hooks.
+int superroc_fp4_moe_prefill_gelu(int qtype, const void* gate_up,
+                                  const void* down, const float* x,
+                                  const int* ids_d, const float* w_d,
+                                  int n_tokens, int n_used, int n_expert, int k,
+                                  int n_ff, float* y, hipStream_t stream);
+
 // Weighted slot gather: y[t * k + c] = sum over s of
 // slot_w[token_slots[t * n_used + s]] * partials[pos * k + c]. One block per
 // token, 256 threads; the s loop ascends, the same order as

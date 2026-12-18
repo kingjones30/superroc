@@ -60,6 +60,50 @@ int SituLaunchMerged(const float* gu, float* h, int slots, int n_ff,
   return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK : SUPERROC_FP4_ERR_HIP;
 }
 
+// Elementwise merged-output GELU-tanh (gemma4): the SITU kernel's indexing,
+// h = 0.5*g*(1 + tanh(c*g*(1 + a*g*g))) * u in f32, the same formula and
+// order as superroc_fp4_gelu_tanh_elem in superroc_fp4_gemv_q8.hip.
+__global__ void GeluMergedKernel(const float* __restrict__ gu,
+                                 float* __restrict__ h, int n_ff, int n) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < n) {
+    const int t = i / n_ff;
+    const int j = i - t * n_ff;
+    const std::size_t row =
+        static_cast<std::size_t>(t) * (2 * static_cast<std::size_t>(n_ff));
+    const float g = gu[row + static_cast<std::size_t>(j)];
+    const float u =
+        gu[row + static_cast<std::size_t>(n_ff) + static_cast<std::size_t>(j)];
+    const float c = 0.79788456080286535587989211986876f;
+    const float a = 0.044715f;
+    const float th = tanhf(c * g * (1.0f + a * g * g));
+    h[i] = 0.5f * g * (1.0f + th) * u;
+  }
+}
+
+int GeluLaunchMerged(const float* gu, float* h, int slots, int n_ff,
+                     hipStream_t stream) {
+  if (gu == nullptr || h == nullptr || slots <= 0 || n_ff <= 0) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  const long long n = static_cast<long long>(slots) * n_ff;
+  if (n > 0x7fffffffLL) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  const int blocks = (static_cast<int>(n) + kThreads - 1) / kThreads;
+  GeluMergedKernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
+      gu, h, n_ff, static_cast<int>(n));
+  return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK : SUPERROC_FP4_ERR_HIP;
+}
+
+// Activation of RoutedCall: the SITU entries pass kActSitu, the gemma4 entry
+// kActGelu. Host-side only: it picks which elementwise kernel runs.
+constexpr int kActSitu = 0;
+constexpr int kActGelu = 1;
+
 // superroc_fp4_wmma_gemm_dense launches BN=64 blocks, and each block reads four
 // 16-token activation tiles. Round the buffer up so that last block stays
 // inside the allocation. (Kept for symmetry with the KAT TU; the routed path
@@ -511,7 +555,7 @@ int RoutedCall(int qtype, const void* gate_up, const void* down,
                int n_used, int n_expert, int k, int n_ff, float beta, float lb,
                float* y, hipStream_t stream, SuperrocFp4GateUpFn gate_up_fn,
                void* gate_up_ctx, SuperrocFp4DownFn down_fn,
-               void* down_ctx) {
+               void* down_ctx, int act) {
   SituScratch& s = Scratch();
   const int slots = m * n_used;
   const int grp_capacity = n_expert + slots / kGroupCap + 2;
@@ -651,7 +695,8 @@ int RoutedCall(int qtype, const void* gate_up, const void* down,
   });
   if (rc != SUPERROC_FP4_OK) return rc;
   ExpertRec(kXeSitu0, stream);
-  rc = SituLaunchMerged(gu_e, hs, slots, n_ff, beta, lb, stream);
+  rc = act == kActGelu ? GeluLaunchMerged(gu_e, hs, slots, n_ff, stream)
+                       : SituLaunchMerged(gu_e, hs, slots, n_ff, beta, lb, stream);
   ExpertRec(kXeSitu1, stream);
   if (rc != SUPERROC_FP4_OK) return rc;
   rc = OnNull(stream, [&]() -> int {
@@ -756,16 +801,14 @@ int superroc_fp4_moe_prefill_situ(int qtype, const void* gate_up,
                                           nullptr, nullptr, nullptr);
 }
 
-int superroc_fp4_moe_prefill_situ_ex(int qtype, const void* gate_up,
-                                      const void* down, const float* x,
-                                      const int* ids_d, const float* w_d,
-                                      int n_tokens, int n_used, int n_expert,
-                                      int k, int n_ff, float beta, float lb,
-                                      float* y, hipStream_t stream,
-                                      SuperrocFp4GateUpFn gate_up_fn,
-                                      void* gate_up_ctx,
-                                      SuperrocFp4DownFn down_fn,
-                                      void* down_ctx) {
+namespace {
+
+int PrefillCall(int qtype, const void* gate_up, const void* down,
+                const float* x, const int* ids_d, const float* w_d,
+                int n_tokens, int n_used, int n_expert, int k, int n_ff,
+                float beta, float lb, float* y, hipStream_t stream,
+                SuperrocFp4GateUpFn gate_up_fn, void* gate_up_ctx,
+                SuperrocFp4DownFn down_fn, void* down_ctx, int act) {
   if (gate_up == nullptr || down == nullptr || x == nullptr ||
       ids_d == nullptr || w_d == nullptr || y == nullptr) {
     return SUPERROC_FP4_ERR_ARG;
@@ -785,7 +828,7 @@ int superroc_fp4_moe_prefill_situ_ex(int qtype, const void* gate_up,
   }
   rc = RoutedCall(qtype, gate_up, down, x, ids_d, w_d, n_tokens, n_used,
                   n_expert, k, n_ff, beta, lb, y, stream, gate_up_fn,
-                  gate_up_ctx, down_fn, down_ctx);
+                  gate_up_ctx, down_fn, down_ctx, act);
   if (rc != SUPERROC_FP4_OK) return rc;
   // The single host read of the call's header. A non-OK status fails
   // the call with the existing message.
@@ -801,4 +844,31 @@ int superroc_fp4_moe_prefill_situ_ex(int qtype, const void* gate_up,
     return SUPERROC_FP4_ERR_ARG;
   }
   return SUPERROC_FP4_OK;
+}
+
+}  // namespace
+
+int superroc_fp4_moe_prefill_situ_ex(int qtype, const void* gate_up,
+                                      const void* down, const float* x,
+                                      const int* ids_d, const float* w_d,
+                                      int n_tokens, int n_used, int n_expert,
+                                      int k, int n_ff, float beta, float lb,
+                                      float* y, hipStream_t stream,
+                                      SuperrocFp4GateUpFn gate_up_fn,
+                                      void* gate_up_ctx,
+                                      SuperrocFp4DownFn down_fn,
+                                      void* down_ctx) {
+  return PrefillCall(qtype, gate_up, down, x, ids_d, w_d, n_tokens, n_used,
+                     n_expert, k, n_ff, beta, lb, y, stream, gate_up_fn,
+                     gate_up_ctx, down_fn, down_ctx, kActSitu);
+}
+
+int superroc_fp4_moe_prefill_gelu(int qtype, const void* gate_up,
+                                  const void* down, const float* x,
+                                  const int* ids_d, const float* w_d,
+                                  int n_tokens, int n_used, int n_expert, int k,
+                                  int n_ff, float* y, hipStream_t stream) {
+  return PrefillCall(qtype, gate_up, down, x, ids_d, w_d, n_tokens, n_used,
+                     n_expert, k, n_ff, 0.0f, 0.0f, y, stream, nullptr,
+                     nullptr, nullptr, nullptr, kActGelu);
 }

@@ -1,0 +1,1 @@
+Explain how a hash map resizes when its load factor passes 0.75, then give a Python function def resize(buckets, entries): that rebuilds the table. Finish with a markdown table whose columns are load_factor, bucket_count, and expected_probes, and whose three rows use the load factors 0.25, 0.50, and 0.75.

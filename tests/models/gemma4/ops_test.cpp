@@ -1,0 +1,516 @@
+// Fused tails of the gemma4 decode block on synthetic data (no model file).
+//
+// gemma4_ops_test (label gemma4_unit):
+//  * Bit identity. Sixteen rows of the model width 2816 are filled from a
+//    fixed seed with a wide dynamic range, and one row carries one huge
+//    value in each of the two block inputs. Every row runs through the
+//    unfused sequence -- the shared RMS norm, the shared residual add, the
+//    router input and the shared add-and-scale, in the order the decode
+//    block runs them -- and through Gemma4AttnTail / Gemma4FfnTail, once
+//    with every traced output and once with the optional outputs null. Each
+//    output of the fused form is compared with the unfused one by memcmp,
+//    so equality is required bit for bit, not within a tolerance.
+//  * Cost. 10,000 launches of each form on one row, timed with HIP events,
+//    printed as microseconds per block tail (attention tail and feed-forward
+//    tail, unfused against fused).
+//
+// Exit 0 = all checks passed, 1 = a check failed, 77 = no GPU.
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "src/models/gemma4/hip/gemma4_ops.hpp"
+#include "src/models/qwen/hip/ops/norm_residual.hpp"
+
+namespace {
+
+namespace gpu = superroc::models::gemma4::gpu;
+namespace hipops = superroc::hip;
+
+constexpr std::size_t kDim = 2816;
+constexpr float kEps = 1e-6F;
+constexpr int kRows = 16;
+constexpr int kTimedLaunches = 10000;
+
+int g_failures = 0;
+int g_checks = 0;
+
+void Check(bool ok, const std::string& what) {
+  ++g_checks;
+  if (!ok) {
+    ++g_failures;
+    std::printf("FAIL %s\n", what.c_str());
+  }
+}
+
+bool HipOk(hipError_t e, const char* what) {
+  if (e != hipSuccess) {
+    std::printf("FAIL hip %s: %s\n", what, hipGetErrorString(e));
+    ++g_failures;
+    return false;
+  }
+  return true;
+}
+
+template<typename T>
+class DeviceBuffer {
+public:
+  explicit DeviceBuffer(std::size_t count) : count_(count) {
+    if (hipMalloc(&ptr_, std::max<std::size_t>(count, 1) * sizeof(T)) !=
+        hipSuccess) {
+      ptr_ = nullptr;
+    }
+  }
+  ~DeviceBuffer() {
+    if (ptr_ != nullptr) {
+      (void)hipFree(ptr_);
+    }
+  }
+  DeviceBuffer(const DeviceBuffer&) = delete;
+  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+  [[nodiscard]] T* get() const { return static_cast<T*>(ptr_); }
+  [[nodiscard]] bool valid() const { return ptr_ != nullptr; }
+  bool Upload(const std::vector<T>& h) {
+    return HipOk(
+        hipMemcpy(ptr_, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice),
+        "upload");
+  }
+  bool Download(std::vector<T>& h) {
+    h.resize(count_);
+    return HipOk(
+        hipMemcpy(h.data(), ptr_, count_ * sizeof(T), hipMemcpyDeviceToHost),
+        "download");
+  }
+
+private:
+  void* ptr_{nullptr};
+  std::size_t count_{0};
+};
+
+/// splitmix64 with normal samples by Box-Muller.
+class Rng {
+public:
+  explicit Rng(std::uint64_t seed) : s_(seed) {}
+  std::uint64_t Next() {
+    std::uint64_t z = (s_ += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+  }
+  double Uniform() {
+    return (static_cast<double>(Next() >> 11) + 0.5) * 0x1.0p-53;
+  }
+  float Normal() {
+    const double u = Uniform();
+    const double v = Uniform();
+    return static_cast<float>(std::sqrt(-2.0 * std::log(u)) *
+                              std::cos(6.283185307179586 * v));
+  }
+
+private:
+  std::uint64_t s_;
+};
+
+/// Normals whose magnitude spans 2^-12 .. 2^12, so a row's square sum mixes
+/// values that would lose the small ones against the large ones under any
+/// other reduction order.
+std::vector<float> WideRow(Rng& rng) {
+  std::vector<float> v(kDim);
+  for (auto& e : v) {
+    const double exponent = 12.0 * (2.0 * rng.Uniform() - 1.0);
+    e = static_cast<float>(static_cast<double>(rng.Normal()) *
+                           std::exp2(exponent));
+  }
+  return v;
+}
+
+/// Norm weights around one, like the block's norm weights.
+std::vector<float> NearOne(Rng& rng) {
+  std::vector<float> v(kDim);
+  for (auto& e : v) {
+    e = 1.0F + 0.25F * rng.Normal();
+  }
+  return v;
+}
+
+struct Row {
+  std::vector<float> o;
+  std::vector<float> x;
+  std::vector<float> w_post_attn;
+  std::vector<float> w_ffn_norm;
+  std::vector<float> w_router;
+  std::vector<float> w_pre_ffw2;
+  std::vector<float> w_post_ffw2;
+  std::vector<float> w_post_ffw;
+  std::vector<float> layer_scale;
+};
+
+Row MakeRow(std::uint64_t seed, bool huge) {
+  Rng rng(seed);
+  Row r;
+  r.o = WideRow(rng);
+  r.x = WideRow(rng);
+  r.w_post_attn = NearOne(rng);
+  r.w_ffn_norm = NearOne(rng);
+  r.w_router = NearOne(rng);
+  r.w_pre_ffw2 = NearOne(rng);
+  r.w_post_ffw2 = NearOne(rng);
+  r.w_post_ffw = NearOne(rng);
+  r.layer_scale = {static_cast<float>(0.5 * (1.0 + 0.25 * rng.Normal()))};
+  if (huge) {
+    // One value that dominates the square sum of its input, in each of the
+    // two block inputs.
+    r.o[3] = 3.0e4F;
+    r.x[7] = -2.0e4F;
+  }
+  return r;
+}
+
+void CheckSameBits(const std::string& what, const std::vector<float>& ref,
+                   const std::vector<float>& got) {
+  const bool same =
+      ref.size() == got.size() &&
+      std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0;
+  if (!same && ref.size() == got.size()) {
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+      if (std::memcmp(&ref[i], &got[i], sizeof(float)) != 0) {
+        std::printf("  %s: first difference at %zu: %.9g vs %.9g\n",
+                    what.c_str(), i, static_cast<double>(ref[i]),
+                    static_cast<double>(got[i]));
+        break;
+      }
+    }
+  }
+  Check(same, what);
+}
+
+/// One row's worth of device buffers: the block inputs, the norm weights and
+/// the unfused (unfused_) and fused outputs.
+struct Buffers {
+  DeviceBuffer<float> o{kDim};
+  DeviceBuffer<float> x{kDim};
+  DeviceBuffer<float> w_post_attn{kDim};
+  DeviceBuffer<float> w_ffn_norm{kDim};
+  DeviceBuffer<float> w_router{kDim};
+  DeviceBuffer<float> w_pre_ffw2{kDim};
+  DeviceBuffer<float> w_post_ffw2{kDim};
+  DeviceBuffer<float> w_post_ffw{kDim};
+  DeviceBuffer<float> layer_scale{1};
+  DeviceBuffer<float> attn_post_norm{kDim};
+  DeviceBuffer<float> attn_out{kDim};
+  DeviceBuffer<float> m{kDim};
+  DeviceBuffer<float> router_in{kDim};
+  DeviceBuffer<float> moe_in{kDim};
+  DeviceBuffer<float> ffn_moe{kDim};
+  DeviceBuffer<float> combined{kDim};
+  DeviceBuffer<float> post_norm{kDim};
+  DeviceBuffer<float> x_out{kDim};
+  DeviceBuffer<float> fused_attn_post_norm{kDim};
+  DeviceBuffer<float> fused_attn_out{kDim};
+  DeviceBuffer<float> fused_m{kDim};
+  DeviceBuffer<float> fused_router_in{kDim};
+  DeviceBuffer<float> fused_moe_in{kDim};
+  DeviceBuffer<float> fused_ffn_moe{kDim};
+  DeviceBuffer<float> fused_combined{kDim};
+  DeviceBuffer<float> fused_post_norm{kDim};
+  DeviceBuffer<float> fused_x_out{kDim};
+
+  [[nodiscard]] bool valid() const {
+    return o.valid() && x.valid() && w_post_attn.valid() &&
+           w_ffn_norm.valid() && w_router.valid() && w_pre_ffw2.valid() &&
+           w_post_ffw2.valid() && w_post_ffw.valid() && layer_scale.valid() &&
+           attn_post_norm.valid() && attn_out.valid() && m.valid() &&
+           router_in.valid() && moe_in.valid() && ffn_moe.valid() &&
+           combined.valid() && post_norm.valid() && x_out.valid() &&
+           fused_attn_post_norm.valid() && fused_attn_out.valid() &&
+           fused_m.valid() && fused_router_in.valid() && fused_moe_in.valid() &&
+           fused_ffn_moe.valid() && fused_combined.valid() &&
+           fused_post_norm.valid() && fused_x_out.valid();
+  }
+};
+
+/// The block's attention tail, unfused: the sequence the reference engine
+/// runs between the output projection and the feed-forward branch.
+void UnfusedAttnTail(Buffers& b) {
+  hipops::LaunchRMSNorm(b.o.get(), b.w_post_attn.get(), b.attn_post_norm.get(),
+                        kDim, kEps, nullptr);
+  hipops::LaunchResidualAdd(b.attn_post_norm.get(), b.x.get(), b.attn_out.get(),
+                            kDim, nullptr);
+  hipops::LaunchRMSNorm(b.attn_out.get(), b.w_ffn_norm.get(), b.m.get(), kDim,
+                        kEps, nullptr);
+  const float router_s = 1.0F / std::sqrt(static_cast<float>(kDim));
+  (void)gpu::Gemma4RouterInput(b.attn_out.get(), b.w_router.get(), router_s,
+                               kEps, kDim, 1, b.router_in.get(), nullptr);
+  hipops::LaunchRMSNorm(b.attn_out.get(), b.w_pre_ffw2.get(), b.moe_in.get(),
+                        kDim, kEps, nullptr);
+}
+
+/// The block's feed-forward tail, unfused.
+void UnfusedFfnTail(Buffers& b) {
+  hipops::LaunchRMSNorm(b.moe_in.get(), b.w_post_ffw2.get(), b.ffn_moe.get(),
+                        kDim, kEps, nullptr);
+  hipops::LaunchResidualAdd(b.m.get(), b.ffn_moe.get(), b.combined.get(), kDim,
+                            nullptr);
+  hipops::LaunchRMSNorm(b.combined.get(), b.w_post_ffw.get(), b.post_norm.get(),
+                        kDim, kEps, nullptr);
+  (void)gpu::Gemma4AddScale(b.post_norm.get(), b.attn_out.get(),
+                            b.layer_scale.get(), kDim, b.x_out.get(), nullptr);
+}
+
+bool UploadRow(const Row& r, Buffers& b) {
+  return b.o.Upload(r.o) && b.x.Upload(r.x) &&
+         b.w_post_attn.Upload(r.w_post_attn) &&
+         b.w_ffn_norm.Upload(r.w_ffn_norm) && b.w_router.Upload(r.w_router) &&
+         b.w_pre_ffw2.Upload(r.w_pre_ffw2) &&
+         b.w_post_ffw2.Upload(r.w_post_ffw2) &&
+         b.w_post_ffw.Upload(r.w_post_ffw) &&
+         b.layer_scale.Upload(r.layer_scale);
+}
+
+bool DownloadRefs(Buffers& b, std::vector<float>& attn_post_norm,
+                  std::vector<float>& attn_out, std::vector<float>& m,
+                  std::vector<float>& router_in, std::vector<float>& moe_in,
+                  std::vector<float>& ffn_moe, std::vector<float>& combined,
+                  std::vector<float>& post_norm, std::vector<float>& x_out) {
+  return b.attn_post_norm.Download(attn_post_norm) &&
+         b.attn_out.Download(attn_out) && b.m.Download(m) &&
+         b.router_in.Download(router_in) && b.moe_in.Download(moe_in) &&
+         b.ffn_moe.Download(ffn_moe) && b.combined.Download(combined) &&
+         b.post_norm.Download(post_norm) && b.x_out.Download(x_out);
+}
+
+void TestBitIdentity() {
+  Buffers b;
+  if (!b.valid()) {
+    Check(false, "device buffers");
+    return;
+  }
+  const float router_s = 1.0F / std::sqrt(static_cast<float>(kDim));
+  for (int row = 0; row < kRows; ++row) {
+    const Row r =
+        MakeRow(9000 + static_cast<std::uint64_t>(row) * 17, row == kRows - 1);
+    if (!UploadRow(r, b)) {
+      return;
+    }
+
+    UnfusedAttnTail(b);
+    UnfusedFfnTail(b);
+    if (!HipOk(hipDeviceSynchronize(), "unfused sequence")) {
+      return;
+    }
+
+    std::vector<float> ref_attn_post_norm;
+    std::vector<float> ref_attn_out;
+    std::vector<float> ref_m;
+    std::vector<float> ref_router_in;
+    std::vector<float> ref_moe_in;
+    std::vector<float> ref_ffn_moe;
+    std::vector<float> ref_combined;
+    std::vector<float> ref_post_norm;
+    std::vector<float> ref_x_out;
+    if (!DownloadRefs(b, ref_attn_post_norm, ref_attn_out, ref_m, ref_router_in,
+                      ref_moe_in, ref_ffn_moe, ref_combined, ref_post_norm,
+                      ref_x_out)) {
+      return;
+    }
+
+    // Fused, every traced output written.
+    Check(gpu::Gemma4AttnTail(
+              b.o.get(), b.x.get(), b.w_post_attn.get(), b.w_ffn_norm.get(),
+              b.w_router.get(), router_s, b.w_pre_ffw2.get(), kEps, kDim,
+              b.fused_attn_post_norm.get(), b.fused_attn_out.get(),
+              b.fused_m.get(), b.fused_router_in.get(), b.fused_moe_in.get(),
+              nullptr) == gpu::Gemma4Status::kOk,
+          "attn tail launches");
+    // The feed-forward tail reads the fused residual and the fused first
+    // norm, which is what the wiring does.
+    Check(gpu::Gemma4FfnTail(
+              b.fused_moe_in.get(), b.fused_m.get(), b.fused_attn_out.get(),
+              b.w_post_ffw2.get(), b.w_post_ffw.get(), b.layer_scale.get(),
+              kEps, kDim, b.fused_ffn_moe.get(), b.fused_combined.get(),
+              b.fused_post_norm.get(), b.fused_x_out.get(),
+              nullptr) == gpu::Gemma4Status::kOk,
+          "feed-forward tail launches");
+    if (!HipOk(hipDeviceSynchronize(), "fused sequence")) {
+      return;
+    }
+
+    std::vector<float> got;
+    b.fused_attn_post_norm.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " attn_post_norm",
+                  ref_attn_post_norm, got);
+    b.fused_attn_out.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " attn_out", ref_attn_out,
+                  got);
+    b.fused_m.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " ffn_norm_1", ref_m, got);
+    b.fused_router_in.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " router_in", ref_router_in,
+                  got);
+    b.fused_moe_in.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " ffn_norm_2", ref_moe_in,
+                  got);
+    b.fused_ffn_moe.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " ffn_moe", ref_ffn_moe, got);
+    b.fused_combined.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " ffn_moe_combined",
+                  ref_combined, got);
+    b.fused_post_norm.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " ffn_post_norm",
+                  ref_post_norm, got);
+    b.fused_x_out.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " l_out", ref_x_out, got);
+
+    // Fused again with the optional trace outputs null: the required outputs
+    // must not move.
+    Check(gpu::Gemma4AttnTail(b.o.get(), b.x.get(), b.w_post_attn.get(),
+                              b.w_ffn_norm.get(), b.w_router.get(), router_s,
+                              b.w_pre_ffw2.get(), kEps, kDim, nullptr,
+                              b.fused_attn_out.get(), b.fused_m.get(),
+                              b.fused_router_in.get(), b.fused_moe_in.get(),
+                              nullptr) == gpu::Gemma4Status::kOk,
+          "attn tail launches without the trace output");
+    Check(gpu::Gemma4FfnTail(
+              b.fused_moe_in.get(), b.fused_m.get(), b.fused_attn_out.get(),
+              b.w_post_ffw2.get(), b.w_post_ffw.get(), b.layer_scale.get(),
+              kEps, kDim, nullptr, nullptr, nullptr, b.fused_x_out.get(),
+              nullptr) == gpu::Gemma4Status::kOk,
+          "feed-forward tail launches without the trace outputs");
+    if (!HipOk(hipDeviceSynchronize(), "fused sequence without traces")) {
+      return;
+    }
+    b.fused_attn_out.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " attn_out without trace",
+                  ref_attn_out, got);
+    b.fused_m.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " ffn_norm_1 without trace",
+                  ref_m, got);
+    b.fused_router_in.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " router_in without trace",
+                  ref_router_in, got);
+    b.fused_moe_in.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " ffn_norm_2 without trace",
+                  ref_moe_in, got);
+    b.fused_x_out.Download(got);
+    CheckSameBits("row " + std::to_string(row) + " l_out without trace",
+                  ref_x_out, got);
+  }
+}
+
+double TimeUs(const std::function<void()>& fn, int iters) {
+  hipEvent_t a = nullptr;
+  hipEvent_t b = nullptr;
+  (void)hipEventCreate(&a);
+  (void)hipEventCreate(&b);
+  for (int i = 0; i < 100; ++i) {
+    fn();
+  }
+  (void)hipEventRecord(a, nullptr);
+  for (int i = 0; i < iters; ++i) {
+    fn();
+  }
+  (void)hipEventRecord(b, nullptr);
+  (void)hipEventSynchronize(b);
+  float ms = 0.0F;
+  (void)hipEventElapsedTime(&ms, a, b);
+  (void)hipEventDestroy(a);
+  (void)hipEventDestroy(b);
+  return static_cast<double>(ms) * 1000.0 / iters;
+}
+
+void TestCost() {
+  Buffers b;
+  if (!b.valid()) {
+    Check(false, "device buffers");
+    return;
+  }
+  const float router_s = 1.0F / std::sqrt(static_cast<float>(kDim));
+  const Row r = MakeRow(77, false);
+  if (!UploadRow(r, b)) {
+    return;
+  }
+  UnfusedAttnTail(b);
+  UnfusedFfnTail(b);
+  if (!HipOk(hipDeviceSynchronize(), "cost inputs")) {
+    return;
+  }
+
+  const double attn_unfused =
+      TimeUs([&] { UnfusedAttnTail(b); }, kTimedLaunches);
+  const double attn_fused = TimeUs(
+      [&] {
+        (void)gpu::Gemma4AttnTail(
+            b.o.get(), b.x.get(), b.w_post_attn.get(), b.w_ffn_norm.get(),
+            b.w_router.get(), router_s, b.w_pre_ffw2.get(), kEps, kDim, nullptr,
+            b.fused_attn_out.get(), b.fused_m.get(), b.fused_router_in.get(),
+            b.fused_moe_in.get(), nullptr);
+      },
+      kTimedLaunches);
+  const double ffn_unfused = TimeUs([&] { UnfusedFfnTail(b); }, kTimedLaunches);
+  const double ffn_fused = TimeUs(
+      [&] {
+        (void)gpu::Gemma4FfnTail(
+            b.moe_in.get(), b.m.get(), b.attn_out.get(), b.w_post_ffw2.get(),
+            b.w_post_ffw.get(), b.layer_scale.get(), kEps, kDim, nullptr,
+            nullptr, nullptr, b.fused_x_out.get(), nullptr);
+      },
+      kTimedLaunches);
+  if (!HipOk(hipDeviceSynchronize(), "cost runs")) {
+    return;
+  }
+  std::printf(
+      "attn tail: %.3f us unfused (5 launches), %.3f us fused (1 launch)\n",
+      attn_unfused, attn_fused);
+  std::printf(
+      "ffn tail:  %.3f us unfused (4 launches), %.3f us fused (1 launch)\n",
+      ffn_unfused, ffn_fused);
+  std::printf("each figure: %d launches on one row of %zu, HIP events\n",
+              kTimedLaunches, kDim);
+}
+
+void TestArgumentChecks() {
+  const int before = g_failures;
+  Check(gpu::Gemma4AttnTail(nullptr, nullptr, nullptr, nullptr, nullptr, 1.0F,
+                            nullptr, kEps, kDim, nullptr, nullptr, nullptr,
+                            nullptr, nullptr,
+                            nullptr) == gpu::Gemma4Status::kBadArgument,
+        "attn tail refuses null required pointers");
+  Check(
+      gpu::Gemma4AttnTail(nullptr, nullptr, nullptr, nullptr, nullptr, 1.0F,
+                          nullptr, kEps, 0, nullptr, nullptr, nullptr, nullptr,
+                          nullptr, nullptr) == gpu::Gemma4Status::kBadArgument,
+      "attn tail refuses a zero width");
+  Check(gpu::Gemma4FfnTail(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                           kEps, kDim, nullptr, nullptr, nullptr, nullptr,
+                           nullptr) == gpu::Gemma4Status::kBadArgument,
+        "feed-forward tail refuses null required pointers");
+  Check(gpu::Gemma4FfnTail(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                           kEps, 0, nullptr, nullptr, nullptr, nullptr,
+                           nullptr) == gpu::Gemma4Status::kBadArgument,
+        "feed-forward tail refuses a zero width");
+  std::printf("%s argument checks\n", g_failures == before ? "PASS" : "FAIL");
+}
+
+}  // namespace
+
+int main() {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
+    std::printf("SKIP no HIP device\n");
+    return 77;
+  }
+  TestArgumentChecks();
+  TestBitIdentity();
+  TestCost();
+  std::printf("RESULT %d/%d passed\n", g_checks - g_failures, g_checks);
+  return g_failures == 0 ? 0 : 1;
+}
