@@ -85,8 +85,7 @@ int main() {
             glimmer->vision_refusal == "muse-glimmer does not support vision",
         "glimmer vision text");
   Check(glimmer != nullptr &&
-            glimmer->speculative_refusal ==
-                "muse-glimmer speculative decoding is not in S0/S1 (no MTP)",
+            glimmer->speculative_refusal.empty(),
         "glimmer speculative text");
   Check(lfm2 != nullptr &&
             lfm2->vision_refusal == "lfm2moe does not support vision",
