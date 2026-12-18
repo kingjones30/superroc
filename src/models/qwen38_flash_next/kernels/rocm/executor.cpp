@@ -380,6 +380,31 @@ unsigned Q4F16OutMode() {
   }();
   return mode;
 }
+// SUPERROC_Q4_PAD128: exactly "1" turns on the padded prompt pass; anything
+// else is off. Read once (captured graphs bake the choice).
+unsigned Q4Pad128Mode() {
+  static const unsigned mode = [] {
+    const char* env = ::superroc::core::GetEnv("SUPERROC_Q4_PAD128");
+    const unsigned m =
+        (env != nullptr && env[0] == '1' && env[1] == '\0') ? 1U : 0U;
+    std::fprintf(stderr, "SUPERROC_Q4_PAD128 mode=%u\n", m);
+    return m;
+  }();
+  return mode;
+}
+// The prompt panel size: rows are padded up to the next multiple of 128.
+std::uint32_t PadRows(std::uint32_t n) { return (n + 127U) & ~127U; }
+// The row count the aligned (128-row) prompt routes use. An already aligned
+// pass keeps today's count; an unaligned one keeps it too unless PAD128 is
+// on and the padded rows fit in the batch buffers (max_batch rows). Narrow
+// passes (below one panel) are never padded: they are decode and verify
+// rows, not prompt rows.
+std::uint32_t AlignedRows(std::uint32_t n, std::uint32_t max_batch) {
+  if (n % 128U == 0U || n < 128U || Q4Pad128Mode() == 0U)
+    return n;
+  const std::uint32_t padded = PadRows(n);
+  return padded <= max_batch ? padded : n;
+}
 // In-pass SSM output writes F16 rows into gdn_out instead of tiled Q8.
 thread_local bool gdn_f16_panel = false;
 // F16 rows, max_batch x 4096, allocated once when x_half cannot hold them.
@@ -4406,8 +4431,12 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // Padded rows are private to the independent HC projection. Real sequence
   // lengths, routing, attention, snapshots and recurrent state never change.
   static const bool ragged106 = LfnEnvExact1("SUPERROC_Q4_RAGGED106");
-  const auto full106 = n_tokens & ~127u;
-  const auto tail106 = n_tokens - full106;
+  // PAD128 extends the same treatment to a whole pass: an unaligned prompt
+  // whose padded row count fits the batch buffers is packed aligned over the
+  // padded rows, so no tail panel remains and the F16 handoff stays usable
+  // (the launch still covers every token in one call).
+  const auto full106 = AlignedRows(n_tokens, options_.max_batch) & ~127u;
+  const auto tail106 = n_tokens > full106 ? n_tokens - full106 : 0U;
   const bool partial106 = ragged106 && tail106 && n_tokens >= 512 &&
                           options_.max_batch >= 128 &&
                           full106 <= options_.max_batch - 128 &&
@@ -5476,12 +5505,18 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                          Fp4PrefillF16()) &&
       n_tokens <= options_.max_batch;
   // Bit 2: 2048x4096 FAST reads F16 rows from the epilogue. Packed, no pad.
+  // With SUPERROC_Q4_PAD128=1 an unaligned prompt pass takes this route
+  // too: ssm_rows is the row count padded up to the next multiple of 128
+  // and the padded rows are zeroed before the GEMM (they are never read
+  // back). The recurrence itself still runs over the real rows only.
+  const std::uint32_t ssm_rows =
+      AlignedRows(n_tokens, options_.max_batch);
   const bool ssm_f16 =
       (Q4F16OutMode() & 2u) != 0 &&
       l.ssm_out.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
       l.ssm_out.rows == 2048 && l.ssm_out.cols == 4096 &&
       c.ssm_head_dim == 128 && c.SsmValueDim() == 4096 &&
-      ((project_output && n_tokens % 128 == 0) || gdn_f16_panel);
+      ((project_output && ssm_rows % 128 == 0) || gdn_f16_panel);
   // The F16-output arm stays Q8_0-only (FP4 ssm_out takes tiled-int8).
   const bool half_output = ssm_f16 ||
                            (tiled && l.ssm_out.rows == 2560 &&
@@ -5523,7 +5558,18 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     return true;
   }
   if (ssm_f16) {
-    if (!Fp4DenseRegF16Gemm(l.ssm_out.data, out_half, out, n_tokens, 2048,
+    // A padded pass reads the zeroed tail rows of the F16 panel; they are
+    // never read back by anything but this GEMM.
+    if (ssm_rows > n_tokens &&
+        !Check(hipMemsetAsync(
+                   out_half + static_cast<std::size_t>(n_tokens) * value_dim, 0,
+                   static_cast<std::size_t>(ssm_rows - n_tokens) * value_dim *
+                       sizeof(__half),
+                   stream_),
+               "pad SSM F16 rows", error_msg)) {
+      return false;
+    }
+    if (!Fp4DenseRegF16Gemm(l.ssm_out.data, out_half, out, ssm_rows, 2048,
                             4096, true, stream_)) {
       AssignError(error_msg, "SSM output F16 GEMM failed");
       return false;
@@ -5622,11 +5668,16 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   // An attention layer's down91 holds its packed output projection
   // (SUPERROC_Q4_ATTN91): prompt passes of whole 128-row panels quantize
   // the context rows to the tiled Q8 layout and take the int8 kernel.
+  // With SUPERROC_Q4_PAD128=1 an unaligned prompt pass takes these aligned
+  // routes too: out_rows is the row count padded up to the next multiple of
+  // 128. The real rows are converted exactly as for an aligned prompt; the
+  // padded source rows are zeroed and their results are never read back.
+  const std::uint32_t out_rows = AlignedRows(n_tokens, options_.max_batch);
   const auto project_out = [&](float* dst) {
-    if ((Q4F16OutMode() & 1u) != 0 && n_tokens % 128 == 0 &&
+    if ((Q4F16OutMode() & 1u) != 0 && out_rows % 128 == 0 &&
         l.attn_out.rows == 2048 && l.attn_out.cols == 4096 &&
         l.attn_out.type == GgmlType::kQ4_0_ROCMFP4_FAST) {
-      const std::size_t need = static_cast<std::size_t>(n_tokens) * 4096;
+      const std::size_t need = static_cast<std::size_t>(out_rows) * 4096;
       const std::size_t have = static_cast<std::size_t>(options_.max_batch) *
                                model_->max_half_cols();
       __half* rows = nullptr;
@@ -5637,17 +5688,37 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         rows = F16OutScratch(options_.max_batch);
       }
       if (rows != nullptr) {
+        if (out_rows > n_tokens &&
+            !Check(hipMemsetAsync(
+                       s_.ctx + static_cast<std::size_t>(n_tokens) * 4096, 0,
+                       static_cast<std::size_t>(out_rows - n_tokens) * 4096 *
+                           sizeof(float),
+                       stream_),
+                   "pad attention source rows", error_msg)) {
+          return false;
+        }
         NarrowActivations(s_.ctx, rows, false, need, stream_);
-        if (Fp4DenseRegF16Gemm(l.attn_out.data, rows, dst, n_tokens, 2048,
+        if (Fp4DenseRegF16Gemm(l.attn_out.data, rows, dst, out_rows, 2048,
                                4096, true, stream_))
           return true;
       }
     }
-    if (l.down91 && prefill_phase && n_tokens >= 128 && n_tokens % 128 == 0 &&
+    if (l.down91 && prefill_phase && out_rows >= 128 && out_rows % 128 == 0 &&
         l.attn_out.cols <= model_->max_q8_cols()) {
-      QuantizeQ8Tiled(s_.ctx, s_.x_q8t, n_tokens, l.attn_out.cols, stream_);
+      if (out_rows > n_tokens &&
+          !Check(hipMemsetAsync(
+                     s_.ctx + static_cast<std::size_t>(n_tokens) *
+                                  l.attn_out.cols,
+                     0,
+                     static_cast<std::size_t>(out_rows - n_tokens) *
+                         l.attn_out.cols * sizeof(float),
+                     stream_),
+                 "pad attention source rows", error_msg)) {
+        return false;
+      }
+      QuantizeQ8Tiled(s_.ctx, s_.x_q8t, out_rows, l.attn_out.cols, stream_);
       q8t_src_ = nullptr;
-      if (Q4Down91(l.down91, s_.x_q8t, dst, n_tokens, false, stream_))
+      if (Q4Down91(l.down91, s_.x_q8t, dst, out_rows, false, stream_))
         return true;
     }
     return Dense(l.attn_out, s_.ctx, dst, n_tokens, error_msg);
