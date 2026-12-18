@@ -10,23 +10,24 @@
 // so 'literal' + (x|tojson) concats HTML-escape the literal's quotes to
 // &#34;; production (llama.cpp, no Markup) concatenates plain strings, which
 // is what the C++ renderer emits.
-#include "src/core/gguf_reader.hpp"
-#include "src/models/qwen/chat_template.hpp"
-#include "src/models/glimmer/glimmer_chat.hpp"
-#include "src/models/qwen/tokenizer.hpp"
-
 #include <cstdlib>
 #include <iostream>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "src/core/gguf_reader.hpp"
+#include "src/models/glimmer/glimmer_chat.hpp"
+#include "src/models/qwen/chat_template.hpp"
+#include "src/models/qwen/tokenizer.hpp"
+
 namespace {
 
 namespace tok = superroc::tokenization;
 
 // Jinja2 render described above, stored verbatim.
-const char* kExpected = R"GLIMTOOL(<|begin_of_text|><|start|>system<|message|>You are a helpful AI assistant.
+const char* kExpected =
+    R"GLIMTOOL(<|begin_of_text|><|start|>system<|message|>You are a helpful AI assistant.
 Knowledge cutoff: 2026-01-04.
 Current date: 2026-11-12.
 
@@ -84,8 +85,8 @@ int main() {
   std::string error;
   auto reader = superroc::core::GgufReader::OpenFile(env, &error);
   if (reader == nullptr) {
-    std::cerr << "SKIP glimmer_tool_render_test: " << env << " unreadable: "
-              << error << "\n";
+    std::cerr << "SKIP glimmer_tool_render_test: " << env
+              << " unreadable: " << error << "\n";
     return 77;
   }
   auto tokenizer = tok::QwenTokenizer::CreateFromGguf(*reader, &error);

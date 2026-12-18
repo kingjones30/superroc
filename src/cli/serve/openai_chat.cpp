@@ -2480,8 +2480,8 @@ ParsedGeneration ParseGeneration(
 //   </atem:invoke>
 //   </atem:function_calls>
 void ParseAtemCalls(std::string_view text,
-                   std::span<const tokenization::ChatTool> tools,
-                   std::vector<ParsedToolCall>* calls) {
+                    std::span<const tokenization::ChatTool> tools,
+                    std::vector<ParsedToolCall>* calls) {
   constexpr std::string_view kInvoke = "<atem:invoke name=\"";
   constexpr std::string_view kInvokeEnd = "</atem:invoke>";
   constexpr std::string_view kParam = "<atem:parameter name=\"";
@@ -2535,8 +2535,8 @@ void ParseAtemCalls(std::string_view text,
       const tokenization::QwenToolCallParameter scanned{
           .name = argument.name, .value = argument.value};
       tokenization::ChatMessage::ToolArgument typed = argument;
-      if (schema && InterpretQwenParameter(schema, properties, scanned,
-                                           &typed)) {
+      if (schema &&
+          InterpretQwenParameter(schema, properties, scanned, &typed)) {
         argument = std::move(typed);
       }
       // A value the schema rejects keeps its raw text (fail open).
