@@ -351,7 +351,7 @@ captured; RAM-retained snapshots and their captures in progress share the RAM bu
 | --- | --- | --- |
 | Retained snapshot bytes, RAM | 32 GiB static cap, or an explicit value up to the available host RAM minus 4 GiB; on top of either, for the model families the floor governs (see below), the cache only uses memory while the box keeps the floor free; 27B also checks HIP free memory | `--cache-ram-bytes`, `--cache-floor-bytes` |
 | RAM checkpoint records | 128, independent of `--sessions` | internal safety limit |
-| Disk bytes | 8 GiB | `--cache-disk-bytes` |
+| Disk bytes | 8 GiB, on by default: an automatic per-model directory under the user cache dir, right-sized to the free space | `--cache-disk-bytes` |
 | Disk staging bytes | smaller of `MemAvailable / 8` and the disk budget | `--cache-disk-staging-bytes` |
 
 `--cache-ram-bytes 0` selects automatic sizing. Zero does not disable reuse.
@@ -484,9 +484,13 @@ still applies.
 
 ## The disk tier
 
-`--cache-disk DIR` adds a second tier that survives restarts. A checkpoint
-written before a restart restored a 24,866-token prompt in 1.8 s against about
-50 s for a cold prefill **(measured)**.
+`--cache-disk` is on by default: `auto` picks a per-model directory under the
+user cache dir, 8 GiB, right-sized down to the free space and 0700, and falls
+back to RAM only with a warning when the directory is unwritable, read-only
+or too small. `--cache-disk off` turns the tier off; an explicit
+`--cache-disk DIR` keeps the strict behaviour (the tier survives restarts). A
+checkpoint written before a restart restored a 24,866-token prompt in 1.8 s
+against about 50 s for a cold prefill **(measured)**.
 
 A Flash-Next checkpoint is thousands of files: 157K tokens are 4.45 GB in
 18,672 files, mostly 256 KiB. Four helper threads hint the files ahead of the
@@ -665,8 +669,9 @@ Qwen3.8-Flash-Next (K-quant and ROCmFP4 files of both), on Qwen MoE models
 and on llama-family models. It does not cover:
 
 - Other model families (LFM2, Flint, Glimmer). They get the cache behaviour,
-  but their prompt routes can depend on the pass size. A runner without
-  prompt snapshots (Ling-3) is unchanged, and the server logs
+  but their prompt routes can depend on the pass size. Ling-3 keeps RAM
+  snapshots on the ROCm backend and, from this release, disk checkpoints; on
+  the CPU backend it has no prompt snapshots and the server logs
   `event=canonical_cache_not_applied`.
 - Qwen4-35B-A3B and Inkling 2 Mini: not measured with the switch.
 - Sampling above temperature 0 without a fixed `seed`.
@@ -726,6 +731,8 @@ and the stored bytes do not change.
 | `event=disk_cache action=removed reason=lru` | a disk entry was evicted to stay inside `--cache-disk-bytes` |
 | `event=disk_cache action=skipped reason=staging_capacity` | a checkpoint exceeded `--cache-disk-staging-bytes` and was never written |
 | `event=disk_cache action=skipped reason=min_step` | a checkpoint was less than 2048 tokens past a stored prefix; RAM still retains it |
+| `event=cache_disk_configured mode=<auto\|dir\|off>` | the startup resolution of `--cache-disk`: the mode, the directory, the byte budget and the reason (`ok`, `off`, `unwritable`, `read_only`, `low_space`) |
+| `event=cache_disk_auto action=ram_only` | the automatic tier fell back to RAM with `reason=` `unwritable`, `read_only`, `low_space` (at startup), `no_disk_tier` (the family has no disk tier) or `owned_by_other_server` (another server owns the directory) |
 
 Per-request outcomes appear in the completion log and in `usage.superroc`:
 `cache_hit`, `cache_miss_reason`, `cache_common_prefix_tokens`,

@@ -385,6 +385,7 @@ add_executable(superroc
   src/cli/transcribe/transcribe.cpp
   src/cli/video/video.cpp
   src/cli/serve/serve.cpp
+  src/cli/serve/cache_disk_auto.cpp
   src/cli/serve/loom_runtime.cpp
   src/cli/serve/continuation_cache.cpp
   src/cli/serve/continuation_disk_store.cpp
@@ -571,6 +572,13 @@ if (BUILD_TESTING)
   target_link_libraries(recipe_test PRIVATE superroc_recipe)
   add_test(NAME recipe_test COMMAND recipe_test)
   set_tests_properties(recipe_test PROPERTIES LABELS "cpu;cli")
+
+  add_executable(cache_disk_auto_test
+    tests/cli/cache_disk_auto_test.cpp
+    src/cli/serve/cache_disk_auto.cpp)
+  target_link_libraries(cache_disk_auto_test PRIVATE superroc_core)
+  add_test(NAME cache_disk_auto_test COMMAND cache_disk_auto_test)
+  set_tests_properties(cache_disk_auto_test PROPERTIES LABELS "cpu;cli;cache")
   # The int4 route weights file comes with a model download; its reader is host
   # code and is checked here without a GPU.
   add_executable(int4_route_file_test

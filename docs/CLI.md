@@ -105,11 +105,14 @@ text program and its declared tokenizer, weights and execution preset.
 - `cacheFloorBytes` (`--cache-floor-bytes N`) — host RAM the RAM cache always
   leaves free. The default is the smaller of 20 GiB and a sixth of the
   machine's memory; 0 turns the floor off.
-- `cacheDisk` — enable an on-disk cache of computed prompt state, reused
-  across requests and restarts. In practice: repeated or shared prompts get
-  much faster; costs disk space. Give each Flash-Next server its own
-  directory: one Flash-Next server owns it, and a second one fails at
-  startup.
+- `cacheDisk` — an on-disk cache of computed prompt state, reused across
+  requests and restarts. In practice: repeated or shared prompts get much
+  faster; costs disk space. On by default (`auto`): a per-model directory
+  under the user cache dir, 8 GiB, right-sized to the free space; unwritable
+  or too small falls back to RAM only with a warning. `off` turns the tier
+  off; an explicit directory keeps the strict behaviour. Give each Flash-Next
+  server its own directory: one Flash-Next server owns it, and a second one
+  falls back to RAM with a warning instead of failing.
 - `cacheDiskBytes` — the maximum size of that cache on disk. Flash-Next also
   counts unfinished writes, and lowering it removes its oldest checkpoints
   (by creation) at the next start.

@@ -31,6 +31,7 @@
 #include "src/cli/arg_parser.hpp"
 #include "src/cli/sampling_options.hpp"
 #include "src/cli/serve/asr_service.hpp"
+#include "src/cli/serve/cache_disk_auto.hpp"
 #include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/image_api.hpp"
 #include "src/cli/serve/inference_backend.hpp"
@@ -723,7 +724,7 @@ void PrintServeHelp(std::string_view program_name,
     std::size_t cache_ram_bytes = 0;
     std::size_t cache_floor_bytes =
         server::TextRunnerRamCacheOptions::kAutomaticFloorBytes;
-    std::filesystem::path cache_disk_directory;
+    std::string cache_disk_directory = "auto";
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
     std::size_t cache_disk_staging_bytes = 0;
@@ -878,8 +879,9 @@ void PrintServeHelp(std::string_view program_name,
         "of 20 GiB and MemTotal/6; 0 disables the floor)",
         "Cache", &cache_floor_bytes);
     parser.AddOption("", "--cache-disk", "DIR",
-                     "Opt-in restart-safe continuation cache directory "
-                     "(Flash-Next: owned by one process)",
+                     "Conversation cache on disk: auto (default: per-model "
+                     "directory under the user cache dir, 8 GiB, falls back "
+                     "to RAM only with a warning), off, or DIR",
                      "Cache", &cache_disk_directory);
     parser.AddOption("", "--cache-disk-bytes", "N",
                      "Retained disk-cache byte budget (default: " +
@@ -1448,7 +1450,7 @@ int RunServe(std::span<const char* const> args) {
     std::size_t cache_ram_bytes = 0;
     std::size_t cache_floor_bytes =
         server::TextRunnerRamCacheOptions::kAutomaticFloorBytes;
-    std::filesystem::path cache_disk_directory;
+    std::string cache_disk_directory = "auto";
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
     std::size_t cache_disk_staging_bytes = 0;
@@ -1604,8 +1606,9 @@ int RunServe(std::span<const char* const> args) {
         "of 20 GiB and MemTotal/6; 0 disables the floor)",
         "Cache", &cache_floor_bytes);
     llm_parser.AddOption("", "--cache-disk", "DIR",
-                         "Opt-in restart-safe continuation cache directory "
-                         "(Flash-Next: owned by one process)",
+                         "Conversation cache on disk: auto (default: per-model "
+                         "directory under the user cache dir, 8 GiB, falls "
+                         "back to RAM only with a warning), off, or DIR",
                          "Cache", &cache_disk_directory);
     llm_parser.AddOption("", "--cache-disk-bytes", "N",
                          "Retained disk-cache byte budget (default: " +
@@ -1837,7 +1840,8 @@ int RunServe(std::span<const char* const> args) {
         max_pending_requests_per_client > max_pending_requests ||
         max_output_bytes == 0 || max_buffered_output_bytes == 0 ||
         max_buffered_output_bytes_total == 0 ||
-        (!cache_disk_directory.empty() && cache_disk_bytes == 0) ||
+        (!cache_disk_directory.empty() && cache_disk_directory != "auto" &&
+         cache_disk_directory != "off" && cache_disk_bytes == 0) ||
         request_timeout_ms > static_cast<std::uint64_t>(
                                  std::chrono::milliseconds::max().count()) ||
         stall_timeout_ms > static_cast<std::uint64_t>(
@@ -1927,6 +1931,50 @@ int RunServe(std::span<const char* const> args) {
                    "dflash2+dspark\n";
       return 2;
     }
+    // The disk tier (--cache-disk): "auto" (the default) resolves to a
+    // per-model directory under the user cache dir and falls back to RAM
+    // only with a warning when it cannot be used; an explicit directory
+    // keeps the strict behaviour; "off" disables the tier. Resolved once,
+    // before any family-specific refusal can see the config.
+    const bool cache_disk_explicit_dir =
+        !cache_disk_directory.empty() && cache_disk_directory != "auto" &&
+        cache_disk_directory != "off";
+    const char* cache_disk_xdg = std::getenv("XDG_CACHE_HOME");
+    const char* cache_disk_home = std::getenv("HOME");
+    const server::CacheDiskAutoResult cache_disk = server::ResolveCacheDisk(
+        server::CacheDiskAutoInput{
+            .arg = cache_disk_directory,
+            .model_id = !served_model_name.empty()
+                            ? served_model_name
+                            : std::filesystem::path(model).stem().string(),
+            .xdg_cache_home = cache_disk_xdg != nullptr
+                                  ? std::optional<std::string>(cache_disk_xdg)
+                                  : std::nullopt,
+            .home = cache_disk_home != nullptr
+                        ? std::optional<std::string>(cache_disk_home)
+                        : std::nullopt,
+            .requested_bytes = cache_disk_bytes,
+            .bytes_supplied = llm_parser.WasSupplied("cache-disk-bytes")},
+        server::ProbeCacheDiskDirectory);
+    const bool cache_disk_active = cache_disk.enabled;
+    // Set when the requested setup has no disk tier: the automatic tier then
+    // warns and stays in RAM instead of failing the load.
+    bool cache_disk_ram_only_family = false;
+    server::Logger::Info(
+        "cache",
+        "event=cache_disk_configured mode=" +
+            std::string(cache_disk.automatic
+                            ? "auto"
+                            : (cache_disk.enabled ? "dir" : "off")) +
+            " dir=" + cache_disk.directory +
+            " bytes=" + std::to_string(cache_disk.bytes) +
+            " reason=" + cache_disk.reason);
+    if (cache_disk.automatic && !cache_disk.enabled) {
+      server::Logger::Warn("cache",
+                           "event=cache_disk_auto action=ram_only reason=" +
+                               cache_disk.reason + " dir=" +
+                               cache_disk.directory);
+    }
     if (ink_dual) {
       if (dspark_threshold == 0 ||
           dspark_threshold > std::numeric_limits<std::uint32_t>::max()) {
@@ -1940,10 +1988,20 @@ int RunServe(std::span<const char* const> args) {
                      "and --dspark-model paths and no --mtp-model\n";
         return 2;
       }
-      if (prompt_lookup || !cache_disk_directory.empty()) {
+      if (prompt_lookup || cache_disk_explicit_dir) {
         std::cerr << "Error: dflash2+dspark does not support --prompt-lookup "
                      "or --cache-disk\n";
         return 2;
+      }
+      if (cache_disk_active && cache_disk.automatic) {
+        // This setup has no disk tier: an automatic --cache-disk warns and
+        // continues in RAM; nothing is stored either way.
+        server::Logger::Warn(
+            "cache",
+            "event=cache_disk_auto action=ram_only reason=no_disk_tier "
+            "family=dflash2+dspark dir=" +
+                cache_disk.directory);
+        cache_disk_ram_only_family = true;
       }
       speculative_config.dspark_threshold =
           static_cast<std::uint32_t>(dspark_threshold);
@@ -2035,10 +2093,17 @@ int RunServe(std::span<const char* const> args) {
         },
         speculative_config,
         server::TextDiskCacheConfig{
-            .directory = cache_disk_directory,
-            .capacity_bytes = cache_disk_bytes,
+            .directory = (cache_disk_active && !cache_disk_ram_only_family)
+                             ? std::filesystem::path(cache_disk.directory)
+                             : std::filesystem::path{},
+            .capacity_bytes =
+                (cache_disk_active && !cache_disk_ram_only_family)
+                    ? cache_disk.bytes
+                    : cache_disk_bytes,
             .staging_capacity_bytes = cache_disk_staging_bytes,
             .model_artifact_fingerprint = {},
+            .automatic = cache_disk_active && cache_disk.automatic &&
+                         !cache_disk_ram_only_family,
         },
         vision_model_path,
         server::TextRunnerRamCacheOptions{.capacity_bytes = cache_ram_bytes,
@@ -2172,7 +2237,9 @@ int RunServe(std::span<const char* const> args) {
         std::to_string(backend->speculative_draft_limit() != 0
                            ? backend->speculative_draft_limit()
                            : speculative_config.max_draft_tokens) +
-        " disk_cache=" + (cache_disk_directory.empty() ? "off" : "enabled"));
+        " disk_cache=" +
+        ((cache_disk_active && !cache_disk_ram_only_family) ? "enabled"
+                                                            : "off"));
   }
 
   // One line when the KFD CWSR rule fails: the GPU can hang under concurrent

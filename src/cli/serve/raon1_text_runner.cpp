@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -12,6 +14,7 @@
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/raon1/chat_template.hpp"
+#include "src/core/gguf_identity.hpp"
 
 namespace superroc::server {
 namespace {
@@ -22,6 +25,41 @@ namespace rchat = superroc::models::raon1::chat;
 /// (RDA) state and the MLA latent rows are both layout-sensitive, so this
 /// covers the model family, the tokenizer, the template and the state layout.
 constexpr std::string_view kRaon1StateAbi = "raon1-raon1mini-session-v1";
+constexpr std::uint32_t kRaon1PayloadVersion = 1;
+
+bool IsRaon1Sha256Hex(std::string_view value) noexcept {
+  return value.size() == 64 && std::all_of(value.begin(), value.end(), [](char c) {
+           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+         });
+}
+
+/// Restart-safe identity of a saved Raon engine image: every input that
+/// changes what the image means or where a restored sequence's next prompt
+/// pass starts. Kernel routes are left out, as in the other identities.
+std::vector<std::uint8_t> Raon1CompatibilityIdentity(
+    std::string_view artifact_fingerprint, std::uint32_t max_context) {
+  if (!IsRaon1Sha256Hex(artifact_fingerprint)) {
+    throw std::invalid_argument(
+        "Raon-1 disk cache requires an artifact fingerprint");
+  }
+  std::ostringstream identity;
+  identity << "schema=superroc-text-continuation-v2\n"
+           << "model_kind=raon1-mini\n"
+           << "artifact_id=" << core::kGgufIdentityScheme << ':'
+           << artifact_fingerprint << '\n'
+           << "tokenizer=embedded-in-artifact\n"
+           << "state_abi=" << kRaon1StateAbi << '\n'
+           << "payload_layout=raon1-engine-snapshot-v1\n"
+           << "context_tokens=" << max_context << '\n'
+           << "prefill_batch="
+           << (models::raon1::BatchedPrefillEnabled() ? "on" : "off") << '\n'
+           << "prefill_chunk_tokens=" << models::raon1::PrefillChunkTokens()
+           << '\n'
+           << "position_policy=absolute-v1\n"
+           << "adapters=none\n";
+  const std::string canonical = identity.str();
+  return {canonical.begin(), canonical.end()};
+}
 
 /// Immutable host-side continuation: the engine snapshot bytes at `position`
 /// (RDA state, MLA rows, tokens, last row's logits). The pool retains these
@@ -75,10 +113,24 @@ void Raon1RunnerState::Invalidate() noexcept {
 Raon1TextRunner::Raon1TextRunner(
     std::shared_ptr<models::raon1::Model> model,
     std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
-    std::uint32_t max_context)
+    std::uint32_t max_context, std::string artifact_fingerprint)
     : model_(std::move(model)),
       tokenizer_(std::move(tokenizer)),
-      max_context_(max_context != 0 ? max_context : model_->MaxContext()) {}
+      max_context_(max_context != 0 ? max_context : model_->MaxContext()) {
+  if (artifact_fingerprint.empty()) {
+    return;
+  }
+  // The disk tier stores the RAM snapshot's engine image, which only the
+  // ROCm backend produces.
+  if (model_->backend() != models::raon1::BackendKind::kRocm) {
+    throw std::invalid_argument("Raon-1 disk cache needs the ROCm backend");
+  }
+  persistence_ = TextRunnerPersistenceDescriptor{
+      .compatibility_identity =
+          Raon1CompatibilityIdentity(artifact_fingerprint, max_context_),
+      .payload_version = kRaon1PayloadVersion,
+  };
+}
 
 Raon1TextRunner::~Raon1TextRunner() = default;
 
@@ -104,9 +156,10 @@ TextRunnerDescriptor Raon1TextRunner::Descriptor() const {
   // this runner publishes (DecodeTokenCopy), the same pieces raon1_chat joins,
   // so the incremental stream is exact and stop sequences can match on it.
   d.capabilities.incremental_text_is_exact = true;
-  // No persistence -- superroc's ValidateRunner refuses persistence without
-  // a persistence descriptor, which this runner leaves nullopt: the disk
-  // tier is refused at load and only the RAM continuation cache is served.
+  // The disk tier (--cache-disk) rides the snapshot family above; the
+  // constructor configures it only when the loader passed a fingerprint, so
+  // this stays empty (and the pool refuses a store) without one.
+  d.persistence = persistence_;
   return d;
 }
 
@@ -384,6 +437,56 @@ void Raon1TextRunner::RestoreOrFork(TextRunnerState& state,
     throw std::runtime_error("raon1 snapshot restore failed: " + error);
   }
   restored.set_position(restored.session().Position());
+}
+
+std::size_t Raon1TextRunner::PersistentSnapshotPayloadBytes(
+    const TextRunnerSnapshot& snapshot) const {
+  const auto* raon_snapshot =
+      dynamic_cast<const Raon1RunnerSnapshot*>(&snapshot);
+  if (raon_snapshot == nullptr || raon_snapshot->model.get() != model_.get() ||
+      raon_snapshot->bytes.empty()) {
+    throw std::invalid_argument(
+        "raon1 persistent snapshot does not belong to this model");
+  }
+  return raon_snapshot->bytes.size();
+}
+
+std::size_t Raon1TextRunner::SerializePersistentSnapshot(
+    const TextRunnerSnapshot& snapshot,
+    std::span<std::uint8_t> destination) const {
+  const std::size_t bytes = PersistentSnapshotPayloadBytes(snapshot);
+  if (destination.size() != bytes) {
+    throw std::invalid_argument(
+        "raon1 persistent snapshot serialization failed");
+  }
+  std::memcpy(destination.data(),
+              static_cast<const Raon1RunnerSnapshot&>(snapshot).bytes.data(),
+              bytes);
+  return bytes;
+}
+
+void Raon1TextRunner::StreamPersistentSnapshot(
+    const TextRunnerSnapshot& snapshot, const SnapshotSink& sink) const {
+  (void)PersistentSnapshotPayloadBytes(snapshot);
+  sink(static_cast<const Raon1RunnerSnapshot&>(snapshot).bytes);
+}
+
+void Raon1TextRunner::RestorePersistentSnapshot(
+    TextRunnerState& state, std::span<const std::uint8_t> payload) const {
+  Raon1RunnerState& s = RequireRaon1State(state);
+  std::string error;
+  if (payload.empty() || !s.session().RestoreSnapshot(payload, &error)) {
+    s.Invalidate();
+    throw std::runtime_error("raon1 persistent snapshot restore failed: " +
+                             error);
+  }
+  const std::uint32_t position = s.session().Position();
+  if (position == 0 || position > max_context_) {
+    s.Invalidate();
+    throw std::runtime_error(
+        "raon1 persistent snapshot restored an invalid position");
+  }
+  s.set_position(position);
 }
 
 Raon1RunnerState& RequireRaon1State(TextRunnerState& state) {

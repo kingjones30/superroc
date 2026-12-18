@@ -3,6 +3,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 
 #include "src/cli/serve/text_model_runner.hpp"
@@ -74,10 +76,13 @@ private:
 /// serve a repeated or shorter-continuation request from it.
 class Ling3TextRunner final : public TextModelRunner {
 public:
+  /// A non-empty `artifact_fingerprint` (SHA-256 hex of the GGUF) turns on the
+  /// disk tier; with a vision tower its sidecar's fingerprint is required too.
   explicit Ling3TextRunner(
       std::shared_ptr<models::ling3::Model> model, std::uint32_t max_context,
-      std::string disk_cache_directory = {},
-      std::shared_ptr<models::ling3::vision::VisionTower> vision = {});
+      std::string artifact_fingerprint = {},
+      std::shared_ptr<models::ling3::vision::VisionTower> vision = {},
+      std::string vision_fingerprint = {});
   ~Ling3TextRunner() override;
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override;
@@ -165,6 +170,20 @@ public:
   void RestoreOrFork(TextRunnerState& state,
                      const TextRunnerSnapshot& snapshot) const override;
 
+  /// The disk tier (--cache-disk): the payload is the RAM snapshot's session
+  /// image, byte for byte; it validates its own layout when restored. A
+  /// sequence restored from disk does not draft: the MTP head is not in it.
+  [[nodiscard]] std::size_t PersistentSnapshotPayloadBytes(
+      const TextRunnerSnapshot& snapshot) const override;
+  [[nodiscard]] std::size_t SerializePersistentSnapshot(
+      const TextRunnerSnapshot& snapshot,
+      std::span<std::uint8_t> destination) const override;
+  void StreamPersistentSnapshot(const TextRunnerSnapshot& snapshot,
+                                const SnapshotSink& sink) const override;
+  void RestorePersistentSnapshot(
+      TextRunnerState& state,
+      std::span<const std::uint8_t> payload) const override;
+
   [[nodiscard]] const models::ling3::Model& model() const noexcept {
     return *model_;
   }
@@ -172,7 +191,7 @@ public:
 private:
   std::shared_ptr<models::ling3::Model> model_;
   std::uint32_t max_context_{0};
-  std::string disk_cache_directory_;
+  std::optional<TextRunnerPersistenceDescriptor> persistence_;
   std::shared_ptr<models::ling3::vision::VisionTower> vision_;
 };
 

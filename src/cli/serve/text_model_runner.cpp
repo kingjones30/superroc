@@ -995,9 +995,27 @@ struct TextRunnerPool::Impl {
       // This is an upper bound. Providers commit backing only after their
       // slots allocate and the cache observes remaining host capacity. The
       // state claim includes lazy image/rollback storage, not startup usage.
-      component_cache = std::make_unique<ComponentTextCache>(
-          validated.runner, state_count, std::min(requested, ceiling),
-          disk_cache_options, !ram_cache_options.capacity_bytes);
+      // The cache directory is owned by exactly one process (the LOCK file's
+      // flock); an automatic --cache-disk falls back to RAM when another
+      // server owns it, an explicit directory fails as before.
+      try {
+        component_cache = std::make_unique<ComponentTextCache>(
+            validated.runner, state_count, std::min(requested, ceiling),
+            disk_cache_options, !ram_cache_options.capacity_bytes);
+      } catch (const std::exception& error) {
+        if (disk_cache_options == std::nullopt || !disk_cache_options->automatic ||
+            std::string(error.what()).find("ownership unavailable") ==
+                std::string::npos) {
+          throw;
+        }
+        Logger::Warn("cache",
+                     "event=cache_disk_auto action=ram_only "
+                     "reason=owned_by_other_server dir=" +
+                         disk_cache_options->directory.string());
+        component_cache = std::make_unique<ComponentTextCache>(
+            validated.runner, state_count, std::min(requested, ceiling),
+            std::nullopt, !ram_cache_options.capacity_bytes);
+      }
       if (disk_cache_options) {
         shared_prefix_min_tokens = disk_cache_options->shared_prefix_min_tokens;
         shared_prefix_max_boundaries =
@@ -1049,9 +1067,20 @@ struct TextRunnerPool::Impl {
     }
     if (disk_cache_options.has_value()) {
       if (!validated.descriptor.persistence.has_value()) {
-        throw std::invalid_argument(
-            "text runner does not support persistent snapshots");
+        if (!disk_cache_options->automatic) {
+          throw std::invalid_argument(
+              "text runner does not support persistent snapshots");
+        }
+        // The automatic tier is a default: this runner has no persistence
+        // descriptor, so the server warns and stays in RAM.
+        Logger::Warn("cache",
+                     "event=cache_disk_auto action=ram_only reason=no_disk_tier "
+                     "family=" +
+                         validated.descriptor.model_id);
+        disk_cache_options.reset();
       }
+    }
+    if (disk_cache_options.has_value()) {
       disk_store = std::make_shared<ContinuationDiskStore>(
           ContinuationDiskStoreOptions{
               .directory = std::move(disk_cache_options->directory),

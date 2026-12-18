@@ -3,16 +3,21 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "src/core/canonical.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/image.hpp"
+#include "src/core/gguf_identity.hpp"
 #include "src/core/text/content_spans.hpp"
 #include "src/models/ling3/chat_template.hpp"
 #include "src/models/ling3/mtp_gpu.hpp"
@@ -30,6 +35,67 @@ namespace lgchat = superroc::models::ling3::chat;
 /// family, the tokenizer, the template and the payload version.
 constexpr std::string_view kLing3StateAbi = "ling3-bailingmoe3-session-v1";
 constexpr std::uint32_t kLing3PayloadVersion = 1;
+
+bool IsLing3Sha256Hex(std::string_view value) noexcept {
+  return value.size() == 64 && std::all_of(value.begin(), value.end(), [](char c) {
+           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+         });
+}
+
+/// Restart-safe identity of a saved Ling session image: every input that
+/// changes what the image means or where a restored sequence's next prompt
+/// pass starts. Kernel routes are left out, as in the other identities.
+std::vector<std::uint8_t> Ling3CompatibilityIdentity(
+    const models::ling3::Model& model, std::string_view artifact_fingerprint,
+    std::string_view vision_fingerprint, std::uint32_t max_context) {
+  if (!IsLing3Sha256Hex(artifact_fingerprint)) {
+    throw std::invalid_argument(
+        "Ling-3 disk cache requires an artifact fingerprint");
+  }
+  if (!vision_fingerprint.empty() && !IsLing3Sha256Hex(vision_fingerprint)) {
+    throw std::invalid_argument(
+        "Ling-3 disk cache requires a vision sidecar fingerprint");
+  }
+  const bool batch =
+      models::ling3::PrefillBatchEnabled() && model.PrefersBatchPrefill();
+  const std::uint32_t chunk = batch ? models::ling3::PrefillBatchChunk()
+                                    : models::ling3::Session::kPrefillChunk;
+  std::ostringstream identity;
+  identity << "schema=superroc-text-continuation-v2\n"
+           << "model_kind=ling3-bailingmoe3\n"
+           << "artifact_id=" << core::kGgufIdentityScheme << ':'
+           << artifact_fingerprint << '\n'
+           << "tokenizer=embedded-in-artifact\n"
+           << "chat_template=ling3-bailing-v3-compiled-v1\n"
+           << "state_abi=" << kLing3StateAbi << '\n'
+           << "payload_layout=ling3-session-image-l3ss-v1\n"
+           << "context_tokens=" << max_context << '\n'
+           << "prefill_batch=" << (batch ? "on" : "off") << '\n'
+           << "prefill_chunk_tokens=" << chunk << '\n'
+           << "position_policy=absolute-v1\n"
+           << "adapters=none\n";
+  if (vision_fingerprint.empty()) {
+    identity << "vision=none\n";
+  } else {
+    identity << "vision_artifact_id=" << core::kGgufIdentityScheme << ':'
+             << vision_fingerprint << '\n';
+  }
+  if (models::ling3::mtp::SpeculativeEnabled()) {
+    const char* nmax = std::getenv("LING3_MTP_NMAX");
+    identity << "draft_backend=ling3-mtp-v1\n"
+             << "draft_max_tokens="
+             << (nmax != nullptr && nmax[0] != '\0' ? nmax : "default") << '\n'
+             << "draft_sampled="
+             << (models::ling3::mtp::MtpSampledEnabled() ? "on" : "off")
+             << '\n';
+  } else {
+    identity << "draft_backend=none\n";
+  }
+  if (::superroc::core::CanonicalCacheOn())
+    identity << "prompt_cache=canonical-v1\n";
+  const std::string canonical = identity.str();
+  return {canonical.begin(), canonical.end()};
+}
 
 struct LingImagePlan final : TextPromptContext {
   std::vector<std::vector<std::uint8_t>> rgb;
@@ -74,12 +140,32 @@ void Ling3RunnerState::Invalidate() noexcept {
 
 Ling3TextRunner::Ling3TextRunner(
     std::shared_ptr<models::ling3::Model> model, std::uint32_t max_context,
-    std::string disk_cache_directory,
-    std::shared_ptr<models::ling3::vision::VisionTower> vision)
+    std::string artifact_fingerprint,
+    std::shared_ptr<models::ling3::vision::VisionTower> vision,
+    std::string vision_fingerprint)
     : model_(std::move(model)),
       max_context_(max_context != 0 ? max_context : model_->MaxContext()),
-      disk_cache_directory_(std::move(disk_cache_directory)),
-      vision_(std::move(vision)) {}
+      vision_(std::move(vision)) {
+  if (artifact_fingerprint.empty()) {
+    return;
+  }
+  // The disk tier stores the RAM snapshot's session image, which only the
+  // ROCm backend produces.
+  if (model_->backend() != models::ling3::BackendKind::kRocm) {
+    throw std::invalid_argument("Ling-3 disk cache needs the ROCm backend");
+  }
+  if (vision_ != nullptr && vision_fingerprint.empty()) {
+    throw std::invalid_argument(
+        "Ling-3 disk cache with a vision sidecar needs its fingerprint");
+  }
+  persistence_ = TextRunnerPersistenceDescriptor{
+      .compatibility_identity = Ling3CompatibilityIdentity(
+          *model_, artifact_fingerprint,
+          vision_ != nullptr ? vision_fingerprint : std::string{},
+          max_context_),
+      .payload_version = kLing3PayloadVersion,
+  };
+}
 
 Ling3TextRunner::~Ling3TextRunner() = default;
 
@@ -128,10 +214,12 @@ TextRunnerDescriptor Ling3TextRunner::Descriptor() const {
   // level BPE), but both paths join the identical per-token bytes, so the
   // incremental stream is exact and stop sequences can match on it.
   d.capabilities.incremental_text_is_exact = true;
-  // No persistence -- superroc's ValidateRunner refuses
-  // persistence without snapshot+fork ("text runner persistence requires
-  // snapshot and fork support"), which is exactly what this runner declares
-  // false above. Leave it std::nullopt.
+  // The disk tier (--cache-disk) rides the snapshot family above, so it is
+  // offered only where that exists; ValidateRunner refuses persistence
+  // without snapshot and fork.
+  if (can_snapshot) {
+    d.persistence = persistence_;
+  }
   return d;
 }
 
@@ -585,6 +673,63 @@ void Ling3TextRunner::RestoreOrFork(TextRunnerState& state,
   }
   s.set_position(session.Position());
   // The MTP head is not part of the image, so this sequence must not draft.
+  s.set_mtp_draft_latched(models::ling3::mtp::SpeculativeEnabled());
+}
+
+std::size_t Ling3TextRunner::PersistentSnapshotPayloadBytes(
+    const TextRunnerSnapshot& snapshot) const {
+  const auto* ling_snapshot =
+      dynamic_cast<const Ling3RunnerSnapshot*>(&snapshot);
+  if (ling_snapshot == nullptr || ling_snapshot->model.get() != model_.get() ||
+      ling_snapshot->bytes.empty()) {
+    throw std::invalid_argument(
+        "ling3 persistent snapshot does not belong to this model");
+  }
+  return ling_snapshot->bytes.size();
+}
+
+std::size_t Ling3TextRunner::SerializePersistentSnapshot(
+    const TextRunnerSnapshot& snapshot,
+    std::span<std::uint8_t> destination) const {
+  const std::size_t bytes = PersistentSnapshotPayloadBytes(snapshot);
+  if (destination.size() != bytes) {
+    throw std::invalid_argument(
+        "ling3 persistent snapshot serialization failed");
+  }
+  std::memcpy(destination.data(),
+              static_cast<const Ling3RunnerSnapshot&>(snapshot).bytes.data(),
+              bytes);
+  return bytes;
+}
+
+void Ling3TextRunner::StreamPersistentSnapshot(
+    const TextRunnerSnapshot& snapshot, const SnapshotSink& sink) const {
+  (void)PersistentSnapshotPayloadBytes(snapshot);
+  sink(static_cast<const Ling3RunnerSnapshot&>(snapshot).bytes);
+}
+
+void Ling3TextRunner::RestorePersistentSnapshot(
+    TextRunnerState& state, std::span<const std::uint8_t> payload) const {
+  Ling3RunnerState& s = RequireLing3State(state);
+  models::ling3::Session& session = s.session();
+  std::string error;
+  if (payload.empty() || !session.RestoreSnapshot(payload, &error)) {
+    s.Invalidate();
+    throw std::runtime_error("ling3 persistent snapshot restore failed: " +
+                             error);
+  }
+  const std::uint32_t position = session.Position();
+  if (position == 0 || position > max_context_) {
+    s.Invalidate();
+    throw std::runtime_error(
+        "ling3 persistent snapshot restored an invalid position");
+  }
+  // As RestoreOrFork: the image rows are per request, and the MTP head is
+  // not in the image, so this sequence must not draft.
+  if (const auto* vis = s.Vision()) {
+    session.BindVision(*vis);
+  }
+  s.set_position(position);
   s.set_mtp_draft_latched(models::ling3::mtp::SpeculativeEnabled());
 }
 

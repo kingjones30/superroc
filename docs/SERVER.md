@@ -349,7 +349,11 @@ The startup line `event=vision_prepared` reports `resident_bytes`,
 encoding scratch is still allocated per image.
 
 `SIGINT` and `SIGTERM` cancel active requests and drain accepted disk writes
-before exiting. `--cache-disk DIR` defaults to 8 GiB retained on disk.
+before exiting. `--cache-disk` is on by default (`auto`): an automatic
+per-model directory under the user cache dir with 8 GiB retained on disk,
+right-sized to the free space, falling back to RAM only with a warning;
+`--cache-disk off` turns the tier off and an explicit `DIR` keeps the strict
+behaviour.
 
 On Flash-Next, `--cache-disk-bytes` counts every file the cache manages,
 including temporary files of unfinished writes and files a crash left

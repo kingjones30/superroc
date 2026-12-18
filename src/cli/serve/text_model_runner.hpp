@@ -84,6 +84,10 @@ struct TextRunnerDiskCacheOptions {
   /// checkpoints are cheaper to re-prefill than that write. Zero disables the
   /// gate.
   std::size_t min_checkpoint_step_tokens{2048};
+  /// The directory was chosen by the --cache-disk default ("auto"), so a
+  /// runner without persistence (or a cache directory owned by another
+  /// server) warns and continues in RAM instead of failing the load.
+  bool automatic{false};
 };
 
 /// MemAvailable from /proc/meminfo text minus CmaFree, in bytes. Free CMA

@@ -62,9 +62,12 @@ private:
 /// advertises no multi-token decode.
 class Raon1TextRunner final : public TextModelRunner {
 public:
+  /// A non-empty `artifact_fingerprint` (SHA-256 hex of the GGUF) turns on the
+  /// disk tier.
   Raon1TextRunner(std::shared_ptr<models::raon1::Model> model,
                   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
-                  std::uint32_t max_context);
+                  std::uint32_t max_context,
+                  std::string artifact_fingerprint = {});
   ~Raon1TextRunner() override;
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override;
@@ -138,6 +141,19 @@ public:
   void RestoreOrFork(TextRunnerState& state,
                      const TextRunnerSnapshot& snapshot) const override;
 
+  /// The disk tier (--cache-disk): the payload is the RAM snapshot's engine
+  /// image, byte for byte; it validates its own layout when restored.
+  [[nodiscard]] std::size_t PersistentSnapshotPayloadBytes(
+      const TextRunnerSnapshot& snapshot) const override;
+  [[nodiscard]] std::size_t SerializePersistentSnapshot(
+      const TextRunnerSnapshot& snapshot,
+      std::span<std::uint8_t> destination) const override;
+  void StreamPersistentSnapshot(const TextRunnerSnapshot& snapshot,
+                                const SnapshotSink& sink) const override;
+  void RestorePersistentSnapshot(
+      TextRunnerState& state,
+      std::span<const std::uint8_t> payload) const override;
+
   [[nodiscard]] const models::raon1::Model& model() const noexcept {
     return *model_;
   }
@@ -146,6 +162,7 @@ private:
   std::shared_ptr<models::raon1::Model> model_;
   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer_;
   std::uint32_t max_context_{0};
+  std::optional<TextRunnerPersistenceDescriptor> persistence_;
 };
 
 /// Casts with a message that names the runner, matching the other runners.

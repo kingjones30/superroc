@@ -59,6 +59,7 @@
 // visible there.
 #include "src/cli/serve/ling3_text_runner.hpp"
 #include "src/models/ling3/engine.hpp"
+#include "src/models/ling3/mtp_gpu.hpp"
 #include "src/models/ling3/tokenizer.hpp"
 #include "src/models/ling3/vision_tower.hpp"
 #include "src/models/ling3/weights.hpp"
@@ -5653,14 +5654,32 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
         return false;
       }
       // This branch runs before the HIP-guarded section, so `reader` and
-      // `resolved_disk_cache_config` are not in scope here -- the probe is
-      // `probe` and the disk cache is passed through unchanged.
+      // `resolved_disk_cache_config` are not in scope here: the probe is
+      // `probe`, and the disk cache gets its fingerprints just below.
       if (vision_tower &&
           vision_tower->OutputWidth() !=
               static_cast<int>(ling_model->config().hidden_size)) {
         SetError(error, "mmproj projector width does not match this Ling file");
         return false;
       }
+      TextDiskCacheConfig ling_disk_cache_config = disk_cache_config;
+#if defined(ENGINE_ENABLE_HIP)
+      // The disk tier keys a saved session on the exact files it came from.
+      if (DiskCacheEnabled(ling_disk_cache_config) &&
+          ling_disk_cache_config.model_artifact_fingerprint.empty() &&
+          !FingerprintArtifact(
+              "Ling-3", *probe,
+              &ling_disk_cache_config.model_artifact_fingerprint, error)) {
+        return false;
+      }
+      if (DiskCacheEnabled(ling_disk_cache_config) && vision_tower &&
+          ling_disk_cache_config.vision_artifact_fingerprint.empty() &&
+          !FingerprintArtifactFile(
+              "Ling-3 mmproj", vision_model_path,
+              &ling_disk_cache_config.vision_artifact_fingerprint, error)) {
+        return false;
+      }
+#endif
       // The Ling engine runs its own MTP block (LING3_MTP, set above for
       // --speculative mtp); none of the server-side draft backends is used
       // for this family, so the runner is built with them off.
@@ -5668,7 +5687,7 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       engine_drafts.backend = TextSpeculativeBackend::kDisabled;
       return load(std::move(ling_model), error, max_context, session_count,
                   prefill_policy, scheduler_policy, engine_drafts,
-                  disk_cache_config, std::move(vision_tower));
+                  std::move(ling_disk_cache_config), std::move(vision_tower));
     }
   }
 
@@ -5857,6 +5876,14 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
         &load_error);
     if (model == nullptr) {
       SetError(error, "Failed to create the raon1 model: " + load_error);
+      return false;
+    }
+    // The disk tier keys a saved session on the exact file it came from.
+    if (DiskCacheEnabled(resolved_disk_cache_config) &&
+        resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
+        !FingerprintArtifact(
+            "raon1", *reader,
+            &resolved_disk_cache_config.model_artifact_fingerprint, error)) {
       return false;
     }
     return load(std::move(model),
@@ -6148,8 +6175,17 @@ bool InferenceBackend::load(
       return false;
     }
     if (DiskCacheEnabled(disk_cache_config)) {
-      SetError(error, "dflash2+dspark does not support --cache-disk");
-      return false;
+      if (!disk_cache_config.automatic) {
+        SetError(error, "dflash2+dspark does not support --cache-disk");
+        return false;
+      }
+      // The automatic tier is a default: this family has no disk tier, so
+      // the server warns and stays in RAM instead of failing the load.
+      Logger::Warn("cache",
+                   "event=cache_disk_auto action=ram_only reason=no_disk_tier "
+                   "family=" +
+                       model->GetConfig().architecture);
+      disk_cache_config = TextDiskCacheConfig{};
     }
   }
 
@@ -6524,6 +6560,7 @@ bool InferenceBackend::load(
           .directory = std::move(disk_cache_config.directory),
           .capacity_bytes = disk_cache_config.capacity_bytes,
           .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
+          .automatic = disk_cache_config.automatic,
       };
     }
     Logger::Info("loader",
@@ -6617,6 +6654,7 @@ bool InferenceBackend::load(
           .directory = std::move(disk_cache_config.directory),
           .capacity_bytes = disk_cache_config.capacity_bytes,
           .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
+          .automatic = disk_cache_config.automatic,
       };
     }
     if (!ConfigureFp4SlotSets(session_count, error)) {
@@ -6708,6 +6746,7 @@ bool InferenceBackend::load(
           .directory = std::move(disk_cache_config.directory),
           .capacity_bytes = disk_cache_config.capacity_bytes,
           .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
+          .automatic = disk_cache_config.automatic,
       };
     }
     if (!ConfigureFp4SlotSets(session_count, error)) {
@@ -6763,25 +6802,28 @@ bool InferenceBackend::load(
     SetError(error, "raon1 has no speculative decoding yet");
     return false;
   }
-  // Continuation snapshots are not implemented for this runner, so a disk
-  // cache would retain nothing. Refuse instead of pretending to cache.
-  if (DiskCacheEnabled(disk_cache_config)) {
-    SetError(error,
-             "raon1 continuation snapshots are not implemented; --cache-disk "
-             "is unsupported");
-    return false;
-  }
   (void)ram_cache_config;
   try {
     auto new_state = std::make_shared<Impl::State>();
     new_state->sampling_defaults.model = sampling::TextModelPreset::kRaon1;
     new_state->sampling_defaults.supplied = {};
+    const bool disk = DiskCacheEnabled(disk_cache_config);
     auto runner = std::make_shared<Raon1TextRunner>(
-        std::move(model), std::move(tokenizer), max_context);
+        std::move(model), std::move(tokenizer), max_context,
+        disk ? disk_cache_config.model_artifact_fingerprint : std::string{});
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    auto runner_pool =
-        std::make_shared<TextRunnerPool>(std::move(runner), session_count);
+    std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
+    if (DiskCacheEnabled(disk_cache_config)) {
+      runner_disk_cache = TextRunnerDiskCacheOptions{
+          .directory = std::move(disk_cache_config.directory),
+          .capacity_bytes = disk_cache_config.capacity_bytes,
+          .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
+          .automatic = disk_cache_config.automatic,
+      };
+    }
+    auto runner_pool = std::make_shared<TextRunnerPool>(
+        std::move(runner), session_count, std::move(runner_disk_cache));
     new_state->scheduler = std::make_shared<TextGenerationScheduler>(
         std::move(runner_pool), prefill_policy, scheduler_policy);
     {
@@ -6835,6 +6877,21 @@ bool InferenceBackend::load(
              "Ling-3.0-flash persistent disk cache configuration is invalid");
     return false;
   }
+  if (DiskCacheEnabled(disk_cache_config) && vision_tower != nullptr &&
+      !IsSha256Hex(disk_cache_config.vision_artifact_fingerprint)) {
+    SetError(error,
+             "Ling-3.0-flash persistent disk cache needs the mmproj "
+             "fingerprint");
+    return false;
+  }
+  // With drafting on, prefix reuse needs SUPERROC_LING3_MTP_CACHE=1 (the
+  // recipe sets it); without it no prompt is ever restored, from RAM or disk.
+  if (DiskCacheEnabled(disk_cache_config) &&
+      models::ling3::mtp::SpeculativeEnabled() &&
+      !models::ling3::mtp::MtpCacheEnabled()) {
+    Logger::Warn("cache",
+                 "event=disk_cache_inactive reason=ling3_mtp_without_mtp_cache");
+  }
   try {
     auto new_state = std::make_shared<Impl::State>();
     new_state->sampling_defaults.model = sampling::TextModelPreset::kLing3;
@@ -6843,8 +6900,12 @@ bool InferenceBackend::load(
     // consults before it accepts image parts; without it an image request is
     // refused as invalid_messages before the runner ever sees the tower.
     new_state->supports_images = vision_tower != nullptr;
+    const bool disk = DiskCacheEnabled(disk_cache_config);
     auto runner = std::make_shared<Ling3TextRunner>(
-        std::move(model), max_context, std::string{}, std::move(vision_tower));
+        std::move(model), max_context,
+        disk ? disk_cache_config.model_artifact_fingerprint : std::string{},
+        std::move(vision_tower),
+        disk ? disk_cache_config.vision_artifact_fingerprint : std::string{});
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
@@ -6853,6 +6914,7 @@ bool InferenceBackend::load(
           .directory = std::move(disk_cache_config.directory),
           .capacity_bytes = disk_cache_config.capacity_bytes,
           .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
+          .automatic = disk_cache_config.automatic,
       };
     }
     if (!ConfigureFp4SlotSets(session_count, error)) {

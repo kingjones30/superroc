@@ -95,6 +95,12 @@ struct TextDiskCacheConfig {
   std::string draft_model_artifact_fingerprint;
   /// The pair's second (MTP) artifact; only the pair identity reads it.
   std::string second_draft_model_artifact_fingerprint;
+  /// Ling-3: the vision sidecar loaded with --mmproj; only its identity reads it.
+  std::string vision_artifact_fingerprint;
+  /// The directory was chosen by the --cache-disk default ("auto"), so a
+  /// family without a disk tier warns and continues in RAM instead of
+  /// failing the load.
+  bool automatic{false};
 };
 
 /// Thread-safe HTTP inference facade over shared immutable GPU model resources
