@@ -3224,3945 +3224,3808 @@ ParsedGeneration ParseNorthGeneration(
       cursor = cursor.substr(close + kNorthCallClose.size());
     }
     (void)partial;
-    // Gemma 4 tool-call DSL, the values the template's format_argument writes
-    // with escape_keys=false: bare keys, `<|"|>`-quoted strings, bare numbers,
-    // true/false/null and nested {} / []. Strings carry no escape sequence, so
-    // they run to the next `<|"|>`. Whitespace around the framing is tolerated;
-    // anything else fails the parse.
-    struct Gemma4DslCursor {
-      std::string_view text;
-      std::size_t pos{0};
+  }
+  if (enforce_required && choice == ChatRequest::ToolChoice::kRequired &&
+      parsed.tool_calls.empty()) {
+    throw TextGenerationError(TextGenerationErrorCode::kToolChoiceUnsatisfied,
+                              "model did not produce a declared tool call");
+  }
+  return parsed;
+}
 
-      void SkipSpace() {
-        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' ||
-                                     text[pos] == '\n' || text[pos] == '\r')) {
-          ++pos;
-        }
-      }
-      bool Consume(std::string_view token) {
-        SkipSpace();
-        if (text.substr(pos).starts_with(token)) {
-          pos += token.size();
-          return true;
-        }
-        return false;
-      }
-      std::optional<std::string> Quoted() {
-        if (!Consume("<|\"|>")) {
-          return std::nullopt;
-        }
-        const std::size_t end = text.find("<|\"|>", pos);
-        if (end == std::string_view::npos) {
-          return std::nullopt;
-        }
-        std::string value(text.substr(pos, end - pos));
-        pos = end + 5;
-        return value;
-      }
-      std::optional<std::string> BareKey() {
-        SkipSpace();
-        if (const auto quoted = Quoted()) {
-          return quoted;
-        }
-        const std::size_t start = pos;
-        while (pos < text.size() && text[pos] != ':' && text[pos] != ',' &&
-               text[pos] != '}' && text[pos] != ']' && text[pos] != ' ' &&
-               text[pos] != '\t' && text[pos] != '\n' && text[pos] != '\r') {
-          ++pos;
-        }
-        if (pos == start) {
-          return std::nullopt;
-        }
-        std::string key(text.substr(start, pos - start));
-        SkipSpace();
-        return key;
-      }
-      std::optional<json::Value> Number() {
-        SkipSpace();
-        const std::size_t start = pos;
-        if (pos < text.size() && text[pos] == '-') {
-          ++pos;
-        }
-        bool digits = false;
-        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
-          ++pos;
-          digits = true;
-        }
-        if (digits && pos < text.size() && text[pos] == '.') {
-          ++pos;
-          bool fraction = false;
-          while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
-            ++pos;
-            fraction = true;
-          }
-          if (!fraction) {
-            return std::nullopt;
-          }
-        }
-        if (digits && pos < text.size() &&
-            (text[pos] == 'e' || text[pos] == 'E')) {
-          ++pos;
-          if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
-            ++pos;
-          }
-          bool exponent = false;
-          while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
-            ++pos;
-            exponent = true;
-          }
-          if (!exponent) {
-            return std::nullopt;
-          }
-        }
-        if (!digits) {
-          pos = start;
-          return std::nullopt;
-        }
-        try {
-          return json::parse(text.substr(start, pos - start));
-        } catch (const std::exception&) {
-          return std::nullopt;
-        }
-      }
+// Gemma 4 tool-call DSL, the values the template's format_argument writes
+// with escape_keys=false: bare keys, `<|"|>`-quoted strings, bare numbers,
+// true/false/null and nested {} / []. Strings carry no escape sequence, so
+// they run to the next `<|"|>`. Whitespace around the framing is tolerated;
+// anything else fails the parse.
+struct Gemma4DslCursor {
+  std::string_view text;
+  std::size_t pos{0};
 
-      std::optional<json::Value> Value(int depth) {
-        if (depth > 32) {
-          return std::nullopt;
-        }
-        SkipSpace();
-        if (Consume("true")) {
-          return json::Value(true);
-        }
-        if (Consume("false")) {
-          return json::Value(false);
-        }
-        if (Consume("null")) {
-          return json::Value();
-        }
-        if (const auto quoted = Quoted()) {
-          return json::Value(std::move(*quoted));
-        }
-        if (Consume("{")) {
-          json::Value object = json::Value::object();
-          SkipSpace();
-          if (Consume("}")) {
-            return object;
-          }
-          while (true) {
-            const auto key = BareKey();
-            if (!key || !Consume(":")) {
-              return std::nullopt;
-            }
-            auto value = Value(depth + 1);
-            if (!value) {
-              return std::nullopt;
-            }
-            object[*key] = std::move(*value);
-            if (Consume(",")) {
-              continue;
-            }
-            if (Consume("}")) {
-              return object;
-            }
-            return std::nullopt;
-          }
-        }
-        if (Consume("[")) {
-          json::Value array = json::Value::array();
-          SkipSpace();
-          if (Consume("]")) {
-            return array;
-          }
-          while (true) {
-            auto item = Value(depth + 1);
-            if (!item) {
-              return std::nullopt;
-            }
-            array.push_back(std::move(*item));
-            if (Consume(",")) {
-              continue;
-            }
-            if (Consume("]")) {
-              return array;
-            }
-            return std::nullopt;
-          }
-        }
-        return Number();
-      }
-    };
-
-    constexpr std::string_view kGemma4CallOpen = "<|tool_call>call:";
-    constexpr std::string_view kGemma4CallClose = "<tool_call|>";
-
-    /// The template's tool-RESULT opener. The model writes it after a call when
-    /// it expects the result next (`<|tool_response>...<tool_response|>` is the
-    /// frame the caller fills), so it ends the reply: everything from here on
-    /// is framing for a result the server has not produced.
-    constexpr std::string_view kGemma4ToolResponseOpen = "<|tool_response>";
-
-    /// Longest marker name accepted between the angle bars; a longer run is
-    /// prose.
-    constexpr std::size_t kGemma4MarkerNameMax = 32;
-
-    bool Gemma4MarkerNameStart(char character) noexcept {
-      return (character >= 'a' && character <= 'z') ||
-             (character >= 'A' && character <= 'Z') || character == '_';
+  void SkipSpace() {
+    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' ||
+                                 text[pos] == '\n' || text[pos] == '\r')) {
+      ++pos;
     }
-
-    bool Gemma4MarkerNameChar(char character) noexcept {
-      return Gemma4MarkerNameStart(character) ||
-             (character >= '0' && character <= '9');
+  }
+  bool Consume(std::string_view token) {
+    SkipSpace();
+    if (text.substr(pos).starts_with(token)) {
+      pos += token.size();
+      return true;
     }
-
-    /// The template's control markers: `<|name>` openers (`<|tool_call>`,
-    /// `<|tool_response>`, `<|channel>`, `<|turn>`, the `<|"|>` string
-    /// delimiter) and `<name|>` closers (`<tool_call|>`, `<tool_response|>`,
-    /// `<channel|>`,
-    /// `<turn|>`). They are framing and never belong in content or reasoning.
-    /// Returns the marker's length when one starts at `at`, 0 otherwise; with
-    /// `*undecided` set when the bytes at `at` could still grow into one (a
-    /// streaming caller holds them back until the next piece resolves them).
-    std::size_t Gemma4ControlMarkerAt(std::string_view text, std::size_t at,
-                                      bool* undecided) {
-      *undecided = false;
-      if (at >= text.size() || text[at] != '<') {
-        return 0;
-      }
-      const std::string_view rest = text.substr(at);
-      if (rest.starts_with("<|")) {
-        for (std::size_t i = 2; i < rest.size() && i - 2 < kGemma4MarkerNameMax;
-             ++i) {
-          const char character = rest[i];
-          if (character == '>') {
-            return i + 1;
-          }
-          if (character == '<' || character == '\n' || character == '\r') {
-            return 0;
-          }
-        }
-        *undecided = rest.size() < kGemma4MarkerNameMax + 2;
-        return 0;
-      }
-      if (rest.size() < 2) {
-        *undecided = true;  // A bare `<` at the end of the text.
-        return 0;
-      }
-      if (!Gemma4MarkerNameStart(rest[1])) {
-        return 0;
-      }
-      for (std::size_t i = 1; i < rest.size() && i - 1 < kGemma4MarkerNameMax;
-           ++i) {
-        const char character = rest[i];
-        if (character == '|') {
-          if (i + 1 >= rest.size()) {
-            *undecided = true;  // `|` at the end: `|>` may follow.
-            return 0;
-          }
-          return rest[i + 1] == '>' ? i + 2 : 0;
-        }
-        if (!Gemma4MarkerNameChar(character)) {
-          return 0;
-        }
-      }
-      *undecided = rest.size() < kGemma4MarkerNameMax + 1;
-      return 0;
-    }
-
-    /// Drops every control marker from `text` (the buffered rule; the streaming
-    /// twin is Gemma4ControlFilter).
-    std::string Gemma4StripControlMarkers(std::string_view text) {
-      std::string out;
-      std::size_t cursor = 0;
-      std::size_t pos = 0;
-      while (pos < text.size()) {
-        const std::size_t at = text.find('<', pos);
-        if (at == std::string_view::npos) {
-          break;
-        }
-        bool undecided = false;
-        const std::size_t length = Gemma4ControlMarkerAt(text, at, &undecided);
-        if (length == 0) {
-          pos = at + 1;  // Prose, or a run that never became a marker.
-          continue;
-        }
-        out.append(text.substr(cursor, at - cursor));
-        cursor = at + length;
-        pos = cursor;
-      }
-      out.append(text.substr(cursor));
-      return out;
-    }
-
-    /// Streaming twin of Gemma4StripControlMarkers plus the reply's end at
-    /// `<|tool_response>`: a marker never reaches the reply, a tail that could
-    /// still become one is held back until the next piece resolves it, and once
-    /// the tool-response opener is seen `*cut` is set and every later byte is
-    /// dropped (both channel filters share the flag, so the reply ends in the
-    /// reasoning phase exactly as it does in the content phase).
-    class Gemma4ControlFilter {
-    public:
-      explicit Gemma4ControlFilter(bool* cut) : cut_(cut) {}
-
-      std::string Push(std::string_view text, bool final) {
-        std::string emit;
-        if (cut_ != nullptr && *cut_) {
-          return emit;
-        }
-        held_.append(text);
-        const std::size_t stop = held_.find(kGemma4ToolResponseOpen);
-        const bool cut = stop != std::string::npos;
-        const std::string_view view =
-            cut ? std::string_view(held_).substr(0, stop)
-                : std::string_view(held_);
-        // A cut resolves every held byte, like the final flush does.
-        const bool decide_all = final || cut;
-        std::size_t cursor = 0;
-        std::size_t pos = 0;
-        std::size_t hold_at = std::string_view::npos;
-        while (pos < view.size()) {
-          const std::size_t at = view.find('<', pos);
-          if (at == std::string_view::npos) {
-            break;
-          }
-          bool undecided = false;
-          const std::size_t length =
-              Gemma4ControlMarkerAt(view, at, &undecided);
-          if (length != 0) {
-            emit.append(view.substr(cursor, at - cursor));
-            cursor = at + length;
-            pos = cursor;
-            continue;
-          }
-          if (undecided && !decide_all) {
-            hold_at = at;
-            break;
-          }
-          pos = at + 1;
-        }
-        const std::size_t decided =
-            hold_at == std::string_view::npos ? view.size() : hold_at;
-        emit.append(view.substr(cursor, decided - cursor));
-        if (cut) {
-          held_.clear();
-          if (cut_ != nullptr) {
-            *cut_ = true;
-          }
-        } else {
-          held_.erase(0, decided);
-        }
-        return emit;
-      }
-
-    private:
-      std::string held_;
-      bool* cut_{nullptr};
-    };
-
-    /// One complete `<|tool_call>call:NAME{ARGS}<tool_call|>` block of the
-    /// content channel. `args` spans the DSL text between the braces.
-    struct Gemma4ToolCallBlock {
-      std::size_t start{0};  // at the `<|tool_call>` opener
-      std::string_view name;
-      std::string_view args;
-      std::size_t end{0};  // one past the closing tag
-    };
-
-    /// Finds the first complete call block at or after `from`. The args braces
-    /// are matched with `<|"|>` spans skipped, so a quoted `{` never ends the
-    /// arguments. Nullopt when there is no complete block (the opener may be
-    /// unterminated or the framing malformed).
-    std::optional<Gemma4ToolCallBlock> FindGemma4ToolCall(
-        std::string_view content, std::size_t from) {
-      std::size_t at = content.find(kGemma4CallOpen, from);
-      while (at != std::string_view::npos) {
-        const std::size_t name_start = at + kGemma4CallOpen.size();
-        const std::size_t brace = content.find('{', name_start);
-        if (brace == std::string_view::npos) {
-          return std::nullopt;
-        }
-        std::string_view name = content.substr(name_start, brace - name_start);
-        if (name.find_first_of(" \t\r\n") != std::string_view::npos) {
-          // Not `call:NAME{`: not a tool call the template would have written.
-          at = content.find(kGemma4CallOpen, at + 1);
-          continue;
-        }
-        std::size_t depth = 0;
-        std::size_t close = brace;
-        bool in_string = false;
-        for (std::size_t i = brace; i < content.size(); ++i) {
-          if (in_string) {
-            if (content.substr(i).starts_with("<|\"|>")) {
-              in_string = false;
-              i += 4;
-            }
-            continue;
-          }
-          if (content.substr(i).starts_with("<|\"|>")) {
-            in_string = true;
-            i += 4;
-            continue;
-          }
-          if (content[i] == '{') {
-            ++depth;
-          } else if (content[i] == '}') {
-            --depth;
-            if (depth == 0) {
-              close = i;
-              break;
-            }
-          }
-        }
-        if (depth != 0) {
-          return std::nullopt;  // Unterminated arguments.
-        }
-        if (!content.substr(close + 1).starts_with(kGemma4CallClose)) {
-          return std::nullopt;
-        }
-        return Gemma4ToolCallBlock{at, name,
-                                   content.substr(brace + 1, close - brace - 1),
-                                   close + 1 + kGemma4CallClose.size()};
-      }
+    return false;
+  }
+  std::optional<std::string> Quoted() {
+    if (!Consume("<|\"|>")) {
       return std::nullopt;
     }
+    const std::size_t end = text.find("<|\"|>", pos);
+    if (end == std::string_view::npos) {
+      return std::nullopt;
+    }
+    std::string value(text.substr(pos, end - pos));
+    pos = end + 5;
+    return value;
+  }
+  std::optional<std::string> BareKey() {
+    SkipSpace();
+    if (const auto quoted = Quoted()) {
+      return quoted;
+    }
+    const std::size_t start = pos;
+    while (pos < text.size() && text[pos] != ':' && text[pos] != ',' &&
+           text[pos] != '}' && text[pos] != ']' && text[pos] != ' ' &&
+           text[pos] != '\t' && text[pos] != '\n' && text[pos] != '\r') {
+      ++pos;
+    }
+    if (pos == start) {
+      return std::nullopt;
+    }
+    std::string key(text.substr(start, pos - start));
+    SkipSpace();
+    return key;
+  }
+  std::optional<json::Value> Number() {
+    SkipSpace();
+    const std::size_t start = pos;
+    if (pos < text.size() && text[pos] == '-') {
+      ++pos;
+    }
+    bool digits = false;
+    while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+      ++pos;
+      digits = true;
+    }
+    if (digits && pos < text.size() && text[pos] == '.') {
+      ++pos;
+      bool fraction = false;
+      while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+        ++pos;
+        fraction = true;
+      }
+      if (!fraction) {
+        return std::nullopt;
+      }
+    }
+    if (digits && pos < text.size() && (text[pos] == 'e' || text[pos] == 'E')) {
+      ++pos;
+      if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
+        ++pos;
+      }
+      bool exponent = false;
+      while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+        ++pos;
+        exponent = true;
+      }
+      if (!exponent) {
+        return std::nullopt;
+      }
+    }
+    if (!digits) {
+      pos = start;
+      return std::nullopt;
+    }
+    try {
+      return json::parse(text.substr(start, pos - start));
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  }
 
-    /// The arguments DSL text as OpenAI arguments: the template writes the
-    /// member list INSIDE the call's braces (`key:VALUE,key:VALUE`, no
-    /// enclosing braces of its own), so this parses one `key:value` pair per
-    /// member, strings kept as strings and everything else carried as its JSON
-    /// text.
-    std::optional<std::vector<tokenization::ChatMessage::ToolArgument>>
-    Gemma4Arguments(const std::string_view args) {
-      Gemma4DslCursor cursor{args, 0};
+  std::optional<json::Value> Value(int depth) {
+    if (depth > 32) {
+      return std::nullopt;
+    }
+    SkipSpace();
+    if (Consume("true")) {
+      return json::Value(true);
+    }
+    if (Consume("false")) {
+      return json::Value(false);
+    }
+    if (Consume("null")) {
+      return json::Value();
+    }
+    if (const auto quoted = Quoted()) {
+      return json::Value(std::move(*quoted));
+    }
+    if (Consume("{")) {
       json::Value object = json::Value::object();
-      cursor.SkipSpace();
-      while (cursor.pos < args.size()) {
-        const auto key = cursor.BareKey();
-        if (!key.has_value() || !cursor.Consume(":")) {
+      SkipSpace();
+      if (Consume("}")) {
+        return object;
+      }
+      while (true) {
+        const auto key = BareKey();
+        if (!key || !Consume(":")) {
           return std::nullopt;
         }
-        auto value = cursor.Value(1);
-        if (!value.has_value()) {
+        auto value = Value(depth + 1);
+        if (!value) {
           return std::nullopt;
         }
         object[*key] = std::move(*value);
-        if (cursor.Consume(",")) {
+        if (Consume(",")) {
           continue;
         }
-        break;
-      }
-      cursor.SkipSpace();
-      if (cursor.pos != args.size()) {
+        if (Consume("}")) {
+          return object;
+        }
         return std::nullopt;
       }
-      std::vector<tokenization::ChatMessage::ToolArgument> arguments;
-      for (const auto& member : object.members()) {
-        tokenization::ChatMessage::ToolArgument argument;
-        argument.name = member.first;
-        if (member.second.is_string()) {
-          argument.value = member.second.str();
-          argument.is_string = true;
-        } else {
-          argument.value = member.second.dump();
-          argument.is_string = false;
-        }
-        arguments.push_back(std::move(argument));
-      }
-      return arguments;
     }
-
-    // Gemma 4 thought channel (see models/gemma4/reasoning.hpp): text before
-    // `<|channel>thought\n` and after `<channel|>` is content, the block body
-    // is reasoning. With thinking off the template closes an empty thought
-    // block in the prompt itself, so the reply carries no channel at all and
-    // splits as content; with thinking on the prompt OPENS the channel and the
-    // reply starts inside it (starts_in_thought: the model sometimes re-emits
-    // its own opening marker, which is skipped). The content channel's
-    // `<|tool_call>call:NAME{ARGS}<tool_call|>` blocks become OpenAI tool_calls
-    // (UnconstrainedNativeTools, no grammar); their bytes leave the content,
-    // everything between them stays content, and a block that never closes
-    // stays content byte for byte (the framing the model wrote but did not
-    // finish). Partial mode parses complete blocks only, so a streaming piece
-    // never reports a call the final parse would reject.
-    ParsedGeneration ParseGemma4Generation(
-        std::string_view raw, std::span<const tokenization::ChatTool> tools,
-        ChatRequest::ToolChoice choice, bool enforce_required,
-        bool starts_in_thought, bool partial) {
-      // The reply ends at the tool-response opener (the model asking for the
-      // result it expects next): nothing after it is part of the answer.
-      if (const std::size_t stop = raw.find(kGemma4ToolResponseOpen);
-          stop != std::string_view::npos) {
-        raw = raw.substr(0, stop);
+    if (Consume("[")) {
+      json::Value array = json::Value::array();
+      SkipSpace();
+      if (Consume("]")) {
+        return array;
       }
-      models::gemma4::ReasoningChannelParser parser;
-      if (starts_in_thought) {
-        parser.StartInThought();
-      }
-      ParsedGeneration parsed;
-      std::string reasoning;
-      std::string content;
-      const auto classify =
-          [&reasoning, &content](
-              const models::gemma4::ReasoningChannelParser::Delta& delta) {
-            reasoning.append(delta.reasoning);
-            content.append(delta.content);
-          };
-      classify(parser.Push(raw));
-      classify(parser.Finish());
-
-      std::string content_text;
-      std::size_t scanned = 0;
       while (true) {
-        const auto block = FindGemma4ToolCall(content, scanned);
-        if (!block.has_value()) {
-          content_text.append(content.substr(scanned));
-          break;
+        auto item = Value(depth + 1);
+        if (!item) {
+          return std::nullopt;
         }
-        content_text.append(content.substr(scanned, block->start - scanned));
-        auto arguments = Gemma4Arguments(block->args);
-        if (!arguments.has_value()) {
-          // Malformed arguments fail closed to content, never a partial call.
-          content_text.append(
-              content.substr(block->start, block->end - block->start));
-          scanned = block->end;
+        array.push_back(std::move(*item));
+        if (Consume(",")) {
           continue;
         }
-        ParsedToolCall call;
-        call.id = RandomId("call_");
-        call.name = std::string(block->name);
-        call.arguments = std::move(*arguments);
-        parsed.tool_calls.push_back(std::move(call));
-        scanned = block->end;
+        if (Consume("]")) {
+          return array;
+        }
+        return std::nullopt;
       }
-      // The template's control markers (`<|tool_call>`, `<tool_call|>`,
-      // `<|channel>`, `<|"|>` ...) are framing: whatever is left of them after
-      // the channel split and the call scan leaves the reply.
-      parsed.reasoning_content =
-          std::string(Trim(Gemma4StripControlMarkers(reasoning)));
-      parsed.text = std::string(Trim(Gemma4StripControlMarkers(content_text)));
-
-      std::erase_if(parsed.tool_calls, [&](const auto& call) {
-        return std::ranges::none_of(
-            tools, [&](const auto& tool) { return tool.name == call.name; });
-      });
-      if (!parsed.tool_calls.empty()) {
-        parsed.hide_tool_markup = true;
-      }
-      if (enforce_required && choice == ChatRequest::ToolChoice::kRequired &&
-          parsed.tool_calls.empty()) {
-        throw TextGenerationError(
-            TextGenerationErrorCode::kToolChoiceUnsatisfied,
-            "model did not produce a declared tool call");
-      }
-      return parsed;
     }
+    return Number();
+  }
+};
 
-    ParsedGeneration ParseStructuredGeneration(
-        std::string_view raw, TextGenerationBackend::InitialOutputState initial,
-        std::span<const tokenization::ChatTool> tools,
-        ChatRequest::ToolChoice choice, bool enforce_required, bool tool_only,
-        ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
-        bool partial = false,
-        std::optional<sampling::JsonConstraint::ToolFormat> format = {}) {
-      // North Mini Code has its own block parser; the think tags below are
-      // Qwen's, not this family's.
-      if (format &&
-          *format == sampling::JsonConstraint::ToolFormat::kCohere2Moe) {
-        return ParseNorthGeneration(raw, initial, tools, choice,
-                                    enforce_required, partial);
-      }
-      ParsedGeneration parsed;
-      if (initial == TextGenerationBackend::InitialOutputState::kAuto) {
-        const auto leading = raw.find_first_not_of(" \t\r\n");
-        if (leading != std::string_view::npos &&
-            raw.substr(leading).starts_with(kThinkStart)) {
-          raw.remove_prefix(leading);
-          initial = TextGenerationBackend::InitialOutputState::kReasoning;
-        }
-      }
-      if (initial == TextGenerationBackend::InitialOutputState::kReasoning) {
-        if (raw.starts_with("<think>"))
-          raw.remove_prefix(7);
-        const auto end = raw.find("</think>");
-        quotes.Reset(raw);
-        const auto call =
-            !tools.empty() && choice != ChatRequest::ToolChoice::kNone
-                ? ReasoningToolMarker(
-                      raw, ReasoningToolMarkers(markers, format), quotes)
-                : std::string_view::npos;
-        if (call < end) {
-          if (partial && quotes.UnclosedAt(call))
-            return parsed;
-          parsed.reasoning_content = std::string(raw.substr(0, call));
-          raw.remove_prefix(call);
-        } else {
-          parsed.reasoning_content = std::string(raw.substr(0, end));
-          if (end == std::string_view::npos)
-            return parsed;
-          raw.remove_prefix(end + 8);
-          raw = AfterReasoningSeparator(raw, markers);
-        }
-      }
-      const auto content = tool_only ? raw : Trim(raw);
-      quotes.Reset(content);
-      if (const auto marker = EarliestMarker(content, markers, quotes);
-          !tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
-          (tool_only || marker == 0) && marker != std::string_view::npos &&
-          !content.substr(marker).starts_with(
-              tokenization::QwenToolSyntax::kCallOpen) &&
-          // MiniCPM5's opener is not <tool_call>. Keep it on the ParseQwenCalls
-          // path, which holds the MiniCPM5 branch; DSML would drop the call.
-          !(format &&
-            *format == sampling::JsonConstraint::ToolFormat::kMiniCpm5)) {
-        auto native = ParseGeneration(
-            content, TextGenerationBackend::InitialOutputState::kContent, tools,
-            choice, enforce_required, markers, closers, quotes, partial);
-        native.reasoning_content = std::move(parsed.reasoning_content);
-        return native;
-      }
-      constexpr std::string_view tool_start =
-          tokenization::QwenToolSyntax::kCallOpen;
-      auto marker = tool_only ? EarliestMarker(content, markers, quotes) : 0;
-      if (tool_only && choice == ChatRequest::ToolChoice::kRequired &&
-          marker == std::string_view::npos) {
-        if (const auto held =
-                HeldMarkerPrefix(content, content.size(), markers, quotes)) {
-          marker = content.size() - held;
-        }
-      }
-      if (!tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
-          !content.empty() && marker != std::string_view::npos &&
-          (tool_only || content.starts_with(tool_start) ||
-           ToolMarkerPrefix(content, markers))) {
-        ParsedGeneration call;
-        std::vector<std::pair<std::size_t, std::size_t>> spans;
-        ParseQwenCalls(content, tools, &call.tool_calls,
-                       tool_only ? &spans : nullptr, false, partial, format);
-        if (tool_only) {
-          std::size_t cursor = 0;
-          for (const auto& [begin, end] : spans) {
-            call.text += ContentBefore(content, cursor, begin, closers, quotes,
-                                       tools, cursor > 0);
-            cursor = end;
-          }
-          const auto tail = content.substr(cursor);
-          auto unfinished = EarliestMarker(content, markers, quotes, cursor);
-          if (unfinished != std::string_view::npos) {
-            unfinished -= cursor;
-          } else if (!enforce_required &&
-                     choice == ChatRequest::ToolChoice::kRequired) {
-            if (const auto held = HeldMarkerPrefix(content, content.size(),
-                                                   markers, quotes)) {
-              unfinished = tail.size() - held;
-            }
-          }
-          const std::size_t limit = spans.empty() ? marker : unfinished;
-          const std::size_t stop =
-              limit == std::string_view::npos
-                  ? content.size()
-                  : std::min(cursor + limit, content.size());
-          // The model repeats the framing of the call it just made; that echo
-          // is markup, not prose the client should replay on the next turn
-          // (#383).
-          call.text += ContentBefore(content, cursor, stop, closers, quotes,
-                                     tools, cursor > 0);
-        }
-        if (call.tool_calls.empty() && marker != std::string_view::npos &&
-            quotes.UnclosedAt(marker) &&
-            choice != ChatRequest::ToolChoice::kRequired) {
-          parsed.text = std::string(raw);
-          return parsed;
-        }
-        call.hide_tool_markup = true;
-        if (call.tool_calls.empty() && enforce_required &&
-            choice == ChatRequest::ToolChoice::kRequired)
-          throw TextGenerationError(
-              TextGenerationErrorCode::kToolChoiceUnsatisfied,
-              "model did not complete a declared tool call");
-        call.reasoning_content = std::move(parsed.reasoning_content);
-        return call;
-      }
-      // Markers in JSON strings are data. Only the initial reasoning phase has
-      // markup semantics; ordinary tool/reasoning parsing must not run here.
-      if (enforce_required && choice == ChatRequest::ToolChoice::kRequired)
-        throw TextGenerationError(
-            TextGenerationErrorCode::kToolChoiceUnsatisfied,
-            "model did not complete a declared tool call");
-      // A constrained turn that produced no call is still reported without
-      // framing: the streamed response drops it as the turn ends, and both
-      // transports must report the same content.
-      parsed.text = tool_only ? std::string(ContentBefore(
-                                    raw, 0, raw.size(), closers, quotes, tools))
-                              : std::string(raw);
-      return parsed;
-    }
+constexpr std::string_view kGemma4CallOpen = "<|tool_call>call:";
+constexpr std::string_view kGemma4CallClose = "<tool_call|>";
 
-    const char* FinishReason(const TextGenerationBackend::Result& result,
-                             bool has_tool_calls) {
-      if (result.finish_reason ==
-          TextGenerationBackend::FinishReason::kStopSequence)
-        return "stop";
-      if (result.finish_reason ==
-          TextGenerationBackend::FinishReason::kLength) {
-        return "length";
-      }
-      if (has_tool_calls) {
-        return "tool_calls";
-      }
-      return "stop";
-    }
+/// The template's tool-RESULT opener. The model writes it after a call when
+/// it expects the result next (`<|tool_response>...<tool_response|>` is the
+/// frame the caller fills), so it ends the reply: everything from here on is
+/// framing for a result the server has not produced.
+constexpr std::string_view kGemma4ToolResponseOpen = "<|tool_response>";
 
-    json::Value Usage(const TextGenerationBackend::Result& result) {
-      json::Value usage = json::Value::object();
-      usage["prompt_tokens"] = result.prompt_tokens;
-      usage["completion_tokens"] = result.completion_tokens;
-      usage["total_tokens"] = result.prompt_tokens + result.completion_tokens;
-      json::Value prompt_details = json::Value::object();
-      prompt_details["cached_tokens"] = result.cached_prompt_tokens;
-      usage["prompt_tokens_details"] = std::move(prompt_details);
+/// Longest marker name accepted between the angle bars; a longer run is prose.
+constexpr std::size_t kGemma4MarkerNameMax = 32;
 
-      const double prompt_per_second = PrefillTokensPerSecond(result);
-      const double predicted_per_second =
-          (result.decode_ms > 0.0 && result.completion_tokens > 0)
-              ? (static_cast<double>(result.completion_tokens) /
-                 (result.decode_ms / 1000.0))
-              : 0.0;
+bool Gemma4MarkerNameStart(char character) noexcept {
+  return (character >= 'a' && character <= 'z') ||
+         (character >= 'A' && character <= 'Z') || character == '_';
+}
 
-      usage["cached_tokens"] = result.cached_prompt_tokens;
-      usage["prompt_tokens_per_second"] = prompt_per_second;
-      usage["completion_tokens_per_second"] = predicted_per_second;
-      usage["draft_tokens"] = result.draft_tokens;
-      usage["draft_tokens_accepted"] = result.draft_accepted_tokens;
+bool Gemma4MarkerNameChar(char character) noexcept {
+  return Gemma4MarkerNameStart(character) ||
+         (character >= '0' && character <= '9');
+}
 
-      json::Value metrics = json::Value::object();
-      if (result.component_cache)
-        metrics["component_cache"] =
-            ComponentCacheJson(*result.component_cache);
-      metrics["cache_hit"] = result.cache_hit;
-      if (!result.cache_miss_reason.empty()) {
-        metrics["cache_miss_reason"] = result.cache_miss_reason;
-        metrics["cache_common_prefix_tokens"] =
-            result.cache_common_prefix_tokens;
-        metrics["cache_checkpoint_tokens"] = result.cache_checkpoint_tokens;
+/// The template's control markers: `<|name>` openers (`<|tool_call>`,
+/// `<|tool_response>`, `<|channel>`, `<|turn>`, the `<|"|>` string delimiter)
+/// and `<name|>` closers (`<tool_call|>`, `<tool_response|>`, `<channel|>`,
+/// `<turn|>`). They are framing and never belong in content or reasoning.
+/// Returns the marker's length when one starts at `at`, 0 otherwise; with
+/// `*undecided` set when the bytes at `at` could still grow into one (a
+/// streaming caller holds them back until the next piece resolves them).
+std::size_t Gemma4ControlMarkerAt(std::string_view text, std::size_t at,
+                                  bool* undecided) {
+  *undecided = false;
+  if (at >= text.size() || text[at] != '<') {
+    return 0;
+  }
+  const std::string_view rest = text.substr(at);
+  if (rest.starts_with("<|")) {
+    for (std::size_t i = 2; i < rest.size() && i - 2 < kGemma4MarkerNameMax;
+         ++i) {
+      const char character = rest[i];
+      if (character == '>') {
+        return i + 1;
       }
-      metrics["cache_restore_bytes"] = result.cache_restore_bytes;
-      metrics["cache_snapshot_bytes"] = result.cache_snapshot_bytes;
-      metrics["cache_disk_queued_bytes"] = result.cache_disk_queued_bytes;
-      metrics["cache_shared_bytes"] = result.cache_shared_bytes;
-      metrics["cache_restore_ms"] = result.cache_restore_ms;
-      metrics["cache_snapshot_ms"] = result.cache_snapshot_ms;
-      metrics["cache_disk_enqueue_ms"] = result.cache_disk_enqueue_ms;
-      metrics["cache_disk_hit"] = result.cache_disk_hit;
-      metrics["cache_shared_prefix_snapshots"] =
-          result.cache_shared_prefix_snapshots;
-      metrics["cache_shared_prefix_bytes"] = result.cache_shared_prefix_bytes;
-      metrics["cache_shared_prefix_ms"] = result.cache_shared_prefix_ms;
-      metrics["draft_rounds"] = result.draft_rounds;
-      metrics["prefill_tokens"] = result.prefill_tokens;
-      metrics["prefill_chunks"] = result.prefill_chunks;
-      metrics["active_decode_prefill_chunks"] =
-          result.active_decode_prefill_chunks;
-      metrics["max_prefill_chunk_tokens"] = result.max_prefill_chunk_tokens;
-      metrics["queue_depth_at_submit"] = result.queue_depth_at_submit;
-      metrics["client_queue_depth_at_submit"] =
-          result.client_queue_depth_at_submit;
-      metrics["resident_requests_at_admission"] =
-          result.resident_requests_at_admission;
-      metrics["requested_logical_concurrency"] =
-          result.requested_logical_concurrency;
-      metrics["physical_execution_width"] = result.physical_execution_width;
-      metrics["queue_ms"] = result.queue_ms;
-      metrics["shared_prefix_wait_ms"] = result.shared_prefix_wait_ms;
-      metrics["prefill_ms"] = result.prefill_ms;
-      metrics["decode_ms"] = result.decode_ms;
-      metrics["ttft_ms"] = result.ttft_ms;
-      metrics["mean_inter_token_ms"] = result.mean_inter_token_ms;
-      metrics["max_inter_token_ms"] = result.max_inter_token_ms;
-      metrics["execution_plan"] = result.execution_plan;
-      usage["superroc"] = std::move(metrics);
-      return usage;
-    }
-
-    json::Value ToolCallsJson(std::span<const ParsedToolCall> calls) {
-      json::Value output = json::Value::array();
-      for (const auto& call : calls) {
-        json::Value item = json::Value::object();
-        item["id"] = call.id;
-        item["type"] = "function";
-        json::Value function = json::Value::object();
-        function["name"] = call.name;
-        function["arguments"] = ArgumentsJson(call.arguments);
-        item["function"] = std::move(function);
-        output.push_back(std::move(item));
-      }
-      return output;
-    }
-
-    std::string Sse(const json::Value& value) {
-      return "data: " + value.dump() + "\n\n";
-    }
-
-    json::Value BaseChunk(std::string_view id, long long created,
-                          std::string_view model) {
-      json::Value chunk = json::Value::object();
-      chunk["id"] = std::string(id);
-      chunk["object"] = "chat.completion.chunk";
-      chunk["created"] = created;
-      chunk["model"] = std::string(model);
-      return chunk;
-    }
-
-    json::Value ChoiceChunk(
-        std::string_view id, long long created, std::string_view model,
-        json::Value delta, const char* finish_reason = nullptr,
-        std::optional<json::Value> logprobs = std::nullopt) {
-      json::Value chunk = BaseChunk(id, created, model);
-      json::Value choices = json::Value::array();
-      json::Value choice = json::Value::object();
-      choice["index"] = 0;
-      choice["delta"] = std::move(delta);
-      // OpenAI streams per-choice logprobs as a sibling of `delta`, never
-      // inside it. Present only when the request armed logprobs and this
-      // chunk's text covers at least one token.
-      if (logprobs.has_value()) {
-        choice["logprobs"] = std::move(*logprobs);
-      }
-      if (finish_reason == nullptr) {
-        choice["finish_reason"] = json::Value();
-      } else {
-        choice["finish_reason"] = finish_reason;
-      }
-      choices.push_back(std::move(choice));
-      chunk["choices"] = std::move(choices);
-      return chunk;
-    }
-
-    /// The filter's pending text with per-piece logprobs reports alongside.
-    ///
-    /// Pieces are tracked by normalized length, which is exactly what lands in
-    /// `pending_`, so the queue stays parallel to the text. Front erases and
-    /// clears drop the corresponding reports silently (tag consumption,
-    /// separator trims, tool diverts); emissions move them out explicitly
-    /// through NoteEmitted, so a chunk carries exactly the reports of the
-    /// tokens its text covers. A report split across an emission boundary
-    /// attaches to the emission that completes its token.
-    class MetaString : public std::string {
-    public:
-      using std::string::string;
-
-      MetaString& operator=(const std::string& other) {
-        pieces_.clear();
-        last_emitted_.clear();
-        std::string::operator=(other);
-        return *this;
-      }
-      MetaString& operator=(std::string&& other) {
-        pieces_.clear();
-        last_emitted_.clear();
-        std::string::operator=(std::move(other));
-        return *this;
-      }
-      void clear() {
-        pieces_.clear();
-        std::string::clear();
-      }
-      std::string& erase(size_type pos, size_type len) {
-        if (pos == 0) {
-          DropFront(std::min(len, size()));
-        } else {
-          // No caller erases mid-buffer; resync rather than misattribute.
-          pieces_.clear();
-        }
-        return std::string::erase(pos, len);
-      }
-
-      /// Records one pushed piece (normalized length) with its token's report.
-      void NotePiece(std::size_t length,
-                     std::optional<TextGenerationBackend::TokenMeta> meta) {
-        pieces_.push_back({length, std::move(meta)});
-      }
-      /// Copies the reports fully covered by the next `length` emitted bytes to
-      /// the pending emission. Call before the matching erase/clear, which
-      /// drops the queue entries exactly once; this never mutates the queue
-      /// itself, so a report split across an emission boundary stays queued
-      /// until the emission that completes its token.
-      void NoteEmitted(std::size_t length) {
-        std::size_t remaining = length;
-        for (const auto& piece : pieces_) {
-          if (remaining == 0) {
-            break;
-          }
-          if (piece.length > remaining) {
-            break;
-          }
-          remaining -= piece.length;
-          if (piece.meta.has_value()) {
-            last_emitted_.push_back(piece.meta->logprobs);
-          }
-        }
-      }
-      /// Reports moved by the last NoteEmitted, in token order.
-      std::vector<sampling::CapturedTokenLogprobs> TakeEmitted() {
-        return std::exchange(last_emitted_, {});
-      }
-
-    private:
-      struct TrackedPiece {
-        std::size_t length{0};
-        std::optional<TextGenerationBackend::TokenMeta> meta;
-      };
-      void DropFront(std::size_t length) {
-        std::size_t remaining = length;
-        while (!pieces_.empty() && remaining > 0) {
-          auto& front = pieces_.front();
-          if (front.length > remaining) {
-            front.length -= remaining;
-            break;
-          }
-          remaining -= front.length;
-          pieces_.pop_front();
-        }
-      }
-      std::deque<TrackedPiece> pieces_;
-      std::vector<sampling::CapturedTokenLogprobs> last_emitted_;
-    };
-
-    // Gemma 4 content-channel tool-call hiding (see ParseGemma4Generation and
-    // PushInkling): a complete, well-formed `<|tool_call>call:...<tool_call|>`
-    // block leaves the streamed content, a malformed one fail-closes back to
-    // content byte for byte, and a block that never completes stays content.
-    // The filter holds back any tail that could still grow into the opener and
-    // everything from an opener whose block is not closed yet, so a call never
-    // streams half-parsed; the per-piece and final parses read raw_, which
-    // keeps every byte.
-    class Gemma4ToolCallStream {
-    public:
-      /// Returns the bytes of `content` safe to emit now. `final` releases
-      /// everything still held as content.
-      std::string Push(std::string_view content, bool final) {
-        std::string emit;
-        held_.append(content);
-        std::size_t scanned = 0;
-        while (true) {
-          const std::size_t open = held_.find(kGemma4CallOpen, scanned);
-          if (open == std::string::npos) {
-            // Everything except a tail that could still complete the opener is
-            // decided prose.
-            std::size_t undecided = 0;
-            if (!final) {
-              undecided = TailPrefixLength(
-                  std::string_view(held_).substr(scanned), kGemma4CallOpen);
-            }
-            emit.append(held_, scanned, held_.size() - scanned - undecided);
-            scanned = held_.size() - undecided;
-            break;
-          }
-          emit.append(held_, scanned, open - scanned);
-          const auto block = FindGemma4ToolCall(held_, open);
-          if (!block.has_value()) {
-            scanned = open;  // Hold from the opener on; final flushes it below.
-            break;
-          }
-          if (Gemma4Arguments(block->args).has_value()) {
-            // The block is a call: drop its bytes from the content stream.
-            scanned = block->end;
-          } else {
-            // Malformed arguments fail closed to content, exactly as the final
-            // parse keeps them.
-            scanned = block->end;
-            emit.append(held_, block->start, block->end - block->start);
-          }
-        }
-        if (final && scanned < held_.size()) {
-          emit.append(held_, scanned, std::string::npos);
-          scanned = held_.size();
-        }
-        held_.erase(0, scanned);
-        return emit;
-      }
-
-    private:
-      /// Length of the longest suffix of `text` that is a proper prefix of
-      /// `marker` (the bytes that could still complete it).
-      static std::size_t TailPrefixLength(std::string_view text,
-                                          std::string_view marker) {
-        const std::size_t max = std::min(text.size(), marker.size() - 1);
-        for (std::size_t length = max; length > 0; --length) {
-          if (marker.starts_with(text.substr(text.size() - length))) {
-            return length;
-          }
-        }
+      if (character == '<' || character == '\n' || character == '\r') {
         return 0;
       }
+    }
+    *undecided = rest.size() < kGemma4MarkerNameMax + 2;
+    return 0;
+  }
+  if (rest.size() < 2) {
+    *undecided = true;  // A bare `<` at the end of the text.
+    return 0;
+  }
+  if (!Gemma4MarkerNameStart(rest[1])) {
+    return 0;
+  }
+  for (std::size_t i = 1; i < rest.size() && i - 1 < kGemma4MarkerNameMax;
+       ++i) {
+    const char character = rest[i];
+    if (character == '|') {
+      if (i + 1 >= rest.size()) {
+        *undecided = true;  // `|` at the end: `|>` may follow.
+        return 0;
+      }
+      return rest[i + 1] == '>' ? i + 2 : 0;
+    }
+    if (!Gemma4MarkerNameChar(character)) {
+      return 0;
+    }
+  }
+  *undecided = rest.size() < kGemma4MarkerNameMax + 1;
+  return 0;
+}
 
-      std::string held_;
-    };
+/// Drops every control marker from `text` (the buffered rule; the streaming
+/// twin is Gemma4ControlFilter).
+std::string Gemma4StripControlMarkers(std::string_view text) {
+  std::string out;
+  std::size_t cursor = 0;
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    const std::size_t at = text.find('<', pos);
+    if (at == std::string_view::npos) {
+      break;
+    }
+    bool undecided = false;
+    const std::size_t length = Gemma4ControlMarkerAt(text, at, &undecided);
+    if (length == 0) {
+      pos = at + 1;  // Prose, or a run that never became a marker.
+      continue;
+    }
+    out.append(text.substr(cursor, at - cursor));
+    cursor = at + length;
+    pos = cursor;
+  }
+  out.append(text.substr(cursor));
+  return out;
+}
 
-    class StreamingTextFilter {
-    public:
-      using EmitCallback =
-          std::function<bool(std::string_view piece, bool is_reasoning)>;
+/// Streaming twin of Gemma4StripControlMarkers plus the reply's end at
+/// `<|tool_response>`: a marker never reaches the reply, a tail that could
+/// still become one is held back until the next piece resolves it, and once
+/// the tool-response opener is seen `*cut` is set and every later byte is
+/// dropped (both channel filters share the flag, so the reply ends in the
+/// reasoning phase exactly as it does in the content phase).
+class Gemma4ControlFilter {
+public:
+  explicit Gemma4ControlFilter(bool* cut) : cut_(cut) {}
 
-      StreamingTextFilter(
-          TextGenerationBackend::InitialOutputState initial_output_state,
-          EmitCallback emit_piece, bool structured, bool tool_only,
-          bool recognize_tools, ToolMarkerSet markers, ToolCloserSet closers,
-          std::span<const tokenization::ChatTool> tools,
-          bool muse_channels = false,
-          std::optional<sampling::JsonConstraint::ToolFormat> format = {},
-          bool inkling = false, bool start_in_tools = false,
-          bool gemma4_channels = false)
-          : emit_piece_(std::move(emit_piece)),
-            raw_content_(structured || tool_only),
-            tool_only_(tool_only),
-            recognize_tools_(recognize_tools),
-            markers_(markers),
-            inkling_(inkling),
-            gemma4_channels_(gemma4_channels),
-            closers_(closers),
-            tools_(tools),
-            muse_channels_(muse_channels),
-            format_(format),
-            extract_reasoning_(
-                initial_output_state ==
-                TextGenerationBackend::InitialOutputState::kReasoning) {
-        north_ = format_.has_value() &&
-                 *format_ == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
-        if (start_in_tools) {
-          // The prompt already carries the tool opener the markers match (an
-          // LFM2 required call is rendered prefilled with it), so the generated
-          // text starts inside the call block. Hold every byte until the final
-          // parse decides: a parsed call is dropped (Finish sees
-          // hide_tool_markup), a failed one is emitted as content together with
-          // the restored opener, exactly as the buffered parse reports it.
-          state_ = State::kContent;
-          tool_mode_ = true;
-          hidden_.assign(kLfm2CallStart);
-        } else if (gemma4_channels_) {
-          // The thought channel decides the phase. Thinking on opens the
-          // channel in the prompt (the template's generation prompt, and the
-          // after-a-tool-response branch): the reply starts inside it.
-          state_ = State::kGemma4Channel;
-          if (extract_reasoning_) {
-            gemma4_parser_.StartInThought();
-          }
-        } else if (inkling_) {
-          // The block tags decide the channel; the prompt's output state is
-          // irrelevant, exactly as for the Muse channels.
-          state_ = State::kInklingHeader;
-        } else if (north_) {
-          state_ = extract_reasoning_ ? State::kNorthReasoning
-                                      : State::kNorthContentStart;
-        } else if (muse_channels_) {
-          state_ = State::kMuseHeader;
-        } else if (initial_output_state ==
-                   TextGenerationBackend::InitialOutputState::kReasoning) {
-          state_ = State::kThinking;
-          reasoning_start_ = true;
-        } else if (initial_output_state ==
-                   TextGenerationBackend::InitialOutputState::kContent) {
-          state_ = State::kContent;
+  std::string Push(std::string_view text, bool final) {
+    std::string emit;
+    if (cut_ != nullptr && *cut_) {
+      return emit;
+    }
+    held_.append(text);
+    const std::size_t stop = held_.find(kGemma4ToolResponseOpen);
+    const bool cut = stop != std::string::npos;
+    const std::string_view view =
+        cut ? std::string_view(held_).substr(0, stop) : std::string_view(held_);
+    // A cut resolves every held byte, like the final flush does.
+    const bool decide_all = final || cut;
+    std::size_t cursor = 0;
+    std::size_t pos = 0;
+    std::size_t hold_at = std::string_view::npos;
+    while (pos < view.size()) {
+      const std::size_t at = view.find('<', pos);
+      if (at == std::string_view::npos) {
+        break;
+      }
+      bool undecided = false;
+      const std::size_t length = Gemma4ControlMarkerAt(view, at, &undecided);
+      if (length != 0) {
+        emit.append(view.substr(cursor, at - cursor));
+        cursor = at + length;
+        pos = cursor;
+        continue;
+      }
+      if (undecided && !decide_all) {
+        hold_at = at;
+        break;
+      }
+      pos = at + 1;
+    }
+    const std::size_t decided =
+        hold_at == std::string_view::npos ? view.size() : hold_at;
+    emit.append(view.substr(cursor, decided - cursor));
+    if (cut) {
+      held_.clear();
+      if (cut_ != nullptr) {
+        *cut_ = true;
+      }
+    } else {
+      held_.erase(0, decided);
+    }
+    return emit;
+  }
+
+private:
+  std::string held_;
+  bool* cut_{nullptr};
+};
+
+/// One complete `<|tool_call>call:NAME{ARGS}<tool_call|>` block of the
+/// content channel. `args` spans the DSL text between the braces.
+struct Gemma4ToolCallBlock {
+  std::size_t start{0};  // at the `<|tool_call>` opener
+  std::string_view name;
+  std::string_view args;
+  std::size_t end{0};  // one past the closing tag
+};
+
+/// Finds the first complete call block at or after `from`. The args braces
+/// are matched with `<|"|>` spans skipped, so a quoted `{` never ends the
+/// arguments. Nullopt when there is no complete block (the opener may be
+/// unterminated or the framing malformed).
+std::optional<Gemma4ToolCallBlock> FindGemma4ToolCall(std::string_view content,
+                                                      std::size_t from) {
+  std::size_t at = content.find(kGemma4CallOpen, from);
+  while (at != std::string_view::npos) {
+    const std::size_t name_start = at + kGemma4CallOpen.size();
+    const std::size_t brace = content.find('{', name_start);
+    if (brace == std::string_view::npos) {
+      return std::nullopt;
+    }
+    std::string_view name = content.substr(name_start, brace - name_start);
+    if (name.find_first_of(" \t\r\n") != std::string_view::npos) {
+      // Not `call:NAME{`: not a tool call the template would have written.
+      at = content.find(kGemma4CallOpen, at + 1);
+      continue;
+    }
+    std::size_t depth = 0;
+    std::size_t close = brace;
+    bool in_string = false;
+    for (std::size_t i = brace; i < content.size(); ++i) {
+      if (in_string) {
+        if (content.substr(i).starts_with("<|\"|>")) {
+          in_string = false;
+          i += 4;
+        }
+        continue;
+      }
+      if (content.substr(i).starts_with("<|\"|>")) {
+        in_string = true;
+        i += 4;
+        continue;
+      }
+      if (content[i] == '{') {
+        ++depth;
+      } else if (content[i] == '}') {
+        --depth;
+        if (depth == 0) {
+          close = i;
+          break;
         }
       }
+    }
+    if (depth != 0) {
+      return std::nullopt;  // Unterminated arguments.
+    }
+    if (!content.substr(close + 1).starts_with(kGemma4CallClose)) {
+      return std::nullopt;
+    }
+    return Gemma4ToolCallBlock{at, name,
+                               content.substr(brace + 1, close - brace - 1),
+                               close + 1 + kGemma4CallClose.size()};
+  }
+  return std::nullopt;
+}
 
-      /// The token limit ended the generation. Outside reasoning, what the
-      /// filter still holds back as the possible start of a framing tag is then
-      /// cut-off framing, never prose: the last Push does not flush it and
-      /// Finish drops it. Reasoning keeps its last bytes as written, and the
-      /// block stream has its own rule for a cut block. Set before the last
-      /// Push, which carries no bytes.
-      void SetCut(bool cut) noexcept {
-        cut_ = cut && !inkling_ && !north_ && !gemma4_channels_;
+/// The arguments DSL text as OpenAI arguments: the template writes the
+/// member list INSIDE the call's braces (`key:VALUE,key:VALUE`, no enclosing
+/// braces of its own), so this parses one `key:value` pair per member,
+/// strings kept as strings and everything else carried as its JSON text.
+std::optional<std::vector<tokenization::ChatMessage::ToolArgument>>
+Gemma4Arguments(const std::string_view args) {
+  Gemma4DslCursor cursor{args, 0};
+  json::Value object = json::Value::object();
+  cursor.SkipSpace();
+  while (cursor.pos < args.size()) {
+    const auto key = cursor.BareKey();
+    if (!key.has_value() || !cursor.Consume(":")) {
+      return std::nullopt;
+    }
+    auto value = cursor.Value(1);
+    if (!value.has_value()) {
+      return std::nullopt;
+    }
+    object[*key] = std::move(*value);
+    if (cursor.Consume(",")) {
+      continue;
+    }
+    break;
+  }
+  cursor.SkipSpace();
+  if (cursor.pos != args.size()) {
+    return std::nullopt;
+  }
+  std::vector<tokenization::ChatMessage::ToolArgument> arguments;
+  for (const auto& member : object.members()) {
+    tokenization::ChatMessage::ToolArgument argument;
+    argument.name = member.first;
+    if (member.second.is_string()) {
+      argument.value = member.second.str();
+      argument.is_string = true;
+    } else {
+      argument.value = member.second.dump();
+      argument.is_string = false;
+    }
+    arguments.push_back(std::move(argument));
+  }
+  return arguments;
+}
+
+// Gemma 4 thought channel (see models/gemma4/reasoning.hpp): text before
+// `<|channel>thought\n` and after `<channel|>` is content, the block body is
+// reasoning. With thinking off the template closes an empty thought block in
+// the prompt itself, so the reply carries no channel at all and splits as
+// content; with thinking on the prompt OPENS the channel and the reply
+// starts inside it (starts_in_thought: the model sometimes re-emits its own
+// opening marker, which is skipped). The content channel's
+// `<|tool_call>call:NAME{ARGS}<tool_call|>` blocks become OpenAI tool_calls
+// (UnconstrainedNativeTools, no grammar); their bytes leave the content,
+// everything between them stays content, and a block that never closes stays
+// content byte for byte (the framing the model wrote but did not finish).
+// Partial mode parses complete blocks only, so a streaming piece never
+// reports a call the final parse would reject.
+ParsedGeneration ParseGemma4Generation(
+    std::string_view raw, std::span<const tokenization::ChatTool> tools,
+    ChatRequest::ToolChoice choice, bool enforce_required,
+    bool starts_in_thought, bool partial) {
+  // The reply ends at the tool-response opener (the model asking for the
+  // result it expects next): nothing after it is part of the answer.
+  if (const std::size_t stop = raw.find(kGemma4ToolResponseOpen);
+      stop != std::string_view::npos) {
+    raw = raw.substr(0, stop);
+  }
+  models::gemma4::ReasoningChannelParser parser;
+  if (starts_in_thought) {
+    parser.StartInThought();
+  }
+  ParsedGeneration parsed;
+  std::string reasoning;
+  std::string content;
+  const auto classify =
+      [&reasoning,
+       &content](const models::gemma4::ReasoningChannelParser::Delta& delta) {
+        reasoning.append(delta.reasoning);
+        content.append(delta.content);
+      };
+  classify(parser.Push(raw));
+  classify(parser.Finish());
+
+  std::string content_text;
+  std::size_t scanned = 0;
+  while (true) {
+    const auto block = FindGemma4ToolCall(content, scanned);
+    if (!block.has_value()) {
+      content_text.append(content.substr(scanned));
+      break;
+    }
+    content_text.append(content.substr(scanned, block->start - scanned));
+    auto arguments = Gemma4Arguments(block->args);
+    if (!arguments.has_value()) {
+      // Malformed arguments fail closed to content, never a partial call.
+      content_text.append(
+          content.substr(block->start, block->end - block->start));
+      scanned = block->end;
+      continue;
+    }
+    ParsedToolCall call;
+    call.id = RandomId("call_");
+    call.name = std::string(block->name);
+    call.arguments = std::move(*arguments);
+    parsed.tool_calls.push_back(std::move(call));
+    scanned = block->end;
+  }
+  // The template's control markers (`<|tool_call>`, `<tool_call|>`,
+  // `<|channel>`, `<|"|>` ...) are framing: whatever is left of them after
+  // the channel split and the call scan leaves the reply.
+  parsed.reasoning_content =
+      std::string(Trim(Gemma4StripControlMarkers(reasoning)));
+  parsed.text = std::string(Trim(Gemma4StripControlMarkers(content_text)));
+
+  std::erase_if(parsed.tool_calls, [&](const auto& call) {
+    return std::ranges::none_of(
+        tools, [&](const auto& tool) { return tool.name == call.name; });
+  });
+  if (!parsed.tool_calls.empty()) {
+    parsed.hide_tool_markup = true;
+  }
+  if (enforce_required && choice == ChatRequest::ToolChoice::kRequired &&
+      parsed.tool_calls.empty()) {
+    throw TextGenerationError(TextGenerationErrorCode::kToolChoiceUnsatisfied,
+                              "model did not produce a declared tool call");
+  }
+  return parsed;
+}
+
+ParsedGeneration ParseStructuredGeneration(
+    std::string_view raw, TextGenerationBackend::InitialOutputState initial,
+    std::span<const tokenization::ChatTool> tools,
+    ChatRequest::ToolChoice choice, bool enforce_required, bool tool_only,
+    ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
+    bool partial = false,
+    std::optional<sampling::JsonConstraint::ToolFormat> format = {}) {
+  // North Mini Code has its own block parser; the think tags below are
+  // Qwen's, not this family's.
+  if (format && *format == sampling::JsonConstraint::ToolFormat::kCohere2Moe) {
+    return ParseNorthGeneration(raw, initial, tools, choice, enforce_required,
+                                partial);
+  }
+  ParsedGeneration parsed;
+  if (initial == TextGenerationBackend::InitialOutputState::kAuto) {
+    const auto leading = raw.find_first_not_of(" \t\r\n");
+    if (leading != std::string_view::npos &&
+        raw.substr(leading).starts_with(kThinkStart)) {
+      raw.remove_prefix(leading);
+      initial = TextGenerationBackend::InitialOutputState::kReasoning;
+    }
+  }
+  if (initial == TextGenerationBackend::InitialOutputState::kReasoning) {
+    if (raw.starts_with("<think>"))
+      raw.remove_prefix(7);
+    const auto end = raw.find("</think>");
+    quotes.Reset(raw);
+    const auto call =
+        !tools.empty() && choice != ChatRequest::ToolChoice::kNone
+            ? ReasoningToolMarker(raw, ReasoningToolMarkers(markers, format),
+                                  quotes)
+            : std::string_view::npos;
+    if (call < end) {
+      if (partial && quotes.UnclosedAt(call))
+        return parsed;
+      parsed.reasoning_content = std::string(raw.substr(0, call));
+      raw.remove_prefix(call);
+    } else {
+      parsed.reasoning_content = std::string(raw.substr(0, end));
+      if (end == std::string_view::npos)
+        return parsed;
+      raw.remove_prefix(end + 8);
+      raw = AfterReasoningSeparator(raw, markers);
+    }
+  }
+  const auto content = tool_only ? raw : Trim(raw);
+  quotes.Reset(content);
+  if (const auto marker = EarliestMarker(content, markers, quotes);
+      !tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
+      (tool_only || marker == 0) && marker != std::string_view::npos &&
+      !content.substr(marker).starts_with(
+          tokenization::QwenToolSyntax::kCallOpen) &&
+      // MiniCPM5's opener is not <tool_call>. Keep it on the ParseQwenCalls
+      // path, which holds the MiniCPM5 branch; DSML would drop the call.
+      !(format && *format == sampling::JsonConstraint::ToolFormat::kMiniCpm5)) {
+    auto native = ParseGeneration(
+        content, TextGenerationBackend::InitialOutputState::kContent, tools,
+        choice, enforce_required, markers, closers, quotes, partial);
+    native.reasoning_content = std::move(parsed.reasoning_content);
+    return native;
+  }
+  constexpr std::string_view tool_start =
+      tokenization::QwenToolSyntax::kCallOpen;
+  auto marker = tool_only ? EarliestMarker(content, markers, quotes) : 0;
+  if (tool_only && choice == ChatRequest::ToolChoice::kRequired &&
+      marker == std::string_view::npos) {
+    if (const auto held =
+            HeldMarkerPrefix(content, content.size(), markers, quotes)) {
+      marker = content.size() - held;
+    }
+  }
+  if (!tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
+      !content.empty() && marker != std::string_view::npos &&
+      (tool_only || content.starts_with(tool_start) ||
+       ToolMarkerPrefix(content, markers))) {
+    ParsedGeneration call;
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    ParseQwenCalls(content, tools, &call.tool_calls,
+                   tool_only ? &spans : nullptr, false, partial, format);
+    if (tool_only) {
+      std::size_t cursor = 0;
+      for (const auto& [begin, end] : spans) {
+        call.text += ContentBefore(content, cursor, begin, closers, quotes,
+                                   tools, cursor > 0);
+        cursor = end;
+      }
+      const auto tail = content.substr(cursor);
+      auto unfinished = EarliestMarker(content, markers, quotes, cursor);
+      if (unfinished != std::string_view::npos) {
+        unfinished -= cursor;
+      } else if (!enforce_required &&
+                 choice == ChatRequest::ToolChoice::kRequired) {
+        if (const auto held =
+                HeldMarkerPrefix(content, content.size(), markers, quotes)) {
+          unfinished = tail.size() - held;
+        }
+      }
+      const std::size_t limit = spans.empty() ? marker : unfinished;
+      const std::size_t stop = limit == std::string_view::npos
+                                   ? content.size()
+                                   : std::min(cursor + limit, content.size());
+      // The model repeats the framing of the call it just made; that echo is
+      // markup, not prose the client should replay on the next turn (#383).
+      call.text += ContentBefore(content, cursor, stop, closers, quotes, tools,
+                                 cursor > 0);
+    }
+    if (call.tool_calls.empty() && marker != std::string_view::npos &&
+        quotes.UnclosedAt(marker) &&
+        choice != ChatRequest::ToolChoice::kRequired) {
+      parsed.text = std::string(raw);
+      return parsed;
+    }
+    call.hide_tool_markup = true;
+    if (call.tool_calls.empty() && enforce_required &&
+        choice == ChatRequest::ToolChoice::kRequired)
+      throw TextGenerationError(TextGenerationErrorCode::kToolChoiceUnsatisfied,
+                                "model did not complete a declared tool call");
+    call.reasoning_content = std::move(parsed.reasoning_content);
+    return call;
+  }
+  // Markers in JSON strings are data. Only the initial reasoning phase has
+  // markup semantics; ordinary tool/reasoning parsing must not run here.
+  if (enforce_required && choice == ChatRequest::ToolChoice::kRequired)
+    throw TextGenerationError(TextGenerationErrorCode::kToolChoiceUnsatisfied,
+                              "model did not complete a declared tool call");
+  // A constrained turn that produced no call is still reported without
+  // framing: the streamed response drops it as the turn ends, and both
+  // transports must report the same content.
+  parsed.text = tool_only ? std::string(ContentBefore(raw, 0, raw.size(),
+                                                      closers, quotes, tools))
+                          : std::string(raw);
+  return parsed;
+}
+
+const char* FinishReason(const TextGenerationBackend::Result& result,
+                         bool has_tool_calls) {
+  if (result.finish_reason ==
+      TextGenerationBackend::FinishReason::kStopSequence)
+    return "stop";
+  if (result.finish_reason == TextGenerationBackend::FinishReason::kLength) {
+    return "length";
+  }
+  if (has_tool_calls) {
+    return "tool_calls";
+  }
+  return "stop";
+}
+
+json::Value Usage(const TextGenerationBackend::Result& result) {
+  json::Value usage = json::Value::object();
+  usage["prompt_tokens"] = result.prompt_tokens;
+  usage["completion_tokens"] = result.completion_tokens;
+  usage["total_tokens"] = result.prompt_tokens + result.completion_tokens;
+  json::Value prompt_details = json::Value::object();
+  prompt_details["cached_tokens"] = result.cached_prompt_tokens;
+  usage["prompt_tokens_details"] = std::move(prompt_details);
+
+  const double prompt_per_second = PrefillTokensPerSecond(result);
+  const double predicted_per_second =
+      (result.decode_ms > 0.0 && result.completion_tokens > 0)
+          ? (static_cast<double>(result.completion_tokens) /
+             (result.decode_ms / 1000.0))
+          : 0.0;
+
+  usage["cached_tokens"] = result.cached_prompt_tokens;
+  usage["prompt_tokens_per_second"] = prompt_per_second;
+  usage["completion_tokens_per_second"] = predicted_per_second;
+  usage["draft_tokens"] = result.draft_tokens;
+  usage["draft_tokens_accepted"] = result.draft_accepted_tokens;
+
+  json::Value metrics = json::Value::object();
+  if (result.component_cache)
+    metrics["component_cache"] = ComponentCacheJson(*result.component_cache);
+  metrics["cache_hit"] = result.cache_hit;
+  if (!result.cache_miss_reason.empty()) {
+    metrics["cache_miss_reason"] = result.cache_miss_reason;
+    metrics["cache_common_prefix_tokens"] = result.cache_common_prefix_tokens;
+    metrics["cache_checkpoint_tokens"] = result.cache_checkpoint_tokens;
+  }
+  metrics["cache_restore_bytes"] = result.cache_restore_bytes;
+  metrics["cache_snapshot_bytes"] = result.cache_snapshot_bytes;
+  metrics["cache_disk_queued_bytes"] = result.cache_disk_queued_bytes;
+  metrics["cache_shared_bytes"] = result.cache_shared_bytes;
+  metrics["cache_restore_ms"] = result.cache_restore_ms;
+  metrics["cache_snapshot_ms"] = result.cache_snapshot_ms;
+  metrics["cache_disk_enqueue_ms"] = result.cache_disk_enqueue_ms;
+  metrics["cache_disk_hit"] = result.cache_disk_hit;
+  metrics["cache_shared_prefix_snapshots"] =
+      result.cache_shared_prefix_snapshots;
+  metrics["cache_shared_prefix_bytes"] = result.cache_shared_prefix_bytes;
+  metrics["cache_shared_prefix_ms"] = result.cache_shared_prefix_ms;
+  metrics["draft_rounds"] = result.draft_rounds;
+  metrics["prefill_tokens"] = result.prefill_tokens;
+  metrics["prefill_chunks"] = result.prefill_chunks;
+  metrics["active_decode_prefill_chunks"] = result.active_decode_prefill_chunks;
+  metrics["max_prefill_chunk_tokens"] = result.max_prefill_chunk_tokens;
+  metrics["queue_depth_at_submit"] = result.queue_depth_at_submit;
+  metrics["client_queue_depth_at_submit"] = result.client_queue_depth_at_submit;
+  metrics["resident_requests_at_admission"] =
+      result.resident_requests_at_admission;
+  metrics["requested_logical_concurrency"] =
+      result.requested_logical_concurrency;
+  metrics["physical_execution_width"] = result.physical_execution_width;
+  metrics["queue_ms"] = result.queue_ms;
+  metrics["shared_prefix_wait_ms"] = result.shared_prefix_wait_ms;
+  metrics["prefill_ms"] = result.prefill_ms;
+  metrics["decode_ms"] = result.decode_ms;
+  metrics["ttft_ms"] = result.ttft_ms;
+  metrics["mean_inter_token_ms"] = result.mean_inter_token_ms;
+  metrics["max_inter_token_ms"] = result.max_inter_token_ms;
+  metrics["execution_plan"] = result.execution_plan;
+  usage["superroc"] = std::move(metrics);
+  return usage;
+}
+
+json::Value ToolCallsJson(std::span<const ParsedToolCall> calls) {
+  json::Value output = json::Value::array();
+  for (const auto& call : calls) {
+    json::Value item = json::Value::object();
+    item["id"] = call.id;
+    item["type"] = "function";
+    json::Value function = json::Value::object();
+    function["name"] = call.name;
+    function["arguments"] = ArgumentsJson(call.arguments);
+    item["function"] = std::move(function);
+    output.push_back(std::move(item));
+  }
+  return output;
+}
+
+std::string Sse(const json::Value& value) {
+  return "data: " + value.dump() + "\n\n";
+}
+
+json::Value BaseChunk(std::string_view id, long long created,
+                      std::string_view model) {
+  json::Value chunk = json::Value::object();
+  chunk["id"] = std::string(id);
+  chunk["object"] = "chat.completion.chunk";
+  chunk["created"] = created;
+  chunk["model"] = std::string(model);
+  return chunk;
+}
+
+json::Value ChoiceChunk(std::string_view id, long long created,
+                        std::string_view model, json::Value delta,
+                        const char* finish_reason = nullptr,
+                        std::optional<json::Value> logprobs = std::nullopt) {
+  json::Value chunk = BaseChunk(id, created, model);
+  json::Value choices = json::Value::array();
+  json::Value choice = json::Value::object();
+  choice["index"] = 0;
+  choice["delta"] = std::move(delta);
+  // OpenAI streams per-choice logprobs as a sibling of `delta`, never inside
+  // it. Present only when the request armed logprobs and this chunk's text
+  // covers at least one token.
+  if (logprobs.has_value()) {
+    choice["logprobs"] = std::move(*logprobs);
+  }
+  if (finish_reason == nullptr) {
+    choice["finish_reason"] = json::Value();
+  } else {
+    choice["finish_reason"] = finish_reason;
+  }
+  choices.push_back(std::move(choice));
+  chunk["choices"] = std::move(choices);
+  return chunk;
+}
+
+/// The filter's pending text with per-piece logprobs reports alongside.
+///
+/// Pieces are tracked by normalized length, which is exactly what lands in
+/// `pending_`, so the queue stays parallel to the text. Front erases and
+/// clears drop the corresponding reports silently (tag consumption, separator
+/// trims, tool diverts); emissions move them out explicitly through
+/// NoteEmitted, so a chunk carries exactly the reports of the tokens its
+/// text covers. A report split across an emission boundary attaches to the
+/// emission that completes its token.
+class MetaString : public std::string {
+public:
+  using std::string::string;
+
+  MetaString& operator=(const std::string& other) {
+    pieces_.clear();
+    last_emitted_.clear();
+    std::string::operator=(other);
+    return *this;
+  }
+  MetaString& operator=(std::string&& other) {
+    pieces_.clear();
+    last_emitted_.clear();
+    std::string::operator=(std::move(other));
+    return *this;
+  }
+  void clear() {
+    pieces_.clear();
+    std::string::clear();
+  }
+  std::string& erase(size_type pos, size_type len) {
+    if (pos == 0) {
+      DropFront(std::min(len, size()));
+    } else {
+      // No caller erases mid-buffer; resync rather than misattribute.
+      pieces_.clear();
+    }
+    return std::string::erase(pos, len);
+  }
+
+  /// Records one pushed piece (normalized length) with its token's report.
+  void NotePiece(std::size_t length,
+                 std::optional<TextGenerationBackend::TokenMeta> meta) {
+    pieces_.push_back({length, std::move(meta)});
+  }
+  /// Copies the reports fully covered by the next `length` emitted bytes to
+  /// the pending emission. Call before the matching erase/clear, which drops
+  /// the queue entries exactly once; this never mutates the queue itself, so
+  /// a report split across an emission boundary stays queued until the
+  /// emission that completes its token.
+  void NoteEmitted(std::size_t length) {
+    std::size_t remaining = length;
+    for (const auto& piece : pieces_) {
+      if (remaining == 0) {
+        break;
+      }
+      if (piece.length > remaining) {
+        break;
+      }
+      remaining -= piece.length;
+      if (piece.meta.has_value()) {
+        last_emitted_.push_back(piece.meta->logprobs);
+      }
+    }
+  }
+  /// Reports moved by the last NoteEmitted, in token order.
+  std::vector<sampling::CapturedTokenLogprobs> TakeEmitted() {
+    return std::exchange(last_emitted_, {});
+  }
+
+private:
+  struct TrackedPiece {
+    std::size_t length{0};
+    std::optional<TextGenerationBackend::TokenMeta> meta;
+  };
+  void DropFront(std::size_t length) {
+    std::size_t remaining = length;
+    while (!pieces_.empty() && remaining > 0) {
+      auto& front = pieces_.front();
+      if (front.length > remaining) {
+        front.length -= remaining;
+        break;
+      }
+      remaining -= front.length;
+      pieces_.pop_front();
+    }
+  }
+  std::deque<TrackedPiece> pieces_;
+  std::vector<sampling::CapturedTokenLogprobs> last_emitted_;
+};
+
+// Gemma 4 content-channel tool-call hiding (see ParseGemma4Generation and
+// PushInkling): a complete, well-formed `<|tool_call>call:...<tool_call|>`
+// block leaves the streamed content, a malformed one fail-closes back to
+// content byte for byte, and a block that never completes stays content.
+// The filter holds back any tail that could still grow into the opener and
+// everything from an opener whose block is not closed yet, so a call never
+// streams half-parsed; the per-piece and final parses read raw_, which keeps
+// every byte.
+class Gemma4ToolCallStream {
+public:
+  /// Returns the bytes of `content` safe to emit now. `final` releases
+  /// everything still held as content.
+  std::string Push(std::string_view content, bool final) {
+    std::string emit;
+    held_.append(content);
+    std::size_t scanned = 0;
+    while (true) {
+      const std::size_t open = held_.find(kGemma4CallOpen, scanned);
+      if (open == std::string::npos) {
+        // Everything except a tail that could still complete the opener is
+        // decided prose.
+        std::size_t undecided = 0;
+        if (!final) {
+          undecided = TailPrefixLength(std::string_view(held_).substr(scanned),
+                                       kGemma4CallOpen);
+        }
+        emit.append(held_, scanned, held_.size() - scanned - undecided);
+        scanned = held_.size() - undecided;
+        break;
+      }
+      emit.append(held_, scanned, open - scanned);
+      const auto block = FindGemma4ToolCall(held_, open);
+      if (!block.has_value()) {
+        scanned = open;  // Hold from the opener on; final flushes it below.
+        break;
+      }
+      if (Gemma4Arguments(block->args).has_value()) {
+        // The block is a call: drop its bytes from the content stream.
+        scanned = block->end;
+      } else {
+        // Malformed arguments fail closed to content, exactly as the final
+        // parse keeps them.
+        scanned = block->end;
+        emit.append(held_, block->start, block->end - block->start);
+      }
+    }
+    if (final && scanned < held_.size()) {
+      emit.append(held_, scanned, std::string::npos);
+      scanned = held_.size();
+    }
+    held_.erase(0, scanned);
+    return emit;
+  }
+
+private:
+  /// Length of the longest suffix of `text` that is a proper prefix of
+  /// `marker` (the bytes that could still complete it).
+  static std::size_t TailPrefixLength(std::string_view text,
+                                      std::string_view marker) {
+    const std::size_t max = std::min(text.size(), marker.size() - 1);
+    for (std::size_t length = max; length > 0; --length) {
+      if (marker.starts_with(text.substr(text.size() - length))) {
+        return length;
+      }
+    }
+    return 0;
+  }
+
+  std::string held_;
+};
+
+class StreamingTextFilter {
+public:
+  using EmitCallback =
+      std::function<bool(std::string_view piece, bool is_reasoning)>;
+
+  StreamingTextFilter(
+      TextGenerationBackend::InitialOutputState initial_output_state,
+      EmitCallback emit_piece, bool structured, bool tool_only,
+      bool recognize_tools, ToolMarkerSet markers, ToolCloserSet closers,
+      std::span<const tokenization::ChatTool> tools, bool muse_channels = false,
+      std::optional<sampling::JsonConstraint::ToolFormat> format = {},
+      bool inkling = false, bool start_in_tools = false,
+      bool gemma4_channels = false)
+      : emit_piece_(std::move(emit_piece)),
+        raw_content_(structured || tool_only),
+        tool_only_(tool_only),
+        recognize_tools_(recognize_tools),
+        markers_(markers),
+        inkling_(inkling),
+        gemma4_channels_(gemma4_channels),
+        closers_(closers),
+        tools_(tools),
+        muse_channels_(muse_channels),
+        format_(format),
+        extract_reasoning_(
+            initial_output_state ==
+            TextGenerationBackend::InitialOutputState::kReasoning) {
+    north_ = format_.has_value() &&
+             *format_ == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
+    if (start_in_tools) {
+      // The prompt already carries the tool opener the markers match (an
+      // LFM2 required call is rendered prefilled with it), so the generated
+      // text starts inside the call block. Hold every byte until the final
+      // parse decides: a parsed call is dropped (Finish sees
+      // hide_tool_markup), a failed one is emitted as content together with
+      // the restored opener, exactly as the buffered parse reports it.
+      state_ = State::kContent;
+      tool_mode_ = true;
+      hidden_.assign(kLfm2CallStart);
+    } else if (gemma4_channels_) {
+      // The thought channel decides the phase. Thinking on opens the channel
+      // in the prompt (the template's generation prompt, and the
+      // after-a-tool-response branch): the reply starts inside it.
+      state_ = State::kGemma4Channel;
+      if (extract_reasoning_) {
+        gemma4_parser_.StartInThought();
+      }
+    } else if (inkling_) {
+      // The block tags decide the channel; the prompt's output state is
+      // irrelevant, exactly as for the Muse channels.
+      state_ = State::kInklingHeader;
+    } else if (north_) {
+      state_ = extract_reasoning_ ? State::kNorthReasoning
+                                  : State::kNorthContentStart;
+    } else if (muse_channels_) {
+      state_ = State::kMuseHeader;
+    } else if (initial_output_state ==
+               TextGenerationBackend::InitialOutputState::kReasoning) {
+      state_ = State::kThinking;
+      reasoning_start_ = true;
+    } else if (initial_output_state ==
+               TextGenerationBackend::InitialOutputState::kContent) {
+      state_ = State::kContent;
+    }
+  }
+
+  /// The token limit ended the generation. Outside reasoning, what the filter
+  /// still holds back as the possible start of a framing tag is then cut-off
+  /// framing, never prose: the last Push does not flush it and Finish drops
+  /// it. Reasoning keeps its last bytes as written, and the block stream
+  /// has its own rule for a cut block. Set before the last Push, which
+  /// carries no bytes.
+  void SetCut(bool cut) noexcept {
+    cut_ = cut && !inkling_ && !north_ && !gemma4_channels_;
+  }
+
+  /// For a cut generation that did not end inside a call: the bytes of
+  /// content Finish drops (see SetCut). A buffered reply strips the same
+  /// bytes, so both transports agree.
+  [[nodiscard]] std::string CutFraming() const {
+    if (tool_mode_ || inkling_ || north_ || gemma4_channels_)
+      return {};
+    const std::string_view held = pending_;
+    return std::string(held.substr(held.size() - CutFramingBytes()));
+  }
+
+  bool Push(std::string_view bytes, bool final = false,
+            std::optional<TextGenerationBackend::TokenMeta> meta = {}) {
+    // At a cut outside reasoning, a character the limit split and the start
+    // of a tool tag spelling stay behind: they never reach the reply.
+    const bool flush = final && !(cut_ && state_ != State::kThinking &&
+                                  state_ != State::kMuseReasoning);
+    const auto piece = tag_normalizer_.Push(decoder_.Push(bytes, flush), flush);
+    raw_.append(piece);
+    quotes_.Append(piece);
+    if (tool_mode_) {
+      hidden_.append(piece);
+      if (north_) {
+        return PushNorth(final);
+      }
+      return true;
+    }
+    pending_.append(piece);
+    pending_.NotePiece(piece.size(), std::move(meta));
+    if (muse_channels_) {
+      return PushMuse(final);
+    }
+    if (gemma4_channels_) {
+      return PushGemma4(final);
+    }
+    if (inkling_) {
+      return PushInkling(final);
+    }
+    if (north_) {
+      return PushNorth(final);
+    }
+    if (reasoning_start_) {
+      // A prompt-opened reasoning phase may still emit its opening tag.
+      // Match the buffered parser without exposing a split opener as thought.
+      if (!final && kThinkStart.starts_with(pending_) &&
+          pending_.size() < kThinkStart.size())
+        return true;
+      if (pending_.starts_with(kThinkStart))
+        pending_.erase(0, kThinkStart.size());
+      reasoning_start_ = false;
+    }
+    if (raw_content_ && state_ == State::kContent && !trim_reasoning_separator_)
+      return StructuredContent();
+
+    if (state_ == State::kInitial) {
+      constexpr std::string_view kThinkStart = "<think>";
+      std::string_view view = pending_;
+      while (!view.empty() &&
+             std::isspace(static_cast<unsigned char>(view.front())) != 0) {
+        view.remove_prefix(1);
+      }
+      if (view.empty()) {
+        return true;
+      }
+      if (kThinkStart.starts_with(view)) {
+        if (view == kThinkStart) {
+          state_ = State::kThinking;
+          pending_.clear();
+        }
+        return true;
+      }
+      if (view.starts_with(kThinkStart)) {
+        // A buffered result arrives as one piece: the opening tag together
+        // with the reasoning after it.
+        state_ = State::kThinking;
+        pending_.erase(0, pending_.size() - view.size() + kThinkStart.size());
+      } else {
+        state_ = State::kContent;
+      }
+    }
+
+    if (state_ == State::kThinking) {
+      constexpr std::string_view kThinkEnd = "</think>";
+      const auto offset = pending_offset();
+      const auto think_found = raw_.find(kThinkEnd, offset);
+      const std::size_t end_pos = think_found == std::string::npos
+                                      ? std::string::npos
+                                      : think_found - offset;
+      const auto thinking_markers =
+          raw_content_ ? ReasoningToolMarkers(markers_, format_) : markers_;
+      const auto found =
+          !recognize_tools_ ? std::string::npos
+          : raw_content_
+              ? ReasoningToolMarker(raw_, thinking_markers, quotes_, offset)
+              : EarliestMarker(raw_, thinking_markers, quotes_, offset);
+      const std::size_t marker =
+          found == std::string::npos ? std::string::npos : found - offset;
+      if (marker < end_pos) {
+        pending_.NoteEmitted(marker);
+        if (marker > 0 && !Emit(pending_.substr(0, marker), true))
+          return false;
+        hidden_ = pending_.substr(marker);
+        pending_.clear();
+        tool_mode_ = true;
+        return true;
+      }
+      if (end_pos != std::string::npos) {
+        pending_.NoteEmitted(end_pos);
+        if (end_pos > 0 && !Emit(pending_.substr(0, end_pos), true)) {
+          return false;
+        }
+        pending_.erase(0, end_pos + kThinkEnd.size());
+        state_ = State::kContent;
+        quotes_.Reset(raw_, offset + end_pos + kThinkEnd.size());
+        trim_reasoning_separator_ = true;
+      } else {
+        std::size_t held = !recognize_tools_
+                               ? 0
+                               : HeldMarkerPrefix(raw_, raw_.size(),
+                                                  thinking_markers, quotes_);
+        held = std::min(held, pending_.size());
+        for (std::size_t len = std::min(pending_.size(), kThinkEnd.size() - 1);
+             len > 0; --len) {
+          if (kThinkEnd.starts_with(pending_.substr(pending_.size() - len))) {
+            held = std::max(held, len);
+            break;
+          }
+        }
+        const std::size_t ready = pending_.size() - held;
+        pending_.NoteEmitted(ready);
+        if (ready > 0 && !Emit(pending_.substr(0, ready), true)) {
+          return false;
+        }
+        pending_.erase(0, ready);
+        return true;
+      }
+    }
+
+    if (state_ == State::kContent) {
+      if (trim_reasoning_separator_) {
+        const auto content = AfterReasoningSeparator(pending_, markers_);
+        if (content.empty()) {
+          pending_.clear();
+          return true;
+        }
+        pending_.erase(0, pending_.size() - content.size());
+        trim_reasoning_separator_ = false;
+      }
+      if (raw_content_) {
+        return StructuredContent();
+      }
+      const auto offset = pending_offset();
+      const auto found = recognize_tools_
+                             ? EarliestMarker(raw_, markers_, quotes_, offset)
+                             : std::string_view::npos;
+      const std::size_t marker =
+          found == std::string::npos ? std::string::npos : found - offset;
+      if (marker != std::string::npos) {
+        const auto prose =
+            recognize_tools_
+                ? ContentBefore(raw_, offset, found, closers_, quotes_, tools_)
+                : std::string_view(pending_).substr(0, marker);
+        pending_.NoteEmitted(marker);
+        if (!prose.empty() && !Emit(prose, false)) {
+          return false;
+        }
+        hidden_ = pending_.substr(marker);
+        pending_.clear();
+        tool_mode_ = true;
+        return true;
       }
 
-      /// For a cut generation that did not end inside a call: the bytes of
-      /// content Finish drops (see SetCut). A buffered reply strips the same
-      /// bytes, so both transports agree.
-      [[nodiscard]] std::string CutFraming() const {
-        if (tool_mode_ || inkling_ || north_ || gemma4_channels_)
-          return {};
-        const std::string_view held = pending_;
-        return std::string(held.substr(held.size() - CutFramingBytes()));
+      const std::size_t held =
+          recognize_tools_
+              ? std::min(std::max(HeldMarkerPrefix(raw_, raw_.size(), markers_,
+                                                   quotes_),
+                                  FramingHold(raw_, raw_.size(), offset,
+                                              closers_, quotes_, tools_)),
+                         pending_.size())
+              : 0;
+      const std::size_t ready = pending_.size() - held;
+      pending_.NoteEmitted(ready);
+      if (ready > 0 && !Emit(pending_.substr(0, ready), false)) {
+        return false;
       }
+      pending_.erase(0, ready);
+      return true;
+    }
 
-      bool Push(std::string_view bytes, bool final = false,
-                std::optional<TextGenerationBackend::TokenMeta> meta = {}) {
-        // At a cut outside reasoning, a character the limit split and the start
-        // of a tool tag spelling stay behind: they never reach the reply.
-        const bool flush = final && !(cut_ && state_ != State::kThinking &&
-                                      state_ != State::kMuseReasoning);
-        const auto piece =
-            tag_normalizer_.Push(decoder_.Push(bytes, flush), flush);
-        raw_.append(piece);
-        quotes_.Append(piece);
-        if (tool_mode_) {
-          hidden_.append(piece);
-          if (north_) {
-            return PushNorth(final);
+    return true;
+  }
+
+  bool Finish(bool hide_tool_markup, std::string_view content = {},
+              std::string_view reasoning = {}) {
+    if (inkling_) {
+      // PushInkling(true) classifies everything incrementally: channel
+      // bodies were already emitted, complete tool blocks dropped or
+      // fail-closed exactly as the final parse did. Nothing remains to
+      // flush; the final tool parse drives the call deltas, as for Muse.
+      pending_.clear();
+      inkling_block_start_ = std::string_view::npos;
+      return true;
+    }
+    if (north_) {
+      // PushNorth(true) already flushed content and reasoning. Drop any
+      // held action markup; the final tool parse drives the call deltas.
+      pending_.clear();
+      hidden_.clear();
+      tool_mode_ = false;
+      return true;
+    }
+    if (gemma4_channels_) {
+      // PushGemma4(true) already classified every byte: the channels were
+      // emitted as the parser decided them, exactly as ParseGemma4Generation
+      // reads them from raw_. Nothing remains to flush; there is no tool
+      // parse for this family.
+      pending_.clear();
+      return true;
+    }
+    if (tool_mode_ && state_ == State::kThinking) {
+      const auto tail = reasoning.substr(
+          std::min(emitted_reasoning_bytes_, reasoning.size()));
+      return (tail.empty() || Emit(tail, true)) &&
+             (content.empty() || Emit(content, false));
+    }
+    if (tool_only_ && tool_mode_ && hide_tool_markup) {
+      // The prefix was streamed before the first call. Preserve prose between
+      // or after complete calls without exposing their markup or partial calls.
+      const auto offset = std::min(emitted_content_bytes_, content.size());
+      const auto tail = content.substr(offset);
+      return tail.empty() || Emit(tail, false);
+    }
+    if (raw_content_ && !structured_started_ && hide_tool_markup) {
+      pending_.clear();
+      return true;
+    }
+    if (state_ == State::kMuseTool || state_ == State::kMuseDone) {
+      pending_.clear();
+      return true;
+    }
+    if (!tool_mode_) {
+      // The start of a framing tag at a token-limit cut is not prose.
+      const std::size_t cut_bytes = CutFramingBytes();
+      if (pending_.size() > cut_bytes) {
+        // With tools declared, the closing tags the model repeats after a call
+        // are markup; a client must never store them as assistant prose (#383).
+        const auto offset = pending_offset();
+        const auto text =
+            recognize_tools_ && state_ == State::kContent
+                ? ContentBefore(raw_, offset, raw_.size() - cut_bytes, closers_,
+                                quotes_, tools_)
+                : std::string_view(pending_).substr(
+                      0, pending_.size() - cut_bytes);
+        const bool is_reasoning =
+            state_ == State::kThinking || state_ == State::kMuseReasoning;
+        pending_.NoteEmitted(pending_.size());
+        const bool emitted = Emit(text, is_reasoning);
+        pending_.clear();
+        if (!emitted) {
+          return false;
+        }
+      }
+      pending_.clear();
+      return true;
+    }
+    if (!hide_tool_markup && !hidden_.empty()) {
+      return Emit(hidden_, false);
+    }
+    return true;
+  }
+
+  [[nodiscard]] std::string_view raw() const noexcept { return raw_; }
+  [[nodiscard]] bool in_tools() const noexcept { return tool_mode_; }
+  /// Logprobs reports for the last emission, in token order.
+  std::vector<sampling::CapturedTokenLogprobs> take_emitted_logprobs() {
+    return pending_.TakeEmitted();
+  }
+
+  // `pending_` always holds a suffix of what the model generated, so the
+  // context of a marker inside it is decided against the whole response.
+  [[nodiscard]] std::size_t pending_offset() const noexcept {
+    return raw_.size() - pending_.size();
+  }
+
+private:
+  // How many bytes at the end of pending_ are the cut-off start of a framing
+  // tag: none unless the token limit ended the generation. pending_ holds
+  // only what the filter kept back as possible framing, so a tail of it that
+  // starts a tag and stops is framing the limit cut. A channel header that
+  // never completed is framing as a whole.
+  [[nodiscard]] std::size_t CutFramingBytes() const {
+    if (!cut_ || state_ == State::kThinking || state_ == State::kMuseReasoning)
+      return 0;
+    if (state_ == State::kMuseHeader)
+      return pending_.size();
+    std::size_t bytes = std::max(HeldLiteralPrefix(pending_, kThinkStart),
+                                 HeldLiteralPrefix(pending_, kThinkEnd));
+    if (recognize_tools_) {
+      for (const auto marker : markers_)
+        bytes = std::max(bytes, HeldLiteralPrefix(pending_, marker));
+      for (const auto closer : closers_)
+        bytes = std::max(bytes, HeldLiteralPrefix(pending_, closer));
+    }
+    if (muse_channels_) {
+      for (const auto tag : {kMuseStart, kMuseEom, kMuseEot, kAtemMarker})
+        bytes = std::max(bytes, HeldLiteralPrefix(pending_, tag));
+    }
+    return bytes;
+  }
+
+  bool Emit(std::string_view piece, bool reasoning) {
+    if (!emit_piece_(piece, reasoning))
+      return false;
+    if (reasoning)
+      emitted_reasoning_bytes_ += piece.size();
+    return true;
+  }
+
+  bool StructuredContent() {
+    if (tool_only_) {
+      const auto offset = pending_offset();
+      const auto found = EarliestMarker(raw_, markers_, quotes_, offset);
+      const auto start =
+          found == std::string::npos ? std::string::npos : found - offset;
+      if (start != std::string::npos) {
+        const auto prose =
+            ContentBefore(raw_, offset, found, closers_, quotes_, tools_);
+        pending_.NoteEmitted(start);
+        if (!prose.empty() && !Emit(prose, false)) {
+          return false;
+        }
+        emitted_content_bytes_ += prose.size();
+        hidden_ = pending_.substr(start);
+        pending_.clear();
+        tool_mode_ = true;
+        return true;
+      }
+      const auto held = std::min(
+          std::max(HeldMarkerPrefix(raw_, raw_.size(), markers_, quotes_),
+                   FramingHold(raw_, raw_.size(), offset, closers_, quotes_,
+                               tools_)),
+          pending_.size());
+      const auto ready = pending_.size() - held;
+      if (ready) {
+        const auto text = ContentBefore(raw_, offset, offset + ready, closers_,
+                                        quotes_, tools_);
+        pending_.NoteEmitted(text.size());
+        if (!text.empty() && !Emit(text, false)) {
+          return false;
+        }
+        emitted_content_bytes_ += text.size();
+      }
+      pending_.erase(0, ready);
+      return true;
+    }
+    if (!structured_started_) {
+      const auto content = Trim(pending_);
+      if (content.empty() || (ToolMarkerPrefix(content, markers_) &&
+                              EarliestMarker(content, markers_, quotes_) != 0))
+        return true;
+      structured_started_ = true;
+      if (EarliestMarker(content, markers_, quotes_) == 0) {
+        tool_mode_ = true;
+        hidden_ = std::exchange(pending_, {});
+        return true;
+      }
+    }
+    // The clear below drops the queue, so move this emission's reports out
+    // first; the whole tail is content here. Copy the text instead of
+    // exchanging: the pending emission's reports must survive on `pending_`
+    // until the transport takes them.
+    pending_.NoteEmitted(pending_.size());
+    std::string text = pending_;
+    pending_.clear();
+    return text.empty() || Emit(text, false);
+  }
+  bool PushMuse(bool final) {
+    while (true) {
+      if (state_ == State::kMuseDone) {
+        return true;
+      }
+      if (state_ == State::kMuseHeader) {
+        const auto header = ClassifyMuseHeader(pending_);
+        if (header.need_more && (!final || cut_)) {
+          return true;
+        }
+        if (header.need_more || header.not_header || header.consumed == 0) {
+          state_ = State::kMuseContent;
+          continue;
+        }
+        const std::string recipient = header.recipient;
+        pending_.erase(0, header.consumed);
+        const bool self = recipient == "self";
+        const bool user = recipient.empty() || recipient == "user";
+        if (self && extract_reasoning_) {
+          state_ = State::kMuseReasoning;
+        } else if (self || user || !recognize_tools_) {
+          // No tool recognition: the buffered parse keeps a tool-recipient
+          // body as content, so the stream does too.
+          state_ = State::kMuseContent;
+        } else {
+          state_ = State::kMuseTool;
+        }
+        continue;
+      }
+      if (state_ == State::kMuseTool) {
+        const auto cut = FindMuseEnd(pending_);
+        if (cut.kind == MuseEnd::kNone) {
+          const std::size_t held =
+              std::max(HeldLiteralPrefix(pending_, kMuseEom),
+                       HeldLiteralPrefix(pending_, kMuseEot));
+          if (pending_.size() > held) {
+            pending_.erase(0, pending_.size() - held);
           }
           return true;
         }
-        pending_.append(piece);
-        pending_.NotePiece(piece.size(), std::move(meta));
-        if (muse_channels_) {
-          return PushMuse(final);
+        pending_.erase(0,
+                       cut.pos + (cut.kind == MuseEnd::kEom ? kMuseEom.size()
+                                                            : kMuseEot.size()));
+        if (cut.kind == MuseEnd::kEot) {
+          state_ = State::kMuseDone;
+          pending_.clear();
+          return true;
         }
-        if (gemma4_channels_) {
-          return PushGemma4(final);
+        state_ = State::kMuseHeader;
+        continue;
+      }
+      const bool reasoning = state_ == State::kMuseReasoning;
+      const auto cut = FindMuseEnd(pending_);
+      if (cut.kind != MuseEnd::kNone) {
+        pending_.NoteEmitted(cut.pos);
+        if (cut.pos > 0 &&
+            !Emit(std::string_view(pending_).substr(0, cut.pos), reasoning)) {
+          return false;
         }
-        if (inkling_) {
-          return PushInkling(final);
+        const std::size_t marker =
+            cut.kind == MuseEnd::kEom ? kMuseEom.size() : kMuseEot.size();
+        pending_.erase(0, cut.pos + marker);
+        if (cut.kind == MuseEnd::kEot) {
+          state_ = State::kMuseDone;
+          pending_.clear();
+          return true;
         }
-        if (north_) {
-          return PushNorth(final);
-        }
-        if (reasoning_start_) {
-          // A prompt-opened reasoning phase may still emit its opening tag.
-          // Match the buffered parser without exposing a split opener as
-          // thought.
-          if (!final && kThinkStart.starts_with(pending_) &&
-              pending_.size() < kThinkStart.size())
-            return true;
-          if (pending_.starts_with(kThinkStart))
-            pending_.erase(0, kThinkStart.size());
-          reasoning_start_ = false;
-        }
-        if (raw_content_ && state_ == State::kContent &&
-            !trim_reasoning_separator_)
-          return StructuredContent();
+        state_ = State::kMuseHeader;
+        continue;
+      }
+      std::size_t held = std::max(HeldLiteralPrefix(pending_, kMuseEom),
+                                  HeldLiteralPrefix(pending_, kMuseEot));
+      // Delay a partial ATEM marker, then emit it. Tool turns are a
+      // recipient, not this marker appearing inside self/user text.
+      held = std::max(held, HeldLiteralPrefix(pending_, kAtemMarker));
+      const std::size_t ready = pending_.size() - held;
+      pending_.NoteEmitted(ready);
+      if (ready > 0 &&
+          !Emit(std::string_view(pending_).substr(0, ready), reasoning)) {
+        return false;
+      }
+      pending_.erase(0, ready);
+      return true;
+    }
+  }
 
-        if (state_ == State::kInitial) {
-          constexpr std::string_view kThinkStart = "<think>";
-          std::string_view view = pending_;
-          while (!view.empty() &&
-                 std::isspace(static_cast<unsigned char>(view.front())) != 0) {
-            view.remove_prefix(1);
-          }
-          if (view.empty()) {
-            return true;
-          }
-          if (kThinkStart.starts_with(view)) {
-            if (view == kThinkStart) {
-              state_ = State::kThinking;
-              pending_.clear();
-            }
-            return true;
-          }
-          if (view.starts_with(kThinkStart)) {
-            // A buffered result arrives as one piece: the opening tag together
-            // with the reasoning after it.
-            state_ = State::kThinking;
-            pending_.erase(0,
-                           pending_.size() - view.size() + kThinkStart.size());
-          } else {
-            state_ = State::kContent;
-          }
+  // Longest suffix of `view` that is a proper prefix of a North tag: those
+  // bytes may still grow into the tag, so they are held, never emitted.
+  static std::size_t NorthHeldSuffix(std::string_view view) {
+    std::size_t held = 0;
+    for (const std::string_view tag :
+         {kNorthThinkClose, kNorthCallOpen, kNorthTextOpen, kNorthTextClose}) {
+      for (std::size_t len = std::min(view.size(), tag.size() - 1); len > 0;
+           --len) {
+        if (tag.starts_with(view.substr(view.size() - len))) {
+          held = std::max(held, len);
+          break;
         }
+      }
+    }
+    return held;
+  }
 
-        if (state_ == State::kThinking) {
-          constexpr std::string_view kThinkEnd = "</think>";
-          const auto offset = pending_offset();
-          const auto think_found = raw_.find(kThinkEnd, offset);
-          const std::size_t end_pos = think_found == std::string::npos
-                                          ? std::string::npos
-                                          : think_found - offset;
-          const auto thinking_markers =
-              raw_content_ ? ReasoningToolMarkers(markers_, format_) : markers_;
-          const auto found =
-              !recognize_tools_ ? std::string::npos
-              : raw_content_
-                  ? ReasoningToolMarker(raw_, thinking_markers, quotes_, offset)
-                  : EarliestMarker(raw_, thinking_markers, quotes_, offset);
-          const std::size_t marker =
-              found == std::string::npos ? std::string::npos : found - offset;
-          if (marker < end_pos) {
-            pending_.NoteEmitted(marker);
-            if (marker > 0 && !Emit(pending_.substr(0, marker), true))
-              return false;
-            hidden_ = pending_.substr(marker);
+  bool EmitNorthReason(std::string_view piece, bool end) {
+    north_reason_pending_.append(piece);
+    if (!north_reason_started_) {
+      std::size_t lead = 0;
+      while (lead < north_reason_pending_.size() &&
+             std::isspace(static_cast<unsigned char>(
+                 north_reason_pending_[lead])) != 0) {
+        ++lead;
+      }
+      if (lead == north_reason_pending_.size()) {
+        if (end) {
+          north_reason_pending_.clear();
+        }
+        return true;
+      }
+      north_reason_pending_.erase(0, lead);
+      north_reason_started_ = true;
+    }
+    std::size_t keep = north_reason_pending_.size();
+    while (keep > 0 && std::isspace(static_cast<unsigned char>(
+                           north_reason_pending_[keep - 1])) != 0) {
+      --keep;
+    }
+    if (keep > 0 &&
+        !Emit(std::string_view(north_reason_pending_).substr(0, keep), true)) {
+      return false;
+    }
+    north_reason_pending_.erase(0, keep);
+    if (end) {
+      north_reason_pending_.clear();
+      north_reason_started_ = false;
+    }
+    return true;
+  }
+
+  bool EnterNorthAction() {
+    hidden_.assign(std::string_view(pending_));
+    pending_.clear();
+    tool_mode_ = true;
+    state_ = State::kNorthAction;
+    return true;
+  }
+
+  // North Mini Code block stream (see ParseNorthGeneration): route the
+  // thinking body to reasoning, the text body to content, and hide the
+  // action block when tools are recognized. Tags are consumed whole, so
+  // chunk boundaries inside a tag never leak; the final parse stays
+  // authoritative for the calls.
+  bool PushNorth(bool final) {
+    while (true) {
+      const std::string_view view = std::string_view(pending_);
+      if (state_ == State::kNorthReasoning) {
+        const auto think_end = view.find(kNorthThinkClose);
+        const auto action = recognize_tools_ ? view.find(kNorthCallOpen)
+                                             : std::string_view::npos;
+        if (action < think_end) {
+          pending_.NoteEmitted(action);
+          if (!EmitNorthReason(view.substr(0, action), true)) {
+            return false;
+          }
+          pending_.erase(0, action + kNorthCallOpen.size());
+          EnterNorthAction();
+          continue;
+        }
+        if (think_end != std::string_view::npos) {
+          pending_.NoteEmitted(think_end);
+          if (!EmitNorthReason(view.substr(0, think_end), true)) {
+            return false;
+          }
+          pending_.erase(0, think_end + kNorthThinkClose.size());
+          state_ = State::kNorthContentStart;
+          continue;
+        }
+        if (final) {
+          pending_.NoteEmitted(view.size());
+          if (!EmitNorthReason(view, true)) {
+            return false;
+          }
+          pending_.clear();
+          return true;
+        }
+        const std::size_t ready = view.size() - NorthHeldSuffix(view);
+        pending_.NoteEmitted(ready);
+        if (ready > 0 && !EmitNorthReason(view.substr(0, ready), false)) {
+          return false;
+        }
+        pending_.erase(0, ready);
+        return true;
+      }
+      if (state_ == State::kNorthAction) {
+        const auto close = tokenization::FindNorthActionClose(hidden_, 0);
+        if (close == std::string_view::npos) {
+          if (final) {
+            hidden_.clear();
+            tool_mode_ = false;
             pending_.clear();
-            tool_mode_ = true;
-            return true;
           }
-          if (end_pos != std::string::npos) {
-            pending_.NoteEmitted(end_pos);
-            if (end_pos > 0 && !Emit(pending_.substr(0, end_pos), true)) {
-              return false;
-            }
-            pending_.erase(0, end_pos + kThinkEnd.size());
-            state_ = State::kContent;
-            quotes_.Reset(raw_, offset + end_pos + kThinkEnd.size());
-            trim_reasoning_separator_ = true;
-          } else {
-            std::size_t held =
-                !recognize_tools_ ? 0
-                                  : HeldMarkerPrefix(raw_, raw_.size(),
-                                                     thinking_markers, quotes_);
-            held = std::min(held, pending_.size());
-            for (std::size_t len =
-                     std::min(pending_.size(), kThinkEnd.size() - 1);
-                 len > 0; --len) {
-              if (kThinkEnd.starts_with(
-                      pending_.substr(pending_.size() - len))) {
-                held = std::max(held, len);
-                break;
-              }
-            }
-            const std::size_t ready = pending_.size() - held;
+          return true;
+        }
+        std::string tail = hidden_.substr(close + kNorthCallClose.size());
+        hidden_.clear();
+        tool_mode_ = false;
+        pending_ = tail;
+        state_ = State::kNorthContentStart;
+        continue;
+      }
+      if (state_ == State::kNorthContentStart) {
+        if (view.empty() && !final) {
+          return true;
+        }
+        if (view.starts_with(kNorthTextOpen)) {
+          pending_.erase(0, kNorthTextOpen.size());
+          north_in_text_block_ = true;
+          state_ = State::kNorthContent;
+          continue;
+        }
+        if (recognize_tools_ && view.starts_with(kNorthCallOpen)) {
+          pending_.erase(0, kNorthCallOpen.size());
+          EnterNorthAction();
+          continue;
+        }
+        if (!view.empty() && !final &&
+            (kNorthTextOpen.starts_with(view) ||
+             (recognize_tools_ && kNorthCallOpen.starts_with(view)))) {
+          return true;
+        }
+        north_in_text_block_ = false;
+        state_ = State::kNorthContent;
+        continue;
+      }
+      if (state_ == State::kNorthContent) {
+        const auto text_end = view.find(kNorthTextClose);
+        const auto text_open = north_in_text_block_ ? std::string_view::npos
+                                                    : view.find(kNorthTextOpen);
+        const auto action = recognize_tools_ ? view.find(kNorthCallOpen)
+                                             : std::string_view::npos;
+        if (text_open != std::string_view::npos && text_open < text_end &&
+            text_open < action) {
+          pending_.NoteEmitted(text_open);
+          if (text_open > 0 && !Emit(view.substr(0, text_open), false)) {
+            return false;
+          }
+          pending_.erase(0, text_open + kNorthTextOpen.size());
+          north_in_text_block_ = true;
+          continue;
+        }
+        if (action < text_end && action < text_open) {
+          pending_.NoteEmitted(action);
+          if (action > 0 && !Emit(view.substr(0, action), false)) {
+            return false;
+          }
+          pending_.erase(0, action + kNorthCallOpen.size());
+          EnterNorthAction();
+          continue;
+        }
+        if (text_end != std::string_view::npos) {
+          pending_.NoteEmitted(text_end);
+          if (text_end > 0 && !Emit(view.substr(0, text_end), false)) {
+            return false;
+          }
+          pending_.erase(0, text_end + kNorthTextClose.size());
+          north_in_text_block_ = false;
+          state_ = State::kNorthContentStart;
+          continue;
+        }
+        if (final) {
+          pending_.NoteEmitted(view.size());
+          if (!view.empty() && !Emit(view, false)) {
+            return false;
+          }
+          pending_.clear();
+          return true;
+        }
+        const std::size_t ready = view.size() - NorthHeldSuffix(view);
+        pending_.NoteEmitted(ready);
+        if (ready > 0 && !Emit(view.substr(0, ready), false)) {
+          return false;
+        }
+        pending_.erase(0, ready);
+        return true;
+      }
+      if (state_ == State::kNorthDone) {
+        state_ = State::kNorthContentStart;
+        continue;
+      }
+      pending_.clear();
+      return true;
+    }
+  }
+
+  // Gemma 4 thought channel (see ParseGemma4Generation): classify the text
+  // incrementally through the model's own parser, emit reasoning and content
+  // as they are decided. Only bytes that cannot still complete the next
+  // channel marker are fed, so a marker never splits across pieces into the
+  // reply; the held suffix stays in pending_ with its piece reports and
+  // leaves on a later emission. Within one delta the channels keep the
+  // parser's phase order: content precedes reasoning only when the block
+  // opens inside the chunk. Content goes through the tool-call stream, which
+  // drops complete `<|tool_call>` blocks from what the reply streams, and
+  // both channels go through their control-marker filter, which drops the
+  // template's `<|...>` / `<...|>` markers and ends the reply at
+  // `<|tool_response>` exactly as the buffered parse does.
+  bool PushGemma4(bool final) {
+    const bool in_reasoning = gemma4_parser_.in_reasoning();
+    const std::string_view marker = in_reasoning ? kGemma4Close : kGemma4Open;
+    const std::size_t hold =
+        std::min(models::gemma4::ReasoningChannelParser::HeldBackLength(
+                     pending_, marker),
+                 pending_.size());
+    const std::size_t safe = pending_.size() - hold;
+    const auto delta =
+        gemma4_parser_.Push(std::string_view(pending_).substr(0, safe));
+    pending_.NoteEmitted(safe);
+    pending_.erase(0, safe);
+    const auto emit_reasoning = [&](std::string_view text) {
+      const std::string visible = gemma4_reasoning_markers_.Push(text, false);
+      return visible.empty() || Emit(visible, true);
+    };
+    const auto emit_content = [&](std::string_view text) {
+      const std::string visible = gemma4_content_markers_.Push(
+          gemma4_tool_stream_.Push(text, false), false);
+      return visible.empty() || Emit(visible, false);
+    };
+    if (in_reasoning) {
+      if (!delta.reasoning.empty() && !emit_reasoning(delta.reasoning)) {
+        return false;
+      }
+      if (!delta.content.empty() && !emit_content(delta.content)) {
+        return false;
+      }
+    } else {
+      if (!delta.content.empty() && !emit_content(delta.content)) {
+        return false;
+      }
+      if (!delta.reasoning.empty() && !emit_reasoning(delta.reasoning)) {
+        return false;
+      }
+    }
+    if (final) {
+      if (!pending_.empty()) {
+        // The held suffix can no longer complete a marker. Feed it and
+        // release whatever the parser still holds back itself.
+        const std::size_t rest = pending_.size();
+        const auto tail = gemma4_parser_.Push(pending_);
+        pending_.NoteEmitted(rest);
+        pending_.clear();
+        if (!tail.reasoning.empty() && !emit_reasoning(tail.reasoning)) {
+          return false;
+        }
+        if (!tail.content.empty() && !emit_content(tail.content)) {
+          return false;
+        }
+        const auto tail_end = gemma4_parser_.Finish();
+        if (!tail_end.reasoning.empty() &&
+            !emit_reasoning(tail_end.reasoning)) {
+          return false;
+        }
+        if (!tail_end.content.empty() && !emit_content(tail_end.content)) {
+          return false;
+        }
+      } else {
+        const auto tail_end = gemma4_parser_.Finish();
+        if (!tail_end.reasoning.empty() &&
+            !emit_reasoning(tail_end.reasoning)) {
+          return false;
+        }
+        if (!tail_end.content.empty() && !emit_content(tail_end.content)) {
+          return false;
+        }
+      }
+      // The tool-call stream releases what it still holds (an unterminated
+      // block is the content the final parse also keeps) and the marker
+      // filters release their own undecided tails.
+      const std::string flushed = gemma4_content_markers_.Push(
+          gemma4_tool_stream_.Push({}, true), true);
+      if (!flushed.empty() && !Emit(flushed, false)) {
+        return false;
+      }
+      const std::string flushed_reasoning =
+          gemma4_reasoning_markers_.Push({}, true);
+      if (!flushed_reasoning.empty() && !Emit(flushed_reasoning, true)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Inkling 2 block stream (see ParseInklingGeneration): strip the framing,
+  // route thinking bodies to reasoning and text bodies to content, and hide
+  // tool blocks. Only END-closed blocks are consumed, so chunk boundaries
+  // inside tags or JSON never emit a partial block; the per-piece tool parse
+  // re-reads raw_ and the final parse stays authoritative. Every emission
+  // matches the buffered parse byte for byte: valid tool blocks are dropped,
+  // everything else fail-closes to content.
+  bool PushInkling(bool final) {
+    while (true) {
+      if (state_ == State::kInklingHeader) {
+        const std::string_view view = std::string_view(pending_);
+        const std::size_t header = view.find(kInklingHeader);
+        if (header == std::string_view::npos) {
+          if (!final) {
+            // Prose is content, but a tail that could still grow into a
+            // special tag is held back, so a split tag is never leaked
+            // before the next piece disambiguates it.
+            const std::size_t held = InklingPartialTagHeld(view);
+            const std::size_t ready = view.size() - held;
             pending_.NoteEmitted(ready);
-            if (ready > 0 && !Emit(pending_.substr(0, ready), true)) {
+            if (ready > 0 && !Emit(view.substr(0, ready), false)) {
               return false;
             }
             pending_.erase(0, ready);
             return true;
           }
-        }
-
-        if (state_ == State::kContent) {
-          if (trim_reasoning_separator_) {
-            const auto content = AfterReasoningSeparator(pending_, markers_);
-            if (content.empty()) {
-              pending_.clear();
-              return true;
-            }
-            pending_.erase(0, pending_.size() - content.size());
-            trim_reasoning_separator_ = false;
-          }
-          if (raw_content_) {
-            return StructuredContent();
-          }
-          const auto offset = pending_offset();
-          const auto found =
-              recognize_tools_ ? EarliestMarker(raw_, markers_, quotes_, offset)
-                               : std::string_view::npos;
-          const std::size_t marker =
-              found == std::string::npos ? std::string::npos : found - offset;
-          if (marker != std::string::npos) {
-            const auto prose =
-                recognize_tools_ ? ContentBefore(raw_, offset, found, closers_,
-                                                 quotes_, tools_)
-                                 : std::string_view(pending_).substr(0, marker);
-            pending_.NoteEmitted(marker);
-            if (!prose.empty() && !Emit(prose, false)) {
-              return false;
-            }
-            hidden_ = pending_.substr(marker);
-            pending_.clear();
-            tool_mode_ = true;
-            return true;
-          }
-
-          const std::size_t held =
-              recognize_tools_
-                  ? std::min(std::max(HeldMarkerPrefix(raw_, raw_.size(),
-                                                       markers_, quotes_),
-                                      FramingHold(raw_, raw_.size(), offset,
-                                                  closers_, quotes_, tools_)),
-                             pending_.size())
-                  : 0;
-          const std::size_t ready = pending_.size() - held;
-          pending_.NoteEmitted(ready);
-          if (ready > 0 && !Emit(pending_.substr(0, ready), false)) {
+          // No header at the end of the turn: prose is content, as in the
+          // buffered parse; a trailing partial tag is cut-off framing.
+          const std::string_view stripped = StripInklingPartialTag(view);
+          if (!stripped.empty() && !Emit(stripped, false)) {
             return false;
           }
-          pending_.erase(0, ready);
-          return true;
-        }
-
-        return true;
-      }
-
-      bool Finish(bool hide_tool_markup, std::string_view content = {},
-                  std::string_view reasoning = {}) {
-        if (inkling_) {
-          // PushInkling(true) classifies everything incrementally: channel
-          // bodies were already emitted, complete tool blocks dropped or
-          // fail-closed exactly as the final parse did. Nothing remains to
-          // flush; the final tool parse drives the call deltas, as for Muse.
-          pending_.clear();
-          inkling_block_start_ = std::string_view::npos;
-          return true;
-        }
-        if (north_) {
-          // PushNorth(true) already flushed content and reasoning. Drop any
-          // held action markup; the final tool parse drives the call deltas.
-          pending_.clear();
-          hidden_.clear();
-          tool_mode_ = false;
-          return true;
-        }
-        if (gemma4_channels_) {
-          // PushGemma4(true) already classified every byte: the channels were
-          // emitted as the parser decided them, exactly as
-          // ParseGemma4Generation reads them from raw_. Nothing remains to
-          // flush; there is no tool parse for this family.
           pending_.clear();
           return true;
         }
-        if (tool_mode_ && state_ == State::kThinking) {
-          const auto tail = reasoning.substr(
-              std::min(emitted_reasoning_bytes_, reasoning.size()));
-          return (tail.empty() || Emit(tail, true)) &&
-                 (content.empty() || Emit(content, false));
-        }
-        if (tool_only_ && tool_mode_ && hide_tool_markup) {
-          // The prefix was streamed before the first call. Preserve prose
-          // between or after complete calls without exposing their markup or
-          // partial calls.
-          const auto offset = std::min(emitted_content_bytes_, content.size());
-          const auto tail = content.substr(offset);
-          return tail.empty() || Emit(tail, false);
-        }
-        if (raw_content_ && !structured_started_ && hide_tool_markup) {
-          pending_.clear();
-          return true;
-        }
-        if (state_ == State::kMuseTool || state_ == State::kMuseDone) {
-          pending_.clear();
-          return true;
-        }
-        if (!tool_mode_) {
-          // The start of a framing tag at a token-limit cut is not prose.
-          const std::size_t cut_bytes = CutFramingBytes();
-          if (pending_.size() > cut_bytes) {
-            // With tools declared, the closing tags the model repeats after a
-            // call are markup; a client must never store them as assistant
-            // prose (#383).
-            const auto offset = pending_offset();
-            const auto text =
-                recognize_tools_ && state_ == State::kContent
-                    ? ContentBefore(raw_, offset, raw_.size() - cut_bytes,
-                                    closers_, quotes_, tools_)
-                    : std::string_view(pending_).substr(
-                          0, pending_.size() - cut_bytes);
-            const bool is_reasoning =
-                state_ == State::kThinking || state_ == State::kMuseReasoning;
-            pending_.NoteEmitted(pending_.size());
-            const bool emitted = Emit(text, is_reasoning);
-            pending_.clear();
-            if (!emitted) {
-              return false;
-            }
-          }
-          pending_.clear();
-          return true;
-        }
-        if (!hide_tool_markup && !hidden_.empty()) {
-          return Emit(hidden_, false);
-        }
-        return true;
-      }
-
-      [[nodiscard]] std::string_view raw() const noexcept { return raw_; }
-      [[nodiscard]] bool in_tools() const noexcept { return tool_mode_; }
-      /// Logprobs reports for the last emission, in token order.
-      std::vector<sampling::CapturedTokenLogprobs> take_emitted_logprobs() {
-        return pending_.TakeEmitted();
-      }
-
-      // `pending_` always holds a suffix of what the model generated, so the
-      // context of a marker inside it is decided against the whole response.
-      [[nodiscard]] std::size_t pending_offset() const noexcept {
-        return raw_.size() - pending_.size();
-      }
-
-    private:
-      // How many bytes at the end of pending_ are the cut-off start of a
-      // framing tag: none unless the token limit ended the generation. pending_
-      // holds only what the filter kept back as possible framing, so a tail of
-      // it that starts a tag and stops is framing the limit cut. A channel
-      // header that never completed is framing as a whole.
-      [[nodiscard]] std::size_t CutFramingBytes() const {
-        if (!cut_ || state_ == State::kThinking ||
-            state_ == State::kMuseReasoning)
-          return 0;
-        if (state_ == State::kMuseHeader)
-          return pending_.size();
-        std::size_t bytes = std::max(HeldLiteralPrefix(pending_, kThinkStart),
-                                     HeldLiteralPrefix(pending_, kThinkEnd));
-        if (recognize_tools_) {
-          for (const auto marker : markers_)
-            bytes = std::max(bytes, HeldLiteralPrefix(pending_, marker));
-          for (const auto closer : closers_)
-            bytes = std::max(bytes, HeldLiteralPrefix(pending_, closer));
-        }
-        if (muse_channels_) {
-          for (const auto tag : {kMuseStart, kMuseEom, kMuseEot, kAtemMarker})
-            bytes = std::max(bytes, HeldLiteralPrefix(pending_, tag));
-        }
-        return bytes;
-      }
-
-      bool Emit(std::string_view piece, bool reasoning) {
-        if (!emit_piece_(piece, reasoning))
-          return false;
-        if (reasoning)
-          emitted_reasoning_bytes_ += piece.size();
-        return true;
-      }
-
-      bool StructuredContent() {
-        if (tool_only_) {
-          const auto offset = pending_offset();
-          const auto found = EarliestMarker(raw_, markers_, quotes_, offset);
-          const auto start =
-              found == std::string::npos ? std::string::npos : found - offset;
-          if (start != std::string::npos) {
-            const auto prose =
-                ContentBefore(raw_, offset, found, closers_, quotes_, tools_);
-            pending_.NoteEmitted(start);
-            if (!prose.empty() && !Emit(prose, false)) {
-              return false;
-            }
-            emitted_content_bytes_ += prose.size();
-            hidden_ = pending_.substr(start);
-            pending_.clear();
-            tool_mode_ = true;
-            return true;
-          }
-          const auto held = std::min(
-              std::max(HeldMarkerPrefix(raw_, raw_.size(), markers_, quotes_),
-                       FramingHold(raw_, raw_.size(), offset, closers_, quotes_,
-                                   tools_)),
-              pending_.size());
-          const auto ready = pending_.size() - held;
-          if (ready) {
-            const auto text = ContentBefore(raw_, offset, offset + ready,
-                                            closers_, quotes_, tools_);
-            pending_.NoteEmitted(text.size());
-            if (!text.empty() && !Emit(text, false)) {
-              return false;
-            }
-            emitted_content_bytes_ += text.size();
-          }
-          pending_.erase(0, ready);
-          return true;
-        }
-        if (!structured_started_) {
-          const auto content = Trim(pending_);
-          if (content.empty() ||
-              (ToolMarkerPrefix(content, markers_) &&
-               EarliestMarker(content, markers_, quotes_) != 0))
-            return true;
-          structured_started_ = true;
-          if (EarliestMarker(content, markers_, quotes_) == 0) {
-            tool_mode_ = true;
-            hidden_ = std::exchange(pending_, {});
-            return true;
-          }
-        }
-        // The clear below drops the queue, so move this emission's reports out
-        // first; the whole tail is content here. Copy the text instead of
-        // exchanging: the pending emission's reports must survive on `pending_`
-        // until the transport takes them.
-        pending_.NoteEmitted(pending_.size());
-        std::string text = pending_;
-        pending_.clear();
-        return text.empty() || Emit(text, false);
-      }
-      bool PushMuse(bool final) {
-        while (true) {
-          if (state_ == State::kMuseDone) {
-            return true;
-          }
-          if (state_ == State::kMuseHeader) {
-            const auto header = ClassifyMuseHeader(pending_);
-            if (header.need_more && (!final || cut_)) {
-              return true;
-            }
-            if (header.need_more || header.not_header || header.consumed == 0) {
-              state_ = State::kMuseContent;
-              continue;
-            }
-            const std::string recipient = header.recipient;
-            pending_.erase(0, header.consumed);
-            const bool self = recipient == "self";
-            const bool user = recipient.empty() || recipient == "user";
-            if (self && extract_reasoning_) {
-              state_ = State::kMuseReasoning;
-            } else if (self || user || !recognize_tools_) {
-              // No tool recognition: the buffered parse keeps a tool-recipient
-              // body as content, so the stream does too.
-              state_ = State::kMuseContent;
-            } else {
-              state_ = State::kMuseTool;
-            }
-            continue;
-          }
-          if (state_ == State::kMuseTool) {
-            const auto cut = FindMuseEnd(pending_);
-            if (cut.kind == MuseEnd::kNone) {
-              const std::size_t held =
-                  std::max(HeldLiteralPrefix(pending_, kMuseEom),
-                           HeldLiteralPrefix(pending_, kMuseEot));
-              if (pending_.size() > held) {
-                pending_.erase(0, pending_.size() - held);
-              }
-              return true;
-            }
-            pending_.erase(
-                0, cut.pos + (cut.kind == MuseEnd::kEom ? kMuseEom.size()
-                                                        : kMuseEot.size()));
-            if (cut.kind == MuseEnd::kEot) {
-              state_ = State::kMuseDone;
-              pending_.clear();
-              return true;
-            }
-            state_ = State::kMuseHeader;
-            continue;
-          }
-          const bool reasoning = state_ == State::kMuseReasoning;
-          const auto cut = FindMuseEnd(pending_);
-          if (cut.kind != MuseEnd::kNone) {
-            pending_.NoteEmitted(cut.pos);
-            if (cut.pos > 0 &&
-                !Emit(std::string_view(pending_).substr(0, cut.pos),
-                      reasoning)) {
-              return false;
-            }
-            const std::size_t marker =
-                cut.kind == MuseEnd::kEom ? kMuseEom.size() : kMuseEot.size();
-            pending_.erase(0, cut.pos + marker);
-            if (cut.kind == MuseEnd::kEot) {
-              state_ = State::kMuseDone;
-              pending_.clear();
-              return true;
-            }
-            state_ = State::kMuseHeader;
-            continue;
-          }
-          std::size_t held = std::max(HeldLiteralPrefix(pending_, kMuseEom),
-                                      HeldLiteralPrefix(pending_, kMuseEot));
-          // Delay a partial ATEM marker, then emit it. Tool turns are a
-          // recipient, not this marker appearing inside self/user text.
-          held = std::max(held, HeldLiteralPrefix(pending_, kAtemMarker));
-          const std::size_t ready = pending_.size() - held;
-          pending_.NoteEmitted(ready);
-          if (ready > 0 &&
-              !Emit(std::string_view(pending_).substr(0, ready), reasoning)) {
-            return false;
-          }
-          pending_.erase(0, ready);
-          return true;
-        }
-      }
-
-      // Longest suffix of `view` that is a proper prefix of a North tag: those
-      // bytes may still grow into the tag, so they are held, never emitted.
-      static std::size_t NorthHeldSuffix(std::string_view view) {
-        std::size_t held = 0;
-        for (const std::string_view tag : {kNorthThinkClose, kNorthCallOpen,
-                                           kNorthTextOpen, kNorthTextClose}) {
-          for (std::size_t len = std::min(view.size(), tag.size() - 1); len > 0;
-               --len) {
-            if (tag.starts_with(view.substr(view.size() - len))) {
-              held = std::max(held, len);
-              break;
-            }
-          }
-        }
-        return held;
-      }
-
-      bool EmitNorthReason(std::string_view piece, bool end) {
-        north_reason_pending_.append(piece);
-        if (!north_reason_started_) {
-          std::size_t lead = 0;
-          while (lead < north_reason_pending_.size() &&
-                 std::isspace(static_cast<unsigned char>(
-                     north_reason_pending_[lead])) != 0) {
-            ++lead;
-          }
-          if (lead == north_reason_pending_.size()) {
-            if (end) {
-              north_reason_pending_.clear();
-            }
-            return true;
-          }
-          north_reason_pending_.erase(0, lead);
-          north_reason_started_ = true;
-        }
-        std::size_t keep = north_reason_pending_.size();
-        while (keep > 0 && std::isspace(static_cast<unsigned char>(
-                               north_reason_pending_[keep - 1])) != 0) {
-          --keep;
-        }
-        if (keep > 0 &&
-            !Emit(std::string_view(north_reason_pending_).substr(0, keep),
-                  true)) {
+        pending_.NoteEmitted(header);
+        if (header > 0 && !Emit(view.substr(0, header), false)) {
           return false;
         }
-        north_reason_pending_.erase(0, keep);
-        if (end) {
-          north_reason_pending_.clear();
-          north_reason_started_ = false;
-          // Gemma 4 thought channel (see ParseGemma4Generation): classify the
-          // text incrementally through the model's own parser, emit reasoning
-          // and content as they are decided. Only bytes that cannot still
-          // complete the next channel marker are fed, so a marker never splits
-          // across pieces into the reply; the held suffix stays in pending_
-          // with its piece reports and leaves on a later emission. Within one
-          // delta the channels keep the parser's phase order: content precedes
-          // reasoning only when the block opens inside the chunk. Content goes
-          // through the tool-call stream, which drops complete `<|tool_call>`
-          // blocks from what the reply streams, and both channels go through
-          // their control-marker filter, which drops the template's `<|...>` /
-          // `<...|>` markers and ends the reply at
-          // `<|tool_response>` exactly as the buffered parse does.
-          bool PushGemma4(bool final) {
-            const bool in_reasoning = gemma4_parser_.in_reasoning();
-            const std::string_view marker =
-                in_reasoning ? kGemma4Close : kGemma4Open;
-            const std::size_t hold =
-                std::min(models::gemma4::ReasoningChannelParser::HeldBackLength(
-                             pending_, marker),
-                         pending_.size());
-            const std::size_t safe = pending_.size() - hold;
-            const auto delta =
-                gemma4_parser_.Push(std::string_view(pending_).substr(0, safe));
-            pending_.NoteEmitted(safe);
-            pending_.erase(0, safe);
-            const auto emit_reasoning = [&](std::string_view text) {
-              const std::string visible =
-                  gemma4_reasoning_markers_.Push(text, false);
-              return visible.empty() || Emit(visible, true);
-            };
-            const auto emit_content = [&](std::string_view text) {
-              const std::string visible = gemma4_content_markers_.Push(
-                  gemma4_tool_stream_.Push(text, false), false);
-              return visible.empty() || Emit(visible, false);
-            };
-            if (in_reasoning) {
-              if (!delta.reasoning.empty() &&
-                  !emit_reasoning(delta.reasoning)) {
-                return false;
-              }
-              if (!delta.content.empty() && !emit_content(delta.content)) {
-                return false;
-              }
-            } else {
-              if (!delta.content.empty() && !emit_content(delta.content)) {
-                return false;
-              }
-              if (!delta.reasoning.empty() &&
-                  !emit_reasoning(delta.reasoning)) {
-                return false;
-              }
+        inkling_block_start_ = raw_.size() - view.size() + header;
+        pending_.erase(0, header + kInklingHeader.size());
+        state_ = State::kInklingBody;
+        continue;
+      }
+      if (state_ == State::kInklingBody) {
+        const std::string_view view = std::string_view(pending_);
+        if (view.starts_with(kInklingThinking)) {
+          pending_.erase(0, kInklingThinking.size());
+          state_ =
+              inkling_tool_seen_ ? State::kInklingDrop : State::kInklingThink;
+          continue;
+        }
+        if (view.starts_with(kInklingText)) {
+          pending_.erase(0, kInklingText.size());
+          state_ =
+              inkling_tool_seen_ ? State::kInklingDrop : State::kInklingText;
+          continue;
+        }
+        const std::size_t invoke = view.find(kInklingInvoke);
+        const std::size_t end = view.find(kInklingEnd);
+        const bool tool_block = recognize_tools_ &&
+                                invoke != std::string_view::npos &&
+                                (end == std::string_view::npos || invoke < end);
+        if (!tool_block) {
+          // Unknown block kind (or no tools offered): the raw block is
+          // content once it closes; the consumed header is re-emitted
+          // verbatim. A tool name still arriving cannot be told apart from
+          // a partial tag, so an open block is always held, never guessed.
+          if (end == std::string_view::npos) {
+            if (!final) {
+              return true;
             }
-            if (final) {
-              if (!pending_.empty()) {
-                // The held suffix can no longer complete a marker. Feed it and
-                // release whatever the parser still holds back itself.
-                const std::size_t rest = pending_.size();
-                const auto tail = gemma4_parser_.Push(pending_);
-                pending_.NoteEmitted(rest);
+            const std::size_t next = view.find(kInklingHeader);
+            if (next == std::string_view::npos) {
+              // The block runs to the end of the generation. A bare header,
+              // or a tool name cut before its payload tag, is cut-off
+              // framing, as in the buffered parse: nothing is emitted.
+              const std::string_view body = StripInklingPartialTag(view);
+              if (Trim(body).empty() ||
+                  (recognize_tools_ && IsInklingToolNameStart(body, tools_))) {
                 pending_.clear();
-                if (!tail.reasoning.empty() &&
-                    !emit_reasoning(tail.reasoning)) {
-                  return false;
-                }
-                if (!tail.content.empty() && !emit_content(tail.content)) {
-                  return false;
-                }
-                const auto tail_end = gemma4_parser_.Finish();
-                if (!tail_end.reasoning.empty() &&
-                    !emit_reasoning(tail_end.reasoning)) {
-                  return false;
-                }
-                if (!tail_end.content.empty() &&
-                    !emit_content(tail_end.content)) {
-                  return false;
-                }
-              } else {
-                const auto tail_end = gemma4_parser_.Finish();
-                if (!tail_end.reasoning.empty() &&
-                    !emit_reasoning(tail_end.reasoning)) {
-                  return false;
-                }
-                if (!tail_end.content.empty() &&
-                    !emit_content(tail_end.content)) {
-                  return false;
-                }
-              }
-              // The tool-call stream releases what it still holds (an
-              // unterminated block is the content the final parse also keeps)
-              // and the marker filters release their own undecided tails.
-              const std::string flushed = gemma4_content_markers_.Push(
-                  gemma4_tool_stream_.Push({}, true), true);
-              if (!flushed.empty() && !Emit(flushed, false)) {
-                return false;
-              }
-              const std::string flushed_reasoning =
-                  gemma4_reasoning_markers_.Push({}, true);
-              if (!flushed_reasoning.empty() &&
-                  !Emit(flushed_reasoning, true)) {
-                return false;
+                state_ = State::kInklingHeader;
+                return true;
               }
             }
-            return true;
-          }
-
-          bool EnterNorthAction() {
-            hidden_.assign(std::string_view(pending_));
-            pending_.clear();
-            tool_mode_ = true;
-            state_ = State::kNorthAction;
-            return true;
-          }
-
-          // North Mini Code block stream (see ParseNorthGeneration): route the
-          // thinking body to reasoning, the text body to content, and hide the
-          // action block when tools are recognized. Tags are consumed whole, so
-          // chunk boundaries inside a tag never leak; the final parse stays
-          // authoritative for the calls.
-          bool PushNorth(bool final) {
-            while (true) {
-              const std::string_view view = std::string_view(pending_);
-              if (state_ == State::kNorthReasoning) {
-                const auto think_end = view.find(kNorthThinkClose);
-                const auto action = recognize_tools_ ? view.find(kNorthCallOpen)
-                                                     : std::string_view::npos;
-                if (action < think_end) {
-                  pending_.NoteEmitted(action);
-                  if (!EmitNorthReason(view.substr(0, action), true)) {
-                    return false;
-                  }
-                  pending_.erase(0, action + kNorthCallOpen.size());
-                  EnterNorthAction();
-                  continue;
-                }
-                if (think_end != std::string_view::npos) {
-                  pending_.NoteEmitted(think_end);
-                  if (!EmitNorthReason(view.substr(0, think_end), true)) {
-                    return false;
-                  }
-                  pending_.erase(0, think_end + kNorthThinkClose.size());
-                  state_ = State::kNorthContentStart;
-                  continue;
-                }
-                if (final) {
-                  pending_.NoteEmitted(view.size());
-                  if (!EmitNorthReason(view, true)) {
-                    return false;
-                  }
-                  pending_.clear();
-                  return true;
-                }
-                const std::size_t ready = view.size() - NorthHeldSuffix(view);
-                pending_.NoteEmitted(ready);
-                if (ready > 0 &&
-                    !EmitNorthReason(view.substr(0, ready), false)) {
-                  return false;
-                }
-                pending_.erase(0, ready);
-                return true;
-              }
-              if (state_ == State::kNorthAction) {
-                const auto close =
-                    tokenization::FindNorthActionClose(hidden_, 0);
-                if (close == std::string_view::npos) {
-                  if (final) {
-                    hidden_.clear();
-                    tool_mode_ = false;
-                    pending_.clear();
-                  }
-                  return true;
-                }
-                std::string tail =
-                    hidden_.substr(close + kNorthCallClose.size());
-                hidden_.clear();
-                tool_mode_ = false;
-                pending_ = tail;
-                state_ = State::kNorthContentStart;
-                continue;
-              }
-              if (state_ == State::kNorthContentStart) {
-                if (view.empty() && !final) {
-                  return true;
-                }
-                if (view.starts_with(kNorthTextOpen)) {
-                  pending_.erase(0, kNorthTextOpen.size());
-                  north_in_text_block_ = true;
-                  state_ = State::kNorthContent;
-                  continue;
-                }
-                if (recognize_tools_ && view.starts_with(kNorthCallOpen)) {
-                  pending_.erase(0, kNorthCallOpen.size());
-                  EnterNorthAction();
-                  continue;
-                }
-                if (!view.empty() && !final &&
-                    (kNorthTextOpen.starts_with(view) ||
-                     (recognize_tools_ && kNorthCallOpen.starts_with(view)))) {
-                  return true;
-                }
-                north_in_text_block_ = false;
-                state_ = State::kNorthContent;
-                continue;
-              }
-              if (state_ == State::kNorthContent) {
-                const auto text_end = view.find(kNorthTextClose);
-                const auto text_open = north_in_text_block_
-                                           ? std::string_view::npos
-                                           : view.find(kNorthTextOpen);
-                const auto action = recognize_tools_ ? view.find(kNorthCallOpen)
-                                                     : std::string_view::npos;
-                if (text_open != std::string_view::npos &&
-                    text_open < text_end && text_open < action) {
-                  pending_.NoteEmitted(text_open);
-                  if (text_open > 0 &&
-                      !Emit(view.substr(0, text_open), false)) {
-                    return false;
-                  }
-                  pending_.erase(0, text_open + kNorthTextOpen.size());
-                  north_in_text_block_ = true;
-                  continue;
-                }
-                if (action < text_end && action < text_open) {
-                  pending_.NoteEmitted(action);
-                  if (action > 0 && !Emit(view.substr(0, action), false)) {
-                    return false;
-                  }
-                  pending_.erase(0, action + kNorthCallOpen.size());
-                  EnterNorthAction();
-                  continue;
-                }
-                if (text_end != std::string_view::npos) {
-                  pending_.NoteEmitted(text_end);
-                  if (text_end > 0 && !Emit(view.substr(0, text_end), false)) {
-                    return false;
-                  }
-                  pending_.erase(0, text_end + kNorthTextClose.size());
-                  north_in_text_block_ = false;
-                  state_ = State::kNorthContentStart;
-                  continue;
-                }
-                if (final) {
-                  pending_.NoteEmitted(view.size());
-                  if (!view.empty() && !Emit(view, false)) {
-                    return false;
-                  }
-                  pending_.clear();
-                  return true;
-                }
-                const std::size_t ready = view.size() - NorthHeldSuffix(view);
-                pending_.NoteEmitted(ready);
-                if (ready > 0 && !Emit(view.substr(0, ready), false)) {
-                  return false;
-                }
-                pending_.erase(0, ready);
-                return true;
-              }
-              if (state_ == State::kNorthDone) {
-                state_ = State::kNorthContentStart;
-                continue;
-              }
+            std::string raw_block = std::string(kInklingHeader) +
+                                    std::string(next == std::string_view::npos
+                                                    ? view
+                                                    : view.substr(0, next));
+            // Length-cut: a trailing partial tag is cut-off framing, as in
+            // the buffered parse.
+            raw_block.erase(raw_block.size() -
+                            InklingPartialTagHeld(raw_block));
+            if (!Emit(raw_block, false)) {
+              return false;
+            }
+            if (next == std::string_view::npos) {
               pending_.clear();
+              state_ = State::kInklingHeader;
               return true;
             }
+            // The first block ends where the next header starts, exactly as
+            // in the buffered parse; consume that header and classify on.
+            pending_.NoteEmitted(next);
+            pending_.erase(0, next + kInklingHeader.size());
+            continue;
           }
+          const std::string raw_block = std::string(kInklingHeader) +
+                                        std::string(view.substr(0, end)) +
+                                        std::string(kInklingEnd);
+          pending_.NoteEmitted(end);
+          if (!Emit(raw_block, false)) {
+            return false;
+          }
+          pending_.erase(0, end + kInklingEnd.size());
+          state_ = State::kInklingHeader;
+          continue;
+        }
+        pending_.erase(0, invoke + kInklingInvoke.size());
+        state_ = State::kInklingTool;
+        continue;
+      }
+      if (state_ == State::kInklingThink || state_ == State::kInklingText) {
+        const bool reasoning = state_ == State::kInklingThink;
+        const std::string_view view = std::string_view(pending_);
+        const std::size_t end = view.find(kInklingEnd);
+        if (end != std::string_view::npos) {
+          pending_.NoteEmitted(end);
+          if (end > 0 && !Emit(view.substr(0, end), reasoning)) {
+            return false;
+          }
+          pending_.erase(0, end + kInklingEnd.size());
+          state_ = State::kInklingHeader;
+          continue;
+        }
+        if (final) {
+          // Length-cut inside a thinking/text block: the prose stands, but
+          // a trailing partial tag is cut-off framing, as in the buffered
+          // parse.
+          const std::string_view stripped = StripInklingPartialTag(view);
+          pending_.NoteEmitted(stripped.size());
+          if (!stripped.empty() && !Emit(stripped, reasoning)) {
+            return false;
+          }
+          pending_.clear();
+          state_ = State::kInklingHeader;
+          return true;
+        }
+        // A tail that could still grow into a special tag is held back, so
+        // a split tag is never emitted before the next piece (or the final
+        // flush, which drops it) disambiguates it.
+        const std::size_t held = InklingPartialTagHeld(view);
+        const std::size_t ready = view.size() - held;
+        pending_.NoteEmitted(ready);
+        if (ready > 0 && !Emit(view.substr(0, ready), reasoning)) {
+          return false;
+        }
+        pending_.erase(0, ready);
+        return true;
+      }
+      if (state_ == State::kInklingDrop) {
+        // Past the first tool block a thinking/text block ends the turn:
+        // everything from its header on is dropped, exactly where the
+        // buffered parse stops. The state is terminal.
+        pending_.clear();
+        return true;
+      }
+      // State::kInklingTool: wait for the block END. Validating only at END
+      // is exact: the JSON is complete exactly when END has arrived, so an
+      // incomplete payload can never be mistaken for a malformed one.
+      const std::size_t pending_off = raw_.size() - pending_.size();
+      const std::string_view view = std::string_view(pending_);
+      const std::size_t end = view.find(kInklingEnd);
+      if (end == std::string_view::npos && !final) {
+        return true;
+      }
+      std::size_t body_end =
+          end == std::string_view::npos ? raw_.size() : pending_off + end;
+      bool advance_to_header = false;
+      if (end == std::string_view::npos) {
+        // Length-cut: a later header starts a new block, exactly as in the
+        // buffered parse.
+        const std::string after_header_tail =
+            raw_.substr(inkling_block_start_ + kInklingHeader.size());
+        if (const std::size_t next = after_header_tail.find(kInklingHeader);
+            next != std::string_view::npos) {
+          body_end = inkling_block_start_ + kInklingHeader.size() + next;
+          advance_to_header = true;
+        }
+      }
+      // A copy, not a view: raw_.substr on the std::string member returns a
+      // temporary, and the validator reads it after this full-expression.
+      std::string after_header = raw_.substr(
+          inkling_block_start_ + kInklingHeader.size(),
+          body_end - (inkling_block_start_ + kInklingHeader.size()));
+      if (end == std::string_view::npos) {
+        // Length-cut: a trailing partial tag is cut-off framing, dropped
+        // before validation exactly as in the buffered parse.
+        after_header.erase(after_header.size() -
+                           InklingPartialTagHeld(after_header));
+      }
+      std::string call_name;
+      std::vector<tokenization::ChatMessage::ToolArgument> arguments;
+      const bool valid =
+          ParseInklingToolBlock(after_header, &call_name, &arguments);
+      if (!valid) {
+        if (end == std::string_view::npos && !advance_to_header) {
+          // Length-cut at the end of the generation: the payload is
+          // incomplete so no call is emitted, and the framing is tool-call
+          // text, never client prose, so nothing lands in content either
+          // (the buffered parse drops it too).
+        } else {
+          // Fail-closed to content, byte-exact with the buffered parse: a
+          // closed block keeps its END tag, as the buffered parse emits it.
+          pending_.NoteEmitted(body_end - pending_off);
+          const std::size_t block_bytes =
+              body_end - inkling_block_start_ +
+              (end == std::string_view::npos ? 0 : kInklingEnd.size());
+          if (!Emit(raw_.substr(inkling_block_start_, block_bytes), false)) {
+            return false;
+          }
+        }
+      }
+      if (valid) {
+        inkling_tool_seen_ = true;
+      }
+      pending_.erase(
+          0, body_end - pending_off +
+                 (end == std::string_view::npos ? 0 : kInklingEnd.size()));
+      inkling_block_start_ = std::string_view::npos;
+      state_ = State::kInklingHeader;
+      if (advance_to_header) {
+        continue;
+      }
+      if (end == std::string_view::npos) {
+        return true;
+      }
+    }
+  }
 
-          // Inkling 2 block stream (see ParseInklingGeneration): strip the
-          // framing, route thinking bodies to reasoning and text bodies to
-          // content, and hide tool blocks. Only END-closed blocks are consumed,
-          // so chunk boundaries inside tags or JSON never emit a partial block;
-          // the per-piece tool parse re-reads raw_ and the final parse stays
-          // authoritative. Every emission matches the buffered parse byte for
-          // byte: valid tool blocks are dropped, everything else fail-closes to
-          // content.
-          bool PushInkling(bool final) {
-            while (true) {
-              if (state_ == State::kInklingHeader) {
-                const std::string_view view = std::string_view(pending_);
-                const std::size_t header = view.find(kInklingHeader);
-                if (header == std::string_view::npos) {
-                  if (!final) {
-                    // Prose is content, but a tail that could still grow into a
-                    // special tag is held back, so a split tag is never leaked
-                    // before the next piece disambiguates it.
-                    const std::size_t held = InklingPartialTagHeld(view);
-                    const std::size_t ready = view.size() - held;
-                    pending_.NoteEmitted(ready);
-                    if (ready > 0 && !Emit(view.substr(0, ready), false)) {
-                      return false;
-                    }
-                    pending_.erase(0, ready);
+  enum class State : std::uint8_t {
+    kInitial,
+    kThinking,
+    kContent,
+    kMuseHeader,
+    kMuseReasoning,
+    kMuseContent,
+    kMuseTool,
+    kMuseDone,
+    kInklingHeader,
+    kInklingBody,
+    kInklingThink,
+    kInklingText,
+    kInklingTool,
+    kInklingDrop,
+    kNorthReasoning,
+    kNorthContentStart,
+    kNorthContent,
+    kNorthAction,
+    kNorthDone,
+    kGemma4Channel,
+  };
+
+  EmitCallback emit_piece_;
+  bool structured_started_{false};
+  core::Utf8Decoder decoder_;
+  ToolTagNormalizer tag_normalizer_;
+  std::string raw_;
+  MetaString pending_;
+  std::string hidden_;
+  State state_{State::kInitial};
+  bool tool_mode_{false};
+  bool raw_content_{false};
+  bool tool_only_{false};
+  bool recognize_tools_{false};
+  ToolMarkerSet markers_;
+  QuoteTracker quotes_;
+  ToolCloserSet closers_;
+  std::span<const tokenization::ChatTool> tools_;
+  bool muse_channels_{false};
+  bool inkling_{false};
+  // North Mini Code block stream; derived from the tool format, as the
+  // markers are. Set in the constructor body.
+  bool north_{false};
+  std::string north_reason_pending_;
+  bool north_reason_started_{false};
+  bool north_in_text_block_{false};
+  bool gemma4_channels_{false};
+  // Gemma 4 thought channel: the parser owns the open/closed phase and the
+  // held-back marker bytes; pending_ holds the same bytes for their reports.
+  models::gemma4::ReasoningChannelParser gemma4_parser_;
+  // Hides the content channel's complete tool-call blocks from the streamed
+  // content (the parse reads raw_, which keeps them).
+  Gemma4ToolCallStream gemma4_tool_stream_;
+  // Set once `<|tool_response>` has been seen: the reply ends there and both
+  // channel filters drop every later byte (the buffered parse cuts the raw
+  // reply at the same marker).
+  bool gemma4_cut_{false};
+  // Drops the template's control markers from each channel and ends the reply
+  // at `<|tool_response>`.
+  Gemma4ControlFilter gemma4_content_markers_{&gemma4_cut_};
+  Gemma4ControlFilter gemma4_reasoning_markers_{&gemma4_cut_};
+  // Offset of the current tool block's header in raw_, for exact re-emission
+  // when the final parse fail-closes it to content. npos outside a tool block.
+  std::size_t inkling_block_start_{std::string_view::npos};
+  // A thinking/text block after the first accepted tool block ends the turn:
+  // later channel blocks are dropped, exactly as the buffered parse does.
+  bool inkling_tool_seen_{false};
+  std::optional<sampling::JsonConstraint::ToolFormat> format_;
+  bool extract_reasoning_{false};
+  std::size_t emitted_content_bytes_{0};
+  std::size_t emitted_reasoning_bytes_{0};
+  bool trim_reasoning_separator_{false};
+  bool reasoning_start_{false};
+  bool cut_{false};
+};
+
+struct ToolDelta {
+  std::size_t index;
+  std::string id;
+  std::string name;
+  std::string arguments;
+  bool complete{false};
+};
+
+// Like llama.cpp's task_result_state, retain IDs by call index and publish
+// only the newly parsed argument suffix. Final parsing remains authoritative.
+class StreamingToolCalls {
+public:
+  using Emit = std::function<bool(const ToolDelta&)>;
+  explicit StreamingToolCalls(Emit emit) : emit_(std::move(emit)) {}
+
+  bool Update(const std::vector<ParsedToolCall>& calls) {
+    for (std::size_t index = 0; index < calls.size(); ++index) {
+      const auto& call = calls[index];
+      const auto arguments =
+          call.partial_arguments.value_or(ArgumentsJson(call.arguments));
+      const bool added = index == calls_.size();
+      if (added)
+        calls_.push_back({call.id, call.name, {}, false});
+      auto& previous = calls_[index];
+      if (previous.name != call.name ||
+          !arguments.starts_with(previous.arguments)) {
+        // A still-unfinished quotation or value can make a partial parse
+        // temporarily disappear. Only the final parse may accept the turn.
+        continue;
+      }
+      const bool complete = !call.partial_arguments.has_value();
+      const auto delta = arguments.substr(previous.arguments.size());
+      if (added || !delta.empty() || (complete && !previous.complete)) {
+        if (!emit_({index, added ? previous.id : "", added ? previous.name : "",
+                    delta, complete}))
+          return false;
+      }
+      previous.arguments = arguments;
+      previous.complete = complete;
+    }
+    return true;
+  }
+
+  bool Finish(const std::vector<ParsedToolCall>& calls, bool interrupted) {
+    if (!Update(calls))
+      return false;
+    for (std::size_t index = 0; index < calls_.size(); ++index) {
+      const auto& sent = calls_[index];
+      if (index >= calls.size()) {
+        if (interrupted && !sent.complete)
+          continue;
+      } else if (sent.name == calls[index].name &&
+                 sent.arguments == ArgumentsJson(calls[index].arguments) &&
+                 sent.complete) {
+        continue;
+      }
+      throw std::runtime_error("streamed tool call did not complete safely");
+    }
+    return true;
+  }
+
+private:
+  struct Call {
+    std::string id;
+    std::string name;
+    std::string arguments;
+    bool complete;
+  };
+  Emit emit_;
+  std::vector<Call> calls_;
+};
+
+ParsedGeneration StreamingGeneration(
+    const StreamingTextFilter& filter, const ChatRequest& chat,
+    TextGenerationBackend::InitialOutputState initial, ToolMarkerSet markers,
+    ToolCloserSet closers, QuoteTracker& quotes, bool enforce_required,
+    bool partial = false, bool muse_channels = false,
+    bool lfm2_pythonic = false, bool inkling = false,
+    std::optional<sampling::JsonConstraint::ToolFormat> format = {},
+    bool north = false, bool gemma4_channels = false) {
+  // Inkling 2 parses complete blocks only, whatever the marker set is; the
+  // clamp below is for the marker-driven stock path.
+  if (inkling) {
+    return ParseInklingGeneration(filter.raw(), chat.tools, chat.tool_choice,
+                                  enforce_required, partial);
+  }
+  if (north) {
+    return ParseNorthGeneration(filter.raw(), initial, chat.tools,
+                                chat.tool_choice, enforce_required, partial);
+  }
+  // Gemma 4 reads the thought channel from the whole raw text, so the clamp
+  // below is for the marker-driven stock path too.
+  if (gemma4_channels) {
+    return ParseGemma4Generation(
+        filter.raw(), chat.tools, chat.tool_choice, enforce_required,
+        initial == TextGenerationBackend::InitialOutputState::kReasoning,
+        partial);
+  }
+  // Native grammars establish argument framing before the value completes.
+  // Recovery from unconstrained/JSON fallback text still requires a full call.
+  partial = partial && markers.size() <= 2;
+  return chat.response_format || chat.constrained_tools
+             ? ParseStructuredGeneration(
+                   filter.raw(), initial, chat.tools, chat.tool_choice,
+                   enforce_required,
+                   chat.constrained_tools && !chat.response_format, markers,
+                   closers, quotes, partial, format)
+             : ParseGeneration(filter.raw(), initial, chat.tools,
+                               chat.tool_choice, enforce_required, markers,
+                               closers, quotes, partial, muse_channels,
+                               lfm2_pythonic, inkling, north, gemma4_channels);
+}
+
+// Responses uses semantic SSE events, rather than Chat Completions chunks.
+// Build the same output items for streaming and buffered responses.
+class ResponsesOutput {
+public:
+  static constexpr bool kTypedErrors = false;
+
+  ResponsesOutput(std::string model, HttpResponse::BodyWriter writer,
+                  const ChatRequest& chat)
+      : writer_(std::move(writer)), namespaces_(chat.tool_namespaces) {
+    response_ = json::Value::object();
+    response_["id"] = RandomId("resp_");
+    response_["object"] = "response";
+    response_["created_at"] = Now();
+    response_["model"] = std::move(model);
+    response_["status"] = "in_progress";
+    response_["error"] = json::Value();
+    response_["incomplete_details"] = json::Value();
+    response_["usage"] = json::Value();
+    response_["output"] = json::Value::array();
+    response_["store"] = false;
+    response_["parallel_tool_calls"] =
+        !chat.tools.empty() && chat.parallel_tool_calls;
+    response_["tool_choice"] =
+        chat.tools.empty() || chat.tool_choice == ChatRequest::ToolChoice::kNone
+            ? "none"
+        : chat.tool_choice == ChatRequest::ToolChoice::kRequired ? "required"
+                                                                 : "auto";
+    if (!chat.forced_tool_name.empty()) {
+      response_["tool_choice"] = json::Value::object();
+      response_["tool_choice"]["type"] = "function";
+      response_["tool_choice"]["name"] = chat.forced_tool_name;
+    }
+    response_["tools"] = json::Value::array();
+    for (const auto& tool : chat.tools) {
+      const auto definition = json::parse(tool.definition_json);
+      auto function = *definition.find("function");
+      function["type"] = "function";
+      response_["tools"].push_back(std::move(function));
+    }
+  }
+
+  bool Begin() {
+    return Lifecycle("response.created") && Lifecycle("response.in_progress");
+  }
+
+  bool Progress(const TextGenerationBackend::PromptProgress& progress) {
+    auto event = json::Value::object();
+    event["type"] = "response.in_progress";
+    event["response"] = response_;
+    event["prompt_progress"] = PromptProgressJson(progress);
+    return Emit(std::move(event));
+  }
+
+  bool Append(std::string_view text, bool reasoning) {
+    if (text.empty())
+      return true;
+    if (!CloseTool("incomplete"))
+      return false;
+    if (!active_ || reasoning_ != reasoning) {
+      if (!CloseItem("completed"))
+        return false;
+      reasoning_ = reasoning;
+      active_ = true;
+      item_ = json::Value::object();
+      item_["id"] = RandomId(reasoning ? "rs_" : "msg_");
+      item_["type"] = reasoning ? "reasoning" : "message";
+      item_["status"] = "in_progress";
+      item_[reasoning ? "summary" : "content"] = json::Value::array();
+      if (!reasoning)
+        item_["role"] = "assistant";
+      auto added = IndexedEvent("response.output_item.added");
+      added["item"] = item_;
+      if (!Emit(std::move(added)))
+        return false;
+      text_.clear();
+      auto part = PartEvent(reasoning ? "response.reasoning_summary_part.added"
+                                      : "response.content_part.added");
+      part["part"] = Part();
+      if (!Emit(std::move(part)))
+        return false;
+    }
+    text_.append(text);
+    auto delta = PartEvent(reasoning ? "response.reasoning_summary_text.delta"
+                                     : "response.output_text.delta");
+    delta["delta"] = std::string(text);
+    if (!reasoning)
+      delta["logprobs"] = json::Value::array();
+    return Emit(std::move(delta));
+  }
+
+  bool Tool(const ToolDelta& call) {
+    if (!call.id.empty()) {
+      if (!CloseItem("completed"))
+        return false;
+      tool_ = json::Value::object();
+      tool_["id"] = RandomId("fc_");
+      tool_["type"] = "function_call";
+      tool_["call_id"] = call.id;
+      tool_["name"] = call.name;
+      if (const auto it = namespaces_.find(call.name); it != namespaces_.end())
+        tool_["namespace"] = it->second;
+      tool_["arguments"] = "";
+      tool_["status"] = "in_progress";
+      tool_arguments_.clear();
+      auto added = IndexedEvent("response.output_item.added");
+      added["item"] = tool_;
+      if (!Emit(std::move(added)))
+        return false;
+    }
+    tool_arguments_ += call.arguments;
+    if (!call.arguments.empty()) {
+      auto delta = IndexedEvent("response.function_call_arguments.delta");
+      delta["item_id"] = tool_.member_str("id");
+      delta["delta"] = call.arguments;
+      if (!Emit(std::move(delta)))
+        return false;
+    }
+    return !call.complete || CloseTool("completed");
+  }
+
+  bool CloseTool(const char* status) {
+    if (tool_.is_null())
+      return connected_;
+    unfinished_tool_ |= std::string_view(status) == "incomplete";
+    auto done = IndexedEvent("response.function_call_arguments.done");
+    done["item_id"] = tool_.member_str("id");
+    done["name"] = tool_.member_str("name");
+    done["arguments"] = tool_arguments_;
+    if (!Emit(std::move(done)))
+      return false;
+    tool_["arguments"] = tool_arguments_;
+    tool_["status"] = status;
+    auto closed = IndexedEvent("response.output_item.done");
+    closed["item"] = tool_;
+    response_["output"].push_back(std::move(tool_));
+    tool_ = json::Value();
+    ++output_index_;
+    return Emit(std::move(closed));
+  }
+
+  json::Value Complete(const TextGenerationBackend::Result& result) {
+    const bool limited =
+        result.finish_reason == TextGenerationBackend::FinishReason::kLength;
+    CloseTool("incomplete");
+    CloseItem(limited ? "incomplete" : "completed");
+    response_["status"] =
+        limited || unfinished_tool_ ? "incomplete" : "completed";
+    if (limited)
+      response_["incomplete_details"]["reason"] = "max_output_tokens";
+    else if (unfinished_tool_)
+      response_["incomplete_details"] = json::Value::object();
+    auto usage = json::Value::object();
+    usage["input_tokens"] = result.prompt_tokens;
+    usage["input_tokens_details"]["cached_tokens"] =
+        result.cached_prompt_tokens;
+    usage["input_tokens_details"]["cache_write_tokens"] = result.prefill_tokens;
+    usage["output_tokens"] = result.completion_tokens;
+    usage["output_tokens_details"]["reasoning_tokens"] =
+        result.reasoning_tokens;
+    usage["total_tokens"] = result.prompt_tokens + result.completion_tokens;
+    response_["usage"] = std::move(usage);
+    response_["timings"] = GenerationTimings(result);
+    Lifecycle(limited || unfinished_tool_ ? "response.incomplete"
+                                          : "response.completed");
+    return response_;
+  }
+
+  bool Fail(std::string_view message) {
+    response_["status"] = "failed";
+    // Responses defines a closed error-code enum. Keep the specific runtime
+    // code in the request log, rather than emitting an invalid wire value.
+    response_["error"]["code"] = "server_error";
+    response_["error"]["message"] = std::string(message);
+    return Lifecycle("response.failed");
+  }
+
+private:
+  json::Value IndexedEvent(std::string_view type) const {
+    auto event = json::Value::object();
+    event["type"] = std::string(type);
+    event["output_index"] = output_index_;
+    return event;
+  }
+
+  json::Value PartEvent(std::string_view type) const {
+    auto event = IndexedEvent(type);
+    event["item_id"] = item_.member_str("id");
+    event[reasoning_ ? "summary_index" : "content_index"] = 0;
+    return event;
+  }
+
+  json::Value Part() const {
+    auto part = json::Value::object();
+    part["type"] = reasoning_ ? "summary_text" : "output_text";
+    part["text"] = text_;
+    if (!reasoning_) {
+      part["annotations"] = json::Value::array();
+      part["logprobs"] = json::Value::array();
+    }
+    return part;
+  }
+
+  bool CloseItem(const char* status) {
+    if (!active_)
+      return connected_;
+    auto done = PartEvent(reasoning_ ? "response.reasoning_summary_text.done"
+                                     : "response.output_text.done");
+    done["text"] = text_;
+    if (!reasoning_)
+      done["logprobs"] = json::Value::array();
+    if (!Emit(std::move(done)))
+      return false;
+    auto part = Part();
+    auto part_done =
+        PartEvent(reasoning_ ? "response.reasoning_summary_part.done"
+                             : "response.content_part.done");
+    part_done["part"] = part;
+    if (!Emit(std::move(part_done)))
+      return false;
+    item_[reasoning_ ? "summary" : "content"].push_back(std::move(part));
+    item_["status"] = status;
+    auto item_done = IndexedEvent("response.output_item.done");
+    item_done["item"] = item_;
+    response_["output"].push_back(item_);
+    active_ = false;
+    ++output_index_;
+    return Emit(std::move(item_done));
+  }
+
+  bool Lifecycle(std::string_view type) {
+    auto event = json::Value::object();
+    event["type"] = std::string(type);
+    event["response"] = response_;
+    return Emit(std::move(event));
+  }
+
+  bool Emit(json::Value event) {
+    if (!writer_)
+      return true;
+    if (!connected_)
+      return false;
+    event["sequence_number"] = sequence_++;
+    connected_ =
+        writer_("event: " + event.member_str("type") + "\n" + Sse(event));
+    return connected_;
+  }
+
+  HttpResponse::BodyWriter writer_;
+  std::map<std::string, std::string> namespaces_;
+  json::Value response_;
+  json::Value item_;
+  json::Value tool_;
+  std::string tool_arguments_;
+  std::string text_;
+  std::size_t sequence_{0};
+  std::size_t output_index_{0};
+  bool active_{false};
+  bool reasoning_{false};
+  bool connected_{true};
+  bool unfinished_tool_{false};
+};
+
+HttpResponse NonStreamingResponse(
+    const ParsedChatRequest& request, TextGenerationBackend& backend,
+    const std::shared_ptr<TextGenerationBackend::GenerationRequest>& generation,
+    TextGenerationBackend::InitialOutputState initial_output_state) {
+  const auto result = generation->Wait();
+  if (result.cancelled) {
+    RecordServerMetrics(result);
+    auto cancelled = CancelledError();
+    cancelled.log_details = GenerationLogDetails(result);
+    return cancelled;
+  }
+  const auto format = generation->ToolFormat();
+  const ToolMarkerSet base_markers = ToolMarkers(format);  // LFM2: see below
+  const auto closers = ToolClosers(format);
+  // LFM2: the pythonic opener is not in ToolMarkers. When the backend serves
+  // LFM2.5 pythonic tools and tools are offered, hold streaming back from it
+  // so the final parse emits the calls.
+  static constexpr std::array<std::string_view, 1> kLfm2ToolStart{
+      "<|tool_call_start|>"};
+  const bool lfm2 = backend.lfm2_pythonic_tools();
+  const bool lfm2_tools_offered =
+      lfm2 && !request.chat.tools.empty() &&
+      request.chat.tool_choice != ChatRequest::ToolChoice::kNone;
+  const ToolMarkerSet markers =
+      lfm2_tools_offered ? ToolMarkerSet(kLfm2ToolStart) : base_markers;
+  const bool muse = backend.muse_channel_parse();
+  const bool inkling = backend.inkling_block_parse();
+  const bool north =
+      format && *format == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
+  const bool gemma4 = backend.gemma4_channel_parse();
+  // The token limit can end a reply inside a framing tag. The streamed reply
+  // never shows those bytes (StreamingTextFilter::SetCut): run the same
+  // filter over the text, parse what it kept and drop what it would drop, so
+  // both transports report the same reply.
+  const bool cut =
+      result.finish_reason == TextGenerationBackend::FinishReason::kLength &&
+      !inkling && !gemma4;
+  std::optional<StreamingTextFilter> probe;
+  std::string decoded;
+  if (cut) {
+    probe.emplace(
+        initial_output_state, [](std::string_view, bool) { return true; },
+        request.chat.response_format != nullptr,
+        request.chat.constrained_tools && !request.chat.response_format,
+        !request.chat.tools.empty() &&
+            request.chat.tool_choice != ChatRequest::ToolChoice::kNone,
+        markers, closers, request.chat.tools, muse, format, inkling, false,
+        gemma4);
+    probe->Push(result.text);
+    probe->SetCut(true);
+    probe->Push({}, true);
+    decoded = std::string(probe->raw());
+  } else {
+    core::Utf8Decoder decoder;
+    decoded = NormalizeToolTags(decoder.Push(result.text, true));
+  }
+  QuoteTracker quotes;
+  ParsedGeneration generated =
+      request.chat.response_format || request.chat.constrained_tools
+          ? ParseStructuredGeneration(
+                decoded, initial_output_state, request.chat.tools,
+                request.chat.tool_choice,
+                result.finish_reason ==
+                    TextGenerationBackend::FinishReason::kStop,
+                request.chat.constrained_tools && !request.chat.response_format,
+                markers, closers, quotes, false, format)
+          : ParseGeneration(decoded, initial_output_state, request.chat.tools,
+                            request.chat.tool_choice,
+                            result.finish_reason ==
+                                TextGenerationBackend::FinishReason::kStop,
+                            markers, closers, quotes, false, muse, lfm2,
+                            inkling, north, gemma4);
+  if (cut) {
+    const auto tail = probe->CutFraming();
+    if (!tail.empty() && generated.text.ends_with(tail))
+      generated.text.resize(generated.text.size() - tail.size());
+    if (probe->in_tools())
+      DropCutCallFraming(&generated.text, markers, closers);
+    if (lfm2_tools_offered)
+      DropCutLfm2Block(&generated);
+  }
+
+  json::Value response = json::Value::object();
+  response["id"] = RandomId("chatcmpl-");
+  response["object"] = "chat.completion";
+  response["created"] = Now();
+  response["model"] = backend.model_id();
+  json::Value choices = json::Value::array();
+  json::Value choice = json::Value::object();
+  choice["index"] = 0;
+  json::Value message = json::Value::object();
+  message["role"] = "assistant";
+  if (!generated.reasoning_content.empty()) {
+    message["reasoning_content"] = generated.reasoning_content;
+  }
+  if (generated.text.empty() && !generated.tool_calls.empty()) {
+    message["content"] = json::Value();
+  } else {
+    message["content"] = generated.text;
+  }
+  if (!generated.tool_calls.empty()) {
+    message["tool_calls"] = ToolCallsJson(generated.tool_calls);
+  }
+  choice["message"] = std::move(message);
+  // One entry per emitted token in order, including reasoning tokens and
+  // tokens consumed by tool framing. Omitted when off, so an unarmed
+  // request's body is byte-identical to before.
+  if (request.sampling.logprobs) {
+    choice["logprobs"] = ChatContentLogprobsJson(result.token_logprobs);
+  }
+  choice["finish_reason"] = FinishReason(result, !generated.tool_calls.empty());
+  choices.push_back(std::move(choice));
+  response["choices"] = std::move(choices);
+  response["usage"] = Usage(result);
+  response["timings"] = GenerationTimings(result);
+  RecordServerMetrics(result);
+
+  std::ostringstream timing;
+  timing << std::fixed << std::setprecision(3) << "ttft;dur=" << result.ttft_ms
+         << ", inter_token;dur=" << result.mean_inter_token_ms
+         << ", max_inter_token;dur=" << result.max_inter_token_ms;
+
+  return {
+      .status = 200,
+      .reason = "OK",
+      .body = response.dump(),
+      .headers = {{"Server-Timing", timing.str()}},
+      .streaming_body = {},
+      .log_details = GenerationLogDetails(result),
+  };
+}
+
+HttpResponse StreamingResponse(
+    const ParsedChatRequest& request, TextGenerationBackend& backend,
+    std::shared_ptr<TextGenerationBackend::GenerationRequest> generation,
+    TextGenerationBackend::InitialOutputState initial_output_state) {
+  const std::string id = RandomId("chatcmpl-");
+  const long long created = Now();
+  const std::string model = backend.model_id();
+  const auto format = generation->ToolFormat();
+  const ToolMarkerSet base_markers = ToolMarkers(format);  // LFM2: see below
+  const auto closers = ToolClosers(format);
+  // LFM2: the pythonic opener is not in ToolMarkers. When the backend serves
+  // LFM2.5 pythonic tools and tools are offered, hold streaming back from it
+  // so the final parse emits the calls.
+  static constexpr std::array<std::string_view, 1> kLfm2ToolStart{
+      "<|tool_call_start|>"};
+  const bool lfm2 = backend.lfm2_pythonic_tools();
+  const bool lfm2_tools_offered =
+      lfm2 && !request.chat.tools.empty() &&
+      request.chat.tool_choice != ChatRequest::ToolChoice::kNone;
+  const ToolMarkerSet markers =
+      lfm2_tools_offered ? ToolMarkerSet(kLfm2ToolStart) : base_markers;
+  const bool north =
+      format && *format == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
+  auto stream_log = std::make_shared<HttpResponse::StreamLog>();
+  return {
+      .status = 200,
+      .reason = "OK",
+      .body = {},
+      .headers =
+          {
+              {"Content-Type", "text/event-stream"},
+              {"Cache-Control", "no-cache"},
+              {"X-Accel-Buffering", "no"},
+          },
+      .streaming_body =
+          [request, generation = std::move(generation), id, created, model,
+           initial_output_state, muse = backend.muse_channel_parse(),
+           lfm2 = backend.lfm2_pythonic_tools(),
+           lfm2_required =
+               lfm2_tools_offered &&
+               request.chat.tool_choice == ChatRequest::ToolChoice::kRequired,
+           inkling = backend.inkling_block_parse(),
+           gemma4 = backend.gemma4_channel_parse(), markers, closers, format,
+           north, stream_log](const HttpResponse::BodyWriter& writer) {
+            bool connected = true;
+            bool started = false;
+            const auto begin = [&] {
+              if (!started) {
+                started = true;
+                json::Value role_delta = json::Value::object();
+                role_delta["role"] = "assistant";
+                connected = writer(Sse(
+                    ChoiceChunk(id, created, model, std::move(role_delta))));
+              }
+              return connected;
+            };
+            if (request.chat.return_progress && !begin()) {
+              generation->Cancel();
+              return;
+            }
+            QuoteTracker quotes;
+            const bool want_logprobs = request.sampling.logprobs;
+            StreamingTextFilter filter(
+                initial_output_state,
+                [&](std::string_view text, bool is_reasoning) {
+                  if (text.empty()) {
                     return true;
                   }
-                  // No header at the end of the turn: prose is content, as in
-                  // the buffered parse; a trailing partial tag is cut-off
-                  // framing.
-                  const std::string_view stripped =
-                      StripInklingPartialTag(view);
-                  if (!stripped.empty() && !Emit(stripped, false)) {
-                    return false;
+                  json::Value delta = json::Value::object();
+                  if (is_reasoning) {
+                    delta["reasoning_content"] = std::string(text);
+                  } else {
+                    delta["content"] = std::string(text);
                   }
-                  pending_.clear();
-                  return true;
-                }
-                pending_.NoteEmitted(header);
-                if (header > 0 && !Emit(view.substr(0, header), false)) {
-                  return false;
-                }
-                inkling_block_start_ = raw_.size() - view.size() + header;
-                pending_.erase(0, header + kInklingHeader.size());
-                state_ = State::kInklingBody;
-                continue;
-              }
-              if (state_ == State::kInklingBody) {
-                const std::string_view view = std::string_view(pending_);
-                if (view.starts_with(kInklingThinking)) {
-                  pending_.erase(0, kInklingThinking.size());
-                  state_ = inkling_tool_seen_ ? State::kInklingDrop
-                                              : State::kInklingThink;
-                  continue;
-                }
-                if (view.starts_with(kInklingText)) {
-                  pending_.erase(0, kInklingText.size());
-                  state_ = inkling_tool_seen_ ? State::kInklingDrop
-                                              : State::kInklingText;
-                  continue;
-                }
-                const std::size_t invoke = view.find(kInklingInvoke);
-                const std::size_t end = view.find(kInklingEnd);
-                const bool tool_block =
-                    recognize_tools_ && invoke != std::string_view::npos &&
-                    (end == std::string_view::npos || invoke < end);
-                if (!tool_block) {
-                  // Unknown block kind (or no tools offered): the raw block is
-                  // content once it closes; the consumed header is re-emitted
-                  // verbatim. A tool name still arriving cannot be told apart
-                  // from a partial tag, so an open block is always held, never
-                  // guessed.
-                  if (end == std::string_view::npos) {
-                    if (!final) {
-                      return true;
+                  std::optional<json::Value> choice_logprobs;
+                  if (want_logprobs) {
+                    auto emitted = filter.take_emitted_logprobs();
+                    if (!emitted.empty()) {
+                      choice_logprobs = ChatContentLogprobsJson(emitted);
                     }
-                    const std::size_t next = view.find(kInklingHeader);
-                    if (next == std::string_view::npos) {
-                      // The block runs to the end of the generation. A bare
-                      // header, or a tool name cut before its payload tag, is
-                      // cut-off framing, as in the buffered parse: nothing is
-                      // emitted.
-                      const std::string_view body =
-                          StripInklingPartialTag(view);
-                      if (Trim(body).empty() ||
-                          (recognize_tools_ &&
-                           IsInklingToolNameStart(body, tools_))) {
-                        pending_.clear();
-                        state_ = State::kInklingHeader;
-                        return true;
-                      }
-                    }
-                    std::string raw_block =
-                        std::string(kInklingHeader) +
-                        std::string(next == std::string_view::npos
-                                        ? view
-                                        : view.substr(0, next));
-                    // Length-cut: a trailing partial tag is cut-off framing, as
-                    // in the buffered parse.
-                    raw_block.erase(raw_block.size() -
-                                    InklingPartialTagHeld(raw_block));
-                    if (!Emit(raw_block, false)) {
-                      return false;
-                    }
-                    if (next == std::string_view::npos) {
-                      pending_.clear();
-                      state_ = State::kInklingHeader;
-                      return true;
-                    }
-                    // The first block ends where the next header starts,
-                    // exactly as in the buffered parse; consume that header and
-                    // classify on.
-                    pending_.NoteEmitted(next);
-                    pending_.erase(0, next + kInklingHeader.size());
-                    continue;
                   }
-                  const std::string raw_block =
-                      std::string(kInklingHeader) +
-                      std::string(view.substr(0, end)) +
-                      std::string(kInklingEnd);
-                  pending_.NoteEmitted(end);
-                  if (!Emit(raw_block, false)) {
-                    return false;
-                  }
-                  pending_.erase(0, end + kInklingEnd.size());
-                  state_ = State::kInklingHeader;
-                  continue;
-                }
-                pending_.erase(0, invoke + kInklingInvoke.size());
-                state_ = State::kInklingTool;
-                continue;
-              }
-              if (state_ == State::kInklingThink ||
-                  state_ == State::kInklingText) {
-                const bool reasoning = state_ == State::kInklingThink;
-                const std::string_view view = std::string_view(pending_);
-                const std::size_t end = view.find(kInklingEnd);
-                if (end != std::string_view::npos) {
-                  pending_.NoteEmitted(end);
-                  if (end > 0 && !Emit(view.substr(0, end), reasoning)) {
-                    return false;
-                  }
-                  pending_.erase(0, end + kInklingEnd.size());
-                  state_ = State::kInklingHeader;
-                  continue;
-                }
-                if (final) {
-                  // Length-cut inside a thinking/text block: the prose stands,
-                  // but a trailing partial tag is cut-off framing, as in the
-                  // buffered parse.
-                  const std::string_view stripped =
-                      StripInklingPartialTag(view);
-                  pending_.NoteEmitted(stripped.size());
-                  if (!stripped.empty() && !Emit(stripped, reasoning)) {
-                    return false;
-                  }
-                  pending_.clear();
-                  state_ = State::kInklingHeader;
-                  return true;
-                }
-                // A tail that could still grow into a special tag is held back,
-                // so a split tag is never emitted before the next piece (or the
-                // final flush, which drops it) disambiguates it.
-                const std::size_t held = InklingPartialTagHeld(view);
-                const std::size_t ready = view.size() - held;
-                pending_.NoteEmitted(ready);
-                if (ready > 0 && !Emit(view.substr(0, ready), reasoning)) {
-                  return false;
-                }
-                pending_.erase(0, ready);
-                return true;
-              }
-              if (state_ == State::kInklingDrop) {
-                // Past the first tool block a thinking/text block ends the
-                // turn: everything from its header on is dropped, exactly where
-                // the buffered parse stops. The state is terminal.
-                pending_.clear();
-                return true;
-              }
-              // State::kInklingTool: wait for the block END. Validating only at
-              // END is exact: the JSON is complete exactly when END has
-              // arrived, so an incomplete payload can never be mistaken for a
-              // malformed one.
-              const std::size_t pending_off = raw_.size() - pending_.size();
-              const std::string_view view = std::string_view(pending_);
-              const std::size_t end = view.find(kInklingEnd);
-              if (end == std::string_view::npos && !final) {
-                return true;
-              }
-              std::size_t body_end = end == std::string_view::npos
-                                         ? raw_.size()
-                                         : pending_off + end;
-              bool advance_to_header = false;
-              if (end == std::string_view::npos) {
-                // Length-cut: a later header starts a new block, exactly as in
-                // the buffered parse.
-                const std::string after_header_tail =
-                    raw_.substr(inkling_block_start_ + kInklingHeader.size());
-                if (const std::size_t next =
-                        after_header_tail.find(kInklingHeader);
-                    next != std::string_view::npos) {
-                  body_end =
-                      inkling_block_start_ + kInklingHeader.size() + next;
-                  advance_to_header = true;
-                }
-              }
-              // A copy, not a view: raw_.substr on the std::string member
-              // returns a temporary, and the validator reads it after this
-              // full-expression.
-              std::string after_header = raw_.substr(
-                  inkling_block_start_ + kInklingHeader.size(),
-                  body_end - (inkling_block_start_ + kInklingHeader.size()));
-              if (end == std::string_view::npos) {
-                // Length-cut: a trailing partial tag is cut-off framing,
-                // dropped before validation exactly as in the buffered parse.
-                after_header.erase(after_header.size() -
-                                   InklingPartialTagHeld(after_header));
-              }
-              std::string call_name;
-              std::vector<tokenization::ChatMessage::ToolArgument> arguments;
-              const bool valid =
-                  ParseInklingToolBlock(after_header, &call_name, &arguments);
-              if (!valid) {
-                if (end == std::string_view::npos && !advance_to_header) {
-                  // Length-cut at the end of the generation: the payload is
-                  // incomplete so no call is emitted, and the framing is
-                  // tool-call text, never client prose, so nothing lands in
-                  // content either (the buffered parse drops it too).
-                } else {
-                  // Fail-closed to content, byte-exact with the buffered parse:
-                  // a closed block keeps its END tag, as the buffered parse
-                  // emits it.
-                  pending_.NoteEmitted(body_end - pending_off);
-                  const std::size_t block_bytes =
-                      body_end - inkling_block_start_ +
-                      (end == std::string_view::npos ? 0 : kInklingEnd.size());
-                  if (!Emit(raw_.substr(inkling_block_start_, block_bytes),
-                            false)) {
-                    return false;
-                  }
-                }
-              }
-              if (valid) {
-                inkling_tool_seen_ = true;
-              }
-              pending_.erase(
-                  0,
-                  body_end - pending_off +
-                      (end == std::string_view::npos ? 0 : kInklingEnd.size()));
-              inkling_block_start_ = std::string_view::npos;
-              state_ = State::kInklingHeader;
-              if (advance_to_header) {
-                continue;
-              }
-              if (end == std::string_view::npos) {
-                return true;
-              }
-            }
-          }
-
-          enum class State : std::uint8_t {
-            kInitial,
-            kThinking,
-            kContent,
-            kMuseHeader,
-            kMuseReasoning,
-            kMuseContent,
-            kMuseTool,
-            kMuseDone,
-            kInklingHeader,
-            kInklingBody,
-            kInklingThink,
-            kInklingText,
-            kInklingTool,
-            kInklingDrop,
-            kNorthReasoning,
-            kNorthContentStart,
-            kNorthContent,
-            kNorthAction,
-            kNorthDone,
-            kGemma4Channel,
-          };
-
-          EmitCallback emit_piece_;
-          bool structured_started_{false};
-          core::Utf8Decoder decoder_;
-          ToolTagNormalizer tag_normalizer_;
-          std::string raw_;
-          MetaString pending_;
-          std::string hidden_;
-          State state_{State::kInitial};
-          bool tool_mode_{false};
-          bool raw_content_{false};
-          bool tool_only_{false};
-          bool recognize_tools_{false};
-          ToolMarkerSet markers_;
-          QuoteTracker quotes_;
-          ToolCloserSet closers_;
-          std::span<const tokenization::ChatTool> tools_;
-          bool muse_channels_{false};
-          bool inkling_{false};
-          // North Mini Code block stream; derived from the tool format, as the
-          // markers are. Set in the constructor body.
-          bool north_{false};
-          std::string north_reason_pending_;
-          bool north_reason_started_{false};
-          bool north_in_text_block_{false};
-          bool gemma4_channels_{false};
-          // Gemma 4 thought channel: the parser owns the open/closed phase and
-          // the held-back marker bytes; pending_ holds the same bytes for their
-          // reports.
-          models::gemma4::ReasoningChannelParser gemma4_parser_;
-          // Hides the content channel's complete tool-call blocks from the
-          // streamed content (the parse reads raw_, which keeps them).
-          Gemma4ToolCallStream gemma4_tool_stream_;
-          // Set once `<|tool_response>` has been seen: the reply ends there and
-          // both channel filters drop every later byte (the buffered parse cuts
-          // the raw reply at the same marker).
-          bool gemma4_cut_{false};
-          // Drops the template's control markers from each channel and ends the
-          // reply at `<|tool_response>`.
-          Gemma4ControlFilter gemma4_content_markers_{&gemma4_cut_};
-          Gemma4ControlFilter gemma4_reasoning_markers_{&gemma4_cut_};
-          // Offset of the current tool block's header in raw_, for exact
-          // re-emission when the final parse fail-closes it to content. npos
-          // outside a tool block.
-          std::size_t inkling_block_start_{std::string_view::npos};
-          // A thinking/text block after the first accepted tool block ends the
-          // turn: later channel blocks are dropped, exactly as the buffered
-          // parse does.
-          bool inkling_tool_seen_{false};
-          std::optional<sampling::JsonConstraint::ToolFormat> format_;
-          bool extract_reasoning_{false};
-          std::size_t emitted_content_bytes_{0};
-          std::size_t emitted_reasoning_bytes_{0};
-          bool trim_reasoning_separator_{false};
-          bool reasoning_start_{false};
-          bool cut_{false};
-        };
-
-        struct ToolDelta {
-          std::size_t index;
-          std::string id;
-          std::string name;
-          std::string arguments;
-          bool complete{false};
-        };
-
-        // Like llama.cpp's task_result_state, retain IDs by call index and
-        // publish only the newly parsed argument suffix. Final parsing remains
-        // authoritative.
-        class StreamingToolCalls {
-        public:
-          using Emit = std::function<bool(const ToolDelta&)>;
-          explicit StreamingToolCalls(Emit emit) : emit_(std::move(emit)) {}
-
-          bool Update(const std::vector<ParsedToolCall>& calls) {
-            for (std::size_t index = 0; index < calls.size(); ++index) {
-              const auto& call = calls[index];
-              const auto arguments = call.partial_arguments.value_or(
-                  ArgumentsJson(call.arguments));
-              const bool added = index == calls_.size();
-              if (added)
-                calls_.push_back({call.id, call.name, {}, false});
-              auto& previous = calls_[index];
-              if (previous.name != call.name ||
-                  !arguments.starts_with(previous.arguments)) {
-                // A still-unfinished quotation or value can make a partial
-                // parse temporarily disappear. Only the final parse may accept
-                // the turn.
-                continue;
-              }
-              const bool complete = !call.partial_arguments.has_value();
-              const auto delta = arguments.substr(previous.arguments.size());
-              if (added || !delta.empty() || (complete && !previous.complete)) {
-                if (!emit_({index, added ? previous.id : "",
-                            added ? previous.name : "", delta, complete}))
-                  return false;
-              }
-              previous.arguments = arguments;
-              previous.complete = complete;
-            }
-            return true;
-          }
-
-          bool Finish(const std::vector<ParsedToolCall>& calls,
-                      bool interrupted) {
-            if (!Update(calls))
-              return false;
-            for (std::size_t index = 0; index < calls_.size(); ++index) {
-              const auto& sent = calls_[index];
-              if (index >= calls.size()) {
-                if (interrupted && !sent.complete)
-                  continue;
-              } else if (sent.name == calls[index].name &&
-                         sent.arguments ==
-                             ArgumentsJson(calls[index].arguments) &&
-                         sent.complete) {
-                continue;
-              }
-              throw std::runtime_error(
-                  "streamed tool call did not complete safely");
-            }
-            return true;
-          }
-
-        private:
-          struct Call {
-            std::string id;
-            std::string name;
-            std::string arguments;
-            bool complete;
-          };
-          Emit emit_;
-          std::vector<Call> calls_;
-        };
-
-        ParsedGeneration StreamingGeneration(
-            const StreamingTextFilter& filter, const ChatRequest& chat,
-            TextGenerationBackend::InitialOutputState initial,
-            ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
-            bool enforce_required, bool partial = false,
-            bool muse_channels = false, bool lfm2_pythonic = false,
-            bool inkling = false,
-            std::optional<sampling::JsonConstraint::ToolFormat> format = {},
-            bool north = false, bool gemma4_channels = false) {
-          // Inkling 2 parses complete blocks only, whatever the marker set is;
-          // the clamp below is for the marker-driven stock path.
-          if (inkling) {
-            return ParseInklingGeneration(filter.raw(), chat.tools,
-                                          chat.tool_choice, enforce_required,
-                                          partial);
-          }
-          if (north) {
-            return ParseNorthGeneration(filter.raw(), initial, chat.tools,
-                                        chat.tool_choice, enforce_required,
-                                        partial);
-          }
-          // Gemma 4 reads the thought channel from the whole raw text, so the
-          // clamp below is for the marker-driven stock path too.
-          if (gemma4_channels) {
-            return ParseGemma4Generation(
-                filter.raw(), chat.tools, chat.tool_choice, enforce_required,
-                initial ==
-                    TextGenerationBackend::InitialOutputState::kReasoning,
-                partial);
-          }
-          // Native grammars establish argument framing before the value
-          // completes. Recovery from unconstrained/JSON fallback text still
-          // requires a full call.
-          partial = partial && markers.size() <= 2;
-          return chat.response_format || chat.constrained_tools
-                     ? ParseStructuredGeneration(
-                           filter.raw(), initial, chat.tools, chat.tool_choice,
-                           enforce_required,
-                           chat.constrained_tools && !chat.response_format,
-                           markers, closers, quotes, partial, format)
-                     : ParseGeneration(filter.raw(), initial, chat.tools,
-                                       chat.tool_choice, enforce_required,
-                                       markers, closers, quotes, partial,
-                                       muse_channels, lfm2_pythonic, inkling,
-                                       north, gemma4_channels);
-        }
-
-        // Responses uses semantic SSE events, rather than Chat Completions
-        // chunks. Build the same output items for streaming and buffered
-        // responses.
-        class ResponsesOutput {
-        public:
-          static constexpr bool kTypedErrors = false;
-
-          ResponsesOutput(std::string model, HttpResponse::BodyWriter writer,
-                          const ChatRequest& chat)
-              : writer_(std::move(writer)), namespaces_(chat.tool_namespaces) {
-            response_ = json::Value::object();
-            response_["id"] = RandomId("resp_");
-            response_["object"] = "response";
-            response_["created_at"] = Now();
-            response_["model"] = std::move(model);
-            response_["status"] = "in_progress";
-            response_["error"] = json::Value();
-            response_["incomplete_details"] = json::Value();
-            response_["usage"] = json::Value();
-            response_["output"] = json::Value::array();
-            response_["store"] = false;
-            response_["parallel_tool_calls"] =
-                !chat.tools.empty() && chat.parallel_tool_calls;
-            response_["tool_choice"] =
-                chat.tools.empty() ||
-                        chat.tool_choice == ChatRequest::ToolChoice::kNone
-                    ? "none"
-                : chat.tool_choice == ChatRequest::ToolChoice::kRequired
-                    ? "required"
-                    : "auto";
-            if (!chat.forced_tool_name.empty()) {
-              response_["tool_choice"] = json::Value::object();
-              response_["tool_choice"]["type"] = "function";
-              response_["tool_choice"]["name"] = chat.forced_tool_name;
-            }
-            response_["tools"] = json::Value::array();
-            for (const auto& tool : chat.tools) {
-              const auto definition = json::parse(tool.definition_json);
-              auto function = *definition.find("function");
-              function["type"] = "function";
-              response_["tools"].push_back(std::move(function));
-            }
-          }
-
-          bool Begin() {
-            return Lifecycle("response.created") &&
-                   Lifecycle("response.in_progress");
-          }
-
-          bool Progress(const TextGenerationBackend::PromptProgress& progress) {
-            auto event = json::Value::object();
-            event["type"] = "response.in_progress";
-            event["response"] = response_;
-            event["prompt_progress"] = PromptProgressJson(progress);
-            return Emit(std::move(event));
-          }
-
-          bool Append(std::string_view text, bool reasoning) {
-            if (text.empty())
-              return true;
-            if (!CloseTool("incomplete"))
-              return false;
-            if (!active_ || reasoning_ != reasoning) {
-              if (!CloseItem("completed"))
-                return false;
-              reasoning_ = reasoning;
-              active_ = true;
-              item_ = json::Value::object();
-              item_["id"] = RandomId(reasoning ? "rs_" : "msg_");
-              item_["type"] = reasoning ? "reasoning" : "message";
-              item_["status"] = "in_progress";
-              item_[reasoning ? "summary" : "content"] = json::Value::array();
-              if (!reasoning)
-                item_["role"] = "assistant";
-              auto added = IndexedEvent("response.output_item.added");
-              added["item"] = item_;
-              if (!Emit(std::move(added)))
-                return false;
-              text_.clear();
-              auto part =
-                  PartEvent(reasoning ? "response.reasoning_summary_part.added"
-                                      : "response.content_part.added");
-              part["part"] = Part();
-              if (!Emit(std::move(part)))
-                return false;
-            }
-            text_.append(text);
-            auto delta =
-                PartEvent(reasoning ? "response.reasoning_summary_text.delta"
-                                    : "response.output_text.delta");
-            delta["delta"] = std::string(text);
-            if (!reasoning)
-              delta["logprobs"] = json::Value::array();
-            return Emit(std::move(delta));
-          }
-
-          bool Tool(const ToolDelta& call) {
-            if (!call.id.empty()) {
-              if (!CloseItem("completed"))
-                return false;
-              tool_ = json::Value::object();
-              tool_["id"] = RandomId("fc_");
-              tool_["type"] = "function_call";
-              tool_["call_id"] = call.id;
-              tool_["name"] = call.name;
-              if (const auto it = namespaces_.find(call.name);
-                  it != namespaces_.end())
-                tool_["namespace"] = it->second;
-              tool_["arguments"] = "";
-              tool_["status"] = "in_progress";
-              tool_arguments_.clear();
-              auto added = IndexedEvent("response.output_item.added");
-              added["item"] = tool_;
-              if (!Emit(std::move(added)))
-                return false;
-            }
-            tool_arguments_ += call.arguments;
-            if (!call.arguments.empty()) {
-              auto delta =
-                  IndexedEvent("response.function_call_arguments.delta");
-              delta["item_id"] = tool_.member_str("id");
-              delta["delta"] = call.arguments;
-              if (!Emit(std::move(delta)))
-                return false;
-            }
-            return !call.complete || CloseTool("completed");
-          }
-
-          bool CloseTool(const char* status) {
-            if (tool_.is_null())
-              return connected_;
-            unfinished_tool_ |= std::string_view(status) == "incomplete";
-            auto done = IndexedEvent("response.function_call_arguments.done");
-            done["item_id"] = tool_.member_str("id");
-            done["name"] = tool_.member_str("name");
-            done["arguments"] = tool_arguments_;
-            if (!Emit(std::move(done)))
-              return false;
-            tool_["arguments"] = tool_arguments_;
-            tool_["status"] = status;
-            auto closed = IndexedEvent("response.output_item.done");
-            closed["item"] = tool_;
-            response_["output"].push_back(std::move(tool_));
-            tool_ = json::Value();
-            ++output_index_;
-            return Emit(std::move(closed));
-          }
-
-          json::Value Complete(const TextGenerationBackend::Result& result) {
-            const bool limited = result.finish_reason ==
-                                 TextGenerationBackend::FinishReason::kLength;
-            CloseTool("incomplete");
-            CloseItem(limited ? "incomplete" : "completed");
-            response_["status"] =
-                limited || unfinished_tool_ ? "incomplete" : "completed";
-            if (limited)
-              response_["incomplete_details"]["reason"] = "max_output_tokens";
-            else if (unfinished_tool_)
-              response_["incomplete_details"] = json::Value::object();
-            auto usage = json::Value::object();
-            usage["input_tokens"] = result.prompt_tokens;
-            usage["input_tokens_details"]["cached_tokens"] =
-                result.cached_prompt_tokens;
-            usage["input_tokens_details"]["cache_write_tokens"] =
-                result.prefill_tokens;
-            usage["output_tokens"] = result.completion_tokens;
-            usage["output_tokens_details"]["reasoning_tokens"] =
-                result.reasoning_tokens;
-            usage["total_tokens"] =
-                result.prompt_tokens + result.completion_tokens;
-            response_["usage"] = std::move(usage);
-            response_["timings"] = GenerationTimings(result);
-            Lifecycle(limited || unfinished_tool_ ? "response.incomplete"
-                                                  : "response.completed");
-            return response_;
-          }
-
-          bool Fail(std::string_view message) {
-            response_["status"] = "failed";
-            // Responses defines a closed error-code enum. Keep the specific
-            // runtime code in the request log, rather than emitting an invalid
-            // wire value.
-            response_["error"]["code"] = "server_error";
-            response_["error"]["message"] = std::string(message);
-            return Lifecycle("response.failed");
-          }
-
-        private:
-          json::Value IndexedEvent(std::string_view type) const {
-            auto event = json::Value::object();
-            event["type"] = std::string(type);
-            event["output_index"] = output_index_;
-            return event;
-          }
-
-          json::Value PartEvent(std::string_view type) const {
-            auto event = IndexedEvent(type);
-            event["item_id"] = item_.member_str("id");
-            event[reasoning_ ? "summary_index" : "content_index"] = 0;
-            return event;
-          }
-
-          json::Value Part() const {
-            auto part = json::Value::object();
-            part["type"] = reasoning_ ? "summary_text" : "output_text";
-            part["text"] = text_;
-            if (!reasoning_) {
-              part["annotations"] = json::Value::array();
-              part["logprobs"] = json::Value::array();
-            }
-            return part;
-          }
-
-          bool CloseItem(const char* status) {
-            if (!active_)
-              return connected_;
-            auto done =
-                PartEvent(reasoning_ ? "response.reasoning_summary_text.done"
-                                     : "response.output_text.done");
-            done["text"] = text_;
-            if (!reasoning_)
-              done["logprobs"] = json::Value::array();
-            if (!Emit(std::move(done)))
-              return false;
-            auto part = Part();
-            auto part_done =
-                PartEvent(reasoning_ ? "response.reasoning_summary_part.done"
-                                     : "response.content_part.done");
-            part_done["part"] = part;
-            if (!Emit(std::move(part_done)))
-              return false;
-            item_[reasoning_ ? "summary" : "content"].push_back(
-                std::move(part));
-            item_["status"] = status;
-            auto item_done = IndexedEvent("response.output_item.done");
-            item_done["item"] = item_;
-            response_["output"].push_back(item_);
-            active_ = false;
-            ++output_index_;
-            return Emit(std::move(item_done));
-          }
-
-          bool Lifecycle(std::string_view type) {
-            auto event = json::Value::object();
-            event["type"] = std::string(type);
-            event["response"] = response_;
-            return Emit(std::move(event));
-          }
-
-          bool Emit(json::Value event) {
-            if (!writer_)
-              return true;
-            if (!connected_)
-              return false;
-            event["sequence_number"] = sequence_++;
-            connected_ = writer_("event: " + event.member_str("type") + "\n" +
-                                 Sse(event));
-            return connected_;
-          }
-
-          HttpResponse::BodyWriter writer_;
-          std::map<std::string, std::string> namespaces_;
-          json::Value response_;
-          json::Value item_;
-          json::Value tool_;
-          std::string tool_arguments_;
-          std::string text_;
-          std::size_t sequence_{0};
-          std::size_t output_index_{0};
-          bool active_{false};
-          bool reasoning_{false};
-          bool connected_{true};
-          bool unfinished_tool_{false};
-        };
-
-        HttpResponse NonStreamingResponse(
-            const ParsedChatRequest& request, TextGenerationBackend& backend,
-            const std::shared_ptr<TextGenerationBackend::GenerationRequest>&
-                generation,
-            TextGenerationBackend::InitialOutputState initial_output_state) {
-          const auto result = generation->Wait();
-          if (result.cancelled) {
-            RecordServerMetrics(result);
-            auto cancelled = CancelledError();
-            cancelled.log_details = GenerationLogDetails(result);
-            return cancelled;
-          }
-          const auto format = generation->ToolFormat();
-          const ToolMarkerSet base_markers =
-              ToolMarkers(format);  // LFM2: see below
-          const auto closers = ToolClosers(format);
-          // LFM2: the pythonic opener is not in ToolMarkers. When the backend
-          // serves LFM2.5 pythonic tools and tools are offered, hold streaming
-          // back from it so the final parse emits the calls.
-          static constexpr std::array<std::string_view, 1> kLfm2ToolStart{
-              "<|tool_call_start|>"};
-          const bool lfm2 = backend.lfm2_pythonic_tools();
-          const bool lfm2_tools_offered =
-              lfm2 && !request.chat.tools.empty() &&
-              request.chat.tool_choice != ChatRequest::ToolChoice::kNone;
-          const ToolMarkerSet markers =
-              lfm2_tools_offered ? ToolMarkerSet(kLfm2ToolStart) : base_markers;
-          const bool muse = backend.muse_channel_parse();
-          const bool inkling = backend.inkling_block_parse();
-          const bool north =
-              format &&
-              *format == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
-          const bool gemma4 = backend.gemma4_channel_parse();
-          // The token limit can end a reply inside a framing tag. The streamed
-          // reply never shows those bytes (StreamingTextFilter::SetCut): run
-          // the same filter over the text, parse what it kept and drop what it
-          // would drop, so both transports report the same reply.
-          const bool cut = result.finish_reason ==
-                               TextGenerationBackend::FinishReason::kLength &&
-                           !inkling && !gemma4;
-          std::optional<StreamingTextFilter> probe;
-          std::string decoded;
-          if (cut) {
-            probe.emplace(
-                initial_output_state,
-                [](std::string_view, bool) { return true; },
+                  connected = writer(
+                      Sse(ChoiceChunk(id, created, model, std::move(delta),
+                                      nullptr, std::move(choice_logprobs))));
+                  return connected;
+                },
                 request.chat.response_format != nullptr,
                 request.chat.constrained_tools && !request.chat.response_format,
                 !request.chat.tools.empty() &&
                     request.chat.tool_choice != ChatRequest::ToolChoice::kNone,
                 markers, closers, request.chat.tools, muse, format, inkling,
-                false, gemma4);
-            probe->Push(result.text);
-            probe->SetCut(true);
-            probe->Push({}, true);
-            decoded = std::string(probe->raw());
-          } else {
-            core::Utf8Decoder decoder;
-            decoded = NormalizeToolTags(decoder.Push(result.text, true));
-          }
-          QuoteTracker quotes;
-          ParsedGeneration generated =
-              request.chat.response_format || request.chat.constrained_tools
-                  ? ParseStructuredGeneration(
-                        decoded, initial_output_state, request.chat.tools,
-                        request.chat.tool_choice,
-                        result.finish_reason ==
-                            TextGenerationBackend::FinishReason::kStop,
-                        request.chat.constrained_tools &&
-                            !request.chat.response_format,
-                        markers, closers, quotes, false, format)
-                  : ParseGeneration(
-                        decoded, initial_output_state, request.chat.tools,
-                        request.chat.tool_choice,
-                        result.finish_reason ==
-                            TextGenerationBackend::FinishReason::kStop,
-                        markers, closers, quotes, false, muse, lfm2, inkling,
-                        north, gemma4);
-          if (cut) {
-            const auto tail = probe->CutFraming();
-            if (!tail.empty() && generated.text.ends_with(tail))
-              generated.text.resize(generated.text.size() - tail.size());
-            if (probe->in_tools())
-              DropCutCallFraming(&generated.text, markers, closers);
-            if (lfm2_tools_offered)
-              DropCutLfm2Block(&generated);
-          }
-
-          json::Value response = json::Value::object();
-          response["id"] = RandomId("chatcmpl-");
-          response["object"] = "chat.completion";
-          response["created"] = Now();
-          response["model"] = backend.model_id();
-          json::Value choices = json::Value::array();
-          json::Value choice = json::Value::object();
-          choice["index"] = 0;
-          json::Value message = json::Value::object();
-          message["role"] = "assistant";
-          if (!generated.reasoning_content.empty()) {
-            message["reasoning_content"] = generated.reasoning_content;
-          }
-          if (generated.text.empty() && !generated.tool_calls.empty()) {
-            message["content"] = json::Value();
-          } else {
-            message["content"] = generated.text;
-          }
-          if (!generated.tool_calls.empty()) {
-            message["tool_calls"] = ToolCallsJson(generated.tool_calls);
-          }
-          choice["message"] = std::move(message);
-          // One entry per emitted token in order, including reasoning tokens
-          // and tokens consumed by tool framing. Omitted when off, so an
-          // unarmed request's body is byte-identical to before.
-          if (request.sampling.logprobs) {
-            choice["logprobs"] = ChatContentLogprobsJson(result.token_logprobs);
-          }
-          choice["finish_reason"] =
-              FinishReason(result, !generated.tool_calls.empty());
-          choices.push_back(std::move(choice));
-          response["choices"] = std::move(choices);
-          response["usage"] = Usage(result);
-          response["timings"] = GenerationTimings(result);
-          RecordServerMetrics(result);
-
-          std::ostringstream timing;
-          timing << std::fixed << std::setprecision(3)
-                 << "ttft;dur=" << result.ttft_ms
-                 << ", inter_token;dur=" << result.mean_inter_token_ms
-                 << ", max_inter_token;dur=" << result.max_inter_token_ms;
-
-          return {
-              .status = 200,
-              .reason = "OK",
-              .body = response.dump(),
-              .headers = {{"Server-Timing", timing.str()}},
-              .streaming_body = {},
-              .log_details = GenerationLogDetails(result),
-          };
-        }
-
-        HttpResponse StreamingResponse(
-            const ParsedChatRequest& request, TextGenerationBackend& backend,
-            std::shared_ptr<TextGenerationBackend::GenerationRequest>
-                generation,
-            TextGenerationBackend::InitialOutputState initial_output_state) {
-          const std::string id = RandomId("chatcmpl-");
-          const long long created = Now();
-          const std::string model = backend.model_id();
-          const auto format = generation->ToolFormat();
-          const ToolMarkerSet base_markers =
-              ToolMarkers(format);  // LFM2: see below
-          const auto closers = ToolClosers(format);
-          // LFM2: the pythonic opener is not in ToolMarkers. When the backend
-          // serves LFM2.5 pythonic tools and tools are offered, hold streaming
-          // back from it so the final parse emits the calls.
-          static constexpr std::array<std::string_view, 1> kLfm2ToolStart{
-              "<|tool_call_start|>"};
-          const bool lfm2 = backend.lfm2_pythonic_tools();
-          const bool lfm2_tools_offered =
-              lfm2 && !request.chat.tools.empty() &&
-              request.chat.tool_choice != ChatRequest::ToolChoice::kNone;
-          const ToolMarkerSet markers =
-              lfm2_tools_offered ? ToolMarkerSet(kLfm2ToolStart) : base_markers;
-          const bool north =
-              format &&
-              *format == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
-          auto stream_log = std::make_shared<HttpResponse::StreamLog>();
-          return {
-              .status = 200,
-              .reason = "OK",
-              .body = {},
-              .headers =
-                  {
-                      {"Content-Type", "text/event-stream"},
-                      {"Cache-Control", "no-cache"},
-                      {"X-Accel-Buffering", "no"},
-                  },
-              .streaming_body =
-                  [request, generation = std::move(generation), id, created,
-                   model, initial_output_state,
-                   muse = backend.muse_channel_parse(),
-                   lfm2 = backend.lfm2_pythonic_tools(),
-                   lfm2_required = lfm2_tools_offered &&
-                                   request.chat.tool_choice ==
-                                       ChatRequest::ToolChoice::kRequired,
-                   inkling = backend.inkling_block_parse(),
-                   gemma4 = backend.gemma4_channel_parse(), markers, closers,
-                   format, north,
-                   stream_log](const HttpResponse::BodyWriter& writer) {
-                    bool connected = true;
-                    bool started = false;
-                    const auto begin = [&] {
-                      if (!started) {
-                        started = true;
-                        json::Value role_delta = json::Value::object();
-                        role_delta["role"] = "assistant";
-                        connected = writer(Sse(ChoiceChunk(
-                            id, created, model, std::move(role_delta))));
-                      }
-                      return connected;
-                    };
-                    if (request.chat.return_progress && !begin()) {
-                      generation->Cancel();
-                      return;
-                    }
-                    QuoteTracker quotes;
-                    const bool want_logprobs = request.sampling.logprobs;
-                    StreamingTextFilter filter(
-                        initial_output_state,
-                        [&](std::string_view text, bool is_reasoning) {
-                          if (text.empty()) {
-                            return true;
-                          }
-                          json::Value delta = json::Value::object();
-                          if (is_reasoning) {
-                            delta["reasoning_content"] = std::string(text);
-                          } else {
-                            delta["content"] = std::string(text);
-                          }
-                          std::optional<json::Value> choice_logprobs;
-                          if (want_logprobs) {
-                            auto emitted = filter.take_emitted_logprobs();
-                            if (!emitted.empty()) {
-                              choice_logprobs =
-                                  ChatContentLogprobsJson(emitted);
-                            }
-                          }
-                          connected = writer(Sse(ChoiceChunk(
-                              id, created, model, std::move(delta), nullptr,
-                              std::move(choice_logprobs))));
-                          return connected;
-                        },
-                        request.chat.response_format != nullptr,
-                        request.chat.constrained_tools &&
-                            !request.chat.response_format,
-                        !request.chat.tools.empty() &&
-                            request.chat.tool_choice !=
-                                ChatRequest::ToolChoice::kNone,
-                        markers, closers, request.chat.tools, muse, format,
-                        inkling,
-                        /*start_in_tools=*/lfm2_required, gemma4);
-                    StreamingToolCalls tools([&](const ToolDelta& call) {
-                      // Completion without additional arguments needs no Chat
-                      // delta.
-                      if (call.id.empty() && call.arguments.empty())
-                        return connected;
-                      auto item = json::Value::object();
-                      item["index"] = call.index;
-                      if (!call.id.empty()) {
-                        item["id"] = call.id;
-                        item["type"] = "function";
-                        item["function"]["name"] = call.name;
-                      }
-                      item["function"]["arguments"] = call.arguments;
-                      auto delta = json::Value::object();
-                      delta["tool_calls"] = json::Value::array();
-                      delta["tool_calls"].push_back(std::move(item));
-                      connected = writer(Sse(
-                          ChoiceChunk(id, created, model, std::move(delta))));
-                      return connected;
-                    });
-
-                    TextGenerationBackend::ProgressCallback on_progress;
-                    if (request.chat.return_progress) {
-                      on_progress =
-                          [&](const TextGenerationBackend::PromptProgress&
-                                  progress) {
-                            auto chunk = ChoiceChunk(id, created, model,
-                                                     json::Value::object());
-                            chunk["prompt_progress"] =
-                                PromptProgressJson(progress);
-                            connected = begin() && writer(Sse(chunk));
-                            return connected;
-                          };
-                    }
-
-                    std::optional<TextGenerationBackend::TokenMeta>
-                        pending_meta;
-                    if (want_logprobs) {
-                      generation->SetTokenMetaCallback(
-                          [&](const TextGenerationBackend::TokenMeta& meta) {
-                            pending_meta = meta;
-                            return true;
-                          });
-                    }
-                    try {
-                      const auto result = generation->Wait(
-                          [&](std::string_view piece) {
-                            if (!begin())
-                              return false;
-                            auto meta = std::move(pending_meta);
-                            pending_meta.reset();
-                            if (!filter.Push(piece, false, std::move(meta)))
-                              return false;
-                            return !filter.in_tools() || markers.size() > 2 ||
-                                   tools.Update(
-                                       StreamingGeneration(
-                                           filter, request.chat,
-                                           initial_output_state, markers,
-                                           closers, quotes, false, true, false,
-                                           lfm2, inkling, format, north, gemma4)
-                                           .tool_calls);
-                          },
-                          on_progress, begin);
-                      stream_log->details = GenerationLogDetails(result);
-                      RecordServerMetrics(result);
-                      if (!connected || result.cancelled) {
-                        return;
-                      }
-                      if (!begin())
-                        return;
-                      filter.SetCut(
-                          result.finish_reason ==
-                          TextGenerationBackend::FinishReason::kLength);
-                      if (!filter.Push({}, true))
-                        return;
-
-                      const bool interrupted =
-                          result.finish_reason !=
-                          TextGenerationBackend::FinishReason::kStop;
-                      auto generated = StreamingGeneration(
-                          filter, request.chat, initial_output_state, markers,
-                          closers, quotes, !interrupted, false, muse, lfm2,
-                          inkling, format, north, gemma4);
-                      if (result.finish_reason ==
-                              TextGenerationBackend::FinishReason::kLength &&
-                          !inkling && filter.in_tools())
-                        DropCutCallFraming(&generated.text, markers, closers);
-                      if (lfm2 && !request.chat.tools.empty() &&
-                          request.chat.tool_choice !=
-                              ChatRequest::ToolChoice::kNone &&
-                          result.finish_reason ==
-                              TextGenerationBackend::FinishReason::kLength)
-                        DropCutLfm2Block(&generated);
-                      if (!tools.Finish(generated.tool_calls, interrupted))
-                        return;
-                      if (!filter.Finish(generated.hide_tool_markup,
-                                         generated.text,
-                                         generated.reasoning_content)) {
-                        return;
-                      }
-                      json::Value terminal_delta = json::Value::object();
-                      auto terminal_chunk = ChoiceChunk(
-                          id, created, model, std::move(terminal_delta),
-                          FinishReason(result, !generated.tool_calls.empty()));
-                      // llama.cpp reports timings on the terminal choice
-                      // regardless of the optional OpenAI usage chunk. Proxies
-                      // need these even when a client does not request
-                      // stream_options.include_usage.
-                      terminal_chunk["timings"] = GenerationTimings(result);
-                      if (!writer(Sse(terminal_chunk))) {
-                        return;
-                      }
-                      if (request.include_usage) {
-                        json::Value usage_chunk = BaseChunk(id, created, model);
-                        usage_chunk["choices"] = json::Value::array();
-                        usage_chunk["usage"] = Usage(result);
-                        usage_chunk["timings"] = GenerationTimings(result);
-                        if (!writer(Sse(usage_chunk))) {
-                          return;
-                        }
-                      }
-                      (void)writer("data: [DONE]\n\n");
-                    } catch (const TextGenerationError& exception) {
-                      if (!started)
-                        throw;
-                      stream_log->error_code = exception.stable_code();
-                      json::Value error = json::Value::object();
-                      json::Value detail = json::Value::object();
-                      detail["message"] = exception.what();
-                      detail["type"] = "server_error";
-                      detail["code"] = exception.stable_code();
-                      error["error"] = std::move(detail);
-                      stream_log->error_event_sent = writer(Sse(error));
-                      (void)writer("data: [DONE]\n\n");
-                    } catch (const std::exception& error) {
-                      if (!started)
-                        throw;
-                      // Retain the cause in logs alongside the client's stable
-                      // code.
-                      Logger::Error("chat", error.what());
-                      stream_log->error_code = "generation_failed";
-                      json::Value err = json::Value::object();
-                      json::Value detail = json::Value::object();
-                      detail["message"] = "generation failed";
-                      detail["type"] = "server_error";
-                      detail["code"] = "generation_failed";
-                      err["error"] = std::move(detail);
-                      stream_log->error_event_sent = writer(Sse(err));
-                      (void)writer("data: [DONE]\n\n");
-                    }
-                  },
-              .stream_log = std::move(stream_log),
-              .defer_stream_headers = !request.chat.return_progress,
-              // An empty delta adds no content, reasoning or tool call, so the
-              // token stream is unchanged; unlike an SSE comment it survives
-              // proxies that forward only data lines during a long prefill.
-              .sse_heartbeat_payload =
-                  Sse(ChoiceChunk(id, created, model, json::Value::object())),
-          };
-        }
-
-      }  // namespace
-
-      bool ParseOpenAiResponseMessage(const json::Value& item,
-                                      tokenization::ChatMessage* message,
-                                      core::ImageReadBudget& budget,
-                                      std::string* error) {
-        auto converted = item;
-        const auto kind = item.member_str("type");
-        if (kind == "function_call" || kind == "function_call_output" ||
-            kind == "custom_tool_call" || kind == "custom_tool_call_output") {
-          const auto* id = item.find("call_id");
-          if (!id || !id->is_string() || id->str().empty()) {
-            *error = "function items require a nonempty call_id";
-            return false;
-          }
-          if (kind == "function_call" || kind == "custom_tool_call") {
-            tokenization::ChatMessage::ToolCall call;
-            call.id = id->str();
-            json::Value custom_function;
-            const auto* function = &item;
-            if (kind == "custom_tool_call") {
-              const auto* input = item.find("input");
-              if (!input || !input->is_string()) {
-                *error = "historical custom tool calls require string input";
-                return false;
+                /*start_in_tools=*/lfm2_required, gemma4);
+            StreamingToolCalls tools([&](const ToolDelta& call) {
+              // Completion without additional arguments needs no Chat delta.
+              if (call.id.empty() && call.arguments.empty())
+                return connected;
+              auto item = json::Value::object();
+              item["index"] = call.index;
+              if (!call.id.empty()) {
+                item["id"] = call.id;
+                item["type"] = "function";
+                item["function"]["name"] = call.name;
               }
-              // Custom calls carry one free-form input. Preserve it as literal
-              // argument data in the model's native tool-history
-              // representation.
-              auto arguments = json::Value::object();
-              arguments["input"] = *input;
-              custom_function = item;
-              custom_function["arguments"] = arguments.dump();
-              function = &custom_function;
-            }
-            if (!ParseHistoricalFunction(*function, &call, error))
-              return false;
-            message->role = tokenization::ChatRole::kAssistant;
-            message->tool_calls.push_back(std::move(call));
-            return true;
-          }
-          converted = json::Value::object();
-          converted["role"] = "tool";
-          converted["tool_call_id"] = id->str();
-          const auto* output = item.find("output");
-          if (!output || (!output->is_string() && !output->is_array())) {
-            *error = "function output requires a string or content array";
-            return false;
-          }
-          converted["content"] = *output;
-        }
-        if (const auto* parts = converted.find("content");
-            parts && parts->is_array()) {
-          auto content = json::Value::array();
-          for (const auto& part : parts->items()) {
-            auto value = part;
-            const auto type = part.member_str("type");
-            if (type == "input_image") {
-              if (!part.find("image_url") ||
-                  !part.find("image_url")->is_string() ||
-                  part.contains("file_id")) {
-                *error = "input_image requires an image_url";
-                return false;
-              }
-              value = json::Value::object();
-              value["type"] = "image_url";
-              value["image_url"] = json::Value::object();
-              value["image_url"]["url"] = *part.find("image_url");
-              if (const auto* detail = part.find("detail"))
-                value["image_url"]["detail"] = *detail;
-            } else if (type == "input_text" || type == "output_text")
-              value["type"] = "text";
-            else if (type != "text") {
-              *error = "unsupported Responses input content type";
-              return false;
-            }
-            content.push_back(std::move(value));
-          }
-          converted["content"] = std::move(content);
-        }
-        return ParseMessage(converted, message, budget, error);
-      }
+              item["function"]["arguments"] = call.arguments;
+              auto delta = json::Value::object();
+              delta["tool_calls"] = json::Value::array();
+              delta["tool_calls"].push_back(std::move(item));
+              connected = writer(
+                  Sse(ChoiceChunk(id, created, model, std::move(delta))));
+              return connected;
+            });
 
-      std::optional<HttpResponse> ParseOpenAiResponseControls(
-          const json::Value& body, ChatRequest* chat) {
-        ParsedChatRequest parsed;
-        parsed.chat = *chat;
-        // Responses declares host tools (namespace/web_search) that only OpenAI
-        // can execute; skip them rather than reject the whole request.
-        if (auto error = ParseToolControls(body, &parsed, true, true))
-          return error;
-        // Clients route namespaced calls by namespace and name, so keep the
-        // namespace of each flattened function and echo it on its calls.
-        // ParseToolControls has validated the namespace tools arrays.
-        if (const auto* tools = body.find("tools");
-            tools && tools->is_array()) {
-          for (const auto& item : tools->items()) {
-            const auto name = item.member_str("name");
-            if (item.member_str("type") != "namespace" || name.empty())
-              continue;
-            for (const auto& tool : item.find("tools")->items())
-              if (tool.member_str("type") == "function")
-                parsed.chat.tool_namespaces[tool.member_str("name")] = name;
-          }
-        }
-        // Like llama.cpp, retain the supplied parameter schema when strict is
-        // omitted or null. Promoting optional fields to required ones forces
-        // agents to invent values. ParseToolControls still validates explicit
-        // strict:true and enables tool constraints regardless of strictness.
-        *chat = std::move(parsed.chat);
-
-        if (const auto* progress = body.find("return_progress");
-            progress != nullptr && !progress->is_null()) {
-          if (!progress->is_bool())
-            return Error(400, "Bad Request",
-                         "'return_progress' must be a boolean",
-                         "invalid_return_progress");
-          chat->return_progress = progress->as_bool();
-        }
-        if (const auto* cache = body.find("cache_prompt");
-            cache != nullptr && !cache->is_null()) {
-          if (!cache->is_bool())
-            return Error(400, "Bad Request", "'cache_prompt' must be a boolean",
-                         "invalid_cache_prompt");
-          chat->cache_prompt = cache->as_bool();
-        }
-        if (const auto* reasoning = body.find("reasoning");
-            reasoning && !reasoning->is_null()) {
-          if (!reasoning->is_object())
-            return Error(400, "Bad Request", "'reasoning' must be an object",
-                         "invalid_reasoning");
-          for (const auto& [key, value] : reasoning->members()) {
-            if (key == "summary")
-              continue;  // Requests reasoning text; local reasoning is always
-                         // sent.
-            if (key != "effort")
-              return Error(400, "Bad Request",
-                           "unsupported reasoning member: " + key,
-                           "invalid_reasoning");
-            if (value.is_null())
-              continue;
-            ReasoningOptions options;
-            std::string error;
-            if (!value.is_string() ||
-                !AssignReasoningEffort(&options, value.str(), &error))
-              return Error(
-                  400, "Bad Request",
-                  error.empty() ? "'reasoning.effort' must be a string" : error,
-                  "invalid_reasoning");
-            if (options.enabled)
-              chat->reasoning.enabled = options.enabled;
-            if (options.effort)
-              chat->reasoning.effort = options.effort;
-          }
-        }
-        if (auto error = ParseReasoningBudget(body, &chat->reasoning))
-          return error;
-        if (const auto* text = body.find("text"); text && !text->is_null()) {
-          if (!text->is_object())
-            return Error(400, "Bad Request", "'text' must be an object",
-                         "invalid_response_format");
-          for (const auto& [key, value] : text->members()) {
-            if (key == "verbosity")
-              continue;  // Verbosity has no native equivalent; accept and
-                         // ignore.
-            if (key != "format")
-              return Error(400, "Bad Request",
-                           "unsupported text member: " + key,
-                           "invalid_response_format");
-            try {
-              chat->response_format = ParseResponseFormat(&value, true);
-              if (chat->response_format)
-                chat->response_format_description =
-                    value.member_str("description");
-            } catch (const std::exception& error) {
-              return Error(400, "Bad Request", error.what(),
-                           "invalid_response_format");
-            }
-          }
-        }
-        return {};
-      }
-
-      std::optional<HttpResponse> ParseAnthropicToolControls(
-          const json::Value& body, ChatRequest* chat) {
-        const auto* tools = body.find("tools");
-        const auto* choice = body.find("tool_choice");
-        if (tools == nullptr && choice == nullptr)
-          return {};
-        // Rewrite the Messages declarations as Chat tools so validation, schema
-        // constraints and tool framing stay on the single Chat tool path.
-        json::Value converted = json::Value::object();
-        if (tools != nullptr) {
-          if (!tools->is_array())
-            return Error(400, "Bad Request", "'tools' must be an array",
-                         "invalid_tools");
-          auto functions = json::Value::array();
-          for (const auto& tool : tools->items()) {
-            if (!tool.is_object() ||
-                tool.member_str("type", "custom") != "custom" ||
-                !tool.contains("input_schema"))
-              return Error(
-                  400, "Bad Request",
-                  "only custom tools with an input_schema are supported",
-                  "invalid_tools");
-            json::Value function = json::Value::object();
-            for (const auto* key : {"name", "description"})
-              if (const auto* value = tool.find(key))
-                function[key] = *value;
-            function["parameters"] = *tool.find("input_schema");
-            json::Value wrapped = json::Value::object();
-            wrapped["type"] = "function";
-            wrapped["function"] = std::move(function);
-            functions.push_back(std::move(wrapped));
-          }
-          converted["tools"] = std::move(functions);
-        }
-        if (choice != nullptr) {
-          const auto type =
-              choice->is_object() ? choice->member_str("type") : "";
-          if (type == "auto" || type == "none") {
-            converted["tool_choice"] = type;
-          } else if (type == "any") {
-            converted["tool_choice"] = "required";
-          } else if (type == "tool") {
-            json::Value forced = json::Value::object();
-            forced["type"] = "function";
-            forced["function"] = json::Value::object();
-            if (const auto* name = choice->find("name"))
-              forced["function"]["name"] = *name;
-            converted["tool_choice"] = std::move(forced);
-          } else {
-            return Error(400, "Bad Request",
-                         "'tool_choice.type' must be auto, any, tool or none",
-                         "invalid_tool_choice");
-          }
-          if (const auto* single = choice->find("disable_parallel_tool_use")) {
-            if (!single->is_bool())
-              return Error(400, "Bad Request",
-                           "'disable_parallel_tool_use' must be a boolean",
-                           "invalid_tools");
-            if (type != "tool")
-              converted["parallel_tool_calls"] = !single->as_bool();
-          }
-        }
-        ParsedChatRequest parsed;
-        parsed.chat = *chat;
-        if (auto error = ParseToolControls(converted, &parsed))
-          return error;
-        *chat = std::move(parsed.chat);
-        return {};
-      }
-
-      bool ParseAnthropicImage(const json::Value& block,
-                               tokenization::ChatMessage* message,
-                               core::ImageReadBudget& budget,
-                               std::string* error) {
-        const auto* source = block.find("source");
-        const auto type = source != nullptr && source->is_object()
-                              ? source->member_str("type")
-                              : std::string();
-        std::string url;
-        if (type == "base64") {
-          const auto* media = source->find("media_type");
-          const auto* data = source->find("data");
-          if (media == nullptr || !media->is_string() || data == nullptr ||
-              !data->is_string()) {
-            *error = "base64 image sources require string media_type and data";
-            return false;
-          }
-          url = "data:" + media->str() + ";base64," + data->str();
-        } else if (type == "url") {
-          const auto* spelled = source->find("url");
-          if (spelled == nullptr || !spelled->is_string()) {
-            *error = "url image sources require a string url";
-            return false;
-          }
-          url = spelled->str();
-        } else {
-          *error = "image blocks require a base64 or url source";
-          return false;
-        }
-        try {
-          message->images.push_back(
-              {message->content.size(),
-               std::make_shared<const std::vector<std::uint8_t>>(
-                   core::ReadImageUrl(url, budget))});
-        } catch (const std::exception& exception) {
-          *error = exception.what();
-          return false;
-        }
-        return true;
-      }
-
-      bool ParseAnthropicToolMessage(
-          const json::Value& item,
-          std::vector<tokenization::ChatMessage>* messages,
-          core::ImageReadBudget& budget, std::string* error) {
-        const auto role = item.member_str("role");
-        const auto* content = item.find("content");
-        if (!item.is_object() || (role != "user" && role != "assistant") ||
-            content == nullptr || !content->is_array()) {
-          *error = "tool blocks require a user or assistant content array";
-          return false;
-        }
-        const auto read_text = [&](const json::Value& part, std::string* out) {
-          const auto* text = part.find("text");
-          if (part.member_str("type") != "text" || text == nullptr ||
-              !text->is_string()) {
-            *error = "unsupported Messages content block";
-            return false;
-          }
-          *out += text->str();
-          return true;
-        };
-        // User text and tool results may also carry images.
-        const auto read_part = [&](const json::Value& part,
-                                   tokenization::ChatMessage* target) {
-          if (part.is_object() && part.member_str("type") == "image")
-            return ParseAnthropicImage(part, target, budget, error);
-          return read_text(part, &target->content);
-        };
-        if (role == "assistant") {
-          tokenization::ChatMessage message(tokenization::ChatRole::kAssistant,
-                                            "");
-          for (const auto& part : content->items()) {
-            const auto type = part.is_object() ? part.member_str("type") : "";
-            if (type == "thinking") {
-              const auto* thinking = part.find("thinking");
-              if (thinking == nullptr || !thinking->is_string()) {
-                *error = "thinking blocks require thinking text";
-                return false;
-              }
-              message.thought += thinking->str();
-            } else if (type == "tool_use") {
-              const auto* id = part.find("id");
-              const auto* input = part.find("input");
-              if (id == nullptr || !id->is_string() || id->str().empty() ||
-                  input == nullptr || !input->is_object()) {
-                *error =
-                    "tool_use blocks require a non-empty id and an object "
-                    "input";
-                return false;
-              }
-              json::Value function = json::Value::object();
-              if (const auto* name = part.find("name"))
-                function["name"] = *name;
-              function["arguments"] = input->dump();
-              tokenization::ChatMessage::ToolCall call;
-              call.id = id->str();
-              if (!ParseHistoricalFunction(function, &call, error))
-                return false;
-              message.tool_calls.push_back(std::move(call));
-            } else if (!read_text(part, &message.content)) {
-              return false;
-            }
-          }
-          messages->push_back(std::move(message));
-          return true;
-        }
-        // One user turn carries the results of the previous calls, then any
-        // text.
-        std::optional<tokenization::ChatMessage> text;
-        for (const auto& part : content->items()) {
-          if (!part.is_object() || part.member_str("type") != "tool_result") {
-            if (!text)
-              text.emplace(tokenization::ChatRole::kUser, "");
-            if (!read_part(part, &*text))
-              return false;
-            continue;
-          }
-          if (text) {
-            messages->push_back(std::move(*text));
-            text.reset();
-          }
-          const auto* id = part.find("tool_use_id");
-          const auto* failed = part.find("is_error");
-          if (id == nullptr || !id->is_string() || id->str().empty() ||
-              (failed != nullptr && !failed->is_bool())) {
-            *error = "tool_result blocks require a non-empty tool_use_id";
-            return false;
-          }
-          tokenization::ChatMessage result(tokenization::ChatRole::kTool, "");
-          result.tool_call_id = id->str();
-          if (const auto* output = part.find("content")) {
-            if (output->is_string()) {
-              result.content = output->str();
-            } else if (!output->is_array()) {
-              *error =
-                  "tool_result content must be a string, text or image blocks";
-              return false;
-            } else {
-              for (const auto& block : output->items())
-                if (!read_part(block, &result))
-                  return false;
-            }
-          }
-          messages->push_back(std::move(result));
-        }
-        if (text)
-          messages->push_back(std::move(*text));
-        return true;
-      }
-
-      namespace {
-
-      /// Messages output as Anthropic content blocks. Streamed events follow
-      /// message_start, content_block_start/delta/stop and message_delta/stop.
-      class AnthropicOutput {
-      public:
-        /// Messages errors carry a top-level "type":"error".
-        static constexpr bool kTypedErrors = true;
-
-        AnthropicOutput(std::string model, HttpResponse::BodyWriter writer,
-                        const ChatRequest&)
-            : writer_(std::move(writer)) {
-          message_ = json::Value::object();
-          message_["id"] = RandomId("msg_");
-          message_["type"] = "message";
-          message_["role"] = "assistant";
-          message_["model"] = std::move(model);
-          message_["content"] = json::Value::array();
-          message_["stop_reason"] = json::Value();
-          message_["stop_sequence"] = json::Value();
-          // Prompt accounting is final only with the result; message_delta
-          // carries the complete usage.
-          message_["usage"] = json::Value::object();
-          message_["usage"]["input_tokens"] = 0;
-          message_["usage"]["output_tokens"] = 0;
-        }
-
-        bool Begin() {
-          auto event = Event("message_start");
-          event["message"] = message_;
-          return Emit(std::move(event));
-        }
-
-        bool Progress(const TextGenerationBackend::PromptProgress&) {
-          return connected_;
-        }
-
-        bool Append(std::string_view text, bool reasoning) {
-          if (!text.empty() && !CloseTool(false))
-            return false;
-          // Clear the preceding block's held whitespace before collecting this
-          // block's first piece; otherwise CloseBlock discards its trailing
-          // space.
-          if ((!active_ || reasoning_ != reasoning) && !CloseBlock())
-            return false;
-          std::string piece;
-          if (reasoning) {
-            // Thinking blocks carry the reasoning trimmed as Chat reports it:
-            // drop leading whitespace and hold trailing whitespace until more
-            // follows.
-            if (!active_ || !reasoning_)
-              while (!text.empty() && std::isspace(static_cast<unsigned char>(
-                                          text.front())) != 0)
-                text.remove_prefix(1);
-            const auto body = TrimTrailing(text);
-            if (body.empty()) {
-              held_.append(text);
-              return true;
-            }
-            piece = std::exchange(held_, std::string(text.substr(body.size())));
-            piece.append(body);
-            text = piece;
-          }
-          if (text.empty())
-            return true;
-          if (!active_ || reasoning_ != reasoning) {
-            reasoning_ = reasoning;
-            active_ = true;
-            text_.clear();
-            if (!Emit(BlockStart(Block())))
-              return false;
-          }
-          text_.append(text);
-          auto delta = json::Value::object();
-          delta["type"] = reasoning ? "thinking_delta" : "text_delta";
-          delta[reasoning ? "thinking" : "text"] = std::string(text);
-          return Emit(BlockDelta(std::move(delta)));
-        }
-
-        bool Tool(const ToolDelta& call) {
-          if (!call.id.empty()) {
-            if (!CloseBlock())
-              return false;
-            tool_ = json::Value::object();
-            tool_["type"] = "tool_use";
-            tool_["id"] = call.id;
-            tool_["name"] = call.name;
-            tool_["input"] = json::Value::object();
-            tool_arguments_.clear();
-            if (!Emit(BlockStart(tool_)))
-              return false;
-          }
-          tool_arguments_ += call.arguments;
-          if (!call.arguments.empty()) {
-            auto delta = json::Value::object();
-            delta["type"] = "input_json_delta";
-            delta["partial_json"] = call.arguments;
-            if (!Emit(BlockDelta(std::move(delta))))
-              return false;
-          }
-          return !call.complete || CloseTool(true);
-        }
-
-        bool CloseTool(bool complete) {
-          if (tool_.is_null())
-            return connected_;
-          if (complete) {
-            tool_["input"] = json::parse_as_written(tool_arguments_);
-            tool_use_ = true;
-          }
-          message_["content"].push_back(std::move(tool_));
-          tool_ = json::Value();
-          return BlockStop();
-        }
-
-        json::Value Complete(const TextGenerationBackend::Result& result) {
-          CloseTool(false);
-          CloseBlock();
-          if (message_["content"].empty()) {
-            text_.clear();
-            reasoning_ = false;
-            active_ = true;
-            Emit(BlockStart(Block()));
-            CloseBlock();
-          }
-          // Same precedence as Chat finish_reason: a truncated or stopped turn
-          // is reported as such even when complete calls precede the cut.
-          using Finish = TextGenerationBackend::FinishReason;
-          message_["stop_reason"] =
-              result.finish_reason == Finish::kStopSequence ? "stop_sequence"
-              : result.finish_reason == Finish::kLength     ? "max_tokens"
-              : tool_use_                                   ? "tool_use"
-                                                            : "end_turn";
-          message_["stop_sequence"] =
-              result.finish_reason == Finish::kStopSequence
-                  ? json::Value(result.stop_sequence)
-                  : json::Value();
-          auto usage = json::Value::object();
-          // Anthropic reports cache reads separately; input_tokens counts only
-          // the uncached prompt, so the three input fields add up to the prompt
-          // length.
-          usage["input_tokens"] =
-              result.prompt_tokens -
-              std::min(result.cached_prompt_tokens, result.prompt_tokens);
-          usage["output_tokens"] = result.completion_tokens;
-          usage["cache_creation_input_tokens"] = 0;
-          usage["cache_read_input_tokens"] = result.cached_prompt_tokens;
-          message_["usage"] = usage;
-          message_["timings"] = GenerationTimings(result);
-          auto delta = Event("message_delta");
-          delta["delta"]["stop_reason"] = message_["stop_reason"];
-          delta["delta"]["stop_sequence"] = message_["stop_sequence"];
-          delta["usage"] = std::move(usage);
-          if (Emit(std::move(delta)))
-            Emit(Event("message_stop"));
-          return message_;
-        }
-
-        bool Fail(std::string_view message) {
-          auto event = Event("error");
-          event["error"]["type"] = "api_error";
-          event["error"]["message"] = std::string(message);
-          return Emit(std::move(event));
-        }
-
-      private:
-        static json::Value Event(std::string_view type) {
-          auto event = json::Value::object();
-          event["type"] = std::string(type);
-          return event;
-        }
-
-        json::Value Block() const {
-          auto block = json::Value::object();
-          block["type"] = reasoning_ ? "thinking" : "text";
-          block[reasoning_ ? "thinking" : "text"] = text_;
-          // Local reasoning is not signed; clients replay the block unchanged.
-          if (reasoning_)
-            block["signature"] = "";
-          return block;
-        }
-
-        json::Value BlockStart(json::Value block) const {
-          auto event = Event("content_block_start");
-          event["index"] = index_;
-          event["content_block"] = std::move(block);
-          return event;
-        }
-
-        json::Value BlockDelta(json::Value delta) const {
-          auto event = Event("content_block_delta");
-          event["index"] = index_;
-          event["delta"] = std::move(delta);
-          return event;
-        }
-
-        bool BlockStop() {
-          auto event = Event("content_block_stop");
-          event["index"] = index_++;
-          return Emit(std::move(event));
-        }
-
-        bool CloseBlock() {
-          held_.clear();
-          if (!active_)
-            return connected_;
-          message_["content"].push_back(Block());
-          active_ = false;
-          return BlockStop();
-        }
-
-        bool Emit(json::Value event) {
-          if (!writer_)
-            return true;
-          if (!connected_)
-            return false;
-          connected_ =
-              writer_("event: " + event.member_str("type") + "\n" + Sse(event));
-          return connected_;
-        }
-
-        HttpResponse::BodyWriter writer_;
-        json::Value message_;
-        json::Value tool_;
-        std::string tool_arguments_;
-        std::string text_;
-        /// Trailing reasoning whitespace, emitted only if more reasoning
-        /// follows.
-        std::string held_;
-        std::size_t index_{0};
-        bool active_{false};
-        bool reasoning_{false};
-        bool tool_use_{false};
-        bool connected_{true};
-      };
-
-      /// Runs one Responses or Messages generation through the Chat reasoning,
-      /// UTF-8 and tool filters, buffered or as SSE events from Output.
-      template<typename Output>
-      HttpResponse CreateCompatibilityResponse(
-          const HttpRequest& request, TextGenerationBackend& backend,
-          const ChatRequest& chat, std::size_t max_tokens,
-          const sampling::SamplingConfig& sampling, bool stream) {
-        ChatRequest chat_local =
-            chat;  // LFM2: cleared below for pythonic tools
-        if (backend.lfm2_pythonic_tools())
-          chat_local.constrained_tools =
-              false;  // LFM2: no grammar for the pythonic format;
-                      // ParseGeneration's lfm2 path parses the calls
-        if (backend.unconstrained_native_tools())
-          chat_local.constrained_tools =
-              false;  // Ling3: no grammar; ParseGeneration's GLM-style branch
-                      // parses
-        if (backend.inkling_block_parse())
-          chat_local.constrained_tools =
-              false;  // Inkling 2: no grammar for the block stream; the inkling
-                      // path parses the calls after generation
-                      // the calls
-        const auto initial = backend.initial_output_state(chat_local);
-        auto generation = backend.start_chat(chat_local, max_tokens, sampling,
-                                             request.is_cancelled, stream);
-        const auto format = generation->ToolFormat();
-        const ToolMarkerSet base_markers =
-            ToolMarkers(format);  // LFM2: see below
-        const auto closers = ToolClosers(format);
-        // LFM2: the pythonic opener is not in ToolMarkers. When the backend
-        // serves LFM2.5 pythonic tools and tools are offered, hold streaming
-        // back from it so the final parse emits the calls.
-        static constexpr std::array<std::string_view, 1> kLfm2ToolStart{
-            "<|tool_call_start|>"};
-        const bool lfm2 = backend.lfm2_pythonic_tools();
-        const bool lfm2_tools_offered =
-            lfm2 && !chat_local.tools.empty() &&
-            chat_local.tool_choice != ChatRequest::ToolChoice::kNone;
-        const ToolMarkerSet markers =
-            lfm2_tools_offered ? ToolMarkerSet(kLfm2ToolStart) : base_markers;
-        const bool north =
-            format &&
-            *format == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
-        auto stream_log = std::make_shared<HttpResponse::StreamLog>();
-        auto timing = std::make_shared<std::string>();
-        // Set when the generation was cancelled, so a buffered reply can answer
-        // with an error instead of a null body.
-        auto cancelled = std::make_shared<bool>(false);
-        const auto run = [generation, initial, chat_local, markers, closers,
-                          structured = chat_local.response_format != nullptr,
-                          muse = backend.muse_channel_parse(),
-                          lfm2 = backend.lfm2_pythonic_tools(),
-                          lfm2_required =
-                              lfm2_tools_offered &&
-                              chat_local.tool_choice ==
-                                  ChatRequest::ToolChoice::kRequired,
-                          inkling = backend.inkling_block_parse(),
-                          gemma4 = backend.gemma4_channel_parse(),
-                          model = backend.model_id(), format, north, stream_log,
-                          timing,
-                          cancelled](const HttpResponse::BodyWriter& writer) {
-          Output output(model, writer, chat_local);
-          bool started = false;
-          const auto begin = [&] {
-            if (started)
-              return true;
-            started = true;
-            if (output.Begin())
-              return true;
-            generation->Cancel();
-            return false;
-          };
-          if (writer && chat_local.return_progress && !begin())
-            return json::Value();
-          QuoteTracker quotes;
-          StreamingTextFilter filter(
-              initial,
-              [&](std::string_view piece, bool reasoning) {
-                if (output.Append(piece, reasoning))
-                  return true;
-                generation->Cancel();
-                return false;
-              },
-              structured,
-              chat_local.constrained_tools && !chat_local.response_format,
-              !chat_local.tools.empty() &&
-                  chat_local.tool_choice != ChatRequest::ToolChoice::kNone,
-              markers, closers, chat_local.tools, muse, format, inkling,
-              /*start_in_tools=*/lfm2_required, gemma4);
-          StreamingToolCalls tools([&](const ToolDelta& call) {
-            if (output.Tool(call))
-              return true;
-            generation->Cancel();
-            return false;
-          });
-          try {
             TextGenerationBackend::ProgressCallback on_progress;
-            if (writer && chat_local.return_progress) {
+            if (request.chat.return_progress) {
               on_progress =
                   [&](const TextGenerationBackend::PromptProgress& progress) {
-                    return begin() && output.Progress(progress);
+                    auto chunk =
+                        ChoiceChunk(id, created, model, json::Value::object());
+                    chunk["prompt_progress"] = PromptProgressJson(progress);
+                    connected = begin() && writer(Sse(chunk));
+                    return connected;
                   };
             }
-            const auto result =
-                writer
-                    ? generation->Wait(
-                          [&](std::string_view piece) {
-                            if (!begin() || !filter.Push(piece))
-                              return false;
-                            return !filter.in_tools() || markers.size() > 2 ||
-                                   tools.Update(
-                                       StreamingGeneration(
-                                           filter, chat_local, initial, markers,
-                                           closers, quotes, false, true, false,
-                                           lfm2, inkling, format, north, gemma4)
-                                           .tool_calls);
-                          },
-                          on_progress, begin)
-                    : generation->Wait();
-            stream_log->details = GenerationLogDetails(result);
-            RecordServerMetrics(result);
-            if (!writer) {
-              std::ostringstream value;
-              value << std::fixed << std::setprecision(3)
-                    << "ttft;dur=" << result.ttft_ms
-                    << ", inter_token;dur=" << result.mean_inter_token_ms
-                    << ", max_inter_token;dur=" << result.max_inter_token_ms;
-              *timing = value.str();
+
+            std::optional<TextGenerationBackend::TokenMeta> pending_meta;
+            if (want_logprobs) {
+              generation->SetTokenMetaCallback(
+                  [&](const TextGenerationBackend::TokenMeta& meta) {
+                    pending_meta = meta;
+                    return true;
+                  });
             }
-            if (result.cancelled) {
-              *cancelled = true;
-              return json::Value();
+            try {
+              const auto result = generation->Wait(
+                  [&](std::string_view piece) {
+                    if (!begin())
+                      return false;
+                    auto meta = std::move(pending_meta);
+                    pending_meta.reset();
+                    if (!filter.Push(piece, false, std::move(meta)))
+                      return false;
+                    return !filter.in_tools() || markers.size() > 2 ||
+                           tools.Update(
+                               StreamingGeneration(
+                                   filter, request.chat, initial_output_state,
+                                   markers, closers, quotes, false, true, false,
+                                   lfm2, inkling, format, north, gemma4)
+                                   .tool_calls);
+                  },
+                  on_progress, begin);
+              stream_log->details = GenerationLogDetails(result);
+              RecordServerMetrics(result);
+              if (!connected || result.cancelled) {
+                return;
+              }
+              if (!begin())
+                return;
+              filter.SetCut(result.finish_reason ==
+                            TextGenerationBackend::FinishReason::kLength);
+              if (!filter.Push({}, true))
+                return;
+
+              const bool interrupted =
+                  result.finish_reason !=
+                  TextGenerationBackend::FinishReason::kStop;
+              auto generated = StreamingGeneration(
+                  filter, request.chat, initial_output_state, markers, closers,
+                  quotes, !interrupted, false, muse, lfm2, inkling, format,
+                  north, gemma4);
+              if (result.finish_reason ==
+                      TextGenerationBackend::FinishReason::kLength &&
+                  !inkling && filter.in_tools())
+                DropCutCallFraming(&generated.text, markers, closers);
+              if (lfm2 && !request.chat.tools.empty() &&
+                  request.chat.tool_choice != ChatRequest::ToolChoice::kNone &&
+                  result.finish_reason ==
+                      TextGenerationBackend::FinishReason::kLength)
+                DropCutLfm2Block(&generated);
+              if (!tools.Finish(generated.tool_calls, interrupted))
+                return;
+              if (!filter.Finish(generated.hide_tool_markup, generated.text,
+                                 generated.reasoning_content)) {
+                return;
+              }
+              json::Value terminal_delta = json::Value::object();
+              auto terminal_chunk = ChoiceChunk(
+                  id, created, model, std::move(terminal_delta),
+                  FinishReason(result, !generated.tool_calls.empty()));
+              // llama.cpp reports timings on the terminal choice regardless
+              // of the optional OpenAI usage chunk. Proxies need these even
+              // when a client does not request stream_options.include_usage.
+              terminal_chunk["timings"] = GenerationTimings(result);
+              if (!writer(Sse(terminal_chunk))) {
+                return;
+              }
+              if (request.include_usage) {
+                json::Value usage_chunk = BaseChunk(id, created, model);
+                usage_chunk["choices"] = json::Value::array();
+                usage_chunk["usage"] = Usage(result);
+                usage_chunk["timings"] = GenerationTimings(result);
+                if (!writer(Sse(usage_chunk))) {
+                  return;
+                }
+              }
+              (void)writer("data: [DONE]\n\n");
+            } catch (const TextGenerationError& exception) {
+              if (!started)
+                throw;
+              stream_log->error_code = exception.stable_code();
+              json::Value error = json::Value::object();
+              json::Value detail = json::Value::object();
+              detail["message"] = exception.what();
+              detail["type"] = "server_error";
+              detail["code"] = exception.stable_code();
+              error["error"] = std::move(detail);
+              stream_log->error_event_sent = writer(Sse(error));
+              (void)writer("data: [DONE]\n\n");
+            } catch (const std::exception& error) {
+              if (!started)
+                throw;
+              // Retain the cause in logs alongside the client's stable code.
+              Logger::Error("chat", error.what());
+              stream_log->error_code = "generation_failed";
+              json::Value err = json::Value::object();
+              json::Value detail = json::Value::object();
+              detail["message"] = "generation failed";
+              detail["type"] = "server_error";
+              detail["code"] = "generation_failed";
+              err["error"] = std::move(detail);
+              stream_log->error_event_sent = writer(Sse(err));
+              (void)writer("data: [DONE]\n\n");
             }
-            if (!begin())
-              return json::Value();
-            filter.SetCut(result.finish_reason ==
-                          TextGenerationBackend::FinishReason::kLength);
-            if (!writer)
-              filter.Push(result.text);
-            if (!filter.Push({}, true)) {
-              generation->Cancel();
-              return json::Value();
-            }
-            const bool interrupted = result.finish_reason !=
-                                     TextGenerationBackend::FinishReason::kStop;
-            auto generated =
-                StreamingGeneration(filter, chat_local, initial, markers,
-                                    closers, quotes, !interrupted, false, muse,
-                                    lfm2, inkling, format, north, gemma4);
-            if (result.finish_reason ==
-                    TextGenerationBackend::FinishReason::kLength &&
-                !inkling && filter.in_tools())
-              DropCutCallFraming(&generated.text, markers, closers);
-            if (lfm2 && !chat_local.tools.empty() &&
-                chat_local.tool_choice != ChatRequest::ToolChoice::kNone &&
-                result.finish_reason ==
-                    TextGenerationBackend::FinishReason::kLength)
-              DropCutLfm2Block(&generated);
-            if (!tools.Finish(generated.tool_calls, interrupted)) {
-              generation->Cancel();
-              return json::Value();
-            }
-            if (!filter.Finish(generated.hide_tool_markup, generated.text,
-                               generated.reasoning_content)) {
-              generation->Cancel();
-              return json::Value();
-            }
-            return output.Complete(result);
-          } catch (const std::exception& error) {
-            if (!writer || !started)
-              throw;
-            const auto* generation_error =
-                dynamic_cast<const TextGenerationError*>(&error);
-            // Retain the cause in logs; the client gets only fixed text.
-            Logger::Error("chat", error.what());
-            stream_log->error_code = generation_error
-                                         ? generation_error->stable_code()
-                                         : "generation_failed";
-            stream_log->error_event_sent = output.Fail("generation failed");
-            generation->Cancel();
-            return json::Value();
-          }
-        };
-        if (stream) {
-          return {.status = 200,
-                  .reason = "OK",
-                  .body = {},
-                  .headers = {{"Content-Type", "text/event-stream"},
-                              {"Cache-Control", "no-cache"},
-                              {"X-Accel-Buffering", "no"}},
-                  .streaming_body =
-                      [run](const HttpResponse::BodyWriter& writer) {
-                        (void)run(writer);
-                      },
-                  .stream_log = std::move(stream_log),
-                  .defer_stream_headers = !chat_local.return_progress};
+          },
+      .stream_log = std::move(stream_log),
+      .defer_stream_headers = !request.chat.return_progress,
+      // An empty delta adds no content, reasoning or tool call, so the token
+      // stream is unchanged; unlike an SSE comment it survives proxies that
+      // forward only data lines during a long prefill.
+      .sse_heartbeat_payload =
+          Sse(ChoiceChunk(id, created, model, json::Value::object())),
+  };
+}
+
+}  // namespace
+
+bool ParseOpenAiResponseMessage(const json::Value& item,
+                                tokenization::ChatMessage* message,
+                                core::ImageReadBudget& budget,
+                                std::string* error) {
+  auto converted = item;
+  const auto kind = item.member_str("type");
+  if (kind == "function_call" || kind == "function_call_output" ||
+      kind == "custom_tool_call" || kind == "custom_tool_call_output") {
+    const auto* id = item.find("call_id");
+    if (!id || !id->is_string() || id->str().empty()) {
+      *error = "function items require a nonempty call_id";
+      return false;
+    }
+    if (kind == "function_call" || kind == "custom_tool_call") {
+      tokenization::ChatMessage::ToolCall call;
+      call.id = id->str();
+      json::Value custom_function;
+      const auto* function = &item;
+      if (kind == "custom_tool_call") {
+        const auto* input = item.find("input");
+        if (!input || !input->is_string()) {
+          *error = "historical custom tool calls require string input";
+          return false;
         }
-        auto response = run({});
-        if (*cancelled) {
-          auto error = CancelledError(Output::kTypedErrors);
-          error.log_details = stream_log->details;
-          return error;
+        // Custom calls carry one free-form input. Preserve it as literal
+        // argument data in the model's native tool-history representation.
+        auto arguments = json::Value::object();
+        arguments["input"] = *input;
+        custom_function = item;
+        custom_function["arguments"] = arguments.dump();
+        function = &custom_function;
+      }
+      if (!ParseHistoricalFunction(*function, &call, error))
+        return false;
+      message->role = tokenization::ChatRole::kAssistant;
+      message->tool_calls.push_back(std::move(call));
+      return true;
+    }
+    converted = json::Value::object();
+    converted["role"] = "tool";
+    converted["tool_call_id"] = id->str();
+    const auto* output = item.find("output");
+    if (!output || (!output->is_string() && !output->is_array())) {
+      *error = "function output requires a string or content array";
+      return false;
+    }
+    converted["content"] = *output;
+  }
+  if (const auto* parts = converted.find("content");
+      parts && parts->is_array()) {
+    auto content = json::Value::array();
+    for (const auto& part : parts->items()) {
+      auto value = part;
+      const auto type = part.member_str("type");
+      if (type == "input_image") {
+        if (!part.find("image_url") || !part.find("image_url")->is_string() ||
+            part.contains("file_id")) {
+          *error = "input_image requires an image_url";
+          return false;
         }
-        return {.status = 200,
-                .reason = "OK",
-                .body = response.dump(),
-                .headers = {{"Server-Timing", *timing}},
-                .log_details = stream_log->details};
+        value = json::Value::object();
+        value["type"] = "image_url";
+        value["image_url"] = json::Value::object();
+        value["image_url"]["url"] = *part.find("image_url");
+        if (const auto* detail = part.find("detail"))
+          value["image_url"]["detail"] = *detail;
+      } else if (type == "input_text" || type == "output_text")
+        value["type"] = "text";
+      else if (type != "text") {
+        *error = "unsupported Responses input content type";
+        return false;
       }
+      content.push_back(std::move(value));
+    }
+    converted["content"] = std::move(content);
+  }
+  return ParseMessage(converted, message, budget, error);
+}
 
-      }  // namespace
+std::optional<HttpResponse> ParseOpenAiResponseControls(const json::Value& body,
+                                                        ChatRequest* chat) {
+  ParsedChatRequest parsed;
+  parsed.chat = *chat;
+  // Responses declares host tools (namespace/web_search) that only OpenAI can
+  // execute; skip them rather than reject the whole request.
+  if (auto error = ParseToolControls(body, &parsed, true, true))
+    return error;
+  // Clients route namespaced calls by namespace and name, so keep the
+  // namespace of each flattened function and echo it on its calls.
+  // ParseToolControls has validated the namespace tools arrays.
+  if (const auto* tools = body.find("tools"); tools && tools->is_array()) {
+    for (const auto& item : tools->items()) {
+      const auto name = item.member_str("name");
+      if (item.member_str("type") != "namespace" || name.empty())
+        continue;
+      for (const auto& tool : item.find("tools")->items())
+        if (tool.member_str("type") == "function")
+          parsed.chat.tool_namespaces[tool.member_str("name")] = name;
+    }
+  }
+  // Like llama.cpp, retain the supplied parameter schema when strict is
+  // omitted or null. Promoting optional fields to required ones forces agents
+  // to invent values. ParseToolControls still validates explicit strict:true
+  // and enables tool constraints regardless of strictness.
+  *chat = std::move(parsed.chat);
 
-      HttpResponse CreateOpenAiResponse(
-          const HttpRequest& request, TextGenerationBackend& backend,
-          const ChatRequest& chat, std::size_t max_tokens,
-          const sampling::SamplingConfig& sampling, bool stream) {
-        return CreateCompatibilityResponse<ResponsesOutput>(
-            request, backend, chat, max_tokens, sampling, stream);
+  if (const auto* progress = body.find("return_progress");
+      progress != nullptr && !progress->is_null()) {
+    if (!progress->is_bool())
+      return Error(400, "Bad Request", "'return_progress' must be a boolean",
+                   "invalid_return_progress");
+    chat->return_progress = progress->as_bool();
+  }
+  if (const auto* cache = body.find("cache_prompt");
+      cache != nullptr && !cache->is_null()) {
+    if (!cache->is_bool())
+      return Error(400, "Bad Request", "'cache_prompt' must be a boolean",
+                   "invalid_cache_prompt");
+    chat->cache_prompt = cache->as_bool();
+  }
+  if (const auto* reasoning = body.find("reasoning");
+      reasoning && !reasoning->is_null()) {
+    if (!reasoning->is_object())
+      return Error(400, "Bad Request", "'reasoning' must be an object",
+                   "invalid_reasoning");
+    for (const auto& [key, value] : reasoning->members()) {
+      if (key == "summary")
+        continue;  // Requests reasoning text; local reasoning is always sent.
+      if (key != "effort")
+        return Error(400, "Bad Request", "unsupported reasoning member: " + key,
+                     "invalid_reasoning");
+      if (value.is_null())
+        continue;
+      ReasoningOptions options;
+      std::string error;
+      if (!value.is_string() ||
+          !AssignReasoningEffort(&options, value.str(), &error))
+        return Error(
+            400, "Bad Request",
+            error.empty() ? "'reasoning.effort' must be a string" : error,
+            "invalid_reasoning");
+      if (options.enabled)
+        chat->reasoning.enabled = options.enabled;
+      if (options.effort)
+        chat->reasoning.effort = options.effort;
+    }
+  }
+  if (auto error = ParseReasoningBudget(body, &chat->reasoning))
+    return error;
+  if (const auto* text = body.find("text"); text && !text->is_null()) {
+    if (!text->is_object())
+      return Error(400, "Bad Request", "'text' must be an object",
+                   "invalid_response_format");
+    for (const auto& [key, value] : text->members()) {
+      if (key == "verbosity")
+        continue;  // Verbosity has no native equivalent; accept and ignore.
+      if (key != "format")
+        return Error(400, "Bad Request", "unsupported text member: " + key,
+                     "invalid_response_format");
+      try {
+        chat->response_format = ParseResponseFormat(&value, true);
+        if (chat->response_format)
+          chat->response_format_description = value.member_str("description");
+      } catch (const std::exception& error) {
+        return Error(400, "Bad Request", error.what(),
+                     "invalid_response_format");
       }
+    }
+  }
+  return {};
+}
 
-      HttpResponse CreateAnthropicMessage(
-          const HttpRequest& request, TextGenerationBackend& backend,
-          const ChatRequest& chat, std::size_t max_tokens,
-          const sampling::SamplingConfig& sampling, bool stream) {
-        return CreateCompatibilityResponse<AnthropicOutput>(
-            request, backend, chat, max_tokens, sampling, stream);
-      }
+std::optional<HttpResponse> ParseAnthropicToolControls(const json::Value& body,
+                                                       ChatRequest* chat) {
+  const auto* tools = body.find("tools");
+  const auto* choice = body.find("tool_choice");
+  if (tools == nullptr && choice == nullptr)
+    return {};
+  // Rewrite the Messages declarations as Chat tools so validation, schema
+  // constraints and tool framing stay on the single Chat tool path.
+  json::Value converted = json::Value::object();
+  if (tools != nullptr) {
+    if (!tools->is_array())
+      return Error(400, "Bad Request", "'tools' must be an array",
+                   "invalid_tools");
+    auto functions = json::Value::array();
+    for (const auto& tool : tools->items()) {
+      if (!tool.is_object() || tool.member_str("type", "custom") != "custom" ||
+          !tool.contains("input_schema"))
+        return Error(400, "Bad Request",
+                     "only custom tools with an input_schema are supported",
+                     "invalid_tools");
+      json::Value function = json::Value::object();
+      for (const auto* key : {"name", "description"})
+        if (const auto* value = tool.find(key))
+          function[key] = *value;
+      function["parameters"] = *tool.find("input_schema");
+      json::Value wrapped = json::Value::object();
+      wrapped["type"] = "function";
+      wrapped["function"] = std::move(function);
+      functions.push_back(std::move(wrapped));
+    }
+    converted["tools"] = std::move(functions);
+  }
+  if (choice != nullptr) {
+    const auto type = choice->is_object() ? choice->member_str("type") : "";
+    if (type == "auto" || type == "none") {
+      converted["tool_choice"] = type;
+    } else if (type == "any") {
+      converted["tool_choice"] = "required";
+    } else if (type == "tool") {
+      json::Value forced = json::Value::object();
+      forced["type"] = "function";
+      forced["function"] = json::Value::object();
+      if (const auto* name = choice->find("name"))
+        forced["function"]["name"] = *name;
+      converted["tool_choice"] = std::move(forced);
+    } else {
+      return Error(400, "Bad Request",
+                   "'tool_choice.type' must be auto, any, tool or none",
+                   "invalid_tool_choice");
+    }
+    if (const auto* single = choice->find("disable_parallel_tool_use")) {
+      if (!single->is_bool())
+        return Error(400, "Bad Request",
+                     "'disable_parallel_tool_use' must be a boolean",
+                     "invalid_tools");
+      if (type != "tool")
+        converted["parallel_tool_calls"] = !single->as_bool();
+    }
+  }
+  ParsedChatRequest parsed;
+  parsed.chat = *chat;
+  if (auto error = ParseToolControls(converted, &parsed))
+    return error;
+  *chat = std::move(parsed.chat);
+  return {};
+}
 
-      std::vector<std::string_view> ChatAcceptedFields() {
-        return {"model",
-                "messages",
-                "temperature",
-                "top_k",
-                "top_p",
-                "min_p",
-                "min_keep",
-                "seed",
-                "repeat_penalty",
-                "repeat_last_n",
-                "frequency_penalty",
-                "presence_penalty",
-                "max_tokens",
-                "max_completion_tokens",
-                "stream",
-                "stream_options",
-                "n",
-                "stop",
-                "tools",
-                "tool_choice",
-                "parallel_tool_calls",
-                "response_format",
-                "thinking",
-                "reasoning_effort",
-                "reasoning_budget_tokens",
-                "thinking_budget_tokens",
-                "chat_template_kwargs",
-                "modalities",
-                "cache_prompt",
-                "return_progress",
-                "logprobs",
-                "top_logprobs"};
-      }
+bool ParseAnthropicImage(const json::Value& block,
+                         tokenization::ChatMessage* message,
+                         core::ImageReadBudget& budget, std::string* error) {
+  const auto* source = block.find("source");
+  const auto type = source != nullptr && source->is_object()
+                        ? source->member_str("type")
+                        : std::string();
+  std::string url;
+  if (type == "base64") {
+    const auto* media = source->find("media_type");
+    const auto* data = source->find("data");
+    if (media == nullptr || !media->is_string() || data == nullptr ||
+        !data->is_string()) {
+      *error = "base64 image sources require string media_type and data";
+      return false;
+    }
+    url = "data:" + media->str() + ";base64," + data->str();
+  } else if (type == "url") {
+    const auto* spelled = source->find("url");
+    if (spelled == nullptr || !spelled->is_string()) {
+      *error = "url image sources require a string url";
+      return false;
+    }
+    url = spelled->str();
+  } else {
+    *error = "image blocks require a base64 or url source";
+    return false;
+  }
+  try {
+    message->images.push_back(
+        {message->content.size(),
+         std::make_shared<const std::vector<std::uint8_t>>(
+             core::ReadImageUrl(url, budget))});
+  } catch (const std::exception& exception) {
+    *error = exception.what();
+    return false;
+  }
+  return true;
+}
 
-      HttpResponse HandleOpenAiChat(const HttpRequest& request,
-                                    TextGenerationBackend& backend) {
-        ParsedChatRequest parsed;
-        const auto defaults = backend.sampling_defaults();
-        parsed.max_tokens = defaults.max_tokens;
-        parsed.sampling = defaults.sampling;
-        static const bool admit_trace = [] {
-          const char* e = std::getenv("SUPERROC_SERVE_ADMIT_TRACE");
-          return e != nullptr && e[0] == '1';
-        }();
-        const auto parse_start = admit_trace
-                                     ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{};
-        if (auto error = ParseRequest(request, backend, &parsed);
-            error.has_value()) {
-          return std::move(*error);
+bool ParseAnthropicToolMessage(const json::Value& item,
+                               std::vector<tokenization::ChatMessage>* messages,
+                               core::ImageReadBudget& budget,
+                               std::string* error) {
+  const auto role = item.member_str("role");
+  const auto* content = item.find("content");
+  if (!item.is_object() || (role != "user" && role != "assistant") ||
+      content == nullptr || !content->is_array()) {
+    *error = "tool blocks require a user or assistant content array";
+    return false;
+  }
+  const auto read_text = [&](const json::Value& part, std::string* out) {
+    const auto* text = part.find("text");
+    if (part.member_str("type") != "text" || text == nullptr ||
+        !text->is_string()) {
+      *error = "unsupported Messages content block";
+      return false;
+    }
+    *out += text->str();
+    return true;
+  };
+  // User text and tool results may also carry images.
+  const auto read_part = [&](const json::Value& part,
+                             tokenization::ChatMessage* target) {
+    if (part.is_object() && part.member_str("type") == "image")
+      return ParseAnthropicImage(part, target, budget, error);
+    return read_text(part, &target->content);
+  };
+  if (role == "assistant") {
+    tokenization::ChatMessage message(tokenization::ChatRole::kAssistant, "");
+    for (const auto& part : content->items()) {
+      const auto type = part.is_object() ? part.member_str("type") : "";
+      if (type == "thinking") {
+        const auto* thinking = part.find("thinking");
+        if (thinking == nullptr || !thinking->is_string()) {
+          *error = "thinking blocks require thinking text";
+          return false;
         }
-        if (admit_trace) {
-          std::fprintf(stderr, "admit_trace parse_ms=%.3f body_bytes=%zu\n",
-                       std::chrono::duration<double, std::milli>(
-                           std::chrono::steady_clock::now() - parse_start)
-                           .count(),
-                       request.body.size());
+        message.thought += thinking->str();
+      } else if (type == "tool_use") {
+        const auto* id = part.find("id");
+        const auto* input = part.find("input");
+        if (id == nullptr || !id->is_string() || id->str().empty() ||
+            input == nullptr || !input->is_object()) {
+          *error = "tool_use blocks require a non-empty id and an object input";
+          return false;
         }
-        if (backend.lfm2_pythonic_tools())
-          parsed.chat.constrained_tools =
-              false;  // LFM2: no grammar for the pythonic format;
-                      // ParseGeneration's lfm2 path parses the calls
-        if (backend.unconstrained_native_tools())
-          parsed.chat.constrained_tools =
-              false;  // Ling3: no grammar; ParseGeneration's GLM-style branch
-                      // parses the calls
-        if (backend.inkling_block_parse())
-          parsed.chat.constrained_tools =
-              false;  // Inkling 2: no grammar for the block stream; the inkling
-                      // path parses the calls after generation
-        try {
-          parsed.chat.output_budget = parsed.max_tokens;
-          const auto initial_output_state =
-              backend.initial_output_state(parsed.chat);
-          auto generation = backend.start_chat(
-              parsed.chat, parsed.max_tokens, parsed.sampling,
-              request.is_cancelled, parsed.stream);
-          if (parsed.stream) {
-            return StreamingResponse(parsed, backend, std::move(generation),
-                                     initial_output_state);
-          }
-          return NonStreamingResponse(parsed, backend, generation,
-                                      initial_output_state);
-        } catch (const TextGenerationError& exception) {
-          return GenerationError(exception);
-        } catch (const std::invalid_argument& exception) {
-          return Error(400, "Bad Request", exception.what(), "invalid_prompt");
-        } catch (const std::length_error& exception) {
-          return Error(400, "Bad Request", exception.what(),
-                       "context_length_exceeded");
-        }
+        json::Value function = json::Value::object();
+        if (const auto* name = part.find("name"))
+          function["name"] = *name;
+        function["arguments"] = input->dump();
+        tokenization::ChatMessage::ToolCall call;
+        call.id = id->str();
+        if (!ParseHistoricalFunction(function, &call, error))
+          return false;
+        message.tool_calls.push_back(std::move(call));
+      } else if (!read_text(part, &message.content)) {
+        return false;
       }
+    }
+    messages->push_back(std::move(message));
+    return true;
+  }
+  // One user turn carries the results of the previous calls, then any text.
+  std::optional<tokenization::ChatMessage> text;
+  for (const auto& part : content->items()) {
+    if (!part.is_object() || part.member_str("type") != "tool_result") {
+      if (!text)
+        text.emplace(tokenization::ChatRole::kUser, "");
+      if (!read_part(part, &*text))
+        return false;
+      continue;
+    }
+    if (text) {
+      messages->push_back(std::move(*text));
+      text.reset();
+    }
+    const auto* id = part.find("tool_use_id");
+    const auto* failed = part.find("is_error");
+    if (id == nullptr || !id->is_string() || id->str().empty() ||
+        (failed != nullptr && !failed->is_bool())) {
+      *error = "tool_result blocks require a non-empty tool_use_id";
+      return false;
+    }
+    tokenization::ChatMessage result(tokenization::ChatRole::kTool, "");
+    result.tool_call_id = id->str();
+    if (const auto* output = part.find("content")) {
+      if (output->is_string()) {
+        result.content = output->str();
+      } else if (!output->is_array()) {
+        *error = "tool_result content must be a string, text or image blocks";
+        return false;
+      } else {
+        for (const auto& block : output->items())
+          if (!read_part(block, &result))
+            return false;
+      }
+    }
+    messages->push_back(std::move(result));
+  }
+  if (text)
+    messages->push_back(std::move(*text));
+  return true;
+}
 
-    }  // namespace superroc::server
+namespace {
+
+/// Messages output as Anthropic content blocks. Streamed events follow
+/// message_start, content_block_start/delta/stop and message_delta/stop.
+class AnthropicOutput {
+public:
+  /// Messages errors carry a top-level "type":"error".
+  static constexpr bool kTypedErrors = true;
+
+  AnthropicOutput(std::string model, HttpResponse::BodyWriter writer,
+                  const ChatRequest&)
+      : writer_(std::move(writer)) {
+    message_ = json::Value::object();
+    message_["id"] = RandomId("msg_");
+    message_["type"] = "message";
+    message_["role"] = "assistant";
+    message_["model"] = std::move(model);
+    message_["content"] = json::Value::array();
+    message_["stop_reason"] = json::Value();
+    message_["stop_sequence"] = json::Value();
+    // Prompt accounting is final only with the result; message_delta carries
+    // the complete usage.
+    message_["usage"] = json::Value::object();
+    message_["usage"]["input_tokens"] = 0;
+    message_["usage"]["output_tokens"] = 0;
+  }
+
+  bool Begin() {
+    auto event = Event("message_start");
+    event["message"] = message_;
+    return Emit(std::move(event));
+  }
+
+  bool Progress(const TextGenerationBackend::PromptProgress&) {
+    return connected_;
+  }
+
+  bool Append(std::string_view text, bool reasoning) {
+    if (!text.empty() && !CloseTool(false))
+      return false;
+    // Clear the preceding block's held whitespace before collecting this
+    // block's first piece; otherwise CloseBlock discards its trailing space.
+    if ((!active_ || reasoning_ != reasoning) && !CloseBlock())
+      return false;
+    std::string piece;
+    if (reasoning) {
+      // Thinking blocks carry the reasoning trimmed as Chat reports it: drop
+      // leading whitespace and hold trailing whitespace until more follows.
+      if (!active_ || !reasoning_)
+        while (!text.empty() &&
+               std::isspace(static_cast<unsigned char>(text.front())) != 0)
+          text.remove_prefix(1);
+      const auto body = TrimTrailing(text);
+      if (body.empty()) {
+        held_.append(text);
+        return true;
+      }
+      piece = std::exchange(held_, std::string(text.substr(body.size())));
+      piece.append(body);
+      text = piece;
+    }
+    if (text.empty())
+      return true;
+    if (!active_ || reasoning_ != reasoning) {
+      reasoning_ = reasoning;
+      active_ = true;
+      text_.clear();
+      if (!Emit(BlockStart(Block())))
+        return false;
+    }
+    text_.append(text);
+    auto delta = json::Value::object();
+    delta["type"] = reasoning ? "thinking_delta" : "text_delta";
+    delta[reasoning ? "thinking" : "text"] = std::string(text);
+    return Emit(BlockDelta(std::move(delta)));
+  }
+
+  bool Tool(const ToolDelta& call) {
+    if (!call.id.empty()) {
+      if (!CloseBlock())
+        return false;
+      tool_ = json::Value::object();
+      tool_["type"] = "tool_use";
+      tool_["id"] = call.id;
+      tool_["name"] = call.name;
+      tool_["input"] = json::Value::object();
+      tool_arguments_.clear();
+      if (!Emit(BlockStart(tool_)))
+        return false;
+    }
+    tool_arguments_ += call.arguments;
+    if (!call.arguments.empty()) {
+      auto delta = json::Value::object();
+      delta["type"] = "input_json_delta";
+      delta["partial_json"] = call.arguments;
+      if (!Emit(BlockDelta(std::move(delta))))
+        return false;
+    }
+    return !call.complete || CloseTool(true);
+  }
+
+  bool CloseTool(bool complete) {
+    if (tool_.is_null())
+      return connected_;
+    if (complete) {
+      tool_["input"] = json::parse_as_written(tool_arguments_);
+      tool_use_ = true;
+    }
+    message_["content"].push_back(std::move(tool_));
+    tool_ = json::Value();
+    return BlockStop();
+  }
+
+  json::Value Complete(const TextGenerationBackend::Result& result) {
+    CloseTool(false);
+    CloseBlock();
+    if (message_["content"].empty()) {
+      text_.clear();
+      reasoning_ = false;
+      active_ = true;
+      Emit(BlockStart(Block()));
+      CloseBlock();
+    }
+    // Same precedence as Chat finish_reason: a truncated or stopped turn is
+    // reported as such even when complete calls precede the cut.
+    using Finish = TextGenerationBackend::FinishReason;
+    message_["stop_reason"] =
+        result.finish_reason == Finish::kStopSequence ? "stop_sequence"
+        : result.finish_reason == Finish::kLength     ? "max_tokens"
+        : tool_use_                                   ? "tool_use"
+                                                      : "end_turn";
+    message_["stop_sequence"] = result.finish_reason == Finish::kStopSequence
+                                    ? json::Value(result.stop_sequence)
+                                    : json::Value();
+    auto usage = json::Value::object();
+    // Anthropic reports cache reads separately; input_tokens counts only the
+    // uncached prompt, so the three input fields add up to the prompt length.
+    usage["input_tokens"] =
+        result.prompt_tokens -
+        std::min(result.cached_prompt_tokens, result.prompt_tokens);
+    usage["output_tokens"] = result.completion_tokens;
+    usage["cache_creation_input_tokens"] = 0;
+    usage["cache_read_input_tokens"] = result.cached_prompt_tokens;
+    message_["usage"] = usage;
+    message_["timings"] = GenerationTimings(result);
+    auto delta = Event("message_delta");
+    delta["delta"]["stop_reason"] = message_["stop_reason"];
+    delta["delta"]["stop_sequence"] = message_["stop_sequence"];
+    delta["usage"] = std::move(usage);
+    if (Emit(std::move(delta)))
+      Emit(Event("message_stop"));
+    return message_;
+  }
+
+  bool Fail(std::string_view message) {
+    auto event = Event("error");
+    event["error"]["type"] = "api_error";
+    event["error"]["message"] = std::string(message);
+    return Emit(std::move(event));
+  }
+
+private:
+  static json::Value Event(std::string_view type) {
+    auto event = json::Value::object();
+    event["type"] = std::string(type);
+    return event;
+  }
+
+  json::Value Block() const {
+    auto block = json::Value::object();
+    block["type"] = reasoning_ ? "thinking" : "text";
+    block[reasoning_ ? "thinking" : "text"] = text_;
+    // Local reasoning is not signed; clients replay the block unchanged.
+    if (reasoning_)
+      block["signature"] = "";
+    return block;
+  }
+
+  json::Value BlockStart(json::Value block) const {
+    auto event = Event("content_block_start");
+    event["index"] = index_;
+    event["content_block"] = std::move(block);
+    return event;
+  }
+
+  json::Value BlockDelta(json::Value delta) const {
+    auto event = Event("content_block_delta");
+    event["index"] = index_;
+    event["delta"] = std::move(delta);
+    return event;
+  }
+
+  bool BlockStop() {
+    auto event = Event("content_block_stop");
+    event["index"] = index_++;
+    return Emit(std::move(event));
+  }
+
+  bool CloseBlock() {
+    held_.clear();
+    if (!active_)
+      return connected_;
+    message_["content"].push_back(Block());
+    active_ = false;
+    return BlockStop();
+  }
+
+  bool Emit(json::Value event) {
+    if (!writer_)
+      return true;
+    if (!connected_)
+      return false;
+    connected_ =
+        writer_("event: " + event.member_str("type") + "\n" + Sse(event));
+    return connected_;
+  }
+
+  HttpResponse::BodyWriter writer_;
+  json::Value message_;
+  json::Value tool_;
+  std::string tool_arguments_;
+  std::string text_;
+  /// Trailing reasoning whitespace, emitted only if more reasoning follows.
+  std::string held_;
+  std::size_t index_{0};
+  bool active_{false};
+  bool reasoning_{false};
+  bool tool_use_{false};
+  bool connected_{true};
+};
+
+/// Runs one Responses or Messages generation through the Chat reasoning,
+/// UTF-8 and tool filters, buffered or as SSE events from Output.
+template<typename Output>
+HttpResponse CreateCompatibilityResponse(
+    const HttpRequest& request, TextGenerationBackend& backend,
+    const ChatRequest& chat, std::size_t max_tokens,
+    const sampling::SamplingConfig& sampling, bool stream) {
+  ChatRequest chat_local = chat;  // LFM2: cleared below for pythonic tools
+  if (backend.lfm2_pythonic_tools())
+    chat_local.constrained_tools =
+        false;  // LFM2: no grammar for the pythonic format; ParseGeneration's
+                // lfm2 path parses the calls
+  if (backend.unconstrained_native_tools())
+    chat_local.constrained_tools =
+        false;  // Ling3: no grammar; ParseGeneration's GLM-style branch parses
+  if (backend.inkling_block_parse())
+    chat_local.constrained_tools =
+        false;  // Inkling 2: no grammar for the block stream; the inkling
+                // path parses the calls after generation
+                // the calls
+  const auto initial = backend.initial_output_state(chat_local);
+  auto generation = backend.start_chat(chat_local, max_tokens, sampling,
+                                       request.is_cancelled, stream);
+  const auto format = generation->ToolFormat();
+  const ToolMarkerSet base_markers = ToolMarkers(format);  // LFM2: see below
+  const auto closers = ToolClosers(format);
+  // LFM2: the pythonic opener is not in ToolMarkers. When the backend serves
+  // LFM2.5 pythonic tools and tools are offered, hold streaming back from it
+  // so the final parse emits the calls.
+  static constexpr std::array<std::string_view, 1> kLfm2ToolStart{
+      "<|tool_call_start|>"};
+  const bool lfm2 = backend.lfm2_pythonic_tools();
+  const bool lfm2_tools_offered =
+      lfm2 && !chat_local.tools.empty() &&
+      chat_local.tool_choice != ChatRequest::ToolChoice::kNone;
+  const ToolMarkerSet markers =
+      lfm2_tools_offered ? ToolMarkerSet(kLfm2ToolStart) : base_markers;
+  const bool north =
+      format && *format == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
+  auto stream_log = std::make_shared<HttpResponse::StreamLog>();
+  auto timing = std::make_shared<std::string>();
+  // Set when the generation was cancelled, so a buffered reply can answer
+  // with an error instead of a null body.
+  auto cancelled = std::make_shared<bool>(false);
+  const auto run = [generation, initial, chat_local, markers, closers,
+                    structured = chat_local.response_format != nullptr,
+                    muse = backend.muse_channel_parse(),
+                    lfm2 = backend.lfm2_pythonic_tools(),
+                    lfm2_required = lfm2_tools_offered &&
+                                    chat_local.tool_choice ==
+                                        ChatRequest::ToolChoice::kRequired,
+                    inkling = backend.inkling_block_parse(),
+                    gemma4 = backend.gemma4_channel_parse(),
+                    model = backend.model_id(), format, north, stream_log,
+                    timing, cancelled](const HttpResponse::BodyWriter& writer) {
+    Output output(model, writer, chat_local);
+    bool started = false;
+    const auto begin = [&] {
+      if (started)
+        return true;
+      started = true;
+      if (output.Begin())
+        return true;
+      generation->Cancel();
+      return false;
+    };
+    if (writer && chat_local.return_progress && !begin())
+      return json::Value();
+    QuoteTracker quotes;
+    StreamingTextFilter filter(
+        initial,
+        [&](std::string_view piece, bool reasoning) {
+          if (output.Append(piece, reasoning))
+            return true;
+          generation->Cancel();
+          return false;
+        },
+        structured, chat_local.constrained_tools && !chat_local.response_format,
+        !chat_local.tools.empty() &&
+            chat_local.tool_choice != ChatRequest::ToolChoice::kNone,
+        markers, closers, chat_local.tools, muse, format, inkling,
+        /*start_in_tools=*/lfm2_required, gemma4);
+    StreamingToolCalls tools([&](const ToolDelta& call) {
+      if (output.Tool(call))
+        return true;
+      generation->Cancel();
+      return false;
+    });
+    try {
+      TextGenerationBackend::ProgressCallback on_progress;
+      if (writer && chat_local.return_progress) {
+        on_progress =
+            [&](const TextGenerationBackend::PromptProgress& progress) {
+              return begin() && output.Progress(progress);
+            };
+      }
+      const auto result =
+          writer ? generation->Wait(
+                       [&](std::string_view piece) {
+                         if (!begin() || !filter.Push(piece))
+                           return false;
+                         return !filter.in_tools() || markers.size() > 2 ||
+                                tools.Update(StreamingGeneration(
+                                                 filter, chat_local, initial,
+                                                 markers, closers, quotes,
+                                                 false, true, false, lfm2,
+                                                 inkling, format, north, gemma4)
+                                                 .tool_calls);
+                       },
+                       on_progress, begin)
+                 : generation->Wait();
+      stream_log->details = GenerationLogDetails(result);
+      RecordServerMetrics(result);
+      if (!writer) {
+        std::ostringstream value;
+        value << std::fixed << std::setprecision(3)
+              << "ttft;dur=" << result.ttft_ms
+              << ", inter_token;dur=" << result.mean_inter_token_ms
+              << ", max_inter_token;dur=" << result.max_inter_token_ms;
+        *timing = value.str();
+      }
+      if (result.cancelled) {
+        *cancelled = true;
+        return json::Value();
+      }
+      if (!begin())
+        return json::Value();
+      filter.SetCut(result.finish_reason ==
+                    TextGenerationBackend::FinishReason::kLength);
+      if (!writer)
+        filter.Push(result.text);
+      if (!filter.Push({}, true)) {
+        generation->Cancel();
+        return json::Value();
+      }
+      const bool interrupted =
+          result.finish_reason != TextGenerationBackend::FinishReason::kStop;
+      auto generated = StreamingGeneration(
+          filter, chat_local, initial, markers, closers, quotes, !interrupted,
+          false, muse, lfm2, inkling, format, north, gemma4);
+      if (result.finish_reason ==
+              TextGenerationBackend::FinishReason::kLength &&
+          !inkling && filter.in_tools())
+        DropCutCallFraming(&generated.text, markers, closers);
+      if (lfm2 && !chat_local.tools.empty() &&
+          chat_local.tool_choice != ChatRequest::ToolChoice::kNone &&
+          result.finish_reason == TextGenerationBackend::FinishReason::kLength)
+        DropCutLfm2Block(&generated);
+      if (!tools.Finish(generated.tool_calls, interrupted)) {
+        generation->Cancel();
+        return json::Value();
+      }
+      if (!filter.Finish(generated.hide_tool_markup, generated.text,
+                         generated.reasoning_content)) {
+        generation->Cancel();
+        return json::Value();
+      }
+      return output.Complete(result);
+    } catch (const std::exception& error) {
+      if (!writer || !started)
+        throw;
+      const auto* generation_error =
+          dynamic_cast<const TextGenerationError*>(&error);
+      // Retain the cause in logs; the client gets only fixed text.
+      Logger::Error("chat", error.what());
+      stream_log->error_code = generation_error
+                                   ? generation_error->stable_code()
+                                   : "generation_failed";
+      stream_log->error_event_sent = output.Fail("generation failed");
+      generation->Cancel();
+      return json::Value();
+    }
+  };
+  if (stream) {
+    return {.status = 200,
+            .reason = "OK",
+            .body = {},
+            .headers = {{"Content-Type", "text/event-stream"},
+                        {"Cache-Control", "no-cache"},
+                        {"X-Accel-Buffering", "no"}},
+            .streaming_body =
+                [run](const HttpResponse::BodyWriter& writer) {
+                  (void)run(writer);
+                },
+            .stream_log = std::move(stream_log),
+            .defer_stream_headers = !chat_local.return_progress};
+  }
+  auto response = run({});
+  if (*cancelled) {
+    auto error = CancelledError(Output::kTypedErrors);
+    error.log_details = stream_log->details;
+    return error;
+  }
+  return {.status = 200,
+          .reason = "OK",
+          .body = response.dump(),
+          .headers = {{"Server-Timing", *timing}},
+          .log_details = stream_log->details};
+}
+
+}  // namespace
+
+HttpResponse CreateOpenAiResponse(const HttpRequest& request,
+                                  TextGenerationBackend& backend,
+                                  const ChatRequest& chat,
+                                  std::size_t max_tokens,
+                                  const sampling::SamplingConfig& sampling,
+                                  bool stream) {
+  return CreateCompatibilityResponse<ResponsesOutput>(
+      request, backend, chat, max_tokens, sampling, stream);
+}
+
+HttpResponse CreateAnthropicMessage(const HttpRequest& request,
+                                    TextGenerationBackend& backend,
+                                    const ChatRequest& chat,
+                                    std::size_t max_tokens,
+                                    const sampling::SamplingConfig& sampling,
+                                    bool stream) {
+  return CreateCompatibilityResponse<AnthropicOutput>(
+      request, backend, chat, max_tokens, sampling, stream);
+}
+
+std::vector<std::string_view> ChatAcceptedFields() {
+  return {"model",
+          "messages",
+          "temperature",
+          "top_k",
+          "top_p",
+          "min_p",
+          "min_keep",
+          "seed",
+          "repeat_penalty",
+          "repeat_last_n",
+          "frequency_penalty",
+          "presence_penalty",
+          "max_tokens",
+          "max_completion_tokens",
+          "stream",
+          "stream_options",
+          "n",
+          "stop",
+          "tools",
+          "tool_choice",
+          "parallel_tool_calls",
+          "response_format",
+          "thinking",
+          "reasoning_effort",
+          "reasoning_budget_tokens",
+          "thinking_budget_tokens",
+          "chat_template_kwargs",
+          "modalities",
+          "cache_prompt",
+          "return_progress",
+          "logprobs",
+          "top_logprobs"};
+}
+
+HttpResponse HandleOpenAiChat(const HttpRequest& request,
+                              TextGenerationBackend& backend) {
+  ParsedChatRequest parsed;
+  const auto defaults = backend.sampling_defaults();
+  parsed.max_tokens = defaults.max_tokens;
+  parsed.sampling = defaults.sampling;
+  static const bool admit_trace = [] {
+    const char* e = std::getenv("SUPERROC_SERVE_ADMIT_TRACE");
+    return e != nullptr && e[0] == '1';
+  }();
+  const auto parse_start = admit_trace
+                               ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
+  if (auto error = ParseRequest(request, backend, &parsed); error.has_value()) {
+    return std::move(*error);
+  }
+  if (admit_trace) {
+    std::fprintf(stderr, "admit_trace parse_ms=%.3f body_bytes=%zu\n",
+                 std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - parse_start)
+                     .count(),
+                 request.body.size());
+  }
+  if (backend.lfm2_pythonic_tools())
+    parsed.chat.constrained_tools =
+        false;  // LFM2: no grammar for the pythonic format; ParseGeneration's
+                // lfm2 path parses the calls
+  if (backend.unconstrained_native_tools())
+    parsed.chat.constrained_tools =
+        false;  // Ling3: no grammar; ParseGeneration's GLM-style branch parses
+                // the calls
+  if (backend.inkling_block_parse())
+    parsed.chat.constrained_tools =
+        false;  // Inkling 2: no grammar for the block stream; the inkling
+                // path parses the calls after generation
+  try {
+    parsed.chat.output_budget = parsed.max_tokens;
+    const auto initial_output_state = backend.initial_output_state(parsed.chat);
+    auto generation =
+        backend.start_chat(parsed.chat, parsed.max_tokens, parsed.sampling,
+                           request.is_cancelled, parsed.stream);
+    if (parsed.stream) {
+      return StreamingResponse(parsed, backend, std::move(generation),
+                               initial_output_state);
+    }
+    return NonStreamingResponse(parsed, backend, generation,
+                                initial_output_state);
+  } catch (const TextGenerationError& exception) {
+    return GenerationError(exception);
+  } catch (const std::invalid_argument& exception) {
+    return Error(400, "Bad Request", exception.what(), "invalid_prompt");
+  } catch (const std::length_error& exception) {
+    return Error(400, "Bad Request", exception.what(),
+                 "context_length_exceeded");
+  }
+}
+
+}  // namespace superroc::server
