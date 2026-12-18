@@ -16,8 +16,8 @@
 
 #include "src/core/canonical.hpp"
 #include "src/core/crypto/sha256.hpp"
-#include "src/core/image.hpp"
 #include "src/core/gguf_identity.hpp"
+#include "src/core/image.hpp"
 #include "src/core/text/content_spans.hpp"
 #include "src/models/ling3/chat_template.hpp"
 #include "src/models/ling3/mtp_gpu.hpp"
@@ -37,7 +37,8 @@ constexpr std::string_view kLing3StateAbi = "ling3-bailingmoe3-session-v1";
 constexpr std::uint32_t kLing3PayloadVersion = 1;
 
 bool IsLing3Sha256Hex(std::string_view value) noexcept {
-  return value.size() == 64 && std::all_of(value.begin(), value.end(), [](char c) {
+  return value.size() == 64 &&
+         std::all_of(value.begin(), value.end(), [](char c) {
            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
          });
 }

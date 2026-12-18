@@ -2,12 +2,12 @@
 
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <string>
-#include <unistd.h>
 
 namespace superroc::server {
 namespace {
@@ -41,15 +41,12 @@ std::string SanitizeModelId(const std::string& model_id) {
 }  // namespace
 
 FsProbe ProbeCacheDiskDirectory(const std::string& directory) {
-  FsProbe probe{.writable = false,
-                .read_only = false,
-                .total_bytes = 0,
-                .free_bytes = 0};
-  struct statvfs fs {};
+  FsProbe probe{
+      .writable = false, .read_only = false, .total_bytes = 0, .free_bytes = 0};
+  struct statvfs fs{};
   if (statvfs(directory.c_str(), &fs) == 0) {
     probe.read_only = (fs.f_flag & ST_RDONLY) != 0;
-    probe.total_bytes =
-        static_cast<std::uint64_t>(fs.f_blocks) * fs.f_frsize;
+    probe.total_bytes = static_cast<std::uint64_t>(fs.f_blocks) * fs.f_frsize;
     probe.free_bytes = static_cast<std::uint64_t>(fs.f_bavail) * fs.f_frsize;
   }
   const std::string probe_file =
@@ -83,17 +80,16 @@ CacheDiskAutoResult ResolveCacheDisk(
                                .reason = "ok"};
   }
   // Automatic: a per-model directory under the user cache dir.
-  const std::string base = input.xdg_cache_home.has_value()
-                               ? *input.xdg_cache_home
-                               : (input.home.has_value() ? *input.home
-                                                         : "") + "/.cache";
+  const std::string base =
+      input.xdg_cache_home.has_value()
+          ? *input.xdg_cache_home
+          : (input.home.has_value() ? *input.home : "") + "/.cache";
   CacheDiskAutoResult result{
       .enabled = true,
       .automatic = true,
-      .directory = base + "/superroc/kvcache/" +
-                   SanitizeModelId(input.model_id),
-      .bytes = input.bytes_supplied ? input.requested_bytes
-                                    : kAutoDefaultBytes,
+      .directory =
+          base + "/superroc/kvcache/" + SanitizeModelId(input.model_id),
+      .bytes = input.bytes_supplied ? input.requested_bytes : kAutoDefaultBytes,
       .reason = "ok"};
   std::error_code error;
   std::filesystem::create_directories(result.directory, error);
@@ -117,8 +113,7 @@ CacheDiskAutoResult ResolveCacheDisk(
     result.reason = "read_only";
     return result;
   }
-  const std::uint64_t floor =
-      std::max(fs.total_bytes / 10, kAutoFloorBytes);
+  const std::uint64_t floor = std::max(fs.total_bytes / 10, kAutoFloorBytes);
   const std::uint64_t room = fs.free_bytes > floor ? fs.free_bytes - floor : 0;
   if (room < result.bytes) {
     result.bytes = room;

@@ -5,6 +5,8 @@
 
 #include "src/cli/serve/cache_disk_auto.hpp"
 
+#include <unistd.h>
+
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -12,7 +14,6 @@
 #include <optional>
 #include <string>
 #include <system_error>
-#include <unistd.h>
 #include <utility>
 
 namespace {
@@ -53,7 +54,8 @@ server::CacheDiskAutoInput Input(std::string arg, std::string model_id,
 
 std::string UniqueTempDir(const std::string& name) {
   std::error_code error;
-  const std::filesystem::path base = std::filesystem::temp_directory_path(error);
+  const std::filesystem::path base =
+      std::filesystem::temp_directory_path(error);
   if (error) {
     std::cerr << "temp_directory_path failed: " << error.message() << "\n";
     std::exit(1);
@@ -66,8 +68,7 @@ std::string UniqueTempDir(const std::string& name) {
     if (std::filesystem::create_directories(path, error) && !error) {
       return path.string();
     }
-    if (error &&
-        error != std::errc::file_exists) {
+    if (error && error != std::errc::file_exists) {
       std::cerr << "create_directories failed: " << error.message() << "\n";
       std::exit(1);
     }
@@ -88,12 +89,11 @@ int main() {
     const std::string xdg = UniqueTempDir("cache-disk-auto-xdg");
     const server::CacheDiskAutoResult result = server::ResolveCacheDisk(
         Input("auto", "proof", xdg, std::nullopt, 0, false), HealthyProbe());
-    Expect(result.directory == xdg + "/superroc/kvcache/proof",
-           "XDG set -> $XDG/superroc/kvcache/<id> (got " + result.directory +
-               ")");
+    Expect(
+        result.directory == xdg + "/superroc/kvcache/proof",
+        "XDG set -> $XDG/superroc/kvcache/<id> (got " + result.directory + ")");
     Expect(result.enabled && result.automatic, "auto resolves enabled");
-    Expect(result.bytes == (std::uint64_t{8} << 30),
-           "default budget is 8 GiB");
+    Expect(result.bytes == (std::uint64_t{8} << 30), "default budget is 8 GiB");
     Expect(result.reason == "ok", "healthy probe reason ok");
     std::error_code error;
     const auto permissions =
@@ -129,11 +129,10 @@ int main() {
         Input("/data/kv", "proof", std::nullopt, std::nullopt,
               std::uint64_t{4} << 30, true),
         HealthyProbe());
-    Expect(result.enabled && !result.automatic &&
-               result.directory == "/data/kv" &&
-               result.bytes == (std::uint64_t{4} << 30) &&
-               result.reason == "ok",
-           "explicit DIR passes through unchanged");
+    Expect(
+        result.enabled && !result.automatic && result.directory == "/data/kv" &&
+            result.bytes == (std::uint64_t{4} << 30) && result.reason == "ok",
+        "explicit DIR passes through unchanged");
   }
 
   // (e) Characters outside [A-Za-z0-9._-] become '_'.
@@ -154,8 +153,7 @@ int main() {
     Expect(default_bytes.bytes == (std::uint64_t{8} << 30),
            "no --cache-disk-bytes -> 8 GiB");
     const server::CacheDiskAutoResult supplied = server::ResolveCacheDisk(
-        Input("auto", "proof", xdg, std::nullopt, std::uint64_t{3} << 30,
-              true),
+        Input("auto", "proof", xdg, std::nullopt, std::uint64_t{3} << 30, true),
         HealthyProbe());
     Expect(supplied.bytes == (std::uint64_t{3} << 30),
            "supplied --cache-disk-bytes kept");
@@ -165,9 +163,8 @@ int main() {
   // (g) An unwritable directory disables the tier.
   {
     const server::CacheDiskAutoResult result = server::ResolveCacheDisk(
-        Input("auto", "proof",
-              UniqueTempDir("cache-disk-auto-unwritable"), std::nullopt, 0,
-              false),
+        Input("auto", "proof", UniqueTempDir("cache-disk-auto-unwritable"),
+              std::nullopt, 0, false),
         [](const std::string&) {
           return server::FsProbe{.writable = false,
                                  .read_only = false,
@@ -181,9 +178,8 @@ int main() {
   // (h) A read-only filesystem disables the tier.
   {
     const server::CacheDiskAutoResult result = server::ResolveCacheDisk(
-        Input("auto", "proof",
-              UniqueTempDir("cache-disk-auto-readonly"), std::nullopt, 0,
-              false),
+        Input("auto", "proof", UniqueTempDir("cache-disk-auto-readonly"),
+              std::nullopt, 0, false),
         [](const std::string&) {
           return server::FsProbe{.writable = true,
                                  .read_only = true,

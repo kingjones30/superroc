@@ -11,10 +11,10 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/gguf_identity.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/raon1/chat_template.hpp"
-#include "src/core/gguf_identity.hpp"
 
 namespace superroc::server {
 namespace {
@@ -28,7 +28,8 @@ constexpr std::string_view kRaon1StateAbi = "raon1-raon1mini-session-v1";
 constexpr std::uint32_t kRaon1PayloadVersion = 1;
 
 bool IsRaon1Sha256Hex(std::string_view value) noexcept {
-  return value.size() == 64 && std::all_of(value.begin(), value.end(), [](char c) {
+  return value.size() == 64 &&
+         std::all_of(value.begin(), value.end(), [](char c) {
            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
          });
 }

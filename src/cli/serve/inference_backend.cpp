@@ -6889,8 +6889,9 @@ bool InferenceBackend::load(
   if (DiskCacheEnabled(disk_cache_config) &&
       models::ling3::mtp::SpeculativeEnabled() &&
       !models::ling3::mtp::MtpCacheEnabled()) {
-    Logger::Warn("cache",
-                 "event=disk_cache_inactive reason=ling3_mtp_without_mtp_cache");
+    Logger::Warn(
+        "cache",
+        "event=disk_cache_inactive reason=ling3_mtp_without_mtp_cache");
   }
   try {
     auto new_state = std::make_shared<Impl::State>();

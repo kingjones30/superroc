@@ -1936,9 +1936,9 @@ int RunServe(std::span<const char* const> args) {
     // only with a warning when it cannot be used; an explicit directory
     // keeps the strict behaviour; "off" disables the tier. Resolved once,
     // before any family-specific refusal can see the config.
-    const bool cache_disk_explicit_dir =
-        !cache_disk_directory.empty() && cache_disk_directory != "auto" &&
-        cache_disk_directory != "off";
+    const bool cache_disk_explicit_dir = !cache_disk_directory.empty() &&
+                                         cache_disk_directory != "auto" &&
+                                         cache_disk_directory != "off";
     const char* cache_disk_xdg = std::getenv("XDG_CACHE_HOME");
     const char* cache_disk_home = std::getenv("HOME");
     const server::CacheDiskAutoResult cache_disk = server::ResolveCacheDisk(
@@ -1961,19 +1961,17 @@ int RunServe(std::span<const char* const> args) {
     // warns and stays in RAM instead of failing the load.
     bool cache_disk_ram_only_family = false;
     server::Logger::Info(
-        "cache",
-        "event=cache_disk_configured mode=" +
-            std::string(cache_disk.automatic
-                            ? "auto"
-                            : (cache_disk.enabled ? "dir" : "off")) +
-            " dir=" + cache_disk.directory +
-            " bytes=" + std::to_string(cache_disk.bytes) +
-            " reason=" + cache_disk.reason);
+        "cache", "event=cache_disk_configured mode=" +
+                     std::string(cache_disk.automatic
+                                     ? "auto"
+                                     : (cache_disk.enabled ? "dir" : "off")) +
+                     " dir=" + cache_disk.directory +
+                     " bytes=" + std::to_string(cache_disk.bytes) +
+                     " reason=" + cache_disk.reason);
     if (cache_disk.automatic && !cache_disk.enabled) {
-      server::Logger::Warn("cache",
-                           "event=cache_disk_auto action=ram_only reason=" +
-                               cache_disk.reason + " dir=" +
-                               cache_disk.directory);
+      server::Logger::Warn(
+          "cache", "event=cache_disk_auto action=ram_only reason=" +
+                       cache_disk.reason + " dir=" + cache_disk.directory);
     }
     if (ink_dual) {
       if (dspark_threshold == 0 ||
@@ -2096,10 +2094,9 @@ int RunServe(std::span<const char* const> args) {
             .directory = (cache_disk_active && !cache_disk_ram_only_family)
                              ? std::filesystem::path(cache_disk.directory)
                              : std::filesystem::path{},
-            .capacity_bytes =
-                (cache_disk_active && !cache_disk_ram_only_family)
-                    ? cache_disk.bytes
-                    : cache_disk_bytes,
+            .capacity_bytes = (cache_disk_active && !cache_disk_ram_only_family)
+                                  ? cache_disk.bytes
+                                  : cache_disk_bytes,
             .staging_capacity_bytes = cache_disk_staging_bytes,
             .model_artifact_fingerprint = {},
             .automatic = cache_disk_active && cache_disk.automatic &&

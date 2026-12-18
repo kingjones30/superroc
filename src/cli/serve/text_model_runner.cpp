@@ -1003,7 +1003,8 @@ struct TextRunnerPool::Impl {
             validated.runner, state_count, std::min(requested, ceiling),
             disk_cache_options, !ram_cache_options.capacity_bytes);
       } catch (const std::exception& error) {
-        if (disk_cache_options == std::nullopt || !disk_cache_options->automatic ||
+        if (disk_cache_options == std::nullopt ||
+            !disk_cache_options->automatic ||
             std::string(error.what()).find("ownership unavailable") ==
                 std::string::npos) {
           throw;
@@ -1073,10 +1074,11 @@ struct TextRunnerPool::Impl {
         }
         // The automatic tier is a default: this runner has no persistence
         // descriptor, so the server warns and stays in RAM.
-        Logger::Warn("cache",
-                     "event=cache_disk_auto action=ram_only reason=no_disk_tier "
-                     "family=" +
-                         validated.descriptor.model_id);
+        Logger::Warn(
+            "cache",
+            "event=cache_disk_auto action=ram_only reason=no_disk_tier "
+            "family=" +
+                validated.descriptor.model_id);
         disk_cache_options.reset();
       }
     }
