@@ -726,15 +726,16 @@ bool GdnWmmaRecurrence(const float* conv_out, const float* alpha_beta,
     for (int i = 0; i < n_caps; ++i) {
       if (caps[i].chunk != at)
         continue;
-      hipMemcpyAsync(caps[i].state, state, state_bytes,
-                     hipMemcpyDeviceToDevice, stream);
+      if (hipMemcpyAsync(caps[i].state, state, state_bytes,
+                         hipMemcpyDeviceToDevice, stream) != hipSuccess)
+        return false;
       if (caps[i].tokens > at)
         launch(at, caps[i].tokens, caps[i].state, nullptr);
     }
     cursor = at;
   }
   launch(cursor, n_tokens, state, raw);
-  return true;
+  return hipGetLastError() == hipSuccess;
 }
 
 }  // namespace superroc::models::qwen38_flash_next::rocm
