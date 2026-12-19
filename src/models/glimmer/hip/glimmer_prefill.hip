@@ -84,7 +84,20 @@ bool UseW8A8ForChunk(std::size_t batch) {
 // attention and every norm downstream are untouched. Off by default; the
 // route also wins over the W8A8 route whenever it is on, so the two never
 // mix inside one chunk.
-constexpr std::size_t kF16PrefillMinRows = 256;
+constexpr std::size_t kF16PrefillMinRows = 16;
+
+// Row threshold for the F16 route; override with
+// SUPERROC_GLIMMER_F16_MIN_ROWS, default is kF16PrefillMinRows.
+std::size_t F16PrefillMinRows() {
+  static const std::size_t rows = [] {
+    const char* env = std::getenv("SUPERROC_GLIMMER_F16_MIN_ROWS");
+    if (env != nullptr && env[0] != '\0') {
+      return static_cast<std::size_t>(std::strtoul(env, nullptr, 10));
+    }
+    return kF16PrefillMinRows;
+  }();
+  return rows;
+}
 
 bool F16PrefillOn() {
   static const bool on = [] {
@@ -95,7 +108,7 @@ bool F16PrefillOn() {
 }
 
 bool UseF16ForChunk(std::size_t batch) {
-  return F16PrefillOn() && batch >= kF16PrefillMinRows;
+  return F16PrefillOn() && batch >= F16PrefillMinRows();
 }
 
 bool ProfOn() {
