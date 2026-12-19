@@ -2177,6 +2177,14 @@ public:
               "<|END_THINKING|>",
               {"<|END_THINKING|>", "<|START_ACTION|>"}};
     }
+    if (model_->GetConfig().attention_only) {
+      // Muse-Glimmer: the generation prompt opens the to=self channel right
+      // after "assistant"; a spent budget closes it with <|eom|> and opens
+      // the to=user answer header so the answer follows.
+      return {tokenization::kGlimmerReasoningStart,
+              tokenization::kGlimmerReasoningForcedEnd,
+              {tokenization::kGlimmerReasoningEnd}};
+    }
     if (model_->GetConfig().minicpm5) {
       return {"<think>", "\n</think>\n\n", {"</think>"}};
     }
@@ -2725,11 +2733,12 @@ public:
     }
     if (model_->GetConfig().flint)
       return TextGenerationBackend::InitialOutputState::kAuto;
-    // Muse-Glimmer always reasons on its to=self channel and its template has
-    // no thinking switch, so that channel is reasoning even when a request
-    // turns thinking off.
+    // Muse-Glimmer: thinking on opens the to=self reasoning channel; thinking
+    // off opens the to=user answer header, so output starts as content.
     if (model_->GetConfig().attention_only)
-      return TextGenerationBackend::InitialOutputState::kReasoning;
+      return QwenChatOptions(request, max_context_).enable_thinking
+                 ? TextGenerationBackend::InitialOutputState::kReasoning
+                 : TextGenerationBackend::InitialOutputState::kContent;
     // Thinking on means the first Glimmer channel is reasoning. The
     // OpenAI layer splits to=self / to=user; it does not look for <think>.
     // LFM2: a required tool call prefills past </think>, so parsing starts
@@ -5413,6 +5422,71 @@ void MaybeArmReasoningWordBan(const TextModelRunner& runner,
   sampling->reasoning_word_ban = runner.BuildReasoningWordBan();
 }
 
+// Glimmer thinking-off requests with tools render the generation prompt up to
+// "<|start|>assistant to=", so the model chooses the recipient: a tool or the
+// user. The reasoning recipient "self" is banned for the first generated token
+// only (ReasoningWordBan with every other token as an end disarms after one
+// non-banned token), and the header prefix is restored on the returned text so
+// the chat parser reads recipient and tool calls as usual.
+std::shared_ptr<const sampling::ReasoningWordBan> GlimmerSelfRecipientWordBan(
+    const TextModelRunner& runner) {
+  static std::mutex mutex;
+  static const TextModelRunner* cached_runner = nullptr;
+  static std::shared_ptr<const sampling::ReasoningWordBan> cached;
+  const std::lock_guard lock(mutex);
+  if (cached_runner == &runner) {
+    return cached;
+  }
+  cached_runner = &runner;
+  cached.reset();
+  const std::uint32_t vocabulary = runner.VocabularySize();
+  if (vocabulary == 0) {
+    return cached;
+  }
+  auto ban = std::make_shared<sampling::ReasoningWordBan>();
+  ban->banned.assign(vocabulary, false);
+  std::size_t matched = 0;
+  for (TextRunnerToken token = 0;
+       token < static_cast<TextRunnerToken>(vocabulary); ++token) {
+    if (tokenization::GlimmerBansSelfRecipient(
+            runner.Decode(std::span(&token, 1)))) {
+      ban->banned[token] = true;
+      ++matched;
+    }
+  }
+  if (matched == 0) {
+    return cached;
+  }
+  ban->ends.reserve(vocabulary - matched);
+  for (sampling::TokenId token = 0; token < vocabulary; ++token) {
+    if (!ban->banned[token]) {
+      ban->ends.push_back(token);
+    }
+  }
+  if (ban->ends.empty()) {
+    return cached;
+  }
+  cached = std::move(ban);
+  return cached;
+}
+
+// Returns the output header prefix for the Glimmer thinking-off tools prompt
+// and arms its one-shot self-recipient ban; empty for every other request.
+std::string PrepareGlimmerOffToolsOutput(
+    const TextModelRunner& runner, const ChatRequest& request,
+    TextGenerationBackend::InitialOutputState initial,
+    sampling::SamplingConfig* sampling) {
+  if (initial != TextGenerationBackend::InitialOutputState::kContent ||
+      !runner.MuseChannelParse() || request.tools.empty() ||
+      request.tool_choice == ChatRequest::ToolChoice::kNone) {
+    return {};
+  }
+  if (auto ban = GlimmerSelfRecipientWordBan(runner)) {
+    sampling->reasoning_word_ban = std::move(ban);
+  }
+  return std::string(tokenization::kGlimmerOffToolsGenerationPrompt);
+}
+
 }  // namespace
 
 struct InferenceBackend::Impl {
@@ -5439,9 +5513,11 @@ struct InferenceBackend::Impl {
         std::shared_ptr<const State> model_state,
         TextGenerationScheduler::Request scheduled_request,
         InitialOutputState initial = InitialOutputState::kContent,
-        std::optional<sampling::JsonConstraint::ToolFormat> tool_format = {})
+        std::optional<sampling::JsonConstraint::ToolFormat> tool_format = {},
+        std::string text_prefix = {})
         : state_(std::move(model_state)),
           request_(std::move(scheduled_request)),
+          text_prefix_(std::move(text_prefix)),
           tool_format_(tool_format) {
       if (initial == InitialOutputState::kReasoning)
         reasoning_end_ =
@@ -5451,7 +5527,25 @@ struct InferenceBackend::Impl {
     Result Wait(const TokenCallback& on_token,
                 const ProgressCallback& on_progress,
                 const StartCallback& on_start) override {
-      auto result = request_.Wait(on_token, on_progress, on_start);
+      TokenCallback forward = on_token;
+      std::shared_ptr<bool> prefix_pending;
+      if (!text_prefix_.empty() && on_token) {
+        prefix_pending = std::make_shared<bool>(true);
+        const std::string prefix = text_prefix_;
+        forward = [prefix, prefix_pending, on_token](std::string_view piece) {
+          if (*prefix_pending && !piece.empty()) {
+            *prefix_pending = false;
+            std::string first = prefix;
+            first.append(piece);
+            return on_token(first);
+          }
+          return on_token(piece);
+        };
+      }
+      auto result = request_.Wait(forward, on_progress, on_start);
+      if (!text_prefix_.empty()) {
+        result.text.insert(0, text_prefix_);
+      }
       if (!reasoning_end_.empty()) {
         const auto end =
             std::search(result.tokens.begin(), result.tokens.end(),
@@ -5476,6 +5570,7 @@ struct InferenceBackend::Impl {
   private:
     std::shared_ptr<const State> state_;
     TextGenerationScheduler::Request request_;
+    std::string text_prefix_;
     std::vector<tokenization::TokenId> reasoning_end_;
     const std::optional<sampling::JsonConstraint::ToolFormat> tool_format_;
   };
@@ -5495,7 +5590,8 @@ struct InferenceBackend::Impl {
       std::shared_ptr<const TextPromptContext> context = {},
       bool cache_prompt = true, std::size_t cache_prefix_tokens = 0,
       const std::vector<std::string>& stop_sequences = {},
-      InitialOutputState initial = InitialOutputState::kContent) const {
+      InitialOutputState initial = InitialOutputState::kContent,
+      std::string text_prefix = {}) const {
     Result result;
     result.prompt_tokens = prompt_tokens.size();
     result.client_id = client_id.empty() ? "anonymous" : client_id;
@@ -5522,7 +5618,8 @@ struct InferenceBackend::Impl {
                 current->scheduler->runner(), stop_sequences, initial),
         });
     ScheduledGenerationRequest generation(std::move(current),
-                                          std::move(request), initial);
+                                          std::move(request), initial, {},
+                                          std::move(text_prefix));
     return generation.Wait(on_token, {}, {});
   }
 
@@ -7583,11 +7680,15 @@ InferenceBackend::Result InferenceBackend::chat(
     MaybeArmReasoningLoopGuard(state->scheduler->runner(), &effective_sampling);
     MaybeArmReasoningWordBan(state->scheduler->runner(), &effective_sampling);
   }
+  std::string text_prefix = PrepareGlimmerOffToolsOutput(
+      state->scheduler->runner(), effective_request, initial,
+      &effective_sampling);
   return impl_->GenerateScheduled(
       state, std::move(prompt->tokens), request_start, max_tokens,
       effective_sampling, is_cancelled, on_token, request.client_id,
       std::move(prompt->context), request.cache_prompt,
-      prompt->cache_prefix_tokens, request.stop_sequences, initial);
+      prompt->cache_prefix_tokens, request.stop_sequences, initial,
+      std::move(text_prefix));
 #else
   (void)request;
   (void)max_tokens;
@@ -7783,6 +7884,9 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
     MaybeArmReasoningLoopGuard(state->scheduler->runner(), &effective_sampling);
     MaybeArmReasoningWordBan(state->scheduler->runner(), &effective_sampling);
   }
+  std::string text_prefix = PrepareGlimmerOffToolsOutput(
+      state->scheduler->runner(), effective_request, initial,
+      &effective_sampling);
   const std::string client_id =
       request.client_id.empty() ? "anonymous" : request.client_id;
   auto scheduled_request = state->scheduler->Submit(
@@ -7801,7 +7905,8 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
           .return_progress = request.return_progress,
       });
   return std::make_shared<Impl::ScheduledGenerationRequest>(
-      state, std::move(scheduled_request), initial, tool_format);
+      state, std::move(scheduled_request), initial, tool_format,
+      std::move(text_prefix));
 #else
   return TextGenerationBackend::start_chat(request, max_tokens, sampling_config,
                                            is_cancelled, stream_output);

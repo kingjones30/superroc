@@ -163,8 +163,11 @@ void AppendSystemTail(std::string* out, const ChatTemplateOptions& options,
                       std::span<const ChatTool> tools) {
   out->append("\n\n");
   out->append("Reasoning strength: ");
-  // The pinned template uses reasoning_strength, else "high".
-  if (!options.reasoning_strength.empty()) {
+  // The pinned template uses reasoning_strength, else "high". Thinking off
+  // keeps the strength line at the low level.
+  if (!options.enable_thinking) {
+    out->append("low");
+  } else if (!options.reasoning_strength.empty()) {
     out->append(options.reasoning_strength);
   } else {
     out->append(ReasoningStrength(options.reasoning_effort));
@@ -315,9 +318,19 @@ std::optional<std::string> GlimmerRender(  // audit J1
     }
   }
   if (options.add_generation_prompt) {
-    out.append("<|start|>assistant");
+    out.append(GlimmerGenerationPrompt(options.enable_thinking,
+                                       !tools.empty()));
   }
   return out;
+}
+
+std::vector<bool> GlimmerSelfRecipientBan(const QwenTokenizer& tokenizer) {
+  std::vector<bool> banned(tokenizer.GetVocabSize(), false);
+  for (std::size_t id = 0; id < banned.size(); ++id) {
+    banned[id] = GlimmerBansSelfRecipient(
+        tokenizer.DecodeToken(static_cast<TokenId>(id)));
+  }
+  return banned;
 }
 
 std::optional<std::vector<TokenId>> GlimmerRenderAndTokenize(

@@ -189,6 +189,9 @@ int main() {
     if (const Value* effort = case_value.find("reasoning_effort")) {
       options.reasoning_effort = ParseEffort(effort->str());
     }
+    if (const Value* enable = case_value.find("enable_thinking")) {
+      options.enable_thinking = enable->as_bool();
+    }
     if (const Value* schema = case_value.find("response_format_json")) {
       options.json_schema_json = schema->str();
     }

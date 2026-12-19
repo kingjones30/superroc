@@ -122,9 +122,22 @@ target_compile_definitions(glimmer15_render_test PRIVATE
 add_qwen_cpu_test(kat_expert_types_test
   tests/models/qwen/kat_expert_types_test.cpp
   "cpu;models;qwen;audit")
+# Glimmer thinking off + reasoning budget checks (F2-F4); SKIP when
+# GLIMMER15_GGUF is unset.
+add_executable(glimmer_thinking_test
+  ${PROJECT_SOURCE_DIR}/tests/models/glimmer/glimmer_thinking_test.cpp
+  ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_cache.cpp
+  ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_disk_store.cpp
+  ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache.cpp
+  ${PROJECT_SOURCE_DIR}/src/cli/serve/text_model_runner.cpp)
+target_link_libraries(glimmer_thinking_test PRIVATE
+  superroc_logging superroc_core superroc_cache_fake)
+add_test(NAME glimmer_thinking_test COMMAND glimmer_thinking_test)
+set_tests_properties(glimmer_thinking_test PROPERTIES
+  LABELS "cpu;models;glimmer;server")
 set_tests_properties(glimmer_chat_spans_test kat_expert_types_test
-  glimmer_tool_render_test glimmer15_render_test PROPERTIES
-  SKIP_RETURN_CODE 77)
+  glimmer_tool_render_test glimmer15_render_test glimmer_thinking_test
+  PROPERTIES SKIP_RETURN_CODE 77)
 
 if (ENGINE_ENABLE_HIP)
   function(add_qwen_hip_test target source labels)

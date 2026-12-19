@@ -594,6 +594,23 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
     last_hidden_offset_ = 0;
     ExecuteGlimmerDecodeStep(arena_, weights_, prompt_tokens[0], start_pos,
                              compute_logits, nullptr);
+    // The one-token step stores its taps in d_target_layer_features; the
+    // batched branch fills h_prompt_hidden_ per layer instead, so copy the
+    // whole row into the host capture here in the same [tap][hidden] layout.
+    const std::size_t target_layer_count =
+        arena_.GetTargetLayerCapture().size();
+    if (capture_prompt_hidden_ && target_layer_count > 0) {
+      const std::size_t prompt_capture_offset = h_prompt_hidden_.size();
+      h_prompt_hidden_.resize(prompt_capture_offset +
+                              target_layer_count * config.hidden_size);
+      if (hipMemcpyAsync(h_prompt_hidden_.data() + prompt_capture_offset,
+                         arena_.d_target_layer_features,
+                         target_layer_count * config.hidden_size *
+                             sizeof(float),
+                         hipMemcpyDeviceToHost, arena_.stream) != hipSuccess) {
+        throw std::runtime_error("glimmer target-layer tap copy failed");
+      }
+    }
     if (!compute_logits) {
       if (hipStreamSynchronize(arena_.stream) != hipSuccess) {
         throw std::runtime_error("glimmer prefill synchronize failed");

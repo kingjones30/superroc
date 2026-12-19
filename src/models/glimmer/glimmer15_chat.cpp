@@ -11,6 +11,7 @@
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
+#include "src/models/glimmer/glimmer_chat.hpp"
 
 namespace superroc::tokenization {
 namespace {
@@ -555,9 +556,11 @@ std::optional<std::string> Glimmer15Render(
         "adhere to the following json schema: " +
         Esc(options.json_schema_json));
   }
-  if (!ContainsReasoningStrength(instructions)) {
-    append_part("Reasoning strength: " +
-                std::to_string(ReasoningStrength(options)) + ".");
+  // Thinking off keeps the reasoning-strength line at the low level.
+  const int strength =
+      options.enable_thinking ? ReasoningStrength(options) : 8;
+  if (!options.enable_thinking || !ContainsReasoningStrength(instructions)) {
+    append_part("Reasoning strength: " + std::to_string(strength) + ".");
   }
   std::string recipients;
   AppendValidRecipients(recipients, tools);
@@ -651,7 +654,8 @@ std::optional<std::string> Glimmer15Render(
     }
   }
   if (options.add_generation_prompt) {
-    out.append("<|start|>assistant");
+    out.append(
+        GlimmerGenerationPrompt(options.enable_thinking, !tools.empty()));
   }
   return out;
 }

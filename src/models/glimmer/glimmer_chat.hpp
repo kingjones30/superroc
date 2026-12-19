@@ -4,6 +4,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/models/qwen/chat_template.hpp"
@@ -13,6 +14,66 @@ namespace superroc::tokenization {
 /// Pinned sha256 of tokenizer.chat_template in both Muse Glimmer GGUFs.
 inline constexpr std::string_view kGlimmerChatTemplateSha256 =
     "114f55ebdc1804c1af371197b9fdf2d6bb925966c9dfe46b73782a71bc07965e";
+
+/// Thinking-off generation prompt when tools are offered: the prompt stops
+/// after `to=` so the model picks a recipient (a tool or the user); the
+/// server bans the reasoning `self` and intermediate `commentary` recipient
+/// prefixes for the first generated token only (one-shot) and puts this
+/// header back in front of the generated text for the parser.
+inline constexpr std::string_view kGlimmerOffToolsGenerationPrompt =
+    "<|start|>assistant to=";
+
+/// The Glimmer generation prompt: thinking on opens the to=self reasoning
+/// channel; thinking off opens the to=user answer channel when no tools are
+/// offered (the model answers directly), or stops at `to=` with tools so the
+/// model can choose a tool recipient or the user.
+[[nodiscard]] constexpr std::string_view GlimmerGenerationPrompt(
+    bool enable_thinking, bool has_tools = false) noexcept {
+  if (enable_thinking) {
+    return "<|start|>assistant";
+  }
+  return has_tools ? kGlimmerOffToolsGenerationPrompt
+                   : "<|start|>assistant to=user<|message|>";
+}
+
+/// Whether a token's decoded text begins a banned recipient at the
+/// thinking-off tools choice: the reasoning recipient `self` or the 1.5
+/// intermediate `commentary` recipient, including a bare prefix token that
+/// would complete into either (leading ASCII whitespace ignored). Banning
+/// `commentary` too keeps the one-shot first choice on `user` or a tool:
+/// letting it through lets the model open a commentary block and then emit a
+/// later `to=self` block once the ban has disarmed.
+[[nodiscard]] constexpr bool GlimmerBansSelfRecipient(
+    std::string_view decoded_token) noexcept {
+  std::size_t at = 0;
+  while (at < decoded_token.size() &&
+         (decoded_token[at] == ' ' || decoded_token[at] == '\t' ||
+          decoded_token[at] == '\n' || decoded_token[at] == '\r')) {
+    ++at;
+  }
+  const std::string_view tail = decoded_token.substr(at);
+  if (tail.empty()) {
+    return false;
+  }
+  return tail.starts_with("self") || tail.starts_with("comment") ||
+         std::string_view("self").starts_with(tail) ||
+         std::string_view("commentary").starts_with(tail);
+}
+
+/// Vocabulary mask of the tokens banned for the first generated token after
+/// the thinking-off tools prompt (`to=`): every token whose decoded text
+/// begins with `self` or `commentary`, or is a prefix of either.
+[[nodiscard]] std::vector<bool> GlimmerSelfRecipientBan(
+    const QwenTokenizer& tokenizer);
+
+/// Reasoning-budget framing for the Glimmer to=self channel: the turn opens
+/// after `<|start|>assistant`, a natural close is `<|eom|>`, and a spent
+/// budget forces `<|eom|>` followed by the answer header so the answer
+/// follows.
+inline constexpr std::string_view kGlimmerReasoningStart = "assistant";
+inline constexpr std::string_view kGlimmerReasoningForcedEnd =
+    "<|eom|><|start|>assistant to=user<|message|>";
+inline constexpr std::string_view kGlimmerReasoningEnd = "<|eom|>";
 
 /// GLIMMER: Onyx ATEM render. Tool definitions are rendered (the pinned
 /// template's render_tool_defs macro), as are tool-role messages and
