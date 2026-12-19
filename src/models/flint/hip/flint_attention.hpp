@@ -280,6 +280,24 @@ inline std::uint32_t FlintSplitsFull() {
   return splits;
 }
 
+// Full-layer split count for the fp16-mirror verification-rows attention
+// when SUPERROC_FLINT_SPLITS_FULL is unset: 8. The 5-row launches give 20
+// blocks per split (four waves at 8 on a 40-CU device) and each block's four
+// teams cover whole 128-key tiles from 1K context up; measured faster per
+// round than 32 at 16K and 32K. Single-row decode keeps FlintSplitsFull():
+// one row with 8 splits fills too few blocks and measured slower at 16K/32K.
+// An explicit SUPERROC_FLINT_SPLITS_FULL value wins (same parsing as
+// FlintSplitsFull()). Read once.
+inline std::uint32_t FlintSplitsFullKv16() {
+  static const std::uint32_t splits = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_SPLITS_FULL");
+    if (env == nullptr || env[0] == '\0')
+      return 8U;
+    return FlintSplitsFull();
+  }();
+  return splits;
+}
+
 // SUPERROC_FLINT_SPLITS_SWA selects the split-K split count for
 // sliding-window Flint decode layers; unset (or unparseable) = today's 16.
 // Read once. K3 sweep range: 16 / 8.
@@ -295,6 +313,24 @@ inline std::uint32_t FlintSplitsSwa() {
     return static_cast<std::uint32_t>(v);
   }();
   return splits;
+}
+
+// SUPERROC_FLINT_ROWS_HEADS selects how many query heads of a group one
+// verification-rows block handles (group 16): 16 (default), 8 or 4. Smaller
+// sub-blocks split the group across blocks, cutting LDS and register use per
+// block; each head's arithmetic is unchanged (bit for bit). Read once.
+inline std::uint32_t FlintRowsHeads() {
+  static const std::uint32_t heads = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_ROWS_HEADS");
+    if (env == nullptr || env[0] == '\0')
+      return 8U;
+    char* end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0' || (v != 4 && v != 8 && v != 16))
+      return 8U;
+    return static_cast<std::uint32_t>(v);
+  }();
+  return heads;
 }
 
 // SUPERROC_FLINT_SPLITS_AUTO=<keys per split> picks the full-layer split

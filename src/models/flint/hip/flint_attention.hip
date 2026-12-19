@@ -230,9 +230,11 @@ __global__ void __launch_bounds__(kSplitThreads)
 }
 
 // Verification rows: FlintSplitKernelA for `rows` consecutive positions
-// start_pos .. start_pos + rows - 1 in one launch (blockIdx.z = row). Each
-// block runs the FlintSplitKernelA body unchanged on its own row's q, causal
-// end and partial plane (row r at partial + r * num_heads * n_splits *
+// start_pos .. start_pos + rows - 1 in one launch (blockIdx.x = row,
+// blockIdx.y = kv head, blockIdx.z = split, so the rows of one (kv head,
+// split) tile are adjacent in launch order and share its K/V through cache).
+// Each block runs the FlintSplitKernelA body unchanged on its own row's q,
+// causal end and partial plane (row r at partial + r * num_heads * n_splits *
 // (head_dim + 2)), so every row's partials are bit-identical to its own
 // one-token launch. FlintCombineKernelBRows reads that layout.
 template <std::uint32_t kGroup>
@@ -245,13 +247,18 @@ __global__ void __launch_bounds__(kSplitThreads)
                       std::uint32_t max_context,
                       std::uint32_t num_heads, std::uint32_t num_kv_heads,
                       std::uint32_t head_dim, std::uint32_t n_splits) {
-  const std::uint32_t kvh = blockIdx.x;
-  const std::uint32_t s = blockIdx.y;
-  const std::uint32_t r = blockIdx.z;
+  const std::uint32_t r = blockIdx.x;
+  const std::uint32_t group = num_heads / num_kv_heads;
+  const std::uint32_t nsub =
+      (group >= kGroup && (group % kGroup) == 0) ? group / kGroup : 1U;
+  const std::uint32_t kvh = blockIdx.y / nsub;
+  const std::uint32_t sub = blockIdx.y % nsub;
+  const std::uint32_t s = blockIdx.z;
   if (kvh >= num_kv_heads || s >= n_splits) {
     return;
   }
-  const std::uint32_t group = num_heads / num_kv_heads;
+  const std::uint32_t rem = group - sub * kGroup;
+  const std::uint32_t heads_live = rem < kGroup ? rem : kGroup;
   const std::uint32_t n = start_pos + r + 1U;
   q += static_cast<std::size_t>(r) * num_heads * head_dim;
   partial += static_cast<std::size_t>(r) * num_heads * n_splits *
@@ -270,8 +277,9 @@ __global__ void __launch_bounds__(kSplitThreads)
   const std::uint32_t team = tid / kTeam;
   const std::uint32_t lane = tid % kTeam;
   const float scale = 1.0F / sqrtf(static_cast<float>(head_dim));
-  const float* qh = q + static_cast<std::size_t>(kvh) * group * head_dim;
-  for (std::uint32_t i = tid; i < group * 128U; i += blockDim.x) {
+  const float* qh = q + static_cast<std::size_t>(kvh * group + sub * kGroup) *
+                             head_dim;
+  for (std::uint32_t i = tid; i < heads_live * 128U; i += blockDim.x) {
     qsm[i / 128U][i % 128U] = qh[i] * scale;
   }
   __syncthreads();
@@ -308,7 +316,7 @@ __global__ void __launch_bounds__(kSplitThreads)
         FlintKvLoad8(krow + c, k8);
 #pragma unroll
         for (std::uint32_t g = 0; g < kGroup; ++g) {
-          if (g < group) {
+          if (g < heads_live) {
             float dot = w[g];
 #pragma unroll
             for (std::uint32_t d = 0; d < 8U; ++d) {
@@ -321,7 +329,7 @@ __global__ void __launch_bounds__(kSplitThreads)
     }
 #pragma unroll
     for (std::uint32_t g = 0; g < kGroup; ++g) {
-      if (g < group) {
+      if (g < heads_live) {
         const float score = live ? w[g] : -INFINITY;
         float tmax = score;
         for (std::uint32_t off = kTeam / 2U; off > 0U; off >>= 1U) {
@@ -356,7 +364,7 @@ __global__ void __launch_bounds__(kSplitThreads)
       }
 #pragma unroll
       for (std::uint32_t g = 0; g < kGroup; ++g) {
-        if (g < group) {
+        if (g < heads_live) {
           const float wj =
               __shfl(w[g], static_cast<int>(j), static_cast<int>(kTeam));
 #pragma unroll
@@ -370,7 +378,7 @@ __global__ void __launch_bounds__(kSplitThreads)
 
 #pragma unroll
   for (std::uint32_t g = 0; g < kGroup; ++g) {
-    if (g < group) {
+    if (g < heads_live) {
       if (lane == 0U) {
         team_m[team][g] = m[g];
         team_l[team][g] = l[g];
@@ -383,7 +391,7 @@ __global__ void __launch_bounds__(kSplitThreads)
   }
   __syncthreads();
   const std::uint32_t row = head_dim + 2U;
-  for (std::uint32_t i = tid; i < group * row; i += blockDim.x) {
+  for (std::uint32_t i = tid; i < heads_live * row; i += blockDim.x) {
     const std::uint32_t g = i / row;
     const std::uint32_t j = i % row;
     float big = -INFINITY;
@@ -401,7 +409,7 @@ __global__ void __launch_bounds__(kSplitThreads)
         val += e * (j == 1U ? team_l[t][g] : team_acc[t][g][j - 2U]);
       }
     }
-    const std::uint32_t h = kvh * group + g;
+    const std::uint32_t h = kvh * group + sub * kGroup + g;
     partial[(static_cast<std::size_t>(h) * n_splits + s) * row + j] = val;
   }
 }
@@ -768,7 +776,11 @@ __global__ void __launch_bounds__(kSplitThreads)
 // kernel, so the unrolled loop cannot fold the rescale multiply into it
 // instead. A partial tile (fewer than 32 positions) takes the same
 // arithmetic with guarded loads.
-template <std::uint32_t G>
+// kSub serves one G-head sub-block of a wider query group: head0 is
+// sub's offset inside the KV head's group (kvh * group + sub * G), and the
+// partials land at the matching global query head. With kSub false the body
+// is the one-token kernel's unchanged (head0 = kvh * G).
+template <std::uint32_t G, bool kSub = false>
 __device__ __forceinline__ void FlintSplitBodyWideF16(
                             const float* __restrict__ q,
                             const __half* __restrict__ k_cache,
@@ -778,9 +790,18 @@ __device__ __forceinline__ void FlintSplitBodyWideF16(
                             std::uint32_t window, std::uint32_t max_context,
                             std::uint32_t num_kv_heads,
                             std::uint32_t head_dim, std::uint32_t n_splits,
-    std::uint32_t kvh, std::uint32_t s) {
+    std::uint32_t kvh, std::uint32_t s,
+    std::uint32_t num_heads = 0U, std::uint32_t sub = 0U) {
   if (kvh >= num_kv_heads || s >= n_splits) {
     return;
+  }
+  std::uint32_t head0 = kvh * G;
+  if constexpr (kSub) {
+    const std::uint32_t group = num_heads / num_kv_heads;
+    head0 = kvh * group + sub * G;
+  } else {
+    static_cast<void>(num_heads);
+    static_cast<void>(sub);
   }
   const std::uint32_t n = *d_pos + 1U;
   const std::uint32_t begin = (window != 0U && n > window) ? n - window : 0U;
@@ -800,7 +821,7 @@ __device__ __forceinline__ void FlintSplitBodyWideF16(
       __builtin_amdgcn_readfirstlane(static_cast<int>(tid / kTeam)));
   const std::uint32_t lane = tid % kTeam;
   const float scale = 1.0F / sqrtf(static_cast<float>(head_dim));
-  const float* qh = q + static_cast<std::size_t>(kvh) * G * head_dim;
+  const float* qh = q + static_cast<std::size_t>(head0) * head_dim;
   for (std::uint32_t i = tid; i < G * 128U; i += blockDim.x) {
     qsm[i / 128U][i % 128U] = qh[i] * scale;
   }
@@ -1014,7 +1035,7 @@ __device__ __forceinline__ void FlintSplitBodyWideF16(
         val += e * (j == 1U ? team_l[t][g] : team_acc[t][g][j - 2U]);
       }
     }
-    const std::uint32_t h = kvh * G + g;
+    const std::uint32_t h = head0 + g;
     partial[(static_cast<std::size_t>(h) * n_splits + s) * row + j] = val;
   }
 }
@@ -1058,6 +1079,38 @@ __global__ void __launch_bounds__(kSplitThreads)
                            partial + r * p_stride, layer, d_pos + r, window,
                            max_context, num_kv_heads, head_dim, n_splits,
                            blockIdx.y, blockIdx.z);
+}
+
+// Rows form for a wider query group (group 16): blockIdx.y is
+// kv_head * nsub + sub, and each block handles G of the group's heads with
+// the wide F16 body above. blockIdx.x is the row. Query and partial strides
+// use num_heads, so every row's partials keep the rows-form layout
+// FlintCombineKernelBRows reads.
+template <std::uint32_t G>
+__global__ void __launch_bounds__(kSplitThreads)
+    FlintSplitKernelWideF16GroupRows(const float* __restrict__ q,
+                                     const __half* __restrict__ k_cache,
+                                     const __half* __restrict__ v_cache,
+                                     float* __restrict__ partial,
+                                     std::uint32_t layer,
+                                     const std::uint32_t* __restrict__ d_pos,
+                                     std::uint32_t window,
+                                     std::uint32_t max_context,
+                                     std::uint32_t num_heads,
+                                     std::uint32_t num_kv_heads,
+                                     std::uint32_t head_dim,
+                                     std::uint32_t n_splits) {
+  const std::uint32_t nsub = (num_heads / num_kv_heads) / G;
+  const std::uint32_t kvh = blockIdx.y / nsub;
+  const std::uint32_t sub = blockIdx.y % nsub;
+  const std::size_t r = blockIdx.x;
+  const std::size_t q_stride = static_cast<std::size_t>(num_heads) * head_dim;
+  const std::size_t p_stride =
+      static_cast<std::size_t>(num_heads) * n_splits * (head_dim + 2U);
+  FlintSplitBodyWideF16<G, true>(
+      q + r * q_stride, k_cache, v_cache, partial + r * p_stride, layer,
+      d_pos + r, window, max_context, num_kv_heads, head_dim, n_splits, kvh,
+      blockIdx.z, num_heads, sub);
 }
 
 // Sliding-window-specialised F16 split-K partial
@@ -2956,9 +3009,20 @@ FlintLaunchStatus LaunchFlintDecodeAttentionRows(
       rows > max_context - start_pos) {
     return Bad("flint decode attention rows refused: max_ctx");
   }
-  const dim3 grid(num_kv_heads, n_splits, rows);
-  if (group == 16U) {
+  const std::uint32_t heads_per_block =
+      group == 16U ? FlintRowsHeads() : 8U;
+  const std::uint32_t nsub = group == 16U ? group / heads_per_block : 1U;
+  const dim3 grid(rows, num_kv_heads * nsub, n_splits);
+  if (group == 16U && heads_per_block == 16U) {
     FlintSplitKernelRowsA<16U><<<grid, kSplitThreads, 0, stream>>>(
+        q, k_cache, v_cache, partial, layer, start_pos, window, max_context,
+        num_heads, num_kv_heads, head_dim, n_splits);
+  } else if (group == 16U && heads_per_block == 8U) {
+    FlintSplitKernelRowsA<8U><<<grid, kSplitThreads, 0, stream>>>(
+        q, k_cache, v_cache, partial, layer, start_pos, window, max_context,
+        num_heads, num_kv_heads, head_dim, n_splits);
+  } else if (group == 16U) {
+    FlintSplitKernelRowsA<4U><<<grid, kSplitThreads, 0, stream>>>(
         q, k_cache, v_cache, partial, layer, start_pos, window, max_context,
         num_heads, num_kv_heads, head_dim, n_splits);
   } else {
@@ -3110,34 +3174,62 @@ FlintLaunchStatus LaunchFlintDecodeAttentionF16Rows(
     return Bad("flint rows attention f16 refused by host audit");
   }
   const std::uint32_t group = num_heads / num_kv_heads;
-  if (group > kMaxGroup) {
+  if (group > kMaxGroup && group != 16U) {
     return Bad("flint rows attention f16 refused: group");
   }
-  // The one-token launcher's kernel choice, per layer; a choice with no
-  // rows form is refused so the caller launches row by row.
-  const dim3 grid(rows, num_kv_heads, n_splits);
-  const std::uint32_t chunk_bound =
-      window != 0U ? (window + n_splits - 1U) / n_splits : 0U;
-  const bool swawin = FlintAttnSwaWinEnabled() && window != 0U &&
-                      group == kMaxGroup && chunk_bound <= kSwaLdsRows;
   const __half* kh = static_cast<const __half*>(k_f16);
   const __half* vh = static_cast<const __half*>(v_f16);
-  if (swawin && FlintSwaWideVEnabled()) {
-    FlintSplitKernelAF16SwaWideRows<<<grid, kSplitThreads, 0, stream>>>(
-        q, kh, vh, partial, layer, d_pos, window, max_context, num_heads,
-        num_kv_heads, head_dim, n_splits);
-  } else if (swawin) {
-    return Bad("flint rows attention f16 refused: no rows form");
-  } else if (FlintAttnWideEnabled() && group == 8U) {
-    FlintSplitKernelWideF16Rows<8U><<<grid, kSplitThreads, 0, stream>>>(
-        q, kh, vh, partial, layer, d_pos, window, max_context, num_kv_heads,
-        head_dim, n_splits);
-  } else if (FlintAttnWideEnabled() && group == 4U) {
-    FlintSplitKernelWideF16Rows<4U><<<grid, kSplitThreads, 0, stream>>>(
-        q, kh, vh, partial, layer, d_pos, window, max_context, num_kv_heads,
-        head_dim, n_splits);
+  if (group == 16U) {
+    // Wide group: split the 16-head group into sub-blocks of
+    // FlintRowsHeads() heads so each block keeps the smaller register/LDS
+    // footprint while still reading the same token-major fp16 tile.
+    const std::uint32_t heads_per_block = FlintRowsHeads();
+    if (heads_per_block == 0U || (group % heads_per_block) != 0U) {
+      return Bad("flint rows attention f16 refused: group");
+    }
+    const dim3 grid16(rows, num_kv_heads * (group / heads_per_block),
+                      n_splits);
+    if (heads_per_block == 16U) {
+      FlintSplitKernelWideF16GroupRows<16U>
+          <<<grid16, kSplitThreads, 0, stream>>>(
+              q, kh, vh, partial, layer, d_pos, window, max_context,
+              num_heads, num_kv_heads, head_dim, n_splits);
+    } else if (heads_per_block == 8U) {
+      FlintSplitKernelWideF16GroupRows<8U>
+          <<<grid16, kSplitThreads, 0, stream>>>(
+              q, kh, vh, partial, layer, d_pos, window, max_context,
+              num_heads, num_kv_heads, head_dim, n_splits);
+    } else {
+      FlintSplitKernelWideF16GroupRows<4U>
+          <<<grid16, kSplitThreads, 0, stream>>>(
+              q, kh, vh, partial, layer, d_pos, window, max_context,
+              num_heads, num_kv_heads, head_dim, n_splits);
+    }
   } else {
-    return Bad("flint rows attention f16 refused: no rows form");
+    // The one-token launcher's kernel choice, per layer; a choice with no
+    // rows form is refused so the caller launches row by row.
+    const dim3 grid(rows, num_kv_heads, n_splits);
+    const std::uint32_t chunk_bound =
+        window != 0U ? (window + n_splits - 1U) / n_splits : 0U;
+    const bool swawin = FlintAttnSwaWinEnabled() && window != 0U &&
+                        group == kMaxGroup && chunk_bound <= kSwaLdsRows;
+    if (swawin && FlintSwaWideVEnabled()) {
+      FlintSplitKernelAF16SwaWideRows<<<grid, kSplitThreads, 0, stream>>>(
+          q, kh, vh, partial, layer, d_pos, window, max_context, num_heads,
+          num_kv_heads, head_dim, n_splits);
+    } else if (swawin) {
+      return Bad("flint rows attention f16 refused: no rows form");
+    } else if (FlintAttnWideEnabled() && group == 8U) {
+      FlintSplitKernelWideF16Rows<8U><<<grid, kSplitThreads, 0, stream>>>(
+          q, kh, vh, partial, layer, d_pos, window, max_context, num_kv_heads,
+          head_dim, n_splits);
+    } else if (FlintAttnWideEnabled() && group == 4U) {
+      FlintSplitKernelWideF16Rows<4U><<<grid, kSplitThreads, 0, stream>>>(
+          q, kh, vh, partial, layer, d_pos, window, max_context, num_kv_heads,
+          head_dim, n_splits);
+    } else {
+      return Bad("flint rows attention f16 refused: no rows form");
+    }
   }
   const FlintLaunchStatus split =
       CheckLaunch("flint rows split f16 launch failed");

@@ -2703,7 +2703,11 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
       }
       // K2 int8: token-major int8 values (2 halves) + float scales, only
       // when the switch is on. Snapshots stay fp32-only; restore requantizes.
-      if (config_.flint && FlintKv8DecodeEnabled()) {
+      // The attention-only family shares these planes for its own switch
+      // (SUPERROC_GLIMMER_KV8_FULL); its layer count is the full count, so
+      // the dense scale indexing below is unchanged.
+      if ((config_.flint && FlintKv8DecodeEnabled()) ||
+          (config_.attention_only && GlimmerKv8FullEnabled())) {
         HIP_CHECK(hipMalloc(&d_flint_kv8_values, total_kv * 2));
         const std::size_t scales = CheckedMultiply(
             CheckedMultiply(config_.FullAttentionLayerCount(), max_context_),
