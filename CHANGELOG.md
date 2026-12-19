@@ -6,7 +6,46 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.26.4] - 2026-12-19
+
+### Added
+
+- Muse Glimmer 1.5 (30B) serves with its own chat template (pinned and rendered
+  natively), reasoning strength low, medium, high or xhigh, native tool calls,
+  thinking off, and Meta's DFlash2 drafter (`--speculative dflash2`). The server
+  restores its own reasoning into a replayed assistant turn, so turn 2 reuses
+  the cached prompt even when the client drops `reasoning_content`.
+- Gemma 4: `--speculative auto` picks the DFlash2 or the MTP drafter per request,
+  and the conversation cache persists to disk and is found after a restart.
+- The conversation cache writes its disk tier for Inkling 2 and Gemma 4, and for
+  models whose sliding-window snapshots are compacted (Flint): those writes were
+  skipped before.
+- `SUPERROC_HIP_SPIN=1` asks the HIP runtime to spin while waiting (default off).
+
+### Changed
+
+- A disk cache entry written by a different build is refused (logged as
+  `other_build`) instead of restored, because other kernels may read the saved
+  state differently. Entries from 0.26.3 are therefore not reused by 0.26.4.
+- `--recipe tuned` for Inkling 2 adds the prompt-pass switches (8K prompt
+  2,375 tok/s vs 2,096; replies identical, perplexity ratio 1.0000) and the
+  attended-cell decode windows (generation +2-3 % from 1K to 16K; perplexity
+  4.4728 -> 4.4742). `--recipe family` for Flint adds the grouped verify-row
+  launches (exact); `--recipe tuned` adds the drafter's Q4_K shortlist head.
+- A selector drafter's settings are read from its own GGUF keys.
+
 ### Fixed
+
+- Recipes work with models kept as links into a Hugging Face cache: a recipe's
+  drafter or overlay may resolve into the cache's blob store, and
+  `--recipe auto` follows the model path's links to find the recipe.
+- Muse Glimmer: thinking off and reasoning budgets hold when tools are offered,
+  the model no longer addresses a tool call to itself, a one-token prompt chunk
+  no longer fails with the drafter (HTTP 500), and tool and parameter names the
+  1.5 template escapes reach the client decoded.
+- Under ROCm 7.2.4 the Q8_0 half-precision prompt GEMM ran 2.2x slower than
+  under ROCm 7.13 (register pressure); it now dequantizes at fetch: a 1K-token
+  Flint prompt's kernel time 44.8 -> 23.9 ms, outputs identical.
 
 - The Linux archive no longer carries its own `libcrypto.so.3`. On systems with
   a newer OpenSSL 3 (3.2 or later) the 0.26.3 archive stopped at start with
