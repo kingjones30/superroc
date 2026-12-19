@@ -10,9 +10,19 @@
 #define SUPERROC_REVISION "unknown"
 #endif
 
+// The release version this binary was configured from, the same string the
+// --version output prints (a direct compiler invocation without the
+// definition reports "development").
+#ifndef SUPERROC_RELEASE_VERSION
+#define SUPERROC_RELEASE_VERSION "development"
+#endif
+
 namespace superroc::diagnostics {
 
 inline constexpr std::string_view kEngineRevision{SUPERROC_REVISION};
+
+inline constexpr std::string_view kEngineReleaseVersion{
+    SUPERROC_RELEASE_VERSION};
 
 }  // namespace superroc::diagnostics
 

@@ -155,9 +155,15 @@ const FakeSnapshot& RequireFakeSnapshot(const TextRunnerSnapshot& snapshot) {
 
 class FakeRunner final : public TextModelRunner {
 public:
-  explicit FakeRunner(std::string identity, std::string model_id = "fake-model")
+  explicit FakeRunner(std::string identity, std::string model_id = "fake-model",
+                      bool engine_scoped = true)
       : identity_(identity.begin(), identity.end()),
-        model_id_(std::move(model_id)) {}
+        model_id_(std::move(model_id)) {
+    // Every identity a production runner builds names the engine build, so
+    // the fixtures do too; the opt-out writes an older build's identity.
+    if (engine_scoped)
+      superroc::server::AppendEngineBuildIdentity(identity_);
+  }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {
@@ -511,7 +517,8 @@ void TestCorruptionBecomesDeterministicMissAndRemoval() {
 void TestByteAndStagingLimits() {
   TemporaryDirectory staging_directory;
   const FakeRunner runner("limits");
-  const std::size_t file_bytes = ExpectedFileBytes(6, 2);
+  const std::size_t file_bytes = ExpectedFileBytes(
+      runner.Descriptor().persistence->compatibility_identity.size(), 2);
   auto snapshot = MakeSnapshot(runner, 1, 2);
 
   ContinuationDiskStore staging_limited(
@@ -581,7 +588,8 @@ void TestAutomaticStagingAndAdmissionDiagnostics() {
 void TestSmallerStagingPreservesExistingFiles() {
   TemporaryDirectory directory;
   const FakeRunner runner("staging-restart");
-  const auto file_bytes = ExpectedFileBytes(15, 2);
+  const auto file_bytes = ExpectedFileBytes(
+      runner.Descriptor().persistence->compatibility_identity.size(), 2);
   {
     ContinuationDiskStore store(StoreOptions(directory.path()));
     Expect(
@@ -628,7 +636,8 @@ void TestSmallerStagingPreservesExistingFiles() {
 void TestLruEvictionUsesActualFileBytes() {
   TemporaryDirectory directory;
   const FakeRunner runner("12345678");
-  const std::size_t entry_bytes = ExpectedFileBytes(8, 2);
+  const std::size_t entry_bytes = ExpectedFileBytes(
+      runner.Descriptor().persistence->compatibility_identity.size(), 2);
   ContinuationDiskStore store(
       StoreOptions(directory.path(), entry_bytes * 2, 4096));
 
@@ -1084,6 +1093,80 @@ void TestIndexedPrefixLookup() {
          "index returns branch and partial-edge boundaries in prompt order");
 }
 
+
+void TestOtherBuildEntryIsRetainedButNotRestored() {
+  TemporaryDirectory directory;
+  // A snapshot written by an older engine build: its identity carries no
+  // engine-build line at all.
+  const FakeRunner previous_build("artifact-A", "fake-model", false);
+  const std::vector<TextRunnerToken> prompt{1, 2, 3};
+  const auto file_bytes = ExpectedFileBytes(
+      previous_build.Descriptor().persistence->compatibility_identity.size(),
+      3);
+  {
+    ContinuationDiskStore store(StoreOptions(directory.path()));
+    Expect(store
+               .Save(previous_build, prompt,
+                     *MakeSnapshot(previous_build, 11, prompt.size()))
+               .stored,
+           "the previous build's entry is stored");
+  }
+  std::vector<ContinuationDiskEvent> events;
+  ContinuationDiskStore store(StoreOptions(directory.path()),
+                              [&](const auto& event) {
+                                events.push_back(event);
+                              });
+  Expect(std::ranges::any_of(
+             events,
+             [](const ContinuationDiskEvent& event) {
+               return event.action == ContinuationDiskEventAction::kSkipped &&
+                      event.reason == ContinuationDiskEventReason::kOtherBuild;
+             }),
+         "startup reports each other-build entry as a skip");
+  Expect(store.entry_count() == 1 &&
+             store.retained_bytes() == file_bytes &&
+             CacheFiles(directory.path()).size() == 1,
+         "the other-build entry is retained for LRU, not deleted");
+  auto state = previous_build.CreateState();
+  Expect(!store.RestoreLongestPrefix(previous_build, *state, prompt).restored,
+         "the other-build entry is not restored");
+  // The same build's own entry, written beside it, restores after a restart
+  // while the other-build entry beside it keeps being skipped.
+  const FakeRunner this_build("artifact-A");
+  {
+    ContinuationDiskStore writer(StoreOptions(directory.path()));
+    Expect(writer
+               .Save(this_build, prompt,
+                     *MakeSnapshot(this_build, 12, prompt.size()))
+               .stored,
+           "this build's entry is stored");
+  }
+  std::vector<ContinuationDiskEvent> restarted_events;
+  ContinuationDiskStore restarted(
+      StoreOptions(directory.path()), [&](const auto& event) {
+        restarted_events.push_back(event);
+      });
+  Expect(std::ranges::any_of(
+             restarted_events,
+             [](const ContinuationDiskEvent& event) {
+               return event.action == ContinuationDiskEventAction::kSkipped &&
+                      event.reason == ContinuationDiskEventReason::kOtherBuild;
+             }),
+         "the restart still reports the other-build entry as a skip");
+  Expect(restarted.entry_count() == 2 &&
+             CacheFiles(directory.path()).size() == 2,
+         "both entries are retained: one restorable, one for LRU only");
+  auto restored_state = this_build.CreateState();
+  Expect(restarted.RestoreLongestPrefix(this_build, *restored_state, prompt)
+                 .restored &&
+             RequireFakeState(*restored_state).value == 12,
+         "this build's entry restores after a restart");
+  auto stale_state = previous_build.CreateState();
+  Expect(!restarted.RestoreLongestPrefix(previous_build, *stale_state, prompt)
+                 .restored,
+         "the other-build entry keeps refusing restoration");
+}
+
 }  // namespace
 
 void TestImageIdentitySurvivesRestart() {
@@ -1331,6 +1414,7 @@ int main() {
   TestIndexedPrefixLookup();
   TestMinimumCheckpointStep();
   TestImageIdentitySurvivesRestart();
+  TestOtherBuildEntryIsRetainedButNotRestored();
   TestSharedPrefixBoundariesAndExactDedup();
   TestPendingSaveTeachesSharedPrefixBoundary();
   TestReofferedCheckpointKeepsPrefixNode();

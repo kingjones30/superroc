@@ -1355,7 +1355,11 @@ public:
       : SnapshotRunner(std::move(stats), 64, 256,
                        retained_snapshot_capacity_bytes),
         identity_(identity.begin(), identity.end()),
-        max_context_(max_context) {}
+        max_context_(max_context) {
+    // Persistent entries are scoped to the engine build, like the
+    // production runners' identities (AppendEngineBuildIdentity).
+    superroc::server::AppendEngineBuildIdentity(identity_);
+  }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     auto descriptor = SnapshotRunner::Descriptor();
@@ -2683,10 +2687,13 @@ void TestDiskOnlyCaptureReservesBudgetBeforeCommit() {
   // Size the staging budget from the store's own format so it holds exactly
   // one file for this fixture, whatever the on-disk format is. A hard-coded
   // constant sized for the version-1 file stopped admitting version-2 files
-  // the moment the chunk table added overhead.
+  // the moment the chunk table added overhead. The identity is the runner's
+  // final one: it carries the engine-build line on top of the fixture text.
   const std::size_t one_file_bytes =
       superroc::server::ContinuationDiskStore::FileBytesFor(
-          identity.size(), /*token_count=*/3, kPersistentSnapshotPayloadBytes);
+          runner->Descriptor()
+              .persistence->compatibility_identity.size(),
+          /*token_count=*/3, kPersistentSnapshotPayloadBytes);
   TextRunnerPool pool(runner, 2,
                       TextRunnerDiskCacheOptions{
                           .directory = directory.path(),

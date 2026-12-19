@@ -126,7 +126,9 @@ std::vector<std::uint8_t> Gemma4CompatibilityIdentity(
     identity << "prompt_cache=canonical-v1\n";
   }
   const std::string canonical = identity.str();
-  return {canonical.begin(), canonical.end()};
+  std::vector<std::uint8_t> bytes{canonical.begin(), canonical.end()};
+  AppendEngineBuildIdentity(bytes);
+  return bytes;
 }
 
 /// The prompt pass runs in chunks of up to this many rows
@@ -485,9 +487,13 @@ std::optional<TextPreparedPrompt> Gemma4TextRunner::PreparePrompt(
   // Stable frontier like the Qwen text path: the template appends messages
   // only, so a follow-up that rewrites the assistant framing (for example by
   // dropping the reasoning) diverges exactly where the continued render
-  // does. The boundary is rounded down to a multiple of the engine's prefill
-  // chunk so a restored state continues with a cold run's own chunk
-  // sequence.
+  // does. Rounding to a multiple of the prefill chunk lets a restored state
+  // continue with a cold run's own chunk sequence, but a boundary below one
+  // chunk would round to zero — no retained fallback, and a first turn whose
+  // only persisted checkpoint is the complete prompt's assistant framing,
+  // which a continued conversation can never exact-prefix-match. Keep the
+  // unrounded boundary when the rounded one is zero; the disk tier's
+  // shared-prefix boundaries restore at the same unrounded positions.
   auto continuation = request;
   continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
   if (const auto continued = RenderAndTokenize(continuation)) {
@@ -496,8 +502,9 @@ std::optional<TextPreparedPrompt> Gemma4TextRunner::PreparePrompt(
                       continued->begin(), continued->end())
             .first -
         prepared.tokens.begin());
-    prepared.cache_prefix_tokens =
+    const std::size_t aligned =
         stable / kGemma4PrefillChunk * kGemma4PrefillChunk;
+    prepared.cache_prefix_tokens = aligned != 0 ? aligned : stable;
   }
   return prepared;
 }

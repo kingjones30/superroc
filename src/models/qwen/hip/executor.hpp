@@ -353,7 +353,11 @@ private:
   std::uint32_t inkling_local_slots_{0};
   std::uint32_t inkling_window_{0};
   std::uint32_t inkling_ring_rows_{0};
+  std::uint32_t inkling_head_dim_{0};
   std::size_t inkling_conv_floats_per_slot_{0};
+  // The loop slots' conv state bytes of this snapshot's payload, computed
+  // from the config at capture (the loop slot count is not in the header).
+  std::size_t inkling_conv_bytes_{0};
   std::size_t kv_elements_per_plane_{0};
   std::size_t conv_elements_{0};
   std::size_t deltanet_elements_{0};

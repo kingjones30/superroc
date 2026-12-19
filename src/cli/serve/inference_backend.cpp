@@ -468,7 +468,9 @@ std::vector<std::uint8_t> DeepSeekCompatibilityIdentity(
   if (::superroc::core::CanonicalCacheOn())
     identity << "prompt_cache=canonical-v1\n";
   const std::string canonical = identity.str();
-  return {canonical.begin(), canonical.end()};
+  std::vector<std::uint8_t> bytes{canonical.begin(), canonical.end()};
+  AppendEngineBuildIdentity(bytes);
+  return bytes;
 }
 
 std::vector<std::uint8_t> QwenFlashNextCompatibilityIdentity(
@@ -512,7 +514,9 @@ std::vector<std::uint8_t> QwenFlashNextCompatibilityIdentity(
   if (::superroc::core::CanonicalCacheOn())
     identity << "prompt_cache=canonical-v1\n";
   const std::string canonical = identity.str();
-  return {canonical.begin(), canonical.end()};
+  std::vector<std::uint8_t> bytes{canonical.begin(), canonical.end()};
+  AppendEngineBuildIdentity(bytes);
+  return bytes;
 }
 
 std::vector<std::uint8_t> QwenCompatibilityIdentity(
@@ -678,7 +682,9 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
   if (::superroc::core::CanonicalCacheOn())
     identity << "prompt_cache=canonical-v1\n";
   const std::string canonical = identity.str();
-  return {canonical.begin(), canonical.end()};
+  std::vector<std::uint8_t> bytes{canonical.begin(), canonical.end()};
+  AppendEngineBuildIdentity(bytes);
+  return bytes;
 }
 
 template<typename T>

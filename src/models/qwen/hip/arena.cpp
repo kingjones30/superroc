@@ -206,6 +206,69 @@ KvPlaneGeometry ChassisKvGeometry(const core::ModelConfig& config,
   };
 }
 
+/// INKLING2 compact-payload sections after the compact header: the full
+/// slots' rows [0, valid) as one K block then one V block (F16 halves,
+/// head-major rows), the local slots' last min(valid, window) ring rows per
+/// slot in position order as one K block then one V block (F16, position p at
+/// row p % window), and the per-slot conv state (F32). The chassis planes and
+/// the deltanet stay null for this family, so the chassis sections are empty.
+/// Write, size and restore must agree on these offsets exactly.
+struct InklingCompactSections {
+  std::size_t full_k_offset{0};
+  std::size_t full_v_offset{0};
+  std::size_t ring_k_offset{0};
+  std::size_t ring_v_offset{0};
+  std::size_t conv_offset{0};
+  std::size_t conv_bytes{0};
+  std::size_t total_bytes{0};
+};
+
+InklingCompactSections MakeInklingCompactSections(
+    std::uint32_t full_slots, std::uint32_t local_slots, std::size_t kv_width,
+    std::uint32_t valid_context, std::uint32_t window,
+    std::uint32_t head_dim, std::size_t conv_bytes_total) {
+  InklingCompactSections sections;
+  // The F16 halves of one plane's rows [0, valid), as K then V blocks.
+  const std::size_t full_rows_bytes = CheckedMultiply(
+      CheckedMultiply(
+          CheckedMultiply(static_cast<std::size_t>(full_slots), kv_width),
+          static_cast<std::size_t>(valid_context)),
+      2 * sizeof(std::uint16_t));
+  const std::uint32_t saved_rows =
+      std::min(valid_context, std::max(window, 1U));
+  // The F16 halves of the local slots' ring rows, as K then V blocks.
+  const std::size_t ring_rows_bytes = CheckedMultiply(
+      CheckedMultiply(
+          CheckedMultiply(static_cast<std::size_t>(local_slots), kv_width),
+          static_cast<std::size_t>(saved_rows)),
+      2 * sizeof(std::uint16_t));
+  // One plane per stride: the K block, then the V block, then the ring's K
+  // block, then the ring's V block, then the conv state.
+  const std::size_t full_plane_bytes = CheckedMultiply(
+      CheckedMultiply(
+          CheckedMultiply(static_cast<std::size_t>(full_slots), kv_width),
+          static_cast<std::size_t>(valid_context)),
+      sizeof(std::uint16_t));
+  const std::size_t ring_plane_bytes = CheckedMultiply(
+      CheckedMultiply(
+          CheckedMultiply(static_cast<std::size_t>(local_slots), kv_width),
+          static_cast<std::size_t>(saved_rows)),
+      sizeof(std::uint16_t));
+  sections.full_k_offset = kCompactSnapshotHeaderBytes;
+  sections.full_v_offset =
+      CheckedSum(sections.full_k_offset, full_plane_bytes);
+  sections.ring_k_offset =
+      CheckedSum(sections.full_v_offset, full_plane_bytes);
+  sections.ring_v_offset =
+      CheckedSum(sections.ring_k_offset, ring_plane_bytes);
+  sections.conv_offset =
+      CheckedSum(sections.ring_v_offset, ring_plane_bytes);
+  sections.conv_bytes = conv_bytes_total;
+  sections.total_bytes =
+      CheckedSum(sections.conv_offset, sections.conv_bytes);
+  return sections;
+}
+
 // Inkling 2 full slots: one row per full slot and KV head, F16 halves.
 KvPlaneGeometry InklingFullGeometry(
     const core::ModelConfig& config,
@@ -303,14 +366,15 @@ void CopyKvSegmentViews(std::span<const KvSegmentView> views, bool scales,
     const std::size_t width =
         CheckedMultiply(view.to - view.from, geometry.bytes_per_position);
     for (std::size_t plane = 0; plane < 2; ++plane) {
-      ThrowOnHipError(
-          hipMemcpy2DAsync(
-              destination + plane * destination_plane_stride +
-                  CheckedMultiply(view.from, geometry.bytes_per_position),
-              destination_pitch,
-              base + SegmentPlaneOffset(*view.segment, geometry, plane) + skip,
-              source_pitch, width, geometry.rows, kind, stream),
-          "failed to copy a Qwen snapshot segment");
+      const void* segment_plane =
+          base + SegmentPlaneOffset(*view.segment, geometry, plane) + skip;
+      void* plane_destination =
+          destination + plane * destination_plane_stride +
+          CheckedMultiply(view.from, geometry.bytes_per_position);
+      const hipError_t status = hipMemcpy2DAsync(
+          plane_destination, destination_pitch, segment_plane, source_pitch,
+          width, geometry.rows, kind, stream);
+      ThrowOnHipError(status, "failed to copy a Qwen snapshot segment");
     }
   }
 }
@@ -528,6 +592,15 @@ CompactSnapshotLayout ParseCompactSnapshotLayout(
 
 models::qwen::vision::RopeLayout QwenGpuSnapshot::ReadRopeLayout(
     std::span<const std::uint8_t> payload) {
+  // An image-less payload has no rope section on either family: an empty
+  // layout, which the device input's restore early-returns on. The chassis
+  // layout below would refuse such a payload's inkling2 header (its slot
+  // fields mean other things), so read the image count first. The payload's
+  // integrity still gates at the file checksum and the arena's restore.
+  if (payload.size() >= kCompactSnapshotHeaderBytes &&
+      GetLittleEndian<std::uint32_t>(payload, 72) == 0) {
+    return {};
+  }
   return ParseCompactSnapshotLayout(payload).rope;
 }
 
@@ -557,7 +630,15 @@ QwenGpuSnapshot::~QwenGpuSnapshot() {
 
 std::size_t QwenGpuSnapshot::CompactPayloadBytes() const {
   if (is_inkling_) {
-    throw std::logic_error("inkling2 compact snapshots are not supported");
+    // The loop's compact payload: the full slots' rows [0, valid) as K then V
+    // blocks (F16), the local slots' ring rows as K then V blocks, and the
+    // per-slot conv state (F32). The chassis planes and the deltanet stay
+    // null for this family, so the chassis sections below are empty.
+    return MakeInklingCompactSections(
+               inkling_full_slots_, inkling_local_slots_, kv_width_,
+               valid_context_, inkling_window_, inkling_head_dim_,
+               inkling_conv_bytes_)
+        .total_bytes;
   }
   // When the device snapshot is window-compacted, the host compact
   // layout still describes the FULL layout, so report that full size:
@@ -586,7 +667,112 @@ std::size_t QwenGpuSnapshot::CompactPayloadBytes() const {
 std::size_t QwenGpuSnapshot::SerializeCompact(
     std::span<std::uint8_t> destination) const {
   if (is_inkling_) {
-    throw std::logic_error("inkling2 compact snapshots are not supported");
+    const auto sections = MakeInklingCompactSections(
+        inkling_full_slots_, inkling_local_slots_, kv_width_, valid_context_,
+        inkling_window_, inkling_head_dim_, inkling_conv_bytes_);
+    if (destination.size() != sections.total_bytes) {
+      throw std::invalid_argument(
+          "inkling2 compact snapshot destination size is invalid");
+    }
+    // Header: the chassis fields stay zero (the chassis planes and the
+    // deltanet are null); the loop's own fields ride in their place: the slot
+    // counts, the F16 row width, the storages (the planes are F16, the conv
+    // state is F32) and the total. Reserved fields stay zero.
+    std::fill_n(destination.begin(), kCompactSnapshotHeaderBytes,
+                std::uint8_t{0});
+    std::copy(kCompactSnapshotMagic.begin(), kCompactSnapshotMagic.end(),
+              destination.begin());
+    PutLittleEndian<std::uint32_t>(destination, 8, kCompactSnapshotVersion);
+    PutLittleEndian<std::uint32_t>(
+        destination, 12, static_cast<std::uint32_t>(kCompactSnapshotHeaderBytes));
+    PutLittleEndian<std::uint32_t>(destination, 16, inkling_full_slots_);
+    PutLittleEndian<std::uint32_t>(destination, 20, kv_width_);
+    PutLittleEndian<std::uint32_t>(destination, 24, max_context_);
+    PutLittleEndian<std::uint32_t>(destination, 28, valid_context_);
+    PutLittleEndian<std::uint32_t>(
+        destination, 32, static_cast<std::uint32_t>(QwenKvCacheStorage::kFp16));
+    PutLittleEndian<std::uint32_t>(
+        destination, 36,
+        static_cast<std::uint32_t>(QwenRecurrentStateStorage::kFp32));
+    PutLittleEndian<std::uint32_t>(destination, 40, inkling_local_slots_);
+    PutLittleEndian<std::uint32_t>(destination, 48, inkling_head_dim_);
+    PutLittleEndian<std::uint64_t>(
+        destination, 64, static_cast<std::uint64_t>(sections.total_bytes));
+    // One private stream covers every copy of this serialization; the
+    // synchronize below waits for all of them.
+    hipStream_t copy_stream = nullptr;
+    ThrowOnHipError(
+        hipStreamCreateWithFlags(&copy_stream, hipStreamNonBlocking),
+        "failed to create an inkling2 snapshot stream");
+    struct StreamGuard {
+      hipStream_t stream;
+      ~StreamGuard() { (void)hipStreamDestroy(stream); }
+    } guard{copy_stream};
+    // The full slots' rows [0, valid): each segment's own rows (a boundary
+    // capture shares them with the lineage; the views walk the chain), K
+    // plane then V plane.
+    if (sections.full_v_offset != sections.full_k_offset) {
+      const auto views = KvSegmentViews(kv_.get(), valid_context_);
+      CopyKvSegmentViews(
+          views, false,
+          {.rows =
+               CheckedMultiply(static_cast<std::size_t>(inkling_full_slots_),
+                               kv_width_ / inkling_head_dim_),
+           .bytes_per_position =
+               CheckedMultiply(inkling_head_dim_, sizeof(std::uint16_t))},
+          destination.data() + sections.full_k_offset,
+          sections.full_v_offset - sections.full_k_offset, valid_context_,
+          copy_stream, hipMemcpyDeviceToHost);
+    }
+    // The local slots' ring rows: the last min(valid, window) rows per
+    // (slot, head), K plane then V plane, position p at row p % window.
+    const std::size_t ring_rows_bytes =
+        sections.ring_v_offset - sections.ring_k_offset;
+    if (ring_rows_bytes != 0) {
+      if (d_inkling_ring_ == nullptr) {
+        throw std::logic_error("inkling2 compact snapshot has no ring");
+      }
+      const std::uint32_t saved_rows =
+          std::min(valid_context_, std::max(inkling_window_, 1U));
+      const std::size_t row_bytes = CheckedMultiply(
+          static_cast<std::size_t>(inkling_head_dim_), sizeof(std::uint16_t));
+      const std::size_t compact_pitch = CheckedMultiply(saved_rows, row_bytes);
+      // The ring rows are the (slot, head) pairs: slots x KV heads.
+      const std::size_t slot_head_rows = CheckedMultiply(
+          static_cast<std::size_t>(inkling_local_slots_),
+          kv_width_ / inkling_head_dim_);
+      const std::size_t compact_plane_bytes = CheckedMultiply(
+          CheckedMultiply(slot_head_rows, saved_rows), row_bytes);
+      SnapshotTransfer transfer;
+      for (std::size_t plane = 0; plane < 2; ++plane) {
+        // The snapshot's compact ring: rows [0, saved) per (slot, head) in
+        // position order (the capture gathered them there, wrap split
+        // included), K plane then V plane, compact_pitch apart. One run per
+        // plane moves all slots and heads; the payload keeps the same
+        // position order, which the restore scatters back by position.
+        const auto* plane_source =
+            static_cast<const std::uint8_t*>(static_cast<const void*>(
+                d_inkling_ring_)) +
+            plane * compact_plane_bytes;
+        std::uint8_t* plane_dest =
+            destination.data() + sections.ring_k_offset +
+            plane * (sections.ring_v_offset - sections.ring_k_offset);
+        transfer.Copy2D(plane_dest, compact_pitch, plane_source,
+                        compact_pitch, compact_pitch, slot_head_rows,
+                        hipMemcpyDeviceToHost);
+      }
+      if (sections.conv_bytes != 0) {
+        if (d_inkling_conv_ == nullptr) {
+          throw std::logic_error("inkling2 compact snapshot has no conv state");
+        }
+        transfer.Copy(destination.data() + sections.conv_offset,
+                      d_inkling_conv_, sections.conv_bytes,
+                      hipMemcpyDeviceToHost);
+      }
+      ThrowOnHipError(hipStreamSynchronize(copy_stream),
+                      "failed to copy the inkling2 compact snapshot");
+    }
+    return destination.size();
   }
   if (full_attention_interval_ == 0 || attention_layers_ > num_layers_ ||
       conv_elements_ != CheckedMultiply(num_layers_ - attention_layers_,
@@ -1144,6 +1330,11 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
     snapshot->inkling_window_ = inkling_window_;
     snapshot->inkling_conv_floats_per_slot_ =
         models::inkling2::ConvStateFloats(config_);
+    snapshot->inkling_head_dim_ = config_.head_dim;
+    snapshot->inkling_conv_bytes_ = CheckedMultiply(
+        CheckedMultiply(static_cast<std::size_t>(config_.LoopSlotCount()),
+                        models::inkling2::ConvStateFloats(config_)),
+        sizeof(float));
     snapshot->inkling_ring_rows_ =
         std::min(valid_context, std::max(inkling_window_, 1U));
     snapshot->payload_bytes_ = InklingSnapshotBytes(
@@ -2017,8 +2208,170 @@ void QwenGpuArena::RestoreCompactSnapshot(
     std::span<const std::uint8_t> payload,
     std::uint32_t expected_valid_context) {
   if (config_.inkling2) {
-    throw std::invalid_argument(
-        "inkling2 compact snapshot restore is not supported");
+    if (payload.size() < kCompactSnapshotHeaderBytes ||
+        !std::equal(kCompactSnapshotMagic.begin(), kCompactSnapshotMagic.end(),
+                    payload.begin()) ||
+        GetLittleEndian<std::uint32_t>(payload, 8) !=
+            kCompactSnapshotVersion ||
+        GetLittleEndian<std::uint32_t>(payload, 12) !=
+            kCompactSnapshotHeaderBytes ||
+        GetLittleEndian<std::uint32_t>(payload, 72) != 0 ||
+        GetLittleEndian<std::uint32_t>(payload, 76) != 0) {
+      throw std::invalid_argument(
+          "inkling2 compact snapshot header is invalid");
+    }
+    // The loop's planes are F16 and its conv state is F32; every other
+    // geometry field must equal what this arena was built with (the row
+    // totals encode the window, the prompt chunk and the slot split).
+    const auto geometry =
+        models::inkling2::KvGeometryFor(config_, max_context_, inkling_window_);
+    const std::uint32_t full_slots =
+        GetLittleEndian<std::uint32_t>(payload, 16);
+    const std::uint32_t local_slots =
+        GetLittleEndian<std::uint32_t>(payload, 40);
+    const std::uint32_t head_dim =
+        GetLittleEndian<std::uint32_t>(payload, 48);
+    const std::uint32_t kv_width = GetLittleEndian<std::uint32_t>(payload, 20);
+    const std::uint32_t max_context =
+        GetLittleEndian<std::uint32_t>(payload, 24);
+    const std::uint32_t valid_context =
+        GetLittleEndian<std::uint32_t>(payload, 28);
+    const auto sections = MakeInklingCompactSections(
+        full_slots, local_slots, kv_width, valid_context, inkling_window_,
+        head_dim,
+        CheckedMultiply(
+            CheckedMultiply(static_cast<std::size_t>(config_.LoopSlotCount()),
+                            models::inkling2::ConvStateFloats(config_)),
+            sizeof(float)));
+    if (full_slots != geometry.full_slots ||
+        local_slots != geometry.local_slots ||
+        head_dim != config_.head_dim ||
+        kv_width != config_.num_key_value_heads * config_.head_dim ||
+        max_context != max_context_ ||
+        valid_context != expected_valid_context ||
+        valid_context > max_context_ ||
+        GetLittleEndian<std::uint32_t>(payload, 32) !=
+            static_cast<std::uint32_t>(QwenKvCacheStorage::kFp16) ||
+        GetLittleEndian<std::uint32_t>(payload, 36) !=
+            static_cast<std::uint32_t>(QwenRecurrentStateStorage::kFp32) ||
+        GetLittleEndian<std::uint32_t>(payload, 56) != 0 ||
+        sections.total_bytes != payload.size() ||
+        sections.total_bytes !=
+            CheckedSum(
+                sections.conv_offset,
+                CheckedMultiply(
+                    static_cast<std::size_t>(config_.LoopSlotCount()),
+                    CheckedMultiply(
+                        static_cast<std::size_t>(
+                            models::inkling2::ConvStateFloats(config_)),
+                        sizeof(float))))) {
+      throw std::invalid_argument(
+          "inkling2 compact snapshot does not belong to this arena");
+    }
+    Reset();
+    const std::size_t full_rows_bytes =
+        sections.full_v_offset - sections.full_k_offset;
+    if (full_rows_bytes != 0) {
+      // The full slots' rows [0, valid): the payload packs each (slot, head)
+      // row's positions [0, valid) contiguously, while the live plane keeps
+      // max_context positions per row. Scatter with the live stride — the
+      // same placement the segment-chain restore computes — so the resumed
+      // walk reads bit-identical history.
+      const std::size_t full_row_bytes =
+          CheckedMultiply(head_dim, sizeof(std::uint16_t));
+      const std::size_t live_pitch = CheckedMultiply(
+          static_cast<std::size_t>(max_context_), full_row_bytes);
+      const std::size_t packed_pitch = CheckedMultiply(
+          static_cast<std::size_t>(valid_context), full_row_bytes);
+      const std::size_t full_plane_rows =
+          CheckedMultiply(static_cast<std::size_t>(full_slots),
+                          kv_width / head_dim);
+      const std::size_t full_plane_bytes =
+          CheckedMultiply(geometry.full_plane_elements,
+                          sizeof(std::uint16_t));
+      for (std::size_t plane = 0; plane < 2; ++plane) {
+        void* plane_destination =
+            static_cast<std::uint8_t*>(static_cast<void*>(d_inkling_kv)) +
+            plane * full_plane_bytes;
+        const std::uint8_t* plane_source =
+            payload.data() + (plane == 0 ? sections.full_k_offset
+                                         : sections.full_v_offset);
+        ThrowOnHipError(
+            hipMemcpy2DAsync(plane_destination, live_pitch, plane_source,
+                             packed_pitch, packed_pitch, full_plane_rows,
+                             hipMemcpyHostToDevice, stream),
+            "failed to restore inkling2 compact snapshot full rows");
+      }
+    }
+    // The local slots' ring rows: scatter the saved span back onto the same
+    // ring rows it was gathered from (position p returns to row p % window).
+    const std::size_t ring_rows_bytes =
+        sections.ring_v_offset - sections.ring_k_offset;
+    if (ring_rows_bytes != 0) {
+      if (d_inkling_kv == nullptr || inkling_kv_.local_plane_elements == 0) {
+        throw std::invalid_argument("inkling2 compact snapshot has no ring");
+      }
+      const std::uint32_t saved_rows =
+          std::min(valid_context, std::max(inkling_window_, 1U));
+      const std::uint32_t ring_rows =
+          models::inkling2::KvLocalPlaneRows(inkling_window_);
+      const std::uint32_t start = valid_context - saved_rows;
+      const std::uint32_t start_mod = start % ring_rows;
+      const std::uint32_t first_rows =
+          std::min(saved_rows, ring_rows - start_mod);
+      const std::uint32_t second_rows = saved_rows - first_rows;
+      const std::size_t row_bytes = CheckedMultiply(
+          static_cast<std::size_t>(head_dim), sizeof(std::uint16_t));
+      const std::size_t live_pitch = CheckedMultiply(ring_rows, row_bytes);
+      const std::size_t compact_pitch = CheckedMultiply(saved_rows, row_bytes);
+      // The ring rows are the (slot, head) pairs: slots x KV heads.
+      const std::size_t slot_head_rows = CheckedMultiply(
+          static_cast<std::size_t>(local_slots), kv_width / head_dim);
+      const std::size_t compact_plane_bytes = CheckedMultiply(
+          CheckedMultiply(slot_head_rows, saved_rows), row_bytes);
+      const std::size_t live_plane_bytes = CheckedMultiply(
+          inkling_kv_.local_plane_elements, sizeof(std::uint16_t));
+      auto* ring_dest_base =
+          static_cast<std::uint8_t*>(static_cast<void*>(d_inkling_kv)) +
+          2 * inkling_kv_.full_plane_elements * sizeof(std::uint16_t);
+      const auto* ring_source_base =
+          payload.data() + sections.ring_k_offset;
+      for (std::size_t plane = 0; plane < 2; ++plane) {
+        std::uint8_t* plane_dest =
+            ring_dest_base + plane * live_plane_bytes;
+        const std::uint8_t* plane_source =
+            ring_source_base + plane * compact_plane_bytes;
+        ThrowOnHipError(
+            hipMemcpy2DAsync(
+                plane_dest + start_mod * row_bytes, live_pitch, plane_source,
+                compact_pitch, CheckedMultiply(first_rows, row_bytes),
+                slot_head_rows, hipMemcpyHostToDevice, stream),
+            "failed to restore inkling2 compact snapshot ring rows");
+        if (second_rows != 0) {
+          ThrowOnHipError(
+              hipMemcpy2DAsync(
+                  plane_dest, live_pitch,
+                  plane_source + first_rows * row_bytes, compact_pitch,
+                  CheckedMultiply(second_rows, row_bytes), slot_head_rows,
+                  hipMemcpyHostToDevice, stream),
+              "failed to restore inkling2 compact snapshot ring rows");
+        }
+      }
+    }
+    // The per-slot conv state, restored whole.
+    if (sections.conv_bytes != 0) {
+      if (d_inkling_conv == nullptr) {
+        throw std::invalid_argument(
+            "inkling2 compact snapshot has no conv state");
+      }
+      ThrowOnHipError(
+          hipMemcpyAsync(d_inkling_conv, payload.data() + sections.conv_offset,
+                         sections.conv_bytes, hipMemcpyHostToDevice, stream),
+          "failed to restore inkling2 compact snapshot conv state");
+    }
+    ThrowOnHipError(hipStreamSynchronize(stream),
+                    "failed to synchronize inkling2 compact snapshot restore");
+    return;
   }
   const auto layout = ParseCompactSnapshotLayout(payload);
   const std::uint32_t attention_layers = config_.FullAttentionLayerCount();

@@ -220,6 +220,70 @@ int main(int argc, const char* const* argv) {
     }
     std::cout << "\n";
 
+    // --- compact roundtrip: the disk tier's payload path ---
+    // Serialize the same checkpoint the way the disk store does
+    // (CompactPayloadBytes + SerializeCompact) and restore it into another
+    // fresh executor with RestoreCompactSnapshot, then the same tail walk
+    // and 16 greedy steps. The gate is the same bit-exact comparison: the
+    // persistent payload must carry every row the RAM snapshot kept.
+    auto compact = superroc::hip::QwenGpuExecutor::Create(shared, &error,
+                                                          kContext, policy);
+    Expect(compact != nullptr, error);
+    const std::size_t gpu_payload_bytes = snapshot->CompactPayloadBytes();
+    std::vector<std::uint8_t> disk_payload(gpu_payload_bytes);
+    Expect(snapshot->SerializeCompact(disk_payload) == gpu_payload_bytes,
+           "compact serializer byte count");
+    std::vector<std::uint8_t> disk_payload_again(gpu_payload_bytes);
+    Expect(snapshot->SerializeCompact(disk_payload_again) == gpu_payload_bytes,
+           "compact serializer byte count (second)");
+    Expect(std::memcmp(disk_payload.data(), disk_payload_again.data(),
+                       gpu_payload_bytes) == 0,
+           "compact serialization is deterministic");
+    compact->RestoreCompactSnapshot(
+        disk_payload, static_cast<std::uint32_t>(snapshot->ValidContext()));
+    const TokenId disk_next =
+        compact->ForwardPromptBatch(tail, arm, true);
+    const std::vector<float> disk_logits = compact->CopyInkling2Logits();
+    std::vector<TokenId> disk_ids;
+    {
+      TokenId next = disk_next;
+      for (int step = 0; step < 16; ++step) {
+        disk_ids.push_back(next);
+        next = compact->ForwardToken(
+            next, static_cast<std::uint32_t>(prompt_len + step), true);
+      }
+    }
+    const bool disk_logits_equal =
+        ref_logits.size() == disk_logits.size() &&
+        std::memcmp(ref_logits.data(), disk_logits.data(),
+                    ref_logits.size() * sizeof(float)) == 0;
+    std::size_t disk_first_diff = ref_logits.size();
+    if (!disk_logits_equal && ref_logits.size() == disk_logits.size()) {
+      for (std::size_t i = 0; i < ref_logits.size(); ++i) {
+        if (ref_logits[i] != disk_logits[i]) {
+          disk_first_diff = i;
+          break;
+        }
+      }
+    }
+    const bool disk_ids_equal = ref_ids == disk_ids;
+    const bool disk_next_equal = ref_next == disk_next;
+    std::cout << (disk_logits_equal ? "PASS " : "FAIL ")
+              << "compact logits memcmp bytes="
+              << ref_logits.size() * sizeof(float);
+    if (!disk_logits_equal) {
+      std::cout << " first_diff=" << disk_first_diff;
+      if (disk_first_diff < ref_logits.size()) {
+        std::cout << " ref=" << ref_logits[disk_first_diff]
+                  << " disk=" << disk_logits[disk_first_diff];
+      }
+    }
+    std::cout << "\n"
+              << (disk_ids_equal ? "PASS " : "FAIL ") << "compact greedy16"
+              << "\n"
+              << (disk_next_equal ? "PASS " : "FAIL ") << "compact first_token"
+              << "\n";
+
     // --- gates ---
     bool logits_equal = ref_logits.size() == cmp_logits.size() &&
                         std::memcmp(ref_logits.data(), cmp_logits.data(),
@@ -252,7 +316,8 @@ int main(int argc, const char* const* argv) {
               << "\n"
               << (bytes_match ? "PASS " : "FAIL ") << "snapshot_bytes"
               << "\n";
-    const bool ok = logits_equal && ids_equal && next_equal && bytes_match;
+    const bool ok = logits_equal && ids_equal && next_equal && bytes_match &&
+                    disk_logits_equal && disk_ids_equal && disk_next_equal;
     std::cout << "INKLING2_CHECKPOINT " << (ok ? "PASS" : "FAIL")
               << " N=" << prompt_len << " arm=" << arm << "\n";
     return ok ? 0 : 1;

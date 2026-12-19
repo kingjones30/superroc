@@ -20,6 +20,7 @@
 #include "src/cli/serve/logging.hpp"
 #include "src/core/cache_timeline.hpp"
 #include "src/core/canonical.hpp"
+#include "src/core/diagnostics/build_info.hpp"
 #include "src/core/env.hpp"
 #include "src/core/json.hpp"
 
@@ -701,6 +702,8 @@ std::string_view DiskEventReasonName(
       return "restore_failure";
     case ContinuationDiskEventReason::kBusy:
       return "busy";
+    case ContinuationDiskEventReason::kOtherBuild:
+      return "other_build";
   }
   return "unknown";
 }
@@ -829,6 +832,20 @@ ContinuationCache::SnapshotSupport MakeSnapshotSupport(
 }
 
 }  // namespace
+
+std::string EngineBuildIdentityLine() {
+  std::string line = "engine_build=";
+  line += superroc::diagnostics::kEngineReleaseVersion;
+  line += ' ';
+  line += superroc::diagnostics::kEngineRevision;
+  line += '\n';
+  return line;
+}
+
+void AppendEngineBuildIdentity(std::vector<std::uint8_t>& identity) {
+  const auto line = EngineBuildIdentityLine();
+  identity.insert(identity.end(), line.begin(), line.end());
+}
 
 void TextModelRunner::AdvanceBatch(
     std::span<const TextRunnerAdvance> advances) const {

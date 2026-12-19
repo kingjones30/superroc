@@ -38,10 +38,24 @@
 #include <vector>
 
 #include "src/core/crypto/sha256.hpp"
+#include "src/core/diagnostics/build_info.hpp"
 #include "src/core/env.hpp"
 
 namespace superroc::server {
 namespace {
+
+/// The engine-build line every persistence identity carries (appended by the
+/// model code that builds the identity, see AppendEngineBuildIdentity): the
+/// version and source revision the binary reports in --version. An entry
+/// whose identity lacks this line, or carries a different one, was written by
+/// another build; its snapshot bytes were computed by an engine this process
+/// never ran, so the entry is retained for LRU eviction but never restored.
+[[nodiscard]] bool IdentityIsThisBuild(
+    std::span<const std::uint8_t> identity) {
+  const auto& line = EngineBuildIdentityLine();
+  return std::search(identity.begin(), identity.end(), line.begin(),
+                     line.end()) != identity.end();
+}
 
 TextRunnerDescriptor DescriptorForInput(
     const TextModelRunner& runner,
@@ -1419,6 +1433,32 @@ struct ContinuationDiskStore::Impl {
         continue;
       }
 
+      // A snapshot another build computed is never restored by this one: its
+      // persistence identity names a different engine build. Keep the file
+      // for retention eviction (deleting it at start could destroy a valid
+      // cache the operator may roll back to), index it only as retained
+      // bytes, and say so once per entry.
+      if (!IdentityIsThisBuild(parsed.persistence.compatibility_identity)) {
+        auto other_access = directory_entry.last_write_time(error);
+        if (error) {
+          error.clear();
+          other_access = std::filesystem::file_time_type::min();
+        }
+        entries.push_back({.filename = filename,
+                           .key_hash = {},
+                           .persistence = {},
+                           .tokens = {},
+                           .file_bytes = read.file_bytes,
+                           .last_access = other_access});
+        retained += read.file_bytes;
+        retained_entries.fetch_add(1, std::memory_order_relaxed);
+        ++index_stats.skipped;
+        Emit(ContinuationDiskEventAction::kSkipped,
+             ContinuationDiskEventReason::kOtherBuild, read.file_bytes,
+             parsed.payload_bytes, parsed.tokens.size());
+        continue;
+      }
+
       std::filesystem::file_time_type last_access =
           directory_entry.last_write_time(error);
       if (error) {
@@ -1682,7 +1722,7 @@ struct ContinuationDiskStore::Impl {
                      checksum.size()})) {
         throw std::runtime_error("snapshot checksum write failed");
       }
-    } catch (...) {
+    } catch (const std::exception& e) {
       valid = false;
     }
     valid = valid && ::fsync(temporary.get()) == 0;
@@ -1819,7 +1859,8 @@ struct ContinuationDiskStore::Impl {
     // The enqueue could not publish the pending mark (a reader held the
     // gate); publish it now, under the gate, before the long write below.
     if (publish_mark) {
-      prefixes[PrefixKey(*descriptor.persistence)].Insert(
+      const auto written_key = PrefixKey(*descriptor.persistence);
+      prefixes[written_key].Insert(
           checkpoint_tokens, entries.end(), /*overwrite=*/false);
     }
     const std::string filename = NewFinalFilename(digest);
@@ -1886,6 +1927,14 @@ struct ContinuationDiskStore::Impl {
       std::span<const std::uint8_t> input_identity,
       std::span<const ContinuationInputPrefix> input_prefixes) {
     auto best = entries.end();
+    // The in-flight ranges keep their own descriptors; the stored entries key
+    // by their save-time descriptors, which a restored conversation's tail
+    // range re-derives differently (its input identity is the whole prompt).
+    // Search only the ranges the request itself derives: a candidate from any
+    // other root would carry a compatibility identity (another artifact, or
+    // another engine build) whose snapshot bytes must never be restored here,
+    // and an image identity that does not match the prompt's own image
+    // placement would reuse state the prompt no longer holds.
     VisitInputRanges(
         prompt.size(), input_identity, input_prefixes,
         [&](auto begin, auto end, auto identity) {
@@ -2043,6 +2092,12 @@ struct ContinuationDiskStore::Impl {
       return {};
     }
     std::vector<std::size_t> boundaries;
+    // The in-flight ranges keep their own descriptors; the stored entries key
+    // by their save-time descriptors, which a restored conversation's tail
+    // range re-derives differently (its input identity is the whole prompt).
+    // Search the in-flight ranges and every root alike: a root's key is its
+    // entry's own descriptor, and the longest entry whose tokens prefix the
+    // prompt is the candidate.
     VisitInputRanges(
         prompt.size(), input_identity, input_prefixes,
         [&](auto begin, auto end, auto identity) {
@@ -2193,16 +2248,20 @@ std::size_t ContinuationDiskStore::SaveAsync(
     std::shared_ptr<const TextRunnerSnapshot> snapshot,
     std::vector<std::uint8_t> input_identity,
     std::unique_ptr<CaptureReservation> reservation, bool shared_prefix) {
-  if (!runner || !snapshot || checkpoint_tokens.empty())
+  if (!runner || !snapshot || checkpoint_tokens.empty()) {
     return 0;
+  }
   const auto descriptor = DescriptorForInput(*runner, input_identity);
-  if (!descriptor.persistence)
+  if (!descriptor.persistence) {
     return 0;
-  const auto file_bytes =
+  }
+  std::size_t file_bytes = 0;
+  std::size_t charge = 0;
+  file_bytes =
       CheckedFileBytes(descriptor.persistence->compatibility_identity.size(),
                        checkpoint_tokens.size(),
                        runner->PersistentSnapshotPayloadBytes(*snapshot));
-  const auto charge = CheckedFileBytes(
+  charge = CheckedFileBytes(
       descriptor.persistence->compatibility_identity.size(),
       checkpoint_tokens.size(),
       std::max(snapshot->PayloadBytes(),
@@ -2210,13 +2269,15 @@ std::size_t ContinuationDiskStore::SaveAsync(
   {
     std::lock_guard lock(impl_->queue_mutex);
     if (reservation) {
-      if (reservation->counter_ != impl_->capture_bytes)
+      if (reservation->counter_ != impl_->capture_bytes) {
         return 0;
+      }
       reservation.reset();
     }
     if (!impl_->CanStage(charge, snapshot->PayloadBytes(),
-                         checkpoint_tokens.size()))
+                         checkpoint_tokens.size())) {
       return 0;
+    }
     impl_->pending.push_back({std::move(runner), std::move(checkpoint_tokens),
                               std::move(snapshot), std::move(input_identity),
                               charge, shared_prefix});

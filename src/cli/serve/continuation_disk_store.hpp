@@ -41,6 +41,10 @@ enum class ContinuationDiskEventReason : std::uint8_t {
   kSerializationFailure,
   kRestoreFailure,
   kBusy,
+  /// The entry was written by another engine build: its persistence
+  /// identity names a different version + source revision than the binary
+  /// that read it. Retained for LRU eviction, never restored.
+  kOtherBuild,
 };
 
 /// Sanitized disk-cache event. Prompt contents, token values, paths, model

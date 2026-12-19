@@ -134,7 +134,9 @@ class PatternRunner final : public TextModelRunner {
 public:
   PatternRunner(std::string identity, std::size_t payload_bytes)
       : identity_(identity.begin(), identity.end()),
-        payload_bytes_(payload_bytes) {}
+        payload_bytes_(payload_bytes) {
+    superroc::server::AppendEngineBuildIdentity(identity_);
+  }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {

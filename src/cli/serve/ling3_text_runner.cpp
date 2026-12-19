@@ -95,7 +95,9 @@ std::vector<std::uint8_t> Ling3CompatibilityIdentity(
   if (::superroc::core::CanonicalCacheOn())
     identity << "prompt_cache=canonical-v1\n";
   const std::string canonical = identity.str();
-  return {canonical.begin(), canonical.end()};
+  std::vector<std::uint8_t> bytes{canonical.begin(), canonical.end()};
+  AppendEngineBuildIdentity(bytes);
+  return bytes;
 }
 
 struct LingImagePlan final : TextPromptContext {

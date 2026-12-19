@@ -187,15 +187,26 @@ struct TextRunnerCapabilities {
 /// Model-owned compatibility identity for restart-safe snapshots.
 ///
 /// The bytes are canonical and opaque to serving code. They must cover every
-/// model, tokenizer, template, layout, precision, context-policy, and adapter
-/// property that can change restored continuation semantics. Executable
-/// revisions are intentionally excluded when they retain the same state ABI.
+/// model, tokenizer, template, layout, precision, context-policy, adapter,
+/// and engine-build property that can change restored continuation
+/// semantics: the identity names the build (version + source revision, the
+/// same strings --version reports) whose engine computed the snapshot bytes.
 struct TextRunnerPersistenceDescriptor {
   std::vector<std::uint8_t> compatibility_identity;
   std::uint32_t payload_version{0};
 
   bool operator==(const TextRunnerPersistenceDescriptor&) const = default;
 };
+
+/// The engine-build line every persistence identity ends with: the version
+/// and source revision the binary reports in --version. Two builds that
+/// retain the same state ABI can still compute different snapshot bytes, so
+/// an entry another build wrote is retained for LRU eviction but never
+/// restored.
+[[nodiscard]] std::string EngineBuildIdentityLine();
+
+/// Appends EngineBuildIdentityLine() to a persistence compatibility identity.
+void AppendEngineBuildIdentity(std::vector<std::uint8_t>& identity);
 
 struct TextRunnerDescriptor {
   std::string model_id;

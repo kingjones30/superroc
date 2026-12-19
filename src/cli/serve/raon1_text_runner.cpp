@@ -59,7 +59,9 @@ std::vector<std::uint8_t> Raon1CompatibilityIdentity(
            << "position_policy=absolute-v1\n"
            << "adapters=none\n";
   const std::string canonical = identity.str();
-  return {canonical.begin(), canonical.end()};
+  std::vector<std::uint8_t> bytes{canonical.begin(), canonical.end()};
+  AppendEngineBuildIdentity(bytes);
+  return bytes;
 }
 
 /// Immutable host-side continuation: the engine snapshot bytes at `position`
