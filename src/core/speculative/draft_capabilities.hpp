@@ -44,6 +44,8 @@ namespace superroc::speculative {
       // DFlash2 drafter (taps after each layer's FFN residual add).
       return {.dflash2 = true};
     case Family::kRaon1:
+    case Family::kGemma4:
+      return {.mtp = true};
     case Family::kMiniCpm5Moe:
     case Family::kCohere2Moe:
       return {};

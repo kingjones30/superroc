@@ -821,7 +821,12 @@ void Gemma4TextRunner::PrepareCancellation(TextRunnerState& state) const {
   const auto start = s.cycle_start();
   const auto position = s.engine().Position();
   if (start.has_value() && position > *start) {
-    s.engine().Rollback(position - *start);
+    if (!s.engine().Rollback(position - *start)) {
+      // The retained state would run ahead of the published tokens: drop it,
+      // so the next request rebuilds its prompt state instead of reusing it.
+      s.Invalidate();
+      return;
+    }
     s.set_position(s.engine().Position());
   }
   s.ClearPending();

@@ -4208,7 +4208,6 @@ public:
         recognize_tools_(recognize_tools),
         markers_(markers),
         inkling_(inkling),
-        gemma4_channels_(gemma4_channels),
         closers_(closers),
         tools_(tools),
         muse_channels_(muse_channels),
@@ -4216,6 +4215,7 @@ public:
         extract_reasoning_(
             initial_output_state ==
             TextGenerationBackend::InitialOutputState::kReasoning) {
+    gemma4_channels_ = gemma4_channels;
     north_ = format_.has_value() &&
              *format_ == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
     if (start_in_tools) {
