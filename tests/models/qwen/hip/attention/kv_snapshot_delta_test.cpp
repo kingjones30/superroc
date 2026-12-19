@@ -556,15 +556,14 @@ void TestCompactSerialize() {
       config.FullAttentionLayerCount() * layer_bytes;
   const std::size_t image_row_pitch = kContext * bpp;
   for (std::size_t plane = 0; plane < 2; ++plane)
-    for (std::uint32_t layer = 0;
-         layer < config.FullAttentionLayerCount(); ++layer) {
+    for (std::uint32_t layer = 0; layer < config.FullAttentionLayerCount();
+         ++layer) {
       const std::uint32_t window = config.LayerSwaWindow(layer);
       const std::uint32_t kept =
           window == 0 || kValid <= window ? kValid : window;
       for (std::size_t head = 0; head < kv_heads; ++head) {
         const std::size_t base = plane * plane_stride +
-                                 static_cast<std::size_t>(layer) *
-                                     layer_bytes +
+                                 static_cast<std::size_t>(layer) * layer_bytes +
                                  head * kValid * bpp;
         const std::size_t dropped =
             static_cast<std::size_t>(kValid - kept) * bpp;
@@ -586,8 +585,7 @@ void TestCompactSerialize() {
   reference.RestoreSnapshot(*packed);
   target.RestoreCompactSnapshot(payload, kValid);
   Expect(SamePrefix(Download(PlanesOf(target, storage)).rows,
-                    Download(PlanesOf(reference, storage)).rows, main,
-                    kValid),
+                    Download(PlanesOf(reference, storage)).rows, main, kValid),
          "compact payload restore differs from the snapshot restore");
   Expect(Recurrent(target) == Recurrent(reference),
          "compact payload restore recurrent state differs");

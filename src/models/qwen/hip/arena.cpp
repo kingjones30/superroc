@@ -657,8 +657,7 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
       }
       const std::size_t kv_heads = kv_plane_rows_ / layer_rows;
       const std::size_t row_pitch = CheckedMultiply(valid, bpp);
-      const std::size_t layer_pitch =
-          CheckedMultiply(kv_heads, row_pitch);
+      const std::size_t layer_pitch = CheckedMultiply(kv_heads, row_pitch);
       const auto kept_of = [&](std::size_t layer) {
         const std::uint32_t window = swa_windows_[layer];
         return window == 0 || valid <= window ? valid : window;
@@ -672,8 +671,7 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
         if (kept >= valid)
           return;
         const std::size_t dropped = CheckedMultiply(valid - kept, bpp);
-        auto* base =
-            plane_base(plane) + CheckedMultiply(layer, layer_pitch);
+        auto* base = plane_base(plane) + CheckedMultiply(layer, layer_pitch);
         for (std::size_t row = 0; row < kv_heads; ++row)
           std::memset(base + CheckedMultiply(row, row_pitch), 0, dropped);
       };
@@ -706,8 +704,8 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
         for (std::size_t plane = 0; plane < 2; ++plane)
           for (const auto& view : KvSegmentViews(kv_.get(), valid)) {
             const std::size_t source_pitch =
-                CheckedMultiply(static_cast<std::size_t>(
-                                    view.segment->end - view.segment->begin),
+                CheckedMultiply(static_cast<std::size_t>(view.segment->end -
+                                                         view.segment->begin),
                                 bpp);
             for (std::size_t k = 0; k < full_layers; ++k) {
               const std::size_t width = CheckedMultiply(
@@ -716,15 +714,15 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
                 continue;
               transfer.Copy2D(
                   plane_base(plane) +
-                      CheckedMultiply(CheckedMultiply(full_layer_ids[k],
-                                                      kv_heads),
-                                      row_pitch) +
+                      CheckedMultiply(
+                          CheckedMultiply(full_layer_ids[k], kv_heads),
+                          row_pitch) +
                       CheckedMultiply(view.from, bpp),
                   row_pitch,
                   static_cast<const std::uint8_t*>(view.segment->rows) +
                       SegmentPlaneOffset(*view.segment, chain, plane) +
-                      CheckedMultiply(
-                          k, CheckedMultiply(kv_heads, source_pitch)) +
+                      CheckedMultiply(k,
+                                      CheckedMultiply(kv_heads, source_pitch)) +
                       CheckedMultiply(view.from - view.segment->begin, bpp),
                   source_pitch, width, kv_heads);
             }
@@ -732,10 +730,10 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
         std::size_t window_plane_bytes = 0;
         for (std::uint32_t layer = 0; layer < attention_layers_; ++layer)
           if (swa_windows_[layer] != 0)
-            window_plane_bytes = CheckedSum(
-                window_plane_bytes,
-                CheckedMultiply(kept_of(layer),
-                                CheckedMultiply(kv_heads, bpp)));
+            window_plane_bytes =
+                CheckedSum(window_plane_bytes,
+                           CheckedMultiply(kept_of(layer),
+                                           CheckedMultiply(kv_heads, bpp)));
         const auto* windows =
             static_cast<const std::uint8_t*>(kv_window_->rows);
         if (windows == nullptr && window_plane_bytes != 0) {
@@ -761,7 +759,7 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
       }
     }
   } else if (layout.live_kv_bytes_per_plane != 0 &&
-      (kv_ == nullptr || kv_->previous != nullptr || kv_->begin != 0)) {
+             (kv_ == nullptr || kv_->previous != nullptr || kv_->begin != 0)) {
     // Incremental snapshot: each segment's rows go to their positions in
     // the same flat layout a full snapshot writes.
     if (kv_ == nullptr || kv_plane_rows_ == 0 ||
