@@ -2721,10 +2721,9 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
           LaunchVerifyProjection(
               layer.ffn_gate_shexp, scratch.decode.normed.data(),
               scratch.ffn.gate.data(), rows, S, H, arena_.stream, false);
-          LaunchVerifyProjection(layer.ffn_up_shexp,
-                                 scratch.decode.normed.data(),
-                                 scratch.ffn.up.data(), rows, S, H,
-                                 arena_.stream, false);
+          LaunchVerifyProjection(
+              layer.ffn_up_shexp, scratch.decode.normed.data(),
+              scratch.ffn.up.data(), rows, S, H, arena_.stream, false);
         }
         LaunchBatchedSwiGLUActivation(
             scratch.ffn.gate.data(), scratch.ffn.up.data(),

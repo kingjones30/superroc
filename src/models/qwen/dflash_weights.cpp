@@ -762,9 +762,9 @@ bool QwenDFlashWeights::BindInklingTarget(const core::ModelConfig& target,
   // The draft table is either the unpadded target vocabulary or the padded
   // one (the same width as the target embedding). A mask must land inside
   // the draft table, and the table must fit in the target embedding.
-  const bool vocab_ok = config.vocab_size == real_vocab ||
-                        (target.vocab_size != 0 &&
-                         config.vocab_size == target.vocab_size);
+  const bool vocab_ok =
+      config.vocab_size == real_vocab ||
+      (target.vocab_size != 0 && config.vocab_size == target.vocab_size);
   if (!vocab_ok || config.vocab_size > target.vocab_size ||
       df_cfg.mask_token_id >= config.vocab_size) {
     return fail(

@@ -761,8 +761,7 @@ void QwenDFlashGpuExecutor::Allocate() {
   // One extra slot so a draft id at index block_size does not alias
   // the first confidence.
   allocate_scratch(d_out_token_, 2 * block_size + 1);
-  d_confidences_ =
-      reinterpret_cast<float*>(d_out_token_ + block_size + 1);
+  d_confidences_ = reinterpret_cast<float*>(d_out_token_ + block_size + 1);
   HIP_CHECK(
       hipHostMalloc(reinterpret_cast<void**>(&h_block_io_),
                     (3 * block_size + (cfg.vocab_size == 248320 ? 7760 : 0)) *
@@ -1705,8 +1704,7 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
 
   // Selector anchor sampling emits the anchor row as a draft, so the cap
   // is the whole block. Confidences start one past that last id.
-  const bool selector_anchor =
-      df_cfg.has_selector && df_cfg.sample_from_anchor;
+  const bool selector_anchor = df_cfg.has_selector && df_cfg.sample_from_anchor;
   const bool dspark_anchor = DsparkAnchorLayout(df_cfg) || selector_anchor;
   const std::uint32_t draft_cap =
       df_cfg.block_size == 0
@@ -1859,9 +1857,9 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
   // span at d_confidences_, one slot past the last token index.
   const std::size_t block_size = df_cfg.block_size;
   std::uint32_t* readback = h_block_io_ + block_size;
-  const auto token_copy = hipMemcpyAsync(
-      readback, d_out_token_ + 1U, draft_count * sizeof(std::uint32_t),
-      hipMemcpyDeviceToHost, stream_);
+  const auto token_copy = hipMemcpyAsync(readback, d_out_token_ + 1U,
+                                         draft_count * sizeof(std::uint32_t),
+                                         hipMemcpyDeviceToHost, stream_);
   if (token_copy != hipSuccess) {
     throw std::runtime_error("DFlash GPU selector download failed");
   }

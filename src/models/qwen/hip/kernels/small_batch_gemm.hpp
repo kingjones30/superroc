@@ -451,7 +451,8 @@ __launch_bounds__(WavesPerBlock * 32, 1) __global__
   const Index rows_per_block = static_cast<Index>(WavesPerBlock) * RowsPerWave;
   const Index blocks0 = (m0 + rows_per_block - 1) / rows_per_block;
   const Index blocks1 = (m1 + rows_per_block - 1) / rows_per_block;
-  const Index blocks2 = m2 == 0 ? 0 : (m2 + rows_per_block - 1) / rows_per_block;
+  const Index blocks2 =
+      m2 == 0 ? 0 : (m2 + rows_per_block - 1) / rows_per_block;
   Index matrix_block = blockIdx.x;
   const void* __restrict__ w = w0;
   float* __restrict__ y = y0;
@@ -483,8 +484,8 @@ __launch_bounds__(WavesPerBlock * 32, 1) __global__
 
   const Index lane = threadIdx.x & 31u;
   const Index warp_id = threadIdx.x >> 5u;
-  const Index row_base = ((matrix_block * WavesPerBlock) + warp_id) *
-                         RowsPerWave;
+  const Index row_base =
+      ((matrix_block * WavesPerBlock) + warp_id) * RowsPerWave;
   const Index num_blocks = k / kQ8_0BlockSize;
   const auto* base = static_cast<const Q8_0Block*>(w);
   float sums[RowsPerWave][Batch] = {};
@@ -523,8 +524,7 @@ __launch_bounds__(WavesPerBlock * 32, 1) __global__
       // row, refilled per coefficient group.
       std::uint32_t packed[RowsPerWave][1];
 #pragma unroll
-      for (Index token_base = 0; token_base < Batch;
-           token_base += Batch) {
+      for (Index token_base = 0; token_base < Batch; token_base += Batch) {
         float block_dots[RowsPerWave][Batch] = {};
 #pragma unroll
         for (Index group = 0; group < kVectorsPerBlock; ++group) {
@@ -534,8 +534,7 @@ __launch_bounds__(WavesPerBlock * 32, 1) __global__
                              sizeof(std::uint32_t));
           }
 #pragma unroll
-          for (Index local_token = 0; local_token < Batch;
-               ++local_token) {
+          for (Index local_token = 0; local_token < Batch; ++local_token) {
             const Index token = token_base + local_token;
             const float4 xv = *reinterpret_cast<const float4*>(
                 staged_x + token * kTileStride + lane * kStride + group * 4);

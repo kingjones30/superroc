@@ -1,3 +1,5 @@
+#include <hip/hip_runtime_api.h>
+
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -5,8 +7,6 @@
 #include <optional>
 #include <span>
 #include <string_view>
-
-#include <hip/hip_runtime_api.h>
 
 #include "src/cli/banner.hpp"
 #include "src/cli/bench/bench.hpp"
@@ -194,7 +194,8 @@ int run(std::span<const char* const> args) {
 
 void ApplyHipSpinFlag() {
   const char* e = std::getenv("SUPERROC_HIP_SPIN");
-  if (e == nullptr || e[0] != '1' || e[1] != '\0') return;
+  if (e == nullptr || e[0] != '1' || e[1] != '\0')
+    return;
   const hipError_t st = hipSetDeviceFlags(hipDeviceScheduleSpin);
   if (st == hipSuccess) {
     std::fprintf(stderr, "SUPERROC_HIP_SPIN hipDeviceScheduleSpin\n");
@@ -217,7 +218,8 @@ int main(int argc, char* argv[]) {
   if (const std::optional<int> early = superroc::cli::PrescanRecipeEnv(args)) {
     return *early;
   }
-  // After the runtime defaults and the recipe env: hipSetDeviceFlags starts the HIP runtime.
+  // After the runtime defaults and the recipe env: hipSetDeviceFlags starts the
+  // HIP runtime.
   ApplyHipSpinFlag();
   return run(args);
 }
