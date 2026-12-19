@@ -75,15 +75,12 @@ bool Inkling2PrefillAttnBf16(std::uint32_t heads, std::uint32_t kv_heads,
 /// output as Inkling2WmmaPrefillAttention for heads 24 / kv 8 / head_dim 128
 /// / rel 16 / extent 1024 (f16 band operands, the three query heads of a KV
 /// head per block).
-void Inkling2PrefillAttentionT(const float* q, const __half* k_planes,
-                               const __half* v_planes, const float* r,
-                               const float* bias, const float* sinks,
-                               float* out, std::uint32_t extent,
-                               std::uint32_t T, std::uint32_t pos0,
-                               std::uint32_t plane_rows, std::uint32_t ring,
-                               std::uint32_t window, hipStream_t stream,
-                               const float* gate = nullptr,
-                               __half* out16 = nullptr);
+void Inkling2PrefillAttentionT(
+    const float* q, const __half* k_planes, const __half* v_planes,
+    const float* r, const float* bias, const float* sinks, float* out,
+    std::uint32_t extent, std::uint32_t T, std::uint32_t pos0,
+    std::uint32_t plane_rows, std::uint32_t ring, std::uint32_t window,
+    hipStream_t stream, const float* gate = nullptr, __half* out16 = nullptr);
 /// SUPERROC_INK_ATTN_T=1 (read per call).
 bool Inkling2AttnTOn();
 /// Transposed-kernel launches so far in this process.

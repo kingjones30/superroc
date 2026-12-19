@@ -981,8 +981,10 @@ constexpr FamilyRow kFamilyRows[] = {
     // unchanged; 12/12 identical replies; perplexity ratio 1.0000; tool
     // calls 18/24 as without). SLOTCONV builds on SLOT8; ATTN_GATE_F16 uses
     // the SUPERROC_INK_ATTN_T kernel. Each still works alone when set by env.
-    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_LARGE_PASS", "12288", kTuned}},
-    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_PF_RESERVE", "12288", kTuned}},
+    {ModelFamilyId::kInkling2Loop,
+     {"SUPERROC_INK_LARGE_PASS", "12288", kTuned}},
+    {ModelFamilyId::kInkling2Loop,
+     {"SUPERROC_INK_PF_RESERVE", "12288", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_PF_KEEP", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_ATTN_INTERIOR", "4", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_SLOT8", "1", kTuned}},

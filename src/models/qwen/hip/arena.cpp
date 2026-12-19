@@ -1,5 +1,4 @@
 #if defined(ENGINE_ENABLE_HIP)
-#include "src/models/inkling2/inkling2_state.hpp"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -21,6 +20,7 @@
 #include "src/models/flint/hip/flint_attention.hpp"  // K2 int8 switch
 #include "src/models/glimmer/hip/glimmer_attention.hpp"
 #include "src/models/inkling2/hip/inkling2_kernels.hpp"
+#include "src/models/inkling2/inkling2_state.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/kv_q8_store.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -32,7 +32,8 @@ namespace {
 constexpr std::uint32_t kMaxPromptBatch = 4096;
 // Keep sizing and execution on the same cap. No other family opts in.
 std::uint32_t InkPromptBatchCap(const core::ModelConfig& config) {
-  if (!config.inkling2) return kMaxPromptBatch;
+  if (!config.inkling2)
+    return kMaxPromptBatch;
   return std::max(kMaxPromptBatch, models::inkling2::Inkling2PrefillChunk());
 }
 constexpr std::array<std::uint8_t, 8> kCompactSnapshotMagic = {
@@ -874,7 +875,8 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
     const core::ModelConfig& config, std::uint32_t max_context,
     QwenExecutionPolicy policy) {
   const std::size_t context = std::max(max_context, 1U);
-  const std::size_t batch = std::min<std::size_t>(context, InkPromptBatchCap(config));
+  const std::size_t batch =
+      std::min<std::size_t>(context, InkPromptBatchCap(config));
   const std::size_t hidden = config.hidden_size;
   const std::size_t intermediate = config.intermediate_size;
   const std::size_t attention = config.AttentionSize();
