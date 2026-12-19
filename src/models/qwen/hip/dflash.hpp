@@ -221,6 +221,10 @@ public:
     greedy_slot_probabilities_ = enabled;
   }
 
+  /// Applies `x = tanhf(x / cap) * cap` to the draft head's logits before
+  /// any consumer reads them (see head_softcap_). 0 disables.
+  void SetHeadSoftcap(float cap) noexcept { head_softcap_ = cap; }
+
   /// Per-request rare-token table for the opt-in draft-vocab fallback
   /// (SUPERROC_DRAFT_VOCAB_FALLBACK=1): up to kDFlashDraftTableRows head
   /// rows gathered from the request's own committed tokens outside the
@@ -418,6 +422,12 @@ private:
   // Trimmed draft vocabulary: rows [0, draft_head_rows_) plus
   // [draft_tail_start_, vocab_size). Zero means the full head.
   bool greedy_slot_probabilities_{false};
+  // The TARGET's final-logit softcap applied to the draft head's logits
+  // (a drafter tied to a softcapped target, the gemma4 31B:
+  // tanh(x/30)*30). 0 = off. Monotone, so greedy and the candidate list
+  // are unchanged; only the sampled distribution is bounded like the
+  // target's own head.
+  float head_softcap_{0.0F};
   std::vector<std::uint32_t> seen84_;
   float bias84_{};
   bool greedy_path_share_{false};
@@ -476,6 +486,10 @@ struct QwenDFlashGpuDraftConfig {
       speculative::DFlashDraftPolicy::kAdaptive};
   // The target verifies more rows without reading more weights (FP4).
   bool flat_verify{false};
+  // The TARGET's final-logit softcap applied to the draft head's logits
+  // (the gemma4 31B caps at tanh(x/30)*30; a drafter tied to that head
+  // scores the distribution it was trained on). 0 = off.
+  float head_softcap{0.0F};
 };
 
 /// Adapts the GPU DFlash executor to the repository's IDraftBackend speculative

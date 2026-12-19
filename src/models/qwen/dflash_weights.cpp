@@ -264,7 +264,14 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
       reader.GetMetadataUint32(prefix + "attention.sliding_window");
   const auto mask_token_id =
       RequiredUint32(reader, "tokenizer.ggml.mask_token_id", error_msg);
-  const auto is_causal = reader.GetMetadataBool(prefix + "attention.causal");
+  auto is_causal = reader.GetMetadataBool(prefix + "attention.causal");
+  // A selector file without the key is a diffusion drafter whose converter
+  // wrote no topology flag (the oneiron DFlash-2 files): the non-causal
+  // default is the architecture's only shape, and a file that says true
+  // still fails the invalid-topology check below.
+  if (!is_causal.has_value()) {
+    is_causal = false;
+  }
   if (!block_size || !mask_token_id) {
     return std::nullopt;
   }
@@ -718,8 +725,20 @@ bool QwenDFlashWeights::BindSharedTargetTensors(const core::GgufReader& target,
     }
     return true;
   };
-  if (!bind("token_embd.weight", token_embedding) ||
-      !bind("output.weight", output)) {
+  if (!bind("token_embd.weight", token_embedding)) {
+    token_embedding = {};
+    output = {};
+    return false;
+  }
+  if (TensorRef(target, "output.weight").empty()) {
+    // A tied family (the gemma4 31B has no output.weight; its unembed is
+    // token_embd.weight): the draft head reads the same matrix, so both
+    // refs point at it and the shared-target checks above keep holding
+    // (same element count, supported type, mapped storage).
+    output = token_embedding;
+    return true;
+  }
+  if (!bind("output.weight", output)) {
     token_embedding = {};
     output = {};
     return false;

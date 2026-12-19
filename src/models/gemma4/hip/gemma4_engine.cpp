@@ -654,6 +654,8 @@ struct Engine::Impl {
     for (void* p : allocations) {
       (void)hipFree(p);
     }
+    (void)hipFree(tap_prompt);
+    (void)hipFree(tap_verify);
     if (stream != nullptr) {
       (void)hipStreamDestroy(stream);
     }
@@ -883,6 +885,104 @@ struct Engine::Impl {
   // the dense FFN's largest cast width (gate/up take H rows in, down takes
   // feed_forward_length in) when that is wider.
   std::size_t pxh_cols{0};
+
+  // DFlash2 tap capture (EnableTapCapture): the shared-target drafter reads
+  // the residual-stream outputs of these blocks, [row][tap][hidden] F32,
+  // one prefill chunk and one verify batch.
+  std::vector<std::uint32_t> tap_layers;
+  float* tap_prompt{nullptr};
+  float* tap_verify{nullptr};
+  std::uint32_t tap_prompt_rows{0};
+  std::uint32_t tap_verify_rows{0};
+
+  [[nodiscard]] std::size_t TapIndex(std::uint32_t il) const {
+    for (std::size_t i = 0; i < tap_layers.size(); ++i) {
+      if (tap_layers[i] == il) {
+        return i;
+      }
+    }
+    return tap_layers.size();
+  }
+
+  /// Copies the n rows `src` (rows of hidden_size floats, device) into the
+  /// capture buffer `dst` ([row][tap][hidden]) at tap index `tap`.
+  void CaptureTaps(const float* src, std::size_t tap, std::uint32_t n,
+                   float* dst) const {
+    const std::size_t H = config.hidden_size;
+    const std::size_t width = tap_layers.size() * H;
+    for (std::uint32_t r = 0; r < n; ++r) {
+      if (hipMemcpyAsync(dst + static_cast<std::size_t>(r) * width +
+                             tap * H,
+                         src + static_cast<std::size_t>(r) * H,
+                         H * sizeof(float), hipMemcpyDeviceToDevice,
+                         stream) != hipSuccess) {
+        return;
+      }
+    }
+  }
+
+  bool EnableTaps(std::span<const std::uint32_t> layers, std::string* error) {
+    std::vector<std::uint32_t> armed;
+    for (const std::uint32_t il : layers) {
+      if (il >= config.block_count) {
+        if (error != nullptr) {
+          *error = "tap layer out of range";
+        }
+        return false;
+      }
+      armed.push_back(il);
+    }
+    if (armed.empty()) {
+      DisableTaps();
+      return true;
+    }
+    // Already armed for exactly these layers (every fresh prefill arms the
+    // same drafter): keep the buffers, a request-scoped reallocation of
+    // ~200 MB per prompt would dominate small requests.
+    if (tap_prompt != nullptr && tap_verify != nullptr &&
+        tap_layers == armed) {
+      tap_prompt_rows = 0;
+      return true;
+    }
+    const std::size_t width = armed.size() * config.hidden_size;
+    const auto alloc = [&](float** ptr, std::size_t rows, const char* what) {
+      if (hipMalloc(ptr, rows * width * sizeof(float)) != hipSuccess) {
+        *ptr = nullptr;
+        if (error != nullptr) {
+          *error = HipError(what);
+        }
+        return false;
+      }
+      return true;
+    };
+    float* prompt = nullptr;
+    float* verify = nullptr;
+    if (!alloc(&prompt, kPromptChunk, "tap prompt capture") ||
+        !alloc(&verify, kVerifyRows, "tap verify capture")) {
+      (void)hipFree(prompt);
+      (void)hipFree(verify);
+      return false;
+    }
+    DisableTaps();
+    tap_layers = std::move(armed);
+    tap_prompt = prompt;
+    tap_verify = verify;
+    tap_prompt_rows = 0;
+    return true;
+  }
+
+  void DisableTaps() noexcept {
+    if (tap_prompt != nullptr) {
+      (void)hipFree(tap_prompt);
+      tap_prompt = nullptr;
+    }
+    if (tap_verify != nullptr) {
+      (void)hipFree(tap_verify);
+      tap_verify = nullptr;
+    }
+    tap_layers.clear();
+    tap_prompt_rows = 0;
+  }
 
   static std::size_t Q8TileBytes(std::uint32_t rows, std::size_t k) {
     return static_cast<std::size_t>((rows + 15) / 16) * (k / 32) * 576;
@@ -1258,6 +1358,15 @@ struct Engine::Impl {
       return false;
     }
     EmitRows(il, "l_out", px, H, n);
+    if (!tap_layers.empty()) {
+      const std::size_t tap = TapIndex(il);
+      if (tap < tap_layers.size()) {
+        CaptureTaps(px, tap, n, tap_prompt);
+        if (il == tap_layers.back()) {
+          tap_prompt_rows = n;
+        }
+      }
+    }
     if (hipGetLastError() != hipSuccess) {
       if (error != nullptr) {
         *error = HipError("prompt block launch");
@@ -1500,6 +1609,15 @@ struct Engine::Impl {
     }
     Emit(b, "ffn_post_norm", routed ? h : f, H);
     Emit(b, "l_out", x, H);
+    if (!tap_layers.empty()) {
+      const std::size_t tap = TapIndex(il);
+      if (tap < tap_layers.size()) {
+        CaptureTaps(x, tap, 1, tap_verify);
+        if (il == tap_layers.back()) {
+          tap_verify_rows = 1;
+        }
+      }
+    }
     if (trace_failed) {
       trace_failed = false;
       if (error != nullptr) {
@@ -1877,6 +1995,8 @@ hipStream_t Engine::Stream() const noexcept {
 void Engine::Reset() noexcept {
   impl_->position = 0;
   impl_->verify_rows_done = 0;
+  impl_->tap_prompt_rows = 0;
+  impl_->tap_verify_rows = 0;
 }
 std::uint32_t Engine::Position() const noexcept {
   return impl_->position;
@@ -2433,6 +2553,9 @@ bool Engine::DecodeStep(std::int32_t token, float* logits,
                         std::string* error_msg) {
   Impl& e = *impl_;
   const Config& c = e.config;
+  // The tap capture describes this step only (the single-row block path
+  // sets row count 1).
+  e.tap_verify_rows = 0;
   if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size) {
     if (error_msg != nullptr) {
       *error_msg = "token outside the vocabulary";
@@ -2560,6 +2683,10 @@ bool Engine::Verify(const std::int32_t* tokens, std::uint32_t n,
   const std::size_t V = c.vocab_size;
   // A failed Verify leaves no rows behind: clear before the checks below.
   e.verify_rows_done = 0;
+  // The tap capture describes this pass only; the traced per-row fallback
+  // never re-arms it (the batched loop sets the count when its last tap
+  // fires).
+  e.tap_verify_rows = 0;
   if (tokens == nullptr || argmax == nullptr || n == 0 ||
       n > Impl::kVerifyRows || e.position + n > e.options.max_context) {
     if (error_msg != nullptr) {
@@ -2634,6 +2761,15 @@ bool Engine::Verify(const std::int32_t* tokens, std::uint32_t n,
     for (std::uint32_t il = 0; il < c.block_count; ++il) {
       if (!e.BlockVerify(il, pos0, n, error_msg)) {
         return false;
+      }
+      if (!e.tap_layers.empty()) {
+        const std::size_t tap = e.TapIndex(il);
+        if (tap < e.tap_layers.size()) {
+          e.CaptureTaps(e.vx, tap, n, e.tap_verify);
+          if (il == e.tap_layers.back()) {
+            e.tap_verify_rows = n;
+          }
+        }
       }
     }
     if (hipMemcpyAsync(e.verify_hidden, e.vx,
@@ -2738,6 +2874,67 @@ const float* Engine::VerifyHidden(std::uint32_t row) const noexcept {
 
 void Engine::SetVerifyStats(bool on) {
   impl_->vstats_on = on;
+}
+
+bool Engine::EnableTapCapture(std::span<const std::uint32_t> layers,
+                              std::string* error_msg) {
+  return impl_->EnableTaps(layers, error_msg);
+}
+
+void Engine::DisableTapCapture() noexcept {
+  impl_->DisableTaps();
+}
+
+const float* Engine::VerifyTapsRow(std::uint32_t row) const noexcept {
+  const Impl& e = *impl_;
+  if (e.tap_verify == nullptr || row >= e.tap_verify_rows) {
+    return nullptr;
+  }
+  return e.tap_verify +
+         static_cast<std::size_t>(row) * e.tap_layers.size() *
+             e.config.hidden_size;
+}
+
+bool Engine::CopyPromptTaps(std::span<float> out,
+                            std::string* error_msg) const {
+  const Impl& e = *impl_;
+  if (e.tap_prompt == nullptr || e.tap_prompt_rows == 0) {
+    if (error_msg != nullptr) {
+      *error_msg = "tap capture is not armed or the chunk captured no rows";
+    }
+    return false;
+  }
+  const std::size_t want =
+      static_cast<std::size_t>(e.tap_prompt_rows) * e.tap_layers.size() *
+      e.config.hidden_size;
+  if (out.size() < want) {
+    if (error_msg != nullptr) {
+      *error_msg = "prompt tap span is short";
+    }
+    return false;
+  }
+  if (hipStreamSynchronize(e.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("prompt tap copy");
+    }
+    return false;
+  }
+  if (hipMemcpy(out.data(), e.tap_prompt, want * sizeof(float),
+                hipMemcpyDeviceToHost) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("prompt tap copy");
+    }
+    return false;
+  }
+  return true;
+}
+
+std::uint32_t Engine::PromptTapRows() const noexcept {
+  return impl_->tap_prompt_rows;
+}
+
+const std::vector<std::uint32_t>& Engine::TapLayers() const noexcept {
+  return impl_->tap_layers;
 }
 
 bool Engine::LastVerifyStats(VerifyStats* out) const {
@@ -3054,6 +3251,8 @@ bool Engine::Prefill(const std::int32_t* tokens, std::size_t count,
                      float* logits, std::string* error_msg) {
   Impl& e = *impl_;
   const Config& c = e.config;
+  // The prompt taps describe this pass only.
+  e.tap_prompt_rows = 0;
   if (tokens == nullptr || count == 0 ||
       e.position + count > e.options.max_context) {
     if (error_msg != nullptr) {

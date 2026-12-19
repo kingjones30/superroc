@@ -752,6 +752,15 @@ if (BUILD_TESTING)
   set_tests_properties(gemma4_tool_parse_test PROPERTIES
     LABELS "cpu;server;api;openai;streaming;tools;gemma4")
 
+  # Gemma 4: the SUPERROC_G4_DRAFT_AUTO=1 switch rule (both drafters loaded,
+  # every request starts on DFlash2, MTP when the mean accepted per cycle
+  # over the last 8 cycles drops below 2.5).
+  add_executable(gemma4_draft_auto_test tests/cli/gemma4_draft_auto_test.cpp)
+  target_link_libraries(gemma4_draft_auto_test PRIVATE superroc_core)
+  add_test(NAME gemma4_draft_auto_test COMMAND gemma4_draft_auto_test)
+  set_tests_properties(gemma4_draft_auto_test PROPERTIES
+    LABELS "cpu;server;gemma4")
+
   add_executable(quote_tracker_test tests/cli/quote_tracker_test.cpp)
   target_link_libraries(quote_tracker_test PRIVATE superroc_core)
   add_test(NAME quote_tracker_test COMMAND quote_tracker_test)

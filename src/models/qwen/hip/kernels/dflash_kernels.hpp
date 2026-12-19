@@ -38,6 +38,13 @@ void LaunchDFlashConvResidualRMSNorm(
     std::uint32_t group_size, std::uint32_t side, float eps,
     hipStream_t stream);
 
+/// x[i] = tanhf(x[i] * (1 / cap)) * cap for total_elements values: the
+/// TARGET's final-logit softcap applied to the draft head's logits, so a
+/// drafter tied to a softcapped target scores the distribution it was
+/// trained on (the cap is monotone: greedy is unchanged).
+void LaunchDFlashHeadSoftcap(float* x, std::size_t total_elements, float cap,
+                             hipStream_t stream);
+
 void LaunchDFlashNonCausalAttention(
     const float* q, const float* injected_k, const float* injected_v,
     const float* block_k, const float* block_v, float* out,

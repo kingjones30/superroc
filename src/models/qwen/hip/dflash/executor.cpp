@@ -2182,6 +2182,28 @@ std::uint32_t QwenDFlashGpuExecutor::EnqueueBlock(
                    hidden_size);
     }
   }
+  if (head_softcap_ > 0.0F) {
+    // A drafter tied to a softcapped target scores its logits through the
+    // target's cap (slot-major rows, see the head GEMMs above); the cap is
+    // monotone, so the selector scans below keep their greedy choices.
+    kernels::LaunchDFlashHeadSoftcap(d_logits_, static_cast<std::size_t>(draft_count) *
+                                                    (trimmed ? draft_head_rows_
+                                                             : vocab_size),
+                                     head_softcap_, stream_);
+    if (trimmed) {
+      kernels::LaunchDFlashHeadSoftcap(
+          d_logits_tail_,
+          static_cast<std::size_t>(draft_count) *
+              (vocab_size - draft_tail_start_),
+          head_softcap_, stream_);
+    }
+    if (use_table) {
+      kernels::LaunchDFlashHeadSoftcap(
+          d_draft_logits_,
+          static_cast<std::size_t>(draft_count) * kDFlashDraftTableRows,
+          head_softcap_, stream_);
+    }
+  }
   TraceTensor(trace, "logits", d_logits_, draft_count * vocab_size, stream_);
   if (g_dspark_prof.on) {
     HIP_CHECK(hipEventRecord(g_dspark_prof.ev[2], stream_));

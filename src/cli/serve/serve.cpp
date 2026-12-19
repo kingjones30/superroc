@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -2048,6 +2049,25 @@ int RunServe(std::span<const char* const> args) {
     speculative_config.draft_max_context =
         static_cast<std::uint32_t>(draft_max_context);
     speculative_config.prompt_lookup = prompt_lookup;
+    // SUPERROC_G4_DRAFT_AUTO=1 (gemma4 only): both drafters, per-request
+    // DFlash2 -> MTP switch in the runner. Exactly "1" turns it on; anything
+    // else leaves it off. With --speculative dflash2 the MTP sidecar is
+    // required up front so the failure is a startup error, not a load one.
+    {
+      const char* draft_auto = std::getenv("SUPERROC_G4_DRAFT_AUTO");
+      speculative_config.draft_auto =
+          draft_auto != nullptr && std::string_view(draft_auto) == "1";
+      if (speculative_config.draft_auto &&
+          speculative_config.backend ==
+              server::TextSpeculativeBackend::kDFlash) {
+        if (mtp_model_path.empty()) {
+          std::cerr << "Error: SUPERROC_G4_DRAFT_AUTO=1 needs both "
+                       "--mtp-model and --dflash-model\n";
+          return 2;
+        }
+        speculative_config.auto_mtp_model_path = mtp_model_path;
+      }
+    }
     if (model.empty()) {
       std::cerr << "Error: --model <PATH> is required\n";
       return 2;

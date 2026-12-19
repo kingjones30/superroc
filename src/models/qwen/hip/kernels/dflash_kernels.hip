@@ -2655,6 +2655,31 @@ void LaunchDFlashConvResidualRMSNorm(
 
 namespace {
 
+__global__ void dflash_head_softcap_kernel(float* x, std::size_t total,
+                                           float cap) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) {
+    return;
+  }
+  x[i] = tanhf(x[i] * (1.0f / cap)) * cap;
+}
+
+}  // namespace
+
+void LaunchDFlashHeadSoftcap(float* x, std::size_t total_elements, float cap,
+                             hipStream_t stream) {
+  // A draft head is at most draft_count x vocab here (16 x ~262k), far under
+  // one grid of 256-thread blocks.
+  const auto blocks =
+      static_cast<unsigned int>((total_elements + 255u) / 256u);
+  dflash_head_softcap_kernel<<<blocks, 256, 0, stream>>>(x, total_elements,
+                                                         cap);
+  SUPERROC_CHECK_LAUNCH("dflash_head_softcap_kernel");
+}
+
+namespace {
+
 /// Shared launch geometry for both non-causal attention routes: one workgroup
 /// per (draft token, query head) and one shared score slot per attended key.
 struct DFlashAttentionLaunch {

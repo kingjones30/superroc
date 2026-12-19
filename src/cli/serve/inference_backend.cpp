@@ -5955,14 +5955,19 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       return false;
     }
     // Gemma 4 accepts its MTP drafter via --speculative mtp (--mtp-model,
-    // loaded with models::gemma4::gpu::MtpGpu). No sidecar drafter exists
-    // for this family, and prompt lookup has no backend here.
+    // loaded with models::gemma4::gpu::MtpGpu) and a DFlash-2 drafter via
+    // --speculative dflash2 (--dflash-model, the shared-target load that
+    // binds the target's tied head and reads the engine's residual taps).
+    // DSpark has no drafter for this family, and prompt lookup has no
+    // backend here.
     if (superroc::core::IsModelFamily(arch,
                                       superroc::core::ModelFamilyId::kGemma4) &&
         speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-        speculative_config.backend != TextSpeculativeBackend::kMtp) {
+        speculative_config.backend != TextSpeculativeBackend::kMtp &&
+        speculative_config.backend != TextSpeculativeBackend::kDFlash) {
       SetError(error, std::string(arch) +
-                          " supports only --speculative mtp (--mtp-model)");
+                          " supports only --speculative mtp (--mtp-model) or "
+                          "--speculative dflash2 (--dflash-model)");
       return false;
     }
     if (superroc::core::IsModelFamily(arch,
@@ -6032,8 +6037,13 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     }
     // The MTP drafter (--speculative mtp --mtp-model FILE), loaded exactly
     // as gemma4_gpu_test loads it: models::gemma4::gpu::MtpGpu::Load on the
-    // sidecar file.
+    // sidecar file. The DFlash2 drafter (--speculative dflash2
+    // --dflash-model FILE) is the shared-target load: its weights bind the
+    // target GGUF's token_embd (the tied head) and it drafts from the
+    // engine's captured residual taps; the draft head scores the target's
+    // own softcap so its distribution matches the head it was tied to.
     std::shared_ptr<models::gemma4::gpu::MtpGpu> drafter;
+    std::shared_ptr<hip::QwenDFlashGpuDraftBackend> dflash;
     if (speculative_config.backend == TextSpeculativeBackend::kMtp) {
       if (speculative_config.draft_model_path.empty()) {
         SetError(error, "gemma4 --speculative mtp needs --mtp-model FILE");
@@ -6046,6 +6056,76 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
         return false;
       }
       drafter = std::move(loaded);
+    } else if (speculative_config.backend == TextSpeculativeBackend::kDFlash) {
+      if (speculative_config.draft_model_path.empty()) {
+        SetError(error, "gemma4 --speculative dflash2 needs --dflash-model FILE");
+        return false;
+      }
+      if (DiskCacheEnabled(resolved_disk_cache_config) &&
+          resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
+          !FingerprintArtifactFile("Gemma 4 DFlash",
+                                   speculative_config.draft_model_path,
+                                   &resolved_disk_cache_config
+                                       .draft_model_artifact_fingerprint,
+                                   error)) {
+        return false;
+      }
+      std::string dflash_error;
+      auto dflash_reader_owner = core::GgufReader::OpenFile(
+          speculative_config.draft_model_path, &dflash_error,
+          core::GgufReader::FileRole::kSidecar);
+      if (dflash_reader_owner == nullptr) {
+        SetError(error, "Failed to open the DFlash GGUF: " + dflash_error);
+        return false;
+      }
+      std::shared_ptr<const core::GgufReader> dflash_reader(
+          std::move(dflash_reader_owner));
+      auto target_reader_owner = core::GgufReader::OpenFile(
+          model_path, &dflash_error, core::GgufReader::FileRole::kModel);
+      if (target_reader_owner == nullptr) {
+        SetError(error, "Failed to reopen the model GGUF: " + dflash_error);
+        return false;
+      }
+      std::shared_ptr<const core::GgufReader> target_reader(
+          std::move(target_reader_owner));
+      auto dflash_model = hip::QwenDFlashGpuModel::CreateWithSharedTarget(
+          dflash_reader, target_reader, &dflash_error);
+      if (dflash_model == nullptr) {
+        SetError(error, "Failed to create the gemma4 DFlash model: " +
+                            dflash_error);
+        return false;
+      }
+      hip::QwenDFlashGpuDraftConfig dflash_config;
+      dflash_config.max_context = static_cast<std::uint32_t>(max_context);
+      dflash_config.head_softcap =
+          reader->GetMetadataFloat32("gemma4.final_logit_softcapping")
+              .value_or(0.0F);
+      dflash = hip::QwenDFlashGpuDraftBackend::Create(
+          std::move(dflash_model), dflash_config, &dflash_error);
+      if (dflash == nullptr) {
+        SetError(error,
+                 "Failed to create the gemma4 DFlash backend: " + dflash_error);
+        return false;
+      }
+      // SUPERROC_G4_DRAFT_AUTO=1: both drafters. The MTP sidecar loads
+      // exactly as --speculative mtp does; the runner starts every request
+      // on DFlash2 and switches to MTP per its draft_auto rule.
+      if (speculative_config.draft_auto) {
+        if (speculative_config.auto_mtp_model_path.empty()) {
+          SetError(error,
+                   "gemma4 SUPERROC_G4_DRAFT_AUTO=1 needs both "
+                   "--dflash-model and --mtp-model");
+          return false;
+        }
+        auto loaded = models::gemma4::gpu::MtpGpu::Load(
+            speculative_config.auto_mtp_model_path, max_context, &load_error);
+        if (loaded == nullptr) {
+          SetError(error,
+                   "Failed to create the gemma4 drafter: " + load_error);
+          return false;
+        }
+        drafter = std::move(loaded);
+      }
     }
     models::gemma4::gpu::EngineOptions engine_options;
     engine_options.max_context = max_context;
@@ -6065,7 +6145,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
             std::move(tokenizer)),
         std::move(model_name), max_context,
         resolved_disk_cache_config.model_artifact_fingerprint,
-        resolved_disk_cache_config.draft_model_artifact_fingerprint);
+        resolved_disk_cache_config.draft_model_artifact_fingerprint,
+        std::move(dflash));
     return load(std::move(runner), error, max_context, session_count,
                 prefill_policy, scheduler_policy, speculative_config,
                 std::move(resolved_disk_cache_config), ram_cache_config);
@@ -6974,11 +7055,14 @@ bool InferenceBackend::load(std::shared_ptr<Gemma4TextRunner> runner,
     SetError(error, "HTTP context exceeds the loaded Gemma 4 context");
     return false;
   }
-  // Drafting is wired for MTP (the runner's drafted decode cycle); the
-  // path loader already refused every other backend for this family.
+  // Drafting is wired for MTP and DFlash2 (the runner's drafted decode
+  // cycle); the path loader already refused every other backend for this
+  // family.
   if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-      speculative_config.backend != TextSpeculativeBackend::kMtp) {
-    SetError(error, "gemma4 supports only --speculative mtp (--mtp-model)");
+      speculative_config.backend != TextSpeculativeBackend::kMtp &&
+      speculative_config.backend != TextSpeculativeBackend::kDFlash) {
+    SetError(error, "gemma4 supports only --speculative mtp (--mtp-model) or "
+                    "--speculative dflash2 (--dflash-model)");
     return false;
   }
   if (DiskCacheEnabled(disk_cache_config) &&
@@ -6996,7 +7080,8 @@ bool InferenceBackend::load(std::shared_ptr<Gemma4TextRunner> runner,
     new_state->sampling_defaults.supplied = {};
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    if (speculative_config.backend == TextSpeculativeBackend::kMtp) {
+    if (speculative_config.backend == TextSpeculativeBackend::kMtp ||
+        speculative_config.backend == TextSpeculativeBackend::kDFlash) {
       new_state->speculative_status =
           SpeculativeStatus(speculative_config, /*moe_block=*/false);
       new_state->speculative_draft_limit = speculative_config.max_draft_tokens;

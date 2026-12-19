@@ -9,12 +9,17 @@
 #include <string_view>
 #include <vector>
 
+#include "src/cli/serve/gemma4_draft_auto.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/models/gemma4/hip/gemma4_engine.hpp"
 #include "src/models/gemma4/hip/gemma4_mtp.hpp"
 
 namespace superroc::tokenization {
 class QwenTokenizer;
+}
+
+namespace superroc::hip {
+class QwenDFlashGpuDraftBackend;
 }
 
 namespace superroc::server {
@@ -86,6 +91,14 @@ public:
     cycle_start_ = p;
   }
 
+  /// The AUTO drafter switch (SUPERROC_G4_DRAFT_AUTO=1, both drafters
+  /// loaded): every request starts on DFlash2 and switches to MTP for the
+  /// rest of the request when the mean accepted tokens per cycle over the
+  /// last 8 cycles drops below 2.5. Idle unless both drafters are loaded.
+  [[nodiscard]] Gemma4DraftAutoSwitch& draft_auto() noexcept {
+    return draft_auto_;
+  }
+
   [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
       const noexcept override;
 
@@ -101,6 +114,7 @@ private:
   std::uint32_t position_{0};
   PendingFrontier pending_;
   std::optional<std::uint32_t> cycle_start_;
+  Gemma4DraftAutoSwitch draft_auto_;
 };
 
 /// Immutable host-side continuation: the engine snapshot bytes at `position`
@@ -175,7 +189,9 @@ public:
                    std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
                    std::string model_name, std::uint32_t max_context,
                    std::string artifact_fingerprint = {},
-                   std::string draft_artifact_fingerprint = {});
+                   std::string draft_artifact_fingerprint = {},
+                   std::shared_ptr<hip::QwenDFlashGpuDraftBackend> dflash =
+                       nullptr);
   ~Gemma4TextRunner() override;
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override;
@@ -274,6 +290,10 @@ public:
   }
 
 private:
+  /// Feeds the committed verify rows' captured taps to the DFlash backend
+  /// (rows [from, to) of the last verify pass).
+  void FeedDFlashTaps(TextRunnerState& state, std::uint32_t from,
+                      std::uint32_t to) const;
   /// The request's end-of-turn stop (honours the request's ignore-eos) plus
   /// the template's `<|tool_response>` control marker, which ends generation
   /// unconditionally: the model writes it after a call when it expects the
@@ -289,10 +309,30 @@ private:
   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer_;
   std::string model_name_;
   std::uint32_t max_context_{0};
+  /// The shared-target DFlash2 drafter (--speculative dflash2). With the
+  /// MTP one unloaded the two are mutually exclusive; under
+  /// SUPERROC_G4_DRAFT_AUTO=1 both are loaded and every request starts on
+  /// this one, switching to the MTP drafter for the rest of the request
+  /// when the state's draft_auto rule fires. It reads the engine's
+  /// captured residual taps; the capture arms on a fresh prefill and a
+  /// snapshot restore disarms it until the next one (the drafter's history
+  /// is request state, not snapshot payload).
+  std::shared_ptr<hip::QwenDFlashGpuDraftBackend> dflash_;
   /// The vocabulary id of the template's `<|tool_response>` marker, resolved
   /// once at load (nullopt when the vocabulary has no single token for it:
   /// IsStop then compares the piece text).
   std::optional<TextRunnerToken> tool_response_token_;
+  /// The request's committed tokens ([0, engine position)), the span the
+  /// DFlash backend reads the draft anchor and its rare-token table from.
+  mutable std::vector<TextRunnerToken> dflash_committed_;
+  /// The prompt taps accumulated over a fresh prefill's chunks
+  /// ([row][tap][hidden] F32), handed to the backend in one prime at the
+  /// frontier.
+  mutable std::vector<float> dflash_prompt_taps_;
+  /// Drafting is armed from a fresh prefill's prime; a snapshot restore
+  /// leaves the backend's history behind the restored engine, so it runs
+  /// undrafted until the next fresh prefill re-primes it.
+  mutable bool dflash_armed_{false};
   /// Set from the artifact fingerprints; nullopt refuses the disk tier
   /// (the pool builds no disk store without it) while the RAM continuation
   /// cache keeps working.

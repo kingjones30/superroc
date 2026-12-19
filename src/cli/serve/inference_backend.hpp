@@ -85,6 +85,13 @@ struct TextSpeculativeConfig {
   std::uint32_t draft_max_context{0};
   /// Only kDFlash2DSpark sets a positive switch point.
   std::uint32_t dspark_threshold{0};
+  /// SUPERROC_G4_DRAFT_AUTO=1 (gemma4, --speculative dflash2): load BOTH
+  /// drafters (--dflash-model and --mtp-model, the latter in
+  /// auto_mtp_model_path); every request starts on DFlash2 and switches to
+  /// MTP for the rest of the request when the runner's draft_auto rule
+  /// fires. Off by default.
+  bool draft_auto{false};
+  std::string auto_mtp_model_path;
 };
 
 struct TextDiskCacheConfig {

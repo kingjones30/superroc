@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -189,6 +190,28 @@ public:
   /// a failed Verify clear the rows, so they never describe another
   /// session's tokens.
   [[nodiscard]] const float* VerifyHidden(std::uint32_t row) const noexcept;
+
+  /// DFlash2 tap capture: arms the capture of the block-output rows of
+  /// `layers` (the residual stream the shared-target drafter reads) in the
+  /// prefill and verify passes. Buffers hold one prefill chunk and one
+  /// verify batch, [row][tap][hidden] F32 device. The verify taps are valid
+  /// until the next prefill/verify pass; the prompt taps until the next
+  /// prefill chunk. Reset and a failed pass clear the counts.
+  [[nodiscard]] bool EnableTapCapture(std::span<const std::uint32_t> layers,
+                                      std::string* error_msg = nullptr);
+  void DisableTapCapture() noexcept;
+  /// Verify row `row`'s taps ([tap][hidden]) of the last Verify, device
+  /// memory; null when capture is off or the row is out of range.
+  [[nodiscard]] const float* VerifyTapsRow(std::uint32_t row) const noexcept;
+  /// The last prefill chunk's captured taps ([row][tap][hidden]) copied to
+  /// `out` (PromptTapRows() x TapWidth() floats); false when capture is off
+  /// or the span is short.
+  [[nodiscard]] bool CopyPromptTaps(std::span<float> out,
+                                    std::string* error_msg = nullptr) const;
+  /// Prompt rows captured in the last prefill chunk (0 outside a capture).
+  [[nodiscard]] std::uint32_t PromptTapRows() const noexcept;
+  /// The armed tap layers (block indices), empty when capture is off.
+  [[nodiscard]] const std::vector<std::uint32_t>& TapLayers() const noexcept;
   /// Turns Verify cost collection on or off (off at load). While on, each
   /// Verify records per-class hipEvents and copies the routed ids to the
   /// host; the numbers land in LastVerifyStats. Analysis use: leave it off

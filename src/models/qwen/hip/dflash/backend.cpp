@@ -308,6 +308,9 @@ std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
     }
   }
   executor->ConfigureDraftVocab(special_ids);
+  if (config.head_softcap > 0.0F) {
+    executor->SetHeadSoftcap(config.head_softcap);
+  }
   const bool inkling_target =
       executor->GetModel().HasTargetModel() &&
       executor->GetModel().GetTargetModel().GetConfig().inkling2;

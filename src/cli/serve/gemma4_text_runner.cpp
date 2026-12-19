@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <span>
@@ -19,6 +21,7 @@
 #include "src/models/gemma4/chat_template.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/tokenizer.hpp"
+#include "src/models/qwen/hip/dflash.hpp"
 
 namespace superroc::server {
 namespace {
@@ -187,13 +190,61 @@ void Gemma4RunnerState::Invalidate() noexcept {
   cycle_start_ = std::nullopt;
 }
 
+void Gemma4TextRunner::FeedDFlashTaps(TextRunnerState& state,
+                                      std::uint32_t from,
+                                      std::uint32_t to) const {
+  if (dflash_ == nullptr || to <= from) {
+    return;
+  }
+  Gemma4RunnerState& s = RequireGemma4State(state);
+  const std::size_t width =
+      s.engine().TapLayers().size() * s.engine().config().hidden_size;
+  if (width == 0) {
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true)) {
+      std::fprintf(stderr, "gemma4 dflash: no tap layers armed; disarms\n");
+    }
+    dflash_armed_ = false;
+    return;
+  }
+  // The verify pass settled when its logits were read; the tap copies ride
+  // the same stream, so one sync makes them host-readable.
+  if (hipStreamSynchronize(s.engine().Stream()) != hipSuccess) {
+    dflash_armed_ = false;
+    return;
+  }
+  std::vector<float> row(width);
+  for (std::uint32_t r = from; r < to; ++r) {
+    const float* device = s.engine().VerifyTapsRow(r);
+    if (device == nullptr) {
+      // The capture describes an older pass: this cycle runs undrafted.
+      static std::atomic<bool> reported{false};
+      if (!reported.exchange(true)) {
+        std::fprintf(stderr,
+                     "gemma4 dflash: verify row %u taps stale (rows armed "
+                     "%u); disarms\n",
+                     r, s.engine().PromptTapRows());
+      }
+      dflash_armed_ = false;
+      return;
+    }
+    if (hipMemcpy(row.data(), device, width * sizeof(float),
+                  hipMemcpyDeviceToHost) != hipSuccess) {
+      dflash_armed_ = false;
+      return;
+    }
+    dflash_->UpdateTargetHidden(row);
+  }
+}
+
 Gemma4TextRunner::Gemma4TextRunner(
     std::shared_ptr<models::gemma4::gpu::Engine> engine,
     std::shared_ptr<models::gemma4::gpu::MtpGpu> drafter,
     std::uint32_t max_draft_tokens,
     std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
     std::string model_name, std::uint32_t max_context,
-    std::string artifact_fingerprint, std::string draft_artifact_fingerprint)
+    std::string artifact_fingerprint, std::string draft_artifact_fingerprint,
+    std::shared_ptr<hip::QwenDFlashGpuDraftBackend> dflash)
     : engine_(std::move(engine)),
       drafter_(std::move(drafter)),
       max_draft_tokens_(std::min(max_draft_tokens,
@@ -203,7 +254,8 @@ Gemma4TextRunner::Gemma4TextRunner(
       max_context_(max_context != 0 &&
                            max_context <= engine_->config().context_length
                        ? max_context
-                       : engine_->config().context_length) {
+                       : engine_->config().context_length),
+      dflash_(std::move(dflash)) {
   // The template's tool-RESULT opener is a control marker: generation ends
   // there, like an end-of-turn token (see IsStop).
   if (const auto special =
@@ -248,7 +300,7 @@ TextRunnerDescriptor Gemma4TextRunner::Descriptor() const {
   // With a drafter the runner's decode step publishes a whole drafted cycle
   // per call, so the scheduler must take the multi-token decode path. Plain
   // serving stays on the one-token path.
-  d.capabilities.multi_token_decode = drafter_ != nullptr;
+  d.capabilities.multi_token_decode = drafter_ != nullptr || dflash_ != nullptr;
   // QwenTokenizer::Decode is the exact concatenation of the per-token pieces
   // this runner publishes (DecodeTokenCopy), the same pieces the template
   // joins, so the incremental stream is exact and stop sequences can match
@@ -477,7 +529,7 @@ std::unique_ptr<TextRunnerState> Gemma4TextRunner::CreateState() const {
   ++states_created_;
   std::vector<float> logits(engine_->config().vocab_size);
   std::vector<float> verify_logits(
-      drafter_ != nullptr
+      (drafter_ != nullptr || dflash_ != nullptr)
           ? static_cast<std::size_t>(models::gemma4::gpu::Engine::kVerifyRows) *
                 engine_->config().vocab_size
           : std::size_t{0});
@@ -502,10 +554,25 @@ TextPrefillStep Gemma4TextRunner::Prefill(
   if (offset == 0) {
     engine.Reset();
     s.set_position(0);
+    // A new request restarts the AUTO switch on DFlash2 (per-request rule).
+    s.draft_auto() = Gemma4DraftAutoSwitch{};
     // A new request restarts the drafter's list/full window (the engine
     // reset also cleared the verify hidden rows the chain drafts from).
     if (drafter_ != nullptr) {
       drafter_->ResetDraftMode();
+    }
+    if (dflash_ != nullptr) {
+      // A fresh prefill rebuilds the DFlash drafter's history from the
+      // prompt's captured taps; the buffers stay armed across requests
+      // (per-request hipMalloc of ~200 MB would dominate small prompts).
+      dflash_committed_.clear();
+      dflash_prompt_taps_.clear();
+      dflash_armed_ = false;
+      dflash_->Reset();
+      std::string error;
+      if (!engine.EnableTapCapture(dflash_->TargetHiddenLayerIds(), &error)) {
+        throw std::runtime_error("gemma4 tap capture failed: " + error);
+      }
     }
   } else if (offset != s.position() || offset != engine.Position()) {
     throw std::logic_error(
@@ -516,6 +583,7 @@ TextPrefillStep Gemma4TextRunner::Prefill(
   // Decode-ready only at the prompt frontier: the scheduler requires
   // decode_ready == (offset + consumed == prompt.size()).
   const bool frontier = end == prompt.size() && end > offset;
+  const bool taps_armed = dflash_ != nullptr && !engine.TapLayers().empty();
   if (end > offset) {
     std::vector<std::int32_t> tokens;
     tokens.reserve(end - offset);
@@ -528,6 +596,45 @@ TextPrefillStep Gemma4TextRunner::Prefill(
     if (!engine.Prefill(tokens.data(), tokens.size(),
                         frontier ? s.logits().data() : nullptr, &error)) {
       throw std::runtime_error("gemma4 prefill failed: " + error);
+    }
+    dflash_committed_.insert(dflash_committed_.end(),
+                             prompt.begin() + static_cast<std::ptrdiff_t>(offset),
+                             prompt.begin() + static_cast<std::ptrdiff_t>(end));
+    if (taps_armed) {
+      const std::size_t width =
+          engine.TapLayers().size() * engine.config().hidden_size;
+      const std::uint32_t rows = engine.PromptTapRows();
+      if (rows != 0) {
+        dflash_prompt_taps_.resize(dflash_prompt_taps_.size() +
+                                   static_cast<std::size_t>(rows) * width);
+        if (!engine.CopyPromptTaps(std::span<float>(
+                dflash_prompt_taps_.data() + dflash_prompt_taps_.size() -
+                    static_cast<std::size_t>(rows) * width,
+                static_cast<std::size_t>(rows) * width),
+                &error)) {
+          throw std::runtime_error("gemma4 prompt tap copy failed: " + error);
+        }
+      }
+      if (frontier && !dflash_armed_ &&
+          dflash_committed_.size() == engine.Position()) {
+        // One prime per fresh prompt: the backend consumes the whole
+        // prompt's taps (its window skips the leading rows itself).
+        const std::uint32_t capacity = dflash_->TargetHistoryCapacity();
+        const std::uint32_t position =
+            static_cast<std::uint32_t>(dflash_committed_.size());
+        const speculative::DraftTargetContext context{
+            .prompt_tokens = dflash_committed_,
+            .prompt_hidden_states = dflash_prompt_taps_,
+            .hidden_size = width,
+            .first_token = 0,
+            .skip_tokens = position > capacity ? position - capacity : 0,
+            .hidden_device = nullptr,
+        };
+        if (!dflash_->PrimeTargetContext(context)) {
+          throw std::runtime_error("gemma4 DFlash prompt prime failed");
+        }
+        dflash_armed_ = true;
+      }
     }
     s.set_position(engine.Position());
     if (frontier) {
@@ -598,7 +705,7 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
     throw std::invalid_argument(
         "text runner decode step budget must be at least one token");
   }
-  if (drafter_ == nullptr) {
+  if (drafter_ == nullptr && dflash_ == nullptr) {
     return TextModelRunner::DecodeStep(state, max_tokens, sampler);
   }
   Gemma4RunnerState& s = RequireGemma4State(state);
@@ -690,13 +797,31 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
   // chain from the pre-output-norm hidden row of the verify row that
   // produced the pending frontier; the first cycle after a prefill, a
   // restore or a plain decode step has no such row and runs undrafted.
+  // DFlash2 proposes a whole block from the drafter's diffusion over the
+  // target's captured taps (fed per committed row below); a restore
+  // disarms it until the next fresh prefill re-primes it.
+  // AUTO (both drafters loaded): every request starts on DFlash2 and, once
+  // the state's draft_auto rule fired, the rest of the request drafts with
+  // MTP (an MTP cycle without a live chain row runs undrafted; DFlash2
+  // stays off after the switch). One drafter loaded: today's behavior.
+  const bool auto_both = drafter_ != nullptr && dflash_ != nullptr;
+  const bool mtp_turn =
+      drafter_ != nullptr && (!auto_both || s.draft_auto().DraftsWithMtp());
+  bool mtp_cycle = false;
   std::int32_t drafts[models::gemma4::gpu::Engine::kVerifyRows - 1];
   std::uint32_t depth = 0;
-  if (drafter_ != nullptr && chain_hidden != nullptr && max_tokens >= 2 &&
+  if (mtp_turn && chain_hidden != nullptr && max_tokens >= 2 &&
       s.engine().DrafterView(&view)) {
+    mtp_cycle = true;
     std::string error;
-    depth = std::min<std::uint32_t>(max_draft_tokens_,
-                                    static_cast<std::uint32_t>(max_tokens - 1));
+    depth = std::min<std::uint32_t>(
+        max_draft_tokens_, static_cast<std::uint32_t>(max_tokens - 1));
+    if (auto_both) {
+      // AUTO: the MTP chain drafts at its own (seat) depth, not the DFlash
+      // block budget the request was started with.
+      depth = std::min<std::uint32_t>(depth,
+                                      Gemma4DraftAutoSwitch::kMtpDraftTokens);
+    }
     if (!drafter_->Draft(view, static_cast<std::int32_t>(frontier),
                          chain_hidden, s.engine().Position(), depth, drafts,
                          s.engine().Stream(), &error)) {
@@ -704,7 +829,51 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
       // exact, only the pace drops back to plain decode arithmetic.
       depth = 0;
     }
+  } else if (dflash_ != nullptr && !mtp_turn && dflash_armed_ &&
+             max_tokens >= 2 && !dflash_committed_.empty() &&
+             dflash_committed_.size() == s.engine().Position()) {
+    const std::uint32_t budget = std::min<std::uint32_t>(
+        max_draft_tokens_, static_cast<std::uint32_t>(max_tokens - 1));
+    if (budget != 0) {
+      // The anchor is the token at the current position (the frontier
+      // itself): the verifier passes sequence.back() = the token at
+      // cur_pos, and the drafter's block seeds its first slot with it
+      // while its history covers [0, position). Greedy block diffusion —
+      // the sampled verify below accepts rows row-by-row, so sampled
+      // requests keep the plain-path distributions exactly like the MTP
+      // chain's greedy drafts do.
+      const std::size_t suffix_begin =
+          dflash_committed_.size() > 63 ? dflash_committed_.size() - 63 : 0;
+      std::vector<tokenization::TokenId> anchor_span(
+          dflash_committed_.begin() + static_cast<std::ptrdiff_t>(suffix_begin),
+          dflash_committed_.end());
+      anchor_span.push_back(static_cast<tokenization::TokenId>(frontier));
+      try {
+        const auto proposal = dflash_->Propose(
+            anchor_span, s.engine().Position(), budget);
+        depth = std::min<std::uint32_t>(
+            static_cast<std::uint32_t>(proposal.tokens.size()),
+            static_cast<std::uint32_t>(
+                models::gemma4::gpu::Engine::kVerifyRows - 1));
+        for (std::uint32_t i = 0; i < depth; ++i) {
+          drafts[i] = static_cast<std::int32_t>(proposal.tokens[i]);
+        }
+      } catch (const std::exception& error) {
+        // A backend refuse (position bookkeeping drift) misses this cycle
+        // and disarms: the replies stay exact, the pace drops to plain.
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true)) {
+          std::fprintf(stderr,
+                       "gemma4 dflash: propose refused (%s); drafting "
+                       "disarms\n",
+                       error.what());
+        }
+        dflash_armed_ = false;
+        depth = 0;
+      }
+    }
   }
+
   // 3) Verify the frontier token plus the proposals: d + 1 rows of exact
   // decode arithmetic, every row's logits bit-identical to its own single
   // decode step.
@@ -799,12 +968,62 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
     step.stop = true;
   }
   s.set_position(s.engine().Position());
-  if (drafter_ != nullptr) {
+  // Only the MTP drafter's own cycles feed its list/full window (AUTO: the
+  // DFlash2 phase leaves it idle; the window only steers the shortlist
+  // fallback, never the proposals, and the chain restarts from the live
+  // row at the switch).
+  if (drafter_ != nullptr && (!auto_both || mtp_cycle)) {
     drafter_->ObserveEmitted(observed, observed_count);
+  }
+  if (dflash_ != nullptr && !mtp_turn) {
+    // The committed rows' inputs are the chunk's first `kept` tokens; the
+    // drafter reads their captured taps before it proposes again, reports
+    // the cycle's outcome (the proposal stays active until the feedback),
+    // and the committed-token span must match the retained engine position.
+    // AUTO: cycles after the switch leave the backend alone (no active
+    // proposal; the bookkeeping would only trip its refuse path).
+    FeedDFlashTaps(state, 0, kept);
+    try {
+      // The proposal stays active until the feedback, armed or not.
+      std::vector<tokenization::TokenId> accepted(drafts, drafts + confirmed);
+      dflash_->AcceptFeedback(
+          accepted, pending.valid
+                        ? static_cast<tokenization::TokenId>(pending.token)
+                        : tokenization::TokenId{0});
+    } catch (const std::exception& error) {
+      static std::atomic<bool> reported{false};
+      if (!reported.exchange(true)) {
+        std::fprintf(stderr,
+                     "gemma4 dflash: proposal feedback refused (%s); "
+                     "drafting disarms\n",
+                     error.what());
+      }
+      dflash_armed_ = false;
+    }
+    dflash_committed_.push_back(frontier);
+    for (std::uint32_t i = 1; i < kept; ++i) {
+      dflash_committed_.push_back(static_cast<TextRunnerToken>(drafts[i - 1]));
+    }
   }
   step.draft_rounds = depth > 0 ? 1 : 0;
   step.draft_tokens = depth;
   step.draft_accepted_tokens = confirmed;
+  if (auto_both) {
+    // AUTO bookkeeping after the cycle: the rolling mean of accepted
+    // tokens per cycle over the last 8 cycles, MTP for the rest of the
+    // request when it drops below 2.5. One log line per switch.
+    const bool was = s.draft_auto().DraftsWithMtp();
+    s.draft_auto().Record(confirmed);
+    if (!was && s.draft_auto().DraftsWithMtp()) {
+      dflash_armed_ = false;
+      std::fprintf(stderr,
+                   "gemma4 draft-auto: mean accepted %.2f per cycle over "
+                   "the last %u cycles is below 2.5; the rest of this "
+                   "request drafts with MTP\n",
+                   s.draft_auto().Mean(),
+                   static_cast<unsigned>(Gemma4DraftAutoSwitch::kWindow));
+    }
+  }
   copy_rng_back();
   return step;
 }
@@ -841,6 +1060,15 @@ void Gemma4TextRunner::Advance(TextRunnerState& state,
     throw std::runtime_error("gemma4 advance failed: " + error);
   }
   s.set_position(s.engine().Position());
+  if (dflash_ != nullptr) {
+    // A plain decode step is a committed row like a verify row: the
+    // drafter reads its captured taps (the single-row block path captured
+    // them into verify row 0).
+    dflash_committed_.push_back(token);
+    if (dflash_armed_) {
+      FeedDFlashTaps(state, 0, 1);
+    }
+  }
 }
 
 std::size_t Gemma4TextRunner::CheckpointPosition(
@@ -888,6 +1116,16 @@ void Gemma4TextRunner::RestoreOrFork(TextRunnerState& state,
   if (!restored.engine().RestoreSnapshot(gemma_snapshot->bytes, &error)) {
     throw std::runtime_error("gemma4 snapshot restore failed: " + error);
   }
+  if (dflash_ != nullptr) {
+    // The DFlash drafter's history is request state, not snapshot payload:
+    // the restored engine is ahead of it, so this request runs undrafted
+    // and the next fresh prefill re-primes the backend.
+    dflash_->Reset();
+    dflash_armed_ = false;
+    if (dflash_committed_.size() > restored.engine().Position()) {
+      dflash_committed_.resize(restored.engine().Position());
+    }
+  }
   // The frontier logits ride with the state: a restore that covers the whole
   // prompt is decode-ready without a prefill step, and its first token
   // samples these. The frontier capture precedes the first decode step, so
@@ -899,6 +1137,9 @@ void Gemma4TextRunner::RestoreOrFork(TextRunnerState& state,
   // window restarts with the request, like the engine reset above.
   restored.ClearPending();
   restored.set_cycle_start(std::nullopt);
+  // A restored request restarts the AUTO switch on DFlash2, like a fresh
+  // prefill (per-request rule).
+  restored.draft_auto() = Gemma4DraftAutoSwitch{};
   if (drafter_ != nullptr) {
     drafter_->ResetDraftMode();
   }
