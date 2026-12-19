@@ -8,8 +8,8 @@
 namespace superroc::tokenization {
 namespace {
 
-constexpr std::string_view kImageError =
-    "muse-glimmer image history is not rendered";
+// Pinned template's render_content image branch.
+constexpr std::string_view kImageMarker = "<|patch|>";
 
 // Pinned template's render_atem macro. Argument values arrive pre-rendered by
 // the API layer: strings raw, every other JSON type as the template's tojson
@@ -199,17 +199,54 @@ void AppendContent(std::string& out, std::vector<ContentSpan>* spans,
   }
 }
 
+// The template's render_content over a content-parts list: text fragments in
+// message.content order with each image part's `<|patch|>` marker at its
+// byte offset. Markers are framing, never content.
+void AppendContentWithImages(std::string& out, std::vector<ContentSpan>* spans,
+                             std::vector<std::size_t>* image_offsets,
+                             const ChatMessage& message) {
+  std::vector<const ChatMessage::ImagePart*> ordered;
+  ordered.reserve(message.images.size());
+  for (const auto& image : message.images)
+    ordered.push_back(&image);
+  std::stable_sort(ordered.begin(), ordered.end(),
+                   [](const auto* left, const auto* right) {
+                     return left->offset < right->offset;
+                   });
+  std::size_t cursor = 0;
+  for (const auto* image : ordered) {
+    AppendContent(out, spans, std::string_view(message.content)
+                                  .substr(cursor, image->offset - cursor));
+    if (image_offsets != nullptr)
+      image_offsets->push_back(out.size());
+    out.append(kImageMarker);
+    cursor = image->offset;
+  }
+  AppendContent(out, spans,
+                std::string_view(message.content).substr(cursor));
+}
+
 }  // namespace
 
 std::optional<std::string> GlimmerRender(  // audit J1
     const QwenTokenizer& tokenizer, std::span<const ChatMessage> messages,
     std::span<const ChatTool> tools, const ChatTemplateOptions& options,
-    std::string* error_msg, std::vector<ContentSpan>* content_spans) {
+    std::string* error_msg, std::vector<ContentSpan>* content_spans,
+    std::vector<std::size_t>* image_offsets) {
   for (const ChatMessage& message : messages) {
-    if (!message.images.empty()) {
-      if (error_msg != nullptr) {
-        *error_msg = std::string(kImageError);
+    for (const auto& image : message.images) {
+      if (image.offset > message.content.size()) {
+        if (error_msg != nullptr)
+          *error_msg = "image part offset is outside the message content";
+        return std::nullopt;
       }
+    }
+    // The pinned template does not render content beside assistant tool_calls,
+    // so an image there would be silently dropped.
+    if (!message.images.empty() &&
+        message.role == ChatRole::kAssistant && !message.tool_calls.empty()) {
+      if (error_msg != nullptr)
+        *error_msg = "image beside assistant tool_calls is not rendered";
       return std::nullopt;
     }
   }
@@ -248,13 +285,13 @@ std::optional<std::string> GlimmerRender(  // audit J1
     if (message.role == ChatRole::kSystem ||
         message.role == ChatRole::kDeveloper) {
       out.append("<|start|>system<|message|>");
-      AppendContent(out, content_spans, message.content);  // audit J1
+      AppendContentWithImages(out, content_spans, image_offsets, message);
       AppendSystemTail(&out, options, tools);
       continue;
     }
     if (message.role == ChatRole::kUser) {
       out.append("<|start|>user<|message|>");
-      AppendContent(out, content_spans, message.content);  // audit J1
+      AppendContentWithImages(out, content_spans, image_offsets, message);
       out.append("<|eot|>");
       continue;
     }
@@ -276,7 +313,7 @@ std::optional<std::string> GlimmerRender(  // audit J1
       out.append("<|message|><tool_output name=\"");
       out.append(tool_name);
       out.append("\">\n");
-      AppendContent(out, content_spans, message.content);  // audit J1
+      AppendContentWithImages(out, content_spans, image_offsets, message);
       out.append("\n</tool_output><|eot|>");
       continue;
     }
@@ -313,7 +350,7 @@ std::optional<std::string> GlimmerRender(  // audit J1
         out.append("<|eom|>");
       }
       out.append("<|start|>assistant to=user<|message|>");
-      AppendContent(out, content_spans, message.content);  // audit J1
+      AppendContentWithImages(out, content_spans, image_offsets, message);
       out.append("<|eot|>");
     }
   }
@@ -337,6 +374,15 @@ std::optional<std::vector<TokenId>> GlimmerRenderAndTokenize(
     const QwenTokenizer& tokenizer, std::span<const ChatMessage> messages,
     std::span<const ChatTool> tools, const ChatTemplateOptions& options,
     std::string* error_msg) {
+  // An image is one marker here; its real span depends on the resized grid,
+  // so the vision prompt path must expand it instead.
+  for (const ChatMessage& message : messages) {
+    if (!message.images.empty()) {
+      if (error_msg != nullptr)
+        *error_msg = "Glimmer images require the vision prompt path";
+      return std::nullopt;
+    }
+  }
   std::vector<ContentSpan> spans;  // audit J1
   const auto rendered =
       GlimmerRender(tokenizer, messages, tools, options, error_msg, &spans);

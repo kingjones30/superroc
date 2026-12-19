@@ -80,13 +80,16 @@ inline constexpr std::string_view kGlimmerReasoningEnd = "<|eom|>";
 
 /// GLIMMER: Onyx ATEM render. Tool definitions are rendered (the pinned
 /// template's render_tool_defs macro), as are tool-role messages and
-/// assistant tool_calls; only image history fails closed.
+/// assistant tool_calls. Image parts render as the pinned template's
+/// `<|patch|>` marker, in message order; `image_offsets` receives each
+/// marker's byte offset so the caller can expand it to vision tokens.
 /// Encode must keep add_bos false: the template already emits bos_token.
 [[nodiscard]] std::optional<std::string> GlimmerRender(  // audit J1
     const QwenTokenizer& tokenizer, std::span<const ChatMessage> messages,
     std::span<const ChatTool> tools, const ChatTemplateOptions& options = {},
     std::string* error_msg = nullptr,
-    std::vector<ContentSpan>* content_spans = nullptr);
+    std::vector<ContentSpan>* content_spans = nullptr,
+    std::vector<std::size_t>* image_offsets = nullptr);
 
 [[nodiscard]] std::optional<std::vector<TokenId>> GlimmerRenderAndTokenize(
     const QwenTokenizer& tokenizer, std::span<const ChatMessage> messages,

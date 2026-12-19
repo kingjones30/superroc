@@ -128,14 +128,20 @@ void AppendEscapedText(std::string& out, std::vector<ContentSpan>* spans,
   AppendContent(out, spans, instructions ? EscInstructions(text) : Esc(text));
 }
 
+// `image_offsets` (when given) receives each marker's byte offset in `out`,
+// so the caller can expand the marker to the image's vision tokens.
 void AppendMessageText(std::string& out, std::vector<ContentSpan>* spans,
                        std::string_view text,
                        std::span<const ChatMessage::ImagePart> images,
+                       std::vector<std::size_t>* image_offsets = nullptr,
                        bool instructions = false) {
   std::size_t at = 0;
   for (const auto& image : images) {
     AppendEscapedText(out, spans, text.substr(at, image.offset - at),
                       instructions);
+    if (image_offsets != nullptr) {
+      image_offsets->push_back(out.size());
+    }
     out.append("<|patch|>");
     at = image.offset;
   }
@@ -479,9 +485,13 @@ bool HasGlimmer15Template(const core::GgufReader& reader) {
 std::optional<std::string> Glimmer15Render(
     const QwenTokenizer& tokenizer, std::span<const ChatMessage> messages,
     std::span<const ChatTool> tools, const ChatTemplateOptions& options,
-    std::string* error_msg, std::vector<ContentSpan>* content_spans) {
+    std::string* error_msg, std::vector<ContentSpan>* content_spans,
+    std::vector<std::size_t>* image_offsets) {
   if (content_spans != nullptr) {
     content_spans->clear();
+  }
+  if (image_offsets != nullptr) {
+    image_offsets->clear();
   }
   for (const ChatMessage& message : messages) {
     if (!ImagesValid(message, error_msg)) {
@@ -505,11 +515,13 @@ std::optional<std::string> Glimmer15Render(
   std::size_t rest_start = 0;
   std::string instructions;
   std::vector<ContentSpan> instruction_spans;
+  std::vector<std::size_t> instruction_markers;
   if (!messages.empty() && (messages[0].role == ChatRole::kSystem ||
                             messages[0].role == ChatRole::kDeveloper)) {
     rest_start = 1;
     AppendMessageText(instructions, &instruction_spans, messages[0].content,
-                      messages[0].images, /*instructions=*/true);
+                      messages[0].images, &instruction_markers,
+                      /*instructions=*/true);
   }
 
   // The system block: parts joined with two newlines inside the framing.
@@ -539,6 +551,11 @@ std::optional<std::string> Glimmer15Render(
     if (content_spans != nullptr) {
       for (const auto& span : instruction_spans) {
         content_spans->push_back({base + span.offset, span.size});
+      }
+    }
+    if (image_offsets != nullptr) {
+      for (const auto marker : instruction_markers) {
+        image_offsets->push_back(base + marker);
       }
     }
     first_part = false;
@@ -582,13 +599,15 @@ std::optional<std::string> Glimmer15Render(
       out.append("<|start|>");
       out.append(RoleText(message.role));
       out.append("<|message|>");
-      AppendMessageText(out, content_spans, message.content, message.images);
+      AppendMessageText(out, content_spans, message.content, message.images,
+                        image_offsets);
       out.append("<|eot|>");
       continue;
     }
     if (message.role == ChatRole::kUser) {
       out.append("<|start|>user<|message|>");
-      AppendMessageText(out, content_spans, message.content, message.images);
+      AppendMessageText(out, content_spans, message.content, message.images,
+                        image_offsets);
       out.append("<|eot|>");
       continue;
     }
@@ -605,7 +624,8 @@ std::optional<std::string> Glimmer15Render(
       out.append("<|message|><tool_output name=\"");
       out.append(EscAttr(name));
       out.append("\">\n");
-      AppendMessageText(out, content_spans, message.content, message.images);
+      AppendMessageText(out, content_spans, message.content, message.images,
+                        image_offsets);
       out.append("\n</tool_output><|eot|>");
       continue;
     }
@@ -618,13 +638,20 @@ std::optional<std::string> Glimmer15Render(
     }
     std::string body;
     std::vector<ContentSpan> body_spans;
-    AppendMessageText(body, &body_spans, message.content, message.images);
+    std::vector<std::size_t> body_markers;
+    AppendMessageText(body, &body_spans, message.content, message.images,
+                      &body_markers);
     const auto emit_body = [&]() {
       const auto base = out.size();
       out.append(body);
       if (content_spans != nullptr) {
         for (const auto& span : body_spans) {
           content_spans->push_back({base + span.offset, span.size});
+        }
+      }
+      if (image_offsets != nullptr) {
+        for (const auto marker : body_markers) {
+          image_offsets->push_back(base + marker);
         }
       }
     };
@@ -663,6 +690,15 @@ std::optional<std::vector<TokenId>> Glimmer15RenderAndTokenize(
     const QwenTokenizer& tokenizer, std::span<const ChatMessage> messages,
     std::span<const ChatTool> tools, const ChatTemplateOptions& options,
     std::string* error_msg) {
+  // An image is one marker here; its real span depends on the resized grid,
+  // so the vision prompt path must expand it instead.
+  for (const ChatMessage& message : messages) {
+    if (!message.images.empty()) {
+      if (error_msg != nullptr)
+        *error_msg = "Glimmer images require the vision prompt path";
+      return std::nullopt;
+    }
+  }
   std::vector<ContentSpan> spans;
   const auto rendered =
       Glimmer15Render(tokenizer, messages, tools, options, error_msg, &spans);

@@ -7,6 +7,8 @@ target_sources(superroc_core PRIVATE
   ${PROJECT_SOURCE_DIR}/src/models/glimmer/glimmer_oracle.cpp
   ${PROJECT_SOURCE_DIR}/src/models/glimmer/glimmer_chat.cpp
   ${PROJECT_SOURCE_DIR}/src/models/glimmer/glimmer15_chat.cpp  # GLIMMER 1.5
+  ${PROJECT_SOURCE_DIR}/src/models/glimmer/vision/preprocess.cpp  # GLIMMER vision
+  ${PROJECT_SOURCE_DIR}/src/models/glimmer/vision/prompt.cpp  # GLIMMER vision
   ${PROJECT_SOURCE_DIR}/src/models/lfm2/lfm2_chat.cpp  # LFM2
   ${PROJECT_SOURCE_DIR}/src/models/flint/flint_chat.cpp
   ${PROJECT_SOURCE_DIR}/src/models/minicpm5/minicpm5_chat.cpp
@@ -38,6 +40,8 @@ if (ENGINE_ENABLE_HIP)
   target_sources(superroc_core PRIVATE
     ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/encoder.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/device_input.hip
+    ${PROJECT_SOURCE_DIR}/src/models/glimmer/vision/encoder.hip  # GLIMMER vision
+    ${PROJECT_SOURCE_DIR}/src/models/glimmer/vision/device_input.hip  # GLIMMER vision
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/glimmer/hip/glimmer_decode.hip  # GLIMMER
     ${PROJECT_SOURCE_DIR}/src/models/lfm2/hip/lfm2_kernels.hip  # LFM2

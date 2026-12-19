@@ -42,6 +42,7 @@
 #include "src/models/flint/flint_state.hpp"
 #include "src/models/glimmer/glimmer15_chat.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
+#include "src/models/glimmer/vision/prompt.hpp"
 #include "src/models/inkling2/inkling2_chat.hpp"
 #include "src/models/inkling2/inkling2_state.hpp"
 #include "src/models/inkling2/vision/encoder.hpp"
@@ -224,6 +225,22 @@ struct InklingImageContext final : TextPromptContext {
 // preprocessor inputs, or the placement hashing changes.
 inline constexpr std::string_view kInklingVisionIdentityVersion = "inkling2v1";
 
+// Muse-Glimmer images: the rendered prompt with its placeholder runs and each
+// image's preprocessed graph inputs. The rows are encoded lazily by the
+// executor at the first prefill over the placeholders. Cache identity is
+// SHA-256 over a version literal, the projector type, and per image the
+// placeholder offset, the merged token count, the resized grid and the
+// normalised pixels; cache_prefixes holds one entry per image start with the
+// digest of the images strictly before it, so a different image stops reuse
+// at its placeholders while the same image and text reuse fully.
+struct GlimmerImageContext final : TextPromptContext {
+  std::shared_ptr<const models::glimmer::vision::Prompt> prompt;
+};
+
+// Identity version for GlimmerImageContext: bump when the tower, the
+// preprocessor inputs, or the identity hashing changes.
+inline constexpr std::string_view kGlimmerVisionIdentityVersion = "glimmerv1";
+
 tokenization::ChatTemplateOptions QwenChatOptions(
     const ChatRequest& request, std::uint32_t max_context,
     const tokenization::QwenTokenizer* tokenizer = nullptr) {
@@ -353,6 +370,36 @@ void PrepareVision(
                    std::to_string(Milliseconds(hashed - started).count()) +
                    " upload_ms=" +
                    std::to_string(Milliseconds(uploaded - hashed).count()) +
+                   " device_heap_free_bytes=" + std::to_string(heap_free) +
+                   " " + Logger::MemoryStatus());
+}
+
+// Same early upload for the Muse-Glimmer clip sidecar: the projector's
+// dequantised weights must be counted before state capacity and the RAM cache
+// are sized.
+void PrepareVision(
+    const std::shared_ptr<models::glimmer::vision::Encoder>& encoder) {
+  if (!encoder)
+    return;
+  const auto started = Clock::now();
+  try {
+    encoder->Upload();
+  } catch (const std::exception& e) {
+    throw std::runtime_error(
+        std::string("could not upload the Glimmer vision sidecar: ") +
+        e.what());
+  }
+  const auto uploaded = Clock::now();
+  std::size_t heap_free = 0, heap_total = 0;
+  (void)hipMemGetInfo(&heap_free, &heap_total);
+  using Milliseconds = std::chrono::duration<double, std::milli>;
+  Logger::Info("loader",
+               "event=vision_prepared projector=" +
+                   std::string(encoder->IsGlimmer15() ? "muse-glimmer-1.5"
+                                                      : "muse-glimmer") +
+                   " resident_bytes=" +
+                   std::to_string(encoder->ResidentBytes()) + " upload_ms=" +
+                   std::to_string(Milliseconds(uploaded - started).count()) +
                    " device_heap_free_bytes=" + std::to_string(heap_free) +
                    " " + Logger::MemoryStatus());
 }
@@ -1879,6 +1926,10 @@ public:
         pair_mode_(pair_mode),
         second_draft_artifact_(std::move(second_draft_artifact)),
         inkling_vision_(std::move(inkling_vision)) {
+    // model_ is declared after glimmer_vision_, so the shared_ptr copy has
+    // to wait for the init list: the base's members are up here, model_ is
+    // not constructed until every member above ran.
+    glimmer_vision_ = model_->GlimmerVisionEncoder();
     const bool ink_dual = speculative_options_.dspark_threshold != 0;
     if (ink_dual && (!model_->GetConfig().inkling2 || pair_mode_ ||
                      dflash_model_ == nullptr || ink_dspark_model_ == nullptr ||
@@ -2520,11 +2571,116 @@ public:
     return prepared;
   }
 
+  // Muse-Glimmer: the pinned template lays out the prompt and each image
+  // part's marker expands in place to one token per merged vision row.
+  // Text-only requests take the same RenderAndTokenize path as before.
+  [[nodiscard]] std::optional<TextPreparedPrompt> PrepareGlimmerPrompt(
+      const ChatRequest& request) const {
+    if (glimmer_vision_ == nullptr) {
+      throw std::invalid_argument(
+          "image input requires a matching --mmproj clip sidecar");
+    }
+    std::vector<tokenization::ChatMessage> restored_messages;
+    if (tokenization::HasGlimmer15Template(model_->GetReader())) {
+      // Same reasoning restore as RenderAndTokenize: a replayed assistant
+      // turn without reasoning_content must keep the serving cache's
+      // generated frontier.
+      if (auto restored = RestoreGeneratedReasoning(request.messages,
+                                                    request.client_id)) {
+        restored_messages = std::move(*restored);
+      }
+    }
+    const auto messages =
+        restored_messages.empty()
+            ? std::span<const tokenization::ChatMessage>(
+                  request.messages.data(), request.messages.size())
+            : std::span<const tokenization::ChatMessage>(
+                  restored_messages.data(), restored_messages.size());
+    const auto tools = request.tool_choice == ChatRequest::ToolChoice::kNone
+                           ? std::span<const tokenization::ChatTool>{}
+                           : std::span<const tokenization::ChatTool>(
+                                 request.tools.data(), request.tools.size());
+    std::string error;
+    auto prompt = models::glimmer::vision::Prepare(
+        model_->GetTokenizer(),
+        tokenization::HasGlimmer15Template(model_->GetReader())
+            ? models::glimmer::vision::Renderer::kGlimmer15
+            : models::glimmer::vision::Renderer::kGlimmer10,
+        messages, tools, QwenChatOptions(request, max_context_), &error);
+    if (!prompt.has_value()) {
+      Logger::LogFormatted(LogLevel::kDebug, "serve",
+                           "event=glimmer_prompt_rejected error=%s",
+                           error.c_str());
+      throw std::invalid_argument(error.empty()
+                                      ? "glimmer vision prompt render failed"
+                                      : error);
+    }
+    if (prompt->images.empty())
+      return TextPreparedPrompt{std::move(prompt->tokens), {}, 0};
+    // Image parts in marker order, as vision::Prepare preprocessed them.
+    std::vector<const tokenization::ChatMessage::ImagePart*> ordered;
+    for (const tokenization::ChatMessage& message : messages) {
+      std::vector<const tokenization::ChatMessage::ImagePart*> parts;
+      for (const auto& image : message.images)
+        parts.push_back(&image);
+      std::stable_sort(parts.begin(), parts.end(),
+                       [](const auto* left, const auto* right) {
+                         return left->offset < right->offset;
+                       });
+      ordered.insert(ordered.end(), parts.begin(), parts.end());
+    }
+    if (ordered.size() != prompt->images.size()) {
+      throw std::logic_error("glimmer image parts and placeholders disagree");
+    }
+    const auto hash_u32 = [](crypto::Sha256Hasher& hash, std::uint32_t value) {
+      const std::array<std::uint8_t, 4> bytes{
+          static_cast<std::uint8_t>(value),
+          static_cast<std::uint8_t>(value >> 8),
+          static_cast<std::uint8_t>(value >> 16),
+          static_cast<std::uint8_t>(value >> 24)};
+      hash.Update(bytes);
+    };
+    auto context = std::make_shared<GlimmerImageContext>();
+    crypto::Sha256Hasher identity;
+    identity.Update({reinterpret_cast<const std::uint8_t*>(
+                         kGlimmerVisionIdentityVersion.data()),
+                     kGlimmerVisionIdentityVersion.size()});
+    hash_u32(identity,
+             static_cast<std::uint32_t>(glimmer_vision_->IsGlimmer15()));
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+      const auto prefix = identity.Digest();
+      context->cache_prefixes.push_back(
+          {static_cast<std::size_t>(prompt->images[i].offset),
+           {prefix.begin(), prefix.end()}});
+      const auto* prepared = prompt->images[i].prepared.get();
+      hash_u32(identity, prompt->images[i].offset);
+      hash_u32(identity, prepared->output_tokens());
+      hash_u32(identity, prepared->width);
+      hash_u32(identity, prepared->height);
+      identity.Update({reinterpret_cast<const std::uint8_t*>(
+                           prepared->pixels.data()),
+                       prepared->pixels.size() * sizeof(float)});
+    }
+    {
+      const auto digest = identity.Finish();
+      context->cache_identity.assign(digest.begin(), digest.end());
+    }
+    context->prompt =
+        std::make_shared<const models::glimmer::vision::Prompt>(
+            std::move(*prompt));
+    return TextPreparedPrompt{context->prompt->tokens, std::move(context), 0};
+  }
+
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override {
     // The Qwen vision prompt renders ChatML. Glimmer chat has to use
     // GlimmerRender or the model never opens to=self / ATEM turns.
     if (model_->GetConfig().attention_only) {
+      const bool has_images = std::ranges::any_of(
+          request.messages, [](const auto& m) { return !m.images.empty(); });
+      if (has_images) {
+        return PrepareGlimmerPrompt(request);
+      }
       auto tokens = RenderAndTokenize(request);
       if (!tokens.has_value()) {
         return std::nullopt;
@@ -2663,6 +2819,16 @@ public:
 
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
       const ChatRequest& request) const override {
+    if (model_->GetConfig().attention_only &&
+        std::ranges::any_of(request.messages, [](const auto& m) {
+          return !m.images.empty();
+        })) {
+      const auto prepared = PrepareGlimmerPrompt(request);
+      if (!prepared.has_value()) {
+        return std::nullopt;
+      }
+      return prepared->tokens.size();
+    }
     if (model_->GetConfig().cohere2moe || model_->GetConfig().minicpm5 ||
         model_->GetConfig().flint || model_->GetConfig().llama ||
         model_->GetConfig().inkling2) {
@@ -2696,6 +2862,19 @@ public:
             : nullptr;
     RequireQwenState(state).SetInklingImageRows(ink);
     if (ink != nullptr) {
+      return;
+    }
+    // Muse-Glimmer images: the executor encodes the placeholders lazily.
+    if (model_->GetConfig().attention_only) {
+      const auto* image =
+          (context != nullptr)
+              ? dynamic_cast<const GlimmerImageContext*>(context.get())
+              : nullptr;
+      if (context != nullptr && image == nullptr) {
+        throw std::invalid_argument("invalid Glimmer prompt context");
+      }
+      RequireQwenState(state).executor().ConfigureGlimmerVision(
+          image ? image->prompt : nullptr, model_->GlimmerVisionEncoder());
       return;
     }
     RequireQwenState(state).executor().ConfigureVision(QwenPrompt(context),
@@ -3405,6 +3584,9 @@ private:
   // inkling_vision_mutex_ (the tower reuses scratch across Encode calls).
   std::shared_ptr<models::inkling2::vision::Encoder> inkling_vision_;
   mutable std::mutex inkling_vision_mutex_;
+  // Muse-Glimmer vision tower: the loaded model's projector (opened from
+  // --mmproj); null without one. The executor encodes on its own stream.
+  std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision_;
   std::shared_ptr<const hip::QwenGpuModel> model_;
   std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_model_;
   std::shared_ptr<const hip::QwenMtpGpuModel> mtp_model_;
@@ -6346,12 +6528,27 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
   // family table no longer refuses it (model_family.hpp); other families
   // still fall through to the Qwen tower or the refusal below.
   std::shared_ptr<models::inkling2::vision::Encoder> inkling_vision;
+  // Muse-Glimmer vision: the clip projector sidecar, whose merger must be
+  // the language hidden width (the sidecar's own checks refuse the rest).
+  std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision;
   const auto load_arch =
       reader->GetMetadataString("general.architecture").value_or("");
   const bool load_inkling = superroc::core::IsModelFamily(
       load_arch, superroc::core::ModelFamilyId::kInkling2Loop);
+  const bool load_glimmer = superroc::core::IsModelFamily(
+      load_arch, superroc::core::ModelFamilyId::kMuseGlimmer);
   try {
-    if (load_inkling && !vision_model_path.empty()) {
+    if (load_glimmer && !vision_model_path.empty()) {
+      const auto hidden =
+          reader->GetMetadataUint64(std::string(load_arch) +
+                                    ".embedding_length");
+      if (!hidden.has_value() || *hidden == 0) {
+        throw std::invalid_argument(
+            "muse-glimmer text file has no embedding width");
+      }
+      glimmer_vision = models::glimmer::vision::Encoder::Open(
+          vision_model_path, static_cast<std::uint32_t>(*hidden));
+    } else if (load_inkling && !vision_model_path.empty()) {
       std::string vision_error;
       inkling_vision = models::inkling2::vision::Encoder::Open(
           vision_model_path, &vision_error);
@@ -6387,10 +6584,15 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
   }
   Logger::Info("loader", "event=load_phase phase=target_weights " +
                              Logger::MemoryStatus());
-  auto model =
-      hip::QwenGpuModel::CreateFromGguf(reader, &load_error, std::move(vision));
+  auto model = hip::QwenGpuModel::CreateFromGguf(
+      reader, &load_error, std::move(vision), std::move(glimmer_vision));
   if (model == nullptr) {
     SetError(error, "Failed to create GPU model: " + load_error);
+    return false;
+  }
+  if (model->GlimmerVisionEncoder() != nullptr &&
+      !model->GetConfig().attention_only) {
+    SetError(error, "muse-glimmer mmproj loaded for a non-glimmer model");
     return false;
   }
   // Inkling 2 vision: the tower width must match the text hidden size
@@ -6846,6 +7048,7 @@ bool InferenceBackend::load(
         speculative_config.draft_max_context;
 
     PrepareVision(model->VisionEncoder());
+    PrepareVision(model->GlimmerVisionEncoder());
     auto new_state = std::make_shared<Impl::State>();
     new_state->sampling_defaults.model =
         sampling::TextPreset(model->GetConfig());
@@ -6857,7 +7060,8 @@ bool InferenceBackend::load(
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled)
       new_state->speculative_draft_limit = speculative_config.max_draft_tokens;
     new_state->supports_images =
-        model->VisionEncoder() != nullptr || inkling_vision != nullptr;
+        model->VisionEncoder() != nullptr ||
+        model->GlimmerVisionEncoder() != nullptr || inkling_vision != nullptr;
     new_state->long_prompt_warmup = model->GetConfig().inkling2;
     auto runner = std::make_shared<QwenTextRunner>(
         std::move(model), max_context, std::move(dflash_model),

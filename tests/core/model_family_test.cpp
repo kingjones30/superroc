@@ -81,8 +81,9 @@ int main() {
   const auto* glimmer = FindModelFamily("muse-glimmer");
   const auto* lfm2 = FindModelFamily("lfm2moe");
   const auto* kat = FindModelFamily("qwen35moe");
-  Check(glimmer != nullptr &&
-            glimmer->vision_refusal == "muse-glimmer does not support vision",
+  // Muse-Glimmer vision is wired through the clip projector sidecar, so the
+  // blanket refusal is empty like the other supported-vision families.
+  Check(glimmer != nullptr && glimmer->vision_refusal.empty(),
         "glimmer vision text");
   Check(glimmer != nullptr && glimmer->speculative_refusal.empty(),
         "glimmer speculative text");
