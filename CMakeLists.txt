@@ -340,7 +340,7 @@ add_library(superroc_http STATIC
   # the engine library, so no translation unit is linked twice.
   src/models/deepseek_v4_flash/tool_calls.cpp
 )
-target_link_libraries(superroc_http PUBLIC superroc_logging superroc_core superroc_qwen3_tts superroc_qwen3_asr superroc_qwen_image_21 superroc_recipe)
+target_link_libraries(superroc_http PUBLIC superroc_logging superroc_core superroc_qwen3_tts superroc_qwen3_asr superroc_qwen_image_21 superroc_recipe superroc_gemma4)
 
 # The CLI "serve" text path: the sources that hand a generation request to a
 # model backend, and the model-side libraries they need. inference_backend.cpp
