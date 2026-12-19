@@ -506,6 +506,10 @@ void CheckSelfRecipientBan(const tok::QwenTokenizer& tokenizer) {
     user_clear = user_clear && !banned[id];
   }
   Expect(user_clear, "F5: 'user' tokens are not banned");
+  Expect(tok::GlimmerBansSelfRecipient(" ") &&
+             tok::GlimmerBansSelfRecipient("\n") &&
+             !tok::GlimmerBansSelfRecipient(""),
+         "F5: whitespace-only tokens are banned at the recipient position");
   const auto tool_ids = tokenizer.Encode("get_weather", encode_options);
   bool tool_clear = !tool_ids.empty();
   for (const auto id : tool_ids) {

@@ -3192,6 +3192,35 @@ void TestMuseAtemNamesAreDecoded() {
          "the parameter value is passed through as the model wrote it");
 }
 
+void TestMuseSpacedSelfRecipientIsNotATool() {
+  // A model that writes " self" (a space before the recipient) still names
+  // the reasoning channel; read as a tool recipient it emptied the reply.
+  FakeBackend backend;
+  backend.muse = true;
+  backend.native_tools = true;
+  backend.pieces = {
+      "<|start|>assistant to= self<|message|>The answer is 391.<|eot|>"};
+  const std::string body = R"({
+      "model":"test-model",
+      "messages":[{"role":"user","content":"What is 17*23?"}],
+      "tools":[{"type":"function","function":{
+        "name":"lookup",
+        "description":"Lookup",
+        "parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}]
+    })";
+  const auto response =
+      superroc::server::HandleOpenAiChat(Request(body), backend);
+  Expect(response.status == 200, "the spaced-recipient request is accepted");
+  const auto output = superroc::json::parse(response.body);
+  const auto& message = *output.find("choices")->items()[0].find("message");
+  const auto* calls = message.find("tool_calls");
+  Expect(calls == nullptr || calls->size() == 0,
+         "a spaced self recipient is not a tool call");
+  Expect(message.member_str("content") + message.member_str("reasoning_content") ==
+             "The answer is 391.",
+         "a spaced self recipient keeps its text");
+}
+
 void TestFlintArgValueKeepsDataNewlines() {
   // Flint frames a parameter as <arg_key>K</arg_key><arg_value>V</arg_value>
   // with no newline framing, so a value that begins and ends with a newline
@@ -8908,6 +8937,7 @@ int main() {
   TestLfm2RequiredCallNeverLeaksAsContent();
   TestMuseToolRecipientMatchesBothTransports();
   TestMuseAtemNamesAreDecoded();
+  TestMuseSpacedSelfRecipientIsNotATool();
   TestFlintArgValueKeepsDataNewlines();
   TestMiniCpm5StructuredToolCalls();
   TestNorthStructuredToolCalls();

@@ -39,7 +39,8 @@ inline constexpr std::string_view kGlimmerOffToolsGenerationPrompt =
 /// Whether a token's decoded text begins a banned recipient at the
 /// thinking-off tools choice: the reasoning recipient `self` or the 1.5
 /// intermediate `commentary` recipient, including a bare prefix token that
-/// would complete into either (leading ASCII whitespace ignored). Banning
+/// would complete into either (leading ASCII whitespace ignored), and every
+/// whitespace-only token (no recipient starts with whitespace). Banning
 /// `commentary` too keeps the one-shot first choice on `user` or a tool:
 /// letting it through lets the model open a commentary block and then emit a
 /// later `to=self` block once the ban has disarmed.
@@ -53,7 +54,9 @@ inline constexpr std::string_view kGlimmerOffToolsGenerationPrompt =
   }
   const std::string_view tail = decoded_token.substr(at);
   if (tail.empty()) {
-    return false;
+    // A whitespace-only token: no recipient starts with whitespace, and
+    // letting it through would disarm the one-shot ban before "self".
+    return at > 0;
   }
   return tail.starts_with("self") || tail.starts_with("comment") ||
          std::string_view("self").starts_with(tail) ||

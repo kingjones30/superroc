@@ -2661,7 +2661,18 @@ MuseHeader ClassifyMuseHeader(std::string_view text) {
       }
       return {.need_more = true};
     }
-    recipient.assign(view.substr(0, message));
+    // The template never writes whitespace around a recipient; a model that
+    // does (" self") still names that recipient, not a tool.
+    std::string_view name = view.substr(0, message);
+    while (!name.empty() && (name.front() == ' ' || name.front() == '\t' ||
+                             name.front() == '\n' || name.front() == '\r')) {
+      name.remove_prefix(1);
+    }
+    while (!name.empty() && (name.back() == ' ' || name.back() == '\t' ||
+                             name.back() == '\n' || name.back() == '\r')) {
+      name.remove_suffix(1);
+    }
+    recipient.assign(name);
     view.remove_prefix(message);
   } else if (!view.starts_with(kMuseMessage) &&
              !kMuseMessage.starts_with(view)) {
