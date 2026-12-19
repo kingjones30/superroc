@@ -38,8 +38,12 @@ syslib=${SUPERROC_SYSLIB_DIR:-/usr/lib/x86_64-linux-gnu}
 mkdir -p "$tmp/$name/lib"
 # libsharpyuv is a dependency of libwebp, not of the binary; the rest are the
 # binary's own dependencies whose sonames a distribution can lack.
+# libcrypto.so.3 is NOT packed: the system libcurl and libssl the binary loads
+# need the system's own libcrypto (a newer OpenSSL 3 adds symbol versions an
+# older packed copy lacks, and the run path would put that older copy first).
+# Every OpenSSL 3 release keeps the libcrypto.so.3 ABI, so the system copy works.
 packed="libicuuc.so.74 libicui18n.so.74 libicudata.so.74 libjpeg.so.8 \
-libpng16.so.16 libwebp.so.7 libsharpyuv.so.0 libcrypto.so.3"
+libpng16.so.16 libwebp.so.7 libsharpyuv.so.0"
 for lib in $packed; do
   [ -e "$syslib/$lib" ] || { echo "no $syslib/$lib to copy into lib/" >&2; exit 1; }
   cp -L "$syslib/$lib" "$tmp/$name/lib/$lib"
@@ -57,6 +61,22 @@ outside=$(env -u LD_LIBRARY_PATH ldd "$tmp/$name/bin/superroc" | grep -F $pick |
 if [ -n "$outside" ]; then
   echo "bin/superroc does not take the packaged libraries from lib/:" >&2
   printf '%s\n' "$outside" >&2
+  exit 1
+fi
+# A library may be packed only if no system library the binary loads from
+# outside lib/ also needs it: the run path makes such a library take the packed
+# copy too, which breaks it when the system one is newer (0.26.3 shipped
+# libcrypto.so.3 this way and did not start next to OpenSSL 3.5).
+shared=""
+for dep in $(env -u LD_LIBRARY_PATH ldd "$tmp/$name/bin/superroc" | awk '$3 ~ /^\// {print $3}'); do
+  case "$dep" in "$tmp/$name/"*|/opt/rocm*) continue ;; esac
+  needs=$(readelf -d "$dep" 2>/dev/null | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')
+  for lib in $packed; do
+    printf '%s\n' "$needs" | grep -qx "$lib" && shared="$shared $(basename "$dep")->$lib"
+  done
+done
+if [ -n "$shared" ]; then
+  echo "packed libraries that a system library outside lib/ also needs:$shared" >&2
   exit 1
 fi
 cp "$prefix/share/licenses/superroc/LICENSE" "$prefix/share/licenses/superroc/NOTICE" \

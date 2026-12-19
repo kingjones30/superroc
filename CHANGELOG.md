@@ -6,6 +6,15 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+### Fixed
+
+- The Linux archive no longer carries its own `libcrypto.so.3`. On systems with
+  a newer OpenSSL 3 (3.2 or later) the 0.26.3 archive stopped at start with
+  "version `OPENSSL_3.x.0' not found", because the system's libcurl was given the
+  older packed copy. Workaround for 0.26.3: delete `lib/libcrypto.so.3` from the
+  unpacked folder. The packaging script now refuses to pack a library that a
+  system library outside the archive also loads.
+
 ## [0.26.3] - 2026-12-19
 
 ### Added
