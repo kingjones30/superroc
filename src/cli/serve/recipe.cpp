@@ -961,6 +961,18 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_KV8_FULL", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_DFLASH_SHORTLIST", "2", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_DFLASH_ATTN_ROWS", "1", kTuned}},
+    // Decode attention at depth: the shared-row forms run only inside their
+    // attended-cell windows (packed rows up to 8K cells, wave rows 8K-20K).
+    // Not bit-identical to the default forms: generation +2-3 % from 1K to
+    // 16K context, perplexity 4.4728 -> 4.4742 (2-8K), 1.4273 -> 1.4281
+    // (8-20K), top-1 agreement 98.85 %.
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DATTN_V6_MPACK", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop,
+     {"SUPERROC_INK_DATTN_V6_MPACK_CELLS", "0:8192", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DATTN_V6_MPACK_MIN", "4", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_DATTN_V6_WAVROW", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop,
+     {"SUPERROC_INK_DATTN_V6_WAVROW_CELLS", "8192:20480", kTuned}},
     // Flint.
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_ATTN_SWAWIN", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_ATTN_WIDE", "1", kExact}},
