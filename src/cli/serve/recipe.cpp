@@ -956,6 +956,11 @@ constexpr FamilyRow kFamilyRows[] = {
      {"SUPERROC_DSPARK_PRIME_BATCH", "2", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_DSPARK_RING", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_DSPARK_WIDTH", "value", kTuned}},
+    // 0.26.4: the DFlash2 drafter setup the seats run (8-bit K/V for the full
+    // attention layers, the Q2_K shortlist head, one attention row per draft).
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_KV8_FULL", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_DFLASH_SHORTLIST", "2", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_DFLASH_ATTN_ROWS", "1", kTuned}},
     // Flint.
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_ATTN_SWAWIN", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_ATTN_WIDE", "1", kExact}},
@@ -986,6 +991,11 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_SPLITS_AUTO", "512", kTuned}},
     {ModelFamilyId::kFlint, {"SUPERROC_MOE_F16_EXPERTS", "1", kTuned}},
     {ModelFamilyId::kFlint, {"SUPERROC_MOE_F16_SHIFT", "4", kTuned}},
+    // 0.26.4: grouped q/k/v and shared gate/up launches in the verify rows
+    // (replies and log-probabilities identical), and the drafter's Q4_K
+    // shortlist head (drafts only).
+    {ModelFamilyId::kFlint, {"SUPERROC_FLINT_VROWS_GROUP", "1", kExact}},
+    {ModelFamilyId::kFlint, {"SUPERROC_DFLASH_SHORTLIST", "1", kTuned}},
     // Qwen4 and Qwen3.8-Flash-Next (qwen4exp): the fused small-batch FP4
     // expert route, the n-gram reads started during drafting, the MoE
     // epilogue folded into the following combine and the Q/K/V attention
