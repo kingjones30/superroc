@@ -27,8 +27,8 @@
 #include <utility>
 #include <vector>
 
-#include "src/cli/serve/lfm2_tool_parse.hpp"
 #include "src/cli/serve/generated_history.hpp"
+#include "src/cli/serve/lfm2_tool_parse.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/logprobs_json.hpp"
 #include "src/cli/serve/quote_tracker.hpp"
@@ -5808,10 +5808,9 @@ HttpResponse NonStreamingResponse(
   // so a client that replays the turn without reasoning_content gets the
   // generated prefix restored (see RestoreGeneratedReasoning).
   if (generated.tool_calls.empty() && !generated.reasoning_content.empty()) {
-    GeneratedHistory::Instance().Remember(request.chat.messages,
-                                          request.chat.client_id,
-                                          generated.text,
-                                          generated.reasoning_content);
+    GeneratedHistory::Instance().Remember(
+        request.chat.messages, request.chat.client_id, generated.text,
+        generated.reasoning_content);
   }
 
   json::Value response = json::Value::object();
@@ -6051,10 +6050,9 @@ HttpResponse StreamingResponse(
               // Streaming mirror of NonStreamingResponse's reply memory.
               if (generated.tool_calls.empty() &&
                   !generated.reasoning_content.empty()) {
-                GeneratedHistory::Instance().Remember(request.chat.messages,
-                                                      request.chat.client_id,
-                                                      generated.text,
-                                                      generated.reasoning_content);
+                GeneratedHistory::Instance().Remember(
+                    request.chat.messages, request.chat.client_id,
+                    generated.text, generated.reasoning_content);
               }
               json::Value terminal_delta = json::Value::object();
               auto terminal_chunk = ChoiceChunk(
@@ -6892,10 +6890,9 @@ HttpResponse CreateCompatibilityResponse(
       // Streaming mirror of NonStreamingResponse's reply memory.
       if (generated.tool_calls.empty() &&
           !generated.reasoning_content.empty()) {
-        GeneratedHistory::Instance().Remember(chat_local.messages,
-                                              chat_local.client_id,
-                                              generated.text,
-                                              generated.reasoning_content);
+        GeneratedHistory::Instance().Remember(
+            chat_local.messages, chat_local.client_id, generated.text,
+            generated.reasoning_content);
       }
       return output.Complete(result);
     } catch (const std::exception& error) {

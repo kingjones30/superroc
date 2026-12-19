@@ -54,9 +54,8 @@ tok::ChatMessage ParseMessage(const Value& value) {
   message.thought = value.member_str("reasoning_content");
   message.tool_call_id = value.member_str("tool_call_id");
   if (const Value* image = value.find("image_offset")) {
-    const auto bytes =
-        std::make_shared<const std::vector<std::uint8_t>>(
-            std::vector<std::uint8_t>{0});
+    const auto bytes = std::make_shared<const std::vector<std::uint8_t>>(
+        std::vector<std::uint8_t>{0});
     message.images.push_back({image->as_size(), bytes});
   }
   if (const Value* calls = value.find("tool_calls")) {
@@ -182,11 +181,10 @@ int main() {
     const std::string name = case_value.member_str("name");
 
     tok::ChatTemplateOptions options;
-    options.add_generation_prompt = case_value.find("add_generation_prompt") ==
-                                            nullptr
-                                        ? true
-                                        : case_value.find("add_generation_prompt")
-                                              ->as_bool(true);
+    options.add_generation_prompt =
+        case_value.find("add_generation_prompt") == nullptr
+            ? true
+            : case_value.find("add_generation_prompt")->as_bool(true);
     options.current_date = goldens->member_str("current_date");
     if (const Value* effort = case_value.find("reasoning_effort")) {
       options.reasoning_effort = ParseEffort(effort->str());
@@ -208,8 +206,8 @@ int main() {
     }
 
     std::string render_error;
-    const auto rendered = tok::Glimmer15Render(
-        *tokenizer, messages, tools, options, &render_error, nullptr);
+    const auto rendered = tok::Glimmer15Render(*tokenizer, messages, tools,
+                                               options, &render_error, nullptr);
     if (!rendered.has_value()) {
       return Fail(name + ": render refused: " + render_error);
     }
@@ -223,14 +221,14 @@ int main() {
       detail.write(rendered->data() + std::min(at, rendered->size()),
                    std::min<std::size_t>(64, rendered->size() - at));
       detail << "', expected '";
-      detail.write(golden_text.data() + at, std::min<std::size_t>(64, golden_text.size() - at));
+      detail.write(golden_text.data() + at,
+                   std::min<std::size_t>(64, golden_text.size() - at));
       detail << "'";
       return Fail(detail.str());
     }
 
-    const auto tokenized =
-        tok::Glimmer15RenderAndTokenize(*tokenizer, messages, tools, options,
-                                        &render_error);
+    const auto tokenized = tok::Glimmer15RenderAndTokenize(
+        *tokenizer, messages, tools, options, &render_error);
     if (!tokenized.has_value()) {
       return Fail(name + ": tokenize refused: " + render_error);
     }

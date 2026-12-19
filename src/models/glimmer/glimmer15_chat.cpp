@@ -94,8 +94,8 @@ bool ContainsReasoningStrength(std::string_view text) {
   low.reserve(text.size());
   for (const char c : text) {
     const auto u = static_cast<unsigned char>(c);
-    low.push_back(static_cast<char>(
-        u >= 'A' && u <= 'Z' ? u + ('a' - 'A') : u));
+    low.push_back(
+        static_cast<char>(u >= 'A' && u <= 'Z' ? u + ('a' - 'A') : u));
   }
   return low.find("reasoning strength:") != std::string::npos;
 }
@@ -124,8 +124,7 @@ void AppendEscapedText(std::string& out, std::vector<ContentSpan>* spans,
   if (text.empty()) {
     return;
   }
-  AppendContent(out, spans,
-                instructions ? EscInstructions(text) : Esc(text));
+  AppendContent(out, spans, instructions ? EscInstructions(text) : Esc(text));
 }
 
 void AppendMessageText(std::string& out, std::vector<ContentSpan>* spans,
@@ -246,8 +245,8 @@ bool AppendToolDefs(std::string& out, std::span<const ChatTool> tools,
   bool loose = false;
   for (const ChatTool& tool : tools) {
     if (tool.is_namespace) {
-      const bool ns_deferred = tool.defer_loading.has_value() &&
-                               *tool.defer_loading;
+      const bool ns_deferred =
+          tool.defer_loading.has_value() && *tool.defer_loading;
       std::string ns_desc = tool.description;
       if (ns_deferred) {
         ns_desc = (ns_desc.empty() ? std::string() : ns_desc + " ") +
@@ -263,9 +262,8 @@ bool AppendToolDefs(std::string& out, std::span<const ChatTool> tools,
       bool any_not_false = false;
       bool any_explicit_false = false;
       for (const ChatTool& member : tool.namespace_tools) {
-        any_not_false =
-            any_not_false || !member.defer_loading.has_value() ||
-            *member.defer_loading;
+        any_not_false = any_not_false || !member.defer_loading.has_value() ||
+                        *member.defer_loading;
         any_explicit_false =
             any_explicit_false ||
             (member.defer_loading.has_value() && !*member.defer_loading);
@@ -275,11 +273,11 @@ bool AppendToolDefs(std::string& out, std::span<const ChatTool> tools,
                            member.defer_loading.has_value() &&
                            !*member.defer_loading;
         if (!ns_deferred || eager) {
-          if (!AppendFnLine(fns, tool.name + "." + member.name,
-                            member.description, member.parameters_json,
-                            member.defer_loading.has_value() &&
-                                *member.defer_loading,
-                            error_msg)) {
+          if (!AppendFnLine(
+                  fns, tool.name + "." + member.name, member.description,
+                  member.parameters_json,
+                  member.defer_loading.has_value() && *member.defer_loading,
+                  error_msg)) {
             return false;
           }
         }
@@ -300,31 +298,32 @@ bool AppendToolDefs(std::string& out, std::span<const ChatTool> tools,
   out.append(meta);
   out.append("\n// Function schemas");
   out.append(fns);
-  out.append("\n\n"
-             "Here are examples of how to call functions in the tool set. To "
-             "make parallel tool calls, emit each call as its own message "
-             "(one tool call per message) in consecutive messages, as shown "
-             "below:\n"
-             "(If the tool namespace is not specified, invoke the function "
-             "directly as `example_function_name_1` rather than "
-             "`example_tool_name_1.example_function_name_1`)\n\n"
-             "to=example_tool_name_1.example_function_name_1\n\n"
-             "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1."
-             "example_function_name_1\">\n"
-             "<atem:parameter name=\"example_parameter_1\">value_1</atem:"
-             "parameter>\n</atem:invoke>\n</atem:function_calls>\n\n"
-             "to=example_tool_name_2.example_function_name_2\n\n"
-             "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2."
-             "example_function_name_2\">\n"
-             "<atem:parameter name=\"example_parameter_2\">This is the value "
-             "for the second parameter\nthat can span\n\"multiple\" lines\n"
-             "</atem:parameter>\n"
-             "<atem:parameter name=\"example_parameter_3\">value_3</atem:"
-             "parameter>\n</atem:invoke>\n</atem:function_calls>\n\n"
-             "Tool Use Constraints:\n"
-             "You can only invoke one tool call in a single message. To "
-             "invoke multiple tools in parallel, emit them across separate "
-             "messages in the same assistant turn, one per message.");
+  out.append(
+      "\n\n"
+      "Here are examples of how to call functions in the tool set. To "
+      "make parallel tool calls, emit each call as its own message "
+      "(one tool call per message) in consecutive messages, as shown "
+      "below:\n"
+      "(If the tool namespace is not specified, invoke the function "
+      "directly as `example_function_name_1` rather than "
+      "`example_tool_name_1.example_function_name_1`)\n\n"
+      "to=example_tool_name_1.example_function_name_1\n\n"
+      "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1."
+      "example_function_name_1\">\n"
+      "<atem:parameter name=\"example_parameter_1\">value_1</atem:"
+      "parameter>\n</atem:invoke>\n</atem:function_calls>\n\n"
+      "to=example_tool_name_2.example_function_name_2\n\n"
+      "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2."
+      "example_function_name_2\">\n"
+      "<atem:parameter name=\"example_parameter_2\">This is the value "
+      "for the second parameter\nthat can span\n\"multiple\" lines\n"
+      "</atem:parameter>\n"
+      "<atem:parameter name=\"example_parameter_3\">value_3</atem:"
+      "parameter>\n</atem:invoke>\n</atem:function_calls>\n\n"
+      "Tool Use Constraints:\n"
+      "You can only invoke one tool call in a single message. To "
+      "invoke multiple tools in parallel, emit them across separate "
+      "messages in the same assistant turn, one per message.");
   return true;
 }
 
@@ -362,8 +361,9 @@ void AppendValidRecipients(std::string& out, std::span<const ChatTool> tools) {
     for (const std::string& name : unique) {
       recipients.push_back("\"" + EscHeader(name) + "\"");
     }
-    out.append("- \"tool\" or \"[tool name]\": the name of the tool to "
-               "call.\n");
+    out.append(
+        "- \"tool\" or \"[tool name]\": the name of the tool to "
+        "call.\n");
   }
   recipients.emplace_back("\"user\"");
   out.append(
@@ -469,7 +469,8 @@ bool HasGlimmer15Template(const core::GgufReader& reader) {
   if (!template_str.has_value() || template_str->empty()) {
     return false;
   }
-  const auto* begin = reinterpret_cast<const std::uint8_t*>(template_str->data());
+  const auto* begin =
+      reinterpret_cast<const std::uint8_t*>(template_str->data());
   return crypto::Sha256Hex({begin, template_str->size()}) ==
          kGlimmer15ChatTemplateSha256;
 }

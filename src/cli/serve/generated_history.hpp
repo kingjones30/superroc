@@ -29,7 +29,7 @@ namespace superroc::server {
 /// the client id, and is returned only when the echoed content matches. An
 /// echo that differs in any byte restores nothing and renders as arrived.
 class GeneratedHistory {
- public:
+public:
   static GeneratedHistory& Instance() {
     static GeneratedHistory history;
     return history;
@@ -54,8 +54,7 @@ class GeneratedHistory {
     }
     if (entries_.size() >= kMaxEntries)
       entries_.erase(entries_.begin());
-    entries_.push_back(
-        {key, std::string(content), std::string(thought)});
+    entries_.push_back({key, std::string(content), std::string(thought)});
   }
 
   /// The remembered reasoning for the assistant turn at `assistant_index`
@@ -82,7 +81,7 @@ class GeneratedHistory {
     return std::nullopt;
   }
 
- private:
+private:
   struct Entry {
     std::uint64_t key{0};
     std::string content;
@@ -168,8 +167,7 @@ RestoreGeneratedReasoning(std::span<const tokenization::ChatMessage> messages,
     // behind them.
     if (!turn.thought.empty() || !turn.tool_calls.empty())
       continue;
-    auto thought =
-        GeneratedHistory::Instance().Find(messages, i, client_id);
+    auto thought = GeneratedHistory::Instance().Find(messages, i, client_id);
     // The first replayed turn the memory cannot vouch for diverges from the
     // generated prefix; restoring behind it would build a prompt no client
     // could have produced, so the chain stops here.
