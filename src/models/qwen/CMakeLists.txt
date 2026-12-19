@@ -6,6 +6,7 @@ target_sources(superroc_core PRIVATE
   ${PROJECT_SOURCE_DIR}/src/models/qwen/oracles.cpp
   ${PROJECT_SOURCE_DIR}/src/models/glimmer/glimmer_oracle.cpp
   ${PROJECT_SOURCE_DIR}/src/models/glimmer/glimmer_chat.cpp
+  ${PROJECT_SOURCE_DIR}/src/models/glimmer/glimmer15_chat.cpp  # GLIMMER 1.5
   ${PROJECT_SOURCE_DIR}/src/models/lfm2/lfm2_chat.cpp  # LFM2
   ${PROJECT_SOURCE_DIR}/src/models/flint/flint_chat.cpp
   ${PROJECT_SOURCE_DIR}/src/models/minicpm5/minicpm5_chat.cpp

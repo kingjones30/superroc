@@ -19,6 +19,7 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/model_family.hpp"
+#include "src/models/glimmer/glimmer15_chat.hpp"
 #include "src/models/lfm2/lfm2_chat.hpp"
 #include "src/models/qwen/chat_json.hpp"
 #include "src/models/qwen/control_tokens.hpp"
@@ -672,8 +673,10 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
       return nullptr;
     }
     const std::string sha = TemplateSha256(*template_str);
+    // 1.0 pins, plus the 1.5 template (rendered by Glimmer15Render).
     if (sha != MuseGlimmerTemplateSha256() &&
-        sha != MuseGlimmerTemplateSha256Pretty()) {
+        sha != MuseGlimmerTemplateSha256Pretty() &&
+        sha != kGlimmer15ChatTemplateSha256) {
       if (error_msg != nullptr) {
         *error_msg =
             "muse-glimmer chat template SHA-256 is not the pinned template: " +

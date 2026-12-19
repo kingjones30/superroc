@@ -23,6 +23,7 @@
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
 #include "src/models/flint/flint_chat.hpp"
+#include "src/models/glimmer/glimmer15_chat.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
 #include "src/models/inkling2/inkling2_chat.hpp"
 #include "src/models/lfm2/lfm2_chat.hpp"
@@ -1136,8 +1137,13 @@ std::optional<std::string> RenderChatForModel(
         }
         tokenizer = owned.get();
       }
-      auto rendered = tokenization::GlimmerRender(  // audit J1
-          *tokenizer, span, {}, chat_options, &chat_error, content_spans);
+      auto rendered = tokenization::HasGlimmer15Template(reader)
+                          ? tokenization::Glimmer15Render(  // audit J1
+                                *tokenizer, span, {}, chat_options, &chat_error,
+                                content_spans)
+                          : tokenization::GlimmerRender(  // audit J1
+                                *tokenizer, span, {}, chat_options, &chat_error,
+                                content_spans);
       if (!rendered.has_value()) {
         std::cerr << "Error formatting muse-glimmer chat template: "
                   << chat_error << "\n";

@@ -111,11 +111,19 @@ add_qwen_cpu_test(glimmer_chat_spans_test
 add_qwen_cpu_test(glimmer_tool_render_test
   tests/models/glimmer/glimmer_tool_render_test.cpp
   "cpu;models;qwen;tools")
+# GLIMMER 1.5: Glimmer15Render byte-identical to the pinned 1.5 template's
+# jinja goldens, tokens equal to the GGUF tokenizer's encode (SKIP when
+# GLIMMER15_GGUF is unset).
+add_qwen_cpu_test(glimmer15_render_test
+  tests/models/glimmer/glimmer15_render_test.cpp
+  "cpu;models;glimmer")
+target_compile_definitions(glimmer15_render_test PRIVATE
+  SUPERROC_GLIMMER15_RENDER_GOLDENS=\"${PROJECT_SOURCE_DIR}/tests/models/glimmer/glimmer15_render_golden.json\")
 add_qwen_cpu_test(kat_expert_types_test
   tests/models/qwen/kat_expert_types_test.cpp
   "cpu;models;qwen;audit")
 set_tests_properties(glimmer_chat_spans_test kat_expert_types_test
-  glimmer_tool_render_test PROPERTIES
+  glimmer_tool_render_test glimmer15_render_test PROPERTIES
   SKIP_RETURN_CODE 77)
 
 if (ENGINE_ENABLE_HIP)

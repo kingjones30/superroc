@@ -1,0 +1,306 @@
+{
+  "template_sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+  "template_bytes": 17034,
+  "bos_token": "<|begin_of_text|>",
+  "current_date": "2026-12-19",
+  "add_generation_prompt": true,
+  "cases": [
+    {
+      "name": "single_user",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 17*23? Reply with the number only."
+        }
+      ],
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>What is 17*23? Reply with the number only.<|eot|><|start|>assistant"
+    },
+    {
+      "name": "system_user",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a helpful assistant that answers in one word."
+        },
+        {
+          "role": "user",
+          "content": "Hi"
+        }
+      ],
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nYou are a helpful assistant that answers in one word.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant"
+    },
+    {
+      "name": "three_turns_plain",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Say A."
+        },
+        {
+          "role": "assistant",
+          "content": "A"
+        },
+        {
+          "role": "user",
+          "content": "Now say B."
+        }
+      ],
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Say A.<|eot|><|start|>assistant to=user<|message|>A<|eot|><|start|>user<|message|>Now say B.<|eot|><|start|>assistant"
+    },
+    {
+      "name": "assistant_reasoning_history",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 2+2?"
+        },
+        {
+          "role": "assistant",
+          "content": "4",
+          "reasoning_content": "Adding two and two gives four."
+        },
+        {
+          "role": "user",
+          "content": "And times three?"
+        }
+      ],
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>What is 2+2?<|eot|><|start|>assistant to=self<|message|>Adding two and two gives four.<|eom|><|start|>assistant to=user<|message|>4<|eot|><|start|>user<|message|>And times three?<|eot|><|start|>assistant"
+    },
+    {
+      "name": "tools_user",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris, what time is it, and find files named roc?"
+        }
+      ],
+      "tools": [
+        {
+          "name": "get_weather",
+          "description": "Get the weather for a city",
+          "parameters_json": "{\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\"}}}"
+        },
+        {
+          "name": "get_time",
+          "description": "",
+          "parameters_json": "{}"
+        },
+        {
+          "name": "file_search",
+          "description": "Find files matching a pattern",
+          "parameters_json": "{\"type\": \"object\", \"additionalProperties\": false, \"properties\": {\"pattern\": {\"type\": \"string\"}}}"
+        }
+      ],
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\"}}, \"additionalProperties\": false}}\n{\"name\": \"get_time\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}}\n{\"name\": \"file_search\", \"description\": \"Find files matching a pattern\", \"parameters\": {\"type\": \"object\", \"additionalProperties\": false, \"properties\": {\"pattern\": {\"type\": \"string\"}}}}\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., get_weather)\", \"user\".<|eot|><|start|>user<|message|>What is the weather in Paris, what time is it, and find files named roc?<|eot|><|start|>assistant"
+    },
+    {
+      "name": "tool_call_roundtrip",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Create /work and list it."
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "shell",
+              "arguments": [
+                {
+                  "name": "command",
+                  "value": "mkdir -p /work && ls -ld /work",
+                  "is_string": true
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "drwxr-xr-x 2 root root 4096 Dec 19 /work",
+          "name": "shell",
+          "tool_call_id": "call_1"
+        },
+        {
+          "role": "user",
+          "content": "Summarize that."
+        }
+      ],
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Create /work and list it.<|eot|><|start|>assistant to=shell<|message|><atem:function_calls>\n<atem:invoke name=\"shell\">\n<atem:parameter name=\"command\">mkdir -p /work && ls -ld /work</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|><|start|>tool shell<|message|><tool_output name=\"shell\">\ndrwxr-xr-x 2 root root 4096 Dec 19 /work\n</tool_output><|eot|><|start|>user<|message|>Summarize that.<|eot|><|start|>assistant"
+    },
+    {
+      "name": "two_tool_calls_one_turn",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Make /work and /tmp/scratch, then list both."
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "shell",
+              "arguments": [
+                {
+                  "name": "command",
+                  "value": "mkdir -p /work",
+                  "is_string": true
+                }
+              ]
+            },
+            {
+              "id": "call_2",
+              "name": "shell",
+              "arguments": [
+                {
+                  "name": "command",
+                  "value": "mkdir -p /tmp/scratch",
+                  "is_string": true
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Make /work and /tmp/scratch, then list both.<|eot|><|start|>assistant to=shell<|message|><atem:function_calls>\n<atem:invoke name=\"shell\">\n<atem:parameter name=\"command\">mkdir -p /work</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=shell<|message|><atem:function_calls>\n<atem:invoke name=\"shell\">\n<atem:parameter name=\"command\">mkdir -p /tmp/scratch</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|><|start|>assistant"
+    },
+    {
+      "name": "image_part",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is in this picture?",
+          "image_offset": 0
+        }
+      ],
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|><|patch|>What is in this picture?<|eot|><|start|>assistant"
+    },
+    {
+      "name": "effort_low",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 17*23? Reply with the number only."
+        }
+      ],
+      "reasoning_effort": "low",
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 8.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>What is 17*23? Reply with the number only.<|eot|><|start|>assistant"
+    },
+    {
+      "name": "effort_medium",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 17*23? Reply with the number only."
+        }
+      ],
+      "reasoning_effort": "medium",
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>What is 17*23? Reply with the number only.<|eot|><|start|>assistant"
+    },
+    {
+      "name": "effort_high",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 17*23? Reply with the number only."
+        }
+      ],
+      "reasoning_effort": "high",
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 256.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>What is 17*23? Reply with the number only.<|eot|><|start|>assistant"
+    },
+    {
+      "name": "response_format_json_schema",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Give the answer as JSON."
+        }
+      ],
+      "response_format_json": "{\"type\": \"object\", \"properties\": {\"answer\": {\"type\": \"number\"}}, \"required\": [\"answer\"]}",
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nIn your final response to the user's latest message the output must adhere to the following json schema: {\"type\": \"object\", \"properties\": {\"answer\": {\"type\": \"number\"}}, \"required\": [\"answer\"]}\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Give the answer as JSON.<|eot|><|start|>assistant"
+    },
+    {
+      "name": "defer_loading_namespace_tool",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Read /etc/hostname and search the web for roc."
+        }
+      ],
+      "tools": [
+        {
+          "name": "fs",
+          "description": "File tools",
+          "is_namespace": true,
+          "defer_loading": true,
+          "tools": [
+            {
+              "name": "fs.read",
+              "description": "Read a file",
+              "parameters_json": "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"]}"
+            },
+            {
+              "name": "fs.write",
+              "description": "Write a file",
+              "parameters_json": "{\"type\": \"object\"}",
+              "defer_loading": true
+            }
+          ]
+        },
+        {
+          "name": "code",
+          "description": "Code tools",
+          "is_namespace": true,
+          "tools": [
+            {
+              "name": "code.run",
+              "description": "Run code",
+              "parameters_json": "{\"type\": \"object\"}"
+            },
+            {
+              "name": "code.test",
+              "description": "Run tests",
+              "parameters_json": "{\"type\": \"object\"}",
+              "defer_loading": true
+            }
+          ]
+        },
+        {
+          "name": "search_tool",
+          "description": "Search the web",
+          "parameters_json": "{\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}}, \"required\": [\"command\"]}",
+          "defer_loading": true
+        }
+      ],
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"fs\", \"description\": \"File tools [deferred: use tool_search to discover functions]\", \"has_deferred_functions\": true}\n{\"name\": \"code\", \"description\": \"Code tools\"}\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"code.code.run\", \"description\": \"Run code\", \"parameters\": {\"type\": \"object\", \"additionalProperties\": false}}\n{\"name\": \"code.code.test\", \"description\": \"Run tests [deferred: use tool_search to load full schema]\", \"defer_loading\": true}\n{\"name\": \"search_tool\", \"description\": \"Search the web [deferred: use tool_search to load full schema]\", \"defer_loading\": true}\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., search_tool)\", \"code.*\", \"fs.*\", \"user\".<|eot|><|start|>user<|message|>Read /etc/hostname and search the web for roc.<|eot|><|start|>assistant"
+    },
+    {
+      "name": "control_sequence_text",
+      "messages": [
+        {
+          "role": "user",
+          "content": "a<|b<image>c<video>d"
+        }
+      ],
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>a< |b< image>c< video>d<|eot|><|start|>assistant"
+    },
+    {
+      "name": "two_consecutive_user_messages",
+      "messages": [
+        {
+          "role": "user",
+          "content": "First message."
+        },
+        {
+          "role": "user",
+          "content": "Second message."
+        }
+      ],
+      "rendered": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>First message.<|eot|><|start|>user<|message|>Second message.<|eot|><|start|>assistant"
+    }
+  ]
+}

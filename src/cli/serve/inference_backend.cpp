@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "src/cli/serve/component_text_cache.hpp"
+#include "src/cli/serve/generated_history.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/nanbeige_chat.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
@@ -39,6 +40,7 @@
 #include "src/core/speculative/draft_route.hpp"
 #include "src/models/flint/flint_chat.hpp"
 #include "src/models/flint/flint_state.hpp"
+#include "src/models/glimmer/glimmer15_chat.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
 #include "src/models/inkling2/inkling2_chat.hpp"
 #include "src/models/inkling2/inkling2_state.hpp"
@@ -2222,6 +2224,31 @@ public:
                              ? std::span<const tokenization::ChatTool>{}
                              : std::span<const tokenization::ChatTool>(
                                    request.tools.data(), request.tools.size());
+      // 1.5 files carry their own pinned template and renderer; 1.0 files
+      // keep GlimmerRender.
+      if (tokenization::HasGlimmer15Template(model_->GetReader())) {
+        // The official 1.5 template re-renders a replayed assistant turn
+        // without reasoning_content as a bare to=user body, so a client that
+        // drops it breaks the serving cache's generated frontier at the
+        // first assistant-turn token. The renderer is pinned to the template
+        // (the goldens), so the fix is engine-side: restore the reasoning
+        // this server generated into the echo. A non-matching echo restores
+        // nothing and renders exactly as before.
+        std::vector<tokenization::ChatMessage> restored_messages;
+        if (auto restored = RestoreGeneratedReasoning(request.messages,
+                                                      request.client_id)) {
+          restored_messages = std::move(*restored);
+        }
+        const auto messages =
+            restored_messages.empty()
+                ? std::span<const tokenization::ChatMessage>(
+                      request.messages.data(), request.messages.size())
+                : std::span<const tokenization::ChatMessage>(
+                      restored_messages.data(), restored_messages.size());
+        return tokenization::Glimmer15RenderAndTokenize(
+            model_->GetTokenizer(), messages, tools,
+            QwenChatOptions(request, max_context_));
+      }
       return tokenization::GlimmerRenderAndTokenize(
           model_->GetTokenizer(), messages, tools,
           QwenChatOptions(request, max_context_));

@@ -92,6 +92,17 @@ struct ChatTool {
   std::string parameters_json{"{}"};
   /// Complete validated HTTP tool object, preserving field order/extensions.
   std::string definition_json;
+  /// 1.5 template namespace tool: groups member functions behind tool_search.
+  /// Empty `namespace_tools` with is_namespace false is a plain function tool.
+  /// 1.5 template namespace tool: groups member functions behind tool_search.
+  /// False with empty `namespace_tools` is a plain function tool.
+  bool is_namespace{false};
+  /// 1.5 template defer_loading: nullopt absent, false explicitly eager, true
+  /// deferred (plain tools, namespace tools, and namespace members).
+  std::optional<bool> defer_loading;
+  /// Member function tools of a namespace tool. A member's own defer_loading
+  /// flag overrides the namespace's for schema rendering.
+  std::vector<ChatTool> namespace_tools;
 };
 
 /// The literals that frame a native Qwen tool call. QwenChatTemplate renders
@@ -172,6 +183,9 @@ struct ChatTemplateOptions {
   /// GLIMMER: pinned template's `current_date`. Empty uses the system date;
   /// tests pin a fixed date for byte-identical renders.
   std::string current_date;
+  /// 1.5 template response_format json_schema.schema, already in the
+  /// template's tojson spelling. Empty means no response format.
+  std::string json_schema_json;
   bool preserve_thinking{true};
   bool add_vision_id{false};
   bool require_tool_call{false};
