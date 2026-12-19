@@ -55,7 +55,15 @@ void Inkling2WmmaPrefillAttention(
     std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t head_dim,
     std::uint32_t rel_dims, std::uint32_t extent, std::uint32_t T,
     std::uint32_t pos0, std::uint32_t plane_rows, std::uint32_t ring,
-    std::uint32_t window, hipStream_t stream);
+    std::uint32_t window, hipStream_t stream, const float* gate = nullptr,
+    __half* out16 = nullptr);
+
+// True when this prompt-attention launch takes the transposed kernel, the
+// only form that runs the gated f16 epilogue. Same conditions as the
+// launcher's transposed branch.
+bool Inkling2PrefillAttnBf16(std::uint32_t heads, std::uint32_t kv_heads,
+                             std::uint32_t head_dim, std::uint32_t rel_dims,
+                             std::uint32_t extent, std::uint32_t window);
 
 // same contract as Inkling2WmmaPrefillAttention, plus an explicit key
 // sweep bound. bound_loop = true stops each block's sweep at its latest
@@ -73,7 +81,9 @@ void Inkling2PrefillAttentionT(const float* q, const __half* k_planes,
                                float* out, std::uint32_t extent,
                                std::uint32_t T, std::uint32_t pos0,
                                std::uint32_t plane_rows, std::uint32_t ring,
-                               std::uint32_t window, hipStream_t stream);
+                               std::uint32_t window, hipStream_t stream,
+                               const float* gate = nullptr,
+                               __half* out16 = nullptr);
 /// SUPERROC_INK_ATTN_T=1 (read per call).
 bool Inkling2AttnTOn();
 /// Transposed-kernel launches so far in this process.
@@ -85,7 +95,8 @@ void Inkling2WmmaPrefillAttentionVariant(
     std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t head_dim,
     std::uint32_t rel_dims, std::uint32_t extent, std::uint32_t T,
     std::uint32_t pos0, std::uint32_t plane_rows, std::uint32_t ring,
-    std::uint32_t window, hipStream_t stream, bool bound_loop);
+    std::uint32_t window, hipStream_t stream, bool bound_loop,
+    const float* gate = nullptr, __half* out16 = nullptr);
 
 // Writes the K and V rows of one token into a slot's F16 head-major planes
 // ([head][row][head_dim], V planes separate) at `row`, converting from F32.

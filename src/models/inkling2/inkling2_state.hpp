@@ -213,6 +213,15 @@ struct KvGeometry {
 /// rows every local (sliding-window) ring must hold beyond the window.
 [[nodiscard]] inline std::uint32_t Inkling2PrefillChunk() {
   static const std::uint32_t kChunk = [] {
+    // Experimental larger prompt passes. Keep the legacy variable's
+    // fallback unchanged. KV ring allocation uses this same helper.
+    const char* large = std::getenv("SUPERROC_INK_LARGE_PASS");
+    if (large != nullptr && std::strcmp(large, "12288") == 0) {
+      return std::uint32_t{12288};
+    }
+    if (large != nullptr && std::strcmp(large, "8192") == 0) {
+      return std::uint32_t{8192};
+    }
     const char* env = std::getenv("SUPERROC_INK_PREFILL_CHUNK");
     if (env != nullptr && std::strcmp(env, "4096") == 0) {
       return std::uint32_t{4096};

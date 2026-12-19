@@ -2059,6 +2059,7 @@ constexpr std::uint32_t kTWavesPerHead = kTWaves / kWmmaGqa;
 constexpr std::uint32_t kTRows = kTWavesPerHead * kTQ;
 constexpr std::uint32_t kTThreads = kTWaves * 32;
 
+template <int kInterior = 0>
 __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
     const float* __restrict__ q, const __half* __restrict__ k_planes,
     const __half* __restrict__ v_planes, const float* __restrict__ r,
@@ -2066,7 +2067,14 @@ __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
     float* __restrict__ out,
     std::uint32_t start_pos, std::uint32_t batch_size,
     std::uint32_t plane_rows, std::uint32_t ring, std::uint32_t window,
-    std::uint32_t extent) {
+    std::uint32_t extent, const float* __restrict__ gate,
+    __half* __restrict__ out16) {
+  if constexpr (kInterior == 4) {
+    // First pass fits on the plane. No address wraps, including local layers.
+    start_pos = 0;
+    ring = 0;
+    extent = 1024;  // Already enforced by the transposed attention launcher.
+  }
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t lane = tid & 31U;
   const std::uint32_t wave = tid >> 5U;
@@ -2082,7 +2090,10 @@ __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
   }
 
   __shared__ __align__(16) __half ks[kTKeys * kTKStride];
-  __shared__ __align__(16) __half vt[kWmmaHeadDim * kTVtStride];
+  // At mode 3, swap 16-half groups every two V rows.
+  // Remove row padding and distribute accesses over four banks. Keep each LDS vector aligned.
+  constexpr unsigned vtPitch = kInterior == 3 ? kTKeys : kTVtStride;
+  __shared__ __align__(16) __half vt[kWmmaHeadDim * vtPitch];
   __shared__ float gl[kTWaves][kTGTiles * 16][16];
 
   const std::uint32_t wq0 = t0 + (wave % kTWavesPerHead) * kTQ;
@@ -2206,7 +2217,7 @@ __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
       const auto* packed = reinterpret_cast<const __half*>(&vpre[j]);
 #pragma unroll
       for (std::uint32_t e = 0; e < 8; ++e) {
-        vt[(d8 + e) * kTVtStride + key_l] = packed[e];
+        vt[(d8 + e) * vtPitch + (key_l ^ (kInterior == 3 ? (((d8 + e) & 2) << 3) : 0))] = packed[e];
       }
     }
     __syncthreads();
@@ -2261,27 +2272,61 @@ __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
 
     float x[2][8];
     float tile_max = -INFINITY;
-#pragma unroll
-    for (std::uint32_t j = 0; j < 2; ++j) {
-      // The band value is read for every key (its row is 0..46, inside the
-      // wave's table; on a tile without the band it is stale or never
-      // written and the select drops it) and added by a select instead of a
-      // branch. Contraction is off so the scale and the band add stay two
-      // roundings: the branch kept them in separate blocks, where the
-      // default contraction cannot fuse them.
+    // When all 16 queries can see the complete 32-key tile, the nearest
+    // and furthest distances decide whether the whole wave needs the band.
+    // Keep the original per-element checks on partial tiles, at both window
+    // edges and where a tile straddles the 1024-distance boundary.
+    const bool interior = kInterior != 0 && batch_size - wq0 >= kTQ &&
+                          kt <= wp_lo && wp_lo - kt >= kTKeys - 1 &&
+                          (!window || wp_hi - kt < window);
+    if (interior && !band_on) {
 #pragma clang fp contract(off)
 #pragma unroll
-      for (std::uint32_t i = 0; i < 8; ++i) {
-        const std::uint32_t l = j * 16 + 2 * i + half_id;
-        const std::uint32_t key = kt + l;
-        const bool valid =
-            live && key <= p && key < context_end && key >= wb;
-        float s = s_acc[j][i] * kTScoreScale;
-        const float gv = gl[wave][sub + (kTKeys - 1) - l][sub];
-        s = (band_on && valid && p - key < extent) ? s + gv : s;
-        // A non-finite score takes weight 0, as in the default kernel.
-        x[j][i] = (valid && isfinite(s)) ? s * kTLog2e : -INFINITY;
-        tile_max = fmaxf(tile_max, x[j][i]);
+      for (std::uint32_t j = 0; j < 2; ++j) {
+#pragma unroll
+        for (std::uint32_t i = 0; i < 8; ++i) {
+          const float s = s_acc[j][i] * kTScoreScale;
+          x[j][i] = isfinite(s) ? s * kTLog2e : -INFINITY;
+          tile_max = fmaxf(tile_max, x[j][i]);
+        }
+      }
+    } else if (interior && wp_hi - kt < extent) {
+#pragma clang fp contract(off)
+#pragma unroll
+      for (std::uint32_t j = 0; j < 2; ++j) {
+#pragma unroll
+        for (std::uint32_t i = 0; i < 8; ++i) {
+          const std::uint32_t l = j * 16 + 2 * i + half_id;
+          const float gv = gl[wave][sub + (kTKeys - 1) - l][sub];
+          float s = s_acc[j][i] * kTScoreScale;
+          s += gv;
+          x[j][i] = isfinite(s) ? s * kTLog2e : -INFINITY;
+          tile_max = fmaxf(tile_max, x[j][i]);
+        }
+      }
+    } else {
+#pragma unroll
+      for (std::uint32_t j = 0; j < 2; ++j) {
+        // The band value is read for every key (its row is 0..46, inside the
+        // wave's table; on a tile without the band it is stale or never
+        // written and the select drops it) and added by a select instead of a
+        // branch. Contraction is off so the scale and the band add stay two
+        // roundings: the branch kept them in separate blocks, where the
+        // default contraction cannot fuse them.
+#pragma clang fp contract(off)
+#pragma unroll
+        for (std::uint32_t i = 0; i < 8; ++i) {
+          const std::uint32_t l = j * 16 + 2 * i + half_id;
+          const std::uint32_t key = kt + l;
+          const bool valid =
+              live && key <= p && key < context_end && key >= wb;
+          float s = s_acc[j][i] * kTScoreScale;
+          const float gv = gl[wave][sub + (kTKeys - 1) - l][sub];
+          s = (band_on && valid && p - key < extent) ? s + gv : s;
+          // A non-finite score takes weight 0, as in the default kernel.
+          x[j][i] = (valid && isfinite(s)) ? s * kTLog2e : -INFINITY;
+          tile_max = fmaxf(tile_max, x[j][i]);
+        }
       }
     }
     tile_max = fmaxf(tile_max, __shfl_xor(tile_max, 16));
@@ -2292,19 +2337,46 @@ __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
     const float alpha = (m_run == -INFINITY) ? 0.0F : exp2f(m_run - m_use);
     float psum = 0.0F;
     inkling2_wmma_v16h pf[2];
+    if constexpr (kInterior >= 2) {
+      // Two FP16 weights per lane exchange. Retain the original FP32 sum
+      // sequence. Each half-wave assembles the same even/odd key pairs.
+      using Pair = __attribute__((__vector_size__(4))) _Float16;
+      using Words = __attribute__((__vector_size__(32))) unsigned;
+      const unsigned order = half_id ? 0x01000504U : 0x05040100U;
 #pragma unroll
-    for (std::uint32_t j = 0; j < 2; ++j) {
+      for (std::uint32_t j = 0; j < 2; ++j) {
+        Words words;
 #pragma unroll
-      for (std::uint32_t i = 0; i < 8; ++i) {
-        const float pv =
-            x[j][i] == -INFINITY ? 0.0F : exp2f(x[j][i] - m_use);
-        psum += pv;
-        const float other = __shfl_xor(pv, 16);
-        // keys 2i + half_id (mine) and 2i + 1 - half_id (partner)
-        const float lo = half_id != 0 ? other : pv;
-        const float hi = half_id != 0 ? pv : other;
-        pf[j][2 * i] = static_cast<_Float16>(lo);
-        pf[j][2 * i + 1] = static_cast<_Float16>(hi);
+        for (std::uint32_t i = 0; i < 8; i += 2) {
+          Pair pair;
+#pragma unroll
+          for (std::uint32_t e = 0; e < 2; ++e) {
+            const float score = x[j][i + e];
+            const float pv = score == -INFINITY ? 0.0F : exp2f(score - m_use);
+            psum += pv;
+            pair[e] = static_cast<_Float16>(pv);
+          }
+          const unsigned mine = __builtin_bit_cast(unsigned, pair);
+          const unsigned other = __shfl_xor(mine, 16);
+          words[i] = __builtin_amdgcn_perm(other, mine, order);
+          words[i + 1] = __builtin_amdgcn_perm(other, mine, order + 0x02020202U);
+        }
+        pf[j] = __builtin_bit_cast(inkling2_wmma_v16h, words);
+      }
+    } else {
+#pragma unroll
+      for (std::uint32_t j = 0; j < 2; ++j) {
+#pragma unroll
+        for (std::uint32_t i = 0; i < 8; ++i) {
+          const float pv = x[j][i] == -INFINITY ? 0.0F : exp2f(x[j][i] - m_use);
+          psum += pv;
+          const float other = __shfl_xor(pv, 16);
+          // keys 2i + half_id (mine) and 2i + 1 - half_id (partner)
+          const float lo = half_id != 0 ? other : pv;
+          const float hi = half_id != 0 ? pv : other;
+          pf[j][2 * i] = static_cast<_Float16>(lo);
+          pf[j][2 * i + 1] = static_cast<_Float16>(hi);
+        }
       }
     }
     psum += __shfl_xor(psum, 16);
@@ -2319,7 +2391,7 @@ __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
 #pragma unroll
       for (std::uint32_t j = 0; j < 2; ++j) {
         const inkling2_wmma_v16h vf = Inkling2LoadFrag(
-            &vt[(dt * 16 + sub) * kTVtStride + j * 16]);
+            &vt[(dt * 16 + sub) * vtPitch + (j * 16 ^ (kInterior == 3 ? ((sub & 2) << 3) : 0))]);
         o_acc[dt] = Inkling2Wmma(vf, pf[j], o_acc[dt]);
       }
     }
@@ -2338,7 +2410,37 @@ __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
   for (std::uint32_t dt = 0; dt < kWmmaKSteps; ++dt) {
 #pragma unroll
     for (std::uint32_t i = 0; i < 8; ++i) {
-      out_row[dt * 16 + 2 * i + half_id] = o_acc[dt][i] * inv;
+      const std::uint32_t col = dt * 16 + 2 * i + half_id;
+      if (out16 != nullptr) {
+#pragma clang fp contract(off)
+        {
+          const std::size_t idx =
+              (static_cast<std::size_t>(qt) * kWmmaHq + h) * kWmmaHeadDim +
+              col;
+          // The separate store writes this value, reloads it, multiplies by
+          // the sigmoid, and converts. Each empty asm keeps that F32 result
+          // in a register: the product stays v_mul_f32 and the store stays
+          // v_cvt_f16_f32. Folding the product into one mixed multiply rounds
+          // once and does not match. The gate rows are F32 here (the 16-bit
+          // gate formats belong to a switch that is not ported).
+          float v = o_acc[dt][i] * inv;
+#if defined(__clang__)
+          asm volatile("" : "+v"(v));
+#endif
+          const float graw = gate[idx];
+          float s = 1.0F / (1.0F + expf(-graw));
+#if defined(__clang__)
+          asm volatile("" : "+v"(s));
+#endif
+          float p = v * s;
+#if defined(__clang__)
+          asm volatile("" : "+v"(p));
+#endif
+          out16[idx] = __float2half_rn(p);
+        }
+      } else {
+        out_row[col] = o_acc[dt][i] * inv;
+      }
     }
   }
 }
@@ -2470,6 +2572,15 @@ bool Inkling2AttnTOn() {
   return e != nullptr && std::strcmp(e, "1") == 0;
 }
 
+bool Inkling2PrefillAttnBf16(std::uint32_t heads, std::uint32_t kv_heads,
+                             std::uint32_t head_dim, std::uint32_t rel_dims,
+                             std::uint32_t extent, std::uint32_t window) {
+  return Inkling2AttnProbeOnce() == 0 && Inkling2AttnTOn() &&
+         heads == kWmmaHq && kv_heads == kWmmaHkv &&
+         head_dim == kWmmaHeadDim && rel_dims == 16 && extent == 1024 &&
+         (window == 0 || window >= 1024);
+}
+
 // Launches of the transposed kernel since the process started (tests and
 // the quality gate read it to prove the new path ran).
 std::uint64_t& Inkling2AttnTLaunches() {
@@ -2483,7 +2594,8 @@ void Inkling2PrefillAttentionT(const float* q, const __half* k_planes,
                                float* out, std::uint32_t extent,
                                std::uint32_t T, std::uint32_t pos0,
                                std::uint32_t plane_rows, std::uint32_t ring,
-                               std::uint32_t window, hipStream_t stream) {
+                               std::uint32_t window, hipStream_t stream,
+                               const float* gate, __half* out16) {
   if (T == 0) {
     return;
   }
@@ -2510,10 +2622,46 @@ void Inkling2PrefillAttentionT(const float* q, const __half* k_planes,
                              "alloc failed");
   }
   Inkling2BiasF16ConvertKernel<<<64, 256, 0, stream>>>(bias, bias16);
-  const dim3 grid((T + kTRows - 1) / kTRows, kWmmaHkv);
-  InkAttnTKernel<<<grid, kTThreads, 0, stream>>>(
-      q, k_planes, v_planes, r, bias16, sinks, out, pos0, T, plane_rows, ring,
-      window, extent);
+  const auto tiles = (T + kTRows - 1) / kTRows;
+  const char* opt = std::getenv("SUPERROC_INK_ATTN_INTERIOR");
+  const int mode = opt && (opt[0] == '1' || opt[0] == '2' || opt[0] == '3' || opt[0] == '4') && !opt[1]
+                       ? opt[0] - '0'
+                       : 0;
+  if (mode != 0) {
+    static const bool reported = [mode] {
+      std::fprintf(stderr, "[ink] transposed attention interior mode=%d\n", mode);
+      return true;
+    }();
+    (void)reported;
+    const dim3 grid(tiles, kWmmaHkv);
+    if (mode == 1) {
+      InkAttnTKernel<1><<<grid, kTThreads, 0, stream>>>(
+          q, k_planes, v_planes, r, bias16, sinks, out, pos0, T, plane_rows,
+          ring, window, extent, gate, out16);
+    } else if (mode == 4 && pos0 == 0 && T <= plane_rows) {
+      static const bool first = [] {
+        std::fprintf(stderr, "[ink] attention unwrapped initial pass\n");
+        return true;
+      }();
+      (void)first;
+      InkAttnTKernel<4><<<grid, kTThreads, 0, stream>>>(
+          q, k_planes, v_planes, r, bias16, sinks, out, pos0, T, plane_rows,
+          ring, window, extent, gate, out16);
+    } else if (mode == 3) {
+      InkAttnTKernel<3><<<grid, kTThreads, 0, stream>>>(
+          q, k_planes, v_planes, r, bias16, sinks, out, pos0, T, plane_rows,
+          ring, window, extent, gate, out16);
+    } else {
+      InkAttnTKernel<2><<<grid, kTThreads, 0, stream>>>(
+          q, k_planes, v_planes, r, bias16, sinks, out, pos0, T, plane_rows,
+          ring, window, extent, gate, out16);
+    }
+  } else {
+    const dim3 grid(tiles, kWmmaHkv);
+    InkAttnTKernel<<<grid, kTThreads, 0, stream>>>(
+        q, k_planes, v_planes, r, bias16, sinks, out, pos0, T, plane_rows, ring,
+        window, extent, gate, out16);
+  }
   PrefillCheckLaunch("InkAttnTKernel");
   if (Inkling2AttnTLaunches()++ == 0) {
     std::fprintf(stderr, "[ink] transposed prompt attention in use\n");
@@ -2526,7 +2674,8 @@ void Inkling2WmmaPrefillAttentionVariant(
     std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t head_dim,
     std::uint32_t rel_dims, std::uint32_t extent, std::uint32_t T,
     std::uint32_t pos0, std::uint32_t plane_rows, std::uint32_t ring,
-    std::uint32_t window, hipStream_t stream, bool bound_loop) {
+    std::uint32_t window, hipStream_t stream, bool bound_loop,
+    const float* gate, __half* out16) {
   if (T == 0) {
     return;
   }
@@ -2571,11 +2720,11 @@ void Inkling2WmmaPrefillAttentionVariant(
   // The transposed kernel converts 1024 band rows: it takes the layers whose
   // band table has at least that many (extent 1024; a window slot's table
   // has `window` rows). Other shapes keep today's kernels.
-  if (raw_probe == 0 && Inkling2AttnTOn() && extent == 1024 &&
-      (window == 0 || window >= 1024)) {
+  if (Inkling2PrefillAttnBf16(heads, kv_heads, head_dim, rel_dims, extent,
+                              window)) {
     Inkling2PrefillAttentionT(q, k_planes, v_planes, r, bias, sinks, out,
                               extent, T, pos0, plane_rows, ring, window,
-                              stream);
+                              stream, gate, out16);
     return;
   }
   const int band = Inkling2AttnBandMma() ? 1 : 0;
@@ -2732,11 +2881,13 @@ void Inkling2WmmaPrefillAttention(
     std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t head_dim,
     std::uint32_t rel_dims, std::uint32_t extent, std::uint32_t T,
     std::uint32_t pos0, std::uint32_t plane_rows, std::uint32_t ring,
-    std::uint32_t window, hipStream_t stream) {
+    std::uint32_t window, hipStream_t stream, const float* gate,
+    __half* out16) {
   Inkling2WmmaPrefillAttentionVariant(q, k_planes, v_planes, r, bias, sinks,
                                      out, heads, kv_heads, head_dim, rel_dims,
                                      extent, T, pos0, plane_rows, ring, window,
-                                     stream, !Inkling2AttnFullSweepOnce());
+                                     stream, !Inkling2AttnFullSweepOnce(),
+                                     gate, out16);
 }
 
 }  // namespace superroc::hip

@@ -156,7 +156,8 @@ int InkMoeF16Pipeline(
     const void* gate_up, const void* down,
     superroc::models::qwen38_flash_next::rocm::WeightType type, const float* x,
     const int* ids, const float* weights, int n, int n_used, int n_expert,
-    int k, int n_ff, float beta, float lb, float* y, hipStream_t stream);
+    int k, int n_ff, float beta, float lb, float* y, hipStream_t stream,
+    const __half* x16_ready = nullptr);
 
 // The attention prologue's six separate launches (q/k L2 clip, v per-head
 // RMS, rel L2 clip, tau scale on q and rel), exposed for the exact test.

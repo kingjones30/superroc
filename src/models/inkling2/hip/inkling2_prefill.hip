@@ -1404,6 +1404,115 @@ __global__ void PrefillMoeTopKKernel(const float* prob, const float* sel,
   }
 }
 
+bool InkEnvIs1(const char* name) {
+  const char* e = std::getenv(name);
+  return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
+
+// SUPERROC_INK_CONV_V3=1, read once. Unset keeps today's kernels.
+bool InkConvV3On() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_CONV_V3");
+    const bool v = e != nullptr && e[0] == '1' && e[1] == '\0';
+    if (v) {
+      std::fprintf(stderr, "[ink] conv v3\n");
+    }
+    return v;
+  }();
+  return on;
+}
+
+// SUPERROC_INK_CONV_V4=1, read once. Unset keeps today's kernels. Set
+// selects the V3-shaped launches below (V3 remains the fallback when the
+// V4 shape does not fit).
+bool InkConvV4On() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_CONV_V4");
+    const bool v = e != nullptr && e[0] == '1' && e[1] == '\0';
+    if (v) {
+      std::fprintf(stderr, "[ink] conv v4\n");
+    }
+    return v;
+  }();
+  return on;
+}
+
+// One wave per row, eight rows per block. Selection uses the same strict >
+// and lower-index tie break; lane 0 sums weights in u order and scales.
+__global__ void PrefillMoeTopKV2Kernel(const float* prob, const float* sel,
+                                       int* ids, float* weights,
+                                       std::uint32_t n_expert,
+                                       std::uint32_t n_used, float w_scale,
+                                       float norm_eps, std::uint32_t n) {
+  const std::uint32_t wave = threadIdx.x >> 5u;
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t row = blockIdx.x * 8u + wave;
+  if (row >= n) {
+    return;
+  }
+  constexpr int kMaxLocal = 8;
+  float prob_l[kMaxLocal];
+  float sel_l[kMaxLocal];
+  int idx_l[kMaxLocal];
+  int taken_l[kMaxLocal];
+  int nloc = 0;
+  for (std::uint32_t e = lane; e < n_expert && nloc < kMaxLocal; e += 32u) {
+    const std::size_t i =
+        static_cast<std::size_t>(row) * n_expert + e;
+    prob_l[nloc] = prob[i];
+    sel_l[nloc] = sel[i];
+    idx_l[nloc] = static_cast<int>(e);
+    taken_l[nloc] = 0;
+    ++nloc;
+  }
+  int* out_ids = ids + static_cast<std::size_t>(row) * n_used;
+  float* out_w = weights + static_cast<std::size_t>(row) * n_used;
+  float sum = 0.0F;
+  for (std::uint32_t u = 0; u < n_used; ++u) {
+    float best_v = -3.402823466e+38F;
+    int best_i = 1 << 30;
+    for (int j = 0; j < nloc; ++j) {
+      if (taken_l[j] == 0) {
+        const float b_val = sel_l[j];
+        const int b_idx = idx_l[j];
+        if (b_val > best_v || (b_val == best_v && b_idx < best_i)) {
+          best_v = b_val;
+          best_i = b_idx;
+        }
+      }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+      const float o_val = __shfl_xor(best_v, off);
+      const int o_idx = __shfl_xor(best_i, off);
+      if (o_val > best_v || (o_val == best_v && o_idx < best_i)) {
+        best_v = o_val;
+        best_i = o_idx;
+      }
+    }
+    float contrib = 0.0F;
+    for (int j = 0; j < nloc; ++j) {
+      if (idx_l[j] == best_i) {
+        contrib = prob_l[j];
+        taken_l[j] = 1;
+      }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+      contrib += __shfl_xor(contrib, off);
+    }
+    if (lane == 0) {
+      out_ids[u] = best_i;
+      out_w[u] = contrib;
+      sum += contrib;
+    }
+  }
+  if (lane == 0) {
+    const float scale = w_scale / (sum + norm_eps);
+    for (std::uint32_t u = 0; u < n_used; ++u) {
+      out_w[u] *= scale;
+    }
+  }
+}
+
 void LaunchPrefillMoeTopK(const float* prob, const float* sel, int* ids,
                           float* weights, std::uint32_t n_expert,
                           std::uint32_t n_used, float w_scale, float norm_eps,
@@ -1414,6 +1523,14 @@ void LaunchPrefillMoeTopK(const float* prob, const float* sel, int* ids,
   if (n_expert == 0 || n_expert > 256) {
     throw std::runtime_error(
         "inkling2 prefill: batched router needs 1..256 experts");
+  }
+  const bool v2 = InkEnvIs1("SUPERROC_INK_TOPK_V2");
+  if (v2) {
+    const unsigned blocks = (n + 7u) / 8u;
+    PrefillMoeTopKV2Kernel<<<blocks, 256, 0, stream>>>(
+        prob, sel, ids, weights, n_expert, n_used, w_scale, norm_eps, n);
+    HIP_CHECK(hipGetLastError());
+    return;
   }
   PrefillMoeTopKKernel<<<n, 256, 0, stream>>>(prob, sel, ids, weights,
                                               n_expert, n_used, w_scale,
@@ -1581,6 +1698,257 @@ __global__ void PrefillConvStateKernel(const float* x, float* state,
   }
 }
 
+// One token per block row and 256 channels per block column. The element
+// body matches PrefillConvChunkKernel, without the 64-bit index division.
+// (The other tree's 16-bit y stores belong to a switch that is not ported;
+// the store here is that kernel's float store verbatim.)
+__global__ void PrefillConvChunkV3Kernel(const float* x, float* state,
+                                         std::uint32_t seg_offset,
+                                         const float* conv_w, const float* tap,
+                                         std::uint32_t head_channels, float* y,
+                                         std::uint32_t channels,
+                                         std::uint32_t width, float inv,
+                                         std::uint32_t n, float* row_state_out,
+                                         std::size_t row_state_stride,
+                                         const float* resid_or_null) {
+  const std::uint32_t c = blockIdx.x * 256u + threadIdx.x;
+  const std::uint32_t t = blockIdx.y;
+  if (c >= channels || t >= n) {
+    return;
+  }
+  const std::size_t idx = static_cast<std::size_t>(t) * channels + c;
+  float hist[7];
+  for (std::uint32_t j = 0; j + 1 < width; ++j) {
+    const std::int64_t r = static_cast<std::int64_t>(t) -
+                           static_cast<std::int64_t>(width - 1) +
+                           static_cast<std::int64_t>(j);
+    hist[j] =
+        r >= 0
+            ? x[static_cast<std::size_t>(r) * channels + c]
+            : state[(static_cast<std::size_t>(seg_offset) + c) * (width - 1) +
+                    static_cast<std::size_t>(r + width - 1)];
+  }
+  const float* w = conv_w + static_cast<std::size_t>(c) * width;
+  const float current =
+      x[static_cast<std::size_t>(t) * channels + c];
+  float acc = w[width - 1] * current;
+  for (std::uint32_t lag = 0; lag + 1 < width; ++lag) {
+    acc += w[lag] * hist[lag];
+  }
+  if (tap != nullptr) {
+    const float* taps =
+        tap + (static_cast<std::size_t>(t) * (channels / head_channels) +
+               c / head_channels) *
+                  width;
+    for (std::uint32_t lag = 0; lag < width; ++lag) {
+      const float window = lag == 0 ? current : hist[width - 1 - lag];
+      acc += taps[lag] * window;
+    }
+  }
+  // conv + residual (SUPERROC_INK_LOOP_FUSE=1, resid_or_null set): the epilogue also
+  // folds BatchedResidualAddKernel (out = a + b, a plain add) into the store,
+  // so y is the residual stream itself: y[idx] = resid[idx] + (current + acc)
+  // * inv, each rounding exactly as the conv store followed by the residual
+  // kernel. The block reads and writes only its own y element (the conv input
+  // is x), so nothing races. fp contract(off) inside the block keeps that add
+  // a separate rounding (no fma with the * inv); the acc chain above keeps
+  // today's contraction. resid_or_null == null is today's store verbatim.
+  const float yv = (current + acc) * inv;
+  {
+#pragma clang fp contract(off)
+    if (resid_or_null != nullptr) {
+      y[idx] = resid_or_null[idx] + yv;
+    } else {
+      y[idx] = yv;
+    }
+  }
+  float nhist[7];
+  for (std::uint32_t j = 0; j + 1 < width - 1; ++j) {
+    nhist[j] = hist[j + 1];
+  }
+  if (width >= 2) {
+    nhist[width - 2] = current;
+  }
+  if (row_state_out != nullptr) {
+    for (std::uint32_t j = 0; j + 1 < width; ++j) {
+      row_state_out[static_cast<std::size_t>(t) * row_state_stride +
+                    (static_cast<std::size_t>(seg_offset) + c) * (width - 1) +
+                    j] = nhist[j];
+    }
+  }
+
+}
+
+__device__ __forceinline__ float4 InkLd4(const float* p) {
+  return *reinterpret_cast<const float4*>(p);
+}
+
+// Four contiguous channels. In-range rows come from x (one float4). A row
+// before the chunk comes from state, which is channel-major with inner
+// length 3, so those four values are scalar loads.
+__device__ __forceinline__ float4 InkHist4(const float* x, const float* state,
+                                           std::uint32_t channels,
+                                           std::uint32_t seg, std::uint32_t c0,
+                                           std::int64_t r) {
+  if (r >= 0) {
+    return InkLd4(x + static_cast<std::size_t>(r) * channels + c0);
+  }
+  float4 v;
+  constexpr std::uint32_t H = 3u;
+  const std::uint32_t slot = static_cast<std::uint32_t>(r + 3);
+  v.x = state[(static_cast<std::size_t>(seg) + c0) * H + slot];
+  v.y = state[(static_cast<std::size_t>(seg) + c0 + 1u) * H + slot];
+  v.z = state[(static_cast<std::size_t>(seg) + c0 + 2u) * H + slot];
+  v.w = state[(static_cast<std::size_t>(seg) + c0 + 3u) * H + slot];
+  return v;
+}
+
+// Width 4. The plain statements contract into a different product order
+// than the one-channel kernel (that kernel's first op is a standalone
+// multiply of current by w[3], then fused adds). Pin that sequence:
+// mul(current, w[3]); fma(hist[lag], w[lag]) for lag 0,1,2; then the tap
+// loop with lag 0 window = current and lag k window = hist[3-k]; then
+// yv = inv * (current + acc) as a standalone add and a standalone mul.
+// Weights and taps stay scalar loads, one channel at a time.
+__device__ __forceinline__ float InkConv4(float cur, float h0, float h1,
+                                         float h2, const float* w,
+                                         const float* taps, float inv) {
+  float acc = __fmul_rn(cur, w[3]);
+  acc = __fmaf_rn(h0, w[0], acc);
+  acc = __fmaf_rn(h1, w[1], acc);
+  acc = __fmaf_rn(h2, w[2], acc);
+  if (taps != nullptr) {
+    acc = __fmaf_rn(cur, taps[0], acc);
+    acc = __fmaf_rn(h2, taps[1], acc);
+    acc = __fmaf_rn(h1, taps[2], acc);
+    acc = __fmaf_rn(h0, taps[3], acc);
+  }
+  const float summed = __fadd_rn(cur, acc);
+  return __fmul_rn(inv, summed);
+}
+
+__device__ __forceinline__ void InkRow3(float* row, std::size_t stride,
+                                       std::uint32_t t, std::uint32_t seg,
+                                       std::uint32_t c, float h1, float h2,
+                                       float cur) {
+  if (row == nullptr) {
+    return;
+  }
+  const std::size_t base = static_cast<std::size_t>(t) * stride +
+                           (static_cast<std::size_t>(seg) + c) * 3u;
+  row[base] = h1;
+  row[base + 1u] = h2;
+  row[base + 2u] = cur;
+}
+
+__device__ __forceinline__ const float* InkTapsAt(
+    const float* tap, std::uint32_t t, std::uint32_t channels,
+    std::uint32_t head_channels, std::uint32_t c, std::uint32_t width) {
+  if (tap == nullptr) {
+    return nullptr;
+  }
+  return tap + (static_cast<std::size_t>(t) * (channels / head_channels) +
+                c / head_channels) *
+                   width;
+}
+
+// Width 4. Returns the four conv outputs and writes each channel's new
+// history: nhist = hist[1], hist[2], current.
+__device__ __forceinline__ float4 InkConvChannels4(
+    const float* x, const float* state, const float* conv_w, const float* tap,
+    std::uint32_t channels, std::uint32_t seg, std::uint32_t head_channels,
+    std::uint32_t c0, std::uint32_t t, std::uint32_t width, float inv,
+    float* row, std::size_t stride) {
+  const float4 h0 =
+      InkHist4(x, state, channels, seg, c0, static_cast<std::int64_t>(t) - 3);
+  const float4 h1 =
+      InkHist4(x, state, channels, seg, c0, static_cast<std::int64_t>(t) - 2);
+  const float4 h2 =
+      InkHist4(x, state, channels, seg, c0, static_cast<std::int64_t>(t) - 1);
+  const float4 cur = InkLd4(x + static_cast<std::size_t>(t) * channels + c0);
+  float4 yv;
+  yv.x = InkConv4(cur.x, h0.x, h1.x, h2.x,
+                  conv_w + static_cast<std::size_t>(c0) * width,
+                  InkTapsAt(tap, t, channels, head_channels, c0, width), inv);
+  yv.y = InkConv4(
+      cur.y, h0.y, h1.y, h2.y,
+      conv_w + static_cast<std::size_t>(c0 + 1u) * width,
+      InkTapsAt(tap, t, channels, head_channels, c0 + 1u, width), inv);
+  yv.z = InkConv4(
+      cur.z, h0.z, h1.z, h2.z,
+      conv_w + static_cast<std::size_t>(c0 + 2u) * width,
+      InkTapsAt(tap, t, channels, head_channels, c0 + 2u, width), inv);
+  yv.w = InkConv4(
+      cur.w, h0.w, h1.w, h2.w,
+      conv_w + static_cast<std::size_t>(c0 + 3u) * width,
+      InkTapsAt(tap, t, channels, head_channels, c0 + 3u, width), inv);
+  InkRow3(row, stride, t, seg, c0, h1.x, h2.x, cur.x);
+  InkRow3(row, stride, t, seg, c0 + 1u, h1.y, h2.y, cur.y);
+  InkRow3(row, stride, t, seg, c0 + 2u, h1.z, h2.z, cur.z);
+  InkRow3(row, stride, t, seg, c0 + 3u, h1.w, h2.w, cur.w);
+  return yv;
+}
+
+__device__ __forceinline__ void InkStoreY1(float* y, std::size_t idx, float yv,
+                                          const float* resid) {
+  if (y == nullptr) {
+    return;
+  }
+  {
+#pragma clang fp contract(off)
+    if (resid != nullptr) {
+      y[idx] = resid[idx] + yv;
+    } else {
+      y[idx] = yv;
+    }
+  }
+}
+
+// Four contiguous channels per thread. No cross-channel reduction: each
+// channel's conv matches PrefillConvChunkV3Kernel and never reads another
+// channel. Width is 4.
+__global__ void PrefillConvChunkV4Kernel(const float* x, float* state,
+                                         std::uint32_t seg_offset,
+                                         const float* conv_w, const float* tap,
+                                         std::uint32_t head_channels, float* y,
+                                         std::uint32_t channels,
+                                         std::uint32_t width, float inv,
+                                         std::uint32_t n, float* row_state_out,
+                                         std::size_t row_state_stride,
+                                         const float* resid_or_null) {
+  if (width != 4u) {
+    return;
+  }
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t c0 =
+      (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+  if (c0 >= channels || t >= n) {
+    return;
+  }
+  const float4 yv = InkConvChannels4(
+      x, state, conv_w, tap, channels, seg_offset, head_channels, c0, t, width,
+      inv, row_state_out, row_state_stride);
+  const std::size_t idx = static_cast<std::size_t>(t) * channels + c0;
+  InkStoreY1(y, idx, yv.x, resid_or_null);
+  InkStoreY1(y, idx + 1u, yv.y, resid_or_null);
+  InkStoreY1(y, idx + 2u, yv.z, resid_or_null);
+  InkStoreY1(y, idx + 3u, yv.w, resid_or_null);
+}
+
+void InkLaunchAttnV4(const float* x, float* state,
+                     std::uint32_t seg, const float* conv_w, const float* tap,
+                     std::uint32_t head_channels, float* y,
+                     std::uint32_t channels, std::uint32_t width, float inv,
+                     std::uint32_t n, hipStream_t stream, float* row,
+                     std::size_t stride, const float* resid) {
+  const std::uint32_t n4 = channels / 4u;
+  const dim3 grid((n4 + 255u) / 256u, n);
+  PrefillConvChunkV4Kernel<<<grid, 256, 0, stream>>>(
+      x, state, seg, conv_w, tap, head_channels, y, channels, width, inv, n,
+      row, stride, resid);
+  HIP_CHECK(hipGetLastError());
+}
+
 void LaunchPrefillConvChunk(const float* x, float* state,
                             std::uint32_t seg_offset, const float* conv_w,
                             const float* tap, std::uint32_t head_channels,
@@ -1598,12 +1966,24 @@ void LaunchPrefillConvChunk(const float* x, float* state,
     throw std::runtime_error("inkling2 prefill: conv needs snap scratch");
   }
   const std::uint32_t threads = 256;
-  const std::uint32_t blocks = static_cast<std::uint32_t>(
-      (static_cast<std::size_t>(n) * channels + threads - 1) / threads);
-  PrefillConvChunkKernel<<<blocks, threads, 0, stream>>>(
-      x, state, seg_offset, conv_w, tap, head_channels, snap, channels, width,
-      inv, n, row_state_out, row_state_stride, nullptr);
-  HIP_CHECK(hipGetLastError());
+  if (InkConvV4On() && width == 4u && channels % 4u == 0u) {
+    InkLaunchAttnV4(x, state, seg_offset, conv_w, tap, head_channels, snap,
+                    channels, width, inv, n, stream, row_state_out,
+                    row_state_stride, nullptr);
+  } else if (InkConvV3On() || InkConvV4On()) {
+    const dim3 grid((channels + 255u) / 256u, n);
+    PrefillConvChunkV3Kernel<<<grid, 256, 0, stream>>>(
+        x, state, seg_offset, conv_w, tap, head_channels, snap, channels, width,
+        inv, n, row_state_out, row_state_stride, nullptr);
+    HIP_CHECK(hipGetLastError());
+  } else {
+    const std::uint32_t blocks = static_cast<std::uint32_t>(
+        (static_cast<std::size_t>(n) * channels + threads - 1) / threads);
+    PrefillConvChunkKernel<<<blocks, threads, 0, stream>>>(
+        x, state, seg_offset, conv_w, tap, head_channels, snap, channels, width,
+        inv, n, row_state_out, row_state_stride, nullptr);
+    HIP_CHECK(hipGetLastError());
+  }
   const std::uint32_t sblocks = (channels + threads - 1) / threads;
   PrefillConvStateKernel<<<sblocks, threads, 0, stream>>>(
       x, state, seg_offset, channels, width, n);
@@ -1638,16 +2018,155 @@ void LaunchPrefillConvChunkResidual(const float* x, float* state,
     throw std::runtime_error("inkling2 prefill: conv width out of range");
   }
   const std::uint32_t threads = 256;
-  const std::uint32_t blocks = static_cast<std::uint32_t>(
-      (static_cast<std::size_t>(n) * channels + threads - 1) / threads);
-  PrefillConvChunkKernel<<<blocks, threads, 0, stream>>>(
-      x, state, seg_offset, conv_w, tap, head_channels, out, channels, width,
-      inv, n, row_state_out, row_state_stride, resid_or_null);
-  HIP_CHECK(hipGetLastError());
+  if (InkConvV4On() && width == 4u && channels % 4u == 0u) {
+    InkLaunchAttnV4(x, state, seg_offset, conv_w, tap, head_channels, out,
+                    channels, width, inv, n, stream, row_state_out,
+                    row_state_stride, resid_or_null);
+  } else if (InkConvV3On() || InkConvV4On()) {
+    const dim3 grid((channels + 255u) / 256u, n);
+    PrefillConvChunkV3Kernel<<<grid, 256, 0, stream>>>(
+        x, state, seg_offset, conv_w, tap, head_channels, out, channels,
+        width, inv, n, row_state_out, row_state_stride, resid_or_null);
+    HIP_CHECK(hipGetLastError());
+  } else {
+    const std::uint32_t blocks = static_cast<std::uint32_t>(
+        (static_cast<std::size_t>(n) * channels + threads - 1) / threads);
+    PrefillConvChunkKernel<<<blocks, threads, 0, stream>>>(
+        x, state, seg_offset, conv_w, tap, head_channels, out, channels, width,
+        inv, n, row_state_out, row_state_stride, resid_or_null);
+    HIP_CHECK(hipGetLastError());
+  }
   const std::uint32_t sblocks = (channels + threads - 1) / threads;
   PrefillConvStateKernel<<<sblocks, threads, 0, stream>>>(
       x, state, seg_offset, channels, width, n);
   HIP_CHECK(hipGetLastError());
+}
+
+// The K/V conv, 8 waves of one head each (128 channels: lane l owns
+// l, l+32, l+64, l+96 of the head). The square sum follows today's head
+// tree (s_red): (l, l+64) first, then (l, l+32) pairs, then the 32-lane
+// shuffle tree, then the two pair sums — the same additions in the same
+// order as PrefillConvChunkKvKernel's shared-memory tree. The conv body is
+// PrefillConvChunkKvKernel's verbatim. Gate: head_dim == 128 and channels
+// % 1024 == 0 (SUPERROC_INK_CONV_V3).
+__global__ void PrefillConvChunkKvV3Kernel(
+    const float* x, float* state, std::uint32_t seg_offset, const float* conv_w,
+    const float* tap, std::uint32_t head_channels, float* y_or_null,
+    std::uint32_t channels, std::uint32_t width, float inv,
+    float* row_state_out, std::size_t row_state_stride, std::uint32_t head_dim,
+    __half* kv_base, std::uint32_t plane_rows, std::uint32_t pos0, bool is_k,
+    float threshold, float eps) {
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t wave = threadIdx.x / 32u;
+  const std::uint32_t lane = threadIdx.x % 32u;
+  const std::uint32_t head = blockIdx.x * 8u + wave;
+  float yv_saved[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  for (std::uint32_t slot = 0; slot < 4u; ++slot) {
+    const std::uint32_t c = head * 128u + lane + 32u * slot;
+    const std::size_t idx = static_cast<std::size_t>(t) * channels + c;
+  float hist[7];
+  for (std::uint32_t j = 0; j + 1 < width; ++j) {
+    const std::int64_t r = static_cast<std::int64_t>(t) -
+                           static_cast<std::int64_t>(width - 1) +
+                           static_cast<std::int64_t>(j);
+    hist[j] =
+        r >= 0
+            ? x[static_cast<std::size_t>(r) * channels + c]
+            : state[(static_cast<std::size_t>(seg_offset) + c) * (width - 1) +
+                    static_cast<std::size_t>(r + width - 1)];
+  }
+  const float* w = conv_w + static_cast<std::size_t>(c) * width;
+  const float current =
+      x[static_cast<std::size_t>(t) * channels + c];
+  float acc = w[width - 1] * current;
+  for (std::uint32_t lag = 0; lag + 1 < width; ++lag) {
+    acc += w[lag] * hist[lag];
+  }
+  if (tap != nullptr) {
+    const float* taps =
+        tap + (static_cast<std::size_t>(t) * (channels / head_channels) +
+               c / head_channels) *
+                  width;
+    for (std::uint32_t lag = 0; lag < width; ++lag) {
+      const float window = lag == 0 ? current : hist[width - 1 - lag];
+      acc += taps[lag] * window;
+    }
+  }
+  const float yv = (current + acc) * inv;
+  if (y_or_null != nullptr) {
+    y_or_null[idx] = yv;
+  }
+  float nhist[7];
+  for (std::uint32_t j = 0; j + 1 < width - 1; ++j) {
+    nhist[j] = hist[j + 1];
+  }
+  if (width >= 2) {
+    nhist[width - 2] = current;
+  }
+  if (row_state_out != nullptr) {
+    for (std::uint32_t j = 0; j + 1 < width; ++j) {
+      row_state_out[static_cast<std::size_t>(t) * row_state_stride +
+                    (static_cast<std::size_t>(seg_offset) + c) * (width - 1) +
+                    j] = nhist[j];
+    }
+  }
+    yv_saved[slot] = yv;
+  }
+  const float vv_0 = yv_saved[0];
+  const float vv_1 = yv_saved[1];
+  const float vv_2 = yv_saved[2];
+  const float vv_3 = yv_saved[3];
+  float sq_0 = 0.0F;
+  sq_0 += vv_0 * vv_0;
+  float sq_1 = 0.0F;
+  sq_1 += vv_1 * vv_1;
+  float sq_2 = 0.0F;
+  sq_2 += vv_2 * vv_2;
+  float sq_3 = 0.0F;
+  sq_3 += vv_3 * vv_3;
+  // Today's square is stored before the tree add, so the product rounds
+  // before it joins the sum. Keep that rounding here.
+#if defined(__clang__)
+  asm volatile("" : "+v"(sq_0), "+v"(sq_1), "+v"(sq_2), "+v"(sq_3));
+#endif
+  const float a0 = sq_0 + sq_2;
+  const float a1 = sq_1 + sq_3;
+  float s = a0 + a1;
+  s += __shfl_down(s, 16u, 32);
+  s += __shfl_down(s, 8u, 32);
+  s += __shfl_down(s, 4u, 32);
+  s += __shfl_down(s, 2u, 32);
+  s += __shfl_down(s, 1u, 32);
+  const float total_sq = __shfl(s, 0, 32);
+  for (std::uint32_t slot = 0; slot < 4u; ++slot) {
+    const float vv = yv_saved[slot];
+    const std::uint32_t c = head * 128u + lane + 32u * slot;
+  float o;
+  if (is_k) {
+    const float norm = sqrtf(total_sq) + 1e-6F;
+    const float factor = fminf(fmaxf(threshold / norm, 0.0F), 1.0F);
+    o = vv * factor;
+  } else {
+    const float inv_rms =
+        rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
+    o = vv * inv_rms;
+  }
+  // Barrier (InkSituSlotF16Kernel's idiom): today's chain rounds the product
+  // twice, the prologue's F32 store then PrefillKvWriteF16Kernel's
+  // v_cvt_f16_f32. The backend rewrites half(vv * factor) into one
+  // v_fma_mixlo_f16 (single rounding; a contract pragma does not stop it), so
+  // the empty asm forces the F32 product to materialize first and the
+  // conversion below stays a plain v_cvt_f16_f32.
+#if defined(__clang__)
+  asm volatile("" : "+v"(o));
+#endif
+  const std::uint32_t h = c / head_dim;
+  const std::uint32_t d = c % head_dim;
+  const std::uint32_t row = (pos0 + t) % plane_rows;
+  const std::size_t off =
+      (static_cast<std::size_t>(h) * plane_rows + row) * head_dim + d;
+  kv_base[off] = __float2half(o);
+  }
 }
 
 // K/V conv fusion (SUPERROC_INK_LOOP_FUSE2=1): K / V chunk conv + the attention
@@ -1806,11 +2325,20 @@ void LaunchPrefillConvChunkKv(
   const std::uint32_t threads = 256;
   const std::uint32_t blocks = static_cast<std::uint32_t>(
       static_cast<std::size_t>(n) * channels / threads);
-  PrefillConvChunkKvKernel<<<blocks, threads, 0, stream>>>(
-      x, state, seg_offset, conv_w, tap, head_channels, y_or_null, channels,
-      width, inv, row_state_out, row_state_stride, head_dim, kv_base,
-      plane_rows, pos0, is_k, threshold, eps);
-  HIP_CHECK(hipGetLastError());
+  if (InkConvV3On() && head_dim == 128u && channels % 1024u == 0u) {
+    const dim3 grid(channels / 1024u, n);
+    PrefillConvChunkKvV3Kernel<<<grid, 256, 0, stream>>>(
+        x, state, seg_offset, conv_w, tap, head_channels, y_or_null, channels,
+        width, inv, row_state_out, row_state_stride, head_dim, kv_base,
+        plane_rows, pos0, is_k, threshold, eps);
+    HIP_CHECK(hipGetLastError());
+  } else {
+    PrefillConvChunkKvKernel<<<blocks, threads, 0, stream>>>(
+        x, state, seg_offset, conv_w, tap, head_channels, y_or_null, channels,
+        width, inv, row_state_out, row_state_stride, head_dim, kv_base,
+        plane_rows, pos0, is_k, threshold, eps);
+    HIP_CHECK(hipGetLastError());
+  }
   const std::uint32_t sblocks = (channels + threads - 1) / threads;
   PrefillConvStateKernel<<<sblocks, threads, 0, stream>>>(
       x, state, seg_offset, channels, width, n);
@@ -1914,6 +2442,45 @@ bool InkDeadF32On() {
     return v;
   }();
   return on;
+}
+
+// SUPERROC_INK_ATTN_GATE_F16=1 (read once). Unset keeps today's attention
+// store and the separate sigmoid-mul.
+bool InkAttnGateF16On() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_ATTN_GATE_F16");
+    return e != nullptr && std::strcmp(e, "1") == 0;
+  }();
+  return on;
+}
+
+// SUPERROC_INK_FFN_NORM_F16=1 (read once). Unset keeps the separate narrow.
+bool InkFfnNormF16On() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_FFN_NORM_F16");
+    return e != nullptr && std::strcmp(e, "1") == 0;
+  }();
+  return on;
+}
+
+__half* InkKeptHalf(std::size_t n) {
+  static __half* buf = nullptr;
+  static std::size_t cap = 0;
+  if (n <= cap) {
+    return buf;
+  }
+  if (buf != nullptr) {
+    (void)hipFree(buf);
+    buf = nullptr;
+    cap = 0;
+  }
+  if (hipMalloc(&buf, n * sizeof(__half)) != hipSuccess) {
+    buf = nullptr;
+    cap = 0;
+    return nullptr;
+  }
+  cap = n;
+  return buf;
 }
 
 void PrefillDenseGemm(const models::QwenTensorRef& w, const float* x,
@@ -3749,6 +4316,256 @@ __global__ void InkSlotWsumH16Kernel(const __half* __restrict__ partials,
   }
 }
 
+// Mini routes eight slots. One thread owns eight consecutive outputs
+// instead of stepping through the 2304-wide row in pairs. Each slot
+// contributes one aligned 16-byte read. Only independent columns run in
+// parallel. Each column still sees slots 0..7 and separate F32 mul/add.
+constexpr int kInkSlot8Hidden = 2304;
+constexpr int kInkSlot8Threads = kInkSlot8Hidden / 8;
+__global__ void InkSlot8Kernel(const __half* __restrict__ partials,
+                               const float* __restrict__ slot_w,
+                               float* __restrict__ y) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  using Half8 = __attribute__((__vector_size__(16))) _Float16;
+  static_assert(sizeof(Half8) == 8 * sizeof(__half));
+  const std::size_t t = blockIdx.x;
+  const unsigned col = threadIdx.x * 8;
+  float acc[8] = {};
+#pragma unroll
+  for (int s = 0; s < 8; ++s) {
+    const std::size_t p = t * 8 + s;
+    Half8 v;
+    __builtin_memcpy(&v, __builtin_assume_aligned(
+        partials + p * kInkSlot8Hidden + col, 16), sizeof(v));
+    const float w = slot_w[p];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      acc[j] += w * static_cast<float>(v[j]);
+    }
+  }
+  __builtin_memcpy(__builtin_assume_aligned(y + t * kInkSlot8Hidden + col,
+                                            16), acc, sizeof(acc));
+}
+
+// In verify mode, compare the entire output, including the sign of zero.
+// The flag occupies one spare word after the reference in gu_slot.
+__global__ void InkSlot8Check(const float* ref, const float* y,
+                              unsigned* mismatch) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * kInkSlot8Hidden +
+                        threadIdx.x * 8;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    if (__float_as_uint(ref[i + j]) != __float_as_uint(y[i + j])) {
+      atomicExch(mismatch, 1u);
+    }
+  }
+}
+
+int InkSlot8Mode() {
+  static const int mode = [] {
+    const char* e = std::getenv("SUPERROC_INK_SLOT8");
+    if (e && std::strcmp(e, "verify") == 0) return 2;
+    return e && std::strcmp(e, "1") == 0 ? 1 : 0;
+  }();
+  return mode;
+}
+
+// Fused slot sum + FFN-out conv (SUPERROC_INK_FUSE_SLOTCONV): the conv reads
+// the down GEMM's per-slot F16 partials directly (each history value is the
+// eight-slot sum in slot order, the same mul/add as InkSlot8Kernel) instead
+// of the summed d_ffn_out. Requires the slot8 tail (InkPipeTail) so the
+// partials survive the pipeline call.
+
+// One block owns 256 channels and 32 token rows, plus the width-1 history
+// the convolution needs. Each history value is the eight-slot sum in slot
+// order (the same mul/add as InkSlot8Kernel). The convolution then uses that
+// f32 value without reloading it. width is 2..8; the history depth is width-1.
+constexpr int kSlotConvRows = 32;
+
+__device__ __forceinline__ float InkSlot8At(const __half* __restrict__ partials,
+                                            const float* __restrict__ slot_w,
+                                            int t, int c) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  float a = 0.0f;
+#pragma unroll
+  for (int s = 0; s < 8; ++s) {
+    const std::size_t p = static_cast<std::size_t>(t) * 8u +
+                          static_cast<std::size_t>(s);
+    _Float16 bits;
+    const __half h = partials[p * kInkSlot8Hidden + static_cast<std::size_t>(c)];
+    __builtin_memcpy(&bits, &h, sizeof(bits));
+    a += slot_w[p] * static_cast<float>(bits);
+  }
+  return a;
+}
+
+__global__ void InkSlotConvKernel(const __half* __restrict__ partials,
+                                  const float* __restrict__ slot_w,
+                                  float* __restrict__ sum_or_null,
+                                  float* __restrict__ state,
+                                  std::uint32_t seg_offset,
+                                  const float* __restrict__ conv_w,
+                                  float* __restrict__ y,
+                                  const float* __restrict__ resid_or_null,
+                                  std::uint32_t channels, std::uint32_t width,
+                                  float inv, std::uint32_t n,
+                                  float* __restrict__ row_state_out,
+                                  std::size_t row_state_stride,
+                                  float* __restrict__ scratch) {
+  __shared__ float tile[kSlotConvRows + 7][256];
+  if (width < 2 || width > 8) {
+    return;
+  }
+  const std::uint32_t tx = threadIdx.x;
+  const std::uint32_t c = blockIdx.x * 256u + tx;
+  const std::uint32_t t0 = blockIdx.y * kSlotConvRows;
+  const std::uint32_t H = width - 1u;
+  const int nload = static_cast<int>(kSlotConvRows + H);
+  for (int i = 0; i < nload; ++i) {
+    const int r = static_cast<int>(t0) - static_cast<int>(H) + i;
+    float v = 0.0f;
+    if (c < channels && r < static_cast<int>(n)) {
+      if (r >= 0) {
+        v = InkSlot8At(partials, slot_w, r, static_cast<int>(c));
+        if (sum_or_null != nullptr) {
+          sum_or_null[static_cast<std::size_t>(r) * channels + c] = v;
+        }
+      } else {
+        v = state[(static_cast<std::size_t>(seg_offset) + c) * H +
+                  static_cast<std::size_t>(r + static_cast<int>(H))];
+      }
+    }
+    tile[i][tx] = v;
+  }
+  __syncthreads();
+  if (c < channels) {
+    for (std::uint32_t i = 0; i < kSlotConvRows; ++i) {
+      const std::uint32_t t = t0 + i;
+      if (t >= n) {
+        break;
+      }
+      float hist[7];
+      for (std::uint32_t j = 0; j + 1 < width; ++j) {
+        hist[j] = tile[i + j][tx];
+      }
+      const float current = tile[i + H][tx];
+      const float* w = conv_w + static_cast<std::size_t>(c) * width;
+      float acc = w[width - 1] * current;
+      for (std::uint32_t lag = 0; lag + 1 < width; ++lag) {
+        acc += w[lag] * hist[lag];
+      }
+      const float yv = (current + acc) * inv;
+      const std::size_t idx = static_cast<std::size_t>(t) * channels + c;
+      {
+#pragma clang fp contract(off)
+        if (resid_or_null != nullptr) {
+          y[idx] = resid_or_null[idx] + yv;
+        } else {
+          y[idx] = yv;
+        }
+      }
+      float nhist[7];
+      for (std::uint32_t j = 0; j + 1 < width - 1; ++j) {
+        nhist[j] = hist[j + 1];
+      }
+      if (width >= 2) {
+        nhist[width - 2] = current;
+      }
+      if (row_state_out != nullptr) {
+        for (std::uint32_t j = 0; j + 1 < width; ++j) {
+          row_state_out[static_cast<std::size_t>(t) * row_state_stride +
+                        (static_cast<std::size_t>(seg_offset) + c) * (width - 1) +
+                        j] = nhist[j];
+        }
+      }
+    }
+    // The first row tile still reads the persistent history. The last
+    // sums go to scratch; a later kernel commits them once this grid is done.
+    const bool last = t0 + kSlotConvRows >= n;
+    if (last && scratch != nullptr) {
+      if (n >= H) {
+        for (std::uint32_t j = 0; j < H; ++j) {
+          const int r = static_cast<int>(n - H + j);
+          const int li = r - static_cast<int>(t0) + static_cast<int>(H);
+          scratch[static_cast<std::size_t>(j) * channels + c] = tile[li][tx];
+        }
+      } else {
+        for (std::uint32_t j = 0; j < n; ++j) {
+          const int li = static_cast<int>(j + H);
+          scratch[static_cast<std::size_t>(j) * channels + c] = tile[li][tx];
+        }
+      }
+    }
+  }
+}
+
+__global__ void InkSlotConvCommitKernel(float* __restrict__ state,
+                                        std::uint32_t seg_offset,
+                                        const float* __restrict__ scratch,
+                                        std::uint32_t channels,
+                                        std::uint32_t H, std::uint32_t n) {
+  const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= channels || H == 0 || H > 7) {
+    return;
+  }
+  float* st = state + (static_cast<std::size_t>(seg_offset) + c) * H;
+  if (n >= H) {
+    for (std::uint32_t j = 0; j < H; ++j) {
+      st[j] = scratch[static_cast<std::size_t>(j) * channels + c];
+    }
+  } else {
+    float old_hist[7];
+    for (std::uint32_t j = 0; j < H; ++j) {
+      old_hist[j] = st[j];
+    }
+    const std::uint32_t keep = H - n;
+    for (std::uint32_t j = 0; j < H; ++j) {
+      st[j] = j < keep ? old_hist[j + n]
+                       : scratch[static_cast<std::size_t>(j - keep) * channels +
+                                 c];
+    }
+  }
+}
+
+void LaunchInkSlotConv(const __half* partials, const float* slot_w,
+                       float* sum_or_null, float* state,
+                       std::uint32_t seg_offset, const float* conv_w,
+                       float* out, const float* resid_or_null,
+                       std::uint32_t channels, std::uint32_t width, float inv,
+                       std::uint32_t n, hipStream_t stream,
+                       float* row_state_out, std::size_t row_state_stride) {
+  if (n == 0 || channels == 0) {
+    return;
+  }
+  const std::uint32_t H = width - 1u;
+  static float* scratch = nullptr;
+  static std::size_t scratch_cap = 0;
+  const std::size_t need = static_cast<std::size_t>(H) * channels;
+  if (need > scratch_cap) {
+    if (scratch != nullptr) {
+      HIP_CHECK(hipFree(scratch));
+      scratch = nullptr;
+      scratch_cap = 0;
+    }
+    HIP_CHECK(hipMalloc(&scratch, need * sizeof(float)));
+    scratch_cap = need;
+  }
+  const dim3 grid((channels + 255u) / 256u,
+                  (n + kSlotConvRows - 1u) / kSlotConvRows);
+  InkSlotConvKernel<<<grid, 256, 0, stream>>>(
+      partials, slot_w, sum_or_null, state, seg_offset, conv_w, out,
+      resid_or_null, channels, width, inv, n, row_state_out, row_state_stride,
+      scratch);
+  HIP_CHECK(hipGetLastError());
+  InkSlotConvCommitKernel<<<(channels + 255u) / 256u, 256, 0, stream>>>(
+      state, seg_offset, scratch, channels, H, n);
+  HIP_CHECK(hipGetLastError());
+}
+
 // SUPERROC_INK_MOE_DOWN16=1 (read once, tuned tier): the routed down GEMM of
 // the prompt pass writes its per-slot partials as F16 and the slot sum widens
 // them (InkSlotWsumH16Kernel). Unset keeps F32 partials.
@@ -4255,12 +5072,30 @@ bool InkMoeF16PipeOn() {
 // the same input row and lands the same value, only the output row order
 // differs (slot-major vs position-major), and both the SITU and the weighted
 // gather accumulate in the same order.
+
+// Set for one pipeline call. The slot sum is left in the partials buffer.
+thread_local bool ink_skip_slot_sum = false;
+
+struct InkPipeTail {
+  const __half* partials = nullptr;
+  const float* weights = nullptr;
+  int n = 0;
+  int k = 0;
+  bool half = false;
+  bool slot8 = false;
+};
+
+InkPipeTail& InkPipeTailGet() {
+  static InkPipeTail tail;
+  return tail;
+}
+
 int InkMoeF16Pipeline(
     const void* gate_up, const void* down,
     ::superroc::models::qwen38_flash_next::rocm::WeightType type,
     const float* x, const int* ids, const float* weights, int n, int n_used,
     int n_expert, int k, int n_ff, float beta, float lb, float* y,
-    hipStream_t stream) {
+    hipStream_t stream, const __half* x16_ready) {
   namespace f16 = ::superroc::models::qwen38_flash_next::rocm;
   if (gate_up == nullptr || down == nullptr || x == nullptr ||
       ids == nullptr || weights == nullptr || y == nullptr) {
@@ -4323,8 +5158,15 @@ int InkMoeF16Pipeline(
   }
   f16::RoutedCompact(ids, s.counts, s.pad_bounds, s.cursors, s.rows_token,
                      s.rows_slot, nn, nu, ne, stream);
-  f16::NarrowActivations(x, s.x16, false, static_cast<std::size_t>(n) * kk,
-                         stream);
+  const __half* x16 = s.x16;
+  if (x16_ready != nullptr) {
+    // The f16 activations came from the FFN norm's F16 store
+    // (SUPERROC_INK_FFN_NORM_F16): skip the separate narrow pass.
+    x16 = x16_ready;
+  } else {
+    f16::NarrowActivations(x, s.x16, false, static_cast<std::size_t>(n) * kk,
+                           stream);
+  }
   const bool situ_fused_pipe =
       InkMoeSituFusedMode() == 1 &&
       (type == f16::WeightType::kQ4_0_ROCMFP4 ||
@@ -4333,7 +5175,7 @@ int InkMoeF16Pipeline(
       InkMoeF16BM() == 128 && beta > 0;
   if (packed != nullptr) {
     if (!f16::RoutedGatedF16GemmPacked(
-            packed->packed_gate, packed->packed_up, type, s.x16, s.tiles,
+            packed->packed_gate, packed->packed_up, type, x16, s.tiles,
             n_tiles, s.pad_bounds, s.rows_token, s.rows_slot, s.h16,
             static_cast<std::size_t>(n_ff), static_cast<std::size_t>(k),
             stream, 128, true, beta, lb)) {
@@ -4352,7 +5194,7 @@ int InkMoeF16Pipeline(
     const void* w_up = static_cast<const std::uint8_t*>(gate_up) +
                        static_cast<std::size_t>(n_ff) * rb;
     if (!f16::RoutedGatedF16Gemm(
-            gate_up, w_up, type, s.x16, s.tiles, n_tiles, s.pad_bounds,
+            gate_up, w_up, type, x16, s.tiles, n_tiles, s.pad_bounds,
             s.rows_token, s.rows_slot, s.h16,
             static_cast<std::size_t>(n_ff), static_cast<std::size_t>(k),
             stream, 1, static_cast<int>(tr), true, beta, lb,
@@ -4361,7 +5203,7 @@ int InkMoeF16Pipeline(
       return SUPERROC_FP4_ERR_ARG;
     }
   } else {
-    if (!f16::RoutedF16Gemm(gate_up, type, s.x16, s.tiles, n_tiles, tr,
+    if (!f16::RoutedF16Gemm(gate_up, type, x16, s.tiles, n_tiles, tr,
                              s.pad_bounds, s.rows_token, s.rows_slot, nullptr,
                              s.gu_slot, nullptr,
                              2 * static_cast<std::size_t>(n_ff),
@@ -4413,7 +5255,55 @@ int InkMoeF16Pipeline(
   if (!down_ok) {
     return SUPERROC_FP4_ERR_ARG;
   }
-  if (down16) {
+  const int slot8 = InkSlot8Mode();
+  {
+    InkPipeTail& tail = InkPipeTailGet();
+    tail.partials = down_h16;
+    tail.weights = weights;
+    tail.n = n;
+    tail.k = k;
+    tail.half = down_h16 != nullptr;
+    tail.slot8 = slot8 == 1 && down16 && n_used == 8 &&
+                 k == kInkSlot8Hidden && down_h16 != nullptr &&
+                 (reinterpret_cast<std::uintptr_t>(down_h16) & 15u) == 0;
+    const bool skip_sum = ink_skip_slot_sum && tail.slot8;
+    ink_skip_slot_sum = false;
+    if (skip_sum) {
+      return SUPERROC_FP4_OK;
+    }
+  }
+  if (slot8 && down16 && n_used == 8 && k == kInkSlot8Hidden &&
+      (reinterpret_cast<std::uintptr_t>(down_h16) & 15u) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(y) & 15u) == 0) {
+    static const bool announced = [slot8] {
+      std::fprintf(stderr, "[ink] slot8 reduction active mode=%d\n", slot8);
+      return true;
+    }();
+    (void)announced;
+    InkSlot8Kernel<<<nn, kInkSlot8Threads, 0, stream>>>(down_h16, weights, y);
+    if (hipGetLastError() != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+    if (slot8 == 2) {
+      // Gate/up storage is dead after SITU. Reuse it only for inspection.
+      const std::size_t count = static_cast<std::size_t>(nn) * kInkSlot8Hidden;
+      if (s.cap_gu_slot <= count) return SUPERROC_FP4_ERR_ARG;
+      auto* flag = reinterpret_cast<unsigned*>(s.gu_slot + count);
+      unsigned bad = 0;
+      if (hipMemsetAsync(flag, 0, sizeof(bad), stream) != hipSuccess)
+        return SUPERROC_FP4_ERR_HIP;
+      InkSlotWsumH16Kernel<<<nn, 256, 0, stream>>>(
+          down_h16, weights, s.gu_slot, n_used, k);
+      if (hipGetLastError() != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+      InkSlot8Check<<<nn, kInkSlot8Threads, 0, stream>>>(s.gu_slot, y, flag);
+      if (hipGetLastError() != hipSuccess ||
+          hipMemcpyAsync(&bad, flag, sizeof(bad), hipMemcpyDeviceToHost,
+                         stream) != hipSuccess ||
+          hipStreamSynchronize(stream) != hipSuccess)
+        return SUPERROC_FP4_ERR_HIP;
+      std::fprintf(stderr, "[ink] slot8 verify elements=%zu mismatch=%u\n",
+                   count, bad);
+      if (bad) return SUPERROC_FP4_ERR_HIP;
+    }
+  } else if (down16) {
     InkSlotWsumH16Kernel<<<static_cast<unsigned>(n), 256, 0, stream>>>(
         down_h16, weights, y, n_used, k);
   } else {
@@ -4424,6 +5314,28 @@ int InkMoeF16Pipeline(
     return SUPERROC_FP4_ERR_HIP;
   }
   return SUPERROC_FP4_OK;
+}
+
+// First-pass sizes for the F16 expert scratch. Matches InkMoeF16Pipeline:
+// slots = rows * n_used, compact rows from the same pad, x16 = rows * k,
+// h16 = slots * n_ff, and the two slot-major pipe buffers.
+void InkReservePromptScratch(std::uint32_t rows, std::uint32_t n_expert,
+                             std::uint32_t n_used, std::size_t k,
+                             std::size_t n_ff) {
+  namespace f16 = ::superroc::models::qwen38_flash_next::rocm;
+  if (rows == 0 || n_expert == 0 || n_used == 0 || k == 0 || n_ff == 0) {
+    return;
+  }
+  const std::size_t slots =
+      static_cast<std::size_t>(rows) * static_cast<std::size_t>(n_used);
+  const std::size_t compact = f16::RoutedCompactRows(slots, n_expert);
+  InkMoeF16Scratch& s = InkMoeF16();
+  if (s.Ensure(n_expert, compact, static_cast<std::size_t>(rows) * k,
+               slots * n_ff) != 0 ||
+      s.EnsurePipe(slots * (2 * n_ff), slots * k) != 0) {
+    throw std::runtime_error(
+        "inkling2 prefill: expert scratch reserve failed");
+  }
 }
 
 namespace {
@@ -4836,78 +5748,78 @@ void Inkling2PromptPass(QwenGpuArena& arena,
   // Keep the sizes and ordering in one place. The optional sizing pass
   // sees the same conditional buffers as the binding pass. Every slice is
   // private to this prompt pass and starts on a 256-byte boundary.
-  const auto layout = [&](auto alloc) {
-    alloc(static_cast<std::size_t>(n) * hidden, &d_hidden,
+  const auto layout = [&](std::uint32_t rows, auto alloc) {
+    alloc(static_cast<std::size_t>(rows) * hidden, &d_hidden,
           sizeof(float));
-    alloc(5 * static_cast<std::size_t>(n) * hidden, &d_blocks,
+    alloc(5 * static_cast<std::size_t>(rows) * hidden, &d_blocks,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, &d_prelude,
+    alloc(static_cast<std::size_t>(rows) * hidden, &d_prelude,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, &d_bank,
+    alloc(static_cast<std::size_t>(rows) * hidden, &d_bank,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, &d_bank_out,
+    alloc(static_cast<std::size_t>(rows) * hidden, &d_bank_out,
           sizeof(float));
-    alloc(3 * static_cast<std::size_t>(n) * hidden, &d_mix,
+    alloc(3 * static_cast<std::size_t>(rows) * hidden, &d_mix,
           sizeof(float));
-    alloc(4 * static_cast<std::size_t>(n) * hidden, &d_msg,
+    alloc(4 * static_cast<std::size_t>(rows) * hidden, &d_msg,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * attn, &d_q, sizeof(float));
-    alloc(static_cast<std::size_t>(n) * kv, &d_k, sizeof(float));
-    alloc(static_cast<std::size_t>(n) * kv, &d_v, sizeof(float));
-    alloc(static_cast<std::size_t>(n) * rel_dim, &d_rel,
+    alloc(static_cast<std::size_t>(rows) * attn, &d_q, sizeof(float));
+    alloc(static_cast<std::size_t>(rows) * kv, &d_k, sizeof(float));
+    alloc(static_cast<std::size_t>(rows) * kv, &d_v, sizeof(float));
+    alloc(static_cast<std::size_t>(rows) * rel_dim, &d_rel,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * attn, &d_attn, sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, &d_proj,
+    alloc(static_cast<std::size_t>(rows) * attn, &d_attn, sizeof(float));
+    alloc(static_cast<std::size_t>(rows) * hidden, &d_proj,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * width * kv_heads,
+    alloc(static_cast<std::size_t>(rows) * width * kv_heads,
           &d_conv_tap, sizeof(float));
     // Conv snapshot: the parallel chunk kernel must not overwrite its inputs
     // (all call sites run it in place), so it computes into this scratch and
     // the launch copies back. Largest channel count of the six call sites.
-    alloc(static_cast<std::size_t>(n) * std::max(hidden, kv),
+    alloc(static_cast<std::size_t>(rows) * std::max(hidden, kv),
           &d_conv_snap, sizeof(float));
-    alloc(static_cast<std::size_t>(n) * attn, &d_gate, sizeof(float));
-    alloc(2 * static_cast<std::size_t>(n) * hidden, &d_gate_pair,
+    alloc(static_cast<std::size_t>(rows) * attn, &d_gate, sizeof(float));
+    alloc(2 * static_cast<std::size_t>(rows) * hidden, &d_gate_pair,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * config.loop_gate_rank,
+    alloc(static_cast<std::size_t>(rows) * config.loop_gate_rank,
           &d_gate_ranked, sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, &d_gain,
+    alloc(static_cast<std::size_t>(rows) * hidden, &d_gain,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, &d_forget,
+    alloc(static_cast<std::size_t>(rows) * hidden, &d_forget,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, &d_ffn_in,
+    alloc(static_cast<std::size_t>(rows) * hidden, &d_ffn_in,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * hidden, &d_ffn_out,
+    alloc(static_cast<std::size_t>(rows) * hidden, &d_ffn_out,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * heads, &d_sinks,
+    alloc(static_cast<std::size_t>(rows) * heads, &d_sinks,
           sizeof(float));
-    alloc(n, &d_taus, sizeof(float));
+    alloc(rows, &d_taus, sizeof(float));
     if (use_fp16_proj) {
-      // One F16 copy per live activation: in0/in1/in2 are n*hidden, wide
-      // covers d_attn / d_ffn_in at n*max(hidden, attn).
-      alloc(static_cast<std::size_t>(n) * hidden, &d_f16_in0,
+      // One F16 copy per live activation: in0/in1/in2 are rows*hidden, wide
+      // covers d_attn / d_ffn_in at rows*max(hidden, attn).
+      alloc(static_cast<std::size_t>(rows) * hidden, &d_f16_in0,
             sizeof(__half));
-      alloc(static_cast<std::size_t>(n) * hidden, &d_f16_in1,
+      alloc(static_cast<std::size_t>(rows) * hidden, &d_f16_in1,
             sizeof(__half));
-      alloc(static_cast<std::size_t>(n) * hidden, &d_f16_in2,
+      alloc(static_cast<std::size_t>(rows) * hidden, &d_f16_in2,
             sizeof(__half));
-      alloc(static_cast<std::size_t>(n) *
+      alloc(static_cast<std::size_t>(rows) *
                 std::max(hidden, attn),
             &d_f16_wide, sizeof(__half));
     }
     if (use_batched_router) {
       // Scores GEMM output doubles as the prob buffer (sigmoid in place);
       // sel needs its own buffer. n_expert is known here (128 on this
-      // model); both are n * n_expert floats.
-      alloc(static_cast<std::size_t>(n) * n_expert,
+      // model); both are rows * n_expert floats.
+      alloc(static_cast<std::size_t>(rows) * n_expert,
             &d_router_scores, sizeof(float));
-      alloc(static_cast<std::size_t>(n) * n_expert, &d_router_sel,
+      alloc(static_cast<std::size_t>(rows) * n_expert, &d_router_sel,
             sizeof(float));
     }
-    alloc(static_cast<std::size_t>(n) * n_used, &d_weights,
+    alloc(static_cast<std::size_t>(rows) * n_used, &d_weights,
           sizeof(float));
-    alloc(static_cast<std::size_t>(n) * n_used, &d_ids, sizeof(int));
-    alloc(n, &d_tok, sizeof(std::uint32_t));
+    alloc(static_cast<std::size_t>(rows) * n_used, &d_ids, sizeof(int));
+    alloc(rows, &d_tok, sizeof(std::uint32_t));
     alloc(kList + (cache_mix ? kTable : 0), &mix_base,
           sizeof(const float*));
   };
@@ -4917,8 +5829,27 @@ void Inkling2PromptPass(QwenGpuArena& arena,
     const char* value = std::getenv("SUPERROC_INK_PF_SLAB");
     return value && value[0] == '1' && value[1] == '\0';
   }();
-  // Both ownership modes release device memory on every exit, including a
-  // failed allocation or a failed upload before the layer walk begins.
+  // SUPERROC_INK_PF_KEEP=1 (read once). Unset keeps today's allocate-and-free
+  // path. Set keeps one grow-only slab for the process: one prompt pass runs
+  // at a time, on one stream. SUPERROC_INK_PF_RESERVE sizes that slab for
+  // max(n, rows) on the first pass. A later pass that needs more synchronizes,
+  // frees the slab, and allocates the larger size. The slab is not freed at
+  // the end of a pass.
+  static const bool use_keep = [] {
+    const char* value = std::getenv("SUPERROC_INK_PF_KEEP");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  static const std::uint32_t reserve_rows = [] {
+    const char* value = std::getenv("SUPERROC_INK_PF_RESERVE");
+    if (value == nullptr || value[0] == '\0') return 0u;
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (end == value || *end != '\0' || parsed > 100000000ul) return 0u;
+    return static_cast<std::uint32_t>(parsed);
+  }();
+  // Both per-pass ownership modes release device memory on every exit,
+  // including a failed allocation or a failed upload before the layer walk
+  // begins. The kept slab is not one of them.
   auto release = [](void* ptr) { (void)hipFree(ptr); };
   using Allocation = std::unique_ptr<void, decltype(release)>;
   Allocation slab(nullptr, release);
@@ -4933,43 +5864,100 @@ void Inkling2PromptPass(QwenGpuArena& arena,
   auto padded = [](std::size_t bytes) {
     return (bytes + alignment - 1) & ~(alignment - 1);
   };
-  if (use_slab) {
+  auto total_for = [&](std::uint32_t rows) {
     std::size_t total = 0;
-    layout([&](std::size_t count, auto**, std::size_t element) {
+    layout(rows, [&](std::size_t count, auto**, std::size_t element) {
       const auto bytes = padded(bytes_for(count, element));
       if (bytes > std::numeric_limits<std::size_t>::max() - total)
         throw std::overflow_error("inkling2 prefill workspace size overflow");
       total += bytes;
     });
-    void* base = nullptr;
-    const auto status = hipMalloc(&base, total);
-    if (status == hipErrorOutOfMemory) {
-      // Fragmentation may still allow the original separate allocations.
-      (void)hipGetLastError();
-    } else {
-      HIP_CHECK(status);
-      slab.reset(base);
-      static const bool logged = [total] {
-        std::fprintf(stderr, "SUPERROC_INK_PF_SLAB 1 (first pass %zu bytes)\n",
-                     total);
-        return true;
-      }();
-      (void)logged;
+    return total;
+  };
+  if (use_keep) {
+    struct Kept {
+      void* base = nullptr;
+      std::size_t bytes = 0;
+    };
+    static Kept kept;
+    const std::uint32_t fit =
+        (kept.base == nullptr && reserve_rows > n) ? reserve_rows : n;
+    const std::size_t need = total_for(fit);
+    if (need > kept.bytes) {
+      if (kept.base != nullptr) {
+        HIP_CHECK(hipStreamSynchronize(stream));
+        (void)hipFree(kept.base);
+        kept.base = nullptr;
+        kept.bytes = 0;
+      }
+      if (need > 0) {
+        void* base = nullptr;
+        HIP_CHECK(hipMalloc(&base, need));
+        kept.base = base;
+        kept.bytes = need;
+        static const bool logged = [need] {
+          std::fprintf(stderr, "SUPERROC_INK_PF_KEEP 1 (%zu bytes)\n", need);
+          return true;
+        }();
+        (void)logged;
+      }
+    }
+    std::size_t offset = 0;
+    layout(n, [&](std::size_t count, auto** ptr, std::size_t element) {
+      const auto bytes = bytes_for(count, element);
+      void* data = nullptr;
+      if (bytes) {
+        data = static_cast<std::byte*>(kept.base) + offset;
+        offset += padded(bytes);
+      }
+      *ptr = static_cast<std::remove_pointer_t<decltype(ptr)>>(data);
+    });
+  } else {
+    if (use_slab) {
+      const std::size_t total = total_for(n);
+      void* base = nullptr;
+      const auto status = hipMalloc(&base, total);
+      if (status == hipErrorOutOfMemory) {
+        // Fragmentation may still allow the original separate allocations.
+        (void)hipGetLastError();
+      } else {
+        HIP_CHECK(status);
+        slab.reset(base);
+        static const bool logged = [total] {
+          std::fprintf(stderr,
+                       "SUPERROC_INK_PF_SLAB 1 (first pass %zu bytes)\n",
+                       total);
+          return true;
+        }();
+        (void)logged;
+      }
+    }
+    std::size_t offset = 0;
+    layout(n, [&](std::size_t count, auto** ptr, std::size_t element) {
+      const auto bytes = bytes_for(count, element);
+      void* data = nullptr;
+      if (bytes && slab) {
+        data = static_cast<std::byte*>(slab.get()) + offset;
+        offset += padded(bytes);
+      } else if (bytes) {
+        HIP_CHECK(hipMalloc(&data, bytes));
+        separate.push_back(Allocation(data, release));
+      }
+      *ptr = static_cast<std::remove_pointer_t<decltype(ptr)>>(data);
+    });
+  }
+
+  // SUPERROC_INK_PF_RESERVE: on the first prompt pass, grow the expert
+  // scratch to the size a pass of that many rows needs. Later passes then
+  // do not grow it. The served path is the F16 pipeline (Ensure + EnsurePipe).
+  if (reserve_rows > 0) {
+    static bool reserved = false;
+    if (!reserved) {
+      const std::uint32_t rows = std::max(n, reserve_rows);
+      InkReservePromptScratch(rows, n_expert, n_used, hidden, expert_ff);
+      reserved = true;
     }
   }
-  std::size_t offset = 0;
-  layout([&](std::size_t count, auto** ptr, std::size_t element) {
-    const auto bytes = bytes_for(count, element);
-    void* data = nullptr;
-    if (bytes && slab) {
-      data = static_cast<std::byte*>(slab.get()) + offset;
-      offset += padded(bytes);
-    } else if (bytes) {
-      HIP_CHECK(hipMalloc(&data, bytes));
-      separate.push_back(Allocation(data, release));
-    }
-    *ptr = static_cast<std::remove_pointer_t<decltype(ptr)>>(data);
-  });
 
   // Copy token ids to device and run the batched embedding + token norm.
   {
@@ -5670,6 +6658,37 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       Inkling2ProfileEnd(prof_sink, kInkling2ProfileProj, stream);
       pf_times.Set(InkPfTimes::kKern);
       const int prof_attn = Inkling2ProfileBegin(stream);
+      const bool attn_k_ok =
+          layer.attn_output.type == core::GgmlType::kQ8_0 ? attn % 256 == 0
+                                                          : attn % 32 == 0;
+      const bool attn_f32_dead = InkDeadF32On() && !op_armed && !dump &&
+                                 proj_takes_f16(layer.attn_output) &&
+                                 attn_k_ok;
+      const std::size_t attn_elems = static_cast<std::size_t>(n) * attn;
+      const bool noise_off =
+          InkDebugNoiseOnce().eps == 0.0F || attn_elems == 0;
+      // Fused gate epilogue (SUPERROC_INK_ATTN_GATE_F16=1): the transposed
+      // attention kernel applies the sigmoid gate in its store and lands the
+      // gated product in the F16 wide buffer; the gate product runs ahead of
+      // attention on the main stream. Unset keeps today's attention store and
+      // the separate sigmoid-mul.
+      const bool attn_gate_f16 =
+          InkAttnGateF16On() && !op_armed && !dump && use_fp16_proj &&
+          use_pf_fusecast && attn_f32_dead && noise_off &&
+          Inkling2PrefillAttnBf16(heads, kv_heads, head_dim,
+                                  config.relative_dims, extent,
+                                  is_local ? window : 0U);
+      if (attn_gate_f16) {
+        static const bool said = [] {
+          std::fprintf(stderr, "[ink] attention epilogue stores gated f16\n");
+          std::fflush(stderr);
+          return true;
+        }();
+        (void)said;
+        PrefillDenseGemm(layer.attn_gate, d_in0, d_gate, n,
+                         static_cast<std::uint32_t>(attn),
+                         static_cast<std::uint32_t>(hidden), stream, f16_in0);
+      }
       if (!f2) {
         LaunchPrefillKvWriteF16(d_k, d_v, k_base, v_base, kv_heads, head_dim,
                                 plane_rows, pos0, n, stream);
@@ -5678,18 +6697,24 @@ void Inkling2PromptPass(QwenGpuArena& arena,
           d_q, k_base, v_base, d_rel,
           static_cast<const float*>(layer.attn_rel_bias.data), d_sinks, d_attn,
           heads, kv_heads, head_dim, config.relative_dims, extent, n, pos0,
-          plane_rows, is_local ? 1U : 0U, is_local ? window : 0U, stream);
+          plane_rows, is_local ? 1U : 0U, is_local ? window : 0U, stream,
+          attn_gate_f16 ? d_gate : nullptr,
+          attn_gate_f16 ? static_cast<__half*>(d_f16_wide) : nullptr);
       InkDebugNoiseApply(d_attn, static_cast<std::size_t>(n) * attn, visit,
                          pos0, stream);
       Inkling2ProfileEnd(prof_attn, kInkling2ProfileAttn, stream);
       SnapOpStage(op_sink, op_armed, 16, d_attn, attn32, attn32, stream);
       pf_times.Set(InkPfTimes::kGemm);
       const int prof_gate = Inkling2ProfileBegin(stream);
-      PrefillDenseGemm(layer.attn_gate, d_in0, d_gate, n,
-                       static_cast<std::uint32_t>(attn),
-                       static_cast<std::uint32_t>(hidden), qrs_stream, f16_in0);
-      if (use_side) {
-        HIP_CHECK(hipEventRecord(pf_side.e2, qrs_stream));
+      // The gated f16 path already ran this product on the main stream,
+      // ahead of attention; the separate product keeps the side stream.
+      if (!attn_gate_f16) {
+        PrefillDenseGemm(layer.attn_gate, d_in0, d_gate, n,
+                         static_cast<std::uint32_t>(attn),
+                         static_cast<std::uint32_t>(hidden), qrs_stream, f16_in0);
+        if (use_side) {
+          HIP_CHECK(hipEventRecord(pf_side.e2, qrs_stream));
+        }
       }
       Inkling2ProfileEnd(prof_gate, kInkling2ProfileProj, stream);
       SnapOpStage(op_sink, op_armed, 17, d_gate, attn32, attn32, stream);
@@ -5700,7 +6725,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                                         static_cast<std::size_t>(n) * attn),
                                     stream);
       }
-      if (use_side) {
+      if (use_side && !attn_gate_f16) {
         // The gate projection is done (E2) before SigmoidMul reads d_gate.
         HIP_CHECK(hipStreamWaitEvent(stream, pf_side.e2, 0));
       }
@@ -5709,18 +6734,9 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       // the F16 copy of d_attn is stored inline; the separate cast goes
       // away when fused. FUSECAST=0 keeps today's two launches exactly.
       const void* f16_attn = nullptr;
-      if (use_fp16_proj && use_pf_fusecast) {
-        // the F32 product is dead when the output projection takes F16
-        // (SUPERROC_INK_DEAD_F32=1); armed op dumps read it (stage 18).
-        // Its K is attn: the F16 routes need attn % 32 (FP4) or % 256
-        // (Q8_0), else the F32 GEMM reads d_attn.
-        const bool attn_k_ok =
-            layer.attn_output.type == core::GgmlType::kQ8_0
-                ? attn % 256 == 0
-                : attn % 32 == 0;
-        const bool attn_f32_dead = InkDeadF32On() && !op_armed && !dump &&
-                                   proj_takes_f16(layer.attn_output) &&
-                                   attn_k_ok;
+      if (attn_gate_f16) {
+        f16_attn = d_f16_wide;
+      } else if (use_fp16_proj && use_pf_fusecast) {
         LaunchPrefillSigmoidMul(d_attn, d_gate,
                                 static_cast<std::size_t>(n) * attn, stream,
                                 static_cast<__half*>(d_f16_wide),
@@ -5838,10 +6854,44 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       Inkling2ProfileEnd(prof_fctrl, kInkling2ProfileControl, stream);
       pf_times.Set(InkPfTimes::kNorm);
       const int prof_ffnnorm = Inkling2ProfileBegin(stream);
+      // F16 store for the routed pipeline (SUPERROC_INK_FFN_NORM_F16=1): the
+      // norm also lands an F16 copy of its output, which the MoE F16 pipeline
+      // takes instead of running NarrowActivations. The other tree's 16-bit
+      // activation formats (pf_fmt) are not ported; this tree's norm output
+      // is always F32, which is the form that switch's gate required anyway.
+      __half* ffn_x16 = nullptr;
+      const bool ffn_pipe =
+          InkFfnNormF16On() && !f4_ffn_done && InkMoeF16On() &&
+          InkMoeF16DownOn() && InkMoeF16PipeOn() &&
+          (layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4 ||
+           layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
+      if (ffn_pipe) {
+        const std::size_t halves = static_cast<std::size_t>(n) * hidden;
+        if (d_f16_wide != nullptr) {
+          ffn_x16 = static_cast<__half*>(d_f16_wide);
+        } else {
+          ffn_x16 = InkKeptHalf(halves);
+        }
+        if (ffn_x16 != nullptr) {
+          static const bool said = [] {
+            std::fprintf(stderr,
+                         "[ink] ffn norm stores f16 for the routed pipeline\n");
+            std::fflush(stderr);
+            return true;
+          }();
+          (void)said;
+        }
+      }
       if (!f4_ffn_done) {
-        LaunchBatchedRMSNorm(d_ffn_in,
-                             static_cast<const float*>(layer.ffn_norm.data),
-                             d_ffn_in, nullptr, n, hidden, eps, stream);
+        if (ffn_x16 != nullptr) {
+          LaunchBatchedRMSNormF16Store(
+              d_ffn_in, static_cast<const float*>(layer.ffn_norm.data),
+              d_ffn_in, ffn_x16, n, hidden, eps, stream);
+        } else {
+          LaunchBatchedRMSNorm(d_ffn_in,
+                               static_cast<const float*>(layer.ffn_norm.data),
+                               d_ffn_in, nullptr, n, hidden, eps, stream);
+        }
       }
       Inkling2ProfileEnd(prof_ffnnorm, kInkling2ProfileNormsMix, stream);
       SnapOpStage(op_sink, op_armed, 22, d_ffn_in, hidden32, hidden32, stream);
@@ -5921,6 +6971,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                  core::GgmlType::kQ4_0_ROCMFP4_FAST);
         int rc = 0;
         if (use_moe_f16) {
+          InkPipeTailGet() = InkPipeTail{};
           InkMoeF16Ctx f16ctx;
           f16ctx.w = layer.ffn_gate_up_exps.data;
           f16ctx.type =
@@ -5940,14 +6991,26 @@ void Inkling2PromptPass(QwenGpuArena& arena,
             down_ctx = &f16ctx;
           }
           rc = (down_fn != nullptr && InkMoeF16PipeOn())
-                   ? InkMoeF16Pipeline(
-                         layer.ffn_gate_up_exps.data,
-                         layer.ffn_down_exps.data, f16ctx.type, d_ffn_in,
-                         d_ids, d_weights, static_cast<int>(n),
-                         static_cast<int>(n_used), static_cast<int>(n_expert),
-                         static_cast<int>(hidden),
-                         static_cast<int>(expert_ff), config.situ_beta,
-                         config.situ_linear_beta, d_ffn_out, stream)
+                   ? ([&]() {
+                       // Slot-sum fusion (SUPERROC_INK_FUSE_SLOTCONV): leave
+                       // the per-slot partials unsummed; the FFN-out conv
+                       // reads them. Same conditions as the conv site's
+                       // slot_ok.
+                       if (f1 && width >= 2 && width <= 8 &&
+                           InkSlot8Mode() == 1 && InkMoeDown16On() &&
+                           n_used == 8 && hidden == 2304 &&
+                           InkEnvIs1("SUPERROC_INK_FUSE_SLOTCONV")) {
+                         ink_skip_slot_sum = true;
+                       }
+                       return InkMoeF16Pipeline(
+                           layer.ffn_gate_up_exps.data,
+                           layer.ffn_down_exps.data, f16ctx.type, d_ffn_in,
+                           d_ids, d_weights, static_cast<int>(n),
+                           static_cast<int>(n_used), static_cast<int>(n_expert),
+                           static_cast<int>(hidden),
+                           static_cast<int>(expert_ff), config.situ_beta,
+                           config.situ_linear_beta, d_ffn_out, stream, ffn_x16);
+                     })()
                    : superroc_fp4_moe_prefill_situ_ex(
                          qtype, layer.ffn_gate_up_exps.data,
                          layer.ffn_down_exps.data, d_ffn_in, d_ids, d_weights,
@@ -5982,15 +7045,31 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       const int prof_fconv = Inkling2ProfileBegin(stream);
       // conv + residual: the FFN-out conv stores d_hidden = d_hidden + y directly
       // (same two roundings as the snap copy-back + residual add).
-      if (f1) {
+      const InkPipeTail& ptail = InkPipeTailGet();
+      const bool fuse_slot = InkEnvIs1("SUPERROC_INK_FUSE_SLOTCONV");
+      const std::uint32_t ffn_seg = models::inkling2::ConvSegFfnOut(config);
+      const bool slot_ok =
+          f1 && ptail.slot8 && ptail.half && ptail.partials != nullptr &&
+          ptail.weights != nullptr && ptail.n == static_cast<int>(n) &&
+          ptail.k == static_cast<int>(hidden) && width >= 2 && width <= 8;
+      if (slot_ok && fuse_slot) {
+        // The conv reads the per-slot F16 partials and sums each history
+        // value itself (LaunchInkSlotConv); the separate slot sum was
+        // skipped in the pipeline (ink_skip_slot_sum) and d_ffn_out is dead.
+        LaunchInkSlotConv(
+            ptail.partials, ptail.weights, nullptr, slot_conv, ffn_seg,
+            static_cast<const float*>(layer.ffn_post_conv.data), d_hidden,
+            d_hidden, static_cast<std::uint32_t>(hidden), width, inv_static, n,
+            stream, row_slot_out, row_conv_stride);
+      } else if (f1) {
         LaunchPrefillConvChunkResidual(
-            d_ffn_out, slot_conv, models::inkling2::ConvSegFfnOut(config),
+            d_ffn_out, slot_conv, ffn_seg,
             static_cast<const float*>(layer.ffn_post_conv.data), nullptr,
             head_dim, d_hidden, d_hidden, static_cast<std::uint32_t>(hidden),
             width, inv_static, n, stream, row_slot_out, row_conv_stride);
       } else {
         LaunchPrefillConvChunk(
-            d_ffn_out, slot_conv, models::inkling2::ConvSegFfnOut(config),
+            d_ffn_out, slot_conv, ffn_seg,
             static_cast<const float*>(layer.ffn_post_conv.data), nullptr,
             head_dim, d_ffn_out, static_cast<std::uint32_t>(hidden), width,
             inv_static, n, stream, row_slot_out, row_conv_stride, d_conv_snap);

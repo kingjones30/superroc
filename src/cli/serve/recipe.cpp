@@ -976,6 +976,22 @@ constexpr FamilyRow kFamilyRows[] = {
      {"SUPERROC_INK_DATTN_V6_WAVROW", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop,
      {"SUPERROC_INK_DATTN_V6_WAVROW_CELLS", "8192:20480", kTuned}},
+    // Prompt pass: eleven switches from an internal test build, measured
+    // together (prompt at 8K context 2,375 tok/s vs 2,096 without; decode
+    // unchanged; 12/12 identical replies; perplexity ratio 1.0000; tool
+    // calls 18/24 as without). SLOTCONV builds on SLOT8; ATTN_GATE_F16 uses
+    // the SUPERROC_INK_ATTN_T kernel. Each still works alone when set by env.
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_LARGE_PASS", "12288", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_PF_RESERVE", "12288", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_PF_KEEP", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_ATTN_INTERIOR", "4", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_SLOT8", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_FUSE_SLOTCONV", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_ATTN_GATE_F16", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_FFN_NORM_F16", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_CONV_V3", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_CONV_V4", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_TOPK_V2", "1", kTuned}},
     // Flint.
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_ATTN_SWAWIN", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_ATTN_WIDE", "1", kExact}},

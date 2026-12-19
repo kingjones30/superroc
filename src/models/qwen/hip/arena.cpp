@@ -1,4 +1,5 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/models/inkling2/inkling2_state.hpp"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -29,6 +30,11 @@ namespace superroc::hip {
 namespace {
 
 constexpr std::uint32_t kMaxPromptBatch = 4096;
+// Keep sizing and execution on the same cap. No other family opts in.
+std::uint32_t InkPromptBatchCap(const core::ModelConfig& config) {
+  if (!config.inkling2) return kMaxPromptBatch;
+  return std::max(kMaxPromptBatch, models::inkling2::Inkling2PrefillChunk());
+}
 constexpr std::array<std::uint8_t, 8> kCompactSnapshotMagic = {
     'G', 'Q', 'K', 'V', 'S', 'N', 'P', '1'};
 constexpr std::uint32_t kCompactSnapshotVersion = 1;
@@ -868,7 +874,7 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
     const core::ModelConfig& config, std::uint32_t max_context,
     QwenExecutionPolicy policy) {
   const std::size_t context = std::max(max_context, 1U);
-  const std::size_t batch = std::min<std::size_t>(context, kMaxPromptBatch);
+  const std::size_t batch = std::min<std::size_t>(context, InkPromptBatchCap(config));
   const std::size_t hidden = config.hidden_size;
   const std::size_t intermediate = config.intermediate_size;
   const std::size_t attention = config.AttentionSize();
@@ -2145,7 +2151,7 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
                            QwenExecutionPolicy policy)
     : config_(config),
       max_context_(std::max(max_context, 1U)),
-      max_batch_(std::min(max_context_, kMaxPromptBatch)),
+      max_batch_(std::min(max_context_, InkPromptBatchCap(config))),
       policy_(policy),
       incremental_snapshots_(CacheDeltaEnabled()),
       restore_skip_(CacheRestoreSkipEnabled()) {
