@@ -92,6 +92,23 @@ public:
   [[nodiscard]] State Start() const;
   [[nodiscard]] State Advance(const State& state, unsigned char byte) const;
   [[nodiscard]] bool Complete(const State& state) const;
+  /// A released grammar no longer restricts: this is LiteralChoice's mode
+  /// after its end literal is complete (or the state is empty), where
+  /// `Complete` alone would otherwise hand the request back to an
+  /// everything-is-stopped mask. Not a JSON-schema mode.
+  [[nodiscard]] bool Released(const State& state) const {
+    return free_after_complete_ && (state.empty() || Complete(state));
+  }
+  /// A byte-exact choice through the per-step constraint path (the
+  /// JSON-schema machinery of sampling.cpp), not the static ReasoningWordBan
+  /// mask: the grammar matches exactly one of `choices` — duplicate strings
+  /// removed, every byte reachable in any token segmentation — then the
+  /// `end` literal, then it releases (every token allowed, stop tokens
+  /// included). Built for the Glimmer thinking-off tool-call header: the
+  /// offered recipients, then <|message|>; a choice that contains the end
+  /// literal is refused so the release cannot fire early.
+  static std::shared_ptr<const JsonConstraint> LiteralChoice(
+      std::vector<std::string> choices, std::string_view end);
   [[nodiscard]] const std::string& prompt() const { return prompt_; }
 
 private:
@@ -116,6 +133,10 @@ private:
   std::string prompt_;
   bool stop_only_when_complete_{true};
   bool automatic_tools_{false};
+  // LiteralChoice only: after the end literal completes the grammar stops
+  // matching and everything is allowed (JSON-schema grammars hand back a
+  // stop-only mask in that spot instead).
+  bool free_after_complete_{false};
   std::string reasoning_tool_prefix_;
   std::uint32_t reasoning_tool_root_{0};
 };

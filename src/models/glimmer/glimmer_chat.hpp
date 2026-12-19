@@ -69,6 +69,34 @@ inline constexpr std::string_view kGlimmerOffToolsGenerationPrompt =
 [[nodiscard]] std::vector<bool> GlimmerSelfRecipientBan(
     const QwenTokenizer& tokenizer);
 
+/// The one token that closes a Glimmer tool-call header recipient (the
+/// parser's kMuseMessage): a single-vocabulary special token whose text is
+/// byte-literal. The recipient constraint releases only after it.
+inline constexpr std::string_view kGlimmerRecipientEnd = "<|message|>";
+
+/// True when `so_far` + `token_text` can still grow into an allowed
+/// recipient: the concatenation is a prefix of some allowed recipient and
+/// does not start with whitespace (no template recipient does; this also
+/// refuses a whitespace-only `token_text` at the start of a recipient).
+/// `allowed` holds the recipients exactly as the template writes them.
+[[nodiscard]] bool GlimmerRecipientTokenAllowed(
+    std::string_view so_far, std::string_view token_text,
+    std::span<const std::string> allowed);
+
+/// A tool-call header recipient exactly as the pinned 1.5 template writes a
+/// name there: `esc` (control-sequence breaking: `<|` -> `< |`, `<image>` and
+/// `<video>` lose their exact forms) plus `esc_header` (CR and LF become
+/// spaces, so a recipient is always one header line).
+[[nodiscard]] std::string GlimmerEscapeHeaderRecipient(std::string_view name);
+
+/// The allowed recipient list for the thinking-off tools choice: `"user"`
+/// (the turn-ending channel) plus every offered tool's recipient as the
+/// template writes it — the bare tool name for function tools, the dotted
+/// `namespace.member` name for 1.5 namespace tools — through the header
+/// escape. Empty names are skipped.
+[[nodiscard]] std::vector<std::string> GlimmerAllowedRecipients(
+    std::span<const ChatTool> tools);
+
 /// Reasoning-budget framing for the Glimmer to=self channel: the turn opens
 /// after `<|start|>assistant`, a natural close is `<|eom|>`, and a spent
 /// budget forces `<|eom|>` followed by the answer header so the answer

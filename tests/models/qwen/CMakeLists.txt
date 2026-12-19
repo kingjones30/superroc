@@ -135,8 +135,14 @@ target_link_libraries(glimmer_thinking_test PRIVATE
 add_test(NAME glimmer_thinking_test COMMAND glimmer_thinking_test)
 set_tests_properties(glimmer_thinking_test PROPERTIES
   LABELS "cpu;models;glimmer;server")
+# G6: the current recipient allow mask vs the real 1.5 tool names' own
+# tokenizations (SKIP when GLIMMER15_GGUF is unset).
+add_qwen_cpu_test(glimmer_g6_test
+  tests/models/glimmer/glimmer_g6_test.cpp
+  "cpu;models;glimmer")
 set_tests_properties(glimmer_chat_spans_test kat_expert_types_test
   glimmer_tool_render_test glimmer15_render_test glimmer_thinking_test
+  glimmer_g6_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
 if (ENGINE_ENABLE_HIP)

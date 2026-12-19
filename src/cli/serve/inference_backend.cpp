@@ -5424,54 +5424,37 @@ void MaybeArmReasoningWordBan(const TextModelRunner& runner,
 
 // Glimmer thinking-off requests with tools render the generation prompt up to
 // "<|start|>assistant to=", so the model chooses the recipient: a tool or the
-// user. The reasoning recipient "self" is banned for the first generated token
-// only (ReasoningWordBan with every other token as an end disarms after one
-// non-banned token), and the header prefix is restored on the returned text so
-// the chat parser reads recipient and tool calls as usual.
-std::shared_ptr<const sampling::ReasoningWordBan> GlimmerSelfRecipientWordBan(
-    const TextModelRunner& runner) {
-  static std::mutex mutex;
-  static const TextModelRunner* cached_runner = nullptr;
-  static std::shared_ptr<const sampling::ReasoningWordBan> cached;
-  const std::lock_guard lock(mutex);
-  if (cached_runner == &runner) {
-    return cached;
+// user. An invented recipient (its own imagined tool name) produces a
+// tool-channel body that is dropped wholesale, so the choice is gated by a
+// stateful constraint on the engine's JSON-schema per-step path instead of
+// the static ReasoningWordBan mask (whose one-shot vocabulary could only
+// admit single-token recipient names — G6): every step allows a token only
+// while the recipient text generated so far plus the token's text can still
+// grow into an allowed recipient ("user" + the offered tools' recipients),
+// the recipient end token <|message|> unlocks only after the full recipient
+// text is written, and the grammar releases after it — everything after the
+// header is unconstrained. Tools differ per request, so the grammar builds
+// per request and binds to the runner's shared per-token vocabulary (token
+// texts decoded once per runner, not per request); the mask walk and the
+// speculative verifier's shortlist check both ride the same constraint, so
+// the draft path stays consistent. The header prefix is restored on the
+// returned text so the chat parser reads recipient and tool calls as usual.
+std::shared_ptr<const sampling::TokenConstraint> GlimmerRecipientConstraint(
+    const TextModelRunner& runner, const ChatRequest& request) {
+  const auto tools =
+      std::span<const tokenization::ChatTool>(request.tools.data(),
+                                              request.tools.size());
+  auto allowed = tokenization::GlimmerAllowedRecipients(tools);
+  if (runner.VocabularySize() == 0 || allowed.empty()) {
+    return nullptr;
   }
-  cached_runner = &runner;
-  cached.reset();
-  const std::uint32_t vocabulary = runner.VocabularySize();
-  if (vocabulary == 0) {
-    return cached;
-  }
-  auto ban = std::make_shared<sampling::ReasoningWordBan>();
-  ban->banned.assign(vocabulary, false);
-  std::size_t matched = 0;
-  for (TextRunnerToken token = 0;
-       token < static_cast<TextRunnerToken>(vocabulary); ++token) {
-    if (tokenization::GlimmerBansSelfRecipient(
-            runner.Decode(std::span(&token, 1)))) {
-      ban->banned[token] = true;
-      ++matched;
-    }
-  }
-  if (matched == 0) {
-    return cached;
-  }
-  ban->ends.reserve(vocabulary - matched);
-  for (sampling::TokenId token = 0; token < vocabulary; ++token) {
-    if (!ban->banned[token]) {
-      ban->ends.push_back(token);
-    }
-  }
-  if (ban->ends.empty()) {
-    return cached;
-  }
-  cached = std::move(ban);
-  return cached;
+  return runner.BindConstraint(sampling::JsonConstraint::LiteralChoice(
+      std::move(allowed), tokenization::kGlimmerRecipientEnd));
 }
 
 // Returns the output header prefix for the Glimmer thinking-off tools prompt
-// and arms its one-shot self-recipient ban; empty for every other request.
+// and arms its stateful recipient allow-list constraint; empty for every
+// other request.
 std::string PrepareGlimmerOffToolsOutput(
     const TextModelRunner& runner, const ChatRequest& request,
     TextGenerationBackend::InitialOutputState initial,
@@ -5481,8 +5464,8 @@ std::string PrepareGlimmerOffToolsOutput(
       request.tool_choice == ChatRequest::ToolChoice::kNone) {
     return {};
   }
-  if (auto ban = GlimmerSelfRecipientWordBan(runner)) {
-    sampling->reasoning_word_ban = std::move(ban);
+  if (auto constraint = GlimmerRecipientConstraint(runner, request)) {
+    sampling->constraint = std::move(constraint);
   }
   return std::string(tokenization::kGlimmerOffToolsGenerationPrompt);
 }

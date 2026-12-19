@@ -2591,6 +2591,56 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   return cache.emplace(key, std::move(grammar)).first->second;
 }
 
+// LiteralChoice: byte terminals only (WithTools' literal pattern); no
+// classes, lexemes, or argument sets. One root alternation, choices before
+// the end literal, so the token-trie mask is exact across any segmentation
+// of a choice.
+std::shared_ptr<const JsonConstraint> JsonConstraint::LiteralChoice(
+    std::vector<std::string> choices, std::string_view end) {
+  std::ranges::sort(choices);
+  choices.erase(std::ranges::unique(choices).begin(), choices.end());
+  if (choices.empty() || end.empty()) {
+    throw std::invalid_argument("literal choice needs choices and an end");
+  }
+  for (const auto& choice : choices) {
+    if (choice.empty()) {
+      throw std::invalid_argument("literal choice cannot accept the empty one");
+    }
+    if (choice.find(end) != std::string::npos) {
+      throw std::invalid_argument(
+          "literal choice cannot span its own end literal");
+    }
+  }
+  auto grammar = std::shared_ptr<JsonConstraint>(new JsonConstraint());
+  grammar->free_after_complete_ = true;
+  // Literal bytes occupy the first 256 terminal classes (the same convention
+  // as the schema compiler's Byte(id): classes_[byte] admits exactly byte).
+  for (unsigned byte = 0; byte < 256; ++byte) {
+    std::bitset<256> bits;
+    bits.set(byte);
+    grammar->classes_.push_back(bits);
+  }
+  const auto literal = [&grammar](std::string_view text) {
+    Sequence bytes;
+    bytes.reserve(text.size());
+    for (const unsigned char byte : text) {
+      bytes.push_back(kTerminal | byte);
+    }
+    const auto id = static_cast<std::uint32_t>(grammar->rules_.size());
+    grammar->rules_.push_back({std::move(bytes)});
+    return id;
+  };
+  const auto end_id = literal(end);
+  Rule root;
+  root.reserve(choices.size());
+  for (const auto& choice : choices) {
+    root.push_back({literal(choice), end_id});
+  }
+  grammar->root_ = static_cast<std::uint32_t>(grammar->rules_.size());
+  grammar->rules_.push_back(std::move(root));
+  return grammar;
+}
+
 JsonConstraint::State JsonConstraint::Expand(State pending) const {
   State output;
   std::size_t work = 0;
@@ -2768,6 +2818,12 @@ ConstraintVocabulary::ConstraintVocabulary(std::uint32_t size,
 
 std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
     const JsonConstraint& grammar, const JsonConstraint::State& state) const {
+  if (grammar.Released(state)) {
+    // A released LiteralChoice grammar restricts nothing anymore, and its
+    // empty state would walk to nothing: return the everything mask instead
+    // of the stop-only completion mask.
+    return std::vector<std::uint8_t>(pieces_.size(), 1);
+  }
   if (std::ranges::any_of(state, [&](const auto& stack) {
         return !stack.symbols.empty() && (stack.symbols.back() & kLexeme) &&
                grammar.lexemes_.at(stack.symbols.back() & ~kLexeme)
@@ -2868,6 +2924,12 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
 JsonConstraint::State ConstraintVocabulary::Accept(
     const JsonConstraint& grammar, const JsonConstraint::State& state,
     std::uint32_t token) const {
+  if (grammar.Released(state)) {
+    // Released: the accepted token's bytes belong to the free suffix and
+    // must not resurrect the completed header (Advance skips empty stacks,
+    // which would drop the completion and re-arm the grammar).
+    return state;
+  }
   const auto& piece = pieces_.at(token);
   if ((piece.stop || (grammar.automatic_tools_ && piece.text.empty())) &&
       grammar.Complete(state))
@@ -2885,6 +2947,9 @@ JsonConstraint::State ConstraintVocabulary::Accept(
 bool ConstraintVocabulary::Allows(const JsonConstraint& grammar,
                                   const JsonConstraint::State& state,
                                   std::uint32_t token) const {
+  if (grammar.Released(state)) {
+    return true;
+  }
   const auto& piece = pieces_.at(token);
   if (grammar.stop_only_when_complete_ && grammar.Complete(state))
     return piece.stop;

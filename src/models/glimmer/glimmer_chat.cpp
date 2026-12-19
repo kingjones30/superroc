@@ -333,6 +333,77 @@ std::vector<bool> GlimmerSelfRecipientBan(const QwenTokenizer& tokenizer) {
   return banned;
 }
 
+bool GlimmerRecipientTokenAllowed(std::string_view so_far,
+                                  std::string_view token_text,
+                                  std::span<const std::string> allowed) {
+  std::string combined;
+  if (so_far.empty()) {
+    combined.assign(token_text);
+  } else {
+    combined.append(so_far);
+    combined.append(token_text);
+  }
+  if (!combined.empty() &&
+      (combined.front() == ' ' || combined.front() == '\t' ||
+       combined.front() == '\n' || combined.front() == '\r')) {
+    return false;
+  }
+  return std::ranges::any_of(allowed, [&combined](const std::string& name) {
+    return name.starts_with(combined);
+  });
+}
+
+std::string GlimmerEscapeHeaderRecipient(std::string_view name) {
+  // The pinned template's esc (control sequences cannot survive tokenization)
+  // composed with esc_header (a recipient is one header line).
+  std::string out;
+  out.reserve(name.size());
+  for (std::size_t at = 0; at < name.size();) {
+    if (name.compare(at, 2, "<|") == 0) {
+      out.append("< |");
+      at += 2;
+      continue;
+    }
+    if (name.compare(at, 7, "<image>") == 0) {
+      out.append("< image>");
+      at += 7;
+      continue;
+    }
+    if (name.compare(at, 7, "<video>") == 0) {
+      out.append("< video>");
+      at += 7;
+      continue;
+    }
+    const char next = name[at];
+    out.push_back(next == '\r' || next == '\n' ? ' ' : next);
+    ++at;
+  }
+  return out;
+}
+
+std::vector<std::string> GlimmerAllowedRecipients(
+    std::span<const ChatTool> tools) {
+  std::vector<std::string> allowed;
+  allowed.push_back("user");
+  for (const ChatTool& tool : tools) {
+    if (tool.name.empty()) {
+      continue;
+    }
+    if (tool.is_namespace) {
+      for (const ChatTool& member : tool.namespace_tools) {
+        if (member.name.empty()) {
+          continue;
+        }
+        allowed.push_back(GlimmerEscapeHeaderRecipient(
+            tool.name + "." + member.name));
+      }
+      continue;
+    }
+    allowed.push_back(GlimmerEscapeHeaderRecipient(tool.name));
+  }
+  return allowed;
+}
+
 std::optional<std::vector<TokenId>> GlimmerRenderAndTokenize(
     const QwenTokenizer& tokenizer, std::span<const ChatMessage> messages,
     std::span<const ChatTool> tools, const ChatTemplateOptions& options,
