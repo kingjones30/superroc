@@ -3152,7 +3152,8 @@ void TestMuseAtemNamesAreDecoded() {
   // the model writes them escaped; the client must get the plain names.
   FakeBackend backend;
   backend.muse = true;
-  backend.native_tools = true;  // the Glimmer runner parses ATEM after generation
+  backend.native_tools =
+      true;  // the Glimmer runner parses ATEM after generation
   backend.pieces = {
       "<|start|>assistant to=lookup<|message|><atem:function_calls>\n"
       "<atem:invoke name=\"lookup\">\n"
@@ -3180,9 +3181,11 @@ void TestMuseAtemNamesAreDecoded() {
   }
   const auto& function = *calls->items()[0].find("function");
   Expect(function.member_str("name") == "lookup", "the tool name is kept");
-  const auto arguments = superroc::json::parse(function.member_str("arguments"));
-  Expect(arguments.find("a&b") != nullptr && arguments.find("a&amp;b") == nullptr,
-         "an escaped parameter name reaches the client decoded");
+  const auto arguments =
+      superroc::json::parse(function.member_str("arguments"));
+  Expect(
+      arguments.find("a&b") != nullptr && arguments.find("a&amp;b") == nullptr,
+      "an escaped parameter name reaches the client decoded");
   Expect(arguments.find("\"q\"") != nullptr,
          "a quoted parameter name reaches the client decoded");
   Expect(arguments.member_str("a&b") == "x &amp; y",

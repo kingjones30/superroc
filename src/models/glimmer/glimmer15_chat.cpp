@@ -557,8 +557,7 @@ std::optional<std::string> Glimmer15Render(
         Esc(options.json_schema_json));
   }
   // Thinking off keeps the reasoning-strength line at the low level.
-  const int strength =
-      options.enable_thinking ? ReasoningStrength(options) : 8;
+  const int strength = options.enable_thinking ? ReasoningStrength(options) : 8;
   if (!options.enable_thinking || !ContainsReasoningStrength(instructions)) {
     append_part("Reasoning strength: " + std::to_string(strength) + ".");
   }

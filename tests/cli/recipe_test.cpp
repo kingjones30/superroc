@@ -1691,12 +1691,11 @@ void TestHubCacheLinks() {
       R"({"schema": "superroc-recipe/1", "model": "m.gguf", "file_args": {"--mtp-model": "leak.gguf"}})");
   RecipeSpec leak;
   std::string err;
-  Check(!superroc::cli::ParseRecipeFile((mine / "r2.json").string(), &leak,
-                                        &err) &&
-            err.find("resolves outside the recipe's folder") !=
-                std::string::npos,
-        "a link to a non-blob file outside is still refused (got: " + err +
-            ")");
+  Check(
+      !superroc::cli::ParseRecipeFile((mine / "r2.json").string(), &leak,
+                                      &err) &&
+          err.find("resolves outside the recipe's folder") != std::string::npos,
+      "a link to a non-blob file outside is still refused (got: " + err + ")");
 
   // --recipe auto through a renamed link to the snapshot file: the recipe
   // beside the snapshot file is found, and the model name matches.
@@ -1707,8 +1706,8 @@ void TestHubCacheLinks() {
       superroc::cli::AutoRecipePathFor((linked / "my-model.gguf").string());
   Check(auto_path == (snapshot / "superroc-recipe.json").string(),
         "auto recipe found along the link chain (got: " + auto_path + ")");
-  Check(superroc::cli::ModelBasenameMatches(
-            (linked / "my-model.gguf").string(), "m.gguf"),
+  Check(superroc::cli::ModelBasenameMatches((linked / "my-model.gguf").string(),
+                                            "m.gguf"),
         "model name matches a file along the link chain");
   Check(!superroc::cli::ModelBasenameMatches(
             (linked / "my-model.gguf").string(), "other.gguf"),

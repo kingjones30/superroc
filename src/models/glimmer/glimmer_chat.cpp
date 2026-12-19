@@ -318,8 +318,8 @@ std::optional<std::string> GlimmerRender(  // audit J1
     }
   }
   if (options.add_generation_prompt) {
-    out.append(GlimmerGenerationPrompt(options.enable_thinking,
-                                       !tools.empty()));
+    out.append(
+        GlimmerGenerationPrompt(options.enable_thinking, !tools.empty()));
   }
   return out;
 }

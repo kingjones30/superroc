@@ -2506,8 +2506,11 @@ ParsedGeneration ParseGeneration(
 // the schema lookup. One pass: "&amp;lt;" decodes to "&lt;", not "<".
 std::string DecodeAtemName(std::string_view name) {
   static constexpr std::pair<std::string_view, char> kEntities[] = {
-      {"&amp;", '&'}, {"&quot;", '"'}, {"&#39;", '\''},
-      {"&lt;", '<'},  {"&gt;", '>'}};
+      {"&amp;", '&'},
+      {"&quot;", '"'},
+      {"&#39;", '\''},
+      {"&lt;", '<'},
+      {"&gt;", '>'}};
   std::string out;
   out.reserve(name.size());
   for (std::size_t i = 0; i < name.size();) {

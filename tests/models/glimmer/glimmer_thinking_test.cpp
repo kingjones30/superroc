@@ -105,7 +105,8 @@ public:
     return std::vector<TextRunnerToken>(ids.begin(), ids.end());
   }
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
-    return {tok::kGlimmerReasoningStart, tok::kGlimmerReasoningForcedEnd,
+    return {tok::kGlimmerReasoningStart,
+            tok::kGlimmerReasoningForcedEnd,
             {tok::kGlimmerReasoningEnd}};
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override {
@@ -185,28 +186,28 @@ void CheckGlimmer15Render(const tok::QwenTokenizer& tokenizer) {
   }
 
   // Tokenized off prompt tail equals the answer header tokens.
-  const auto off_tokens = tok::Glimmer15RenderAndTokenize(
-      tokenizer, msgs, no_tools, off, &error);
+  const auto off_tokens =
+      tok::Glimmer15RenderAndTokenize(tokenizer, msgs, no_tools, off, &error);
   Expect(off_tokens.has_value(), "1.5 thinking-off tokenize");
   tok::TokenizerOptions encode_options;
   encode_options.add_bos = false;
   encode_options.parse_special_tokens = true;
   if (off_tokens.has_value()) {
-    const auto header_ids =
-        tokenizer.Encode("<|start|>assistant to=user<|message|>",
-                         encode_options);
+    const auto header_ids = tokenizer.Encode(
+        "<|start|>assistant to=user<|message|>", encode_options);
     const bool fits = header_ids.size() <= off_tokens->size();
     const std::vector<tok::TokenId> tail(
-        fits ? off_tokens->end() - static_cast<std::ptrdiff_t>(header_ids.size())
-             : off_tokens->end(),
+        fits
+            ? off_tokens->end() - static_cast<std::ptrdiff_t>(header_ids.size())
+            : off_tokens->end(),
         off_tokens->end());
     Expect(fits && tail == header_ids && !header_ids.empty(),
            "1.5 thinking-off token tail is the answer header");
   }
 
   // Tokenized on prompt ends with the generation prompt <|start|>assistant.
-  const auto on_tokens = tok::Glimmer15RenderAndTokenize(
-      tokenizer, msgs, no_tools, on, &error);
+  const auto on_tokens =
+      tok::Glimmer15RenderAndTokenize(tokenizer, msgs, no_tools, on, &error);
   Expect(on_tokens.has_value(), "1.5 thinking-on tokenize");
   if (on_tokens.has_value()) {
     const auto prompt_ids =
@@ -262,8 +263,8 @@ void CheckBudget(const tok::QwenTokenizer& tokenizer) {
   tok::ChatTemplateOptions on;
   on.current_date = "2026-12-19";
   std::string error;
-  const auto prompt = tok::Glimmer15RenderAndTokenize(tokenizer, msgs,
-                                                      no_tools, on, &error);
+  const auto prompt =
+      tok::Glimmer15RenderAndTokenize(tokenizer, msgs, no_tools, on, &error);
   Expect(prompt.has_value(), "budget: prompt render");
   if (!prompt.has_value()) {
     return;
@@ -311,12 +312,13 @@ void CheckBudget(const tok::QwenTokenizer& tokenizer) {
   if (filler.empty()) {
     return;
   }
-  const auto filler_id = static_cast<superroc::sampling::TokenId>(filler.front());
-  Expect(budget->partial_utf8 != nullptr &&
-             static_cast<std::size_t>(filler_id) < budget->partial_utf8->size() &&
-             !(*budget->partial_utf8)[filler_id] &&
-             filler_id != ends_ids.front(),
-         "budget: filler token is complete UTF-8 and not an end");
+  const auto filler_id =
+      static_cast<superroc::sampling::TokenId>(filler.front());
+  Expect(
+      budget->partial_utf8 != nullptr &&
+          static_cast<std::size_t>(filler_id) < budget->partial_utf8->size() &&
+          !(*budget->partial_utf8)[filler_id] && filler_id != ends_ids.front(),
+      "budget: filler token is complete UTF-8 and not an end");
 
   // Spent budget: 64 reasoning tokens then the forced sequence, then answer.
   superroc::sampling::SamplingConfig config;
@@ -375,8 +377,8 @@ tok::ChatTool WeatherTool() {
 
 void CheckGlimmer15OffTools(const tok::QwenTokenizer& tokenizer) {
   std::vector<tok::ChatMessage> messages;
-  messages.push_back(tok::ChatMessage(tok::ChatRole::kUser,
-                                      "What's the weather in Paris?"));
+  messages.push_back(
+      tok::ChatMessage(tok::ChatRole::kUser, "What's the weather in Paris?"));
   std::vector<tok::ChatTool> tools{WeatherTool()};
   const std::span<const tok::ChatMessage> msgs(messages.data(),
                                                messages.size());
@@ -410,17 +412,17 @@ void CheckGlimmer15OffTools(const tok::QwenTokenizer& tokenizer) {
   tok::TokenizerOptions encode_options;
   encode_options.add_bos = false;
   encode_options.parse_special_tokens = true;
-  const auto off_tokens = tok::Glimmer15RenderAndTokenize(
-      tokenizer, msgs, tool_span, off, &error);
+  const auto off_tokens =
+      tok::Glimmer15RenderAndTokenize(tokenizer, msgs, tool_span, off, &error);
   Expect(off_tokens.has_value(), "F5: 1.5 tools thinking-off tokenize");
   if (off_tokens.has_value()) {
     const auto header_ids =
         tokenizer.Encode("<|start|>assistant to=", encode_options);
     const bool fits = header_ids.size() <= off_tokens->size();
     const std::vector<tok::TokenId> tail(
-        fits ? off_tokens->end() -
-                   static_cast<std::ptrdiff_t>(header_ids.size())
-             : off_tokens->end(),
+        fits
+            ? off_tokens->end() - static_cast<std::ptrdiff_t>(header_ids.size())
+            : off_tokens->end(),
         off_tokens->end());
     Expect(fits && tail == header_ids && !header_ids.empty(),
            "F5: 1.5 tools thinking-off token tail is <|start|>assistant to=");
@@ -437,8 +439,8 @@ void CheckGlimmer15OffTools(const tok::QwenTokenizer& tokenizer) {
 
 void CheckGlimmer10OffTools(const tok::QwenTokenizer& tokenizer) {
   std::vector<tok::ChatMessage> messages;
-  messages.push_back(tok::ChatMessage(tok::ChatRole::kUser,
-                                      "What's the weather in Paris?"));
+  messages.push_back(
+      tok::ChatMessage(tok::ChatRole::kUser, "What's the weather in Paris?"));
   std::vector<tok::ChatTool> tools{WeatherTool()};
   const std::span<const tok::ChatMessage> msgs(messages.data(),
                                                messages.size());
@@ -517,8 +519,9 @@ void CheckSelfRecipientBan(const tok::QwenTokenizer& tokenizer) {
       continue;
     }
     ++banned_count;
-    only_self = only_self && tok::GlimmerBansSelfRecipient(
-        tokenizer.DecodeToken(static_cast<tok::TokenId>(id)));
+    only_self =
+        only_self && tok::GlimmerBansSelfRecipient(
+                         tokenizer.DecodeToken(static_cast<tok::TokenId>(id)));
   }
   Expect(banned_count >= 2 && only_self,
          "F5: banned tokens are exactly the self/commentary-prefix tokens");
@@ -545,8 +548,7 @@ void CheckSelfRecipientBan(const tok::QwenTokenizer& tokenizer) {
       static_cast<superroc::sampling::TokenId>(user_ids.front());
   Expect(sampler.IsBanned(self_id) && !sampler.IsBanned(user_id),
          "F5: first token bans self and allows user");
-  Expect(!sampler.CanSelectArgmax(self_id) &&
-             sampler.CanSelectArgmax(user_id),
+  Expect(!sampler.CanSelectArgmax(self_id) && sampler.CanSelectArgmax(user_id),
          "F5: a raw self argmax is rejected at the recipient position");
   const std::vector<superroc::sampling::TokenId> ids{self_id, user_id};
   const std::vector<float> compact{9.0F, 7.0F};
@@ -605,7 +607,8 @@ int main() {
       CheckSelfRecipientBan(*tokenizer10);
     }
   } else {
-    std::cout << "SKIP glimmer_thinking_test: 1.0 render (GLIMMER_GGUF unset)\n";
+    std::cout
+        << "SKIP glimmer_thinking_test: 1.0 render (GLIMMER_GGUF unset)\n";
   }
 
   if (fails != 0) {

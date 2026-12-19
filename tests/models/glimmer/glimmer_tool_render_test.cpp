@@ -216,8 +216,7 @@ int main() {
     }
     std::cerr << "FAIL glimmer_tool_render_test: thinking-off render "
               << "(got " << off_rendered->size() << " bytes, want "
-              << expected_off.size() << " bytes, first diff at " << at
-              << ")\n";
+              << expected_off.size() << " bytes, first diff at " << at << ")\n";
     std::cerr << "got : '" << off_rendered->substr(at, 120) << "'\n";
     std::cerr << "want: '" << expected_off.substr(at, 120) << "'\n";
     return 1;
