@@ -812,6 +812,29 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
                                   : "glimmer prefill fp16 kv cast failed");
       }
     }
+    // int8 KV shadow (full layers only, switch on): quantize this chunk's
+    // fresh fp32 rows. Prefill attention below keeps reading the fp16/fp32
+    // planes; only decode and verify read the shadow.
+    if (GlimmerKv8Layer(weights_, layer_index, arena_)) {
+      const std::size_t per_layer =
+          static_cast<std::size_t>(arena_.GetMaxContext()) *
+          config.num_key_value_heads * config.head_dim;
+      const std::uint32_t plane_layers =
+          per_layer == 0
+              ? 0U
+              : static_cast<std::uint32_t>(plane / per_layer);
+      const auto quant = LaunchFlintKv8QuantRange(
+          arena_.d_kv_cache, arena_.d_flint_kv8_values,
+          arena_.d_flint_kv8_scales, /*layers=*/1, arena_.GetMaxContext(),
+          config.num_key_value_heads, config.head_dim, start_pos,
+          static_cast<std::uint32_t>(end_pos), arena_.stream, layer_index,
+          plane_layers);
+      if (!quant.ok) {
+        throw std::runtime_error(
+            quant.error != nullptr ? quant.error
+                                   : "glimmer prefill int8 kv quant failed");
+      }
+    }
     // WMMA matrix cores first, the GQA-shared fp16 kernel second, the
     // fp32 reference last. GLIMMER_ATTN=0 keeps the fp32 reference.
     GlimmerLaunchStatus attn{false, nullptr};
@@ -1143,6 +1166,15 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
   const float rope_theta = config.rope_theta;
   const std::size_t plane = arena_.GetAttentionKvPlaneElements();
   float* v_cache = arena_.d_kv_cache + plane;
+  void* const k_f16 = arena_.d_glimmer_kv_f16;
+  void* const v_f16 =
+      k_f16 == nullptr ? nullptr
+                       : static_cast<std::uint16_t*>(k_f16) + plane;
+  const std::size_t per_layer_kv =
+      static_cast<std::size_t>(max_ctx) * kv_heads * head_dim;
+  const std::uint32_t plane_layers =
+      per_layer_kv == 0U ? 0U
+                         : static_cast<std::uint32_t>(plane / per_layer_kv);
 
   // the split-K kernel reads the position from device memory. Rows'
   // positions (start_pos + r) are layer-independent, so copy them once here
@@ -1199,8 +1231,7 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
                               arena_.stream);
     }
     // per-head q/k norms are row-local, so one batched launch each over
-    // the rows (bitwise 0 vs the per-row loop); the rope/KV/attention loop
-    // below stays per row.
+    // the rows (bitwise 0 vs the per-row loop).
     LaunchBatchedPerHeadRMSNorm(scratch.attention.q.data(),
                                 static_cast<const float*>(layer.attn_q_norm.data),
                                 scratch.attention.q.data(), rows, heads,
@@ -1209,76 +1240,120 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
                                 static_cast<const float*>(layer.attn_k_norm.data),
                                 scratch.attention.k.data(), rows, kv_heads,
                                 head_dim, eps, arena_.stream);
-    // Row order matters: row r reads the K/V rows the rows before it wrote.
-    // ALL rows' K/V land before any row's attention, so the
-    // one-launch rows form covers every row in a single launch (row r's
-    // causal end start_pos + r excludes later rows, so the earlier writes
-    // are invisible to it either way; rope stays per row, elementwise).
-    for (std::size_t r = 0; r < rows; ++r) {
-      const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(r);
-      float* q = scratch.attention.q.data() + r * attn;
-      float* k = scratch.attention.k.data() + r * kv;
-      float* v = scratch.attention.v.data() + r * kv;
-      if (config.LayerUsesRope(l)) {
-        const auto rope_q = LaunchGlimmerNormRope(
-            q, heads, head_dim, rotary_dim, pos, rope_theta, arena_.stream);
-        if (!rope_q.ok) {
-          throw std::runtime_error(rope_q.error != nullptr
-                                       ? rope_q.error
-                                       : "glimmer verify q rope failed");
-        }
-        const auto rope_k = LaunchGlimmerNormRope(
-            k, kv_heads, head_dim, rotary_dim, pos, rope_theta, arena_.stream);
-        if (!rope_k.ok) {
-          throw std::runtime_error(rope_k.error != nullptr
-                                       ? rope_k.error
-                                       : "glimmer verify k rope failed");
+    // ALL rows' K/V land before any row's attention, so the one-launch
+    // rows form covers every row (row r's causal end start_pos + r
+    // excludes later rows). Rope and the fp32 write are row-local, so
+    // one batched launch each covers every row with the same per-element
+    // math as the per-row loop. The int8 shadow has no batched write
+    // and stays per row.
+    const bool kv8_layer = GlimmerKv8Layer(weights_, l, arena_);
+    if (config.LayerUsesRope(l)) {
+      const auto rope_q = LaunchGlimmerBatchedNormRope(
+          scratch.attention.q.data(), heads, head_dim, rotary_dim, start_pos,
+          static_cast<std::uint32_t>(rows), rope_theta, arena_.stream);
+      if (!rope_q.ok) {
+        throw std::runtime_error(rope_q.error != nullptr
+                                     ? rope_q.error
+                                     : "glimmer verify q rope failed");
+      }
+      const auto rope_k = LaunchGlimmerBatchedNormRope(
+          scratch.attention.k.data(), kv_heads, head_dim, rotary_dim,
+          start_pos, static_cast<std::uint32_t>(rows), rope_theta,
+          arena_.stream);
+      if (!rope_k.ok) {
+        throw std::runtime_error(rope_k.error != nullptr
+                                     ? rope_k.error
+                                     : "glimmer verify k rope failed");
+      }
+    }
+    const auto wrote = LaunchGlimmerBatchedWriteKv(
+        scratch.attention.k.data(), scratch.attention.v.data(),
+        arena_.d_kv_cache, v_cache, l, start_pos,
+        static_cast<std::uint32_t>(rows), max_ctx, kv_heads, head_dim,
+        rows * kv, plane, arena_.stream);
+    if (!wrote.ok) {
+      throw std::runtime_error(wrote.error != nullptr
+                                   ? wrote.error
+                                   : "glimmer verify kv write failed");
+    }
+    if (kv8_layer) {
+      for (std::size_t r = 0; r < rows; ++r) {
+        const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(r);
+        const auto wrote8 = LaunchFlintWriteKvI8(
+            scratch.attention.k.data() + r * kv,
+            scratch.attention.v.data() + r * kv, arena_.d_flint_kv8_values,
+            arena_.d_flint_kv8_scales, l, pos, max_ctx, kv_heads, head_dim,
+            plane, plane / head_dim, arena_.stream);
+        if (!wrote8.ok) {
+          throw std::runtime_error(wrote8.error != nullptr
+                                       ? wrote8.error
+                                       : "glimmer verify int8 kv write failed");
         }
       }
-      const auto wrote =
-          LaunchGlimmerWriteKv(k, v, arena_.d_kv_cache, v_cache, l, pos,
-                               max_ctx, kv_heads, head_dim, kv, plane,
-                               arena_.stream);
-      if (!wrote.ok) {
-        throw std::runtime_error(wrote.error != nullptr
-                                     ? wrote.error
-                                     : "glimmer verify kv write failed");
+    }
+    // fp16 KV mirror (every layer, switch on): cast these rows into the
+    // token-major mirror right after the fp32 write, so verify attention
+    // reads the half-width plane (rows r >= 0 are all visible to later rows'
+    // causal span).
+    const bool kv16_layer = GlimmerKv16Layer(weights_, l, arena_);
+    if (kv16_layer) {
+      const auto cast = LaunchGlimmerCastKvFp16Range(
+          arena_.d_kv_cache, k_f16, /*layers=*/1, max_ctx, kv_heads, head_dim,
+          start_pos, start_pos + static_cast<std::uint32_t>(rows),
+          arena_.stream, l, plane_layers);
+      if (!cast.ok) {
+        throw std::runtime_error(cast.error != nullptr
+                                     ? cast.error
+                                     : "glimmer verify fp16 kv cast failed");
       }
     }
     // Rows 2..8 with split-K on take the one-launch rows form
     // (bitwise the per-row loop). Single rows, wider verifies or the switch
-    // off keep the per-row path below. The arena's split-K partial holds
-    // kFlintAttnPartialSplits splits, room for 8 rows of 32.
-    const bool rows_form = rows >= 2 && rows <= 8 &&
+    // off keep the per-row path below; int8 shadow layers keep it too (the
+    // int8 reader has no rows form). The arena's split-K partial holds
+    // kFlintAttnPartialSplits splits, room for 8 rows of up to 128. The
+    // fp16 mirror's rows form reads positions from the device array, so it
+    // needs the batched position copy.
+    const bool rows_form = rows >= 2 && rows <= 8 && !kv8_layer &&
                            GlimmerVerifyAttnRowsOn() &&
                            GlimmerUseSplitK(weights_) &&
-                           arena_.d_lfm2_attn_partial != nullptr;
+                           arena_.d_lfm2_attn_partial != nullptr &&
+                           (!kv16_layer || pos_batched);
     const std::uint32_t layer_splits =
-        config.LayerSwaWindow(l) == 0U ? 32U : 16U;
+        config.LayerSwaWindow(l) == 0U
+            ? (kv16_layer ? FlintSplitsFullKv16() : FlintSplitsFull())
+            : FlintSplitsSwa();
     if (rows_form) {
       // verify calls exactly what decode calls. Glimmer has
       // no sinks; the gate folds after the combine, as in the decode step.
-      const auto split = LaunchFlintDecodeAttentionRows(
-          scratch.attention.q.data(), arena_.d_kv_cache, v_cache,
-          scratch.ssm.out.data(), l, start_pos,
-          static_cast<std::uint32_t>(rows), config.LayerSwaWindow(l), max_ctx,
-          heads, kv_heads, head_dim, layer_splits, arena_.d_lfm2_attn_partial,
-          nullptr, arena_.stream);
+      FlintLaunchStatus split{false, nullptr};
+      if (kv16_layer) {
+        split = LaunchFlintDecodeAttentionF16Rows(
+            scratch.attention.q.data(), k_f16, v_f16,
+            scratch.ssm.out.data(), l, arena_.d_glimmer_split_pos,
+            static_cast<std::uint32_t>(rows), config.LayerSwaWindow(l), max_ctx,
+            heads, kv_heads, head_dim, layer_splits, arena_.d_lfm2_attn_partial,
+            nullptr, arena_.stream);
+      } else {
+        split = LaunchFlintDecodeAttentionRows(
+            scratch.attention.q.data(), arena_.d_kv_cache, v_cache,
+            scratch.ssm.out.data(), l, start_pos,
+            static_cast<std::uint32_t>(rows), config.LayerSwaWindow(l), max_ctx,
+            heads, kv_heads, head_dim, layer_splits, arena_.d_lfm2_attn_partial,
+            nullptr, arena_.stream);
+      }
       if (!split.ok) {
         throw std::runtime_error(split.error != nullptr
                                      ? split.error
                                      : "glimmer verify rows attention failed");
       }
-      for (std::size_t r = 0; r < rows; ++r) {
-        const auto gated = LaunchGlimmerApplyAttnGate(
-            scratch.ssm.out.data() + r * attn,
-            scratch.ssm.gate.data() + r * attn, heads, head_dim,
-            arena_.stream);
-        if (!gated.ok) {
-          throw std::runtime_error(gated.error != nullptr
-                                       ? gated.error
-                                       : "glimmer verify attn gate failed");
-        }
+      const auto gated = LaunchGlimmerBatchedApplyAttnGate(
+          scratch.ssm.out.data(), scratch.ssm.gate.data(),
+          static_cast<std::uint32_t>(rows), heads, head_dim, arena_.stream);
+      if (!gated.ok) {
+        throw std::runtime_error(gated.error != nullptr
+                                     ? gated.error
+                                     : "glimmer verify attn gate failed");
       }
     } else {
       // verify calls exactly what decode calls. With split-K
@@ -1304,11 +1379,31 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
           } else {
             d_pos = arena_.d_glimmer_split_pos + r;
           }
-          const auto split = LaunchFlintDecodeAttention(
-              q, arena_.d_kv_cache, v_cache, scratch.ssm.out.data() + r * attn,
-              l, d_pos, config.LayerSwaWindow(l), max_ctx, heads, kv_heads,
-              head_dim, layer_splits, arena_.d_lfm2_attn_partial, nullptr,
-              arena_.stream);
+          FlintLaunchStatus split{false, nullptr};
+          if (kv16_layer) {
+            split = LaunchFlintDecodeAttentionF16(
+                q, k_f16, v_f16, scratch.ssm.out.data() + r * attn, l, d_pos,
+                config.LayerSwaWindow(l), max_ctx, heads, kv_heads, head_dim,
+                layer_splits, arena_.d_lfm2_attn_partial, nullptr,
+                arena_.stream);
+          } else if (kv8_layer) {
+            const void* k_i8 = arena_.d_flint_kv8_values;
+            const void* v_i8 = static_cast<const std::int8_t*>(k_i8) + plane;
+            const float* k_sc = arena_.d_flint_kv8_scales;
+            const float* v_sc = k_sc + plane / head_dim;
+            split = LaunchFlintDecodeAttentionI8(
+                q, k_i8, k_sc, v_i8, v_sc, scratch.ssm.out.data() + r * attn,
+                l, d_pos, config.LayerSwaWindow(l), max_ctx, heads, kv_heads,
+                head_dim, layer_splits, arena_.d_lfm2_attn_partial, nullptr,
+                arena_.stream);
+          } else {
+            split = LaunchFlintDecodeAttention(
+                q, arena_.d_kv_cache, v_cache,
+                scratch.ssm.out.data() + r * attn, l, d_pos,
+                config.LayerSwaWindow(l), max_ctx, heads, kv_heads, head_dim,
+                layer_splits, arena_.d_lfm2_attn_partial, nullptr,
+                arena_.stream);
+          }
           if (!split.ok) {
             throw std::runtime_error(split.error != nullptr
                                          ? split.error

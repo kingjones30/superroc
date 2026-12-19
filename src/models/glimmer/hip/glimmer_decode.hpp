@@ -113,6 +113,52 @@ inline bool GlimmerVerifyAttnRowsOn() {
   return enabled;
 }
 
+/// SUPERROC_GLIMMER_KV8_FULL=1 keeps an int8 shadow of the full-attention
+/// layers' K/V beside the fp32 cache and reads those layers' decode and
+/// verify attention from it; sliding-window layers keep the fp32 reader.
+/// The fp32 cache stays the only source of truth (snapshots, prefill and
+/// every other reader are unchanged). Opt-in because int8 K/V changes the
+/// arithmetic: it needs a decode-path quality check before it can be the
+/// default. Read once (static), so A/B needs a restart.
+inline bool GlimmerKv8FullEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_GLIMMER_KV8_FULL");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+  }();
+  return enabled;
+}
+
+/// true when this layer's decode/verify attention reads the int8 KV
+/// shadow: the switch is on, the layer is full attention (window 0), the
+/// split-K route is in use and the arena allocated the shadow planes.
+[[nodiscard]] bool GlimmerKv8Layer(const models::QwenModelWeights& weights,
+                                   std::uint32_t layer,
+                                   const QwenGpuArena& arena);
+
+/// SUPERROC_GLIMMER_KV16=1 makes decode and verify attention read the
+/// token-major fp16 K/V mirror for every layer. Prefill already keeps the
+/// mirror current; decode and verify cast their fresh rows into it right
+/// after the fp32 write. The fp32 cache stays the only source of truth
+/// (snapshots, prefill and every other reader are unchanged). Opt-in
+/// because fp16 K/V changes the arithmetic: it needs a decode-path quality
+/// check before it can be the default. Read once (static), so A/B needs a
+/// restart.
+inline bool GlimmerKv16Enabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_GLIMMER_KV16");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+  }();
+  return enabled;
+}
+
+/// true when this layer's decode/verify attention reads the fp16 mirror:
+/// the switch is on, the layer is not on the int8 shadow, split-K is in
+/// use, the shared prefill path keeps the mirror current and the arena
+/// allocated both the mirror and the split-K partial scratch.
+[[nodiscard]] bool GlimmerKv16Layer(const models::QwenModelWeights& weights,
+                                    std::uint32_t layer,
+                                    const QwenGpuArena& arena);
+
 /// out[i] *= sigmoid(gate[i]) over num_heads * head_dim.
 /// The flint split-K kernel has no gate input, so glimmer folds its
 /// attention-output gate (GlimmerAttendQuery's exact op) after the combine.
@@ -120,6 +166,13 @@ inline bool GlimmerVerifyAttnRowsOn() {
 [[nodiscard]] GlimmerLaunchStatus LaunchGlimmerApplyAttnGate(
     float* out, const float* gate, std::uint32_t num_heads,
     std::uint32_t head_dim, hipStream_t stream);
+
+/// Batched twin: out/gate hold `rows` consecutive rows of
+/// num_heads * head_dim. One launch over rows * num_heads * head_dim
+/// elements; each element runs the same op as its per-row launch.
+[[nodiscard]] GlimmerLaunchStatus LaunchGlimmerBatchedApplyAttnGate(
+    float* out, const float* gate, std::uint32_t rows,
+    std::uint32_t num_heads, std::uint32_t head_dim, hipStream_t stream);
 
 /// true when this config can decode through the flint split-K
 /// kernel (fixed head_dim 128, group width 16). Anything else keeps the old

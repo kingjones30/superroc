@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 #include "src/models/flint/hip/flint_attention.hpp"
+#include "src/models/glimmer/hip/glimmer_attention.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
@@ -601,6 +602,25 @@ GlimmerLaunchStatus LaunchGlimmerApplyAttnGate(float* out, const float* gate,
   return CheckLaunch("glimmer attention gate launch failed");
 }
 
+GlimmerLaunchStatus LaunchGlimmerBatchedApplyAttnGate(
+    float* out, const float* gate, std::uint32_t rows,
+    std::uint32_t num_heads, std::uint32_t head_dim, hipStream_t stream) {
+  if (out == nullptr || rows == 0 || num_heads == 0 || head_dim == 0) {
+    return Bad("glimmer batched attention gate refused by host audit");
+  }
+  if (gate == nullptr) {
+    return Ok();
+  }
+  std::size_t per_row = 0;
+  std::size_t elems = 0;
+  if (!Mul(num_heads, head_dim, &per_row) || !Mul(per_row, rows, &elems)) {
+    return Bad("glimmer batched attention gate index overflow");
+  }
+  const std::size_t grid = (elems + kBlock - 1U) / kBlock;
+  GlimmerAttnGateKernel<<<grid, kBlock, 0, stream>>>(out, gate, elems);
+  return CheckLaunch("glimmer batched attention gate launch failed");
+}
+
 // true when this config can decode through the flint split-K
 // kernel (fixed head_dim 128, group width 16). Anything else keeps the old
 // one-block-per-head kernel.
@@ -610,6 +630,23 @@ bool GlimmerUseSplitK(const models::QwenModelWeights& weights) {
          config.num_key_value_heads != 0 &&
          (config.num_attention_heads % config.num_key_value_heads) == 0 &&
          config.num_attention_heads / config.num_key_value_heads <= 16;
+}
+
+bool GlimmerKv8Layer(const models::QwenModelWeights& weights,
+                     std::uint32_t layer, const QwenGpuArena& arena) {
+  return GlimmerKv8FullEnabled() && GlimmerUseSplitK(weights) &&
+         weights.config.LayerSwaWindow(layer) == 0U &&
+         arena.d_flint_kv8_values != nullptr &&
+         arena.d_flint_kv8_scales != nullptr &&
+         arena.d_lfm2_attn_partial != nullptr;
+}
+
+bool GlimmerKv16Layer(const models::QwenModelWeights& weights,
+                      std::uint32_t layer, const QwenGpuArena& arena) {
+  return GlimmerKv16Enabled() && GlimmerUseSplitK(weights) &&
+         !GlimmerKv8Layer(weights, layer, arena) && GlimmerSharedAttnOn() &&
+         arena.d_glimmer_kv_f16 != nullptr &&
+         arena.d_lfm2_attn_partial != nullptr;
 }
 
 void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
@@ -663,6 +700,16 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
                 arena.stream);
 
   float* v_cache = arena.d_kv_cache + plane;
+  void* const k_f16 = arena.d_glimmer_kv_f16;
+  void* const v_f16 =
+      k_f16 == nullptr ? nullptr
+                       : static_cast<std::uint16_t*>(k_f16) + plane;
+  const std::size_t per_layer_kv =
+      static_cast<std::size_t>(arena.GetMaxContext()) *
+      config.num_key_value_heads * config.head_dim;
+  const std::uint32_t plane_layers =
+      per_layer_kv == 0U ? 0U
+                         : static_cast<std::uint32_t>(plane / per_layer_kv);
   for (std::uint32_t layer_index = 0; layer_index < config.num_layers;
        ++layer_index) {
     const auto& layer = weights.layers[layer_index];
@@ -704,6 +751,38 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
         scratch.attention.k.data(), scratch.attention.v.data(), arena.d_kv_cache,
         v_cache, layer_index, pos, arena.GetMaxContext(),
         config.num_key_value_heads, config.head_dim, kv, plane, arena.stream));
+    // int8 KV shadow (full layers only, switch on): the same row lands in
+    // the shadow right after the fp32 write, so overwrites of a position
+    // (speculative rollback) rewrite both planes.
+    const bool kv8_layer = GlimmerKv8Layer(weights, layer_index, arena);
+    if (kv8_layer) {
+      const std::uint32_t* d_pos = scratch.decode.prompt_tokens.data() + 1;
+      const auto wrote8 = LaunchFlintWriteKvI8DevPos(
+          scratch.attention.k.data(), scratch.attention.v.data(),
+          arena.d_flint_kv8_values, arena.d_flint_kv8_scales, layer_index,
+          d_pos, arena.GetMaxContext(), config.num_key_value_heads,
+          config.head_dim, plane, plane / config.head_dim, arena.stream);
+      if (!wrote8.ok) {
+        throw std::runtime_error(wrote8.error != nullptr
+                                     ? wrote8.error
+                                     : "glimmer int8 kv write failed");
+      }
+    }
+    // fp16 KV mirror (every layer, switch on): cast this step's own row into
+    // the token-major mirror right after the fp32 write, so decode and
+    // verify can read the half-width plane.
+    const bool kv16_layer = GlimmerKv16Layer(weights, layer_index, arena);
+    if (kv16_layer) {
+      const auto cast = LaunchGlimmerCastKvFp16Range(
+          arena.d_kv_cache, k_f16, /*layers=*/1, arena.GetMaxContext(),
+          config.num_key_value_heads, config.head_dim, pos, pos + 1U,
+          arena.stream, layer_index, plane_layers);
+      if (!cast.ok) {
+        throw std::runtime_error(cast.error != nullptr
+                                     ? cast.error
+                                     : "glimmer fp16 kv cast failed");
+      }
+    }
     // split-K flash-decoding attention for sliding (window
     // 2048) and full layers. d_pos reuses the position word the step already
     // copied to prompt_tokens[1] (the flint_decode.hip:166 trick). Glimmer
@@ -711,14 +790,39 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
     if (GlimmerUseSplitK(weights)) {
       const std::uint32_t* d_pos = scratch.decode.prompt_tokens.data() + 1;
       const std::uint32_t n_splits =
-          config.LayerSwaWindow(layer_index) == 0U ? 32U : 16U;
-      const auto split = LaunchFlintDecodeAttention(
-          scratch.attention.q.data(), arena.d_kv_cache, v_cache,
-          scratch.ssm.out.data(), layer_index, d_pos,
-          config.LayerSwaWindow(layer_index), arena.GetMaxContext(),
-          config.num_attention_heads, config.num_key_value_heads,
-          config.head_dim, n_splits, arena.d_lfm2_attn_partial, nullptr,
-          arena.stream);
+          config.LayerSwaWindow(layer_index) == 0U
+              ? FlintSplitsFull()
+              : FlintSplitsSwa();
+      FlintLaunchStatus split{false, nullptr};
+      if (kv16_layer) {
+        split = LaunchFlintDecodeAttentionF16(
+            scratch.attention.q.data(), k_f16, v_f16,
+            scratch.ssm.out.data(), layer_index, d_pos,
+            config.LayerSwaWindow(layer_index), arena.GetMaxContext(),
+            config.num_attention_heads, config.num_key_value_heads,
+            config.head_dim, n_splits, arena.d_lfm2_attn_partial, nullptr,
+            arena.stream);
+      } else if (kv8_layer) {
+        const void* k_i8 = arena.d_flint_kv8_values;
+        const void* v_i8 = static_cast<const std::int8_t*>(k_i8) + plane;
+        const float* k_sc = arena.d_flint_kv8_scales;
+        const float* v_sc = k_sc + plane / config.head_dim;
+        split = LaunchFlintDecodeAttentionI8(
+            scratch.attention.q.data(), k_i8, k_sc, v_i8, v_sc,
+            scratch.ssm.out.data(), layer_index, d_pos,
+            config.LayerSwaWindow(layer_index), arena.GetMaxContext(),
+            config.num_attention_heads, config.num_key_value_heads,
+            config.head_dim, n_splits, arena.d_lfm2_attn_partial, nullptr,
+            arena.stream);
+      } else {
+        split = LaunchFlintDecodeAttention(
+            scratch.attention.q.data(), arena.d_kv_cache, v_cache,
+            scratch.ssm.out.data(), layer_index, d_pos,
+            config.LayerSwaWindow(layer_index), arena.GetMaxContext(),
+            config.num_attention_heads, config.num_key_value_heads,
+            config.head_dim, n_splits, arena.d_lfm2_attn_partial, nullptr,
+            arena.stream);
+      }
       if (!split.ok) {
         throw std::runtime_error(split.error != nullptr
                                      ? split.error
