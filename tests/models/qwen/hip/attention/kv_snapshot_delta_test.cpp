@@ -505,6 +505,94 @@ void TestCompact() {
   }
 }
 
+// The window-compact disk payload: serializing a compact snapshot (packed
+// or chained) must produce the full compact layout with the kept rows in
+// place and the dropped rows zero, and restoring from that payload must
+// match restoring the snapshot itself.
+void TestCompactSerialize() {
+  auto config = superroc::models::qwen::make_small_qwen_config();
+  config.full_attention_interval = 1;
+  config.use_rope = {1, 0, 1, 0};
+  config.swa_window = 8;
+  const auto storage = QwenKvCacheStorage::kFp32;
+  const auto policy = PolicyFor(storage);
+  constexpr std::uint32_t kValid = 30;  // past the window, so rows drop
+  QwenGpuArena live(config, kContext, policy);
+  QwenGpuArena chained(config, kContext, policy);
+  QwenGpuArena reference(config, kContext, policy);
+  QwenGpuArena target(config, kContext, policy);
+  chained.SetIncrementalSnapshots(true);
+  HIP_CHECK(hipStreamSynchronize(live.stream));
+  const auto planes = PlanesOf(live, storage);
+  const auto main = MainLayout(live, storage);
+  HostImage image{std::vector<std::uint8_t>(planes.row_bytes), {}};
+  Stamp(image.rows, main, 0, kContext, 5);
+  Upload(image, planes);
+  Upload(image, PlanesOf(chained, storage));
+  SetRecurrent(live, 3.0F);
+  SetRecurrent(chained, 3.0F);
+  const auto packed = live.SaveSnapshot(kValid);
+  const auto windowed = chained.SaveSnapshot(kValid);
+  const auto payload = Serialize(*packed);
+  // Both compact layouts describe the same rows: identical payloads, twice
+  // in a row (the 0xA5 fill catches any byte the serializer leaves stale).
+  {
+    std::vector<std::uint8_t> again(payload.size(), 0xA5);
+    Expect(packed->SerializeCompact(again) == again.size(),
+           "second serialization byte count");
+    Expect(again == payload, "serializing twice differs");
+  }
+  Expect(Serialize(*windowed) == payload,
+         "chained and packed compact payloads differ");
+  // Payload layout: an 80-byte header, then the K plane (one block of
+  // kv-head rows per layer), then the V plane; a layer's block is its rows
+  // of kValid positions.
+  constexpr std::size_t kHeaderBytes = 80;
+  const std::size_t bpp = config.head_dim * sizeof(float);
+  const std::size_t kv_heads = config.num_key_value_heads;
+  const std::size_t layer_bytes =
+      static_cast<std::size_t>(kValid) * kv_heads * bpp;
+  const std::size_t plane_stride =
+      config.FullAttentionLayerCount() * layer_bytes;
+  const std::size_t image_row_pitch = kContext * bpp;
+  for (std::size_t plane = 0; plane < 2; ++plane)
+    for (std::uint32_t layer = 0;
+         layer < config.FullAttentionLayerCount(); ++layer) {
+      const std::uint32_t window = config.LayerSwaWindow(layer);
+      const std::uint32_t kept =
+          window == 0 || kValid <= window ? kValid : window;
+      for (std::size_t head = 0; head < kv_heads; ++head) {
+        const std::size_t base = plane * plane_stride +
+                                 static_cast<std::size_t>(layer) *
+                                     layer_bytes +
+                                 head * kValid * bpp;
+        const std::size_t dropped =
+            static_cast<std::size_t>(kValid - kept) * bpp;
+        for (std::size_t b = 0; b < dropped; ++b)
+          Expect(payload[kHeaderBytes + base + b] == 0,
+                 "a dropped compact row is not zero");
+        const std::size_t image_base =
+            plane * main.rows * image_row_pitch +
+            (static_cast<std::size_t>(layer) * kv_heads + head) *
+                image_row_pitch +
+            static_cast<std::size_t>(kValid - kept) * bpp;
+        Expect(std::memcmp(payload.data() + kHeaderBytes + base + dropped,
+                           image.rows.data() + image_base, kept * bpp) == 0,
+               "kept compact rows differ from the live rows");
+      }
+    }
+  // Restoring from the payload must match restoring the snapshot itself:
+  // full layers row for row, window layers over their readable rows.
+  reference.RestoreSnapshot(*packed);
+  target.RestoreCompactSnapshot(payload, kValid);
+  Expect(SamePrefix(Download(PlanesOf(target, storage)).rows,
+                    Download(PlanesOf(reference, storage)).rows, main,
+                    kValid),
+         "compact payload restore differs from the snapshot restore");
+  Expect(Recurrent(target) == Recurrent(reference),
+         "compact payload restore recurrent state differs");
+}
+
 }  // namespace
 
 #endif  // defined(ENGINE_ENABLE_HIP)
@@ -513,6 +601,7 @@ int main(int argc, char** argv) {
 #if defined(ENGINE_ENABLE_HIP)
   // The window-compact switch is read once per process.
   const bool compact = argc > 1 && std::string_view(argv[1]) == "compact";
+  const bool serialize = argc > 2 && std::string_view(argv[2]) == "serialize";
   if (compact)
     setenv("SUPERROC_SNAPSHOT_SWA_COMPACT", "1", 1);
   const int device_status = superroc::test::GateHipDevice(
@@ -521,7 +610,10 @@ int main(int argc, char** argv) {
   if (device_status != 0)
     return device_status;
   if (compact) {
-    TestCompact();
+    if (serialize)
+      TestCompactSerialize();
+    else
+      TestCompact();
   } else {
     for (const auto storage :
          {QwenKvCacheStorage::kFp32, QwenKvCacheStorage::kFp16,

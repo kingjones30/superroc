@@ -553,10 +553,9 @@ std::size_t QwenGpuSnapshot::CompactPayloadBytes() const {
     throw std::logic_error("inkling2 compact snapshots are not supported");
   }
   // When the device snapshot is window-compacted, the host compact
-  // layout still describes the FULL layout, so report that full size: the
-  // disk store prices (and capacity-skips) the snapshot instead of trusting a
-  // compact size SerializeCompact cannot produce (it throws below).
-  // compact_swa_ intentionally changes nothing here; the guard documents it.
+  // layout still describes the FULL layout, so report that full size:
+  // SerializeCompact writes the kept windows into the same full layout
+  // (zero-filling the dropped rows), so pricing and serialization agree.
   if (compact_swa_) {
     const std::size_t recurrent_layers = num_layers_ - attention_layers_;
     return MakeCompactSnapshotLayout(
@@ -581,14 +580,6 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
     std::span<std::uint8_t> destination) const {
   if (is_inkling_) {
     throw std::logic_error("inkling2 compact snapshots are not supported");
-  }
-  // The persistent path was never taught the window-compacted
-  // device layout; copying full-layout rows out of compact buffers reads past
-  // the end. Refuse loudly: every disk-write caller catches this and skips
-  // the write (continuation_disk_store.cpp PublishImage / Impl::Save,
-  // text_model_runner.cpp request-commit), so the request never fails.
-  if (compact_swa_) {
-    throw std::runtime_error("window-compacted snapshot cannot be serialized");
   }
   if (full_attention_interval_ == 0 || attention_layers_ > num_layers_ ||
       conv_elements_ != CheckedMultiply(num_layers_ - attention_layers_,
@@ -638,7 +629,138 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
       destination, 64, static_cast<std::uint64_t>(layout.total_bytes));
 
   SnapshotTransfer transfer;
-  if (layout.live_kv_bytes_per_plane != 0 &&
+  if (compact_swa_) {
+    // A window-compact snapshot serializes into the same full compact
+    // layout: each layer's kept rows go to their original positions and the
+    // dropped prefix rows are zero-filled, so the payload is deterministic
+    // and RestoreCompactSnapshot reads it like any other. The non-chain
+    // layout packs every layer's kept block into one segment; the chain
+    // layout keeps the full layers' rows in the segment chain and the
+    // windows in kv_window_.
+    if (swa_windows_.size() != attention_layers_ ||
+        swa_plane_offsets_.size() != attention_layers_) {
+      throw std::logic_error("Qwen compact snapshot window list is invalid");
+    }
+    if (layout.live_kv_bytes_per_plane != 0) {
+      const std::uint32_t valid = valid_context_;
+      const std::size_t bpp = kv_position_bytes_;
+      std::vector<std::uint32_t> full_layer_ids;
+      for (std::uint32_t layer = 0; layer < attention_layers_; ++layer)
+        if (swa_windows_[layer] == 0)
+          full_layer_ids.push_back(layer);
+      const std::size_t full_layers = full_layer_ids.size();
+      const std::size_t layer_rows =
+          compact_chain_ ? full_layers : attention_layers_;
+      if (layer_rows == 0 || kv_plane_rows_ == 0 ||
+          kv_plane_rows_ % layer_rows != 0) {
+        throw std::logic_error("Qwen compact snapshot rows are invalid");
+      }
+      const std::size_t kv_heads = kv_plane_rows_ / layer_rows;
+      const std::size_t row_pitch = CheckedMultiply(valid, bpp);
+      const std::size_t layer_pitch =
+          CheckedMultiply(kv_heads, row_pitch);
+      const auto kept_of = [&](std::size_t layer) {
+        const std::uint32_t window = swa_windows_[layer];
+        return window == 0 || valid <= window ? valid : window;
+      };
+      const auto plane_base = [&](std::size_t plane) {
+        return destination.data() +
+               (plane == 0 ? layout.k_offset : layout.v_offset);
+      };
+      const auto zero_prefix = [&](std::size_t plane, std::uint32_t layer,
+                                   std::uint32_t kept) {
+        if (kept >= valid)
+          return;
+        const std::size_t dropped = CheckedMultiply(valid - kept, bpp);
+        auto* base =
+            plane_base(plane) + CheckedMultiply(layer, layer_pitch);
+        for (std::size_t row = 0; row < kv_heads; ++row)
+          std::memset(base + CheckedMultiply(row, row_pitch), 0, dropped);
+      };
+      if (!compact_chain_) {
+        if (kv_ == nullptr || kv_->rows == nullptr) {
+          throw std::logic_error("Qwen compact snapshot has no KV rows");
+        }
+        const auto* source = static_cast<const std::uint8_t*>(kv_->rows);
+        for (std::size_t plane = 0; plane < 2; ++plane)
+          for (std::uint32_t layer = 0; layer < attention_layers_; ++layer) {
+            const std::uint32_t kept = kept_of(layer);
+            const std::size_t copy_bytes = CheckedMultiply(kept, bpp);
+            zero_prefix(plane, layer, kept);
+            if (copy_bytes != 0)
+              transfer.Copy2D(
+                  plane_base(plane) + CheckedMultiply(layer, layer_pitch) +
+                      CheckedMultiply(valid - kept, bpp),
+                  row_pitch,
+                  source + plane * swa_plane_bytes_ +
+                      static_cast<std::size_t>(swa_plane_offsets_[layer]),
+                  copy_bytes, copy_bytes, kv_heads);
+          }
+      } else {
+        if (kv_ == nullptr || kv_window_ == nullptr) {
+          throw std::logic_error("Qwen compact snapshot has no KV rows");
+        }
+        const KvPlaneGeometry chain{
+            .rows = CheckedMultiply(full_layers, kv_heads),
+            .bytes_per_position = bpp};
+        for (std::size_t plane = 0; plane < 2; ++plane)
+          for (const auto& view : KvSegmentViews(kv_.get(), valid)) {
+            const std::size_t source_pitch =
+                CheckedMultiply(static_cast<std::size_t>(
+                                    view.segment->end - view.segment->begin),
+                                bpp);
+            for (std::size_t k = 0; k < full_layers; ++k) {
+              const std::size_t width = CheckedMultiply(
+                  static_cast<std::size_t>(view.to - view.from), bpp);
+              if (width == 0)
+                continue;
+              transfer.Copy2D(
+                  plane_base(plane) +
+                      CheckedMultiply(CheckedMultiply(full_layer_ids[k],
+                                                      kv_heads),
+                                      row_pitch) +
+                      CheckedMultiply(view.from, bpp),
+                  row_pitch,
+                  static_cast<const std::uint8_t*>(view.segment->rows) +
+                      SegmentPlaneOffset(*view.segment, chain, plane) +
+                      CheckedMultiply(
+                          k, CheckedMultiply(kv_heads, source_pitch)) +
+                      CheckedMultiply(view.from - view.segment->begin, bpp),
+                  source_pitch, width, kv_heads);
+            }
+          }
+        std::size_t window_plane_bytes = 0;
+        for (std::uint32_t layer = 0; layer < attention_layers_; ++layer)
+          if (swa_windows_[layer] != 0)
+            window_plane_bytes = CheckedSum(
+                window_plane_bytes,
+                CheckedMultiply(kept_of(layer),
+                                CheckedMultiply(kv_heads, bpp)));
+        const auto* windows =
+            static_cast<const std::uint8_t*>(kv_window_->rows);
+        if (windows == nullptr && window_plane_bytes != 0) {
+          throw std::logic_error("Qwen compact snapshot has no KV windows");
+        }
+        std::size_t offset = 0;
+        for (std::uint32_t layer = 0; layer < attention_layers_; ++layer) {
+          if (swa_windows_[layer] == 0)
+            continue;
+          const std::uint32_t kept = kept_of(layer);
+          const std::size_t copy_bytes = CheckedMultiply(kept, bpp);
+          for (std::size_t plane = 0; plane < 2; ++plane) {
+            zero_prefix(plane, layer, kept);
+            if (copy_bytes != 0)
+              transfer.Copy2D(
+                  plane_base(plane) + CheckedMultiply(layer, layer_pitch) +
+                      CheckedMultiply(valid - kept, bpp),
+                  row_pitch, windows + plane * window_plane_bytes + offset,
+                  copy_bytes, copy_bytes, kv_heads);
+          }
+          offset += CheckedMultiply(kv_heads, copy_bytes);
+        }
+      }
+    }
+  } else if (layout.live_kv_bytes_per_plane != 0 &&
       (kv_ == nullptr || kv_->previous != nullptr || kv_->begin != 0)) {
     // Incremental snapshot: each segment's rows go to their positions in
     // the same flat layout a full snapshot writes.

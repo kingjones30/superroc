@@ -207,6 +207,10 @@ if (ENGINE_ENABLE_HIP)
     COMMAND qwen_attention_kv_snapshot_delta_test compact)
   set_tests_properties(qwen_attention_kv_snapshot_delta_compact_test
     PROPERTIES LABELS "hip;gpu;qwen;attention;snapshot" SKIP_RETURN_CODE 77)
+  add_test(NAME qwen_attention_kv_snapshot_serialize_compact_test
+    COMMAND qwen_attention_kv_snapshot_delta_test compact serialize)
+  set_tests_properties(qwen_attention_kv_snapshot_serialize_compact_test
+    PROPERTIES LABELS "hip;gpu;qwen;attention;snapshot" SKIP_RETURN_CODE 77)
   add_qwen_hip_test(qwen_attention_fusion_ops_test
     tests/models/qwen/hip/attention/qk_rope_kv_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;fusion;opt-c010-qk-rope-kv")
