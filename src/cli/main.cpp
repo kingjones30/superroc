@@ -1,4 +1,6 @@
+#if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime_api.h>
+#endif
 
 #include <array>
 #include <cstdio>
@@ -196,12 +198,17 @@ void ApplyHipSpinFlag() {
   const char* e = std::getenv("SUPERROC_HIP_SPIN");
   if (e == nullptr || e[0] != '1' || e[1] != '\0')
     return;
+#if !defined(ENGINE_ENABLE_HIP)
+  // A CPU-only build has no HIP runtime to configure.
+  std::fprintf(stderr, "SUPERROC_HIP_SPIN ignored: built without HIP\n");
+#else
   const hipError_t st = hipSetDeviceFlags(hipDeviceScheduleSpin);
   if (st == hipSuccess) {
     std::fprintf(stderr, "SUPERROC_HIP_SPIN hipDeviceScheduleSpin\n");
   } else {
     std::fprintf(stderr, "SUPERROC_HIP_SPIN hipSetDeviceFlags failed\n");
   }
+#endif
 }
 
 }  // namespace
