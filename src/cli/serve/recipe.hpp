@@ -49,6 +49,18 @@ struct RecipeSpec {
 bool ParseRecipeFile(const std::string& path, RecipeSpec* spec,
                      std::string* err);
 
+// The recipe `--recipe auto` loads for `model_path`: superroc-recipe.json
+// beside the model, or, when the model path is a link (a models folder that
+// links into a Hugging Face cache snapshot), beside the first file along the
+// link chain that has one. Falls back to the path beside the model.
+std::string AutoRecipePathFor(const std::string& model_path);
+
+// Whether `name` (a recipe's `model`) is the basename of `model_path` or of
+// any file its link chain passes through, so a renamed link to a model file
+// still matches that model's recipe.
+bool ModelBasenameMatches(const std::string& model_path,
+                          const std::string& name);
+
 // Model + flag checks against the live command line: `model` must equal
 // basename(model_path); every --flag in args must satisfy known_flag (which
 // reports whether the flag takes a value and its canonical long name).

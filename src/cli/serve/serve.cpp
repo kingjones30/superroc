@@ -1682,9 +1682,7 @@ int RunServe(std::span<const char* const> args) {
             std::cerr << "Error: [recipe] --recipe auto needs --model <PATH>\n";
             return 2;
           }
-          recipe_path = (std::filesystem::path(*raw_model).parent_path() /
-                         "superroc-recipe.json")
-                            .string();
+          recipe_path = AutoRecipePathFor(*raw_model);
         }
         const auto known_flag = [&](std::string_view name, bool* takes_value,
                                     std::string* canonical) {

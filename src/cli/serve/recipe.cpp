@@ -231,9 +231,36 @@ std::filesystem::path SidecarRoot(const std::string& recipe_dir) {
   return dir;
 }
 
+// Whether `real` (a fully resolved path) is a file in a Hugging Face cache
+// blob store: <cache>/models--<org>--<name>/blobs/<40 or 64 hex digits>.
+// Those files are downloaded model files, addressed by their content hash.
+bool IsHubCacheBlob(const std::filesystem::path& real) {
+  const std::filesystem::path blobs = real.parent_path();
+  if (blobs.filename() != "blobs") {
+    return false;
+  }
+  if (blobs.parent_path().filename().string().rfind("models--", 0) != 0) {
+    return false;
+  }
+  const std::string name = real.filename().string();
+  if (name.size() != 40 && name.size() != 64) {
+    return false;
+  }
+  for (const char c : name) {
+    const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    if (!hex) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Whether `file`, with every symbolic link followed, is inside `root`. A
 // sidecar may be a link (the Hugging Face cache stores files that way), but
-// not one that leads out of the recipe's own folder or repository.
+// not one that leads out of the recipe's own folder or repository, except
+// into a Hugging Face cache blob store: a models folder that links its files
+// into that cache (or an older `--local-dir` download, which left such
+// links) holds nothing but downloaded model files.
 bool ResolvesInside(const std::filesystem::path& file,
                     const std::filesystem::path& root) {
   if (root.empty()) {
@@ -243,6 +270,9 @@ bool ResolvesInside(const std::filesystem::path& file,
   const std::string real = std::filesystem::weakly_canonical(file, ec).string();
   if (ec) {
     return false;
+  }
+  if (IsHubCacheBlob(real)) {
+    return true;
   }
   std::string prefix = root.string();
   if (prefix.empty() || prefix.back() != '/') {
@@ -295,6 +325,34 @@ bool ValidEnvKey(std::string_view key) {
 std::string BasenameOf(const std::string& path) {
   const std::string::size_type slash = path.find_last_of('/');
   return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+// `path` followed by every file its symbolic links lead to, one link at a
+// time (a relative link target is read from the link's own folder). Stops at
+// the first non-link, a broken link or 16 steps.
+std::vector<std::filesystem::path> LinkChain(const std::string& path) {
+  std::vector<std::filesystem::path> chain;
+  if (path.empty()) {
+    return chain;
+  }
+  std::filesystem::path current(path);
+  chain.push_back(current);
+  for (int step = 0; step < 16; ++step) {
+    std::error_code ec;
+    if (!std::filesystem::is_symlink(current, ec) || ec) {
+      break;
+    }
+    std::filesystem::path target = std::filesystem::read_symlink(current, ec);
+    if (ec) {
+      break;
+    }
+    if (target.is_relative()) {
+      target = current.parent_path() / target;
+    }
+    current = target.lexically_normal();
+    chain.push_back(current);
+  }
+  return chain;
 }
 
 // Long flag name without any =value suffix.
@@ -664,6 +722,29 @@ bool ParseRecipeFile(const std::string& path, RecipeSpec* spec,
   return true;
 }
 
+std::string AutoRecipePathFor(const std::string& model_path) {
+  const std::filesystem::path beside =
+      std::filesystem::path(model_path).parent_path() / kAutoFileName;
+  for (const std::filesystem::path& hop : LinkChain(model_path)) {
+    const std::filesystem::path candidate = hop.parent_path() / kAutoFileName;
+    std::error_code ec;
+    if (std::filesystem::exists(candidate, ec) && !ec) {
+      return candidate.string();
+    }
+  }
+  return beside.string();
+}
+
+bool ModelBasenameMatches(const std::string& model_path,
+                          const std::string& name) {
+  for (const std::filesystem::path& hop : LinkChain(model_path)) {
+    if (hop.filename().string() == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool ValidateRecipeForModel(
     const RecipeSpec& spec, const std::string& model_path,
     const std::function<bool(std::string_view name, bool* takes_value,
@@ -678,7 +759,7 @@ bool ValidateRecipeForModel(
   if (model_path.empty()) {
     return fail("needs --model <PATH> (model is '" + spec.model + "')");
   }
-  if (BasenameOf(model_path) != spec.model) {
+  if (!ModelBasenameMatches(model_path, spec.model)) {
     return fail("model '" + spec.model + "' does not match basename of '" +
                 model_path + "'");
   }
@@ -1693,8 +1774,7 @@ std::optional<int> PrescanRecipeEnv(std::span<const char* const> args) {
       if (!model.has_value() || model->empty()) {
         return std::nullopt;  // The serve path reports the missing --model.
       }
-      path = (std::filesystem::path(*model).parent_path() / kAutoFileName)
-                 .string();
+      path = AutoRecipePathFor(*model);
     }
     RecipeSpec spec;
     std::string err;
@@ -1703,7 +1783,7 @@ std::optional<int> PrescanRecipeEnv(std::span<const char* const> args) {
       return 2;
     }
     if (model.has_value() && !model->empty() &&
-        BasenameOf(*model) != spec.model) {
+        !ModelBasenameMatches(*model, spec.model)) {
       std::cerr << "Error: [recipe] model '" << spec.model
                 << "' does not match basename of '" << *model << "' in '"
                 << path << "'\n";

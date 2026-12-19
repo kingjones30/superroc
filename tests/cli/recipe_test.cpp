@@ -1643,6 +1643,88 @@ void TestRecipeSettingAndOtherCommands() {
 
 }  // namespace
 
+void TestHubCacheLinks() {
+  // A models folder whose files are links into a Hugging Face cache blob
+  // store (or an older --local-dir download that left such links): a sidecar
+  // resolving into <cache>/models--<org>--<name>/blobs/<hash> is accepted.
+  const fs::path root = MakeDir("hublinks");
+  const fs::path repo = root / "hub" / "models--org--name";
+  const fs::path blobs = repo / "blobs";
+  const fs::path snapshot = repo / "snapshots" / "rev1";
+  fs::create_directories(blobs);
+  fs::create_directories(snapshot);
+  const std::string model_blob(64, 'a');
+  const std::string draft_blob(64, 'b');
+  const std::string recipe_blob(40, 'c');
+  Write(blobs / model_blob, "x");
+  Write(blobs / draft_blob, "x");
+  Write(
+      blobs / recipe_blob,
+      R"({"schema": "superroc-recipe/1", "model": "m.gguf", "file_args": {"--mtp-model": "draft.gguf"}})");
+  std::error_code ec;
+  fs::create_symlink(fs::path("../../blobs") / model_blob, snapshot / "m.gguf",
+                     ec);
+  fs::create_symlink(fs::path("../../blobs") / draft_blob,
+                     snapshot / "draft.gguf", ec);
+  fs::create_symlink(fs::path("../../blobs") / recipe_blob,
+                     snapshot / "superroc-recipe.json", ec);
+  Check(!ec, "hub cache links created");
+
+  // Own folder linking straight into the blobs, with its own recipe copy.
+  const fs::path mine = root / "models" / "qwen";
+  fs::create_directories(mine);
+  fs::create_symlink(blobs / model_blob, mine / "m.gguf", ec);
+  fs::create_symlink(blobs / draft_blob, mine / "draft.gguf", ec);
+  Write(
+      mine / "superroc-recipe.json",
+      R"({"schema": "superroc-recipe/1", "model": "m.gguf", "file_args": {"--mtp-model": "draft.gguf"}})");
+  RecipeSpec own;
+  Check(MustParse(mine / "superroc-recipe.json", &own) &&
+            own.file_args.count("--mtp-model") == 1,
+        "a folder linking into a hub cache blob store is accepted");
+
+  // A link from that folder to a non-blob file elsewhere is still refused.
+  Write(root / "secret.gguf", "x");
+  fs::create_symlink(root / "secret.gguf", mine / "leak.gguf", ec);
+  Write(
+      mine / "r2.json",
+      R"({"schema": "superroc-recipe/1", "model": "m.gguf", "file_args": {"--mtp-model": "leak.gguf"}})");
+  RecipeSpec leak;
+  std::string err;
+  Check(!superroc::cli::ParseRecipeFile((mine / "r2.json").string(), &leak,
+                                        &err) &&
+            err.find("resolves outside the recipe's folder") !=
+                std::string::npos,
+        "a link to a non-blob file outside is still refused (got: " + err +
+            ")");
+
+  // --recipe auto through a renamed link to the snapshot file: the recipe
+  // beside the snapshot file is found, and the model name matches.
+  const fs::path linked = root / "links";
+  fs::create_directories(linked);
+  fs::create_symlink(snapshot / "m.gguf", linked / "my-model.gguf", ec);
+  const std::string auto_path =
+      superroc::cli::AutoRecipePathFor((linked / "my-model.gguf").string());
+  Check(auto_path == (snapshot / "superroc-recipe.json").string(),
+        "auto recipe found along the link chain (got: " + auto_path + ")");
+  Check(superroc::cli::ModelBasenameMatches(
+            (linked / "my-model.gguf").string(), "m.gguf"),
+        "model name matches a file along the link chain");
+  Check(!superroc::cli::ModelBasenameMatches(
+            (linked / "my-model.gguf").string(), "other.gguf"),
+        "an unrelated model name does not match");
+  RecipeSpec via_link;
+  Check(MustParse(fs::path(auto_path), &via_link) &&
+            via_link.file_args.count("--mtp-model") == 1,
+        "the snapshot recipe found through the link parses with its sidecar");
+  // A plain file with no link keeps the old rule: the recipe beside it.
+  Write(root / "plain.gguf", "x");
+  Check(superroc::cli::AutoRecipePathFor((root / "plain.gguf").string()) ==
+            (root / "superroc-recipe.json").string(),
+        "a plain model keeps the recipe beside it");
+  fs::remove_all(root);
+}
+
 int main() {
   TestGoodFile();
   TestDflashDrafterFile();
@@ -1650,6 +1732,7 @@ int main() {
   TestFileArgsRefusals();
   TestLauncherOwnedRefusals();
   TestSymlinkAndNegative();
+  TestHubCacheLinks();
   TestCanonicalMerge();
   TestAppliedSubset();
   TestFileArgsMerge();
