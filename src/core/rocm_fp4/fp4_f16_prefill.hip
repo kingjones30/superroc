@@ -1702,6 +1702,15 @@ bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
       return LaunchFp4DenseF16<256, 128, 2, 8, 1>(w, x, out, batch, m, k, fast,
                                                   stream, order);
     }
+    if (k == 6656 || k == 19968) {
+      // Glimmer's projections (hidden 6656, FFN 19968): the (4, 2) tile's
+      // one-unit weight fetch makes newer compilers demote its stage buffers
+      // to scratch memory, and the two-unit (8, 1) fetch is faster on both
+      // supported compilers (2K prompt +27 % with ROCm 7.2.4, +39 % with
+      // 10.2; outputs unchanged).
+      return LaunchFp4DenseF16<256, 128, 2, 8, 1>(w, x, out, batch, m, k, fast,
+                                                  stream, order);
+    }
     return LaunchFp4DenseF16<256, 128, 1, 4, 2>(w, x, out, batch, m, k, fast,
                                                 stream, order);
   }
