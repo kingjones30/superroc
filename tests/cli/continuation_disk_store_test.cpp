@@ -1093,7 +1093,6 @@ void TestIndexedPrefixLookup() {
          "index returns branch and partial-edge boundaries in prompt order");
 }
 
-
 void TestOtherBuildEntryIsRetainedButNotRestored() {
   TemporaryDirectory directory;
   // A snapshot written by an older engine build: its identity carries no
@@ -1112,10 +1111,9 @@ void TestOtherBuildEntryIsRetainedButNotRestored() {
            "the previous build's entry is stored");
   }
   std::vector<ContinuationDiskEvent> events;
-  ContinuationDiskStore store(StoreOptions(directory.path()),
-                              [&](const auto& event) {
-                                events.push_back(event);
-                              });
+  ContinuationDiskStore store(
+      StoreOptions(directory.path()),
+      [&](const auto& event) { events.push_back(event); });
   Expect(std::ranges::any_of(
              events,
              [](const ContinuationDiskEvent& event) {
@@ -1123,8 +1121,7 @@ void TestOtherBuildEntryIsRetainedButNotRestored() {
                       event.reason == ContinuationDiskEventReason::kOtherBuild;
              }),
          "startup reports each other-build entry as a skip");
-  Expect(store.entry_count() == 1 &&
-             store.retained_bytes() == file_bytes &&
+  Expect(store.entry_count() == 1 && store.retained_bytes() == file_bytes &&
              CacheFiles(directory.path()).size() == 1,
          "the other-build entry is retained for LRU, not deleted");
   auto state = previous_build.CreateState();
@@ -1143,9 +1140,8 @@ void TestOtherBuildEntryIsRetainedButNotRestored() {
   }
   std::vector<ContinuationDiskEvent> restarted_events;
   ContinuationDiskStore restarted(
-      StoreOptions(directory.path()), [&](const auto& event) {
-        restarted_events.push_back(event);
-      });
+      StoreOptions(directory.path()),
+      [&](const auto& event) { restarted_events.push_back(event); });
   Expect(std::ranges::any_of(
              restarted_events,
              [](const ContinuationDiskEvent& event) {
@@ -1153,9 +1149,9 @@ void TestOtherBuildEntryIsRetainedButNotRestored() {
                       event.reason == ContinuationDiskEventReason::kOtherBuild;
              }),
          "the restart still reports the other-build entry as a skip");
-  Expect(restarted.entry_count() == 2 &&
-             CacheFiles(directory.path()).size() == 2,
-         "both entries are retained: one restorable, one for LRU only");
+  Expect(
+      restarted.entry_count() == 2 && CacheFiles(directory.path()).size() == 2,
+      "both entries are retained: one restorable, one for LRU only");
   auto restored_state = this_build.CreateState();
   Expect(restarted.RestoreLongestPrefix(this_build, *restored_state, prompt)
                  .restored &&
@@ -1163,7 +1159,7 @@ void TestOtherBuildEntryIsRetainedButNotRestored() {
          "this build's entry restores after a restart");
   auto stale_state = previous_build.CreateState();
   Expect(!restarted.RestoreLongestPrefix(previous_build, *stale_state, prompt)
-                 .restored,
+              .restored,
          "the other-build entry keeps refusing restoration");
 }
 

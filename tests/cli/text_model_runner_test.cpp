@@ -2691,8 +2691,7 @@ void TestDiskOnlyCaptureReservesBudgetBeforeCommit() {
   // final one: it carries the engine-build line on top of the fixture text.
   const std::size_t one_file_bytes =
       superroc::server::ContinuationDiskStore::FileBytesFor(
-          runner->Descriptor()
-              .persistence->compatibility_identity.size(),
+          runner->Descriptor().persistence->compatibility_identity.size(),
           /*token_count=*/3, kPersistentSnapshotPayloadBytes);
   TextRunnerPool pool(runner, 2,
                       TextRunnerDiskCacheOptions{

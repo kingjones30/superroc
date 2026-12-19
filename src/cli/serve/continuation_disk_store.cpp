@@ -50,8 +50,7 @@ namespace {
 /// whose identity lacks this line, or carries a different one, was written by
 /// another build; its snapshot bytes were computed by an engine this process
 /// never ran, so the entry is retained for LRU eviction but never restored.
-[[nodiscard]] bool IdentityIsThisBuild(
-    std::span<const std::uint8_t> identity) {
+[[nodiscard]] bool IdentityIsThisBuild(std::span<const std::uint8_t> identity) {
   const auto& line = EngineBuildIdentityLine();
   return std::search(identity.begin(), identity.end(), line.begin(),
                      line.end()) != identity.end();
@@ -1860,8 +1859,8 @@ struct ContinuationDiskStore::Impl {
     // gate); publish it now, under the gate, before the long write below.
     if (publish_mark) {
       const auto written_key = PrefixKey(*descriptor.persistence);
-      prefixes[written_key].Insert(
-          checkpoint_tokens, entries.end(), /*overwrite=*/false);
+      prefixes[written_key].Insert(checkpoint_tokens, entries.end(),
+                                   /*overwrite=*/false);
     }
     const std::string filename = NewFinalFilename(digest);
     metadata_lock.Unlock();

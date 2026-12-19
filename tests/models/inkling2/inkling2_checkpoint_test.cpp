@@ -241,8 +241,7 @@ int main(int argc, const char* const* argv) {
            "compact serialization is deterministic");
     compact->RestoreCompactSnapshot(
         disk_payload, static_cast<std::uint32_t>(snapshot->ValidContext()));
-    const TokenId disk_next =
-        compact->ForwardPromptBatch(tail, arm, true);
+    const TokenId disk_next = compact->ForwardPromptBatch(tail, arm, true);
     const std::vector<float> disk_logits = compact->CopyInkling2Logits();
     std::vector<TokenId> disk_ids;
     {
