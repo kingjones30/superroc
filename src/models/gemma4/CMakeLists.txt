@@ -57,7 +57,7 @@ function(superroc_gemma4_register_tests)
   # template byte for byte against jinja2 renders of the official template
   # (tools only; a call and its result; two tools and two calls). No model
   # file is needed, so it always runs.
-  add_executable(gemma4_tool_render_test EXCLUDE_FROM_ALL
+  add_executable(gemma4_tool_render_test
     ${PROJECT_SOURCE_DIR}/tests/models/gemma4/tool_render_test.cpp)
   target_link_libraries(gemma4_tool_render_test PRIVATE superroc_gemma4)
   add_test(NAME gemma4_tool_render_test COMMAND gemma4_tool_render_test)
