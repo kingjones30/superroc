@@ -80,6 +80,14 @@ int main() {
       ValidateDraftRoute(R::kLookup, DraftCapabilitiesFor("flint"), 0).empty(),
       "standalone lookup on supported route");
 
+  check(ValidateDraftRoute(R::kMtp, DraftCapabilitiesFor(Family::kGemma4), 0)
+            .empty(),
+        "gemma4 MTP route");
+  check(
+      !ValidateDraftRoute(R::kDFlash2, DraftCapabilitiesFor(Family::kGemma4), 0)
+           .empty(),
+      "gemma4 has no DFlash2 route");
+
   for (auto caps : {DraftCapabilitiesFor(""), DraftCapabilitiesFor("unknown"),
                     DraftCapabilitiesFor("deepseek4x"),
                     DraftCapabilitiesFor(Family::kRaon1),

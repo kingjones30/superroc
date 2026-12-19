@@ -43,9 +43,10 @@ namespace superroc::speculative {
     case Family::kMuseGlimmer:
       // DFlash2 drafter (taps after each layer's FFN residual add).
       return {.dflash2 = true};
-    case Family::kRaon1:
     case Family::kGemma4:
+      // The MTP drafter (--speculative mtp --mtp-model).
       return {.mtp = true};
+    case Family::kRaon1:
     case Family::kMiniCpm5Moe:
     case Family::kCohere2Moe:
       return {};
