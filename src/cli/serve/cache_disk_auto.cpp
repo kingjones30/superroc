@@ -14,9 +14,11 @@ namespace {
 
 /// The automatic budget when --cache-disk-bytes is not given.
 constexpr std::uint64_t kAutoDefaultBytes = std::uint64_t{8} << 30;
-/// The automatic budget always leaves this much free: the larger of a tenth
-/// of the filesystem and 10 GiB.
+/// The automatic budget always leaves this much free: a tenth of the
+/// filesystem, at least 10 GiB and at most 32 GiB (a large disk that is mostly
+/// full of models still has room for an 8 GiB cache).
 constexpr std::uint64_t kAutoFloorBytes = std::uint64_t{10} << 30;
+constexpr std::uint64_t kAutoFloorCapBytes = std::uint64_t{32} << 30;
 /// Below this the tier would fill the disk for no useful prefix: stay in RAM.
 constexpr std::uint64_t kAutoMinimumBytes = std::uint64_t{1} << 30;
 
@@ -113,7 +115,8 @@ CacheDiskAutoResult ResolveCacheDisk(
     result.reason = "read_only";
     return result;
   }
-  const std::uint64_t floor = std::max(fs.total_bytes / 10, kAutoFloorBytes);
+  const std::uint64_t floor = std::max(
+      kAutoFloorBytes, std::min(fs.total_bytes / 10, kAutoFloorCapBytes));
   const std::uint64_t room = fs.free_bytes > floor ? fs.free_bytes - floor : 0;
   if (room < result.bytes) {
     result.bytes = room;

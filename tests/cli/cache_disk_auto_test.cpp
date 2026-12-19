@@ -190,6 +190,22 @@ int main() {
            "read_only -> disabled");
   }
 
+  // (h2) A large disk that is mostly full of models: 1800 GiB, 131 GiB free.
+  // The floor stops at 32 GiB, so the default 8 GiB budget fits.
+  {
+    const server::CacheDiskAutoResult result = server::ResolveCacheDisk(
+        Input("auto", "proof", UniqueTempDir("cache-disk-auto-bigdisk"),
+              std::nullopt, 0, false),
+        [](const std::string&) {
+          return server::FsProbe{.writable = true,
+                                 .read_only = false,
+                                 .total_bytes = std::uint64_t{1800} << 30,
+                                 .free_bytes = std::uint64_t{131} << 30};
+        });
+    Expect(result.enabled && result.bytes == (std::uint64_t{8} << 30),
+           "1800 GiB disk with 131 GiB free -> enabled at 8 GiB");
+  }
+
   // (i) free = floor + 2 GiB: the budget is right-sized to 2 GiB, enabled.
   {
     const server::CacheDiskAutoResult result = server::ResolveCacheDisk(

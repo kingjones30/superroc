@@ -1038,7 +1038,10 @@ if (BUILD_TESTING)
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/functional/cache_disk_faults_test.py
       $<TARGET_FILE:cache_disk_faults>)
-  set_tests_properties(cache_disk_faults_test PROPERTIES LABELS "cpu;server;functional")
+  # The servers it starts use the default disk cache (--cache-disk auto):
+  # keep that cache in the build tree, never in the user's home.
+  set_tests_properties(cache_disk_faults_test PROPERTIES LABELS "cpu;server;functional"
+    ENVIRONMENT "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/test-cache")
   if (SUPERROC_ENABLE_SANITIZERS)
     # The test preloads the fault library into a Python that is not built
     # with ASan, which ASan refuses before the test starts.
