@@ -3147,6 +3147,48 @@ void TestMuseToolRecipientMatchesBothTransports() {
          "the Muse stream keeps the bytes the buffered parse keeps");
 }
 
+void TestMuseAtemNamesAreDecoded() {
+  // The Glimmer 1.5 template escapes tool and parameter names (esc_attr), so
+  // the model writes them escaped; the client must get the plain names.
+  FakeBackend backend;
+  backend.muse = true;
+  backend.native_tools = true;  // the Glimmer runner parses ATEM after generation
+  backend.pieces = {
+      "<|start|>assistant to=lookup<|message|><atem:function_calls>\n"
+      "<atem:invoke name=\"lookup\">\n"
+      "<atem:parameter name=\"a&amp;b\">x &amp; y</atem:parameter>\n"
+      "<atem:parameter name=\"&quot;q&quot;\">1</atem:parameter>\n"
+      "</atem:invoke>\n</atem:function_calls><|eot|>"};
+  const std::string body = R"({
+      "model":"test-model",
+      "messages":[{"role":"user","content":"look it up"}],
+      "tools":[{"type":"function","function":{
+        "name":"lookup",
+        "description":"Lookup",
+        "parameters":{"type":"object","properties":{
+          "a&b":{"type":"string"},"\"q\"":{"type":"string"}}}}}]
+    })";
+  const auto response =
+      superroc::server::HandleOpenAiChat(Request(body), backend);
+  Expect(response.status == 200, "the Muse tool request is accepted");
+  const auto output = superroc::json::parse(response.body);
+  const auto* calls =
+      output.find("choices")->items()[0].find("message")->find("tool_calls");
+  Expect(calls != nullptr && calls->size() == 1, "one tool call is parsed");
+  if (calls == nullptr || calls->size() != 1) {
+    return;
+  }
+  const auto& function = *calls->items()[0].find("function");
+  Expect(function.member_str("name") == "lookup", "the tool name is kept");
+  const auto arguments = superroc::json::parse(function.member_str("arguments"));
+  Expect(arguments.find("a&b") != nullptr && arguments.find("a&amp;b") == nullptr,
+         "an escaped parameter name reaches the client decoded");
+  Expect(arguments.find("\"q\"") != nullptr,
+         "a quoted parameter name reaches the client decoded");
+  Expect(arguments.member_str("a&b") == "x &amp; y",
+         "the parameter value is passed through as the model wrote it");
+}
+
 void TestFlintArgValueKeepsDataNewlines() {
   // Flint frames a parameter as <arg_key>K</arg_key><arg_value>V</arg_value>
   // with no newline framing, so a value that begins and ends with a newline
@@ -8862,6 +8904,7 @@ int main() {
   TestFlintStructuredToolCalls();
   TestLfm2RequiredCallNeverLeaksAsContent();
   TestMuseToolRecipientMatchesBothTransports();
+  TestMuseAtemNamesAreDecoded();
   TestFlintArgValueKeepsDataNewlines();
   TestMiniCpm5StructuredToolCalls();
   TestNorthStructuredToolCalls();

@@ -2500,6 +2500,36 @@ ParsedGeneration ParseGeneration(
 //   <atem:parameter name="KEY">VALUE</atem:parameter>
 //   </atem:invoke>
 //   </atem:function_calls>
+// The Muse Glimmer 1.5 template writes tool and parameter names through
+// esc_attr (&amp; &quot; &#39; &lt; &gt;), and the model copies those names
+// as it saw them, so they are decoded back before they reach the client and
+// the schema lookup. One pass: "&amp;lt;" decodes to "&lt;", not "<".
+std::string DecodeAtemName(std::string_view name) {
+  static constexpr std::pair<std::string_view, char> kEntities[] = {
+      {"&amp;", '&'}, {"&quot;", '"'}, {"&#39;", '\''},
+      {"&lt;", '<'},  {"&gt;", '>'}};
+  std::string out;
+  out.reserve(name.size());
+  for (std::size_t i = 0; i < name.size();) {
+    bool decoded = false;
+    if (name[i] == '&') {
+      for (const auto& [entity, ch] : kEntities) {
+        if (name.substr(i, entity.size()) == entity) {
+          out.push_back(ch);
+          i += entity.size();
+          decoded = true;
+          break;
+        }
+      }
+    }
+    if (!decoded) {
+      out.push_back(name[i]);
+      ++i;
+    }
+  }
+  return out;
+}
+
 void ParseAtemCalls(std::string_view text,
                     std::span<const tokenization::ChatTool> tools,
                     std::vector<ParsedToolCall>* calls) {
@@ -2523,7 +2553,7 @@ void ParseAtemCalls(std::string_view text,
     }
     ParsedToolCall call;
     call.id = RandomId("call_");
-    call.name = std::string(text.substr(name_begin, name_end - name_begin));
+    call.name = DecodeAtemName(text.substr(name_begin, name_end - name_begin));
     // ATEM carries no type marker; the declared schema decides whether a
     // value stays a string, as for Qwen's XML-like arguments.
     std::optional<json::Value> schema;
@@ -2549,7 +2579,7 @@ void ParseAtemCalls(std::string_view text,
         break;
       }
       tokenization::ChatMessage::ToolArgument argument{
-          .name = std::string(body.substr(key_begin, key_end - key_begin)),
+          .name = DecodeAtemName(body.substr(key_begin, key_end - key_begin)),
           .value = std::string(
               body.substr(value_begin + 1, value_end - (value_begin + 1))),
           .is_string = true};
