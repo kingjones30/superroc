@@ -55,9 +55,9 @@ inline constexpr std::array<ModelFamily, 15> kModelFamilies{{
     {ModelFamilyId::kBailingMoe3, "bailingmoe3", false, "", ""},
     // Muse Glimmer accepts only DFlash2 drafting via --speculative dflash2;
     // the serve loader enforces that backend-by-backend (there is no MTP
-    // head), so the blanket refusal stays empty.
-    {ModelFamilyId::kMuseGlimmer, "muse-glimmer", false,
-     "muse-glimmer does not support vision", ""},
+    // head), so the blanket refusal stays empty. Vision is wired through the
+    // clip projector sidecar opened by the serve loader.
+    {ModelFamilyId::kMuseGlimmer, "muse-glimmer", false, "", ""},
     // LFM2 families accept only DSpark drafting via --speculative dflash2;
     // the serve loader enforces that backend-by-backend (there is no MTP
     // head), so the blanket refusal stays empty.

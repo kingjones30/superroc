@@ -567,9 +567,6 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t start_pos, bool compute_logits) {
   CheckReset();
-  if (vision_input_.Bytes() != 0) {
-    throw std::runtime_error("muse-glimmer vision is not supported");
-  }
   const auto& config = weights_.config;
   if (!config.attention_only) {
     throw std::runtime_error("glimmer prefill called for a qwen config");
@@ -590,7 +587,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
   }
   // One token is the decode step, so ForwardPromptBatch of one id matches
   // ForwardToken. The fused SwiGLU GEMV is not the same kernel as two GEMVs.
-  if (batch == 1) {
+  // A placeholder inside an image span takes the general path below instead:
+  // its embedding row replaces the token embedding, which the fused decode
+  // step cannot do.
+  if (batch == 1 && !glimmer_vision_input_.Overlaps(start_pos, 1)) {
     last_hidden_offset_ = 0;
     ExecuteGlimmerDecodeStep(arena_, weights_, prompt_tokens[0], start_pos,
                              compute_logits, nullptr);
@@ -660,6 +660,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
                                arena_.d_prompt_tokens, arena_.d_hidden, batch,
                                hidden, arena_.stream);
   CheckGpu("glimmer prefill embedding failed");
+  // Image placeholders take the projector's rows in place of their token
+  // embeddings; the pre-LN norm below then covers every row as in the
+  // reference server.
+  glimmer_vision_input_.Inject(arena_.d_hidden, start_pos,
+                               static_cast<std::uint32_t>(batch), hidden, 1,
+                               arena_.stream);
+  CheckGpu("glimmer prefill vision injection failed");
   LaunchBatchedRMSNorm(arena_.d_hidden, nullptr, arena_.d_hidden, bf16, batch,
                        hidden, config.norm_eps_pre, arena_.stream);
   CheckGpu("glimmer prefill embed norm failed");
@@ -1048,9 +1055,6 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
     std::span<const tokenization::TokenId> candidate_tokens,
     std::uint32_t start_pos, bool capture_logits) {
   CheckReset();
-  if (vision_input_.Bytes() != 0) {
-    throw std::runtime_error("muse-glimmer vision is not supported");
-  }
   const auto& config = weights_.config;
   if (!config.attention_only) {
     throw std::runtime_error("glimmer verify called for a qwen config");

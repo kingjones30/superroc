@@ -23,12 +23,15 @@ inline constexpr std::string_view kGlimmer15ChatTemplateSha256 =
 /// 1.5 native render: esc() neutralizes control sequences in caller text,
 /// image parts render as <|patch|>, tools carry namespaces and deferral, and
 /// assistant turns open to=self / to=commentary / to=<tool> / to=user.
-/// Encode must keep add_bos false: the template already emits bos_token.
+/// `image_offsets` receives each marker's byte offset so the caller can
+/// expand it to vision tokens. Encode must keep add_bos false: the template
+/// already emits bos_token.
 [[nodiscard]] std::optional<std::string> Glimmer15Render(
     const QwenTokenizer& tokenizer, std::span<const ChatMessage> messages,
     std::span<const ChatTool> tools, const ChatTemplateOptions& options = {},
     std::string* error_msg = nullptr,
-    std::vector<ContentSpan>* content_spans = nullptr);
+    std::vector<ContentSpan>* content_spans = nullptr,
+    std::vector<std::size_t>* image_offsets = nullptr);
 
 [[nodiscard]] std::optional<std::vector<TokenId>> Glimmer15RenderAndTokenize(
     const QwenTokenizer& tokenizer, std::span<const ChatMessage> messages,

@@ -183,6 +183,7 @@ QwenGpuMemoryUsage QwenGpuExecutor::GetMemoryUsage() const {
                                    weights_.config.vocab_size * sizeof(float);
   usage.temporary_scratch_bytes += sampling_workspace_.SizeBytes();
   usage.temporary_scratch_bytes += vision_input_.Bytes();
+  usage.temporary_scratch_bytes += glimmer_vision_input_.Bytes();
   return usage;
 }
 
@@ -302,6 +303,13 @@ void QwenGpuExecutor::ConfigureVision(
   if (previous != vision_input_.rope())
     for (auto& g : graph_executors_)
       g.Reset();
+}
+
+void QwenGpuExecutor::ConfigureGlimmerVision(
+    std::shared_ptr<const models::glimmer::vision::Prompt> prompt,
+    std::shared_ptr<models::glimmer::vision::Encoder> encoder) {
+  CheckReset();
+  glimmer_vision_input_.Configure(std::move(prompt), std::move(encoder));
 }
 
 void QwenGpuExecutor::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
