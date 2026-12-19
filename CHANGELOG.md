@@ -6,6 +6,62 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.26.3] - 2026-12-19
+
+### Added
+
+- Gemma 4 dense models (31B) serve on the GPU: MTP drafting with the official
+  MTP file (`--speculative mtp --mtp-model`), native tool calls (rendered by the
+  model's template, parsed into OpenAI `tool_calls`, streamed, and the reply
+  after a tool result), the conversation cache in RAM and on disk, and an F16
+  prompt route for 4-bit dense files (`SUPERROC_G4_F16_PROMPT=2`,
+  `SUPERROC_G4_DOWN_ORDER=4`, `SUPERROC_G4_F16_KERNEL=split`; opt-in).
+- An official container image, `ghcr.io/kingjones30/superroc:<version>` and
+  `:latest`, built from the release archive; `install.sh` checks the GPU, the
+  ROCm version, memory and missing libraries and prints the fix
+  ([docs/INSTALL.md](docs/INSTALL.md)).
+- Muse Glimmer: native tool calls, thinking off that keeps the model's own
+  channel as reasoning, and an F16 prompt route
+  (`SUPERROC_GLIMMER_F16_PREFILL=1`, opt-in).
+
+### Changed
+
+- The conversation cache uses the disk by default (`--cache-disk auto`): a
+  folder per model under the user cache directory, 8 GiB, sized to the free
+  space; when it cannot write, the server keeps the RAM cache and logs a
+  warning. `--cache-disk off` turns it off; an explicit directory keeps the
+  strict behaviour. Ling-3 and Raon-1 gain disk checkpoints. The cache always
+  leaves a tenth of the filesystem free, at least 10 GiB and at most 32 GiB.
+- The release archive carries the ICU 74 and libjpeg 8 libraries in `lib/`, so
+  it runs on distributions that ship other versions; only the ROCm 7.2 runtime
+  (with hipBLASLt) has to be installed.
+- The Qwen4-35B-A3B recipe on its card drafts with a compact MTP head (a
+  rank-512 projection of the draft step's output head, posted with the model
+  files) and turns on the prompt-pass switches measured on the test seats:
+  checkpoints captured inside one prompt pass, cache gathers, F16 output
+  projections, the matrix-instruction GDN recurrence and padded prompt rows for
+  lengths that are not a multiple of 128.
+- `--recipe family` for Qwen3.8-Flash-Next adds two exact decode switches
+  (`SUPERROC_FN_Q8FOLD`, `SUPERROC_FN_XPERT_SLOTS`); replies are identical to
+  0.26.2 (12 of 12 texts and log-probabilities). `--recipe tuned` adds the
+  prompt-pass set above.
+- Speed tables state the workload: thinking on or off, the number of requests
+  and the prompt.
+
+### Performance
+
+Measured on Ryzen AI Max+ 395 systems (gfx1151, 128 GB), one request, temperature 0, thinking off, cold prompt cache unless stated;
+0.26.2 in brackets.
+
+- Qwen4-35B-A3B with the card's recipe (ROCm 7.13.0): an 11,731-token prompt 4,169 tok/s (3,402); generation after it 157.7 tok/s on
+  code (158.0) and 90.6 on prose (87.5); draft acceptance 72 % in both; greedy replies identical; a second turn reuses 99.1 % of the
+  prompt from the cache.
+- Qwen3.8-Flash-Next with its MTP head (ROCm 7.2.4), `--recipe tuned`: an 8K prompt 2,086 tok/s (1,914), a 32K prompt 2,113 (1,973).
+  `--recipe family`: 32K prompts 1,891 tok/s (1,827), alternating runs.
+- Gemma 4 31B, 4-bit dense file with the F16 prompt route and MTP drafting (ROCm 7.2.4): a 4K prompt 399 tok/s; code generation
+  30.6 tok/s.
+- Muse Glimmer with `SUPERROC_GLIMMER_F16_PREFILL=1` (ROCm 7.2.4): a 4K prompt 585 tok/s.
+
 ## [0.26.2] - 2026-12-17
 
 ### Added

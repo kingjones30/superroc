@@ -106,6 +106,12 @@ one session of the full `--context` and minus the table, stays at or above a flo
 
 AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB, ROCm 7.2.4. One request at a time, temperature 0, cold prompt cache.
 
+Release 0.26.3 (2026-12-18, ROCm 7.13.0), the recipe above against the 0.26.2 recipe, one request (`-j 1`), thinking off,
+temperature 0: an 11,731-token prompt 4,169 prompt tok/s (3,402); generation after it 157.7 tok/s on code (158.0) and 90.6 on
+prose (87.5), 512 tokens each; 72 % of drafted tokens accepted in both; greedy replies identical; a second turn reuses 99.1 % of
+the prompt from the cache. The new prompt switches round some values differently from 0.26.2 (prompt-logit RMSE against the
+reference 0.45 at 2,000 and 9,138 tokens, 0.44 and 0.41 on 0.26.2).
+
 Release 0.26.0 (2026-12-16), the recipe above, the template's default thinking effort (thinking on: the 256 generated tokens are mostly reasoning),
 one request (`-j 1`), each prompt a long technical document followed by a request for a five-sentence summary, against
 release 0.25.0 with the official Q8_0 MTP head of 2026-12-04 and `--draft-tokens 2`, same prompts:

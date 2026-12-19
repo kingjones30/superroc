@@ -82,6 +82,11 @@ keep their own release and date. Rows where another engine is faster stay in.
 
 ### Qwen4-35B-A3B
 
+Release 0.26.3, measured 2026-12-18 on a Ryzen AI Max+ 395 (128 GB, ROCm 7.13.0): the recipe on the
+[card](docs/models/qwen4-35b-a3b/README.md) against the 0.26.2 recipe, one request (`-j 1`), thinking off, temperature 0, cold
+cache. An 11,731-token prompt runs at **4,169** prompt tok/s (3,402 on 0.26.2); generation after it is 157.7 tok/s on code
+(158.0) and 90.6 on prose (87.5), 512 tokens each, with 72 % of drafted tokens accepted in both. Greedy replies are identical.
+
 Release 0.26.0, measured 2026-12-16: the ROCmFP4 file + overlay with the recipe on its
 [card](docs/models/qwen4-35b-a3b/README.md#dflash2-and-mtp-drafting-0260) (DFlash2 and MTP drafting), against release
 0.25.0 with the MTP head alone. One request (`-j 1`), temperature 0, cold cache, thinking on (the model's default), 256
