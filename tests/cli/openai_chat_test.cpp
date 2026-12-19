@@ -3216,9 +3216,10 @@ void TestMuseSpacedSelfRecipientIsNotATool() {
   const auto* calls = message.find("tool_calls");
   Expect(calls == nullptr || calls->size() == 0,
          "a spaced self recipient is not a tool call");
-  Expect(message.member_str("content") + message.member_str("reasoning_content") ==
-             "The answer is 391.",
-         "a spaced self recipient keeps its text");
+  Expect(
+      message.member_str("content") + message.member_str("reasoning_content") ==
+          "The answer is 391.",
+      "a spaced self recipient keeps its text");
 }
 
 void TestFlintArgValueKeepsDataNewlines() {
