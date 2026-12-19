@@ -541,9 +541,25 @@ __launch_bounds__(WM * WN * 32) __global__
                 reinterpret_cast<const Q5KBlock*>(w_row[p]) + unsigned(kk) / 16,
                 16);
           raw[p] = LoadRaw<Type>(w_row[p], kk, &headers[p]);
-        } else if constexpr (DecodeStage == 2)
+        } else if constexpr (DecodeStage == 2) {
           raw[p] = LoadRaw<Type>(w_row[p], kk);
-        else if constexpr (CacheIqHeader &&
+          if constexpr (Type == superroc::core::GgmlType::kQ8_0 && !Mixed) {
+            // Decode at fetch: Q8_0's DecodeRaw is register moves only, and
+            // the per-element math below is the same sequence the commit-side
+            // decode runs, so the stored halves are bit-identical.
+            superroc::hip::QuantSub16 q = DecodeRaw<Type>(raw[p]);
+            union {
+              v16bf f;
+              uint4 u[2];
+            } packed;
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+              packed.f[j] = static_cast<_Float16>(__fsub_rn(
+                  __fmul_rn(q.scale, static_cast<float>(q.q[j])), q.offset));
+            ra[p][0] = packed.u[0];
+            ra[p][1] = packed.u[1];
+          }
+        } else if constexpr (CacheIqHeader &&
                            Type == superroc::core::GgmlType::kIQ4_XS) {
           fetch_iq(p, kk);
         } else if constexpr (Type == superroc::core::GgmlType::kIQ4_XS ||
@@ -634,6 +650,10 @@ __launch_bounds__(WM * WN * 32) __global__
         short* dst = &s_a[ks][placed / 16][placed % 16][0];
         if (Mixed && row % 32 >= 16) {
           commit_up(p, dst, row);
+        } else if constexpr (Type == superroc::core::GgmlType::kQ8_0 && !Mixed) {
+          // Q8_0 decoded at fetch (bit-identical per-element math); the
+          // commit is a pure LDS store.
+          StoreSwizzled(dst, ra[p][0], ra[p][1], row);
         } else if constexpr (DecodeStage != 0) {
           superroc::hip::QuantSub16 q = DecodeRaw<Type>(raw[p]);
           union {
@@ -711,7 +731,8 @@ __launch_bounds__(WM * WN * 32) __global__
                   ((Type == superroc::core::GgmlType::kIQ4_XS &&
                     (!Mixed || UpType != superroc::core::GgmlType::kQ5_K)) ||
                    (Type == superroc::core::GgmlType::kIQ4_NL &&
-                    UpType == superroc::core::GgmlType::kIQ4_XS))) {
+                    UpType == superroc::core::GgmlType::kIQ4_XS) ||
+                   (Type == superroc::core::GgmlType::kQ8_0 && !Mixed))) {
       // Interleave LDS reads with WMMA after IQ4 decoding. Mixed Q5
       // decoders retain the compiler's default instruction schedule.
       __builtin_amdgcn_iglp_opt(0);
