@@ -700,6 +700,7 @@ if (BUILD_TESTING)
     src/cli/serve/lfm2_tool_parse.cpp  # LFM2
     src/models/deepseek_v4_flash/chat_template.cpp
     src/models/deepseek_v4_flash/tool_calls.cpp
+    src/models/gemma4/reasoning.cpp
   )
   target_link_libraries(openai_chat_test PRIVATE superroc_core)
   add_test(NAME openai_chat_test COMMAND openai_chat_test)
@@ -713,6 +714,7 @@ if (BUILD_TESTING)
     src/cli/serve/lfm2_tool_parse.cpp
     src/models/deepseek_v4_flash/chat_template.cpp
     src/models/deepseek_v4_flash/tool_calls.cpp
+    src/models/gemma4/reasoning.cpp
   )
   target_link_libraries(openai_chat_cut_test PRIVATE superroc_core)
   add_test(NAME openai_chat_cut_test COMMAND openai_chat_cut_test)
@@ -727,6 +729,7 @@ if (BUILD_TESTING)
     src/cli/serve/lfm2_tool_parse.cpp
     src/models/deepseek_v4_flash/chat_template.cpp
     src/models/deepseek_v4_flash/tool_calls.cpp
+    src/models/gemma4/reasoning.cpp
   )
   target_link_libraries(subagent_api_test PRIVATE superroc_core)
   add_test(NAME subagent_api_test COMMAND subagent_api_test)
