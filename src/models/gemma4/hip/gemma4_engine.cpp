@@ -911,8 +911,7 @@ struct Engine::Impl {
     const std::size_t H = config.hidden_size;
     const std::size_t width = tap_layers.size() * H;
     for (std::uint32_t r = 0; r < n; ++r) {
-      if (hipMemcpyAsync(dst + static_cast<std::size_t>(r) * width +
-                             tap * H,
+      if (hipMemcpyAsync(dst + static_cast<std::size_t>(r) * width + tap * H,
                          src + static_cast<std::size_t>(r) * H,
                          H * sizeof(float), hipMemcpyDeviceToDevice,
                          stream) != hipSuccess) {
@@ -939,8 +938,7 @@ struct Engine::Impl {
     // Already armed for exactly these layers (every fresh prefill arms the
     // same drafter): keep the buffers, a request-scoped reallocation of
     // ~200 MB per prompt would dominate small requests.
-    if (tap_prompt != nullptr && tap_verify != nullptr &&
-        tap_layers == armed) {
+    if (tap_prompt != nullptr && tap_verify != nullptr && tap_layers == armed) {
       tap_prompt_rows = 0;
       return true;
     }
@@ -2890,9 +2888,8 @@ const float* Engine::VerifyTapsRow(std::uint32_t row) const noexcept {
   if (e.tap_verify == nullptr || row >= e.tap_verify_rows) {
     return nullptr;
   }
-  return e.tap_verify +
-         static_cast<std::size_t>(row) * e.tap_layers.size() *
-             e.config.hidden_size;
+  return e.tap_verify + static_cast<std::size_t>(row) * e.tap_layers.size() *
+                            e.config.hidden_size;
 }
 
 bool Engine::CopyPromptTaps(std::span<float> out,
@@ -2904,9 +2901,8 @@ bool Engine::CopyPromptTaps(std::span<float> out,
     }
     return false;
   }
-  const std::size_t want =
-      static_cast<std::size_t>(e.tap_prompt_rows) * e.tap_layers.size() *
-      e.config.hidden_size;
+  const std::size_t want = static_cast<std::size_t>(e.tap_prompt_rows) *
+                           e.tap_layers.size() * e.config.hidden_size;
   if (out.size() < want) {
     if (error_msg != nullptr) {
       *error_msg = "prompt tap span is short";

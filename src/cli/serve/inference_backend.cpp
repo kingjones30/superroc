@@ -6058,16 +6058,16 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       drafter = std::move(loaded);
     } else if (speculative_config.backend == TextSpeculativeBackend::kDFlash) {
       if (speculative_config.draft_model_path.empty()) {
-        SetError(error, "gemma4 --speculative dflash2 needs --dflash-model FILE");
+        SetError(error,
+                 "gemma4 --speculative dflash2 needs --dflash-model FILE");
         return false;
       }
       if (DiskCacheEnabled(resolved_disk_cache_config) &&
           resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
-          !FingerprintArtifactFile("Gemma 4 DFlash",
-                                   speculative_config.draft_model_path,
-                                   &resolved_disk_cache_config
-                                       .draft_model_artifact_fingerprint,
-                                   error)) {
+          !FingerprintArtifactFile(
+              "Gemma 4 DFlash", speculative_config.draft_model_path,
+              &resolved_disk_cache_config.draft_model_artifact_fingerprint,
+              error)) {
         return false;
       }
       std::string dflash_error;
@@ -6091,8 +6091,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       auto dflash_model = hip::QwenDFlashGpuModel::CreateWithSharedTarget(
           dflash_reader, target_reader, &dflash_error);
       if (dflash_model == nullptr) {
-        SetError(error, "Failed to create the gemma4 DFlash model: " +
-                            dflash_error);
+        SetError(error,
+                 "Failed to create the gemma4 DFlash model: " + dflash_error);
         return false;
       }
       hip::QwenDFlashGpuDraftConfig dflash_config;
@@ -6120,8 +6120,7 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
         auto loaded = models::gemma4::gpu::MtpGpu::Load(
             speculative_config.auto_mtp_model_path, max_context, &load_error);
         if (loaded == nullptr) {
-          SetError(error,
-                   "Failed to create the gemma4 drafter: " + load_error);
+          SetError(error, "Failed to create the gemma4 drafter: " + load_error);
           return false;
         }
         drafter = std::move(loaded);
@@ -7061,8 +7060,9 @@ bool InferenceBackend::load(std::shared_ptr<Gemma4TextRunner> runner,
   if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
       speculative_config.backend != TextSpeculativeBackend::kMtp &&
       speculative_config.backend != TextSpeculativeBackend::kDFlash) {
-    SetError(error, "gemma4 supports only --speculative mtp (--mtp-model) or "
-                    "--speculative dflash2 (--dflash-model)");
+    SetError(error,
+             "gemma4 supports only --speculative mtp (--mtp-model) or "
+             "--speculative dflash2 (--dflash-model)");
     return false;
   }
   if (DiskCacheEnabled(disk_cache_config) &&

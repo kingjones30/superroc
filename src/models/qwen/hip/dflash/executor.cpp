@@ -2186,16 +2186,16 @@ std::uint32_t QwenDFlashGpuExecutor::EnqueueBlock(
     // A drafter tied to a softcapped target scores its logits through the
     // target's cap (slot-major rows, see the head GEMMs above); the cap is
     // monotone, so the selector scans below keep their greedy choices.
-    kernels::LaunchDFlashHeadSoftcap(d_logits_, static_cast<std::size_t>(draft_count) *
-                                                    (trimmed ? draft_head_rows_
-                                                             : vocab_size),
-                                     head_softcap_, stream_);
+    kernels::LaunchDFlashHeadSoftcap(
+        d_logits_,
+        static_cast<std::size_t>(draft_count) *
+            (trimmed ? draft_head_rows_ : vocab_size),
+        head_softcap_, stream_);
     if (trimmed) {
-      kernels::LaunchDFlashHeadSoftcap(
-          d_logits_tail_,
-          static_cast<std::size_t>(draft_count) *
-              (vocab_size - draft_tail_start_),
-          head_softcap_, stream_);
+      kernels::LaunchDFlashHeadSoftcap(d_logits_tail_,
+                                       static_cast<std::size_t>(draft_count) *
+                                           (vocab_size - draft_tail_start_),
+                                       head_softcap_, stream_);
     }
     if (use_table) {
       kernels::LaunchDFlashHeadSoftcap(

@@ -183,15 +183,15 @@ public:
   /// descriptor: an empty target fingerprint leaves persistence unset, which
   /// refuses the disk tier (ValidateRunner) exactly like the refusals of the
   /// runners without persistence.
-  Gemma4TextRunner(std::shared_ptr<models::gemma4::gpu::Engine> engine,
-                   std::shared_ptr<models::gemma4::gpu::MtpGpu> drafter,
-                   std::uint32_t max_draft_tokens,
-                   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
-                   std::string model_name, std::uint32_t max_context,
-                   std::string artifact_fingerprint = {},
-                   std::string draft_artifact_fingerprint = {},
-                   std::shared_ptr<hip::QwenDFlashGpuDraftBackend> dflash =
-                       nullptr);
+  Gemma4TextRunner(
+      std::shared_ptr<models::gemma4::gpu::Engine> engine,
+      std::shared_ptr<models::gemma4::gpu::MtpGpu> drafter,
+      std::uint32_t max_draft_tokens,
+      std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
+      std::string model_name, std::uint32_t max_context,
+      std::string artifact_fingerprint = {},
+      std::string draft_artifact_fingerprint = {},
+      std::shared_ptr<hip::QwenDFlashGpuDraftBackend> dflash = nullptr);
   ~Gemma4TextRunner() override;
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override;

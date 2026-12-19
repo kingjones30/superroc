@@ -20,8 +20,8 @@
 #include "src/core/json.hpp"
 #include "src/models/gemma4/chat_template.hpp"
 #include "src/models/qwen/chat_template.hpp"
-#include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
+#include "src/models/qwen/tokenizer.hpp"
 
 namespace superroc::server {
 namespace {
@@ -597,9 +597,10 @@ TextPrefillStep Gemma4TextRunner::Prefill(
                         frontier ? s.logits().data() : nullptr, &error)) {
       throw std::runtime_error("gemma4 prefill failed: " + error);
     }
-    dflash_committed_.insert(dflash_committed_.end(),
-                             prompt.begin() + static_cast<std::ptrdiff_t>(offset),
-                             prompt.begin() + static_cast<std::ptrdiff_t>(end));
+    dflash_committed_.insert(
+        dflash_committed_.end(),
+        prompt.begin() + static_cast<std::ptrdiff_t>(offset),
+        prompt.begin() + static_cast<std::ptrdiff_t>(end));
     if (taps_armed) {
       const std::size_t width =
           engine.TapLayers().size() * engine.config().hidden_size;
@@ -607,10 +608,11 @@ TextPrefillStep Gemma4TextRunner::Prefill(
       if (rows != 0) {
         dflash_prompt_taps_.resize(dflash_prompt_taps_.size() +
                                    static_cast<std::size_t>(rows) * width);
-        if (!engine.CopyPromptTaps(std::span<float>(
-                dflash_prompt_taps_.data() + dflash_prompt_taps_.size() -
-                    static_cast<std::size_t>(rows) * width,
-                static_cast<std::size_t>(rows) * width),
+        if (!engine.CopyPromptTaps(
+                std::span<float>(dflash_prompt_taps_.data() +
+                                     dflash_prompt_taps_.size() -
+                                     static_cast<std::size_t>(rows) * width,
+                                 static_cast<std::size_t>(rows) * width),
                 &error)) {
           throw std::runtime_error("gemma4 prompt tap copy failed: " + error);
         }
@@ -814,8 +816,8 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
       s.engine().DrafterView(&view)) {
     mtp_cycle = true;
     std::string error;
-    depth = std::min<std::uint32_t>(
-        max_draft_tokens_, static_cast<std::uint32_t>(max_tokens - 1));
+    depth = std::min<std::uint32_t>(max_draft_tokens_,
+                                    static_cast<std::uint32_t>(max_tokens - 1));
     if (auto_both) {
       // AUTO: the MTP chain drafts at its own (seat) depth, not the DFlash
       // block budget the request was started with.
@@ -849,8 +851,8 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
           dflash_committed_.end());
       anchor_span.push_back(static_cast<tokenization::TokenId>(frontier));
       try {
-        const auto proposal = dflash_->Propose(
-            anchor_span, s.engine().Position(), budget);
+        const auto proposal =
+            dflash_->Propose(anchor_span, s.engine().Position(), budget);
         depth = std::min<std::uint32_t>(
             static_cast<std::uint32_t>(proposal.tokens.size()),
             static_cast<std::uint32_t>(

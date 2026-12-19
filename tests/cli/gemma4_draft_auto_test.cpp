@@ -3,10 +3,10 @@
 // to MTP fires when the mean accepted tokens per decode cycle over the last
 // 8 cycles drops below 2.5, and it is one-way.
 
+#include "src/cli/serve/gemma4_draft_auto.hpp"
+
 #include <cstdint>
 #include <cstdio>
-
-#include "src/cli/serve/gemma4_draft_auto.hpp"
 
 using superroc::server::Gemma4DraftAutoSwitch;
 
@@ -43,8 +43,7 @@ void TestProseSwitchesAtEightCycles() {
   Gemma4DraftAutoSwitch s;
   for (std::uint32_t i = 0; i < 7; ++i) {
     s.Record(1);
-    Expect(!s.DraftsWithMtp(),
-           "no switch before a full window of 8 cycles");
+    Expect(!s.DraftsWithMtp(), "no switch before a full window of 8 cycles");
   }
   ExpectNear(s.Mean(), 1.0, "mean after 7x1 is 1");
   s.Record(5);  // last 8: 1x7 + 5 = 12 -> mean 1.5

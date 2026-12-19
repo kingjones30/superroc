@@ -37,8 +37,7 @@ struct Gemma4DraftAutoSwitch {
     sum += accepted;
     ++recorded;
     if (!switched && recorded >= kWindow &&
-        static_cast<double>(sum) / static_cast<double>(kWindow) <
-            kThreshold) {
+        static_cast<double>(sum) / static_cast<double>(kWindow) < kThreshold) {
       switched = true;
     }
   }
@@ -49,11 +48,8 @@ struct Gemma4DraftAutoSwitch {
   /// The mean over the recorded window (all of it once kWindow cycles are
   /// in), for the switch log line.
   [[nodiscard]] double Mean() const noexcept {
-    const std::uint32_t n =
-        recorded < kWindow ? recorded : kWindow;
-    return n == 0
-               ? 0.0
-               : static_cast<double>(sum) / static_cast<double>(n);
+    const std::uint32_t n = recorded < kWindow ? recorded : kWindow;
+    return n == 0 ? 0.0 : static_cast<double>(sum) / static_cast<double>(n);
   }
 };
 
