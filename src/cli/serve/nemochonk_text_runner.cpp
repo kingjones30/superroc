@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <span>
@@ -544,6 +545,33 @@ void NemochonkTextRunner::SetPromptContext(
   RequireNemochonkState(state).policy.Reset();
 }
 
+namespace {
+
+// One model-owned prompt chunk per Prefill call. The engine's forward scratch
+// grows with the tokens of one pass (BuildScratch in models/nemochonk), so a
+// long prompt taken in one pass runs out of device memory (a 157,556-token
+// prompt failed while allocating the scratch). The scheduler may grant the
+// whole remaining prompt; the runner contract caps it here.
+// SUPERROC_NEMO_PREFILL_CHUNK=<tokens> (at least 256) overrides the default.
+std::size_t NemochonkPrefillChunk() {
+  static const std::size_t chunk = [] {
+    constexpr std::size_t kDefault = 16384;
+    const char* value = core::GetEnv("SUPERROC_NEMO_PREFILL_CHUNK");
+    if (value == nullptr || *value == '\0') {
+      return kDefault;
+    }
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(value, &end, 10);
+    if (end == value || *end != '\0' || parsed < 256) {
+      return kDefault;
+    }
+    return static_cast<std::size_t>(parsed);
+  }();
+  return chunk;
+}
+
+}  // namespace
+
 TextPrefillStep NemochonkTextRunner::Prefill(
     TextRunnerState& state, std::span<const TextRunnerToken> prompt,
     std::size_t offset, std::size_t max_input_tokens) const {
@@ -562,7 +590,8 @@ TextPrefillStep NemochonkTextRunner::Prefill(
   }
 
   const std::size_t remaining = prompt.size() - std::min(offset, prompt.size());
-  const std::size_t take = std::min(remaining, max_input_tokens);
+  const std::size_t take =
+      std::min({remaining, max_input_tokens, NemochonkPrefillChunk()});
   const std::size_t end = offset + take;
   if (take != 0) {
     models::nemochonk::ForwardOutput out;
