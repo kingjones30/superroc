@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "src/models/glimmer/glimmer_profile.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -86,17 +87,17 @@ struct GlimmerLaunchStatus {
                                                             float cap,
                                                             hipStream_t stream);
 
-/// SUPERROC_GLIMMER_SPLITK=1 takes the split-K flash-decoding
-/// attention kernel; unset and every other value keep the one-block-per-head
-/// kernel. Opt-in because split-K sums in a different order: greedy text
-/// differs from the old kernel (2/6 text, 3/6 code identical), so it needs a
-/// decode-path quality check and King's OK before it can be the default.
+/// Split-K flash-decoding attention: ON by default through the Glimmer
+/// family profile (src/models/glimmer/glimmer_profile.hpp); its
+/// SUPERROC_GLIMMER_SPLITK env var still overrides (0 or 1). Split-K sums in
+/// a different order: greedy text differs from the one-block-per-head
+/// kernel (2/6 text, 3/6 code identical), which the release gates cover.
 /// Read once (static), so A/B needs a restart.
 inline bool GlimmerSplitKEnabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("SUPERROC_GLIMMER_SPLITK");
-    return env != nullptr && std::strcmp(env, "1") == 0;
-  }();
+  static const bool enabled =
+      superroc::models::glimmer::ResolveProfileBool(
+          "SUPERROC_GLIMMER_SPLITK",
+          superroc::models::glimmer::kGlimmerFamilyProfile.split_k);
   return enabled;
 }
 
@@ -135,19 +136,19 @@ inline bool GlimmerKv8FullEnabled() {
                                    std::uint32_t layer,
                                    const QwenGpuArena& arena);
 
-/// SUPERROC_GLIMMER_KV16=1 makes decode and verify attention read the
-/// token-major fp16 K/V mirror for every layer. Prefill already keeps the
-/// mirror current; decode and verify cast their fresh rows into it right
-/// after the fp32 write. The fp32 cache stays the only source of truth
-/// (snapshots, prefill and every other reader are unchanged). Opt-in
-/// because fp16 K/V changes the arithmetic: it needs a decode-path quality
-/// check before it can be the default. Read once (static), so A/B needs a
-/// restart.
+/// The fp16 K/V mirror for decode and verify attention: ON by default
+/// through the Glimmer family profile (src/models/glimmer/
+/// glimmer_profile.hpp); its SUPERROC_GLIMMER_KV16 env var still overrides
+/// (0 or 1). Decode and verify attention read the token-major fp16 K/V
+/// mirror for every layer. Prefill already keeps the mirror current; decode
+/// and verify cast their fresh rows into it right after the fp32 write. The
+/// fp32 cache stays the only source of truth (snapshots, prefill and every
+/// other reader are unchanged). Read once (static), so A/B needs a restart.
 inline bool GlimmerKv16Enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("SUPERROC_GLIMMER_KV16");
-    return env != nullptr && std::strcmp(env, "1") == 0;
-  }();
+  static const bool enabled =
+      superroc::models::glimmer::ResolveProfileBool(
+          "SUPERROC_GLIMMER_KV16",
+          superroc::models::glimmer::kGlimmerFamilyProfile.kv16);
   return enabled;
 }
 

@@ -42,6 +42,7 @@
 #include "src/models/flint/flint_state.hpp"
 #include "src/models/glimmer/glimmer15_chat.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
+#include "src/models/glimmer/glimmer_profile.hpp"
 #include "src/models/glimmer/vision/prompt.hpp"
 #include "src/models/inkling2/inkling2_chat.hpp"
 #include "src/models/inkling2/inkling2_state.hpp"
@@ -1869,14 +1870,15 @@ public:
   // point never changes a value (each pass continues the same state).
   // Muse-glimmer with the F16 prompt route: SUPERROC_GLIMMER_PROMPT_ROWS
   // widens the pass (4096 = the widest pass the arena plans). Only honoured
-  // while SUPERROC_GLIMMER_F16_PREFILL=1, whose reader this mirrors; the
-  // switch is read once in glimmer_prefill.hip, so both need a restart.
+  // while the F16 route is on — the Glimmer family profile's default
+  // (src/models/glimmer/glimmer_profile.hpp), whose reader this mirrors; the
+  // switches are read once in glimmer_prefill.hip, so both need a restart.
   [[nodiscard]] std::size_t PromptCheckpointInterval() const override {
     if (model_->GetConfig().attention_only) {
-      static const bool f16 = [] {
-        const char* e = std::getenv("SUPERROC_GLIMMER_F16_PREFILL");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
-      }();
+      static const bool f16 =
+          superroc::models::glimmer::ResolveProfileBool(
+              "SUPERROC_GLIMMER_F16_PREFILL",
+              superroc::models::glimmer::kGlimmerFamilyProfile.f16_prefill);
       static const std::size_t rows = [] {
         const char* e = std::getenv("SUPERROC_GLIMMER_PROMPT_ROWS");
         const long v = e != nullptr ? std::strtol(e, nullptr, 10) : 2048;

@@ -144,6 +144,11 @@ set_tests_properties(glimmer_thinking_test PROPERTIES
 add_qwen_cpu_test(glimmer_g6_test
   tests/models/glimmer/glimmer_g6_test.cpp
   "cpu;models;glimmer")
+# Glimmer family profile: defaults for the family, each env var still
+# overriding, non-Glimmer unaffected.
+add_qwen_cpu_test(glimmer_profile_test
+  tests/models/glimmer/glimmer_profile_test.cpp
+  "cpu;models;glimmer")
 set_tests_properties(glimmer_chat_spans_test kat_expert_types_test
   glimmer_tool_render_test glimmer15_render_test glimmer_thinking_test
   glimmer_g6_test

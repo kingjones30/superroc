@@ -14,6 +14,7 @@
 #include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/models/flint/hip/flint_attention.hpp"
+#include "src/models/glimmer/glimmer_profile.hpp"
 #include "src/models/glimmer/hip/glimmer_attention.hpp"
 #include "src/models/glimmer/hip/glimmer_decode.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
@@ -84,26 +85,24 @@ bool UseW8A8ForChunk(std::size_t batch) {
 // attention and every norm downstream are untouched. Off by default; the
 // route also wins over the W8A8 route whenever it is on, so the two never
 // mix inside one chunk.
-constexpr std::size_t kF16PrefillMinRows = 16;
-
-// Row threshold for the F16 route; override with
-// SUPERROC_GLIMMER_F16_MIN_ROWS, default is kF16PrefillMinRows.
+// Row threshold, master switch and fast-prompt path come from the Glimmer
+// family profile (src/models/glimmer/glimmer_profile.hpp): on by default,
+// from 16 rows, fast prompt on; SUPERROC_GLIMMER_F16_MIN_ROWS,
+// SUPERROC_GLIMMER_F16_PREFILL and SUPERROC_GLIMMER_FAST_PROMPT still
+// override (0 or 1). Read once, so a change still needs a restart.
 std::size_t F16PrefillMinRows() {
-  static const std::size_t rows = [] {
-    const char* env = std::getenv("SUPERROC_GLIMMER_F16_MIN_ROWS");
-    if (env != nullptr && env[0] != '\0') {
-      return static_cast<std::size_t>(std::strtoul(env, nullptr, 10));
-    }
-    return kF16PrefillMinRows;
-  }();
+  static const std::size_t rows =
+      ::superroc::models::glimmer::ResolveProfileRows(
+          "SUPERROC_GLIMMER_F16_MIN_ROWS",
+          ::superroc::models::glimmer::kGlimmerFamilyProfile.f16_min_rows);
   return rows;
 }
 
 bool F16PrefillOn() {
-  static const bool on = [] {
-    const char* env = std::getenv("SUPERROC_GLIMMER_F16_PREFILL");
-    return env != nullptr && env[0] == '1' && env[1] == '\0';
-  }();
+  static const bool on =
+      ::superroc::models::glimmer::ResolveProfileBool(
+          "SUPERROC_GLIMMER_F16_PREFILL",
+          ::superroc::models::glimmer::kGlimmerFamilyProfile.f16_prefill);
   return on;
 }
 
@@ -113,13 +112,13 @@ bool UseF16ForChunk(std::size_t batch) {
 
 // Fast prompt path on the F16 route: register-weight FP4 GEMMs
 // (bit-identical results), the SwiGLU epilogue, fused norms and the
-// warp QK norm. Default on; SUPERROC_GLIMMER_FAST_PROMPT=0 restores the
-// LDS-staged kernels and separate norm launches.
+// warp QK norm; SUPERROC_GLIMMER_FAST_PROMPT=0 restores the LDS-staged
+// kernels and separate norm launches.
 bool FastGemmOn() {
-  static const bool on = [] {
-    const char* env = std::getenv("SUPERROC_GLIMMER_FAST_PROMPT");
-    return !(env != nullptr && env[0] == '0' && env[1] == '\0');
-  }();
+  static const bool on =
+      ::superroc::models::glimmer::ResolveProfileBool(
+          "SUPERROC_GLIMMER_FAST_PROMPT",
+          ::superroc::models::glimmer::kGlimmerFamilyProfile.fast_prompt);
   return on;
 }
 
