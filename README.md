@@ -357,6 +357,16 @@ Also supported, with the upstream project's guides (its measurements, not re-mea
 [Qwen3.8 27B](docs/models/qwen3.8-27b/README.md) is kept next to the Super Roc card for that model; the
 [Qwen3.8 Flash-Next guide](docs/models/qwen3.8-flash-next/README.md) covers running that model with this release.
 
+### DeepSeek V4.1 Flash 1214 Uncensored · Strix Halo compatibility build
+
+[Model card and setup](docs/models/deepseek-v4.1-flash-1214-uncensored/README.md) · [Weights and optional drafters](https://huggingface.co/kingjones777/DeepSeek-V4.1-Flash-1214-Uncensored-Super-Roc-Strix-Halo-GGUF)
+
+On one Ryzen AI Max+ 395 with 128 GB, the Super Roc P62 files ran at **162.1 tok/s prefill** near 2K
+and **20.2 tok/s on prose** without drafting. The Q8 head brought two completed coding answers from
+**19.5 to 26.2 tok/s**. These results use **ROCmFPX on Vulkan** with one session and an 8K context.
+This build requires that separate runtime and both GGUF parts on local NVMe (212.74 GB total).
+See the card for memory requirements, the different test method and the output-format caveat.
+
 ## New in 0.23 to 0.26
 
 Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); the short version:

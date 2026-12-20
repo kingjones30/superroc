@@ -7,6 +7,7 @@ Strix Halo, quality numbers where they exist, and known limits.
 
 | Model | Card |
 |---|---|
+| DeepSeek V4.1 Flash 1214 Uncensored, Super Roc P62 with optional Q8 or IQ2 head (separate ROCmFPX Vulkan runtime) | [card](deepseek-v4.1-flash-1214-uncensored/README.md) |
 | Qwen3.8-27B on Super Roc (ROCmFP4 and stock 4-bit, DFlash2 drafter) | [card](qwen3.8-27b/SUPERROC.md) |
 | Qwen3.8-27B Uncensored, ROCmFP4 STRIX_LEAN with MTP | [card](qwen3.8-27b-uncensored/README.md) |
 | Qwen3.8-27B TURBO Fable Cold Fusion Heretic, ROCmFP4 FAST imatrix with MTP | [card](qwen3.8-27b-fable-heretic/README.md) |
