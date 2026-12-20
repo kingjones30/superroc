@@ -266,6 +266,7 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | Qwen3.8-27B Uncensored | 27B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Qwen3.8-27B-Uncensored-ROCmFP4-STRIX-MTP-GGUF) | MTP Q4_0 | 509.6 | 26.3 | 43.9 | [card](docs/models/qwen3.8-27b-uncensored/README.md) |
 | Qwen3.8-27B Fable Cold Fusion Heretic | 27B dense, vision | [FAST imatrix](https://huggingface.co/kingjones777/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-Heretic-ROCmFP4-FAST-imatrix-GGUF) | MTP Q4_0 | 657.2 ⁵ | 28.7 ⁵ | 43.0 ⁵ | [card](docs/models/qwen3.8-27b-fable-heretic/README.md) |
 | Muse Glimmer 1.5 | 30B dense, vision | [ROCmFP4 FAST](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF) | DFlash2 (Meta) | 719.4 ⁸ | 38.1 ⁸ | 42.9 ⁸ | [card](docs/models/muse-glimmer-1.5/README.md) |
+| NemoChonk Nano 95B A7B (Mistral 5 Nano Preview) | 95B-A7B MoE | [ROCmFP4 FAST + MXFP4](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF) | embedded MTP | 2,639.5 ⁹ | 79.5 ⁹ | — | [card](docs/models/nemochonk-nano-95b-a7b/README.md) |
 | Agnes-3.0-Flash-Preview | 33B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Agnes-3.0-Flash-Preview-MTP-ROCmFP4-GGUF) | MTP sidecar Q8_0 | 423.0 | 21.5 | 29.2 | [card](docs/models/agnes-3.0-flash/README.md) |
 | OxCoder-9B | 9B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/OxCoder-9B-MTP-ROCmFP4-GGUF) | MTP (own block) | 1,437.7 | 51.8 | 76.4 | [card](docs/models/oxcoder-9b/README.md) |
 | Ornith-1.5-9B | 9B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Ornith-1.5-9B-ROCmFP4-STRIX-LEAN-GGUF) | none | 1,703.1 | 42.3 | 42.7 | [card](docs/models/ornith-1.5-9b/README.md) |
@@ -310,6 +311,10 @@ answer, six coding prompts), the recipe file or the switches in the card.
 *Code* after an 881- or 903-token prose or code prompt, 256 generated tokens; server-reported, mean of 3 runs, the recipe
 file (DFlash2, 4 draft tokens).
 
+⁹ Release 0.26.6 code, measured 2026-12-20 on a Ryzen AI Max+ 395 with the code built with ROCm 10.2 and the power profile
+set to performance: *Prompt* on a cold 16,384-token prompt; *Generation* greedy at low reasoning effort (reasoning tokens);
+the recipe file's settings, some of them approximate (see the card).
+
 ² Release 0.21.2, 2026-12-01: a 1,617-token prompt, 256 generated tokens, the DSpark serve command in the card.
 
 ³ Release 0.22.6, 2026-12-07: median of three new prompts of 1,626 to 2,484 tokens, 256 generated tokens, prompt rate
@@ -337,6 +342,9 @@ Also supported, with the upstream project's guides (its measurements, not re-mea
 
 Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); the short version:
 
+- **NemoChonk Nano 95B A7B** (0.26.6): Mistral 5 Nano Preview with its embedded multi-token-prediction block; the recipe
+  file holds the measured settings: 2,639 prompt tok/s at 16K and 32K tokens and 79.5 tok/s generation
+  ([card](docs/models/nemochonk-nano-95b-a7b/README.md)).
 - **Muse Glimmer 1.5** (0.26.5): its own chat template, reasoning strengths, thinking off, native tool calls, image input
   and Meta's DFlash2 drafter; the engine picks the family's fast settings itself, so the recipe file holds only the
   drafter. 719 prompt tok/s on a 2,786-token prompt, 38-43 tok/s generation ([card](docs/models/muse-glimmer-1.5/README.md)).
@@ -358,8 +366,8 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Server** (0.23.0): `x-api-key` accepted, `/health` and `/ready` answer without a key, community qwen35moe files with
   BF16 / F16 / Q3_K expert tensors load (re-encoded to Q8_0 at load), Raon-1 mini and Ling 3.x serve JSON-schema
   replies and required tool calls.
-- **Prebuilt package**: `superroc-0.26.5-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.26.5 release](https://github.com/kingjones30/superroc/releases/tag/v0.26.5) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Prebuilt package**: `superroc-0.26.6-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.26.6 release](https://github.com/kingjones30/superroc/releases/tag/v0.26.6) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## New in 0.22
 

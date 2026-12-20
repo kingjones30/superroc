@@ -6,6 +6,18 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.26.6] - 2026-12-20
+
+### Added
+
+- NemoChonk Nano 95B A7B (Mistral 5 Nano Preview) serves: the mixture-of-experts
+  architecture with ROCmFP4 and MXFP4 tensors, drafting with its embedded
+  multi-token-prediction block (`--speculative mtp`), reasoning and the chat
+  template. Speed settings (`SUPERROC_NEMO_*`) default off; the model's recipe file turns
+  on the measured set (`--recipe auto`): on a Ryzen AI Max+ 395, 2,639 prompt
+  tok/s at 16K and 32K tokens and 79.5 tok/s greedy generation. Some of them are
+  approximate (expert limits for long prompts, vocabulary screening).
+
 ## [0.26.5] - 2026-12-20
 
 0.26.4 was not published; its changes are part of this release.
