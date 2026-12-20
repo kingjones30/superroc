@@ -1,11 +1,12 @@
 # Mistral 5 Nano Preview · NemoChonk 95B A7B · Super Roc ROCmFP4 GGUF
 
-> **In Lemonade on Strix Halo** (Super Roc 0.26.6 engine, Ryzen AI Max+ 395, gfx1151, 128 GiB): generation **91.9 tok/s**
-> and prompt processing **2,285 tok/s** on 14,600- to 17,300-token prompts. Medians of three first-run requests (nothing
-> from the prompt cache), with the model's own multi-token-prediction block and the recipe settings, as Lemonade reports them.
+> **Super Roc 0.26.6 on Strix Halo** (Ryzen AI Max+ 395, gfx1151, 128 GiB): prompt processing **2,639 tok/s** on 16,384-
+> and 32,768-token prompts (ROCm 10.2 build with its performance profile); generation **91.9 tok/s** in Lemonade (median of
+> three first-run requests, nothing from the prompt cache). With the model's own multi-token-prediction block and the
+> recipe settings.
 >
-> Measured directly on the engine with the ROCm 10.2 build and its performance profile: prompt processing 2,639 tok/s on
-> 16,384- and 32,768-token prompts; generation 79.5 tok/s greedy and 79.8 tok/s sampled.
+> Also measured: generation 79.5 tok/s greedy and 79.8 tok/s sampled directly on the engine (ROCm 10.2 build); prompt
+> processing 2,285 tok/s through Lemonade on 14,600- to 17,300-token prompts (its engine is the ROCm 7.13 build).
 
 A **49.70 GiB** quantization of [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 (NemoChonk, mixture of experts: 95.2B total and 6.7B active parameters) for AMD Ryzen AI Max+ ("Strix Halo") machines with
