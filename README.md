@@ -11,6 +11,7 @@
 </p>
 
 <p align="center">
+  <a href="#newest-models"><b>Newest models</b></a> &nbsp;·&nbsp;
   <a href="#quick-start"><b>Quick start</b></a> &nbsp;·&nbsp;
   <a href="#top-performers"><b>Top performers</b></a> &nbsp;·&nbsp;
   <a href="#models"><b>Models</b></a> &nbsp;·&nbsp;
@@ -26,6 +27,21 @@ Anthropic-compatible server with MTP and DSpark drafting and a prompt cache that
 conversation state.
 
 Super Roc is its own engine project. Issues, pull requests and forks are welcome.
+
+## Newest models
+
+Our five newest models on one Ryzen AI Max+ 395 (128 GB). Click a card for the model's Hugging Face page: the speed video,
+the files, the recipe, and the setup behind every number (release, prompt length, ROCm build, drafter). *Lead* compares
+with the fastest numbers posted for the same model on this chip, or with every engine run on the same machine; it lists
+only the categories Super Roc leads.
+
+| | Model | Prompt tok/s | Generation tok/s | Lead over the best other number |
+|---|---|---:|---:|---|
+| [<img src="docs/media/newest/nemochonk-nano-95b-a7b.png" width="300" alt="">](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF) | **[NemoChonk Nano 95B-A7B](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF)**<br>95B-A7B MoE · release 0.26.6<br>[Uncensored](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Uncensored-ROCmFP4-GGUF): 2,614 / 79.0 | 2,639 | 91.9 | **1.35×** generation |
+| [<img src="docs/media/newest/muse-glimmer-1.5-30b.png" width="300" alt="">](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF) | **[Muse Glimmer 1.5 30B](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF)**<br>30B dense, vision · release 0.26.5<br>[Uncensored](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-Uncensored-ROCmFP4-GGUF): 706 / 43.2 | 719 | 42.9 | **1.4×** prompt, **1.5×** generation |
+| [<img src="docs/media/newest/flint-1.1-40b-a2.5b.png" width="300" alt="">](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | **[Flint 1.1 40B-A2.5B](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF)**<br>40B-A2.5B MoE · release 0.26.6<br>[Uncensored](https://huggingface.co/kingjones777/Flint-1.1-Uncensored-40B-A2.5B-ROCmFP4-GGUF): 3,272 / 100.2 | 3,318 | 106.1 | — |
+| [<img src="docs/media/newest/qwen4-35b-a3b.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | **[Qwen4 35B-A3B](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF)**<br>35B-A3B MoE, vision · release 0.26.3 | 4,169 | 157.7 | — |
+| [<img src="docs/media/newest/inkling-2-mini.png" width="300" alt="">](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | **[Inkling 2 Mini](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF)**<br>26.4B-A3.4B MoE, vision · release 0.26.6 | 2,427 | 69.9 | **1.2×** generation |
 
 ## Quick start
 
