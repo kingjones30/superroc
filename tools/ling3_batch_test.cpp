@@ -25,7 +25,7 @@ void kda_decode_test_pick(int pick, const char * variant);
 }
 
 // FNV-1a-64 over raw float bytes, folded 8 bytes at a time (bit-identity fingerprint).
-static unsigned long long JayHash(unsigned long long h, const float* p, std::size_t n_floats) {
+static unsigned long long Fnv1aHash(unsigned long long h, const float* p, std::size_t n_floats) {
     const unsigned char* b = reinterpret_cast<const unsigned char*>(p);
     const std::size_t nb = n_floats * sizeof(float);
     std::size_t i = 0;
@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
                 break;
             }
             ref_argmax.push_back(ArgmaxOf(logits.data(), V));
-            scalar_hash = JayHash(scalar_hash, logits.data(), V);
+            scalar_hash = Fnv1aHash(scalar_hash, logits.data(), V);
             if (i + 1 < n) ref_nll.push_back(NllOf(logits.data(), V, ids[i + 1]));
         }
         std::vector<float> ref_last(logits);
@@ -311,7 +311,7 @@ int main(int argc, char** argv) {
         }
         if (!ok) continue;
         std::printf("HASH prompt=%d n=%zu scalar_logits=%016llx batched_logits=%016llx\n", prompt_idx, n,
-                    scalar_hash, JayHash(1469598103934665603ULL, all.data(), n * V));
+                    scalar_hash, Fnv1aHash(1469598103934665603ULL, all.data(), n * V));
 
         // gates: per-position argmax agreement, final top-5, final max diff
         std::size_t agree = 0;
