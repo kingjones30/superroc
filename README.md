@@ -265,6 +265,7 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | Qwen3.8-27B | 27B dense | [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | DFlash2 | 545.6 | 27.2 | 44.3 | [card](docs/models/qwen3.8-27b/SUPERROC.md) |
 | Qwen3.8-27B Uncensored | 27B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Qwen3.8-27B-Uncensored-ROCmFP4-STRIX-MTP-GGUF) | MTP Q4_0 | 509.6 | 26.3 | 43.9 | [card](docs/models/qwen3.8-27b-uncensored/README.md) |
 | Qwen3.8-27B Fable Cold Fusion Heretic | 27B dense, vision | [FAST imatrix](https://huggingface.co/kingjones777/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-Heretic-ROCmFP4-FAST-imatrix-GGUF) | MTP Q4_0 | 657.2 ⁵ | 28.7 ⁵ | 43.0 ⁵ | [card](docs/models/qwen3.8-27b-fable-heretic/README.md) |
+| Muse Glimmer 1.5 | 30B dense, vision | [ROCmFP4 FAST](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF) | DFlash2 (Meta) | 719.4 ⁸ | 38.1 ⁸ | 42.9 ⁸ | [card](docs/models/muse-glimmer-1.5/README.md) |
 | Agnes-3.0-Flash-Preview | 33B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Agnes-3.0-Flash-Preview-MTP-ROCmFP4-GGUF) | MTP sidecar Q8_0 | 423.0 | 21.5 | 29.2 | [card](docs/models/agnes-3.0-flash/README.md) |
 | OxCoder-9B | 9B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/OxCoder-9B-MTP-ROCmFP4-GGUF) | MTP (own block) | 1,437.7 | 51.8 | 76.4 | [card](docs/models/oxcoder-9b/README.md) |
 | Ornith-1.5-9B | 9B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Ornith-1.5-9B-ROCmFP4-STRIX-LEAN-GGUF) | none | 1,703.1 | 42.3 | 42.7 | [card](docs/models/ornith-1.5-9b/README.md) |
@@ -305,6 +306,10 @@ answer, six coding prompts), the serve command in the card.
 ⁷ Release 0.26.0, measured 2026-12-16 with the requests and method of the unmarked rows (the document question, its
 answer, six coding prompts), the recipe file or the switches in the card.
 
+⁸ Release 0.26.5, measured 2026-12-20 with the method of its card: *Prompt* on a 2,786-token prompt; *Generation* and
+*Code* after an 881- or 903-token prose or code prompt, 256 generated tokens; server-reported, mean of 3 runs, the recipe
+file (DFlash2, 4 draft tokens).
+
 ² Release 0.21.2, 2026-12-01: a 1,617-token prompt, 256 generated tokens, the DSpark serve command in the card.
 
 ³ Release 0.22.6, 2026-12-07: median of three new prompts of 1,626 to 2,484 tokens, 256 generated tokens, prompt rate
@@ -332,6 +337,9 @@ Also supported, with the upstream project's guides (its measurements, not re-mea
 
 Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); the short version:
 
+- **Muse Glimmer 1.5** (0.26.5): its own chat template, reasoning strengths, thinking off, native tool calls, image input
+  and Meta's DFlash2 drafter; the engine picks the family's fast settings itself, so the recipe file holds only the
+  drafter. 719 prompt tok/s on a 2,786-token prompt, 38-43 tok/s generation ([card](docs/models/muse-glimmer-1.5/README.md)).
 - **Qwen4-35B-A3B drafts with DFlash2 and MTP** (0.26.0): a recipe file beside the model turns it on (`--recipe auto`);
   generation after a prompt is 12 to 44 % faster than 0.25.0, code 27 %, and replies are the same with and without the
   drafters. A second recipe serves eight requests at once at 222 tok/s in total (168 on 0.25.0).
@@ -350,8 +358,8 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Server** (0.23.0): `x-api-key` accepted, `/health` and `/ready` answer without a key, community qwen35moe files with
   BF16 / F16 / Q3_K expert tensors load (re-encoded to Q8_0 at load), Raon-1 mini and Ling 3.x serve JSON-schema
   replies and required tool calls.
-- **Prebuilt package**: `superroc-0.26.0-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.26.0 release](https://github.com/kingjones30/superroc/releases/tag/v0.26.0) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Prebuilt package**: `superroc-0.26.5-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.26.5 release](https://github.com/kingjones30/superroc/releases/tag/v0.26.5) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## New in 0.22
 
