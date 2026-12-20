@@ -42,10 +42,9 @@ bool GdpFrontFused(const float* x, const float* weight, float* state,
 ///   norm_w  [1536]              ssm_norm
 ///   out     [1536]              epilogue output
 /// Returns false, launching nothing, on an unusable argument or launch error.
-bool GdpRecurrentEpilogue(const float* mixed, const float* beta,
-                          const float* g, float* state, const float* gate,
-                          const float* norm_w, float* out,
-                          hipStream_t stream);
+bool GdpRecurrentEpilogue(const float* mixed, const float* beta, const float* g,
+                          float* state, const float* gate, const float* norm_w,
+                          float* out, hipStream_t stream);
 
 /// Converts a router gate matrix (gate_inp, F32, `count` elements) to a
 /// half copy for the single-token decode path. `src` and `dst` must be

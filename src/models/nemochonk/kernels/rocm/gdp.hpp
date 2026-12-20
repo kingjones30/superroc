@@ -18,11 +18,11 @@
 // packed buffer belongs to one token count; callers run one segment at a
 // time. Packed launchers take the buffer as __half* (its first plane).
 
-#include <cstddef>
-#include <cstdint>
-
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
 
 namespace superroc::models::nemochonk::rocm {
 
@@ -32,18 +32,18 @@ inline constexpr int kGdpKeyDim = 128;
 inline constexpr int kGdpValueDim = 64;
 inline constexpr int kGdpSubSteps = 3;
 inline constexpr int kGdpConvTaps = 4;
-inline constexpr int kGdpQWidth = kGdpHeads * kGdpKeyDim;                // 3072
-inline constexpr int kGdpKWidth = kGdpSubSteps * kGdpQWidth;             // 9216
+inline constexpr int kGdpQWidth = kGdpHeads * kGdpKeyDim;     // 3072
+inline constexpr int kGdpKWidth = kGdpSubSteps * kGdpQWidth;  // 9216
 inline constexpr int kGdpVWidth =
-    kGdpSubSteps * kGdpHeads * kGdpValueDim;                             // 4608
+    kGdpSubSteps * kGdpHeads * kGdpValueDim;  // 4608
 inline constexpr int kGdpChannels =
-    kGdpQWidth + kGdpKWidth + kGdpVWidth;                                // 16896
+    kGdpQWidth + kGdpKWidth + kGdpVWidth;  // 16896
 // Offsets of the q, k and v regions inside one projection row.
-inline constexpr int kGdpKOffset = kGdpQWidth;                           // 3072
-inline constexpr int kGdpVOffset = kGdpQWidth + kGdpKWidth;              // 12288
-inline constexpr int kGdpGateWidth = kGdpHeads * kGdpValueDim;           // 1536
-inline constexpr int kGdpBetaWidth = kGdpSubSteps * kGdpHeads;           // 72
-inline constexpr int kGdpConvStateRows = kGdpConvTaps - 1;               // 3
+inline constexpr int kGdpKOffset = kGdpQWidth;                  // 3072
+inline constexpr int kGdpVOffset = kGdpQWidth + kGdpKWidth;     // 12288
+inline constexpr int kGdpGateWidth = kGdpHeads * kGdpValueDim;  // 1536
+inline constexpr int kGdpBetaWidth = kGdpSubSteps * kGdpHeads;  // 72
+inline constexpr int kGdpConvStateRows = kGdpConvTaps - 1;      // 3
 
 /// Byte size of the packed buffer for `tokens` tokens (q, k and v planes in
 /// that order; see the file comment for the layout).
@@ -76,11 +76,11 @@ void GdpConvPrepLauncher(const float* x, const float* weight,
 
 /// As above, with contiguous Q[T][3072], K[T][9216], V[T][4608] planes.
 void GdpPlanePrepLauncher(const float* x, const float* weight,
-                         const float* state_in, const float* beta_in,
-                         const float* alpha_in, const float* dt_b,
-                         const float* ssm_a, __half* packed, float* state_out,
-                         float* beta_out, float* g_out, int tokens,
-                         hipStream_t stream);
+                          const float* state_in, const float* beta_in,
+                          const float* alpha_in, const float* dt_b,
+                          const float* ssm_a, __half* packed, float* state_out,
+                          float* beta_out, float* g_out, int tokens,
+                          hipStream_t stream);
 
 /// The same front end in two steps over F32 mixed rows (the layout every
 /// channel of one token in one [16896] row: q at [h*128], k step s at
@@ -112,10 +112,10 @@ void GdpPrepLauncher(float* mixed, const float* beta_in, const float* alpha_in,
 void GdpSmallFrontLauncher(const float* q, const float* k, const float* v,
                            const float* weight, const float* state_in,
                            const float* beta_in, const float* alpha_in,
-                           const float* dt_b, const float* ssm_a,
-                           float* mixed, float* conved, float* state_out,
-                           float* beta_out, float* g_out, int tokens,
-                           hipStream_t stream, bool fork_leaf = false);
+                           const float* dt_b, const float* ssm_a, float* mixed,
+                           float* conved, float* state_out, float* beta_out,
+                           float* g_out, int tokens, hipStream_t stream,
+                           bool fork_leaf = false);
 
 /// Three gated-delta sub-steps per token against the 64 x 128 state.
 ///   packed  from GdpConvPrepLauncher for the same token count
@@ -154,8 +154,8 @@ void GdpChunkPrefillLauncher(const __half* packed, const float* beta,
 
 /// The same chunked prefill over F32 mixed rows.
 void GdpChunkPrefillLauncher(const float* mixed, const float* beta,
-                             const float* g, float* state, float* o,
-                             int tokens, hipStream_t stream);
+                             const float* g, float* state, float* o, int tokens,
+                             hipStream_t stream);
 
 /// o * silu(gate), per-head RMSNorm over the 64 value dims (eps 1e-5), then
 /// the ssm_norm scale.
@@ -163,9 +163,8 @@ void GdpChunkPrefillLauncher(const float* mixed, const float* beta,
 ///   gate    [T][1536]        attn_gate x, head-major
 ///   norm_w  [1536]           ssm_norm
 ///   out     [T][1536]
-void GdpEpilogueLauncher(const float* o, const float* gate,
-                         const float* norm_w, float* out, int tokens,
-                         hipStream_t stream);
+void GdpEpilogueLauncher(const float* o, const float* gate, const float* norm_w,
+                         float* out, int tokens, hipStream_t stream);
 
 /// Verify rollback state snapshots across all gated-delta-product blocks.
 /// The pointer tables hold one entry per block in block order (pointers to
@@ -173,20 +172,17 @@ void GdpEpilogueLauncher(const float* o, const float* gate,
 /// hold the contiguous copy in the engine's layout: per block the conv then
 /// delta state, then the residual streams. Sizes are in float4 vectors, so
 /// every region must be 16-byte aligned and a multiple of 16 bytes.
-void GdpSnapshotCopyLauncher(float* const* conv_ptrs,
-                             float* const* delta_ptrs, std::uint32_t blocks,
-                             const float* streams, float* snapshot,
-                             std::uint32_t conv_vecs,
+void GdpSnapshotCopyLauncher(float* const* conv_ptrs, float* const* delta_ptrs,
+                             std::uint32_t blocks, const float* streams,
+                             float* snapshot, std::uint32_t conv_vecs,
                              std::uint32_t delta_vecs,
-                             std::uint32_t stream_vecs,
-                             hipStream_t stream);
+                             std::uint32_t stream_vecs, hipStream_t stream);
 
 void GdpSnapshotRestoreLauncher(float* const* conv_ptrs,
                                 float* const* delta_ptrs, std::uint32_t blocks,
                                 float* streams, const float* snapshot,
                                 std::uint32_t conv_vecs,
                                 std::uint32_t delta_vecs,
-                                std::uint32_t stream_vecs,
-                                hipStream_t stream);
+                                std::uint32_t stream_vecs, hipStream_t stream);
 
 }  // namespace superroc::models::nemochonk::rocm

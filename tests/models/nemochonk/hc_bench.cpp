@@ -30,7 +30,7 @@ std::uint32_t NextRandom(std::uint32_t* state) {
   return *state;
 }
 
-template <typename Fn>
+template<typename Fn>
 double TimeUs(Fn&& launch, int iterations) {
   for (int i = 0; i < 10; ++i) {
     launch();
@@ -96,25 +96,25 @@ int main() {
            "malloc");
   CheckHip(hipMalloc(&dout1, std::size_t{kTokens} * kHidden * sizeof(float)),
            "malloc");
-  CheckHip(hipMemcpy(dx, x.data(), x.size() * sizeof(float),
-                     hipMemcpyHostToDevice),
-           "copy");
+  CheckHip(
+      hipMemcpy(dx, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice),
+      "copy");
   CheckHip(hipMemcpy(dw0, w0.data(), 3 * sizeof(float), hipMemcpyHostToDevice),
            "copy");
   CheckHip(hipMemcpy(dw1, w1.data(), 3 * sizeof(float), hipMemcpyHostToDevice),
            "copy");
-  CheckHip(hipMemcpy(dg0, g0.data(), kHidden * sizeof(float),
-                     hipMemcpyHostToDevice),
-           "copy");
-  CheckHip(hipMemcpy(dg1, g1.data(), kHidden * sizeof(float),
-                     hipMemcpyHostToDevice),
-           "copy");
-  CheckHip(hipMemcpy(du, u.data(), u.size() * sizeof(float),
-                     hipMemcpyHostToDevice),
-           "copy");
-  CheckHip(hipMemcpy(dmix, mix.data(), 9 * sizeof(float),
-                     hipMemcpyHostToDevice),
-           "copy");
+  CheckHip(
+      hipMemcpy(dg0, g0.data(), kHidden * sizeof(float), hipMemcpyHostToDevice),
+      "copy");
+  CheckHip(
+      hipMemcpy(dg1, g1.data(), kHidden * sizeof(float), hipMemcpyHostToDevice),
+      "copy");
+  CheckHip(
+      hipMemcpy(du, u.data(), u.size() * sizeof(float), hipMemcpyHostToDevice),
+      "copy");
+  CheckHip(
+      hipMemcpy(dmix, mix.data(), 9 * sizeof(float), hipMemcpyHostToDevice),
+      "copy");
 
   const double read_us = TimeUs(
       [&] {
@@ -128,12 +128,11 @@ int main() {
       },
       2000);
   const double write_us = TimeUs(
-      [&] {
-        (void)nc::HcWrite(dx, dmix, dw0, du, kTokens, kHidden, nullptr);
-      },
+      [&] { (void)nc::HcWrite(dx, dmix, dw0, du, kTokens, kHidden, nullptr); },
       2000);
-  std::printf("hc T=1 H=3072: HcRead %.1f us, HcRead2 %.1f us, HcWrite %.1f us\n",
-              read_us, read2_us, write_us);
+  std::printf(
+      "hc T=1 H=3072: HcRead %.1f us, HcRead2 %.1f us, HcWrite %.1f us\n",
+      read_us, read2_us, write_us);
   (void)hipFree(dx);
   (void)hipFree(dw0);
   (void)hipFree(dw1);

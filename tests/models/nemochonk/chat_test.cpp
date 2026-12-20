@@ -2,6 +2,8 @@
 // and identical token ids for eleven fixtures, plus the output parser.
 // Reads the model file and the golden JSON named on the command line; skips
 // (77) without them.
+#include "src/models/nemochonk/chat.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +20,6 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
-#include "src/models/nemochonk/chat.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
 namespace {
@@ -33,14 +34,14 @@ using superroc::tokenization::NemoChonkChatOptions;
 using superroc::tokenization::NemoChonkControlTokenId;
 using superroc::tokenization::NemoChonkEmptyThinkPrefill;
 using superroc::tokenization::NemoChonkOutput;
-using superroc::tokenization::NemoChonkThinkingDisabled;
 using superroc::tokenization::NemoChonkReasoningEffort;
 using superroc::tokenization::NemoChonkRender;
 using superroc::tokenization::NemoChonkRenderAndTokenize;
+using superroc::tokenization::NemoChonkThinkingDisabled;
 using superroc::tokenization::ParseNemoChonkOutput;
 using superroc::tokenization::QwenReasoningEffort;
-using superroc::tokenization::ResolveNemoChonkChatOptions;
 using superroc::tokenization::QwenTokenizer;
+using superroc::tokenization::ResolveNemoChonkChatOptions;
 using superroc::tokenization::TokenId;
 using superroc::tokenization::TokenizerOptions;
 
@@ -173,7 +174,8 @@ std::vector<TokenId> TokensFor(const QwenTokenizer& tokenizer,
   };
   while (position < text.size()) {
     bool matched = false;
-    for (const auto& control : superroc::tokenization::kNemoChonkControlTokens) {
+    for (const auto& control :
+         superroc::tokenization::kNemoChonkControlTokens) {
       if (text.compare(position, control.text.size(), control.text) == 0) {
         flush();
         tokens.push_back(control.id);
@@ -201,9 +203,9 @@ void CheckParse(const QwenTokenizer& tokenizer, std::string_view reply,
   Check(output.reasoning_content == reasoning,
         label + ": reasoning_content \"" + output.reasoning_content +
             "\" != \"" + std::string(reasoning) + "\"");
-  Check(output.content == content,
-        label + ": content \"" + output.content + "\" != \"" +
-            std::string(content) + "\"");
+  Check(output.content == content, label + ": content \"" + output.content +
+                                       "\" != \"" + std::string(content) +
+                                       "\"");
   Check(output.tool_calls.size() == call_names.size(),
         label + ": tool_calls " + std::to_string(output.tool_calls.size()) +
             " != " + std::to_string(call_names.size()));
@@ -221,8 +223,8 @@ void CheckParse(const QwenTokenizer& tokenizer, std::string_view reply,
   }
   Check(output.ended_with_eos == ended_with_eos,
         label + ": ended_with_eos " +
-            std::to_string(output.ended_with_eos ? 1 : 0) + " != " +
-            std::to_string(ended_with_eos ? 1 : 0));
+            std::to_string(output.ended_with_eos ? 1 : 0) +
+            " != " + std::to_string(ended_with_eos ? 1 : 0));
 }
 
 }  // namespace
@@ -330,21 +332,19 @@ int main(int argc, char** argv) {
     std::string render_error;
     const auto rendered =
         NemoChonkRender(messages, tools, options, &render_error);
-    Check(rendered.has_value(), name + ": render succeeded (" + render_error +
-                                   ")");
+    Check(rendered.has_value(),
+          name + ": render succeeded (" + render_error + ")");
     if (!rendered.has_value()) {
       continue;
     }
     const std::string expected = test_case.member_str("rendered");
-    Check(*rendered == expected,
-          name + ": rendered bytes identical; " +
-              FirstDifference(*rendered, expected));
+    Check(*rendered == expected, name + ": rendered bytes identical; " +
+                                     FirstDifference(*rendered, expected));
 
-    const auto tokens =
-        NemoChonkRenderAndTokenize(*tokenizer, messages, tools, options,
-                                   &render_error);
-    Check(tokens.has_value(), name + ": tokenize succeeded (" + render_error +
-                                  ")");
+    const auto tokens = NemoChonkRenderAndTokenize(*tokenizer, messages, tools,
+                                                   options, &render_error);
+    Check(tokens.has_value(),
+          name + ": tokenize succeeded (" + render_error + ")");
     const Value* golden_tokens = test_case.find("tokens");
     if (!tokens.has_value() || golden_tokens == nullptr ||
         !golden_tokens->is_array()) {
@@ -355,9 +355,9 @@ int main(int argc, char** argv) {
     for (const Value& token : golden_tokens->items()) {
       expected_tokens.push_back(static_cast<TokenId>(token.as_size()));
     }
-    Check(*tokens == expected_tokens,
-          name + ": token ids identical; ours [" + Join(*tokens) +
-              "] golden [" + Join(expected_tokens) + "]");
+    Check(*tokens == expected_tokens, name + ": token ids identical; ours [" +
+                                          Join(*tokens) + "] golden [" +
+                                          Join(expected_tokens) + "]");
   }
 
   // The control table, the effort map and the output parser.
@@ -366,14 +366,22 @@ int main(int argc, char** argv) {
     TokenId id;
   };
   constexpr ControlCase kControls[] = {
-      {"<s>", 1},               {"</s>", 2},
-      {"[INST]", 3},            {"[/INST]", 4},
-      {"[AVAILABLE_TOOLS]", 5}, {"[/AVAILABLE_TOOLS]", 6},
-      {"[TOOL_RESULTS]", 7},    {"[/TOOL_RESULTS]", 8},
-      {"[TOOL_CALLS]", 9},      {"[IMG]", 10},
-      {"[SYSTEM_PROMPT]", 17},  {"[/SYSTEM_PROMPT]", 18},
-      {"[ARGS]", 32},           {"[THINK]", 34},
-      {"[/THINK]", 35},         {"[MODEL_SETTINGS]", 36},
+      {"<s>", 1},
+      {"</s>", 2},
+      {"[INST]", 3},
+      {"[/INST]", 4},
+      {"[AVAILABLE_TOOLS]", 5},
+      {"[/AVAILABLE_TOOLS]", 6},
+      {"[TOOL_RESULTS]", 7},
+      {"[/TOOL_RESULTS]", 8},
+      {"[TOOL_CALLS]", 9},
+      {"[IMG]", 10},
+      {"[SYSTEM_PROMPT]", 17},
+      {"[/SYSTEM_PROMPT]", 18},
+      {"[ARGS]", 32},
+      {"[THINK]", 34},
+      {"[/THINK]", 35},
+      {"[MODEL_SETTINGS]", 36},
       {"[/MODEL_SETTINGS]", 37},
   };
   for (const ControlCase& control : kControls) {
@@ -390,10 +398,10 @@ int main(int argc, char** argv) {
               ResolveNemoChonkChatOptions(off).chat.reasoning_effort) == "low",
           "engine thinking disabled maps to low");
     superroc::ReasoningOptions plain;
-    Check(NemoChonkReasoningEffort(
-              ResolveNemoChonkChatOptions(plain).chat.reasoning_effort) ==
-              "high",
-          "engine default maps to high");
+    Check(
+        NemoChonkReasoningEffort(
+            ResolveNemoChonkChatOptions(plain).chat.reasoning_effort) == "high",
+        "engine default maps to high");
     superroc::ReasoningOptions minimal;
     minimal.effort = superroc::ReasoningEffort::kMinimal;
     Check(NemoChonkReasoningEffort(
@@ -430,8 +438,7 @@ int main(int argc, char** argv) {
     on.enabled = true;
     superroc::ReasoningOptions plain;
     Check(NemoChonkThinkingDisabled(off), "thinking disabled is recognised");
-    Check(!NemoChonkThinkingDisabled(on),
-          "thinking enabled is not disabled");
+    Check(!NemoChonkThinkingDisabled(on), "thinking enabled is not disabled");
     Check(!NemoChonkThinkingDisabled(plain),
           "an unset switch keeps the template default");
     // A seat launched with --reasoning-effort low has no off level to offer
@@ -483,8 +490,8 @@ int main(int argc, char** argv) {
     NemoChonkChatOptions with_empty = options;
     with_empty.empty_thought_block = true;
     const auto empty = NemoChonkRender(messages, {}, with_empty, &render_error);
-    Check(empty.has_value(), "empty-block render succeeded (" + render_error +
-                                 ")");
+    Check(empty.has_value(),
+          "empty-block render succeeded (" + render_error + ")");
     if (empty.has_value()) {
       Check(empty->find("[/INST][THINK][/THINK]Hello.") != std::string::npos,
             "the empty thought block sits between [/INST] and the answer");
@@ -494,9 +501,8 @@ int main(int argc, char** argv) {
     Check(tokens.has_value(), "empty-block tokenize succeeded");
     if (tokens.has_value()) {
       const auto open = std::ranges::find(*tokens, kNemoChonkThinkOpenId);
-      const bool pair =
-          open != tokens->end() && (open + 1) != tokens->end() &&
-          *(open + 1) == kNemoChonkThinkCloseId;
+      const bool pair = open != tokens->end() && (open + 1) != tokens->end() &&
+                        *(open + 1) == kNemoChonkThinkCloseId;
       Check(pair, "the empty block is the two control ids in order");
     }
   }

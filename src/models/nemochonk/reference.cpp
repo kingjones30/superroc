@@ -34,11 +34,17 @@ const float* VectorData(const VectorRef& v) {
   return static_cast<const float*>(v.tensor.data);
 }
 
-float Silu(float x) { return x / (1.0F + std::exp(-x)); }
+float Silu(float x) {
+  return x / (1.0F + std::exp(-x));
+}
 
-float Sigmoid(float x) { return 1.0F / (1.0F + std::exp(-x)); }
+float Sigmoid(float x) {
+  return 1.0F / (1.0F + std::exp(-x));
+}
 
-float Softplus(float x) { return x > 20.0F ? x : std::log1p(std::exp(x)); }
+float Softplus(float x) {
+  return x > 20.0F ? x : std::log1p(std::exp(x));
+}
 
 /// relu(limit * tanh(x / limit))^2, the graph's clamped squared ReLU.
 float ClampedSquaredRelu(float x) {
@@ -93,8 +99,7 @@ void L2Normalize(float* x, std::size_t n) {
     sum += static_cast<double>(x[i]) * x[i];
   }
   const float mean = static_cast<float>(sum / static_cast<double>(n));
-  const float inner =
-      1.0F / std::sqrt(mean + kL2Eps / static_cast<float>(n));
+  const float inner = 1.0F / std::sqrt(mean + kL2Eps / static_cast<float>(n));
   const float outer = 1.0F / std::sqrt(static_cast<float>(n));
   for (std::size_t i = 0; i < n; ++i) {
     x[i] = x[i] * inner * outer;
@@ -131,12 +136,12 @@ float DotMxfp4(const void* src, const float* x, std::size_t k) {
     double sum = 0.0;
     for (std::size_t j = 0; j < 16; ++j) {
       const std::uint8_t packed = blocks[b].qs[j];
-      sum += static_cast<double>(
-                 static_cast<float>(quant::kValuesMxfp4[packed & 0x0FU]) *
-                 xb[j]) +
-             static_cast<double>(
-                 static_cast<float>(quant::kValuesMxfp4[packed >> 4U]) *
-                 xb[j + 16]);
+      sum +=
+          static_cast<double>(
+              static_cast<float>(quant::kValuesMxfp4[packed & 0x0FU]) * xb[j]) +
+          static_cast<double>(
+              static_cast<float>(quant::kValuesMxfp4[packed >> 4U]) *
+              xb[j + 16]);
     }
     acc += static_cast<double>(scale) * sum;
   }
@@ -218,9 +223,8 @@ NemoChonkReference::NemoChonkReference(Weights weights)
       continue;
     }
     GdpState& st = gdp_[b];
-    st.channels = static_cast<std::uint32_t>(l.gdp.attn_q.rows +
-                                             l.gdp.attn_k.rows +
-                                             l.gdp.attn_v.rows);
+    st.channels = static_cast<std::uint32_t>(
+        l.gdp.attn_q.rows + l.gdp.attn_k.rows + l.gdp.attn_v.rows);
     st.kernel = static_cast<std::uint32_t>(l.gdp.ssm_conv1d.cols);
     const std::size_t history =
         st.kernel > 0 ? static_cast<std::size_t>(st.kernel - 1) : 0;
@@ -258,8 +262,8 @@ std::unique_ptr<NemoChonkReference> NemoChonkReference::Create(
     const LayerWeights& l = weights->layers[b];
     if (l.mixer == NemoChonkMixerKind::kGdp) {
       if (l.gdp.ssm_conv1d.cols != c.ssm_conv_kernel ||
-          l.gdp.ssm_conv1d.rows != l.gdp.attn_q.rows + l.gdp.attn_k.rows +
-                                      l.gdp.attn_v.rows) {
+          l.gdp.ssm_conv1d.rows !=
+              l.gdp.attn_q.rows + l.gdp.attn_k.rows + l.gdp.attn_v.rows) {
         problem = "block " + std::to_string(b) +
                   " has a convolution that does not cover its projections";
       }
@@ -322,8 +326,8 @@ void NemoChonkReference::Embed(std::uint32_t token, float* out) const {
 }
 
 void NemoChonkReference::ReadStream(const VectorRef& read,
-                                    const VectorRef& gain,
-                                    const float* streams, float* out) const {
+                                    const VectorRef& gain, const float* streams,
+                                    float* out) const {
   const std::size_t hidden = c_.hidden_size;
   const std::size_t count = static_cast<std::size_t>(read.tensor.cols);
   const float* w = VectorData(read);
@@ -522,8 +526,7 @@ void NemoChonkReference::RunDsa(const LayerWeights& l, DsaState& st,
               normed.data());
     MatVec(l.dsa.indexer_attn_q_b, 0, normed.data(), q_indexer.data());
     MatVec(l.dsa.indexer_proj, 0, x, weights.data());
-    const float wscale =
-        1.0F / std::sqrt(static_cast<float>(ikey * iheads));
+    const float wscale = 1.0F / std::sqrt(static_cast<float>(ikey * iheads));
     for (std::size_t h = 0; h < iheads; ++h) {
       weights[h] *= wscale;
     }
@@ -708,7 +711,8 @@ std::vector<float> NemoChonkReference::ForwardToken(std::uint32_t token) {
   return LogitsOf(hfin_);
 }
 
-std::vector<float> NemoChonkReference::LogitsOf(std::span<const float> h) const {
+std::vector<float> NemoChonkReference::LogitsOf(
+    std::span<const float> h) const {
   std::vector<float> logits(c_.vocab_size);
   MatVec(w_.output, 0, h.data(), logits.data());
   return logits;
@@ -792,16 +796,15 @@ void NemoChonkReference::RunMtp(std::uint32_t next_token,
     res[i] = x[i] + y[i];
   }
 
-  RmsNorm(res.data(), VectorData(l.mlp.ffn_norm), hidden, c_.rms_eps,
-          f.data());
+  RmsNorm(res.data(), VectorData(l.mlp.ffn_norm), hidden, c_.rms_eps, f.data());
   RmsNorm(x.data(), VectorData(l.mlp.ffn_pre_exp_norm), hidden, c_.rms_eps,
           routed.data());
   RunMoe(l, f.data(), routed.data(), moe.data());
   for (std::size_t i = 0; i < hidden; ++i) {
     out[i] = res[i] + moe[i];
   }
-  RmsNorm(out.data(), VectorData(l.nextn_shared_head_norm), hidden,
-          c_.rms_eps, normed.data());
+  RmsNorm(out.data(), VectorData(l.nextn_shared_head_norm), hidden, c_.rms_eps,
+          normed.data());
 
   if (dump_layer_.has_value() && *dump_layer_ == block) {
     dump_.a = cur;
@@ -821,8 +824,7 @@ bool NemoChonkReference::DumpLayer(std::uint32_t il, const std::string& dir,
                                    std::string* error_msg) const {
   if (!dump_.valid || dump_.layer != il) {
     if (error_msg != nullptr) {
-      *error_msg =
-          "block " + std::to_string(il) + " has no recorded forward";
+      *error_msg = "block " + std::to_string(il) + " has no recorded forward";
     }
     return false;
   }
@@ -849,8 +851,8 @@ bool NemoChonkReference::DumpLayer(std::uint32_t il, const std::string& dir,
       }
       return false;
     }
-    const auto bytes = static_cast<std::streamsize>(
-        output.data->size() * sizeof(float));
+    const auto bytes =
+        static_cast<std::streamsize>(output.data->size() * sizeof(float));
     file.write(reinterpret_cast<const char*>(output.data->data()), bytes);
     if (!file) {
       if (error_msg != nullptr) {

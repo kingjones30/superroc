@@ -53,12 +53,12 @@ std::uint32_t NextRandom(std::uint32_t* state) {
 
 /// Random rows normalised to unit RMS.
 std::vector<float> MakeUnitRmsRows(std::size_t count, std::uint32_t seed,
-                                    std::uint32_t row) {
+                                   std::uint32_t row) {
   std::vector<float> values(count);
   std::uint32_t state = seed;
   for (float& value : values) {
-    value = static_cast<float>(
-                static_cast<int>(NextRandom(&state) & 0xFFFFU) - 32768) /
+    value = static_cast<float>(static_cast<int>(NextRandom(&state) & 0xFFFFU) -
+                               32768) /
             32768.0F;
   }
   for (std::size_t at = 0; at + row <= count; at += row) {
@@ -78,7 +78,7 @@ std::vector<float> MakeUnitRmsRows(std::size_t count, std::uint32_t seed,
   return values;
 }
 
-template <typename Fn>
+template<typename Fn>
 double TimeUs(Fn&& launch, int iterations) {
   for (int i = 0; i < 3; ++i) {
     launch();
@@ -104,8 +104,8 @@ double TimeUs(Fn&& launch, int iterations) {
 /// The four tensors one routed layer needs, validated against the shapes
 /// the loader binds (innermost dimension first).
 struct LayerTensors {
-  const float* gate;    ///< [512][3072] F32 (dims 3072, 512)
-  const float* bias;    ///< [512] F32
+  const float* gate;         ///< [512][3072] F32 (dims 3072, 512)
+  const float* bias;         ///< [512] F32
   const std::uint8_t* up;    ///< [512] experts, MXFP4 768 -> 4096
   const std::uint8_t* down;  ///< [512] experts, MXFP4 4096 -> 768
 };
@@ -126,33 +126,29 @@ bool FindLayer(const superroc::core::GgufReader& reader, std::uint32_t layer,
     std::printf("moe_prefill real bench: layer %u tensors missing\n", layer);
     return false;
   }
-  const bool ok = gate->type == GgmlType::kF32 &&
-                  gate->dimensions ==
-                      std::vector<std::uint64_t>{nc::kMoeRouterIn,
-                                                 nc::kMoeExperts} &&
-                  gate->size_bytes ==
-                      nc::kMoeExperts * nc::kMoeRouterIn * sizeof(float) &&
-                  bias->type == GgmlType::kF32 &&
-                  bias->dimensions ==
-                      std::vector<std::uint64_t>{nc::kMoeExperts} &&
-                  bias->size_bytes == nc::kMoeExperts * sizeof(float) &&
-                  up->type == GgmlType::kMXFP4 &&
-                  up->dimensions ==
-                      std::vector<std::uint64_t>{nc::kMoeLatent,
-                                                 nc::kMoeExpertHidden,
-                                                 nc::kMoeExperts} &&
-                  up->size_bytes == nc::kMoeExperts * nc::kMoeUpExpertBytes &&
-                  down->type == GgmlType::kMXFP4 &&
-                  down->dimensions ==
-                      std::vector<std::uint64_t>{nc::kMoeExpertHidden,
-                                                 nc::kMoeLatent,
-                                                 nc::kMoeExperts} &&
-                  down->size_bytes ==
-                      nc::kMoeExperts * nc::kMoeDownExpertBytes;
+  const bool ok =
+      gate->type == GgmlType::kF32 &&
+      gate->dimensions ==
+          std::vector<std::uint64_t>{nc::kMoeRouterIn, nc::kMoeExperts} &&
+      gate->size_bytes == nc::kMoeExperts * nc::kMoeRouterIn * sizeof(float) &&
+      bias->type == GgmlType::kF32 &&
+      bias->dimensions == std::vector<std::uint64_t>{nc::kMoeExperts} &&
+      bias->size_bytes == nc::kMoeExperts * sizeof(float) &&
+      up->type == GgmlType::kMXFP4 &&
+      up->dimensions == std::vector<std::uint64_t>{nc::kMoeLatent,
+                                                   nc::kMoeExpertHidden,
+                                                   nc::kMoeExperts} &&
+      up->size_bytes == nc::kMoeExperts * nc::kMoeUpExpertBytes &&
+      down->type == GgmlType::kMXFP4 &&
+      down->dimensions == std::vector<std::uint64_t>{nc::kMoeExpertHidden,
+                                                     nc::kMoeLatent,
+                                                     nc::kMoeExperts} &&
+      down->size_bytes == nc::kMoeExperts * nc::kMoeDownExpertBytes;
   if (!ok) {
-    std::printf("moe_prefill real bench: layer %u unexpected tensor"
-                " type/shape\n",
-                layer);
+    std::printf(
+        "moe_prefill real bench: layer %u unexpected tensor"
+        " type/shape\n",
+        layer);
     return false;
   }
   out->gate = static_cast<const float*>(gate->data);
@@ -166,8 +162,7 @@ bool FindLayer(const superroc::core::GgufReader& reader, std::uint32_t layer,
 
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
-  const char* model_path =
-      argc > 1 ? argv[1] : std::getenv("NEMOCHONK_MODEL");
+  const char* model_path = argc > 1 ? argv[1] : std::getenv("NEMOCHONK_MODEL");
   if (model_path == nullptr || model_path[0] == '\0') {
     std::printf("moe_prefill real bench: no model path\n");
     return 2;
@@ -205,10 +200,12 @@ int main(int argc, char** argv) {
     CheckHip(hipMalloc(&dbias[l], bias_bytes), "malloc bias");
     CheckHip(hipMalloc(&dup[l], up_bytes), "malloc up");
     CheckHip(hipMalloc(&ddown[l], down_bytes), "malloc down");
-    CheckHip(hipMemcpy(dgate[l], layers[l].gate, gate_bytes,
-                       hipMemcpyHostToDevice), "copy gate");
-    CheckHip(hipMemcpy(dbias[l], layers[l].bias, bias_bytes,
-                       hipMemcpyHostToDevice), "copy bias");
+    CheckHip(
+        hipMemcpy(dgate[l], layers[l].gate, gate_bytes, hipMemcpyHostToDevice),
+        "copy gate");
+    CheckHip(
+        hipMemcpy(dbias[l], layers[l].bias, bias_bytes, hipMemcpyHostToDevice),
+        "copy bias");
     CheckHip(hipMemcpy(dup[l], layers[l].up, up_bytes, hipMemcpyHostToDevice),
              "copy up");
     CheckHip(
@@ -223,12 +220,12 @@ int main(int argc, char** argv) {
   }
   CheckHip(hipDeviceSynchronize(), "sync gate f16");
 
-  const std::vector<float> sc = MakeUnitRmsRows(
-      static_cast<std::size_t>(kMaxTokens) * nc::kMoeRouterIn, 0x51ed270bu,
-      nc::kMoeRouterIn);
-  const std::vector<float> z = MakeUnitRmsRows(
-      static_cast<std::size_t>(kMaxTokens) * nc::kMoeLatent, 0x2545f491u,
-      nc::kMoeLatent);
+  const std::vector<float> sc =
+      MakeUnitRmsRows(static_cast<std::size_t>(kMaxTokens) * nc::kMoeRouterIn,
+                      0x51ed270bu, nc::kMoeRouterIn);
+  const std::vector<float> z =
+      MakeUnitRmsRows(static_cast<std::size_t>(kMaxTokens) * nc::kMoeLatent,
+                      0x2545f491u, nc::kMoeLatent);
   const std::vector<float> norm(nc::kMoeLatent, 1.0f);
 
   float* dsc = nullptr;
@@ -240,30 +237,30 @@ int main(int argc, char** argv) {
   CheckHip(hipMalloc(&dz, z.size() * sizeof(float)), "malloc z");
   CheckHip(hipMalloc(&dnorm, norm.size() * sizeof(float)), "malloc norm");
   CheckHip(hipMalloc(&dout, static_cast<std::size_t>(kMaxTokens) *
-                                nc::kMoeLatent * sizeof(float)), "malloc out");
+                                nc::kMoeLatent * sizeof(float)),
+           "malloc out");
   const std::size_t work_bytes = nc::MoePrefillWorkBytes(kMaxTokens);
   CheckHip(hipMalloc(&dwork, work_bytes), "malloc work");
+  CheckHip(hipMemcpy(dsc, sc.data(), sc.size() * sizeof(float),
+                     hipMemcpyHostToDevice),
+           "copy sc");
   CheckHip(
-      hipMemcpy(dsc, sc.data(), sc.size() * sizeof(float),
-                hipMemcpyHostToDevice),
-      "copy sc");
-  CheckHip(hipMemcpy(dz, z.data(), z.size() * sizeof(float),
-                     hipMemcpyHostToDevice), "copy z");
+      hipMemcpy(dz, z.data(), z.size() * sizeof(float), hipMemcpyHostToDevice),
+      "copy z");
   CheckHip(hipMemcpy(dnorm, norm.data(), norm.size() * sizeof(float),
-                     hipMemcpyHostToDevice), "copy norm");
+                     hipMemcpyHostToDevice),
+           "copy norm");
 
   // SPEC step 9 buffers: the decode router's f16 math as the reference.
   float* dref_prob = nullptr;
   float* dref_score = nullptr;
   std::int32_t* dref_ids = nullptr;
   float* dref_weights = nullptr;
-  CheckHip(hipMalloc(&dref_prob,
-                     static_cast<std::size_t>(kMaxTokens) * nc::kMoeExperts *
-                         sizeof(float)),
+  CheckHip(hipMalloc(&dref_prob, static_cast<std::size_t>(kMaxTokens) *
+                                     nc::kMoeExperts * sizeof(float)),
            "malloc ref prob");
-  CheckHip(hipMalloc(&dref_score,
-                     static_cast<std::size_t>(kMaxTokens) * nc::kMoeExperts *
-                         sizeof(float)),
+  CheckHip(hipMalloc(&dref_score, static_cast<std::size_t>(kMaxTokens) *
+                                      nc::kMoeExperts * sizeof(float)),
            "malloc ref score");
   CheckHip(hipMalloc(&dref_ids, static_cast<std::size_t>(kMaxTokens) *
                                     nc::kMoeTopK * sizeof(std::int32_t)),
@@ -274,10 +271,9 @@ int main(int argc, char** argv) {
 
   for (const std::uint32_t tokens : {512U, 2048U, 4096U}) {
     const nc::MoePrefillWork w = nc::MoePrefillMakeWork(dwork, tokens);
-    std::vector<std::int32_t> ids(
-        static_cast<std::size_t>(tokens) * nc::kMoeTopK);
-    std::vector<float> weights(static_cast<std::size_t>(tokens) *
-                               nc::kMoeTopK);
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(tokens) *
+                                  nc::kMoeTopK);
+    std::vector<float> weights(static_cast<std::size_t>(tokens) * nc::kMoeTopK);
     std::vector<std::int32_t> counts(nc::kMoeExperts, 0);
     for (int l = 0; l < 3; ++l) {
       if (!nc::MoePrefillResetFallbacks(nullptr)) {
@@ -285,8 +281,8 @@ int main(int argc, char** argv) {
         return 2;
       }
       const bool ran =
-          nc::MoePrefillRouter(dsc, dgate_f16[l], dbias[l], w.logits,
-                               w.ids, w.weights, tokens, nullptr);
+          nc::MoePrefillRouter(dsc, dgate_f16[l], dbias[l], w.logits, w.ids,
+                               w.weights, tokens, nullptr);
       CheckHip(hipDeviceSynchronize(), "sync router");
       const std::uint32_t fallbacks = nc::MoePrefillReadFallbacks();
       if (!ran) {
@@ -294,7 +290,8 @@ int main(int argc, char** argv) {
         return 2;
       }
       CheckHip(hipMemcpy(ids.data(), w.ids, ids.size() * sizeof(std::int32_t),
-                         hipMemcpyDeviceToHost), "read ids");
+                         hipMemcpyDeviceToHost),
+               "read ids");
       std::fill(counts.begin(), counts.end(), 0);
       for (const std::int32_t e : ids) {
         if (e >= 0 && e < static_cast<std::int32_t>(nc::kMoeExperts)) {
@@ -302,8 +299,7 @@ int main(int argc, char** argv) {
         }
       }
       const std::size_t distinct = std::count_if(
-          counts.begin(), counts.end(),
-          [](std::int32_t c) { return c > 0; });
+          counts.begin(), counts.end(), [](std::int32_t c) { return c > 0; });
       const std::int32_t max_tokens =
           *std::max_element(counts.begin(), counts.end());
       std::printf(
@@ -315,10 +311,9 @@ int main(int argc, char** argv) {
         continue;
       }
       // SPEC step 9: ids and weights vs the decode router's f16 math.
-      const bool ref_ran =
-          ref::MoeDecodeF16Router(dsc, dgate_f16[l], dbias[l], dref_prob,
-                                 dref_score, dref_ids, dref_weights, tokens,
-                                 nullptr);
+      const bool ref_ran = ref::MoeDecodeF16Router(
+          dsc, dgate_f16[l], dbias[l], dref_prob, dref_score, dref_ids,
+          dref_weights, tokens, nullptr);
       CheckHip(hipDeviceSynchronize(), "sync reference router");
       if (!ref_ran) {
         std::printf("moe_prefill real bench: reference router failed\n");
@@ -326,23 +321,22 @@ int main(int argc, char** argv) {
       }
       std::vector<std::int32_t> ref_ids(ids.size());
       std::vector<float> ref_weights(weights.size());
-      std::vector<float> ref_score(
-          static_cast<std::size_t>(tokens) * nc::kMoeExperts);
+      std::vector<float> ref_score(static_cast<std::size_t>(tokens) *
+                                   nc::kMoeExperts);
       CheckHip(hipMemcpy(ref_ids.data(), dref_ids,
-                        ref_ids.size() * sizeof(std::int32_t),
-                        hipMemcpyDeviceToHost),
+                         ref_ids.size() * sizeof(std::int32_t),
+                         hipMemcpyDeviceToHost),
                "read reference ids");
-      CheckHip(hipMemcpy(ref_weights.data(), dref_weights,
-                        ref_weights.size() * sizeof(float),
-                        hipMemcpyDeviceToHost),
-               "read reference weights");
-      CheckHip(hipMemcpy(ref_score.data(), dref_score,
-                         ref_score.size() * sizeof(float),
-                         hipMemcpyDeviceToHost),
-               "read reference scores");
+      CheckHip(
+          hipMemcpy(ref_weights.data(), dref_weights,
+                    ref_weights.size() * sizeof(float), hipMemcpyDeviceToHost),
+          "read reference weights");
+      CheckHip(
+          hipMemcpy(ref_score.data(), dref_score,
+                    ref_score.size() * sizeof(float), hipMemcpyDeviceToHost),
+          "read reference scores");
       CheckHip(hipMemcpy(weights.data(), w.weights,
-                         weights.size() * sizeof(float),
-                         hipMemcpyDeviceToHost),
+                         weights.size() * sizeof(float), hipMemcpyDeviceToHost),
                "read weights");
       std::uint32_t identical = 0;
       std::uint32_t differing = 0;
@@ -350,20 +344,19 @@ int main(int argc, char** argv) {
       for (std::uint32_t t = 0; t < tokens; ++t) {
         bool same = true;
         for (std::uint32_t k = 0; k < nc::kMoeTopK; ++k) {
-          const std::size_t at =
-              static_cast<std::size_t>(t) * nc::kMoeTopK + k;
+          const std::size_t at = static_cast<std::size_t>(t) * nc::kMoeTopK + k;
           if (ids[at] != ref_ids[at]) {
             same = false;
             ++differing;
             if (differing <= 50) {
               const std::int32_t p = ids[at];
               const std::int32_t r = ref_ids[at];
-              const float p_score = ref_score[
-                  static_cast<std::size_t>(t) * nc::kMoeExperts +
-                  static_cast<std::size_t>(p)];
-              const float r_score = ref_score[
-                  static_cast<std::size_t>(t) * nc::kMoeExperts +
-                  static_cast<std::size_t>(r)];
+              const float p_score =
+                  ref_score[static_cast<std::size_t>(t) * nc::kMoeExperts +
+                            static_cast<std::size_t>(p)];
+              const float r_score =
+                  ref_score[static_cast<std::size_t>(t) * nc::kMoeExperts +
+                            static_cast<std::size_t>(r)];
               std::printf(
                   "moe_prefill router diff T=%u layer %u token %u slot %u:"
                   " prefill %d score %.6f vs decode %d score %.6f\n",
@@ -411,8 +404,8 @@ int main(int argc, char** argv) {
         10);
     const double sort_us = TimeUs(
         [&] { (void)nc::MoePrefillSort(w.ids, tokens, w, nullptr); }, 10);
-    const double quant_us = TimeUs(
-        [&] { (void)nc::MoePrefillQuant(dz, w, tokens, nullptr); }, 10);
+    const double quant_us =
+        TimeUs([&] { (void)nc::MoePrefillQuant(dz, w, tokens, nullptr); }, 10);
     const double up_us = TimeUs(
         [&] {
           const int l = spin++ % 3;
@@ -427,13 +420,11 @@ int main(int argc, char** argv) {
         10);
     const double combine_us = TimeUs(
         [&] {
-          (void)nc::MoePrefillCombine(w, dnorm, dout, tokens, kRmsEps,
-                                      nullptr);
+          (void)nc::MoePrefillCombine(w, dnorm, dout, tokens, kRmsEps, nullptr);
         },
         10);
-    std::printf(
-        "moe_prefill real layer T=%u (3 layers rotating): %.1f us\n",
-        tokens, layer_us);
+    std::printf("moe_prefill real layer T=%u (3 layers rotating): %.1f us\n",
+                tokens, layer_us);
     std::printf(
         "moe_prefill real router split T=%u: gemm %.1f us, topk %.1f us\n",
         tokens, gemm_us, router_us - gemm_us);

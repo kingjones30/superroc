@@ -21,8 +21,7 @@ constexpr std::uint64_t kGdpSubSteps = 3;
 /// (the device kernels decode every one of them from the packed blocks).
 bool IsSupportedType(GgmlType type) {
   return type == GgmlType::kF32 || type == GgmlType::kQ8_0 ||
-         type == GgmlType::kMXFP4 ||
-         type == GgmlType::kQ4_0_ROCMFP4 ||
+         type == GgmlType::kMXFP4 || type == GgmlType::kQ4_0_ROCMFP4 ||
          type == GgmlType::kQ4_0_ROCMFP4_FAST;
 }
 
@@ -195,8 +194,8 @@ std::optional<Weights> Weights::Bind(const core::GgufReader& gguf,
     const std::string p = "blk." + std::to_string(i) + ".";
     LayerWeights* out = &w.layers[i];
     out->mtp = c.IsMtp(i);
-    out->mixer = c.IsGdp(i) ? NemoChonkMixerKind::kGdp
-                            : NemoChonkMixerKind::kDsa;
+    out->mixer =
+        c.IsGdp(i) ? NemoChonkMixerKind::kGdp : NemoChonkMixerKind::kDsa;
     out->ffn = out->mtp ? NemoChonkFfnKind::kMoe : NemoChonkFfnKind::kNone;
     if (!out->mtp) {
       const NemoChonkLayer* layer = c.Layer(i);
@@ -211,10 +210,10 @@ std::optional<Weights> Weights::Bind(const core::GgufReader& gguf,
       out->gdp.attn_q = b.Get(p + "attn_q.weight", {H, G * DK});
       out->gdp.attn_k = b.Get(p + "attn_k.weight", {H, kGdpSubSteps * G * DK});
       out->gdp.attn_v = b.Get(p + "attn_v.weight", {H, kGdpSubSteps * G * DV});
-      out->gdp.ssm_conv1d = b.MatrixF32(
-          p + "ssm_conv1d.weight",
-          {c.ssm_conv_kernel, (G * DK) + (kGdpSubSteps * G * DK) +
-                                  (kGdpSubSteps * G * DV)});
+      out->gdp.ssm_conv1d =
+          b.MatrixF32(p + "ssm_conv1d.weight",
+                      {c.ssm_conv_kernel, (G * DK) + (kGdpSubSteps * G * DK) +
+                                              (kGdpSubSteps * G * DV)});
       out->gdp.ssm_a = b.Vec(p + "ssm_a.weight", G);
       out->gdp.ssm_dt = b.Vec(p + "ssm_dt.bias", G);
       out->gdp.ssm_alpha = b.Get(p + "ssm_alpha.weight", {H, G});
@@ -230,8 +229,7 @@ std::optional<Weights> Weights::Bind(const core::GgufReader& gguf,
       out->dsa.indexer_attn_k = b.Get(p + "indexer.attn_k.weight", {H, IK});
       out->dsa.indexer_attn_q_b =
           b.Get(p + "indexer.attn_q_b.weight", {H, IH * IK});
-      out->dsa.indexer_proj =
-          b.MatrixF32(p + "indexer.proj.weight", {H, IH});
+      out->dsa.indexer_proj = b.MatrixF32(p + "indexer.proj.weight", {H, IH});
       out->dsa.indexer_q_norm = b.Vec(p + "indexer.q_norm.weight", H);
       out->dsa.indexer_q_norm_bias = b.Vec(p + "indexer.q_norm.bias", H);
       out->dsa.indexer_k_norm = b.Vec(p + "indexer.k_norm.weight", IK);

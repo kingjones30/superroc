@@ -34,9 +34,9 @@ void CheckHip(hipError_t error, const char* operation) {
   }
 }
 
-template <typename T>
+template<typename T>
 class HipBuffer {
- public:
+public:
   explicit HipBuffer(std::size_t count) : count_(count) {
     void* allocation = nullptr;
     CheckHip(hipMalloc(&allocation, bytes()), "hipMalloc");
@@ -55,7 +55,7 @@ class HipBuffer {
     return count_ * sizeof(T);
   }
 
- private:
+private:
   T* data_{nullptr};
   std::size_t count_{0};
 };
@@ -95,9 +95,10 @@ int Iterations(std::uint64_t rows, std::uint64_t cols) {
 
 // Runs one matrix (shapes.size() == 1) or a fused group through
 // NcGemvLaunch `iters` times over rotating weight copies.
-void RunTimed(const std::string& label, GgmlType type,
-              const std::vector<std::pair<std::uint64_t, std::uint64_t>>& shapes,
-              int iters) {
+void RunTimed(
+    const std::string& label, GgmlType type,
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>>& shapes,
+    int iters) {
   const std::size_t count = shapes.size();
   std::uint64_t max_rows = 0;
   std::uint64_t max_cols = 0;
@@ -109,11 +110,11 @@ void RunTimed(const std::string& label, GgmlType type,
     max_rows = std::max(max_rows, shapes[i].first);
     max_cols = std::max(max_cols, shapes[i].second);
   }
-  const std::size_t rotations = static_cast<std::size_t>(
-      std::max<std::uint64_t>(1, std::min<std::uint64_t>(
-                                     64, kRotateBudget / group_bytes)));
-  HipBuffer<std::uint8_t> weights(
-      static_cast<std::size_t>(group_bytes) * rotations);
+  const std::size_t rotations =
+      static_cast<std::size_t>(std::max<std::uint64_t>(
+          1, std::min<std::uint64_t>(64, kRotateBudget / group_bytes)));
+  HipBuffer<std::uint8_t> weights(static_cast<std::size_t>(group_bytes) *
+                                  rotations);
   HipBuffer<float> x(static_cast<std::size_t>(max_cols));
   CheckHip(hipMemset(x.get(), 0, x.bytes()), "hipMemset x");
   HipBuffer<float> y(static_cast<std::size_t>(max_rows) *
@@ -160,7 +161,8 @@ void RunTimed(const std::string& label, GgmlType type,
   CheckHip(hipEventRecord(stop), "hipEventRecord");
   CheckHip(hipEventSynchronize(stop), "hipEventSynchronize");
   float elapsed_ms = 0.0F;
-  CheckHip(hipEventElapsedTime(&elapsed_ms, start, stop), "hipEventElapsedTime");
+  CheckHip(hipEventElapsedTime(&elapsed_ms, start, stop),
+           "hipEventElapsedTime");
   CheckHip(hipEventDestroy(start), "hipEventDestroy");
   CheckHip(hipEventDestroy(stop), "hipEventDestroy");
 
@@ -178,27 +180,29 @@ void RunTimed(const std::string& label, GgmlType type,
 int main() {
   try {
     const std::vector<Shape> shapes = {
-        {"head", 262144, 3072},        {"gdp_k", 9216, 3072},
-        {"dense_up", 12288, 3072},     {"dense_down", 3072, 12288},
-        {"gdp_v", 4608, 3072},         {"proj_4096", 4096, 3072},
+        {"head", 262144, 3072},         {"gdp_k", 9216, 3072},
+        {"dense_up", 12288, 3072},      {"dense_down", 3072, 12288},
+        {"gdp_v", 4608, 3072},          {"proj_4096", 4096, 3072},
         {"proj_down_4096", 3072, 4096}, {"gdp_q", 3072, 3072},
-        {"gdp_gate", 1536, 3072},      {"gdp_out", 3072, 1536},
-        {"latent_up", 3072, 768},      {"latent_down", 768, 3072},
-        {"dsa_kv", 256, 3072},         {"idx_k", 128, 3072},
-        {"dsa_qb", 512, 3072},
-        {"ssm_beta", 72, 3072},        {"ssm_alpha", 24, 3072},
-        {"eh_proj", 3072, 6144},
+        {"gdp_gate", 1536, 3072},       {"gdp_out", 3072, 1536},
+        {"latent_up", 3072, 768},       {"latent_down", 768, 3072},
+        {"dsa_kv", 256, 3072},          {"idx_k", 128, 3072},
+        {"dsa_qb", 512, 3072},          {"ssm_beta", 72, 3072},
+        {"ssm_alpha", 24, 3072},        {"eh_proj", 3072, 6144},
     };
     for (GgmlType type : {GgmlType::kQ8_0, GgmlType::kQ4_0_ROCMFP4_FAST}) {
       for (const Shape& s : shapes) {
-        RunTimed(s.name, type, {{s.rows, s.cols}},
-                 Iterations(s.rows, s.cols));
+        RunTimed(s.name, type, {{s.rows, s.cols}}, Iterations(s.rows, s.cols));
       }
       // GDP input projections share x: attn_q, attn_k, attn_v, ssm_alpha,
       // ssm_beta, attn_gate.
       RunTimed("fused_gdp6", type,
-               {{3072, 3072}, {9216, 3072}, {4608, 3072},
-                {24, 3072},   {72, 3072},   {1536, 3072}},
+               {{3072, 3072},
+                {9216, 3072},
+                {4608, 3072},
+                {24, 3072},
+                {72, 3072},
+                {1536, 3072}},
                30);
       // DSA input projections share x: attn_q, attn_k, attn_v,
       // indexer_attn_k.

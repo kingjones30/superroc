@@ -65,11 +65,12 @@ bool DsaPrefillIndexerTopk(const float* scores, std::int32_t* index_out,
 /// (stride kDsaTopK), bounded by count_out[t]; keys above the query's
 /// position are masked. Two tokens per block; each gathered K/V row
 /// serves all 16 heads of its token.
-bool DsaPrefillAttentionSparse(
-    const float* q, const __half* k_cache, const __half* v_cache,
-    const std::int32_t* index_out, const std::int32_t* count_out, float* out,
-    std::uint32_t tokens, std::uint32_t start_pos, std::uint32_t context,
-    hipStream_t stream);
+bool DsaPrefillAttentionSparse(const float* q, const __half* k_cache,
+                               const __half* v_cache,
+                               const std::int32_t* index_out,
+                               const std::int32_t* count_out, float* out,
+                               std::uint32_t tokens, std::uint32_t start_pos,
+                               std::uint32_t context, hipStream_t stream);
 
 /// Layout probe (tests only): one f16 WMMA with the lane fragment loads
 /// the kernels use; frags[lane * 8 + l] receives the raw accumulator.

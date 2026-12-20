@@ -66,7 +66,8 @@ public:
     }
     return logits_;
   }
-  std::vector<float> hidden;  // Last target head row, absent on snapshot restore.
+  std::vector<float>
+      hidden;  // Last target head row, absent on snapshot restore.
   void set_logits(std::vector<float> logits) {
     retained.reset();
     logits_ = std::move(logits);
@@ -110,12 +111,11 @@ class NemochonkTextRunner final : public TextModelRunner {
 public:
   /// A non-empty `artifact_fingerprint` (SHA-256 hex of the GGUF) turns on the
   /// disk tier.
-  NemochonkTextRunner(std::shared_ptr<models::nemochonk::Model> model,
-                      std::shared_ptr<const tokenization::QwenTokenizer>
-                          tokenizer,
-                      std::uint32_t max_context,
-                      std::string artifact_fingerprint = {},
-                      std::uint32_t depth = 0, std::uint32_t draft_limit = 0);
+  NemochonkTextRunner(
+      std::shared_ptr<models::nemochonk::Model> model,
+      std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
+      std::uint32_t max_context, std::string artifact_fingerprint = {},
+      std::uint32_t depth = 0, std::uint32_t draft_limit = 0);
   ~NemochonkTextRunner() override;
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override;

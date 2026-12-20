@@ -24,8 +24,8 @@
 /// row of `cols` values is `cols / 32` blocks. up_exps and down_exps are the
 /// expert-0 rows of the stacked tensors; expert e starts at
 /// e * kMoeUpExpertBytes / e * kMoeDownExpertBytes. There is no gate matrix:
-/// the activation is the clamped squared ReLU above. The shared expert and the latent
-/// projections are dense GEMMs and are not part of these kernels.
+/// the activation is the clamped squared ReLU above. The shared expert and the
+/// latent projections are dense GEMMs and are not part of these kernels.
 ///
 /// Every pointer is a device pointer; launches are asynchronous on `stream`.
 /// Launchers return false, launching nothing, on an unusable argument or a
@@ -65,10 +65,10 @@ bool MoeRouter(const float* sc, const float* gate_inp, const float* bias,
 /// z[t][768], the router ids/weights, the stacked MXFP4 experts, and
 /// routed_norm[768]; out[t][768] = rmsnorm(sum_e w_e * expert_e(z)) *
 /// routed_norm, rmsnorm eps under the root.
-bool MoeRouted(const float* z, const std::int32_t* ids,
-               const float* weights, const void* up_exps,
-               const void* down_exps, const float* routed_norm, float* out,
-               std::uint32_t tokens, float eps, hipStream_t stream, bool dedup = false);
+bool MoeRouted(const float* z, const std::int32_t* ids, const float* weights,
+               const void* up_exps, const void* down_exps,
+               const float* routed_norm, float* out, std::uint32_t tokens,
+               float eps, hipStream_t stream, bool dedup = false);
 
 }  // namespace superroc::models::nemochonk::rocm
 

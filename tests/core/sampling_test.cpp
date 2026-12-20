@@ -753,7 +753,8 @@ void TestMinPLargeVocabulary() {
     Expect(x.entries().size() == y.entries().size(), "min-p retained support");
     for (std::size_t j = 0; j < x.entries().size(); ++j) {
       Expect(x.entries()[j].token == y.entries()[j].token &&
-             x.entries()[j].value == y.entries()[j].value, "exact min-p");
+                 x.entries()[j].value == y.entries()[j].value,
+             "exact min-p");
     }
     Expect(a.Sample(small) == b.Sample(padded), "seeded draw");
   }

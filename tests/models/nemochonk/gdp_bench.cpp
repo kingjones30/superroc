@@ -22,8 +22,9 @@ namespace {
 
 constexpr int kLayers = 32;
 constexpr int kMaxTokens = 8192;
-constexpr std::size_t kStatePerLayer = static_cast<std::size_t>(rocm::kGdpHeads) *
-                                       rocm::kGdpKeyDim * rocm::kGdpValueDim;
+constexpr std::size_t kStatePerLayer =
+    static_cast<std::size_t>(rocm::kGdpHeads) * rocm::kGdpKeyDim *
+    rocm::kGdpValueDim;
 
 void CheckHip(hipError_t error, const char* operation) {
   if (error != hipSuccess) {
@@ -34,7 +35,7 @@ void CheckHip(hipError_t error, const char* operation) {
 
 template<typename T>
 class HipBuffer {
- public:
+public:
   explicit HipBuffer(std::size_t count) : count_(count) {
     void* allocation = nullptr;
     CheckHip(hipMalloc(&allocation, bytes()), "hipMalloc");
@@ -53,7 +54,7 @@ class HipBuffer {
     return count_ * sizeof(T);
   }
 
- private:
+private:
   T* data_{nullptr};
   std::size_t count_{0};
 };
@@ -82,16 +83,17 @@ HipBuffer<float> norm_w(rocm::kGdpGateWidth);
 HipBuffer<float> epi(static_cast<std::size_t>(kMaxTokens) *
                      rocm::kGdpGateWidth);
 
-__half* Packed() { return reinterpret_cast<__half*>(packed.get()); }
+__half* Packed() {
+  return reinterpret_cast<__half*>(packed.get());
+}
 
 enum class Mode { kSequential, kChunked };
 
 // The three launchers for one layer over `count` tokens.
 void RunLayer(int layer, int count, hipStream_t stream, Mode mode) {
-  float* conv =
-      conv_state.get() +
-      static_cast<std::size_t>(layer) * rocm::kGdpConvStateRows *
-          rocm::kGdpChannels;
+  float* conv = conv_state.get() + static_cast<std::size_t>(layer) *
+                                       rocm::kGdpConvStateRows *
+                                       rocm::kGdpChannels;
   float* layer_state =
       state.get() + static_cast<std::size_t>(layer) * kStatePerLayer;
   rocm::GdpConvPrepLauncher(x.get(), weight.get(), conv, beta_in.get(),
@@ -100,8 +102,8 @@ void RunLayer(int layer, int count, hipStream_t stream, Mode mode) {
   if (mode == Mode::kChunked) {
     // Fused epilogue; the pre-epilogue rows are not written.
     rocm::GdpChunkPrefillLauncher(Packed(), beta.get(), g.get(), gate.get(),
-                                  norm_w.get(), layer_state, nullptr,
-                                  epi.get(), count, stream);
+                                  norm_w.get(), layer_state, nullptr, epi.get(),
+                                  count, stream);
   } else {
     rocm::GdpRecurrentLauncher(Packed(), beta.get(), g.get(), layer_state,
                                o.get(), count, stream);
@@ -190,8 +192,8 @@ void PrintBreakdown(int count, int repeats) {
   });
   const double t_chunk = TimeOne(repeats, [&] {
     rocm::GdpChunkPrefillLauncher(Packed(), beta.get(), g.get(), gate.get(),
-                                  norm_w.get(), state.get(), nullptr,
-                                  epi.get(), count, nullptr);
+                                  norm_w.get(), state.get(), nullptr, epi.get(),
+                                  count, nullptr);
   });
   const double t_seq = TimeOne(repeats, [&] {
     rocm::GdpRecurrentLauncher(Packed(), beta.get(), g.get(), state.get(),
@@ -214,13 +216,13 @@ int main() {
   try {
     int cus = 0;
     int lds_per_cu = 0;
-    CheckHip(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount,
-                                   0),
-             "hipDeviceGetAttribute CUs");
-    CheckHip(hipDeviceGetAttribute(&lds_per_cu,
-                                   hipDeviceAttributeMaxSharedMemoryPerMultiprocessor,
-                                   0),
-             "hipDeviceGetAttribute LDS");
+    CheckHip(
+        hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, 0),
+        "hipDeviceGetAttribute CUs");
+    CheckHip(
+        hipDeviceGetAttribute(
+            &lds_per_cu, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor, 0),
+        "hipDeviceGetAttribute LDS");
     std::printf("device: %d CUs, %d B LDS per CU\n", cus, lds_per_cu);
     PrintBreakdown(512, 10);
     PrintBreakdown(2048, 5);
@@ -234,18 +236,21 @@ int main() {
     const double chunked_8192 = TimePrefillLayer(8192, 5, Mode::kChunked);
     std::printf("decode T=1: %.2f us per 32-layer step, %.3f us per layer\n",
                 decode_step, decode_step / kLayers);
-    std::printf("prefill T=512: sequential %.2f us per layer, chunked %.2f "
-                "us per layer\n",
-                prefill_512, chunked_512);
-    std::printf("prefill T=2048: sequential %.2f us per layer, chunked %.2f "
-                "us per layer\n",
-                prefill_2048, chunked_2048);
+    std::printf(
+        "prefill T=512: sequential %.2f us per layer, chunked %.2f "
+        "us per layer\n",
+        prefill_512, chunked_512);
+    std::printf(
+        "prefill T=2048: sequential %.2f us per layer, chunked %.2f "
+        "us per layer\n",
+        prefill_2048, chunked_2048);
     std::printf("prefill T=8192: chunked %.2f us per layer\n", chunked_8192);
-    std::printf("decode %.2f us/layer; prefill512 %.2f/%.2f; "
-                "prefill2048 %.2f/%.2f; prefill8192 %.2f us/layer "
-                "(sequential/chunked)\n",
-                decode_step / kLayers, prefill_512, chunked_512, prefill_2048,
-                chunked_2048, chunked_8192);
+    std::printf(
+        "decode %.2f us/layer; prefill512 %.2f/%.2f; "
+        "prefill2048 %.2f/%.2f; prefill8192 %.2f us/layer "
+        "(sequential/chunked)\n",
+        decode_step / kLayers, prefill_512, chunked_512, prefill_2048,
+        chunked_2048, chunked_8192);
     return 0;
   } catch (const std::exception& error) {
     std::printf("FAIL gdp bench: %s\n", error.what());

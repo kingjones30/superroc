@@ -32,9 +32,8 @@ std::uint32_t NextRandom(std::uint32_t* state) {
 
 std::uint16_t RandomHalf(std::uint32_t* state) {
   const std::uint32_t r = NextRandom(state);
-  return static_cast<std::uint16_t>(((r & 1U) << 15) | ((12U + ((r >> 1) & 3U))
-                                                        << 10) |
-                                    ((r >> 8) & 0x3FFU));
+  return static_cast<std::uint16_t>(
+      ((r & 1U) << 15) | ((12U + ((r >> 1) & 3U)) << 10) | ((r >> 8) & 0x3FFU));
 }
 
 std::vector<float> MakeValues(std::size_t count, std::uint32_t seed) {
@@ -47,7 +46,7 @@ std::vector<float> MakeValues(std::size_t count, std::uint32_t seed) {
   return values;
 }
 
-template <typename Fn>
+template<typename Fn>
 double TimeUs(Fn&& launch, int iterations) {
   for (int i = 0; i < 5; ++i) {
     launch();
@@ -83,10 +82,10 @@ int main() {
       k_host[i] = RandomHalf(&state);
       v_host[i] = RandomHalf(&state);
     }
-    const std::vector<float> k_new = MakeValues(std::size_t{kTokens} * kDim,
-                                                state + 1);
-    const std::vector<float> v_new = MakeValues(std::size_t{kTokens} * kDim,
-                                                state + 2);
+    const std::vector<float> k_new =
+        MakeValues(std::size_t{kTokens} * kDim, state + 1);
+    const std::vector<float> v_new =
+        MakeValues(std::size_t{kTokens} * kDim, state + 2);
     const std::vector<float> q =
         MakeValues(std::size_t{kTokens} * nc::kDsaHeads * kDim, state + 3);
 
@@ -119,7 +118,8 @@ int main() {
              "copy");
 
     const std::uint32_t start_pos = context - kTokens;
-    const int iterations = context >= 32768 ? 100 : (context >= 8192 ? 200 : 500);
+    const int iterations =
+        context >= 32768 ? 100 : (context >= 8192 ? 200 : 500);
     const double append_us = TimeUs(
         [&] {
           (void)nc::DsaKvAppend(dk_new, dv_new, reinterpret_cast<__half*>(dk),
@@ -160,8 +160,9 @@ int main() {
                "malloc");
       CheckHip(hipMalloc(&dqi, q_index.size() * sizeof(float)), "malloc");
       CheckHip(hipMalloc(&dwi, q_weights.size() * sizeof(float)), "malloc");
-      CheckHip(hipMalloc(&dids, std::size_t{nc::kDsaTopK} * sizeof(std::int32_t)),
-               "malloc");
+      CheckHip(
+          hipMalloc(&dids, std::size_t{nc::kDsaTopK} * sizeof(std::int32_t)),
+          "malloc");
       CheckHip(hipMalloc(&dcount, sizeof(std::int32_t)), "malloc");
       CheckHip(hipMemcpy(dkey, key_host.data(),
                          key_host.size() * sizeof(std::uint16_t),
@@ -170,16 +171,15 @@ int main() {
       CheckHip(hipMemcpy(dqi, q_index.data(), q_index.size() * sizeof(float),
                          hipMemcpyHostToDevice),
                "copy index q");
-      CheckHip(hipMemcpy(dwi, q_weights.data(),
-                         q_weights.size() * sizeof(float),
-                         hipMemcpyHostToDevice),
-               "copy index weights");
+      CheckHip(
+          hipMemcpy(dwi, q_weights.data(), q_weights.size() * sizeof(float),
+                    hipMemcpyHostToDevice),
+          "copy index weights");
       const double indexer_us = TimeUs(
           [&] {
-            (void)nc::DsaIndexerTopK(dqi, dwi,
-                                     reinterpret_cast<const __half*>(dkey),
-                                     kTokens, start_pos, context, dids, dcount,
-                                     nullptr);
+            (void)nc::DsaIndexerTopK(
+                dqi, dwi, reinterpret_cast<const __half*>(dkey), kTokens,
+                start_pos, context, dids, dcount, nullptr);
           },
           iterations);
       const double path_attn_us = TimeUs(

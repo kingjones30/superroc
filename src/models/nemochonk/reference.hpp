@@ -32,7 +32,7 @@ namespace superroc::models::nemochonk {
 /// per-DSA-block key/value and indexer-key caches, and the MTP block's own
 /// key/value and indexer-key caches. `Prefill` resets all of it.
 class NemoChonkReference {
- public:
+public:
   /// The MTP block's draft at one position.
   struct Draft {
     std::vector<float> logits;  ///< `vocab_size` next-token logits.
@@ -71,9 +71,7 @@ class NemoChonkReference {
   [[nodiscard]] std::uint32_t Position() const noexcept { return position_; }
 
   /// MTP rows written so far (the MTP block's own position count).
-  [[nodiscard]] std::uint32_t MtpPosition() const noexcept {
-    return mtp_rows_;
-  }
+  [[nodiscard]] std::uint32_t MtpPosition() const noexcept { return mtp_rows_; }
 
   /// Records block `il` (a trunk block or the MTP block) on every forward
   /// call for DumpLayer; `std::nullopt` stops recording.
@@ -95,12 +93,10 @@ class NemoChonkReference {
   [[nodiscard]] bool DumpLayer(std::uint32_t il, const std::string& dir,
                                std::string* error_msg = nullptr) const;
 
-  [[nodiscard]] const NemoChonkConfig& Config() const noexcept {
-    return c_;
-  }
+  [[nodiscard]] const NemoChonkConfig& Config() const noexcept { return c_; }
   [[nodiscard]] const Weights& BoundWeights() const noexcept { return w_; }
 
- private:
+private:
   explicit NemoChonkReference(Weights weights);
 
   /// The GDP mixer's per-block state: the previous `kernel - 1` convolution
@@ -158,10 +154,8 @@ class NemoChonkReference {
   void MatVec(const TensorRef& t, std::uint64_t expert, const float* x,
               float* y) const;
 
-  void RunGdp(const LayerWeights& l, GdpState& state, const float* x,
-              float* y);
-  void RunDsa(const LayerWeights& l, DsaState& state, const float* x,
-              float* y);
+  void RunGdp(const LayerWeights& l, GdpState& state, const float* x, float* y);
+  void RunDsa(const LayerWeights& l, DsaState& state, const float* x, float* y);
   void RunMoe(const LayerWeights& l, const float* x, const float* routed,
               float* y) const;
   void RunDense(const LayerWeights& l, const float* x, float* y) const;

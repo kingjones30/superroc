@@ -42,8 +42,8 @@ inline constexpr std::uint32_t kDsaTopK = 2048;
 
 /// k_cache[start_pos + t] = f16(k_new[t]), same for v. Rows are 256 wide.
 bool DsaKvAppend(const float* k_new, const float* v_new, __half* k_cache,
-                 __half* v_cache, std::uint32_t tokens,
-                 std::uint32_t start_pos, hipStream_t stream);
+                 __half* v_cache, std::uint32_t tokens, std::uint32_t start_pos,
+                 hipStream_t stream);
 
 /// out[t][head][d] over the causal keys above. `key_index` is null for plain
 /// causal attention; otherwise row t (stride `key_stride`) holds the keys to
@@ -56,9 +56,8 @@ bool DsaAttention(const float* q, const __half* k_cache, const __half* v_cache,
 
 /// key_cache[start_pos + t] = f16(LayerNorm(k_proj[t]; norm_w, norm_b, eps)).
 bool DsaIndexerKey(const float* k_proj, const float* norm_w,
-                   const float* norm_b, __half* key_cache,
-                   std::uint32_t tokens, std::uint32_t start_pos, float eps,
-                   hipStream_t stream);
+                   const float* norm_b, __half* key_cache, std::uint32_t tokens,
+                   std::uint32_t start_pos, float eps, hipStream_t stream);
 
 /// The kDsaTopK highest-scoring causal keys per query, as indices into the key
 /// cache, plus the count per query (min(kDsaTopK, position + 1)). Order is

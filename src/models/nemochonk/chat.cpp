@@ -133,7 +133,7 @@ bool DecodeUtf8(std::string_view text, std::size_t* index,
 }
 
 class JsonParser {
- public:
+public:
   JsonParser(std::string_view text, std::string* error)
       : text_(text), error_(error) {}
 
@@ -151,13 +151,12 @@ class JsonParser {
     return value;
   }
 
- private:
+private:
   static constexpr int kMaxDepth = 64;
 
   void Fail(std::string_view message) {
     if (error_ != nullptr && error_->empty()) {
-      *error_ = std::string(message) + " at byte " +
-                std::to_string(position_);
+      *error_ = std::string(message) + " at byte " + std::to_string(position_);
     }
   }
 
@@ -352,8 +351,8 @@ class JsonParser {
       return false;
     }
     position_ += literal.size();
-    out->kind = literal == "null" ? JsonValue::Kind::kNull
-                                  : JsonValue::Kind::kBool;
+    out->kind =
+        literal == "null" ? JsonValue::Kind::kNull : JsonValue::Kind::kBool;
     out->boolean = literal == "true";
     return true;
   }
@@ -705,8 +704,8 @@ bool AppendContent(std::vector<Segment>* segments, const ChatMessage& message,
   // for the image, and its image branch exists for user and tool only.
   if (role != "user" && role != "tool") {
     if (error_msg != nullptr) {
-      *error_msg = "image content is not rendered for role " +
-                   std::string(role);
+      *error_msg =
+          "image content is not rendered for role " + std::string(role);
     }
     return false;
   }
@@ -800,7 +799,9 @@ bool BuildToolDefinition(const ChatTool& tool, JsonValue* out,
   return true;
 }
 
-std::string_view RoleKey(ChatRole role) noexcept { return ToString(role); }
+std::string_view RoleKey(ChatRole role) noexcept {
+  return ToString(role);
+}
 
 bool IsSystemRole(ChatRole role) noexcept {
   return role == ChatRole::kSystem || role == ChatRole::kDeveloper;
@@ -837,8 +838,7 @@ bool BuildSegments(std::span<const ChatMessage> messages,
   for (std::size_t index = 0; index < count; ++index) {
     const ChatMessage& message = messages[index];
     const std::string_view role = RoleKey(message.role);
-    const bool first =
-        index == 0 || RoleKey(messages[index - 1].role) != role;
+    const bool first = index == 0 || RoleKey(messages[index - 1].role) != role;
     const bool last =
         index + 1 == count || RoleKey(messages[index + 1].role) != role;
     if (first || IsSystemRole(message.role)) {
@@ -856,8 +856,7 @@ bool BuildSegments(std::span<const ChatMessage> messages,
       if (first_user) {
         first_user = false;
         if (!tools.empty()) {
-          if (!AppendControlSegment(segments, "[AVAILABLE_TOOLS]",
-                                    error_msg)) {
+          if (!AppendControlSegment(segments, "[AVAILABLE_TOOLS]", error_msg)) {
             return false;
           }
           AppendTextSegment(segments, "[");
@@ -975,10 +974,9 @@ bool BuildSegments(std::span<const ChatMessage> messages,
           }
         }
         for (const ChatMessage* result : results) {
-          const bool matched =
-              !result->tool_call_id.empty() &&
-              std::find(ids.begin(), ids.end(), result->tool_call_id) !=
-                  ids.end();
+          const bool matched = !result->tool_call_id.empty() &&
+                               std::find(ids.begin(), ids.end(),
+                                         result->tool_call_id) != ids.end();
           if (!matched && !emit_result(*result)) {
             return false;
           }

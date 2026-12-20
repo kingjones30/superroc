@@ -8869,7 +8869,7 @@ void TestNemochonkStreamedReasoningSplit() {
           "reasoning_effort":"high",
           "stream":true
         })"),
-                                                      backend);
+                                                       backend);
     Expect(response.status == 200, "NemoChonk stream is accepted");
     Expect(static_cast<bool>(response.streaming_body),
            "NemoChonk stream returns a streaming body");

@@ -81,8 +81,8 @@ int main(int argc, char** argv) {
   }
 
   std::cout << "trunk: gdp " << gdp << ", dsa " << dsa << ", moe " << moe
-            << ", dense " << dense << ", none " << no_ffn
-            << "; MTP block " << config->trunk_block_count << '\n';
+            << ", dense " << dense << ", none " << no_ffn << "; MTP block "
+            << config->trunk_block_count << '\n';
   Check(gdp == 32, "32 GDP trunk layers");
   Check(dsa == 8, "8 DSA trunk layers");
   Check(moe == 28, "28 MoE trunk layers");
@@ -115,9 +115,8 @@ int main(int argc, char** argv) {
               weights->layers[3].mlp.ffn_up.empty(),
           "block 3 is DSA + MoE");
     const auto& mtp = weights->layers[40];
-    Check(mtp.mtp && !mtp.nextn_eh_proj.empty() &&
-              mtp.attn_hc.read.empty() && !mtp.dsa.attn_q.empty() &&
-              !mtp.mlp.ffn_up_exps.empty(),
+    Check(mtp.mtp && !mtp.nextn_eh_proj.empty() && mtp.attn_hc.read.empty() &&
+              !mtp.dsa.attn_q.empty() && !mtp.mlp.ffn_up_exps.empty(),
           "block 40 is the MTP block");
   }
 

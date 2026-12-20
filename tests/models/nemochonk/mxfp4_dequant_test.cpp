@@ -42,7 +42,7 @@ int main() {
   using superroc::quant::QuantizedBlockElements;
 
   // The sixteen codes, doubled E2M1, in table order.
-  const std::int8_t kCodes[16] = {0, 1, 2, 3, 4, 6, 8, 12,
+  const std::int8_t kCodes[16] = {0, 1,  2,  3,  4,  6,  8,  12,
                                   0, -1, -2, -3, -4, -6, -8, -12};
   for (int i = 0; i < 16; ++i) {
     Check(kValuesMxfp4[i] == kCodes[i],
@@ -87,13 +87,11 @@ int main() {
     CheckClose(out[j], static_cast<float>(kCodes[j]) * scale0,
                "block 0 element " + std::to_string(j) + " (low nibble)");
     CheckClose(out[j + 16], static_cast<float>(kCodes[15 - j]) * scale0,
-               "block 0 element " + std::to_string(j + 16) +
-                   " (high nibble)");
+               "block 0 element " + std::to_string(j + 16) + " (high nibble)");
     CheckClose(out[32 + j], static_cast<float>(kCodes[15 - j]) * scale1,
                "block 1 element " + std::to_string(j) + " (low nibble)");
     CheckClose(out[32 + j + 16], static_cast<float>(kCodes[j]) * scale1,
-               "block 1 element " + std::to_string(j + 16) +
-                   " (high nibble)");
+               "block 1 element " + std::to_string(j + 16) + " (high nibble)");
   }
 
   // Every code is reached in both blocks, so a wrong codebook entry fails.

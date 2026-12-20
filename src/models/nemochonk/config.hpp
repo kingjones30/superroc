@@ -56,8 +56,8 @@ struct NemoChonkConfig {
   std::uint32_t vocab_size{0};         ///< 262144, tied to the tokenizer.
 
   // Attention (the DSA blocks; the GDP blocks use the widths below).
-  std::uint32_t num_heads{0};    ///< attention.head_count, 16.
-  std::uint32_t key_length{0};   ///< attention.key_length, 256.
+  std::uint32_t num_heads{0};     ///< attention.head_count, 16.
+  std::uint32_t key_length{0};    ///< attention.key_length, 256.
   std::uint32_t value_length{0};  ///< attention.value_length, 256.
   /// Recorded only: the graph has no rotary embedding (DSA attention is
   /// NoPE), so nothing applies this key.
@@ -69,14 +69,14 @@ struct NemoChonkConfig {
   std::uint32_t nextn_predict_layers{0};  ///< 1.
 
   // Mixture of experts.
-  std::uint32_t expert_count{0};            ///< 512.
-  std::uint32_t expert_used_count{0};       ///< 10.
-  std::uint32_t expert_shared_count{0};     ///< 1 (the shared expert).
-  std::uint32_t expert_gating_func{0};      ///< 2 = sigmoid.
-  bool expert_weights_norm{false};          ///< true.
-  float expert_weights_scale{1.0F};         ///< 3.16.
-  std::uint32_t moe_latent_size{0};         ///< 768.
-  std::string router_bias_space;            ///< "score".
+  std::uint32_t expert_count{0};         ///< 512.
+  std::uint32_t expert_used_count{0};    ///< 10.
+  std::uint32_t expert_shared_count{0};  ///< 1 (the shared expert).
+  std::uint32_t expert_gating_func{0};   ///< 2 = sigmoid.
+  bool expert_weights_norm{false};       ///< true.
+  float expert_weights_scale{1.0F};      ///< 3.16.
+  std::uint32_t moe_latent_size{0};      ///< 768.
+  std::string router_bias_space;         ///< "score".
 
   // Sparse-attention indexer.
   std::uint32_t indexer_heads{0};       ///< 4.
@@ -94,12 +94,12 @@ struct NemoChonkConfig {
   std::uint32_t hyper_connection_count{0};
 
   // Tokenizer ids (`tokenizer.ggml.*`).
-  std::uint32_t bos_token_id{0};    ///< 1.
-  std::uint32_t eos_token_id{0};    ///< 2.
-  std::uint32_t unk_token_id{0};    ///< 0.
-  std::uint32_t pad_token_id{0};    ///< 11.
-  bool add_bos_token{false};        ///< true.
-  bool add_eos_token{true};         ///< false.
+  std::uint32_t bos_token_id{0};  ///< 1.
+  std::uint32_t eos_token_id{0};  ///< 2.
+  std::uint32_t unk_token_id{0};  ///< 0.
+  std::uint32_t pad_token_id{0};  ///< 11.
+  bool add_bos_token{false};      ///< true.
+  bool add_eos_token{true};       ///< false.
 
   /// Per-block `feed_forward_length` (0 on blocks without a dense FFN).
   std::vector<std::uint32_t> feed_forward_lengths;

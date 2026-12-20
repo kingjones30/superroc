@@ -53,9 +53,9 @@ void CheckHip(hipError_t error, const char* operation) {
   }
 }
 
-template <typename T>
+template<typename T>
 class HipBuffer {
- public:
+public:
   explicit HipBuffer(std::size_t count) : count_(count) {
     void* allocation = nullptr;
     CheckHip(hipMalloc(&allocation, bytes()), "hipMalloc");
@@ -90,14 +90,20 @@ class HipBuffer {
     return host;
   }
 
- private:
+private:
   T* data_{nullptr};
   std::size_t count_{0};
 };
 
-double Silu(double x) { return x / (1.0 + std::exp(-x)); }
-double Sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
-double Softplus(double x) { return x > 20.0 ? x : std::log1p(std::exp(x)); }
+double Silu(double x) {
+  return x / (1.0 + std::exp(-x));
+}
+double Sigmoid(double x) {
+  return 1.0 / (1.0 + std::exp(-x));
+}
+double Softplus(double x) {
+  return x > 20.0 ? x : std::log1p(std::exp(x));
+}
 
 struct Inputs {
   std::vector<float> x;
@@ -175,9 +181,8 @@ CpuOutputs CpuLayer(const Inputs& in, int tokens) {
     std::vector<double> next(kTaps - 1);
     for (int r = 0; r < kTaps - 1; ++r) {
       const int ti = tokens - (kTaps - 1) + r;
-      next[r] = ti >= 0
-                    ? in.x[static_cast<std::size_t>(ti) * kChannels + c]
-                    : conv_state[(ti + kTaps - 1) * kChannels + c];
+      next[r] = ti >= 0 ? in.x[static_cast<std::size_t>(ti) * kChannels + c]
+                        : conv_state[(ti + kTaps - 1) * kChannels + c];
     }
     for (int r = 0; r < kTaps - 1; ++r) {
       conv_state[r * kChannels + c] = next[r];
@@ -224,8 +229,7 @@ CpuOutputs CpuLayer(const Inputs& in, int tokens) {
         const double* v =
             row + kVOffset + s * kHeads * kValueDim + h * kValueDim;
         const double beta =
-            out.beta[static_cast<std::size_t>(t) * kBetaWidth + s * kHeads +
-                     h];
+            out.beta[static_cast<std::size_t>(t) * kBetaWidth + s * kHeads + h];
         for (int j = 0; j < kValueDim; ++j) {
           double u = 0.0;
           for (int i = 0; i < kKeyDim; ++i) {
@@ -314,8 +318,7 @@ double NormRowWorst(const std::vector<float>& got,
       diff2 += d * d;
       ref2 += c * c;
     }
-    worst =
-        std::max(worst, std::sqrt(diff2) / std::max(std::sqrt(ref2), 1e-6));
+    worst = std::max(worst, std::sqrt(diff2) / std::max(std::sqrt(ref2), 1e-6));
   }
   return worst;
 }
@@ -369,22 +372,18 @@ GpuOutputs RunSteps(const Inputs& in, int tokens, bool fused) {
       float* row = d_mixed.get() + x_at;
       ok = rocm::GdpFrontFused(d_x.get() + x_at, d_weight.get(), d_conv.get(),
                                row, d_beta_in.get() + b_at,
-                               d_alpha_in.get() + a_at, d_dt_b.get(),
-                               d_a.get(), d_beta.get() + b_at,
-                               d_g.get() + a_at, nullptr);
-      ok = ok &&
-           rocm::GdpRecurrentEpilogue(row, d_beta.get() + b_at,
-                                      d_g.get() + a_at, d_state.get(),
-                                      d_gate.get() + gate_at, d_norm_w.get(),
-                                      d_epi.get() + gate_at, nullptr);
+                               d_alpha_in.get() + a_at, d_dt_b.get(), d_a.get(),
+                               d_beta.get() + b_at, d_g.get() + a_at, nullptr);
+      ok = ok && rocm::GdpRecurrentEpilogue(
+                     row, d_beta.get() + b_at, d_g.get() + a_at, d_state.get(),
+                     d_gate.get() + gate_at, d_norm_w.get(),
+                     d_epi.get() + gate_at, nullptr);
     } else {
-      rocm::GdpConvSiluLauncher(d_x.get() + x_at, d_weight.get(),
-                                d_conv.get(), d_conved.get(), d_conv.get(), 1,
-                                nullptr);
+      rocm::GdpConvSiluLauncher(d_x.get() + x_at, d_weight.get(), d_conv.get(),
+                                d_conved.get(), d_conv.get(), 1, nullptr);
       rocm::GdpPrepLauncher(d_conved.get(), d_beta_in.get() + b_at,
-                            d_alpha_in.get() + a_at, d_dt_b.get(),
-                            d_a.get(), d_beta.get() + b_at,
-                            d_g.get() + a_at, 1, nullptr);
+                            d_alpha_in.get() + a_at, d_dt_b.get(), d_a.get(),
+                            d_beta.get() + b_at, d_g.get() + a_at, 1, nullptr);
       rocm::GdpRecurrentLauncher(d_conved.get(), d_beta.get() + b_at,
                                  d_g.get() + a_at, d_state.get(), d_o.get(), 1,
                                  nullptr);
@@ -424,14 +423,13 @@ bool RunCase(int tokens, std::uint32_t seed) {
   const double e_g = MaxRelativeError(fused.g, cpu.g);
   const double n_state = NormRowWorst(fused.state, cpu.state, kKeyDim);
   const double n_epi = NormRowWorst(fused.epi, cpu.epi, kValueDim);
-  const bool ok =
-      e_mixed <= kTolerance && e_conv <= kTolerance && e_beta <= kTolerance &&
-      e_g <= kTolerance && n_state <= kNormBar && n_epi <= kNormBarEpi;
+  const bool ok = e_mixed <= kTolerance && e_conv <= kTolerance &&
+                  e_beta <= kTolerance && e_g <= kTolerance &&
+                  n_state <= kNormBar && n_epi <= kNormBarEpi;
   std::printf(
       "decode fused T=%d: mixed %.3e conv %.3e beta %.3e g %.3e "
       "state %.3e epi %.3e %s\n",
-      tokens, e_mixed, e_conv, e_beta, e_g, n_state, n_epi,
-      ok ? "ok" : "FAIL");
+      tokens, e_mixed, e_conv, e_beta, e_g, n_state, n_epi, ok ? "ok" : "FAIL");
 
   // The fused pair against the four separate launchers, same inputs.
   const GpuOutputs separate = RunSteps(in, tokens, false);
@@ -458,9 +456,12 @@ bool RunRouterCase(std::uint32_t seed) {
   std::vector<float> gate(static_cast<std::size_t>(rocm::kMoeExperts) *
                           rocm::kMoeRouterIn);
   std::vector<float> bias(rocm::kMoeExperts);
-  for (auto& v : sc) v = static_cast<float>(normal(rng));
-  for (auto& v : gate) v = static_cast<float>(normal(rng) * 0.05);
-  for (auto& v : bias) v = static_cast<float>(normal(rng) * 0.02);
+  for (auto& v : sc)
+    v = static_cast<float>(normal(rng));
+  for (auto& v : gate)
+    v = static_cast<float>(normal(rng) * 0.05);
+  for (auto& v : bias)
+    v = static_cast<float>(normal(rng) * 0.02);
   HipBuffer<float> d_sc(sc.size());
   HipBuffer<float> d_gate(gate.size());
   HipBuffer<float> d_bias(bias.size());
@@ -471,20 +472,20 @@ bool RunRouterCase(std::uint32_t seed) {
   d_sc.Upload(sc);
   d_gate.Upload(gate);
   d_bias.Upload(bias);
-  const bool ran_ref = rocm::MoeRouter(d_sc.get(), d_gate.get(), d_bias.get(),
-                                       d_ids_ref.get(), d_w_ref.get(), 1,
-                                       nullptr);
-  const bool ran_new = rocm::MoeRouterDecode(
-      d_sc.get(), d_gate.get(), nullptr, d_bias.get(), d_ids_new.get(),
-      d_w_new.get(), nullptr);
+  const bool ran_ref =
+      rocm::MoeRouter(d_sc.get(), d_gate.get(), d_bias.get(), d_ids_ref.get(),
+                      d_w_ref.get(), 1, nullptr);
+  const bool ran_new =
+      rocm::MoeRouterDecode(d_sc.get(), d_gate.get(), nullptr, d_bias.get(),
+                            d_ids_new.get(), d_w_new.get(), nullptr);
   CheckHip(hipDeviceSynchronize(), "sync router");
   const std::vector<std::int32_t> ids_ref = d_ids_ref.Download();
   const std::vector<std::int32_t> ids_new = d_ids_new.Download();
   const std::vector<float> w_ref = d_w_ref.Download();
   const std::vector<float> w_new = d_w_new.Download();
   const bool ids_same = ids_ref == ids_new;
-  const bool w_same =
-      std::memcmp(w_ref.data(), w_new.data(), w_ref.size() * sizeof(float)) == 0;
+  const bool w_same = std::memcmp(w_ref.data(), w_new.data(),
+                                  w_ref.size() * sizeof(float)) == 0;
   const bool ok = ran_ref && ran_new && ids_same && w_same;
   std::printf("router decode: ids %s weights %s %s\n",
               ids_same ? "same" : "DIFF", w_same ? "same" : "DIFF",
@@ -501,7 +502,8 @@ bool CheckVerifyRows(const std::vector<float>& sc, const float* gate,
     for (std::size_t i = 0; i < sc.size(); ++i) {
       input[i] = sc[i];
       input[sc.size() + i] = -sc[i];
-      if (n == 3) input[2 * sc.size() + i] = sc[(i + 47) % sc.size()];
+      if (n == 3)
+        input[2 * sc.size() + i] = sc[(i + 47) % sc.size()];
     }
     const unsigned count = n * rocm::kMoeTopK;
     HipBuffer<float> rows(input.size()), scores(2 * n * rocm::kMoeExperts);
@@ -509,13 +511,14 @@ bool CheckVerifyRows(const std::vector<float>& sc, const float* gate,
     HipBuffer<float> weights(count), expected_weights(count);
     rows.Upload(input);
     for (unsigned i = 0; i < n; ++i) {
-      if (!rocm::MoeRouterDecode(rows.get() + i * sc.size(), gate, gate16,
-              bias, expected_ids.get() + i * rocm::kMoeTopK,
-              expected_weights.get() + i * rocm::kMoeTopK, nullptr))
+      if (!rocm::MoeRouterDecode(rows.get() + i * sc.size(), gate, gate16, bias,
+                                 expected_ids.get() + i * rocm::kMoeTopK,
+                                 expected_weights.get() + i * rocm::kMoeTopK,
+                                 nullptr))
         return false;
     }
     if (!rocm::MoeRouterVerify(rows.get(), gate, gate16, bias, ids.get(),
-                              weights.get(), scores.get(), n, nullptr))
+                               weights.get(), scores.get(), n, nullptr))
       return false;
     CheckHip(hipDeviceSynchronize(), "verify router sync");
     const auto actual = weights.Download();
@@ -535,9 +538,12 @@ bool RunRouterFp16Case(std::uint32_t seed) {
   std::vector<float> gate(static_cast<std::size_t>(rocm::kMoeExperts) *
                           rocm::kMoeRouterIn);
   std::vector<float> bias(rocm::kMoeExperts);
-  for (auto& v : sc) v = static_cast<float>(normal(rng));
-  for (auto& v : gate) v = static_cast<float>(normal(rng) * 0.02);
-  for (auto& v : bias) v = static_cast<float>(normal(rng) * 0.02);
+  for (auto& v : sc)
+    v = static_cast<float>(normal(rng));
+  for (auto& v : gate)
+    v = static_cast<float>(normal(rng) * 0.02);
+  for (auto& v : bias)
+    v = static_cast<float>(normal(rng) * 0.02);
   HipBuffer<float> d_sc(sc.size());
   HipBuffer<float> d_gate(gate.size());
   HipBuffer<float> d_bias(bias.size());
@@ -549,8 +555,8 @@ bool RunRouterFp16Case(std::uint32_t seed) {
   d_sc.Upload(sc);
   d_gate.Upload(gate);
   d_bias.Upload(bias);
-  const bool converted = rocm::RouterToFp16(
-      d_gate.get(), d_gate16.get(), gate.size(), nullptr);
+  const bool converted =
+      rocm::RouterToFp16(d_gate.get(), d_gate16.get(), gate.size(), nullptr);
   CheckHip(hipDeviceSynchronize(), "sync router fp16");
   const std::vector<__half> gate16 = d_gate16.Download();
   std::size_t rounded = 0;
@@ -560,12 +566,12 @@ bool RunRouterFp16Case(std::uint32_t seed) {
       ++rounded;
     }
   }
-  const bool ran_ref = rocm::MoeRouter(d_sc.get(), d_gate.get(), d_bias.get(),
-                                       d_ids_ref.get(), d_w_ref.get(), 1,
-                                       nullptr);
+  const bool ran_ref =
+      rocm::MoeRouter(d_sc.get(), d_gate.get(), d_bias.get(), d_ids_ref.get(),
+                      d_w_ref.get(), 1, nullptr);
   const bool ran_new = rocm::MoeRouterDecode(
-      d_sc.get(), d_gate.get(), d_gate16.get(), d_bias.get(),
-      d_ids_new.get(), d_w_new.get(), nullptr);
+      d_sc.get(), d_gate.get(), d_gate16.get(), d_bias.get(), d_ids_new.get(),
+      d_w_new.get(), nullptr);
   CheckHip(hipDeviceSynchronize(), "sync router fp16 decode");
   const std::vector<std::int32_t> ids_ref = d_ids_ref.Download();
   const std::vector<std::int32_t> ids_new = d_ids_new.Download();
@@ -574,14 +580,14 @@ bool RunRouterFp16Case(std::uint32_t seed) {
   const bool ids_same = ids_ref == ids_new;
   double max_w = 0.0;
   for (std::size_t k = 0; k < w_ref.size(); ++k) {
-    max_w = std::max(max_w, static_cast<double>(std::fabs(w_ref[k] - w_new[k])));
+    max_w =
+        std::max(max_w, static_cast<double>(std::fabs(w_ref[k] - w_new[k])));
   }
   const bool w_close = max_w <= 2e-3;
-  const bool ok = converted && rounded > 0 && ran_ref && ran_new &&
-                  ids_same && w_close;
-  std::printf(
-      "router fp16: rounded %zu ids %s max weight diff %.3e %s\n", rounded,
-      ids_same ? "same" : "DIFF", max_w, ok ? "ok" : "FAIL");
+  const bool ok =
+      converted && rounded > 0 && ran_ref && ran_new && ids_same && w_close;
+  std::printf("router fp16: rounded %zu ids %s max weight diff %.3e %s\n",
+              rounded, ids_same ? "same" : "DIFF", max_w, ok ? "ok" : "FAIL");
   return ok && CheckVerifyRows(sc, d_gate.get(), d_gate16.get(), d_bias.get());
 }
 
@@ -600,8 +606,10 @@ bool RunRouterFp16NearTieCase(std::uint32_t seed) {
     v = static_cast<float>(normal(rng));
     norm2 += static_cast<double>(v) * v;
   }
-  for (auto& v : gate) v = static_cast<float>(normal(rng) * 0.02);
-  for (auto& v : bias) v = static_cast<float>(normal(rng) * 0.005);
+  for (auto& v : gate)
+    v = static_cast<float>(normal(rng) * 0.02);
+  for (auto& v : bias)
+    v = static_cast<float>(normal(rng) * 0.005);
   // Experts 100 and 200: row 200 is row 100 plus delta * sc / ||sc||^2, so
   // their dot products differ by delta.
   const double delta = 2e-5;
@@ -628,30 +636,29 @@ bool RunRouterFp16NearTieCase(std::uint32_t seed) {
   d_sc.Upload(sc);
   d_gate.Upload(gate);
   d_bias.Upload(bias);
-  const bool converted = rocm::RouterToFp16(
-      d_gate.get(), d_gate16.get(), gate.size(), nullptr);
-  const bool ran_ref = rocm::MoeRouter(d_sc.get(), d_gate.get(), d_bias.get(),
-                                       d_ids_ref.get(), d_w_ref.get(), 1,
-                                       nullptr);
+  const bool converted =
+      rocm::RouterToFp16(d_gate.get(), d_gate16.get(), gate.size(), nullptr);
+  const bool ran_ref =
+      rocm::MoeRouter(d_sc.get(), d_gate.get(), d_bias.get(), d_ids_ref.get(),
+                      d_w_ref.get(), 1, nullptr);
   const bool ran_new = rocm::MoeRouterDecode(
-      d_sc.get(), d_gate.get(), d_gate16.get(), d_bias.get(),
-      d_ids_new.get(), d_w_new.get(), nullptr);
+      d_sc.get(), d_gate.get(), d_gate16.get(), d_bias.get(), d_ids_new.get(),
+      d_w_new.get(), nullptr);
   CheckHip(hipDeviceSynchronize(), "sync router near tie");
   const std::vector<std::int32_t> ids_ref = d_ids_ref.Download();
   const std::vector<std::int32_t> ids_new = d_ids_new.Download();
   const std::vector<float> w_ref = d_w_ref.Download();
   const std::vector<float> w_new = d_w_new.Download();
   const bool ids_same = ids_ref == ids_new;
-  const bool w_same =
-      std::memcmp(w_ref.data(), w_new.data(), w_ref.size() * sizeof(float)) == 0;
+  const bool w_same = std::memcmp(w_ref.data(), w_new.data(),
+                                  w_ref.size() * sizeof(float)) == 0;
   // The two competing experts straddle the 10/11 boundary: the exact winner
   // 200 is picked, 100 is not.
-  const bool picked = std::find(ids_ref.begin(), ids_ref.end(), 200) !=
-                          ids_ref.end() &&
-                      std::find(ids_ref.begin(), ids_ref.end(), 100) ==
-                          ids_ref.end();
-  const bool ok = converted && ran_ref && ran_new && ids_same && w_same &&
-                  picked;
+  const bool picked =
+      std::find(ids_ref.begin(), ids_ref.end(), 200) != ids_ref.end() &&
+      std::find(ids_ref.begin(), ids_ref.end(), 100) == ids_ref.end();
+  const bool ok =
+      converted && ran_ref && ran_new && ids_same && w_same && picked;
   std::printf("router fp16 near tie: ids %s weights %s picked %d %s\n",
               ids_same ? "same" : "DIFF", w_same ? "same" : "DIFF",
               picked ? 1 : 0, ok ? "ok" : "FAIL");
@@ -678,8 +685,8 @@ int main() {
     pass = RunRouterFp16NearTieCase(0x0BADF00Du) && pass;
     // Unusable arguments launch nothing.
     pass = !rocm::GdpFrontFused(nullptr, nullptr, nullptr, nullptr, nullptr,
-                               nullptr, nullptr, nullptr, nullptr, nullptr,
-                               nullptr) &&
+                                nullptr, nullptr, nullptr, nullptr, nullptr,
+                                nullptr) &&
            pass;
     pass = !rocm::GdpRecurrentEpilogue(nullptr, nullptr, nullptr, nullptr,
                                        nullptr, nullptr, nullptr, nullptr) &&

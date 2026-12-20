@@ -24,8 +24,7 @@ constexpr float kRmsEps = 1e-5f;  // CONTRACT §1 layer_norm_rms_epsilon
 /// overload is what the device kernels apply element by element.
 constexpr float kReluClamp = 16.0f;
 float ClampedSquaredRelu(float x) {
-  const float clamped =
-      std::max(0.0f, kReluClamp * std::tanh(x / kReluClamp));
+  const float clamped = std::max(0.0f, kReluClamp * std::tanh(x / kReluClamp));
   return clamped * clamped;
 }
 double ClampedSquaredRelu(double x) {
@@ -39,7 +38,9 @@ constexpr double kQuantizedTolerance = 2e-2;
 
 /// Progress to stderr, which is unbuffered: a launch that never returns is
 /// then visible even when stdout is a pipe.
-void Stage(const char* what) { std::fprintf(stderr, "  stage: %s\n", what); }
+void Stage(const char* what) {
+  std::fprintf(stderr, "  stage: %s\n", what);
+}
 
 void CheckHip(hipError_t error, const char* operation) {
   if (error != hipSuccess) {
@@ -48,9 +49,9 @@ void CheckHip(hipError_t error, const char* operation) {
   }
 }
 
-template <typename T>
+template<typename T>
 class HipBuffer {
- public:
+public:
   explicit HipBuffer(std::size_t count) : count_(count) {
     void* allocation = nullptr;
     CheckHip(hipMalloc(&allocation, bytes()), "hipMalloc");
@@ -71,7 +72,7 @@ class HipBuffer {
     return count_ * sizeof(T);
   }
 
- private:
+private:
   T* data_{nullptr};
   std::size_t count_{0};
 };
@@ -154,11 +155,13 @@ RouterRef CpuRouter(const std::vector<float>& sc,
   out.ids.assign(static_cast<std::size_t>(tokens) * nc::kMoeTopK, 0);
   out.weights.assign(static_cast<std::size_t>(tokens) * nc::kMoeTopK, 0.0f);
   for (std::uint32_t t = 0; t < tokens; ++t) {
-    const float* row = sc.data() + static_cast<std::size_t>(t) * nc::kMoeRouterIn;
+    const float* row =
+        sc.data() + static_cast<std::size_t>(t) * nc::kMoeRouterIn;
     std::vector<double> prob(nc::kMoeExperts, 0.0);
     std::vector<double> score(nc::kMoeExperts, 0.0);
     for (std::uint32_t e = 0; e < nc::kMoeExperts; ++e) {
-      const float* g = gate.data() + static_cast<std::size_t>(e) * nc::kMoeRouterIn;
+      const float* g =
+          gate.data() + static_cast<std::size_t>(e) * nc::kMoeRouterIn;
       double s = 0.0;
       for (std::uint32_t d = 0; d < nc::kMoeRouterIn; ++d) {
         s += static_cast<double>(row[d]) * static_cast<double>(g[d]);
@@ -170,12 +173,13 @@ RouterRef CpuRouter(const std::vector<float>& sc,
     for (std::uint32_t e = 0; e < nc::kMoeExperts; ++e) {
       order[e] = e;
     }
-    std::sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t c) {
-      if (score[a] != score[c]) {
-        return score[a] > score[c];
-      }
-      return a < c;
-    });
+    std::sort(order.begin(), order.end(),
+              [&](std::uint32_t a, std::uint32_t c) {
+                if (score[a] != score[c]) {
+                  return score[a] > score[c];
+                }
+                return a < c;
+              });
     double sum = 0.0;
     for (std::uint32_t k = 0; k < nc::kMoeTopK; ++k) {
       sum += prob[order[k]];
@@ -194,8 +198,7 @@ RouterRef CpuRouter(const std::vector<float>& sc,
 std::vector<float> CpuRouted(const std::vector<float>& z,
                              const std::vector<std::int32_t>& ids,
                              const std::vector<float>& weights,
-                             const std::uint8_t* up,
-                             const std::uint8_t* down,
+                             const std::uint8_t* up, const std::uint8_t* down,
                              const std::vector<float>& routed_norm,
                              std::uint32_t tokens) {
   std::vector<float> out(static_cast<std::size_t>(tokens) * nc::kMoeLatent);
@@ -227,8 +230,8 @@ std::vector<float> CpuRouted(const std::vector<float>& z,
     }
     const double scale = 1.0 / std::sqrt(ss / nc::kMoeLatent + kRmsEps);
     for (std::uint32_t d = 0; d < nc::kMoeLatent; ++d) {
-      out[static_cast<std::size_t>(t) * nc::kMoeLatent + d] = static_cast<float>(
-          acc[d] * scale * routed_norm[d]);
+      out[static_cast<std::size_t>(t) * nc::kMoeLatent + d] =
+          static_cast<float>(acc[d] * scale * routed_norm[d]);
     }
   }
   return out;
@@ -325,15 +328,13 @@ std::vector<float> CpuRoutedQuantized(const std::vector<float>& z,
   std::vector<Q8BlockRef> z8(static_cast<std::size_t>(tokens) * kUpBlocks);
   for (std::uint32_t t = 0; t < tokens; ++t) {
     for (std::size_t b = 0; b < kUpBlocks; ++b) {
-      z8[static_cast<std::size_t>(t) * kUpBlocks + b] =
-          QuantizeBlock(z, static_cast<std::size_t>(t) * nc::kMoeLatent +
-                               b * 32);
+      z8[static_cast<std::size_t>(t) * kUpBlocks + b] = QuantizeBlock(
+          z, static_cast<std::size_t>(t) * nc::kMoeLatent + b * 32);
     }
   }
   for (std::uint32_t t = 0; t < tokens; ++t) {
-    std::vector<float> h(static_cast<std::size_t>(nc::kMoeTopK) *
-                             nc::kMoeExpertHidden,
-                         0.0f);
+    std::vector<float> h(
+        static_cast<std::size_t>(nc::kMoeTopK) * nc::kMoeExpertHidden, 0.0f);
     for (std::size_t slot = 0; slot < nc::kMoeTopK; ++slot) {
       const std::uint32_t expert = static_cast<std::uint32_t>(
           ids[static_cast<std::size_t>(t) * nc::kMoeTopK + slot]);
@@ -378,8 +379,8 @@ std::vector<float> CpuRoutedQuantized(const std::vector<float>& z,
     }
     const double scale = 1.0 / std::sqrt(ss / nc::kMoeLatent + kRmsEps);
     for (std::size_t d = 0; d < nc::kMoeLatent; ++d) {
-      out[static_cast<std::size_t>(t) * nc::kMoeLatent + d] = static_cast<float>(
-          acc[d] * scale * routed_norm[d]);
+      out[static_cast<std::size_t>(t) * nc::kMoeLatent + d] =
+          static_cast<float>(acc[d] * scale * routed_norm[d]);
     }
   }
   return out;
@@ -411,24 +412,20 @@ bool RunRouted(std::uint32_t tokens, std::uint32_t seed) {
   auto* up = reinterpret_cast<const std::uint8_t*>(up_words.data());
   auto* down = reinterpret_cast<const std::uint8_t*>(down_words.data());
 
-  const std::vector<float> sc =
-      MakeValues(static_cast<std::size_t>(tokens) * nc::kMoeRouterIn, seed + 3,
-                 1.0f);
-  const std::vector<float> gate = MakeValues(
-      experts * nc::kMoeRouterIn, seed + 4, 0.05f);
+  const std::vector<float> sc = MakeValues(
+      static_cast<std::size_t>(tokens) * nc::kMoeRouterIn, seed + 3, 1.0f);
+  const std::vector<float> gate =
+      MakeValues(experts * nc::kMoeRouterIn, seed + 4, 0.05f);
   const std::vector<float> bias = MakeValues(experts, seed + 5, 0.5f);
-  const std::vector<float> z =
-      MakeValues(static_cast<std::size_t>(tokens) * nc::kMoeLatent, seed + 6,
-                 0.5f);
+  const std::vector<float> z = MakeValues(
+      static_cast<std::size_t>(tokens) * nc::kMoeLatent, seed + 6, 0.5f);
   const std::vector<float> norm = MakeValues(nc::kMoeLatent, seed + 7, 1.0f);
 
   HipBuffer<float> dsc(sc.size());
   HipBuffer<float> dgate(gate.size());
   HipBuffer<float> dbias(bias.size());
-  HipBuffer<std::int32_t> dids(
-      static_cast<std::size_t>(tokens) * nc::kMoeTopK);
-  HipBuffer<float> dweights(
-      static_cast<std::size_t>(tokens) * nc::kMoeTopK);
+  HipBuffer<std::int32_t> dids(static_cast<std::size_t>(tokens) * nc::kMoeTopK);
+  HipBuffer<float> dweights(static_cast<std::size_t>(tokens) * nc::kMoeTopK);
   HipBuffer<float> dz(z.size());
   HipBuffer<float> dnorm(norm.size());
   HipBuffer<float> dout(static_cast<std::size_t>(tokens) * nc::kMoeLatent);
@@ -436,35 +433,34 @@ bool RunRouted(std::uint32_t tokens, std::uint32_t seed) {
   HipBuffer<std::uint8_t> ddown(down_bytes);
   CheckHip(hipMemcpy(dsc.get(), sc.data(), dsc.bytes(), hipMemcpyHostToDevice),
            "copy sc");
-  CheckHip(hipMemcpy(dgate.get(), gate.data(), dgate.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy gate");
-  CheckHip(hipMemcpy(dbias.get(), bias.data(), dbias.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy bias");
+  CheckHip(
+      hipMemcpy(dgate.get(), gate.data(), dgate.bytes(), hipMemcpyHostToDevice),
+      "copy gate");
+  CheckHip(
+      hipMemcpy(dbias.get(), bias.data(), dbias.bytes(), hipMemcpyHostToDevice),
+      "copy bias");
   CheckHip(hipMemcpy(dz.get(), z.data(), dz.bytes(), hipMemcpyHostToDevice),
            "copy z");
-  CheckHip(hipMemcpy(dnorm.get(), norm.data(), dnorm.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy norm");
+  CheckHip(
+      hipMemcpy(dnorm.get(), norm.data(), dnorm.bytes(), hipMemcpyHostToDevice),
+      "copy norm");
   CheckHip(hipMemcpy(dup.get(), up, up_bytes, hipMemcpyHostToDevice),
            "copy up experts");
   CheckHip(hipMemcpy(ddown.get(), down, down_bytes, hipMemcpyHostToDevice),
            "copy down experts");
 
   Stage("moe: router launch");
-  const bool router_ran = nc::MoeRouter(dsc.get(), dgate.get(), dbias.get(),
-                                        dids.get(), dweights.get(), tokens,
-                                        nullptr);
+  const bool router_ran =
+      nc::MoeRouter(dsc.get(), dgate.get(), dbias.get(), dids.get(),
+                    dweights.get(), tokens, nullptr);
   Stage("moe: router sync");
   CheckHip(hipDeviceSynchronize(), "sync router");
-  std::vector<std::int32_t> ids(
-      static_cast<std::size_t>(tokens) * nc::kMoeTopK);
-  std::vector<float> weights(
-      static_cast<std::size_t>(tokens) * nc::kMoeTopK);
-  CheckHip(hipMemcpy(ids.data(), dids.get(), dids.bytes(),
-                     hipMemcpyDeviceToHost),
-           "read ids");
+  std::vector<std::int32_t> ids(static_cast<std::size_t>(tokens) *
+                                nc::kMoeTopK);
+  std::vector<float> weights(static_cast<std::size_t>(tokens) * nc::kMoeTopK);
+  CheckHip(
+      hipMemcpy(ids.data(), dids.get(), dids.bytes(), hipMemcpyDeviceToHost),
+      "read ids");
   CheckHip(hipMemcpy(weights.data(), dweights.get(), dweights.bytes(),
                      hipMemcpyDeviceToHost),
            "read weights");
@@ -480,9 +476,9 @@ bool RunRouted(std::uint32_t tokens, std::uint32_t seed) {
   CheckHip(hipDeviceSynchronize(), "sync routed");
   Stage("moe: host compare");
   std::vector<float> gpu(static_cast<std::size_t>(tokens) * nc::kMoeLatent);
-  CheckHip(hipMemcpy(gpu.data(), dout.get(), dout.bytes(),
-                     hipMemcpyDeviceToHost),
-           "read routed");
+  CheckHip(
+      hipMemcpy(gpu.data(), dout.get(), dout.bytes(), hipMemcpyDeviceToHost),
+      "read routed");
   const std::vector<float> exact =
       CpuRouted(z, ids, weights, up, down, norm, tokens);
   const double exact_error = MaxRelativeError(gpu, exact);
@@ -508,16 +504,20 @@ bool RunRouted(std::uint32_t tokens, std::uint32_t seed) {
       for (unsigned i = 0; i < nc::kMoeTopK; ++i)
         routes[row * nc::kMoeTopK + i] = ids[(i + row) % nc::kMoeTopK];
     CheckHip(hipMemcpy(dids.get(), routes.data(), dids.bytes(),
-                       hipMemcpyHostToDevice), "repeated routes");
+                       hipMemcpyHostToDevice),
+             "repeated routes");
     std::vector<float> results[2] = {gpu, gpu};
     for (int grouped = 0; grouped < 2; ++grouped) {
       if (!nc::MoeRouted(dz.get(), dids.get(), dweights.get(), dup.get(),
-                         ddown.get(), dnorm.get(), dout.get(), tokens,
-                         kRmsEps, nullptr, grouped != 0)) return false;
+                         ddown.get(), dnorm.get(), dout.get(), tokens, kRmsEps,
+                         nullptr, grouped != 0))
+        return false;
       CheckHip(hipMemcpy(results[grouped].data(), dout.get(), dout.bytes(),
-                         hipMemcpyDeviceToHost), "read repeated experts");
+                         hipMemcpyDeviceToHost),
+               "read repeated experts");
     }
-    if (results[0] != results[1]) return false;
+    if (results[0] != results[1])
+      return false;
   }
   const bool exact_ok = !fast || exact_error <= kQuantizedTolerance;
   return router_ran && routed_ran && ids_ok && weight_error <= kTolerance &&
@@ -529,12 +529,13 @@ bool RunRouted(std::uint32_t tokens, std::uint32_t seed) {
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   bool ok = true;
-  ok = RunRouted(2, 0x7f4a7c15u) && ok;   // quantized-activation path
+  ok = RunRouted(2, 0x7f4a7c15u) && ok;  // quantized-activation path
   ok = RunRouted(3, 0x7f4a7c18u) && ok;
   ok = RunRouted(4, 0x7f4a7c17u) && ok;
-  ok = RunRouted(9, 0x7f4a7c16u) && ok;   // one-block-per-token path
-  ok = !nc::MoeRouter(nullptr, nullptr, nullptr, nullptr, nullptr, 1, nullptr) &&
-       ok;
+  ok = RunRouted(9, 0x7f4a7c16u) && ok;  // one-block-per-token path
+  ok =
+      !nc::MoeRouter(nullptr, nullptr, nullptr, nullptr, nullptr, 1, nullptr) &&
+      ok;
   ok = !nc::MoeRouted(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                       nullptr, 1, kRmsEps, nullptr) &&
        ok;

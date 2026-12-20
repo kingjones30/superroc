@@ -24,8 +24,9 @@ namespace rocm = superroc::models::nemochonk::rocm;
 namespace {
 
 constexpr int kLayers = 32;
-constexpr std::size_t kStatePerLayer = static_cast<std::size_t>(rocm::kGdpHeads) *
-                                       rocm::kGdpKeyDim * rocm::kGdpValueDim;
+constexpr std::size_t kStatePerLayer =
+    static_cast<std::size_t>(rocm::kGdpHeads) * rocm::kGdpKeyDim *
+    rocm::kGdpValueDim;
 
 void CheckHip(hipError_t error, const char* operation) {
   if (error != hipSuccess) {
@@ -34,9 +35,9 @@ void CheckHip(hipError_t error, const char* operation) {
   }
 }
 
-template <typename T>
+template<typename T>
 class HipBuffer {
- public:
+public:
   explicit HipBuffer(std::size_t count) : count_(count) {
     void* allocation = nullptr;
     CheckHip(hipMalloc(&allocation, bytes()), "hipMalloc");
@@ -55,7 +56,7 @@ class HipBuffer {
     return count_ * sizeof(T);
   }
 
- private:
+private:
   T* data_{nullptr};
   std::size_t count_{0};
 };
@@ -74,7 +75,7 @@ HipBuffer<float> ssm_a(rocm::kGdpHeads);
 HipBuffer<float> beta(rocm::kGdpBetaWidth);
 HipBuffer<float> g(rocm::kGdpHeads);
 HipBuffer<float> state(static_cast<std::size_t>(kLayers) * kStatePerLayer);
-HipBuffer<float> o(rocm::kGdpHeads * rocm::kGdpValueDim);
+HipBuffer<float> o(rocm::kGdpHeads* rocm::kGdpValueDim);
 HipBuffer<float> gate(rocm::kGdpGateWidth);
 HipBuffer<float> norm_w(rocm::kGdpGateWidth);
 HipBuffer<float> epi(rocm::kGdpGateWidth);
@@ -98,11 +99,10 @@ void RunSeparate(int layer) {
                                        rocm::kGdpChannels;
   float* layer_state =
       state.get() + static_cast<std::size_t>(layer) * kStatePerLayer;
-  rocm::GdpConvSiluLauncher(mixed.get(), weight.get(), conv, conved.get(),
-                            conv, 1, nullptr);
-  rocm::GdpPrepLauncher(conved.get(), beta_in.get(), alpha_in.get(),
-                        dt_b.get(), ssm_a.get(), beta.get(), g.get(), 1,
-                        nullptr);
+  rocm::GdpConvSiluLauncher(mixed.get(), weight.get(), conv, conved.get(), conv,
+                            1, nullptr);
+  rocm::GdpPrepLauncher(conved.get(), beta_in.get(), alpha_in.get(), dt_b.get(),
+                        ssm_a.get(), beta.get(), g.get(), 1, nullptr);
   rocm::GdpRecurrentLauncher(conved.get(), beta.get(), g.get(), layer_state,
                              o.get(), 1, nullptr);
   rocm::GdpEpilogueLauncher(o.get(), gate.get(), norm_w.get(), epi.get(), 1,
@@ -202,12 +202,15 @@ int main() {
     std::vector<float> h_bias(rocm::kMoeExperts);
     std::mt19937 rng(0x5EED1234u);
     std::normal_distribution<double> normal(0.0, 1.0);
-    for (auto& v : h_sc) v = static_cast<float>(normal(rng));
-    for (auto& v : h_gate) v = static_cast<float>(normal(rng) * 0.0277);
-    for (auto& v : h_bias) v = static_cast<float>(normal(rng) * 0.02);
-    CheckHip(hipMemcpy(r_sc.get(), h_sc.data(), r_sc.bytes(),
-                       hipMemcpyHostToDevice),
-             "upload router sc");
+    for (auto& v : h_sc)
+      v = static_cast<float>(normal(rng));
+    for (auto& v : h_gate)
+      v = static_cast<float>(normal(rng) * 0.0277);
+    for (auto& v : h_bias)
+      v = static_cast<float>(normal(rng) * 0.02);
+    CheckHip(
+        hipMemcpy(r_sc.get(), h_sc.data(), r_sc.bytes(), hipMemcpyHostToDevice),
+        "upload router sc");
     CheckHip(hipMemcpy(r_gate.get(), h_gate.data(), r_gate.bytes(),
                        hipMemcpyHostToDevice),
              "upload router gate");
@@ -222,15 +225,15 @@ int main() {
     CheckHip(hipDeviceSynchronize(), "sync router fp16");
     HipBuffer<std::int32_t> r_ids(rocm::kMoeTopK);
     HipBuffer<float> r_w(rocm::kMoeTopK);
-    const double r_generic = TimeRouter(
-        r_sc.get(), r_gate.get(), r_gate16.get(), r_bias.get(), r_ids.get(),
-        r_w.get(), 0, repeats);
-    const double r_decode = TimeRouter(
-        r_sc.get(), r_gate.get(), r_gate16.get(), r_bias.get(), r_ids.get(),
-        r_w.get(), 1, repeats);
-    const double r_fp16 = TimeRouter(
-        r_sc.get(), r_gate.get(), r_gate16.get(), r_bias.get(), r_ids.get(),
-        r_w.get(), 2, repeats);
+    const double r_generic =
+        TimeRouter(r_sc.get(), r_gate.get(), r_gate16.get(), r_bias.get(),
+                   r_ids.get(), r_w.get(), 0, repeats);
+    const double r_decode =
+        TimeRouter(r_sc.get(), r_gate.get(), r_gate16.get(), r_bias.get(),
+                   r_ids.get(), r_w.get(), 1, repeats);
+    const double r_fp16 =
+        TimeRouter(r_sc.get(), r_gate.get(), r_gate16.get(), r_bias.get(),
+                   r_ids.get(), r_w.get(), 2, repeats);
     std::printf(
         "router 512x3072 T=1: generic %.2f us decode %.2f us decode-fp16 "
         "%.2f us saved %.2f us\n",

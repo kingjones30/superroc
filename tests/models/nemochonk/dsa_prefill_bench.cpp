@@ -42,7 +42,7 @@ std::vector<float> MakeValues(std::size_t count, std::uint32_t seed,
   return values;
 }
 
-template <typename Fn>
+template<typename Fn>
 double TimeUs(Fn&& launch, int iterations) {
   for (int i = 0; i < 3; ++i) {
     launch();
@@ -103,10 +103,8 @@ int main() {
   std::int32_t* dids = nullptr;
   std::int32_t* dcount = nullptr;
   CheckHip(hipMalloc(&dq, q.size() * sizeof(float)), "malloc");
-  CheckHip(hipMalloc(&dk, std::size_t{kCtx} * kDim * sizeof(__half)),
-           "malloc");
-  CheckHip(hipMalloc(&dv, std::size_t{kCtx} * kDim * sizeof(__half)),
-           "malloc");
+  CheckHip(hipMalloc(&dk, std::size_t{kCtx} * kDim * sizeof(__half)), "malloc");
+  CheckHip(hipMalloc(&dv, std::size_t{kCtx} * kDim * sizeof(__half)), "malloc");
   CheckHip(hipMalloc(&dkey, std::size_t{kCtx} * kIdim * sizeof(__half)),
            "malloc");
   CheckHip(hipMalloc(&dproj, k_proj.size() * sizeof(float)), "malloc");
@@ -118,21 +116,26 @@ int main() {
            "malloc");
   CheckHip(hipMalloc(&dout, q.size() * sizeof(float)), "malloc");
   CheckHip(hipMalloc(&dids, std::size_t{kTokens} * nc::kDsaTopK *
-                                sizeof(std::int32_t)), "malloc");
+                                sizeof(std::int32_t)),
+           "malloc");
   CheckHip(hipMalloc(&dcount, kTokens * sizeof(std::int32_t)), "malloc");
-  CheckHip(hipMemcpy(dq, q.data(), q.size() * sizeof(float),
-                     hipMemcpyHostToDevice), "copy");
+  CheckHip(
+      hipMemcpy(dq, q.data(), q.size() * sizeof(float), hipMemcpyHostToDevice),
+      "copy");
   CheckHip(hipMemcpy(dproj, k_proj.data(), k_proj.size() * sizeof(float),
-                     hipMemcpyHostToDevice), "copy");
-  CheckHip(hipMemcpy(dnw, norm_w.data(), norm_w.size() * sizeof(float),
-                     hipMemcpyHostToDevice), "copy");
-  CheckHip(hipMemcpy(dnb, norm_b.data(), norm_b.size() * sizeof(float),
-                     hipMemcpyHostToDevice), "copy");
-  CheckHip(hipMemcpy(dq_index, q_index.data(),
-                     q_index.size() * sizeof(float), hipMemcpyHostToDevice),
+                     hipMemcpyHostToDevice),
            "copy");
-  CheckHip(hipMemcpy(dw_index, w_index.data(),
-                     w_index.size() * sizeof(float), hipMemcpyHostToDevice),
+  CheckHip(hipMemcpy(dnw, norm_w.data(), norm_w.size() * sizeof(float),
+                     hipMemcpyHostToDevice),
+           "copy");
+  CheckHip(hipMemcpy(dnb, norm_b.data(), norm_b.size() * sizeof(float),
+                     hipMemcpyHostToDevice),
+           "copy");
+  CheckHip(hipMemcpy(dq_index, q_index.data(), q_index.size() * sizeof(float),
+                     hipMemcpyHostToDevice),
+           "copy");
+  CheckHip(hipMemcpy(dw_index, w_index.data(), w_index.size() * sizeof(float),
+                     hipMemcpyHostToDevice),
            "copy");
   // kf/vf are float; the caches are __half: convert on the host instead.
   {
@@ -143,9 +146,11 @@ int main() {
       vh[i] = __float2half_rn(vf[i]);
     }
     CheckHip(hipMemcpy(dk, kh.data(), kh.size() * sizeof(__half),
-                       hipMemcpyHostToDevice), "copy k cache");
+                       hipMemcpyHostToDevice),
+             "copy k cache");
     CheckHip(hipMemcpy(dv, vh.data(), vh.size() * sizeof(__half),
-                       hipMemcpyHostToDevice), "copy v cache");
+                       hipMemcpyHostToDevice),
+             "copy v cache");
   }
 
   CheckHip(hipDeviceSynchronize(), "sync setup");
@@ -218,11 +223,10 @@ int main() {
              "malloc32");
     CheckHip(hipMalloc(&dkey32, std::size_t{kCtx32} * kIdim * sizeof(__half)),
              "malloc32");
-    CheckHip(hipMalloc(&dproj32, kproj32.size() * sizeof(float)),
-             "malloc32");
-    CheckHip(hipMalloc(&dscores32,
-                       std::size_t{kTokens} * kCtx32 * sizeof(float)),
-             "malloc32");
+    CheckHip(hipMalloc(&dproj32, kproj32.size() * sizeof(float)), "malloc32");
+    CheckHip(
+        hipMalloc(&dscores32, std::size_t{kTokens} * kCtx32 * sizeof(float)),
+        "malloc32");
     std::vector<__half> kh32(kf32.size());
     std::vector<__half> vh32(vf32.size());
     for (std::size_t i = 0; i < kh32.size(); ++i) {
@@ -230,11 +234,14 @@ int main() {
       vh32[i] = __float2half_rn(vf32[i]);
     }
     CheckHip(hipMemcpy(dk32, kh32.data(), kh32.size() * sizeof(__half),
-                       hipMemcpyHostToDevice), "copy32");
+                       hipMemcpyHostToDevice),
+             "copy32");
     CheckHip(hipMemcpy(dv32, vh32.data(), vh32.size() * sizeof(__half),
-                       hipMemcpyHostToDevice), "copy32");
+                       hipMemcpyHostToDevice),
+             "copy32");
     CheckHip(hipMemcpy(dproj32, kproj32.data(), kproj32.size() * sizeof(float),
-                       hipMemcpyHostToDevice), "copy32");
+                       hipMemcpyHostToDevice),
+             "copy32");
     CheckHip(hipDeviceSynchronize(), "sync32 setup");
     (void)nc::DsaIndexerKey(dproj32, dnw, dnb, dkey32, kCtx32, 0, 1e-6f,
                             nullptr);
@@ -255,8 +262,8 @@ int main() {
     const double sparse32_us = TimeUs(
         [&] {
           (void)nc::DsaPrefillAttentionSparse(dq, dk32, dv32, dids, dcount,
-                                              dout, kTokens, kStart32,
-                                              kCtx32, nullptr);
+                                              dout, kTokens, kStart32, kCtx32,
+                                              nullptr);
         },
         5);
     CheckHip(hipDeviceSynchronize(), "sync32 sparse");

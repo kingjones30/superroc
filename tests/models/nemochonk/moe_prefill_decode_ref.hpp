@@ -11,8 +11,8 @@
 #ifndef SUPERROC_TESTS_MODELS_NEMOCHONK_MOE_PREFILL_DECODE_REF_HPP_
 #define SUPERROC_TESTS_MODELS_NEMOCHONK_MOE_PREFILL_DECODE_REF_HPP_
 
-#include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -40,10 +40,10 @@ __device__ __forceinline__ float Sigmoid(float x) {
 /// One block per token, one expert per warp iteration: the decode score
 /// pass on the f16 gate copy. `prob` and `score` are [tokens][512].
 __global__ void DecodeF16ScoreKernel(const float* __restrict__ sc,
-                                      const std::uint16_t* __restrict__ gate_f16,
-                                      const float* __restrict__ bias,
-                                      float* __restrict__ prob,
-                                      float* __restrict__ score) {
+                                     const std::uint16_t* __restrict__ gate_f16,
+                                     const float* __restrict__ bias,
+                                     float* __restrict__ prob,
+                                     float* __restrict__ score) {
   __shared__ float scs[kMoeRouterIn];
   const std::uint32_t t = blockIdx.x;
   const float* row = sc + static_cast<std::size_t>(t) * kMoeRouterIn;
@@ -102,8 +102,8 @@ __global__ void DecodeTopKKernel(const float* __restrict__ prob,
         continue;
       }
       const float v = s_score[e];
-      if (v > best || (v == best && (best_i < 0 ||
-                                     static_cast<std::int32_t>(e) < best_i))) {
+      if (v > best || (v == best &&
+                       (best_i < 0 || static_cast<std::int32_t>(e) < best_i))) {
         best = v;
         best_i = static_cast<std::int32_t>(e);
       }
@@ -111,8 +111,7 @@ __global__ void DecodeTopKKernel(const float* __restrict__ prob,
     for (int offset = static_cast<int>(kLanes) / 2; offset > 0; offset >>= 1) {
       const float ov = __shfl_down(best, offset);
       const std::int32_t oi = __shfl_down(best_i, offset);
-      if (ov > best ||
-          (ov == best && oi >= 0 && (best_i < 0 || oi < best_i))) {
+      if (ov > best || (ov == best && oi >= 0 && (best_i < 0 || oi < best_i))) {
         best = ov;
         best_i = oi;
       }
@@ -126,9 +125,8 @@ __global__ void DecodeTopKKernel(const float* __restrict__ prob,
       float top = s_val[0];
       std::int32_t top_i = s_idx[0];
       for (std::uint32_t w = 1; w < kWarps; ++w) {
-        if (s_val[w] > top ||
-            (s_val[w] == top && s_idx[w] >= 0 &&
-             (top_i < 0 || s_idx[w] < top_i))) {
+        if (s_val[w] > top || (s_val[w] == top && s_idx[w] >= 0 &&
+                               (top_i < 0 || s_idx[w] < top_i))) {
           top = s_val[w];
           top_i = s_idx[w];
         }
@@ -161,8 +159,7 @@ __global__ void DecodeTopKKernel(const float* __restrict__ prob,
 
 /// The decode router's f16 math over `tokens` tokens: fills prob/score
 /// ([tokens][512] each) and the selected ids/weights ([tokens][10]).
-inline bool MoeDecodeF16Router(const float* sc,
-                               const std::uint16_t* gate_f16,
+inline bool MoeDecodeF16Router(const float* sc, const std::uint16_t* gate_f16,
                                const float* bias, float* prob, float* score,
                                std::int32_t* ids, float* weights,
                                std::uint32_t tokens, hipStream_t stream) {
@@ -179,8 +176,8 @@ inline bool MoeDecodeF16Router(const float* sc,
   if (hipGetLastError() != hipSuccess) {
     return false;
   }
-  hipLaunchKernelGGL(DecodeTopKKernel, dim3(tokens), dim3(kThreads), 0,
-                     stream, prob, score, ids, weights);
+  hipLaunchKernelGGL(DecodeTopKKernel, dim3(tokens), dim3(kThreads), 0, stream,
+                     prob, score, ids, weights);
   return hipGetLastError() == hipSuccess;
 }
 

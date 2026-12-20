@@ -11,11 +11,10 @@
 // tree as the shared block GEMV. Q8_0 rows therefore match the shared block
 // GEMV bit for bit, and a fused launch matches the separate launches.
 
-#include <cstddef>
-#include <cstdint>
-
 #include <hip/hip_runtime.h>
 
+#include <cstddef>
+#include <cstdint>
 
 // Opaque declaration of the shared weight-format enum (definition in
 // src/core/gguf_reader.hpp, which needs C++20 library types the device
@@ -145,8 +144,7 @@ bool NcHeadScreenLaunch(const void* q8_weights, const void* fp4_weights,
                         const float* err_norm, const float* norm_sum,
                         const float* x, float* logits,
                         const NcHeadScreenWork& work, std::uint64_t rows,
-                        std::uint64_t cols, float margin,
-                        hipStream_t stream);
+                        std::uint64_t cols, float margin, hipStream_t stream);
 
 // Proposal scores followed by one original vocabulary ID per tail band.
 // Requires a full vocabulary buffer. Never use these scores for acceptance.

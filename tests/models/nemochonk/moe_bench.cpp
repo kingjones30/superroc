@@ -57,7 +57,7 @@ std::vector<std::uint32_t> FillMxfp4(std::uint32_t seed, std::size_t bytes) {
   return storage;
 }
 
-template <typename Fn>
+template<typename Fn>
 double TimeUs(Fn&& launch, int iterations) {
   for (int i = 0; i < 5; ++i) {
     launch();
@@ -96,22 +96,19 @@ int main() {
   CheckHip(hipMalloc(&ddown, down_bytes), "malloc down");
   CheckHip(hipMemcpy(dup, up_words.data(), up_bytes, hipMemcpyHostToDevice),
            "copy up");
-  CheckHip(hipMemcpy(ddown, down_words.data(), down_bytes,
-                     hipMemcpyHostToDevice),
-           "copy down");
+  CheckHip(
+      hipMemcpy(ddown, down_words.data(), down_bytes, hipMemcpyHostToDevice),
+      "copy down");
 
   const std::uint32_t max_tokens = 512;
   const std::vector<float> sc =
-      MakeValues(std::size_t{max_tokens} * nc::kMoeRouterIn, 0xabc12347u,
-                 1.0f);
+      MakeValues(std::size_t{max_tokens} * nc::kMoeRouterIn, 0xabc12347u, 1.0f);
   const std::vector<float> gate =
       MakeValues(kExperts * nc::kMoeRouterIn, 0xabc12348u, 0.05f);
-  const std::vector<float> bias =
-      MakeValues(kExperts, 0xabc12349u, 0.5f);
+  const std::vector<float> bias = MakeValues(kExperts, 0xabc12349u, 0.5f);
   const std::vector<float> z =
       MakeValues(std::size_t{max_tokens} * nc::kMoeLatent, 0xabc1234au, 0.5f);
-  const std::vector<float> norm =
-      MakeValues(nc::kMoeLatent, 0xabc1234bu, 1.0f);
+  const std::vector<float> norm = MakeValues(nc::kMoeLatent, 0xabc1234bu, 1.0f);
 
   float* dsc = nullptr;
   float* dgate = nullptr;
@@ -127,13 +124,13 @@ int main() {
   CheckHip(hipMalloc(&dids, std::size_t{max_tokens} * nc::kMoeTopK *
                                 sizeof(std::int32_t)),
            "malloc");
-  CheckHip(hipMalloc(&dweights, std::size_t{max_tokens} * nc::kMoeTopK *
-                                    sizeof(float)),
+  CheckHip(hipMalloc(&dweights,
+                     std::size_t{max_tokens} * nc::kMoeTopK * sizeof(float)),
            "malloc");
   CheckHip(hipMalloc(&dz, z.size() * sizeof(float)), "malloc");
   CheckHip(hipMalloc(&dnorm, norm.size() * sizeof(float)), "malloc");
-  CheckHip(hipMalloc(&dout, std::size_t{max_tokens} * nc::kMoeLatent *
-                                sizeof(float)),
+  CheckHip(hipMalloc(&dout,
+                     std::size_t{max_tokens} * nc::kMoeLatent * sizeof(float)),
            "malloc");
   CheckHip(hipMemcpy(dsc, sc.data(), sc.size() * sizeof(float),
                      hipMemcpyHostToDevice),
@@ -144,9 +141,9 @@ int main() {
   CheckHip(hipMemcpy(dbias, bias.data(), bias.size() * sizeof(float),
                      hipMemcpyHostToDevice),
            "copy");
-  CheckHip(hipMemcpy(dz, z.data(), z.size() * sizeof(float),
-                     hipMemcpyHostToDevice),
-           "copy");
+  CheckHip(
+      hipMemcpy(dz, z.data(), z.size() * sizeof(float), hipMemcpyHostToDevice),
+      "copy");
   CheckHip(hipMemcpy(dnorm, norm.data(), norm.size() * sizeof(float),
                      hipMemcpyHostToDevice),
            "copy");
@@ -166,9 +163,8 @@ int main() {
                               tokens, kRmsEps, nullptr);
         },
         iterations);
-    std::printf(
-        "moe T=%u: router %.1f us, routed %.1f us, layer %.1f us\n", tokens,
-        router_us, routed_us, router_us + routed_us);
+    std::printf("moe T=%u: router %.1f us, routed %.1f us, layer %.1f us\n",
+                tokens, router_us, routed_us, router_us + routed_us);
   }
 
   (void)hipFree(dup);

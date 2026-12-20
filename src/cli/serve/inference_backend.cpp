@@ -163,13 +163,17 @@ void LogFp4SlotRefusals(const char* phase) {
 
 bool ValidNemoDraft(const TextSpeculativeConfig& config, std::string* error) {
   if (config.backend == TextSpeculativeBackend::kDisabled &&
-      !config.prompt_lookup) return true;
+      !config.prompt_lookup)
+    return true;
   if (config.backend == TextSpeculativeBackend::kMtp &&
-      config.draft_model_path.empty() && config.second_draft_model_path.empty() &&
-      !config.prompt_lookup && config.min_draft_tokens == 1 &&
+      config.draft_model_path.empty() &&
+      config.second_draft_model_path.empty() && !config.prompt_lookup &&
+      config.min_draft_tokens == 1 &&
       (config.default_draft_tokens ||
-       (config.max_draft_tokens >= 1 && config.max_draft_tokens <= 7))) return true;
-  if (error) *error = "nemochonk supports embedded MTP only, depth 1..7";
+       (config.max_draft_tokens >= 1 && config.max_draft_tokens <= 7)))
+    return true;
+  if (error)
+    *error = "nemochonk supports embedded MTP only, depth 1..7";
   return false;
 }
 
@@ -6211,7 +6215,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       SetError(error, "nemochonk does not support vision");
       return false;
     }
-    if (!ValidNemoDraft(speculative_config, error)) return false;
+    if (!ValidNemoDraft(speculative_config, error))
+      return false;
     auto tokenizer =
         tokenization::QwenTokenizer::CreateFromGguf(*reader, &load_error);
     if (tokenizer == nullptr) {
@@ -7415,10 +7420,13 @@ bool InferenceBackend::load(
     SetError(error, "HTTP context exceeds the loaded nemochonk context");
     return false;
   }
-  if (!ValidNemoDraft(speculative_config, error)) return false;
+  if (!ValidNemoDraft(speculative_config, error))
+    return false;
   const auto depth = speculative_config.backend == TextSpeculativeBackend::kMtp
-      ? (speculative_config.default_draft_tokens ? 2u : speculative_config.max_draft_tokens)
-      : 0u;
+                         ? (speculative_config.default_draft_tokens
+                                ? 2u
+                                : speculative_config.max_draft_tokens)
+                         : 0u;
   (void)ram_cache_config;
   try {
     auto new_state = std::make_shared<Impl::State>();
@@ -7428,8 +7436,8 @@ bool InferenceBackend::load(
         disk ? disk_cache_config.model_artifact_fingerprint : std::string{},
         depth, speculative_config.draft_max_context);
     if (depth) {
-      new_state->speculative_status = "mtp depth=" + std::to_string(depth) +
-                                     " sampled_requests=plain";
+      new_state->speculative_status =
+          "mtp depth=" + std::to_string(depth) + " sampled_requests=plain";
     }
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
@@ -7831,9 +7839,8 @@ bool InferenceBackend::gemma4_channel_parse() const {
 bool InferenceBackend::nemochonk_parse() const {
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();
-  return state != nullptr &&
-         dynamic_cast<const NemochonkTextRunner*>(
-             &state->scheduler->runner()) != nullptr;
+  return state != nullptr && dynamic_cast<const NemochonkTextRunner*>(
+                                 &state->scheduler->runner()) != nullptr;
 #else
   return false;
 #endif

@@ -69,8 +69,8 @@ struct DraftOutput {
 /// and the chain's proposed tokens — the chain's input token, then one argmax
 /// per step, each the next step's input token.
 struct DraftChainOutput {
-  std::vector<DraftOutput> steps;    ///< [depth]
-  std::vector<std::uint32_t> tokens; ///< [depth + 1]
+  std::vector<DraftOutput> steps;     ///< [depth]
+  std::vector<std::uint32_t> tokens;  ///< [depth + 1]
 };
 
 /// What one verify pass returns: every row's logits and head row. Row i is
@@ -78,7 +78,7 @@ struct DraftChainOutput {
 /// row i's logits predict the pass's token i+1.
 struct VerifyOutput {
   std::vector<float> logits;  ///< [rows][vocab_size] (empty if not requested)
-  std::vector<float> rows;   ///< [rows][hidden_size]
+  std::vector<float> rows;    ///< [rows][hidden_size]
   /// [rows]: each row's greedy argmax token, read on the device. Filled only
   /// when the call asks for tokens without logits.
   std::vector<std::uint32_t> argmax;
@@ -108,15 +108,15 @@ struct StageTimes {
 /// cast checks its width against it, so a call site that grows past the
 /// buffer fails closed instead of running into the next arena buffer. Exposed
 /// so a test pins the width to every batched call site.
-[[nodiscard]] std::uint32_t ScratchStagingWidth(std::uint32_t hidden,
-                                                std::uint32_t dense_ff,
-                                                std::uint32_t shared_ff) noexcept;
+[[nodiscard]] std::uint32_t ScratchStagingWidth(
+    std::uint32_t hidden, std::uint32_t dense_ff,
+    std::uint32_t shared_ff) noexcept;
 
 class Session;
 
 /// One resident artifact: every tensor on the device, any number of sessions.
 class Model final : public std::enable_shared_from_this<Model> {
- public:
+public:
   ~Model();
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
@@ -146,8 +146,7 @@ class Model final : public std::enable_shared_from_this<Model> {
   /// Copies the state of `session` into `image`. Throws std::invalid_argument
   /// when the span is not exactly SessionBytes(session) bytes, and
   /// std::runtime_error when a device copy fails.
-  void SaveSession(const Session& session,
-                   std::span<std::uint8_t> image) const;
+  void SaveSession(const Session& session, std::span<std::uint8_t> image) const;
   /// Restores `session` from an image this model saved. The session is reset
   /// first. Throws std::invalid_argument when the header is not this format
   /// or not this model's geometry, and std::runtime_error when a device copy
@@ -162,11 +161,10 @@ class Model final : public std::enable_shared_from_this<Model> {
   /// Device bytes held by this model (the weight arena).
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
 
- private:
+private:
   Model() = default;
   [[nodiscard]] bool Init(const std::string& model_path,
-                          const ModelOptions& options,
-                          std::string* error_msg);
+                          const ModelOptions& options, std::string* error_msg);
 
   struct Impl;
   std::unique_ptr<Impl> impl_;
@@ -176,7 +174,7 @@ class Model final : public std::enable_shared_from_this<Model> {
 /// owns their interpretation, this type owns their life and their size. A
 /// session keeps its model alive and must not outlive the device.
 class Session final {
- public:
+public:
   ~Session();
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
@@ -233,22 +231,19 @@ class Session final {
   /// device: the next step's input row stays resident and each step's next
   /// token is the device argmax of its draft logits. `tokens` receives the
   /// chain's proposed tokens: the input token first, then one argmax per
-  /// step. With a prior and band mode the chain may stop early. Same cache and rollback semantics as DraftChain; the step logits
-  /// and hidden rows are not returned.
+  /// step. With a prior and band mode the chain may stop early. Same cache and
+  /// rollback semantics as DraftChain; the step logits and hidden rows are not
+  /// returned.
   struct LeafProposal {
     std::uint32_t ids[16]{};
     float scores[16]{};
     bool valid = false;
   };
-  [[nodiscard]] bool DraftChainTokens(std::span<const float> h,
-                                      std::uint32_t next_token,
-                                      std::uint32_t depth,
-                                      std::vector<std::uint32_t>* tokens,
-                                      std::string* error_msg = nullptr,
-                                      std::span<const float> prior = {},
-                                      std::uint32_t* alternate = nullptr,
-                                      bool reuse_prior = false,
-                                      LeafProposal* proposal = nullptr);
+  [[nodiscard]] bool DraftChainTokens(
+      std::span<const float> h, std::uint32_t next_token, std::uint32_t depth,
+      std::vector<std::uint32_t>* tokens, std::string* error_msg = nullptr,
+      std::span<const float> prior = {}, std::uint32_t* alternate = nullptr,
+      bool reuse_prior = false, LeafProposal* proposal = nullptr);
 
   /// Rolls the trailing prediction block's own cache back to `rows` rows (a
   /// verify that rejects drafted rows undoes them; the rows are written
@@ -267,8 +262,7 @@ class Session final {
   /// returned. A failure leaves the caches partially updated: call Reset
   /// before verifying again.
   [[nodiscard]] bool Verify(std::span<const std::uint32_t> tokens,
-                            VerifyOutput* out,
-                            std::string* error_msg = nullptr,
+                            VerifyOutput* out, std::string* error_msg = nullptr,
                             bool copy_logits = true, bool fork_leaf = false,
                             float shortlist_margin = 0);
 
@@ -321,7 +315,7 @@ class Session final {
   /// Clears every cache and both position counters.
   void Reset();
 
- private:
+private:
   friend class Model;
   bool PrimeImpl(std::span<const float> rows,
                  std::span<const std::uint32_t> tokens, bool from_forward,

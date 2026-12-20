@@ -3822,16 +3822,17 @@ ParsedGeneration ParseNemochonkGeneration(
   parsed.text = reply.content;
   // Calls are only completed by the final parse; the streamed tool deltas
   // come from that pass, as for Muse and Inkling.
-  if (partial) return parsed;
+  if (partial)
+    return parsed;
   const bool tools_offered =
       choice != ChatRequest::ToolChoice::kNone && !tools.empty();
-  const auto keep_as_text = [&parsed](const tokenization::NemoChonkToolCall&
-                                          call) {
-    parsed.text += "[TOOL_CALLS]";
-    parsed.text += call.name;
-    parsed.text += "[ARGS]";
-    parsed.text += call.arguments_json;
-  };
+  const auto keep_as_text =
+      [&parsed](const tokenization::NemoChonkToolCall& call) {
+        parsed.text += "[TOOL_CALLS]";
+        parsed.text += call.name;
+        parsed.text += "[ARGS]";
+        parsed.text += call.arguments_json;
+      };
   for (const auto& call : reply.tool_calls) {
     if (!tools_offered) {
       keep_as_text(call);
@@ -6233,13 +6234,13 @@ HttpResponse StreamingResponse(
                     if (!filter.Push(piece, false, std::move(meta)))
                       return false;
                     return !filter.in_tools() || markers.size() > 2 ||
-                           tools.Update(
-                               StreamingGeneration(
-                                   filter, request.chat, initial_output_state,
-                                   markers, closers, quotes, false, true, false,
-                                   lfm2, inkling, format, north, gemma4,
-                                   nemochonk)
-                                   .tool_calls);
+                           tools.Update(StreamingGeneration(
+                                            filter, request.chat,
+                                            initial_output_state, markers,
+                                            closers, quotes, false, true, false,
+                                            lfm2, inkling, format, north,
+                                            gemma4, nemochonk)
+                                            .tool_calls);
                   },
                   on_progress, begin);
               stream_log->details = GenerationLogDetails(result);
@@ -7058,21 +7059,21 @@ HttpResponse CreateCompatibilityResponse(
             };
       }
       const auto result =
-          writer ? generation->Wait(
-                       [&](std::string_view piece) {
-                         if (!begin() || !filter.Push(piece))
-                           return false;
-                         return !filter.in_tools() || markers.size() > 2 ||
-                                tools.Update(StreamingGeneration(
-                                                 filter, chat_local, initial,
-                                                 markers, closers, quotes,
-                                                 false, true, false, lfm2,
-                                                 inkling, format, north, gemma4,
-                                                 nemochonk)
-                                                 .tool_calls);
-                       },
-                       on_progress, begin)
-                 : generation->Wait();
+          writer
+              ? generation->Wait(
+                    [&](std::string_view piece) {
+                      if (!begin() || !filter.Push(piece))
+                        return false;
+                      return !filter.in_tools() || markers.size() > 2 ||
+                             tools.Update(StreamingGeneration(
+                                              filter, chat_local, initial,
+                                              markers, closers, quotes, false,
+                                              true, false, lfm2, inkling,
+                                              format, north, gemma4, nemochonk)
+                                              .tool_calls);
+                    },
+                    on_progress, begin)
+              : generation->Wait();
       stream_log->details = GenerationLogDetails(result);
       RecordServerMetrics(result);
       if (!writer) {

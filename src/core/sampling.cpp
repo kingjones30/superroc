@@ -1255,17 +1255,18 @@ SamplingDistribution SamplerState::LinearDistribution(
   // For large unmodified rows the min-p filter usually keeps very few
   // candidates. Preserve token order and double-precision normalization,
   // but avoid writing and compacting a full vocabulary of zero weights.
-  if (config_.min_p > 0 && logits.size() >= 32768 &&
-      penalty_counts_.empty() && !ban_armed_) {
+  if (config_.min_p > 0 && logits.size() >= 32768 && penalty_counts_.empty() &&
+      !ban_armed_) {
     float peak = -std::numeric_limits<float>::infinity();
     for (const float v : logits) {
-      if (std::isfinite(v)) peak = std::max(peak, v);
+      if (std::isfinite(v))
+        peak = std::max(peak, v);
     }
     if (!std::isfinite(peak))
       throw std::runtime_error("logit distribution contains no finite values");
     const double threshold = static_cast<double>(peak) +
-        static_cast<double>(config_.temperature) *
-            std::log(static_cast<double>(config_.min_p));
+                             static_cast<double>(config_.temperature) *
+                                 std::log(static_cast<double>(config_.min_p));
     candidates.reserve(64);
     double total = 0;
     for (std::size_t i = 0; i < logits.size(); ++i) {

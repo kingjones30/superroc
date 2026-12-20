@@ -58,7 +58,7 @@ std::vector<std::uint32_t> FillMxfp4(std::uint32_t seed, std::size_t bytes) {
   return storage;
 }
 
-template <typename Fn>
+template<typename Fn>
 double TimeUs(Fn&& launch, int iterations) {
   for (int i = 0; i < 3; ++i) {
     launch();
@@ -98,16 +98,17 @@ int main() {
   CheckHip(hipMalloc(&ddown, down_bytes), "malloc down");
   CheckHip(hipMemcpy(dup, up_words.data(), up_bytes, hipMemcpyHostToDevice),
            "copy up");
-  CheckHip(hipMemcpy(ddown, down_words.data(), down_bytes,
-                     hipMemcpyHostToDevice), "copy down");
+  CheckHip(
+      hipMemcpy(ddown, down_words.data(), down_bytes, hipMemcpyHostToDevice),
+      "copy down");
 
-  const std::vector<float> sc = MakeValues(
-      std::size_t{kMaxTokens} * nc::kMoeRouterIn, 0xabc12347u, 1.0f);
+  const std::vector<float> sc =
+      MakeValues(std::size_t{kMaxTokens} * nc::kMoeRouterIn, 0xabc12347u, 1.0f);
   const std::vector<float> gate =
       MakeValues(kExperts * nc::kMoeRouterIn, 0xabc12348u, 0.05f);
   const std::vector<float> bias = MakeValues(kExperts, 0xabc12349u, 0.5f);
-  const std::vector<float> z = MakeValues(
-      std::size_t{kMaxTokens} * nc::kMoeLatent, 0xabc1234au, 0.5f);
+  const std::vector<float> z =
+      MakeValues(std::size_t{kMaxTokens} * nc::kMoeLatent, 0xabc1234au, 0.5f);
   const std::vector<float> norm = MakeValues(nc::kMoeLatent, 0xabc1234bu, 1.0f);
 
   float* dsc = nullptr;
@@ -125,25 +126,31 @@ int main() {
            "malloc");
   CheckHip(hipMalloc(&dz, z.size() * sizeof(float)), "malloc");
   CheckHip(hipMalloc(&dnorm, norm.size() * sizeof(float)), "malloc");
-  CheckHip(hipMalloc(&dout, std::size_t{kMaxTokens} * nc::kMoeLatent *
-                                sizeof(float)), "malloc");
+  CheckHip(hipMalloc(&dout,
+                     std::size_t{kMaxTokens} * nc::kMoeLatent * sizeof(float)),
+           "malloc");
   const std::size_t work_bytes = nc::MoePrefillWorkBytes(kMaxTokens);
   CheckHip(hipMalloc(&dwork, work_bytes), "malloc work");
   CheckHip(hipMemcpy(dsc, sc.data(), sc.size() * sizeof(float),
-                     hipMemcpyHostToDevice), "copy");
+                     hipMemcpyHostToDevice),
+           "copy");
   CheckHip(hipMemcpy(dgate, gate.data(), gate.size() * sizeof(float),
-                     hipMemcpyHostToDevice), "copy");
+                     hipMemcpyHostToDevice),
+           "copy");
   CheckHip(hipMemcpy(dbias, bias.data(), bias.size() * sizeof(float),
-                     hipMemcpyHostToDevice), "copy");
+                     hipMemcpyHostToDevice),
+           "copy");
   if (!nc::MoePrefillGateToF16(dgate, dgate_f16, nullptr)) {
     std::fprintf(stderr, "gate f16 round failed\n");
     return 2;
   }
   CheckHip(hipDeviceSynchronize(), "sync gate f16");
-  CheckHip(hipMemcpy(dz, z.data(), z.size() * sizeof(float),
-                     hipMemcpyHostToDevice), "copy");
+  CheckHip(
+      hipMemcpy(dz, z.data(), z.size() * sizeof(float), hipMemcpyHostToDevice),
+      "copy");
   CheckHip(hipMemcpy(dnorm, norm.data(), norm.size() * sizeof(float),
-                     hipMemcpyHostToDevice), "copy");
+                     hipMemcpyHostToDevice),
+           "copy");
 
   for (const std::uint32_t tokens : {512U, 2048U, 4096U}) {
     const double layer_us = TimeUs(

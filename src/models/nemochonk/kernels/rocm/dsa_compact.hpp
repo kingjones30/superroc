@@ -1,6 +1,7 @@
 #pragma once
-#include <cstdint>
 #include <hip/hip_runtime.h>
+
+#include <cstdint>
 
 namespace superroc::models::nemochonk::rocm {
 
@@ -12,9 +13,10 @@ __device__ __forceinline__ std::uint32_t ScoreKey(float v) {
 // Ordered compaction for gfx1151 wave32. Each wave owns a contiguous range.
 // Count first, then scatter by wave prefix and lane rank. This fixes both
 // the tie break and the order of the subsequent floating-point reduction.
-template <unsigned Threads, unsigned Shift>
+template<unsigned Threads, unsigned Shift>
 __device__ __forceinline__ void DsaCompact(const float* row, unsigned n,
-    unsigned threshold, unsigned keep, unsigned ties, std::int32_t* dst) {
+                                           unsigned threshold, unsigned keep,
+                                           unsigned ties, std::int32_t* dst) {
   constexpr unsigned waves = Threads / 32;
   __shared__ unsigned above[waves], equal[waves];
   const unsigned wave = threadIdx.x / 32;
@@ -44,8 +46,10 @@ __device__ __forceinline__ void DsaCompact(const float* row, unsigned n,
   for (unsigned i = begin; i < end; i += 32) {
     const unsigned j = i + lane;
     const unsigned key = j < end ? ScoreKey(row[j]) >> Shift : 0u;
-    const unsigned a = static_cast<unsigned>(__ballot(j < end && key > threshold));
-    const unsigned b = static_cast<unsigned>(__ballot(j < end && key == threshold));
+    const unsigned a =
+        static_cast<unsigned>(__ballot(j < end && key > threshold));
+    const unsigned b =
+        static_cast<unsigned>(__ballot(j < end && key == threshold));
     const unsigned rank = eq + __popc(b & lower);
     if (j < end && key > threshold)
       dst[gt + __popc(a & lower)] = static_cast<std::int32_t>(j);

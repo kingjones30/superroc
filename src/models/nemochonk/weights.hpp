@@ -58,17 +58,17 @@ struct StreamWeights {
 
 /// The GDP (linear-attention) mixer of one block.
 struct GdpWeights {
-  TensorRef attn_q;        ///< [hidden -> heads * key_dim]
-  TensorRef attn_k;        ///< [hidden -> sub_steps * heads * key_dim]
-  TensorRef attn_v;        ///< [hidden -> sub_steps * heads * value_dim]
-  TensorRef ssm_conv1d;    ///< [kernel x (q + k + v channels)], F32
-  VectorRef ssm_a;         ///< [heads], the log decay
-  VectorRef ssm_dt;        ///< [heads], the softplus bias
-  TensorRef ssm_alpha;     ///< [hidden -> heads]
-  TensorRef ssm_beta;      ///< [hidden -> sub_steps * heads]
-  TensorRef attn_gate;     ///< [hidden -> heads * value_dim]
-  TensorRef attn_output;   ///< [heads * value_dim -> hidden]
-  VectorRef ssm_norm;      ///< [heads * value_dim], F32
+  TensorRef attn_q;       ///< [hidden -> heads * key_dim]
+  TensorRef attn_k;       ///< [hidden -> sub_steps * heads * key_dim]
+  TensorRef attn_v;       ///< [hidden -> sub_steps * heads * value_dim]
+  TensorRef ssm_conv1d;   ///< [kernel x (q + k + v channels)], F32
+  VectorRef ssm_a;        ///< [heads], the log decay
+  VectorRef ssm_dt;       ///< [heads], the softplus bias
+  TensorRef ssm_alpha;    ///< [hidden -> heads]
+  TensorRef ssm_beta;     ///< [hidden -> sub_steps * heads]
+  TensorRef attn_gate;    ///< [hidden -> heads * value_dim]
+  TensorRef attn_output;  ///< [heads * value_dim -> hidden]
+  VectorRef ssm_norm;     ///< [heads * value_dim], F32
 };
 
 /// The DSA (sparse-attention) mixer of one block, with its indexer.
@@ -78,9 +78,9 @@ struct DsaWeights {
   TensorRef attn_v;       ///< [hidden -> value_length]
   TensorRef attn_output;  ///< [heads * value_length -> hidden]
 
-  TensorRef indexer_attn_k;    ///< [hidden -> indexer.key_length]
-  TensorRef indexer_attn_q_b;  ///< [hidden -> indexer heads * key length]
-  TensorRef indexer_proj;      ///< [hidden -> indexer heads], F32
+  TensorRef indexer_attn_k;       ///< [hidden -> indexer.key_length]
+  TensorRef indexer_attn_q_b;     ///< [hidden -> indexer heads * key length]
+  TensorRef indexer_proj;         ///< [hidden -> indexer heads], F32
   VectorRef indexer_q_norm;       ///< [hidden], F32
   VectorRef indexer_q_norm_bias;  ///< [hidden], F32
   VectorRef indexer_k_norm;       ///< [indexer.key_length], F32
@@ -123,10 +123,10 @@ struct LayerWeights {
   FfnWeights mlp;
 
   // The MTP block only.
-  VectorRef nextn_enorm;           ///< [hidden], F32
-  VectorRef nextn_hnorm;           ///< [hidden], F32
+  VectorRef nextn_enorm;             ///< [hidden], F32
+  VectorRef nextn_hnorm;             ///< [hidden], F32
   VectorRef nextn_shared_head_norm;  ///< [hidden], F32
-  TensorRef nextn_eh_proj;         ///< [2 * hidden -> hidden]
+  TensorRef nextn_eh_proj;           ///< [2 * hidden -> hidden]
 };
 
 /// The trunk artifact.

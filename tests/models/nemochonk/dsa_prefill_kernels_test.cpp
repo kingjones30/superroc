@@ -26,7 +26,9 @@ namespace {
 
 constexpr float kTolerance = 2e-2f;
 
-void Stage(const char* what) { std::fprintf(stderr, "  stage: %s\n", what); }
+void Stage(const char* what) {
+  std::fprintf(stderr, "  stage: %s\n", what);
+}
 
 void CheckHip(hipError_t error, const char* operation) {
   if (error != hipSuccess) {
@@ -35,9 +37,9 @@ void CheckHip(hipError_t error, const char* operation) {
   }
 }
 
-template <typename T>
+template<typename T>
 class HipBuffer {
- public:
+public:
   explicit HipBuffer(std::size_t count) : count_(count) {
     void* allocation = nullptr;
     CheckHip(hipMalloc(&allocation, bytes()), "hipMalloc");
@@ -56,7 +58,7 @@ class HipBuffer {
     return count_ * sizeof(T);
   }
 
- private:
+private:
   T* data_{nullptr};
   std::size_t count_{0};
 };
@@ -154,8 +156,8 @@ std::vector<float> CpuAttention(const std::vector<float>& q,
         const std::int32_t j =
             row != nullptr ? row[c] : static_cast<std::int32_t>(c);
         for (std::uint32_t d = 0; d < kDim; ++d) {
-          acc[d] += weights[c] *
-                    v_cache[static_cast<std::size_t>(j) * kDim + d];
+          acc[d] +=
+              weights[c] * v_cache[static_cast<std::size_t>(j) * kDim + d];
         }
       }
       float* orow =
@@ -181,11 +183,11 @@ std::vector<double> Decode(const std::vector<std::uint16_t>& halves) {
 void ParallelRanges(
     std::uint32_t count,
     const std::function<void(std::uint32_t, std::uint32_t)>& fn) {
-  const std::uint32_t threads = std::min<std::uint32_t>(
-      std::thread::hardware_concurrency() == 0
-          ? 8u
-          : std::thread::hardware_concurrency(),
-      count == 0 ? 1u : count);
+  const std::uint32_t threads =
+      std::min<std::uint32_t>(std::thread::hardware_concurrency() == 0
+                                  ? 8u
+                                  : std::thread::hardware_concurrency(),
+                              count == 0 ? 1u : count);
   std::vector<std::thread> pool;
   for (std::uint32_t i = 0; i < threads; ++i) {
     const std::uint32_t begin = count * i / threads;
@@ -196,8 +198,6 @@ void ParallelRanges(
     th.join();
   }
 }
-
-
 
 /// One WMMA with known operands, raw C fragments printed. A = identity
 /// (lane m holds e_m); lane n holds K[n][k] = 100 n + k (the QK staging
@@ -221,12 +221,13 @@ bool RunWmmaProbe() {
            "probe a");
   CheckHip(hipMemcpy(db.get(), b.data(), db.bytes(), hipMemcpyHostToDevice),
            "probe b");
-  const bool ran = nc::DsaPrefillWmmaProbe(da.get(), db.get(), dfrags.get(),
-                                           nullptr);
+  const bool ran =
+      nc::DsaPrefillWmmaProbe(da.get(), db.get(), dfrags.get(), nullptr);
   CheckHip(hipDeviceSynchronize(), "sync wmma probe");
   std::vector<float> frags(256);
   CheckHip(hipMemcpy(frags.data(), dfrags.get(), dfrags.bytes(),
-                     hipMemcpyDeviceToHost), "read frags");
+                     hipMemcpyDeviceToHost),
+           "read frags");
   for (int lane = 0; lane < 32; ++lane) {
     std::printf("lane %2d:", lane);
     for (int l = 0; l < 8; ++l) {
@@ -257,8 +258,8 @@ bool RunProbe() {
     for (std::uint32_t j = 0; j < context; ++j) {
       kf[j * kDim + j] = 1.0f;
       for (std::uint32_t d = 0; d < kDim; ++d) {
-        vf[j * kDim + d] = 100.0f + 10.0f * static_cast<float>(d) +
-                           static_cast<float>(j);
+        vf[j * kDim + d] =
+            100.0f + 10.0f * static_cast<float>(d) + static_cast<float>(j);
       }
     }
     k_host.resize(kf.size());
@@ -285,31 +286,33 @@ bool RunProbe() {
     HipBuffer<float> dout(q.size());
     CheckHip(hipMemcpy(dq.get(), q.data(), dq.bytes(), hipMemcpyHostToDevice),
              "probe q");
-    CheckHip(hipMemcpy(dk.get(), k_host.data(), dk.bytes(),
-                       hipMemcpyHostToDevice), "probe k");
-    CheckHip(hipMemcpy(dv.get(), v_host.data(), dv.bytes(),
-                       hipMemcpyHostToDevice), "probe v");
-    const bool ran = nc::DsaPrefillAttentionDense(
-        dq.get(), dk.get(), dv.get(), dout.get(), tokens, start_pos, context,
-        nullptr);
+    CheckHip(
+        hipMemcpy(dk.get(), k_host.data(), dk.bytes(), hipMemcpyHostToDevice),
+        "probe k");
+    CheckHip(
+        hipMemcpy(dv.get(), v_host.data(), dv.bytes(), hipMemcpyHostToDevice),
+        "probe v");
+    const bool ran =
+        nc::DsaPrefillAttentionDense(dq.get(), dk.get(), dv.get(), dout.get(),
+                                     tokens, start_pos, context, nullptr);
     CheckHip(hipDeviceSynchronize(), "sync probe");
     std::vector<float> out(dout.bytes() / sizeof(float));
-    CheckHip(hipMemcpy(out.data(), dout.get(), dout.bytes(),
-                       hipMemcpyDeviceToHost), "probe out");
+    CheckHip(
+        hipMemcpy(out.data(), dout.get(), dout.bytes(), hipMemcpyDeviceToHost),
+        "probe out");
     // expect out[token][h][d] = V[(qdim + h) % context][d]
     int bad = 0;
     for (std::uint32_t h = 0; h < nc::kDsaHeads; ++h) {
       const std::uint32_t jstar = (qdim + h) % context;
       for (std::uint32_t d = 0; d < kDim; ++d) {
-        const float want = 100.0f + 10.0f * static_cast<float>(d) +
-                           static_cast<float>(jstar);
-        const float got =
-            out[(token * nc::kDsaHeads + h) * kDim + d];
+        const float want =
+            100.0f + 10.0f * static_cast<float>(d) + static_cast<float>(jstar);
+        const float got = out[(token * nc::kDsaHeads + h) * kDim + d];
         const float tol = want >= 2048.0f ? 1.5f : 5e-2f;
         if (std::fabs(got - want) > tol) {
           if (bad == 0) {
-            std::printf("  first mismatch h=%u d=%u got %.2f want %.2f\n", h,
-                        d, got, want);
+            std::printf("  first mismatch h=%u d=%u got %.2f want %.2f\n", h, d,
+                        got, want);
           }
           ++bad;
         }
@@ -338,33 +341,36 @@ bool RunProbe() {
     HipBuffer<float> dout(q.size());
     CheckHip(hipMemcpy(dq.get(), q.data(), dq.bytes(), hipMemcpyHostToDevice),
              "probe3 q");
-    CheckHip(hipMemcpy(dk.get(), k_host.data(), dk.bytes(),
-                       hipMemcpyHostToDevice), "probe3 k");
-    CheckHip(hipMemcpy(dv.get(), v_host.data(), dv.bytes(),
-                       hipMemcpyHostToDevice), "probe3 v");
+    CheckHip(
+        hipMemcpy(dk.get(), k_host.data(), dk.bytes(), hipMemcpyHostToDevice),
+        "probe3 k");
+    CheckHip(
+        hipMemcpy(dv.get(), v_host.data(), dv.bytes(), hipMemcpyHostToDevice),
+        "probe3 v");
     const bool ran = nc::DsaPrefillAttentionDense(
         dq.get(), dk.get(), dv.get(), dout.get(), 4, 32, context, nullptr);
     CheckHip(hipDeviceSynchronize(), "sync probe3");
     std::vector<float> out(dout.bytes() / sizeof(float));
-    CheckHip(hipMemcpy(out.data(), dout.get(), dout.bytes(),
-                       hipMemcpyDeviceToHost), "probe3 out");
+    CheckHip(
+        hipMemcpy(out.data(), dout.get(), dout.bytes(), hipMemcpyDeviceToHost),
+        "probe3 out");
     // Token 0's heads have the one-hot q: out[0][h] = V[h]. Tokens 1..3
     // have zero q: uniform over keys 0..pos, mean key = pos / 2.
     int bad = 0;
     for (std::uint32_t tt = 0; tt < 4; ++tt) {
       for (std::uint32_t h = 0; h < nc::kDsaHeads; ++h) {
-        const float jmean =
-            tt == 0 ? static_cast<float>(h)
-                    : static_cast<float>(32 + tt) / 2.0f;
+        const float jmean = tt == 0 ? static_cast<float>(h)
+                                    : static_cast<float>(32 + tt) / 2.0f;
         for (std::uint32_t d = 0; d < kDim; ++d) {
           const float want = 100.0f + 10.0f * static_cast<float>(d) + jmean;
           const float got = out[(tt * nc::kDsaHeads + h) * kDim + d];
           const float tol = want >= 2048.0f ? 1.5f : 5e-2f;
           if (std::fabs(got - want) > tol) {
             if (bad == 0) {
-              std::printf("  probe3 first mismatch t=%u h=%u d=%u got %.2f "
-                          "want %.2f\n",
-                          tt, h, d, got, want);
+              std::printf(
+                  "  probe3 first mismatch t=%u h=%u d=%u got %.2f "
+                  "want %.2f\n",
+                  tt, h, d, got, want);
             }
             ++bad;
           }
@@ -377,7 +383,6 @@ bool RunProbe() {
   return ok;
 }
 
-
 /// Random-data weight probe: V = identity (V[j][d] = delta(d, j)), so
 /// out[t][h][d] IS the softmax weight of key d. Compares the weight rows
 /// against the double oracle to localise a random-data defect to the
@@ -387,10 +392,10 @@ bool RunWeightsProbe(std::uint32_t tokens, std::uint32_t context,
   constexpr std::uint32_t kDim = nc::kDsaHeadDim;
   const std::vector<float> q = MakeValues(
       static_cast<std::size_t>(tokens) * nc::kDsaHeads * kDim, seed, 1.0f);
-  const std::vector<float> kf = MakeValues(
-      static_cast<std::size_t>(context) * kDim, seed + 1, 1.0f);
-  const std::vector<float> vf = MakeValues(
-      static_cast<std::size_t>(context) * kDim, seed + 2, 1.0f);
+  const std::vector<float> kf =
+      MakeValues(static_cast<std::size_t>(context) * kDim, seed + 1, 1.0f);
+  const std::vector<float> vf =
+      MakeValues(static_cast<std::size_t>(context) * kDim, seed + 2, 1.0f);
   std::vector<__half> k_host(kf.size());
   std::vector<__half> v_host(vf.size());
   for (std::size_t i = 0; i < k_host.size(); ++i) {
@@ -403,16 +408,19 @@ bool RunWeightsProbe(std::uint32_t tokens, std::uint32_t context,
   HipBuffer<float> dout(q.size());
   CheckHip(hipMemcpy(dq.get(), q.data(), dq.bytes(), hipMemcpyHostToDevice),
            "wp q");
-  CheckHip(hipMemcpy(dk.get(), k_host.data(), dk.bytes(),
-                     hipMemcpyHostToDevice), "wp k");
-  CheckHip(hipMemcpy(dv.get(), v_host.data(), dv.bytes(),
-                     hipMemcpyHostToDevice), "wp v");
+  CheckHip(
+      hipMemcpy(dk.get(), k_host.data(), dk.bytes(), hipMemcpyHostToDevice),
+      "wp k");
+  CheckHip(
+      hipMemcpy(dv.get(), v_host.data(), dv.bytes(), hipMemcpyHostToDevice),
+      "wp v");
   const bool ran = nc::DsaPrefillAttentionDense(
       dq.get(), dk.get(), dv.get(), dout.get(), tokens, 0, context, nullptr);
   CheckHip(hipDeviceSynchronize(), "sync wp");
   std::vector<float> out(dout.bytes() / sizeof(float));
-  CheckHip(hipMemcpy(out.data(), dout.get(), dout.bytes(),
-                     hipMemcpyDeviceToHost), "wp out");
+  CheckHip(
+      hipMemcpy(out.data(), dout.get(), dout.bytes(), hipMemcpyDeviceToHost),
+      "wp out");
   // oracle weights in double from the f16 cache
   double worst = 0.0;
   std::vector<std::vector<double>> w_cache(
@@ -433,8 +441,7 @@ bool RunWeightsProbe(std::uint32_t tokens, std::uint32_t context,
         best = std::max(best, sc[j]);
       }
       double sum = 0.0;
-      std::vector<double>& w =
-          w_cache[(t * nc::kDsaHeads + h)];
+      std::vector<double>& w = w_cache[(t * nc::kDsaHeads + h)];
       std::fill(w.begin(), w.end(), 0.0);
       for (std::uint32_t j = 0; j <= t; ++j) {
         w[j] = std::exp(sc[j] - best);
@@ -459,9 +466,10 @@ bool RunWeightsProbe(std::uint32_t tokens, std::uint32_t context,
       }
     }
   }
-  std::printf("dsa_prefill weights probe (random V) t=%u ctx=%u: max "
-              "|got - normal| %.3e (t=%u h=%u d=%u)\n",
-              tokens, context, worst, worst_t, worst_h, worst_d);
+  std::printf(
+      "dsa_prefill weights probe (random V) t=%u ctx=%u: max "
+      "|got - normal| %.3e (t=%u h=%u d=%u)\n",
+      tokens, context, worst, worst_t, worst_h, worst_d);
   // Dump the weight row of the worst (t, h) for the first 8 keys and the
   // per-token worst error, to expose the pattern.
   for (std::uint32_t t = 0; t < tokens; ++t) {
@@ -473,8 +481,7 @@ bool RunWeightsProbe(std::uint32_t tokens, std::uint32_t context,
           want_n += (w_cache[t * nc::kDsaHeads + h][j]) *
                     static_cast<double>(__half2float(v_host[j * kDim + d]));
         }
-        const double got =
-            out[(t * nc::kDsaHeads + h) * kDim + d];
+        const double got = out[(t * nc::kDsaHeads + h) * kDim + d];
         wt = std::max(wt, std::fabs(got - want_n));
       }
     }
@@ -506,17 +513,17 @@ bool RunWeightsProbe(std::uint32_t tokens, std::uint32_t context,
 bool RunDense(std::uint32_t context, std::uint32_t tokens,
               std::uint32_t start_pos, std::uint32_t seed) {
   const std::size_t kDim = nc::kDsaHeadDim;
-  const std::vector<float> k_new = MakeValues(
-      static_cast<std::size_t>(tokens) * kDim, seed + 1, 1.0f);
-  const std::vector<float> v_new = MakeValues(
-      static_cast<std::size_t>(tokens) * kDim, seed + 2, 1.0f);
+  const std::vector<float> k_new =
+      MakeValues(static_cast<std::size_t>(tokens) * kDim, seed + 1, 1.0f);
+  const std::vector<float> v_new =
+      MakeValues(static_cast<std::size_t>(tokens) * kDim, seed + 2, 1.0f);
   const std::vector<float> q = MakeValues(
       static_cast<std::size_t>(tokens) * nc::kDsaHeads * kDim, seed + 3, 1.0f);
   // The whole cache is random; rows before start_pos stand in for a prefix.
-  const std::vector<float> k_all = MakeValues(
-      static_cast<std::size_t>(context) * kDim, seed + 4, 1.0f);
-  const std::vector<float> v_all = MakeValues(
-      static_cast<std::size_t>(context) * kDim, seed + 5, 1.0f);
+  const std::vector<float> k_all =
+      MakeValues(static_cast<std::size_t>(context) * kDim, seed + 4, 1.0f);
+  const std::vector<float> v_all =
+      MakeValues(static_cast<std::size_t>(context) * kDim, seed + 5, 1.0f);
   std::vector<std::uint16_t> k_host(static_cast<std::size_t>(context) * kDim);
   std::vector<std::uint16_t> v_host(static_cast<std::size_t>(context) * kDim);
   for (std::size_t i = 0; i < k_host.size(); ++i) {
@@ -533,10 +540,12 @@ bool RunDense(std::uint32_t context, std::uint32_t tokens,
                         kDim);
   CheckHip(hipMemcpy(dq.get(), q.data(), dq.bytes(), hipMemcpyHostToDevice),
            "copy q");
-  CheckHip(hipMemcpy(dk.get(), k_host.data(), dk.bytes(),
-                     hipMemcpyHostToDevice), "copy k cache");
-  CheckHip(hipMemcpy(dv.get(), v_host.data(), dv.bytes(),
-                     hipMemcpyHostToDevice), "copy v cache");
+  CheckHip(
+      hipMemcpy(dk.get(), k_host.data(), dk.bytes(), hipMemcpyHostToDevice),
+      "copy k cache");
+  CheckHip(
+      hipMemcpy(dv.get(), v_host.data(), dv.bytes(), hipMemcpyHostToDevice),
+      "copy v cache");
 
   Stage("dense attention launch");
   const bool ran = nc::DsaPrefillAttentionDense(
@@ -545,8 +554,9 @@ bool RunDense(std::uint32_t context, std::uint32_t tokens,
       context, nullptr);
   CheckHip(hipDeviceSynchronize(), "sync dense attention");
   std::vector<float> gpu(dout.bytes() / sizeof(float));
-  CheckHip(hipMemcpy(gpu.data(), dout.get(), dout.bytes(),
-                     hipMemcpyDeviceToHost), "read out");
+  CheckHip(
+      hipMemcpy(gpu.data(), dout.get(), dout.bytes(), hipMemcpyDeviceToHost),
+      "read out");
   const std::vector<double> kd = Decode(k_host);
   const std::vector<double> vd = Decode(v_host);
   const std::vector<float> cpu =
@@ -558,9 +568,10 @@ bool RunDense(std::uint32_t context, std::uint32_t tokens,
 }
 
 /// The host top-2048 of row[t], causal, ties any (sorted for a set compare).
-std::vector<std::vector<std::int32_t>> CpuTopk(
-    const std::vector<float>& scores, std::uint32_t tokens,
-    std::uint32_t start_pos, std::uint32_t context) {
+std::vector<std::vector<std::int32_t>> CpuTopk(const std::vector<float>& scores,
+                                               std::uint32_t tokens,
+                                               std::uint32_t start_pos,
+                                               std::uint32_t context) {
   std::vector<std::vector<std::int32_t>> lists(tokens);
   ParallelRanges(tokens, [&](std::uint32_t b, std::uint32_t e) {
     for (std::uint32_t t = b; t < e; ++t) {
@@ -576,13 +587,13 @@ std::vector<std::vector<std::int32_t>> CpuTopk(
       for (int j = 0; j < n; ++j) {
         order[static_cast<std::size_t>(j)] = static_cast<std::uint32_t>(j);
       }
-      std::sort(order.begin(), order.end(), [&](std::uint32_t a,
-                                                std::uint32_t c) {
-        if (row[a] != row[c]) {
-          return row[a] > row[c];
-        }
-        return a < c;
-      });
+      std::sort(order.begin(), order.end(),
+                [&](std::uint32_t a, std::uint32_t c) {
+                  if (row[a] != row[c]) {
+                    return row[a] > row[c];
+                  }
+                  return a < c;
+                });
       lists[t].assign(order.begin(), order.begin() + keep);
     }
   });
@@ -594,19 +605,19 @@ bool RunSparse(std::uint32_t context, std::uint32_t tokens,
   const std::size_t kDim = nc::kDsaHeadDim;
   const std::size_t kIdim = nc::kDsaIndexerDim;
 
-  const std::vector<float> k_proj = MakeValues(
-      static_cast<std::size_t>(context) * kIdim, seed + 1, 1.0f);
+  const std::vector<float> k_proj =
+      MakeValues(static_cast<std::size_t>(context) * kIdim, seed + 1, 1.0f);
   const std::vector<float> norm_w = MakeValues(kIdim, seed + 2, 1.0f);
   const std::vector<float> norm_b = MakeValues(kIdim, seed + 3, 1.0f);
   const std::vector<float> q_index = MakeValues(
-      static_cast<std::size_t>(tokens) * nc::kDsaIndexerHeads * kIdim,
-      seed + 4, 1.0f);
+      static_cast<std::size_t>(tokens) * nc::kDsaIndexerHeads * kIdim, seed + 4,
+      1.0f);
   const std::vector<float> w_index = MakeValues(
       static_cast<std::size_t>(tokens) * nc::kDsaIndexerHeads, seed + 5, 1.0f);
-  const std::vector<float> k_new = MakeValues(
-      static_cast<std::size_t>(context) * kDim, seed + 6, 1.0f);
-  const std::vector<float> v_new = MakeValues(
-      static_cast<std::size_t>(context) * kDim, seed + 7, 1.0f);
+  const std::vector<float> k_new =
+      MakeValues(static_cast<std::size_t>(context) * kDim, seed + 6, 1.0f);
+  const std::vector<float> v_new =
+      MakeValues(static_cast<std::size_t>(context) * kDim, seed + 7, 1.0f);
   const std::vector<float> q = MakeValues(
       static_cast<std::size_t>(tokens) * nc::kDsaHeads * kDim, seed + 8, 1.0f);
 
@@ -617,8 +628,7 @@ bool RunSparse(std::uint32_t context, std::uint32_t tokens,
   HipBuffer<float> dq_index(q_index.size());
   HipBuffer<float> dw(w_index.size());
   HipBuffer<float> dscores(static_cast<std::size_t>(tokens) * context);
-  HipBuffer<std::int32_t> dids(static_cast<std::size_t>(tokens) *
-                               nc::kDsaTopK);
+  HipBuffer<std::int32_t> dids(static_cast<std::size_t>(tokens) * nc::kDsaTopK);
   HipBuffer<std::int32_t> dcount(tokens);
   HipBuffer<float> dq(q.size());
   HipBuffer<std::uint16_t> dk(static_cast<std::size_t>(context) * kDim);
@@ -627,15 +637,20 @@ bool RunSparse(std::uint32_t context, std::uint32_t tokens,
                         kDim);
 
   CheckHip(hipMemcpy(dproj.get(), k_proj.data(), dproj.bytes(),
-                     hipMemcpyHostToDevice), "copy k_proj");
-  CheckHip(hipMemcpy(dnw.get(), norm_w.data(), dnw.bytes(),
-                     hipMemcpyHostToDevice), "copy norm_w");
-  CheckHip(hipMemcpy(dnb.get(), norm_b.data(), dnb.bytes(),
-                     hipMemcpyHostToDevice), "copy norm_b");
+                     hipMemcpyHostToDevice),
+           "copy k_proj");
+  CheckHip(
+      hipMemcpy(dnw.get(), norm_w.data(), dnw.bytes(), hipMemcpyHostToDevice),
+      "copy norm_w");
+  CheckHip(
+      hipMemcpy(dnb.get(), norm_b.data(), dnb.bytes(), hipMemcpyHostToDevice),
+      "copy norm_b");
   CheckHip(hipMemcpy(dq_index.get(), q_index.data(), dq_index.bytes(),
-                     hipMemcpyHostToDevice), "copy q_index");
-  CheckHip(hipMemcpy(dw.get(), w_index.data(), dw.bytes(),
-                     hipMemcpyHostToDevice), "copy w_index");
+                     hipMemcpyHostToDevice),
+           "copy q_index");
+  CheckHip(
+      hipMemcpy(dw.get(), w_index.data(), dw.bytes(), hipMemcpyHostToDevice),
+      "copy w_index");
   CheckHip(hipMemcpy(dq.get(), q.data(), dq.bytes(), hipMemcpyHostToDevice),
            "copy q");
 
@@ -650,20 +665,23 @@ bool RunSparse(std::uint32_t context, std::uint32_t tokens,
       dscores.get(), tokens, start_pos, context, nullptr);
   CheckHip(hipDeviceSynchronize(), "sync indexer scores");
   Stage("topk launch");
-  const bool topk = nc::DsaPrefillIndexerTopk(dscores.get(), dids.get(),
-                                              dcount.get(), tokens, start_pos,
-                                              context, nullptr);
+  const bool topk =
+      nc::DsaPrefillIndexerTopk(dscores.get(), dids.get(), dcount.get(), tokens,
+                                start_pos, context, nullptr);
   CheckHip(hipDeviceSynchronize(), "sync topk");
 
   std::vector<float> scores(static_cast<std::size_t>(tokens) * context);
   CheckHip(hipMemcpy(scores.data(), dscores.get(), dscores.bytes(),
-                     hipMemcpyDeviceToHost), "read scores");
+                     hipMemcpyDeviceToHost),
+           "read scores");
   std::vector<std::int32_t> counts(tokens);
   CheckHip(hipMemcpy(counts.data(), dcount.get(), dcount.bytes(),
-                     hipMemcpyDeviceToHost), "read counts");
+                     hipMemcpyDeviceToHost),
+           "read counts");
   std::vector<std::int32_t> ids(dids.bytes() / sizeof(std::int32_t));
-  CheckHip(hipMemcpy(ids.data(), dids.get(), dids.bytes(),
-                     hipMemcpyDeviceToHost), "read ids");
+  CheckHip(
+      hipMemcpy(ids.data(), dids.get(), dids.bytes(), hipMemcpyDeviceToHost),
+      "read ids");
 
   // Poison every score, then compute only the keys actually inspected
   // by top-k. The selected positions must still match in exact order.
@@ -674,19 +692,25 @@ bool RunSparse(std::uint32_t context, std::uint32_t tokens,
           dq_index.get(), dw.get(), reinterpret_cast<const __half*>(dkey.get()),
           dscores.get(), tokens, start_pos, context, nullptr, true) ||
       !nc::DsaPrefillIndexerTopk(dscores.get(), dids.get(), dcount.get(),
-                                 tokens, start_pos, context, nullptr)) return false;
-  std::vector<std::int32_t> causal_ids(ids.size()), causal_counts(counts.size());
+                                 tokens, start_pos, context, nullptr))
+    return false;
+  std::vector<std::int32_t> causal_ids(ids.size()),
+      causal_counts(counts.size());
   CheckHip(hipMemcpy(causal_ids.data(), dids.get(), dids.bytes(),
-                     hipMemcpyDeviceToHost), "read causal ids");
+                     hipMemcpyDeviceToHost),
+           "read causal ids");
   CheckHip(hipMemcpy(causal_counts.data(), dcount.get(), dcount.bytes(),
-                     hipMemcpyDeviceToHost), "read causal counts");
-  if (counts != causal_counts) return false;
+                     hipMemcpyDeviceToHost),
+           "read causal counts");
+  if (counts != causal_counts)
+    return false;
   for (std::size_t i = 0; i < tokens; ++i) {
     if (counts[i] < 0 || static_cast<unsigned>(counts[i]) > nc::kDsaTopK)
       return false;
     for (int j = 0; j < counts[i]; ++j) {
       const auto at = i * nc::kDsaTopK + j;
-      if (ids[at] != causal_ids[at]) return false;
+      if (ids[at] != causal_ids[at])
+        return false;
     }
   }
   Stage("causal index order exact");
@@ -704,9 +728,8 @@ bool RunSparse(std::uint32_t context, std::uint32_t tokens,
     const int n = pos + 1 < static_cast<std::int32_t>(context)
                       ? pos + 1
                       : static_cast<std::int32_t>(context);
-    const int keep = n < static_cast<int>(nc::kDsaTopK)
-                         ? n
-                         : static_cast<int>(nc::kDsaTopK);
+    const int keep =
+        n < static_cast<int>(nc::kDsaTopK) ? n : static_cast<int>(nc::kDsaTopK);
     if (counts[t] != keep) {
       ++count_mismatch;
       continue;
@@ -741,9 +764,10 @@ bool RunSparse(std::uint32_t context, std::uint32_t tokens,
       ++selection_bad;
     }
   }
-  std::printf("dsa_prefill topk context=%u: count mismatches %d, selection "
-              "rows bad %d of %u\n",
-              context, count_mismatch, selection_bad, tokens);
+  std::printf(
+      "dsa_prefill topk context=%u: count mismatches %d, selection "
+      "rows bad %d of %u\n",
+      context, count_mismatch, selection_bad, tokens);
 
   // Real K/V caches for the attention runs.
   std::vector<std::uint16_t> k_host(dk.bytes() / 2);
@@ -754,10 +778,12 @@ bool RunSparse(std::uint32_t context, std::uint32_t tokens,
     const __half hv = __float2half_rn(v_new[i]);
     std::memcpy(&v_host[i], &hv, sizeof(hv));
   }
-  CheckHip(hipMemcpy(dk.get(), k_host.data(), dk.bytes(),
-                     hipMemcpyHostToDevice), "copy k cache");
-  CheckHip(hipMemcpy(dv.get(), v_host.data(), dv.bytes(),
-                     hipMemcpyHostToDevice), "copy v cache");
+  CheckHip(
+      hipMemcpy(dk.get(), k_host.data(), dk.bytes(), hipMemcpyHostToDevice),
+      "copy k cache");
+  CheckHip(
+      hipMemcpy(dv.get(), v_host.data(), dv.bytes(), hipMemcpyHostToDevice),
+      "copy v cache");
 
   const std::vector<double> kd = Decode(k_host);
   const std::vector<double> vd = Decode(v_host);
@@ -767,7 +793,8 @@ bool RunSparse(std::uint32_t context, std::uint32_t tokens,
   for (std::uint32_t t = 0; t < tokens; ++t) {
     cpu_counts[t] = static_cast<std::int32_t>(cpu_lists[t].size());
     for (std::size_t i = 0; i < cpu_lists[t].size(); ++i) {
-      cpu_flat[static_cast<std::size_t>(t) * nc::kDsaTopK + i] = cpu_lists[t][i];
+      cpu_flat[static_cast<std::size_t>(t) * nc::kDsaTopK + i] =
+          cpu_lists[t][i];
     }
   }
   const std::vector<float> cpu_out = CpuAttention(
@@ -777,9 +804,10 @@ bool RunSparse(std::uint32_t context, std::uint32_t tokens,
   HipBuffer<std::int32_t> dcpu_ids(cpu_flat.size());
   HipBuffer<std::int32_t> dcpu_counts(cpu_counts.size());
   CheckHip(hipMemcpy(dcpu_ids.get(), cpu_flat.data(), dcpu_ids.bytes(),
-                     hipMemcpyHostToDevice), "copy cpu lists");
-  CheckHip(hipMemcpy(dcpu_counts.get(), cpu_counts.data(),
-                     dcpu_counts.bytes(), hipMemcpyHostToDevice),
+                     hipMemcpyHostToDevice),
+           "copy cpu lists");
+  CheckHip(hipMemcpy(dcpu_counts.get(), cpu_counts.data(), dcpu_counts.bytes(),
+                     hipMemcpyHostToDevice),
            "copy cpu counts");
   const bool sparse = nc::DsaPrefillAttentionSparse(
       dq.get(), reinterpret_cast<const __half*>(dk.get()),
@@ -788,10 +816,11 @@ bool RunSparse(std::uint32_t context, std::uint32_t tokens,
   CheckHip(hipDeviceSynchronize(), "sync sparse attention");
   std::vector<float> gpu_out(dout.bytes() / sizeof(float));
   CheckHip(hipMemcpy(gpu_out.data(), dout.get(), dout.bytes(),
-                     hipMemcpyDeviceToHost), "read out");
+                     hipMemcpyDeviceToHost),
+           "read out");
   const double error = MaxRelativeError(gpu_out, cpu_out);
-  std::printf("dsa_prefill sparse (same lists) context=%u: rel %.3e\n",
-              context, error);
+  std::printf("dsa_prefill sparse (same lists) context=%u: rel %.3e\n", context,
+              error);
 
   Stage("sparse attention over the gpu lists (end to end)");
   const bool sparse_gpu = nc::DsaPrefillAttentionSparse(
@@ -801,10 +830,11 @@ bool RunSparse(std::uint32_t context, std::uint32_t tokens,
   CheckHip(hipDeviceSynchronize(), "sync sparse attention gpu lists");
   std::vector<float> gpu_out2(dout.bytes() / sizeof(float));
   CheckHip(hipMemcpy(gpu_out2.data(), dout.get(), dout.bytes(),
-                     hipMemcpyDeviceToHost), "read out 2");
+                     hipMemcpyDeviceToHost),
+           "read out 2");
   const double error_gpu = MaxRelativeError(gpu_out2, cpu_out);
-  std::printf("dsa_prefill sparse (gpu lists) context=%u: rel %.3e\n",
-              context, error_gpu);
+  std::printf("dsa_prefill sparse (gpu lists) context=%u: rel %.3e\n", context,
+              error_gpu);
   // The gpu-lists number is reported, not gated: the top-k contract allows
   // any tie resolution, and tied boundary keys move the attention output.
   (void)error_gpu;
@@ -822,11 +852,10 @@ bool RunIndexerScoresOracle(std::uint32_t tokens, std::uint32_t start_pos,
                             std::uint32_t context, std::uint32_t seed) {
   const std::size_t kIdim = nc::kDsaIndexerDim;
   const std::vector<float> q_index = MakeValues(
-      static_cast<std::size_t>(tokens) * nc::kDsaIndexerHeads * kIdim,
-      seed + 1, 1.0f);
-  const std::vector<float> w_index = MakeValues(
-      static_cast<std::size_t>(tokens) * nc::kDsaIndexerHeads, seed + 2,
+      static_cast<std::size_t>(tokens) * nc::kDsaIndexerHeads * kIdim, seed + 1,
       1.0f);
+  const std::vector<float> w_index = MakeValues(
+      static_cast<std::size_t>(tokens) * nc::kDsaIndexerHeads, seed + 2, 1.0f);
   const std::vector<float> kf =
       MakeValues(static_cast<std::size_t>(context) * kIdim, seed + 3, 1.0f);
   std::vector<std::uint16_t> k_host(kf.size());
@@ -843,21 +872,25 @@ bool RunIndexerScoresOracle(std::uint32_t tokens, std::uint32_t start_pos,
   HipBuffer<float> dscores(need + kCanary);
   std::vector<float> preset(need + kCanary, kSentinel);
   CheckHip(hipMemcpy(dscores.get(), preset.data(), dscores.bytes(),
-                     hipMemcpyHostToDevice), "preset scores");
+                     hipMemcpyHostToDevice),
+           "preset scores");
   CheckHip(hipMemcpy(dq_index.get(), q_index.data(), dq_index.bytes(),
-                     hipMemcpyHostToDevice), "copy q_index");
-  CheckHip(hipMemcpy(dw.get(), w_index.data(), dw.bytes(),
-                     hipMemcpyHostToDevice), "copy w_index");
-  CheckHip(hipMemcpy(dkey.get(), k_host.data(), dkey.bytes(),
-                     hipMemcpyHostToDevice), "copy key cache");
+                     hipMemcpyHostToDevice),
+           "copy q_index");
+  CheckHip(
+      hipMemcpy(dw.get(), w_index.data(), dw.bytes(), hipMemcpyHostToDevice),
+      "copy w_index");
+  CheckHip(
+      hipMemcpy(dkey.get(), k_host.data(), dkey.bytes(), hipMemcpyHostToDevice),
+      "copy key cache");
   const bool ran = nc::DsaPrefillIndexerScores(
-      dq_index.get(), dw.get(),
-      reinterpret_cast<const __half*>(dkey.get()), dscores.get(), tokens,
-      start_pos, context, nullptr);
+      dq_index.get(), dw.get(), reinterpret_cast<const __half*>(dkey.get()),
+      dscores.get(), tokens, start_pos, context, nullptr);
   CheckHip(hipDeviceSynchronize(), "sync scores oracle");
   std::vector<float> got(need + kCanary);
   CheckHip(hipMemcpy(got.data(), dscores.get(), dscores.bytes(),
-                     hipMemcpyDeviceToHost), "read scores");
+                     hipMemcpyDeviceToHost),
+           "read scores");
   int canary_bad = 0;
   for (std::size_t i = need; i < got.size(); ++i) {
     if (got[i] != kSentinel) {
@@ -888,15 +921,14 @@ bool RunIndexerScoresOracle(std::uint32_t tokens, std::uint32_t start_pos,
       for (std::uint32_t h = 0; h < nc::kDsaIndexerHeads; ++h) {
         double dot = 0.0;
         const double* qrow =
-            qd.data() + (static_cast<std::size_t>(t) * nc::kDsaIndexerHeads +
-                         h) * kIdim;
+            qd.data() +
+            (static_cast<std::size_t>(t) * nc::kDsaIndexerHeads + h) * kIdim;
         const double* krow = kd.data() + static_cast<std::size_t>(j) * kIdim;
         for (std::uint32_t d = 0; d < kIdim; ++d) {
           dot += qrow[d] * krow[d];
         }
         want += static_cast<double>(
-                    w_index[static_cast<std::size_t>(t) *
-                                nc::kDsaIndexerHeads +
+                    w_index[static_cast<std::size_t>(t) * nc::kDsaIndexerHeads +
                             h]) *
                 (dot > 0.0 ? dot : 0.0);
       }
@@ -932,16 +964,21 @@ bool RunStableTie() {
   HipBuffer<float> input(n);
   HipBuffer<std::int32_t> ids(nc::kDsaTopK), count(1);
   CheckHip(hipMemcpy(input.get(), scores.data(), input.bytes(),
-                     hipMemcpyHostToDevice), "upload tie scores");
+                     hipMemcpyHostToDevice),
+           "upload tie scores");
   for (int trial = 0; trial < 4; ++trial) {
-    if (!nc::DsaPrefillIndexerTopk(input.get(), ids.get(), count.get(),
-                                    1, n - 1, n, nullptr)) return false;
+    if (!nc::DsaPrefillIndexerTopk(input.get(), ids.get(), count.get(), 1,
+                                   n - 1, n, nullptr))
+      return false;
     std::vector<std::int32_t> actual(nc::kDsaTopK);
-    CheckHip(hipMemcpy(actual.data(), ids.get(), ids.bytes(),
-                       hipMemcpyDeviceToHost), "download tie ids");
-    if (actual.front() != n - 1) return false;
+    CheckHip(
+        hipMemcpy(actual.data(), ids.get(), ids.bytes(), hipMemcpyDeviceToHost),
+        "download tie ids");
+    if (actual.front() != n - 1)
+      return false;
     for (std::size_t j = 1; j < actual.size(); ++j)
-      if (actual[j] != static_cast<std::int32_t>(j - 1)) return false;
+      if (actual[j] != static_cast<std::int32_t>(j - 1))
+        return false;
   }
   return true;
 }
@@ -952,8 +989,7 @@ bool RunSparseEdge(std::uint32_t seed) {
   constexpr std::uint32_t kTokens = 2;
   constexpr std::uint32_t kStart = kContext - kTokens;
   const std::vector<float> q = MakeValues(
-      static_cast<std::size_t>(kTokens) * nc::kDsaHeads * kDim, seed + 1,
-      1.0f);
+      static_cast<std::size_t>(kTokens) * nc::kDsaHeads * kDim, seed + 1, 1.0f);
   const std::vector<float> k_all =
       MakeValues(static_cast<std::size_t>(kContext) * kDim, seed + 2, 1.0f);
   const std::vector<float> v_all =
@@ -984,29 +1020,33 @@ bool RunSparseEdge(std::uint32_t seed) {
   HipBuffer<float> dout(q.size());
   CheckHip(hipMemcpy(dq.get(), q.data(), dq.bytes(), hipMemcpyHostToDevice),
            "edge q");
-  CheckHip(hipMemcpy(dk.get(), k_host.data(), dk.bytes(),
-                     hipMemcpyHostToDevice), "edge k");
-  CheckHip(hipMemcpy(dv.get(), v_host.data(), dv.bytes(),
-                     hipMemcpyHostToDevice), "edge v");
-  CheckHip(hipMemcpy(dids.get(), ids.data(), dids.bytes(),
-                     hipMemcpyHostToDevice), "edge ids");
+  CheckHip(
+      hipMemcpy(dk.get(), k_host.data(), dk.bytes(), hipMemcpyHostToDevice),
+      "edge k");
+  CheckHip(
+      hipMemcpy(dv.get(), v_host.data(), dv.bytes(), hipMemcpyHostToDevice),
+      "edge v");
+  CheckHip(
+      hipMemcpy(dids.get(), ids.data(), dids.bytes(), hipMemcpyHostToDevice),
+      "edge ids");
   CheckHip(hipMemcpy(dcount.get(), counts.data(), dcount.bytes(),
-                     hipMemcpyHostToDevice), "edge counts");
+                     hipMemcpyHostToDevice),
+           "edge counts");
   const bool ran = nc::DsaPrefillAttentionSparse(
       dq.get(), reinterpret_cast<const __half*>(dk.get()),
       reinterpret_cast<const __half*>(dv.get()), dids.get(), dcount.get(),
       dout.get(), kTokens, kStart, kContext, nullptr);
   CheckHip(hipDeviceSynchronize(), "sync sparse edge");
   std::vector<float> gpu(q.size());
-  CheckHip(hipMemcpy(gpu.data(), dout.get(), dout.bytes(),
-                     hipMemcpyDeviceToHost), "edge out");
+  CheckHip(
+      hipMemcpy(gpu.data(), dout.get(), dout.bytes(), hipMemcpyDeviceToHost),
+      "edge out");
   const std::vector<double> kd = Decode(k_host);
   const std::vector<double> vd = Decode(v_host);
   const std::vector<std::int32_t> oracle_counts = {
       static_cast<std::int32_t>(nc::kDsaTopK), kCount1};
-  const std::vector<float> cpu = CpuAttention(q, kd, vd, kTokens, kStart,
-                                              &ids, &oracle_counts,
-                                              nc::kDsaTopK);
+  const std::vector<float> cpu = CpuAttention(q, kd, vd, kTokens, kStart, &ids,
+                                              &oracle_counts, nc::kDsaTopK);
   const double error = MaxRelativeError(gpu, cpu);
   std::printf("dsa_prefill sparse edge (clamp + poisoned tail): rel %.3e\n",
               error);

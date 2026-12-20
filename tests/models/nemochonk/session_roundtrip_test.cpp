@@ -66,7 +66,8 @@ bool Continue(superroc::models::nemochonk::Session& session,
 }  // namespace
 
 int main(int argc, char** argv) {
-  const char* path = argc > 1 ? argv[1] : std::getenv("SUPERROC_NEMOCHONK_MODEL");
+  const char* path =
+      argc > 1 ? argv[1] : std::getenv("SUPERROC_NEMOCHONK_MODEL");
   if (path == nullptr || *path == '\0') {
     std::cout << "skip: no model path\n";
     return 77;
@@ -85,29 +86,37 @@ int main(int argc, char** argv) {
     // frontier. Compare both outputs and a continuation after all state.
     constexpr std::uint32_t n = 4352;
     auto trial = model->CreateSession(n + 8, &error);
-    if (!trial) { std::cerr << error << '\n'; return 1; }
+    if (!trial) {
+      std::cerr << error << '\n';
+      return 1;
+    }
     std::vector<std::uint32_t> tokens(n);
-    for (unsigned i = 0; i < n; ++i) tokens[i] = 1000 + (i * 37) % 30000;
+    for (unsigned i = 0; i < n; ++i)
+      tokens[i] = 1000 + (i * 37) % 30000;
     using superroc::models::nemochonk::ForwardOutput;
     ForwardOutput full, trimmed, next_full, next_trimmed;
     if (!trial->Forward(tokens, &full, true, &error)) {
-      std::cerr << error << '\n'; return 1;
+      std::cerr << error << '\n';
+      return 1;
     }
     const auto next = Argmax(full.logits);
     if (!trial->Forward({&next, 1}, &next_full, false, &error)) {
-      std::cerr << error << '\n'; return 1;
+      std::cerr << error << '\n';
+      return 1;
     }
     trial->Reset();
     if (!trial->Forward(tokens, &trimmed, false, &error) ||
         !trial->Forward({&next, 1}, &next_trimmed, false, &error)) {
-      std::cerr << error << '\n'; return 1;
+      std::cerr << error << '\n';
+      return 1;
     }
     auto same = [](const auto& x, const auto& y) {
       return !x.empty() && x.size() == y.size() &&
              std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) == 0;
     };
-    Check(trimmed.rows.empty() && full.rows.size()==n*full.hidden.size() &&
-              same(full.logits, trimmed.logits) && same(full.hidden, trimmed.hidden),
+    Check(trimmed.rows.empty() && full.rows.size() == n * full.hidden.size() &&
+              same(full.logits, trimmed.logits) &&
+              same(full.hidden, trimmed.hidden),
           "terminal FFN exact prompt logits and hidden state");
     Check(same(next_full.logits, next_trimmed.logits) &&
               same(next_full.hidden, next_trimmed.hidden),
@@ -118,54 +127,62 @@ int main(int argc, char** argv) {
       flag && flag[0] == '1' && !flag[1]) {
     using namespace superroc::models::nemochonk;
     auto trial = model->CreateSession(5000, &error);
-    if (!trial) return 1;
+    if (!trial)
+      return 1;
     std::vector<std::uint32_t> input(4609);
-    for (unsigned j=0; j<input.size(); ++j) input[j]=1000+(j*479)%30000;
+    for (unsigned j = 0; j < input.size(); ++j)
+      input[j] = 1000 + (j * 479) % 30000;
     std::vector<std::uint8_t> ref;
     std::vector<ForwardOutput> expected;
     DraftOutput baseline;
-    for (int direct : {0,1}) {
+    for (int direct : {0, 1}) {
       trial->Reset();
       std::vector<float> previous;
       std::size_t pos = 0;
       unsigned index = 0;
       for (unsigned n : {4096u, 257u, 256u}) {
-        auto part = std::span<const std::uint32_t>(input).subspan(pos,n);
+        auto part = std::span<const std::uint32_t>(input).subspan(pos, n);
         ForwardOutput result;
         auto boundary = [&] {
-          return previous.empty() || trial->PrimeMtp(previous,part.first(1),&error);
+          return previous.empty() ||
+                 trial->PrimeMtp(previous, part.first(1), &error);
         };
         if (!direct) {
-          if (!trial->Forward(part,&result,true,&error) || !boundary() ||
-              !trial->PrimeMtp(std::span<const float>(result.rows).first(
-                  (n-1)*result.hidden.size()),part.subspan(1),&error)) return 1;
+          if (!trial->Forward(part, &result, true, &error) || !boundary() ||
+              !trial->PrimeMtp(std::span<const float>(result.rows)
+                                   .first((n - 1) * result.hidden.size()),
+                               part.subspan(1), &error))
+            return 1;
           result.rows.clear();
           expected.push_back(result);
         } else {
-          int calls=0;
-          if (!boundary() || !trial->ForwardPrimed(part,&result,
-                [&] { ++calls; },&error)) return 1;
-          Check(calls==1 && result.rows.empty() &&
-                result.logits==expected[index].logits &&
-                result.hidden==expected[index].hidden,
+          int calls = 0;
+          if (!boundary() ||
+              !trial->ForwardPrimed(part, &result, [&] { ++calls; }, &error))
+            return 1;
+          Check(calls == 1 && result.rows.empty() &&
+                    result.logits == expected[index].logits &&
+                    result.hidden == expected[index].hidden,
                 "device MTP chunk matches host logits and hidden");
         }
         previous = result.hidden;
         pos += n;
         ++index;
-        Check(trial->Position()==pos && trial->MtpRows()==pos-1,
+        Check(trial->Position() == pos && trial->MtpRows() == pos - 1,
               "MTP chunk boundary positions");
       }
       std::vector<std::uint8_t> image(model->SessionBytes(*trial));
-      model->SaveSession(*trial,image);
+      model->SaveSession(*trial, image);
       DraftOutput next;
-      if (!trial->Draft(previous,1234,&next,&error)) return 1;
+      if (!trial->Draft(previous, 1234, &next, &error))
+        return 1;
       if (!direct) {
-        ref=std::move(image);
-        baseline=std::move(next);
+        ref = std::move(image);
+        baseline = std::move(next);
       } else {
-        Check(!ref.empty() && ref==image,"device MTP full session byte match");
-        Check(next.logits==baseline.logits && next.hidden==baseline.hidden,
+        Check(!ref.empty() && ref == image,
+              "device MTP full session byte match");
+        Check(next.logits == baseline.logits && next.hidden == baseline.hidden,
               "device MTP first draft after three chunks");
       }
     }
@@ -195,8 +212,9 @@ int main(int argc, char** argv) {
   const auto next_ids = std::span<const std::uint32_t>(prompt).subspan(1);
   Check(!a->PrimeMtp({}, next_ids, &error) && a->MtpRows() == 0,
         "bad prime shape rejected without changing cache");
-  if (!a->PrimeMtp(std::span<const float>(prefill.rows).first(
-                       next_ids.size() * prefill.hidden.size()), next_ids, &error)) {
+  if (!a->PrimeMtp(std::span<const float>(prefill.rows)
+                       .first(next_ids.size() * prefill.hidden.size()),
+                   next_ids, &error)) {
     std::cerr << "prime: " << error << '\n';
     return 1;
   }
@@ -228,7 +246,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   Check(b->Position() == kPromptTokens, "position after the restore");
-  Check(b->MtpRows() == kPromptTokens - 1, "the prediction block's rows after the restore");
+  Check(b->MtpRows() == kPromptTokens - 1,
+        "the prediction block's rows after the restore");
 
   std::vector<std::uint32_t> from_b;
   // The restored session is where session a was before its continuation,
@@ -253,8 +272,8 @@ int main(int argc, char** argv) {
   for (int n = 0; n < 2; ++n) {
     model->RestoreSession(*b, image);
     superroc::models::nemochonk::VerifyOutput verified;
-    if (!b->Verify(std::span<const std::uint32_t>(from_a).first(3),
-                   &verified, &error, false) ||
+    if (!b->Verify(std::span<const std::uint32_t>(from_a).first(3), &verified,
+                   &error, false) ||
         !b->CommitVerify(1, &error)) {
       std::cerr << "verify after restore: " << error << '\n';
       return 1;
@@ -270,10 +289,12 @@ int main(int argc, char** argv) {
     for (unsigned choice : {0u, 1u, 2u}) {
       model->RestoreSession(*a, image);
       model->RestoreSession(*b, image);
-      std::vector<std::uint32_t> path(from_a.begin(), from_a.begin() + prefix + 1);
+      std::vector<std::uint32_t> path(from_a.begin(),
+                                      from_a.begin() + prefix + 1);
       auto fork = path;
       fork.push_back((path.back() + 1) % 30000);
-      if (choice == 2) std::swap(fork[prefix], fork.back());
+      if (choice == 2)
+        std::swap(fork[prefix], fork.back());
       const unsigned accepted = choice ? prefix : 0;
       const unsigned leaf = accepted + (choice == 2);
       superroc::models::nemochonk::VerifyOutput linear, branched;
@@ -296,9 +317,11 @@ int main(int argc, char** argv) {
             "retained target distribution survives commit");
       Check(a->Position() == b->Position(), "fork position");
       superroc::models::nemochonk::ForwardOutput left, right;
-      const auto next = std::span<const std::uint32_t>(from_a).subspan(accepted + 1, 1);
+      const auto next =
+          std::span<const std::uint32_t>(from_a).subspan(accepted + 1, 1);
       if (!a->Forward(next, &left, false, &error) ||
-          !b->Forward(next, &right, false, &error)) return 1;
+          !b->Forward(next, &right, false, &error))
+        return 1;
       Check(left.logits == right.logits && left.hidden == right.hidden,
             "forward after fork matches linear state");
     }
@@ -314,7 +337,8 @@ int main(int argc, char** argv) {
   auto h = prefill.hidden;
   Check(ids.size() == 4, "three-step device chain");
   for (unsigned i = 1; i < ids.size(); ++i) {
-    if (!b->Draft(h, ids[i - 1], &draft, &error)) return 1;
+    if (!b->Draft(h, ids[i - 1], &draft, &error))
+      return 1;
     Check(ids[i] == Argmax(draft.logits), "chained GPU argmax");
     h = draft.hidden;
   }

@@ -41,11 +41,13 @@ namespace nc = superroc::models::nemochonk::rocm;
 namespace ref = superroc::models::nemochonk::rocm::moe_prefill_test;
 namespace {
 
-constexpr float kRmsEps = 1e-5f;              // CONTRACT §1
-constexpr double kRouterTolerance = 1e-3;     // weights vs the double oracle
-constexpr double kRoutedTolerance = 2e-2;     // W8A8 quantised class
+constexpr float kRmsEps = 1e-5f;           // CONTRACT §1
+constexpr double kRouterTolerance = 1e-3;  // weights vs the double oracle
+constexpr double kRoutedTolerance = 2e-2;  // W8A8 quantised class
 
-void Stage(const char* what) { std::fprintf(stderr, "  stage: %s\n", what); }
+void Stage(const char* what) {
+  std::fprintf(stderr, "  stage: %s\n", what);
+}
 
 void CheckHip(hipError_t error, const char* operation) {
   if (error != hipSuccess) {
@@ -54,9 +56,9 @@ void CheckHip(hipError_t error, const char* operation) {
   }
 }
 
-template <typename T>
+template<typename T>
 class HipBuffer {
- public:
+public:
   explicit HipBuffer(std::size_t count) : count_(count) {
     void* allocation = nullptr;
     CheckHip(hipMalloc(&allocation, bytes()), "hipMalloc");
@@ -75,7 +77,7 @@ class HipBuffer {
     return count_ * sizeof(T);
   }
 
- private:
+private:
   T* data_{nullptr};
   std::size_t count_{0};
 };
@@ -174,10 +176,9 @@ float F16ToF32(std::uint16_t h) {
 /// The device f16 gate copy read back as the exact f32 values the decode
 /// math and the oracles use.
 std::vector<float> HostGateF16Values(const std::uint16_t* dgate_f16) {
-  std::vector<std::uint16_t> f16(
-      static_cast<std::size_t>(nc::kMoeExperts) * nc::kMoeRouterIn);
-  CheckHip(hipMemcpy(f16.data(), dgate_f16,
-                     f16.size() * sizeof(std::uint16_t),
+  std::vector<std::uint16_t> f16(static_cast<std::size_t>(nc::kMoeExperts) *
+                                 nc::kMoeRouterIn);
+  CheckHip(hipMemcpy(f16.data(), dgate_f16, f16.size() * sizeof(std::uint16_t),
                      hipMemcpyDeviceToHost),
            "read gate_f16");
   std::vector<float> values(f16.size());
@@ -189,16 +190,19 @@ std::vector<float> HostGateF16Values(const std::uint16_t* dgate_f16) {
 
 /// The router oracle (double accumulation over the f16 gate values), as in
 /// the routed-kernel test.
-void CpuRouterRange(const std::vector<float>& sc, const std::vector<float>& gate,
-                    const std::vector<float>& b, std::uint32_t tokens,
-                    std::uint32_t t_begin, std::vector<std::int32_t>& ids,
+void CpuRouterRange(const std::vector<float>& sc,
+                    const std::vector<float>& gate, const std::vector<float>& b,
+                    std::uint32_t tokens, std::uint32_t t_begin,
+                    std::vector<std::int32_t>& ids,
                     std::vector<float>& weights) {
   for (std::uint32_t t = t_begin; t < tokens; ++t) {
-    const float* row = sc.data() + static_cast<std::size_t>(t) * nc::kMoeRouterIn;
+    const float* row =
+        sc.data() + static_cast<std::size_t>(t) * nc::kMoeRouterIn;
     std::vector<double> prob(nc::kMoeExperts, 0.0);
     std::vector<double> score(nc::kMoeExperts, 0.0);
     for (std::uint32_t e = 0; e < nc::kMoeExperts; ++e) {
-      const float* g = gate.data() + static_cast<std::size_t>(e) * nc::kMoeRouterIn;
+      const float* g =
+          gate.data() + static_cast<std::size_t>(e) * nc::kMoeRouterIn;
       double s = 0.0;
       for (std::uint32_t d = 0; d < nc::kMoeRouterIn; ++d) {
         s += static_cast<double>(row[d]) * static_cast<double>(g[d]);
@@ -210,12 +214,13 @@ void CpuRouterRange(const std::vector<float>& sc, const std::vector<float>& gate
     for (std::uint32_t e = 0; e < nc::kMoeExperts; ++e) {
       order[e] = e;
     }
-    std::sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t c) {
-      if (score[a] != score[c]) {
-        return score[a] > score[c];
-      }
-      return a < c;
-    });
+    std::sort(order.begin(), order.end(),
+              [&](std::uint32_t a, std::uint32_t c) {
+                if (score[a] != score[c]) {
+                  return score[a] > score[c];
+                }
+                return a < c;
+              });
     double sum = 0.0;
     for (std::uint32_t k = 0; k < nc::kMoeTopK; ++k) {
       sum += prob[order[k]];
@@ -267,18 +272,20 @@ void CpuRoutedRange(const std::vector<float>& z,
     }
     const double scale = 1.0 / std::sqrt(ss / nc::kMoeLatent + kRmsEps);
     for (std::uint32_t d = 0; d < nc::kMoeLatent; ++d) {
-      out[static_cast<std::size_t>(t) * nc::kMoeLatent + d] = static_cast<float>(
-          acc[d] * scale * routed_norm[d]);
+      out[static_cast<std::size_t>(t) * nc::kMoeLatent + d] =
+          static_cast<float>(acc[d] * scale * routed_norm[d]);
     }
   }
 }
 
-void ParallelRanges(std::uint32_t count,
-                    const std::function<void(std::uint32_t, std::uint32_t)>& fn) {
-  const std::uint32_t threads = std::min<std::uint32_t>(
-      std::thread::hardware_concurrency() == 0 ? 8u
-                                               : std::thread::hardware_concurrency(),
-      count == 0 ? 1u : count);
+void ParallelRanges(
+    std::uint32_t count,
+    const std::function<void(std::uint32_t, std::uint32_t)>& fn) {
+  const std::uint32_t threads =
+      std::min<std::uint32_t>(std::thread::hardware_concurrency() == 0
+                                  ? 8u
+                                  : std::thread::hardware_concurrency(),
+                              count == 0 ? 1u : count);
   std::vector<std::thread> pool;
   for (std::uint32_t i = 0; i < threads; ++i) {
     const std::uint32_t begin = count * i / threads;
@@ -318,18 +325,18 @@ bool RunRouter(std::uint32_t tokens, std::uint32_t seed) {
   HipBuffer<float> dgate(gate.size());
   HipBuffer<float> dbias(bias.size());
   HipBuffer<float> dlogits(static_cast<std::size_t>(tokens) * nc::kMoeExperts);
-  HipBuffer<std::uint16_t> dgate_f16(
-      static_cast<std::size_t>(nc::kMoeExperts) * nc::kMoeRouterIn);
+  HipBuffer<std::uint16_t> dgate_f16(static_cast<std::size_t>(nc::kMoeExperts) *
+                                     nc::kMoeRouterIn);
   HipBuffer<std::int32_t> dids(static_cast<std::size_t>(tokens) * nc::kMoeTopK);
   HipBuffer<float> dweights(static_cast<std::size_t>(tokens) * nc::kMoeTopK);
-  HipBuffer<std::int32_t> dref_ids(
-      static_cast<std::size_t>(tokens) * nc::kMoeTopK);
+  HipBuffer<std::int32_t> dref_ids(static_cast<std::size_t>(tokens) *
+                                   nc::kMoeTopK);
   HipBuffer<float> dref_weights(static_cast<std::size_t>(tokens) *
                                 nc::kMoeTopK);
   HipBuffer<float> dref_prob(static_cast<std::size_t>(tokens) *
-                            nc::kMoeExperts);
-  HipBuffer<float> dref_score(static_cast<std::size_t>(tokens) *
                              nc::kMoeExperts);
+  HipBuffer<float> dref_score(static_cast<std::size_t>(tokens) *
+                              nc::kMoeExperts);
   CheckHip(hipMemcpy(dsc.get(), sc.data(), dsc.bytes(), hipMemcpyHostToDevice),
            "copy sc");
   CheckHip(
@@ -351,24 +358,27 @@ bool RunRouter(std::uint32_t tokens, std::uint32_t seed) {
       dref_score.get(), dref_ids.get(), dref_weights.get(), tokens, nullptr);
   CheckHip(hipDeviceSynchronize(), "sync reference router");
   Stage("router: prefill router");
-  const bool prefill_ran =
-      nc::MoePrefillRouter(dsc.get(), dgate_f16.get(), dbias.get(),
-                           dlogits.get(), dids.get(), dweights.get(), tokens,
-                           nullptr);
+  const bool prefill_ran = nc::MoePrefillRouter(
+      dsc.get(), dgate_f16.get(), dbias.get(), dlogits.get(), dids.get(),
+      dweights.get(), tokens, nullptr);
   CheckHip(hipDeviceSynchronize(), "sync prefill router");
 
-  std::vector<std::int32_t> ids(static_cast<std::size_t>(tokens) * nc::kMoeTopK);
+  std::vector<std::int32_t> ids(static_cast<std::size_t>(tokens) *
+                                nc::kMoeTopK);
   std::vector<float> weights(static_cast<std::size_t>(tokens) * nc::kMoeTopK);
-  std::vector<std::int32_t> ref_ids(
-      static_cast<std::size_t>(tokens) * nc::kMoeTopK);
+  std::vector<std::int32_t> ref_ids(static_cast<std::size_t>(tokens) *
+                                    nc::kMoeTopK);
   std::vector<float> ref_weights(static_cast<std::size_t>(tokens) *
                                  nc::kMoeTopK);
-  CheckHip(hipMemcpy(ids.data(), dids.get(), dids.bytes(),
-                     hipMemcpyDeviceToHost), "read ids");
+  CheckHip(
+      hipMemcpy(ids.data(), dids.get(), dids.bytes(), hipMemcpyDeviceToHost),
+      "read ids");
   CheckHip(hipMemcpy(weights.data(), dweights.get(), dweights.bytes(),
-                     hipMemcpyDeviceToHost), "read weights");
+                     hipMemcpyDeviceToHost),
+           "read weights");
   CheckHip(hipMemcpy(ref_ids.data(), dref_ids.get(), dref_ids.bytes(),
-                     hipMemcpyDeviceToHost), "read reference ids");
+                     hipMemcpyDeviceToHost),
+           "read reference ids");
   CheckHip(hipMemcpy(ref_weights.data(), dref_weights.get(),
                      dref_weights.bytes(), hipMemcpyDeviceToHost),
            "read reference weights");
@@ -376,10 +386,10 @@ bool RunRouter(std::uint32_t tokens, std::uint32_t seed) {
   const bool sets_equal = ids == ref_ids;
   const double ref_weight_error = MaxRelativeError(weights, ref_weights);
   Stage("router: double oracle");
-  std::vector<std::int32_t> oracle_ids(
-      static_cast<std::size_t>(tokens) * nc::kMoeTopK);
-  std::vector<float> oracle_weights(
-      static_cast<std::size_t>(tokens) * nc::kMoeTopK);
+  std::vector<std::int32_t> oracle_ids(static_cast<std::size_t>(tokens) *
+                                       nc::kMoeTopK);
+  std::vector<float> oracle_weights(static_cast<std::size_t>(tokens) *
+                                    nc::kMoeTopK);
   ParallelRanges(tokens, [&](std::uint32_t b, std::uint32_t e) {
     CpuRouterRange(sc, gate_f16, bias, tokens, b, oracle_ids, oracle_weights);
   });
@@ -424,9 +434,8 @@ bool RunPrefill(std::uint32_t tokens, std::uint32_t seed) {
   const std::vector<float> gate =
       MakeValues(experts * nc::kMoeRouterIn, seed + 4, 0.05f);
   const std::vector<float> bias = MakeValues(experts, seed + 5, 0.5f);
-  const std::vector<float> z =
-      MakeValues(static_cast<std::size_t>(tokens) * nc::kMoeLatent, seed + 6,
-                 0.5f);
+  const std::vector<float> z = MakeValues(
+      static_cast<std::size_t>(tokens) * nc::kMoeLatent, seed + 6, 0.5f);
   const std::vector<float> norm = MakeValues(nc::kMoeLatent, seed + 7, 1.0f);
 
   HipBuffer<float> dsc(sc.size());
@@ -463,19 +472,20 @@ bool RunPrefill(std::uint32_t tokens, std::uint32_t seed) {
 
   HipBuffer<std::uint8_t> dwork(nc::MoePrefillWorkBytes(tokens));
   Stage("prefill: MoePrefill launch");
-  const bool ran = nc::MoePrefill(dsc.get(), dgate_f16.get(), dbias.get(),
-                                  dz.get(), dup.get(), ddown.get(),
-                                  dnorm.get(), dout.get(), tokens, kRmsEps,
-                                  dwork.get(), dwork.bytes(), nullptr);
+  const bool ran =
+      nc::MoePrefill(dsc.get(), dgate_f16.get(), dbias.get(), dz.get(),
+                     dup.get(), ddown.get(), dnorm.get(), dout.get(), tokens,
+                     kRmsEps, dwork.get(), dwork.bytes(), nullptr);
   CheckHip(hipDeviceSynchronize(), "sync MoePrefill");
   Stage("prefill: host compare");
   std::vector<float> gpu(static_cast<std::size_t>(tokens) * nc::kMoeLatent);
-  CheckHip(hipMemcpy(gpu.data(), dout.get(), dout.bytes(),
-                     hipMemcpyDeviceToHost), "read out");
+  CheckHip(
+      hipMemcpy(gpu.data(), dout.get(), dout.bytes(), hipMemcpyDeviceToHost),
+      "read out");
 
   std::vector<float> cpu(gpu.size());
-  std::vector<std::int32_t> oracle_ids(
-      static_cast<std::size_t>(tokens) * nc::kMoeTopK);
+  std::vector<std::int32_t> oracle_ids(static_cast<std::size_t>(tokens) *
+                                       nc::kMoeTopK);
   std::vector<float> oracle_weights(static_cast<std::size_t>(tokens) *
                                     nc::kMoeTopK);
   Stage("prefill: router oracle");
@@ -516,9 +526,8 @@ bool RunDeterminism(std::uint32_t tokens, std::uint32_t seed) {
   const std::vector<float> gate =
       MakeValues(experts * nc::kMoeRouterIn, seed + 14, 0.05f);
   const std::vector<float> bias = MakeValues(experts, seed + 15, 0.5f);
-  const std::vector<float> z =
-      MakeValues(static_cast<std::size_t>(tokens) * nc::kMoeLatent, seed + 16,
-                 0.5f);
+  const std::vector<float> z = MakeValues(
+      static_cast<std::size_t>(tokens) * nc::kMoeLatent, seed + 16, 0.5f);
   const std::vector<float> norm = MakeValues(nc::kMoeLatent, seed + 17, 1.0f);
 
   HipBuffer<float> dsc(sc.size());
@@ -555,27 +564,26 @@ bool RunDeterminism(std::uint32_t tokens, std::uint32_t seed) {
 
   HipBuffer<std::uint8_t> dwork(nc::MoePrefillWorkBytes(tokens));
   const nc::MoePrefillWork w = nc::MoePrefillMakeWork(dwork.get(), tokens);
-  const std::size_t pairs =
-      static_cast<std::size_t>(tokens) * nc::kMoeTopK;
+  const std::size_t pairs = static_cast<std::size_t>(tokens) * nc::kMoeTopK;
   std::vector<float> first_out;
   std::vector<std::int32_t> first_pos;
   std::vector<std::int32_t> first_token;
   bool identical = true;
   for (int run = 0; run < 3; ++run) {
     Stage("determinism: MoePrefill launch");
-    const bool ran = nc::MoePrefill(dsc.get(), dgate_f16.get(), dbias.get(),
-                                    dz.get(), dup.get(), ddown.get(),
-                                    dnorm.get(), dout.get(), tokens, kRmsEps,
-                                    dwork.get(), dwork.bytes(), nullptr);
+    const bool ran =
+        nc::MoePrefill(dsc.get(), dgate_f16.get(), dbias.get(), dz.get(),
+                       dup.get(), ddown.get(), dnorm.get(), dout.get(), tokens,
+                       kRmsEps, dwork.get(), dwork.bytes(), nullptr);
     CheckHip(hipDeviceSynchronize(), "sync MoePrefill");
-    std::vector<float> out(static_cast<std::size_t>(tokens) *
-                           nc::kMoeLatent);
+    std::vector<float> out(static_cast<std::size_t>(tokens) * nc::kMoeLatent);
     std::vector<std::int32_t> pos(pairs);
     std::vector<std::int32_t> tok(pairs);
-    CheckHip(hipMemcpy(out.data(), dout.get(), dout.bytes(),
-                       hipMemcpyDeviceToHost), "read out");
-    CheckHip(hipMemcpy(pos.data(), w.pos_of_pair,
-                       pairs * sizeof(std::int32_t), hipMemcpyDeviceToHost),
+    CheckHip(
+        hipMemcpy(out.data(), dout.get(), dout.bytes(), hipMemcpyDeviceToHost),
+        "read out");
+    CheckHip(hipMemcpy(pos.data(), w.pos_of_pair, pairs * sizeof(std::int32_t),
+                       hipMemcpyDeviceToHost),
              "read pos_of_pair");
     CheckHip(hipMemcpy(tok.data(), w.token_of_pair,
                        pairs * sizeof(std::int32_t), hipMemcpyDeviceToHost),
@@ -617,14 +625,15 @@ bool RunRealWeights(const char* model_path) {
     std::printf("moe_prefill real-weights: layer-3 expert tensors missing\n");
     return false;
   }
-  const bool shapes_ok = up_info->type == GgmlType::kMXFP4 &&
+  const bool shapes_ok =
+      up_info->type == GgmlType::kMXFP4 &&
       down_info->type == GgmlType::kMXFP4 &&
-      up_info->dimensions ==
-          std::vector<std::uint64_t>{nc::kMoeLatent, nc::kMoeExpertHidden,
-                                     nc::kMoeExperts} &&
-      down_info->dimensions ==
-          std::vector<std::uint64_t>{nc::kMoeExpertHidden, nc::kMoeLatent,
-                                     nc::kMoeExperts} &&
+      up_info->dimensions == std::vector<std::uint64_t>{nc::kMoeLatent,
+                                                        nc::kMoeExpertHidden,
+                                                        nc::kMoeExperts} &&
+      down_info->dimensions == std::vector<std::uint64_t>{nc::kMoeExpertHidden,
+                                                          nc::kMoeLatent,
+                                                          nc::kMoeExperts} &&
       up_info->size_bytes == nc::kMoeExperts * nc::kMoeUpExpertBytes &&
       down_info->size_bytes == nc::kMoeExperts * nc::kMoeDownExpertBytes;
   if (!shapes_ok) {
@@ -692,19 +701,21 @@ bool RunRealWeights(const char* model_path) {
       "copy norm");
   CheckHip(hipMemcpy(dup.get(), up.data(), up_bytes, hipMemcpyHostToDevice),
            "copy up experts");
-  CheckHip(hipMemcpy(ddown.get(), down.data(), down_bytes,
-                     hipMemcpyHostToDevice), "copy down experts");
+  CheckHip(
+      hipMemcpy(ddown.get(), down.data(), down_bytes, hipMemcpyHostToDevice),
+      "copy down experts");
 
   HipBuffer<std::uint8_t> dwork(nc::MoePrefillWorkBytes(kTokens));
   Stage("real-weights: MoePrefill launch");
-  const bool ran = nc::MoePrefill(dsc.get(), dgate_f16.get(), dbias.get(),
-                                  dz.get(), dup.get(), ddown.get(),
-                                  dnorm.get(), dout.get(), kTokens, kRmsEps,
-                                  dwork.get(), dwork.bytes(), nullptr);
+  const bool ran =
+      nc::MoePrefill(dsc.get(), dgate_f16.get(), dbias.get(), dz.get(),
+                     dup.get(), ddown.get(), dnorm.get(), dout.get(), kTokens,
+                     kRmsEps, dwork.get(), dwork.bytes(), nullptr);
   CheckHip(hipDeviceSynchronize(), "sync MoePrefill");
   std::vector<float> gpu(static_cast<std::size_t>(kTokens) * nc::kMoeLatent);
-  CheckHip(hipMemcpy(gpu.data(), dout.get(), dout.bytes(),
-                     hipMemcpyDeviceToHost), "read out");
+  CheckHip(
+      hipMemcpy(gpu.data(), dout.get(), dout.bytes(), hipMemcpyDeviceToHost),
+      "read out");
 
   std::vector<std::int32_t> ids(static_cast<std::size_t>(kTokens) *
                                 nc::kMoeTopK);
@@ -720,8 +731,8 @@ bool RunRealWeights(const char* model_path) {
   std::vector<float> cpu(gpu.size());
   Stage("real-weights: routed oracle");
   ParallelRanges(kTokens, [&](std::uint32_t b, std::uint32_t e) {
-    CpuRoutedRange(z, ids, weights, up.data(), down.data(), norm, kTokens, b,
-                   e, cpu);
+    CpuRoutedRange(z, ids, weights, up.data(), down.data(), norm, kTokens, b, e,
+                   cpu);
   });
   const double rel = MaxRelativeError(gpu, cpu);
   std::printf(
@@ -740,8 +751,7 @@ int main(int argc, char** argv) {
   ok = RunPrefill(512, 0x2545f491u) && ok;
   ok = RunPrefill(2048, 0x9e3779b9u) && ok;
   ok = RunDeterminism(2048, 0x2f6e2b1u) && ok;
-  const char* model_path =
-      argc > 1 ? argv[1] : std::getenv("NEMOCHONK_MODEL");
+  const char* model_path = argc > 1 ? argv[1] : std::getenv("NEMOCHONK_MODEL");
   if (model_path != nullptr && model_path[0] != '\0') {
     ok = RunRealWeights(model_path) && ok;
   } else {

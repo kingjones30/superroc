@@ -165,9 +165,7 @@ struct Reader {
 
 /// A positive, finite epsilon.
 [[nodiscard]] bool ValidEps(float value) noexcept {
-  return value > 0.0F &&
-         value < 1.0F &&
-         std::isfinite(value);
+  return value > 0.0F && value < 1.0F && std::isfinite(value);
 }
 
 }  // namespace
@@ -253,12 +251,14 @@ std::optional<NemoChonkConfig> ParseNemoChonkConfig(
     return fail("nemochonk.attention head width is zero");
   }
   if (!ValidEps(c.rms_eps)) {
-    return fail("nemochonk.attention.layer_norm_rms_epsilon is not a small "
-                "positive epsilon");
+    return fail(
+        "nemochonk.attention.layer_norm_rms_epsilon is not a small "
+        "positive epsilon");
   }
   if (!ValidEps(c.layer_norm_eps)) {
-    return fail("nemochonk.attention.layer_norm_epsilon is not a small "
-                "positive epsilon");
+    return fail(
+        "nemochonk.attention.layer_norm_epsilon is not a small "
+        "positive epsilon");
   }
   if (c.rope_freq_base <= 0.0F || !std::isfinite(c.rope_freq_base)) {
     return fail("nemochonk.rope.freq_base is not positive");
@@ -275,7 +275,8 @@ std::optional<NemoChonkConfig> ParseNemoChonkConfig(
   if (!c.expert_weights_norm) {
     return fail("nemochonk.expert_weights_norm is false");
   }
-  if (c.expert_weights_scale <= 0.0F || !std::isfinite(c.expert_weights_scale)) {
+  if (c.expert_weights_scale <= 0.0F ||
+      !std::isfinite(c.expert_weights_scale)) {
     return fail("nemochonk.expert_weights_scale is not positive");
   }
   if (c.moe_latent_size == 0) {
@@ -294,8 +295,9 @@ std::optional<NemoChonkConfig> ParseNemoChonkConfig(
     return fail("nemochonk.ssm.* is zero");
   }
   if (c.ssm_inner_size % c.ssm_group_count != 0) {
-    return fail("nemochonk.ssm.inner_size is not a multiple of "
-                "nemochonk.ssm.group_count");
+    return fail(
+        "nemochonk.ssm.inner_size is not a multiple of "
+        "nemochonk.ssm.group_count");
   }
   if (c.hyper_connection_count == 0) {
     return fail("nemochonk.hyper_connection.count is zero");
@@ -304,8 +306,7 @@ std::optional<NemoChonkConfig> ParseNemoChonkConfig(
     return fail("nemochonk.feed_forward_length length is not block_count");
   }
   if (c.head_count_kv.size() != c.block_count) {
-    return fail(
-        "nemochonk.attention.head_count_kv length is not block_count");
+    return fail("nemochonk.attention.head_count_kv length is not block_count");
   }
   if (c.expert_feed_forward_lengths.size() != c.block_count) {
     return fail(
@@ -317,8 +318,10 @@ std::optional<NemoChonkConfig> ParseNemoChonkConfig(
     const bool gdp = gguf.HasTensor(TensorName(block, "ssm_conv1d.weight"));
     const bool dsa = gguf.HasTensor(TensorName(block, "indexer.attn_k.weight"));
     if (gdp == dsa) {
-      return fail("block " + std::to_string(block) + " must carry exactly one "
-                  "of " + TensorName(block, "ssm_conv1d.weight") + " and " +
+      return fail("block " + std::to_string(block) +
+                  " must carry exactly one "
+                  "of " +
+                  TensorName(block, "ssm_conv1d.weight") + " and " +
                   TensorName(block, "indexer.attn_k.weight"));
     }
     const bool dense = gguf.HasTensor(TensorName(block, "ffn_up.weight"));
@@ -330,9 +333,9 @@ std::optional<NemoChonkConfig> ParseNemoChonkConfig(
     }
     NemoChonkLayer& layer = c.layers[block];
     layer.mixer = gdp ? NemoChonkMixerKind::kGdp : NemoChonkMixerKind::kDsa;
-    layer.ffn = dense ? NemoChonkFfnKind::kDense
-                      : (moe ? NemoChonkFfnKind::kMoe
-                             : NemoChonkFfnKind::kNone);
+    layer.ffn = dense
+                    ? NemoChonkFfnKind::kDense
+                    : (moe ? NemoChonkFfnKind::kMoe : NemoChonkFfnKind::kNone);
 
     // The per-block metadata must agree with the tensors the block carries.
     if (c.head_count_kv[block] > 1) {
@@ -341,16 +344,22 @@ std::optional<NemoChonkConfig> ParseNemoChonkConfig(
     }
     const bool mixer_kv = c.head_count_kv[block] != 0;
     if (mixer_kv != dsa) {
-      return fail("nemochonk.attention.head_count_kv disagrees with the block "
-                  "tensors on block " + std::to_string(block));
+      return fail(
+          "nemochonk.attention.head_count_kv disagrees with the block "
+          "tensors on block " +
+          std::to_string(block));
     }
     if ((c.feed_forward_lengths[block] != 0) != dense) {
-      return fail("nemochonk.feed_forward_length disagrees with the block "
-                  "tensors on block " + std::to_string(block));
+      return fail(
+          "nemochonk.feed_forward_length disagrees with the block "
+          "tensors on block " +
+          std::to_string(block));
     }
     if ((c.expert_feed_forward_lengths[block] != 0) != moe) {
-      return fail("nemochonk.expert_feed_forward_length disagrees with the "
-                  "block tensors on block " + std::to_string(block));
+      return fail(
+          "nemochonk.expert_feed_forward_length disagrees with the "
+          "block tensors on block " +
+          std::to_string(block));
     }
   }
 

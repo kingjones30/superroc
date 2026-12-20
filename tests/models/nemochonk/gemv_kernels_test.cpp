@@ -37,9 +37,9 @@ void CheckHip(hipError_t error, const char* operation) {
   }
 }
 
-template <typename T>
+template<typename T>
 class HipBuffer {
- public:
+public:
   explicit HipBuffer(std::size_t count) : count_(count) {
     void* allocation = nullptr;
     CheckHip(hipMalloc(&allocation, bytes()), "hipMalloc");
@@ -72,7 +72,7 @@ class HipBuffer {
     return host;
   }
 
- private:
+private:
   T* data_{nullptr};
   std::size_t count_{0};
 };
@@ -101,9 +101,8 @@ double Fp4Scale(std::uint8_t e) {
   if (exp == 0) {
     return static_cast<double>(man) / 1024.0;
   }
-  const std::uint32_t bits =
-      (static_cast<std::uint32_t>(exp + 119) << 23) |
-      (static_cast<std::uint32_t>(man) << 20);
+  const std::uint32_t bits = (static_cast<std::uint32_t>(exp + 119) << 23) |
+                             (static_cast<std::uint32_t>(man) << 20);
   float value = 0.0F;
   std::memcpy(&value, &bits, 4);
   return static_cast<double>(value);
@@ -142,9 +141,9 @@ HostMatrix MakeMatrix(GgmlType type, std::uint64_t rows, std::uint64_t cols,
   for (std::uint64_t r = 0; r < rows; ++r) {
     double acc = 0.0;
     for (std::size_t b = 0; b < num_blocks; ++b) {
-      std::uint8_t* blk = m.weights.data() +
-                          (static_cast<std::size_t>(r) * num_blocks + b) *
-                              block_bytes;
+      std::uint8_t* blk =
+          m.weights.data() +
+          (static_cast<std::size_t>(r) * num_blocks + b) * block_bytes;
       const float* xb = m.x.data() + b * kBlockElems;
       if (q8) {
         const std::size_t k = rng() % 8;
@@ -241,11 +240,10 @@ void RunSingle(GgmlType type, std::uint64_t rows, std::uint64_t cols,
   CheckOutput(y.Download(), m.ref, label);
 }
 
-void RunFusedAgainstSeparate(GgmlType type,
-                             const std::vector<std::pair<std::uint64_t,
-                                                         std::uint64_t>>& shapes,
-                             std::uint32_t seed, const std::string& label,
-                             bool check_cpu_ref) {
+void RunFusedAgainstSeparate(
+    GgmlType type,
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>>& shapes,
+    std::uint32_t seed, const std::string& label, bool check_cpu_ref) {
   const std::size_t count = shapes.size();
   if (count == 0 || count > rocm::kNcGemvMaxMatrices) {
     throw std::runtime_error("bad fused test size");
@@ -261,9 +259,12 @@ void RunFusedAgainstSeparate(GgmlType type,
     host[i] = MakeMatrix(type, shapes[i].first, shapes[i].second,
                          seed + static_cast<std::uint32_t>(i) * 17U);
     weights.push_back(new HipBuffer<std::uint8_t>(host[i].weights.size()));
-    xs.push_back(new HipBuffer<float>(static_cast<std::size_t>(shapes[i].second)));
-    ys.push_back(new HipBuffer<float>(static_cast<std::size_t>(shapes[i].first)));
-    y_sep.push_back(new HipBuffer<float>(static_cast<std::size_t>(shapes[i].first)));
+    xs.push_back(
+        new HipBuffer<float>(static_cast<std::size_t>(shapes[i].second)));
+    ys.push_back(
+        new HipBuffer<float>(static_cast<std::size_t>(shapes[i].first)));
+    y_sep.push_back(
+        new HipBuffer<float>(static_cast<std::size_t>(shapes[i].first)));
     weights[i]->Upload(host[i].weights);
     xs[i]->Upload(host[i].x);
     mats[i].weights = weights[i]->get();
@@ -378,12 +379,9 @@ void CheckVerifyMRefused(GgmlType type) {
   HipBuffer<std::uint8_t> w(m.weights.size());
   HipBuffer<float> x(64 * 8);
   HipBuffer<float> y(8 * 8);
-  if (rocm::NcGemvVerifyM(w.get(), type, x.get(), y.get(), 8, 64, 1,
-                          nullptr) ||
-      rocm::NcGemvVerifyM(w.get(), type, x.get(), y.get(), 8, 64, 9,
-                          nullptr) ||
-      rocm::NcGemvVerifyM(w.get(), type, x.get(), y.get(), 8, 48, 2,
-                          nullptr)) {
+  if (rocm::NcGemvVerifyM(w.get(), type, x.get(), y.get(), 8, 64, 1, nullptr) ||
+      rocm::NcGemvVerifyM(w.get(), type, x.get(), y.get(), 8, 64, 9, nullptr) ||
+      rocm::NcGemvVerifyM(w.get(), type, x.get(), y.get(), 8, 48, 2, nullptr)) {
     throw std::runtime_error("NcGemvVerifyM accepted an invalid call");
   }
   std::printf("ok %-34s\n", "verify_m refusal checks");
@@ -399,8 +397,7 @@ void CheckSupported() {
   }
   if (rocm::NcGemvSupported(GgmlType::kF32, 24, 3072) ||
       rocm::NcGemvSupported(GgmlType::kBF16, 24, 3072) ||
-      rocm::NcGemvSupported(q8, 24, 48) ||
-      rocm::NcGemvSupported(q8, 0, 32) ||
+      rocm::NcGemvSupported(q8, 24, 48) || rocm::NcGemvSupported(q8, 0, 32) ||
       rocm::NcGemvSupported(q8, 24, 0)) {
     throw std::runtime_error("NcGemvSupported accepted an invalid shape");
   }
@@ -410,12 +407,10 @@ void CheckSupported() {
   mats[0].cols = 32;
   mats[0].weights = mats[0].x = mats[0].y = nullptr;
   if (rocm::NcGemvCanFuse(mats, 1) || rocm::NcGemvCanFuse(mats, 0) ||
-      rocm::NcGemvCanFuse(nullptr, 1) ||
-      rocm::NcGemvLaunch(mats, 1, nullptr)) {
+      rocm::NcGemvCanFuse(nullptr, 1) || rocm::NcGemvLaunch(mats, 1, nullptr)) {
     throw std::runtime_error("NcGemvCanFuse accepted null pointers");
   }
-  const void* fake_weights =
-      reinterpret_cast<const void*>(mats);
+  const void* fake_weights = reinterpret_cast<const void*>(mats);
   const float* fake_x = reinterpret_cast<const float*>(mats);
   float* fake_y = reinterpret_cast<float*>(mats);
   mats[0].weights = mats[1].weights = fake_weights;
@@ -440,14 +435,10 @@ int main() {
       std::uint64_t cols;
       const char* name;
     } kSmall[] = {
-        {1, 32, "q8 1x32"},
-        {3, 64, "q8 3x64"},
-        {7, 96, "q8 7x96"},
-        {5, 768, "q8 5x768"},
-        {7, 1536, "q8 7x1536"},
-        {24, 3072, "q8 24x3072"},
-        {72, 3072, "q8 72x3072"},
-        {128, 3072, "q8 128x3072"},
+        {1, 32, "q8 1x32"},       {3, 64, "q8 3x64"},
+        {7, 96, "q8 7x96"},       {5, 768, "q8 5x768"},
+        {7, 1536, "q8 7x1536"},   {24, 3072, "q8 24x3072"},
+        {72, 3072, "q8 72x3072"}, {128, 3072, "q8 128x3072"},
     };
     const struct ModelCase {
       std::uint64_t rows;
@@ -499,14 +490,16 @@ int main() {
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> gdp = {
         {3072, 3072}, {9216, 3072}, {4608, 3072},
         {24, 3072},   {72, 3072},   {1536, 3072}};
-    RunFusedAgainstSeparate(GgmlType::kQ8_0, gdp, seed++, "q8 fused gdp6", true);
+    RunFusedAgainstSeparate(GgmlType::kQ8_0, gdp, seed++, "q8 fused gdp6",
+                            true);
     RunFusedAgainstSeparate(GgmlType::kQ4_0_ROCMFP4_FAST, gdp, seed++,
                             "fp4 fused gdp6", true);
 
     // DSA input projections share x: attn_q, attn_k, attn_v, indexer_attn_k.
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> dsa = {
         {4096, 3072}, {256, 3072}, {256, 3072}, {128, 3072}};
-    RunFusedAgainstSeparate(GgmlType::kQ8_0, dsa, seed++, "q8 fused dsa4", false);
+    RunFusedAgainstSeparate(GgmlType::kQ8_0, dsa, seed++, "q8 fused dsa4",
+                            false);
     RunFusedAgainstSeparate(GgmlType::kQ4_0_ROCMFP4_FAST, dsa, seed++,
                             "fp4 fused dsa4", false);
 
@@ -514,7 +507,8 @@ int main() {
     // have different inputs.
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> moe = {
         {768, 3072}, {4096, 3072}};
-    RunFusedAgainstSeparate(GgmlType::kQ8_0, moe, seed++, "q8 fused moe2", true);
+    RunFusedAgainstSeparate(GgmlType::kQ8_0, moe, seed++, "q8 fused moe2",
+                            true);
     RunFusedAgainstSeparate(GgmlType::kQ4_0_ROCMFP4_FAST, moe, seed++,
                             "fp4 fused moe2", true);
 
@@ -523,14 +517,14 @@ int main() {
     for (std::uint32_t tokens = 2; tokens <= 8; ++tokens) {
       RunVerifyAgainstSeparate(GgmlType::kQ8_0, 3072, 3072, tokens, seed++,
                                "q8 verify 3072x3072");
-      RunVerifyAgainstSeparate(GgmlType::kQ4_0_ROCMFP4_FAST, 3072, 3072,
-                               tokens, seed++, "fp4 verify 3072x3072");
+      RunVerifyAgainstSeparate(GgmlType::kQ4_0_ROCMFP4_FAST, 3072, 3072, tokens,
+                               seed++, "fp4 verify 3072x3072");
     }
     // LanesPerRow picks 8 and 16 lanes on these widths (40 and 48 blocks).
     RunVerifyAgainstSeparate(GgmlType::kQ8_0, 24, 1280, 5, seed++,
                              "q8 verify 24x1280");
-    RunVerifyAgainstSeparate(GgmlType::kQ4_0_ROCMFP4_FAST, 24, 1536, 7,
-                             seed++, "fp4 verify 24x1536");
+    RunVerifyAgainstSeparate(GgmlType::kQ4_0_ROCMFP4_FAST, 24, 1536, 7, seed++,
+                             "fp4 verify 24x1536");
 
     std::printf("PASS nemochonk.gemv_kernels\n");
   } catch (const std::exception& error) {

@@ -27,9 +27,9 @@ void CheckHip(hipError_t error, const char* operation) {
   }
 }
 
-template <typename T>
+template<typename T>
 class HipBuffer {
- public:
+public:
   explicit HipBuffer(std::size_t count) : count_(count) {
     void* allocation = nullptr;
     CheckHip(hipMalloc(&allocation, bytes()), "hipMalloc");
@@ -50,7 +50,7 @@ class HipBuffer {
     return count_ * sizeof(T);
   }
 
- private:
+private:
   T* data_{nullptr};
   std::size_t count_{0};
 };
@@ -177,29 +177,28 @@ bool RunCase(std::uint32_t hidden, std::uint32_t tokens, std::uint32_t seed,
            "copy g1");
   CheckHip(hipMemcpy(du.get(), u.data(), du.bytes(), hipMemcpyHostToDevice),
            "copy u");
-  CheckHip(hipMemcpy(dmix.get(), mix.data(), dmix.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy mix");
+  CheckHip(
+      hipMemcpy(dmix.get(), mix.data(), dmix.bytes(), hipMemcpyHostToDevice),
+      "copy mix");
 
   const bool ran0 = nc::HcRead(dx.get(), dw0.get(), dg0.get(), dout0.get(),
                                tokens, hidden, kEps, nullptr);
   const bool ran2 =
       nc::HcRead2(dx.get(), dw0.get(), dg0.get(), dout0.get(), dw1.get(),
                   dg1.get(), dout1.get(), tokens, hidden, kEps, nullptr);
-  const bool ran_w =
-      nc::HcWrite(dx.get(), dmix.get(), dw0.get(), du.get(), tokens, hidden,
-                  nullptr);
+  const bool ran_w = nc::HcWrite(dx.get(), dmix.get(), dw0.get(), du.get(),
+                                 tokens, hidden, nullptr);
   CheckHip(hipDeviceSynchronize(), "sync");
 
   std::vector<float> gpu0(static_cast<std::size_t>(tokens) * hidden);
   std::vector<float> gpu1(static_cast<std::size_t>(tokens) * hidden);
   std::vector<float> gpu_x(n);
-  CheckHip(hipMemcpy(gpu0.data(), dout0.get(), dout0.bytes(),
-                     hipMemcpyDeviceToHost),
-           "read 0");
-  CheckHip(hipMemcpy(gpu1.data(), dout1.get(), dout1.bytes(),
-                     hipMemcpyDeviceToHost),
-           "read 1");
+  CheckHip(
+      hipMemcpy(gpu0.data(), dout0.get(), dout0.bytes(), hipMemcpyDeviceToHost),
+      "read 0");
+  CheckHip(
+      hipMemcpy(gpu1.data(), dout1.get(), dout1.bytes(), hipMemcpyDeviceToHost),
+      "read 1");
   CheckHip(hipMemcpy(gpu_x.data(), dx.get(), dx.bytes(), hipMemcpyDeviceToHost),
            "read x");
 
@@ -228,8 +227,7 @@ bool RunFusedCase(std::uint32_t hidden, std::uint32_t tokens,
       MakeValues(static_cast<std::size_t>(tokens) * hidden, seed + 6, 1.0f);
   const std::vector<float> mix = MakeValues(9, seed + 7, 0.6f);
 
-  const std::vector<float> cpu_x =
-      CpuWrite(x, mix, inject, u, tokens, hidden);
+  const std::vector<float> cpu_x = CpuWrite(x, mix, inject, u, tokens, hidden);
   const std::vector<float> cpu0 = CpuRead(cpu_x, rw0, rg0, tokens, hidden);
   const std::vector<float> cpu1 = CpuRead(cpu_x, rw1, rg1, tokens, hidden);
 
@@ -245,69 +243,66 @@ bool RunFusedCase(std::uint32_t hidden, std::uint32_t tokens,
   HipBuffer<float> dout1(static_cast<std::size_t>(tokens) * hidden);
   CheckHip(hipMemcpy(dx.get(), x.data(), dx.bytes(), hipMemcpyHostToDevice),
            "copy x");
-  CheckHip(hipMemcpy(drw0.get(), rw0.data(), drw0.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy rw0");
-  CheckHip(hipMemcpy(drw1.get(), rw1.data(), drw1.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy rw1");
+  CheckHip(
+      hipMemcpy(drw0.get(), rw0.data(), drw0.bytes(), hipMemcpyHostToDevice),
+      "copy rw0");
+  CheckHip(
+      hipMemcpy(drw1.get(), rw1.data(), drw1.bytes(), hipMemcpyHostToDevice),
+      "copy rw1");
   CheckHip(hipMemcpy(dinject.get(), inject.data(), dinject.bytes(),
                      hipMemcpyHostToDevice),
            "copy inject");
-  CheckHip(hipMemcpy(drg0.get(), rg0.data(), drg0.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy rg0");
-  CheckHip(hipMemcpy(drg1.get(), rg1.data(), drg1.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy rg1");
+  CheckHip(
+      hipMemcpy(drg0.get(), rg0.data(), drg0.bytes(), hipMemcpyHostToDevice),
+      "copy rg0");
+  CheckHip(
+      hipMemcpy(drg1.get(), rg1.data(), drg1.bytes(), hipMemcpyHostToDevice),
+      "copy rg1");
   CheckHip(hipMemcpy(du.get(), u.data(), du.bytes(), hipMemcpyHostToDevice),
            "copy u");
-  CheckHip(hipMemcpy(dmix.get(), mix.data(), dmix.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy mix");
+  CheckHip(
+      hipMemcpy(dmix.get(), mix.data(), dmix.bytes(), hipMemcpyHostToDevice),
+      "copy mix");
 
   // Single fused write+read; then put x back and run the paired form.
-  const bool ran1 = nc::HcWriteRead(dx.get(), dmix.get(), dinject.get(),
-                                    du.get(), drw0.get(), drg0.get(),
-                                    dout0.get(), tokens, hidden, kEps,
-                                    nullptr);
+  const bool ran1 =
+      nc::HcWriteRead(dx.get(), dmix.get(), dinject.get(), du.get(), drw0.get(),
+                      drg0.get(), dout0.get(), tokens, hidden, kEps, nullptr);
   CheckHip(hipDeviceSynchronize(), "sync single");
   std::vector<float> gpu0s(static_cast<std::size_t>(tokens) * hidden);
   std::vector<float> gpu_xs(n);
   CheckHip(hipMemcpy(gpu0s.data(), dout0.get(), dout0.bytes(),
                      hipMemcpyDeviceToHost),
            "read single 0");
-  CheckHip(hipMemcpy(gpu_xs.data(), dx.get(), dx.bytes(),
-                     hipMemcpyDeviceToHost),
-           "read single x");
-  const bool ok1 =
-      ran1 && MaxRelativeError(gpu0s, cpu0) <= tolerance &&
-      MaxRelativeError(gpu_xs, cpu_x) <= tolerance;
+  CheckHip(
+      hipMemcpy(gpu_xs.data(), dx.get(), dx.bytes(), hipMemcpyDeviceToHost),
+      "read single x");
+  const bool ok1 = ran1 && MaxRelativeError(gpu0s, cpu0) <= tolerance &&
+                   MaxRelativeError(gpu_xs, cpu_x) <= tolerance;
 
   CheckHip(hipMemcpy(dx.get(), x.data(), dx.bytes(), hipMemcpyHostToDevice),
            "restore x");
-  const bool ran2 = nc::HcWriteRead2(
-      dx.get(), dmix.get(), dinject.get(), du.get(), drw0.get(), drg0.get(),
-      dout0.get(), drw1.get(), drg1.get(), dout1.get(), tokens, hidden, kEps,
-      nullptr);
+  const bool ran2 =
+      nc::HcWriteRead2(dx.get(), dmix.get(), dinject.get(), du.get(),
+                       drw0.get(), drg0.get(), dout0.get(), drw1.get(),
+                       drg1.get(), dout1.get(), tokens, hidden, kEps, nullptr);
   CheckHip(hipDeviceSynchronize(), "sync pair");
 
   std::vector<float> gpu0(static_cast<std::size_t>(tokens) * hidden);
   std::vector<float> gpu1(static_cast<std::size_t>(tokens) * hidden);
   std::vector<float> gpu_x(n);
-  CheckHip(hipMemcpy(gpu0.data(), dout0.get(), dout0.bytes(),
-                     hipMemcpyDeviceToHost),
-           "read 0");
-  CheckHip(hipMemcpy(gpu1.data(), dout1.get(), dout1.bytes(),
-                     hipMemcpyDeviceToHost),
-           "read 1");
+  CheckHip(
+      hipMemcpy(gpu0.data(), dout0.get(), dout0.bytes(), hipMemcpyDeviceToHost),
+      "read 0");
+  CheckHip(
+      hipMemcpy(gpu1.data(), dout1.get(), dout1.bytes(), hipMemcpyDeviceToHost),
+      "read 1");
   CheckHip(hipMemcpy(gpu_x.data(), dx.get(), dx.bytes(), hipMemcpyDeviceToHost),
            "read x");
 
-  const bool ok2 =
-      ran2 && MaxRelativeError(gpu0, cpu0) <= tolerance &&
-      MaxRelativeError(gpu1, cpu1) <= tolerance &&
-      MaxRelativeError(gpu_x, cpu_x) <= tolerance;
+  const bool ok2 = ran2 && MaxRelativeError(gpu0, cpu0) <= tolerance &&
+                   MaxRelativeError(gpu1, cpu1) <= tolerance &&
+                   MaxRelativeError(gpu_x, cpu_x) <= tolerance;
   std::printf(
       "hc fused hidden=%u tokens=%u: read rel %.3e read2 rel %.3e "
       "write rel %.3e (single %.3e)\n",
@@ -352,46 +347,44 @@ bool RunResidualCase(std::uint32_t hidden, std::uint32_t seed,
   HipBuffer<float> dout1(hidden);
   CheckHip(hipMemcpy(dx.get(), x.data(), dx.bytes(), hipMemcpyHostToDevice),
            "copy x");
-  CheckHip(hipMemcpy(drw0.get(), rw0.data(), drw0.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy rw0");
-  CheckHip(hipMemcpy(drw1.get(), rw1.data(), drw1.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy rw1");
+  CheckHip(
+      hipMemcpy(drw0.get(), rw0.data(), drw0.bytes(), hipMemcpyHostToDevice),
+      "copy rw0");
+  CheckHip(
+      hipMemcpy(drw1.get(), rw1.data(), drw1.bytes(), hipMemcpyHostToDevice),
+      "copy rw1");
   CheckHip(hipMemcpy(dinject.get(), inject.data(), dinject.bytes(),
                      hipMemcpyHostToDevice),
            "copy inject");
-  CheckHip(hipMemcpy(drg0.get(), rg0.data(), drg0.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy rg0");
-  CheckHip(hipMemcpy(drg1.get(), rg1.data(), drg1.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy rg1");
+  CheckHip(
+      hipMemcpy(drg0.get(), rg0.data(), drg0.bytes(), hipMemcpyHostToDevice),
+      "copy rg0");
+  CheckHip(
+      hipMemcpy(drg1.get(), rg1.data(), drg1.bytes(), hipMemcpyHostToDevice),
+      "copy rg1");
   CheckHip(hipMemcpy(du.get(), u.data(), du.bytes(), hipMemcpyHostToDevice),
            "copy u");
-  CheckHip(hipMemcpy(dres.get(), res.data(), dres.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy residual");
-  CheckHip(hipMemcpy(dmix.get(), mix.data(), dmix.bytes(),
-                     hipMemcpyHostToDevice),
-           "copy mix");
+  CheckHip(
+      hipMemcpy(dres.get(), res.data(), dres.bytes(), hipMemcpyHostToDevice),
+      "copy residual");
+  CheckHip(
+      hipMemcpy(dmix.get(), mix.data(), dmix.bytes(), hipMemcpyHostToDevice),
+      "copy mix");
 
-  const bool ran1 = nc::HcWriteRead(dx.get(), dmix.get(), dinject.get(),
-                                    du.get(), drw0.get(), drg0.get(),
-                                    dout0.get(), 1, hidden, kEps, nullptr,
-                                    dres.get());
+  const bool ran1 = nc::HcWriteRead(
+      dx.get(), dmix.get(), dinject.get(), du.get(), drw0.get(), drg0.get(),
+      dout0.get(), 1, hidden, kEps, nullptr, dres.get());
   CheckHip(hipDeviceSynchronize(), "sync residual single");
   std::vector<float> gpu0s(hidden);
   std::vector<float> gpu_xs(n);
   CheckHip(hipMemcpy(gpu0s.data(), dout0.get(), dout0.bytes(),
                      hipMemcpyDeviceToHost),
            "read residual single 0");
-  CheckHip(hipMemcpy(gpu_xs.data(), dx.get(), dx.bytes(),
-                     hipMemcpyDeviceToHost),
-           "read residual single x");
-  const bool ok1 =
-      ran1 && MaxRelativeError(gpu0s, cpu0) <= tolerance &&
-      MaxRelativeError(gpu_xs, cpu_x) <= tolerance;
+  CheckHip(
+      hipMemcpy(gpu_xs.data(), dx.get(), dx.bytes(), hipMemcpyDeviceToHost),
+      "read residual single x");
+  const bool ok1 = ran1 && MaxRelativeError(gpu0s, cpu0) <= tolerance &&
+                   MaxRelativeError(gpu_xs, cpu_x) <= tolerance;
 
   CheckHip(hipMemcpy(dx.get(), x.data(), dx.bytes(), hipMemcpyHostToDevice),
            "restore x");
@@ -403,18 +396,17 @@ bool RunResidualCase(std::uint32_t hidden, std::uint32_t seed,
   std::vector<float> gpu0(hidden);
   std::vector<float> gpu1(hidden);
   std::vector<float> gpu_x(n);
-  CheckHip(hipMemcpy(gpu0.data(), dout0.get(), dout0.bytes(),
-                     hipMemcpyDeviceToHost),
-           "read residual 0");
-  CheckHip(hipMemcpy(gpu1.data(), dout1.get(), dout1.bytes(),
-                     hipMemcpyDeviceToHost),
-           "read residual 1");
+  CheckHip(
+      hipMemcpy(gpu0.data(), dout0.get(), dout0.bytes(), hipMemcpyDeviceToHost),
+      "read residual 0");
+  CheckHip(
+      hipMemcpy(gpu1.data(), dout1.get(), dout1.bytes(), hipMemcpyDeviceToHost),
+      "read residual 1");
   CheckHip(hipMemcpy(gpu_x.data(), dx.get(), dx.bytes(), hipMemcpyDeviceToHost),
            "read residual x");
-  const bool ok2 =
-      ran2 && MaxRelativeError(gpu0, cpu0) <= tolerance &&
-      MaxRelativeError(gpu1, cpu1) <= tolerance &&
-      MaxRelativeError(gpu_x, cpu_x) <= tolerance;
+  const bool ok2 = ran2 && MaxRelativeError(gpu0, cpu0) <= tolerance &&
+                   MaxRelativeError(gpu1, cpu1) <= tolerance &&
+                   MaxRelativeError(gpu_x, cpu_x) <= tolerance;
   std::printf(
       "hc residual hidden=%u: read rel %.3e read2 rel %.3e write rel %.3e\n",
       hidden, MaxRelativeError(gpu0, cpu0), MaxRelativeError(gpu1, cpu1),

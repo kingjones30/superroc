@@ -9,10 +9,10 @@
 // are asynchronous on `stream`. A launcher returns false, launching nothing,
 // on an unusable argument or a launch error.
 
-#include <cstdint>
-
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+
+#include <cstdint>
 
 namespace superroc::models::nemochonk::rocm {
 

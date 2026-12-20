@@ -1,6 +1,8 @@
 // The tekken-num3 pre-tokenizer and BPE, checked against token ids produced
 // by the official tokenizer for six strings. Reads the model file and the
 // golden JSON named on the command line; skips (77) without them.
+#include "src/models/qwen/tokenizer.hpp"
+
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -11,7 +13,6 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
-#include "src/models/qwen/tokenizer.hpp"
 
 namespace {
 
@@ -95,8 +96,8 @@ int main(int argc, char** argv) {
       want.push_back(static_cast<TokenId>(id.as_size()));
     }
     const std::vector<TokenId> got = tokenizer->Encode(text);
-    Check(got == want, "'" + text + "': got [" + Join(got) + "], want [" +
-                           Join(want) + "]");
+    Check(got == want,
+          "'" + text + "': got [" + Join(got) + "], want [" + Join(want) + "]");
     if (got == want) {
       ++checked;
     }

@@ -50,8 +50,8 @@ constexpr int kKOffset = rocm::kGdpKOffset;
 constexpr int kVOffset = rocm::kGdpVOffset;
 constexpr int kGateWidth = rocm::kGdpGateWidth;
 constexpr int kBetaWidth = rocm::kGdpBetaWidth;
-constexpr std::size_t kState = static_cast<std::size_t>(kHeads) * kKeyDim *
-                               kValueDim;
+constexpr std::size_t kState =
+    static_cast<std::size_t>(kHeads) * kKeyDim * kValueDim;
 constexpr double kTolerance = 1e-3;
 // Normwise bars for the F16 matrix paths (o, delta state, epilogue).
 constexpr double kNormBar = 2e-3;
@@ -66,7 +66,7 @@ void CheckHip(hipError_t error, const char* operation) {
 
 template<typename T>
 class HipBuffer {
- public:
+public:
   explicit HipBuffer(std::size_t count) : count_(count) {
     void* allocation = nullptr;
     CheckHip(hipMalloc(&allocation, bytes()), "hipMalloc");
@@ -102,27 +102,33 @@ class HipBuffer {
     return host;
   }
 
- private:
+private:
   T* data_{nullptr};
   std::size_t count_{0};
 };
 
-double Silu(double x) { return x / (1.0 + std::exp(-x)); }
-double Sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
-double Softplus(double x) { return x > 20.0 ? x : std::log1p(std::exp(x)); }
+double Silu(double x) {
+  return x / (1.0 + std::exp(-x));
+}
+double Sigmoid(double x) {
+  return 1.0 / (1.0 + std::exp(-x));
+}
+double Softplus(double x) {
+  return x > 20.0 ? x : std::log1p(std::exp(x));
+}
 
 // Everything the test feeds the layer for one token count.
 struct Inputs {
-  std::vector<float> x;          // [T][channels]
-  std::vector<float> weight;     // [channels][4]
-  std::vector<float> conv_state; // [3][channels]
-  std::vector<float> beta_in;    // [T][72]
-  std::vector<float> alpha_in;   // [T][24]
-  std::vector<float> dt_b;       // [24]
-  std::vector<float> ssm_a;      // [24]
+  std::vector<float> x;            // [T][channels]
+  std::vector<float> weight;       // [channels][4]
+  std::vector<float> conv_state;   // [3][channels]
+  std::vector<float> beta_in;      // [T][72]
+  std::vector<float> alpha_in;     // [T][24]
+  std::vector<float> dt_b;         // [24]
+  std::vector<float> ssm_a;        // [24]
   std::vector<float> delta_state;  // [24][64][128]
-  std::vector<float> gate;       // [T][1536]
-  std::vector<float> norm_w;     // [1536]
+  std::vector<float> gate;         // [T][1536]
+  std::vector<float> norm_w;       // [1536]
 };
 
 Inputs MakeInputs(int tokens, std::uint32_t seed) {
@@ -169,8 +175,7 @@ struct CpuOutputs {
 };
 
 CpuOutputs CpuLayer(const Inputs& in, int tokens,
-                    std::vector<double> conv_state,
-                    std::vector<double> state) {
+                    std::vector<double> conv_state, std::vector<double> state) {
   CpuOutputs out;
   out.mixed.assign(static_cast<std::size_t>(tokens) * kChannels, 0.0);
   out.beta.assign(static_cast<std::size_t>(tokens) * kBetaWidth, 0.0);
@@ -219,15 +224,13 @@ CpuOutputs CpuLayer(const Inputs& in, int tokens,
       for (int s = 0; s < kSteps; ++s) {
         normalise(t, kKOffset + s * kQWidth + h * kKeyDim);
       }
-      const std::size_t at =
-          static_cast<std::size_t>(t) * kBetaWidth + h;
+      const std::size_t at = static_cast<std::size_t>(t) * kBetaWidth + h;
       for (int s = 0; s < kSteps; ++s) {
-        out.beta[at + s * kHeads] =
-            Sigmoid(in.beta_in[at + s * kHeads]);
+        out.beta[at + s * kHeads] = Sigmoid(in.beta_in[at + s * kHeads]);
       }
       out.g[static_cast<std::size_t>(t) * kHeads + h] =
-          Softplus(static_cast<double>(in.alpha_in[
-                       static_cast<std::size_t>(t) * kHeads + h]) +
+          Softplus(static_cast<double>(
+                       in.alpha_in[static_cast<std::size_t>(t) * kHeads + h]) +
                    in.dt_b[h]) *
           in.ssm_a[h];
     }
@@ -240,8 +243,8 @@ CpuOutputs CpuLayer(const Inputs& in, int tokens,
       double* S = &state[static_cast<std::size_t>(h) * kValueDim * kKeyDim];
       for (int s = 0; s < kSteps; ++s) {
         const double* k = row + kKOffset + s * kQWidth + h * kKeyDim;
-        const double* v = row + kVOffset + s * kHeads * kValueDim +
-                          h * kValueDim;
+        const double* v =
+            row + kVOffset + s * kHeads * kValueDim + h * kValueDim;
         const double beta =
             out.beta[static_cast<std::size_t>(t) * kBetaWidth + s * kHeads + h];
         for (int j = 0; j < kValueDim; ++j) {
@@ -280,8 +283,7 @@ CpuOutputs CpuLayer(const Inputs& in, int tokens,
       for (int j = 0; j < kValueDim; ++j) {
         const std::size_t gate_at =
             static_cast<std::size_t>(t) * kGateWidth + h * kValueDim + j;
-        const double value =
-            out.o[base + j] * Silu(in.gate[gate_at]);
+        const double value = out.o[base + j] * Silu(in.gate[gate_at]);
         out.epi[gate_at] = value;
         mean += value * value;
       }
@@ -325,8 +327,7 @@ float HalfToFloat(std::uint16_t bits) {
         f <<= 1;
         --e;
       }
-      out = (sign << 31) |
-            (static_cast<std::uint32_t>(e + 127) << 23) |
+      out = (sign << 31) | (static_cast<std::uint32_t>(e + 127) << 23) |
             ((f & 0x3ffu) << 13);
     }
   } else if (exp == 31u) {
@@ -389,13 +390,11 @@ GpuOutputs RunGpu(const Inputs& in, const std::vector<int>& segments,
         d_beta_in.get() + static_cast<std::size_t>(offset) * kBetaWidth;
     float* alpha_in =
         d_alpha_in.get() + static_cast<std::size_t>(offset) * kHeads;
-    float* beta =
-        d_beta.get() + static_cast<std::size_t>(offset) * kBetaWidth;
+    float* beta = d_beta.get() + static_cast<std::size_t>(offset) * kBetaWidth;
     float* g = d_g.get() + static_cast<std::size_t>(offset) * kHeads;
-    float* o = d_o.get() +
-               static_cast<std::size_t>(offset) * kHeads * kValueDim;
-    float* gate =
-        d_gate.get() + static_cast<std::size_t>(offset) * kGateWidth;
+    float* o =
+        d_o.get() + static_cast<std::size_t>(offset) * kHeads * kValueDim;
+    float* gate = d_gate.get() + static_cast<std::size_t>(offset) * kGateWidth;
     float* epi = d_epi.get() + static_cast<std::size_t>(offset) * kGateWidth;
     rocm::GdpConvPrepLauncher(x, d_weight.get(), d_conv.get(), beta_in,
                               alpha_in, d_dt_b.get(), d_a.get(), packed,
@@ -607,7 +606,8 @@ bool SameBits(const char* what, const std::vector<float>& a,
     }
   }
   const bool ok = diffs == 0;
-  std::printf("  bitwise %-12s diffs %zu%s", what, diffs, ok ? " PASS" : " FAIL");
+  std::printf("  bitwise %-12s diffs %zu%s", what, diffs,
+              ok ? " PASS" : " FAIL");
   if (!ok) {
     std::printf(" (first i=%zu %.9g vs %.9g)", first, a[first], b[first]);
   }
@@ -675,9 +675,9 @@ bool CheckSmallFrontBitwise(int tokens, std::uint32_t seed) {
   rocm::GdpConvSiluLauncher(d_x.get(), d_weight.get(), d_conv_old.get(),
                             d_conved_old.get(), d_conv_old.get(), tokens,
                             nullptr);
-  rocm::GdpPrepLauncher(d_conved_old.get(), d_beta_in.get(),
-                        d_alpha_in.get(), d_dt_b.get(), d_a.get(),
-                        d_beta_old.get(), d_g_old.get(), tokens, nullptr);
+  rocm::GdpPrepLauncher(d_conved_old.get(), d_beta_in.get(), d_alpha_in.get(),
+                        d_dt_b.get(), d_a.get(), d_beta_old.get(),
+                        d_g_old.get(), tokens, nullptr);
   // Compare a pair against two independent one-row dispatches. A pair
   // against another pair would miss a shared change to the recurrence.
   if (tokens == 2) {
@@ -689,8 +689,8 @@ bool CheckSmallFrontBitwise(int tokens, std::uint32_t seed) {
     }
   } else {
     rocm::GdpRecurrentLauncher(d_conved_old.get(), d_beta_old.get(),
-                                d_g_old.get(), d_delta_old.get(), d_o_old.get(),
-                                tokens, nullptr);
+                               d_g_old.get(), d_delta_old.get(), d_o_old.get(),
+                               tokens, nullptr);
   }
   rocm::GdpEpilogueLauncher(d_o_old.get(), d_gate.get(), d_norm_w.get(),
                             d_epi_old.get(), tokens, nullptr);
@@ -698,11 +698,11 @@ bool CheckSmallFrontBitwise(int tokens, std::uint32_t seed) {
   rocm::GdpSmallFrontLauncher(
       d_q.get(), d_k.get(), d_v.get(), d_weight.get(), d_conv_new.get(),
       d_beta_in.get(), d_alpha_in.get(), d_dt_b.get(), d_a.get(),
-      d_mixed_new.get(), d_conved_new.get(), d_conv_new.get(),
-      d_beta_new.get(), d_g_new.get(), tokens, nullptr);
+      d_mixed_new.get(), d_conved_new.get(), d_conv_new.get(), d_beta_new.get(),
+      d_g_new.get(), tokens, nullptr);
   rocm::GdpRecurrentLauncher(d_conved_new.get(), d_beta_new.get(),
-                              d_g_new.get(), d_delta_new.get(), d_o_new.get(),
-                              tokens, nullptr);
+                             d_g_new.get(), d_delta_new.get(), d_o_new.get(),
+                             tokens, nullptr);
   rocm::GdpEpilogueLauncher(d_o_new.get(), d_gate.get(), d_norm_w.get(),
                             d_epi_new.get(), tokens, nullptr);
   CheckHip(hipDeviceSynchronize(), "hipDeviceSynchronize");
@@ -716,8 +716,7 @@ bool CheckSmallFrontBitwise(int tokens, std::uint32_t seed) {
   ok = SameBits("beta", d_beta_new.Download(), d_beta_old.Download()) && ok;
   ok = SameBits("g", d_g_new.Download(), d_g_old.Download()) && ok;
   ok = SameBits("o", d_o_new.Download(), d_o_old.Download()) && ok;
-  ok = SameBits("state", d_delta_new.Download(), d_delta_old.Download()) &&
-       ok;
+  ok = SameBits("state", d_delta_new.Download(), d_delta_old.Download()) && ok;
   ok = SameBits("epilogue", d_epi_new.Download(), d_epi_old.Download()) && ok;
   return ok;
 }
@@ -823,8 +822,8 @@ int main() {
       const CpuOutputs cpu = CpuLayer(in, tokens, conv_state, state);
       if (tokens <= 300) {
         std::snprintf(label, sizeof label, "T=%d", tokens);
-        pass = Report(label, RunGpu(in, {tokens}, Recurrence::kPerToken),
-                      cpu, true) &&
+        pass = Report(label, RunGpu(in, {tokens}, Recurrence::kPerToken), cpu,
+                      true) &&
                pass;
       }
       std::snprintf(label, sizeof label, "T=%d chunked", tokens);
@@ -845,8 +844,9 @@ int main() {
       pass = Report("T=300 split 100+1+199", whole, cpu, false) && pass;
       const GpuOutputs chunked_split =
           RunGpu(in, {100, 1, 199}, Recurrence::kChunked);
-      pass = Report("T=300 split 100+1+199 chunked", chunked_split, cpu, false) &&
-             pass;
+      pass =
+          Report("T=300 split 100+1+199 chunked", chunked_split, cpu, false) &&
+          pass;
     }
     // Small verify front end vs the two-step chain, bit for bit.
     for (int tokens : {2, 7}) {

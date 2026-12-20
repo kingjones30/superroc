@@ -1,11 +1,11 @@
 #include "src/cli/serve/nemochonk_text_runner.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
-#include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <span>
@@ -108,12 +108,13 @@ std::vector<std::uint8_t> NemochonkCompatibilityIdentity(
            << "position_policy=absolute-v1\n"
            << "adapters=none\n";
   // Approximate variants must never inherit a full-model continuation.
-  for (const auto* name : {"SUPERROC_NEMO_PREFILL_MASS",
-                           "SUPERROC_NEMO_VERIFY_KEEP",
-                           "SUPERROC_NEMO_SHORT_HEAD"}) {
-    const char* value=core::GetEnv(name);
+  for (const auto* name :
+       {"SUPERROC_NEMO_PREFILL_MASS", "SUPERROC_NEMO_VERIFY_KEEP",
+        "SUPERROC_NEMO_SHORT_HEAD"}) {
+    const char* value = core::GetEnv(name);
     if (value && *value)
-      identity << name << '=' << std::strlen(value) << ':' << std::string_view(value).substr(0, 2) << '\n';
+      identity << name << '=' << std::strlen(value) << ':'
+               << std::string_view(value).substr(0, 2) << '\n';
   }
   if (core::CanonicalCacheOn()) {
     identity << "prompt_cache=canonical-v1\n";
@@ -128,9 +129,9 @@ std::vector<std::uint8_t> NemochonkCompatibilityIdentity(
 /// trailing prediction block's rows stay zero). Mirrors the engine's own
 /// SessionBytes formula so the snapshot capacity claim matches what the
 /// snapshots reserve.
-std::size_t NemochonkSnapshotEstimate(const models::nemochonk::NemoChonkConfig& c,
-                                      std::uint64_t position,
-                                      std::uint64_t vocab) {
+std::size_t NemochonkSnapshotEstimate(
+    const models::nemochonk::NemoChonkConfig& c, std::uint64_t position,
+    std::uint64_t vocab) {
   std::uint64_t bytes = 2 * kNemochonkPersistentSnapshotHeaderBytes;
   bytes += vocab * sizeof(float);
   bytes += static_cast<std::uint64_t>(c.hyper_connection_count) *
@@ -139,8 +140,7 @@ std::size_t NemochonkSnapshotEstimate(const models::nemochonk::NemoChonkConfig& 
     if (c.IsGdp(b)) {
       const std::uint64_t heads = c.ssm_group_count;
       const std::uint64_t key_dim = c.ssm_state_size;
-      const std::uint64_t value_dim =
-          heads == 0 ? 0 : c.ssm_inner_size / heads;
+      const std::uint64_t value_dim = heads == 0 ? 0 : c.ssm_inner_size / heads;
       const std::uint64_t q_width = heads * key_dim;
       const std::uint64_t channels = 4 * q_width + 3 * c.ssm_inner_size;
       bytes += (static_cast<std::uint64_t>(c.ssm_conv_kernel) - 1) * channels *
@@ -194,7 +194,8 @@ NemochonkPayloadFields ValidateNemochonkPayloadHeader(
       GetU<std::uint32_t>(payload, 8) != kNemochonkPayloadVersion ||
       GetU<std::uint32_t>(payload, 12) !=
           kNemochonkPersistentSnapshotHeaderBytes) {
-    throw std::invalid_argument("nemochonk persistent snapshot header is invalid");
+    throw std::invalid_argument(
+        "nemochonk persistent snapshot header is invalid");
   }
   const std::uint64_t position = GetU<std::uint64_t>(payload, 16);
   const std::uint64_t image_bytes = GetU<std::uint64_t>(payload, 24);
@@ -299,7 +300,8 @@ unsigned NemochonkRunnerState::DraftPolicy::Choose() const noexcept {
   const auto& h = history[last_hit];
   // Alternate four samples per arm, then recheck the other depth every
   // sixteen visits. Compare pooled committed tokens / elapsed time.
-  if (h.rounds < 8) return 1 + (h.rounds & 1u);
+  if (h.rounds < 8)
+    return 1 + (h.rounds & 1u);
   const auto& one = h.arm[0];
   const auto& two = h.arm[1];
   const bool deeper = two.tokens * one.ms > one.tokens * two.ms;
@@ -307,8 +309,9 @@ unsigned NemochonkRunnerState::DraftPolicy::Choose() const noexcept {
   return deeper != explore ? 2u : 1u;
 }
 
-void NemochonkRunnerState::DraftPolicy::Observe(
-    unsigned depth, unsigned committed, double ms) noexcept {
+void NemochonkRunnerState::DraftPolicy::Observe(unsigned depth,
+                                                unsigned committed,
+                                                double ms) noexcept {
   auto& h = history[last_hit];
   auto& a = h.arm[depth - 1];
   // Discount both sums equally. Charge the requested depth even if
@@ -344,8 +347,11 @@ NemochonkTextRunner::NemochonkTextRunner(
     std::uint32_t depth, std::uint32_t draft_limit)
     : model_(std::move(model)),
       tokenizer_(std::move(tokenizer)),
-      max_context_(max_context), depth_(depth), draft_limit_(draft_limit) {
-  if (depth > 7) throw std::invalid_argument("nemochonk MTP depth exceeds 7");
+      max_context_(max_context),
+      depth_(depth),
+      draft_limit_(draft_limit) {
+  if (depth > 7)
+    throw std::invalid_argument("nemochonk MTP depth exceeds 7");
   if (!model_ || !tokenizer_) {
     throw std::invalid_argument("nemochonk: model and tokenizer are required");
   }
@@ -459,8 +465,7 @@ NemochonkTextRunner::RenderAndTokenize(const ChatRequest& request) const {
   // register them, so text would split them). The template is applied to
   // plain messages; serving-side structured output has no schema to render.
   if (request.response_format) {
-    throw std::invalid_argument(
-        "nemochonk: response_format is not supported");
+    throw std::invalid_argument("nemochonk: response_format is not supported");
   }
   const auto options =
       tokenization::ResolveNemoChonkChatOptions(request.reasoning, true);
@@ -532,7 +537,8 @@ std::unique_ptr<TextRunnerState> NemochonkTextRunner::CreateState() const {
 }
 
 void NemochonkTextRunner::SetPromptContext(
-    TextRunnerState& state, std::shared_ptr<const TextPromptContext> context) const {
+    TextRunnerState& state,
+    std::shared_ptr<const TextPromptContext> context) const {
   TextModelRunner::SetPromptContext(state, std::move(context));
   // Exact live cache hits can skip Prefill and snapshot restore altogether.
   RequireNemochonkState(state).policy.Reset();
@@ -575,8 +581,8 @@ TextPrefillStep NemochonkTextRunner::Prefill(
     };
     if (direct) {
       // Process the previous frontier before Forward reuses the scratch.
-      if ((!s.hidden.empty() && !session.PrimeMtp(
-               s.hidden, prompt.subspan(offset, 1), &error)) ||
+      if ((!s.hidden.empty() &&
+           !session.PrimeMtp(s.hidden, prompt.subspan(offset, 1), &error)) ||
           !session.ForwardPrimed(prompt.subspan(offset, take), &out, publish,
                                  &error))
         throw std::runtime_error("nemochonk device prime failed: " + error);
@@ -592,14 +598,16 @@ TextPrefillStep NemochonkTextRunner::Prefill(
       const auto h = out.hidden.size();
       if (!h || out.rows.size() != take * h)
         throw std::runtime_error("nemochonk missing prefill rows");
-      if ((!s.hidden.empty() && !session.PrimeMtp(
-               s.hidden, prompt.subspan(offset, 1), &error)) ||
-          !session.PrimeMtp(std::span<const float>(out.rows).first((take - 1) * h),
-                            prompt.subspan(offset + 1, take - 1), &error)) {
+      if ((!s.hidden.empty() &&
+           !session.PrimeMtp(s.hidden, prompt.subspan(offset, 1), &error)) ||
+          !session.PrimeMtp(
+              std::span<const float>(out.rows).first((take - 1) * h),
+              prompt.subspan(offset + 1, take - 1), &error)) {
         throw std::runtime_error("nemochonk MTP prime failed: " + error);
       }
     }
-    if (depth_) s.hidden = std::move(out.hidden);
+    if (depth_)
+      s.hidden = std::move(out.hidden);
   }
   s.set_position(session.Position());
 
@@ -607,8 +615,7 @@ TextPrefillStep NemochonkTextRunner::Prefill(
   step.consumed_tokens = take;
   // Decode-ready only at the prompt frontier: the scheduler requires
   // decode_ready == (offset + consumed == prompt.size()).
-  step.decode_ready =
-      end == prompt.size() && take != 0 && !s.logits().empty();
+  step.decode_ready = end == prompt.size() && take != 0 && !s.logits().empty();
   return step;
 }
 
@@ -616,13 +623,14 @@ TextDecodeSelection NemochonkTextRunner::SelectNext(
     TextRunnerState& state, sampling::SamplerState& sampler) const {
   NemochonkRunnerState& s = RequireNemochonkState(state);
   const auto& cfg = sampler.config();
-  if (s.retained && cfg.can_use_unmodified_argmax() && !cfg.reasoning_loop_guard &&
-      !cfg.reasoning_word_ban && !sampler.logprobs_enabled() &&
-      sampler.CanSelectArgmax(*s.retained)) {
+  if (s.retained && cfg.can_use_unmodified_argmax() &&
+      !cfg.reasoning_loop_guard && !cfg.reasoning_word_ban &&
+      !sampler.logprobs_enabled() && sampler.CanSelectArgmax(*s.retained)) {
     const auto token = *s.retained;
     if (s.stop_at_eos() && tokenizer_->IsStopToken(token))
       return TextDecodeSelection{true, 0, {}};
-    return TextDecodeSelection{false, token, tokenizer_->DecodeTokenCopy(token)};
+    return TextDecodeSelection{false, token,
+                               tokenizer_->DecodeTokenCopy(token)};
   }
   if (s.logits().empty()) {
     throw std::runtime_error("nemochonk: SelectNext with no logits");
@@ -634,12 +642,11 @@ TextDecodeSelection NemochonkTextRunner::SelectNext(
   }
   std::optional<sampling::CapturedTokenLogprobs> logprobs;
   if (sampler.logprobs_enabled()) {
-    logprobs = sampler.CaptureLogprobs(s.logits(), token,
-                                       sampler.logprobs_top_n());
+    logprobs =
+        sampler.CaptureLogprobs(s.logits(), token, sampler.logprobs_top_n());
     logprobs->text = tokenizer_->DecodeTokenCopy(token);
   }
-  return TextDecodeSelection{false, token,
-                             tokenizer_->DecodeTokenCopy(token),
+  return TextDecodeSelection{false, token, tokenizer_->DecodeTokenCopy(token),
                              std::move(logprobs)};
 }
 
@@ -661,10 +668,11 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
   // actual target draw pending for the next step, without consuming a
   // second random value.
   const bool stochastic = cfg.uses_random_sampling() && !cfg.constraint &&
-      !cfg.reasoning_budget && !cfg.penalties_enabled();
+                          !cfg.reasoning_budget && !cfg.penalties_enabled();
   const bool plain = (cfg.can_use_unmodified_argmax() || stochastic) &&
-      !cfg.reasoning_loop_guard && !cfg.reasoning_word_ban &&
-      !sampler.ForcedToken().has_value() && !sampler.logprobs_enabled();
+                     !cfg.reasoning_loop_guard && !cfg.reasoning_word_ban &&
+                     !sampler.ForcedToken().has_value() &&
+                     !sampler.logprobs_enabled();
   using Clock = std::chrono::steady_clock;
   static const bool adaptive = [] {
     const char* flag = core::GetEnv("SUPERROC_NEMO_ADAPT");
@@ -686,9 +694,8 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
   const auto depth = adapt ? (can_compare ? s.policy.Choose() : 1u) : depth_;
   // A restored snapshot carries logits but no hidden frontier. A normal
   // step regenerates that row. Never draft from stale request state.
-  if (!plain || depth == 0 || s.hidden.empty() ||
-      max_tokens <= depth || room <= depth ||
-      (draft_limit_ && session.Position() >= draft_limit_)) {
+  if (!plain || depth == 0 || s.hidden.empty() || max_tokens <= depth ||
+      room <= depth || (draft_limit_ && session.Position() >= draft_limit_)) {
     Advance(state, first.token);
     return step;
   }
@@ -713,17 +720,17 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
   }();
   // All linear rows have a complete logits_rows slot. A sampled pass keeps
   // the host logits too, including the rejection frontier.
-  const bool sample_prior = stochastic &&
-      (depth == 1 || (multi_prior && !branch && depth <= 3)) && sample_prior_env &&
-                            std::string_view(sample_prior_env) == "1";
+  const bool sample_prior =
+      stochastic && (depth == 1 || (multi_prior && !branch && depth <= 3)) &&
+      sample_prior_env && std::string_view(sample_prior_env) == "1";
   const bool reuse_greedy = retain && s.retained.has_value();
-  const bool reuse_sample = sample_prior &&
-      s.logits().size() == model_->config().vocab_size;
+  const bool reuse_sample =
+      sample_prior && s.logits().size() == model_->config().vocab_size;
   const bool reuse = reuse_greedy || reuse_sample;
   // Sampled reuse still carries host logits so a stale device prior can
   // upload the unmodified frontier instead of failing the draft.
-  const auto prior = reuse_greedy ? std::span<const float>{} :
-                                    std::span<const float>(s.logits());
+  const auto prior = reuse_greedy ? std::span<const float>{}
+                                  : std::span<const float>(s.logits());
   models::nemochonk::Session::LeafProposal leaf;
   unsigned sibling = ~0u;
   if (!session.DraftChainTokens(s.hidden, first.token, depth, &chain, &error,
@@ -735,7 +742,8 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
   if (leaf.valid) {
     // Fixed point CDF makes each q exactly representable as a float.
     // The draw and the residual must use precisely the same distribution.
-    const float peak = *std::max_element(std::begin(leaf.scores), std::end(leaf.scores));
+    const float peak =
+        *std::max_element(std::begin(leaf.scores), std::end(leaf.scores));
     double total = 0;
     double cdf[16];
     for (unsigned i = 0; i < 16; ++i) {
@@ -748,25 +756,30 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
     for (unsigned i = 0; i < 16; ++i) {
       const unsigned end = static_cast<unsigned>(cdf[i] / total * scale);
       q[i] = static_cast<float>(end - prev) / scale;
-      if (draw >= prev && draw < end) pick = i;
+      if (draw >= prev && draw < end)
+        pick = i;
       prev = end;
     }
     chain.back() = leaf.ids[pick];
   }
   const auto path = chain.size();
   const bool fork = sibling != ~0u;
-  if (fork) chain.push_back(sibling);
+  if (fork)
+    chain.push_back(sibling);
   const auto drafted = timing ? Clock::now() : Clock::time_point{};
   // This is a heuristic screen. Keep it out of unfiltered sampling,
   // constraints, logprobs, trees, and every default configuration.
   static const float screen_margin = [] {
     const char* e = core::GetEnv("SUPERROC_NEMO_SHORT_HEAD");
-    if (e && std::string_view(e) == "10") return 10.0F;
-    if (e && std::string_view(e) == "14") return 14.0F;
+    if (e && std::string_view(e) == "10")
+      return 10.0F;
+    if (e && std::string_view(e) == "14")
+      return 14.0F;
     return 0.0F;
   }();
-  const bool eligible = !fork && (retain || (stochastic && cfg.min_p >= 0.005F &&
-                                             cfg.temperature <= 1 && cfg.min_keep <= 1));
+  const bool eligible =
+      !fork && (retain || (stochastic && cfg.min_p >= 0.005F &&
+                           cfg.temperature <= 1 && cfg.min_keep <= 1));
   if (!session.Verify(chain, &pass, &error, !retain, fork,
                       eligible ? screen_margin : 0.0F)) {
     throw std::runtime_error("nemochonk verify failed: " + error);
@@ -787,7 +800,8 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
     if (retain) {
       target = pass.argmax[accepted];
     } else {
-      const auto row = logits.subspan(static_cast<std::size_t>(accepted) * vocab, vocab);
+      const auto row =
+          logits.subspan(static_cast<std::size_t>(accepted) * vocab, vocab);
       if (leaf.valid && accepted + 2 == path) {
         // Maximal coupling. Accept mass min(p,q), then draw any correction
         // from (p-q)+. This uses the target's full filtered distribution.
@@ -801,7 +815,8 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
     }
     alternate = fork && accepted + 2 == path && target == sibling;
     if (!alternate && target != chain[accepted + 1]) {
-      if (stochastic) sampler.DeferSample(target);
+      if (stochastic)
+        sampler.DeferSample(target);
       break;
     }
     if (s.stop_at_eos() && tokenizer_->IsStopToken(target)) {
@@ -809,7 +824,8 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
       step.stop = true;
       break;
     }
-    step.selections.push_back({false, target, tokenizer_->DecodeTokenCopy(target)});
+    step.selections.push_back(
+        {false, target, tokenizer_->DecodeTokenCopy(target)});
     ++accepted;
   }
   if (!session.CommitVerify(accepted, &error, alternate,
@@ -830,22 +846,25 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
   s.hidden.assign(pass.rows.begin() + frontier * h,
                   pass.rows.begin() + (frontier + 1) * h);
   s.set_position(session.Position());
-  const auto done = (timing || can_compare) ? Clock::now() : Clock::time_point{};
+  const auto done =
+      (timing || can_compare) ? Clock::now() : Clock::time_point{};
   if (can_compare) {
-    const double ms = std::chrono::duration<double, std::milli>(done - begin).count();
+    const double ms =
+        std::chrono::duration<double, std::milli>(done - begin).count();
     s.policy.Observe(depth, accepted + 1, ms);
     if (timing) {
-      std::fprintf(stderr, "ADAPT depth=%u committed=%u ms=%.6f\n",
-                   depth, accepted + 1, ms);
+      std::fprintf(stderr, "ADAPT depth=%u committed=%u ms=%.6f\n", depth,
+                   accepted + 1, ms);
     }
   }
   if (timing) {
     auto ms = [](auto end, auto start) {
-      return std::chrono::duration<double,std::milli>(end-start).count();
+      return std::chrono::duration<double, std::milli>(end - start).count();
     };
     std::fprintf(stderr, "ROUND %d %zu %d %u %d %.6f %.6f %.6f\n",
-        int(stochastic), chain.size(), int(fork), accepted, int(alternate),
-        ms(drafted,started), ms(verified,drafted), ms(done,verified));
+                 int(stochastic), chain.size(), int(fork), accepted,
+                 int(alternate), ms(drafted, started), ms(verified, drafted),
+                 ms(done, verified));
   }
   step.draft_rounds = 1;
   step.draft_tokens = chain.size() - 1;
@@ -862,7 +881,8 @@ void NemochonkTextRunner::Advance(TextRunnerState& state,
   if (!s.session().Forward(one, &out, false, &error)) {
     throw std::runtime_error("nemochonk advance failed: " + error);
   }
-  if (depth_) s.hidden = std::move(out.hidden);
+  if (depth_)
+    s.hidden = std::move(out.hidden);
   s.set_logits(std::move(out.logits));
   s.set_position(s.session().Position());
 }
@@ -887,7 +907,8 @@ std::size_t NemochonkTextRunner::SnapshotPayloadBytes(
   const auto wire = CheckedAdd(
       CheckedAdd(kNemochonkPersistentSnapshotHeaderBytes, logits_bytes),
       image_bytes);
-  return CoupledSampling() ? CheckedAdd(wire, s.hidden.size() * sizeof(float)) : wire;
+  return CoupledSampling() ? CheckedAdd(wire, s.hidden.size() * sizeof(float))
+                           : wire;
 }
 
 std::unique_ptr<TextRunnerSnapshot> NemochonkTextRunner::Snapshot(
@@ -901,12 +922,13 @@ std::unique_ptr<TextRunnerSnapshot> NemochonkTextRunner::Snapshot(
   auto bytes = BuildNemochonkPayload(*model_, s);
   auto result = std::make_unique<NemochonkRunnerSnapshot>(
       model_, std::move(bytes), s.session().Position());
-  if (CoupledSampling()) result->hidden = s.hidden;
+  if (CoupledSampling())
+    result->hidden = s.hidden;
   return result;
 }
 
-void NemochonkTextRunner::RestoreOrFork(TextRunnerState& state,
-                                        const TextRunnerSnapshot& snapshot) const {
+void NemochonkTextRunner::RestoreOrFork(
+    TextRunnerState& state, const TextRunnerSnapshot& snapshot) const {
   const auto* nemochonk_snapshot =
       dynamic_cast<const NemochonkRunnerSnapshot*>(&snapshot);
   if (nemochonk_snapshot == nullptr ||
@@ -922,8 +944,8 @@ void NemochonkTextRunner::RestoreOrFork(TextRunnerState& state,
     restored.hidden = nemochonk_snapshot->hidden;
   } catch (const std::exception& e) {
     restored.Invalidate();
-    throw std::runtime_error(std::string("nemochonk snapshot restore failed: ") +
-                             e.what());
+    throw std::runtime_error(
+        std::string("nemochonk snapshot restore failed: ") + e.what());
   }
   if (restored.session().Position() != nemochonk_snapshot->position) {
     restored.Invalidate();
@@ -959,9 +981,10 @@ std::size_t NemochonkTextRunner::SerializePersistentSnapshot(
     throw std::invalid_argument(
         "nemochonk persistent snapshot serialization failed");
   }
-  std::memcpy(destination.data(),
-              static_cast<const NemochonkRunnerSnapshot&>(snapshot).bytes.data(),
-              bytes);
+  std::memcpy(
+      destination.data(),
+      static_cast<const NemochonkRunnerSnapshot&>(snapshot).bytes.data(),
+      bytes);
   return bytes;
 }
 

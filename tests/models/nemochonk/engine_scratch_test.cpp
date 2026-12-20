@@ -37,9 +37,8 @@ int main() {
   const std::uint32_t hidden = 3072;
   const std::uint32_t dense_ff = 12288;
   const std::uint32_t shared_ff = 4096;
-  const std::uint32_t width =
-      superroc::models::nemochonk::ScratchStagingWidth(hidden, dense_ff,
-                                                       shared_ff);
+  const std::uint32_t width = superroc::models::nemochonk::ScratchStagingWidth(
+      hidden, dense_ff, shared_ff);
   std::printf("staging width %u\n", width);
 
   // Every width engine.cpp casts into scratch.fp16x.

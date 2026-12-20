@@ -16,7 +16,8 @@
 /// The write mixes the three streams with a learned 3x3 matrix, adds the
 /// block output to each stream and leaves the result in place:
 ///
-///   write(M, w, u): X'[t][s][i] = sum_k M[s*3 + k] * X[t][k][i] + w[s] * u[t][i]
+///   write(M, w, u): X'[t][s][i] = sum_k M[s*3 + k] * X[t][k][i] + w[s] *
+///   u[t][i]
 ///
 /// Every pointer is
 /// a device pointer, the arithmetic is float32, and the launches are
@@ -62,10 +63,9 @@ bool HcWriteRead(float* x, const float* mix, const float* inject,
 /// Fused write + paired read in one launch: HcWrite followed by HcRead2.
 bool HcWriteRead2(float* x, const float* mix, const float* inject,
                   const float* u, const float* rw0, const float* rg0,
-                  float* out0, const float* rw1, const float* rg1,
-                  float* out1, std::uint32_t tokens, std::uint32_t hidden,
-                  float eps, hipStream_t stream,
-                  const float* residual = nullptr);
+                  float* out0, const float* rw1, const float* rg1, float* out1,
+                  std::uint32_t tokens, std::uint32_t hidden, float eps,
+                  hipStream_t stream, const float* residual = nullptr);
 
 }  // namespace superroc::models::nemochonk::rocm
 

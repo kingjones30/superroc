@@ -31,14 +31,22 @@ struct NemoChonkControlToken {
 };
 
 inline constexpr NemoChonkControlToken kNemoChonkControlTokens[] = {
-    {"<s>", 1},               {"</s>", 2},
-    {"[INST]", 3},            {"[/INST]", 4},
-    {"[AVAILABLE_TOOLS]", 5}, {"[/AVAILABLE_TOOLS]", 6},
-    {"[TOOL_RESULTS]", 7},    {"[/TOOL_RESULTS]", 8},
-    {"[TOOL_CALLS]", 9},      {"[IMG]", 10},
-    {"[SYSTEM_PROMPT]", 17},  {"[/SYSTEM_PROMPT]", 18},
-    {"[ARGS]", 32},           {"[THINK]", 34},
-    {"[/THINK]", 35},         {"[MODEL_SETTINGS]", 36},
+    {"<s>", 1},
+    {"</s>", 2},
+    {"[INST]", 3},
+    {"[/INST]", 4},
+    {"[AVAILABLE_TOOLS]", 5},
+    {"[/AVAILABLE_TOOLS]", 6},
+    {"[TOOL_RESULTS]", 7},
+    {"[/TOOL_RESULTS]", 8},
+    {"[TOOL_CALLS]", 9},
+    {"[IMG]", 10},
+    {"[SYSTEM_PROMPT]", 17},
+    {"[/SYSTEM_PROMPT]", 18},
+    {"[ARGS]", 32},
+    {"[THINK]", 34},
+    {"[/THINK]", 35},
+    {"[MODEL_SETTINGS]", 36},
     {"[/MODEL_SETTINGS]", 37},
 };
 
@@ -126,8 +134,7 @@ struct NemoChonkOutput {
 /// every template control string is written as its control id.
 [[nodiscard]] std::optional<std::string> NemoChonkRender(
     std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
-    const NemoChonkChatOptions& options = {},
-    std::string* error_msg = nullptr);
+    const NemoChonkChatOptions& options = {}, std::string* error_msg = nullptr);
 
 /// Renders and tokenizes. The bos the template starts with is a control id;
 /// Encode never adds one.
@@ -174,7 +181,8 @@ struct NemoChonkOutput {
   }
   output.content = std::string(text.substr(0, first_call));
   std::size_t position = first_call;
-  while (position < text.size() && text.substr(position).starts_with(kCallOpen)) {
+  while (position < text.size() &&
+         text.substr(position).starts_with(kCallOpen)) {
     const std::size_t call_begin = position;
     position += kCallOpen.size();
     const std::size_t args = text.find(kArgsOpen, position);
@@ -190,16 +198,13 @@ struct NemoChonkOutput {
     const std::size_t next_call = text.find(kCallOpen, args_begin);
     const std::size_t args_end =
         next_call == std::string_view::npos ? text.size() : next_call;
-    std::string_view raw =
-        text.substr(args_begin, args_end - args_begin);
-    while (!raw.empty() &&
-           (raw.front() == ' ' || raw.front() == '\n' ||
-            raw.front() == '\r' || raw.front() == '\t')) {
+    std::string_view raw = text.substr(args_begin, args_end - args_begin);
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\n' ||
+                            raw.front() == '\r' || raw.front() == '\t')) {
       raw.remove_prefix(1);
     }
-    while (!raw.empty() &&
-           (raw.back() == ' ' || raw.back() == '\n' || raw.back() == '\r' ||
-            raw.back() == '\t')) {
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\n' ||
+                            raw.back() == '\r' || raw.back() == '\t')) {
       raw.remove_suffix(1);
     }
     call.arguments_json = std::string(raw);

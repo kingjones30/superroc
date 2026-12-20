@@ -435,8 +435,7 @@ void DequantizeMXFP4(const void* src, float* dst, std::size_t k) {
     const std::size_t base = b * 32;
     for (std::size_t j = 0; j < 16; ++j) {
       const std::uint8_t packed = blocks[b].qs[j];
-      dst[base + j] =
-          scale * static_cast<float>(kValuesMxfp4[packed & 0x0FU]);
+      dst[base + j] = scale * static_cast<float>(kValuesMxfp4[packed & 0x0FU]);
       dst[base + j + 16] =
           scale * static_cast<float>(kValuesMxfp4[packed >> 4U]);
     }

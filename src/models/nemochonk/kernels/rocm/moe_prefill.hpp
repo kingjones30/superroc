@@ -67,18 +67,18 @@ inline constexpr std::uint32_t kMoePrefillPairTile = 128;
 /// calls (all launches are stream-ordered, the buffer must simply outlive
 /// them).
 struct MoePrefillWork {
-  float* logits;               ///< [tokens][512] router logits
-  std::int32_t* ids;           ///< [tokens][10] selected experts
-  float* weights;              ///< [tokens][10] normalised expert weights
-  std::int32_t* counts;        ///< [512] pairs per expert
-  std::uint32_t* chosen;       ///< [512][ceil(tokens/32)] token-chosen bits
-  std::int32_t* off;           ///< [513] exclusive prefix of counts
-  std::int32_t* tiles;         ///< [513] exclusive prefix of 128-pair groups
+  float* logits;                ///< [tokens][512] router logits
+  std::int32_t* ids;            ///< [tokens][10] selected experts
+  float* weights;               ///< [tokens][10] normalised expert weights
+  std::int32_t* counts;         ///< [512] pairs per expert
+  std::uint32_t* chosen;        ///< [512][ceil(tokens/32)] token-chosen bits
+  std::int32_t* off;            ///< [513] exclusive prefix of counts
+  std::int32_t* tiles;          ///< [513] exclusive prefix of 128-pair groups
   std::int32_t* token_of_pair;  ///< [pairs] token of each sorted position
-  std::int32_t* pos_of_pair;   ///< [pairs] sorted position of (token, slot)
-  std::uint8_t* qz;            ///< f16 z, 16-pair tiles, 24 blocks each
-  std::uint8_t* qh;            ///< int8 act(up) + f32 scales, 16-pair tiles
-  std::uint16_t* down_out;     ///< [pairs][768] f16 down outputs, sorted order
+  std::int32_t* pos_of_pair;    ///< [pairs] sorted position of (token, slot)
+  std::uint8_t* qz;             ///< f16 z, 16-pair tiles, 24 blocks each
+  std::uint8_t* qh;             ///< int8 act(up) + f32 scales, 16-pair tiles
+  std::uint16_t* down_out;      ///< [pairs][768] f16 down outputs, sorted order
 };
 
 /// Device bytes MoePrefill needs for `tokens` tokens. Upper bound over
@@ -95,8 +95,7 @@ MoePrefillWork MoePrefillMakeWork(void* buffer, std::uint32_t tokens);
 /// and is left valid for inspection.
 bool MoePrefillRouter(const float* sc, const std::uint16_t* gate_f16,
                       const float* bias, float* logits, std::int32_t* ids,
-                      float* weights, std::uint32_t tokens,
-                      hipStream_t stream);
+                      float* weights, std::uint32_t tokens, hipStream_t stream);
 
 /// Router logits stage alone: the f16 WMMA GEMM ([tokens x 3072] x
 /// [3072 x 512], f32 accumulation) that ranks the experts. The top-10
@@ -110,9 +109,8 @@ bool MoePrefillRouterGemm(const float* sc, const std::uint16_t* gate_f16,
 /// ranking produced by MoePrefillRouterGemm): ids [tokens][10],
 /// weights [tokens][10].
 bool MoePrefillTopk(const float* sc, const std::uint16_t* gate_f16,
-                    const float* bias, const float* logits,
-                    std::int32_t* ids, float* weights, std::uint32_t tokens,
-                    hipStream_t stream);
+                    const float* bias, const float* logits, std::int32_t* ids,
+                    float* weights, std::uint32_t tokens, hipStream_t stream);
 
 /// Resets the router fallback counter (tokens whose approximate margin was
 /// inconclusive and forced the all-512 exact recheck). Diagnostic for the
@@ -142,11 +140,13 @@ bool PackExpertPanels(const void* src, void* dst, unsigned rows, unsigned cols,
                       hipStream_t stream);
 
 bool MoePrefillExpertsUp(const void* up_exps, const MoePrefillWork& work,
-                         std::uint32_t tokens, hipStream_t stream, bool panel = false);
+                         std::uint32_t tokens, hipStream_t stream,
+                         bool panel = false);
 
 /// Grouped down GEMM into work.down_out (per sorted pair, f16).
 bool MoePrefillExpertsDown(const void* down_exps, const MoePrefillWork& work,
-                           std::uint32_t tokens, hipStream_t stream, bool panel = false);
+                           std::uint32_t tokens, hipStream_t stream,
+                           bool panel = false);
 
 /// Weighted combine + rmsnorm * routed_norm into out[t][768].
 bool MoePrefillCombine(const MoePrefillWork& work, const float* routed_norm,
