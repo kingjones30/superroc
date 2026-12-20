@@ -1,6 +1,6 @@
 # Inkling 2 Mini, ROCmFP4 A4H8X
 
-> **Super Roc 0.26.6 in Lemonade on Strix Halo** (Ryzen AI Max+ 395, gfx1151, 128 GiB): prompt processing **2,340 tok/s** on 15,900- to 22,400-token
+> **Super Roc 0.26.6 in Lemonade on Strix Halo** (Ryzen AI Max+ 395, gfx1151, 128 GiB): prompt processing **2,427 tok/s** (ROCm 7.13 build) on 15,900- to 22,400-token
 > prompts and generation **69.9 tok/s**, medians of three first-run requests (nothing from the prompt cache), with the DSpark
 > drafter (7 draft tokens) and the full 1,048,576-token context. Earlier measurements below keep their own release and setup.
 

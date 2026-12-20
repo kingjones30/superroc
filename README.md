@@ -287,7 +287,7 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | Flint 1.1 40B-A2.5B Uncensored | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-1.1-Uncensored-40B-A2.5B-ROCmFP4-GGUF) | Flint DFlash2 (`--recipe tuned`) | 3,271.9 ¹¹ | 100.2 ¹¹ | — | [card](docs/models/flint-1.1/README.md) |
 | Flint 1.1 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,825 ¹ | 69.9 ¹ | — | [card](docs/models/flint-1.1/README.md) |
 | Flint 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,753 ¹ | 69.2 ¹ | — | [card](docs/models/flint/README.md) |
-| Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0, 7 draft tokens | 2,339.6 ¹¹ | 69.9 ¹¹ | — | [card](docs/models/inkling-2-mini/README.md) |
+| Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0, 7 draft tokens | 2,426.9 ¹¹ | 69.9 ¹¹ | — | [card](docs/models/inkling-2-mini/README.md) |
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DFlash2 Q8_0 (`--recipe tuned`) | 1,879.5 ⁷ | 55.5 ⁷ | 68.7 ⁷ | [card](docs/models/inkling-2-mini/README.md) |
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 (`--recipe tuned`) | 1,997.4 ¹ | 51.6 ¹ | — | [card](docs/models/inkling-2-mini/README.md) |
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 | 1,592.2 ² | 42.0 ² | 49.2 ² | [card](docs/models/inkling-2-mini/README.md) |
@@ -331,7 +331,8 @@ use the same recipe family. Built with ROCm 10.2, this family's prompt processin
 ¹¹ Release 0.26.6 code, measured 2026-12-20 in Lemonade on a Ryzen AI Max+ 395 (engine built with ROCm 10.2, power profile
 set to performance): medians of three first-run requests, nothing from the prompt cache, as Lemonade reports them. *Prompt* on
 prompts of 13,600 to 22,400 tokens; *Generation* on three short coding requests. Flint's *Prompt* figures are the engine's own
-instead: release 0.26.6 (ROCm 7.2.4 build), a 2,020-token prompt, median of 3, with the drafter and `--recipe tuned`.
+instead: release 0.26.6 (ROCm 7.2.4 build), a 2,020-token prompt, median of 3, with the drafter and `--recipe tuned`. Inkling's *Prompt* figure was measured
+the same way in Lemonade with Super Roc built with ROCm 7.13.
 
 ² Release 0.21.2, 2026-12-01: a 1,617-token prompt, 256 generated tokens, the DSpark serve command in the card.
 
