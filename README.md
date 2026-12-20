@@ -259,7 +259,8 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | Cyber-Tiel-Coder-35B-A3B | 35B-A3B MoE, vision | [STRIX_LEAN, MTP block Q8_0](https://huggingface.co/kingjones777/Cyber-Tiel-Coder-35B-A3B-MTP-ROCmFP4-STRIX_LEAN-GGUF) | embedded MTP | 1,750.5 ⁵ | 91.6 ⁵ | 119.6 ⁵ | [card](docs/models/cyber-tiel-coder/README.md) |
 | BTL-4 | MoE (qwen35moe) | [STRIX_LEAN](https://huggingface.co/kingjones777/BTL-4-ROCmFP4-STRIX_LEAN-GGUF) | none | 1,771.0 | 80.6 | 81.4 | [card](docs/models/btl-4/README.md) |
 | Nex-N2.5-mini | MoE (qwen35moe) | [STRIX_LEAN](https://huggingface.co/kingjones777/Nex-N2.5-mini-ROCmFP4-GGUF) | none | 1,753.1 | 77.1 | 78.0 | [card](docs/models/nex-n2.5-mini/README.md) |
-| Qwen3.8-Flash-Next Uncensored | 177B MoE | [STRIX_LEAN imatrix, hc tensors Q8_0](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-Uncensored-ROCmFP4-STRIX_LEAN-imatrix-GGUF) | MTP head Q8_0 | 1,587.4 ⁵ | 64.1 ⁵ | 65.8 ⁵ | [card](docs/models/qwen3.8-flash-next/SUPERROC.md) |
+| Qwen3.8-Flash-Next Uncensored | 177B MoE | [STRIX_LEAN imatrix, hc tensors Q8_0](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-Uncensored-ROCmFP4-STRIX_LEAN-imatrix-GGUF) | MTP head Q8_0 | 1,909.4 ¹⁰ | 86.5 ¹⁰ | — | [card](docs/models/qwen3.8-flash-next/SUPERROC.md) |
+| Qwen3.8-Flash-Next | 177B MoE | [STRIX_LEAN](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF) | MTP head | 1,909.4 ¹⁰ | 86.5 ¹⁰ | — | [card](docs/models/qwen3.8-flash-next/SUPERROC.md) |
 | Qwen3.8-Flash-Next | 177B MoE | [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | shared MTP Q8_0 | 1,469.6 ³ | 52.4 ³ | — | [guide](docs/models/qwen3.8-flash-next/README.md) |
 | Qwen3.8-27B | 27B dense | [STRIX imatrix, head/embedding Q6_K](https://huggingface.co/kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF) | DFlash2 | 680.0 ⁵ | 31.0 ⁵ | 64.0 ⁵ | [card](docs/models/qwen3.8-27b/SUPERROC.md) |
 | Qwen3.8-27B | 27B dense | [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | DFlash2 | 545.6 | 27.2 | 44.3 | [card](docs/models/qwen3.8-27b/SUPERROC.md) |
@@ -314,6 +315,12 @@ file (DFlash2, 4 draft tokens).
 ⁹ Release 0.26.6 code, measured 2026-12-20 on a Ryzen AI Max+ 395 with the code built with ROCm 10.2 and the power profile
 set to performance: *Prompt* on a cold 16,384-token prompt; *Generation* greedy at low reasoning effort (reasoning tokens);
 the recipe file's settings, some of them approximate (see the card).
+
+¹⁰ Release 0.26.6 code, measured 2026-12-20 in Lemonade on a Ryzen AI Max+ 395 (engine built with ROCm 10.2, power profile set
+to performance): medians of three first-run requests, nothing from the prompt cache, as Lemonade reports them. *Prompt* on
+prompts of 14,400 to 22,200 tokens; *Generation* on three short coding requests. Measured on a STRIX_LEAN imatrix build with
+8-bit hyper-connection tensors and its multi-token-prediction head drafting 7 tokens; the files in these rows use the same
+recipe family.
 
 ² Release 0.21.2, 2026-12-01: a 1,617-token prompt, 256 generated tokens, the DSpark serve command in the card.
 

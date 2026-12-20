@@ -1,5 +1,10 @@
 # Qwen3.8-Flash-Next on Super Roc (Uncensored ROCmFP4 and stock 4-bit, MTP drafter)
 
+> **Super Roc 0.26.6 in Lemonade on Strix Halo** (Ryzen AI Max+ 395, gfx1151, 128 GiB): generation **86.5 tok/s** and prompt
+> processing **1,909 tok/s** on 14,400- to 22,200-token prompts. Medians of three first-run requests (nothing from the prompt
+> cache), as Lemonade reports them, measured with the STRIX_LEAN imatrix build (8-bit hyper-connection tensors) and its
+> multi-token-prediction head. Earlier measurements below keep their own release and setup.
+
 Qwen3.8-Flash-Next is a 176.9B mixture-of-experts model. This card covers two file sets: an uncensored ROCmFP4 STRIX_LEAN build with importance-matrix weighting (`hc_attn` / `hc_ffn` down and up matrices at Q8_0, `hc` inject and SSM alpha/beta at F32, three shards) and the stock Unsloth UD-Q4_K_XL file in four shards. Both setups draft with a Q8_0 MTP head and run with thinking on at low effort.
 
 Use release 0.22.6 or later when anything else uses the GPU at the same time: earlier releases could compute a few
