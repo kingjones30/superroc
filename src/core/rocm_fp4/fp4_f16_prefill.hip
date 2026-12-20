@@ -16,12 +16,36 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <tuple>
 #include <type_traits>
+#include <vector>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "src/core/crypto/sha256.hpp"
+#include "src/core/diagnostics/build_info.hpp"
 
 // Launch counting (LFN_DECODE_PROFILE) shared with kernels.hip.cpp.
 #include "src/core/rocm_fp4/grid_tile.hpp"
@@ -434,6 +458,124 @@ __launch_bounds__(256) __global__ void Fp4Int8GemmKernel(
 
 #include "src/core/rocm_fp4/q4_down91.inc"
 
+using Fp4U32x4 =
+    __attribute__((__vector_size__(4 * sizeof(std::uint32_t)))) std::uint32_t;
+using Fp4U32x8 =
+    __attribute__((__vector_size__(8 * sizeof(std::uint32_t)))) std::uint32_t;
+
+__device__ __forceinline__ int Fp4SwizzleChunk(int row, int c) {
+  return c ^ ((row >> 1) & 3);
+}
+
+__device__ __forceinline__ v16h Fp4PackU32x4Pair(Fp4U32x4 lo, Fp4U32x4 hi) {
+  const Fp4U32x8 words = {lo[0], lo[1], lo[2], lo[3],
+                          hi[0], hi[1], hi[2], hi[3]};
+  return __builtin_bit_cast(v16h, words);
+}
+
+__device__ __forceinline__ Fp4U32x4 Fp4LoadUnalignedU32x4(
+    const std::uint8_t* ptr) {
+  Fp4U32x4 v;
+  __builtin_memcpy(&v, ptr, sizeof(v));
+  return v;
+}
+
+__device__ __forceinline__ Fp4U32x4 Fp4DecodePairToU32x4(std::uint32_t w0,
+                                                         std::uint32_t w1,
+                                                         __half2 sc,
+                                                         __half2 zero2) {
+  std::uint32_t c0 = 0;
+  std::uint32_t c1 = 0;
+  std::uint32_t c2 = 0;
+  std::uint32_t c3 = 0;
+  fp4_f16::Fp4NibblesToCodes(w0, c0, c1);
+  fp4_f16::Fp4NibblesToCodes(w1, c2, c3);
+  const __half2 h0 = __hfma2(__builtin_bit_cast(__half2, c0), sc, zero2);
+  const __half2 h1 = __hfma2(__builtin_bit_cast(__half2, c1), sc, zero2);
+  const __half2 h2 = __hfma2(__builtin_bit_cast(__half2, c2), sc, zero2);
+  const __half2 h3 = __hfma2(__builtin_bit_cast(__half2, c3), sc, zero2);
+  return Fp4U32x4{__builtin_bit_cast(std::uint32_t, h0),
+                  __builtin_bit_cast(std::uint32_t, h1),
+                  __builtin_bit_cast(std::uint32_t, h2),
+                  __builtin_bit_cast(std::uint32_t, h3)};
+}
+
+template<bool kFast>
+__device__ __forceinline__ void Fp4FetchAUnit(
+    const std::uint8_t* __restrict__ ptr, bool row_live, int kb, int num_kb,
+    Fp4U32x4& codes, std::uint8_t& s0, std::uint8_t& s1) {
+  constexpr std::size_t kBlockBytes = kFast ? 17 : 18;
+  const bool live = row_live && kb < num_kb;
+  const std::uint8_t* blk =
+      ptr + (static_cast<std::size_t>(live ? kb : (num_kb - 1)) * kBlockBytes);
+  codes = Fp4LoadUnalignedU32x4(blk);
+  s0 = live ? blk[16] : 0;
+  if constexpr (kFast) {
+    s1 = s0;
+  } else {
+    s1 = live ? blk[17] : 0;
+  }
+}
+
+template<int BM, int BK>
+__device__ __forceinline__ void Fp4CommitAUnit(int idx, int k_a_units,
+                                               Fp4U32x4 codes, std::uint8_t s0,
+                                               std::uint8_t s1,
+                                               Fp4U32x4 (*s_a)[BM][4]) {
+  if (idx >= k_a_units) {
+    return;
+  }
+  const int row = idx / BK;
+  const int kk = idx % BK;
+  const __half2 sc_lo = fp4_f16::Fp4Scale1(s0);
+  const __half2 sc_hi = fp4_f16::Fp4Scale1(s1);
+  const __half2 zero2 = __floats2half2_rn(0.0F, 0.0F);
+  s_a[kk][row][Fp4SwizzleChunk(row, 0)] =
+      Fp4DecodePairToU32x4(codes[0], codes[1], sc_lo, zero2);
+  s_a[kk][row][Fp4SwizzleChunk(row, 1)] =
+      Fp4DecodePairToU32x4(codes[2], codes[3], sc_lo, zero2);
+  s_a[kk][row][Fp4SwizzleChunk(row, 2)] =
+      Fp4DecodePairToU32x4(codes[0] >> 4, codes[1] >> 4, sc_hi, zero2);
+  s_a[kk][row][Fp4SwizzleChunk(row, 3)] =
+      Fp4DecodePairToU32x4(codes[2] >> 4, codes[3] >> 4, sc_hi, zero2);
+}
+
+template<int BK>
+__device__ __forceinline__ void Fp4FetchBUnit(
+    const __half* __restrict__ b_ptr, int tid, int kb0, int num_kb,
+    Fp4U32x4& b0, Fp4U32x4& b1, Fp4U32x4& b2, Fp4U32x4& b3) {
+  const int kb = kb0 + (tid % BK);
+  if (b_ptr != nullptr && kb < num_kb) {
+    const auto* src = reinterpret_cast<const Fp4U32x4*>(b_ptr + (kb * 32));
+    b0 = src[0];
+    b1 = src[1];
+    b2 = src[2];
+    b3 = src[3];
+  } else {
+    const Fp4U32x4 zero = {0u, 0u, 0u, 0u};
+    b0 = zero;
+    b1 = zero;
+    b2 = zero;
+    b3 = zero;
+  }
+}
+
+template<int BN, int BK>
+__device__ __forceinline__ void Fp4CommitBUnit(int tid, int k_b_units,
+                                               Fp4U32x4 b0, Fp4U32x4 b1,
+                                               Fp4U32x4 b2, Fp4U32x4 b3,
+                                               Fp4U32x4 (*s_b)[BN][4]) {
+  if (tid >= k_b_units) {
+    return;
+  }
+  const int t = tid / BK;
+  const int kk = tid % BK;
+  s_b[kk][t][Fp4SwizzleChunk(t, 0)] = b0;
+  s_b[kk][t][Fp4SwizzleChunk(t, 1)] = b1;
+  s_b[kk][t][Fp4SwizzleChunk(t, 2)] = b2;
+  s_b[kk][t][Fp4SwizzleChunk(t, 3)] = b3;
+}
+
 }  // namespace
 
 // Dense/split/SSM kernels at plain rocm:: scope, exactly as in base
@@ -467,6 +609,10 @@ __launch_bounds__(256) __global__ void Fp4DenseF16GEMMKernel(
   constexpr int kBUnits = BN * BK;
   constexpr int kAPer = (kAUnits + 255) / 256;
   constexpr int kBPer = (kBUnits + 255) / 256;
+  static_assert(kAPer >= 1 && kAPer <= 2,
+                "Fp4DenseF16GEMMKernel stages 1 or 2 A units per thread");
+  static_assert(kBPer == 1,
+                "Fp4DenseF16GEMMKernel stages 1 B unit per thread");
 
   // One K block of one row or token is four 16-byte chunks; the chunks of
   // nearby rows are permuted so a fragment read (one row per lane, 64-byte
@@ -477,9 +623,8 @@ __launch_bounds__(256) __global__ void Fp4DenseF16GEMMKernel(
   constexpr int kLdsStorage =
       kLdsChunks < kTransposeChunks ? kTransposeChunks : kLdsChunks;
   __shared__ __attribute__((aligned(16))) uint4 s_lds[kLdsStorage];
-  auto* s_a = reinterpret_cast<uint4(*)[BM][4]>(s_lds);
-  auto* s_b = reinterpret_cast<uint4(*)[BN][4]>(s_lds + (BK * BM * 4));
-  const auto swizzle = [](int row, int c) { return c ^ ((row >> 1) & 3); };
+  auto* s_a = reinterpret_cast<Fp4U32x4(*)[BM][4]>(s_lds);
+  auto* s_b = reinterpret_cast<Fp4U32x4(*)[BN][4]>(s_lds + (BK * BM * 4));
 
   constexpr std::size_t kBlockBytes = kFast ? 17 : 18;
   const int num_kb = static_cast<int>(k / 32);
@@ -505,93 +650,35 @@ __launch_bounds__(256) __global__ void Fp4DenseF16GEMMKernel(
   // (p * 256 + tid) % BK of the stage; rows past m read the last row with
   // a zero scale (scale byte 0x00 decodes to +0, and code 8's -0 times +0
   // plus +0 is +0, so dead units contribute exact zeros).
-  const std::uint8_t* a_ptr[kAPer];
-  bool a_live[kAPer];
-#pragma unroll
-  for (int p = 0; p < kAPer; ++p) {
-    const int idx = (p * 256) + tid;
-    const int r = r_block + (idx / BK);
-    a_live[p] = idx < kAUnits && r < m_i;
-    a_ptr[p] = w_bytes +
-               static_cast<std::size_t>(a_live[p] ? r : (m_i - 1)) *
-                   static_cast<std::size_t>(num_kb) * kBlockBytes;
-  }
-  const __half* b_ptr[kBPer];
-#pragma unroll
-  for (int p = 0; p < kBPer; ++p) {
-    const int idx = (p * 256) + tid;
-    const int t = t_block + (idx / BK);
-    b_ptr[p] = idx < kBUnits && t < static_cast<int>(batch)
-                   ? x + (static_cast<std::size_t>(t) * k)
-                   : nullptr;
-  }
-  std::uint32_t a_packed[kAPer][4];
-  std::uint8_t a_s0[kAPer];
-  std::uint8_t a_s1[kAPer];
-  uint4 b_data[kBPer][4];
-
-  const auto fetch_stage = [&](int kb0) {
-#pragma unroll
-    for (int p = 0; p < kAPer; ++p) {
-      const int kb = kb0 + (((p * 256) + tid) % BK);
-      const bool live = a_live[p] && kb < num_kb;
-      const std::uint8_t* blk =
-          a_ptr[p] +
-          (static_cast<std::size_t>(live ? kb : (num_kb - 1)) * kBlockBytes);
-      __builtin_memcpy(a_packed[p], blk, 16);
-      a_s0[p] = live ? blk[16] : 0;
-      a_s1[p] = live ? (kFast ? blk[16] : blk[17]) : 0;
-    }
-#pragma unroll
-    for (int p = 0; p < kBPer; ++p) {
-      const int kb = kb0 + (((p * 256) + tid) % BK);
-      if (b_ptr[p] != nullptr && kb < num_kb) {
-        const auto* src = reinterpret_cast<const uint4*>(b_ptr[p] + (kb * 32));
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-          b_data[p][c] = src[c];
-        }
-      } else {
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-          b_data[p][c] = make_uint4(0u, 0u, 0u, 0u);
-        }
-      }
-    }
-  };
-
-  const auto commit_stage = [&]() {
-#pragma unroll
-    for (int p = 0; p < kAPer; ++p) {
-      const int idx = (p * 256) + tid;
-      if (idx >= kAUnits) {
-        break;
-      }
-      const int row = idx / BK;
-      const int kk = idx % BK;
-      __half2 h[16];
-      fp4_f16::Fp4DecodeBlock(a_packed[p], a_s0[p], a_s1[p], h);
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        uint4 v;
-        __builtin_memcpy(&v, &h[4 * c], 16);
-        s_a[kk][row][swizzle(row, c)] = v;
-      }
-    }
-#pragma unroll
-    for (int p = 0; p < kBPer; ++p) {
-      const int idx = (p * 256) + tid;
-      if (idx >= kBUnits) {
-        break;
-      }
-      const int t = idx / BK;
-      const int kk = idx % BK;
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        s_b[kk][t][swizzle(t, c)] = b_data[p][c];
-      }
-    }
-  };
+  const int a0_idx = tid;
+  const int a0_r = r_block + (a0_idx / BK);
+  const bool a0_live = a0_idx < kAUnits && a0_r < m_i;
+  const std::uint8_t* const a0_ptr =
+      w_bytes + static_cast<std::size_t>(a0_live ? a0_r : (m_i - 1)) *
+                    static_cast<std::size_t>(num_kb) * kBlockBytes;
+  const int a1_idx = 256 + tid;
+  const int a1_r = r_block + (a1_idx / BK);
+  const bool a1_live = (kAPer == 2) && a1_idx < kAUnits && a1_r < m_i;
+  const std::uint8_t* const a1_ptr =
+      (kAPer == 2)
+          ? (w_bytes + static_cast<std::size_t>(a1_live ? a1_r : (m_i - 1)) *
+                           static_cast<std::size_t>(num_kb) * kBlockBytes)
+          : nullptr;
+  const int b_t = t_block + (tid / BK);
+  const __half* const b_ptr =
+      tid < kBUnits && b_t < static_cast<int>(batch)
+          ? x + (static_cast<std::size_t>(b_t) * k)
+          : nullptr;
+  Fp4U32x4 a0_codes = {0u, 0u, 0u, 0u};
+  std::uint8_t a0_s0 = 0;
+  std::uint8_t a0_s1 = 0;
+  Fp4U32x4 a1_codes = {0u, 0u, 0u, 0u};
+  std::uint8_t a1_s0 = 0;
+  std::uint8_t a1_s1 = 0;
+  Fp4U32x4 b0 = {0u, 0u, 0u, 0u};
+  Fp4U32x4 b1 = {0u, 0u, 0u, 0u};
+  Fp4U32x4 b2 = {0u, 0u, 0u, 0u};
+  Fp4U32x4 b3 = {0u, 0u, 0u, 0u};
 
   v8f acc[kWaveRowTiles][kWaveTokTiles];
 #pragma unroll
@@ -602,12 +689,29 @@ __launch_bounds__(256) __global__ void Fp4DenseF16GEMMKernel(
     }
   }
 
-  fetch_stage(0);
+  Fp4FetchAUnit<kFast>(a0_ptr, a0_live, a0_idx % BK, num_kb, a0_codes, a0_s0,
+                       a0_s1);
+  if constexpr (kAPer == 2) {
+    Fp4FetchAUnit<kFast>(a1_ptr, a1_live, a1_idx % BK, num_kb, a1_codes, a1_s0,
+                         a1_s1);
+  }
+  Fp4FetchBUnit<BK>(b_ptr, tid, 0, num_kb, b0, b1, b2, b3);
   for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
-    commit_stage();
+    Fp4CommitAUnit<BM, BK>(a0_idx, kAUnits, a0_codes, a0_s0, a0_s1, s_a);
+    if constexpr (kAPer == 2) {
+      Fp4CommitAUnit<BM, BK>(a1_idx, kAUnits, a1_codes, a1_s0, a1_s1, s_a);
+    }
+    Fp4CommitBUnit<BN, BK>(tid, kBUnits, b0, b1, b2, b3, s_b);
     __syncthreads();
     if (kb0 + BK < num_kb) {
-      fetch_stage(kb0 + BK);
+      const int next_kb0 = kb0 + BK;
+      Fp4FetchAUnit<kFast>(a0_ptr, a0_live, next_kb0 + (a0_idx % BK), num_kb,
+                           a0_codes, a0_s0, a0_s1);
+      if constexpr (kAPer == 2) {
+        Fp4FetchAUnit<kFast>(a1_ptr, a1_live, next_kb0 + (a1_idx % BK), num_kb,
+                             a1_codes, a1_s0, a1_s1);
+      }
+      Fp4FetchBUnit<BK>(b_ptr, tid, next_kb0, num_kb, b0, b1, b2, b3);
     }
     // Keeps the next stage's loads ahead of the matrix work: scheduled
     // freely, the compiler sinks them below it and the commit waits on
@@ -620,13 +724,12 @@ __launch_bounds__(256) __global__ void Fp4DenseF16GEMMKernel(
 #pragma unroll
       for (int i = 0; i < kWaveRowTiles; ++i) {
         const int row = (((wave_row * kWaveRowTiles) + i) * 16) + sub_lane;
-        uint4 c[4];
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-          c[q] = s_a[kb][row][swizzle(row, q)];
-        }
-        __builtin_memcpy(&a_lo[i], &c[0], 32);
-        __builtin_memcpy(&a_hi[i], &c[2], 32);
+        const Fp4U32x4 c0 = s_a[kb][row][Fp4SwizzleChunk(row, 0)];
+        const Fp4U32x4 c1 = s_a[kb][row][Fp4SwizzleChunk(row, 1)];
+        const Fp4U32x4 c2 = s_a[kb][row][Fp4SwizzleChunk(row, 2)];
+        const Fp4U32x4 c3 = s_a[kb][row][Fp4SwizzleChunk(row, 3)];
+        a_lo[i] = Fp4PackU32x4Pair(c0, c1);
+        a_hi[i] = Fp4PackU32x4Pair(c2, c3);
       }
       // SPL: fence the a-load / b-load / WMMA phases so the scheduler
       // cannot overlap their LDS-read temporaries and fragment pairs
@@ -637,15 +740,12 @@ __launch_bounds__(256) __global__ void Fp4DenseF16GEMMKernel(
 #pragma unroll
       for (int j = 0; j < kWaveTokTiles; ++j) {
         const int t = (((wave_tok * kWaveTokTiles) + j) * 16) + sub_lane;
-        uint4 c[4];
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-          c[q] = s_b[kb][t][swizzle(t, q)];
-        }
-        v16h b_lo;
-        v16h b_hi;
-        __builtin_memcpy(&b_lo, &c[0], 32);
-        __builtin_memcpy(&b_hi, &c[2], 32);
+        const Fp4U32x4 c0 = s_b[kb][t][Fp4SwizzleChunk(t, 0)];
+        const Fp4U32x4 c1 = s_b[kb][t][Fp4SwizzleChunk(t, 1)];
+        const Fp4U32x4 c2 = s_b[kb][t][Fp4SwizzleChunk(t, 2)];
+        const Fp4U32x4 c3 = s_b[kb][t][Fp4SwizzleChunk(t, 3)];
+        const v16h b_lo = Fp4PackU32x4Pair(c0, c1);
+        const v16h b_hi = Fp4PackU32x4Pair(c2, c3);
         __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
         for (int i = 0; i < kWaveRowTiles; ++i) {
@@ -1838,7 +1938,7 @@ bool LaunchFp4DenseF16(const void* w, const __half* x, float* out,
 }
 
 namespace {
-// Inkling's wide dense shapes on the (2,8,1) FP4 tile. Read once;
+// Wide dense shapes on the (2,8,1) FP4 tile. Read once;
 // SUPERROC_FP4_DENSE_INKTILE=0 restores today's choice.
 bool InkTileEnabledOnce() {
   static const bool kEnabled = [] {
@@ -1850,6 +1950,810 @@ bool InkTileEnabledOnce() {
 }  // namespace
 
 namespace {
+
+// The four existing dense FP4 tile instantiations:
+// 0 = <256,128,2,8,1>, 1 = <256,128,1,4,2>, 2 = <64,128,2,2,4>,
+// 3 = <128,64,4,4,2>.
+constexpr int kDenseTileCount = 4;
+
+bool LaunchFp4DenseF16ByIndex(int tile, const void* w, const __half* x,
+                              float* out, std::size_t batch, std::size_t m,
+                              std::size_t k, bool fast, hipStream_t stream,
+                              std::uint32_t order) {
+  switch (tile) {
+    case 0:
+      return LaunchFp4DenseF16<256, 128, 2, 8, 1>(w, x, out, batch, m, k, fast,
+                                                  stream, order);
+    case 1:
+      return LaunchFp4DenseF16<256, 128, 1, 4, 2>(w, x, out, batch, m, k, fast,
+                                                  stream, order);
+    case 2:
+      return LaunchFp4DenseF16<64, 128, 2, 2, 4>(w, x, out, batch, m, k, fast,
+                                                 stream, order);
+    case 3:
+      return LaunchFp4DenseF16<128, 64, 4, 4, 2>(w, x, out, batch, m, k, fast,
+                                                 stream, order);
+    default:
+      return false;
+  }
+}
+
+// The fixed rule used when tuning is disabled (SUPERROC_FP4_TILE_TUNE=0)
+// and as the default/reference tile for a measured shape.
+int DefaultDenseTile(bool narrow_wide, std::size_t batch, std::size_t m,
+                     std::size_t k) {
+  // Wide dense shapes (q/gate m 3072 k 2304, output m 2304
+  // k 3072) on the (2,8,1) FP4 tile. Narrow (m,k) conditions so no other
+  // shape changes route. SUPERROC_FP4_DENSE_INKTILE=0 falls through
+  // to today's choice below.
+  if (InkTileEnabledOnce() && batch >= 96 &&
+      ((m == 3072 && k == 2304) || (m == 2304 && k == 3072))) {
+    return 0;
+  }
+  // The (8, 1) variant hides the
+  // heavier FP4 decode best on every wide shape (6144x2560 1.45x on (4, 2)
+  // vs 1.00-1.06x on (8, 1); 2560x2560 1.29x vs 0.99x), so it covers all
+  // wide FP4 shapes from batch >= 96; the narrow tile covers m <= 1024
+  // (640x2560 1.47x wide vs 1.13x narrow; narrow is also faster than Q8_0's
+  // wide choice there). The shallow-K 10240x320 stays on (8, 1) as a
+  // backstop (1.35-1.47x; the executor keeps it on the W8A8 route, which
+  // wins). Plain row mapping throughout (no HcMix interleave: the FP4 mixer
+  // calls the plain Dense leg).
+  // The shared-expert down projection (2560 rows, K below 6144) keeps the
+  // (4, 2) tile.
+  if (batch >= kF16WideRows && m == 2560 && k != 6144) {
+    return 1;
+  }
+  if (narrow_wide && batch >= 1024 && m % 256 == 0 && m <= 1024) {
+    struct Mk {
+      std::size_t m;
+      std::size_t k;
+    };
+    static Mk seen[8];
+    static int nseen = 0;
+    bool known = false;
+    for (int i = 0; i < nseen; ++i) {
+      if (seen[i].m == m && seen[i].k == k) {
+        known = true;
+        break;
+      }
+    }
+    if (!known && nseen < 8) {
+      seen[nseen].m = m;
+      seen[nseen].k = k;
+      ++nseen;
+      std::fprintf(stderr, "SUPERROC_Q4_NARROW_WIDE m=%zu k=%zu\n", m, k);
+    }
+    return 1;
+  }
+  if (m <= 1024 && batch >= 96) {
+    return 2;
+  }
+  if (batch >= 96) {
+    if (m >= 2560 && (k == 320 || k == 640 || k == 2560 || k == 6144)) {
+      // Eight row-wave groups reuse each weight fragment across the token
+      // tile and keep fewer weight fragments live.
+      return 0;
+    }
+    if (k == 6656 || k == 19968) {
+      // (2, 8, 1) for the wide FP4 shapes with K 6656 / 19968: the (4, 2)
+      // tile's one-unit weight fetch (kAPer = 1) makes newer compilers
+      // demote the stage buffers to scratch memory on this kernel; the
+      // two-unit fetch keeps every stage buffer in registers on both
+      // supported compilers.
+      return 0;
+    }
+    return 1;
+  }
+  return 3;
+}
+
+// ---- Per-shape dense FP4 tile measurement ---------------------------------
+//
+// A wide prompt GEMM shape (m, k, weight type) is measured once per process
+// (and remembered in a cache file across loads): every tile whose output
+// equals the default tile's bit for bit is timed on the caller's stream
+// (one warm launch, three timed launches), and the fastest is kept.
+// SUPERROC_FP4_TILE_TUNE=0 disables tuning and restores the fixed rule;
+// =force re-measures instead of reading the cache. Any failure keeps the
+// default tile.
+
+enum class DenseTileTuneMode { kOff, kCache, kForce };
+
+DenseTileTuneMode DenseTileTuneModeOnce() {
+  const char* e = std::getenv("SUPERROC_FP4_TILE_TUNE");
+  if (e != nullptr && std::strcmp(e, "0") == 0) return DenseTileTuneMode::kOff;
+  if (e != nullptr && std::strcmp(e, "force") == 0) {
+    return DenseTileTuneMode::kForce;
+  }
+  return DenseTileTuneMode::kCache;
+}
+
+struct DenseTileDeviceId {
+  std::string gpu;
+  std::string gfx;
+  std::string hip_runtime;
+  std::string engine_build;
+};
+
+using DenseTileMap =
+    std::map<std::tuple<std::size_t, std::size_t, int>, int>;
+
+struct DenseTileTuningState {
+  DenseTileTuneMode mode = DenseTileTuneMode::kOff;
+  bool cache_enabled = false;
+  std::string cache_dir;
+  std::string cache_path;
+  std::string model_sha;
+  DenseTileDeviceId device;
+  std::mutex mutex;
+  DenseTileMap tiles;
+  std::set<std::tuple<std::size_t, std::size_t, int>> logged;
+};
+
+std::string HexPrefix(const std::array<std::uint8_t, 32>& digest,
+                      std::size_t hex_chars) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(hex_chars);
+  for (std::size_t i = 0; i < hex_chars && i / 2 < digest.size(); ++i) {
+    const std::uint8_t byte = digest[i / 2];
+    out.push_back(kHex[(i % 2 == 0) ? (byte >> 4) : (byte & 0x0Fu)]);
+  }
+  return out;
+}
+
+std::string SanitizeHeader(std::string_view text) {
+  std::string out(text);
+  for (char& c : out) {
+    if (c == '\n' || c == '\r') c = ' ';
+  }
+  return out;
+}
+
+std::string SanitizeFileNamePart(std::string_view text, std::size_t max_len) {
+  std::string out;
+  out.reserve(max_len);
+  for (char c : text) {
+    if (out.size() >= max_len) break;
+    const bool keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                      c == '-';
+    out.push_back(keep ? c : '_');
+  }
+  return out.empty() ? std::string("x") : out;
+}
+
+std::string FormatMs(double ms) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%.3f", ms);
+  return buf;
+}
+
+bool ParseUnsigned(std::string_view text, std::size_t* value) {
+  if (text.empty()) return false;
+  std::size_t parsed = 0;
+  const auto [ptr, ec] =
+      std::from_chars(text.data(), text.data() + text.size(), parsed);
+  if (ec != std::errc{} || ptr != text.data() + text.size()) return false;
+  *value = parsed;
+  return true;
+}
+
+// Engine build identity: the running executable's size, first and last MiB,
+// plus the compiled-in engine build strings. A rebuilt engine binary gets a
+// different identifier and therefore a fresh measurement.
+std::string EngineBuildId() {
+  crypto::Sha256Hasher hasher;
+  const std::string_view release = diagnostics::kEngineReleaseVersion;
+  const std::string_view revision = diagnostics::kEngineRevision;
+  hasher.Update({reinterpret_cast<const std::uint8_t*>(release.data()),
+                 release.size()});
+  hasher.Update({reinterpret_cast<const std::uint8_t*>(revision.data()),
+                 revision.size()});
+  const int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return {};
+  struct stat st{};
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+    close(fd);
+    return {};
+  }
+  const std::uint64_t size = static_cast<std::uint64_t>(st.st_size);
+  std::uint8_t size_le[8];
+  for (int i = 0; i < 8; ++i) {
+    size_le[i] = static_cast<std::uint8_t>((size >> (8 * i)) & 0xFFu);
+  }
+  hasher.Update(std::span<const std::uint8_t>(size_le, 8));
+  constexpr std::uint64_t kWindow = 1u << 20;
+  std::vector<std::uint8_t> buffer(static_cast<std::size_t>(kWindow));
+  const auto read_at = [&](std::uint64_t offset, std::uint64_t length) -> bool {
+    std::uint64_t done = 0;
+    while (done < length) {
+      const std::uint64_t left = length - done;
+      const std::size_t want = static_cast<std::size_t>(
+          left < buffer.size() ? left : buffer.size());
+      const ssize_t got =
+          pread(fd, buffer.data(), want, static_cast<off_t>(offset + done));
+      if (got <= 0) return false;
+      hasher.Update(std::span<const std::uint8_t>(
+          buffer.data(), static_cast<std::size_t>(got)));
+      done += static_cast<std::uint64_t>(got);
+    }
+    return true;
+  };
+  bool ok = read_at(0, size < kWindow ? size : kWindow);
+  if (ok && size > kWindow) ok = read_at(size - kWindow, kWindow);
+  close(fd);
+  if (!ok) return {};
+  return HexPrefix(hasher.Finish(), 16);
+}
+
+bool EndsWithGguf(std::string_view path) {
+  constexpr std::string_view kSuffix = ".gguf";
+  if (path.size() < kSuffix.size()) return false;
+  const std::string_view tail = path.substr(path.size() - kSuffix.size());
+  for (std::size_t i = 0; i < kSuffix.size(); ++i) {
+    char c = tail[i];
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (c != kSuffix[i]) return false;
+  }
+  return true;
+}
+
+void CollectOpenModelFiles(std::set<std::string>* paths) {
+  DIR* dir = opendir("/proc/self/fd");
+  if (dir == nullptr) return;
+  while (dirent* ent = readdir(dir)) {
+    if (ent->d_name[0] == '.') continue;
+    char link_path[64];
+    std::snprintf(link_path, sizeof(link_path), "/proc/self/fd/%s",
+                  ent->d_name);
+    char target[4096];
+    const ssize_t len = readlink(link_path, target, sizeof(target) - 1);
+    if (len <= 0 || static_cast<std::size_t>(len) >= sizeof(target)) continue;
+    const std::string path(target, static_cast<std::size_t>(len));
+    if (!EndsWithGguf(path)) continue;
+    if (path.rfind("/proc/", 0) == 0 || path.rfind("/dev/", 0) == 0) continue;
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    paths->insert(path);
+  }
+  closedir(dir);
+}
+
+void CollectCmdlineModelFiles(std::set<std::string>* paths) {
+  const int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  std::string data;
+  char buf[4096];
+  for (;;) {
+    const ssize_t got = read(fd, buf, sizeof(buf));
+    if (got <= 0) break;
+    data.append(buf, static_cast<std::size_t>(got));
+    if (data.size() > (1u << 20)) break;
+  }
+  close(fd);
+  std::vector<std::string> args;
+  std::size_t start = 0;
+  while (start < data.size()) {
+    std::size_t end = data.find('\0', start);
+    if (end == std::string::npos) end = data.size();
+    args.emplace_back(data.substr(start, end - start));
+    start = end + 1;
+  }
+  for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+    if (args[i] != "-m" && args[i] != "--model") continue;
+    const std::string& path = args[i + 1];
+    if (!EndsWithGguf(path)) continue;
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    paths->insert(path);
+  }
+}
+
+// SHA-256 of the model file's size and first 4 MiB (all distinct open .gguf
+// files in path order); returned as a 16-hex-character prefix. Read-only
+// and cheap enough to compute at first use.
+bool HashModelFilePrefix(const std::string& path, std::uint64_t max_bytes,
+                         crypto::Sha256Hasher* hasher) {
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat st{};
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    close(fd);
+    return false;
+  }
+  const std::uint64_t size = static_cast<std::uint64_t>(st.st_size);
+  std::uint8_t size_le[8];
+  for (int i = 0; i < 8; ++i) {
+    size_le[i] = static_cast<std::uint8_t>((size >> (8 * i)) & 0xFFu);
+  }
+  hasher->Update(std::span<const std::uint8_t>(size_le, 8));
+  std::uint64_t remaining = size < max_bytes ? size : max_bytes;
+  std::uint64_t offset = 0;
+  std::vector<std::uint8_t> buffer(1u << 16);
+  while (remaining > 0) {
+    const std::size_t want = static_cast<std::size_t>(
+        remaining < buffer.size() ? remaining : buffer.size());
+    const ssize_t got =
+        pread(fd, buffer.data(), want, static_cast<off_t>(offset));
+    if (got <= 0) {
+      close(fd);
+      return false;
+    }
+    hasher->Update(std::span<const std::uint8_t>(
+        buffer.data(), static_cast<std::size_t>(got)));
+    offset += static_cast<std::uint64_t>(got);
+    remaining -= static_cast<std::uint64_t>(got);
+  }
+  close(fd);
+  return true;
+}
+
+std::string ModelShaPrefix() {
+  std::set<std::string> paths;
+  CollectOpenModelFiles(&paths);
+  if (paths.empty()) CollectCmdlineModelFiles(&paths);
+  if (paths.empty()) return {};
+  crypto::Sha256Hasher hasher;
+  for (const std::string& path : paths) {
+    if (!HashModelFilePrefix(path, 4u << 20, &hasher)) return {};
+  }
+  return HexPrefix(hasher.Finish(), 16);
+}
+
+bool ResolveDenseTileCacheDir(std::string* out_dir) {
+  const char* xdg = std::getenv("XDG_CACHE_HOME");
+  std::filesystem::path root;
+  if (xdg != nullptr && *xdg != '\0') {
+    root = xdg;
+  } else {
+    const char* home = std::getenv("HOME");
+    if (home == nullptr || *home == '\0') return false;
+    root = std::filesystem::path(home) / ".cache";
+  }
+  std::error_code ec;
+  const std::filesystem::path base = root / "superroc";
+  std::filesystem::create_directories(base, ec);
+  if (ec) return false;
+  const std::filesystem::path dir = base / "fp4-dense-tiles-v1";
+  if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return false;
+  struct stat st{};
+  if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+      st.st_uid != geteuid() || (st.st_mode & 0077) != 0) {
+    return false;
+  }
+  *out_dir = dir.string();
+  return true;
+}
+
+std::string DenseTileCacheFile(const DenseTileDeviceId& device,
+                               const std::string& model_sha) {
+  return SanitizeFileNamePart(device.gpu, 32) + "_" +
+         SanitizeFileNamePart(device.gfx, 16) + "_hip" +
+         SanitizeFileNamePart(device.hip_runtime, 16) + "_b" +
+         SanitizeFileNamePart(device.engine_build, 16) + "_m" +
+         SanitizeFileNamePart(model_sha, 16) + ".txt";
+}
+
+void ReadDenseTileCache(const std::string& path,
+                        const DenseTileDeviceId& device,
+                        const std::string& model_sha, DenseTileMap* tiles) {
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return;
+  struct stat st{};
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+      (st.st_mode & 0022) != 0 || st.st_size < 0 ||
+      st.st_size > (1 << 20)) {
+    close(fd);
+    return;
+  }
+  std::string data(static_cast<std::size_t>(st.st_size), '\0');
+  std::size_t filled = 0;
+  while (filled < data.size()) {
+    const ssize_t got = read(fd, data.data() + filled, data.size() - filled);
+    if (got <= 0) {
+      close(fd);
+      return;
+    }
+    filled += static_cast<std::size_t>(got);
+  }
+  close(fd);
+  bool first_line = true;
+  bool gpu_ok = false;
+  bool gfx_ok = false;
+  bool rt_ok = false;
+  bool build_ok = false;
+  bool model_ok = false;
+  DenseTileMap parsed;
+  const std::string_view all(data);
+  std::size_t pos = 0;
+  while (pos < all.size()) {
+    const std::size_t nl = all.find('\n', pos);
+    const std::string_view line =
+        nl == std::string_view::npos ? all.substr(pos) : all.substr(pos, nl - pos);
+    pos = nl == std::string_view::npos ? all.size() : nl + 1;
+    if (first_line) {
+      if (line != "fp4-dense-tiles-v1") return;
+      first_line = false;
+      continue;
+    }
+    if (line.empty()) continue;
+    if (line.substr(0, 4) == "gpu=") {
+      gpu_ok = line.substr(4) == device.gpu;
+      continue;
+    }
+    if (line.substr(0, 4) == "gfx=") {
+      gfx_ok = line.substr(4) == device.gfx;
+      continue;
+    }
+    if (line.substr(0, 12) == "hip_runtime=") {
+      rt_ok = line.substr(12) == device.hip_runtime;
+      continue;
+    }
+    if (line.substr(0, 13) == "engine_build=") {
+      build_ok = line.substr(13) == device.engine_build;
+      continue;
+    }
+    if (line.substr(0, 10) == "model_sha=") {
+      model_ok = line.substr(10) == model_sha;
+      continue;
+    }
+    std::string_view tok[4];
+    int ntok = 0;
+    std::size_t p = 0;
+    while (p < line.size() && ntok < 4) {
+      while (p < line.size() && line[p] == ' ') ++p;
+      if (p >= line.size()) break;
+      const std::size_t q = line.find(' ', p);
+      const std::size_t end = q == std::string_view::npos ? line.size() : q;
+      tok[ntok++] = line.substr(p, end - p);
+      p = end;
+    }
+    if (ntok != 4) return;
+    std::size_t m = 0;
+    std::size_t k = 0;
+    std::size_t fast = 0;
+    std::size_t tile = 0;
+    if (!ParseUnsigned(tok[0], &m) || !ParseUnsigned(tok[1], &k) ||
+        !ParseUnsigned(tok[2], &fast) || !ParseUnsigned(tok[3], &tile)) {
+      return;
+    }
+    if (m == 0 || k == 0 || fast > 1 ||
+        tile >= static_cast<std::size_t>(kDenseTileCount)) {
+      return;
+    }
+    parsed.emplace(std::make_tuple(m, k, static_cast<int>(fast)),
+                   static_cast<int>(tile));
+  }
+  if (!gpu_ok || !gfx_ok || !rt_ok || !build_ok || !model_ok) return;
+  *tiles = std::move(parsed);
+}
+
+void WriteDenseTileCache(const std::string& path,
+                         const DenseTileDeviceId& device,
+                         const std::string& model_sha,
+                         const DenseTileMap& tiles) {
+  std::string body;
+  body.reserve(256 + tiles.size() * 48);
+  body += "fp4-dense-tiles-v1\n";
+  body += "gpu=" + SanitizeHeader(device.gpu) + "\n";
+  body += "gfx=" + SanitizeHeader(device.gfx) + "\n";
+  body += "hip_runtime=" + SanitizeHeader(device.hip_runtime) + "\n";
+  body += "engine_build=" + SanitizeHeader(device.engine_build) + "\n";
+  body += "model_sha=" + SanitizeHeader(model_sha) + "\n";
+  for (const auto& entry : tiles) {
+    const auto& key = entry.first;
+    body += std::to_string(std::get<0>(key)) + " " +
+            std::to_string(std::get<1>(key)) + " " +
+            std::to_string(std::get<2>(key)) + " " +
+            std::to_string(entry.second) + "\n";
+  }
+  const std::string tmp =
+      path + ".tmp." + std::to_string(static_cast<long>(getpid()));
+  const int fd =
+      open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+           0600);
+  if (fd < 0) return;
+  std::size_t written = 0;
+  bool ok = true;
+  while (written < body.size()) {
+    const ssize_t got =
+        write(fd, body.data() + written, body.size() - written);
+    if (got <= 0) {
+      ok = false;
+      break;
+    }
+    written += static_cast<std::size_t>(got);
+  }
+  if (close(fd) != 0) ok = false;
+  if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+    (void)unlink(tmp.c_str());
+  }
+}
+
+DenseTileTuningState& DenseTileTuning() {
+  static DenseTileTuningState state;
+  static const bool initialized = [](DenseTileTuningState& s) {
+    try {
+      s.mode = DenseTileTuneModeOnce();
+      if (s.mode == DenseTileTuneMode::kOff) return true;
+      int device = 0;
+      if (hipGetDevice(&device) != hipSuccess) {
+        s.mode = DenseTileTuneMode::kOff;
+        return true;
+      }
+      hipDeviceProp_t prop{};
+      if (hipGetDeviceProperties(&prop, device) != hipSuccess) {
+        s.mode = DenseTileTuneMode::kOff;
+        return true;
+      }
+      s.device.gpu = SanitizeHeader(prop.name);
+      s.device.gfx = SanitizeHeader(prop.gcnArchName);
+      int runtime = 0;
+      if (hipRuntimeGetVersion(&runtime) != hipSuccess) {
+        s.mode = DenseTileTuneMode::kOff;
+        return true;
+      }
+      s.device.hip_runtime = std::to_string(runtime);
+      s.device.engine_build = EngineBuildId();
+      s.model_sha = ModelShaPrefix();
+      if (!s.device.engine_build.empty() && !s.model_sha.empty()) {
+        std::string dir;
+        if (ResolveDenseTileCacheDir(&dir)) {
+          s.cache_dir = dir;
+          s.cache_path = dir + "/" + DenseTileCacheFile(s.device, s.model_sha);
+          s.cache_enabled = true;
+          if (s.mode == DenseTileTuneMode::kCache) {
+            ReadDenseTileCache(s.cache_path, s.device, s.model_sha, &s.tiles);
+          }
+        }
+      }
+    } catch (...) {
+      s.mode = DenseTileTuneMode::kOff;
+      s.cache_enabled = false;
+      s.tiles.clear();
+    }
+    return true;
+  }(state);
+  (void)initialized;
+  return state;
+}
+
+// SHA-256 of `elements` floats read back from `out` on `stream`, streamed
+// through a small host buffer. Returns an empty string on any HIP error.
+std::string HashDeviceOutput(const float* out, std::size_t elements,
+                             hipStream_t stream) {
+  crypto::Sha256Hasher hasher;
+  constexpr std::size_t kChunkBytes = 1u << 22;
+  std::vector<std::uint8_t> buffer(kChunkBytes);
+  const std::uint8_t* bytes = reinterpret_cast<const std::uint8_t*>(out);
+  const std::size_t total = elements * sizeof(float);
+  std::size_t offset = 0;
+  while (offset < total) {
+    const std::size_t want =
+        total - offset < buffer.size() ? total - offset : buffer.size();
+    if (hipMemcpyAsync(buffer.data(), bytes + offset, want,
+                       hipMemcpyDeviceToHost, stream) != hipSuccess) {
+      return {};
+    }
+    if (hipStreamSynchronize(stream) != hipSuccess) return {};
+    hasher.Update(
+        std::span<const std::uint8_t>(buffer.data(), want));
+    offset += want;
+  }
+  return hasher.FinishHex();
+}
+
+int DecideDenseTile(const void* w, const __half* x, float* out,
+                    std::size_t batch, std::size_t m, std::size_t k, bool fast,
+                    std::uint32_t order, int default_tile,
+                    hipStream_t stream) {
+  DenseTileTuningState& state = DenseTileTuning();
+  if (state.mode == DenseTileTuneMode::kOff) return default_tile;
+  const std::tuple<std::size_t, std::size_t, int> key(m, k, fast ? 1 : 0);
+  std::lock_guard<std::mutex> lock(state.mutex);
+  const auto found = state.tiles.find(key);
+  if (found != state.tiles.end()) {
+    if (state.logged.insert(key).second) {
+      std::fprintf(stderr,
+                   "FP4_DENSE_TILE m=%zu k=%zu type=%d batch=%zu default=%d "
+                   "tiles=cached skipped=none winner=%d ms=0.000 "
+                   "source=cache model=%s\n",
+                   m, k, fast ? 101 : 100, batch, default_tile, found->second,
+                   state.model_sha.empty() ? "none" : state.model_sha.c_str());
+      std::fflush(stderr);
+    }
+    return found->second;
+  }
+  hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+  if (hipStreamIsCapturing(stream, &capture) == hipSuccess &&
+      capture != hipStreamCaptureStatusNone) {
+    return default_tile;
+  }
+  if (w == nullptr || x == nullptr || out == nullptr ||
+      m > std::numeric_limits<std::size_t>::max() / batch) {
+    return default_tile;
+  }
+  const std::size_t elements = batch * m;
+  const auto tune_start = std::chrono::steady_clock::now();
+  try {
+    // The default tile's output is the bit-for-bit reference on this call.
+    if (!LaunchFp4DenseF16ByIndex(default_tile, w, x, out, batch, m, k, fast,
+                                  stream, order)) {
+      return default_tile;
+    }
+    const std::string ref_digest =
+        HashDeviceOutput(out, elements, stream);
+    if (ref_digest.empty()) {
+      const double total_ms =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - tune_start)
+              .count();
+      std::fprintf(stderr,
+                   "FP4_DENSE_TILE m=%zu k=%zu type=%d batch=%zu default=%d "
+                   "tiles=none skipped=all:readfail winner=%d ms=%.3f "
+                   "source=error model=%s\n",
+                   m, k, fast ? 101 : 100, batch, default_tile, default_tile,
+                   total_ms,
+                   state.model_sha.empty() ? "none" : state.model_sha.c_str());
+      std::fflush(stderr);
+      return default_tile;
+    }
+    std::array<bool, kDenseTileCount> eligible{};
+    std::array<std::string, kDenseTileCount> skipped{};
+    eligible[static_cast<std::size_t>(default_tile)] = true;
+    bool abort_tune = false;
+    for (int tile = 0; tile < kDenseTileCount; ++tile) {
+      if (tile == default_tile) continue;
+      const std::size_t idx = static_cast<std::size_t>(tile);
+      if (!LaunchFp4DenseF16ByIndex(tile, w, x, out, batch, m, k, fast, stream,
+                                    order)) {
+        skipped[idx] = "launch";
+        continue;
+      }
+      const std::string digest = HashDeviceOutput(out, elements, stream);
+      if (digest.empty()) {
+        skipped[idx] = "readfail";
+        abort_tune = true;
+        break;
+      }
+      if (digest != ref_digest) {
+        skipped[idx] = "differs";
+        continue;
+      }
+      eligible[idx] = true;
+    }
+    std::array<double, kDenseTileCount> median_ms{};
+    std::array<bool, kDenseTileCount> timed{};
+    if (!abort_tune) {
+      for (int tile = 0; tile < kDenseTileCount; ++tile) {
+        const std::size_t idx = static_cast<std::size_t>(tile);
+        if (!eligible[idx]) continue;
+        // Warm one launch, then time three launches on the caller's stream.
+        if (!LaunchFp4DenseF16ByIndex(tile, w, x, out, batch, m, k, fast,
+                                      stream, order)) {
+          abort_tune = true;
+          break;
+        }
+        std::array<hipEvent_t, 6> events{};
+        bool ok = true;
+        for (std::size_t i = 0; i < events.size(); ++i) {
+          if (hipEventCreate(&events[i]) != hipSuccess) {
+            events[i] = nullptr;
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          for (int rep = 0; rep < 3; ++rep) {
+            if (hipEventRecord(events[2 * rep], stream) != hipSuccess ||
+                !LaunchFp4DenseF16ByIndex(tile, w, x, out, batch, m, k, fast,
+                                          stream, order) ||
+                hipEventRecord(events[2 * rep + 1], stream) != hipSuccess) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        double samples[3] = {0.0, 0.0, 0.0};
+        if (ok) {
+          for (int rep = 0; rep < 3; ++rep) {
+            float ms = 0.0F;
+            if (hipEventSynchronize(events[2 * rep + 1]) != hipSuccess ||
+                hipEventElapsedTime(&ms, events[2 * rep],
+                                    events[2 * rep + 1]) != hipSuccess) {
+              ok = false;
+              break;
+            }
+            samples[rep] = static_cast<double>(ms);
+          }
+        }
+        for (hipEvent_t& event : events) {
+          if (event != nullptr) (void)hipEventDestroy(event);
+        }
+        if (!ok) {
+          abort_tune = true;
+          break;
+        }
+        std::sort(samples, samples + 3);
+        median_ms[idx] = samples[1];
+        timed[idx] = true;
+      }
+    }
+    if (abort_tune) {
+      const double total_ms =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - tune_start)
+              .count();
+      std::fprintf(stderr,
+                   "FP4_DENSE_TILE m=%zu k=%zu type=%d batch=%zu default=%d "
+                   "tiles=none skipped=all:error winner=%d ms=%.3f "
+                   "source=error model=%s\n",
+                   m, k, fast ? 101 : 100, batch, default_tile, default_tile,
+                   total_ms,
+                   state.model_sha.empty() ? "none" : state.model_sha.c_str());
+      std::fflush(stderr);
+      return default_tile;
+    }
+    int winner = default_tile;
+    double best_ms = std::numeric_limits<double>::infinity();
+    for (int tile = 0; tile < kDenseTileCount; ++tile) {
+      const std::size_t idx = static_cast<std::size_t>(tile);
+      if (!timed[idx]) continue;
+      if (median_ms[idx] < best_ms) {
+        best_ms = median_ms[idx];
+        winner = tile;
+      }
+    }
+    if (!timed[static_cast<std::size_t>(winner)]) winner = default_tile;
+    const double total_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tune_start)
+            .count();
+    std::string tiles_field;
+    for (int tile = 0; tile < kDenseTileCount; ++tile) {
+      const std::size_t idx = static_cast<std::size_t>(tile);
+      if (!timed[idx]) continue;
+      if (!tiles_field.empty()) tiles_field += ",";
+      tiles_field += std::to_string(tile) + ":" + FormatMs(median_ms[idx]);
+    }
+    if (tiles_field.empty()) tiles_field = "none";
+    std::string skipped_field;
+    for (int tile = 0; tile < kDenseTileCount; ++tile) {
+      const std::size_t idx = static_cast<std::size_t>(tile);
+      if (eligible[idx] || skipped[idx].empty()) continue;
+      if (!skipped_field.empty()) skipped_field += ",";
+      skipped_field += std::to_string(tile) + ":" + skipped[idx];
+    }
+    if (skipped_field.empty()) skipped_field = "none";
+    std::fprintf(stderr,
+                 "FP4_DENSE_TILE m=%zu k=%zu type=%d batch=%zu default=%d "
+                 "tiles=%s skipped=%s winner=%d ms=%.3f source=measured "
+                 "model=%s\n",
+                 m, k, fast ? 101 : 100, batch, default_tile,
+                 tiles_field.c_str(), skipped_field.c_str(), winner, total_ms,
+                 state.model_sha.empty() ? "none" : state.model_sha.c_str());
+    std::fflush(stderr);
+    state.tiles[key] = winner;
+    (void)state.logged.insert(key);
+    if (state.cache_enabled) {
+      WriteDenseTileCache(state.cache_path, state.device, state.model_sha,
+                          state.tiles);
+    }
+    return winner;
+  } catch (...) {
+    std::fprintf(stderr,
+                 "FP4_DENSE_TILE m=%zu k=%zu type=%d batch=%zu default=%d "
+                 "tiles=none skipped=all:exception winner=%d ms=0.000 "
+                 "source=error model=%s\n",
+                 m, k, fast ? 101 : 100, batch, default_tile, default_tile,
+                 state.model_sha.empty() ? "none" : state.model_sha.c_str());
+    std::fflush(stderr);
+    return default_tile;
+  }
+}
+
 // Measured launch orders for the dense 6656-hidden shapes on the
 // register tile (every order returns the same bits); 1 elsewhere. The
 // output projection flips at 4096 rows: token-major below, row-major
@@ -1972,78 +2876,14 @@ bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
                 ? kEnvOrder
                 : 1u;  // one token tile walks every row tile (GridTile)
   }
-  // Inkling's wide dense shapes (q/gate m 3072 k 2304, output m 2304
-  // k 3072) on the (2,8,1) FP4 tile. Narrow (m,k) conditions so no other
-  // model's shape changes route. SUPERROC_FP4_DENSE_INKTILE=0 falls through
-  // to today's choice below.
-  if (InkTileEnabledOnce() && batch >= 96 &&
-      ((m == 3072 && k == 2304) || (m == 2304 && k == 3072))) {
-    return LaunchFp4DenseF16<256, 128, 2, 8, 1>(w, x, out, batch, m, k, fast,
-                                                stream, order);
-  }
-  // The (8, 1) variant hides the
-  // heavier FP4 decode best on every wide shape (6144x2560 1.45x on (4, 2)
-  // vs 1.00-1.06x on (8, 1); 2560x2560 1.29x vs 0.99x), so it covers all
-  // wide FP4 shapes from batch >= 96; the narrow tile covers m <= 1024
-  // (640x2560 1.47x wide vs 1.13x narrow; narrow is also faster than Q8_0's
-  // wide choice there). The shallow-K 10240x320 stays on (8, 1) as a
-  // backstop (1.35-1.47x; the executor keeps it on the W8A8 route, which
-  // wins). Plain row mapping throughout (no HcMix interleave: the FP4 mixer
-  // calls the plain Dense leg).
-  // The shared-expert down projection (2560 rows, K below 6144) keeps the
-  // (4, 2) tile.
-  if (batch >= kF16WideRows && m == 2560 && k != 6144) {
-    return LaunchFp4DenseF16<256, 128, 1, 4, 2>(w, x, out, batch, m, k, fast,
-                                                stream, order);
-  }
-  if (kNarrowWide && batch >= 1024 && m % 256 == 0 && m <= 1024) {
-    struct Mk {
-      std::size_t m;
-      std::size_t k;
-    };
-    static Mk seen[8];
-    static int nseen = 0;
-    bool known = false;
-    for (int i = 0; i < nseen; ++i) {
-      if (seen[i].m == m && seen[i].k == k) {
-        known = true;
-        break;
-      }
-    }
-    if (!known && nseen < 8) {
-      seen[nseen].m = m;
-      seen[nseen].k = k;
-      ++nseen;
-      std::fprintf(stderr, "SUPERROC_Q4_NARROW_WIDE m=%zu k=%zu\n", m, k);
-    }
-    return LaunchFp4DenseF16<256, 128, 1, 4, 2>(w, x, out, batch, m, k, fast,
-                                                stream, order);
-  }
-  if (m <= 1024 && batch >= 96) {
-    return LaunchFp4DenseF16<64, 128, 2, 2, 4>(w, x, out, batch, m, k, fast,
-                                               stream, order);
-  }
+  const int default_tile = DefaultDenseTile(kNarrowWide, batch, m, k);
+  int tile = default_tile;
   if (batch >= 96) {
-    if (m >= 2560 && (k == 320 || k == 640 || k == 2560 || k == 6144)) {
-      // Eight row-wave groups reuse each weight fragment across the token
-      // tile and keep fewer weight fragments live.
-      return LaunchFp4DenseF16<256, 128, 2, 8, 1>(w, x, out, batch, m, k, fast,
-                                                  stream, order);
-    }
-    if (k == 6656 || k == 19968) {
-      // Glimmer's projections (hidden 6656, FFN 19968): the (4, 2) tile's
-      // one-unit weight fetch makes newer compilers demote its stage buffers
-      // to scratch memory, and the two-unit (8, 1) fetch is faster on both
-      // supported compilers (2K prompt +27 % with ROCm 7.2.4, +39 % with
-      // 10.2; outputs unchanged).
-      return LaunchFp4DenseF16<256, 128, 2, 8, 1>(w, x, out, batch, m, k, fast,
-                                                  stream, order);
-    }
-    return LaunchFp4DenseF16<256, 128, 1, 4, 2>(w, x, out, batch, m, k, fast,
-                                                stream, order);
+    tile = DecideDenseTile(w, x, out, batch, m, k, fast, order, default_tile,
+                           stream);
   }
-  return LaunchFp4DenseF16<128, 64, 4, 4, 2>(w, x, out, batch, m, k, fast,
-                                             stream, order);
+  return LaunchFp4DenseF16ByIndex(tile, w, x, out, batch, m, k, fast, stream,
+                                  order);
 }
 
 
