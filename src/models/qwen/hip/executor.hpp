@@ -35,6 +35,7 @@
 #include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/models/qwen/hip/detail/verify_debug.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
+#include "src/models/glimmer/vision/device_input.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/ssm.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
@@ -206,7 +207,8 @@ public:
       std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
       std::vector<QwenGpuWeightRegion> weight_regions,
       std::shared_ptr<models::qwen::vision::Encoder> vision = {},
-      std::shared_ptr<const models::llama::SpmTokenizer> llama_tokenizer = {});
+      std::shared_ptr<const models::llama::SpmTokenizer> llama_tokenizer = {},
+      std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision = {});
   ~QwenGpuModel();
 
   QwenGpuModel(const QwenGpuModel&) = delete;
@@ -217,11 +219,16 @@ public:
   [[nodiscard]] static std::shared_ptr<const QwenGpuModel> CreateFromGguf(
       std::shared_ptr<const core::GgufReader> reader,
       std::string* error_msg = nullptr,
-      std::shared_ptr<models::qwen::vision::Encoder> vision = {});
+      std::shared_ptr<models::qwen::vision::Encoder> vision = {},
+      std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision = {});
 
   [[nodiscard]] const std::shared_ptr<models::qwen::vision::Encoder>&
   VisionEncoder() const noexcept {
     return vision_;
+  }
+  [[nodiscard]] const std::shared_ptr<models::glimmer::vision::Encoder>&
+  GlimmerVisionEncoder() const noexcept {
+    return glimmer_vision_;
   }
   [[nodiscard]] const models::QwenModelWeights& GetWeights() const noexcept {
     return weights_;
@@ -265,6 +272,7 @@ private:
   std::shared_ptr<const models::llama::SpmTokenizer> llama_tokenizer_;
   std::vector<QwenGpuWeightRegion> weight_regions_;
   std::shared_ptr<models::qwen::vision::Encoder> vision_;
+  std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision_;
 };
 
 /// Attention rows [begin, end) of one snapshot at a pitch of `end - begin`
@@ -1080,12 +1088,18 @@ public:
   void SetCancellationCheck(std::function<bool()> check) {
     cancellation_check_ = std::move(check);
     vision_input_.SetCancellationCheck(cancellation_check_);
+    glimmer_vision_input_.SetCancellationCheck(cancellation_check_);
   }
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       std::uint32_t valid_context) const;
   void ConfigureVision(
       std::shared_ptr<const models::qwen::vision::Prompt> prompt,
       std::shared_ptr<models::qwen::vision::Encoder> encoder);
+  /// Muse-Glimmer images of the next request: the prompt's placeholder runs
+  /// and the projector that fills them (both empty for a text request).
+  void ConfigureGlimmerVision(
+      std::shared_ptr<const models::glimmer::vision::Prompt> prompt,
+      std::shared_ptr<models::glimmer::vision::Encoder> encoder);
   /// Device row of `hidden` floats for the next Inkling 2 step. Null is the
   /// token lookup. The step that consumes it clears the pointer.
   void SetInklingStepRow(const float* device_row) noexcept {
@@ -1260,6 +1274,7 @@ private:
   // uses one per split class.
   std::array<detail::HipGraphDecodeExecutor, 4> graph_executors_;
   models::qwen::vision::DeviceInput vision_input_;
+  models::glimmer::vision::DeviceInput glimmer_vision_input_;
   // Inkling 2: one optional image row for the next decode step. Null keeps
   // the token lookup. Cleared when that step starts.
   const float* inkling_step_row_{nullptr};

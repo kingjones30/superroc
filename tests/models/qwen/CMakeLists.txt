@@ -117,6 +117,10 @@ add_qwen_cpu_test(glimmer_tool_render_test
 add_qwen_cpu_test(glimmer15_render_test
   tests/models/glimmer/glimmer15_render_test.cpp
   "cpu;models;glimmer")
+# Muse-Glimmer vision preprocessor inputs vs reference-derived expectations.
+add_qwen_cpu_test(glimmer_vision_preprocess_test
+  tests/models/glimmer/glimmer_vision_preprocess_test.cpp
+  "cpu;models;glimmer;vision")
 target_compile_definitions(glimmer15_render_test PRIVATE
   SUPERROC_GLIMMER15_RENDER_GOLDENS=\"${PROJECT_SOURCE_DIR}/tests/models/glimmer/glimmer15_render_golden.json\")
 add_qwen_cpu_test(kat_expert_types_test
@@ -162,6 +166,11 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(glimmer_s1_test
     tests/models/glimmer/hip/glimmer_s1_test.cpp
     "hip;gpu;kernels;glimmer;s1")  # GLIMMER
+  # Muse-Glimmer vision tower vs a plain-f32 numpy oracle of the same weights
+  # (SKIP when SUPERROC_GLIMMER_VISION_MMPROJ/REF are unset or missing).
+  add_qwen_hip_test(glimmer_vision_encoder_test
+    tests/models/glimmer/hip/glimmer_vision_encoder_test.cpp
+    "hip;gpu;vision;glimmer;encoder")
   add_qwen_hip_test(lfm2_kernels_test
     tests/models/lfm2/hip/lfm2_kernels_test.cpp
     "hip;gpu;kernels;lfm2")  # LFM2
