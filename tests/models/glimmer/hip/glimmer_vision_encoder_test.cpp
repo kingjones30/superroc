@@ -19,8 +19,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <iomanip>
+#include <iostream>
 #include <iterator>
 #include <map>
 #include <span>
@@ -61,8 +61,12 @@ struct NpyArray {
       size *= dimension;
     return size;
   }
-  [[nodiscard]] std::size_t Rows() const { return shape.size() == 2 ? shape[0] : 0; }
-  [[nodiscard]] std::size_t Columns() const { return shape.size() == 2 ? shape[1] : 0; }
+  [[nodiscard]] std::size_t Rows() const {
+    return shape.size() == 2 ? shape[0] : 0;
+  }
+  [[nodiscard]] std::size_t Columns() const {
+    return shape.size() == 2 ? shape[1] : 0;
+  }
   [[nodiscard]] const float* Floats() const { return f32.data(); }
   [[nodiscard]] const std::int32_t* Ints() const { return i32.data(); }
 };
@@ -170,13 +174,15 @@ Metric Compare(const std::vector<float>& got, const NpyArray& reference) {
       row_ref += b * b;
       metric.max_abs_diff = std::max(metric.max_abs_diff, std::fabs(a - b));
     }
-    const double cosine = row_dot / (std::sqrt(row_got) * std::sqrt(row_ref) + 1e-30);
+    const double cosine =
+        row_dot / (std::sqrt(row_got) * std::sqrt(row_ref) + 1e-30);
     minimum = std::min(minimum, cosine);
     dot += row_dot;
     got_norm += row_got;
     ref_norm += row_ref;
   }
-  metric.flat_cosine = dot / (std::sqrt(got_norm) * std::sqrt(ref_norm) + 1e-30);
+  metric.flat_cosine =
+      dot / (std::sqrt(got_norm) * std::sqrt(ref_norm) + 1e-30);
   metric.min_token_cosine = minimum;
   return metric;
 }
@@ -233,8 +239,9 @@ int main() {
   const std::string refdir = EnvOr("SUPERROC_GLIMMER_VISION_REF", "");
   const std::string dumpdir = EnvOr("SUPERROC_GLIMMER_VISION_DUMP", "");
   if (mmproj.empty() || refdir.empty()) {
-    std::cerr << "SKIP glimmer_vision_encoder_test: set "
-                 "SUPERROC_GLIMMER_VISION_MMPROJ and SUPERROC_GLIMMER_VISION_REF\n";
+    std::cerr
+        << "SKIP glimmer_vision_encoder_test: set "
+           "SUPERROC_GLIMMER_VISION_MMPROJ and SUPERROC_GLIMMER_VISION_REF\n";
     return kSkip;
   }
   if (!fs::is_regular_file(mmproj)) {
@@ -280,7 +287,8 @@ int main() {
       std::exit(1);
     }
     std::map<std::string, std::vector<float>> stages;
-    const auto observer = [&](std::string_view stage, std::span<const float> data) {
+    const auto observer = [&](std::string_view stage,
+                              std::span<const float> data) {
       stages.emplace(std::string(stage),
                      std::vector<float>(data.begin(), data.end()));
     };
@@ -291,15 +299,22 @@ int main() {
       std::cout << "  resident weights " << encoder->ResidentBytes() / (1 << 20)
                 << " MiB\n";
       vision::EncodeInputs inputs;
-      inputs.pixels = std::span<const float>(in.pixels.Floats(), in.pixels.Size());
+      inputs.pixels =
+          std::span<const float>(in.pixels.Floats(), in.pixels.Size());
       inputs.width = static_cast<std::uint32_t>(in.pixels.shape[2]);
       inputs.height = static_cast<std::uint32_t>(in.pixels.shape[1]);
-      inputs.sp_perm = std::span<const std::int32_t>(in.sp_perm.Ints(), in.sp_perm.Size());
-      inputs.inv_perm = std::span<const std::int32_t>(in.inv_perm.Ints(), in.inv_perm.Size());
-      inputs.ds_perm = std::span<const std::int32_t>(in.ds_perm.Ints(), in.ds_perm.Size());
-      inputs.pos_w = std::span<const std::int32_t>(in.pos_w.Ints(), in.pos_w.Size());
-      inputs.pos_h = std::span<const std::int32_t>(in.pos_h.Ints(), in.pos_h.Size());
-      inputs.sp_mask = std::span<const float>(in.sp_mask.Floats(), in.sp_mask.Size());
+      inputs.sp_perm =
+          std::span<const std::int32_t>(in.sp_perm.Ints(), in.sp_perm.Size());
+      inputs.inv_perm =
+          std::span<const std::int32_t>(in.inv_perm.Ints(), in.inv_perm.Size());
+      inputs.ds_perm =
+          std::span<const std::int32_t>(in.ds_perm.Ints(), in.ds_perm.Size());
+      inputs.pos_w =
+          std::span<const std::int32_t>(in.pos_w.Ints(), in.pos_w.Size());
+      inputs.pos_h =
+          std::span<const std::int32_t>(in.pos_h.Ints(), in.pos_h.Size());
+      inputs.sp_mask =
+          std::span<const float>(in.sp_mask.Floats(), in.sp_mask.Size());
       const auto embedding = encoder->Encode(inputs, observer);
       if (!embedding) {
         std::cerr << "FAIL encoder returned no embedding\n";
@@ -310,7 +325,8 @@ int main() {
       std::exit(1);
     }
     bool pass = true;
-    const auto require_stage = [&](const std::string& name) -> const std::vector<float>& {
+    const auto require_stage =
+        [&](const std::string& name) -> const std::vector<float>& {
       const auto it = stages.find(name);
       if (it == stages.end()) {
         std::cerr << "FAIL observer did not report " << name << '\n';
@@ -320,20 +336,26 @@ int main() {
     };
     std::cout << "HIP vs plain-f32 numpy oracle"
               << (gate ? " (gate):\n" : " (information):\n");
-    pass = Passes(Compare(require_stage("embedding"), ref.emb), "embedding", gate) && pass;
+    pass = Passes(Compare(require_stage("embedding"), ref.emb), "embedding",
+                  gate) &&
+           pass;
     for (const auto& [layer, reference] : ref.layers) {
       const std::string name = "layer" + std::to_string(layer);
-      pass = Passes(Compare(require_stage(name), reference), name.c_str(), gate) && pass;
+      pass =
+          Passes(Compare(require_stage(name), reference), name.c_str(), gate) &&
+          pass;
     }
     std::cout << "HIP vs plain-f32 numpy oracle (diagnostic):\n";
-    Passes(Compare(require_stage("after_posemb"), ref.after_posemb), "after_posemb", false);
+    Passes(Compare(require_stage("after_posemb"), ref.after_posemb),
+           "after_posemb", false);
     Passes(Compare(require_stage("pre_ln"), ref.pre_ln), "pre_ln", false);
     if (dump && !dumpdir.empty()) {
       fs::create_directories(dumpdir);
       for (const auto& [stage, data] : stages) {
         SaveNpy(fs::path(dumpdir) / (stage + ".npy"), data.data(), data.size());
       }
-      std::cout << "dumped " << stages.size() << " stages to " << dumpdir << "\n";
+      std::cout << "dumped " << stages.size() << " stages to " << dumpdir
+                << "\n";
     }
     return pass;
   };

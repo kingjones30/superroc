@@ -14,10 +14,10 @@ namespace superroc::models::glimmer::vision {
 /// PIL-style bicubic resize, planar normalised RGB, and the sparse-window
 /// permutation / position / mask arrays for that grid.
 struct PreparedImage {
-  std::uint32_t width{0};   ///< resized pixels, a multiple of 28
-  std::uint32_t height{0};  ///< resized pixels, a multiple of 28
-  std::uint32_t grid_w{0};  ///< width / 14: patches across
-  std::uint32_t grid_h{0};  ///< height / 14: patches down
+  std::uint32_t width{0};     ///< resized pixels, a multiple of 28
+  std::uint32_t height{0};    ///< resized pixels, a multiple of 28
+  std::uint32_t grid_w{0};    ///< width / 14: patches across
+  std::uint32_t grid_h{0};    ///< height / 14: patches down
   std::vector<float> pixels;  ///< [3][height][width], planar, normalised
   std::vector<std::int32_t> sp_perm;
   std::vector<std::int32_t> inv_perm;

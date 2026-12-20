@@ -215,15 +215,15 @@ void AppendContentWithImages(std::string& out, std::vector<ContentSpan>* spans,
                    });
   std::size_t cursor = 0;
   for (const auto* image : ordered) {
-    AppendContent(out, spans, std::string_view(message.content)
-                                  .substr(cursor, image->offset - cursor));
+    AppendContent(out, spans,
+                  std::string_view(message.content)
+                      .substr(cursor, image->offset - cursor));
     if (image_offsets != nullptr)
       image_offsets->push_back(out.size());
     out.append(kImageMarker);
     cursor = image->offset;
   }
-  AppendContent(out, spans,
-                std::string_view(message.content).substr(cursor));
+  AppendContent(out, spans, std::string_view(message.content).substr(cursor));
 }
 
 }  // namespace
@@ -243,8 +243,8 @@ std::optional<std::string> GlimmerRender(  // audit J1
     }
     // The pinned template does not render content beside assistant tool_calls,
     // so an image there would be silently dropped.
-    if (!message.images.empty() &&
-        message.role == ChatRole::kAssistant && !message.tool_calls.empty()) {
+    if (!message.images.empty() && message.role == ChatRole::kAssistant &&
+        !message.tool_calls.empty()) {
       if (error_msg != nullptr)
         *error_msg = "image beside assistant tool_calls is not rendered";
       return std::nullopt;

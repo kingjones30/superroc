@@ -2,12 +2,13 @@
 // architecture, env override wins, and a non-Glimmer architecture is
 // unaffected (every switch off). CPU only, no model file.
 // Exit 0 pass, 1 fail.
+#include "src/models/glimmer/glimmer_profile.hpp"
+
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
 
 #include "src/core/model_family.hpp"
-#include "src/models/glimmer/glimmer_profile.hpp"
 
 namespace {
 
@@ -65,12 +66,14 @@ int main() {
   //    switches keep the profile values.
   ::setenv("SUPERROC_GLIMMER_F16_PREFILL", "0", 1);
   Expect(!gl::ProfileFor(glimmer_arch).f16_prefill, "F16_PREFILL=0 wins");
-  Expect(gl::ProfileFor(glimmer_arch).split_k, "F16_PREFILL=0: split_k still on");
+  Expect(gl::ProfileFor(glimmer_arch).split_k,
+         "F16_PREFILL=0: split_k still on");
   Expect(gl::ProfileFor(glimmer_arch).kv16, "F16_PREFILL=0: kv16 still on");
   ::setenv("SUPERROC_GLIMMER_F16_PREFILL", "1", 1);
   Expect(gl::ProfileFor(glimmer_arch).f16_prefill, "F16_PREFILL=1 wins");
   ::setenv("SUPERROC_GLIMMER_F16_PREFILL", "off", 1);  // not 0 or 1: profile
-  Expect(gl::ProfileFor(glimmer_arch).f16_prefill, "F16_PREFILL=off: profile on");
+  Expect(gl::ProfileFor(glimmer_arch).f16_prefill,
+         "F16_PREFILL=off: profile on");
 
   ::setenv("SUPERROC_GLIMMER_SPLITK", "0", 1);
   Expect(!gl::ProfileFor(glimmer_arch).split_k, "SPLITK=0 wins");
@@ -86,7 +89,8 @@ int main() {
 
   ::setenv("SUPERROC_GLIMMER_FAST_PROMPT", "0", 1);
   Expect(!gl::ProfileFor(glimmer_arch).fast_prompt, "FAST_PROMPT=0 wins");
-  Expect(gl::ProfileFor(glimmer_arch).f16_prefill, "FAST_PROMPT=0: f16 still on");
+  Expect(gl::ProfileFor(glimmer_arch).f16_prefill,
+         "FAST_PROMPT=0: f16 still on");
   Expect(gl::ProfileFor(glimmer_arch).kv16, "FAST_PROMPT=0: kv16 still on");
   ::setenv("SUPERROC_GLIMMER_FAST_PROMPT", "1", 1);
   Expect(gl::ProfileFor(glimmer_arch).fast_prompt, "FAST_PROMPT=1 wins");
@@ -114,9 +118,9 @@ int main() {
   ::setenv("SUPERROC_GLIMMER_KV16", "1", 1);
   ::setenv("SUPERROC_GLIMMER_FAST_PROMPT", "1", 1);
   const auto other = gl::ProfileFor("qwen");
-  Expect(!other.f16_prefill && !other.split_k && !other.kv16 &&
-             !other.fast_prompt,
-         "non-glimmer: env does not turn the switches on");
+  Expect(
+      !other.f16_prefill && !other.split_k && !other.kv16 && !other.fast_prompt,
+      "non-glimmer: env does not turn the switches on");
   ClearEnv();
 
   if (fails != 0) {

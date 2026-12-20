@@ -46,12 +46,11 @@ Size GridSize(double img_w, double img_h) {
     for (const int npw : ws) {
       if (nph < 1 || npw < 1 || nph * npw > static_cast<int>(kMaxTokens))
         continue;
-      const double d = std::fabs(static_cast<double>(nph) /
-                                 static_cast<double>(npw) - target_ar);
+      const double d = std::fabs(
+          static_cast<double>(nph) / static_cast<double>(npw) - target_ar);
       const int tokens = nph * npw;
       const int best_tokens = best_nph * best_npw;
-      if (best_nph < 0 || d < best_d ||
-          (d == best_d && tokens > best_tokens)) {
+      if (best_nph < 0 || d < best_d || (d == best_d && tokens > best_tokens)) {
         best_nph = nph;
         best_npw = npw;
         best_d = d;
@@ -136,9 +135,8 @@ void PrecomputeWeights(int in_size, int out_size, std::vector<int>* bounds,
   }
 }
 
-void ResampleHorizontal(const std::vector<std::uint8_t>& in, int in_w,
-                        int in_h, int out_w, int ksize,
-                        const std::vector<int>& bounds,
+void ResampleHorizontal(const std::vector<std::uint8_t>& in, int in_w, int in_h,
+                        int out_w, int ksize, const std::vector<int>& bounds,
                         const std::vector<std::int32_t>& weights,
                         std::vector<std::uint8_t>* out) {
   out->assign(static_cast<std::size_t>(3) * out_w * in_h, 0);
@@ -167,9 +165,8 @@ void ResampleHorizontal(const std::vector<std::uint8_t>& in, int in_w,
   }
 }
 
-void ResampleVertical(const std::vector<std::uint8_t>& in, int in_w,
-                      int out_h, int ksize,
-                      const std::vector<int>& bounds,
+void ResampleVertical(const std::vector<std::uint8_t>& in, int in_w, int out_h,
+                      int ksize, const std::vector<int>& bounds,
                       const std::vector<std::int32_t>& weights,
                       std::vector<std::uint8_t>* out) {
   out->assign(static_cast<std::size_t>(3) * in_w * out_h, 0);
@@ -251,8 +248,8 @@ PreparedImage PreprocessImage(const core::Image& image) {
   // by the projector. The graph's sparse window is 32 patches on a side.
   out.grid_w = out.width / kPatch;
   out.grid_h = out.height / kPatch;
-  if (out.grid_w == 0 || out.grid_h == 0 ||
-      (out.grid_w % kMerge) != 0 || (out.grid_h % kMerge) != 0) {
+  if (out.grid_w == 0 || out.grid_h == 0 || (out.grid_w % kMerge) != 0 ||
+      (out.grid_h % kMerge) != 0) {
     throw std::invalid_argument(
         "image aspect ratio produces a patch grid the 2x2 merge cannot "
         "consume");
@@ -292,7 +289,8 @@ PreparedImage PreprocessImage(const core::Image& image) {
           const std::uint32_t gy = wy * win + hh;
           const std::uint32_t gx = wx * win + ww;
           if (gy < out.grid_h && gx < out.grid_w) {
-            out.sp_perm.push_back(static_cast<std::int32_t>(gy * out.grid_w + gx));
+            out.sp_perm.push_back(
+                static_cast<std::int32_t>(gy * out.grid_w + gx));
             ++count;
           }
         }

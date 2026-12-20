@@ -16,10 +16,10 @@ namespace superroc::models::glimmer::vision {
 /// the linear hat kernel, and a tap outside [0, side) contributes weight 0.
 /// The table is [side * side][hidden] with row-major index row * side + col.
 inline std::vector<float> IjPositionEmbeddings(const float* table,
-                                              std::uint32_t hidden,
-                                              std::uint32_t side,
-                                              std::uint32_t grid_w,
-                                              std::uint32_t grid_h) {
+                                               std::uint32_t hidden,
+                                               std::uint32_t side,
+                                               std::uint32_t grid_w,
+                                               std::uint32_t grid_h) {
   if (table == nullptr || hidden == 0 || side == 0 || grid_w == 0 ||
       grid_h == 0) {
     throw std::invalid_argument("ij position resample needs a non-empty grid");

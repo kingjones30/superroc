@@ -94,10 +94,9 @@ struct GlimmerLaunchStatus {
 /// kernel (2/6 text, 3/6 code identical), which the release gates cover.
 /// Read once (static), so A/B needs a restart.
 inline bool GlimmerSplitKEnabled() {
-  static const bool enabled =
-      superroc::models::glimmer::ResolveProfileBool(
-          "SUPERROC_GLIMMER_SPLITK",
-          superroc::models::glimmer::kGlimmerFamilyProfile.split_k);
+  static const bool enabled = superroc::models::glimmer::ResolveProfileBool(
+      "SUPERROC_GLIMMER_SPLITK",
+      superroc::models::glimmer::kGlimmerFamilyProfile.split_k);
   return enabled;
 }
 
@@ -145,10 +144,9 @@ inline bool GlimmerKv8FullEnabled() {
 /// fp32 cache stays the only source of truth (snapshots, prefill and every
 /// other reader are unchanged). Read once (static), so A/B needs a restart.
 inline bool GlimmerKv16Enabled() {
-  static const bool enabled =
-      superroc::models::glimmer::ResolveProfileBool(
-          "SUPERROC_GLIMMER_KV16",
-          superroc::models::glimmer::kGlimmerFamilyProfile.kv16);
+  static const bool enabled = superroc::models::glimmer::ResolveProfileBool(
+      "SUPERROC_GLIMMER_KV16",
+      superroc::models::glimmer::kGlimmerFamilyProfile.kv16);
   return enabled;
 }
 
@@ -172,8 +170,8 @@ inline bool GlimmerKv16Enabled() {
 /// num_heads * head_dim. One launch over rows * num_heads * head_dim
 /// elements; each element runs the same op as its per-row launch.
 [[nodiscard]] GlimmerLaunchStatus LaunchGlimmerBatchedApplyAttnGate(
-    float* out, const float* gate, std::uint32_t rows,
-    std::uint32_t num_heads, std::uint32_t head_dim, hipStream_t stream);
+    float* out, const float* gate, std::uint32_t rows, std::uint32_t num_heads,
+    std::uint32_t head_dim, hipStream_t stream);
 
 /// true when this config can decode through the flint split-K
 /// kernel (fixed head_dim 128, group width 16). Anything else keeps the old

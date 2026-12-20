@@ -80,22 +80,19 @@ inline constexpr GlimmerProfile kGlimmerFamilyProfile{};
 /// all-off profile is the fail-closed answer if one ever does).
 [[nodiscard]] inline GlimmerProfile ProfileFor(std::string_view architecture) {
   if (!core::IsModelFamily(architecture, core::ModelFamilyId::kMuseGlimmer)) {
-    return GlimmerProfile{false, false,
-                          kGlimmerFamilyProfile.f16_min_rows, false, false,
-                          false};
+    return GlimmerProfile{false, false, kGlimmerFamilyProfile.f16_min_rows,
+                          false, false, false};
   }
   GlimmerProfile profile = kGlimmerFamilyProfile;
   profile.f16_prefill =
       ResolveProfileBool("SUPERROC_GLIMMER_F16_PREFILL", profile.f16_prefill);
   profile.split_k =
       ResolveProfileBool("SUPERROC_GLIMMER_SPLITK", profile.split_k);
-  profile.f16_min_rows = ResolveProfileRows(
-      "SUPERROC_GLIMMER_F16_MIN_ROWS", profile.f16_min_rows);
-  profile.kv16 =
-      ResolveProfileBool("SUPERROC_GLIMMER_KV16", profile.kv16);
+  profile.f16_min_rows =
+      ResolveProfileRows("SUPERROC_GLIMMER_F16_MIN_ROWS", profile.f16_min_rows);
+  profile.kv16 = ResolveProfileBool("SUPERROC_GLIMMER_KV16", profile.kv16);
   profile.fast_prompt =
-      ResolveProfileBool("SUPERROC_GLIMMER_FAST_PROMPT",
-                         profile.fast_prompt);
+      ResolveProfileBool("SUPERROC_GLIMMER_FAST_PROMPT", profile.fast_prompt);
   return profile;
 }
 

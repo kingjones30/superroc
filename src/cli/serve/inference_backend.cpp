@@ -1875,10 +1875,9 @@ public:
   // switches are read once in glimmer_prefill.hip, so both need a restart.
   [[nodiscard]] std::size_t PromptCheckpointInterval() const override {
     if (model_->GetConfig().attention_only) {
-      static const bool f16 =
-          superroc::models::glimmer::ResolveProfileBool(
-              "SUPERROC_GLIMMER_F16_PREFILL",
-              superroc::models::glimmer::kGlimmerFamilyProfile.f16_prefill);
+      static const bool f16 = superroc::models::glimmer::ResolveProfileBool(
+          "SUPERROC_GLIMMER_F16_PREFILL",
+          superroc::models::glimmer::kGlimmerFamilyProfile.f16_prefill);
       static const std::size_t rows = [] {
         const char* e = std::getenv("SUPERROC_GLIMMER_PROMPT_ROWS");
         const long v = e != nullptr ? std::strtol(e, nullptr, 10) : 2048;
@@ -2587,8 +2586,8 @@ public:
       // Same reasoning restore as RenderAndTokenize: a replayed assistant
       // turn without reasoning_content must keep the serving cache's
       // generated frontier.
-      if (auto restored = RestoreGeneratedReasoning(request.messages,
-                                                    request.client_id)) {
+      if (auto restored =
+              RestoreGeneratedReasoning(request.messages, request.client_id)) {
         restored_messages = std::move(*restored);
       }
     }
@@ -2613,9 +2612,8 @@ public:
       Logger::LogFormatted(LogLevel::kDebug, "serve",
                            "event=glimmer_prompt_rejected error=%s",
                            error.c_str());
-      throw std::invalid_argument(error.empty()
-                                      ? "glimmer vision prompt render failed"
-                                      : error);
+      throw std::invalid_argument(
+          error.empty() ? "glimmer vision prompt render failed" : error);
     }
     if (prompt->images.empty())
       return TextPreparedPrompt{std::move(prompt->tokens), {}, 0};
@@ -2659,17 +2657,16 @@ public:
       hash_u32(identity, prepared->output_tokens());
       hash_u32(identity, prepared->width);
       hash_u32(identity, prepared->height);
-      identity.Update({reinterpret_cast<const std::uint8_t*>(
-                           prepared->pixels.data()),
-                       prepared->pixels.size() * sizeof(float)});
+      identity.Update(
+          {reinterpret_cast<const std::uint8_t*>(prepared->pixels.data()),
+           prepared->pixels.size() * sizeof(float)});
     }
     {
       const auto digest = identity.Finish();
       context->cache_identity.assign(digest.begin(), digest.end());
     }
-    context->prompt =
-        std::make_shared<const models::glimmer::vision::Prompt>(
-            std::move(*prompt));
+    context->prompt = std::make_shared<const models::glimmer::vision::Prompt>(
+        std::move(*prompt));
     return TextPreparedPrompt{context->prompt->tokens, std::move(context), 0};
   }
 
@@ -2822,9 +2819,8 @@ public:
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
       const ChatRequest& request) const override {
     if (model_->GetConfig().attention_only &&
-        std::ranges::any_of(request.messages, [](const auto& m) {
-          return !m.images.empty();
-        })) {
+        std::ranges::any_of(request.messages,
+                            [](const auto& m) { return !m.images.empty(); })) {
       const auto prepared = PrepareGlimmerPrompt(request);
       if (!prepared.has_value()) {
         return std::nullopt;
@@ -6523,9 +6519,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       load_arch, superroc::core::ModelFamilyId::kMuseGlimmer);
   try {
     if (load_glimmer && !vision_model_path.empty()) {
-      const auto hidden =
-          reader->GetMetadataUint64(std::string(load_arch) +
-                                    ".embedding_length");
+      const auto hidden = reader->GetMetadataUint64(std::string(load_arch) +
+                                                    ".embedding_length");
       if (!hidden.has_value() || *hidden == 0) {
         throw std::invalid_argument(
             "muse-glimmer text file has no embedding width");
@@ -7043,9 +7038,9 @@ bool InferenceBackend::load(
             : SpeculativeStatus(speculative_config, model->GetConfig().is_moe);
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled)
       new_state->speculative_draft_limit = speculative_config.max_draft_tokens;
-    new_state->supports_images =
-        model->VisionEncoder() != nullptr ||
-        model->GlimmerVisionEncoder() != nullptr || inkling_vision != nullptr;
+    new_state->supports_images = model->VisionEncoder() != nullptr ||
+                                 model->GlimmerVisionEncoder() != nullptr ||
+                                 inkling_vision != nullptr;
     new_state->long_prompt_warmup = model->GetConfig().inkling2;
     auto runner = std::make_shared<QwenTextRunner>(
         std::move(model), max_context, std::move(dflash_model),

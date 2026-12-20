@@ -41,8 +41,8 @@ std::optional<Prompt> Prepare(const tok::QwenTokenizer& tokenizer,
   std::vector<std::size_t> markers;
   const auto rendered =
       renderer == Renderer::kGlimmer15
-          ? tok::Glimmer15Render(tokenizer, messages, tools, options,
-                                 error_msg, &spans, &markers)
+          ? tok::Glimmer15Render(tokenizer, messages, tools, options, error_msg,
+                                 &spans, &markers)
           : tok::GlimmerRender(tokenizer, messages, tools, options, error_msg,
                                &spans, &markers);
   if (!rendered.has_value())
@@ -119,9 +119,8 @@ std::optional<Prompt> Prepare(const tok::QwenTokenizer& tokenizer,
         tokenizer, *rendered, cursor, marker, spans, encode_options);
     prompt.tokens.insert(prompt.tokens.end(), text.begin(), text.end());
     const std::uint32_t count = prepared[index]->output_tokens();
-    prompt.images.push_back(
-        PromptImage{static_cast<std::uint32_t>(prompt.tokens.size()),
-                    prepared[index]});
+    prompt.images.push_back(PromptImage{
+        static_cast<std::uint32_t>(prompt.tokens.size()), prepared[index]});
     prompt.tokens.insert(prompt.tokens.end(), count, image_token);
     cursor = marker + kImageMarker.size();
   }

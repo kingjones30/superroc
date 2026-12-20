@@ -43,7 +43,8 @@ Image Solid(std::uint32_t width, std::uint32_t height, std::uint8_t r,
 
 bool Same(const std::vector<std::int32_t>& got, const std::int32_t* expected,
           std::size_t count) {
-  return got.size() == count && std::memcmp(got.data(), expected, count * 4) == 0;
+  return got.size() == count &&
+         std::memcmp(got.data(), expected, count * 4) == 0;
 }
 
 }  // namespace
@@ -83,7 +84,8 @@ int main() {
     bool mask_ok = true;
     std::size_t offset = 0;
     for (std::size_t w = 0; w < kFixtureWindowCount; ++w) {
-      const std::size_t length = static_cast<std::size_t>(kFixtureWindowSizes[w]);
+      const std::size_t length =
+          static_cast<std::size_t>(kFixtureWindowSizes[w]);
       for (std::size_t a = 0; a < length; ++a) {
         for (std::size_t b = 0; b < 1024; ++b) {
           const float value = prepared.sp_mask[(offset + a) * 1024 + b];
@@ -109,7 +111,8 @@ int main() {
           "square token counts");
     bool identity = true;
     for (std::uint32_t i = 0; i < 484; ++i) {
-      identity = identity && prepared.sp_perm[i] == static_cast<std::int32_t>(i) &&
+      identity = identity &&
+                 prepared.sp_perm[i] == static_cast<std::int32_t>(i) &&
                  prepared.inv_perm[i] == static_cast<std::int32_t>(i) &&
                  prepared.pos_w[i] == static_cast<std::int32_t>(i % 22 + 1) &&
                  prepared.pos_h[i] == static_cast<std::int32_t>(i / 22 + 1);
@@ -125,10 +128,14 @@ int main() {
     for (std::uint32_t o = 0; o < 121; ++o) {
       const std::uint32_t oy = o / 11, ox = o % 11;
       merge_ok = merge_ok &&
-                 prepared.ds_perm[4 * o + 0] == static_cast<std::int32_t>((oy * 2) * 22 + ox * 2) &&
-                 prepared.ds_perm[4 * o + 1] == static_cast<std::int32_t>((oy * 2) * 22 + ox * 2 + 1) &&
-                 prepared.ds_perm[4 * o + 2] == static_cast<std::int32_t>((oy * 2 + 1) * 22 + ox * 2) &&
-                 prepared.ds_perm[4 * o + 3] == static_cast<std::int32_t>((oy * 2 + 1) * 22 + ox * 2 + 1);
+                 prepared.ds_perm[4 * o + 0] ==
+                     static_cast<std::int32_t>((oy * 2) * 22 + ox * 2) &&
+                 prepared.ds_perm[4 * o + 1] ==
+                     static_cast<std::int32_t>((oy * 2) * 22 + ox * 2 + 1) &&
+                 prepared.ds_perm[4 * o + 2] ==
+                     static_cast<std::int32_t>((oy * 2 + 1) * 22 + ox * 2) &&
+                 prepared.ds_perm[4 * o + 3] ==
+                     static_cast<std::int32_t>((oy * 2 + 1) * 22 + ox * 2 + 1);
     }
     Check(merge_ok, "square merge permutation");
   }
