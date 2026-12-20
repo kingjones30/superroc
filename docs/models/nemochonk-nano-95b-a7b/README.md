@@ -70,7 +70,8 @@ bin/superroc serve -p 8080 llm \
 Docker instead of podman: see the [install guide](https://github.com/kingjones30/superroc/blob/main/docs/INSTALL.md).
 
 `--recipe auto` reads `superroc-recipe.json` beside the model: drafting with the embedded multi-token-prediction block
-(2 tokens), low reasoning effort, a 65,536-token context and the speed settings measured on this page. To serve several
+(2 tokens), a 65,536-token context and the speed settings measured on this page. The model reasons before it answers; the
+measurements below used `"reasoning_effort": "low"` in each request, which keeps the reasoning short. To serve several
 users at once add `-j 8` (eight sessions); the measurements below say what that gives.
 
 The server speaks the OpenAI chat API at `http://127.0.0.1:8080/v1`. First check: ask "Compute 23 times 14 minus 29.
