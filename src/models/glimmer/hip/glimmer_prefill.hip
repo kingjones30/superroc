@@ -98,6 +98,18 @@ bool UseF16ForChunk(std::size_t batch) {
   return F16PrefillOn() && batch >= kF16PrefillMinRows;
 }
 
+// Fast prompt path on the F16 route: register-weight FP4 GEMMs
+// (bit-identical results), the SwiGLU epilogue, fused norms and the
+// warp QK norm. Default on; SUPERROC_GL15OP_FAST=0 restores the
+// LDS-staged kernels and separate norm launches.
+bool FastGemmOn() {
+  static const bool on = [] {
+    const char* env = std::getenv("SUPERROC_GL15OP_FAST");
+    return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+  }();
+  return on;
+}
+
 bool ProfOn() {
   static const bool on = [] {
     const char* env = std::getenv("GLIMMER_PROF");
@@ -354,6 +366,15 @@ void ProjectF16(QwenGpuArena& arena, const models::QwenTensorRef& weight,
   if (weight.type == core::GgmlType::kQ4_0_ROCMFP4 ||
       weight.type == core::GgmlType::kQ4_0_ROCMFP4_FAST) {
     const bool fast = weight.type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+    // The register tile is 256 rows wide; narrow projections (the KV
+    // pair) leave most of the grid empty at small batches and keep the
+    // stock routing there, but win from 4096 rows up.
+    if (FastGemmOn() && (m >= 2048 || batch >= 4096) &&
+        fp4w::Fp4RegWF16Gemm(weight.data, static_cast<const __half*>(f16), y,
+                             batch, m, k, fast, arena.stream)) {
+      CheckGpu("glimmer prefill f16 fp4 gemm failed");
+      return;
+    }
     if (!fp4w::Fp4DenseF16Gemm(weight.data, static_cast<const __half*>(f16), y,
                                batch, m, k, fast, arena.stream)) {
       throw std::runtime_error("glimmer prefill f16 fp4 gemm declined");
@@ -364,6 +385,123 @@ void ProjectF16(QwenGpuArena& arena, const models::QwenTensorRef& weight,
   LaunchBatchedQuantGEMMFp16(weight.type, weight.data, f16, y, batch, m, k,
                              arena.stream);
   CheckGpu("glimmer prefill f16 gemm failed");
+}
+
+// FFN gate/up/down on the fast switch: gate to F32, up with the
+// SwiGLU-to-F16 epilogue over those gate rows, down from the F16
+// activations. Returns false without launching when either weight is
+// not ROCmFP4, so the caller keeps the separate-projection path.
+bool ProjectFfnFast(QwenGpuArena& arena, const models::QwenLayerWeights& layer,
+                    const void* f16, float* gate_out, float* down_out,
+                    std::size_t batch, std::size_t intermediate,
+                    std::size_t hidden) {
+  const auto is_fp4 = [](core::GgmlType t) {
+    return t == core::GgmlType::kQ4_0_ROCMFP4 ||
+           t == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+  };
+  if (!is_fp4(layer.ffn_gate.type) || !is_fp4(layer.ffn_up.type) ||
+      !is_fp4(layer.ffn_down.type)) {
+    return false;
+  }
+  const bool fast_gate =
+      layer.ffn_gate.type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+  const bool fast_up = layer.ffn_up.type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+  // The F16 activations cannot land in d_scratch_bf16: the up kernel is
+  // still reading its input rows there. The F32 up scratch is dead on
+  // this path and twice the size needed.
+  auto* act = reinterpret_cast<__half*>(arena.d_ffn_up);
+  if (!fp4w::Fp4RegWF16Gemm(layer.ffn_gate.data,
+                            static_cast<const __half*>(f16), gate_out, batch,
+                            intermediate, hidden, fast_gate, arena.stream) ||
+      !fp4w::Fp4RegWUpSwiGLUGemm(layer.ffn_up.data,
+                                 static_cast<const __half*>(f16), gate_out,
+                                 act, batch, intermediate, hidden, fast_up,
+                                 arena.stream)) {
+    return false;
+  }
+  CheckGpu("glimmer prefill f16 ffn fast gemm failed");
+  ProjectF16(arena, layer.ffn_down, act, down_out, batch, hidden,
+             intermediate);
+  return true;
+}
+
+// Fused post-norm + residual add (+ optional pre-norm to F16) for the
+// F16 prompt route. One 256-thread block per token row, the same
+// per-thread accumulation order and tree reduction as
+// LaunchBatchedRMSNorm / LaunchBatchedRMSNormFp16, with the row held in
+// registers between the phases: hidden += RMSNorm(x) * w_post, then
+// optionally f16_out = F16(RMSNorm(hidden) * w_pre).
+template<int kItems>
+__global__ void GlimmerPostAddNormKernel(const float* __restrict__ x,
+                                         const float* __restrict__ w_post,
+                                         float* __restrict__ hidden,
+                                         const float* __restrict__ w_pre,
+                                         __half* __restrict__ f16_out,
+                                         float eps_post, float eps_pre) {
+  constexpr std::size_t dim = static_cast<std::size_t>(kItems) * 256;
+  const std::size_t row = blockIdx.x;
+  const std::size_t tid = threadIdx.x;
+  const std::size_t base = row * dim;
+  float vals[kItems];
+  float sum_sq = 0.0F;
+#pragma unroll
+  for (int item = 0; item < kItems; ++item) {
+    const std::size_t i = tid + static_cast<std::size_t>(item) * 256;
+    const float v = x[base + i];
+    vals[item] = v;
+    sum_sq += v * v;
+  }
+  __shared__ float s_sum[256];
+  const auto reduce = [&](float partial) {
+    s_sum[tid] = partial;
+    __syncthreads();
+    for (std::size_t stride = 128; stride > 0; stride /= 2) {
+      if (tid < stride) {
+        s_sum[tid] += s_sum[tid + stride];
+      }
+      __syncthreads();
+    }
+    return s_sum[0];
+  };
+  const float inv_post =
+      rsqrtf(reduce(sum_sq) / static_cast<float>(dim) + eps_post);
+  float sum_sq2 = 0.0F;
+#pragma unroll
+  for (int item = 0; item < kItems; ++item) {
+    const std::size_t i = tid + static_cast<std::size_t>(item) * 256;
+    const float normed = (vals[item] * inv_post) * w_post[i];
+    const float s = hidden[base + i] + normed;
+    vals[item] = s;
+    hidden[base + i] = s;
+    sum_sq2 += s * s;
+  }
+  if (w_pre != nullptr) {
+    const float inv_pre =
+        rsqrtf(reduce(sum_sq2) / static_cast<float>(dim) + eps_pre);
+#pragma unroll
+    for (int item = 0; item < kItems; ++item) {
+      const std::size_t i = tid + static_cast<std::size_t>(item) * 256;
+      float normed = __fmul_rn(vals[item] * inv_pre, w_pre[i]);
+      asm volatile("" : "+v"(normed));
+      f16_out[base + i] = __float2half_rn(normed);
+    }
+  }
+}
+
+bool LaunchPostAddNorm(const float* x, const float* w_post, float* hidden,
+                       const float* w_pre, void* f16_out, std::size_t batch,
+                       std::size_t dim, float eps_post, float eps_pre,
+                       hipStream_t stream) {
+  // One instantiation for the 6656-wide rows; other widths keep the
+  // separate norm + residual launches.
+  if (dim != 6656) {
+    return false;
+  }
+  GlimmerPostAddNormKernel<26><<<static_cast<unsigned int>(batch), 256, 0,
+                                 stream>>>(
+      x, w_post, hidden, w_pre, static_cast<__half*>(f16_out), eps_post,
+      eps_pre);
+  return hipGetLastError() == hipSuccess;
 }
 
 // exact-verify integer path. Copied from the 27B's
@@ -692,6 +830,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
                             batch * target_layer_count * hidden);
   }
 
+  // Set when the previous layer's fused FFN post-norm already wrote
+  // this layer's F16 attention activations.
+  bool attn_act_ready = false;
   for (std::uint32_t layer_index = 0; layer_index < config.num_layers;
        ++layer_index) {
     PrefillLayerCheckpoint(layer_index);
@@ -701,7 +842,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
         layer.ffn_post_norm.data == nullptr) {
       throw std::runtime_error("glimmer prefill layer is missing a norm tensor");
     }
-    if (f16) {
+    if (attn_act_ready) {
+      attn_act_ready = false;
+    } else if (f16) {
       LaunchBatchedRMSNormFp16(arena_.d_hidden, nullptr,
                                static_cast<const float*>(layer.attn_norm.data),
                                nullptr, act_f16, batch, hidden,
@@ -745,14 +888,28 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
               batch, attention, hidden, weight_elems);
     }
     prof.End(prof.gemm);
-    LaunchBatchedPerHeadRMSNorm(
-        arena_.d_q, static_cast<const float*>(layer.attn_q_norm.data),
-        arena_.d_q, batch, config.num_attention_heads, config.head_dim,
-        config.norm_eps_pre, arena_.stream);
-    LaunchBatchedPerHeadRMSNorm(
-        arena_.d_k, static_cast<const float*>(layer.attn_k_norm.data),
-        arena_.d_k, batch, config.num_key_value_heads, config.head_dim,
-        config.norm_eps_pre, arena_.stream);
+    // The warp variant reduces in a different order (last-bit diffs);
+    // it rides the same fast switch as the GEMM change.
+    const bool warp_qk = f16 && FastGemmOn();
+    if (warp_qk) {
+      LaunchBatchedPerHeadRMSNormWarp(
+          arena_.d_q, static_cast<const float*>(layer.attn_q_norm.data),
+          arena_.d_q, batch, config.num_attention_heads, config.head_dim,
+          config.norm_eps_pre, arena_.stream);
+      LaunchBatchedPerHeadRMSNormWarp(
+          arena_.d_k, static_cast<const float*>(layer.attn_k_norm.data),
+          arena_.d_k, batch, config.num_key_value_heads, config.head_dim,
+          config.norm_eps_pre, arena_.stream);
+    } else {
+      LaunchBatchedPerHeadRMSNorm(
+          arena_.d_q, static_cast<const float*>(layer.attn_q_norm.data),
+          arena_.d_q, batch, config.num_attention_heads, config.head_dim,
+          config.norm_eps_pre, arena_.stream);
+      LaunchBatchedPerHeadRMSNorm(
+          arena_.d_k, static_cast<const float*>(layer.attn_k_norm.data),
+          arena_.d_k, batch, config.num_key_value_heads, config.head_dim,
+          config.norm_eps_pre, arena_.stream);
+    }
     CheckGpu("glimmer prefill qk norm failed");
     // Attention region. The launch below is unchanged.
     const bool full_layer = config.LayerSwaWindow(layer_index) == 0;
@@ -895,14 +1052,26 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
               batch, hidden, attention, weight_elems);
       prof.End(prof.gemm);
     }
-    LaunchBatchedRMSNorm(arena_.d_attn_out,
-                         static_cast<const float*>(layer.attn_post_norm.data),
-                         arena_.d_normed, nullptr, batch, hidden,
-                         config.norm_eps_post, arena_.stream);
-    LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_normed, arena_.d_hidden,
-                             batch, hidden, arena_.stream);
+    const bool fused_attn_norm =
+        f16 && FastGemmOn() &&
+        LaunchPostAddNorm(
+            arena_.d_attn_out,
+            static_cast<const float*>(layer.attn_post_norm.data),
+            arena_.d_hidden, static_cast<const float*>(layer.ffn_norm.data),
+            act_f16, batch, hidden, config.norm_eps_post,
+            config.norm_eps_pre, arena_.stream);
+    if (!fused_attn_norm) {
+      LaunchBatchedRMSNorm(arena_.d_attn_out,
+                           static_cast<const float*>(layer.attn_post_norm.data),
+                           arena_.d_normed, nullptr, batch, hidden,
+                           config.norm_eps_post, arena_.stream);
+      LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_normed,
+                               arena_.d_hidden, batch, hidden, arena_.stream);
+    }
     CheckGpu("glimmer prefill attn residual failed");
-    if (f16) {
+    if (fused_attn_norm) {
+      // The FFN pre-norm already produced the F16 activations.
+    } else if (f16) {
       LaunchBatchedRMSNormFp16(arena_.d_hidden, nullptr,
                                static_cast<const float*>(layer.ffn_norm.data),
                                nullptr, act_f16, batch, hidden,
@@ -916,7 +1085,11 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
     CheckGpu("glimmer prefill ffn norm failed");
     // One Q8_1 activation, dual gate/up, fused SwiGLU-quantize, then down.
     prof.Begin(prof.gemm);
-    if (f16) {
+    if (f16 && FastGemmOn() &&
+        ProjectFfnFast(arena_, layer, act_f16, arena_.d_ffn_gate,
+                       arena_.d_ffn_out, batch, intermediate, hidden)) {
+      // gate/up/down done; SwiGLU and the F16 cast are in the epilogue.
+    } else if (f16) {
       ProjectF16(arena_, layer.ffn_gate, act_f16, arena_.d_ffn_gate, batch,
                  intermediate, hidden);
       ProjectF16(arena_, layer.ffn_up, act_f16, arena_.d_ffn_up, batch,
@@ -967,12 +1140,32 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
               batch, hidden, intermediate, weight_elems);
     }
     prof.End(prof.gemm);
-    LaunchBatchedRMSNorm(arena_.d_ffn_out,
-                         static_cast<const float*>(layer.ffn_post_norm.data),
-                         arena_.d_normed, nullptr, batch, hidden,
-                         config.norm_eps_post, arena_.stream);
-    LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_normed, arena_.d_hidden,
-                             batch, hidden, arena_.stream);
+    const float* next_attn_norm =
+        layer_index + 1 < config.num_layers
+            ? static_cast<const float*>(
+                  weights_.layers[layer_index + 1].attn_norm.data)
+            : nullptr;
+    attn_act_ready =
+        f16 && FastGemmOn() && next_attn_norm != nullptr &&
+        LaunchPostAddNorm(arena_.d_ffn_out,
+                          static_cast<const float*>(layer.ffn_post_norm.data),
+                          arena_.d_hidden, next_attn_norm, act_f16, batch,
+                          hidden, config.norm_eps_post, config.norm_eps_pre,
+                          arena_.stream);
+    if (!attn_act_ready &&
+        !(f16 && FastGemmOn() &&
+          LaunchPostAddNorm(arena_.d_ffn_out,
+                            static_cast<const float*>(layer.ffn_post_norm.data),
+                            arena_.d_hidden, nullptr, nullptr, batch, hidden,
+                            config.norm_eps_post, config.norm_eps_pre,
+                            arena_.stream))) {
+      LaunchBatchedRMSNorm(arena_.d_ffn_out,
+                           static_cast<const float*>(layer.ffn_post_norm.data),
+                           arena_.d_normed, nullptr, batch, hidden,
+                           config.norm_eps_post, arena_.stream);
+      LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_normed,
+                               arena_.d_hidden, batch, hidden, arena_.stream);
+    }
     CheckGpu("glimmer prefill ffn residual failed");
     if (capture_prompt_hidden_ && target_layer_count > 0) {
       if (const auto tap =
