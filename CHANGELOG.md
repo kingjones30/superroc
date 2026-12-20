@@ -29,10 +29,11 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   attention, an fp16 copy of the K/V cache for decode, the register-weight
   prompt path), so its recipe needs only the drafter. Each
   `SUPERROC_GLIMMER_*` switch set to `0` or `1` still overrides.
-- `SUPERROC_FP4_TILE_TUNE`: the dense FP4 prompt GEMM times its valid tiles per
-  GEMM shape once per device, ROCm version and build, caches the choice, and
-  uses only tiles whose results match the default bit for bit (on by default;
-  `0` keeps the fixed rule). Tuning runs in the first prompt chunk.
+- `SUPERROC_FP4_TILE_TUNE=1` (opt-in): the dense FP4 prompt GEMM times its
+  candidate tiles per GEMM shape once per device, ROCm version and build,
+  caches the choice and keeps the fastest (prompt about +1-2 %). Its
+  bit-for-bit check uses one measurement input, so replies can change slightly
+  with it on; off by default. Tuning runs in the first prompt chunk.
 
 ### Changed
 

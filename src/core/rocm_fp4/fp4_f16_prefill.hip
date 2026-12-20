@@ -2054,19 +2054,21 @@ int DefaultDenseTile(bool narrow_wide, std::size_t batch, std::size_t m,
 // (and remembered in a cache file across loads): every tile whose output
 // equals the default tile's bit for bit is timed on the caller's stream
 // (one warm launch, three timed launches), and the fastest is kept.
-// SUPERROC_FP4_TILE_TUNE=0 disables tuning and restores the fixed rule;
-// =force re-measures instead of reading the cache. Any failure keeps the
-// default tile.
+// Opt-in: SUPERROC_FP4_TILE_TUNE=1 enables tuning with the cache, =force
+// re-measures instead of reading the cache; unset or any other value keeps
+// the fixed rule. The bit-for-bit comparison uses one measurement input, so
+// a chosen tile can still round differently on other inputs (Qwen4 replies
+// changed with it on). Any failure keeps the default tile.
 
 enum class DenseTileTuneMode { kOff, kCache, kForce };
 
 DenseTileTuneMode DenseTileTuneModeOnce() {
   const char* e = std::getenv("SUPERROC_FP4_TILE_TUNE");
-  if (e != nullptr && std::strcmp(e, "0") == 0) return DenseTileTuneMode::kOff;
+  if (e != nullptr && std::strcmp(e, "1") == 0) return DenseTileTuneMode::kCache;
   if (e != nullptr && std::strcmp(e, "force") == 0) {
     return DenseTileTuneMode::kForce;
   }
-  return DenseTileTuneMode::kCache;
+  return DenseTileTuneMode::kOff;
 }
 
 struct DenseTileDeviceId {
