@@ -1025,6 +1025,274 @@ __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
   }
 }
 
+/// Register-weight dense FP4 F16 GEMM: the <256,128,2,8,1> tile of
+/// Fp4SplitF16GemmKernel with the weight side held in registers like the
+/// SSM kernel's register mode (each lane decodes its own two rows at its
+/// parity K block; the peer half supplies the other K block through
+/// permlanex16). Activations still stage through LDS. Same K16 product
+/// order and plain [batch][m] store as Fp4DenseF16GEMMKernel, so results
+/// are bit-identical to the LDS-staged kernel.
+template<bool kFast, bool kSwiGLU = false>
+__launch_bounds__(256) __global__ void Fp4RegWF16GemmKernel(
+    const void* __restrict__ w, const __half* __restrict__ x,
+    float* __restrict__ y, std::size_t batch, std::size_t m, std::size_t k,
+    std::uint32_t order = 0, const float* __restrict__ gate_in = nullptr,
+    __half* __restrict__ y16 = nullptr) {
+  constexpr int BM = 256;
+  constexpr int BN = 128;
+  constexpr int BK = 2;
+  constexpr int kWaveRowTiles = 2;
+  constexpr int kWaveTokTiles = 8;
+  constexpr int kBUnits = BN * BK;
+  constexpr int kBPer = (kBUnits + 255) / 256;
+  constexpr int kLdsChunks = BK * BN * 4;
+  constexpr int kTransposeChunks = 8 * 16 * 36 * sizeof(float) / sizeof(uint4);
+  constexpr int kLdsStorage =
+      kLdsChunks < kTransposeChunks ? kTransposeChunks : kLdsChunks;
+  __shared__ __attribute__((aligned(16))) uint4 s_lds[kLdsStorage];
+  auto* s_b = reinterpret_cast<uint4(*)[BN][4]>(s_lds);
+  const auto swizzle = [](int row, int c) { return c ^ ((row >> 1) & 3); };
+
+  constexpr std::size_t kBlockBytes = kFast ? 17 : 18;
+  const int num_kb = static_cast<int>(k / 32);
+  const int m_i = static_cast<int>(m);
+  const auto* w_bytes = static_cast<const std::uint8_t*>(w);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave_id = tid >> 5;
+  const int lane_id = tid & 31;
+  const int sub_lane = lane_id & 15;
+  const int half_id = lane_id >> 4;
+  unsigned row_tile = 0;
+  unsigned tok_tile = 0;
+  GridTile(order, &row_tile, &tok_tile);
+  const int r_block = static_cast<int>(row_tile) * BM;
+  const int t_block = static_cast<int>(tok_tile) * BN;
+
+  const int owned_k = (sub_lane & 1) ^ half_id;
+  const auto owned_row = [=](int p) { return wave_id * 32 + p * 16 + sub_lane; };
+  const std::uint8_t* a_ptr[2];
+  bool a_live[2];
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    const int r = r_block + owned_row(p);
+    a_live[p] = r < m_i;
+    a_ptr[p] = w_bytes + static_cast<std::size_t>(a_live[p] ? r : (m_i - 1)) *
+                             static_cast<std::size_t>(num_kb) * kBlockBytes;
+  }
+  static_assert(kBPer == 1, "register tile stages one activation unit");
+  const int b_tok = t_block + (tid / BK);
+  const __half* b_ptr = b_tok < static_cast<int>(batch)
+                            ? x + (static_cast<std::size_t>(b_tok) * k)
+                            : nullptr;
+  std::uint32_t a_packed[2][4];
+  std::uint8_t a_s0[2];
+  std::uint8_t a_s1[2];
+  // Scalar staging values, not an indexed array: some compilers keep
+  // array-typed staging in scratch under the newer toolchain.
+  uint4 b_data0, b_data1, b_data2, b_data3;
+  // Decoded rows as vector registers: some compilers put array-typed
+  // staging in scratch where vector values stay in registers.
+  using v8u = __attribute__((__vector_size__(8 * sizeof(std::uint32_t))))
+  std::uint32_t;
+  v8u owned_lo[2];
+  v8u owned_hi[2];
+
+  const auto fetch_stage = [&](int kb0) {
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const int kb = kb0 + owned_k;
+      const bool live = a_live[p] && kb < num_kb;
+      const std::uint8_t* blk =
+          a_ptr[p] +
+          (static_cast<std::size_t>(live ? kb : (num_kb - 1)) * kBlockBytes);
+      __builtin_memcpy(a_packed[p], blk, 16);
+      a_s0[p] = live ? blk[16] : 0;
+      a_s1[p] = live ? (kFast ? blk[16] : blk[17]) : 0;
+    }
+    {
+      const int kb = kb0 + (tid % BK);
+      if (b_ptr != nullptr && kb < num_kb) {
+        const auto* src = reinterpret_cast<const uint4*>(b_ptr + (kb * 32));
+        b_data0 = src[0];
+        b_data1 = src[1];
+        b_data2 = src[2];
+        b_data3 = src[3];
+      } else {
+        b_data0 = make_uint4(0u, 0u, 0u, 0u);
+        b_data1 = make_uint4(0u, 0u, 0u, 0u);
+        b_data2 = make_uint4(0u, 0u, 0u, 0u);
+        b_data3 = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+  };
+
+  const auto commit_stage = [&]() {
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      __half2 h[16];
+      fp4_f16::Fp4DecodeBlock(a_packed[p], a_s0[p], a_s1[p], h);
+      __builtin_memcpy(&owned_lo[p], &h[0], 32);
+      __builtin_memcpy(&owned_hi[p], &h[8], 32);
+    }
+    {
+      const int t = tid / BK;
+      const int kk = tid % BK;
+      s_b[kk][t][swizzle(t, 0)] = b_data0;
+      s_b[kk][t][swizzle(t, 1)] = b_data1;
+      s_b[kk][t][swizzle(t, 2)] = b_data2;
+      s_b[kk][t][swizzle(t, 3)] = b_data3;
+    }
+  };
+
+  v8f acc[kWaveRowTiles][kWaveTokTiles];
+#pragma unroll
+  for (int i = 0; i < kWaveRowTiles; ++i) {
+#pragma unroll
+    for (int j = 0; j < kWaveTokTiles; ++j) {
+      acc[i][j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+    }
+  }
+
+  fetch_stage(0);
+  for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
+    commit_stage();
+    __syncthreads();
+    if (kb0 + BK < num_kb) {
+      fetch_stage(kb0 + BK);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+    for (int kb = 0; kb < BK; ++kb) {
+      v16h a_lo[kWaveRowTiles];
+      v16h a_hi[kWaveRowTiles];
+#pragma unroll
+      for (int i = 0; i < kWaveRowTiles; ++i) {
+        if (kb == 0) {
+          __builtin_memcpy(&a_lo[i], &owned_lo[i], 32);
+          __builtin_memcpy(&a_hi[i], &owned_hi[i], 32);
+        } else {
+          v8u peer_lo;
+          v8u peer_hi;
+#pragma unroll
+          for (int q = 0; q < 8; ++q) {
+            const unsigned vl = owned_lo[i][q];
+            const unsigned vh = owned_hi[i][q];
+            peer_lo[q] = __builtin_amdgcn_permlanex16(
+                vl, vl, 0x76543210u, 0xfedcba98u, false, false);
+            peer_hi[q] = __builtin_amdgcn_permlanex16(
+                vh, vh, 0x76543210u, 0xfedcba98u, false, false);
+          }
+          __builtin_memcpy(&a_lo[i], &peer_lo, 32);
+          __builtin_memcpy(&a_hi[i], &peer_hi, 32);
+        }
+      }
+      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (int j = 0; j < kWaveTokTiles; ++j) {
+        const int t = (j * 16) + sub_lane;
+        uint4 c[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          c[q] = s_b[kb][t][swizzle(t, q)];
+        }
+        v16h b_lo;
+        v16h b_hi;
+        __builtin_memcpy(&b_lo, &c[0], 32);
+        __builtin_memcpy(&b_hi, &c[2], 32);
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int i = 0; i < kWaveRowTiles; ++i) {
+          acc[i][j] = Wmma(a_lo[i], b_lo, acc[i][j]);
+          acc[i][j] = Wmma(a_hi[i], b_hi, acc[i][j]);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    }
+    __syncthreads();
+  }
+
+  constexpr unsigned kOutputStride = 36;
+  constexpr unsigned kOutputTokens = 16;
+  const bool m4 = (m % 4) == 0;
+  float* tile_scratch =
+      reinterpret_cast<float*>(s_lds) + wave_id * kOutputTokens * kOutputStride;
+#pragma unroll
+  for (int i = 0; i < kWaveRowTiles; i += 2) {
+#pragma unroll
+    for (int j = 0; j < kWaveTokTiles; ++j) {
+#pragma unroll
+      for (int l = 0; l < 8; ++l) {
+        tile_scratch[(sub_lane * kOutputStride) + (2 * l) + half_id] =
+            acc[i][j][l];
+        tile_scratch[(sub_lane * kOutputStride) + 16 + (2 * l) + half_id] =
+            acc[i + 1][j][l];
+      }
+      __builtin_amdgcn_wave_barrier();
+      const std::size_t r0 =
+          static_cast<std::size_t>(r_block) +
+          static_cast<std::size_t>((wave_id * kWaveRowTiles + i) * 16);
+      const std::size_t t0 =
+          static_cast<std::size_t>(t_block) + static_cast<std::size_t>(j * 16);
+      const int tok_l = lane_id >> 1;
+      const int row_l = (lane_id & 1) * 16;
+      const std::size_t tok = t0 + static_cast<std::size_t>(tok_l);
+      const auto* src = reinterpret_cast<const float4*>(
+          tile_scratch + (tok_l * kOutputStride) + row_l);
+      if constexpr (kSwiGLU) {
+        if (tok < batch) {
+          const std::size_t r = r0 + static_cast<std::size_t>(row_l);
+          __half hv[16];
+#pragma unroll
+          for (int q = 0; q < 16; ++q) {
+            const std::size_t rr = r + static_cast<std::size_t>(q);
+            const float u =
+                tile_scratch[(tok_l * kOutputStride) + row_l + q];
+            const float g = rr < m ? gate_in[(tok * m) + rr] : 0.0F;
+            const float sig = 1.0F / (1.0F + expf(-g));
+            float val = (g * sig) * u;
+            asm volatile("" : "+v"(val));
+            hv[q] = __float2half_rn(val);
+          }
+          if (r + 16 <= m && ((tok * m + r) % 8 == 0)) {
+            auto* dst = reinterpret_cast<uint4*>(y16 + (tok * m) + r);
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+              uint4 packed;
+              __builtin_memcpy(&packed, &hv[8 * q], 16);
+              dst[q] = packed;
+            }
+          } else {
+#pragma unroll
+            for (int q = 0; q < 16; ++q) {
+              if (r + static_cast<std::size_t>(q) < m) {
+                y16[(tok * m) + r + static_cast<std::size_t>(q)] = hv[q];
+              }
+            }
+          }
+        }
+      } else if (tok < batch && r0 + 32 <= m && m4) {
+        auto* dst = reinterpret_cast<float4*>(
+            y + (tok * m) + r0 + static_cast<std::size_t>(row_l));
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          dst[q] = src[q];
+        }
+      } else if (tok < batch) {
+#pragma unroll
+        for (int q = 0; q < 16; ++q) {
+          const std::size_t r = r0 + static_cast<std::size_t>(row_l + q);
+          if (r < m) {
+            y[(tok * m) + r] =
+                tile_scratch[(tok_l * kOutputStride) + row_l + q];
+          }
+        }
+      }
+      __builtin_amdgcn_wave_barrier();
+    }
+  }
+}
+
 /// Fused SSM projection over split FP4 weights: rows [0,kSplitT) read
 /// the qkv tensor, rows [kSplitT,m) the gate tensor — one activation
 /// pass, like the stacked Q8_0 ssm_in — with the SsmConv epilogue copied
@@ -1580,6 +1848,66 @@ bool InkTileEnabledOnce() {
   return kEnabled;
 }
 }  // namespace
+
+namespace {
+// Measured launch orders for the dense 6656-hidden shapes on the
+// register tile (every order returns the same bits); 1 elsewhere. The
+// output projection flips at 4096 rows: token-major below, row-major
+// at and above.
+std::uint32_t RegWOrder(std::size_t batch, std::size_t m, std::size_t k,
+                        std::uint32_t order) {
+  if (order != kTokGroupDefault) {
+    return order;
+  }
+  if (m == 6656 && k == 4096) return batch >= 4096 ? 0x101u : 0u;
+  if (m == 19968 && k == 6656) return 8u;
+  if (m == 4096 && k == 6656) return 0x104u;
+  if (m == 6656 && k == 19968) return 0u;
+  return 1u;
+}
+}  // namespace
+
+bool Fp4RegWF16Gemm(const void* w, const __half* x, float* out,
+                    std::size_t batch, std::size_t m, std::size_t k, bool fast,
+                    hipStream_t stream, std::uint32_t order) {
+  if (m == 0 || k == 0 || batch == 0 || k % 32 != 0) {
+    return false;
+  }
+  const std::uint32_t tg = RegWOrder(batch, m, k, order);
+  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
+                  static_cast<unsigned int>((m + 255) / 256));
+  if (fast) {
+    hipLaunchKernelGGL((Fp4RegWF16GemmKernel<true>), grid, dim3(kThreads), 0,
+                       stream, w, x, out, batch, m, k, tg);
+  } else {
+    hipLaunchKernelGGL((Fp4RegWF16GemmKernel<false>), grid, dim3(kThreads), 0,
+                       stream, w, x, out, batch, m, k, tg);
+  }
+  return true;
+}
+
+bool Fp4RegWUpSwiGLUGemm(const void* w, const __half* x, const float* gate,
+                         __half* out, std::size_t batch, std::size_t m,
+                         std::size_t k, bool fast, hipStream_t stream,
+                         std::uint32_t order) {
+  if (m == 0 || k == 0 || batch == 0 || k % 32 != 0 || gate == nullptr ||
+      out == nullptr) {
+    return false;
+  }
+  const std::uint32_t tg = RegWOrder(batch, m, k, order);
+  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
+                  static_cast<unsigned int>((m + 255) / 256));
+  if (fast) {
+    hipLaunchKernelGGL((Fp4RegWF16GemmKernel<true, true>), grid,
+                       dim3(kThreads), 0, stream, w, x, nullptr, batch, m, k,
+                       tg, gate, out);
+  } else {
+    hipLaunchKernelGGL((Fp4RegWF16GemmKernel<false, true>), grid,
+                       dim3(kThreads), 0, stream, w, x, nullptr, batch, m, k,
+                       tg, gate, out);
+  }
+  return true;
+}
 
 bool Fp4DenseF16GemmTile(int tile, const void* w, const __half* x, float* out,
                          std::size_t batch, std::size_t m, std::size_t k,

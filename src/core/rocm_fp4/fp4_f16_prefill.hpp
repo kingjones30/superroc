@@ -306,6 +306,21 @@ bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
                      hipStream_t stream,
                      std::uint32_t order = kTokGroupDefault);
 
+/// Register-weight variant of Fp4DenseF16Gemm on the <256,128,2,8,1>
+/// tile (weights decode into registers, activations stage through LDS).
+/// Bit-identical to Fp4DenseF16Gemm. Unsupported shapes launch nothing.
+bool Fp4RegWF16Gemm(const void* w, const __half* x, float* out,
+                    std::size_t batch, std::size_t m, std::size_t k, bool fast,
+                    hipStream_t stream,
+                    std::uint32_t order = kTokGroupDefault);
+
+/// Register-weight up projection whose epilogue reads the finished F32
+/// gate rows and stores silu(gate) * up as F16 rows [batch][m].
+bool Fp4RegWUpSwiGLUGemm(const void* w, const __half* x, const float* gate,
+                         __half* out, std::size_t batch, std::size_t m,
+                         std::size_t k, bool fast, hipStream_t stream,
+                         std::uint32_t order = kTokGroupDefault);
+
 /// microbench hook: run one Fp4DenseF16 tile directly (0 = <256,128,2,8,1>,
 /// 1 = <256,128,1,4,2>, 2 = <64,128,2,2,4>, 3 = <128,64,4,4,2>). Returns false
 /// for any other tile. Additive; Fp4DenseF16Gemm routing is unchanged.

@@ -1407,6 +1407,16 @@ if (BUILD_TESTING)
     set_tests_properties(fp4_dense_inktile_test PROPERTIES
       LABELS "gpu;core;rocm_fp4")
 
+    add_executable(fp4_regw_test tests/core/rocm_fp4/fp4_regw_test.cpp)
+    target_link_libraries(fp4_regw_test PRIVATE superroc_core)
+    set_source_files_properties(
+      tests/core/rocm_fp4/fp4_regw_test.cpp
+      TARGET_DIRECTORY fp4_regw_test
+      PROPERTIES LANGUAGE HIP)
+    add_test(NAME fp4_regw_test COMMAND fp4_regw_test)
+    set_tests_properties(fp4_regw_test PROPERTIES
+      LABELS "gpu;core;rocm_fp4")
+
     # Rows-per-wave gate/down variants vs defaults (bit-identity + timing).
     # SKIPs (77) unless SUPERROC_INK_FP4_GGUF + SUPERROC_INK_FP4FAST_GGUF name
     # the two ROCmFP4 files.
