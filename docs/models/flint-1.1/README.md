@@ -1,5 +1,10 @@
 # Flint 1.1 40B-A2.5B, ROCmFP4 COHERENT-PAS
 
+> **Super Roc 0.26.6 on Strix Halo** (Ryzen AI Max+ 395, gfx1151, 128 GiB): Flint 1.1 prompt processing **3,318 tok/s** on a 2,020-token prompt
+> (median of 3, Flint DFlash2 drafter and `--recipe tuned`) and generation **106.1 tok/s** in Lemonade (median of three first-run
+> requests, nothing from the prompt cache). Flint 1.1 Uncensored: 3,272 tok/s and 100.2 tok/s the same ways. Earlier measurements
+> below keep their own release and setup.
+
 Flint 1.1 is a 39.8B mixture-of-experts coding-agent model (about 2.5B active). It has the same architecture and
 pretrained base as Flint and is newly post-trained. This file is a ROCmFP4 quantization for Strix Halo, built with the same
 COHERENT-PAS recipe as the [Flint 1.0 file](../flint/README.md): experts in ROCmFP4, embedding, output, all attention,

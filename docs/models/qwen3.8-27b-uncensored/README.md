@@ -1,5 +1,9 @@
 # Qwen3.8-27B Uncensored, ROCmFP4 STRIX_LEAN with MTP
 
+> **Super Roc 0.26.6 in Lemonade on Strix Halo** (Ryzen AI Max+ 395, gfx1151, 128 GiB): prompt processing **720 tok/s** on 14,400- to 22,200-token
+> prompts and generation **44.4 tok/s**, medians of three first-run requests (nothing from the prompt cache), with the MTP drafter
+> (4 draft tokens) and prompt lookup. Earlier measurements below keep their own release and setup.
+
 This file is an abliterated build of Qwen3.8-27B, a dense 27B hybrid-attention model with 64 layers. Abliteration removes refusal behavior without adding capability. The card serves the ROCmFP4 STRIX_LEAN file with its Q4_0 MTP draft head.
 
 | | |

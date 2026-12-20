@@ -1,5 +1,9 @@
 # Inkling 2 Mini, ROCmFP4 A4H8X
 
+> **Super Roc 0.26.6 in Lemonade on Strix Halo** (Ryzen AI Max+ 395, gfx1151, 128 GiB): prompt processing **2,340 tok/s** on 15,900- to 22,400-token
+> prompts and generation **69.9 tok/s**, medians of three first-run requests (nothing from the prompt cache), with the DSpark
+> drafter (7 draft tokens) and the full 1,048,576-token context. Earlier measurements below keep their own release and setup.
+
 Inkling 2 Mini is a 26.4B mixture-of-experts model (about 3.4B active) with a looped core: a shared block of layers runs several times per token, and each pass has its own controller, norms and router. It reads images through its vision tower. This file is a ROCmFP4 quantization for Strix Halo: ROCmFP4 for the experts and attention projections, Q8_0 for the embedding and output head, F32 for the loop controllers and the router. The numbers below were measured with the code in this repository.
 
 | | |

@@ -1,5 +1,9 @@
 # Muse Glimmer 1.5 30B — ROCmFP4 GGUF — AMD Ryzen AI Max+ 395 / gfx1151
 
+> **Muse Glimmer 1.5 Uncensored on Strix Halo** (Ryzen AI Max+ 395, gfx1151, 128 GiB): prompt processing **706 tok/s** on a 2,786-token prompt (0.26.5)
+> and generation **43.2 tok/s** in Lemonade (0.26.6, median of three first-run requests, nothing from the prompt cache), with
+> Meta's DFlash2 drafter.
+
 > **Super Roc 0.26.5** (2026-12-20, Ryzen AI Max+ 395, gfx1151, ROCm 7.2.4, 128 GiB): prompt processing **719 tok/s** on a
 > 2,786-token prompt and **672 tok/s** on 10,312 tokens; generation **38-43 tok/s** after a 1K-token prompt and **22-23 tok/s** at 32K, with Meta's
 > DFlash2 drafter and `--recipe auto`.

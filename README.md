@@ -264,9 +264,10 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | Qwen3.8-Flash-Next | 177B MoE | [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | shared MTP Q8_0 | 1,469.6 ³ | 52.4 ³ | — | [guide](docs/models/qwen3.8-flash-next/README.md) |
 | Qwen3.8-27B | 27B dense | [STRIX imatrix, head/embedding Q6_K](https://huggingface.co/kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF) | DFlash2 | 680.0 ⁵ | 31.0 ⁵ | 64.0 ⁵ | [card](docs/models/qwen3.8-27b/SUPERROC.md) |
 | Qwen3.8-27B | 27B dense | [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | DFlash2 | 545.6 | 27.2 | 44.3 | [card](docs/models/qwen3.8-27b/SUPERROC.md) |
-| Qwen3.8-27B Uncensored | 27B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Qwen3.8-27B-Uncensored-ROCmFP4-STRIX-MTP-GGUF) | MTP Q4_0 | 509.6 | 26.3 | 43.9 | [card](docs/models/qwen3.8-27b-uncensored/README.md) |
+| Qwen3.8-27B Uncensored | 27B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Qwen3.8-27B-Uncensored-ROCmFP4-STRIX-MTP-GGUF) | MTP Q4_0 + lookup | 720.2 ¹¹ | 44.4 ¹¹ | — | [card](docs/models/qwen3.8-27b-uncensored/README.md) |
 | Qwen3.8-27B Fable Cold Fusion Heretic | 27B dense, vision | [FAST imatrix](https://huggingface.co/kingjones777/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-Heretic-ROCmFP4-FAST-imatrix-GGUF) | MTP Q4_0 | 657.2 ⁵ | 28.7 ⁵ | 43.0 ⁵ | [card](docs/models/qwen3.8-27b-fable-heretic/README.md) |
 | Muse Glimmer 1.5 | 30B dense, vision | [ROCmFP4 FAST](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF) | DFlash2 (Meta) | 719.4 ⁸ | 38.1 ⁸ | 42.9 ⁸ | [card](docs/models/muse-glimmer-1.5/README.md) |
+| Muse Glimmer 1.5 Uncensored | 30B dense, vision | [ROCmFP4 FAST](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-Uncensored-ROCmFP4-GGUF) | DFlash2 (Meta) | 706 ⁸ | 43.2 ¹¹ | — | [card](docs/models/muse-glimmer-1.5/README.md) |
 | NemoChonk Nano 95B A7B (Mistral 5 Nano Preview) | 95B-A7B MoE | [ROCmFP4 FAST + MXFP4](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF) | embedded MTP | 2,639.5 ⁹ | 79.5 ⁹ | — | [card](docs/models/nemochonk-nano-95b-a7b/README.md) |
 | Agnes-3.0-Flash-Preview | 33B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Agnes-3.0-Flash-Preview-MTP-ROCmFP4-GGUF) | MTP sidecar Q8_0 | 423.0 | 21.5 | 29.2 | [card](docs/models/agnes-3.0-flash/README.md) |
 | OxCoder-9B | 9B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/OxCoder-9B-MTP-ROCmFP4-GGUF) | MTP (own block) | 1,437.7 | 51.8 | 76.4 | [card](docs/models/oxcoder-9b/README.md) |
@@ -282,8 +283,11 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | Qwen4-35B-A3B-Cyber | 35B-A3B MoE, vision | [ROCmFP4 STRIX_LEAN imatrix + shared-expert overlay](https://huggingface.co/kingjones777/Qwen4-35B-A3B-Cyber-ROCmFP4-GGUF) | DFlash2 + MTP (recipe file) | 3,293.8 ⁷ | 118.7 ⁷ | 121.6 ⁷ | [model page](https://huggingface.co/kingjones777/Qwen4-35B-A3B-Cyber-ROCmFP4-GGUF) |
 | Qwen4-35B-A3B | 35B-A3B MoE, vision | [official Q4_K_M](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) | MTP Q8_0, 2 draft tokens | 2,797.6 ⁴ | 88.5 ⁴ | — | [card](docs/models/qwen4-35b-a3b/README.md) |
 | North Mini Code 1.0 | 49-layer MoE, 128 experts | [ROCmFP4 STRIX](https://huggingface.co/kingjones777/North-Mini-Code-1.0-ROCmFP4-STRIX-GGUF) | none | 2,504.8 ⁶ | 67.1 ⁶ | 71.5 ⁶ | [card](docs/models/north-mini-code/README.md) |
+| Flint 1.1 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | Flint DFlash2 (`--recipe tuned`) | 3,318.1 ¹¹ | 106.1 ¹¹ | — | [card](docs/models/flint-1.1/README.md) |
+| Flint 1.1 40B-A2.5B Uncensored | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-1.1-Uncensored-40B-A2.5B-ROCmFP4-GGUF) | Flint DFlash2 (`--recipe tuned`) | 3,271.9 ¹¹ | 100.2 ¹¹ | — | [card](docs/models/flint-1.1/README.md) |
 | Flint 1.1 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,825 ¹ | 69.9 ¹ | — | [card](docs/models/flint-1.1/README.md) |
 | Flint 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,753 ¹ | 69.2 ¹ | — | [card](docs/models/flint/README.md) |
+| Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0, 7 draft tokens | 2,339.6 ¹¹ | 69.9 ¹¹ | — | [card](docs/models/inkling-2-mini/README.md) |
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DFlash2 Q8_0 (`--recipe tuned`) | 1,879.5 ⁷ | 55.5 ⁷ | 68.7 ⁷ | [card](docs/models/inkling-2-mini/README.md) |
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 (`--recipe tuned`) | 1,997.4 ¹ | 51.6 ¹ | — | [card](docs/models/inkling-2-mini/README.md) |
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 | 1,592.2 ² | 42.0 ² | 49.2 ² | [card](docs/models/inkling-2-mini/README.md) |
@@ -322,6 +326,11 @@ built with ROCm 10.2, power profile set to performance), median of three first-r
 prompt cache, as Lemonade reports it; Lemonade's own prompt figure on 14,400- to 22,200-token prompts was 1,909.4 tok/s. Both
 on a STRIX_LEAN imatrix build with 8-bit hyper-connection tensors and its multi-token-prediction head; the files in these rows
 use the same recipe family.
+
+¹¹ Release 0.26.6 code, measured 2026-12-20 in Lemonade on a Ryzen AI Max+ 395 (engine built with ROCm 10.2, power profile
+set to performance): medians of three first-run requests, nothing from the prompt cache, as Lemonade reports them. *Prompt* on
+prompts of 13,600 to 22,400 tokens; *Generation* on three short coding requests. Flint's *Prompt* figures are the engine's own
+instead: release 0.26.6 (ROCm 7.2.4 build), a 2,020-token prompt, median of 3, with the drafter and `--recipe tuned`.
 
 ² Release 0.21.2, 2026-12-01: a 1,617-token prompt, 256 generated tokens, the DSpark serve command in the card.
 
