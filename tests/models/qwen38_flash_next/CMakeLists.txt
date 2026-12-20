@@ -150,9 +150,9 @@ if (ENGINE_ENABLE_HIP)
     fp4_dense_bench.cpp)
   target_link_libraries(qwen38_flash_next_fp4_dense_bench PRIVATE
     superroc_qwen38_flash_next)
-  add_executable(qwen38_flash_next_gl15op_bench EXCLUDE_FROM_ALL
-    gl15op_bench.cpp)
-  target_link_libraries(qwen38_flash_next_gl15op_bench PRIVATE
+  add_executable(qwen38_flash_next_glimmer_gemm_bench EXCLUDE_FROM_ALL
+    glimmer_gemm_bench.cpp)
+  target_link_libraries(qwen38_flash_next_glimmer_gemm_bench PRIVATE
     superroc_qwen38_flash_next roc::hipblaslt)
 endif()
 

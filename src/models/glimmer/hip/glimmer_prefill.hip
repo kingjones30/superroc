@@ -100,11 +100,11 @@ bool UseF16ForChunk(std::size_t batch) {
 
 // Fast prompt path on the F16 route: register-weight FP4 GEMMs
 // (bit-identical results), the SwiGLU epilogue, fused norms and the
-// warp QK norm. Default on; SUPERROC_GL15OP_FAST=0 restores the
+// warp QK norm. Default on; SUPERROC_GLIMMER_FAST_PROMPT=0 restores the
 // LDS-staged kernels and separate norm launches.
 bool FastGemmOn() {
   static const bool on = [] {
-    const char* env = std::getenv("SUPERROC_GL15OP_FAST");
+    const char* env = std::getenv("SUPERROC_GLIMMER_FAST_PROMPT");
     return !(env != nullptr && env[0] == '0' && env[1] == '\0');
   }();
   return on;
