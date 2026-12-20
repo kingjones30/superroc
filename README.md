@@ -30,7 +30,7 @@ Super Roc is its own engine project. Issues, pull requests and forks are welcome
 
 ## Newest models
 
-Our five newest models on one Ryzen AI Max+ 395 (128 GB). Click a card for the model's Hugging Face page: the speed video,
+Our five newest models, and our largest frontier model, on one Ryzen AI Max+ 395 (128 GB). Click a card for the model's Hugging Face page: the speed video,
 the files, the recipe, and the setup behind every number (release, prompt length, ROCm build, drafter). *Lead* compares
 with the fastest numbers posted for the same model on this chip, or with every engine run on the same machine; it lists
 only the categories Super Roc leads.
@@ -42,6 +42,7 @@ only the categories Super Roc leads.
 | [<img src="docs/media/newest/flint-1.1-40b-a2.5b.png" width="300" alt="">](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | **[Flint 1.1 40B-A2.5B](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF)**<br>40B-A2.5B MoE · release 0.26.6<br>[Uncensored](https://huggingface.co/kingjones777/Flint-1.1-Uncensored-40B-A2.5B-ROCmFP4-GGUF): 3,272 / 100.2 | 3,318 | 106.1 | — |
 | [<img src="docs/media/newest/qwen4-35b-a3b.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | **[Qwen4 35B-A3B](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF)**<br>35B-A3B MoE, vision · release 0.26.3 | 4,169 | 157.7 | — |
 | [<img src="docs/media/newest/inkling-2-mini.png" width="300" alt="">](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | **[Inkling 2 Mini](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF)**<br>26.4B-A3.4B MoE, vision · release 0.26.6 | 2,427 | 69.9 | **1.2×** generation |
+| [<img src="docs/media/newest/qwen3.8-flash-next.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF) | **[Qwen3.8 Flash-Next](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF)** · frontier<br>177B MoE · releases 0.22.8 and 0.26.6<br>[Uncensored](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-Uncensored-ROCmFP4-STRIX_LEAN-imatrix-GGUF) | 2,171 | 86.5 | **1.1×** prompt |
 
 ## Quick start
 
