@@ -53,6 +53,9 @@ public:
     bool last_hit = false;
     [[nodiscard]] unsigned Choose() const noexcept;
     void Observe(unsigned depth, unsigned committed, double ms) noexcept;
+    /// Back to the empty history. Defined out of line: some compilers reject
+    /// `policy = {}` while the enclosing class is still incomplete.
+    void Reset() noexcept;
   } policy;
 
   std::optional<std::uint32_t> retained;

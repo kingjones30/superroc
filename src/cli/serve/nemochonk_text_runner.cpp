@@ -284,12 +284,16 @@ void RestoreNemochonkPayload(models::nemochonk::Model& model,
         "nemochonk snapshot restored a mismatched position");
   }
   s.hidden.clear();
-  s.policy = {};
+  s.policy.Reset();
   s.set_position(fields.position);
   s.set_logits(std::move(logits));
 }
 
 }  // namespace
+
+void NemochonkRunnerState::DraftPolicy::Reset() noexcept {
+  *this = DraftPolicy();
+}
 
 unsigned NemochonkRunnerState::DraftPolicy::Choose() const noexcept {
   const auto& h = history[last_hit];
@@ -329,7 +333,7 @@ void NemochonkRunnerState::Invalidate() noexcept {
     retained.reset();
     logits_.clear();
     hidden.clear();
-    policy = {};
+    policy.Reset();
   }
 }
 
@@ -531,7 +535,7 @@ void NemochonkTextRunner::SetPromptContext(
     TextRunnerState& state, std::shared_ptr<const TextPromptContext> context) const {
   TextModelRunner::SetPromptContext(state, std::move(context));
   // Exact live cache hits can skip Prefill and snapshot restore altogether.
-  RequireNemochonkState(state).policy = {};
+  RequireNemochonkState(state).policy.Reset();
 }
 
 TextPrefillStep NemochonkTextRunner::Prefill(
@@ -540,7 +544,7 @@ TextPrefillStep NemochonkTextRunner::Prefill(
   NemochonkRunnerState& s = RequireNemochonkState(state);
   models::nemochonk::Session& session = s.session();
 
-  s.policy = {};
+  s.policy.Reset();
   if (offset == 0) {
     session.Reset();
     s.set_position(0);
