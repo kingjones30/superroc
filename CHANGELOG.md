@@ -6,7 +6,9 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
-## [0.26.4] - 2026-12-19
+## [0.26.5] - 2026-12-20
+
+0.26.4 was not published; its changes are part of this release.
 
 ### Added
 
@@ -21,6 +23,16 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   models whose sliding-window snapshots are compacted (Flint): those writes were
   skipped before.
 - `SUPERROC_HIP_SPIN=1` asks the HIP runtime to spin while waiting (default off).
+- Muse Glimmer 1.5 takes image input with Meta's vision projector (`--mmproj`).
+- The Muse Glimmer family profile: the engine turns on Glimmer's fast settings
+  itself when it loads the model (half-precision prompt route, split-K decode
+  attention, an fp16 copy of the K/V cache for decode, the register-weight
+  prompt path), so its recipe needs only the drafter. Each
+  `SUPERROC_GLIMMER_*` switch set to `0` or `1` still overrides.
+- `SUPERROC_FP4_TILE_TUNE`: the dense FP4 prompt GEMM times its valid tiles per
+  GEMM shape once per device, ROCm version and build, caches the choice, and
+  uses only tiles whose results match the default bit for bit (on by default;
+  `0` keeps the fixed rule). Tuning runs in the first prompt chunk.
 
 ### Changed
 
@@ -28,10 +40,16 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   (2K prompt 585 -> 707 tok/s, 8K 553 -> 661): its projections run on a
   register-weight FP4 GEMM with the SwiGLU and post-norm steps fused in.
   `SUPERROC_GLIMMER_FAST_PROMPT=0` restores the previous path.
+- Muse Glimmer 1.5 decode with long conversations is faster from the fp16
+  K/V copy: +7 % at 16K and +13 % at 32K (8K prose +15 %, 8K code -3.5 %),
+  perplexity unchanged. `SUPERROC_GLIMMER_KV16=0` turns it off.
+- With ROCm 10.2 the dense FP4 prompt GEMM kept its stage buffers in scratch
+  memory, and Glimmer's prompt ran about 22 % slower than with ROCm 7.2.4; the
+  buffers now stay in registers and both compilers run at the same speed.
 
 - A disk cache entry written by a different build is refused (logged as
   `other_build`) instead of restored, because other kernels may read the saved
-  state differently. Entries from 0.26.3 are therefore not reused by 0.26.4.
+  state differently. Entries from 0.26.3 are therefore not reused by 0.26.5.
 - `--recipe tuned` for Inkling 2 adds the prompt-pass switches (8K prompt
   2,375 tok/s vs 2,096; replies identical, perplexity ratio 1.0000) and the
   attended-cell decode windows (generation +2-3 % from 1K to 16K; perplexity
@@ -50,6 +68,10 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   tool call to itself, a one-token prompt chunk
   no longer fails with the drafter (HTTP 500), and tool and parameter names the
   1.5 template escapes reach the client decoded.
+- Muse Glimmer: a race in the fused post-norm kernel of the new prompt path
+  could let one thread read a reduction total after another thread had begun
+  the next reduction; every thread now reads the total before the shared
+  buffer is reused.
 - Under ROCm 7.2.4 the Q8_0 half-precision prompt GEMM ran 2.2x slower than
   under ROCm 7.13 (register pressure); it now dequantizes at fetch: a 1K-token
   Flint prompt's kernel time 44.8 -> 23.9 ms, outputs identical.
