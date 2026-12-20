@@ -255,6 +255,8 @@ public:
   bool lfm2{false};  // LFM2.5 pythonic tools
   [[nodiscard]] bool muse_channel_parse() const override { return muse; }
   bool muse{false};  // Muse channels
+  [[nodiscard]] bool nemochonk_parse() const override { return nemochonk; }
+  bool nemochonk{false};  // NemoChonk thought/tool tags
 
   bool WaitForFirstPiece() {
     std::unique_lock<std::mutex> lock(mutex);
@@ -8852,6 +8854,69 @@ void TestParallelCallSeparatorIsNotContent() {
     }
 }
 
+void TestNemochonkStreamedReasoningSplit() {
+  using Initial = FakeBackend::InitialOutputState;
+  const auto run = [](std::vector<std::string> pieces, Initial initial,
+                      std::string expected_reasoning,
+                      std::string expected_content) {
+    FakeBackend backend;
+    backend.nemochonk = true;
+    backend.initial_output_state_override = initial;
+    backend.pieces = std::move(pieces);
+    auto response = superroc::server::HandleOpenAiChat(Request(R"({
+          "model":"test-model",
+          "messages":[{"role":"user","content":"hi"}],
+          "reasoning_effort":"high",
+          "stream":true
+        })"),
+                                                      backend);
+    Expect(response.status == 200, "NemoChonk stream is accepted");
+    Expect(static_cast<bool>(response.streaming_body),
+           "NemoChonk stream returns a streaming body");
+    std::string content, reasoning, order;
+    response.streaming_body([&](std::string_view chunk) {
+      if (chunk == "data: [DONE]\n\n")
+        return true;
+      const auto event = superroc::json::parse(chunk.substr(6));
+      for (const auto& choice : event.find("choices")->items()) {
+        const auto* delta = choice.find("delta");
+        if (delta == nullptr)
+          continue;
+        const auto* reasoning_delta = delta->find("reasoning_content");
+        if (reasoning_delta != nullptr && reasoning_delta->is_string() &&
+            !reasoning_delta->str().empty()) {
+          reasoning += reasoning_delta->str();
+          order.push_back('R');
+        }
+        const auto* content_delta = delta->find("content");
+        if (content_delta != nullptr && content_delta->is_string() &&
+            !content_delta->str().empty()) {
+          content += content_delta->str();
+          order.push_back('C');
+        }
+      }
+      return true;
+    });
+    Expect(reasoning == expected_reasoning,
+           "NemoChonk reasoning streams as reasoning_content deltas");
+    Expect(content == expected_content,
+           "NemoChonk answer streams as content deltas");
+    Expect(order.find('R') != std::string::npos &&
+               order.find('C') != std::string::npos &&
+               order.find_first_of('C') > order.find_last_of('R'),
+           "NemoChonk reasoning deltas precede content deltas");
+  };
+  // Default thinking: the reply opens its own thought block, though the
+  // prompt has not opened a reasoning phase.
+  run({"[THINK]reasoning[/THINK]answer"}, Initial::kContent, "reasoning",
+      "answer");
+  run({"[THINK]rea", "soning[/TH", "INK]ans", "wer"}, Initial::kContent,
+      "reasoning", "answer");
+  // Reasoning-first state (a token budget armed the thought block): the
+  // closer still splits the reasoning from the answer.
+  run({"...[/TH", "INK]ans", "wer"}, Initial::kReasoning, "...", "answer");
+}
+
 int main() {
   TestToolCallRenderParseRoundTrip();
   TestLing3NativeToolCallsParseWithoutGrammar();
@@ -8876,6 +8941,7 @@ int main() {
   TestResponsesOutput();
   TestNativeToolTransports();
   TestParallelCallSeparatorIsNotContent();
+  TestNemochonkStreamedReasoningSplit();
   TestJsonToolStringOwnership();
   TestNativeToolDialectSelection();
   TestNativeToolTextOutsideEnvelopes();

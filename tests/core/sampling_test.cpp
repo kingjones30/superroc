@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -736,7 +737,30 @@ void TestConstraintToleratesPaddedLogits() {
   Expect(sampled_narrow, "a sampled row narrower than the mask still throws");
 }
 
+void TestMinPLargeVocabulary() {
+  for (float p : {0.005F, 0.2F, 1.0F}) {
+    SamplingConfig cfg;
+    cfg.seed = 130;
+    cfg.temperature = 0.73F;
+    cfg.min_p = p;
+    std::vector<float> small{-1.0F, 0.0F, 0.0F, -3.99F, -2.0F, -0.7F};
+    auto padded = small;
+    padded.resize(262144, -1000.0F);
+    padded[2000] = std::numeric_limits<float>::quiet_NaN();
+    padded[2100] = std::numeric_limits<float>::infinity();
+    SamplerState a(cfg), b(cfg);
+    const auto x = a.Distribution(small), y = b.Distribution(padded);
+    Expect(x.entries().size() == y.entries().size(), "min-p retained support");
+    for (std::size_t j = 0; j < x.entries().size(); ++j) {
+      Expect(x.entries()[j].token == y.entries()[j].token &&
+             x.entries()[j].value == y.entries()[j].value, "exact min-p");
+    }
+    Expect(a.Sample(small) == b.Sample(padded), "seeded draw");
+  }
+}
+
 int main() {
+  TestMinPLargeVocabulary();
   TestReasoningBudgetForcesTheEnd();
   TestEarlyEndAndNoBudget();
   TestReasoningBudgetMatchesLlamaCpp();

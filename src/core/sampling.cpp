@@ -1252,6 +1252,32 @@ TokenId SamplerState::SampleConstrainedGreedy(
 SamplingDistribution SamplerState::LinearDistribution(
     std::span<const float> logits) const {
   std::vector<Probability> candidates;
+  // For large unmodified rows the min-p filter usually keeps very few
+  // candidates. Preserve token order and double-precision normalization,
+  // but avoid writing and compacting a full vocabulary of zero weights.
+  if (config_.min_p > 0 && logits.size() >= 32768 &&
+      penalty_counts_.empty() && !ban_armed_) {
+    float peak = -std::numeric_limits<float>::infinity();
+    for (const float v : logits) {
+      if (std::isfinite(v)) peak = std::max(peak, v);
+    }
+    if (!std::isfinite(peak))
+      throw std::runtime_error("logit distribution contains no finite values");
+    const double threshold = static_cast<double>(peak) +
+        static_cast<double>(config_.temperature) *
+            std::log(static_cast<double>(config_.min_p));
+    candidates.reserve(64);
+    double total = 0;
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+      const double v = logits[i];
+      if (v >= threshold && std::isfinite(v)) {
+        const double weight = std::exp((v - peak) / config_.temperature);
+        candidates.push_back({static_cast<TokenId>(i), weight});
+        total += weight;
+      }
+    }
+    return SamplingDistribution(std::move(candidates), total);
+  }
   candidates.reserve(logits.size());
   double maximum = -std::numeric_limits<double>::infinity();
   for (std::size_t i = 0; i < logits.size(); ++i) {

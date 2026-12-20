@@ -1,0 +1,79 @@
+{
+  "source": "mistral_common 1.13.1 Tekkenizer.from_file(~/models/nemochonk-95b-8b1fcd46/tekken.json), encode(s, bos=False, eos=False)",
+  "note": "ids are the GGUF tokenizer.ggml.tokens indices unchanged: the 1000 control tokens hold ranks 0..999 in both vocabularies (no offset); checked id 21424 = 'Hello' on both.",
+  "cases": [
+    {
+      "text": "Hello, world!",
+      "ids": [
+        21424,
+        1044,
+        7451,
+        1033
+      ]
+    },
+    {
+      "text": "The year 2026 had 1234567 visitors.",
+      "ids": [
+        2599,
+        6280,
+        1032,
+        1050,
+        11234,
+        3828,
+        1032,
+        1049,
+        16557,
+        28299,
+        58101,
+        1046
+      ]
+    },
+    {
+      "text": "  indented\n\tcode();",
+      "ids": [
+        1032,
+        2648,
+        59215,
+        1010,
+        1009,
+        4643,
+        9010
+      ]
+    },
+    {
+      "text": "naïve café – déjà vu",
+      "ids": [
+        2284,
+        3648,
+        1651,
+        37862,
+        2303,
+        22120,
+        12504
+      ]
+    },
+    {
+      "text": "日本語のテキスト",
+      "ids": [
+        238579,
+        5760,
+        248257
+      ]
+    },
+    {
+      "text": "x=12345678901234567890;",
+      "ids": [
+        1120,
+        1061,
+        1690,
+        20500,
+        26331,
+        22389,
+        16557,
+        28299,
+        22756,
+        1059
+      ]
+    }
+  ]
+}

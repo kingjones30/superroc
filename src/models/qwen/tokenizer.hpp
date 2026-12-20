@@ -180,6 +180,10 @@ private:
     // Raon-1 mini (tokenizer.ggml.pre "raon"): NFC, CJK runs apart, letter runs
     // that may span one space, digits in groups of three from the right.
     kRaon,
+    // Tekken (tokenizer.ggml.pre "tekken-num3"): case-split words over every
+    // letter or mark, digits in right-aligned groups of three, punctuation
+    // and whitespace runs. No NFC, plain BPE per piece.
+    kTekkenNum3,
     // Gemma 4 (tokenizer.ggml.model "gemma4"): SPM-style BPE. Every ASCII
     // space becomes U+2581, the normalized text is split only on newline
     // runs, merging starts from UTF-8 code points, and an unmatched symbol

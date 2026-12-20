@@ -42,6 +42,7 @@
 #include "src/models/deepseek_v4_flash/tool_calls.hpp"
 #include "src/models/gemma4/reasoning.hpp"
 #include "src/models/minicpm5/minicpm5_chat.hpp"
+#include "src/models/nemochonk/chat.hpp"
 #include "src/models/north/north_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
 
@@ -3804,6 +3805,72 @@ ParsedGeneration ParseGemma4Generation(
   return parsed;
 }
 
+// NemoChonk: the reply's own reader. A turn opens with [THINK]..[/THINK]
+// (reasoning_content), then the answer, then zero or more
+// [TOOL_CALLS]name[ARGS]{json} blocks. The argument object is the call's
+// arguments JSON; a block whose name was not offered, or whose arguments are
+// not a JSON object, stays in the answer as the bytes the model wrote (never a
+// partial call). A required call with no valid call is the same
+// kToolChoiceUnsatisfied error the other families report.
+ParsedGeneration ParseNemochonkGeneration(
+    std::string_view raw, std::span<const tokenization::ChatTool> tools,
+    ChatRequest::ToolChoice choice, bool enforce_required,
+    bool partial = false) {
+  const auto reply = tokenization::ParseNemoChonkText(raw);
+  ParsedGeneration parsed;
+  parsed.reasoning_content = reply.reasoning_content;
+  parsed.text = reply.content;
+  // Calls are only completed by the final parse; the streamed tool deltas
+  // come from that pass, as for Muse and Inkling.
+  if (partial) return parsed;
+  const bool tools_offered =
+      choice != ChatRequest::ToolChoice::kNone && !tools.empty();
+  const auto keep_as_text = [&parsed](const tokenization::NemoChonkToolCall&
+                                          call) {
+    parsed.text += "[TOOL_CALLS]";
+    parsed.text += call.name;
+    parsed.text += "[ARGS]";
+    parsed.text += call.arguments_json;
+  };
+  for (const auto& call : reply.tool_calls) {
+    if (!tools_offered) {
+      keep_as_text(call);
+      continue;
+    }
+    const auto arguments = TryParseJson(call.arguments_json);
+    if (!arguments.has_value() || !arguments->is_object()) {
+      keep_as_text(call);
+      continue;
+    }
+    ParsedToolCall tool;
+    tool.id = RandomId("call_");
+    tool.name = call.name;
+    for (const auto& [key, value] : arguments->members()) {
+      if (value.is_string()) {
+        tool.arguments.push_back(
+            {.name = key, .value = value.get_str(), .is_string = true});
+      } else {
+        tool.arguments.push_back(
+            {.name = key, .value = value.dump(), .is_string = false});
+      }
+    }
+    parsed.tool_calls.push_back(std::move(tool));
+  }
+  std::erase_if(parsed.tool_calls, [&](const auto& call) {
+    return std::ranges::none_of(
+        tools, [&](const auto& tool) { return tool.name == call.name; });
+  });
+  if (!parsed.tool_calls.empty()) {
+    parsed.hide_tool_markup = true;
+  }
+  if (enforce_required && choice == ChatRequest::ToolChoice::kRequired &&
+      parsed.tool_calls.empty()) {
+    throw TextGenerationError(TextGenerationErrorCode::kToolChoiceUnsatisfied,
+                              "model did not produce a declared tool call");
+  }
+  return parsed;
+}
+
 ParsedGeneration ParseStructuredGeneration(
     std::string_view raw, TextGenerationBackend::InitialOutputState initial,
     std::span<const tokenization::ChatTool> tools,
@@ -4246,7 +4313,7 @@ public:
       std::span<const tokenization::ChatTool> tools, bool muse_channels = false,
       std::optional<sampling::JsonConstraint::ToolFormat> format = {},
       bool inkling = false, bool start_in_tools = false,
-      bool gemma4_channels = false)
+      bool gemma4_channels = false, bool nemochonk = false)
       : emit_piece_(std::move(emit_piece)),
         raw_content_(structured || tool_only),
         tool_only_(tool_only),
@@ -4261,9 +4328,14 @@ public:
             initial_output_state ==
             TextGenerationBackend::InitialOutputState::kReasoning) {
     gemma4_channels_ = gemma4_channels;
+    nemochonk_ = nemochonk;
     north_ = format_.has_value() &&
              *format_ == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
-    if (start_in_tools) {
+    if (nemochonk_) {
+      // The family's own control tags decide the phase; the prompt's output
+      // state only says whether the reply opens inside the thought block.
+      state_ = State::kNemochonkStart;
+    } else if (start_in_tools) {
       // The prompt already carries the tool opener the markers match (an
       // LFM2 required call is rendered prefilled with it), so the generated
       // text starts inside the call block. Hold every byte until the final
@@ -4307,14 +4379,14 @@ public:
   /// has its own rule for a cut block. Set before the last Push, which
   /// carries no bytes.
   void SetCut(bool cut) noexcept {
-    cut_ = cut && !inkling_ && !north_ && !gemma4_channels_;
+    cut_ = cut && !inkling_ && !north_ && !gemma4_channels_ && !nemochonk_;
   }
 
   /// For a cut generation that did not end inside a call: the bytes of
   /// content Finish drops (see SetCut). A buffered reply strips the same
   /// bytes, so both transports agree.
   [[nodiscard]] std::string CutFraming() const {
-    if (tool_mode_ || inkling_ || north_ || gemma4_channels_)
+    if (tool_mode_ || inkling_ || north_ || gemma4_channels_ || nemochonk_)
       return {};
     const std::string_view held = pending_;
     return std::string(held.substr(held.size() - CutFramingBytes()));
@@ -4338,6 +4410,9 @@ public:
     }
     pending_.append(piece);
     pending_.NotePiece(piece.size(), std::move(meta));
+    if (nemochonk_) {
+      return PushNemochonk(final);
+    }
     if (muse_channels_) {
       return PushMuse(final);
     }
@@ -4519,6 +4594,15 @@ public:
       hidden_.clear();
       tool_mode_ = false;
       return true;
+    }
+    if (nemochonk_) {
+      // PushNemochonk(true) already split reasoning and content; the only
+      // bytes left are a tool block held in hidden_. A valid call hides
+      // them, anything the final parse kept as text is emitted as content.
+      pending_.clear();
+      if (!tool_mode_ || hide_tool_markup || hidden_.empty())
+        return true;
+      return Emit(hidden_, false);
     }
     if (gemma4_channels_) {
       // PushGemma4(true) already classified every byte: the channels were
@@ -5075,6 +5159,91 @@ private:
     return true;
   }
 
+  // NemoChonk reply (see ParseNemoChonkText): the turn opens with literal
+  // [THINK]..[/THINK] (its control token spellings), then the answer, then
+  // [TOOL_CALLS] blocks. The tags decide the phase; the prompt's output state
+  // only decides whether a reply that opens without [THINK] is already inside
+  // the thought block. Every emission matches the buffered parse byte for
+  // byte; tool blocks are held and settled by the final parse.
+  bool PushNemochonk(bool final) {
+    constexpr std::string_view kThinkOpen = "[THINK]";
+    constexpr std::string_view kThinkClose = "[/THINK]";
+    constexpr std::string_view kCallOpen = "[TOOL_CALLS]";
+    while (true) {
+      const std::string_view view = std::string_view(pending_);
+      if (state_ == State::kNemochonkStart) {
+        if (!final && view.size() < kThinkOpen.size() &&
+            kThinkOpen.starts_with(view)) {
+          return true;
+        }
+        if (view.starts_with(kThinkOpen)) {
+          pending_.erase(0, kThinkOpen.size());
+          state_ = State::kNemochonkReasoning;
+          continue;
+        }
+        state_ = extract_reasoning_ ? State::kNemochonkReasoning
+                                    : State::kNemochonkContent;
+        continue;
+      }
+      if (state_ == State::kNemochonkReasoning) {
+        const std::size_t close = view.find(kThinkClose);
+        if (close != std::string_view::npos) {
+          pending_.NoteEmitted(close);
+          if (close > 0 && !Emit(view.substr(0, close), true)) {
+            return false;
+          }
+          pending_.erase(0, close + kThinkClose.size());
+          state_ = State::kNemochonkContent;
+          continue;
+        }
+        if (final) {
+          pending_.NoteEmitted(view.size());
+          if (!view.empty() && !Emit(view, true)) {
+            return false;
+          }
+          pending_.clear();
+          return true;
+        }
+        const std::size_t held = HeldLiteralPrefix(view, kThinkClose);
+        const std::size_t ready = view.size() - held;
+        pending_.NoteEmitted(ready);
+        if (ready > 0 && !Emit(view.substr(0, ready), true)) {
+          return false;
+        }
+        pending_.erase(0, ready);
+        return true;
+      }
+      // State::kNemochonkContent: answer prose until a tool block.
+      const std::size_t call = view.find(kCallOpen);
+      if (call != std::string_view::npos) {
+        pending_.NoteEmitted(call);
+        if (call > 0 && !Emit(view.substr(0, call), false)) {
+          return false;
+        }
+        hidden_.assign(view.substr(call));
+        pending_.clear();
+        tool_mode_ = true;
+        return true;
+      }
+      if (final) {
+        pending_.NoteEmitted(view.size());
+        if (!view.empty() && !Emit(view, false)) {
+          return false;
+        }
+        pending_.clear();
+        return true;
+      }
+      const std::size_t held = HeldLiteralPrefix(view, kCallOpen);
+      const std::size_t ready = view.size() - held;
+      pending_.NoteEmitted(ready);
+      if (ready > 0 && !Emit(view.substr(0, ready), false)) {
+        return false;
+      }
+      pending_.erase(0, ready);
+      return true;
+    }
+  }
+
   // Inkling 2 block stream (see ParseInklingGeneration): strip the framing,
   // route thinking bodies to reasoning and text bodies to content, and hide
   // tool blocks. Only END-closed blocks are consumed, so chunk boundaries
@@ -5336,6 +5505,9 @@ private:
     kNorthAction,
     kNorthDone,
     kGemma4Channel,
+    kNemochonkStart,
+    kNemochonkReasoning,
+    kNemochonkContent,
   };
 
   EmitCallback emit_piece_;
@@ -5363,6 +5535,7 @@ private:
   bool north_reason_started_{false};
   bool north_in_text_block_{false};
   bool gemma4_channels_{false};
+  bool nemochonk_{false};
   // Gemma 4 thought channel: the parser owns the open/closed phase and the
   // held-back marker bytes; pending_ holds the same bytes for their reports.
   models::gemma4::ReasoningChannelParser gemma4_parser_;
@@ -5471,7 +5644,11 @@ ParsedGeneration StreamingGeneration(
     bool partial = false, bool muse_channels = false,
     bool lfm2_pythonic = false, bool inkling = false,
     std::optional<sampling::JsonConstraint::ToolFormat> format = {},
-    bool north = false, bool gemma4_channels = false) {
+    bool north = false, bool gemma4_channels = false, bool nemochonk = false) {
+  if (nemochonk) {
+    return ParseNemochonkGeneration(filter.raw(), chat.tools, chat.tool_choice,
+                                    enforce_required, partial);
+  }
   // Inkling 2 parses complete blocks only, whatever the marker set is; the
   // clamp below is for the marker-driven stock path.
   if (inkling) {
@@ -5797,13 +5974,14 @@ HttpResponse NonStreamingResponse(
   const bool north =
       format && *format == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
   const bool gemma4 = backend.gemma4_channel_parse();
+  const bool nemochonk = backend.nemochonk_parse();
   // The token limit can end a reply inside a framing tag. The streamed reply
   // never shows those bytes (StreamingTextFilter::SetCut): run the same
   // filter over the text, parse what it kept and drop what it would drop, so
   // both transports report the same reply.
   const bool cut =
       result.finish_reason == TextGenerationBackend::FinishReason::kLength &&
-      !inkling && !gemma4;
+      !inkling && !gemma4 && !nemochonk;
   std::optional<StreamingTextFilter> probe;
   std::string decoded;
   if (cut) {
@@ -5814,7 +5992,7 @@ HttpResponse NonStreamingResponse(
         !request.chat.tools.empty() &&
             request.chat.tool_choice != ChatRequest::ToolChoice::kNone,
         markers, closers, request.chat.tools, muse, format, inkling, false,
-        gemma4);
+        gemma4, nemochonk);
     probe->Push(result.text);
     probe->SetCut(true);
     probe->Push({}, true);
@@ -5824,21 +6002,25 @@ HttpResponse NonStreamingResponse(
     decoded = NormalizeToolTags(decoder.Push(result.text, true));
   }
   QuoteTracker quotes;
-  ParsedGeneration generated =
-      request.chat.response_format || request.chat.constrained_tools
-          ? ParseStructuredGeneration(
-                decoded, initial_output_state, request.chat.tools,
-                request.chat.tool_choice,
-                result.finish_reason ==
-                    TextGenerationBackend::FinishReason::kStop,
-                request.chat.constrained_tools && !request.chat.response_format,
-                markers, closers, quotes, false, format)
-          : ParseGeneration(decoded, initial_output_state, request.chat.tools,
-                            request.chat.tool_choice,
-                            result.finish_reason ==
-                                TextGenerationBackend::FinishReason::kStop,
-                            markers, closers, quotes, false, muse, lfm2,
-                            inkling, north, gemma4);
+  ParsedGeneration generated;
+  if (nemochonk) {
+    generated = ParseNemochonkGeneration(
+        decoded, request.chat.tools, request.chat.tool_choice,
+        result.finish_reason == TextGenerationBackend::FinishReason::kStop);
+  } else if (request.chat.response_format || request.chat.constrained_tools) {
+    generated = ParseStructuredGeneration(
+        decoded, initial_output_state, request.chat.tools,
+        request.chat.tool_choice,
+        result.finish_reason == TextGenerationBackend::FinishReason::kStop,
+        request.chat.constrained_tools && !request.chat.response_format,
+        markers, closers, quotes, false, format);
+  } else {
+    generated = ParseGeneration(
+        decoded, initial_output_state, request.chat.tools,
+        request.chat.tool_choice,
+        result.finish_reason == TextGenerationBackend::FinishReason::kStop,
+        markers, closers, quotes, false, muse, lfm2, inkling, north, gemma4);
+  }
   if (cut) {
     const auto tail = probe->CutFraming();
     if (!tail.empty() && generated.text.ends_with(tail))
@@ -5930,6 +6112,7 @@ HttpResponse StreamingResponse(
       lfm2_tools_offered ? ToolMarkerSet(kLfm2ToolStart) : base_markers;
   const bool north =
       format && *format == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
+  const bool nemochonk = backend.nemochonk_parse();
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   return {
       .status = 200,
@@ -5949,7 +6132,8 @@ HttpResponse StreamingResponse(
                lfm2_tools_offered &&
                request.chat.tool_choice == ChatRequest::ToolChoice::kRequired,
            inkling = backend.inkling_block_parse(),
-           gemma4 = backend.gemma4_channel_parse(), markers, closers, format,
+           gemma4 = backend.gemma4_channel_parse(),
+           nemochonk = backend.nemochonk_parse(), markers, closers, format,
            north, stream_log](const HttpResponse::BodyWriter& writer) {
             bool connected = true;
             bool started = false;
@@ -5998,7 +6182,7 @@ HttpResponse StreamingResponse(
                 !request.chat.tools.empty() &&
                     request.chat.tool_choice != ChatRequest::ToolChoice::kNone,
                 markers, closers, request.chat.tools, muse, format, inkling,
-                /*start_in_tools=*/lfm2_required, gemma4);
+                /*start_in_tools=*/lfm2_required, gemma4, nemochonk);
             StreamingToolCalls tools([&](const ToolDelta& call) {
               // Completion without additional arguments needs no Chat delta.
               if (call.id.empty() && call.arguments.empty())
@@ -6053,7 +6237,8 @@ HttpResponse StreamingResponse(
                                StreamingGeneration(
                                    filter, request.chat, initial_output_state,
                                    markers, closers, quotes, false, true, false,
-                                   lfm2, inkling, format, north, gemma4)
+                                   lfm2, inkling, format, north, gemma4,
+                                   nemochonk)
                                    .tool_calls);
                   },
                   on_progress, begin);
@@ -6075,10 +6260,10 @@ HttpResponse StreamingResponse(
               auto generated = StreamingGeneration(
                   filter, request.chat, initial_output_state, markers, closers,
                   quotes, !interrupted, false, muse, lfm2, inkling, format,
-                  north, gemma4);
+                  north, gemma4, nemochonk);
               if (result.finish_reason ==
                       TextGenerationBackend::FinishReason::kLength &&
-                  !inkling && filter.in_tools())
+                  !inkling && !nemochonk && filter.in_tools())
                 DropCutCallFraming(&generated.text, markers, closers);
               if (lfm2 && !request.chat.tools.empty() &&
                   request.chat.tool_choice != ChatRequest::ToolChoice::kNone &&
@@ -6813,6 +6998,7 @@ HttpResponse CreateCompatibilityResponse(
       lfm2_tools_offered ? ToolMarkerSet(kLfm2ToolStart) : base_markers;
   const bool north =
       format && *format == sampling::JsonConstraint::ToolFormat::kCohere2Moe;
+  const bool nemochonk = backend.nemochonk_parse();
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   auto timing = std::make_shared<std::string>();
   // Set when the generation was cancelled, so a buffered reply can answer
@@ -6827,6 +7013,7 @@ HttpResponse CreateCompatibilityResponse(
                                         ChatRequest::ToolChoice::kRequired,
                     inkling = backend.inkling_block_parse(),
                     gemma4 = backend.gemma4_channel_parse(),
+                    nemochonk = backend.nemochonk_parse(),
                     model = backend.model_id(), format, north, stream_log,
                     timing, cancelled](const HttpResponse::BodyWriter& writer) {
     Output output(model, writer, chat_local);
@@ -6855,7 +7042,7 @@ HttpResponse CreateCompatibilityResponse(
         !chat_local.tools.empty() &&
             chat_local.tool_choice != ChatRequest::ToolChoice::kNone,
         markers, closers, chat_local.tools, muse, format, inkling,
-        /*start_in_tools=*/lfm2_required, gemma4);
+        /*start_in_tools=*/lfm2_required, gemma4, nemochonk);
     StreamingToolCalls tools([&](const ToolDelta& call) {
       if (output.Tool(call))
         return true;
@@ -6880,7 +7067,8 @@ HttpResponse CreateCompatibilityResponse(
                                                  filter, chat_local, initial,
                                                  markers, closers, quotes,
                                                  false, true, false, lfm2,
-                                                 inkling, format, north, gemma4)
+                                                 inkling, format, north, gemma4,
+                                                 nemochonk)
                                                  .tool_calls);
                        },
                        on_progress, begin)
@@ -6913,10 +7101,10 @@ HttpResponse CreateCompatibilityResponse(
           result.finish_reason != TextGenerationBackend::FinishReason::kStop;
       auto generated = StreamingGeneration(
           filter, chat_local, initial, markers, closers, quotes, !interrupted,
-          false, muse, lfm2, inkling, format, north, gemma4);
+          false, muse, lfm2, inkling, format, north, gemma4, nemochonk);
       if (result.finish_reason ==
               TextGenerationBackend::FinishReason::kLength &&
-          !inkling && filter.in_tools())
+          !inkling && !nemochonk && filter.in_tools())
         DropCutCallFraming(&generated.text, markers, closers);
       if (lfm2 && !chat_local.tools.empty() &&
           chat_local.tool_choice != ChatRequest::ToolChoice::kNone &&

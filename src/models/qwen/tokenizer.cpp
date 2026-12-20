@@ -643,6 +643,202 @@ std::size_t Llama4PieceEnd(std::string_view text, std::size_t offset) {
   return offset + first.length;
 }
 
+// Tekken pre-split (tokenizer.ggml.pre = "tekken-num3"): the stock words
+// rule, digits grouped by three from the right, punctuation and whitespace,
+// in that alternation order. The word rule differs from the GPT-4o split
+// above in its letter classes: every letter or mark except ASCII a-z is
+// upper-ish, every letter or mark except ASCII A-Z is lower-ish, so a
+// non-ASCII lowercase letter stays upper-ish. There is no contraction
+// suffix.
+bool IsMarkOrLetterNotAsciiLower(UChar32 value) noexcept {
+  return IsUnicodeLetterOrMark(value) && !(value >= U'a' && value <= U'z');
+}
+
+bool IsMarkOrLetterNotAsciiUpper(UChar32 value) noexcept {
+  return IsUnicodeLetterOrMark(value) && !(value >= U'A' && value <= U'Z');
+}
+
+// <upperish>*<lowerish>+ with the longest upper-ish prefix that still leaves
+// one lower-ish code point. No contraction suffix.
+std::size_t TekkenAlt1End(std::string_view text, std::size_t start) {
+  std::vector<std::size_t> cuts;
+  cuts.push_back(start);
+  std::size_t pos = start;
+  while (pos < text.size()) {
+    const Utf8CodePoint cp = DecodeUtf8(text, pos);
+    if (!IsMarkOrLetterNotAsciiLower(cp.value)) {
+      break;
+    }
+    pos += cp.length;
+    cuts.push_back(pos);
+  }
+  for (std::size_t take = cuts.size(); take-- > 0;) {
+    std::size_t end = cuts[take];
+    std::size_t nlower = 0;
+    while (end < text.size()) {
+      const Utf8CodePoint cp = DecodeUtf8(text, end);
+      if (!IsMarkOrLetterNotAsciiUpper(cp.value)) {
+        break;
+      }
+      end += cp.length;
+      ++nlower;
+    }
+    if (nlower >= 1) {
+      return end;
+    }
+    if (take == 0) {
+      break;
+    }
+  }
+  return start;
+}
+
+// <upperish>+<lowerish>*.
+std::size_t TekkenAlt2End(std::string_view text, std::size_t start) noexcept {
+  std::size_t end = start;
+  std::size_t nupper = 0;
+  while (end < text.size()) {
+    const Utf8CodePoint cp = DecodeUtf8(text, end);
+    if (!IsMarkOrLetterNotAsciiLower(cp.value)) {
+      break;
+    }
+    end += cp.length;
+    ++nupper;
+  }
+  if (nupper == 0) {
+    return start;
+  }
+  while (end < text.size()) {
+    const Utf8CodePoint cp = DecodeUtf8(text, end);
+    if (!IsMarkOrLetterNotAsciiUpper(cp.value)) {
+      break;
+    }
+    end += cp.length;
+  }
+  return end;
+}
+
+// \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})): the smallest group of one to three
+// digits that leaves a multiple of three digits behind it.
+std::size_t TekkenNumberEnd(std::string_view text,
+                            std::size_t offset) noexcept {
+  std::size_t run_end = offset;
+  std::size_t count = 0;
+  while (run_end < text.size()) {
+    const Utf8CodePoint cp = DecodeUtf8(text, run_end);
+    if (!IsUnicodeNumber(cp.value)) {
+      break;
+    }
+    run_end += cp.length;
+    ++count;
+  }
+  if (count == 0) {
+    return offset;
+  }
+  const std::size_t take = ((count - 1) % 3) + 1;
+  std::size_t end = offset;
+  for (std::size_t k = 0; k < take; ++k) {
+    end += DecodeUtf8(text, end).length;
+  }
+  return end;
+}
+
+std::size_t TekkenNum3PieceEnd(std::string_view text, std::size_t offset) {
+  if (offset >= text.size()) {
+    return offset;
+  }
+  const std::size_t prefixed = Gpt4oPrefixEnd(text, offset);
+  if (prefixed != offset) {
+    if (const std::size_t alt = TekkenAlt1End(text, prefixed);
+        alt != prefixed) {
+      return alt;
+    }
+    if (const std::size_t alt = TekkenAlt2End(text, prefixed);
+        alt != prefixed) {
+      return alt;
+    }
+  }
+  if (const std::size_t alt = TekkenAlt1End(text, offset); alt != offset) {
+    return alt;
+  }
+  if (const std::size_t alt = TekkenAlt2End(text, offset); alt != offset) {
+    return alt;
+  }
+
+  const Utf8CodePoint first = DecodeUtf8(text, offset);
+  if (IsUnicodeNumber(first.value)) {
+    return TekkenNumberEnd(text, offset);
+  }
+
+  std::size_t punctuation_start = offset;
+  if (first.value == ' ' && offset + first.length < text.size()) {
+    const Utf8CodePoint next = DecodeUtf8(text, offset + first.length);
+    if (!IsUnicodeWhitespace(next.value) && !IsUnicodeLetter(next.value) &&
+        !IsUnicodeNumber(next.value)) {
+      punctuation_start += first.length;
+    }
+  }
+  const Utf8CodePoint punctuation = DecodeUtf8(text, punctuation_start);
+  if (!IsUnicodeWhitespace(punctuation.value) &&
+      !IsUnicodeLetter(punctuation.value) &&
+      !IsUnicodeNumber(punctuation.value)) {
+    std::size_t end = punctuation_start;
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (IsUnicodeWhitespace(next.value) || IsUnicodeLetter(next.value) ||
+          IsUnicodeNumber(next.value)) {
+        break;
+      }
+      end += next.length;
+    }
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (!IsNewline(next.value) && next.value != '/') {
+        break;
+      }
+      end += next.length;
+    }
+    return end;
+  }
+
+  if (IsUnicodeWhitespace(first.value)) {
+    std::size_t end = offset;
+    std::size_t last_start = offset;
+    std::size_t last_newline_end = offset;
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (!IsUnicodeWhitespace(next.value)) {
+        break;
+      }
+      last_start = end;
+      end += next.length;
+      if (IsNewline(next.value)) {
+        last_newline_end = end;
+      }
+    }
+    if (last_newline_end != offset) {
+      return last_newline_end;
+    }
+    return end < text.size() && last_start > offset ? last_start : end;
+  }
+
+  return offset + first.length;
+}
+
+std::vector<std::string> TekkenNum3Pieces(std::string_view text) {
+  std::vector<std::string> pieces;
+  std::size_t offset = 0;
+  while (offset < text.size()) {
+    const std::size_t end = TekkenNum3PieceEnd(text, offset);
+    if (end <= offset) {
+      break;
+    }
+    pieces.emplace_back(text.substr(offset, end - offset));
+    offset = end;
+  }
+  return pieces;
+}
+
 // Flint Sequence: Split \p{N}{1,3} Isolated, then CJK/kana Isolated, then
 // the existing GPT-4o / kLlama4 split on each remaining piece.
 std::vector<std::string> FlintPieces(std::string_view text) {
@@ -1415,6 +1611,9 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
              std::optional<std::string_view>{"raon"}) {
     // Raon-1 mini: no BOS, ChatML framing arrives through the chat render.
     tokenizer->pre_tokenizer_ = PreTokenizer::kRaon;
+  } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
+             std::optional<std::string_view>{"tekken-num3"}) {
+    tokenizer->pre_tokenizer_ = PreTokenizer::kTekkenNum3;
   } else if (const auto pre =  // audit
              reader.GetMetadataString("tokenizer.ggml.pre")) {
     std::fprintf(stderr,
@@ -1916,6 +2115,9 @@ std::vector<std::string> QwenTokenizer::PreTokenizePieces(
   if (pre_tokenizer_ == PreTokenizer::kRaon) {
     return RaonPieces(text);
   }
+  if (pre_tokenizer_ == PreTokenizer::kTekkenNum3) {
+    return TekkenNum3Pieces(text);
+  }
   if (pre_tokenizer_ != PreTokenizer::kLlama4 &&
       pre_tokenizer_ != PreTokenizer::kLlama3 &&
       pre_tokenizer_ != PreTokenizer::kInkling2) {
@@ -2015,6 +2217,15 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
   if (pre_tokenizer_ == PreTokenizer::kRaon) {
     std::vector<TokenId> tokens;
     for (const std::string& piece : RaonPieces(text)) {
+      const auto piece_tokens = BpeMergeChunk(piece);
+      tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
+    }
+    return tokens;
+  }
+  // Tekken: no NFC, no ignore_merges, one plain BPE per piece.
+  if (pre_tokenizer_ == PreTokenizer::kTekkenNum3) {
+    std::vector<TokenId> tokens;
+    for (const std::string& piece : TekkenNum3Pieces(text)) {
       const auto piece_tokens = BpeMergeChunk(piece);
       tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
     }

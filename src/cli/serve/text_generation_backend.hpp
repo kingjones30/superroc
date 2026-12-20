@@ -365,6 +365,11 @@ public:
   [[nodiscard]] virtual bool unconstrained_native_tools() const {
     return false;
   }
+  /// NemoChonk: true when a reply carries the family's own controls
+  /// ([THINK]/[/THINK] and [TOOL_CALLS]name[ARGS]{json}) instead of the Qwen
+  ///  thinking block and <tool_call> XML, so it is parsed by the family's
+  /// reader after generation with no grammar.
+  [[nodiscard]] virtual bool nemochonk_parse() const { return false; }
 
   /// One-line summary of the configured speculative draft backend, surfaced
   /// in /health (e.g. "mtp depth=1 p_min=0.50 sampled_requests=no_draft").

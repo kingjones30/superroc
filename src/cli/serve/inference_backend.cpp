@@ -95,8 +95,10 @@
 // Raon-1 mini: the engine exists only in the ROCm build, so the runner and its
 // loader are HIP-guarded like the other GPU-only families.
 #include "src/cli/serve/gemma4_text_runner.hpp"
+#include "src/cli/serve/nemochonk_text_runner.hpp"
 #include "src/cli/serve/raon1_text_runner.hpp"
 #include "src/models/gemma4/hip/gemma4_engine.hpp"
+#include "src/models/nemochonk/engine.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
@@ -158,6 +160,18 @@ void LogFp4SlotRefusals(const char* phase) {
 #endif
 
 #if defined(ENGINE_ENABLE_HIP)
+
+bool ValidNemoDraft(const TextSpeculativeConfig& config, std::string* error) {
+  if (config.backend == TextSpeculativeBackend::kDisabled &&
+      !config.prompt_lookup) return true;
+  if (config.backend == TextSpeculativeBackend::kMtp &&
+      config.draft_model_path.empty() && config.second_draft_model_path.empty() &&
+      !config.prompt_lookup && config.min_draft_tokens == 1 &&
+      (config.default_draft_tokens ||
+       (config.max_draft_tokens >= 1 && config.max_draft_tokens <= 7))) return true;
+  if (error) *error = "nemochonk supports embedded MTP only, depth 1..7";
+  return false;
+}
 
 // Target-only copied tokens verified one row at a time, on request. Without
 // the switch, prompt lookup on Inkling 2 uses the multi-row verify pass.
@@ -6187,6 +6201,45 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                 scheduler_policy, speculative_config,
                 std::move(resolved_disk_cache_config), ram_cache_config);
   }
+  // NemoChonk (nemochonk). Recognised before the registry gate for the same
+  // reason as Raon-1: the artifact is bound by its own loader instead of
+  // falling through into the Qwen one. The family supports embedded MTP.
+  if (superroc::core::IsModelFamily(
+          reader->GetMetadataString("general.architecture").value_or(""),
+          superroc::core::ModelFamilyId::kNemoChonk)) {
+    if (!vision_model_path.empty()) {
+      SetError(error, "nemochonk does not support vision");
+      return false;
+    }
+    if (!ValidNemoDraft(speculative_config, error)) return false;
+    auto tokenizer =
+        tokenization::QwenTokenizer::CreateFromGguf(*reader, &load_error);
+    if (tokenizer == nullptr) {
+      SetError(error, "Unsupported nemochonk tokenizer: " + load_error);
+      return false;
+    }
+    auto model = models::nemochonk::Model::Load(
+        model_path, models::nemochonk::ModelOptions{.max_context = max_context},
+        &load_error);
+    if (model == nullptr) {
+      SetError(error, "Failed to create the nemochonk model: " + load_error);
+      return false;
+    }
+    // The disk tier keys a saved session on the exact file it came from.
+    if (DiskCacheEnabled(resolved_disk_cache_config) &&
+        resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
+        !FingerprintArtifact(
+            "nemochonk", *reader,
+            &resolved_disk_cache_config.model_artifact_fingerprint, error)) {
+      return false;
+    }
+    return load(std::move(model),
+                std::shared_ptr<const tokenization::QwenTokenizer>(
+                    std::move(tokenizer)),
+                error, max_context, session_count, prefill_policy,
+                scheduler_policy, speculative_config,
+                std::move(resolved_disk_cache_config), ram_cache_config);
+  }
   // The registry is the architecture gate. Unknown arches
   // fail closed instead of falling through into the Qwen loader; the
   // per-family refusals come from the table.
@@ -7335,6 +7388,76 @@ bool InferenceBackend::load(
   }
 }
 
+bool InferenceBackend::load(
+    std::shared_ptr<models::nemochonk::Model> model,
+    std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
+    std::string* error, std::uint32_t max_context, std::size_t session_count,
+    TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
+    TextSpeculativeConfig speculative_config,
+    TextDiskCacheConfig disk_cache_config,
+    TextRunnerRamCacheOptions ram_cache_config) {
+  if (model == nullptr) {
+    SetError(error, "nemochonk model must not be null");
+    return false;
+  }
+  if (tokenizer == nullptr) {
+    SetError(error, "nemochonk tokenizer must not be null");
+    return false;
+  }
+  if (session_count == 0) {
+    SetError(error, "HTTP session count must be at least one");
+    return false;
+  }
+  if (max_context == 0) {
+    max_context = model->MaxContext();
+  }
+  if (max_context < 2 || max_context > model->MaxContext()) {
+    SetError(error, "HTTP context exceeds the loaded nemochonk context");
+    return false;
+  }
+  if (!ValidNemoDraft(speculative_config, error)) return false;
+  const auto depth = speculative_config.backend == TextSpeculativeBackend::kMtp
+      ? (speculative_config.default_draft_tokens ? 2u : speculative_config.max_draft_tokens)
+      : 0u;
+  (void)ram_cache_config;
+  try {
+    auto new_state = std::make_shared<Impl::State>();
+    const bool disk = DiskCacheEnabled(disk_cache_config);
+    auto runner = std::make_shared<NemochonkTextRunner>(
+        std::move(model), std::move(tokenizer), max_context,
+        disk ? disk_cache_config.model_artifact_fingerprint : std::string{},
+        depth, speculative_config.draft_max_context);
+    if (depth) {
+      new_state->speculative_status = "mtp depth=" + std::to_string(depth) +
+                                     " sampled_requests=plain";
+    }
+    new_state->model_id = runner->Descriptor().model_id;
+    new_state->max_context = max_context;
+    std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
+    if (DiskCacheEnabled(disk_cache_config)) {
+      runner_disk_cache = TextRunnerDiskCacheOptions{
+          .directory = std::move(disk_cache_config.directory),
+          .capacity_bytes = disk_cache_config.capacity_bytes,
+          .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
+          .automatic = disk_cache_config.automatic,
+      };
+    }
+    auto runner_pool = std::make_shared<TextRunnerPool>(
+        std::move(runner), session_count, std::move(runner_disk_cache));
+    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
+        std::move(runner_pool), prefill_policy, scheduler_policy);
+    {
+      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+      impl_->state = std::move(new_state);
+    }
+    LogFp4SlotRefusals("load_end");
+    return true;
+  } catch (const std::exception& exception) {
+    SetError(error, exception.what());
+    return false;
+  }
+}
+
 bool InferenceBackend::load(std::shared_ptr<Gemma4TextRunner> runner,
                             std::string* error, std::uint32_t max_context,
                             std::size_t session_count,
@@ -7698,6 +7821,19 @@ bool InferenceBackend::gemma4_channel_parse() const {
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();
   return state != nullptr && state->scheduler->runner().Gemma4ChannelParse();
+#else
+  return false;
+#endif
+}
+
+// NemoChonk: the runner is the only serve runner that wraps the family's
+// device engine.
+bool InferenceBackend::nemochonk_parse() const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  return state != nullptr &&
+         dynamic_cast<const NemochonkTextRunner*>(
+             &state->scheduler->runner()) != nullptr;
 #else
   return false;
 #endif

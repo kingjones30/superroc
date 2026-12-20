@@ -35,6 +35,9 @@ enum class ModelFamilyId : std::uint8_t {
   kCohere2Moe,
   // Gemma 4: sliding/full hybrid, head 256/512, K=V full layers, GELU MoE
   kGemma4,
+  // NemoChonk: the package in src/models/nemochonk (config and weight
+  // binding first; the tokenizer, CPU reference and state contract follow).
+  kNemoChonk,
 };
 
 struct ModelFamily {
@@ -48,7 +51,7 @@ struct ModelFamily {
   std::string_view speculative_refusal;
 };
 
-inline constexpr std::array<ModelFamily, 15> kModelFamilies{{
+inline constexpr std::array<ModelFamily, 16> kModelFamilies{{
     {ModelFamilyId::kQwen35Moe, "qwen35moe", false, "", ""},
     {ModelFamilyId::kQwen4Exp, "qwen4exp", false, "", ""},
     {ModelFamilyId::kDeepSeek4, "deepseek4", false, "", ""},
@@ -100,6 +103,10 @@ inline constexpr std::array<ModelFamily, 15> kModelFamilies{{
     // stays empty.
     {ModelFamilyId::kGemma4, "gemma4", false,
      "gemma4 does not support vision yet", ""},
+    // NemoChonk: the package in src/models/nemochonk. The first steps add the
+    // config and weight binding only, so nothing routes here yet; the refusal
+    // fields copy the Qwen4Exp row.
+    {ModelFamilyId::kNemoChonk, "nemochonk", false, "", ""},
     {ModelFamilyId::kQwen35, "qwen", true, "", ""},
 }};
 

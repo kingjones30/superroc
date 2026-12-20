@@ -60,6 +60,16 @@ struct block_q8_0 {
   std::int8_t qs[32];
 };
 
+// MXFP4: one shared E8M0 exponent byte followed by 16 bytes of packed 4-bit
+// E2M1 codes (QK=32, 17 bytes). The low nibble of qs[j] is element j and the
+// high nibble is element j + 16; codes index kValuesMxfp4, and the block
+// value is code * 2^(e - 128) (the codebook is doubled E2M1, hence the half
+// step). This is ggml's block_mxfp4 layout.
+struct block_mxfp4 {
+  std::uint8_t e;
+  std::uint8_t qs[16];
+};
+
 // Q8_0_ROCMFPX: 32 int8 values + UE4M3 exponent scale (QK=32, 33 bytes).
 // Load-time repacked to Q8_0; the scale mapping is exact in fp16.
 struct block_q8_0_rocmfpx {
@@ -139,6 +149,7 @@ static_assert(sizeof(block_q6_K) == 210, "block_q6_K must be 210 bytes");
 static_assert(sizeof(block_q3_K) == 110, "block_q3_K must be 110 bytes");
 static_assert(sizeof(block_q8_K) == 292, "block_q8_K must be 292 bytes");
 static_assert(sizeof(block_q8_0) == 34, "block_q8_0 must be 34 bytes");
+static_assert(sizeof(block_mxfp4) == 17, "block_mxfp4 must be 17 bytes");
 static_assert(sizeof(block_q8_0_rocmfpx) == 33,
               "block_q8_0_rocmfpx must be 33 bytes");
 static_assert(sizeof(block_q4_0) == 18, "block_q4_0 must be 18 bytes");
@@ -152,6 +163,11 @@ static_assert(sizeof(block_iq3_xxs) == 98, "block_iq3_xxs must be 98 bytes");
 /// Non-linear 4-bit codebook shared by IQ4_NL and IQ4_XS.
 inline constexpr std::int8_t kValuesIq4Nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+/// E2M1 codebook shared by MXFP4: the sixteen code values, doubled (the
+/// block scale carries the remaining factor of one half).
+inline constexpr std::int8_t kValuesMxfp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
 /// Returns the logical elements represented by one supported quant block, or
 /// zero for dense and unsupported storage types.
@@ -167,6 +183,7 @@ inline constexpr std::int8_t kValuesIq4Nl[16] = {
     case core::GgmlType::kIQ4_NL:
     case core::GgmlType::kQ4_0_ROCMFP4:
     case core::GgmlType::kQ4_0_ROCMFP4_FAST:
+    case core::GgmlType::kMXFP4:
     case core::GgmlType::kQ8_0_ROCMFPX:
       return 32;
     case core::GgmlType::kQ2_K:
@@ -243,6 +260,14 @@ float DotProductQ8_K(const void* row_data, std::span<const float> vec,
 
 // Dequantize row of Q8_0 to float
 void DequantizeQ8_0(const void* src, float* dst, std::size_t k);
+
+// Block scale of MXFP4: one E8M0 exponent byte, value 2^(e - 128) with the
+// codebook's factor of one half folded in.
+float Mxfp4ScaleToFloat(std::uint8_t e) noexcept;
+
+// Dequantize row of MXFP4 to float (k a multiple of 32): elements 0..15 are
+// the low nibbles of qs[0..15], elements 16..31 the high nibbles.
+void DequantizeMXFP4(const void* src, float* dst, std::size_t k);
 
 // UE4M3 exponent scale used by Q8_0_ROCMFPX (exact in fp16/fp32).
 float Ue4m3ScaleToFloat(std::uint8_t e) noexcept;

@@ -364,9 +364,9 @@ enum class HalfEpilogue { kStore, kSwiGLU, kGateUp, kResidual };
 // Fully scaled FP16 weights and activations; FP32 accumulation in K16 order.
 template<int BM, int BN, int WM, int WN, superroc::core::GgmlType Type,
          HalfEpilogue Epilogue, bool Complete = false,
-         superroc::core::GgmlType UpType = Type>
-__launch_bounds__(WM * WN * 32) __global__
-    void HalfPrefillGemmKernel(const void* __restrict__ w,
+         superroc::core::GgmlType UpType, bool Panel, bool Pad, int LocalShift = -1>
+__device__ __forceinline__
+    void HalfPrefillBody(const void* __restrict__ w,
                                const short* __restrict__ x,
                                float* __restrict__ y, int batch, int m, int k,
                                const float* __restrict__ gate,
@@ -436,6 +436,7 @@ __launch_bounds__(WM * WN * 32) __global__
       else if constexpr (Type == superroc::core::GgmlType::kQ5_K)
         group_shift = k <= 8192 ? 5 : 3;
     }
+    if constexpr (LocalShift >= 0) group_shift = LocalShift;
     const unsigned group = 1U << group_shift;
     unsigned first = (blockIdx.y >> group_shift) << group_shift,
              within = (blockIdx.y & (group - 1)) * gridDim.x + blockIdx.x,
@@ -472,7 +473,7 @@ __launch_bounds__(WM * WN * 32) __global__
     x_row[p] =
         x +
         (static_cast<std::size_t>((Complete || t < batch) ? t : (batch - 1)) *
-         k);
+         (k + (Pad ? 64 : 0)));
   }
 
   uint4 ra[PFA][2], rb[PFB][2], headers[PFA];
@@ -531,7 +532,13 @@ __launch_bounds__(WM * WN * 32) __global__
     for (int p = 0; p < PFA; ++p) {
       const int idx = p * kThreads + tid, kk = ks0 + idx % BK;
       if (idx < BM * BK && (Complete || kk < ksteps)) {
-        if (Mixed && (idx / BK) % 32 >= 16)
+        if constexpr (Panel) {
+          const size_t r = r_block + idx / BK;
+          const size_t i = (r / 256 * ksteps + ks0) * 256 + idx;
+          const auto* src = static_cast<const uint4*>(w) + i * 2;
+          ra[p][0] = src[0];
+          ra[p][1] = src[1];
+        } else if (Mixed && (idx / BK) % 32 >= 16)
           fetch_up(p, kk);
         else if constexpr (CacheQ5Header &&
                            Type == superroc::core::GgmlType::kQ5_K) {
@@ -648,7 +655,9 @@ __launch_bounds__(WM * WN * 32) __global__
       if (idx < BM * BK) {
         const int placed = (row ^ (ks & 3));
         short* dst = &s_a[ks][placed / 16][placed % 16][0];
-        if (Mixed && row % 32 >= 16) {
+        if constexpr (Panel) {
+          StoreSwizzled(dst, ra[p][0], ra[p][1], row);
+        } else if (Mixed && row % 32 >= 16) {
           commit_up(p, dst, row);
         } else if constexpr (Type == superroc::core::GgmlType::kQ8_0 && !Mixed) {
           // Q8_0 decoded at fetch (bit-identical per-element math); the
@@ -842,6 +851,48 @@ __launch_bounds__(WM * WN * 32) __global__
   }
 }
 
+template<int BM, int BN, int WM, int WN, superroc::core::GgmlType Type,
+         HalfEpilogue Epilogue, bool Complete = false,
+         superroc::core::GgmlType UpType = Type>
+__launch_bounds__(WM * WN * 32) __global__
+    void HalfPrefillGemmKernel(const void* __restrict__ w,
+                               const short* __restrict__ x,
+                               float* __restrict__ y, int batch, int m, int k,
+                               const float* __restrict__ gate,
+                               const void* __restrict__ up = nullptr) {
+  HalfPrefillBody<BM, BN, WM, WN, Type, Epilogue, Complete, UpType, false, false>(
+      w, x, y, batch, m, k, gate, up);
+}
+
+// Pair each 256-row slab with 64 successive columns in load order.
+__global__ void PackDensePanelKernel(const unsigned char* w, uint4* panel,
+                                     unsigned k) {
+  constexpr auto type = core::GgmlType::kQ4_0_ROCMFP4_FAST;
+  const unsigned i = blockIdx.x * 256 + threadIdx.x;
+  const unsigned r = i / (k / 16);
+  const unsigned step = i % (k / 16);
+  const auto* row = w + static_cast<size_t>(r) * (k / 32) * 17;
+  const auto raw = LoadFp4Raw<type>(row, step);
+  const auto v = DecodeFp4Raw(raw, (step & 1) * 4);
+  const size_t at = (static_cast<size_t>(r / 256) * (k / 64) + step / 4) * 1024 +
+                    (r % 256) * 4 + step % 4;
+  panel[2 * at] = v.low;
+  panel[2 * at + 1] = v.high;
+}
+
+__global__ void PadDenseRowsKernel(const uint4* src, uint4* dst, unsigned cols) {
+  for (unsigned i = threadIdx.x; i < cols; i += blockDim.x)
+    dst[blockIdx.x * (cols + 8) + i] = src[blockIdx.x * cols + i];
+}
+
+template <bool Panel, bool Pad>
+__launch_bounds__(1024) __global__ void DensePanelGemmKernel(
+    const void* w, const short* x, float* out, int batch, int m, int k) {
+  constexpr auto type = core::GgmlType::kQ4_0_ROCMFP4_FAST;
+  HalfPrefillBody<256, 256, 8, 4, type, HalfEpilogue::kStore, true, type,
+                  Panel, Pad>(w, x, out, batch, m, k, nullptr);
+}
+
 __global__ void HalfNorm(const float* x, const float* residual,
                          const float* weight, float* sum_out, __half* out,
                          std::size_t dim, float eps) {
@@ -905,6 +956,63 @@ __global__ void HalfCast(const float* x, __half* y, std::size_t n) {
     y[i] = __float2half_rn(x[i]);
 }
 }  // namespace
+bool PackDensePanel(const void* w, void* out, unsigned rows, unsigned cols) {
+  if (!w || !out || rows % 256 || cols % 64) return false;
+  PackDensePanelKernel<<<rows / 256 * (cols / 16), 256>>>(
+      static_cast<const unsigned char*>(w), static_cast<uint4*>(out), cols);
+  return hipGetLastError() == hipSuccess;
+}
+
+template<int BM, int BN, int WM, int WN, int Shift>
+__launch_bounds__(WM * WN * 32) __global__ void NcPanelTile(
+    const void* w, const short* x, float* out, int batch, int m, int k) {
+  constexpr auto type = core::GgmlType::kQ4_0_ROCMFP4_FAST;
+  HalfPrefillBody<BM, BN, WM, WN, type, HalfEpilogue::kStore, true, type,
+                  true, false, Shift>(w, x, out, batch, m, k, nullptr);
+}
+
+bool DensePanelGemm(const void* w, const void* input, float* out,
+                    unsigned batch, unsigned rows, unsigned cols,
+                    void* padded, bool panel) {
+  if (!w || !input || !out || batch % 256 || rows % 256 || cols % 64)
+    return false;
+  if (padded) {
+    PadDenseRowsKernel<<<batch, 256>>>(static_cast<const uint4*>(input),
+                                      static_cast<uint4*>(padded), cols / 8);
+    if (hipGetLastError() != hipSuccess) return false;
+  }
+  const auto* x = static_cast<const short*>(padded ? padded : input);
+  const dim3 grid(batch / 256, rows / 256);
+  // NemoChonk's full panels. Keep the 256-row pack and accumulation
+  // order. Use shorter sequence tiles to expose more independent CTAs.
+  // The 256-row terminal FFN must use exactly the same tile and
+  // reduction order as the larger prompt it was sliced from.
+  if (panel && !padded && (batch >= 4096 || batch == 256)) {
+    const dim3 narrow(batch / 128, rows / 256);
+    if (rows == 3072 && (cols == 768 || cols == 1536 || cols == 3072 || cols == 4096)) {
+      NcPanelTile<256, 128, 4, 4, 4><<<narrow, 512>>>(
+          w, x, out, batch, rows, cols);
+      return hipGetLastError() == hipSuccess;
+    }
+    if ((cols == 3072 && (rows == 1536 || rows == 4096 ||
+                         rows == 4608 || rows == 9216 || rows == 12288)) ||
+        (cols == 12288 && rows == 3072)) {
+      NcPanelTile<256, 128, 8, 2, 3><<<narrow, 512>>>(
+          w, x, out, batch, rows, cols);
+      return hipGetLastError() == hipSuccess;
+    }
+  }
+  if (!panel && padded)
+    DensePanelGemmKernel<false, true><<<grid, 1024>>>(w, x, out, batch, rows, cols);
+  else if (panel && padded)
+    DensePanelGemmKernel<true, true><<<grid, 1024>>>(w, x, out, batch, rows, cols);
+  else if (panel)
+    DensePanelGemmKernel<true, false><<<grid, 1024>>>(w, x, out, batch, rows, cols);
+  else
+    return false;
+  return hipGetLastError() == hipSuccess;
+}
+
 void LaunchBatchedRMSNormFp16(const float* x, const float* residual,
                               const float* weight, float* sum_out, void* out,
                               std::size_t batch, std::size_t dim, float eps,

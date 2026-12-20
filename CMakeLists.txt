@@ -92,6 +92,9 @@ endif()
 # Qwen3.8-Flash-Next — model-private CPU reference plus ROCm runtime.
 add_subdirectory(src/models/qwen38_flash_next)
 
+# NemoChonk model package (config, CPU reference, ROCm kernels).
+add_subdirectory(src/models/nemochonk)
+
 # Ling-3.0-Flash (bailingmoe3) — model-private scalar CPU oracle.
 add_subdirectory(src/models/ling3)
 
@@ -395,6 +398,20 @@ if(ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/cli/serve/gemma4_text_runner.cpp)
 endif()
 
+# NemoChonk (nemochonk). Its engine is device-resident and built only under
+# ENGINE_ENABLE_HIP (src/models/nemochonk/CMakeLists.txt); the runner wraps
+# that engine and the family's pinned chat template, so a CPU build keeps it
+# out of both the source list and the link line, the same way as Raon-1.
+set(SUPERROC_NEMOCHONK_TEXT_RUNNER_SOURCE)
+if(ENGINE_ENABLE_HIP)
+  list(APPEND SUPERROC_SERVE_TEXT_SOURCES
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/nemochonk_text_runner.cpp)
+  list(APPEND SUPERROC_SERVE_TEXT_LIBRARIES
+    superroc_nemochonk superroc_nemochonk_kernels)
+  set(SUPERROC_NEMOCHONK_TEXT_RUNNER_SOURCE
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/nemochonk_text_runner.cpp)
+endif()
+
 add_executable(superroc
   src/cli/main.cpp
   src/cli/banner.cpp
@@ -414,6 +431,7 @@ add_executable(superroc
   ${PROJECT_SOURCE_DIR}/src/cli/serve/ling3_text_runner.cpp
   ${SUPERROC_RAON1_TEXT_RUNNER_SOURCE}
   ${SUPERROC_GEMMA4_TEXT_RUNNER_SOURCE}
+  ${SUPERROC_NEMOCHONK_TEXT_RUNNER_SOURCE}
   src/eval/http_client.cpp
 )
 target_link_libraries(superroc PRIVATE superroc_cache superroc_diagnostics superroc_core superroc_llm_cli superroc_http superroc_recipe CURL::libcurl)
@@ -843,6 +861,7 @@ if (BUILD_TESTING)
 
   add_subdirectory(tests/models/deepseek_v4_flash)
   add_subdirectory(tests/models/qwen38_flash_next)
+  add_subdirectory(tests/models/nemochonk)
 
   if(ENGINE_ENABLE_HIP)
     add_executable(chat_template_hf_token_golden_test

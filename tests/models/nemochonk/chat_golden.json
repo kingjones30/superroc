@@ -1,0 +1,895 @@
+{
+ "template_sha256": "4cd6d842cba2a13e460a2049cc8ced4a0dfcae4daf37648e20240170dc368986",
+ "bos_token": "<s>",
+ "eos_token": "</s>",
+ "cases": [
+  {
+   "name": "single_user",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 17*23? Reply with the number only."
+    }
+   ],
+   "tools": [],
+   "reasoning_effort": "high",
+   "json_schema": null,
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is 17*23? Reply with the number only.[/INST]",
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    14603,
+    1460,
+    1032,
+    2098,
+    1042,
+    2362,
+    1063,
+    110870,
+    1724,
+    1327,
+    3824,
+    3756,
+    1046,
+    4
+   ]
+  },
+  {
+   "name": "system_user",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a concise assistant."
+    },
+    {
+     "role": "user",
+     "content": "Explain what a semaphore is in one sentence."
+    }
+   ],
+   "tools": [],
+   "reasoning_effort": "high",
+   "json_schema": null,
+   "rendered": "<s>[SYSTEM_PROMPT]You are a concise assistant.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Explain what a semaphore is in one sentence.[/INST]",
+   "tokens": [
+    1,
+    17,
+    8683,
+    1907,
+    1263,
+    81240,
+    23605,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    212988,
+    4387,
+    1263,
+    3174,
+    81528,
+    1460,
+    1320,
+    2906,
+    32276,
+    1046,
+    4
+   ]
+  },
+  {
+   "name": "three_turn_plain",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Name the capital of France."
+    },
+    {
+     "role": "assistant",
+     "content": "Paris."
+    },
+    {
+     "role": "user",
+     "content": "And the capital of Italy?"
+    }
+   ],
+   "tools": [],
+   "reasoning_effort": "high",
+   "json_schema": null,
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Name the capital of France.[/INST]Paris.</s>[INST]And the capital of Italy?[/INST]",
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    2239,
+    1327,
+    9056,
+    1398,
+    10188,
+    1046,
+    4,
+    65852,
+    1046,
+    2,
+    3,
+    6890,
+    1327,
+    9056,
+    1398,
+    36096,
+    1063,
+    4
+   ]
+  },
+  {
+   "name": "assistant_reasoning_history",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4.",
+     "reasoning_content": "Two plus two is four."
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    }
+   ],
+   "tools": [],
+   "reasoning_effort": "high",
+   "json_schema": null,
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is 2+2?[/INST][THINK]Two plus two is four.[/THINK]4.</s>[INST]And 3+3?[/INST]",
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    14603,
+    1460,
+    1032,
+    1050,
+    1043,
+    1050,
+    1063,
+    4,
+    34,
+    24699,
+    3515,
+    4195,
+    1460,
+    8815,
+    1046,
+    35,
+    1052,
+    1046,
+    2,
+    3,
+    6890,
+    1032,
+    1051,
+    1043,
+    1051,
+    1063,
+    4
+   ]
+  },
+  {
+   "name": "tools_user",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Lisbon?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "reasoning_effort": "high",
+   "json_schema": null,
+   "rendered": "<s>[AVAILABLE_TOOLS][{\"function\": {\"description\": \"Get the weather for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What's the weather in Lisbon?[/INST]",
+   "tokens": [
+    1,
+    5,
+    1091,
+    3745,
+    3980,
+    1557,
+    6333,
+    8490,
+    1557,
+    1418,
+    4180,
+    1327,
+    29317,
+    1476,
+    1263,
+    11205,
+    11069,
+    1418,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    26477,
+    1418,
+    4999,
+    1557,
+    1418,
+    6692,
+    23665,
+    2424,
+    1418,
+    4999,
+    1557,
+    1418,
+    3980,
+    171811,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    14603,
+    2083,
+    1327,
+    29317,
+    1320,
+    207643,
+    1063,
+    4
+   ]
+  },
+  {
+   "name": "tool_call_followup",
+   "messages": [
+    {
+     "role": "user",
+     "content": "List the files in /tmp using the shell tool."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "shell",
+        "arguments": {
+         "command": "ls /tmp"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "file_a.txt\nfile_b.txt\n"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "shell",
+      "description": "Run a shell command and return its output.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "command": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "command"
+       ]
+      }
+     }
+    }
+   ],
+   "reasoning_effort": "low",
+   "json_schema": null,
+   "rendered": "<s>[AVAILABLE_TOOLS][{\"function\": {\"description\": \"Run a shell command and return its output.\", \"name\": \"shell\", \"parameters\": {\"properties\": {\"command\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"type\": \"object\"}}, \"type\": \"function\"}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]List the files in /tmp using the shell tool.[/INST][TOOL_CALLS]shell[ARGS]{\"command\": \"ls /tmp\"}</s>[TOOL_RESULTS]file_a.txt\nfile_b.txt\n[/TOOL_RESULTS]",
+   "tokens": [
+    1,
+    5,
+    1091,
+    3745,
+    3980,
+    1557,
+    6333,
+    8490,
+    1557,
+    1418,
+    19774,
+    1263,
+    28119,
+    7759,
+    1413,
+    1919,
+    3644,
+    7231,
+    11069,
+    1418,
+    2061,
+    1557,
+    1418,
+    70181,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    58455,
+    1557,
+    6333,
+    16501,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    16501,
+    26477,
+    1418,
+    4999,
+    1557,
+    1418,
+    6692,
+    23665,
+    2424,
+    1418,
+    4999,
+    1557,
+    1418,
+    3980,
+    171811,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    2550,
+    1327,
+    10032,
+    1320,
+    1726,
+    19505,
+    3965,
+    1327,
+    28119,
+    6689,
+    1046,
+    4,
+    9,
+    70181,
+    32,
+    3745,
+    16501,
+    1557,
+    1418,
+    8294,
+    1726,
+    19505,
+    23665,
+    2,
+    7,
+    4603,
+    14508,
+    14734,
+    1010,
+    4603,
+    4227,
+    14734,
+    1010,
+    8
+   ]
+  },
+  {
+   "name": "two_tool_calls",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Read the time in Paris and in Tokyo."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "clock",
+        "arguments": {
+         "zone": "Europe/Paris"
+        }
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "clock",
+        "arguments": {
+         "zone": "Asia/Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "12:30"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "20:30"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "clock",
+      "description": "Read the current time in a time zone.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zone": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "zone"
+       ]
+      }
+     }
+    }
+   ],
+   "reasoning_effort": "high",
+   "json_schema": null,
+   "rendered": "<s>[AVAILABLE_TOOLS][{\"function\": {\"description\": \"Read the current time in a time zone.\", \"name\": \"clock\", \"parameters\": {\"properties\": {\"zone\": {\"type\": \"string\"}}, \"required\": [\"zone\"], \"type\": \"object\"}}, \"type\": \"function\"}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Read the time in Paris and in Tokyo.[/INST][TOOL_CALLS]clock[ARGS]{\"zone\": \"Europe/Paris\"}[TOOL_CALLS]clock[ARGS]{\"zone\": \"Asia/Tokyo\"}</s>[TOOL_RESULTS]12:30[/TOOL_RESULTS][TOOL_RESULTS]20:30[/TOOL_RESULTS]",
+   "tokens": [
+    1,
+    5,
+    1091,
+    3745,
+    3980,
+    1557,
+    6333,
+    8490,
+    1557,
+    1418,
+    9758,
+    1327,
+    4606,
+    3107,
+    1320,
+    1263,
+    3107,
+    15722,
+    11069,
+    1418,
+    2061,
+    1557,
+    1418,
+    71904,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    58455,
+    1557,
+    6333,
+    11902,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    11902,
+    26477,
+    1418,
+    4999,
+    1557,
+    1418,
+    6692,
+    23665,
+    2424,
+    1418,
+    4999,
+    1557,
+    1418,
+    3980,
+    171811,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    9758,
+    1327,
+    3107,
+    1320,
+    13125,
+    1413,
+    1320,
+    57907,
+    1046,
+    4,
+    9,
+    71904,
+    32,
+    3745,
+    11902,
+    1557,
+    1418,
+    39329,
+    1047,
+    65852,
+    23665,
+    9,
+    71904,
+    32,
+    3745,
+    11902,
+    1557,
+    1418,
+    63816,
+    15972,
+    1755,
+    7648,
+    23665,
+    2,
+    7,
+    1690,
+    1058,
+    1895,
+    8,
+    7,
+    1806,
+    1058,
+    1895,
+    8
+   ]
+  },
+  {
+   "name": "image_part",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "What is in this picture?"
+      },
+      {
+       "type": "image"
+      }
+     ]
+    }
+   ],
+   "tools": [],
+   "reasoning_effort": "high",
+   "json_schema": null,
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is in this picture?[IMG][/INST]",
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    14603,
+    1460,
+    1320,
+    1769,
+    24193,
+    1063,
+    10,
+    4
+   ]
+  },
+  {
+   "name": "effort_low",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Give one word for a group of crows."
+    }
+   ],
+   "tools": [],
+   "reasoning_effort": "low",
+   "json_schema": null,
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Give one word for a group of crows.[/INST]",
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    129057,
+    2906,
+    2828,
+    1476,
+    1263,
+    5160,
+    1398,
+    1274,
+    11128,
+    1046,
+    4
+   ]
+  },
+  {
+   "name": "effort_max",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Give one word for a group of crows."
+    }
+   ],
+   "tools": [],
+   "reasoning_effort": "max",
+   "json_schema": null,
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Give one word for a group of crows.[/INST]",
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    5332,
+    23665,
+    37,
+    3,
+    129057,
+    2906,
+    2828,
+    1476,
+    1263,
+    5160,
+    1398,
+    1274,
+    11128,
+    1046,
+    4
+   ]
+  },
+  {
+   "name": "json_schema",
+   "messages": [
+    {
+     "role": "user",
+     "content": "How many legs does a spider have? Answer as JSON."
+    }
+   ],
+   "tools": [],
+   "reasoning_effort": "high",
+   "json_schema": {
+    "type": "object",
+    "properties": {
+     "answer": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "answer"
+    ]
+   },
+   "rendered": "<s>[MODEL_SETTINGS]{\"json_schema\": {\"properties\": {\"answer\": {\"type\": \"integer\"}}, \"required\": [\"answer\"], \"type\": \"object\"}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]How many legs does a spider have? Answer as JSON.[/INST]",
+   "tokens": [
+    1,
+    36,
+    3745,
+    7928,
+    90526,
+    1557,
+    6333,
+    58455,
+    1557,
+    6333,
+    29916,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    37375,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    29916,
+    26477,
+    1418,
+    4999,
+    1557,
+    1418,
+    6692,
+    10274,
+    1418,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    14137,
+    5750,
+    57258,
+    4609,
+    1263,
+    153763,
+    2025,
+    1063,
+    7639,
+    1569,
+    12933,
+    1046,
+    4
+   ]
+  }
+ ]
+}

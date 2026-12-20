@@ -41,6 +41,9 @@ enum class GgmlType : std::uint16_t {
   kIQ4_XS = 23,
   kI32 = 26,
   kBF16 = 30,
+  /// MXFP4: E2M1 4-bit codes with one shared E8M0 exponent per block of 32
+  /// elements. 17 bytes per 32 elements (4.25 BPW).
+  kMXFP4 = 39,
   /// ROCmFP4: E2M1-derived 4-bit codes plus dual half-block UE4M3
   /// scales. 18 bytes per 32 elements (4.5 BPW).
   kQ4_0_ROCMFP4 = 100,
@@ -96,6 +99,8 @@ enum class GgmlType : std::uint16_t {
       return "I32";
     case GgmlType::kBF16:
       return "BF16";
+    case GgmlType::kMXFP4:
+      return "MXFP4";
     case GgmlType::kQ4_0_ROCMFP4:
       return "Q4_0_ROCMFP4";
     case GgmlType::kQ4_0_ROCMFP4_FAST:

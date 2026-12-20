@@ -32,6 +32,12 @@ namespace superroc::models::raon1 {
 class Model;
 }
 
+// NemoChonk (nemochonk): the device-resident engine is built under the HIP
+// guard, like Raon-1's.
+namespace superroc::models::nemochonk {
+class Model;
+}
+
 // Ling-3.0-flash (bailingmoe3). Deliberately NOT HIP-guarded: the CPU
 // reference backend is a complete implementation, so `superroc serve` can serve
 // Ling in a CPU-only build as well.
@@ -184,6 +190,19 @@ public:
             TextSpeculativeConfig speculative_config = {},
             TextDiskCacheConfig disk_cache_config = {},
             TextRunnerRamCacheOptions ram_cache_config = {});
+  /// Installs a previously loaded NemoChonk model with the shared Qwen
+  /// tokenizer built from the same GGUF. Serial plan, live continuation reuse,
+  /// no snapshots and no persistence: the family's device engine cannot
+  /// serialize a session.
+  bool load(std::shared_ptr<models::nemochonk::Model> model,
+            std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
+            std::string* error, std::uint32_t max_context = 0,
+            std::size_t session_count = 1,
+            TextPrefillPolicy prefill_policy = {},
+            TextSchedulerPolicy scheduler_policy = {},
+            TextSpeculativeConfig speculative_config = {},
+            TextDiskCacheConfig disk_cache_config = {},
+            TextRunnerRamCacheOptions ram_cache_config = {});
   /// Installs the Gemma 4 engine (its own GPU engine, not the Qwen loader)
   /// with the shared Qwen tokenizer built from the same GGUF. Serial plan,
   /// one session state built into the engine, live continuation reuse and
@@ -228,6 +247,7 @@ public:
   [[nodiscard]] bool unconstrained_native_tools() const override;  // Ling3
   [[nodiscard]] bool inkling_block_parse() const override;         // Inkling 2
   [[nodiscard]] bool gemma4_channel_parse() const override;        // Gemma 4
+  [[nodiscard]] bool nemochonk_parse() const override;             // NemoChonk
   [[nodiscard]] std::string speculative_status() const override;
   /// The draft length the loaded drafter uses when it chose it itself (a
   /// model file's own MTP block, or no --draft-tokens); zero otherwise.

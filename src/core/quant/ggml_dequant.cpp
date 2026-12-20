@@ -217,6 +217,9 @@ std::size_t QuantizedRowBytes(core::GgmlType type,
     case core::GgmlType::kQ8_0_ROCMFPX:
       block_bytes = sizeof(block_q8_0_rocmfpx);
       break;
+    case core::GgmlType::kMXFP4:
+      block_bytes = sizeof(block_mxfp4);
+      break;
     case core::GgmlType::kIQ4_NL:
       block_bytes = sizeof(block_iq4_nl);
       break;
@@ -413,6 +416,29 @@ void DequantizeQ8_0(const void* src, float* dst, std::size_t k) {
     const float d = Fp16ToFloat(blocks[b].d);
     for (std::size_t i = 0; i < 32; ++i) {
       dst[(b * 32) + i] = d * static_cast<float>(blocks[b].qs[i]);
+    }
+  }
+}
+
+float Mxfp4ScaleToFloat(std::uint8_t e) noexcept {
+  // 0.5 * 2^(e - 127) = 2^(e - 128). e = 0 decodes to the smallest float
+  // subnormal, as ggml's precomputed denormal pattern does.
+  return std::ldexp(1.0F, static_cast<int>(e) - 128);
+}
+
+void DequantizeMXFP4(const void* src, float* dst, std::size_t k) {
+  const auto* blocks = static_cast<const block_mxfp4*>(src);
+  const std::size_t nb = k / 32;
+
+  for (std::size_t b = 0; b < nb; ++b) {
+    const float scale = Mxfp4ScaleToFloat(blocks[b].e);
+    const std::size_t base = b * 32;
+    for (std::size_t j = 0; j < 16; ++j) {
+      const std::uint8_t packed = blocks[b].qs[j];
+      dst[base + j] =
+          scale * static_cast<float>(kValuesMxfp4[packed & 0x0FU]);
+      dst[base + j + 16] =
+          scale * static_cast<float>(kValuesMxfp4[packed >> 4U]);
     }
   }
 }
