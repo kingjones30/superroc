@@ -64,7 +64,7 @@ podman run --rm --device /dev/kfd --device /dev/dri --group-add keep-groups \
   -p 127.0.0.1:8080:8080 \
   -v ./models:/models:Z \
   ghcr.io/kingjones30/superroc:X.Y.Z \
-  serve -i 127.0.0.1 -p 8080 llm -m /models/model.gguf --context 32768
+  serve -i 0.0.0.0 -p 8080 llm -m /models/model.gguf --context 32768
 ```
 
 Rootful `docker run` (the daemon runs as root, so no SELinux or user
@@ -72,10 +72,10 @@ namespace flags; add the render group if the video group is not enough):
 
 ```bash
 docker run --rm --device /dev/kfd --device /dev/dri --group-add video --group-add render \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -v "$PWD/models:/models" \
   ghcr.io/kingjones30/superroc:X.Y.Z \
-  serve -i 127.0.0.1 -p 8080 llm -m /models/model.gguf --context 32768
+  serve -i 0.0.0.0 -p 8080 llm -m /models/model.gguf --context 32768
 ```
 
 Notes:
@@ -89,10 +89,13 @@ Notes:
   flags for SELinux systems: the first keeps your uid, the second skips
   relabelling the models volume (a `:Z` suffix on the volume does the same
   job for that volume alone).
-- `-p 8080:8080` publishes the server. With rootless podman the forwarding
-  runs in your own network namespace: use `127.0.0.1` and not `localhost` in
-  `-p 127.0.0.1:8080:8080` and in `-i 127.0.0.1`, because `localhost` may
-  resolve to `::1` inside the container while the server listens on IPv4.
+- `-p 127.0.0.1:8080:8080` publishes the server on this computer only (write
+  `127.0.0.1`, not `localhost`, which may resolve to `::1`). Inside the
+  container the server listens on `-i 0.0.0.0`: the published port reaches
+  the container's network interface, not its own loopback, so a server bound
+  to `127.0.0.1` inside the container is never reached. The server's warning
+  about listening without `--api-key` refers to the container's address; the
+  `127.0.0.1:` prefix on `-p` is what keeps the port private.
 - The default command of the image is `serve --help`, so
   `podman run --rm ... ghcr.io/kingjones30/superroc:X.Y.Z` prints the server
   options.

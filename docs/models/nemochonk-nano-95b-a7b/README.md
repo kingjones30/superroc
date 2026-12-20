@@ -56,15 +56,24 @@ podman run --rm --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --userns=keep-id --security-opt label=disable \
   -p 127.0.0.1:8080:8080 -v ./models:/models:Z \
   ghcr.io/kingjones30/superroc:0.26.6 \
-  serve -i 127.0.0.1 -p 8080 llm \
+  serve -i 0.0.0.0 -p 8080 llm \
   -m /models/nemochonk/NemoChonk-Nano-95B-A7B-Q4_ROCMFP4_FAST-MXFP4-00001-of-00002.gguf --recipe auto
 ```
+
+`-i 0.0.0.0` is the address inside the container; `-p 127.0.0.1:8080:8080` keeps the port on this computer only.
 
 With the release archive:
 
 ```bash
 bin/superroc serve -p 8080 llm \
   -m models/nemochonk/NemoChonk-Nano-95B-A7B-Q4_ROCMFP4_FAST-MXFP4-00001-of-00002.gguf --recipe auto
+```
+
+Ask it something (the server names the model `nemochonk`; `GET /v1/models` lists it):
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model":"nemochonk","messages":[{"role":"user","content":"Compute 23 times 14 minus 29."}]}'
 ```
 
 Docker instead of podman: see the [install guide](https://github.com/kingjones30/superroc/blob/main/docs/INSTALL.md).
