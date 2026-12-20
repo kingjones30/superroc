@@ -5,6 +5,10 @@
 > first-run requests, nothing from the prompt cache). Both measured with the STRIX_LEAN imatrix build (8-bit hyper-connection
 > tensors) and its multi-token-prediction head. Also measured: 2,063 tok/s on a 2,048-token prompt (same benchmark) and
 > 1,909 tok/s through Lemonade on 14,400- to 22,200-token prompts. Earlier measurements below keep their own release and setup.
+>
+> **ROCm version:** the prompt figure comes from Super Roc built with ROCm 7.13. Built with ROCm 10.2, this model family's
+> prompt processing is currently about 8 % lower (1,909 vs 2,062 tok/s in Lemonade, 2026-12-20; generation about the same).
+> Use a ROCm 7.13 build until that is fixed.
 
 Qwen3.8-Flash-Next is a 176.9B mixture-of-experts model. This card covers two file sets: an uncensored ROCmFP4 STRIX_LEAN build with importance-matrix weighting (`hc_attn` / `hc_ffn` down and up matrices at Q8_0, `hc` inject and SSM alpha/beta at F32, three shards) and the stock Unsloth UD-Q4_K_XL file in four shards. Both setups draft with a Q8_0 MTP head and run with thinking on at low effort.
 

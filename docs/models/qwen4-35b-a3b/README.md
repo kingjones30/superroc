@@ -1,5 +1,9 @@
 # Qwen4-35B-A3B, ROCmFP4 STRIX_LEAN imatrix
 
+> **ROCm version:** these numbers come from Super Roc built with ROCm 7.13. Built with ROCm 10.2, this model's prompt
+> processing is currently about 9 % lower (3,644 vs 4,009 tok/s in Lemonade, 2026-12-20; generation about the same). Use
+> a ROCm 7.13 build until that is fixed.
+
 Qwen4-35B-A3B is a 35B mixture-of-experts model (about 3B active) with vision and tool calling. Super Roc serves it on the
 Flash-Next engine (`qwen4exp`), with its MTP drafter and vision projector, from release 0.22.0 on. This page covers the
 ROCmFP4 build and the official Q4_K_M file; both run with the same drafter and command. The numbers below were measured

@@ -325,7 +325,8 @@ the recipe file's settings, some of them approximate (see the card).
 built with ROCm 10.2, power profile set to performance), median of three first-run short coding requests, nothing from the
 prompt cache, as Lemonade reports it; Lemonade's own prompt figure on 14,400- to 22,200-token prompts was 1,909.4 tok/s. Both
 on a STRIX_LEAN imatrix build with 8-bit hyper-connection tensors and its multi-token-prediction head; the files in these rows
-use the same recipe family.
+use the same recipe family. Built with ROCm 10.2, this family's prompt processing is currently about 8 % lower (1,909.4 vs
+2,062.1 tok/s in Lemonade); use a ROCm 7.13 build until that is fixed.
 
 ¹¹ Release 0.26.6 code, measured 2026-12-20 in Lemonade on a Ryzen AI Max+ 395 (engine built with ROCm 10.2, power profile
 set to performance): medians of three first-run requests, nothing from the prompt cache, as Lemonade reports them. *Prompt* on
