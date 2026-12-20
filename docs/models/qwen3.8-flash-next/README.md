@@ -1,9 +1,10 @@
 # Qwen3.8 Flash-Next
 
-> **Super Roc 0.26.6 in Lemonade on Strix Halo** (Ryzen AI Max+ 395, gfx1151, 128 GiB): generation **86.5 tok/s** and prompt
-> processing **1,909 tok/s** on 14,400- to 22,200-token prompts. Medians of three first-run requests (nothing from the prompt
-> cache), as Lemonade reports them, measured with the STRIX_LEAN imatrix build (8-bit hyper-connection tensors) and its
-> multi-token-prediction head. Earlier measurements below keep their own release and setup.
+> **Super Roc on Strix Halo** (Ryzen AI Max+ 395, gfx1151, 128 GiB): prompt processing **2,171 tok/s** on an 8,192-token
+> prompt (release 0.22.8, engine benchmark) and generation **86.5 tok/s** in Lemonade (Super Roc 0.26.6, median of three
+> first-run requests, nothing from the prompt cache). Both measured with the STRIX_LEAN imatrix build (8-bit hyper-connection
+> tensors) and its multi-token-prediction head. Also measured: 2,063 tok/s on a 2,048-token prompt (same benchmark) and
+> 1,909 tok/s through Lemonade on 14,400- to 22,200-token prompts. Earlier measurements below keep their own release and setup.
 
 Qwen3.8-Flash-Next is a 176.9B mixture-of-experts model (GGUF architecture `qwen4exp`) with hybrid recurrent and full
 attention layers, an n-gram embedding table, an MTP draft head in a separate file and image input through a vision
