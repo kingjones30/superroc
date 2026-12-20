@@ -311,8 +311,7 @@ bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
 /// Bit-identical to Fp4DenseF16Gemm. Unsupported shapes launch nothing.
 bool Fp4RegWF16Gemm(const void* w, const __half* x, float* out,
                     std::size_t batch, std::size_t m, std::size_t k, bool fast,
-                    hipStream_t stream,
-                    std::uint32_t order = kTokGroupDefault);
+                    hipStream_t stream, std::uint32_t order = kTokGroupDefault);
 
 /// Register-weight up projection whose epilogue reads the finished F32
 /// gate rows and stores silu(gate) * up as F16 rows [batch][m].

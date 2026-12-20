@@ -70,8 +70,7 @@ std::string Show(std::string_view text) {
 // (inference_backend.cpp's pre-G7 GlimmerRecipientAllowBan: same loop, same
 // ends list).
 std::shared_ptr<const sampling::ReasoningWordBan> BuildAllowBan(
-    const tok::QwenTokenizer& tokenizer,
-    std::span<const std::string> allowed) {
+    const tok::QwenTokenizer& tokenizer, std::span<const std::string> allowed) {
   auto ban = std::make_shared<sampling::ReasoningWordBan>();
   const std::size_t vocabulary = tokenizer.GetVocabSize();
   ban->banned.assign(vocabulary, false);
@@ -152,8 +151,8 @@ void WalkName(const tok::QwenTokenizer& tokenizer,
   // disarmed (the final id completed a whole allowed recipient, i.e. the
   // whole name was a single token).
   const auto message = tokenizer.Encode("<|message|>", encode_options);
-  Expect(message.size() == 1, "<|message|> is one token for name '" + name +
-                                  "' checks");
+  Expect(message.size() == 1,
+         "<|message|> is one token for name '" + name + "' checks");
   bool closes = false;
   if (produced && message.size() == 1) {
     const sampling::TokenId message_id =
@@ -162,10 +161,12 @@ void WalkName(const tok::QwenTokenizer& tokenizer,
     std::cout << "  header end <|message|> after the full name: "
               << (closes ? "unbanned" : "BANNED") << "\n";
   }
-  std::cout << "VERDICT name '" << Show(name) << "' produced="
-            << (produced ? "y" : "n") << " closes=" << (produced && closes ? "y" : "n")
-            << (produced ? "" : " (stopped at step " + std::to_string(stop) +
-                                   " of " + std::to_string(ids.size()) + ")")
+  std::cout << "VERDICT name '" << Show(name)
+            << "' produced=" << (produced ? "y" : "n")
+            << " closes=" << (produced && closes ? "y" : "n")
+            << (produced ? ""
+                         : " (stopped at step " + std::to_string(stop) +
+                               " of " + std::to_string(ids.size()) + ")")
             << "\n";
 }
 
@@ -196,8 +197,9 @@ void Run(const tok::QwenTokenizer& tokenizer) {
     std::cout << "  '" << name << "'\n";
   }
   Expect(allowed.size() == 5 && allowed[0] == "user" &&
-             allowed[1] == "get_current_weather" && allowed[2] == "search_web" &&
-             allowed[3] == "lookup_order" && allowed[4] == "web.search",
+             allowed[1] == "get_current_weather" &&
+             allowed[2] == "search_web" && allowed[3] == "lookup_order" &&
+             allowed[4] == "web.search",
          "the allow list is user + the offered tools' recipients (dotted for "
          "the namespace tool)");
 
@@ -213,8 +215,8 @@ void Run(const tok::QwenTokenizer& tokenizer) {
   std::cout << "MASK banned tokens " << banned_count << " of "
             << ban->banned.size() << "; ends " << ban->ends.size() << "\n";
   for (const sampling::TokenId id : ban->ends) {
-    std::cout << "  end id=" << id << " text='" << Show(tokenizer.DecodeToken(
-                                             static_cast<tok::TokenId>(id)))
+    std::cout << "  end id=" << id << " text='"
+              << Show(tokenizer.DecodeToken(static_cast<tok::TokenId>(id)))
               << "'\n";
   }
 

@@ -5441,9 +5441,8 @@ void MaybeArmReasoningWordBan(const TextModelRunner& runner,
 // returned text so the chat parser reads recipient and tool calls as usual.
 std::shared_ptr<const sampling::TokenConstraint> GlimmerRecipientConstraint(
     const TextModelRunner& runner, const ChatRequest& request) {
-  const auto tools =
-      std::span<const tokenization::ChatTool>(request.tools.data(),
-                                              request.tools.size());
+  const auto tools = std::span<const tokenization::ChatTool>(
+      request.tools.data(), request.tools.size());
   auto allowed = tokenization::GlimmerAllowedRecipients(tools);
   if (runner.VocabularySize() == 0 || allowed.empty()) {
     return nullptr;

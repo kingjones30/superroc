@@ -394,8 +394,8 @@ std::vector<std::string> GlimmerAllowedRecipients(
         if (member.name.empty()) {
           continue;
         }
-        allowed.push_back(GlimmerEscapeHeaderRecipient(
-            tool.name + "." + member.name));
+        allowed.push_back(
+            GlimmerEscapeHeaderRecipient(tool.name + "." + member.name));
       }
       continue;
     }

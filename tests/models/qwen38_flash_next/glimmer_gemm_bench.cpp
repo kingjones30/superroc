@@ -39,7 +39,8 @@ std::vector<std::uint8_t> MakeFp4(std::size_t m, std::size_t k) {
   std::vector<std::uint8_t> w(m * nb * 17);
   for (std::size_t i = 0; i < m * nb; ++i) {
     std::uint8_t* blk = &w[i * 17];
-    for (int j = 0; j < 16; ++j) blk[j] = static_cast<std::uint8_t>(Next());
+    for (int j = 0; j < 16; ++j)
+      blk[j] = static_cast<std::uint8_t>(Next());
     blk[16] = static_cast<std::uint8_t>(0x30 + (Next() & 0x1F));
   }
   return w;
@@ -54,7 +55,8 @@ std::vector<std::uint8_t> MakeQ80(std::size_t m, std::size_t k) {
       std::uint8_t* blk = &w[(r * nb + b) * 34];
       const __half d = __float2half(0.02f);
       __builtin_memcpy(blk, &d, 2);
-      for (int i = 0; i < 32; ++i) blk[2 + i] = static_cast<std::uint8_t>(Next());
+      for (int i = 0; i < 32; ++i)
+        blk[2 + i] = static_cast<std::uint8_t>(Next());
     }
   }
   return w;
@@ -68,15 +70,19 @@ double Median(std::vector<float> v) {
 struct Dev {
   void* p = nullptr;
   explicit Dev(std::size_t n) { HIP(hipMalloc(&p, n ? n : 1)); }
-  ~Dev() { if (p) hipFree(p); }
+  ~Dev() {
+    if (p)
+      hipFree(p);
+  }
 };
 
 hipStream_t g_st = nullptr;
 hipEvent_t g_e0{}, g_e1{};
 
-template <class Fn>
+template<class Fn>
 double Time(Fn fn) {
-  for (int i = 0; i < 3; ++i) fn();
+  for (int i = 0; i < 3; ++i)
+    fn();
   HIP(hipGetLastError());
   HIP(hipStreamSynchronize(g_st));
   std::vector<float> ms;
@@ -101,7 +107,8 @@ int Run(std::size_t batch, const char* name, std::size_t m, std::size_t k) {
   for (float& v : xf)
     v = (static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f);
   std::vector<__half> xh(batch * k);
-  for (std::size_t i = 0; i < xf.size(); ++i) xh[i] = __float2half(xf[i]);
+  for (std::size_t i = 0; i < xf.size(); ++i)
+    xh[i] = __float2half(xf[i]);
   Dev d_w(w.size()), d_xh(xh.size() * 2), d_xf(xf.size() * 4),
       d_out(batch * m * 4), d_ref(batch * m * 4);
   Dev d_q8t(rocm::Q8TiledBytes(batch, k));
@@ -126,29 +133,38 @@ int Run(std::size_t batch, const char* name, std::size_t m, std::size_t k) {
   };
 
   std::printf("%s batch=%zu m=%zu k=%zu\n", name, batch, m, k);
-  const double t_prod = Time([&] { rocm::Fp4DenseF16Gemm(wf, xhp, out, batch, m, k, true, g_st); });
+  const double t_prod = Time(
+      [&] { rocm::Fp4DenseF16Gemm(wf, xhp, out, batch, m, k, true, g_st); });
   std::printf("  prod   %8.3f ms %6.2f TF\n", t_prod, flops / t_prod / 1e9);
   HIP(hipMemcpy(d_ref.p, d_out.p, batch * m * 4, hipMemcpyDeviceToDevice));
   for (int tile = 0; tile < 4; ++tile) {
-    const double t = Time([&] { rocm::Fp4DenseF16GemmTile(tile, wf, xhp, out, batch, m, k, true, g_st); });
+    const double t = Time([&] {
+      rocm::Fp4DenseF16GemmTile(tile, wf, xhp, out, batch, m, k, true, g_st);
+    });
     std::printf("  tile%d %8.3f ms %6.2f TF\n", tile, t, flops / t / 1e9);
-    char tag[16]; std::snprintf(tag, sizeof(tag), "tile%d", tile);
+    char tag[16];
+    std::snprintf(tag, sizeof(tag), "tile%d", tile);
     diff(tag);
   }
   {
-    const double t = Time([&] { rocm::Fp4RegWF16Gemm(wf, xhp, out, batch, m, k, true, g_st); });
+    const double t = Time(
+        [&] { rocm::Fp4RegWF16Gemm(wf, xhp, out, batch, m, k, true, g_st); });
     std::printf("  regw   %8.3f ms %6.2f TF\n", t, flops / t / 1e9);
     diff("regw");
     for (std::uint32_t ord : {0u, 2u, 4u, 8u, 0x101u, 0x104u}) {
-      const double to = Time([&] { rocm::Fp4RegWF16Gemm(wf, xhp, out, batch, m, k, true, g_st, ord); });
-      std::printf("  regw-o%-5u %8.3f ms %6.2f TF\n", ord, to, flops / to / 1e9);
+      const double to = Time([&] {
+        rocm::Fp4RegWF16Gemm(wf, xhp, out, batch, m, k, true, g_st, ord);
+      });
+      std::printf("  regw-o%-5u %8.3f ms %6.2f TF\n", ord, to,
+                  flops / to / 1e9);
     }
   }
   if (batch % 128 == 0 && m % 256 == 0 && k % 256 == 0) {
     const double t = Time([&] {
       rocm::Fp4DenseRegF16Gemm(wf, xhp, out, static_cast<std::uint32_t>(batch),
                                static_cast<std::uint32_t>(m),
-                               static_cast<std::uint32_t>(k), true, g_st, true, 1u);
+                               static_cast<std::uint32_t>(k), true, g_st, true,
+                               1u);
     });
     std::printf("  reg    %8.3f ms %6.2f TF\n", t, flops / t / 1e9);
     diff("reg");
@@ -156,18 +172,22 @@ int Run(std::size_t batch, const char* name, std::size_t m, std::size_t k) {
   {
     std::vector<__half> wh(m * k);
     for (__half& v : wh)
-      v = __float2half((static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f) * 0.04f);
+      v = __float2half((static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f) *
+                       0.04f);
     Dev d_wh(wh.size() * 2);
     HIP(hipMemcpy(d_wh.p, wh.data(), wh.size() * 2, hipMemcpyHostToDevice));
-    const double t = Time([&] { rocm::UnquantizedF16Gemm(d_wh.p, xhp, out, batch, m, k, g_st); });
-    std::printf("  unqnt  %8.3f ms %6.2f TF (F16 weights)\n", t, flops / t / 1e9);
+    const double t = Time(
+        [&] { rocm::UnquantizedF16Gemm(d_wh.p, xhp, out, batch, m, k, g_st); });
+    std::printf("  unqnt  %8.3f ms %6.2f TF (F16 weights)\n", t,
+                flops / t / 1e9);
     // hipBLASLt timing reference: plain col-major NN GEMM of the same
     // dimensions over the same buffers (values differ; flops identical).
     hipblasLtHandle_t lt = nullptr;
     hipblasLtMatmulDesc_t op = nullptr;
     hipblasLtMatrixLayout_t lay_a = nullptr, lay_b = nullptr, lay_c = nullptr;
     if (hipblasLtCreate(&lt) == HIPBLAS_STATUS_SUCCESS &&
-        hipblasLtMatmulDescCreate(&op, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS) {
+        hipblasLtMatmulDescCreate(&op, HIPBLAS_COMPUTE_32F, HIP_R_32F) ==
+            HIPBLAS_STATUS_SUCCESS) {
       hipblasLtMatrixLayoutCreate(&lay_a, HIP_R_16F, m, k, m);
       hipblasLtMatrixLayoutCreate(&lay_b, HIP_R_16F, k, batch, k);
       hipblasLtMatrixLayoutCreate(&lay_c, HIP_R_32F, m, batch, m);
@@ -177,9 +197,11 @@ int Run(std::size_t batch, const char* name, std::size_t m, std::size_t k) {
                         out, lay_c, out, lay_c, nullptr, nullptr, 0, g_st);
       };
       run_lt();
-      if (hipGetLastError() == hipSuccess && hipStreamSynchronize(g_st) == hipSuccess) {
+      if (hipGetLastError() == hipSuccess &&
+          hipStreamSynchronize(g_st) == hipSuccess) {
         const double tlt = Time(run_lt);
-        std::printf("  blaslt %8.3f ms %6.2f TF (F16 weights, heuristic)\n", tlt, flops / tlt / 1e9);
+        std::printf("  blaslt %8.3f ms %6.2f TF (F16 weights, heuristic)\n",
+                    tlt, flops / tlt / 1e9);
       } else {
         std::printf("  blaslt FAILED\n");
         (void)hipGetLastError();
@@ -195,7 +217,8 @@ int Run(std::size_t batch, const char* name, std::size_t m, std::size_t k) {
     const auto wq8 = MakeQ80(m, k);
     Dev d_wq8(wq8.size());
     HIP(hipMemcpy(d_wq8.p, wq8.data(), wq8.size(), hipMemcpyHostToDevice));
-    const double t = Time([&] { rocm::DenseF16Gemm(d_wq8.p, xhp, out, batch, m, k, g_st); });
+    const double t =
+        Time([&] { rocm::DenseF16Gemm(d_wq8.p, xhp, out, batch, m, k, g_st); });
     std::printf("  q8ceil %8.3f ms %6.2f TF\n", t, flops / t / 1e9);
   }
   {
@@ -207,18 +230,24 @@ int Run(std::size_t batch, const char* name, std::size_t m, std::size_t k) {
       rocm::Fp4DenseF16GemmTile(0, wf, xhp, out, batch, m, k, true, g_st);
       rocm::Fp4DenseF16GemmTile(0, d_w2.p, xhp, out2, batch, m, k, true, g_st);
     });
-    std::printf("  pair0  %8.3f ms %6.2f TF (2x same x, tile0)\n", t, 2 * flops / t / 1e9);
+    std::printf("  pair0  %8.3f ms %6.2f TF (2x same x, tile0)\n", t,
+                2 * flops / t / 1e9);
   }
   for (std::uint32_t ord : {0u, 2u, 4u, 8u, 16u}) {
-    const double t = Time([&] { rocm::Fp4DenseF16Gemm(wf, xhp, out, batch, m, k, true, g_st, ord); });
+    const double t = Time([&] {
+      rocm::Fp4DenseF16Gemm(wf, xhp, out, batch, m, k, true, g_st, ord);
+    });
     std::printf("  ord%-3u %8.3f ms %6.2f TF\n", ord, t, flops / t / 1e9);
   }
   {
     rocm::QuantizeQ8Tiled(xfp, d_q8t.p, batch, k, g_st);
     HIP(hipStreamSynchronize(g_st));
-    const double tq = Time([&] { rocm::QuantizeQ8Tiled(xfp, d_q8t.p, batch, k, g_st); });
-    const double t = Time([&] { rocm::Fp4Int8Gemm(wf, d_q8t.p, out, batch, m, k, true, g_st); });
-    std::printf("  int8   %8.3f ms %6.2f TF (quant %8.3f ms)\n", t, flops / t / 1e9, tq);
+    const double tq =
+        Time([&] { rocm::QuantizeQ8Tiled(xfp, d_q8t.p, batch, k, g_st); });
+    const double t = Time(
+        [&] { rocm::Fp4Int8Gemm(wf, d_q8t.p, out, batch, m, k, true, g_st); });
+    std::printf("  int8   %8.3f ms %6.2f TF (quant %8.3f ms)\n", t,
+                flops / t / 1e9, tq);
     diff("int8");
   }
   std::fflush(stdout);
@@ -232,9 +261,10 @@ int RunDual(std::size_t batch) {
   const auto wu = MakeFp4(m, k);
   std::vector<__half> xh(batch * k);
   for (__half& v : xh)
-    v = __float2half((static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f) * 0.02f);
-  Dev d_g(wg.size()), d_u(wu.size()), d_xh(xh.size() * 2),
-      d_act(batch * m * 2), d_g32(batch * m * 4), d_u32(batch * m * 4);
+    v = __float2half((static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f) *
+                     0.02f);
+  Dev d_g(wg.size()), d_u(wu.size()), d_xh(xh.size() * 2), d_act(batch * m * 2),
+      d_g32(batch * m * 4), d_u32(batch * m * 4);
   HIP(hipMemcpy(d_g.p, wg.data(), wg.size(), hipMemcpyHostToDevice));
   HIP(hipMemcpy(d_u.p, wu.data(), wu.size(), hipMemcpyHostToDevice));
   HIP(hipMemcpy(d_xh.p, xh.data(), xh.size() * 2, hipMemcpyHostToDevice));
@@ -247,12 +277,14 @@ int RunDual(std::size_t batch) {
     rocm::Fp4RegWF16Gemm(d_g.p, xhp, g32p, batch, m, k, true, g_st);
     rocm::Fp4RegWF16Gemm(d_u.p, xhp, u32p, batch, m, k, true, g_st);
   });
-  std::printf("  rpair  %8.3f ms %6.2f TF (2x regw, f32 outs)\n", t_rpair, 2 * flops / t_rpair / 1e9);
+  std::printf("  rpair  %8.3f ms %6.2f TF (2x regw, f32 outs)\n", t_rpair,
+              2 * flops / t_rpair / 1e9);
   const double t_repi = Time([&] {
     rocm::Fp4RegWF16Gemm(d_g.p, xhp, g32p, batch, m, k, true, g_st);
     rocm::Fp4RegWUpSwiGLUGemm(d_u.p, xhp, g32p, act, batch, m, k, true, g_st);
   });
-  std::printf("  repi   %8.3f ms %6.2f TF (regw gate + regw up swiglu epi)\n", t_repi, 2 * flops / t_repi / 1e9);
+  std::printf("  repi   %8.3f ms %6.2f TF (regw gate + regw up swiglu epi)\n",
+              t_repi, 2 * flops / t_repi / 1e9);
   rocm::Fp4RegWF16Gemm(d_g.p, xhp, g32p, batch, m, k, true, g_st);
   rocm::Fp4RegWF16Gemm(d_u.p, xhp, u32p, batch, m, k, true, g_st);
   rocm::Fp4RegWUpSwiGLUGemm(d_u.p, xhp, g32p, act, batch, m, k, true, g_st);
@@ -269,10 +301,12 @@ int RunDual(std::size_t batch) {
     const float g = g32[i];
     const float ref = (g / (1.0f + std::exp(-g))) * u32[i];
     const float got = __half2float(ah[i]);
-    if (__float2half_rn(ref) == ah[i]) ++exact;
+    if (__float2half_rn(ref) == ah[i])
+      ++exact;
     mx = std::max(mx, std::abs(static_cast<double>(ref - got)));
   }
-  std::printf("  repi vs pair+host silu: maxabs %.6g  f16-exact %zu/%zu\n", mx, exact, g32.size());
+  std::printf("  repi vs pair+host silu: maxabs %.6g  f16-exact %zu/%zu\n", mx,
+              exact, g32.size());
   std::fflush(stdout);
   return 0;
 }
@@ -280,7 +314,8 @@ int RunDual(std::size_t batch) {
 
 int main(int argc, char** argv) {
   std::size_t batch = 2048;
-  if (argc > 1) batch = std::strtoul(argv[1], nullptr, 10);
+  if (argc > 1)
+    batch = std::strtoul(argv[1], nullptr, 10);
   HIP(hipStreamCreate(&g_st));
   HIP(hipEventCreate(&g_e0));
   HIP(hipEventCreate(&g_e1));

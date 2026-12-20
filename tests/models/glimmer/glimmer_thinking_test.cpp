@@ -12,8 +12,8 @@
 // CPU only. Opens GLIMMER15_GGUF (1.5 render + budget tokenizer); the 1.0
 // render check runs when GLIMMER_GGUF is also set. Exit 0 pass, 1 fail,
 // 77 skipped (GLIMMER15_GGUF unset or unreadable).
-#include <cstdio>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -597,8 +597,7 @@ void CheckRecipientHelpers() {
     return tool;
   }());
   const auto dotted = tok::GlimmerAllowedRecipients(namespaced);
-  Expect(dotted.size() == 2 && dotted[0] == "user" &&
-             dotted[1] == "web.search",
+  Expect(dotted.size() == 2 && dotted[0] == "user" && dotted[1] == "web.search",
          "G2: namespace tools contribute the dotted member recipients");
   Expect(tok::GlimmerEscapeHeaderRecipient("a<|b") == "a< |b" &&
              tok::GlimmerEscapeHeaderRecipient("x\ny") == "x y" &&
@@ -675,8 +674,7 @@ void CheckRecipientAllowList(const tok::QwenTokenizer& tokenizer) {
              std::string("G2: mask agrees with the allow function on '") +
                  probe + "'");
       if (decoded == "shell") {
-        Expect(!banned[id],
-               "G2: a shell token completes the recipient");
+        Expect(!banned[id], "G2: a shell token completes the recipient");
       }
     }
   }
@@ -715,8 +713,8 @@ void CheckRecipientAllowList(const tok::QwenTokenizer& tokenizer) {
     Expect(!banned[she_id], "G2: a name prefix token stays allowed");
     sampler.Accept(static_cast<superroc::sampling::TokenId>(she_id));
     Expect(sampler.ReasoningBanActive() &&
-               sampler.IsBanned(static_cast<superroc::sampling::TokenId>(
-                   message_id)),
+               sampler.IsBanned(
+                   static_cast<superroc::sampling::TokenId>(message_id)),
            "G2: the recipient stays masked while it is incomplete");
   }
   sampler.Accept(static_cast<superroc::sampling::TokenId>(shell_id));
@@ -741,8 +739,8 @@ void CheckRecipientLiteralChoice(const tok::QwenTokenizer& tokenizer) {
   encode_options.parse_special_tokens = true;
 
   using ConstraintVocabulary = sampling::ConstraintVocabulary;
-  const auto message_ids = tokenizer.Encode(
-      std::string(tok::kGlimmerRecipientEnd), encode_options);
+  const auto message_ids =
+      tokenizer.Encode(std::string(tok::kGlimmerRecipientEnd), encode_options);
   Expect(message_ids.size() == 1, "G8: <|message|> is one vocabulary token");
 
   auto vocabulary = std::make_shared<const ConstraintVocabulary>(
@@ -802,11 +800,11 @@ void CheckRecipientLiteralChoice(const tok::QwenTokenizer& tokenizer) {
     Expect(!ids.empty(), "G8: a tool name encodes");
     auto state = grammar->Start();
     for (const auto id : ids) {
-      Expect(vocabulary->Allows(*grammar, state,
-                                static_cast<std::uint32_t>(id)),
-             "G8: a step of a real name is allowed while spelling it");
-      state = vocabulary->Accept(*grammar, state,
-                                 static_cast<std::uint32_t>(id));
+      Expect(
+          vocabulary->Allows(*grammar, state, static_cast<std::uint32_t>(id)),
+          "G8: a step of a real name is allowed while spelling it");
+      state =
+          vocabulary->Accept(*grammar, state, static_cast<std::uint32_t>(id));
       Expect(!state.empty(),
              "G8: the constraint state survives inside the recipient");
     }
@@ -820,8 +818,8 @@ void CheckRecipientLiteralChoice(const tok::QwenTokenizer& tokenizer) {
     const auto mask = binding->Allowed(released);
     released_ok = released_ok && mask != nullptr && (*mask)[bash_id] == 1;
     if (eos_id >= 0 && static_cast<std::uint32_t>(eos_id) < mask->size()) {
-      released_ok = released_ok &&
-                    (*mask)[static_cast<std::size_t>(eos_id)] == 1;
+      released_ok =
+          released_ok && (*mask)[static_cast<std::size_t>(eos_id)] == 1;
     }
   }
   Expect(released_ok,
@@ -845,9 +843,9 @@ void CheckRecipientLiteralChoice(const tok::QwenTokenizer& tokenizer) {
   for (std::size_t id = 0; id < vocabulary->size(); ++id) {
     const std::string text = tokenizer.DecodeTokenCopy(id);
     if (!text.empty() && (text.front() == ' ' || text.front() == '\n')) {
-      Expect(!vocabulary->Allows(*grammar, start,
-                                 static_cast<std::uint32_t>(id)),
-             "G8: a whitespace-leading token is refused at the start");
+      Expect(
+          !vocabulary->Allows(*grammar, start, static_cast<std::uint32_t>(id)),
+          "G8: a whitespace-leading token is refused at the start");
       ++whitespace_checked;
       break;
     }
@@ -855,8 +853,8 @@ void CheckRecipientLiteralChoice(const tok::QwenTokenizer& tokenizer) {
   Expect(whitespace_checked == 1, "G8: a whitespace-leading token exists");
   // A partial recipient still masks: after 'get', <|message|> and bash stay
   // locked and the right continuation stays open.
-  const auto partial = vocabulary->Accept(
-      *grammar, grammar->Start(), static_cast<std::uint32_t>(get_id));
+  const auto partial = vocabulary->Accept(*grammar, grammar->Start(),
+                                          static_cast<std::uint32_t>(get_id));
   Expect(!vocabulary->Allows(*grammar, partial,
                              static_cast<std::uint32_t>(message_id)),
          "G8: <|message|> is locked after a prefix token");

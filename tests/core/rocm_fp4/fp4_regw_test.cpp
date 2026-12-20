@@ -40,9 +40,11 @@ static std::vector<std::uint8_t> FillFP4(std::size_t rows, std::size_t k,
   std::vector<std::uint8_t> buf(rows * nb * bb);
   for (std::size_t i = 0; i < rows * nb; ++i) {
     auto* blk = &buf[i * bb];
-    for (int j = 0; j < 16; ++j) blk[j] = std::uint8_t(Next());
+    for (int j = 0; j < 16; ++j)
+      blk[j] = std::uint8_t(Next());
     blk[16] = std::uint8_t(0x28 + Next() % 0x30);
-    if (!fast) blk[17] = std::uint8_t(0x28 + Next() % 0x30);
+    if (!fast)
+      blk[17] = std::uint8_t(0x28 + Next() % 0x30);
   }
   return buf;
 }
@@ -50,7 +52,10 @@ static std::vector<std::uint8_t> FillFP4(std::size_t rows, std::size_t k,
 struct Dev {
   void* p = nullptr;
   explicit Dev(std::size_t n) { HIP_OK(hipMalloc(&p, n ? n : 1)); }
-  ~Dev() { if (p) hipFree(p); }
+  ~Dev() {
+    if (p)
+      hipFree(p);
+  }
 };
 
 static int CheckShape(std::size_t batch, std::size_t m, std::size_t k,
@@ -100,9 +105,8 @@ static int CheckSwiGLU(std::size_t batch, hipStream_t st) {
   auto* uf = static_cast<float*>(duf.p);
   if (!f16::Fp4DenseF16Gemm(dg.p, xp, gf, batch, m, k, true, st) ||
       !f16::Fp4DenseF16Gemm(du.p, xp, uf, batch, m, k, true, st) ||
-      !f16::Fp4RegWUpSwiGLUGemm(du.p, xp, gf,
-                                static_cast<__half*>(dact.p), batch, m, k,
-                                true, st)) {
+      !f16::Fp4RegWUpSwiGLUGemm(du.p, xp, gf, static_cast<__half*>(dact.p),
+                                batch, m, k, true, st)) {
     std::printf("REGW-SWIGLU batch=%zu DECLINED\n", batch);
     return 1;
   }
@@ -116,15 +120,17 @@ static int CheckSwiGLU(std::size_t batch, hipStream_t st) {
   double mx = 0;
   for (std::size_t i = 0; i < g.size(); ++i) {
     const float ref = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
-    if (__float2half_rn(ref) == act[i]) ++exact;
-    mx = std::max(mx, std::abs(static_cast<double>(ref - __half2float(act[i]))));
+    if (__float2half_rn(ref) == act[i])
+      ++exact;
+    mx =
+        std::max(mx, std::abs(static_cast<double>(ref - __half2float(act[i]))));
   }
   // The device expf differs from the host's by ~1 F32 ulp, which flips
   // the F16 rounding of roughly 1 in 10^4 outputs by one F16 ulp. Require
   // near-total exactness and a few-ulp bound instead of bit equality.
   const int ok = exact * 1000 >= g.size() * 999 && mx <= 0.5;
-  std::printf("REGW-SWIGLU batch=%zu f16-exact %zu/%zu maxabs %.6g %s\n",
-              batch, exact, g.size(), mx, ok ? "ok" : "DIFF");
+  std::printf("REGW-SWIGLU batch=%zu f16-exact %zu/%zu maxabs %.6g %s\n", batch,
+              exact, g.size(), mx, ok ? "ok" : "DIFF");
   return ok ? 0 : 1;
 }
 
