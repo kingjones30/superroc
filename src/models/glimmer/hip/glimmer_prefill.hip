@@ -461,7 +461,11 @@ __global__ void GlimmerPostAddNormKernel(const float* __restrict__ x,
       }
       __syncthreads();
     }
-    return s_sum[0];
+    // Every thread reads the total before any thread starts the next
+    // reduction, which rewrites s_sum[0].
+    const float total = s_sum[0];
+    __syncthreads();
+    return total;
   };
   const float inv_post =
       rsqrtf(reduce(sum_sq) / static_cast<float>(dim) + eps_post);
