@@ -24,6 +24,11 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ### Changed
 
+- Muse Glimmer 1.5 prompt processing is about 20 % faster on Strix Halo
+  (2K prompt 585 -> 707 tok/s, 8K 553 -> 661): its projections run on a
+  register-weight FP4 GEMM with the SwiGLU and post-norm steps fused in.
+  `SUPERROC_GLIMMER_FAST_PROMPT=0` restores the previous path.
+
 - A disk cache entry written by a different build is refused (logged as
   `other_build`) instead of restored, because other kernels may read the saved
   state differently. Entries from 0.26.3 are therefore not reused by 0.26.4.
@@ -40,7 +45,9 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
   drafter or overlay may resolve into the cache's blob store, and
   `--recipe auto` follows the model path's links to find the recipe.
 - Muse Glimmer: thinking off and reasoning budgets hold when tools are offered,
-  the model no longer addresses a tool call to itself, a one-token prompt chunk
+  a thinking-off tool call can only name the user or an offered tool (tool
+  names of several tokens are matched exactly), the model no longer addresses a
+  tool call to itself, a one-token prompt chunk
   no longer fails with the drafter (HTTP 500), and tool and parameter names the
   1.5 template escapes reach the client decoded.
 - Under ROCm 7.2.4 the Q8_0 half-precision prompt GEMM ran 2.2x slower than
