@@ -6,6 +6,19 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.26.9] - 2026-12-21
+
+### Changed
+
+- Muse Glimmer 1.5: the 39 sliding-window layers keep a rolling 2,048-token window instead of
+  every token; the 13 full-attention layers are unchanged. KV memory drops from 159,744 to
+  39,936 bytes per token, so the full 1,048,576-token context fits, and a planted fact is found
+  at 131K, 524K and 1M tokens. Greedy replies are identical to 0.26.8 (text and token
+  probabilities), prompt cache reuse and restore from disk are unchanged, and speed is within
+  1 % (prompt 604 / 537 tok/s at 8K / 32K before, 599 / 547 after; generation 36.0 / 23.3 at
+  1K / 16K before, 35.6 / 23.5 after) on a Ryzen AI Max+ 395. Flint 1.1 and Qwen3.8 27B
+  replies and speeds are unchanged.
+
 ## [0.26.8] - 2026-12-21
 
 ### Added

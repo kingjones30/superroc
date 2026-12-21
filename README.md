@@ -389,6 +389,8 @@ See the card for memory requirements, the different test method and the output-f
 
 Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); the short version:
 
+- **Muse Glimmer 1M context** (0.26.9): a quarter of the KV memory per token (39,936 B), so the full 1,048,576-token
+  context fits; replies and speed are unchanged.
 - **Muse Glimmer several users at once** (0.26.8, opt-in `SUPERROC_GLIMMER_BATCH_SESSIONS=1`): 8 users share
   50.3 tok/s of generation, up from 33.2; one user is unchanged.
 - **NemoChonk long prompts** (0.26.7): prompts past about 150,000 tokens work; a 161,711-token prompt is answered at
@@ -417,8 +419,8 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Server** (0.23.0): `x-api-key` accepted, `/health` and `/ready` answer without a key, community qwen35moe files with
   BF16 / F16 / Q3_K expert tensors load (re-encoded to Q8_0 at load), Raon-1 mini and Ling 3.x serve JSON-schema
   replies and required tool calls.
-- **Prebuilt package**: `superroc-0.26.8-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.26.8 release](https://github.com/kingjones30/superroc/releases/tag/v0.26.8) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Prebuilt package**: `superroc-0.26.9-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.26.9 release](https://github.com/kingjones30/superroc/releases/tag/v0.26.9) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## New in 0.22
 
