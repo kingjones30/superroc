@@ -388,6 +388,8 @@ See the card for memory requirements, the different test method and the output-f
 
 Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); the short version:
 
+- **NemoChonk long prompts** (0.26.7): prompts past about 150,000 tokens work; a 161,711-token prompt is answered at
+  1,862 prompt tok/s.
 - **NemoChonk Nano 95B A7B** (0.26.6): Mistral 5 Nano Preview with its embedded multi-token-prediction block; the recipe
   file holds the measured settings: 2,639 prompt tok/s at 16K and 32K tokens and 79.5 tok/s generation
   ([card](docs/models/nemochonk-nano-95b-a7b/README.md)).

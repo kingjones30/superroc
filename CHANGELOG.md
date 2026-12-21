@@ -6,6 +6,16 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.26.7] - 2026-12-20
+
+### Fixed
+
+- NemoChonk Nano 95B A7B: prompts longer than about 150,000 tokens no longer fail with
+  `device prime failed: allocating the forward scratch`. Each prompt pass now covers at most
+  16,384 tokens (`SUPERROC_NEMO_PREFILL_CHUNK`, at least 256, sets another size), so the
+  forward scratch no longer grows with the prompt. A 161,711-token prompt is answered at
+  1,862 prompt tok/s on a Ryzen AI Max+ 395; greedy replies to short prompts are unchanged.
+
 ## [0.26.6] - 2026-12-20
 
 ### Added
