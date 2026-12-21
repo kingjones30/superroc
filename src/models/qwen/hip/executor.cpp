@@ -189,6 +189,7 @@ QwenGpuMemoryUsage QwenGpuExecutor::GetMemoryUsage() const {
 
 void QwenGpuExecutor::Reset() noexcept {
   replaying_ssm_state_ = false;
+  glimmer_ring_backup_valid_ = false;
   next_token_.reset();
   h_prompt_hidden_.clear();
   h_verification_hidden_.clear();
@@ -315,6 +316,7 @@ void QwenGpuExecutor::ConfigureGlimmerVision(
 void QwenGpuExecutor::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
   CheckReset();
   replaying_ssm_state_ = false;
+  glimmer_ring_backup_valid_ = false;
   next_token_.reset();
   h_prompt_hidden_.clear();
   h_verification_hidden_.clear();
@@ -333,6 +335,7 @@ void QwenGpuExecutor::RestoreCompactSnapshot(
     std::uint32_t expected_valid_context) {
   CheckReset();
   replaying_ssm_state_ = false;
+  glimmer_ring_backup_valid_ = false;
   next_token_.reset();
   h_prompt_hidden_.clear();
   h_verification_hidden_.clear();

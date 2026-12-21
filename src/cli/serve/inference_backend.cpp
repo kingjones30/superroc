@@ -489,6 +489,14 @@ constexpr std::string_view FlintStateAbi(bool glimmer_fp16_kv) noexcept {
                          : "flint-gfx1151-state-v1-fp32-kv";
 }
 
+// Compact ring KV state ABI: a sliding-window ring stores W rows in place,
+// so its snapshots and disk cache files are not interchangeable with the
+// older full-context layout.
+constexpr std::string_view RingKvStateAbi(bool speculative) noexcept {
+  return speculative ? "qwen-gfx1151-dflash-ring-state-v1-fp32-kv"
+                     : "qwen-gfx1151-ring-state-v1-fp32-kv";
+}
+
 bool DiskCacheEnabled(const TextDiskCacheConfig& config) noexcept {
   return !config.directory.empty();
 }
@@ -591,8 +599,8 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
     const hip::QwenExecutionPolicy& execution_policy, bool speculative,
     const speculative::SpeculativeOptions& speculative_options, bool lfm2,
     bool flint, bool mtp, bool minicpm5 = false, bool north = false,
-    bool pair = false,
-    std::string_view second_draft_artifact_fingerprint = {}) {
+    bool pair = false, std::string_view second_draft_artifact_fingerprint = {},
+    bool ring_kv = false) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "Qwen disk cache requires an artifact fingerprint");
@@ -614,10 +622,11 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
   const std::string_view lfm2_state_abi =
       Lfm2StateAbi(speculative, execution_policy.UsesFp16AttentionKv());
   const std::string_view state_abi =
-      flint  ? FlintStateAbi(execution_policy.glimmer_fp16_kv)
-      : lfm2 ? lfm2_state_abi
-             : QwenStateAbi(speculative, execution_policy.kv_cache_storage,
-                            execution_policy.UsesBf16RecurrentState());
+      ring_kv ? RingKvStateAbi(speculative)
+      : flint ? FlintStateAbi(execution_policy.glimmer_fp16_kv)
+      : lfm2  ? lfm2_state_abi
+              : QwenStateAbi(speculative, execution_policy.kv_cache_storage,
+                             execution_policy.UsesBf16RecurrentState());
   std::ostringstream identity;
   identity
       << "schema=superroc-text-continuation-v2\n"
@@ -2005,7 +2014,8 @@ public:
               superroc::core::IsLfm2Family(model_->GetConfig().architecture),
               model_->GetConfig().flint, mtp_model_ != nullptr,
               model_->GetConfig().minicpm5, model_->GetConfig().cohere2moe,
-              pair_mode_, second_draft_artifact_),
+              pair_mode_, second_draft_artifact_,
+              model_->GetConfig().attention_only),
           .payload_version = kQwenPersistentPayloadVersion,
       };
     }
@@ -2024,7 +2034,9 @@ public:
     return {
         .model_id = model_->GetConfig().model_name,
         .state_abi =
-            model_->GetConfig().flint
+            model_->GetConfig().attention_only
+                ? std::string(RingKvStateAbi(speculative_enabled))
+            : model_->GetConfig().flint
                 ? std::string(FlintStateAbi(execution_policy_.glimmer_fp16_kv))
             : superroc::core::IsLfm2Family(model_->GetConfig().architecture)
                 ? std::string(

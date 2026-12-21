@@ -241,6 +241,47 @@ struct ModelConfig {
     return LayerUsesRope(layer) ? swa_window : 0U;
   }
 
+  /// GLIMMER: compact KV layout applies only to the attention-only model.
+  /// Other families sharing the arena keep max_context rows per layer.
+  [[nodiscard]] constexpr bool UsesCompactKvLayout() const noexcept {
+    return attention_only;
+  }
+
+  /// GLIMMER: rows the KV plane holds for one layer. A sliding-window layer
+  /// keeps W rows as a ring when W < max_context; every other layer keeps
+  /// max_context rows.
+  [[nodiscard]] constexpr std::uint32_t LayerKvRows(
+      std::uint32_t layer, std::uint32_t max_context) const noexcept {
+    if (!UsesCompactKvLayout()) {
+      return max_context;
+    }
+    const std::uint32_t window = LayerSwaWindow(layer);
+    return window != 0U && window < max_context ? window : max_context;
+  }
+
+  /// GLIMMER: true when this layer's KV rows are addressed as a ring
+  /// (slot = pos % W) instead of linearly.
+  [[nodiscard]] constexpr bool LayerKvRing(
+      std::uint32_t layer, std::uint32_t max_context) const noexcept {
+    if (!UsesCompactKvLayout()) {
+      return false;
+    }
+    const std::uint32_t window = LayerSwaWindow(layer);
+    return window != 0U && window < max_context;
+  }
+
+  /// GLIMMER: slot for absolute position `pos` on `layer`: ring layers wrap
+  /// at their stored row count, every other layer stays linear.
+  [[nodiscard]] constexpr std::uint32_t LayerKvSlot(
+      std::uint32_t layer, std::uint32_t pos,
+      std::uint32_t max_context) const noexcept {
+    const std::uint32_t rows = LayerKvRows(layer, max_context);
+    if (rows == 0U) {
+      return 0U;
+    }
+    return LayerKvRing(layer, max_context) ? pos % rows : pos;
+  }
+
   /// LFM2: true for an attention layer of an lfm2 config.
   [[nodiscard]] constexpr bool LayerIsLfm2Attention(
       std::uint32_t layer) const noexcept {

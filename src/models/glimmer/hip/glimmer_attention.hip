@@ -246,6 +246,174 @@ __global__ void GlimmerCastKvKernel(const float* __restrict__ src,
   }
 }
 
+__global__ void GlimmerCastKvRingKernel(const float* __restrict__ src,
+                                        __half* __restrict__ dst,
+                                        std::uint32_t num_kv_heads,
+                                        std::uint32_t head_dim,
+                                        std::uint32_t rows,
+                                        std::size_t plane_stride,
+                                        std::uint32_t row_begin,
+                                        std::uint32_t valid_rows,
+                                        std::uint32_t ring_rows) {
+  const std::uint32_t per_half = num_kv_heads;
+  const std::uint32_t half = blockIdx.y / per_half;
+  const std::uint32_t h = blockIdx.y % per_half;
+  if (half >= 2U || h >= num_kv_heads || head_dim == 0 ||
+      valid_rows <= row_begin) {
+    return;
+  }
+  const std::size_t per_head =
+      static_cast<std::size_t>(valid_rows - row_begin) * head_dim;
+  const std::size_t stride =
+      static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t i =
+           static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < per_head; i += stride) {
+    const std::uint32_t d = static_cast<std::uint32_t>(i % head_dim);
+    const std::uint32_t pos =
+        row_begin + static_cast<std::uint32_t>(i / head_dim);
+    const std::uint32_t slot = ring_rows != 0U ? pos % ring_rows : pos;
+    const std::size_t src_at =
+        half * plane_stride +
+        (static_cast<std::size_t>(h) * rows + slot) * head_dim + d;
+    const std::size_t dst_at =
+        half * plane_stride +
+        (static_cast<std::size_t>(slot) * num_kv_heads + h) * head_dim + d;
+    dst[dst_at] = __float2half_rn(src[src_at]);
+  }
+}
+
+__global__ void GlimmerCommitKvRingKernel(
+    const float* __restrict__ stage_f32, float* __restrict__ ring_f32,
+    __half* __restrict__ ring_f16, std::uint32_t num_kv_heads,
+    std::uint32_t head_dim, std::uint32_t stage_rows, std::uint32_t ring_rows,
+    std::size_t stage_plane_elements, std::size_t ring_plane_elements,
+    std::uint32_t start_pos, std::uint32_t count,
+    std::uint32_t stage_row_begin) {
+  const std::uint32_t kv_h = blockIdx.x;
+  const std::uint32_t row = blockIdx.y;
+  if (kv_h >= num_kv_heads || row >= count || ring_rows == 0U) {
+    return;
+  }
+  const std::uint32_t pos = start_pos + row;
+  const std::uint32_t slot = pos % ring_rows;
+  const std::uint32_t stage_row = stage_row_begin + row;
+  for (std::uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    const std::size_t src_k =
+        (static_cast<std::size_t>(kv_h) * stage_rows + stage_row) * head_dim +
+        d;
+    const std::size_t src_v = stage_plane_elements + src_k;
+    const std::size_t dst_k =
+        (static_cast<std::size_t>(kv_h) * ring_rows + slot) * head_dim + d;
+    const std::size_t dst_v = ring_plane_elements + dst_k;
+    const float k = stage_f32[src_k];
+    const float v = stage_f32[src_v];
+    ring_f32[dst_k] = k;
+    ring_f32[dst_v] = v;
+    if (ring_f16 != nullptr) {
+      const std::size_t tm =
+          (static_cast<std::size_t>(slot) * num_kv_heads + kv_h) * head_dim +
+          d;
+      ring_f16[tm] = __float2half_rn(k);
+      ring_f16[ring_plane_elements + tm] = __float2half_rn(v);
+    }
+  }
+}
+
+__global__ void GlimmerRingBackupSaveKernel(
+    const GlimmerRingBackupLayer* __restrict__ layers,
+    std::uint32_t num_layers, std::uint32_t num_kv_heads,
+    std::uint32_t head_dim, std::uint32_t start_pos, std::uint32_t rows,
+    std::uint32_t backup_row_offset) {
+  const std::uint32_t flat = blockIdx.x;
+  const std::uint32_t layer_index = flat / rows;
+  const std::uint32_t row = flat - layer_index * rows;
+  const std::uint32_t half = blockIdx.z;
+  const std::uint32_t kv_h = blockIdx.y;
+  if (layer_index >= num_layers || row >= rows || half >= 2U ||
+      kv_h >= num_kv_heads || head_dim == 0U) {
+    return;
+  }
+  const GlimmerRingBackupLayer& layer = layers[layer_index];
+  const std::uint32_t ring_rows = layer.ring_rows;
+  if (ring_rows == 0U) {
+    return;
+  }
+  const std::uint32_t slot = (start_pos + row) % ring_rows;
+  const std::uint32_t backup_row = backup_row_offset + row;
+  const std::size_t backup_base =
+      (static_cast<std::size_t>(backup_row) * num_kv_heads + kv_h) *
+      head_dim;
+  const std::size_t ring_f32_base =
+      (static_cast<std::size_t>(kv_h) * ring_rows + slot) * head_dim;
+  const std::size_t ring_f16_base =
+      (static_cast<std::size_t>(slot) * num_kv_heads + kv_h) * head_dim;
+  const float* ring_f32 = static_cast<const float*>(
+      half == 0U ? layer.ring_k_f32 : layer.ring_v_f32);
+  float* backup_f32 = static_cast<float*>(
+      half == 0U ? layer.backup_k_f32 : layer.backup_v_f32);
+  const __half* ring_f16 = static_cast<const __half*>(
+      half == 0U ? layer.ring_k_f16 : layer.ring_v_f16);
+  __half* backup_f16 = static_cast<__half*>(
+      half == 0U ? layer.backup_k_f16 : layer.backup_v_f16);
+  if (ring_f32 == nullptr || backup_f32 == nullptr) {
+    return;
+  }
+  for (std::uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    backup_f32[backup_base + d] = ring_f32[ring_f32_base + d];
+    if (ring_f16 != nullptr && backup_f16 != nullptr) {
+      backup_f16[backup_base + d] = ring_f16[ring_f16_base + d];
+    }
+  }
+}
+
+__global__ void GlimmerRingBackupRestoreKernel(
+    const GlimmerRingBackupLayer* __restrict__ layers,
+    std::uint32_t num_layers, std::uint32_t num_kv_heads,
+    std::uint32_t head_dim, std::uint32_t start_pos, std::uint32_t rows,
+    std::uint32_t backup_row_offset) {
+  const std::uint32_t flat = blockIdx.x;
+  const std::uint32_t layer_index = flat / rows;
+  const std::uint32_t row = flat - layer_index * rows;
+  const std::uint32_t half = blockIdx.z;
+  const std::uint32_t kv_h = blockIdx.y;
+  if (layer_index >= num_layers || row >= rows || half >= 2U ||
+      kv_h >= num_kv_heads || head_dim == 0U) {
+    return;
+  }
+  const GlimmerRingBackupLayer& layer = layers[layer_index];
+  const std::uint32_t ring_rows = layer.ring_rows;
+  if (ring_rows == 0U) {
+    return;
+  }
+  const std::uint32_t slot = (start_pos + row) % ring_rows;
+  const std::uint32_t backup_row = backup_row_offset + row;
+  const std::size_t backup_base =
+      (static_cast<std::size_t>(backup_row) * num_kv_heads + kv_h) *
+      head_dim;
+  const std::size_t ring_f32_base =
+      (static_cast<std::size_t>(kv_h) * ring_rows + slot) * head_dim;
+  const std::size_t ring_f16_base =
+      (static_cast<std::size_t>(slot) * num_kv_heads + kv_h) * head_dim;
+  float* ring_f32 = static_cast<float*>(
+      half == 0U ? layer.ring_k_f32 : layer.ring_v_f32);
+  const float* backup_f32 = static_cast<const float*>(
+      half == 0U ? layer.backup_k_f32 : layer.backup_v_f32);
+  __half* ring_f16 = static_cast<__half*>(
+      half == 0U ? layer.ring_k_f16 : layer.ring_v_f16);
+  const __half* backup_f16 = static_cast<const __half*>(
+      half == 0U ? layer.backup_k_f16 : layer.backup_v_f16);
+  if (ring_f32 == nullptr || backup_f32 == nullptr) {
+    return;
+  }
+  for (std::uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    ring_f32[ring_f32_base + d] = backup_f32[backup_base + d];
+    if (ring_f16 != nullptr && backup_f16 != nullptr) {
+      ring_f16[ring_f16_base + d] = backup_f16[backup_base + d];
+    }
+  }
+}
+
 bool MulOk(std::size_t a, std::size_t b, std::size_t* out) noexcept {
   if (a != 0 && b > (static_cast<std::size_t>(-1) / a)) {
     return false;
@@ -312,6 +480,132 @@ GlimmerLaunchStatus LaunchGlimmerCastKvFp16(
   return LaunchGlimmerCastKvFp16Range(src, dst, layers, max_context,
                                       num_kv_heads, head_dim, 0, valid_rows,
                                       stream, layer_base, plane_layers);
+}
+
+GlimmerLaunchStatus LaunchGlimmerCastKvRing(
+    const float* src, void* dst, std::uint32_t num_kv_heads,
+    std::uint32_t head_dim, std::uint32_t rows,
+    std::size_t plane_stride, std::uint32_t row_begin,
+    std::uint32_t valid_rows, std::uint32_t ring_rows, hipStream_t stream) {
+  if (valid_rows == 0 || row_begin >= valid_rows) {
+    return {true, nullptr};
+  }
+  if (src == nullptr || dst == nullptr || num_kv_heads == 0 ||
+      head_dim == 0 || rows == 0 || row_begin > valid_rows ||
+      (ring_rows == 0U ? valid_rows > rows : ring_rows > rows)) {
+    return {false, "glimmer fp16 kv ring cast refused by host audit"};
+  }
+  std::size_t layer_elems = 0;
+  std::size_t per_head = 0;
+  if (!MulOk(rows, num_kv_heads, &per_head) ||
+      !MulOk(per_head, head_dim, &layer_elems) ||
+      plane_stride < layer_elems ||
+      !MulOk(valid_rows - row_begin, head_dim, &per_head) ||
+      per_head == 0) {
+    return {false, "glimmer fp16 kv ring cast index out of range"};
+  }
+  constexpr std::uint32_t kBlock = 256U;
+  const std::size_t need = (per_head + kBlock - 1U) / kBlock;
+  const std::uint32_t grid_x = static_cast<std::uint32_t>(
+      need > 16384U ? static_cast<std::size_t>(16384U) : need);
+  const dim3 grid(grid_x, 2U * num_kv_heads);
+  GlimmerCastKvRingKernel<<<grid, kBlock, 0, stream>>>(
+      src, static_cast<__half*>(dst), num_kv_heads, head_dim, rows,
+      plane_stride, row_begin, valid_rows, ring_rows);
+  if (hipGetLastError() != hipSuccess) {
+    return {false, "glimmer fp16 kv ring cast launch failed"};
+  }
+  return {true, nullptr};
+}
+
+GlimmerLaunchStatus LaunchGlimmerCommitKvRing(
+    const float* stage_f32, float* ring_f32, void* ring_f16,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    std::uint32_t stage_rows, std::uint32_t ring_rows,
+    std::size_t stage_plane_elements, std::size_t ring_plane_elements,
+    std::uint32_t start_pos, std::uint32_t count,
+    std::uint32_t stage_row_begin, hipStream_t stream) {
+  if (count == 0) {
+    return {true, nullptr};
+  }
+  if (stage_f32 == nullptr || ring_f32 == nullptr || num_kv_heads == 0 ||
+      head_dim == 0 || stage_rows == 0 || ring_rows == 0 ||
+      start_pos > static_cast<std::uint32_t>(-1) - (count - 1U) ||
+      stage_row_begin > stage_rows || count > stage_rows - stage_row_begin) {
+    return {false, "glimmer kv ring commit refused by host audit"};
+  }
+  std::size_t kv = 0;
+  std::size_t stage_need = 0;
+  std::size_t ring_need = 0;
+  if (!MulOk(num_kv_heads, head_dim, &kv) ||
+      !MulOk(stage_rows, kv, &stage_need) ||
+      !MulOk(ring_rows, kv, &ring_need) ||
+      stage_plane_elements < stage_need ||
+      ring_plane_elements < ring_need) {
+    return {false, "glimmer kv ring commit index out of range"};
+  }
+  constexpr std::uint32_t kBlock = 256U;
+  const dim3 grid(num_kv_heads, count);
+  GlimmerCommitKvRingKernel<<<grid, kBlock, 0, stream>>>(
+      stage_f32, ring_f32, static_cast<__half*>(ring_f16), num_kv_heads,
+      head_dim, stage_rows, ring_rows, stage_plane_elements,
+      ring_plane_elements, start_pos, count, stage_row_begin);
+  if (hipGetLastError() != hipSuccess) {
+    return {false, "glimmer kv ring commit launch failed"};
+  }
+  return {true, nullptr};
+}
+
+GlimmerLaunchStatus LaunchGlimmerRingBackupSave(
+    const GlimmerRingBackupLayer* d_layers, std::uint32_t num_layers,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    std::uint32_t start_pos, std::uint32_t rows,
+    std::uint32_t backup_row_offset, hipStream_t stream) {
+  if (rows == 0U || num_layers == 0U) {
+    return {true, nullptr};
+  }
+  if (d_layers == nullptr || num_kv_heads == 0 || head_dim == 0 ||
+      static_cast<std::uint64_t>(num_layers) * rows >
+          static_cast<std::uint64_t>(0x7FFFFFFFU) ||
+      rows - 1U > static_cast<std::uint32_t>(-1) - start_pos ||
+      rows - 1U > static_cast<std::uint32_t>(-1) - backup_row_offset) {
+    return {false, "glimmer ring backup save refused by host audit"};
+  }
+  constexpr std::uint32_t kBlock = 128U;
+  const dim3 grid(num_layers * rows, num_kv_heads, 2U);
+  GlimmerRingBackupSaveKernel<<<grid, kBlock, 0, stream>>>(
+      d_layers, num_layers, num_kv_heads, head_dim, start_pos, rows,
+      backup_row_offset);
+  if (hipGetLastError() != hipSuccess) {
+    return {false, "glimmer ring backup save launch failed"};
+  }
+  return {true, nullptr};
+}
+
+GlimmerLaunchStatus LaunchGlimmerRingBackupRestore(
+    const GlimmerRingBackupLayer* d_layers, std::uint32_t num_layers,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    std::uint32_t start_pos, std::uint32_t rows,
+    std::uint32_t backup_row_offset, hipStream_t stream) {
+  if (rows == 0U || num_layers == 0U) {
+    return {true, nullptr};
+  }
+  if (d_layers == nullptr || num_kv_heads == 0 || head_dim == 0 ||
+      static_cast<std::uint64_t>(num_layers) * rows >
+          static_cast<std::uint64_t>(0x7FFFFFFFU) ||
+      rows - 1U > static_cast<std::uint32_t>(-1) - start_pos ||
+      rows - 1U > static_cast<std::uint32_t>(-1) - backup_row_offset) {
+    return {false, "glimmer ring backup restore refused by host audit"};
+  }
+  constexpr std::uint32_t kBlock = 128U;
+  const dim3 grid(num_layers * rows, num_kv_heads, 2U);
+  GlimmerRingBackupRestoreKernel<<<grid, kBlock, 0, stream>>>(
+      d_layers, num_layers, num_kv_heads, head_dim, start_pos, rows,
+      backup_row_offset);
+  if (hipGetLastError() != hipSuccess) {
+    return {false, "glimmer ring backup restore launch failed"};
+  }
+  return {true, nullptr};
 }
 
 bool GlimmerSharedAttnOn() noexcept {

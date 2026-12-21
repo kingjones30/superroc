@@ -316,7 +316,8 @@ inline std::uint32_t FlintSplitsSwa() {
 }
 
 // SUPERROC_FLINT_ROWS_HEADS selects how many query heads of a group one
-// verification-rows block handles (group 16): 16 (default), 8 or 4. Smaller
+// verification-rows block handles (group 16): 8 (default) or 4. The F16 rows
+// path reads 16 as 8 because its 16-head block spills to scratch. Smaller
 // sub-blocks split the group across blocks, cutting LDS and register use per
 // block; each head's arithmetic is unchanged (bit for bit). Read once.
 inline std::uint32_t FlintRowsHeads() {
@@ -523,6 +524,15 @@ inline bool FlintFuseResAddEnabled() {
     hipStream_t stream, std::uint32_t layer_base = 0,
     std::uint32_t plane_layers = 0);
 
+// Flint: local-source int8 requantize for a compact per-layer fp32 cache
+// (head-major K/V passed separately) into the shared token-major int8 plane.
+[[nodiscard]] FlintLaunchStatus LaunchFlintKv8QuantLocal(
+    const float* k, const float* v, void* dst_i8, float* dst_scales,
+    std::uint32_t layer, std::uint32_t layer_rows, std::uint32_t max_context,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t row_begin,
+    std::uint32_t valid_rows, std::size_t plane, std::size_t scale_plane,
+    hipStream_t stream);
+
 // Flint: int8 split-K decode attention. Same splits, same online softmax,
 // same combine and sinks as LaunchFlintDecodeAttentionF16; K/V loads read
 // int8 from the token-major int8 plane scaled by the row-head float scale.
@@ -562,12 +572,20 @@ inline constexpr std::uint32_t kFlintAttnPartialSplits = 128U * 8U;
 // launch. rows * n_splits must fit kFlintAttnPartialSplits. Refused (nothing
 // launched) when the one-token launcher would pick a kernel that has no rows
 // form.
+// Ring backup (group 16 only): when ring_chunk_rows != 0, positions older
+// than ring_chunk_start whose ring slot falls in [ring_chunk_start,
+// ring_chunk_start + ring_chunk_rows) are read from the rows-form fp16 backup
+// planes ring_backup_k_f16 / ring_backup_v_f16 (backup row r is token-major:
+// (r * num_kv_heads + kvh) * head_dim). ring_chunk_rows must equal rows.
 [[nodiscard]] FlintLaunchStatus LaunchFlintDecodeAttentionF16Rows(
     const float* q, const void* k_f16, const void* v_f16, float* out,
     std::uint32_t layer, const std::uint32_t* d_pos, std::uint32_t rows,
     std::uint32_t window, std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t n_splits,
-    float* partial, const float* sinks, hipStream_t stream);
+    float* partial, const float* sinks, hipStream_t stream,
+    const void* ring_backup_k_f16 = nullptr,
+    const void* ring_backup_v_f16 = nullptr,
+    std::uint32_t ring_chunk_start = 0U, std::uint32_t ring_chunk_rows = 0U);
 
 // Flint (SUPERROC_FLINT_FUSE_ROUTER): one launch replacing the F16 router dot
 // (one block per expert, logits written to `logits`) and the top-k pick (the

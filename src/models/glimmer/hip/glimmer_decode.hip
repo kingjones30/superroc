@@ -110,14 +110,17 @@ __global__ void GlimmerWriteKvKernel(const float* __restrict__ k,
                                      std::uint32_t layer, std::uint32_t pos,
                                      std::uint32_t max_context,
                                      std::uint32_t num_kv_heads,
-                                     std::uint32_t head_dim) {
+                                     std::uint32_t head_dim,
+                                     std::uint32_t ring_rows) {
   const std::uint32_t kv_h = blockIdx.x;
   if (kv_h >= num_kv_heads || threadIdx.x >= head_dim) {
     return;
   }
+  const std::uint32_t slot =
+      ring_rows != 0U ? pos % ring_rows : pos;
   const std::size_t dst =
       (((static_cast<std::size_t>(layer) * num_kv_heads + kv_h) * max_context +
-        pos) *
+        slot) *
        head_dim) +
       threadIdx.x;
   const std::size_t src =
@@ -171,7 +174,8 @@ __device__ __forceinline__ void GlimmerAttendQuery(const float* __restrict__ q_h
                                    std::uint32_t kv_h,
                                    std::uint32_t num_kv_heads,
                                    std::uint32_t head_dim, float* s_scores,
-                                   float* s_scratch) {
+                                   float* s_scratch,
+                                   std::uint32_t ring_rows) {
   const std::uint32_t tid = threadIdx.x;
   const float scale = 1.0F / sqrtf(static_cast<float>(head_dim));
   float acc = 0.0F;
@@ -185,11 +189,12 @@ __device__ __forceinline__ void GlimmerAttendQuery(const float* __restrict__ q_h
                                     : (nscore - tile_begin);
     for (std::uint32_t local = tid; local < tile_n; local += blockDim.x) {
       const std::uint32_t p = p_begin + tile_begin + local;
+      const std::uint32_t slot = ring_rows != 0U ? p % ring_rows : p;
       const float* k_p =
           k_cache +
           (((static_cast<std::size_t>(layer) * num_kv_heads + kv_h) *
                 max_context +
-            p) *
+            slot) *
            head_dim);
       float dot = 0.0F;
       for (std::uint32_t d = 0; d < head_dim; ++d) {
@@ -224,11 +229,12 @@ __device__ __forceinline__ void GlimmerAttendQuery(const float* __restrict__ q_h
     if (tid < head_dim) {
       for (std::uint32_t local = 0; local < tile_n; ++local) {
         const std::uint32_t p = p_begin + tile_begin + local;
+        const std::uint32_t slot = ring_rows != 0U ? p % ring_rows : p;
         const float* v_p =
             v_cache +
             (((static_cast<std::size_t>(layer) * num_kv_heads + kv_h) *
                   max_context +
-              p) *
+              slot) *
              head_dim);
         acc += s_scores[local] * v_p[tid];
       }
@@ -253,7 +259,8 @@ __global__ void GlimmerWindowAttentionKernel(
     float* __restrict__ out, std::uint32_t layer, std::uint32_t p_begin,
     std::uint32_t nscore, std::uint32_t tile_limit, std::uint32_t max_context,
     std::uint32_t num_heads, std::uint32_t num_kv_heads,
-    std::uint32_t head_dim, const float* __restrict__ sinks) {
+    std::uint32_t head_dim, const float* __restrict__ sinks,
+    std::uint32_t ring_rows) {
   const std::uint32_t h = blockIdx.x;
   if (h >= num_heads || num_kv_heads == 0 || nscore == 0 || tile_limit == 0) {
     return;
@@ -269,7 +276,7 @@ __global__ void GlimmerWindowAttentionKernel(
                      k_cache, v_cache,
                      out + static_cast<std::size_t>(h) * head_dim, layer,
                      p_begin, nscore, tile_limit, max_context, kv_h,
-                     num_kv_heads, head_dim, s_scores, s_scratch);
+                     num_kv_heads, head_dim, s_scores, s_scratch, ring_rows);
 }
 
 __global__ void GlimmerBatchedNormRopeKernel(float* __restrict__ heads,
@@ -309,16 +316,18 @@ __global__ void GlimmerBatchedWriteKvKernel(const float* __restrict__ k,
                                             std::uint32_t batch,
                                             std::uint32_t max_context,
                                             std::uint32_t num_kv_heads,
-                                            std::uint32_t head_dim) {
+                                            std::uint32_t head_dim,
+                                            std::uint32_t ring_rows) {
   const std::uint32_t kv_h = blockIdx.x;
   const std::uint32_t row = blockIdx.y;
   if (kv_h >= num_kv_heads || row >= batch || threadIdx.x >= head_dim) {
     return;
   }
   const std::uint32_t pos = start_pos + row;
+  const std::uint32_t slot = ring_rows != 0U ? pos % ring_rows : pos;
   const std::size_t dst =
       (((static_cast<std::size_t>(layer) * num_kv_heads + kv_h) * max_context +
-        pos) *
+        slot) *
        head_dim) +
       threadIdx.x;
   const std::size_t src =
@@ -335,7 +344,7 @@ __global__ void GlimmerPrefillAttentionKernel(
     std::uint32_t batch, std::uint32_t window, std::uint32_t tile_limit,
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
-    const float* __restrict__ sinks) {
+    const float* __restrict__ sinks, std::uint32_t ring_rows) {
   const std::uint32_t h = blockIdx.x;
   const std::uint32_t row = blockIdx.y;
   if (h >= num_heads || row >= batch || num_kv_heads == 0 || tile_limit == 0) {
@@ -355,7 +364,7 @@ __global__ void GlimmerPrefillAttentionKernel(
   const float* sink_h = sinks == nullptr ? nullptr : sinks + h;
   GlimmerAttendQuery(q + base, gate_h, sink_h, k_cache, v_cache, out + base,
                      layer, p_begin, nscore, tile_limit, max_context, kv_h,
-                     num_kv_heads, head_dim, s_scores, s_scratch);
+                     num_kv_heads, head_dim, s_scores, s_scratch, ring_rows);
 }
 
 // glimmer's attention-output gate (GlimmerAttendQuery's exact
@@ -418,21 +427,25 @@ GlimmerLaunchStatus LaunchGlimmerWriteKv(
     const float* k, const float* v, float* k_cache, float* v_cache,
     std::uint32_t layer, std::uint32_t pos, std::uint32_t max_context,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t kv_elems,
-    std::size_t cache_elems, hipStream_t stream) {
+    std::size_t cache_elems, hipStream_t stream, std::uint32_t ring_rows) {
   if (k == nullptr || v == nullptr || k_cache == nullptr || v_cache == nullptr ||
       num_kv_heads == 0 || head_dim == 0 || head_dim > kBlock ||
-      pos >= max_context) {
+      max_context == 0 ||
+      (ring_rows == 0U ? pos >= max_context : ring_rows > max_context)) {
     return Bad("glimmer kv write refused by host audit");
   }
+  const std::uint32_t slot =
+      ring_rows != 0U ? pos % ring_rows : pos;
   std::size_t need = 0;
   std::size_t last = 0;
   if (!Mul(num_kv_heads, head_dim, &need) || need > kv_elems ||
-      !KvLast(layer, pos, max_context, num_kv_heads, head_dim, &last) ||
+      !KvLast(layer, slot, max_context, num_kv_heads, head_dim, &last) ||
       last >= cache_elems) {
     return Bad("glimmer kv write index out of range");
   }
   GlimmerWriteKvKernel<<<num_kv_heads, kBlock, 0, stream>>>(
-      k, v, k_cache, v_cache, layer, pos, max_context, num_kv_heads, head_dim);
+      k, v, k_cache, v_cache, layer, pos, max_context, num_kv_heads, head_dim,
+      ring_rows);
   return CheckLaunch("glimmer kv write launch failed");
 }
 
@@ -442,11 +455,12 @@ GlimmerLaunchStatus LaunchGlimmerWindowAttention(
     std::uint32_t window, std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t q_elems,
     std::size_t gate_elems, std::size_t cache_elems, std::size_t out_elems,
-    hipStream_t stream, const float* sinks) {
+    hipStream_t stream, const float* sinks, std::uint32_t ring_rows) {
   if (q == nullptr || k_cache == nullptr || v_cache == nullptr ||
       out == nullptr || num_heads == 0 || num_kv_heads == 0 ||
       (num_heads % num_kv_heads) != 0 || head_dim == 0 || head_dim > kBlock ||
-      pos >= max_context) {
+      max_context == 0 ||
+      (ring_rows == 0U ? pos >= max_context : ring_rows > max_context)) {
     return Bad("glimmer window attention refused by host audit");
   }
   if (gate != nullptr && gate_elems < q_elems) {
@@ -462,11 +476,13 @@ GlimmerLaunchStatus LaunchGlimmerWindowAttention(
   if (static_cast<std::size_t>(tile) * sizeof(float) > kScoreBytesLimit) {
     return Bad("glimmer window attention score buffer exceeds 48 KiB");
   }
+  const std::uint32_t slot =
+      ring_rows != 0U ? pos % ring_rows : pos;
   std::size_t q_need = 0;
   std::size_t last = 0;
   if (!Mul(num_heads, head_dim, &q_need) || q_need > q_elems ||
       q_need > out_elems ||
-      !KvLast(layer, pos, max_context, num_kv_heads, head_dim, &last) ||
+      !KvLast(layer, slot, max_context, num_kv_heads, head_dim, &last) ||
       last >= cache_elems) {
     return Bad("glimmer window attention index out of range");
   }
@@ -474,7 +490,7 @@ GlimmerLaunchStatus LaunchGlimmerWindowAttention(
                                  stream>>>(q, gate, k_cache, v_cache, out,
                                            layer, p_begin, nscore, tile,
                                            max_context, num_heads, num_kv_heads,
-                                           head_dim, sinks);
+                                           head_dim, sinks, ring_rows);
   return CheckLaunch("glimmer window attention launch failed");
 }
 
@@ -503,27 +519,33 @@ GlimmerLaunchStatus LaunchGlimmerBatchedWriteKv(
     std::uint32_t layer, std::uint32_t start_pos, std::uint32_t batch,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, std::size_t kv_row_elems, std::size_t cache_elems,
-    hipStream_t stream) {
+    hipStream_t stream, std::uint32_t ring_rows) {
   if (k == nullptr || v == nullptr || k_cache == nullptr || v_cache == nullptr ||
-      num_kv_heads == 0 || head_dim == 0 || head_dim > kBlock || batch == 0 ||
-      start_pos >= max_context ||
-      batch > max_context - start_pos) {
+      num_kv_heads == 0 || head_dim == 0 || head_dim > kBlock ||
+      max_context == 0 || batch == 0 ||
+      (ring_rows == 0U ? (start_pos >= max_context ||
+                          batch > max_context - start_pos)
+                       : (ring_rows > max_context || batch > ring_rows ||
+                          start_pos > static_cast<std::uint32_t>(-1) -
+                                          (batch - 1U)))) {
     return Bad("glimmer batched kv write refused by host audit");
   }
   std::size_t row = 0;
   std::size_t need = 0;
   std::size_t last = 0;
   const std::uint32_t last_pos = start_pos + batch - 1U;
+  const std::uint32_t last_slot =
+      ring_rows != 0U ? last_pos % ring_rows : last_pos;
   if (!Mul(num_kv_heads, head_dim, &row) ||
       !Mul(row, batch, &need) || need > kv_row_elems ||
-      !KvLast(layer, last_pos, max_context, num_kv_heads, head_dim, &last) ||
+      !KvLast(layer, last_slot, max_context, num_kv_heads, head_dim, &last) ||
       last >= cache_elems) {
     return Bad("glimmer batched kv write index out of range");
   }
   const dim3 grid(num_kv_heads, batch);
   GlimmerBatchedWriteKvKernel<<<grid, kBlock, 0, stream>>>(
       k, v, k_cache, v_cache, layer, start_pos, batch, max_context,
-      num_kv_heads, head_dim);
+      num_kv_heads, head_dim, ring_rows);
   return CheckLaunch("glimmer batched kv write launch failed");
 }
 
@@ -534,12 +556,14 @@ GlimmerLaunchStatus LaunchGlimmerPrefillAttention(
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t q_elems,
     std::size_t gate_elems, std::size_t cache_elems, std::size_t out_elems,
-    hipStream_t stream, const float* sinks) {
+    hipStream_t stream, const float* sinks, std::uint32_t ring_rows) {
   if (q == nullptr || k_cache == nullptr || v_cache == nullptr ||
       out == nullptr || num_heads == 0 || num_kv_heads == 0 ||
       (num_heads % num_kv_heads) != 0 || head_dim == 0 || head_dim > kBlock ||
-      batch == 0 || start_pos >= max_context ||
-      batch > max_context - start_pos) {
+      batch == 0 || max_context == 0 ||
+      (ring_rows == 0U ? (start_pos >= max_context ||
+                          batch > max_context - start_pos)
+                       : ring_rows > max_context)) {
     return Bad("glimmer prefill attention refused by host audit");
   }
   if (gate != nullptr && gate_elems < q_elems) {
@@ -555,19 +579,21 @@ GlimmerLaunchStatus LaunchGlimmerPrefillAttention(
   if (static_cast<std::size_t>(tile) * sizeof(float) > kScoreBytesLimit) {
     return Bad("glimmer prefill attention score buffer exceeds 48 KiB");
   }
+  const std::uint32_t last_slot =
+      ring_rows != 0U ? last_pos % ring_rows : last_pos;
   std::size_t row = 0;
   std::size_t need = 0;
   std::size_t last = 0;
   if (!Mul(num_heads, head_dim, &row) || !Mul(row, batch, &need) ||
       need > q_elems || need > out_elems ||
-      !KvLast(layer, last_pos, max_context, num_kv_heads, head_dim, &last) ||
+      !KvLast(layer, last_slot, max_context, num_kv_heads, head_dim, &last) ||
       last >= cache_elems) {
     return Bad("glimmer prefill attention index out of range");
   }
   const dim3 grid(num_heads, batch);
   GlimmerPrefillAttentionKernel<<<grid, kBlock, tile * sizeof(float), stream>>>(
       q, gate, k_cache, v_cache, out, layer, start_pos, batch, window, tile,
-      max_context, num_heads, num_kv_heads, head_dim, sinks);
+      max_context, num_heads, num_kv_heads, head_dim, sinks, ring_rows);
   return CheckLaunch("glimmer prefill attention launch failed");
 }
 
@@ -699,17 +725,9 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
                 scratch.decode.hidden.data(), hidden, config.norm_eps_pre,
                 arena.stream);
 
-  float* v_cache = arena.d_kv_cache + plane;
   void* const k_f16 = arena.d_glimmer_kv_f16;
-  void* const v_f16 =
-      k_f16 == nullptr ? nullptr
-                       : static_cast<std::uint16_t*>(k_f16) + plane;
-  const std::size_t per_layer_kv =
-      static_cast<std::size_t>(arena.GetMaxContext()) *
-      config.num_key_value_heads * config.head_dim;
-  const std::uint32_t plane_layers =
-      per_layer_kv == 0U ? 0U
-                         : static_cast<std::uint32_t>(plane / per_layer_kv);
+  const std::size_t legacy_plane =
+      arena.GetLegacyAttentionKvPlaneElements();
   for (std::uint32_t layer_index = 0; layer_index < config.num_layers;
        ++layer_index) {
     const auto& layer = weights.layers[layer_index];
@@ -747,10 +765,26 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
           scratch.attention.k.data(), config.num_key_value_heads, config.head_dim,
           config.rotary_dim, pos, config.rope_theta, arena.stream));
     }
+    const bool ring_layer = arena.LayerKvRing(layer_index);
+    const std::uint32_t layer_rows = arena.LayerKvRows(layer_index);
+    const std::size_t layer_base = arena.LayerKvBase(layer_index);
+    float* const layer_k = arena.d_kv_cache + layer_base;
+    float* const layer_v = layer_k + plane;
+    void* const layer_kf16 =
+        k_f16 == nullptr
+            ? nullptr
+            : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                 layer_base);
+    void* const layer_vf16 =
+        k_f16 == nullptr
+            ? nullptr
+            : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                 layer_base + plane);
+    const std::uint32_t ring_rows = ring_layer ? layer_rows : 0U;
     Require(LaunchGlimmerWriteKv(
-        scratch.attention.k.data(), scratch.attention.v.data(), arena.d_kv_cache,
-        v_cache, layer_index, pos, arena.GetMaxContext(),
-        config.num_key_value_heads, config.head_dim, kv, plane, arena.stream));
+        scratch.attention.k.data(), scratch.attention.v.data(), layer_k,
+        layer_v, /*layer=*/0U, pos, layer_rows, config.num_key_value_heads,
+        config.head_dim, kv, plane, arena.stream, ring_rows));
     // int8 KV shadow (full layers only, switch on): the same row lands in
     // the shadow right after the fp32 write, so overwrites of a position
     // (speculative rollback) rewrite both planes.
@@ -761,7 +795,8 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
           scratch.attention.k.data(), scratch.attention.v.data(),
           arena.d_flint_kv8_values, arena.d_flint_kv8_scales, layer_index,
           d_pos, arena.GetMaxContext(), config.num_key_value_heads,
-          config.head_dim, plane, plane / config.head_dim, arena.stream);
+          config.head_dim, legacy_plane, legacy_plane / config.head_dim,
+          arena.stream);
       if (!wrote8.ok) {
         throw std::runtime_error(wrote8.error != nullptr
                                      ? wrote8.error
@@ -773,10 +808,9 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
     // verify can read the half-width plane.
     const bool kv16_layer = GlimmerKv16Layer(weights, layer_index, arena);
     if (kv16_layer) {
-      const auto cast = LaunchGlimmerCastKvFp16Range(
-          arena.d_kv_cache, k_f16, /*layers=*/1, arena.GetMaxContext(),
-          config.num_key_value_heads, config.head_dim, pos, pos + 1U,
-          arena.stream, layer_index, plane_layers);
+      const auto cast = LaunchGlimmerCastKvRing(
+          layer_k, layer_kf16, config.num_key_value_heads, config.head_dim,
+          layer_rows, plane, pos, pos + 1U, ring_rows, arena.stream);
       if (!cast.ok) {
         throw std::runtime_error(cast.error != nullptr
                                      ? cast.error
@@ -796,17 +830,18 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
       FlintLaunchStatus split{false, nullptr};
       if (kv16_layer) {
         split = LaunchFlintDecodeAttentionF16(
-            scratch.attention.q.data(), k_f16, v_f16,
-            scratch.ssm.out.data(), layer_index, d_pos,
-            config.LayerSwaWindow(layer_index), arena.GetMaxContext(),
+            scratch.attention.q.data(), layer_kf16, layer_vf16,
+            scratch.ssm.out.data(), /*layer=*/0U, d_pos,
+            config.LayerSwaWindow(layer_index), layer_rows,
             config.num_attention_heads, config.num_key_value_heads,
             config.head_dim, n_splits, arena.d_lfm2_attn_partial, nullptr,
             arena.stream);
       } else if (kv8_layer) {
         const void* k_i8 = arena.d_flint_kv8_values;
-        const void* v_i8 = static_cast<const std::int8_t*>(k_i8) + plane;
+        const void* v_i8 =
+            static_cast<const std::int8_t*>(k_i8) + legacy_plane;
         const float* k_sc = arena.d_flint_kv8_scales;
-        const float* v_sc = k_sc + plane / config.head_dim;
+        const float* v_sc = k_sc + legacy_plane / config.head_dim;
         split = LaunchFlintDecodeAttentionI8(
             scratch.attention.q.data(), k_i8, k_sc, v_i8, v_sc,
             scratch.ssm.out.data(), layer_index, d_pos,
@@ -816,9 +851,9 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
             arena.stream);
       } else {
         split = LaunchFlintDecodeAttention(
-            scratch.attention.q.data(), arena.d_kv_cache, v_cache,
-            scratch.ssm.out.data(), layer_index, d_pos,
-            config.LayerSwaWindow(layer_index), arena.GetMaxContext(),
+            scratch.attention.q.data(), layer_k, layer_v,
+            scratch.ssm.out.data(), /*layer=*/0U, d_pos,
+            config.LayerSwaWindow(layer_index), layer_rows,
             config.num_attention_heads, config.num_key_value_heads,
             config.head_dim, n_splits, arena.d_lfm2_attn_partial, nullptr,
             arena.stream);
@@ -833,12 +868,12 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
           config.num_attention_heads, config.head_dim, arena.stream));
     } else {
       Require(LaunchGlimmerWindowAttention(
-          scratch.attention.q.data(), scratch.ssm.gate.data(),
-          arena.d_kv_cache, v_cache, scratch.ssm.out.data(), layer_index, pos,
-          config.LayerSwaWindow(layer_index), arena.GetMaxContext(),
+          scratch.attention.q.data(), scratch.ssm.gate.data(), layer_k,
+          layer_v, scratch.ssm.out.data(), /*layer=*/0U, pos,
+          config.LayerSwaWindow(layer_index), layer_rows,
           config.num_attention_heads, config.num_key_value_heads,
           config.head_dim, attention, attention, plane, attention,
-          arena.stream));
+          arena.stream, nullptr, ring_rows));
     }
     LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
                scratch.ssm.out.data(), scratch.attention.output.data(), hidden,

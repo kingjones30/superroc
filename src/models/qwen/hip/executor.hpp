@@ -380,6 +380,15 @@ private:
   std::vector<std::uint32_t> swa_windows_;
   std::vector<std::uint64_t> swa_plane_offsets_;
   std::size_t swa_plane_bytes_{0};
+  // GLIMMER compact ring snapshot: packed K then V blocks of the kept rows
+  // per layer in position order, head-major [kvh][kept][head_dim] floats,
+  // plus each layer's absolute start position, kept rows and ring width.
+  bool glimmer_ring_{false};
+  void* d_glimmer_kv_{nullptr};
+  std::size_t glimmer_plane_elements_{0};
+  std::vector<std::uint32_t> glimmer_starts_;
+  std::vector<std::uint32_t> glimmer_kept_;
+  std::vector<std::uint32_t> glimmer_rows_;
   std::uint32_t num_layers_{0};
   std::uint32_t attention_layers_{0};
   std::uint32_t full_attention_interval_{0};
@@ -574,6 +583,11 @@ public:
   // Muse Glimmer split-K verify: one device position word per verify row (8
   // words; allocated only when config_.attention_only).
   std::uint32_t* d_glimmer_split_pos{nullptr};
+  // GLIMMER prompt staging for sliding-window rings: fp32 K/V head-major
+  // planes then fp16 K/V token-major planes of max(W + max_batch - 1,
+  // max_context) rows. Null unless the model has a compact ring.
+  float* d_glimmer_kv_stage{nullptr};
+  std::uint32_t glimmer_stage_rows_{0};
   // Flint: load-time F16 copy of every layer's MoE router matrix,
   // [num_layers][expert_count][hidden_size] halves (layer l at byte offset
   // l * expert_count * hidden_size * 2). Filled once by
@@ -652,9 +666,47 @@ public:
     return max_context_;
   }
   [[nodiscard]] std::size_t GetAttentionKvPlaneElements() const noexcept {
+    if (config_.UsesCompactKvLayout()) {
+      return compact_kv_plane_elements_;
+    }
     // Qwen27B reaches 2^32 elements per plane at context 262144.
     return static_cast<std::size_t>(config_.FullAttentionLayerCount()) *
            config_.num_key_value_heads * max_context_ * config_.head_dim;
+  }
+  [[nodiscard]] std::size_t GetLegacyAttentionKvPlaneElements() const noexcept {
+    return static_cast<std::size_t>(config_.FullAttentionLayerCount()) *
+           config_.num_key_value_heads * max_context_ * config_.head_dim;
+  }
+  /// GLIMMER compact geometry: rows per layer, this layer's element offset
+  /// inside one K/V plane, and whether the layer is a ring.
+  [[nodiscard]] std::uint32_t LayerKvRows(std::uint32_t layer) const noexcept {
+    if (config_.UsesCompactKvLayout() && layer < 128U) {
+      return glimmer_layer_rows_[layer];
+    }
+    return max_context_;
+  }
+  [[nodiscard]] std::size_t LayerKvBase(std::uint32_t layer) const noexcept {
+    if (config_.UsesCompactKvLayout() && layer < 128U) {
+      return glimmer_layer_base_[layer];
+    }
+    return static_cast<std::size_t>(layer) * max_context_ *
+           config_.num_key_value_heads * config_.head_dim;
+  }
+  [[nodiscard]] bool LayerKvRing(std::uint32_t layer) const noexcept {
+    return config_.LayerKvRing(layer, max_context_);
+  }
+  [[nodiscard]] std::size_t GlimmerStagePlaneElements() const noexcept {
+    return static_cast<std::size_t>(glimmer_stage_rows_) *
+           config_.num_key_value_heads * config_.head_dim;
+  }
+  [[nodiscard]] float* GlimmerStageFp32() const noexcept {
+    return d_glimmer_kv_stage;
+  }
+  [[nodiscard]] void* GlimmerStageFp16() const noexcept {
+    return d_glimmer_kv_stage == nullptr
+               ? nullptr
+               : static_cast<void*>(d_glimmer_kv_stage +
+                                    2U * GlimmerStagePlaneElements());
   }
   /// Persistent WMMA packed-KV workspace: per full-attention layer, one K and
   /// one V plane of [kv head][row][head dim] F16 halves with a fixed row
@@ -768,6 +820,7 @@ private:
   [[nodiscard]] std::shared_ptr<const QwenGpuKvSegment> SnapshotBase(
       std::uint32_t valid_context, std::uint32_t* begin) const;
   void FreeAll() noexcept;
+  void InitCompactKvGeometry();
   void AllocateRecurrentSnapshot();
   void SyncLivePointers() noexcept;
   [[nodiscard]] bool AllocateSsmReplayLog();
@@ -776,6 +829,9 @@ private:
   std::uint32_t max_context_;
   std::uint32_t max_batch_;
   QwenExecutionPolicy policy_;
+  std::array<std::uint32_t, 128> glimmer_layer_rows_{};
+  std::array<std::size_t, 128> glimmer_layer_base_{};
+  std::size_t compact_kv_plane_elements_{0};
   models::inkling2::KvGeometry inkling_kv_{};
   std::uint32_t inkling_window_{0};
   std::vector<std::uint32_t> target_layer_ids_;
@@ -946,6 +1002,11 @@ public:
   void CommitVerificationChunk(
       std::span<const tokenization::TokenId> committed_tokens,
       std::uint32_t start_pos);
+  // Muse Glimmer ring layers: restore the sliding-window slots overwritten by
+  // rejected verification rows from the copy taken before the verify
+  // forward's ring writes. A no-op when no verify backup is pending.
+  void RestoreGlimmerRingVerificationBackup(
+      std::size_t committed_count, std::uint32_t verification_start_pos);
   [[nodiscard]] std::span<const float> GetVerificationHiddenStates()
       const noexcept {
     return h_verification_hidden_;
@@ -1341,6 +1402,20 @@ private:
   // it back because the verify rows advance the live state in place.
   std::unique_ptr<void, HipFreeDeleter> d_inkling_saved_conv_;
   std::size_t inkling_saved_conv_floats_{0};
+  // Muse Glimmer ring rollback: pre-verify copy of the ring slots for the
+  // candidate positions of the last verification chunk, per ring layer:
+  // fp32 K/V then fp16 K/V, token-major rows.
+  std::unique_ptr<void, HipFreeDeleter> d_glimmer_ring_backup_;
+  // Device array of GlimmerRingBackupLayer descriptors for the batched
+  // save/restore launch over every sliding-window ring layer.
+  std::unique_ptr<void, HipFreeDeleter> d_glimmer_ring_backup_layers_;
+  std::size_t glimmer_ring_backup_layers_bytes_{0};
+  std::size_t glimmer_ring_backup_bytes_{0};
+  std::uint32_t glimmer_ring_backup_start_{0};
+  std::uint32_t glimmer_ring_backup_rows_{0};
+  std::uint32_t glimmer_ring_backup_kv_{0};
+  std::uint32_t glimmer_ring_backup_layers_{0};
+  bool glimmer_ring_backup_valid_{false};
   std::size_t verification_logits_capacity_{0};
   std::size_t last_verification_rows_{0};
   std::size_t last_hidden_offset_{0};

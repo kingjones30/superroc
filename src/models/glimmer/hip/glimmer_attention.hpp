@@ -47,6 +47,58 @@ namespace superroc::hip {
     hipStream_t stream, std::uint32_t layer_base = 0,
     std::uint32_t plane_layers = 0);
 
+/// GLIMMER compact KV cast: fp32 head-major layer slice -> token-major fp16
+/// layer slice for one layer. `src` and `dst` point at the layer's K plane
+/// start; the V plane starts `plane_stride` elements past each pointer.
+/// Positions in [row_begin, valid_rows) map to slot = pos % ring_rows when
+/// ring_rows != 0, else slot = pos; `rows` is the layer's slot capacity.
+[[nodiscard]] GlimmerLaunchStatus LaunchGlimmerCastKvRing(
+    const float* src, void* dst, std::uint32_t num_kv_heads,
+    std::uint32_t head_dim, std::uint32_t rows, std::size_t plane_stride,
+    std::uint32_t row_begin, std::uint32_t valid_rows, std::uint32_t ring_rows,
+    hipStream_t stream);
+
+/// GLIMMER ring commit after a staged sliding-window prefill chunk: copy the
+/// last `count` new rows from the stage's head-major fp32 planes into the
+/// ring's fp32 slots and simultaneously convert them into the ring's
+/// token-major fp16 plane. `stage_f32`/`ring_f32`/`ring_f16` point at K.
+[[nodiscard]] GlimmerLaunchStatus LaunchGlimmerCommitKvRing(
+    const float* stage_f32, float* ring_f32, void* ring_f16,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    std::uint32_t stage_rows, std::uint32_t ring_rows,
+    std::size_t stage_plane_elements, std::size_t ring_plane_elements,
+    std::uint32_t start_pos, std::uint32_t count, std::uint32_t stage_row_begin,
+    hipStream_t stream);
+
+/// GLIMMER ring rollback for speculative verification. One descriptor per
+/// sliding-window layer (device pointers to the layer's fp32 head-major and
+/// fp16 token-major K/V ring slots and to its token-major backup); one
+/// batched launch copies the slots for positions [start_pos, start_pos+rows)
+/// of every layer into the backup rows [backup_row_offset, ...), or restores
+/// them, instead of one launch per layer.
+struct GlimmerRingBackupLayer {
+  void* ring_k_f32;
+  void* ring_v_f32;
+  void* ring_k_f16;
+  void* ring_v_f16;
+  void* backup_k_f32;
+  void* backup_v_f32;
+  void* backup_k_f16;
+  void* backup_v_f16;
+  std::uint32_t ring_rows;
+  std::uint32_t reserved;
+};
+
+[[nodiscard]] GlimmerLaunchStatus LaunchGlimmerRingBackupSave(
+    const GlimmerRingBackupLayer* d_layers, std::uint32_t num_layers,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t start_pos,
+    std::uint32_t rows, std::uint32_t backup_row_offset, hipStream_t stream);
+
+[[nodiscard]] GlimmerLaunchStatus LaunchGlimmerRingBackupRestore(
+    const GlimmerRingBackupLayer* d_layers, std::uint32_t num_layers,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t start_pos,
+    std::uint32_t rows, std::uint32_t backup_row_offset, hipStream_t stream);
+
 /// GQA-shared windowed attention over the token-major fp16 plane. One
 /// block owns one KV head and up to 4 query rows, reads each fp16 K/V row
 /// once, and serves all 16 query heads of that KV head. Q stays fp32.

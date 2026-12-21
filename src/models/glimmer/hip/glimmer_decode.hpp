@@ -40,7 +40,7 @@ struct GlimmerLaunchStatus {
     const float* k, const float* v, float* k_cache, float* v_cache,
     std::uint32_t layer, std::uint32_t pos, std::uint32_t max_context,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t kv_elems,
-    std::size_t cache_elems, hipStream_t stream);
+    std::size_t cache_elems, hipStream_t stream, std::uint32_t ring_rows = 0);
 
 /// GLIMMER: floats that fit in the 48 KiB dynamic score tile.
 [[nodiscard]] std::uint32_t GlimmerScoreTileElems() noexcept;
@@ -53,7 +53,8 @@ struct GlimmerLaunchStatus {
     std::uint32_t window, std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t q_elems,
     std::size_t gate_elems, std::size_t cache_elems, std::size_t out_elems,
-    hipStream_t stream, const float* sinks = nullptr);
+    hipStream_t stream, const float* sinks = nullptr,
+    std::uint32_t ring_rows = 0);
 
 /// GLIMMER: NORM RoPE for a prefill chunk. Position of row b is start_pos+b.
 [[nodiscard]] GlimmerLaunchStatus LaunchGlimmerBatchedNormRope(
@@ -67,7 +68,7 @@ struct GlimmerLaunchStatus {
     std::uint32_t layer, std::uint32_t start_pos, std::uint32_t batch,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, std::size_t kv_row_elems, std::size_t cache_elems,
-    hipStream_t stream);
+    hipStream_t stream, std::uint32_t ring_rows = 0);
 
 /// GLIMMER: causal windowed attention for a prefill chunk. Query row b attends
 /// through position start_pos+b. Each block's score tile stays within 48 KiB.
@@ -78,7 +79,8 @@ struct GlimmerLaunchStatus {
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t q_elems,
     std::size_t gate_elems, std::size_t cache_elems, std::size_t out_elems,
-    hipStream_t stream, const float* sinks = nullptr);
+    hipStream_t stream, const float* sinks = nullptr,
+    std::uint32_t ring_rows = 0);
 
 /// GLIMMER: y = scale * x, then cap * tanh(y / cap) when cap != 0.
 [[nodiscard]] GlimmerLaunchStatus LaunchGlimmerScaleSoftcap(float* logits,

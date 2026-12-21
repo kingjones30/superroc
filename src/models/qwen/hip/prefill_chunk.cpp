@@ -2487,6 +2487,10 @@ void QwenGpuExecutor::CommitVerificationChunk(
     std::span<const tokenization::TokenId> committed_tokens,
     std::uint32_t start_pos) {
   if (committed_tokens.empty()) {
+    if (weights_.config.attention_only) {
+      RestoreGlimmerRingVerificationBackup(0U, start_pos);
+      HIP_CHECK(hipStreamSynchronize(arena_.stream));
+    }
     lfm2_rows_verified_ = false;
     inkling_rows_verified_ = false;
     return;
@@ -2500,6 +2504,13 @@ void QwenGpuExecutor::CommitVerificationChunk(
   // token and erase the speculation gain, so commit is bookkeeping only here.
   if (weights_.config.llama || weights_.config.flint ||
       weights_.config.attention_only) {
+    if (weights_.config.attention_only) {
+      // Sliding-window rings are modulo-addressed, so rejected verification
+      // rows overwrote older slots instead of sitting harmlessly past the
+      // committed end. Put the overwritten slots back from the pre-verify
+      // backup.
+      RestoreGlimmerRingVerificationBackup(committed_tokens.size(), start_pos);
+    }
     replaying_ssm_state_ = false;
     arena_.DisableSsmReplayCapture();
     HIP_CHECK(hipStreamSynchronize(arena_.stream));

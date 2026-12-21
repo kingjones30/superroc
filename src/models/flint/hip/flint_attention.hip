@@ -53,13 +53,19 @@ __device__ __forceinline__ void FlintKvLoad8(const float* p, float* out) {
   out[7] = hi.w;
 }
 
+__device__ __forceinline__ std::size_t FlintKvSlot(
+    std::uint32_t pos, std::uint32_t max_context) {
+  return max_context != 0U ? static_cast<std::size_t>(pos) % max_context
+                           : static_cast<std::size_t>(pos);
+}
+
 __device__ __forceinline__ std::size_t FlintKvRow(std::uint32_t layer,
                                                   std::uint32_t kvh,
                                                   std::uint32_t pos,
                                                   std::uint32_t max_context,
                                                   std::uint32_t num_kv_heads) {
   return (static_cast<std::size_t>(layer) * num_kv_heads + kvh) * max_context +
-         pos;
+         FlintKvSlot(pos, max_context);
 }
 
 template <std::uint32_t kGroup>
@@ -589,7 +595,8 @@ __device__ __forceinline__ std::size_t FlintKvRowF16(std::uint32_t layer,
                                                      std::uint32_t pos,
                                                      std::uint32_t max_context,
                                                      std::uint32_t num_kv_heads) {
-  return (static_cast<std::size_t>(layer) * max_context + pos) *
+  return (static_cast<std::size_t>(layer) * max_context +
+          FlintKvSlot(pos, max_context)) *
              num_kv_heads +
          kvh;
 }
@@ -776,11 +783,37 @@ __global__ void __launch_bounds__(kSplitThreads)
 // kernel, so the unrolled loop cannot fold the rescale multiply into it
 // instead. A partial tile (fewer than 32 positions) takes the same
 // arithmetic with guarded loads.
+// Row address for a ring layer whose rows [chunk_start, chunk_start +
+// chunk_rows) were written before the attention pass: a key position p that
+// is older than chunk_start and whose ring slot was overwritten by the batch
+// ((p + ring_rows) in [chunk_start, chunk_start + chunk_rows)) reads the
+// saved backup row instead of the live slot. `base` already includes the
+// layer and KV head offsets; backup is the token-major fp16 backup plane.
+__device__ __forceinline__ const __half* FlintWideF16RingRow(
+    const __half* __restrict__ base, const __half* __restrict__ backup,
+    std::uint32_t kvh, std::uint32_t pos, std::uint32_t max_context,
+    std::uint32_t num_kv_heads, std::size_t pos_stride,
+    std::uint32_t chunk_start, std::uint32_t chunk_rows) {
+  if (backup != nullptr && chunk_rows != 0U && pos < chunk_start) {
+    const std::uint64_t shifted = static_cast<std::uint64_t>(pos) + max_context;
+    if (shifted >= static_cast<std::uint64_t>(chunk_start)) {
+      const std::uint64_t r =
+          shifted - static_cast<std::uint64_t>(chunk_start);
+      if (r < static_cast<std::uint64_t>(chunk_rows)) {
+        return backup +
+               (static_cast<std::size_t>(r) * num_kv_heads + kvh) * 128U;
+      }
+    }
+  }
+  return base + FlintKvSlot(pos, max_context) * pos_stride;
+}
+
 // kSub serves one G-head sub-block of a wider query group: head0 is
 // sub's offset inside the KV head's group (kvh * group + sub * G), and the
 // partials land at the matching global query head. With kSub false the body
-// is the one-token kernel's unchanged (head0 = kvh * G).
-template <std::uint32_t G, bool kSub = false>
+// is the one-token kernel's unchanged (head0 = kvh * G). kBackup redirects
+// overwritten ring rows to the verification backup planes.
+template <std::uint32_t G, bool kSub = false, bool kBackup = false>
 __device__ __forceinline__ void FlintSplitBodyWideF16(
                             const float* __restrict__ q,
                             const __half* __restrict__ k_cache,
@@ -791,7 +824,16 @@ __device__ __forceinline__ void FlintSplitBodyWideF16(
                             std::uint32_t num_kv_heads,
                             std::uint32_t head_dim, std::uint32_t n_splits,
     std::uint32_t kvh, std::uint32_t s,
-    std::uint32_t num_heads = 0U, std::uint32_t sub = 0U) {
+    std::uint32_t num_heads = 0U, std::uint32_t sub = 0U,
+    const __half* __restrict__ backup_k = nullptr,
+    const __half* __restrict__ backup_v = nullptr,
+    std::uint32_t chunk_start = 0U, std::uint32_t chunk_rows = 0U) {
+  if constexpr (!kBackup) {
+    static_cast<void>(backup_k);
+    static_cast<void>(backup_v);
+    static_cast<void>(chunk_start);
+    static_cast<void>(chunk_rows);
+  }
   if (kvh >= num_kv_heads || s >= n_splits) {
     return;
   }
@@ -833,7 +875,7 @@ __device__ __forceinline__ void FlintSplitBodyWideF16(
       (static_cast<std::size_t>(layer) * max_context * num_kv_heads + kvh) *
       128U;
   const __half* kb = k_cache + head_base;
-  const __half* vb = v_cache + head_base + 4U * lane;
+  const __half* vb = v_cache + head_base;
 
   float m[G];
   float l[G];
@@ -862,8 +904,15 @@ __device__ __forceinline__ void FlintSplitBodyWideF16(
       // tile instead of holding all G*128 values in registers across tiles.
       asm volatile("" ::: "memory");
       uint4 kr[16];
-      const uint4* kp = reinterpret_cast<const uint4*>(
-          kb + static_cast<std::size_t>(tb + lane) * pos_stride);
+      const __half* krow;
+      if constexpr (kBackup) {
+        krow = FlintWideF16RingRow(kb, backup_k, kvh, tb + lane,
+                                   max_context, num_kv_heads, pos_stride,
+                                   chunk_start, chunk_rows);
+      } else {
+        krow = kb + FlintKvSlot(tb + lane, max_context) * pos_stride;
+      }
+      const uint4* kp = reinterpret_cast<const uint4*>(krow);
 #pragma unroll
       for (std::uint32_t c = 0; c < 16U; ++c) {
         kr[c] = kp[c];
@@ -916,8 +965,16 @@ __device__ __forceinline__ void FlintSplitBodyWideF16(
       }
 #pragma unroll
       for (std::uint32_t j = 0; j < kTeam; ++j) {
-        const uint2 vq = *reinterpret_cast<const uint2*>(
-            vb + static_cast<std::size_t>(tb + j) * pos_stride);
+        const __half* vrow;
+        if constexpr (kBackup) {
+          vrow = FlintWideF16RingRow(vb, backup_v, kvh, tb + j,
+                                     max_context, num_kv_heads, pos_stride,
+                                     chunk_start, chunk_rows);
+        } else {
+          vrow = vb + FlintKvSlot(tb + j, max_context) * pos_stride;
+        }
+        const uint2 vq =
+            *reinterpret_cast<const uint2*>(vrow + 4U * lane);
         const __half* vh = reinterpret_cast<const __half*>(&vq);
         float vk[4];
 #pragma unroll
@@ -937,8 +994,15 @@ __device__ __forceinline__ void FlintSplitBodyWideF16(
       continue;
     }
     if (live) {
-      const uint4* kp = reinterpret_cast<const uint4*>(
-          kb + static_cast<std::size_t>(tb + lane) * pos_stride);
+      const __half* krow;
+      if constexpr (kBackup) {
+        krow = FlintWideF16RingRow(kb, backup_k, kvh, tb + lane,
+                                   max_context, num_kv_heads, pos_stride,
+                                   chunk_start, chunk_rows);
+      } else {
+        krow = kb + FlintKvSlot(tb + lane, max_context) * pos_stride;
+      }
+      const uint4* kp = reinterpret_cast<const uint4*>(krow);
       for (std::uint32_t c = 0; c < 16U; ++c) {
         const uint4 raw = kp[c];
         const __half* kh = reinterpret_cast<const __half*>(&raw);
@@ -984,8 +1048,16 @@ __device__ __forceinline__ void FlintSplitBodyWideF16(
       w[g] = p;
     }
     for (std::uint32_t j = 0; j < tn; ++j) {
-      const uint2 quad = *reinterpret_cast<const uint2*>(
-          vb + static_cast<std::size_t>(tb + j) * pos_stride);
+      const __half* vrow;
+      if constexpr (kBackup) {
+        vrow = FlintWideF16RingRow(vb, backup_v, kvh, tb + j, max_context,
+                                   num_kv_heads, pos_stride, chunk_start,
+                                   chunk_rows);
+      } else {
+        vrow = vb + FlintKvSlot(tb + j, max_context) * pos_stride;
+      }
+      const uint2 quad =
+          *reinterpret_cast<const uint2*>(vrow + 4U * lane);
       const __half* vh = reinterpret_cast<const __half*>(&quad);
       float vk[4];
 #pragma unroll
@@ -1111,6 +1183,41 @@ __global__ void __launch_bounds__(kSplitThreads)
       q + r * q_stride, k_cache, v_cache, partial + r * p_stride, layer,
       d_pos + r, window, max_context, num_kv_heads, head_dim, n_splits, kvh,
       blockIdx.z, num_heads, sub);
+}
+
+// Ring-layer twin of FlintSplitKernelWideF16GroupRows: the same rows layout
+// and wide F16 body, with overwritten ring rows read from the verification
+// backup planes (see FlintWideF16RingRow).
+template <std::uint32_t G>
+__global__ void __launch_bounds__(kSplitThreads)
+    FlintSplitKernelWideF16GroupRowsRing(const float* __restrict__ q,
+                                         const __half* __restrict__ k_cache,
+                                         const __half* __restrict__ v_cache,
+                                         float* __restrict__ partial,
+                                         std::uint32_t layer,
+                                         const std::uint32_t* __restrict__ d_pos,
+                                         std::uint32_t window,
+                                         std::uint32_t max_context,
+                                         std::uint32_t num_heads,
+                                         std::uint32_t num_kv_heads,
+                                         std::uint32_t head_dim,
+                                         std::uint32_t n_splits,
+                                         const __half* __restrict__ backup_k,
+                                         const __half* __restrict__ backup_v,
+                                         std::uint32_t chunk_start,
+                                         std::uint32_t chunk_rows) {
+  const std::uint32_t nsub = (num_heads / num_kv_heads) / G;
+  const std::uint32_t kvh = blockIdx.y / nsub;
+  const std::uint32_t sub = blockIdx.y % nsub;
+  const std::size_t r = blockIdx.x;
+  const std::size_t q_stride = static_cast<std::size_t>(num_heads) * head_dim;
+  const std::size_t p_stride =
+      static_cast<std::size_t>(num_heads) * n_splits * (head_dim + 2U);
+  FlintSplitBodyWideF16<G, true, true>(
+      q + r * q_stride, k_cache, v_cache, partial + r * p_stride, layer,
+      d_pos + r, window, max_context, num_kv_heads, head_dim, n_splits, kvh,
+      blockIdx.z, num_heads, sub, backup_k, backup_v, chunk_start,
+      chunk_rows);
 }
 
 // Sliding-window-specialised F16 split-K partial
@@ -1946,6 +2053,34 @@ __global__ void FlintKv8QuantRangeKernel(
         (static_cast<std::size_t>(layer) * num_kv_heads + kv_h) * max_context *
             head_dim +
         static_cast<std::size_t>(p) * head_dim;
+    FlintKv8QuantRow(
+        src + f32,
+        dst_i8 + FlintKvRowI8(half, layer, p, kv_h, max_context, num_kv_heads,
+                              head_dim, plane),
+        dst_scales + FlintKvScaleIdx(half, layer, p, kv_h, max_context,
+                                     num_kv_heads, scale_plane));
+  }
+}
+
+// Local-source twin of FlintKv8QuantRangeKernel: the fp32 source is a
+// single compact layer (head-major K/V plane, layer already removed), while
+// the int8 destination remains in the shared token-major plane at `layer`.
+__global__ void FlintKv8QuantLocalKernel(
+    const float* __restrict__ k, const float* __restrict__ v,
+    std::int8_t* __restrict__ dst_i8, float* __restrict__ dst_scales,
+    std::uint32_t layer, std::uint32_t layer_rows,
+    std::uint32_t row_begin, std::uint32_t valid_rows,
+    std::uint32_t max_context, std::uint32_t num_kv_heads,
+    std::uint32_t head_dim, std::size_t plane, std::size_t scale_plane) {
+  const std::uint32_t half = blockIdx.x / num_kv_heads;
+  const std::uint32_t kv_h = blockIdx.x % num_kv_heads;
+  if (kv_h >= num_kv_heads || threadIdx.x >= head_dim) {
+    return;
+  }
+  const float* src = half == 0U ? k : v;
+  for (std::uint32_t p = row_begin; p < valid_rows; ++p) {
+    const std::size_t f32 =
+        (static_cast<std::size_t>(kv_h) * layer_rows + p) * head_dim;
     FlintKv8QuantRow(
         src + f32,
         dst_i8 + FlintKvRowI8(half, layer, p, kv_h, max_context, num_kv_heads,
@@ -3162,7 +3297,9 @@ FlintLaunchStatus LaunchFlintDecodeAttentionF16Rows(
     std::uint32_t layer, const std::uint32_t* d_pos, std::uint32_t rows,
     std::uint32_t window, std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t n_splits,
-    float* partial, const float* sinks, hipStream_t stream) {
+    float* partial, const float* sinks, hipStream_t stream,
+    const void* ring_backup_k_f16, const void* ring_backup_v_f16,
+    std::uint32_t ring_chunk_start, std::uint32_t ring_chunk_rows) {
   if (q == nullptr || k_f16 == nullptr || v_f16 == nullptr ||
       out == nullptr || d_pos == nullptr || partial == nullptr) {
     return Bad("flint rows attention f16 refused: null pointer");
@@ -3177,23 +3314,40 @@ FlintLaunchStatus LaunchFlintDecodeAttentionF16Rows(
   if (group > kMaxGroup && group != 16U) {
     return Bad("flint rows attention f16 refused: group");
   }
+  const bool ring_backup = ring_chunk_rows != 0U;
+  if (ring_backup &&
+      (group != 16U || ring_backup_k_f16 == nullptr ||
+       ring_backup_v_f16 == nullptr || ring_chunk_rows != rows ||
+       ring_chunk_start > static_cast<std::uint32_t>(-1) - (rows - 1U))) {
+    return Bad("flint rows attention f16 refused: ring backup");
+  }
   const __half* kh = static_cast<const __half*>(k_f16);
   const __half* vh = static_cast<const __half*>(v_f16);
   if (group == 16U) {
-    // Wide group: split the 16-head group into sub-blocks of
-    // FlintRowsHeads() heads so each block keeps the smaller register/LDS
-    // footprint while still reading the same token-major fp16 tile.
-    const std::uint32_t heads_per_block = FlintRowsHeads();
-    if (heads_per_block == 0U || (group % heads_per_block) != 0U) {
-      return Bad("flint rows attention f16 refused: group");
-    }
+    // Wide group: split the 16-head group into sub-blocks of 8 or 4 heads so
+    // each block stays within the register file (the 16-head block spills to
+    // scratch) while reading the same token-major fp16 tile; each head's
+    // arithmetic is unchanged (bit for bit).
+    const std::uint32_t requested = FlintRowsHeads();
+    const std::uint32_t heads_per_block = requested == 4U ? 4U : 8U;
     const dim3 grid16(rows, num_kv_heads * (group / heads_per_block),
                       n_splits);
-    if (heads_per_block == 16U) {
-      FlintSplitKernelWideF16GroupRows<16U>
-          <<<grid16, kSplitThreads, 0, stream>>>(
-              q, kh, vh, partial, layer, d_pos, window, max_context,
-              num_heads, num_kv_heads, head_dim, n_splits);
+    if (ring_backup) {
+      const __half* const bk = static_cast<const __half*>(ring_backup_k_f16);
+      const __half* const bv = static_cast<const __half*>(ring_backup_v_f16);
+      if (heads_per_block == 8U) {
+        FlintSplitKernelWideF16GroupRowsRing<8U>
+            <<<grid16, kSplitThreads, 0, stream>>>(
+                q, kh, vh, partial, layer, d_pos, window, max_context,
+                num_heads, num_kv_heads, head_dim, n_splits, bk, bv,
+                ring_chunk_start, ring_chunk_rows);
+      } else {
+        FlintSplitKernelWideF16GroupRowsRing<4U>
+            <<<grid16, kSplitThreads, 0, stream>>>(
+                q, kh, vh, partial, layer, d_pos, window, max_context,
+                num_heads, num_kv_heads, head_dim, n_splits, bk, bv,
+                ring_chunk_start, ring_chunk_rows);
+      }
     } else if (heads_per_block == 8U) {
       FlintSplitKernelWideF16GroupRows<8U>
           <<<grid16, kSplitThreads, 0, stream>>>(
@@ -3316,6 +3470,33 @@ FlintLaunchStatus LaunchFlintKv8QuantRange(
       num_kv_heads, head_dim, row_begin, valid_rows, layer_base, plane,
       scale_plane);
   return CheckLaunch("flint kv8 quant range launch failed");
+}
+
+FlintLaunchStatus LaunchFlintKv8QuantLocal(
+    const float* k, const float* v, void* dst_i8, float* dst_scales,
+    std::uint32_t layer, std::uint32_t layer_rows, std::uint32_t max_context,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    std::uint32_t row_begin, std::uint32_t valid_rows, std::size_t plane,
+    std::size_t scale_plane, hipStream_t stream) {
+  if (valid_rows == 0 || row_begin >= valid_rows) {
+    return {true, nullptr};
+  }
+  if (k == nullptr || v == nullptr || dst_i8 == nullptr ||
+      dst_scales == nullptr || max_context == 0 || layer_rows == 0 ||
+      num_kv_heads == 0 || head_dim != kCombineBlock ||
+      row_begin > valid_rows || valid_rows > layer_rows ||
+      layer_rows > max_context || plane == 0 || scale_plane == 0 ||
+      static_cast<std::uint64_t>(layer) >=
+          static_cast<std::uint64_t>(scale_plane) /
+              (static_cast<std::uint64_t>(max_context) * num_kv_heads) ) {
+    return Bad("flint kv8 quant local refused by host audit");
+  }
+  const std::uint32_t blocks = 2U * num_kv_heads;
+  FlintKv8QuantLocalKernel<<<blocks, kCombineBlock, 0, stream>>>(
+      k, v, static_cast<std::int8_t*>(dst_i8), dst_scales, layer, layer_rows,
+      row_begin, valid_rows, max_context, num_kv_heads, head_dim, plane,
+      scale_plane);
+  return CheckLaunch("flint kv8 quant local launch failed");
 }
 
 FlintLaunchStatus LaunchFlintDecodeAttentionI8(

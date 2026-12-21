@@ -35,6 +35,105 @@ void CheckGpu(const char* what) {
   }
 }
 
+// Copy the sliding-window ring rows [stage_base, start_pos) into the stage's
+// linear positions [0, old_rows), head-major fp32 and token-major fp16.
+void GatherGlimmerRingToStage(const core::ModelConfig& config,
+                              std::uint32_t stage_base,
+                              std::uint32_t old_rows, std::uint32_t stage_rows,
+                              std::uint32_t ring_rows, const float* ring_k,
+                              const float* ring_v, const void* ring_kf16,
+                              const void* ring_vf16, float* stage_k,
+                              float* stage_v, void* stage_kf16,
+                              void* stage_vf16, bool gather_fp16,
+                              hipStream_t stream) {
+  if (old_rows == 0) {
+    return;
+  }
+  const std::uint32_t nkv = config.num_key_value_heads;
+  const std::uint32_t hd = config.head_dim;
+  const std::uint32_t start_pos = stage_base + old_rows;
+  const std::uint32_t ring_begin =
+      start_pos >= ring_rows ? start_pos - ring_rows : 0U;
+  const std::uint32_t avail_abs =
+      stage_base > ring_begin ? stage_base : ring_begin;
+  const std::uint32_t lead = avail_abs - stage_base;
+  const std::uint32_t avail = old_rows - lead;
+  const bool have_f16 = gather_fp16 && ring_kf16 != nullptr &&
+                        ring_vf16 != nullptr && stage_kf16 != nullptr &&
+                        stage_vf16 != nullptr;
+  if (lead != 0) {
+    // Rows older than the ring only cover masked window positions; zero them
+    // so the aligned tile phase stays deterministic and finite.
+    const std::size_t f32_width =
+        static_cast<std::size_t>(lead) * hd * sizeof(float);
+    const std::size_t f32_pitch =
+        static_cast<std::size_t>(stage_rows) * hd * sizeof(float);
+    if (hipMemset2DAsync(stage_k, f32_pitch, 0, f32_width, nkv, stream) !=
+            hipSuccess ||
+        hipMemset2DAsync(stage_v, f32_pitch, 0, f32_width, nkv, stream) !=
+            hipSuccess) {
+      throw std::runtime_error("glimmer stage ring fp32 zero fill failed");
+    }
+    if (have_f16) {
+      const std::size_t f16_bytes = static_cast<std::size_t>(lead) *
+                                    nkv * hd * sizeof(std::uint16_t);
+      if (hipMemsetAsync(stage_kf16, 0, f16_bytes, stream) != hipSuccess ||
+          hipMemsetAsync(stage_vf16, 0, f16_bytes, stream) != hipSuccess) {
+        throw std::runtime_error("glimmer stage ring fp16 zero fill failed");
+      }
+    }
+  }
+  if (avail == 0) {
+    return;
+  }
+  const std::uint32_t slot0 = avail_abs % ring_rows;
+  const std::uint32_t first = std::min(avail, ring_rows - slot0);
+  const std::uint32_t second = avail - first;
+  auto copy_f32 = [&](const float* source, float* dest,
+                      std::uint32_t src_slot, std::uint32_t dst_row,
+                      std::uint32_t run) {
+    if (run == 0) {
+      return;
+    }
+    if (hipMemcpy2DAsync(
+            dest + static_cast<std::size_t>(dst_row) * hd,
+            static_cast<std::size_t>(stage_rows) * hd * sizeof(float),
+            source + static_cast<std::size_t>(src_slot) * hd,
+            static_cast<std::size_t>(ring_rows) * hd * sizeof(float),
+            static_cast<std::size_t>(run) * hd * sizeof(float), nkv,
+            hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+      throw std::runtime_error("glimmer stage ring fp32 gather failed");
+    }
+  };
+  auto copy_f16 = [&](const void* source, void* dest,
+                      std::uint32_t src_slot, std::uint32_t dst_row,
+                      std::uint32_t run) {
+    if (run == 0) {
+      return;
+    }
+    const std::size_t kv =
+        static_cast<std::size_t>(nkv) * static_cast<std::size_t>(hd);
+    const auto* src = static_cast<const std::uint16_t*>(source) +
+                      static_cast<std::size_t>(src_slot) * kv;
+    auto* dst = static_cast<std::uint16_t*>(dest) +
+                static_cast<std::size_t>(dst_row) * kv;
+    if (hipMemcpyAsync(dst, src, static_cast<std::size_t>(run) * kv * 2U,
+                       hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+      throw std::runtime_error("glimmer stage ring fp16 gather failed");
+    }
+  };
+  copy_f32(ring_k, stage_k, slot0, lead, first);
+  copy_f32(ring_k, stage_k, 0, lead + first, second);
+  copy_f32(ring_v, stage_v, slot0, lead, first);
+  copy_f32(ring_v, stage_v, 0, lead + first, second);
+  if (have_f16) {
+    copy_f16(ring_kf16, stage_kf16, slot0, lead, first);
+    copy_f16(ring_kf16, stage_kf16, 0, lead + first, second);
+    copy_f16(ring_vf16, stage_vf16, slot0, lead, first);
+    copy_f16(ring_vf16, stage_vf16, 0, lead + first, second);
+  }
+}
+
 std::size_t WeightScratchElems(const core::ModelConfig& config) {
   const std::size_t hidden = config.hidden_size;
   const std::size_t attention = config.AttentionSize();
@@ -788,7 +887,6 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
   const std::size_t intermediate = config.intermediate_size;
   const std::size_t weight_elems = WeightScratchElems(config);
   const std::size_t plane = arena_.GetAttentionKvPlaneElements();
-  float* v_cache = arena_.d_kv_cache + plane;
   auto* bf16 = static_cast<hip_bfloat16*>(arena_.d_scratch_bf16);
   // The F16 route keeps its activations in the same scratch the BF16 route
   // uses (2 bytes per element there too); every write lands after the
@@ -960,111 +1058,172 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
         throw std::runtime_error(q_rope.ok ? k_rope.error : q_rope.error);
       }
     }
-    const auto wrote = LaunchGlimmerBatchedWriteKv(
-        arena_.d_k, arena_.d_v, arena_.d_kv_cache, v_cache, layer_index,
-        start_pos, static_cast<std::uint32_t>(batch), arena_.GetMaxContext(),
-        config.num_key_value_heads, config.head_dim, batch * kv, plane,
-        arena_.stream);
-    if (!wrote.ok) {
-      throw std::runtime_error(wrote.error);
-    }
-    // The token-major fp16 plane sits beside the fp32 cache. V starts
-    // one plane past K, mirroring the fp32 v_cache above.
-    void* k_f16 = arena_.d_glimmer_kv_f16;
-    void* v_f16 =
-        k_f16 == nullptr ? nullptr : static_cast<std::uint16_t*>(k_f16) + plane;
-    // C20cf22 has no fp16 dual-write in LaunchGlimmerBatchedWriteKv --
-    // glimmer_decode.{hpp,hip} are not changed here.
-    // LaunchGlimmerCastKvFp16 does exactly the remap
-    // the dual-write did (head-major fp32 rows [0, valid_rows) -> token-major
-    // fp16), so the prefill cast is issued here, per layer, right after the
-    // fp32 write. [0, start_pos+batch) is precisely the causal span the
-    // attention below reads, and the fp32 plane stays the decode path's
-    // single source of truth, so GlimmerAttendQuery is unchanged.
-    // layer_base = layer_index casts this layer only, and plane_layers tells
-    // the cast how many layers the whole plane holds, so its K/V half stride
-    // stays the FULL per-half plane. Both halves are [all layers], V one plane
-    // past K -- exactly the layout the WMMA launcher assumes when it walks
-    // layer_k / layer_v off k_f16 / v_f16 (attention_wmma.hip,
-    // layer_cache_offset = layer_idx * max_context * kKvWidth).
-    // PGA MEASURED: without plane_layers the stride was layer_index+1 layers,
-    // so every layer except the last wrote V into the wrong place; PPL went to
-    // 337811 and the greedy text stopped following the prompt.
+    const std::uint32_t batch32 = static_cast<std::uint32_t>(batch);
+    const std::uint32_t end_pos32 = static_cast<std::uint32_t>(end_pos);
+    const bool ring_layer = arena_.LayerKvRing(layer_index);
+    const std::uint32_t layer_rows = arena_.LayerKvRows(layer_index);
+    const std::size_t layer_base = arena_.LayerKvBase(layer_index);
+    float* const layer_k = arena_.d_kv_cache + layer_base;
+    float* const layer_v = layer_k + plane;
+    const std::uint32_t window = config.LayerSwaWindow(layer_index);
+    void* const k_f16 = arena_.d_glimmer_kv_f16;
+    void* const layer_kf16 =
+        k_f16 == nullptr
+            ? nullptr
+            : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                 layer_base);
+    void* const layer_vf16 =
+        k_f16 == nullptr
+            ? nullptr
+            : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                 layer_base + plane);
     const bool fp16_plane = GlimmerSharedAttnOn() && k_f16 != nullptr;
-    if (fp16_plane) {
-      const std::size_t per_layer =
-          static_cast<std::size_t>(arena_.GetMaxContext()) *
-          config.num_key_value_heads * config.head_dim;
-      const std::uint32_t plane_layers =
-          per_layer == 0
-              ? 0U
-              : static_cast<std::uint32_t>(plane / per_layer);
-      const auto cast = LaunchGlimmerCastKvFp16(
-          arena_.d_kv_cache, k_f16, /*layers=*/1, arena_.GetMaxContext(),
-          config.num_key_value_heads, config.head_dim,
-          static_cast<std::uint32_t>(end_pos), arena_.stream, layer_index,
-          plane_layers);
-      if (!cast.ok) {
-        throw std::runtime_error(
-            cast.error != nullptr ? cast.error
-                                  : "glimmer prefill fp16 kv cast failed");
-      }
-    }
-    // int8 KV shadow (full layers only, switch on): quantize this chunk's
-    // fresh fp32 rows. Prefill attention below keeps reading the fp16/fp32
-    // planes; only decode and verify read the shadow.
-    if (GlimmerKv8Layer(weights_, layer_index, arena_)) {
-      const std::size_t per_layer =
-          static_cast<std::size_t>(arena_.GetMaxContext()) *
-          config.num_key_value_heads * config.head_dim;
-      const std::uint32_t plane_layers =
-          per_layer == 0
-              ? 0U
-              : static_cast<std::uint32_t>(plane / per_layer);
-      const auto quant = LaunchFlintKv8QuantRange(
-          arena_.d_kv_cache, arena_.d_flint_kv8_values,
-          arena_.d_flint_kv8_scales, /*layers=*/1, arena_.GetMaxContext(),
-          config.num_key_value_heads, config.head_dim, start_pos,
-          static_cast<std::uint32_t>(end_pos), arena_.stream, layer_index,
-          plane_layers);
-      if (!quant.ok) {
-        throw std::runtime_error(
-            quant.error != nullptr ? quant.error
-                                   : "glimmer prefill int8 kv quant failed");
-      }
-    }
-    // WMMA matrix cores first, the GQA-shared fp16 kernel second, the
-    // fp32 reference last. GLIMMER_ATTN=0 keeps the fp32 reference.
     GlimmerLaunchStatus attn{false, nullptr};
-    if (fp16_plane) {
-      // FFN scratch is idle during attention; the packed path borrows it.
-      const auto wmma_workspace =
-          arena_.GetScratchView(arena_.GetMaxBatch()).ffn;
-      attn = LaunchGlimmerWmmaPrefillAttention(
-          arena_.d_q, arena_.d_ssm_gate, k_f16, v_f16, arena_.d_ssm_out,
-          layer_index, start_pos, static_cast<std::uint32_t>(batch),
-          config.LayerSwaWindow(layer_index), arena_.GetMaxContext(),
-          config.num_attention_heads, config.num_key_value_heads,
-          config.head_dim, batch * attention, batch * attention, plane,
-          batch * attention, wmma_workspace.gate, wmma_workspace.up,
-          arena_.stream);
-      if (!attn.ok) {
-        attn = LaunchGlimmerSharedAttention(
-            arena_.d_q, arena_.d_ssm_gate, k_f16, v_f16, arena_.d_ssm_out,
-            layer_index, start_pos, static_cast<std::uint32_t>(batch),
-            config.LayerSwaWindow(layer_index), arena_.GetMaxContext(),
-            config.num_attention_heads, config.num_key_value_heads,
-            config.head_dim, batch * attention, batch * attention, plane,
-            batch * attention, arena_.stream);
+    if (ring_layer) {
+      // Align the stage origin down to a 16-row key tile so the windowed
+      // WMMA sweep groups keys exactly like the linear full-cache layout.
+      const std::uint32_t raw_base =
+          start_pos >= layer_rows ? start_pos + 1U - layer_rows : 0U;
+      const std::uint32_t stage_base = raw_base & ~15U;
+      const std::uint32_t stage_rows = end_pos32 - stage_base;
+      const std::uint32_t old_rows = start_pos - stage_base;
+      const std::size_t stage_plane_stride =
+          arena_.GlimmerStagePlaneElements();
+      float* const stage_k = arena_.GlimmerStageFp32();
+      float* const stage_v = stage_k + stage_plane_stride;
+      void* const stage_kf16 = arena_.GlimmerStageFp16();
+      void* const stage_vf16 =
+          stage_kf16 == nullptr
+              ? nullptr
+              : static_cast<void*>(static_cast<std::uint16_t*>(stage_kf16) +
+                                   stage_plane_stride);
+      if (stage_k == nullptr || stage_rows == 0 ||
+          stage_rows > arena_.glimmer_stage_rows_) {
+        throw std::runtime_error("glimmer prompt stage buffer is short");
+      }
+      GatherGlimmerRingToStage(
+          config, stage_base, old_rows, stage_rows, layer_rows, layer_k,
+          layer_v, layer_kf16, layer_vf16, stage_k, stage_v, stage_kf16,
+          stage_vf16, fp16_plane, arena_.stream);
+      const auto wrote = LaunchGlimmerBatchedWriteKv(
+          arena_.d_k, arena_.d_v, stage_k, stage_v, /*layer=*/0U, old_rows,
+          batch32, stage_rows, config.num_key_value_heads, config.head_dim,
+          batch * kv, stage_plane_stride, arena_.stream);
+      if (!wrote.ok) {
+        throw std::runtime_error(wrote.error);
+      }
+      if (fp16_plane) {
+        const auto cast = LaunchGlimmerCastKvRing(
+            stage_k, stage_kf16, config.num_key_value_heads, config.head_dim,
+            stage_rows, stage_plane_stride, old_rows, stage_rows, 0U,
+            arena_.stream);
+        if (!cast.ok) {
+          throw std::runtime_error(
+              cast.error != nullptr ? cast.error
+                                    : "glimmer prefill fp16 kv cast failed");
+        }
+      }
+      if (fp16_plane) {
+        const auto wmma_workspace =
+            arena_.GetScratchView(arena_.GetMaxBatch()).ffn;
+        attn = LaunchGlimmerWmmaPrefillAttention(
+            arena_.d_q, arena_.d_ssm_gate, stage_kf16, stage_vf16,
+            arena_.d_ssm_out, /*layer=*/0U, old_rows, batch32, window,
+            stage_rows, config.num_attention_heads,
+            config.num_key_value_heads, config.head_dim, batch * attention,
+            batch * attention, stage_plane_stride, batch * attention,
+            wmma_workspace.gate, wmma_workspace.up, arena_.stream);
+        if (!attn.ok) {
+          attn = LaunchGlimmerSharedAttention(
+              arena_.d_q, arena_.d_ssm_gate, stage_kf16, stage_vf16,
+              arena_.d_ssm_out, /*layer=*/0U, old_rows, batch32, window,
+              stage_rows, config.num_attention_heads,
+              config.num_key_value_heads, config.head_dim, batch * attention,
+              batch * attention, stage_plane_stride, batch * attention,
+              arena_.stream);
+        }
+      } else {
+        attn = LaunchGlimmerPrefillAttention(
+            arena_.d_q, arena_.d_ssm_gate, stage_k, stage_v,
+            arena_.d_ssm_out, /*layer=*/0U, old_rows, batch32, window,
+            stage_rows, config.num_attention_heads,
+            config.num_key_value_heads, config.head_dim, batch * attention,
+            batch * attention, stage_plane_stride, batch * attention,
+            arena_.stream);
+      }
+      const std::uint32_t commit_count =
+          static_cast<std::uint32_t>(std::min<std::size_t>(batch, layer_rows));
+      const std::uint32_t commit_start = end_pos32 - commit_count;
+      const std::uint32_t stage_row_begin =
+          old_rows + static_cast<std::uint32_t>(batch - commit_count);
+      const auto commit = LaunchGlimmerCommitKvRing(
+          stage_k, layer_k, fp16_plane ? layer_kf16 : nullptr,
+          config.num_key_value_heads, config.head_dim, stage_rows,
+          layer_rows, stage_plane_stride, plane, commit_start, commit_count,
+          stage_row_begin, arena_.stream);
+      if (!commit.ok) {
+        throw std::runtime_error(
+            commit.error != nullptr ? commit.error
+                                    : "glimmer prefill kv ring commit failed");
       }
     } else {
-      attn = LaunchGlimmerPrefillAttention(
-          arena_.d_q, arena_.d_ssm_gate, arena_.d_kv_cache, v_cache,
-          arena_.d_ssm_out, layer_index, start_pos,
-          static_cast<std::uint32_t>(batch), config.LayerSwaWindow(layer_index),
-          arena_.GetMaxContext(), config.num_attention_heads,
-          config.num_key_value_heads, config.head_dim, batch * attention,
-          batch * attention, plane, batch * attention, arena_.stream);
+      const auto wrote = LaunchGlimmerBatchedWriteKv(
+          arena_.d_k, arena_.d_v, layer_k, layer_v, /*layer=*/0U, start_pos,
+          batch32, layer_rows, config.num_key_value_heads, config.head_dim,
+          batch * kv, plane, arena_.stream);
+      if (!wrote.ok) {
+        throw std::runtime_error(wrote.error);
+      }
+      if (fp16_plane) {
+        const auto cast = LaunchGlimmerCastKvRing(
+            layer_k, layer_kf16, config.num_key_value_heads, config.head_dim,
+            layer_rows, plane, start_pos, end_pos32, 0U, arena_.stream);
+        if (!cast.ok) {
+          throw std::runtime_error(
+              cast.error != nullptr ? cast.error
+                                    : "glimmer prefill fp16 kv cast failed");
+        }
+      }
+      if (GlimmerKv8Layer(weights_, layer_index, arena_)) {
+        const std::size_t legacy_plane =
+            arena_.GetLegacyAttentionKvPlaneElements();
+        const auto quant = LaunchFlintKv8QuantLocal(
+            layer_k, layer_v, arena_.d_flint_kv8_values,
+            arena_.d_flint_kv8_scales, layer_index, layer_rows, layer_rows,
+            config.num_key_value_heads, config.head_dim, start_pos, end_pos32,
+            legacy_plane, legacy_plane / config.head_dim, arena_.stream);
+        if (!quant.ok) {
+          throw std::runtime_error(
+              quant.error != nullptr ? quant.error
+                                     : "glimmer prefill int8 kv quant failed");
+        }
+      }
+      if (fp16_plane) {
+        const auto wmma_workspace =
+            arena_.GetScratchView(arena_.GetMaxBatch()).ffn;
+        attn = LaunchGlimmerWmmaPrefillAttention(
+            arena_.d_q, arena_.d_ssm_gate, layer_kf16, layer_vf16,
+            arena_.d_ssm_out, /*layer=*/0U, start_pos, batch32, window,
+            layer_rows, config.num_attention_heads,
+            config.num_key_value_heads, config.head_dim, batch * attention,
+            batch * attention, plane, batch * attention,
+            wmma_workspace.gate, wmma_workspace.up, arena_.stream);
+        if (!attn.ok) {
+          attn = LaunchGlimmerSharedAttention(
+              arena_.d_q, arena_.d_ssm_gate, layer_kf16, layer_vf16,
+              arena_.d_ssm_out, /*layer=*/0U, start_pos, batch32, window,
+              layer_rows, config.num_attention_heads,
+              config.num_key_value_heads, config.head_dim, batch * attention,
+              batch * attention, plane, batch * attention, arena_.stream);
+        }
+      } else {
+        attn = LaunchGlimmerPrefillAttention(
+            arena_.d_q, arena_.d_ssm_gate, layer_k, layer_v,
+            arena_.d_ssm_out, /*layer=*/0U, start_pos, batch32, window,
+            layer_rows, config.num_attention_heads,
+            config.num_key_value_heads, config.head_dim, batch * attention,
+            batch * attention, plane, batch * attention, arena_.stream);
+      }
     }
     if (!attn.ok) {
       throw std::runtime_error(attn.error);
@@ -1312,6 +1471,7 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
   if (arena_.d_kv_cache == nullptr) {
     throw std::runtime_error("muse-glimmer requires fp32 KV");
   }
+  glimmer_ring_backup_valid_ = false;
   const std::size_t rows = candidate_tokens.size();
   if (start_pos > arena_.GetMaxContext() ||
       rows > arena_.GetMaxContext() - start_pos) {
@@ -1396,16 +1556,125 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
   const std::uint32_t rotary_dim = config.rotary_dim;
   const float rope_theta = config.rope_theta;
   const std::size_t plane = arena_.GetAttentionKvPlaneElements();
-  float* v_cache = arena_.d_kv_cache + plane;
+  const std::size_t legacy_plane = arena_.GetLegacyAttentionKvPlaneElements();
   void* const k_f16 = arena_.d_glimmer_kv_f16;
-  void* const v_f16 =
-      k_f16 == nullptr ? nullptr
-                       : static_cast<std::uint16_t*>(k_f16) + plane;
-  const std::size_t per_layer_kv =
-      static_cast<std::size_t>(max_ctx) * kv_heads * head_dim;
-  const std::uint32_t plane_layers =
-      per_layer_kv == 0U ? 0U
-                         : static_cast<std::uint32_t>(plane / per_layer_kv);
+  std::vector<const void*> ring_backup_k16(
+      static_cast<std::size_t>(config.num_layers), nullptr);
+  std::vector<const void*> ring_backup_v16(
+      static_cast<std::size_t>(config.num_layers), nullptr);
+  // Muse Glimmer ring rollback: speculative verification writes every
+  // candidate row into its sliding-window slot; remember the slots it
+  // overwrites so CommitVerificationChunk can restore rejected rows. One
+  // batched launch covers every ring layer (a per-layer launch costs more
+  // than the copy on this GPU).
+  if (rows > 1U) {
+    std::uint32_t ring_layers = 0;
+    for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+      if (arena_.LayerKvRing(l)) {
+        ++ring_layers;
+      }
+    }
+    if (ring_layers != 0U) {
+      const std::size_t backup_row_elems = rows * kv;
+      const std::size_t backup_layer_bytes =
+          backup_row_elems *
+          (2U * sizeof(float) + 2U * sizeof(std::uint16_t));
+      const std::size_t backup_need =
+          static_cast<std::size_t>(ring_layers) * backup_layer_bytes;
+      if (glimmer_ring_backup_bytes_ < backup_need) {
+        void* backup = nullptr;
+        if (hipMalloc(&backup, backup_need) != hipSuccess) {
+          throw std::runtime_error("glimmer ring backup allocation failed");
+        }
+        d_glimmer_ring_backup_.reset(backup);
+        glimmer_ring_backup_bytes_ = backup_need;
+      }
+      const std::size_t descriptor_bytes =
+          static_cast<std::size_t>(ring_layers) *
+          sizeof(GlimmerRingBackupLayer);
+      if (glimmer_ring_backup_layers_bytes_ < descriptor_bytes) {
+        void* descriptors = nullptr;
+        if (hipMalloc(&descriptors, descriptor_bytes) != hipSuccess) {
+          throw std::runtime_error(
+              "glimmer ring backup descriptor allocation failed");
+        }
+        d_glimmer_ring_backup_layers_.reset(descriptors);
+        glimmer_ring_backup_layers_bytes_ = descriptor_bytes;
+      }
+      std::vector<GlimmerRingBackupLayer> ring_descriptors;
+      ring_descriptors.reserve(ring_layers);
+      for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+        if (!arena_.LayerKvRing(l)) {
+          continue;
+        }
+        const std::uint32_t layer_rows = arena_.LayerKvRows(l);
+        const std::size_t layer_base = arena_.LayerKvBase(l);
+        float* const layer_k = arena_.d_kv_cache + layer_base;
+        float* const layer_v = layer_k + plane;
+        void* const layer_kf16 =
+            k_f16 == nullptr
+                ? nullptr
+                : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                     layer_base);
+        void* const layer_vf16 =
+            k_f16 == nullptr
+                ? nullptr
+                : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                     layer_base + plane);
+        const bool backup_f16 =
+            GlimmerKv16Layer(weights_, l, arena_) && layer_kf16 != nullptr &&
+            layer_vf16 != nullptr;
+        char* const layer_backup =
+            static_cast<char*>(d_glimmer_ring_backup_.get()) +
+            ring_descriptors.size() * backup_layer_bytes;
+        float* const backup_k = reinterpret_cast<float*>(layer_backup);
+        float* const backup_v = backup_k + backup_row_elems;
+        std::uint16_t* const backup_k16 =
+            reinterpret_cast<std::uint16_t*>(backup_v + backup_row_elems);
+        std::uint16_t* const backup_v16 = backup_k16 + backup_row_elems;
+        ring_backup_k16[l] = backup_f16 ? backup_k16 : nullptr;
+        ring_backup_v16[l] = backup_f16 ? backup_v16 : nullptr;
+        GlimmerRingBackupLayer desc{};
+        desc.ring_k_f32 = layer_k;
+        desc.ring_v_f32 = layer_v;
+        desc.ring_k_f16 = backup_f16 ? layer_kf16 : nullptr;
+        desc.ring_v_f16 = backup_f16 ? layer_vf16 : nullptr;
+        desc.backup_k_f32 = backup_k;
+        desc.backup_v_f32 = backup_v;
+        desc.backup_k_f16 =
+            backup_f16 ? static_cast<void*>(backup_k16) : nullptr;
+        desc.backup_v_f16 =
+            backup_f16 ? static_cast<void*>(backup_v16) : nullptr;
+        desc.ring_rows = layer_rows;
+        desc.reserved = 0U;
+        ring_descriptors.push_back(desc);
+      }
+      if (ring_descriptors.size() != ring_layers) {
+        throw std::runtime_error("glimmer ring backup layer count mismatch");
+      }
+      if (hipMemcpyAsync(d_glimmer_ring_backup_layers_.get(),
+                         ring_descriptors.data(), descriptor_bytes,
+                         hipMemcpyHostToDevice, arena_.stream) != hipSuccess) {
+        throw std::runtime_error("glimmer ring backup descriptor copy failed");
+      }
+      const auto saved = LaunchGlimmerRingBackupSave(
+          static_cast<const GlimmerRingBackupLayer*>(
+              d_glimmer_ring_backup_layers_.get()),
+          ring_layers, kv_heads, head_dim, start_pos,
+          static_cast<std::uint32_t>(rows), /*backup_row_offset=*/0U,
+          arena_.stream);
+      if (!saved.ok) {
+        throw std::runtime_error(saved.error != nullptr
+                                     ? saved.error
+                                     : "glimmer verify ring backup failed");
+      }
+      glimmer_ring_backup_start_ = start_pos;
+      glimmer_ring_backup_rows_ = static_cast<std::uint32_t>(rows);
+      glimmer_ring_backup_kv_ = static_cast<std::uint32_t>(kv);
+      glimmer_ring_backup_layers_ = ring_layers;
+      glimmer_ring_backup_valid_ = true;
+    }
+  }
 
   // the split-K kernel reads the position from device memory. Rows'
   // positions (start_pos + r) are layer-independent, so copy them once here
@@ -1497,105 +1766,106 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
                                      : "glimmer verify k rope failed");
       }
     }
-    const auto wrote = LaunchGlimmerBatchedWriteKv(
-        scratch.attention.k.data(), scratch.attention.v.data(),
-        arena_.d_kv_cache, v_cache, l, start_pos,
-        static_cast<std::uint32_t>(rows), max_ctx, kv_heads, head_dim,
-        rows * kv, plane, arena_.stream);
-    if (!wrote.ok) {
-      throw std::runtime_error(wrote.error != nullptr
-                                   ? wrote.error
-                                   : "glimmer verify kv write failed");
-    }
-    if (kv8_layer) {
-      for (std::size_t r = 0; r < rows; ++r) {
-        const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(r);
-        const auto wrote8 = LaunchFlintWriteKvI8(
-            scratch.attention.k.data() + r * kv,
-            scratch.attention.v.data() + r * kv, arena_.d_flint_kv8_values,
-            arena_.d_flint_kv8_scales, l, pos, max_ctx, kv_heads, head_dim,
-            plane, plane / head_dim, arena_.stream);
-        if (!wrote8.ok) {
-          throw std::runtime_error(wrote8.error != nullptr
-                                       ? wrote8.error
-                                       : "glimmer verify int8 kv write failed");
-        }
-      }
-    }
-    // fp16 KV mirror (every layer, switch on): cast these rows into the
-    // token-major mirror right after the fp32 write, so verify attention
-    // reads the half-width plane (rows r >= 0 are all visible to later rows'
-    // causal span).
+    const std::uint32_t window = config.LayerSwaWindow(l);
+    const bool ring_layer = arena_.LayerKvRing(l);
+    const std::uint32_t layer_rows = arena_.LayerKvRows(l);
+    const std::size_t layer_base = arena_.LayerKvBase(l);
+    float* const layer_k = arena_.d_kv_cache + layer_base;
+    float* const layer_v = layer_k + plane;
+    void* const layer_kf16 =
+        k_f16 == nullptr
+            ? nullptr
+            : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                 layer_base);
+    void* const layer_vf16 =
+        k_f16 == nullptr
+            ? nullptr
+            : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                 layer_base + plane);
     const bool kv16_layer = GlimmerKv16Layer(weights_, l, arena_);
-    if (kv16_layer) {
-      const auto cast = LaunchGlimmerCastKvFp16Range(
-          arena_.d_kv_cache, k_f16, /*layers=*/1, max_ctx, kv_heads, head_dim,
-          start_pos, start_pos + static_cast<std::uint32_t>(rows),
-          arena_.stream, l, plane_layers);
-      if (!cast.ok) {
-        throw std::runtime_error(cast.error != nullptr
-                                     ? cast.error
-                                     : "glimmer verify fp16 kv cast failed");
-      }
-    }
-    // Rows 2..8 with split-K on take the one-launch rows form
-    // (bitwise the per-row loop). Single rows, wider verifies or the switch
-    // off keep the per-row path below; int8 shadow layers keep it too (the
-    // int8 reader has no rows form). The arena's split-K partial holds
-    // kFlintAttnPartialSplits splits, room for 8 rows of up to 128. The
-    // fp16 mirror's rows form reads positions from the device array, so it
-    // needs the batched position copy.
-    const bool rows_form = rows >= 2 && rows <= 8 && !kv8_layer &&
-                           GlimmerVerifyAttnRowsOn() &&
-                           GlimmerUseSplitK(weights_) &&
-                           arena_.d_lfm2_attn_partial != nullptr &&
-                           (!kv16_layer || pos_batched);
+    const std::uint32_t ring_rows = ring_layer ? layer_rows : 0U;
     const std::uint32_t layer_splits =
-        config.LayerSwaWindow(l) == 0U
+        window == 0U
             ? (kv16_layer ? FlintSplitsFullKv16() : FlintSplitsFull())
             : FlintSplitsSwa();
-    if (rows_form) {
-      // verify calls exactly what decode calls. Glimmer has
-      // no sinks; the gate folds after the combine, as in the decode step.
-      FlintLaunchStatus split{false, nullptr};
-      if (kv16_layer) {
-        split = LaunchFlintDecodeAttentionF16Rows(
-            scratch.attention.q.data(), k_f16, v_f16,
-            scratch.ssm.out.data(), l, arena_.d_glimmer_split_pos,
-            static_cast<std::uint32_t>(rows), config.LayerSwaWindow(l), max_ctx,
-            heads, kv_heads, head_dim, layer_splits, arena_.d_lfm2_attn_partial,
-            nullptr, arena_.stream);
+    if (ring_layer) {
+      const bool ring_rows_form =
+          rows >= 2 && rows <= 8 && !kv8_layer && GlimmerVerifyAttnRowsOn() &&
+          GlimmerUseSplitK(weights_) && kv16_layer && pos_batched &&
+          arena_.d_lfm2_attn_partial != nullptr &&
+          glimmer_ring_backup_valid_ &&
+          glimmer_ring_backup_start_ == start_pos &&
+          glimmer_ring_backup_rows_ == static_cast<std::uint32_t>(rows) &&
+          ring_backup_k16[l] != nullptr && ring_backup_v16[l] != nullptr;
+      if (ring_rows_form) {
+        // Batched ring write and cast, then one rows-form split/combine
+        // attention over all rows; overwritten ring rows come from backup.
+        const auto wrote = LaunchGlimmerBatchedWriteKv(
+            scratch.attention.k.data(), scratch.attention.v.data(), layer_k,
+            layer_v, /*layer=*/0U, start_pos, static_cast<std::uint32_t>(rows),
+            layer_rows, kv_heads, head_dim, rows * kv, plane, arena_.stream,
+            ring_rows);
+        if (!wrote.ok) {
+          throw std::runtime_error(wrote.error != nullptr
+                                       ? wrote.error
+                                       : "glimmer verify kv ring write failed");
+        }
+        const auto cast = LaunchGlimmerCastKvRing(
+            layer_k, layer_kf16, kv_heads, head_dim, layer_rows, plane,
+            start_pos, start_pos + static_cast<std::uint32_t>(rows), ring_rows,
+            arena_.stream);
+        if (!cast.ok) {
+          throw std::runtime_error(
+              cast.error != nullptr ? cast.error
+                                    : "glimmer verify fp16 kv ring cast failed");
+        }
+        const auto split = LaunchFlintDecodeAttentionF16Rows(
+            scratch.attention.q.data(), layer_kf16, layer_vf16,
+            scratch.ssm.out.data(), /*layer=*/0U, arena_.d_glimmer_split_pos,
+            static_cast<std::uint32_t>(rows), window, layer_rows, heads,
+            kv_heads, head_dim, layer_splits, arena_.d_lfm2_attn_partial,
+            nullptr, arena_.stream, ring_backup_k16[l], ring_backup_v16[l],
+            start_pos, static_cast<std::uint32_t>(rows));
+        if (!split.ok) {
+          throw std::runtime_error(split.error != nullptr
+                                       ? split.error
+                                       : "glimmer verify rows attention failed");
+        }
+        const auto gated = LaunchGlimmerBatchedApplyAttnGate(
+            scratch.ssm.out.data(), scratch.ssm.gate.data(),
+            static_cast<std::uint32_t>(rows), heads, head_dim, arena_.stream);
+        if (!gated.ok) {
+          throw std::runtime_error(gated.error != nullptr
+                                       ? gated.error
+                                       : "glimmer verify attn gate failed");
+        }
       } else {
-        split = LaunchFlintDecodeAttentionRows(
-            scratch.attention.q.data(), arena_.d_kv_cache, v_cache,
-            scratch.ssm.out.data(), l, start_pos,
-            static_cast<std::uint32_t>(rows), config.LayerSwaWindow(l), max_ctx,
-            heads, kv_heads, head_dim, layer_splits, arena_.d_lfm2_attn_partial,
-            nullptr, arena_.stream);
-      }
-      if (!split.ok) {
-        throw std::runtime_error(split.error != nullptr
-                                     ? split.error
-                                     : "glimmer verify rows attention failed");
-      }
-      const auto gated = LaunchGlimmerBatchedApplyAttnGate(
-          scratch.ssm.out.data(), scratch.ssm.gate.data(),
-          static_cast<std::uint32_t>(rows), heads, head_dim, arena_.stream);
-      if (!gated.ok) {
-        throw std::runtime_error(gated.error != nullptr
-                                     ? gated.error
-                                     : "glimmer verify attn gate failed");
-      }
-    } else {
-      // verify calls exactly what decode calls. With split-K
-      // on, each row attends through the flint kernel with its own position
-      // word. positions were copied once before the layer loop, so
-      // pass &d_pos[r] (same in-stream reuse argument: the row's kernel
-      // runs before any later copy is queued). Glimmer has no sinks;
-      // the gate folds after the combine, as in the decode step.
+      // Sliding ring: process rows ascending; each row's write and fp16
+      // cast complete before the next row may overwrite its oldest slot.
       for (std::size_t r = 0; r < rows; ++r) {
         const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(r);
-        float* q = scratch.attention.q.data() + r * attn;
+        const auto wrote = LaunchGlimmerWriteKv(
+            scratch.attention.k.data() + r * kv,
+            scratch.attention.v.data() + r * kv, layer_k, layer_v,
+            /*layer=*/0U, pos, layer_rows, kv_heads, head_dim, kv, plane,
+            arena_.stream, ring_rows);
+        if (!wrote.ok) {
+          throw std::runtime_error(wrote.error != nullptr
+                                       ? wrote.error
+                                       : "glimmer verify kv ring write failed");
+        }
+        if (kv16_layer) {
+          const auto cast = LaunchGlimmerCastKvRing(
+              layer_k, layer_kf16, kv_heads, head_dim, layer_rows, plane, pos,
+              pos + 1U, ring_rows, arena_.stream);
+          if (!cast.ok) {
+            throw std::runtime_error(
+                cast.error != nullptr ? cast.error
+                                      : "glimmer verify fp16 kv ring cast failed");
+          }
+        }
+        float* const q = scratch.attention.q.data() + r * attn;
+        float* const gate_row = scratch.ssm.gate.data() + r * attn;
         if (GlimmerUseSplitK(weights_) &&
             arena_.d_glimmer_split_pos != nullptr &&
             arena_.d_lfm2_attn_partial != nullptr) {
@@ -1613,26 +1883,15 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
           FlintLaunchStatus split{false, nullptr};
           if (kv16_layer) {
             split = LaunchFlintDecodeAttentionF16(
-                q, k_f16, v_f16, scratch.ssm.out.data() + r * attn, l, d_pos,
-                config.LayerSwaWindow(l), max_ctx, heads, kv_heads, head_dim,
-                layer_splits, arena_.d_lfm2_attn_partial, nullptr,
-                arena_.stream);
-          } else if (kv8_layer) {
-            const void* k_i8 = arena_.d_flint_kv8_values;
-            const void* v_i8 = static_cast<const std::int8_t*>(k_i8) + plane;
-            const float* k_sc = arena_.d_flint_kv8_scales;
-            const float* v_sc = k_sc + plane / head_dim;
-            split = LaunchFlintDecodeAttentionI8(
-                q, k_i8, k_sc, v_i8, v_sc, scratch.ssm.out.data() + r * attn,
-                l, d_pos, config.LayerSwaWindow(l), max_ctx, heads, kv_heads,
-                head_dim, layer_splits, arena_.d_lfm2_attn_partial, nullptr,
-                arena_.stream);
+                q, layer_kf16, layer_vf16,
+                scratch.ssm.out.data() + r * attn, /*layer=*/0U, d_pos, window,
+                layer_rows, heads, kv_heads, head_dim, layer_splits,
+                arena_.d_lfm2_attn_partial, nullptr, arena_.stream);
           } else {
             split = LaunchFlintDecodeAttention(
-                q, arena_.d_kv_cache, v_cache,
-                scratch.ssm.out.data() + r * attn, l, d_pos,
-                config.LayerSwaWindow(l), max_ctx, heads, kv_heads, head_dim,
-                layer_splits, arena_.d_lfm2_attn_partial, nullptr,
+                q, layer_k, layer_v, scratch.ssm.out.data() + r * attn,
+                /*layer=*/0U, d_pos, window, layer_rows, heads, kv_heads,
+                head_dim, layer_splits, arena_.d_lfm2_attn_partial, nullptr,
                 arena_.stream);
           }
           if (!split.ok) {
@@ -1641,8 +1900,7 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
                                          : "glimmer verify split-K failed");
           }
           const auto gated = LaunchGlimmerApplyAttnGate(
-              scratch.ssm.out.data() + r * attn,
-              scratch.ssm.gate.data() + r * attn, heads, head_dim,
+              scratch.ssm.out.data() + r * attn, gate_row, heads, head_dim,
               arena_.stream);
           if (!gated.ok) {
             throw std::runtime_error(gated.error != nullptr
@@ -1651,14 +1909,157 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
           }
         } else {
           const auto attended = LaunchGlimmerWindowAttention(
-              q, scratch.ssm.gate.data() + r * attn, arena_.d_kv_cache, v_cache,
-              scratch.ssm.out.data() + r * attn, l, pos,
-              config.LayerSwaWindow(l), max_ctx, heads, kv_heads, head_dim,
-              attn, attn, plane, attn, arena_.stream);
+              q, gate_row, layer_k, layer_v,
+              scratch.ssm.out.data() + r * attn, /*layer=*/0U, pos, window,
+              layer_rows, heads, kv_heads, head_dim, attn, attn, plane, attn,
+              arena_.stream, nullptr, ring_rows);
           if (!attended.ok) {
             throw std::runtime_error(
                 attended.error != nullptr ? attended.error
                                           : "glimmer verify attention failed");
+          }
+        }
+      }
+      }
+    } else {
+      const auto wrote = LaunchGlimmerBatchedWriteKv(
+          scratch.attention.k.data(), scratch.attention.v.data(), layer_k,
+          layer_v, /*layer=*/0U, start_pos, static_cast<std::uint32_t>(rows),
+          layer_rows, kv_heads, head_dim, rows * kv, plane, arena_.stream);
+      if (!wrote.ok) {
+        throw std::runtime_error(wrote.error != nullptr
+                                     ? wrote.error
+                                     : "glimmer verify kv write failed");
+      }
+      if (kv8_layer) {
+        for (std::size_t r = 0; r < rows; ++r) {
+          const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(r);
+          const auto wrote8 = LaunchFlintWriteKvI8(
+              scratch.attention.k.data() + r * kv,
+              scratch.attention.v.data() + r * kv, arena_.d_flint_kv8_values,
+              arena_.d_flint_kv8_scales, l, pos, max_ctx, kv_heads, head_dim,
+              legacy_plane, legacy_plane / head_dim, arena_.stream);
+          if (!wrote8.ok) {
+            throw std::runtime_error(wrote8.error != nullptr
+                                         ? wrote8.error
+                                         : "glimmer verify int8 kv write failed");
+          }
+        }
+      }
+      if (kv16_layer) {
+        const auto cast = LaunchGlimmerCastKvRing(
+            layer_k, layer_kf16, kv_heads, head_dim, layer_rows, plane,
+            start_pos, start_pos + static_cast<std::uint32_t>(rows), 0U,
+            arena_.stream);
+        if (!cast.ok) {
+          throw std::runtime_error(cast.error != nullptr
+                                       ? cast.error
+                                       : "glimmer verify fp16 kv cast failed");
+        }
+      }
+      const bool rows_form = rows >= 2 && rows <= 8 && !kv8_layer &&
+                             GlimmerVerifyAttnRowsOn() &&
+                             GlimmerUseSplitK(weights_) &&
+                             arena_.d_lfm2_attn_partial != nullptr &&
+                             (!kv16_layer || pos_batched);
+      if (rows_form) {
+        FlintLaunchStatus split{false, nullptr};
+        if (kv16_layer) {
+          split = LaunchFlintDecodeAttentionF16Rows(
+              scratch.attention.q.data(), layer_kf16, layer_vf16,
+              scratch.ssm.out.data(), /*layer=*/0U, arena_.d_glimmer_split_pos,
+              static_cast<std::uint32_t>(rows), window, layer_rows, heads,
+              kv_heads, head_dim, layer_splits, arena_.d_lfm2_attn_partial,
+              nullptr, arena_.stream);
+        } else {
+          split = LaunchFlintDecodeAttentionRows(
+              scratch.attention.q.data(), layer_k, layer_v,
+              scratch.ssm.out.data(), /*layer=*/0U, start_pos,
+              static_cast<std::uint32_t>(rows), window, layer_rows, heads,
+              kv_heads, head_dim, layer_splits, arena_.d_lfm2_attn_partial,
+              nullptr, arena_.stream);
+        }
+        if (!split.ok) {
+          throw std::runtime_error(split.error != nullptr
+                                       ? split.error
+                                       : "glimmer verify rows attention failed");
+        }
+        const auto gated = LaunchGlimmerBatchedApplyAttnGate(
+            scratch.ssm.out.data(), scratch.ssm.gate.data(),
+            static_cast<std::uint32_t>(rows), heads, head_dim, arena_.stream);
+        if (!gated.ok) {
+          throw std::runtime_error(gated.error != nullptr
+                                       ? gated.error
+                                       : "glimmer verify attn gate failed");
+        }
+      } else {
+        for (std::size_t r = 0; r < rows; ++r) {
+          const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(r);
+          float* q = scratch.attention.q.data() + r * attn;
+          if (GlimmerUseSplitK(weights_) &&
+              arena_.d_glimmer_split_pos != nullptr &&
+              arena_.d_lfm2_attn_partial != nullptr) {
+            std::uint32_t* d_pos = arena_.d_glimmer_split_pos;
+            if (!pos_batched) {
+              if (hipMemcpyAsync(arena_.d_glimmer_split_pos, &pos,
+                                 sizeof(pos), hipMemcpyHostToDevice,
+                                 arena_.stream) != hipSuccess) {
+                throw std::runtime_error(
+                    "glimmer verify split-K pos copy failed");
+              }
+            } else {
+              d_pos = arena_.d_glimmer_split_pos + r;
+            }
+            FlintLaunchStatus split{false, nullptr};
+            if (kv16_layer) {
+              split = LaunchFlintDecodeAttentionF16(
+                  q, layer_kf16, layer_vf16,
+                  scratch.ssm.out.data() + r * attn, /*layer=*/0U, d_pos,
+                  window, layer_rows, heads, kv_heads, head_dim, layer_splits,
+                  arena_.d_lfm2_attn_partial, nullptr, arena_.stream);
+            } else if (kv8_layer) {
+              const void* k_i8 = arena_.d_flint_kv8_values;
+              const void* v_i8 =
+                  static_cast<const std::int8_t*>(k_i8) + legacy_plane;
+              const float* k_sc = arena_.d_flint_kv8_scales;
+              const float* v_sc = k_sc + legacy_plane / head_dim;
+              split = LaunchFlintDecodeAttentionI8(
+                  q, k_i8, k_sc, v_i8, v_sc, scratch.ssm.out.data() + r * attn,
+                  l, d_pos, window, max_ctx, heads, kv_heads, head_dim,
+                  layer_splits, arena_.d_lfm2_attn_partial, nullptr,
+                  arena_.stream);
+            } else {
+              split = LaunchFlintDecodeAttention(
+                  q, layer_k, layer_v, scratch.ssm.out.data() + r * attn,
+                  /*layer=*/0U, d_pos, window, layer_rows, heads, kv_heads,
+                  head_dim, layer_splits, arena_.d_lfm2_attn_partial, nullptr,
+                  arena_.stream);
+            }
+            if (!split.ok) {
+              throw std::runtime_error(split.error != nullptr
+                                           ? split.error
+                                           : "glimmer verify split-K failed");
+            }
+            const auto gated = LaunchGlimmerApplyAttnGate(
+                scratch.ssm.out.data() + r * attn,
+                scratch.ssm.gate.data() + r * attn, heads, head_dim,
+                arena_.stream);
+            if (!gated.ok) {
+              throw std::runtime_error(gated.error != nullptr
+                                           ? gated.error
+                                           : "glimmer verify attn gate failed");
+            }
+          } else {
+            const auto attended = LaunchGlimmerWindowAttention(
+                q, scratch.ssm.gate.data() + r * attn, layer_k, layer_v,
+                scratch.ssm.out.data() + r * attn, /*layer=*/0U, pos, window,
+                layer_rows, heads, kv_heads, head_dim, attn, attn, plane, attn,
+                arena_.stream, nullptr, 0U);
+            if (!attended.ok) {
+              throw std::runtime_error(
+                  attended.error != nullptr ? attended.error
+                                            : "glimmer verify attention failed");
+            }
           }
         }
       }
@@ -1948,6 +2349,135 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
     }
   }
 
+  // Muse Glimmer ring rollback per session: verification with more than one
+  // candidate row writes every row into its sliding-window slot; remember
+  // the slots each session overwrites so CommitVerificationChunk can restore
+  // rejected rows. Single-row items (batched decode) commit their row and
+  // need no backup.
+  std::array<std::vector<const void*>, 8> ring_backup_k16;
+  std::array<std::vector<const void*>, 8> ring_backup_v16;
+  for (std::size_t index = 0; index < items.size(); ++index) {
+    auto& executor = *items[index].executor;
+    auto& item_arena = executor.arena_;
+    executor.glimmer_ring_backup_valid_ = false;
+    ring_backup_k16[index].assign(
+        static_cast<std::size_t>(config.num_layers), nullptr);
+    ring_backup_v16[index].assign(
+        static_cast<std::size_t>(config.num_layers), nullptr);
+    const std::size_t count = items[index].tokens.size();
+    if (count <= 1U) {
+      continue;
+    }
+    std::uint32_t ring_layers = 0;
+    for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+      if (item_arena.LayerKvRing(l)) {
+        ++ring_layers;
+      }
+    }
+    if (ring_layers == 0U) {
+      continue;
+    }
+    const std::size_t backup_row_elems = count * kv;
+    const std::size_t backup_layer_bytes =
+        backup_row_elems *
+        (2U * sizeof(float) + 2U * sizeof(std::uint16_t));
+    const std::size_t backup_need =
+        static_cast<std::size_t>(ring_layers) * backup_layer_bytes;
+    if (executor.glimmer_ring_backup_bytes_ < backup_need) {
+      void* backup = nullptr;
+      if (hipMalloc(&backup, backup_need) != hipSuccess) {
+        throw std::runtime_error("glimmer ring backup allocation failed");
+      }
+      executor.d_glimmer_ring_backup_.reset(backup);
+      executor.glimmer_ring_backup_bytes_ = backup_need;
+    }
+    const std::size_t descriptor_bytes =
+        static_cast<std::size_t>(ring_layers) *
+        sizeof(GlimmerRingBackupLayer);
+    if (executor.glimmer_ring_backup_layers_bytes_ < descriptor_bytes) {
+      void* descriptors = nullptr;
+      if (hipMalloc(&descriptors, descriptor_bytes) != hipSuccess) {
+        throw std::runtime_error(
+            "glimmer ring backup descriptor allocation failed");
+      }
+      executor.d_glimmer_ring_backup_layers_.reset(descriptors);
+      executor.glimmer_ring_backup_layers_bytes_ = descriptor_bytes;
+    }
+    const std::size_t plane = item_arena.GetAttentionKvPlaneElements();
+    void* const k_f16 = item_arena.d_glimmer_kv_f16;
+    std::vector<GlimmerRingBackupLayer> ring_descriptors;
+    ring_descriptors.reserve(ring_layers);
+    for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+      if (!item_arena.LayerKvRing(l)) {
+        continue;
+      }
+      const std::uint32_t layer_rows = item_arena.LayerKvRows(l);
+      const std::size_t layer_base = item_arena.LayerKvBase(l);
+      float* const layer_k = item_arena.d_kv_cache + layer_base;
+      float* const layer_v = layer_k + plane;
+      void* const layer_kf16 =
+          k_f16 == nullptr
+              ? nullptr
+              : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                   layer_base);
+      void* const layer_vf16 =
+          k_f16 == nullptr
+              ? nullptr
+              : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                   layer_base + plane);
+      const bool backup_f16 =
+          GlimmerKv16Layer(weights, l, item_arena) &&
+          layer_kf16 != nullptr && layer_vf16 != nullptr;
+      char* const layer_backup =
+          static_cast<char*>(executor.d_glimmer_ring_backup_.get()) +
+          ring_descriptors.size() * backup_layer_bytes;
+      float* const backup_k = reinterpret_cast<float*>(layer_backup);
+      float* const backup_v = backup_k + backup_row_elems;
+      std::uint16_t* const backup_k16 =
+          reinterpret_cast<std::uint16_t*>(backup_v + backup_row_elems);
+      std::uint16_t* const backup_v16 = backup_k16 + backup_row_elems;
+      ring_backup_k16[index][l] = backup_f16 ? backup_k16 : nullptr;
+      ring_backup_v16[index][l] = backup_f16 ? backup_v16 : nullptr;
+      GlimmerRingBackupLayer desc{};
+      desc.ring_k_f32 = layer_k;
+      desc.ring_v_f32 = layer_v;
+      desc.ring_k_f16 = backup_f16 ? layer_kf16 : nullptr;
+      desc.ring_v_f16 = backup_f16 ? layer_vf16 : nullptr;
+      desc.backup_k_f32 = backup_k;
+      desc.backup_v_f32 = backup_v;
+      desc.backup_k_f16 =
+          backup_f16 ? static_cast<void*>(backup_k16) : nullptr;
+      desc.backup_v_f16 =
+          backup_f16 ? static_cast<void*>(backup_v16) : nullptr;
+      desc.ring_rows = layer_rows;
+      desc.reserved = 0U;
+      ring_descriptors.push_back(desc);
+    }
+    if (ring_descriptors.size() != ring_layers) {
+      throw std::runtime_error("glimmer ring backup layer count mismatch");
+    }
+    if (hipMemcpyAsync(executor.d_glimmer_ring_backup_layers_.get(),
+                       ring_descriptors.data(), descriptor_bytes,
+                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+      throw std::runtime_error("glimmer ring backup descriptor copy failed");
+    }
+    const auto saved = LaunchGlimmerRingBackupSave(
+        static_cast<const GlimmerRingBackupLayer*>(
+            executor.d_glimmer_ring_backup_layers_.get()),
+        ring_layers, kv_heads, head_dim, items[index].position,
+        static_cast<std::uint32_t>(count), /*backup_row_offset=*/0U, stream);
+    if (!saved.ok) {
+      throw std::runtime_error(saved.error != nullptr
+                                   ? saved.error
+                                   : "glimmer verify ring backup failed");
+    }
+    executor.glimmer_ring_backup_start_ = items[index].position;
+    executor.glimmer_ring_backup_rows_ = static_cast<std::uint32_t>(count);
+    executor.glimmer_ring_backup_kv_ = static_cast<std::uint32_t>(kv);
+    executor.glimmer_ring_backup_layers_ = ring_layers;
+    executor.glimmer_ring_backup_valid_ = true;
+  }
+
   for (std::uint32_t l = 0; l < config.num_layers; ++l) {
     const auto& layer = weights.layers[l];
     if (layer.attn_q_norm.data == nullptr ||
@@ -1989,8 +2519,10 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
                                 static_cast<const float*>(layer.attn_k_norm.data),
                                 scratch.attention.k.data(), total, kv_heads,
                                 head_dim, eps, stream);
-    // Every item's K/V lands before any item's attention, per item against
-    // its own plane at its own start position.
+    // K/V writes land per item against its own plane and layout; sliding
+    // layers address their ring and run attention with the row's own write
+    // ordered ahead of it, full layers batch all items then attend.
+    const std::uint32_t window = config.LayerSwaWindow(l);
     std::array<bool, 8> kv8_layer{};
     std::array<bool, 8> kv16_layer{};
     for (std::size_t index = 0; index < items.size(); ++index) {
@@ -2001,7 +2533,25 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
       const std::uint32_t start_pos = item.position;
       const std::uint32_t item_max_ctx = item_arena.GetMaxContext();
       const std::size_t plane = item_arena.GetAttentionKvPlaneElements();
-      float* const v_cache = item_arena.d_kv_cache + plane;
+      const std::size_t legacy_plane =
+          item_arena.GetLegacyAttentionKvPlaneElements();
+      const bool ring_layer = item_arena.LayerKvRing(l);
+      const std::uint32_t layer_rows = item_arena.LayerKvRows(l);
+      const std::size_t layer_base = item_arena.LayerKvBase(l);
+      float* const layer_k = item_arena.d_kv_cache + layer_base;
+      float* const layer_v = layer_k + plane;
+      void* const k_f16 = item_arena.d_glimmer_kv_f16;
+      void* const layer_kf16 =
+          k_f16 == nullptr
+              ? nullptr
+              : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                   layer_base);
+      void* const layer_vf16 =
+          k_f16 == nullptr
+              ? nullptr
+              : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                   layer_base + plane);
+      const std::uint32_t ring_rows = ring_layer ? layer_rows : 0U;
       kv8_layer[index] = GlimmerKv8Layer(weights, l, item_arena);
       kv16_layer[index] = GlimmerKv16Layer(weights, l, item_arena);
       if (config.LayerUsesRope(l)) {
@@ -2024,11 +2574,169 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
                                        : "glimmer verify k rope failed");
         }
       }
+      if (ring_layer) {
+        const bool ring_rows_form =
+            count >= 2U && count <= 8U && !kv8_layer[index] &&
+            GlimmerVerifyAttnRowsOn() && GlimmerUseSplitK(weights) &&
+            kv16_layer[index] && pos_batched[index] &&
+            item_arena.d_lfm2_attn_partial != nullptr &&
+            item.executor->glimmer_ring_backup_valid_ &&
+            item.executor->glimmer_ring_backup_start_ == start_pos &&
+            item.executor->glimmer_ring_backup_rows_ ==
+                static_cast<std::uint32_t>(count) &&
+            ring_backup_k16[index][l] != nullptr &&
+            ring_backup_v16[index][l] != nullptr;
+        const std::uint32_t layer_splits =
+            window == 0U
+                ? (kv16_layer[index] ? FlintSplitsFullKv16()
+                                     : FlintSplitsFull())
+                : FlintSplitsSwa();
+        if (ring_rows_form) {
+          // Batched ring write and cast, then one rows-form split/combine
+          // attention over all rows; overwritten ring rows come from backup.
+          const auto wrote = LaunchGlimmerBatchedWriteKv(
+              scratch.attention.k.data() + offset * kv,
+              scratch.attention.v.data() + offset * kv, layer_k, layer_v,
+              /*layer=*/0U, start_pos, static_cast<std::uint32_t>(count),
+              layer_rows, kv_heads, head_dim, count * kv, plane, stream,
+              ring_rows);
+          if (!wrote.ok) {
+            throw std::runtime_error(
+                wrote.error != nullptr ? wrote.error
+                                       : "glimmer verify kv ring write failed");
+          }
+          const auto cast = LaunchGlimmerCastKvRing(
+              layer_k, layer_kf16, kv_heads, head_dim, layer_rows, plane,
+              start_pos, start_pos + static_cast<std::uint32_t>(count),
+              ring_rows, stream);
+          if (!cast.ok) {
+            throw std::runtime_error(
+                cast.error != nullptr
+                    ? cast.error
+                    : "glimmer verify fp16 kv ring cast failed");
+          }
+          const auto split = LaunchFlintDecodeAttentionF16Rows(
+              scratch.attention.q.data() + offset * attn, layer_kf16,
+              layer_vf16, scratch.ssm.out.data() + offset * attn,
+              /*layer=*/0U, item_arena.d_glimmer_split_pos,
+              static_cast<std::uint32_t>(count), window, layer_rows, heads,
+              kv_heads, head_dim, layer_splits, item_arena.d_lfm2_attn_partial,
+              nullptr, stream, ring_backup_k16[index][l],
+              ring_backup_v16[index][l], start_pos,
+              static_cast<std::uint32_t>(count));
+          if (!split.ok) {
+            throw std::runtime_error(
+                split.error != nullptr
+                    ? split.error
+                    : "glimmer verify rows attention failed");
+          }
+          const auto gated = LaunchGlimmerBatchedApplyAttnGate(
+              scratch.ssm.out.data() + offset * attn,
+              scratch.ssm.gate.data() + offset * attn,
+              static_cast<std::uint32_t>(count), heads, head_dim, stream);
+          if (!gated.ok) {
+            throw std::runtime_error(gated.error != nullptr
+                                         ? gated.error
+                                         : "glimmer verify attn gate failed");
+          }
+        } else {
+          // Sliding ring: process rows ascending; each row's write and fp16
+          // cast complete before the next row may overwrite its oldest slot.
+          for (std::size_t r = 0; r < count; ++r) {
+            const std::uint32_t pos =
+                start_pos + static_cast<std::uint32_t>(r);
+            const auto wrote = LaunchGlimmerWriteKv(
+                scratch.attention.k.data() + (offset + r) * kv,
+                scratch.attention.v.data() + (offset + r) * kv, layer_k,
+                layer_v, /*layer=*/0U, pos, layer_rows, kv_heads, head_dim, kv,
+                plane, stream, ring_rows);
+            if (!wrote.ok) {
+              throw std::runtime_error(
+                  wrote.error != nullptr
+                      ? wrote.error
+                      : "glimmer verify kv ring write failed");
+            }
+            if (kv16_layer[index]) {
+              const auto cast = LaunchGlimmerCastKvRing(
+                  layer_k, layer_kf16, kv_heads, head_dim, layer_rows, plane,
+                  pos, pos + 1U, ring_rows, stream);
+              if (!cast.ok) {
+                throw std::runtime_error(
+                    cast.error != nullptr
+                        ? cast.error
+                        : "glimmer verify fp16 kv ring cast failed");
+              }
+            }
+            const std::size_t row = offset + r;
+            float* const q = scratch.attention.q.data() + row * attn;
+            float* const gate_row = scratch.ssm.gate.data() + row * attn;
+            if (GlimmerUseSplitK(weights) &&
+                item_arena.d_glimmer_split_pos != nullptr &&
+                item_arena.d_lfm2_attn_partial != nullptr) {
+              std::uint32_t* d_pos = item_arena.d_glimmer_split_pos;
+              if (!pos_batched[index]) {
+                if (hipMemcpyAsync(item_arena.d_glimmer_split_pos, &pos,
+                                   sizeof(pos), hipMemcpyHostToDevice,
+                                   stream) != hipSuccess) {
+                  throw std::runtime_error(
+                      "glimmer verify split-K pos copy failed");
+                }
+              } else {
+                d_pos = item_arena.d_glimmer_split_pos + r;
+              }
+              FlintLaunchStatus split{false, nullptr};
+              if (kv16_layer[index]) {
+                split = LaunchFlintDecodeAttentionF16(
+                    q, layer_kf16, layer_vf16,
+                    scratch.ssm.out.data() + row * attn, /*layer=*/0U, d_pos,
+                    window, layer_rows, heads, kv_heads, head_dim,
+                    layer_splits, item_arena.d_lfm2_attn_partial, nullptr,
+                    stream);
+              } else {
+                split = LaunchFlintDecodeAttention(
+                    q, layer_k, layer_v,
+                    scratch.ssm.out.data() + row * attn, /*layer=*/0U, d_pos,
+                    window, layer_rows, heads, kv_heads, head_dim,
+                    layer_splits, item_arena.d_lfm2_attn_partial, nullptr,
+                    stream);
+              }
+              if (!split.ok) {
+                throw std::runtime_error(
+                    split.error != nullptr
+                        ? split.error
+                        : "glimmer verify split-K failed");
+              }
+              const auto gated = LaunchGlimmerApplyAttnGate(
+                  scratch.ssm.out.data() + row * attn, gate_row, heads,
+                  head_dim, stream);
+              if (!gated.ok) {
+                throw std::runtime_error(
+                    gated.error != nullptr
+                        ? gated.error
+                        : "glimmer verify attn gate failed");
+              }
+            } else {
+              const auto attended = LaunchGlimmerWindowAttention(
+                  q, gate_row, layer_k, layer_v,
+                  scratch.ssm.out.data() + row * attn, /*layer=*/0U, pos,
+                  window, layer_rows, heads, kv_heads, head_dim, attn, attn,
+                  plane, attn, stream, nullptr, ring_rows);
+              if (!attended.ok) {
+                throw std::runtime_error(
+                    attended.error != nullptr
+                        ? attended.error
+                        : "glimmer verify attention failed");
+              }
+            }
+          }
+        }
+        continue;
+      }
       const auto wrote = LaunchGlimmerBatchedWriteKv(
           scratch.attention.k.data() + offset * kv,
-          scratch.attention.v.data() + offset * kv, item_arena.d_kv_cache,
-          v_cache, l, start_pos, static_cast<std::uint32_t>(count),
-          item_max_ctx, kv_heads, head_dim, count * kv, plane, stream);
+          scratch.attention.v.data() + offset * kv, layer_k, layer_v,
+          /*layer=*/0U, start_pos, static_cast<std::uint32_t>(count),
+          layer_rows, kv_heads, head_dim, count * kv, plane, stream);
       if (!wrote.ok) {
         throw std::runtime_error(wrote.error != nullptr
                                      ? wrote.error
@@ -2041,8 +2749,8 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
               scratch.attention.k.data() + (offset + r) * kv,
               scratch.attention.v.data() + (offset + r) * kv,
               item_arena.d_flint_kv8_values, item_arena.d_flint_kv8_scales, l,
-              pos, item_max_ctx, kv_heads, head_dim, plane, plane / head_dim,
-              stream);
+              pos, item_max_ctx, kv_heads, head_dim, legacy_plane,
+              legacy_plane / head_dim, stream);
           if (!wrote8.ok) {
             throw std::runtime_error(
                 wrote8.error != nullptr ? wrote8.error
@@ -2051,16 +2759,10 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
         }
       }
       if (kv16_layer[index]) {
-        const std::size_t per_layer_kv =
-            static_cast<std::size_t>(item_max_ctx) * kv_heads * head_dim;
-        const std::uint32_t plane_layers =
-            per_layer_kv == 0U ? 0U
-                               : static_cast<std::uint32_t>(plane / per_layer_kv);
-        const auto cast = LaunchGlimmerCastKvFp16Range(
-            item_arena.d_kv_cache, item_arena.d_glimmer_kv_f16, /*layers=*/1,
-            item_max_ctx, kv_heads, head_dim, start_pos,
-            start_pos + static_cast<std::uint32_t>(count), stream, l,
-            plane_layers);
+        const auto cast = LaunchGlimmerCastKvRing(
+            layer_k, layer_kf16, kv_heads, head_dim, layer_rows, plane,
+            start_pos, start_pos + static_cast<std::uint32_t>(count), 0U,
+            stream);
         if (!cast.ok) {
           throw std::runtime_error(cast.error != nullptr
                                        ? cast.error
@@ -2071,22 +2773,37 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
     for (std::size_t index = 0; index < items.size(); ++index) {
       const auto& item = items[index];
       auto& item_arena = item.executor->arena_;
+      if (item_arena.LayerKvRing(l)) {
+        continue;
+      }
       const std::size_t offset = offsets[index];
       const std::size_t count = item.tokens.size();
       const std::uint32_t start_pos = item.position;
       const std::uint32_t item_max_ctx = item_arena.GetMaxContext();
       const std::size_t plane = item_arena.GetAttentionKvPlaneElements();
-      float* const v_cache = item_arena.d_kv_cache + plane;
+      const std::size_t legacy_plane =
+          item_arena.GetLegacyAttentionKvPlaneElements();
+      const std::uint32_t layer_rows = item_arena.LayerKvRows(l);
+      const std::size_t layer_base = item_arena.LayerKvBase(l);
+      float* const layer_k = item_arena.d_kv_cache + layer_base;
+      float* const layer_v = layer_k + plane;
       void* const k_f16 = item_arena.d_glimmer_kv_f16;
-      void* const v_f16 =
-          k_f16 == nullptr ? nullptr
-                           : static_cast<std::uint16_t*>(k_f16) + plane;
+      void* const layer_kf16 =
+          k_f16 == nullptr
+              ? nullptr
+              : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                   layer_base);
+      void* const layer_vf16 =
+          k_f16 == nullptr
+              ? nullptr
+              : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                   layer_base + plane);
       const bool item_kv8 = kv8_layer[index];
       const bool item_kv16 = kv16_layer[index];
       const bool verify_sized = count >= 2 && count <= 8 &&
                                 count <= item_arena.GetMaxBatch();
       const std::uint32_t layer_splits =
-          config.LayerSwaWindow(l) == 0U
+          window == 0U
               ? (verify_sized && item_kv16 ? FlintSplitsFullKv16()
                                             : FlintSplitsFull())
               : FlintSplitsSwa();
@@ -2099,19 +2816,19 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
         FlintLaunchStatus split{false, nullptr};
         if (item_kv16) {
           split = LaunchFlintDecodeAttentionF16Rows(
-              scratch.attention.q.data() + offset * attn, k_f16, v_f16,
-              scratch.ssm.out.data() + offset * attn, l,
-              item_arena.d_glimmer_split_pos, static_cast<std::uint32_t>(count),
-              config.LayerSwaWindow(l), item_max_ctx, heads, kv_heads,
-              head_dim, layer_splits, item_arena.d_lfm2_attn_partial, nullptr,
-              stream);
+              scratch.attention.q.data() + offset * attn, layer_kf16,
+              layer_vf16, scratch.ssm.out.data() + offset * attn,
+              /*layer=*/0U, item_arena.d_glimmer_split_pos,
+              static_cast<std::uint32_t>(count), window, layer_rows, heads,
+              kv_heads, head_dim, layer_splits, item_arena.d_lfm2_attn_partial,
+              nullptr, stream);
         } else {
           split = LaunchFlintDecodeAttentionRows(
-              scratch.attention.q.data() + offset * attn, item_arena.d_kv_cache,
-              v_cache, scratch.ssm.out.data() + offset * attn, l, start_pos,
-              static_cast<std::uint32_t>(count), config.LayerSwaWindow(l),
-              item_max_ctx, heads, kv_heads, head_dim, layer_splits,
-              item_arena.d_lfm2_attn_partial, nullptr, stream);
+              scratch.attention.q.data() + offset * attn, layer_k, layer_v,
+              scratch.ssm.out.data() + offset * attn, /*layer=*/0U, start_pos,
+              static_cast<std::uint32_t>(count), window, layer_rows, heads,
+              kv_heads, head_dim, layer_splits, item_arena.d_lfm2_attn_partial,
+              nullptr, stream);
         }
         if (!split.ok) {
           throw std::runtime_error(split.error != nullptr
@@ -2150,25 +2867,24 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
           FlintLaunchStatus split{false, nullptr};
           if (item_kv16) {
             split = LaunchFlintDecodeAttentionF16(
-                q, k_f16, v_f16, scratch.ssm.out.data() + row * attn, l, d_pos,
-                config.LayerSwaWindow(l), item_max_ctx, heads, kv_heads,
-                head_dim, layer_splits, item_arena.d_lfm2_attn_partial, nullptr,
-                stream);
+                q, layer_kf16, layer_vf16,
+                scratch.ssm.out.data() + row * attn, /*layer=*/0U, d_pos,
+                window, layer_rows, heads, kv_heads, head_dim, layer_splits,
+                item_arena.d_lfm2_attn_partial, nullptr, stream);
           } else if (item_kv8) {
             const void* k_i8 = item_arena.d_flint_kv8_values;
-            const void* v_i8 = static_cast<const std::int8_t*>(k_i8) + plane;
+            const void* v_i8 =
+                static_cast<const std::int8_t*>(k_i8) + legacy_plane;
             const float* k_sc = item_arena.d_flint_kv8_scales;
-            const float* v_sc = k_sc + plane / head_dim;
+            const float* v_sc = k_sc + legacy_plane / head_dim;
             split = LaunchFlintDecodeAttentionI8(
                 q, k_i8, k_sc, v_i8, v_sc, scratch.ssm.out.data() + row * attn,
-                l, d_pos, config.LayerSwaWindow(l), item_max_ctx, heads,
-                kv_heads, head_dim, layer_splits,
-                item_arena.d_lfm2_attn_partial, nullptr, stream);
+                l, d_pos, window, item_max_ctx, heads, kv_heads, head_dim,
+                layer_splits, item_arena.d_lfm2_attn_partial, nullptr, stream);
           } else {
             split = LaunchFlintDecodeAttention(
-                q, item_arena.d_kv_cache, v_cache,
-                scratch.ssm.out.data() + row * attn, l, d_pos,
-                config.LayerSwaWindow(l), item_max_ctx, heads, kv_heads,
+                q, layer_k, layer_v, scratch.ssm.out.data() + row * attn,
+                /*layer=*/0U, d_pos, window, layer_rows, heads, kv_heads,
                 head_dim, layer_splits, item_arena.d_lfm2_attn_partial, nullptr,
                 stream);
           }
@@ -2187,10 +2903,10 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
           }
         } else {
           const auto attended = LaunchGlimmerWindowAttention(
-              q, scratch.ssm.gate.data() + row * attn, item_arena.d_kv_cache,
-              v_cache, scratch.ssm.out.data() + row * attn, l, pos,
-              config.LayerSwaWindow(l), item_max_ctx, heads, kv_heads,
-              head_dim, attn, attn, plane, attn, stream);
+              q, scratch.ssm.gate.data() + row * attn, layer_k, layer_v,
+              scratch.ssm.out.data() + row * attn, /*layer=*/0U, pos, window,
+              layer_rows, heads, kv_heads, head_dim, attn, attn, plane, attn,
+              stream, nullptr, 0U);
           if (!attended.ok) {
             throw std::runtime_error(
                 attended.error != nullptr ? attended.error
@@ -2331,6 +3047,123 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
     }
   }
   return predictions;
+}
+
+void QwenGpuExecutor::RestoreGlimmerRingVerificationBackup(
+    std::size_t committed_count, std::uint32_t verification_start_pos) {
+  if (!glimmer_ring_backup_valid_ || d_glimmer_ring_backup_ == nullptr) {
+    return;
+  }
+  const auto& config = weights_.config;
+  const std::uint32_t backup_start = glimmer_ring_backup_start_;
+  const std::uint32_t backup_rows = glimmer_ring_backup_rows_;
+  const std::uint32_t backup_kv = glimmer_ring_backup_kv_;
+  const std::uint64_t backup_end =
+      static_cast<std::uint64_t>(backup_start) + backup_rows;
+  const std::uint64_t committed_abs =
+      static_cast<std::uint64_t>(verification_start_pos) + committed_count;
+  if (backup_kv == 0U || backup_rows == 0U || committed_abs >= backup_end) {
+    glimmer_ring_backup_valid_ = false;
+    return;
+  }
+  const std::uint64_t restore_begin64 =
+      committed_abs > backup_start ? committed_abs
+                                   : static_cast<std::uint64_t>(backup_start);
+  const std::uint32_t restore_begin = static_cast<std::uint32_t>(restore_begin64);
+  const std::uint32_t restore_count =
+      static_cast<std::uint32_t>(backup_end - restore_begin64);
+  const std::uint32_t backup_row_offset =
+      restore_begin - backup_start;
+  const std::uint32_t kv_heads = config.num_key_value_heads;
+  const std::uint32_t head_dim = config.head_dim;
+  const std::size_t kv =
+      static_cast<std::size_t>(kv_heads) * static_cast<std::size_t>(head_dim);
+  if (kv != backup_kv) {
+    throw std::runtime_error("glimmer verify ring backup geometry changed");
+  }
+  const std::size_t plane = arena_.GetAttentionKvPlaneElements();
+  void* const k_f16 = arena_.d_glimmer_kv_f16;
+  const std::size_t backup_row_elems =
+      static_cast<std::size_t>(backup_rows) * backup_kv;
+  const std::size_t backup_layer_bytes =
+      backup_row_elems *
+      (2U * sizeof(float) + 2U * sizeof(std::uint16_t));
+  std::vector<GlimmerRingBackupLayer> ring_descriptors;
+  ring_descriptors.reserve(glimmer_ring_backup_layers_);
+  for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+    if (!arena_.LayerKvRing(l)) {
+      continue;
+    }
+    const std::uint32_t layer_rows = arena_.LayerKvRows(l);
+    const std::size_t layer_base = arena_.LayerKvBase(l);
+    float* const layer_k = arena_.d_kv_cache + layer_base;
+    float* const layer_v = layer_k + plane;
+    void* const layer_kf16 =
+        k_f16 == nullptr
+            ? nullptr
+            : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                 layer_base);
+    void* const layer_vf16 =
+        k_f16 == nullptr
+            ? nullptr
+            : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
+                                 layer_base + plane);
+    const bool kv16_layer =
+        layer_kf16 != nullptr && layer_vf16 != nullptr &&
+        GlimmerKv16Layer(weights_, l, arena_);
+    char* const layer_backup =
+        static_cast<char*>(d_glimmer_ring_backup_.get()) +
+        ring_descriptors.size() * backup_layer_bytes;
+    float* const backup_k = reinterpret_cast<float*>(layer_backup);
+    float* const backup_v = backup_k + backup_row_elems;
+    std::uint16_t* const backup_k16 =
+        reinterpret_cast<std::uint16_t*>(backup_v + backup_row_elems);
+    std::uint16_t* const backup_v16 = backup_k16 + backup_row_elems;
+    GlimmerRingBackupLayer desc{};
+    desc.ring_k_f32 = layer_k;
+    desc.ring_v_f32 = layer_v;
+    desc.ring_k_f16 = kv16_layer ? layer_kf16 : nullptr;
+    desc.ring_v_f16 = kv16_layer ? layer_vf16 : nullptr;
+    desc.backup_k_f32 = backup_k;
+    desc.backup_v_f32 = backup_v;
+    desc.backup_k_f16 =
+        kv16_layer ? static_cast<void*>(backup_k16) : nullptr;
+    desc.backup_v_f16 =
+        kv16_layer ? static_cast<void*>(backup_v16) : nullptr;
+    desc.ring_rows = layer_rows;
+    desc.reserved = 0U;
+    ring_descriptors.push_back(desc);
+  }
+  if (ring_descriptors.size() != glimmer_ring_backup_layers_) {
+    throw std::runtime_error("glimmer verify ring backup layer count changed");
+  }
+  if (ring_descriptors.empty()) {
+    glimmer_ring_backup_valid_ = false;
+    return;
+  }
+  const std::size_t descriptor_bytes =
+      ring_descriptors.size() * sizeof(GlimmerRingBackupLayer);
+  if (glimmer_ring_backup_layers_bytes_ < descriptor_bytes ||
+      d_glimmer_ring_backup_layers_ == nullptr) {
+    throw std::runtime_error(
+        "glimmer verify ring backup descriptor buffer is short");
+  }
+  if (hipMemcpyAsync(d_glimmer_ring_backup_layers_.get(),
+                     ring_descriptors.data(), descriptor_bytes,
+                     hipMemcpyHostToDevice, arena_.stream) != hipSuccess) {
+    throw std::runtime_error("glimmer verify ring restore descriptor copy failed");
+  }
+  const auto restored = LaunchGlimmerRingBackupRestore(
+      static_cast<const GlimmerRingBackupLayer*>(
+          d_glimmer_ring_backup_layers_.get()),
+      static_cast<std::uint32_t>(ring_descriptors.size()), kv_heads, head_dim,
+      restore_begin, restore_count, backup_row_offset, arena_.stream);
+  if (!restored.ok) {
+    throw std::runtime_error(
+        restored.error != nullptr ? restored.error
+                                  : "glimmer verify ring restore failed");
+  }
+  glimmer_ring_backup_valid_ = false;
 }
 
 }  // namespace superroc::hip

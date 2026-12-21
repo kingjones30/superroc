@@ -527,6 +527,173 @@ CompactSnapshotLayout MakeCompactSnapshotLayout(
   return layout;
 }
 
+// GLIMMER compact ring geometry: per attention layer start position, kept
+// rows (trailing window or full prefix) and ring width (rows per layer).
+struct GlimmerRingLayout {
+  std::vector<std::uint32_t> starts;
+  std::vector<std::uint32_t> kept;
+  std::vector<std::uint32_t> rows;
+  std::size_t plane_elements{0};
+};
+
+GlimmerRingLayout MakeGlimmerRingLayout(const core::ModelConfig& config,
+                                        std::uint32_t max_context,
+                                        std::uint32_t valid_context,
+                                        std::uint32_t attention_layers) {
+  if (!config.UsesCompactKvLayout()) {
+    throw std::logic_error("Glimmer ring layout needs a compact KV config");
+  }
+  GlimmerRingLayout layout;
+  layout.starts.reserve(attention_layers);
+  layout.kept.reserve(attention_layers);
+  layout.rows.reserve(attention_layers);
+  const std::size_t kv_width =
+      static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;
+  for (std::uint32_t layer = 0; layer < attention_layers; ++layer) {
+    const std::uint32_t rows = config.LayerKvRows(layer, max_context);
+    if (rows == 0) {
+      throw std::logic_error("Glimmer ring layer has zero rows");
+    }
+    const std::uint32_t kept = std::min(valid_context, rows);
+    layout.starts.push_back(valid_context - kept);
+    layout.kept.push_back(kept);
+    layout.rows.push_back(rows);
+    layout.plane_elements =
+        CheckedSum(layout.plane_elements,
+                   CheckedMultiply(static_cast<std::size_t>(kept), kv_width));
+  }
+  return layout;
+}
+
+constexpr std::uint32_t kGlimmerCompactVersion = 3;
+constexpr std::size_t kGlimmerCompactLayerMetaBytes = 12;
+
+struct GlimmerCompactLayout {
+  std::uint32_t attention_layers{0};
+  std::uint32_t kv_width{0};
+  std::uint32_t max_context{0};
+  std::uint32_t valid_context{0};
+  QwenKvCacheStorage kv_storage{QwenKvCacheStorage::kFp32};
+  QwenRecurrentStateStorage recurrent_state_storage{
+      QwenRecurrentStateStorage::kFp32};
+  std::size_t plane_elements{0};
+  std::size_t plane_bytes{0};
+  std::size_t k_offset{kCompactSnapshotHeaderBytes};
+  std::size_t v_offset{0};
+  std::size_t metadata_offset{0};
+  std::size_t images_offset{0};
+  std::size_t total_bytes{0};
+  std::vector<std::uint32_t> starts;
+  std::vector<std::uint32_t> kept;
+  std::vector<std::uint32_t> rows;
+  models::qwen::vision::RopeLayout rope;
+};
+
+std::size_t GlimmerCompactTotalBytes(std::size_t plane_elements,
+                                     std::uint32_t attention_layers,
+                                     std::size_t image_count) {
+  const std::size_t plane_bytes =
+      CheckedMultiply(plane_elements, sizeof(float));
+  return CheckedSum(
+      kCompactSnapshotHeaderBytes,
+      CheckedSum(CheckedMultiply(plane_bytes, 2),
+                 CheckedSum(CheckedMultiply(attention_layers,
+                                            kGlimmerCompactLayerMetaBytes),
+                            CheckedMultiply(image_count, 12))));
+}
+
+GlimmerCompactLayout ParseGlimmerCompactLayout(
+    std::span<const std::uint8_t> payload) {
+  if (payload.size() < kCompactSnapshotHeaderBytes ||
+      !std::equal(kCompactSnapshotMagic.begin(), kCompactSnapshotMagic.end(),
+                  payload.begin())) {
+    throw std::invalid_argument("Glimmer compact snapshot header is invalid");
+  }
+  if (GetLittleEndian<std::uint32_t>(payload, 8) != kGlimmerCompactVersion ||
+      GetLittleEndian<std::uint32_t>(payload, 12) !=
+          kCompactSnapshotHeaderBytes ||
+      GetLittleEndian<std::uint32_t>(payload, 76) != 0) {
+    throw std::invalid_argument("Glimmer compact snapshot version is invalid");
+  }
+  GlimmerCompactLayout layout;
+  layout.attention_layers = GetLittleEndian<std::uint32_t>(payload, 16);
+  layout.kv_width = GetLittleEndian<std::uint32_t>(payload, 20);
+  layout.max_context = GetLittleEndian<std::uint32_t>(payload, 24);
+  layout.valid_context = GetLittleEndian<std::uint32_t>(payload, 28);
+  const auto image_count = GetLittleEndian<std::uint32_t>(payload, 72);
+  const auto kv_storage_value = GetLittleEndian<std::uint32_t>(payload, 32);
+  const auto recurrent_storage_value =
+      GetLittleEndian<std::uint32_t>(payload, 36);
+  if (layout.attention_layers == 0 || layout.kv_width == 0 ||
+      layout.max_context == 0 || layout.valid_context > layout.max_context ||
+      image_count > layout.valid_context ||
+      kv_storage_value !=
+          static_cast<std::uint32_t>(QwenKvCacheStorage::kFp32) ||
+      recurrent_storage_value >
+          static_cast<std::uint32_t>(QwenRecurrentStateStorage::kBf16) ||
+      GetLittleEndian<std::uint64_t>(payload, 48) != 0 ||
+      GetLittleEndian<std::uint64_t>(payload, 56) != 0) {
+    throw std::invalid_argument("Glimmer compact snapshot metadata is invalid");
+  }
+  layout.kv_storage = static_cast<QwenKvCacheStorage>(kv_storage_value);
+  layout.recurrent_state_storage =
+      static_cast<QwenRecurrentStateStorage>(recurrent_storage_value);
+  layout.plane_elements =
+      SizeFromU64(GetLittleEndian<std::uint64_t>(payload, 40));
+  layout.plane_bytes = CheckedMultiply(layout.plane_elements, sizeof(float));
+  layout.k_offset = kCompactSnapshotHeaderBytes;
+  layout.v_offset = CheckedSum(layout.k_offset, layout.plane_bytes);
+  layout.metadata_offset = CheckedSum(layout.v_offset, layout.plane_bytes);
+  layout.images_offset = CheckedSum(
+      layout.metadata_offset,
+      CheckedMultiply(layout.attention_layers, kGlimmerCompactLayerMetaBytes));
+  layout.total_bytes =
+      CheckedSum(layout.images_offset, CheckedMultiply(image_count, 12));
+  if (layout.total_bytes !=
+          SizeFromU64(GetLittleEndian<std::uint64_t>(payload, 64)) ||
+      layout.total_bytes != payload.size()) {
+    throw std::invalid_argument("Glimmer compact snapshot size is invalid");
+  }
+  layout.starts.reserve(layout.attention_layers);
+  layout.kept.reserve(layout.attention_layers);
+  layout.rows.reserve(layout.attention_layers);
+  std::size_t plane_elements = 0;
+  for (std::uint32_t layer = 0; layer < layout.attention_layers; ++layer) {
+    const std::size_t offset =
+        layout.metadata_offset +
+        static_cast<std::size_t>(layer) * kGlimmerCompactLayerMetaBytes;
+    const std::uint32_t start = GetLittleEndian<std::uint32_t>(payload, offset);
+    const std::uint32_t kept =
+        GetLittleEndian<std::uint32_t>(payload, offset + 4);
+    const std::uint32_t rows =
+        GetLittleEndian<std::uint32_t>(payload, offset + 8);
+    if (rows == 0 || kept > rows || kept > layout.valid_context ||
+        start != layout.valid_context - kept) {
+      throw std::invalid_argument(
+          "Glimmer compact snapshot layer metadata is invalid");
+    }
+    layout.starts.push_back(start);
+    layout.kept.push_back(kept);
+    layout.rows.push_back(rows);
+    plane_elements = CheckedSum(
+        plane_elements,
+        CheckedMultiply(static_cast<std::size_t>(kept), layout.kv_width));
+  }
+  if (plane_elements != layout.plane_elements) {
+    throw std::invalid_argument(
+        "Glimmer compact snapshot plane size is invalid");
+  }
+  for (std::size_t i = 0; i < image_count; ++i) {
+    const auto offset = layout.images_offset + i * 12;
+    layout.rope.images.push_back(
+        {GetLittleEndian<std::uint32_t>(payload, offset),
+         GetLittleEndian<std::uint32_t>(payload, offset + 4),
+         GetLittleEndian<std::uint32_t>(payload, offset + 8)});
+  }
+  layout.rope.Validate(layout.max_context);
+  return layout;
+}
+
 CompactSnapshotLayout ParseCompactSnapshotLayout(
     std::span<const std::uint8_t> payload) {
   if (payload.size() < kCompactSnapshotHeaderBytes ||
@@ -535,6 +702,26 @@ CompactSnapshotLayout ParseCompactSnapshotLayout(
     throw std::invalid_argument("Qwen compact snapshot header is invalid");
   }
   const auto version = GetLittleEndian<std::uint32_t>(payload, 8);
+  if (version == kGlimmerCompactVersion) {
+    auto glimmer = ParseGlimmerCompactLayout(payload);
+    CompactSnapshotLayout layout{};
+    layout.attention_layers = glimmer.attention_layers;
+    layout.kv_width = glimmer.kv_width;
+    layout.max_context = glimmer.max_context;
+    layout.valid_context = glimmer.valid_context;
+    layout.kv_storage = glimmer.kv_storage;
+    layout.recurrent_state_storage = glimmer.recurrent_state_storage;
+    layout.live_kv_elements_per_plane = glimmer.plane_elements;
+    layout.live_kv_bytes_per_plane = glimmer.plane_bytes;
+    layout.k_offset = glimmer.k_offset;
+    layout.v_offset = glimmer.v_offset;
+    layout.conv_offset = glimmer.metadata_offset;
+    layout.deltanet_offset = glimmer.metadata_offset;
+    layout.rope_offset = glimmer.images_offset;
+    layout.total_bytes = glimmer.total_bytes;
+    layout.rope = std::move(glimmer.rope);
+    return layout;
+  }
   const auto image_count = GetLittleEndian<std::uint32_t>(payload, 72);
   if ((version != kCompactSnapshotVersion && version != 2) ||
       image_count > GetLittleEndian<std::uint32_t>(payload, 28) ||
@@ -583,6 +770,180 @@ CompactSnapshotLayout ParseCompactSnapshotLayout(
   return layout;
 }
 
+// GLIMMER ring snapshot helpers. The packed buffer holds one K plane then
+// one V plane; inside a plane each layer occupies kept_rows * kv_width floats
+// in position order, head-major [kvh][kept][head_dim].
+void GatherGlimmerRingPacked(const core::ModelConfig& config,
+                             const std::vector<std::uint32_t>& starts,
+                             const std::vector<std::uint32_t>& kepts,
+                             const std::vector<std::uint32_t>& rows_vec,
+                             std::size_t plane_elements,
+                             const float* d_kv_cache,
+                             std::size_t live_plane_elements, void* packed,
+                             hipStream_t stream) {
+  const std::uint32_t nkv = config.num_key_value_heads;
+  const std::uint32_t hd = config.head_dim;
+  const std::size_t kv_width = static_cast<std::size_t>(nkv) * hd;
+  const std::size_t plane_bytes =
+      CheckedMultiply(plane_elements, sizeof(float));
+  std::size_t live_base = 0;
+  std::size_t packed_base = 0;
+  for (std::size_t layer = 0; layer < rows_vec.size(); ++layer) {
+    const std::uint32_t rows = rows_vec[layer];
+    const std::uint32_t kept = kepts[layer];
+    const std::uint32_t start = starts[layer];
+    if (kept != 0) {
+      const std::uint32_t start_slot = start % rows;
+      const std::uint32_t first = std::min(kept, rows - start_slot);
+      const std::uint32_t second = kept - first;
+      const std::size_t src_pitch =
+          CheckedMultiply(static_cast<std::size_t>(rows) * hd, sizeof(float));
+      const std::size_t dst_pitch =
+          CheckedMultiply(static_cast<std::size_t>(kept) * hd, sizeof(float));
+      for (std::size_t half = 0; half < 2; ++half) {
+        const float* source =
+            d_kv_cache + live_base + half * live_plane_elements;
+        auto* dest = static_cast<std::uint8_t*>(packed) + half * plane_bytes +
+                     CheckedMultiply(packed_base, sizeof(float));
+        ThrowOnHipError(
+            hipMemcpy2DAsync(
+                dest, dst_pitch,
+                source + static_cast<std::size_t>(start_slot) * hd, src_pitch,
+                CheckedMultiply(static_cast<std::size_t>(first) * hd,
+                                sizeof(float)),
+                nkv, hipMemcpyDeviceToDevice, stream),
+            "failed to gather Glimmer ring snapshot rows");
+        if (second != 0) {
+          ThrowOnHipError(
+              hipMemcpy2DAsync(
+                  dest + CheckedMultiply(static_cast<std::size_t>(first) * hd,
+                                         sizeof(float)),
+                  dst_pitch, source, src_pitch,
+                  CheckedMultiply(static_cast<std::size_t>(second) * hd,
+                                  sizeof(float)),
+                  nkv, hipMemcpyDeviceToDevice, stream),
+              "failed to gather Glimmer ring snapshot rows");
+        }
+      }
+    }
+    live_base = CheckedSum(
+        live_base, CheckedMultiply(static_cast<std::size_t>(rows), kv_width));
+    packed_base = CheckedSum(
+        packed_base, CheckedMultiply(static_cast<std::size_t>(kept), kv_width));
+  }
+}
+
+void ScatterGlimmerRingPacked(const void* packed, hipMemcpyKind kind,
+                              const core::ModelConfig& config,
+                              const std::vector<std::uint32_t>& starts,
+                              const std::vector<std::uint32_t>& kepts,
+                              const std::vector<std::uint32_t>& rows_vec,
+                              std::size_t plane_elements, float* d_kv_cache,
+                              std::size_t live_plane_elements,
+                              hipStream_t stream) {
+  const std::uint32_t nkv = config.num_key_value_heads;
+  const std::uint32_t hd = config.head_dim;
+  const std::size_t kv_width = static_cast<std::size_t>(nkv) * hd;
+  const std::size_t plane_bytes =
+      CheckedMultiply(plane_elements, sizeof(float));
+  std::size_t live_base = 0;
+  std::size_t packed_base = 0;
+  for (std::size_t layer = 0; layer < rows_vec.size(); ++layer) {
+    const std::uint32_t rows = rows_vec[layer];
+    const std::uint32_t kept = kepts[layer];
+    const std::uint32_t start = starts[layer];
+    if (kept != 0) {
+      const std::uint32_t start_slot = start % rows;
+      const std::uint32_t first = std::min(kept, rows - start_slot);
+      const std::uint32_t second = kept - first;
+      const std::size_t src_pitch =
+          CheckedMultiply(static_cast<std::size_t>(kept) * hd, sizeof(float));
+      const std::size_t dst_pitch =
+          CheckedMultiply(static_cast<std::size_t>(rows) * hd, sizeof(float));
+      for (std::size_t half = 0; half < 2; ++half) {
+        const auto* source = static_cast<const std::uint8_t*>(packed) +
+                             half * plane_bytes +
+                             CheckedMultiply(packed_base, sizeof(float));
+        float* dest = d_kv_cache + live_base + half * live_plane_elements;
+        ThrowOnHipError(
+            hipMemcpy2DAsync(
+                dest + static_cast<std::size_t>(start_slot) * hd, dst_pitch,
+                source, src_pitch,
+                CheckedMultiply(static_cast<std::size_t>(first) * hd,
+                                sizeof(float)),
+                nkv, kind, stream),
+            "failed to restore Glimmer ring snapshot rows");
+        if (second != 0) {
+          ThrowOnHipError(
+              hipMemcpy2DAsync(
+                  dest, dst_pitch,
+                  source + CheckedMultiply(static_cast<std::size_t>(first) * hd,
+                                           sizeof(float)),
+                  src_pitch,
+                  CheckedMultiply(static_cast<std::size_t>(second) * hd,
+                                  sizeof(float)),
+                  nkv, kind, stream),
+              "failed to restore Glimmer ring snapshot rows");
+        }
+      }
+    }
+    live_base = CheckedSum(
+        live_base, CheckedMultiply(static_cast<std::size_t>(rows), kv_width));
+    packed_base = CheckedSum(
+        packed_base, CheckedMultiply(static_cast<std::size_t>(kept), kv_width));
+  }
+}
+
+void RebuildGlimmerAuxPlanes(
+    const core::ModelConfig& config, std::uint32_t max_context,
+    std::uint32_t valid_context, const std::vector<std::uint32_t>& rows_vec,
+    float* d_kv_cache, void* d_f16, void* d_kv8, float* d_kv8_scales,
+    std::size_t live_plane_elements, hipStream_t stream) {
+  const std::uint32_t nkv = config.num_key_value_heads;
+  const std::uint32_t hd = config.head_dim;
+  const std::size_t kv_width = static_cast<std::size_t>(nkv) * hd;
+  const std::size_t legacy_plane = CheckedMultiply(
+      CheckedMultiply(CheckedMultiply(config.FullAttentionLayerCount(), nkv),
+                      max_context),
+      hd);
+  std::size_t live_base = 0;
+  for (std::size_t layer = 0; layer < rows_vec.size(); ++layer) {
+    const std::uint32_t rows = rows_vec[layer];
+    const std::uint32_t valid_rows = std::min(valid_context, rows);
+    if (valid_rows != 0 && d_f16 != nullptr) {
+      const float* layer_k = d_kv_cache + live_base;
+      auto* layer_kf16 = static_cast<std::uint16_t*>(d_f16) + live_base;
+      const std::uint32_t ring_rows =
+          config.LayerKvRing(static_cast<std::uint32_t>(layer), max_context)
+              ? rows
+              : 0U;
+      const auto cast = LaunchGlimmerCastKvRing(layer_k, layer_kf16, nkv, hd,
+                                                rows, live_plane_elements, 0U,
+                                                valid_rows, ring_rows, stream);
+      if (!cast.ok) {
+        throw std::runtime_error(cast.error != nullptr
+                                     ? cast.error
+                                     : "glimmer snapshot fp16 kv cast failed");
+      }
+    }
+    if (valid_rows != 0 && d_kv8 != nullptr && d_kv8_scales != nullptr &&
+        config.LayerSwaWindow(static_cast<std::uint32_t>(layer)) == 0U) {
+      const float* layer_k = d_kv_cache + live_base;
+      const auto q8 = LaunchFlintKv8QuantLocal(
+          layer_k, layer_k + live_plane_elements, d_kv8, d_kv8_scales,
+          static_cast<std::uint32_t>(layer), rows, max_context, nkv, hd, 0U,
+          valid_rows, legacy_plane, legacy_plane / hd, stream);
+      if (!q8.ok) {
+        throw std::runtime_error(q8.error != nullptr
+                                     ? q8.error
+                                     : "glimmer snapshot int8 kv quant failed");
+      }
+    }
+    live_base = CheckedSum(
+        live_base, CheckedMultiply(static_cast<std::size_t>(rows), kv_width));
+  }
+}
+
 }  // namespace
 
 models::qwen::vision::RopeLayout QwenGpuSnapshot::ReadRopeLayout(
@@ -609,6 +970,9 @@ QwenGpuKvSegment::~QwenGpuKvSegment() {
 }
 
 QwenGpuSnapshot::~QwenGpuSnapshot() {
+  if (d_glimmer_kv_ != nullptr) {
+    (void)hipFree(d_glimmer_kv_);
+  }
   if (d_inkling_ring_ != nullptr) {
     (void)hipFree(d_inkling_ring_);
   }
@@ -634,6 +998,15 @@ std::size_t QwenGpuSnapshot::CompactPayloadBytes() const {
                                       inkling_window_, inkling_head_dim_,
                                       inkling_conv_bytes_)
         .total_bytes;
+  }
+  if (glimmer_ring_) {
+    if (glimmer_starts_.size() != attention_layers_ ||
+        glimmer_kept_.size() != attention_layers_ ||
+        glimmer_rows_.size() != attention_layers_) {
+      throw std::logic_error("Glimmer compact snapshot metadata is invalid");
+    }
+    return GlimmerCompactTotalBytes(glimmer_plane_elements_, attention_layers_,
+                                    vision_layout_.images.size());
   }
   // When the device snapshot is window-compacted, the host compact
   // layout still describes the FULL layout, so report that full size:
@@ -765,6 +1138,79 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
       }
       ThrowOnHipError(hipStreamSynchronize(copy_stream),
                       "failed to copy the inkling2 compact snapshot");
+    }
+    return destination.size();
+  }
+  if (glimmer_ring_) {
+    if (glimmer_starts_.size() != attention_layers_ ||
+        glimmer_kept_.size() != attention_layers_ ||
+        glimmer_rows_.size() != attention_layers_) {
+      throw std::logic_error("Glimmer compact snapshot metadata is invalid");
+    }
+    const std::size_t plane_bytes =
+        CheckedMultiply(glimmer_plane_elements_, sizeof(float));
+    const std::size_t expected =
+        GlimmerCompactTotalBytes(glimmer_plane_elements_, attention_layers_,
+                                 vision_layout_.images.size());
+    if (destination.size() != expected ||
+        payload_bytes_ != CheckedMultiply(plane_bytes, 2)) {
+      throw std::invalid_argument(
+          "Glimmer compact snapshot destination size is invalid");
+    }
+    std::fill_n(destination.begin(), kCompactSnapshotHeaderBytes,
+                std::uint8_t{0});
+    std::copy(kCompactSnapshotMagic.begin(), kCompactSnapshotMagic.end(),
+              destination.begin());
+    PutLittleEndian<std::uint32_t>(destination, 8, kGlimmerCompactVersion);
+    PutLittleEndian<std::uint32_t>(
+        destination, 12,
+        static_cast<std::uint32_t>(kCompactSnapshotHeaderBytes));
+    PutLittleEndian<std::uint32_t>(destination, 16, attention_layers_);
+    PutLittleEndian<std::uint32_t>(destination, 20, kv_width_);
+    PutLittleEndian<std::uint32_t>(destination, 24, max_context_);
+    PutLittleEndian<std::uint32_t>(destination, 28, valid_context_);
+    PutLittleEndian<std::uint32_t>(destination, 32,
+                                   static_cast<std::uint32_t>(kv_storage_));
+    PutLittleEndian<std::uint32_t>(
+        destination, 36, static_cast<std::uint32_t>(recurrent_state_storage_));
+    PutLittleEndian<std::uint64_t>(
+        destination, 40, static_cast<std::uint64_t>(glimmer_plane_elements_));
+    PutLittleEndian<std::uint64_t>(destination, 64,
+                                   static_cast<std::uint64_t>(expected));
+    PutLittleEndian<std::uint32_t>(destination, 72,
+                                   vision_layout_.images.size());
+    if (plane_bytes != 0) {
+      if (d_glimmer_kv_ == nullptr) {
+        throw std::logic_error("Glimmer compact snapshot has no KV storage");
+      }
+      SnapshotTransfer transfer;
+      transfer.Copy(destination.data() + kCompactSnapshotHeaderBytes,
+                    d_glimmer_kv_, CheckedMultiply(plane_bytes, 2),
+                    hipMemcpyDeviceToHost);
+    }
+    const std::size_t metadata_offset = CheckedSum(
+        kCompactSnapshotHeaderBytes, CheckedMultiply(plane_bytes, 2));
+    for (std::uint32_t layer = 0; layer < attention_layers_; ++layer) {
+      const std::size_t offset =
+          metadata_offset +
+          static_cast<std::size_t>(layer) * kGlimmerCompactLayerMetaBytes;
+      PutLittleEndian<std::uint32_t>(destination, offset,
+                                     glimmer_starts_[layer]);
+      PutLittleEndian<std::uint32_t>(destination, offset + 4,
+                                     glimmer_kept_[layer]);
+      PutLittleEndian<std::uint32_t>(destination, offset + 8,
+                                     glimmer_rows_[layer]);
+    }
+    vision_layout_.Validate(max_context_);
+    const std::size_t images_offset = CheckedSum(
+        metadata_offset,
+        CheckedMultiply(attention_layers_, kGlimmerCompactLayerMetaBytes));
+    for (std::size_t i = 0; i < vision_layout_.images.size(); ++i) {
+      const auto& grid = vision_layout_.images[i];
+      const auto offset = images_offset + i * 12;
+      PutLittleEndian<std::uint32_t>(destination, offset, grid.offset);
+      PutLittleEndian<std::uint32_t>(destination, offset + 4, grid.height);
+      PutLittleEndian<std::uint32_t>(destination, offset + 8, grid.width);
     }
     return destination.size();
   }
@@ -1126,10 +1572,41 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
   AddAllocation(maximum_weight, sizeof(hip_bfloat16), &scratch);
 
   auto& state = usage.request_state_bytes;
-  const std::size_t total_kv = CheckedMultiply(
-      CheckedMultiply(CheckedMultiply(config.FullAttentionLayerCount(), kv),
-                      context),
-      1);
+  std::size_t total_kv = 0;
+  if (config.UsesCompactKvLayout()) {
+    for (std::uint32_t layer = 0; layer < config.num_layers; ++layer) {
+      const std::uint32_t rows =
+          config.LayerKvRows(layer, static_cast<std::uint32_t>(context));
+      total_kv = CheckedSum(total_kv, CheckedMultiply(rows, kv));
+    }
+    bool any_ring = false;
+    for (std::uint32_t layer = 0; layer < config.num_layers; ++layer) {
+      if (config.LayerKvRing(layer, static_cast<std::uint32_t>(context))) {
+        any_ring = true;
+        break;
+      }
+    }
+    if (any_ring) {
+      std::uint64_t cap =
+          static_cast<std::uint64_t>(config.swa_window) + batch - 1U;
+      if (cap > context) {
+        cap = context;
+      }
+      if (cap < 1U) {
+        cap = 1U;
+      }
+      const std::size_t stage_plane =
+          CheckedMultiply(static_cast<std::size_t>(cap), kv);
+      AddAllocation(CheckedMultiply(stage_plane, 2), sizeof(float), &scratch);
+      AddAllocation(CheckedMultiply(stage_plane, 2), sizeof(std::uint16_t),
+                    &scratch);
+    }
+  } else {
+    total_kv = CheckedMultiply(
+        CheckedMultiply(CheckedMultiply(config.FullAttentionLayerCount(), kv),
+                        context),
+        1);
+  }
   if (policy.UsesInt8AttentionKv()) {
     // int8 plane (1 byte per element, K then V) plus the
     // fp16 scale plane (one value per 32 elements, K then V).
@@ -1169,6 +1646,21 @@ QwenGpuMemoryUsage QwenGpuArena::GetMemoryUsage() const {
 
 std::size_t QwenGpuArena::SnapshotPayloadBytes(
     std::uint32_t valid_context) const {
+  if (config_.UsesCompactKvLayout()) {
+    if (valid_context > max_context_)
+      throw std::length_error("Qwen snapshot exceeds the context length");
+    const std::size_t kv_width =
+        CheckedMultiply(config_.num_key_value_heads, config_.head_dim);
+    std::size_t plane_elements = 0;
+    for (std::uint32_t layer = 0; layer < config_.num_layers; ++layer) {
+      const std::uint32_t rows = config_.LayerKvRows(layer, max_context_);
+      const std::uint32_t kept = std::min(valid_context, rows);
+      plane_elements =
+          CheckedSum(plane_elements,
+                     CheckedMultiply(static_cast<std::size_t>(kept), kv_width));
+    }
+    return CheckedMultiply(CheckedMultiply(plane_elements, 2), sizeof(float));
+  }
   if (policy_.UsesInt8AttentionKv()) {
     // Direct accounting: both int8 planes at one byte per element plus both
     // scale planes at one fp16 per 32 elements, then conv + DeltaNet.
@@ -1542,6 +2034,50 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
       CheckedMultiply(config_.num_layers - snapshot->attention_layers_,
                       snapshot->deltanet_elements_per_layer_);
 
+  if (config_.UsesCompactKvLayout()) {
+    // GLIMMER: sliding layers keep a W-row ring and full layers max_context
+    // rows. Save the trailing kept rows of every layer in position order
+    // (head-major K then V) with each layer's start position and ring width.
+    auto gl = MakeGlimmerRingLayout(config_, max_context_, valid_context,
+                                    snapshot->attention_layers_);
+    snapshot->glimmer_ring_ = true;
+    snapshot->glimmer_plane_elements_ = gl.plane_elements;
+    snapshot->glimmer_starts_ = gl.starts;
+    snapshot->glimmer_kept_ = gl.kept;
+    snapshot->glimmer_rows_ = gl.rows;
+    snapshot->kv_elements_per_plane_ = gl.plane_elements;
+    snapshot->payload_bytes_ =
+        CheckedMultiply(CheckedMultiply(gl.plane_elements, 2), sizeof(float));
+    if (snapshot->payload_bytes_ != SnapshotPayloadBytes(valid_context)) {
+      throw std::logic_error("Glimmer snapshot payload size is invalid");
+    }
+    if (snapshot->payload_bytes_ != 0) {
+      ThrowOnHipError(
+          hipMalloc(&snapshot->d_glimmer_kv_, snapshot->payload_bytes_),
+          "failed to allocate Glimmer snapshot KV");
+    }
+    ThrowOnHipError(hipStreamSynchronize(stream),
+                    "failed to synchronize Glimmer snapshot capture");
+    const double timeline_alloc = core::CacheTimelineNowMs();
+    if (snapshot->payload_bytes_ != 0) {
+      if (d_kv_cache == nullptr) {
+        throw std::logic_error("Glimmer snapshot has no live KV cache");
+      }
+      GatherGlimmerRingPacked(
+          config_, snapshot->glimmer_starts_, snapshot->glimmer_kept_,
+          snapshot->glimmer_rows_, gl.plane_elements, d_kv_cache,
+          GetAttentionKvPlaneElements(), snapshot->d_glimmer_kv_, stream);
+      ThrowOnHipError(hipStreamSynchronize(stream),
+                      "failed to copy Glimmer snapshot");
+    }
+    core::CacheTimeline(
+        "event=snapshot_copy valid=%u from=0 bytes=%zu alloc_ms=%.3f "
+        "copy_ms=%.3f",
+        valid_context, snapshot->payload_bytes_,
+        timeline_alloc - timeline_start,
+        core::CacheTimelineNowMs() - timeline_alloc);
+    return snapshot;
+  }
   // With the compact flag on an FP32 snapshot keeps per SWA layer only
   // the trailing window; kv_elements_per_plane_ keeps full-layout semantics
   // for the unchanged host compact path. The compact path has no int8 arm,
@@ -1950,6 +2486,48 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
       snapshot.deltanet_elements_ != deltanet_elements) {
     throw std::invalid_argument("Qwen snapshot is incompatible with the arena");
   }
+  if (config_.UsesCompactKvLayout() || snapshot.glimmer_ring_) {
+    if (!config_.UsesCompactKvLayout() || !snapshot.glimmer_ring_) {
+      throw std::invalid_argument(
+          "Glimmer ring snapshot does not match the arena");
+    }
+    if (snapshot.glimmer_starts_.size() != attention_layers ||
+        snapshot.glimmer_kept_.size() != attention_layers ||
+        snapshot.glimmer_rows_.size() != attention_layers) {
+      throw std::invalid_argument("Glimmer ring snapshot metadata is invalid");
+    }
+    const auto expected = MakeGlimmerRingLayout(
+        config_, max_context_, snapshot.valid_context_, attention_layers);
+    if (snapshot.glimmer_plane_elements_ != expected.plane_elements ||
+        snapshot.glimmer_starts_ != expected.starts ||
+        snapshot.glimmer_kept_ != expected.kept ||
+        snapshot.glimmer_rows_ != expected.rows ||
+        snapshot.payload_bytes_ !=
+            CheckedMultiply(CheckedMultiply(expected.plane_elements, 2),
+                            sizeof(float)) ||
+        (expected.plane_elements != 0 && snapshot.d_glimmer_kv_ == nullptr)) {
+      throw std::invalid_argument("Glimmer ring snapshot geometry is invalid");
+    }
+    Reset();
+    if (expected.plane_elements != 0) {
+      const std::size_t live_plane = GetAttentionKvPlaneElements();
+      ScatterGlimmerRingPacked(snapshot.d_glimmer_kv_, hipMemcpyDeviceToDevice,
+                               config_, snapshot.glimmer_starts_,
+                               snapshot.glimmer_kept_, snapshot.glimmer_rows_,
+                               expected.plane_elements, d_kv_cache, live_plane,
+                               stream);
+      RebuildGlimmerAuxPlanes(config_, max_context_, snapshot.valid_context_,
+                              snapshot.glimmer_rows_, d_kv_cache,
+                              d_glimmer_kv_f16, d_flint_kv8_values,
+                              d_flint_kv8_scales, live_plane, stream);
+      ThrowOnHipError(hipStreamSynchronize(stream),
+                      "failed to synchronize Glimmer snapshot restore");
+    }
+    core::CacheTimeline("event=restore_copy valid=%u skip_rows=0 ms=%.3f",
+                        snapshot.valid_context_,
+                        core::CacheTimelineNowMs() - timeline_start);
+    return;
+  }
   // A compact snapshot is refused when the flag is off or its window
   // list does not match the arena.
   const bool swa_compact = SnapshotSwaCompactEnabled() &&
@@ -2201,6 +2779,48 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
 void QwenGpuArena::RestoreCompactSnapshot(
     std::span<const std::uint8_t> payload,
     std::uint32_t expected_valid_context) {
+  if (config_.UsesCompactKvLayout()) {
+    const auto compact = ParseGlimmerCompactLayout(payload);
+    const std::uint32_t attention_layers = config_.FullAttentionLayerCount();
+    const std::uint32_t kv_width =
+        config_.num_key_value_heads * config_.head_dim;
+    if (compact.valid_context != expected_valid_context ||
+        compact.valid_context > max_context_ ||
+        compact.attention_layers != attention_layers ||
+        compact.kv_width != kv_width || compact.max_context != max_context_ ||
+        compact.kv_storage != policy_.kv_cache_storage ||
+        compact.recurrent_state_storage != policy_.recurrent_state_storage) {
+      throw std::invalid_argument(
+          "Glimmer compact snapshot is incompatible with the arena");
+    }
+    const auto expected = MakeGlimmerRingLayout(
+        config_, max_context_, compact.valid_context, attention_layers);
+    if (compact.plane_elements != expected.plane_elements ||
+        compact.starts != expected.starts || compact.kept != expected.kept ||
+        compact.rows != expected.rows) {
+      throw std::invalid_argument(
+          "Glimmer compact snapshot geometry is invalid");
+    }
+    Reset();
+    if (compact.plane_elements != 0) {
+      if (d_kv_cache == nullptr) {
+        throw std::invalid_argument(
+            "Glimmer compact snapshot has no live KV cache");
+      }
+      const std::size_t live_plane = GetAttentionKvPlaneElements();
+      ScatterGlimmerRingPacked(
+          payload.data() + compact.k_offset, hipMemcpyHostToDevice, config_,
+          compact.starts, compact.kept, compact.rows, compact.plane_elements,
+          d_kv_cache, live_plane, stream);
+      RebuildGlimmerAuxPlanes(config_, max_context_, compact.valid_context,
+                              compact.rows, d_kv_cache, d_glimmer_kv_f16,
+                              d_flint_kv8_values, d_flint_kv8_scales,
+                              live_plane, stream);
+    }
+    ThrowOnHipError(hipStreamSynchronize(stream),
+                    "failed to synchronize Glimmer compact snapshot restore");
+    return;
+  }
   if (config_.inkling2) {
     if (payload.size() < kCompactSnapshotHeaderBytes ||
         !std::equal(kCompactSnapshotMagic.begin(), kCompactSnapshotMagic.end(),
@@ -2359,6 +2979,11 @@ void QwenGpuArena::RestoreCompactSnapshot(
     return;
   }
   const auto layout = ParseCompactSnapshotLayout(payload);
+  if (payload.size() >= kCompactSnapshotHeaderBytes &&
+      GetLittleEndian<std::uint32_t>(payload, 8) == kGlimmerCompactVersion) {
+    throw std::invalid_argument(
+        "Glimmer compact snapshot does not belong to this arena");
+  }
   const std::uint32_t attention_layers = config_.FullAttentionLayerCount();
   const std::uint32_t kv_width = config_.num_key_value_heads * config_.head_dim;
   const std::size_t conv_elements_per_layer =
@@ -2484,6 +3109,47 @@ void QwenGpuArena::RestoreCompactSnapshot(
         "failed to restore compact Qwen DeltaNet state");
   ThrowOnHipError(hipStreamSynchronize(stream),
                   "failed to synchronize compact Qwen snapshot restore");
+}
+
+void QwenGpuArena::InitCompactKvGeometry() {
+  glimmer_layer_rows_.fill(0);
+  glimmer_layer_base_.fill(0);
+  compact_kv_plane_elements_ = 0;
+  glimmer_stage_rows_ = 0;
+  if (!config_.UsesCompactKvLayout()) {
+    return;
+  }
+  if (config_.num_layers > glimmer_layer_rows_.size()) {
+    throw std::length_error("compact KV layer count exceeds the geometry cap");
+  }
+  const std::size_t kv =
+      static_cast<std::size_t>(config_.num_key_value_heads) * config_.head_dim;
+  std::size_t base = 0;
+  bool any_ring = false;
+  for (std::uint32_t layer = 0; layer < config_.num_layers; ++layer) {
+    const std::uint32_t rows = config_.LayerKvRows(layer, max_context_);
+    glimmer_layer_rows_[layer] = rows;
+    glimmer_layer_base_[layer] = base;
+    base += static_cast<std::size_t>(rows) * kv;
+    if (config_.LayerKvRing(layer, max_context_)) {
+      any_ring = true;
+    }
+  }
+  compact_kv_plane_elements_ = base;
+  if (any_ring) {
+    // The stage origin is aligned down to a 16-row key tile so the WMMA
+    // window sweep keeps the full-cache tile phase; that can add up to 15
+    // leading rows ahead of the window. Size for W - 1 + 15 + max_batch_.
+    std::uint64_t cap =
+        static_cast<std::uint64_t>(config_.swa_window) + max_batch_ + 15U;
+    if (cap > max_context_) {
+      cap = max_context_;
+    }
+    if (cap < 1U) {
+      cap = 1U;
+    }
+    glimmer_stage_rows_ = static_cast<std::uint32_t>(cap);
+  }
 }
 
 QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
@@ -2675,6 +3341,7 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
       HIP_CHECK(hipMalloc(&d_glimmer_split_pos, 8 * sizeof(std::uint32_t)));
     }
 
+    InitCompactKvGeometry();
     const std::size_t total_kv = GetAttentionKvPlaneElements();
     if (config_.inkling2) {
       // The loop's caches live in d_inkling_kv; the chassis plane count is
@@ -2708,11 +3375,22 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
       // the dense scale indexing below is unchanged.
       if ((config_.flint && FlintKv8DecodeEnabled()) ||
           (config_.attention_only && GlimmerKv8FullEnabled())) {
-        HIP_CHECK(hipMalloc(&d_flint_kv8_values, total_kv * 2));
+        const std::size_t legacy_total =
+            config_.attention_only ? GetLegacyAttentionKvPlaneElements()
+                                   : total_kv;
+        HIP_CHECK(hipMalloc(&d_flint_kv8_values, legacy_total * 2));
         const std::size_t scales = CheckedMultiply(
             CheckedMultiply(config_.FullAttentionLayerCount(), max_context_),
             config_.num_key_value_heads);
         HIP_CHECK(hipMalloc(&d_flint_kv8_scales, scales * 2 * sizeof(float)));
+      }
+      if (config_.attention_only && glimmer_stage_rows_ != 0) {
+        const std::size_t stage_plane =
+            static_cast<std::size_t>(glimmer_stage_rows_) * kv_size;
+        HIP_CHECK(hipMalloc(
+            &d_glimmer_kv_stage,
+            CheckedMultiply(stage_plane,
+                            2U * sizeof(float) + 2U * sizeof(std::uint16_t))));
       }
     }
 
@@ -2933,6 +3611,9 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
       max_context_(other.max_context_),
       max_batch_(other.max_batch_),
       policy_(other.policy_),
+      glimmer_layer_rows_(other.glimmer_layer_rows_),
+      glimmer_layer_base_(other.glimmer_layer_base_),
+      compact_kv_plane_elements_(other.compact_kv_plane_elements_),
       inkling_kv_(other.inkling_kv_),
       inkling_window_(other.inkling_window_),
       target_layer_ids_(std::move(other.target_layer_ids_)),
@@ -2984,6 +3665,8 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   d_moe_logits = other.d_moe_logits;
   d_lfm2_attn_partial = other.d_lfm2_attn_partial;
   d_glimmer_split_pos = other.d_glimmer_split_pos;
+  d_glimmer_kv_stage = other.d_glimmer_kv_stage;
+  glimmer_stage_rows_ = other.glimmer_stage_rows_;
   d_flint_router_f16 = other.d_flint_router_f16;
   d_flint_f16_scratch = other.d_flint_f16_scratch;
   flint_f16_scratch_elems = other.flint_f16_scratch_elems;
@@ -3074,6 +3757,8 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   other.d_moe_logits = nullptr;
   other.d_lfm2_attn_partial = nullptr;
   other.d_glimmer_split_pos = nullptr;
+  other.d_glimmer_kv_stage = nullptr;
+  other.glimmer_stage_rows_ = 0;
   other.d_flint_router_f16 = nullptr;
   other.d_flint_f16_scratch = nullptr;
   other.flint_f16_scratch_elems = 0;
@@ -3131,6 +3816,9 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     max_context_ = other.max_context_;
     max_batch_ = other.max_batch_;
     policy_ = other.policy_;
+    glimmer_layer_rows_ = other.glimmer_layer_rows_;
+    glimmer_layer_base_ = other.glimmer_layer_base_;
+    compact_kv_plane_elements_ = other.compact_kv_plane_elements_;
     inkling_kv_ = other.inkling_kv_;
     inkling_window_ = other.inkling_window_;
     target_layer_ids_ = std::move(other.target_layer_ids_);
@@ -3178,6 +3866,8 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     d_moe_logits = other.d_moe_logits;
     d_lfm2_attn_partial = other.d_lfm2_attn_partial;
     d_glimmer_split_pos = other.d_glimmer_split_pos;
+    d_glimmer_kv_stage = other.d_glimmer_kv_stage;
+    glimmer_stage_rows_ = other.glimmer_stage_rows_;
     d_flint_router_f16 = other.d_flint_router_f16;
     d_flint_f16_scratch = other.d_flint_f16_scratch;
     flint_f16_scratch_elems = other.flint_f16_scratch_elems;
@@ -3266,6 +3956,8 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     other.d_moe_logits = nullptr;
     other.d_lfm2_attn_partial = nullptr;
     other.d_glimmer_split_pos = nullptr;
+    other.d_glimmer_kv_stage = nullptr;
+    other.glimmer_stage_rows_ = 0;
     other.d_flint_router_f16 = nullptr;
     other.d_flint_f16_scratch = nullptr;
     other.flint_f16_scratch_elems = 0;
@@ -3484,6 +4176,9 @@ void QwenGpuArena::FreeAll() noexcept {
   LogCleanupError(hipFree(d_lfm2_attn_partial));
   if (d_glimmer_split_pos != nullptr)
     LogCleanupError(hipFree(d_glimmer_split_pos));
+  if (d_glimmer_kv_stage != nullptr)
+    LogCleanupError(hipFree(d_glimmer_kv_stage));
+  d_glimmer_kv_stage = nullptr;
   LogCleanupError(hipFree(d_flint_router_f16));
   LogCleanupError(hipFree(d_moe_ids));
   LogCleanupError(hipFree(d_moe_weights));
