@@ -3254,9 +3254,7 @@ public:
     const std::size_t emitted_cap =
         model_->GetConfig().attention_only &&
                 models::glimmer::GlimmerBatchSessionsEnabled()
-            ? models::glimmer::GlimmerDraftDepthForSessions(
-                      decodes.size()) +
-                  1
+            ? models::glimmer::GlimmerDraftDepthForSessions(decodes.size()) + 1
             : std::numeric_limits<std::size_t>::max();
     std::vector<TextDecodeStep> steps(decodes.size());
     std::vector<QwenTextRunnerState*> states;

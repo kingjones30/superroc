@@ -793,14 +793,14 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
             "glimmer decode batch returned an invalid frontier count");
       }
       auto row_scratch = items[index].executor->arena_.GetScratchView();
-      HIP_CHECK(hipMemcpyAsync(
-          row_scratch.decode.logits.data(),
-          items[index].executor->d_verification_logits_,
-          vocab_size * sizeof(float), hipMemcpyDeviceToDevice, arena.stream));
-      HIP_CHECK(hipMemcpyAsync(
-          row_scratch.decode.sampled_token.data(),
-          staging.decode.prompt_tokens.data() + index, sizeof(std::uint32_t),
-          hipMemcpyDeviceToDevice, arena.stream));
+      HIP_CHECK(hipMemcpyAsync(row_scratch.decode.logits.data(),
+                               items[index].executor->d_verification_logits_,
+                               vocab_size * sizeof(float),
+                               hipMemcpyDeviceToDevice, arena.stream));
+      HIP_CHECK(hipMemcpyAsync(row_scratch.decode.sampled_token.data(),
+                               staging.decode.prompt_tokens.data() + index,
+                               sizeof(std::uint32_t), hipMemcpyDeviceToDevice,
+                               arena.stream));
     }
     HIP_CHECK(hipStreamSynchronize(arena.stream));
     std::vector<tokenization::TokenId> frontiers;

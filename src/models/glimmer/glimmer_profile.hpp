@@ -94,8 +94,13 @@ inline constexpr GlimmerProfile kGlimmerFamilyProfile{};
 /// all-off profile is the fail-closed answer if one ever does).
 [[nodiscard]] inline GlimmerProfile ProfileFor(std::string_view architecture) {
   if (!core::IsModelFamily(architecture, core::ModelFamilyId::kMuseGlimmer)) {
-    return GlimmerProfile{false, false, kGlimmerFamilyProfile.f16_min_rows,
-                          false, false, false, false,
+    return GlimmerProfile{false,
+                          false,
+                          kGlimmerFamilyProfile.f16_min_rows,
+                          false,
+                          false,
+                          false,
+                          false,
                           kGlimmerFamilyProfile.draft_depth_sessions_2,
                           kGlimmerFamilyProfile.draft_depth_sessions_4,
                           kGlimmerFamilyProfile.draft_depth_sessions_8};
@@ -110,8 +115,8 @@ inline constexpr GlimmerProfile kGlimmerFamilyProfile{};
   profile.kv16 = ResolveProfileBool("SUPERROC_GLIMMER_KV16", profile.kv16);
   profile.fast_prompt =
       ResolveProfileBool("SUPERROC_GLIMMER_FAST_PROMPT", profile.fast_prompt);
-  profile.batch_sessions = ResolveProfileBool(
-      "SUPERROC_GLIMMER_BATCH_SESSIONS", profile.batch_sessions);
+  profile.batch_sessions = ResolveProfileBool("SUPERROC_GLIMMER_BATCH_SESSIONS",
+                                              profile.batch_sessions);
   profile.draft_depth_sessions_2 = ResolveProfileRows(
       "SUPERROC_GLIMMER_DRAFT_DEPTH_2", profile.draft_depth_sessions_2);
   profile.draft_depth_sessions_4 = ResolveProfileRows(
@@ -136,15 +141,15 @@ inline constexpr GlimmerProfile kGlimmerFamilyProfile{};
 /// session keeps the command line's depth.
 [[nodiscard]] inline std::size_t GlimmerDraftDepthForSessions(
     std::size_t sessions) {
-  static const std::size_t depth_2 = ResolveProfileRows(
-      "SUPERROC_GLIMMER_DRAFT_DEPTH_2",
-      kGlimmerFamilyProfile.draft_depth_sessions_2);
-  static const std::size_t depth_4 = ResolveProfileRows(
-      "SUPERROC_GLIMMER_DRAFT_DEPTH_4",
-      kGlimmerFamilyProfile.draft_depth_sessions_4);
-  static const std::size_t depth_8 = ResolveProfileRows(
-      "SUPERROC_GLIMMER_DRAFT_DEPTH_8",
-      kGlimmerFamilyProfile.draft_depth_sessions_8);
+  static const std::size_t depth_2 =
+      ResolveProfileRows("SUPERROC_GLIMMER_DRAFT_DEPTH_2",
+                         kGlimmerFamilyProfile.draft_depth_sessions_2);
+  static const std::size_t depth_4 =
+      ResolveProfileRows("SUPERROC_GLIMMER_DRAFT_DEPTH_4",
+                         kGlimmerFamilyProfile.draft_depth_sessions_4);
+  static const std::size_t depth_8 =
+      ResolveProfileRows("SUPERROC_GLIMMER_DRAFT_DEPTH_8",
+                         kGlimmerFamilyProfile.draft_depth_sessions_8);
   if (sessions <= 2) {
     return depth_2;
   }

@@ -105,13 +105,11 @@ int main() {
   Expect(gl::ProfileFor(glimmer_arch).fast_prompt, "FAST_PROMPT=1 wins");
 
   ::setenv("SUPERROC_GLIMMER_BATCH_SESSIONS", "1", 1);
-  Expect(gl::ProfileFor(glimmer_arch).batch_sessions,
-         "BATCH_SESSIONS=1 wins");
+  Expect(gl::ProfileFor(glimmer_arch).batch_sessions, "BATCH_SESSIONS=1 wins");
   Expect(gl::ProfileFor(glimmer_arch).f16_prefill,
          "BATCH_SESSIONS=1: f16 still on");
   ::setenv("SUPERROC_GLIMMER_BATCH_SESSIONS", "0", 1);
-  Expect(!gl::ProfileFor(glimmer_arch).batch_sessions,
-         "BATCH_SESSIONS=0 wins");
+  Expect(!gl::ProfileFor(glimmer_arch).batch_sessions, "BATCH_SESSIONS=0 wins");
 
   ::setenv("SUPERROC_GLIMMER_F16_MIN_ROWS", "8", 1);
   Expect(gl::ProfileFor(glimmer_arch).f16_min_rows == std::size_t{8},
@@ -151,10 +149,9 @@ int main() {
   ::setenv("SUPERROC_GLIMMER_FAST_PROMPT", "1", 1);
   ::setenv("SUPERROC_GLIMMER_BATCH_SESSIONS", "1", 1);
   const auto other = gl::ProfileFor("qwen");
-  Expect(
-      !other.f16_prefill && !other.split_k && !other.kv16 && !other.fast_prompt &&
-          !other.batch_sessions,
-      "non-glimmer: env does not turn the switches on");
+  Expect(!other.f16_prefill && !other.split_k && !other.kv16 &&
+             !other.fast_prompt && !other.batch_sessions,
+         "non-glimmer: env does not turn the switches on");
   ClearEnv();
 
   if (fails != 0) {
