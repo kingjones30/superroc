@@ -2,6 +2,7 @@
 // matrix products, F32 state carried in accumulators across chunks.
 // Phase timers. Off while the kernel is being brought to zero spills.
 #define GDN_WMMA_PROF 0
+#include "src/core/amd/wmma.hpp"
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 
@@ -30,7 +31,7 @@ using v4f = float __attribute__((ext_vector_type(4)));
 using v4u = unsigned __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 // An empty volatile asm that reads and writes v. Volatile asm keeps its

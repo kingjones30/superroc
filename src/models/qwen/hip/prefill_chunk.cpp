@@ -1,6 +1,7 @@
 #include <cstring>
 #include <unordered_map>
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/models/qwen/hip/detail/cpu_prefix.hpp"
 #include <hip/hip_fp16.h>
 
 #include <algorithm>
@@ -1086,7 +1087,7 @@ void QwenGpuExecutor::PrepareInt4Route() {
   const char* down_weights =
       ::superroc::core::GetEnv("SUPERROC_INT4_DOWN_WEIGHTS");
   const bool prepare_down = down_weights != nullptr && down_weights[0] != '\0';
-  for (std::uint32_t l = 0; l < config.num_layers && l < int4.layers; ++l) {
+  for (std::uint32_t l = model_->CpuLayers(); l < config.num_layers && l < int4.layers; ++l) {
     const auto& layer = weights_.layers[l];
     // K-quant MoE layers never use the int4 route file (it carries
     // gate/up only, no down projections).
@@ -1329,7 +1330,11 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   // 3. Layer stack
   // 3. Layer stack. One recurrent pass per chunk.
   const auto recurrent_state = arena_.BeginRecurrentWrite();
-  for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+  const unsigned first_gpu = cpu_prefix_
+      ? cpu_prefix_->Run(weights_, start_pos, batch_size, scratch.decode.hidden.data(),
+                         arena_.stream)
+      : 0;
+  for (std::uint32_t l = first_gpu; l < config.num_layers; ++l) {
     PrefillLayerCheckpoint(l);
     const auto& layer = weights_.layers[l];
     const auto route_resolution = ResolveQwenLayerRouteWithReasons(

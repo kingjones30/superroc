@@ -3,7 +3,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
-#include <rocwmma/rocwmma.hpp>
+#include "src/core/amd/fragment.hpp"
 
 // DS4 Flash indexer: 64 heads of width 128, one 128-thread block per score.
 __global__ static void indexer_score_one_direct_kernel(
@@ -108,7 +108,7 @@ __global__ static void indexer_scores_wmma128_kernel(
     uint32_t n_head, uint32_t head_dim, uint32_t ratio, float scale,
     int causal) {
 #if defined(__HIP_DEVICE_COMPILE__)
-  namespace wmma = rocwmma;
+  namespace wmma = sr_matrix;
   const auto* q = static_cast<const float*>(query_input);
   const auto* index_comp = static_cast<const float*>(index_input);
   const uint32_t tile_c = blockIdx.x * 128u;

@@ -1,3 +1,6 @@
+#include "src/models/qwen/hip/detail/plan_weights.hpp"
+#include "src/core/hip/layer_placement.hpp"
+#include "src/core/amd/target.hpp"
 #include "src/cli/prompt/prompt.hpp"
 
 #include <charconv>
@@ -211,6 +214,14 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
         return true;
       });
 
+  if (command == "prompt") {
+    parser.AddFlag("", "--plan-weights",
+                   "Estimate HIP weight placement without uploading or generating",
+                   "Hardware", &opt.plan_weights);
+    parser.AddOption("", "--cpu-layers", "N",
+                     "Run first N dense qwen35 blocks on CPU (HIP text only)",
+                     "Hardware", &opt.cpu_layers);
+  }
   parser.AddFlag("", "--cpu",
                  "Force CPU OpenMP execution fallback instead of GPU ROCm",
                  "Hardware", &opt.force_cpu);
@@ -411,7 +422,7 @@ int GenerateDeepSeekResponse(
   session.BeginRequest();
 
   if (opt.verbose) {
-    std::cout << "[Engine]: DeepSeek V4 Flash ROCm (gfx1151)\n"
+    std::cout << "[Engine]: DeepSeek V4 Flash ROCm (" SUPERROC_COMPILED_TARGET ")\n"
               << "Model: " << model->ModelName() << '\n'
               << "Prompt tokens: " << prompt_tokens.size() << '\n'
               << "Max tokens: " << opt.max_tokens << '\n'
@@ -1224,6 +1235,12 @@ int RunPrompt(std::span<const char* const> args) {
 
   auto opt = *opt_res;
 
+  if (opt.plan_weights && (opt.model_path.empty() || !opt.prompt_file.empty() ||
+      !opt.prompt_text.empty() || !opt.speculative_backend.empty() ||
+      !opt.image_paths.empty() || !opt.vision_model_path.empty())) {
+    std::cerr << "--plan-weights needs a model and no prompt, images or drafting\n";
+    return 2;
+  }
   if (!opt.prompt_file.empty()) {
     std::ifstream file(opt.prompt_file);
     if (!file.is_open()) {
@@ -1265,8 +1282,45 @@ int RunPrompt(std::span<const char* const> args) {
   const std::shared_ptr<const superroc::core::GgufReader> reader(
       std::move(reader_owner));
   ResolvePromptSampling(*reader, &opt);
+  if ((superroc::hip::placement::Requested() || opt.plan_weights) &&
+      (opt.force_cpu || !superroc::hip::placement::Supported(
+          reader->GetMetadataString("general.architecture").value_or("")))) {
+    std::cerr << "Weight placement requires a supported HIP text loader\n";
+    return 2;
+  }
+#if !defined(ENGINE_ENABLE_HIP)
+  if (opt.plan_weights || hip::placement::Requested()) {
+    std::cerr << "Weight placement requires HIP\n";
+    return 2;
+  }
+#endif
+  if (opt.cpu_layers) {
+#if defined(ENGINE_ENABLE_HIP)
+    int devices = 0;
+    if (opt.force_cpu || opt.cpu_layers > 65535 ||
+        reader->GetMetadataString("general.architecture").value_or("") != "qwen35" ||
+        !opt.speculative_backend.empty() || !opt.image_paths.empty() ||
+        !opt.vision_model_path.empty() || hipGetDeviceCount(&devices) != hipSuccess ||
+        devices < 1) {
+      std::cerr << "--cpu-layers requires dense qwen35 text, HIP and no drafting or images\n";
+      return 2;
+    }
+#else
+    std::cerr << "--cpu-layers requires HIP\n";
+    return 2;
+#endif
+  }
 
 #if defined(ENGINE_ENABLE_HIP)
+  if (opt.plan_weights) {
+    try {
+      hip::PrintWeightPlan(*reader, static_cast<unsigned>(opt.cpu_layers));
+      return 0;
+    } catch (const std::exception& e) {
+      std::cerr << "Cannot plan weights: " << e.what() << '\n';
+      return 2;
+    }
+  }
   if (IsDeepSeekV4Flash(*reader)) {
     if (!opt.image_paths.empty() || !opt.vision_model_path.empty()) {
       std::cerr << "DeepSeek does not support image input\n";
@@ -1345,7 +1399,8 @@ int RunPrompt(std::span<const char* const> args) {
   if (!opt.force_cpu && hipGetDeviceCount(&dev_count) == hipSuccess &&
       dev_count > 0) {
     auto gpu_exec = superroc::hip::QwenGpuExecutor::CreateFromGguf(
-        reader, &err, /*max_context=*/4096, GlimmerAwarePolicy(*reader));
+        reader, &err, /*max_context=*/4096, GlimmerAwarePolicy(*reader),
+        static_cast<unsigned>(opt.cpu_layers));
     if (gpu_exec) {
       // LLAMA (F3): prompt/chat drive only the Qwen tokenizer. Refuse
       // llama here with a clear error instead of dereferencing null below.
@@ -1372,7 +1427,7 @@ int RunPrompt(std::span<const char* const> args) {
 
       if (opt.verbose) {
         const auto& config = gpu_exec->GetConfig();
-        std::cout << "[Engine]: AMD Strix Halo gfx1151 GPU Executor\n"
+        std::cout << "[Engine]: AMD " SUPERROC_COMPILED_TARGET " GPU Executor\n"
                   << "Model: " << config.architecture << " ("
                   << config.num_layers
                   << " layers, hidden=" << config.hidden_size
@@ -1579,7 +1634,7 @@ int RunChat(std::span<const char* const> args) {
     tokenizer = &gpu_executor->GetTokenizer();
     architecture = gpu_executor->GetConfig().architecture;
     if (opt.verbose)
-      std::cout << "[Engine]: AMD Strix Halo gfx1151 GPU Executor\n";
+      std::cout << "[Engine]: AMD " SUPERROC_COMPILED_TARGET " GPU Executor\n";
   }
 #endif
   if (tokenizer == nullptr) {

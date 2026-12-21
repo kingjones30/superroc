@@ -2,6 +2,7 @@
 #define SUPERROC_CORE_HIP_MANAGED_ALLOC_HPP_
 
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/hip/local_vram.hpp"
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
@@ -17,6 +18,7 @@ namespace superroc::hip {
 /// the way hipMalloc memory is cached.
 [[nodiscard]] inline hipError_t AllocateManaged(void** pointer,
                                                 std::size_t bytes) {
+  if (RequiresLocalVram()) return hipMalloc(pointer, bytes);
   const hipError_t status =
       hipMallocManaged(pointer, bytes, hipMemAttachGlobal);
   if (status != hipSuccess || pointer == nullptr || *pointer == nullptr ||
@@ -34,7 +36,7 @@ namespace superroc::hip {
 [[nodiscard]] inline hipError_t AllocateDeviceOrManaged(void** pointer,
                                                         std::size_t bytes) {
   hipError_t status = hipMalloc(pointer, bytes);
-  if (status == hipErrorOutOfMemory) {
+  if (status == hipErrorOutOfMemory && !RequiresLocalVram()) {
     // Clear the error as it remains sticky
     (void)hipGetLastError();
     status = AllocateManaged(pointer, bytes);
@@ -48,6 +50,7 @@ namespace superroc::hip {
 /// same DRAM, so kernels see identical memory either way.
 [[nodiscard]] inline hipError_t AllocateDevice(void** pointer,
                                                std::size_t bytes) {
+  if (RequiresLocalVram()) return hipMalloc(pointer, bytes);
   std::size_t free_bytes = 0;
   std::size_t total_bytes = 0;
   if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess ||
@@ -85,6 +88,7 @@ public:
 
 private:
   static Placement Decide(std::uint64_t total_weight_bytes) {
+    if (RequiresLocalVram()) return Placement::kMalloc;
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess)

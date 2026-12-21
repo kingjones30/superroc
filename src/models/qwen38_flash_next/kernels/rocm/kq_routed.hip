@@ -1,3 +1,4 @@
+#include "src/core/amd/wmma.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kq_routed.hpp"
 
 #include <hip/hip_runtime.h>
@@ -634,7 +635,7 @@ __launch_bounds__(kThreads) __global__
               &s_x[(wave_tok + j * 16 + sub) * kStride + hk * 16]);
 #pragma unroll
           for (int i = 0; i < kRF; ++i) {
-            acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], b,
+            acc[i][j] = SR_WMMA_F16(a[i], b,
                                                                   acc[i][j]);
           }
         }
@@ -732,7 +733,7 @@ __launch_bounds__(kThreads) __global__
 #pragma unroll
         for (int i = 0; i < kRF; ++i) {
           acc[i][j] =
-              __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], b, acc[i][j]);
+              SR_WMMA_F16(a[i], b, acc[i][j]);
         }
       }
     }
@@ -958,7 +959,7 @@ __launch_bounds__(kThreads) __global__
         }
         const v16h b = *reinterpret_cast<const v16h*>(
             &s_act[(j * 16 + sub) * kAS + J * 32 + hk * 16]);
-        acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[j]);
+        acc[j] = SR_WMMA_F16(a, b, acc[j]);
       }
     }
   };

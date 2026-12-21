@@ -1,3 +1,4 @@
+#include "src/core/amd/wmma.hpp"
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 
@@ -133,7 +134,7 @@ __launch_bounds__(WM * WN * 32) __global__
 #pragma unroll
         for (int i = 0; i < WR; i++)
           acc[i][j] =
-              __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[i], b, acc[i][j]);
+              SR_WMMA_BF16(a[i], b, acc[i][j]);
       }
     }
     __syncthreads();

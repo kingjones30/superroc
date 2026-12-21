@@ -1,3 +1,4 @@
+#include "src/core/amd/wmma.hpp"
 #include "qfn_mmq_prelude.h"
 namespace qfn_mmq {
 #include "mmvq.hpp"
@@ -364,7 +365,7 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
         const Int4 values = {get_int_b4(x->qs, 2 * part),
                               get_int_b4(x->qs, 2 * part + 1), 0, 0};
         Int8 dots{};
-        dots = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+        dots = SR_WMMA_I8(
             true, codes[part], true, values, dots, false);
 #pragma unroll
         for (int i = 0; i < 8; ++i)

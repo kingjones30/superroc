@@ -32,7 +32,8 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                        bool compute_logits,
                        QwenRecurrentStateIo recurrent_state,
                        models::qwen::vision::DeviceInput* image_input = nullptr,
-                       const float* inkling_step_row = nullptr);
+                       const float* inkling_step_row = nullptr,
+                       class CpuPrefix* cpu_prefix = nullptr);
 
 }  // namespace superroc::hip
 

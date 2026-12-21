@@ -1,6 +1,6 @@
 #pragma once
 
-#include <rocwmma/rocwmma.hpp>
+#include "src/core/amd/fragment.hpp"
 #include <vector>
 
 #include "ds4_rocm_iq2_gate.hip.hpp"
@@ -181,18 +181,18 @@ __global__ static void moe_down_q2K_hotlist_wmma_wide_kernel(
   }
   __syncthreads();
 
-  using frag_a = rocwmma::fragment<rocwmma::matrix_a, BM, BN, BK, __half,
-                                   rocwmma::row_major>;
-  using frag_b = rocwmma::fragment<rocwmma::matrix_b, BM, BN, BK, __half,
-                                   rocwmma::col_major>;
-  using frag_c = rocwmma::fragment<rocwmma::accumulator, BM, BN, BK, float>;
+  using frag_a = sr_matrix::fragment<sr_matrix::matrix_a, BM, BN, BK, __half,
+                                   sr_matrix::row_major>;
+  using frag_b = sr_matrix::fragment<sr_matrix::matrix_b, BM, BN, BK, __half,
+                                   sr_matrix::col_major>;
+  using frag_c = sr_matrix::fragment<sr_matrix::accumulator, BM, BN, BK, float>;
   frag_a a;
   frag_b b[NFRAG];
   frag_c acc[NFRAG];
   if (wave < MTILES) {
 #pragma unroll
     for (int f = 0; f < NFRAG; f++)
-      rocwmma::fill_fragment(acc[f], 0.0f);
+      sr_matrix::fill_fragment(acc[f], 0.0f);
   }
 
   const unsigned char* dew =
@@ -267,11 +267,11 @@ __global__ static void moe_down_q2K_hotlist_wmma_wide_kernel(
                                                                 tid);
       __syncthreads();
       if (wave < MTILES) {
-        rocwmma::load_matrix_sync(a, shA + abuf * A_TILE + wave * BM * BK, BK);
+        sr_matrix::load_matrix_sync(a, shA + abuf * A_TILE + wave * BM * BK, BK);
 #pragma unroll
         for (int f = 0; f < NFRAG; f++) {
-          rocwmma::load_matrix_sync(b[f], shB + f * (BK * BN), BN);
-          rocwmma::mma_sync(acc[f], a, b[f], acc[f]);
+          sr_matrix::load_matrix_sync(b[f], shB + f * (BK * BN), BN);
+          sr_matrix::mma_sync(acc[f], a, b[f], acc[f]);
         }
       }
       if (MID_F16) {
@@ -296,8 +296,8 @@ __global__ static void moe_down_q2K_hotlist_wmma_wide_kernel(
   for (int f = 0; f < NFRAG; f++) {
     __syncthreads();
     if (wave < MTILES) {
-      rocwmma::store_matrix_sync(shC + wave * BM * BN, acc[f], BN,
-                                 rocwmma::mem_row_major);
+      sr_matrix::store_matrix_sync(shC + wave * BM * BN, acc[f], BN,
+                                 sr_matrix::mem_row_major);
     }
     __syncthreads();
     for (uint32_t j = tid; j < MTILES * BM * BN; j += blockDim.x) {

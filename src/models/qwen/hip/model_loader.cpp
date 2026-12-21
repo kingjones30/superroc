@@ -1,4 +1,6 @@
+#include "src/models/qwen/hip/detail/visit_weights.hpp"
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/hip/local_vram.hpp"
 #include <sys/mman.h>
 
 #include <algorithm>
@@ -15,6 +17,8 @@
 #include "src/models/llama/spm_tokenizer.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen/hip/detail/split_weights.hpp"
+#include "src/models/qwen/hip/detail/plan_weights.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
@@ -24,7 +28,9 @@ namespace {
 
 void ReleaseWeightRegions(std::vector<QwenGpuWeightRegion>& regions) noexcept {
   for (auto& region : regions) {
-    if (region.registered_in_place != nullptr) {
+    if (region.owns_device_copy) {
+      (void)hipFree(region.device_data);
+    } else if (region.registered_in_place != nullptr) {
       // Reader-owned repack buffer: unregister only, never munmap. The
       // reader (QwenGpuModel::reader_) outlives the regions.
       (void)hipHostUnregister(region.registered_in_place);
@@ -136,13 +142,42 @@ void CopyMappedWeights(const core::GgufMappedRegion& source, void* copy) {
     return false;
   }
 
+  const bool local = RequiresLocalVram();
+  if (local) {
+    std::size_t available = 0, total = 0;
+    if (hipMemGetInfo(&available, &total) != hipSuccess) {
+      if (error_msg) *error_msg = "Cannot query free VRAM for GGUF weights";
+      return false;
+    }
+    for (const auto& region : source_regions) {
+      if (region.size > available) {
+        if (error_msg) *error_msg = "GGUF shards exceed free device VRAM. Choose a smaller file.";
+        return false;
+      }
+      available -= region.size;
+    }
+  }
   weight_regions.resize(source_regions.size());
   for (std::size_t i = 0; i < source_regions.size(); ++i) {
     const auto& source = source_regions[i];
     auto& destination = weight_regions[i];
     hipError_t map_error;
     try {
-      map_error = MapRegisteredRegion(source, destination);
+      if (local) {
+        void* data = nullptr;
+        map_error = hipMalloc(&data, source.size);
+        if (map_error == hipSuccess) {
+          map_error = hipMemcpy(data, source.data, source.size, hipMemcpyHostToDevice);
+          if (map_error == hipSuccess) {
+            destination = {.host_data = source.data, .device_data = data,
+                           .size = source.size, .owns_device_copy = true};
+          } else {
+            (void)hipFree(data);
+          }
+        }
+      } else {
+        map_error = MapRegisteredRegion(source, destination);
+      }
     } catch (const std::exception& e) {
       ReleaseWeightRegions(weight_regions);
       if (error_msg)
@@ -153,7 +188,7 @@ void CopyMappedWeights(const core::GgufMappedRegion& source, void* copy) {
       ReleaseWeightRegions(weight_regions);
       if (error_msg != nullptr) {
         *error_msg = "Failed to make GGUF shard " + std::to_string(i) +
-                     " GPU-visible through mapped registration: " +
+                     " GPU-visible: " +
                      hipGetErrorString(map_error);
       }
       return false;
@@ -187,7 +222,27 @@ void CopyMappedWeights(const core::GgufMappedRegion& source, void* copy) {
   return false;
 }
 
+bool ValidPrefix(const models::QwenModelWeights& w, unsigned n) {
+  return !n || (n < w.layers.size() && !w.config.is_moe &&
+                w.config.architecture == "qwen35" && w.config.full_attention_interval);
+}
+
 }  // namespace
+
+void PrintWeightPlan(const core::GgufReader& reader, unsigned cpu_layers) {
+  std::string error;
+  auto w = models::QwenModelWeights::LoadFromGguf(reader, &error);
+  if (!w) throw std::runtime_error(error);
+  if (!ValidPrefix(*w, cpu_layers))
+    throw std::invalid_argument("CPU layers require dense qwen35 and at least one GPU block");
+  SplitWeights split(w->layers.size(), cpu_layers);
+  if (!VisitWeights(*w, [&](models::QwenTensorRef& t, std::size_t group) {
+        return split.Collect(t, group, reader.GetMappedRegions());
+      }))
+    throw std::runtime_error("tensor outside mapped GGUF storage");
+  split.Calculate(true);
+  std::puts("Estimate for primary weights only. KV cache, scratch and sidecars need additional memory.");
+}
 
 QwenGpuModel::QwenGpuModel(
     std::shared_ptr<const core::GgufReader> reader,
@@ -196,9 +251,10 @@ QwenGpuModel::QwenGpuModel(
     std::vector<QwenGpuWeightRegion> weight_regions,
     std::shared_ptr<models::qwen::vision::Encoder> vision,
     std::shared_ptr<const models::llama::SpmTokenizer> llama_tokenizer,
-    std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision)
+    std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision, unsigned cpu_layers)
     : reader_(std::move(reader)),
       weights_(std::move(weights)),
+      cpu_layers_(cpu_layers),
       tokenizer_(std::move(tokenizer)),
       llama_tokenizer_(std::move(llama_tokenizer)),
       weight_regions_(std::move(weight_regions)),
@@ -225,7 +281,7 @@ std::size_t QwenGpuModel::GetResidentBytes() const noexcept {
 std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
     std::shared_ptr<const core::GgufReader> reader, std::string* error_msg,
     std::shared_ptr<models::qwen::vision::Encoder> vision,
-    std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision) {
+    std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision, unsigned cpu_layers) {
   if (reader == nullptr) {
     if (error_msg != nullptr) {
       *error_msg = "GGUF reader must not be null";
@@ -258,71 +314,21 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
   }
 
   std::vector<QwenGpuWeightRegion> weight_regions;
-  if (!CreateWeightRegions(*reader, weight_regions, error_msg)) {
+  const auto count = weights_opt->layers.size();
+  if (!ValidPrefix(*weights_opt, cpu_layers)) {
+    if (error_msg) *error_msg = "CPU layers require dense qwen35 and at least one remaining GPU block";
+    return nullptr;
+  }
+  SplitWeights split(count, cpu_layers);
+  if (!split.Active() && !CreateWeightRegions(*reader, weight_regions, error_msg)) {
     return nullptr;
   }
 
-  const auto remap = [&](models::QwenTensorRef& tensor) {
-    return RemapTensor(tensor, weight_regions);
-  };
-  bool remapped = remap(weights_opt->token_embd) &&
-                  remap(weights_opt->output_norm) && remap(weights_opt->output);
-  // INKLING2: the embedding norm and the output head's block-mix query.
-  remapped = remapped && remap(weights_opt->token_embd_norm) &&
-             remap(weights_opt->output_res_query);
-  for (auto& layer : weights_opt->layers) {
-    remapped = remapped && remap(layer.attn_norm) && remap(layer.attn_q) &&
-               remap(layer.attn_k) && remap(layer.attn_v) &&
-               remap(layer.attn_output) && remap(layer.attn_q_norm) &&
-               remap(layer.attn_k_norm) && remap(layer.attn_qkv) &&
-               remap(layer.attn_gate) && remap(layer.ssm_out) &&
-               remap(layer.ssm_conv1d) && remap(layer.ssm_alpha) &&
-               remap(layer.ssm_beta) && remap(layer.ssm_a) &&
-               remap(layer.ssm_dt) && remap(layer.ssm_norm) &&
-               remap(layer.ffn_norm) && remap(layer.ffn_gate) &&
-               remap(layer.ffn_up) && remap(layer.ffn_down) &&
-               remap(layer.attn_post_norm) &&  // GLIMMER
-               remap(layer.ffn_post_norm) && remap(layer.ffn_gate_inp) &&
-               remap(layer.ffn_gate_exps) && remap(layer.ffn_up_exps) &&
-               remap(layer.ffn_down_exps) && remap(layer.ffn_gate_inp_shexp) &&
-               remap(layer.ffn_gate_shexp) && remap(layer.ffn_up_shexp) &&
-               remap(layer.ffn_down_shexp) && remap(layer.nextn_eh_proj) &&
-               remap(layer.nextn_enorm) && remap(layer.nextn_hnorm) &&
-               remap(layer.nextn_shared_head_norm) &&  // KAT:
-               remap(layer.shortconv_conv) && remap(layer.shortconv_in_proj) &&
-               remap(layer.shortconv_out_proj) && remap(layer.exp_probs_b) &&
-               remap(layer.attn_sinks) &&
-               // INKLING2: relative-bias attention, short convolutions, depth
-               // mixes and the re-entered core's controllers.
-               remap(layer.attn_rel) && remap(layer.attn_rel_bias) &&
-               remap(layer.attn_rel_clip) && remap(layer.attn_q_clip) &&
-               remap(layer.attn_sink_proj) && remap(layer.attn_res_query) &&
-               remap(layer.ffn_res_query) && remap(layer.attn_k_conv) &&
-               remap(layer.attn_v_conv) && remap(layer.attn_k_conv_proj) &&
-               remap(layer.attn_v_conv_proj) && remap(layer.attn_post_conv) &&
-               remap(layer.ffn_post_conv) && remap(layer.attn_q_inp_norm) &&
-               remap(layer.attn_k_inp_norm) && remap(layer.attn_v_inp_norm) &&
-               remap(layer.ffn_gate_up_exps) && remap(layer.loop_msg_query);
-    for (std::uint32_t c = 0; c < 4; ++c) {
-      remapped = remapped && remap(layer.loop_ctrl_down[c]) &&
-                 remap(layer.loop_ctrl_gain[c]) &&
-                 remap(layer.loop_ctrl_forget[c]);
-    }
-  }
-  // KAT: the MTP block is not in layers. Empty tensors remap as true.
-  if (weights_opt->mtp.has_value()) {
-    auto& layer = *weights_opt->mtp;
-    remapped = remapped && remap(layer.attn_norm) && remap(layer.attn_q) &&
-               remap(layer.attn_k) && remap(layer.attn_v) &&
-               remap(layer.attn_output) && remap(layer.attn_q_norm) &&
-               remap(layer.attn_k_norm) && remap(layer.ffn_norm) &&
-               remap(layer.ffn_gate_inp) && remap(layer.ffn_gate_exps) &&
-               remap(layer.ffn_up_exps) && remap(layer.ffn_down_exps) &&
-               remap(layer.ffn_gate_inp_shexp) && remap(layer.ffn_gate_shexp) &&
-               remap(layer.ffn_up_shexp) && remap(layer.ffn_down_shexp) &&
-               remap(layer.nextn_eh_proj) && remap(layer.nextn_enorm) &&
-               remap(layer.nextn_hnorm) && remap(layer.nextn_shared_head_norm);
-  }
+  const bool remapped = VisitWeights(*weights_opt, [&](models::QwenTensorRef& t,
+                                                        std::size_t group) {
+    if (split.Active()) return split.Collect(t, group, reader->GetMappedRegions());
+    return RemapTensor(t, weight_regions);
+  });
   if (!remapped) {
     ReleaseWeightRegions(weight_regions);
     if (error_msg != nullptr) {
@@ -331,70 +337,30 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
     return nullptr;
   }
 
+  if (split.Active()) {
+    try {
+      split.Upload(weight_regions);
+    } catch (const std::exception& e) {
+      ReleaseWeightRegions(weight_regions);
+      if (error_msg) *error_msg = std::string("Layer placement failed: ") + e.what();
+      return nullptr;
+    }
+  }
   std::shared_ptr<const tokenization::QwenTokenizer> shared_tokenizer(
       std::move(tokenizer));
   return std::make_shared<const QwenGpuModel>(
       std::move(reader), std::move(*weights_opt), std::move(shared_tokenizer),
       std::move(weight_regions), std::move(vision), std::move(llama_tokenizer),
-      std::move(glimmer_vision));
+      std::move(glimmer_vision), cpu_layers);
 }
 
 namespace {
 
-// True when the model actually carries a ROCmFP4 (type
-// 100/101) tensor, so the capture warmup below only runs for FP4 seats. The
-// walk lists every QwenLayerWeights member: a new tensor field means a new
-// term here.
-bool HasRocmFp4Tensor(const models::QwenTensorRef& tensor) noexcept {
-  return !tensor.empty() && IsRocmFp4(tensor.type);
-}
-
+// Capture must not perform the first allocation for any FP4 tensor.
 bool ModelHasRocmFp4Tensors(const models::QwenModelWeights& weights) {
-  if (HasRocmFp4Tensor(weights.token_embd) ||
-      HasRocmFp4Tensor(weights.output)) {
-    return true;
-  }
-  for (const auto& layer : weights.layers) {
-    // moe_kquant layers carry K-quant/Q8_0 experts, never FP4; skip
-    // their expert/shexp tensors here (plain device copies, no FP4 warmup).
-    const bool skip_experts = layer.moe_kquant;
-    if (HasRocmFp4Tensor(layer.attn_norm) || HasRocmFp4Tensor(layer.ffn_norm) ||
-        HasRocmFp4Tensor(layer.attn_q) || HasRocmFp4Tensor(layer.attn_k) ||
-        HasRocmFp4Tensor(layer.attn_v) || HasRocmFp4Tensor(layer.attn_output) ||
-        HasRocmFp4Tensor(layer.attn_q_norm) ||
-        HasRocmFp4Tensor(layer.attn_k_norm) ||
-        HasRocmFp4Tensor(layer.attn_qkv) || HasRocmFp4Tensor(layer.attn_gate) ||
-        HasRocmFp4Tensor(layer.ssm_a) || HasRocmFp4Tensor(layer.ssm_conv1d) ||
-        HasRocmFp4Tensor(layer.ssm_dt) || HasRocmFp4Tensor(layer.ssm_alpha) ||
-        HasRocmFp4Tensor(layer.ssm_beta) || HasRocmFp4Tensor(layer.ssm_norm) ||
-        HasRocmFp4Tensor(layer.ssm_out) || HasRocmFp4Tensor(layer.ffn_gate) ||
-        HasRocmFp4Tensor(layer.ffn_up) || HasRocmFp4Tensor(layer.ffn_down) ||
-        (!skip_experts &&
-         (HasRocmFp4Tensor(layer.ffn_gate_exps) ||
-          HasRocmFp4Tensor(layer.ffn_up_exps) ||
-          HasRocmFp4Tensor(layer.ffn_down_exps) ||
-          // the merged gate_up expert tensor (ROCmFP4 types 100/101)
-          HasRocmFp4Tensor(layer.ffn_gate_up_exps) ||
-          HasRocmFp4Tensor(layer.ffn_gate_shexp) ||
-          HasRocmFp4Tensor(layer.ffn_up_shexp) ||
-          HasRocmFp4Tensor(layer.ffn_down_shexp)))) {  // KAT:
-      return true;
-    }
-  }
-  // KAT: the dormant MTP block can carry type-101 experts too.
-  if (weights.mtp.has_value()) {
-    const auto& layer = *weights.mtp;
-    if (HasRocmFp4Tensor(layer.ffn_gate_exps) ||
-        HasRocmFp4Tensor(layer.ffn_up_exps) ||
-        HasRocmFp4Tensor(layer.ffn_down_exps) ||
-        HasRocmFp4Tensor(layer.ffn_gate_shexp) ||
-        HasRocmFp4Tensor(layer.ffn_up_shexp) ||
-        HasRocmFp4Tensor(layer.ffn_down_shexp) ||
-        HasRocmFp4Tensor(layer.attn_q) || HasRocmFp4Tensor(layer.attn_qkv)) {
-      return true;
-    }
-  }
-  return false;
+  return !VisitWeights(weights, [](const auto& tensor, std::size_t) {
+    return tensor.empty() || !IsRocmFp4(tensor.type);
+  });
 }
 
 }  // namespace
@@ -547,8 +513,9 @@ std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::Create(
 
 std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::CreateFromGguf(
     std::shared_ptr<const core::GgufReader> reader, std::string* error_msg,
-    std::uint32_t max_context, QwenExecutionPolicy policy) {
-  auto model = QwenGpuModel::CreateFromGguf(std::move(reader), error_msg);
+    std::uint32_t max_context, QwenExecutionPolicy policy, unsigned cpu_layers) {
+  auto model = QwenGpuModel::CreateFromGguf(std::move(reader), error_msg,
+                                             {}, {}, cpu_layers);
   if (model == nullptr) {
     return nullptr;
   }

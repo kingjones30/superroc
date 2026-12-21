@@ -145,7 +145,7 @@ __device__ __forceinline__ int2 TableLookup16(int q4) {
 __device__ __forceinline__ int Dot4(int a, int b, int c) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || \
     defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) ||            \
-    defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+    defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1200__) || defined(__gfx1201__))
   return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #else
   const std::int8_t* pa = reinterpret_cast<const std::int8_t*>(&a);

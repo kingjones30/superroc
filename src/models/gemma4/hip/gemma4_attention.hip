@@ -20,6 +20,7 @@
 // (x0 cos - x1 sin, x0 sin + x1 cos) with every product rounded, without
 // contraction, so every kernel that forms the same K gets the same bits.
 
+#include "src/core/amd/wmma.hpp"
 #include <hip/hip_fp16.h>
 
 #include <algorithm>
@@ -1191,7 +1192,7 @@ using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 __device__ __forceinline__ v16h LoadHalfFrag(const std::uint16_t* p) {

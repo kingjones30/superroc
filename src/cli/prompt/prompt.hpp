@@ -33,6 +33,8 @@ struct PromptOptions {
   bool use_chat_template = true;
   bool verbose = false;
   bool force_cpu = false;
+  std::size_t cpu_layers = 0;
+  bool plan_weights = false;
   std::string speculative_backend;
   std::string mtp_model_path;
   std::string dflash_model_path;

@@ -1,3 +1,5 @@
+#include "src/core/hip/layer_placement.hpp"
+#include "src/core/amd/target.hpp"
 #include "src/cli/serve/inference_backend.hpp"
 
 #include <unistd.h>
@@ -424,7 +426,7 @@ void PrepareVision(
 }
 
 constexpr std::string_view kDeepSeekStateAbi =
-    "deepseek-v4-flash-gfx1151-state-v4";
+    "deepseek-v4-flash-" SUPERROC_COMPILED_TARGET "-state-v4";
 constexpr std::array<std::uint8_t, 8> kQwenPersistentSnapshotMagic = {
     'G', 'Q', 'W', 'R', 'U', 'N', '0', '1'};
 constexpr std::uint32_t kQwenPersistentPayloadVersion = 3;
@@ -439,18 +441,18 @@ constexpr std::string_view QwenStateAbi(bool speculative,
   if (bf16_recurrent_state) {
     if (speculative) {
       return fp16_attention_kv
-                 ? "qwen-gfx1151-dflash-state-v4-fp16-kv-bf16-recurrent"
-                 : "qwen-gfx1151-dflash-state-v4-fp32-kv-bf16-recurrent";
+                 ? "qwen-" SUPERROC_COMPILED_TARGET "-dflash-state-v4-fp16-kv-bf16-recurrent"
+                 : "qwen-" SUPERROC_COMPILED_TARGET "-dflash-state-v4-fp32-kv-bf16-recurrent";
     }
-    return fp16_attention_kv ? "qwen-gfx1151-state-v3-fp16-kv-bf16-recurrent"
-                             : "qwen-gfx1151-state-v3-fp32-kv-bf16-recurrent";
+    return fp16_attention_kv ? "qwen-" SUPERROC_COMPILED_TARGET "-state-v3-fp16-kv-bf16-recurrent"
+                             : "qwen-" SUPERROC_COMPILED_TARGET "-state-v3-fp32-kv-bf16-recurrent";
   }
   if (speculative) {
-    return fp16_attention_kv ? "qwen-gfx1151-dflash-state-v3-fp16-kv"
-                             : "qwen-gfx1151-dflash-state-v3-fp32-kv";
+    return fp16_attention_kv ? "qwen-" SUPERROC_COMPILED_TARGET "-dflash-state-v3-fp16-kv"
+                             : "qwen-" SUPERROC_COMPILED_TARGET "-dflash-state-v3-fp32-kv";
   }
-  return fp16_attention_kv ? "qwen-gfx1151-state-v2-fp16-kv"
-                           : "qwen-gfx1151-state-v2-fp32-kv";
+  return fp16_attention_kv ? "qwen-" SUPERROC_COMPILED_TARGET "-state-v2-fp16-kv"
+                           : "qwen-" SUPERROC_COMPILED_TARGET "-state-v2-fp32-kv";
 }
 
 // Q8_0-block KV snapshots carry int8 + fp16 scales instead of f16 planes, so
@@ -465,11 +467,11 @@ constexpr std::string_view QwenStateAbi(bool speculative,
                         bf16_recurrent_state);
   }
   if (bf16_recurrent_state) {
-    return speculative ? "qwen-gfx1151-dflash-state-v3-int8-kv-bf16-recurrent"
-                       : "qwen-gfx1151-state-v2-int8-kv-bf16-recurrent";
+    return speculative ? "qwen-" SUPERROC_COMPILED_TARGET "-dflash-state-v3-int8-kv-bf16-recurrent"
+                       : "qwen-" SUPERROC_COMPILED_TARGET "-state-v2-int8-kv-bf16-recurrent";
   }
-  return speculative ? "qwen-gfx1151-dflash-state-v3-int8-kv"
-                     : "qwen-gfx1151-state-v2-int8-kv";
+  return speculative ? "qwen-" SUPERROC_COMPILED_TARGET "-dflash-state-v3-int8-kv"
+                     : "qwen-" SUPERROC_COMPILED_TARGET "-state-v2-int8-kv";
 }
 
 // LFM2: a DSpark session carries draft state a plain session cannot
@@ -477,16 +479,16 @@ constexpr std::string_view QwenStateAbi(bool speculative,
 constexpr std::string_view Lfm2StateAbi(bool speculative,
                                         bool fp16_attention_kv) noexcept {
   if (speculative) {
-    return fp16_attention_kv ? "lfm2-gfx1151-dflash-state-v2-fp16-kv-conv"
-                             : "lfm2-gfx1151-dflash-state-v1-fp32-kv-conv";
+    return fp16_attention_kv ? "lfm2-" SUPERROC_COMPILED_TARGET "-dflash-state-v2-fp16-kv-conv"
+                             : "lfm2-" SUPERROC_COMPILED_TARGET "-dflash-state-v1-fp32-kv-conv";
   }
-  return fp16_attention_kv ? "lfm2-gfx1151-state-v2-fp16-kv-conv"
-                           : "lfm2-gfx1151-state-v1-fp32-kv-conv";
+  return fp16_attention_kv ? "lfm2-" SUPERROC_COMPILED_TARGET "-state-v2-fp16-kv-conv"
+                           : "lfm2-" SUPERROC_COMPILED_TARGET "-state-v1-fp32-kv-conv";
 }
 
 constexpr std::string_view FlintStateAbi(bool glimmer_fp16_kv) noexcept {
-  return glimmer_fp16_kv ? "flint-gfx1151-state-v1-fp32-kv-f16plane"
-                         : "flint-gfx1151-state-v1-fp32-kv";
+  return glimmer_fp16_kv ? "flint-" SUPERROC_COMPILED_TARGET "-state-v1-fp32-kv-f16plane"
+                         : "flint-" SUPERROC_COMPILED_TARGET "-state-v1-fp32-kv";
 }
 
 bool DiskCacheEnabled(const TextDiskCacheConfig& config) noexcept {
@@ -646,7 +648,7 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
       << '\n'
       << "state_abi=" << state_abi << '\n'
       << "payload_layout="
-      << (lfm2 ? "lfm2-gfx1151-live-prefix-v1" : "qwen-gfx1151-live-prefix-v3")
+      << (lfm2 ? "lfm2-" SUPERROC_COMPILED_TARGET "-live-prefix-v1" : "qwen-" SUPERROC_COMPILED_TARGET "-live-prefix-v3")
       << "\n"
       // Older learned boundaries could keep logits from an earlier
       // prefix. Their payload has no readiness tag to distinguish them.
@@ -677,7 +679,7 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
                                   ? "alternating-pair-v2"
                                   : "alternating-pair-v1";
     identity
-        << "draft_backend=dflash2-mtp-gfx1151-v1\n"
+        << "draft_backend=dflash2-mtp-" SUPERROC_COMPILED_TARGET "-v1\n"
         << "draft_artifact_id=" << core::kGgufIdentityScheme << ':'
         << draft_artifact_fingerprint << '\n'
         << "second_draft_artifact_id=" << core::kGgufIdentityScheme << ':'
@@ -704,7 +706,7 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
         << "draft_target_verification=decode-equivalent-v1\n";
   }
   if (speculative && mtp && !pair) {
-    identity << "draft_backend=mtp-gfx1151-v1\n"
+    identity << "draft_backend=mtp-" SUPERROC_COMPILED_TARGET "-v1\n"
              << "draft_artifact_id=" << core::kGgufIdentityScheme << ':'
              << draft_artifact_fingerprint << '\n'
              << "draft_state_layout=mtp-kv-prefix-v1\n"
@@ -719,7 +721,7 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
   }
   if (speculative && !mtp && !pair && !lookup_only) {
     identity
-        << "draft_backend=dflash2-gfx1151-v1\n"
+        << "draft_backend=dflash2-" SUPERROC_COMPILED_TARGET "-v1\n"
         << "draft_artifact_id=" << core::kGgufIdentityScheme << ':'
         << draft_artifact_fingerprint << '\n'
         << "draft_state_layout=dflash-window-kv-and-frontier-v4\n"
@@ -6012,6 +6014,11 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     return false;
   }
   const std::shared_ptr<const core::GgufReader> reader(std::move(reader_owner));
+  if (hip::placement::Requested() && !hip::placement::Supported(
+          reader->GetMetadataString("general.architecture").value_or(""))) {
+    SetError(error, "Weight placement requires a supported HIP text loader");
+    return false;
+  }
   if (max_context == 0) {
     const auto architecture =
         reader->GetMetadataString("general.architecture").value_or("");

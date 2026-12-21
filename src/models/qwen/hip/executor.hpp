@@ -178,6 +178,7 @@ struct QwenGpuWeightRegion {
   // Reader-owned anonymous repack buffer registered in place (never munmapped
   // here; the reader that owns it outlives the regions).
   void* registered_in_place{nullptr};
+  bool owns_device_copy{false};
 };
 
 struct QwenGpuMemoryUsage {
@@ -208,7 +209,8 @@ public:
       std::vector<QwenGpuWeightRegion> weight_regions,
       std::shared_ptr<models::qwen::vision::Encoder> vision = {},
       std::shared_ptr<const models::llama::SpmTokenizer> llama_tokenizer = {},
-      std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision = {});
+      std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision = {},
+      unsigned cpu_layers = 0);
   ~QwenGpuModel();
 
   QwenGpuModel(const QwenGpuModel&) = delete;
@@ -220,7 +222,8 @@ public:
       std::shared_ptr<const core::GgufReader> reader,
       std::string* error_msg = nullptr,
       std::shared_ptr<models::qwen::vision::Encoder> vision = {},
-      std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision = {});
+      std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision = {},
+      unsigned cpu_layers = 0);
 
   [[nodiscard]] const std::shared_ptr<models::qwen::vision::Encoder>&
   VisionEncoder() const noexcept {
@@ -258,6 +261,7 @@ public:
   [[nodiscard]] const core::ModelConfig& GetConfig() const noexcept {
     return weights_.config;
   }
+  [[nodiscard]] unsigned CpuLayers() const noexcept { return cpu_layers_; }
   [[nodiscard]] std::size_t GetWeightRegionCount() const noexcept {
     return weight_regions_.size();
   }
@@ -268,6 +272,7 @@ private:
   // released.
   std::shared_ptr<const core::GgufReader> reader_;
   models::QwenModelWeights weights_;
+  unsigned cpu_layers_;
   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer_;
   std::shared_ptr<const models::llama::SpmTokenizer> llama_tokenizer_;
   std::vector<QwenGpuWeightRegion> weight_regions_;
@@ -840,7 +845,8 @@ public:
   [[nodiscard]] static std::unique_ptr<QwenGpuExecutor> CreateFromGguf(
       std::shared_ptr<const core::GgufReader> reader,
       std::string* error_msg = nullptr, std::uint32_t max_context = 4096,
-      QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
+      QwenExecutionPolicy policy = QwenExecutionPolicy::Production(),
+      unsigned cpu_layers = 0);
 
   /// Generates tokens auto-regressively on GPU with streaming callback.
   std::vector<tokenization::TokenId> Generate(
@@ -1267,6 +1273,7 @@ private:
   const tokenization::QwenTokenizer* tokenizer_;
   const QwenExecutionPolicy policy_;
   QwenGpuArena arena_;
+  std::shared_ptr<class CpuPrefix> cpu_prefix_;
   const detail::HipGraphCaptureKey graph_key_;
   // Four decode-graph executors (full-layer splits 16/32/64/128,
   // index = log2(splits) - 4). Non-AUTO paths use [0] exactly as the old

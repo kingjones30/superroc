@@ -36,6 +36,7 @@
 //   * dense: <128, 64, 2, 4, 1, 64> for the KDA/MLA-out/shared/dense
 //     projections.
 
+#include "src/core/amd/wmma.hpp"
 #include "superroc_fp4_wmma.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_moe_group.hpp"
 
@@ -114,7 +115,7 @@ __device__ __forceinline__ void q8_sub16(const uint8_t * __restrict__ row,
 }
 
 __device__ __forceinline__ int32x4_t wmma_w64(int32x4_t a, int32x4_t b, int32x4_t c) {
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64(true, a, true, b, c, true);
+    return SR_WMMA_I8_64(true, a, true, b, c, true);
 }
 
 // ---------------------------------------------------------------------------

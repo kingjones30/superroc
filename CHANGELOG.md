@@ -6,6 +6,15 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+### Added
+
+- The experimental [AMD text preview](docs/AMD-PREVIEW.md) accepts a primary weight
+  budget or GPU layer count for the shared Qwen loader. Dense qwen35 prompts
+  can also run an initial set of transformer blocks on the CPU. Both options
+  reuse existing GGUF files and leave normal loading unchanged.
+- The AMD preview launcher offers a local `--gpu-report`. Use
+  `prompt --plan-weights` to inspect placement before GPU weight upload.
+
 ## [0.26.7] - 2026-12-20
 
 ### Fixed

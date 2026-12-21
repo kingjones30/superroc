@@ -1,4 +1,5 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/amd/wmma.hpp"
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 
@@ -640,7 +641,7 @@ using DFlashU16x8 =
 __device__ __forceinline__ DFlashI32x8 DFlashWmmaIu8(DFlashI32x4 a,
                                                      DFlashI32x4 b,
                                                      DFlashI32x8 c) {
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c,
+  return SR_WMMA_I8(true, a, true, b, c,
                                                     false);
 }
 

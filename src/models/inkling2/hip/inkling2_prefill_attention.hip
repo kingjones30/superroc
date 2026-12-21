@@ -5,6 +5,7 @@
 // relative term <bias[b], r> - sink with RelTable's bias indexing, zero-logit
 // sink in the denominator only. tuning knobs: kPrefillBr / kPrefillBc.
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/amd/wmma.hpp"
 #include "src/models/inkling2/hip/inkling2_prefill_attention.hpp"
 
 #include <hip/hip_fp16.h>
@@ -532,7 +533,7 @@ using inkling2_wmma_v8f =
 
 __device__ __forceinline__ inkling2_wmma_v8f Inkling2Wmma(
     inkling2_wmma_v16h a, inkling2_wmma_v16h b, inkling2_wmma_v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 __device__ __forceinline__ inkling2_wmma_v16h Inkling2LoadFrag(

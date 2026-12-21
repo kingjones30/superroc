@@ -1,6 +1,7 @@
 #ifndef SUPERROC_MODELS_QWEN_HIP_KERNELS_PREFILL_QUANT_GEMM_HPP_
 #define SUPERROC_MODELS_QWEN_HIP_KERNELS_PREFILL_QUANT_GEMM_HPP_
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/amd/wmma.hpp"
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -125,10 +126,10 @@ template<int WaveSize>
 __device__ __forceinline__ WmmaQuantAccumulator<WaveSize> WmmaQuant(
     int32x4_t a, int32x4_t b, WmmaQuantAccumulator<WaveSize> c) {
   if constexpr (WaveSize == 64) {
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64(true, a, true, b, c,
+    return SR_WMMA_I8_64(true, a, true, b, c,
                                                       true);
   } else {
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c,
+    return SR_WMMA_I8(true, a, true, b, c,
                                                       true);
   }
 }

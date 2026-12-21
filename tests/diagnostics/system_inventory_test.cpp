@@ -193,6 +193,8 @@ void TestComputeUnitsAreNotWorkgroupProcessors() {
          "gfx1151 reports 20 WGPs, which is 40 compute units");
   Expect(ComputeUnitsFromMultiprocessorCount("gfx1100", 48) == 96,
          "RDNA 3 multiprocessors are WGPs");
+  Expect(ComputeUnitsFromMultiprocessorCount("gfx1200", 16) == 32,
+         "gfx1200 reports workgroup processors");
   Expect(ComputeUnitsFromMultiprocessorCount("gfx1201", 32) == 64,
          "RDNA 4 multiprocessors are WGPs");
   Expect(ComputeUnitsFromMultiprocessorCount("gfx90a", 104) == 104,

@@ -166,17 +166,17 @@ __global__ __launch_bounds__(1024, 1) static void attention_mixed_heads32_wmma_k
     }
     __syncthreads();
 
-    using frag_a = rocwmma::fragment<
-        rocwmma::matrix_a, BM, BN, BK, half, rocwmma::row_major>;
-    using frag_b_row = rocwmma::fragment<
-        rocwmma::matrix_b, BM, BN, BK, half, rocwmma::row_major>;
-    using frag_c = rocwmma::fragment<
-        rocwmma::accumulator, BM, BN, BK, float>;
+    using frag_a = sr_matrix::fragment<
+        sr_matrix::matrix_a, BM, BN, BK, half, sr_matrix::row_major>;
+    using frag_b_row = sr_matrix::fragment<
+        sr_matrix::matrix_b, BM, BN, BK, half, sr_matrix::row_major>;
+    using frag_c = sr_matrix::fragment<
+        sr_matrix::accumulator, BM, BN, BK, float>;
 
     frag_c out0;
     frag_c out1;
-    rocwmma::fill_fragment(out0, 0.0f);
-    rocwmma::fill_fragment(out1, 0.0f);
+    sr_matrix::fill_fragment(out0, 0.0f);
+    sr_matrix::fill_fragment(out1, 0.0f);
     const uint32_t n_score = raw_count + comp_count_s;
     const float score_scale = rsqrtf((float)DIM);
     const uint32_t lane = tid & 31u;
@@ -249,25 +249,25 @@ __global__ __launch_bounds__(1024, 1) static void attention_mixed_heads32_wmma_k
         const uint32_t qk_group = wave % QK_WG;
         frag_c score_acc;
         if (wave < QK_WAVES) {
-            rocwmma::fill_fragment(score_acc, 0.0f);
+            sr_matrix::fill_fragment(score_acc, 0.0f);
             for (uint32_t k0 = qk_group * K_PER_WG;
                  k0 < (qk_group + 1u) * K_PER_WG; k0 += BK) {
                 frag_a ka;
                 frag_b_row qb;
-                rocwmma::load_matrix_sync(ka, kv_half + k0, LDS_DIM);
-                rocwmma::load_matrix_sync(
+                sr_matrix::load_matrix_sync(ka, kv_half + k0, LDS_DIM);
+                sr_matrix::load_matrix_sync(
                     qb, qt_half + k0 * QT_PITCH + qk_head_block * BM, QT_PITCH);
-                rocwmma::mma_sync(score_acc, ka, qb, score_acc);
+                sr_matrix::mma_sync(score_acc, ka, qb, score_acc);
             }
             if (qk_group == 0u) {
-                rocwmma::store_matrix_sync(scores + qk_head_block * BM,
+                sr_matrix::store_matrix_sync(scores + qk_head_block * BM,
                                             score_acc, HEADS,
-                                            rocwmma::mem_row_major);
+                                            sr_matrix::mem_row_major);
             } else {
-                rocwmma::store_matrix_sync(
+                sr_matrix::store_matrix_sync(
                     qk_part +
                         (qk_head_block * (QK_WG - 1u) + qk_group - 1u) * BM * ROWS,
-                    score_acc, ROWS, rocwmma::mem_row_major);
+                    score_acc, ROWS, sr_matrix::mem_row_major);
             }
         }
         __syncthreads();
@@ -337,11 +337,11 @@ __global__ __launch_bounds__(1024, 1) static void attention_mixed_heads32_wmma_k
             frag_a p0;
             frag_a p1;
             frag_b_row vb;
-            rocwmma::load_matrix_sync(p0, probs, ROWS);
-            rocwmma::load_matrix_sync(p1, probs + BM * ROWS, ROWS);
-            rocwmma::load_matrix_sync(vb, kv_half + wave * BN, LDS_DIM);
-            rocwmma::mma_sync(out0, p0, vb, out0);
-            rocwmma::mma_sync(out1, p1, vb, out1);
+            sr_matrix::load_matrix_sync(p0, probs, ROWS);
+            sr_matrix::load_matrix_sync(p1, probs + BM * ROWS, ROWS);
+            sr_matrix::load_matrix_sync(vb, kv_half + wave * BN, LDS_DIM);
+            sr_matrix::mma_sync(out0, p0, vb, out0);
+            sr_matrix::mma_sync(out1, p1, vb, out1);
         }
         __syncthreads();
     }
@@ -357,13 +357,13 @@ __global__ __launch_bounds__(1024, 1) static void attention_mixed_heads32_wmma_k
             if (d1 != 0.0f) out1.x[e] /= d1;
         }
         float *out = heads + ((uint64_t)t * n_head + head0) * DIM;
-        rocwmma::store_matrix_sync(
-            out + wave * BN, out0, DIM, rocwmma::mem_row_major);
-        rocwmma::store_matrix_sync(
+        sr_matrix::store_matrix_sync(
+            out + wave * BN, out0, DIM, sr_matrix::mem_row_major);
+        sr_matrix::store_matrix_sync(
             out + BM * DIM + wave * BN,
             out1,
             DIM,
-            rocwmma::mem_row_major);
+            sr_matrix::mem_row_major);
     }
 }
 #endif

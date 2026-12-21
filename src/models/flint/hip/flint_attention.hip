@@ -2,6 +2,7 @@
 // Lfm2SplitKernelA (fp32 head-major) and Lfm2CombineKernelB; head_dim 128,
 // windowed range, sinks in the combine.
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/amd/wmma.hpp"
 #include "src/models/flint/hip/flint_attention.hpp"
 
 #include <hip/hip_fp16.h>
@@ -3413,7 +3414,7 @@ constexpr float kPfQScale = 0.0625F;
 constexpr float kPfScoreScale = 1.4142135623730951F;
 
 __device__ __forceinline__ PfV8f PfWmma(PfV16h a, PfV16h b, PfV8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 __device__ __forceinline__ PfV16h PfLoadFrag(const __half* p) {

@@ -1,3 +1,4 @@
+#include "src/core/amd/wmma.hpp"
 #include <cstdlib>
 // NemoChonk GDP layer, ROCm kernels: one fused front end (causal conv +
 // SiLU, q/k normalisation, the beta/gate scalars) writing packed planes,
@@ -934,7 +935,7 @@ using v4f = float __attribute__((ext_vector_type(4)));
 using v4u = unsigned __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ v8f ChunkWmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 // An empty volatile asm that reads and writes v, so the value keeps its

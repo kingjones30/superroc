@@ -1,3 +1,4 @@
+#include "src/core/amd/target.hpp"
 #include "src/core/diagnostics/system_inventory.h"
 
 #include <iomanip>
@@ -58,7 +59,8 @@ std::string CppStandardString() {
 std::uint32_t ComputeUnitsFromMultiprocessorCount(
     std::string_view architecture, std::uint32_t multiprocessor_count) {
   const bool wgp_mode =
-      architecture.starts_with("gfx11") || architecture == "gfx1201";
+      architecture.starts_with("gfx11") || architecture == "gfx1201" ||
+      architecture == "gfx1200";
   return wgp_mode ? multiprocessor_count * 2U : multiprocessor_count;
 }
 
@@ -156,13 +158,12 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs,
             prop.gcnArchName,
             static_cast<std::uint32_t>(prop.multiProcessorCount));
 
-        // Normalize architecture to gfx1151
+        // HIP appends optional feature flags after a colon.
         const std::string_view raw_view(prop.gcnArchName);
-        if (raw_view.find("gfx1151") != std::string_view::npos) {
-          inv.gpu.architecture = "gfx1151";
-          inv.gpu.availability = "available";
+        inv.gpu.architecture = amd::Base(raw_view);
+        if (amd::Matches(raw_view)) {
+          inv.gpu.availability = amd::kPreview ? "experimental" : "available";
         } else {
-          inv.gpu.architecture = prop.gcnArchName;
           inv.gpu.availability = "unsupported architecture";
         }
         inv.gpu.source = inv.gpu.source == "unknown"

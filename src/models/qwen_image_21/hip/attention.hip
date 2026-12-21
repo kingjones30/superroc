@@ -1,3 +1,4 @@
+#include "src/core/amd/wmma.hpp"
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 
@@ -87,7 +88,7 @@ __global__ void FusedAttention(const std::uint16_t* queries,
         Fragment k{};
         if (kr < count)
           k = Load(keys + static_cast<std::size_t>(kr) * 128 + d);
-        dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(q, k, dot);
+        dot = SR_WMMA_BF16(q, k, dot);
       }
 #pragma unroll
       for (int i = 0; i < 8; ++i) {

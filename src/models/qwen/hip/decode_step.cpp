@@ -1,4 +1,5 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/models/qwen/hip/detail/cpu_prefix.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
 
 #include <stdexcept>  // KAT:
@@ -47,7 +48,7 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                        bool compute_logits,
                        QwenRecurrentStateIo recurrent_state,
                        models::qwen::vision::DeviceInput* image_input,
-                       const float* inkling_step_row) {
+                       const float* inkling_step_row, CpuPrefix* cpu_prefix) {
   // GLIMMER: sandwich norms, separate gate, NORM RoPE, SWA. Not graph-safe.
   if (weights.config.attention_only) {
     ExecuteGlimmerDecodeStep(arena, weights, token_id, pos, compute_logits,
@@ -114,7 +115,10 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                         arena.stream);
 
   // 2. Layer stack
-  for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+  const unsigned start = cpu_prefix
+      ? cpu_prefix->Run(weights, pos, 1, decode_scratch.hidden.data(), arena.stream)
+      : 0;
+  for (std::uint32_t l = start; l < config.num_layers; ++l) {
     const auto& layer = weights.layers[l];
     const auto route_plan = ResolveQwenLayerRoute(
         policy, QwenExecutionMode::kDecode, layer.is_full_attention);

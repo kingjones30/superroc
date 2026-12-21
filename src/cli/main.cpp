@@ -1,3 +1,4 @@
+#include "src/core/amd/target.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime_api.h>
 #endif
@@ -51,7 +52,7 @@ void print_help(std::string_view program_name) {
       << "Usage: " << program_name
       << " <COMMAND> [OPTIONS]\n\n"
       // Super Roc: product identity.
-      << "Super Roc - fast LLM inference for AMD Strix Halo (gfx1151): "
+      << "Super Roc - fast LLM inference for AMD (" SUPERROC_COMPILED_TARGET "): "
          "ROCmFP4 quants, MTP/DSpark drafting, prompt cache.\n\n"
       << "Commands:\n"
       << "  serve          Start the OpenAI-compatible HTTP server\n"
@@ -147,6 +148,34 @@ int run(std::span<const char* const> args) {
     return 2;
   }
 
+#if defined(ENGINE_ENABLE_HIP)
+  const bool work = first_arg == "bench" || first_arg == "eval" ||
+                    first_arg == "prompt" || first_arg == "video" ||
+                    first_arg == "transcribe" || first_arg == "chat" ||
+                    first_arg == "serve";
+  const auto help_flag = [](std::string_view arg) {
+    return arg == "--help" || arg == "-h";
+  };
+  const bool help = (options.size() == 2 && help_flag(options[1])) ||
+                    (options.size() == 3 && first_arg == "serve" &&
+                     std::string_view(options[1]) == "llm" &&
+                     help_flag(options[2]));
+  if (work && !help) {
+    hipDeviceProp_t prop{};
+    const auto status = hipGetDeviceProperties(&prop, 0);
+    if (status != hipSuccess || !superroc::amd::Matches(prop.gcnArchName)) {
+      std::cerr << "Super Roc built for " SUPERROC_COMPILED_TARGET
+                << ", HIP device 0 reports "
+                << (status == hipSuccess ? prop.gcnArchName : hipGetErrorString(status))
+                << ". Select the matching build or set HIP_VISIBLE_DEVICES.\n";
+      return 2;
+    }
+    if (superroc::amd::kPreview) {
+      std::cerr << "Experimental AMD build " SUPERROC_COMPILED_TARGET
+                << ". Validate results on this device before use.\n";
+    }
+  }
+#endif
   superroc::cli::PrintStartupBanner(kSuperROCReleaseVersion, options);
 
   if (first_arg == "probe") {
@@ -216,7 +245,7 @@ void ApplyHipSpinFlag() {
 int main(int argc, char* argv[]) {
   const std::span<const char* const> args(argv, static_cast<std::size_t>(argc));
   // Before anything can start the GPU runtime: it reads these once.
-  superroc::core::ApplyGpuRuntimeDefaults();
+  if (!superroc::amd::kPreview) superroc::core::ApplyGpuRuntimeDefaults();
   // Recipe pre-scan: apply the recipe's env/files before the first
   // SUPERROC_/LFN_ read. RunServe consults SUPERROC_HOST/PORT defaults and
   // several engine readers cache env in function-local statics on first call,

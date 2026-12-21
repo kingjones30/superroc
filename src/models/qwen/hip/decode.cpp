@@ -73,7 +73,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
   const bool flint_eager_only =
       config.flint && (!FlintGraphEnabled() || !FlintSplitKEnabled() ||
                        (FlintSplitsAutoEnabled() && !FlintGraphAutoEnabled()));
-  if (config.attention_only || config.lfm2 || flint_eager_only ||
+  if (cpu_prefix_ || config.attention_only || config.lfm2 || flint_eager_only ||
       config.cohere2moe || config.llama || config.inkling2) {
     const float* step_row = nullptr;
     if (config.inkling2) {
@@ -91,7 +91,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
       }
     }
     ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos, compute_logits,
-                      recurrent_state, &vision_input_, step_row);
+                      recurrent_state, &vision_input_, step_row, cpu_prefix_.get());
     if (!compute_logits) {
       return 0;
     }

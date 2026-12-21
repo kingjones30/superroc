@@ -1,4 +1,5 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/amd/wmma.hpp"
 #include <cstdio>
 #include <cstdlib>
 
@@ -392,8 +393,8 @@ template<bool SubOpsel>
 __device__ __forceinline__ int32x8_t Wmma_16x16x16_iu8(int32x4_t a, int32x4_t b,
                                                        int32x8_t c) {
 #if defined(__has_builtin) && \
-    __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c,
+    (__has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32) || defined(__GFX12__))
+  return SR_WMMA_I8(true, a, true, b, c,
                                                     SubOpsel);
 #else
   return c;

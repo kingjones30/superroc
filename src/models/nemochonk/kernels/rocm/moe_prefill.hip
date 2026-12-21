@@ -1,3 +1,4 @@
+#include "src/core/amd/wmma.hpp"
 #include "src/models/nemochonk/kernels/rocm/moe_prefill.hpp"
 
 #include <hip/hip_fp16.h>
@@ -60,7 +61,7 @@ using int32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 
 __device__ __forceinline__ int32x8_t WmmaI8(int32x4_t a, int32x4_t b,
                                             int32x8_t c) {
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, true);
+  return SR_WMMA_I8(true, a, true, b, c, true);
 }
 
 __device__ __forceinline__ float Sigmoid(float x) {
@@ -252,7 +253,7 @@ using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f WmmaF16(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 /// Rounds gate_inp [512][3072] f32 to f16 once per gate at load time

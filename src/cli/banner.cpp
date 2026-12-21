@@ -1,3 +1,4 @@
+#include "src/core/amd/target.hpp"
 #include "src/cli/banner.hpp"
 
 #include <unistd.h>
@@ -60,7 +61,7 @@ void PrintStartupBanner(std::string_view version,
   // Super Roc: two-line text banner; same tty/NO_COLOR/unicode rules.
   std::clog << "  " << tint << marker << reset << " " << bold << "Super Roc"
             << reset << ' ' << version << '\n'
-            << "    LLM inference for Strix Halo" << separator << "gfx1151\n"
+            << "    LLM inference for AMD" << separator << SUPERROC_COMPILED_TARGET "\n"
             << std::flush;
 }
 

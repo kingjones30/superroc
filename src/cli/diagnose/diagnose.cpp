@@ -1,3 +1,4 @@
+#include "src/core/amd/target.hpp"
 #include "src/cli/diagnose/diagnose.h"
 
 #include <cstdlib>
@@ -174,13 +175,13 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     check.details["pciId"] = inventory.gpu.pci_id;
     check.details["powerMode"] = inventory.gpu.power_mode;
 
-    if (inventory.gpu.architecture == "gfx1151") {
+    if (superroc::amd::Matches(inventory.gpu.architecture)) {
       check.status = diagnostics::DiagnosticStatus::kPass;
-      check.message = "Detected AMD Strix Halo GPU (gfx1151)";
+      check.message = superroc::amd::kPreview ? "Experimental GPU target " SUPERROC_COMPILED_TARGET : "Detected AMD Strix Halo GPU (gfx1151)";
     } else {
       check.status = diagnostics::DiagnosticStatus::kFail;
       check.message =
-          "Unsupported GPU architecture: expected gfx1151, detected " +
+          "Unsupported GPU architecture: expected " SUPERROC_COMPILED_TARGET ", detected " +
           inventory.gpu.architecture;
       report.AddError("Unsupported GPU architecture: " +
                       inventory.gpu.architecture);

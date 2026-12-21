@@ -777,7 +777,7 @@ extern "C" int ds4_gpu_init(void) {
     g_rocm_gfx1151 = 0;
     hipDeviceProp_t prop;
     if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
-        g_rocm_gfx1151 = prop.major == 11 && prop.minor == 5;
+        g_rocm_gfx1151 = superroc::amd::Base(prop.gcnArchName) == "gfx1151";
         superroc::server::Logger::LogFormatted(
             superroc::server::LogLevel::kInfo, "ds4",
             "backend initialized on %s (sm_%d%d)", prop.name, prop.major,
@@ -864,7 +864,8 @@ extern "C" ds4_gpu_tensor *ds4_gpu_tensor_alloc_managed(uint64_t bytes) {
     if (bytes == 0) bytes = 1;
     ds4_gpu_tensor *t = (ds4_gpu_tensor *)calloc(1, sizeof(*t));
     if (!t) return NULL;
-    if (!hip_ok(hipMallocManaged(&t->ptr, (size_t)bytes), "managed tensor alloc")) {
+    const hipError_t err = superroc::hip::RequiresLocalVram() ? hipMalloc(&t->ptr, (size_t)bytes) : hipMallocManaged(&t->ptr, (size_t)bytes);
+    if (!hip_ok(err, "KV tensor alloc")) {
         free(t);
         return NULL;
     }
@@ -1064,7 +1065,8 @@ extern "C" int ds4_gpu_reserve_support_map(const void *support_map,
     }
 
     void *device = NULL;
-    const hipError_t alloc_err = hipMallocManaged(
+    const bool local = superroc::hip::RequiresLocalVram();
+    const hipError_t alloc_err = local ? hipMalloc(&device, (size_t)arena_bytes) : hipMallocManaged(
         &device, (size_t)arena_bytes, hipMemAttachGlobal);
     if (!hip_ok(alloc_err, "managed support arena alloc")) {
         return 0;
@@ -1072,7 +1074,7 @@ extern "C" int ds4_gpu_reserve_support_map(const void *support_map,
     g_support_arena = (char *)device;
     g_support_arena_bytes = arena_bytes;
     g_support_arena_used = 0;
-    g_support_managed = true;
+    g_support_managed = !local;
     g_support_host_base = support_map;
     g_support_registered_size = support_size;
     g_support_ranges.clear();

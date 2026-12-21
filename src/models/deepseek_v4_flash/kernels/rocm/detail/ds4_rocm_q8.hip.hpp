@@ -1,10 +1,11 @@
+#include "src/core/amd/wmma.hpp"
 // DS4 ROCm Q8_0 matmul / grouped-output / HC-expand kernels.
 //
 // Included from ds4_rocm.hip.cpp in the same translation unit so kernel helpers stay
 // private/static while we gradually split the custom ROCm backend into modules.
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-#include <rocwmma/rocwmma.hpp>
+#include "src/core/amd/fragment.hpp"
 #endif
 
 #include "ds4_rocm_q8_decode.hip.hpp"
@@ -196,17 +197,17 @@ __global__ static void matmul_q8_0_f32_batch_wmma_4w_kernel(
             const ds4_q8_half16_t b0 = *(const ds4_q8_half16_t *)(xb);
             const ds4_q8_half16_t b1 = *(const ds4_q8_half16_t *)(xb + 16u);
             if (ntile == 0u) {
-                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc0);
-                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc0);
+                acc0 = SR_WMMA_F16(a0, b0, acc0);
+                acc0 = SR_WMMA_F16(a1, b1, acc0);
             } else if (ntile == 1u) {
-                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc1);
-                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc1);
+                acc1 = SR_WMMA_F16(a0, b0, acc1);
+                acc1 = SR_WMMA_F16(a1, b1, acc1);
             } else if (ntile == 2u) {
-                acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc2);
-                acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc2);
+                acc2 = SR_WMMA_F16(a0, b0, acc2);
+                acc2 = SR_WMMA_F16(a1, b1, acc2);
             } else {
-                acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc3);
-                acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc3);
+                acc3 = SR_WMMA_F16(a0, b0, acc3);
+                acc3 = SR_WMMA_F16(a1, b1, acc3);
             }
         }
         __syncthreads();

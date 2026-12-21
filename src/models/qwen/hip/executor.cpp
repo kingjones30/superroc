@@ -1,4 +1,5 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/models/qwen/hip/detail/cpu_prefix.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 
 #include <algorithm>
@@ -110,6 +111,9 @@ QwenGpuExecutor::QwenGpuExecutor(std::shared_ptr<const QwenGpuModel> model,
   AllocateGpuSamplingWorkspace(&sampling_workspace_, weights_.config.vocab_size,
                                max_context);
   detail::EmitQwenExecutionPolicy(policy_.Fingerprint());
+  if (model_->CpuLayers())
+    cpu_prefix_ = std::make_shared<CpuPrefix>(weights_.config, model_->CpuLayers(),
+                                               arena_.GetMaxContext());
   PrepareInt4Route();
 }
 
@@ -197,6 +201,7 @@ void QwenGpuExecutor::Reset() noexcept {
   last_verification_rows_ = 0;
   last_hidden_offset_ = 0;
   try {
+    if (cpu_prefix_) cpu_prefix_->Reset();
     arena_.Reset();
     reset_failure_ = nullptr;
   } catch (...) {
@@ -206,8 +211,16 @@ void QwenGpuExecutor::Reset() noexcept {
     g.Reset();
 }
 
+// Snapshots and speculative rollback currently serialize GPU state only.
+// Never resume a CPU prefix at the restored GPU position.
+static void RequireGpuOnlyState(const std::shared_ptr<CpuPrefix>& cpu) {
+  if (cpu)
+    throw std::logic_error("CPU layers cannot save or restore GPU-only state");
+}
+
 std::unique_ptr<QwenGpuSnapshot> QwenGpuExecutor::SaveSnapshot(
     std::uint32_t valid_context) {
+  RequireGpuOnlyState(cpu_prefix_);
   CheckReset();
   auto snapshot = arena_.SaveSnapshot(valid_context);
   snapshot->vision_layout_ = vision_input_.layout().Prefix(valid_context);
@@ -215,6 +228,7 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuExecutor::SaveSnapshot(
 }
 
 void QwenGpuExecutor::ArmPromptCheckpoint(std::uint32_t position) {
+  RequireGpuOnlyState(cpu_prefix_);
   CheckReset();
   const auto& config = weights_.config;
   if (config.inkling2) {
@@ -277,6 +291,7 @@ void QwenGpuExecutor::ArmPromptCheckpoint(std::uint32_t position) {
 }
 
 std::unique_ptr<QwenGpuSnapshot> QwenGpuExecutor::SavePromptCheckpoint() {
+  RequireGpuOnlyState(cpu_prefix_);
   CheckReset();
   if (weights_.config.inkling2) {
     if (!prompt_checkpoint_inkling_captured_) {
@@ -313,6 +328,7 @@ void QwenGpuExecutor::ConfigureGlimmerVision(
 }
 
 void QwenGpuExecutor::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
+  RequireGpuOnlyState(cpu_prefix_);
   CheckReset();
   replaying_ssm_state_ = false;
   next_token_.reset();
@@ -331,6 +347,7 @@ void QwenGpuExecutor::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
 void QwenGpuExecutor::RestoreCompactSnapshot(
     std::span<const std::uint8_t> payload,
     std::uint32_t expected_valid_context) {
+  RequireGpuOnlyState(cpu_prefix_);
   CheckReset();
   replaying_ssm_state_ = false;
   next_token_.reset();
@@ -348,6 +365,7 @@ void QwenGpuExecutor::RestoreCompactSnapshot(
 }
 
 void QwenGpuExecutor::SaveState(std::uint32_t valid_context) {
+  RequireGpuOnlyState(cpu_prefix_);
   CheckReset();
   replaying_ssm_state_ = false;
   arena_.SaveState(valid_context);
@@ -379,6 +397,7 @@ void QwenGpuExecutor::SaveState(std::uint32_t valid_context) {
 }
 
 void QwenGpuExecutor::RestoreState() {
+  RequireGpuOnlyState(cpu_prefix_);
   CheckReset();
   if (arena_.IsSsmReplayCaptureActive())
     arena_.DisableSsmReplayCapture();

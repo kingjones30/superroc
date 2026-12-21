@@ -1,4 +1,5 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/amd/wmma.hpp"
 #include "src/models/qwen/hip/ops/prefill_int4.hpp"
 
 #include <hip/hip_fp16.h>
@@ -487,7 +488,7 @@ __launch_bounds__(WM* WN * 32) __global__ void Int4GemmKernel(
         const Int4V2 b = *reinterpret_cast<const Int4V2*>(&s_b[ks][wt * WTS + j][sl]);
 #pragma unroll
         for (int i = 0; i < WRS; ++i)
-          acc[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, b, true, a[i], acc[i][j], false);
+          acc[i][j] = SR_WMMA_I4(true, b, true, a[i], acc[i][j], false);
         __builtin_amdgcn_sched_barrier(0);
       }
     }
@@ -652,7 +653,7 @@ __launch_bounds__(WM* WN * 32) __global__ void Int4GemmKernel(
         const Int4V2 b = *reinterpret_cast<const Int4V2*>(&s_b[stage][ks][wt * WTS + j][sl]);
 #pragma unroll
         for (int i = 0; i < WRS; ++i)
-          acc[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, b, true, a[i], acc[i][j], false);
+          acc[i][j] = SR_WMMA_I4(true, b, true, a[i], acc[i][j], false);
         __builtin_amdgcn_sched_barrier(0);
       }
     }
