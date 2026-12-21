@@ -42,6 +42,20 @@ struct GlimmerProfile {
   /// The (8,1) dense tile for Glimmer's projection shapes; enforced in the
   /// fp4 F16 prefill kernel, no env switch.
   bool dense_tile_8_1{true};
+  /// Cross-session batched decode (SUPERROC_GLIMMER_BATCH_SESSIONS): lets
+  /// the serve layer advertise batched widths and run several sessions'
+  /// rows as one pass, each row against its own KV plane at its own
+  /// position. Off until the batched gates pass; the serial default stays.
+  bool batch_sessions{false};
+  /// Draft tokens per batched round by active session count (buckets
+  /// 2, 3-4 and 5-8 sessions; SUPERROC_GLIMMER_DRAFT_DEPTH_2/4/8). The
+  /// serve layer caps each round's emitted budget at depth + 1, so the
+  /// verifier proposes at most this many drafts; the command line's
+  /// draft limit still bounds every value. One session keeps the
+  /// command line's depth and never reads the table.
+  std::size_t draft_depth_sessions_2{4};
+  std::size_t draft_depth_sessions_4{4};
+  std::size_t draft_depth_sessions_8{4};
 };
 
 /// The family's own profile values, before env overrides.
@@ -81,7 +95,10 @@ inline constexpr GlimmerProfile kGlimmerFamilyProfile{};
 [[nodiscard]] inline GlimmerProfile ProfileFor(std::string_view architecture) {
   if (!core::IsModelFamily(architecture, core::ModelFamilyId::kMuseGlimmer)) {
     return GlimmerProfile{false, false, kGlimmerFamilyProfile.f16_min_rows,
-                          false, false, false};
+                          false, false, false, false,
+                          kGlimmerFamilyProfile.draft_depth_sessions_2,
+                          kGlimmerFamilyProfile.draft_depth_sessions_4,
+                          kGlimmerFamilyProfile.draft_depth_sessions_8};
   }
   GlimmerProfile profile = kGlimmerFamilyProfile;
   profile.f16_prefill =
@@ -93,7 +110,48 @@ inline constexpr GlimmerProfile kGlimmerFamilyProfile{};
   profile.kv16 = ResolveProfileBool("SUPERROC_GLIMMER_KV16", profile.kv16);
   profile.fast_prompt =
       ResolveProfileBool("SUPERROC_GLIMMER_FAST_PROMPT", profile.fast_prompt);
+  profile.batch_sessions = ResolveProfileBool(
+      "SUPERROC_GLIMMER_BATCH_SESSIONS", profile.batch_sessions);
+  profile.draft_depth_sessions_2 = ResolveProfileRows(
+      "SUPERROC_GLIMMER_DRAFT_DEPTH_2", profile.draft_depth_sessions_2);
+  profile.draft_depth_sessions_4 = ResolveProfileRows(
+      "SUPERROC_GLIMMER_DRAFT_DEPTH_4", profile.draft_depth_sessions_4);
+  profile.draft_depth_sessions_8 = ResolveProfileRows(
+      "SUPERROC_GLIMMER_DRAFT_DEPTH_8", profile.draft_depth_sessions_8);
   return profile;
+}
+
+/// Cross-session batched decode switch, read once like the other family
+/// readers (a change needs a restart): the env var wins at exactly 0 or 1,
+/// otherwise the profile value (off) holds.
+[[nodiscard]] inline bool GlimmerBatchSessionsEnabled() {
+  static const bool enabled = ResolveProfileBool(
+      "SUPERROC_GLIMMER_BATCH_SESSIONS", kGlimmerFamilyProfile.batch_sessions);
+  return enabled;
+}
+
+/// Draft tokens for a batched round of `sessions` active sessions from
+/// the family table (buckets 2, 3-4, 5-8), read once like the other
+/// family readers. Callers only ask for multi-session rounds; one
+/// session keeps the command line's depth.
+[[nodiscard]] inline std::size_t GlimmerDraftDepthForSessions(
+    std::size_t sessions) {
+  static const std::size_t depth_2 = ResolveProfileRows(
+      "SUPERROC_GLIMMER_DRAFT_DEPTH_2",
+      kGlimmerFamilyProfile.draft_depth_sessions_2);
+  static const std::size_t depth_4 = ResolveProfileRows(
+      "SUPERROC_GLIMMER_DRAFT_DEPTH_4",
+      kGlimmerFamilyProfile.draft_depth_sessions_4);
+  static const std::size_t depth_8 = ResolveProfileRows(
+      "SUPERROC_GLIMMER_DRAFT_DEPTH_8",
+      kGlimmerFamilyProfile.draft_depth_sessions_8);
+  if (sessions <= 2) {
+    return depth_2;
+  }
+  if (sessions <= 4) {
+    return depth_4;
+  }
+  return depth_8;
 }
 
 }  // namespace superroc::models::glimmer

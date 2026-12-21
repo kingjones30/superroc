@@ -2140,11 +2140,12 @@ public:
         },
     };
     // Only families with a real cross-session batched decode path may
-    // advertise one. Everything else (Inkling 2, LFM2, Flint, Llama, Glimmer's
-    // attention-only path) decodes through its own single-session kernels:
-    // advertising a batched width made -j >= 2 route those sessions into the
-    // Qwen-only ForwardTokenBatch, which page-faults the GPU. Without a batched
-    // plan the scheduler runs StepDecodeBatch's serial loop per session. See
+    // advertise one. Everything else (Inkling 2, LFM2, Flint, Llama, and
+    // Glimmer's attention-only path without its switch) decodes through its
+    // own single-session kernels: advertising a batched width made -j >= 2
+    // route those sessions into the Qwen-only ForwardTokenBatch, which
+    // page-faults the GPU. Without a batched plan the scheduler runs
+    // StepDecodeBatch's serial loop per session. See
     // ModelConfig::HasBatchedDecodePath.
     // Report actual session widths, including C6. Speculation reserves up to
     // eight token rows per session in the coordinator's existing scratch.
@@ -2195,8 +2196,18 @@ public:
       (void)flint_guarded_logged;
     }
     const bool flint_batch_advertise = flint_batch && !SpeculationEnabled();
+    // Glimmer has its own cross-session rows pass
+    // (ForwardGlimmerVerificationBatch), advertised only when
+    // SUPERROC_GLIMMER_BATCH_SESSIONS=1 is on. Unlike Inkling 2 and Flint
+    // it stays advertised with a speculative backend: the same rows pass
+    // is the multi-session verifier, reached through DecodeBatch, while
+    // AdvanceBatch covers the non-speculative step.
+    const bool glimmer_batch_advertise =
+        model_->GetConfig().attention_only &&
+        models::glimmer::GlimmerBatchSessionsEnabled();
     if (model_->GetConfig().HasBatchedDecodePath() ||
-        inkling2_batch_advertise || flint_batch_advertise) {
+        inkling2_batch_advertise || flint_batch_advertise ||
+        glimmer_batch_advertise) {
       for (std::size_t width = 2; width <= MaximumDecodeBatchWidth(); ++width) {
         plans.push_back({
             .kind = TextExecutionPlanKind::kBatched,
@@ -3235,6 +3246,18 @@ public:
         decodes.size() > MaximumDecodeBatchWidth()) {
       return TextModelRunner::DecodeBatch(decodes);
     }
+    // Glimmer batched serving picks its draft depth per round from the
+    // active session count (family profile table): cap the round's
+    // emitted budget at depth + 1, which the verifier turns into at
+    // most that many draft tokens. Other families keep the scheduler's
+    // budget; one session never reaches this path.
+    const std::size_t emitted_cap =
+        model_->GetConfig().attention_only &&
+                models::glimmer::GlimmerBatchSessionsEnabled()
+            ? models::glimmer::GlimmerDraftDepthForSessions(
+                      decodes.size()) +
+                  1
+            : std::numeric_limits<std::size_t>::max();
     std::vector<TextDecodeStep> steps(decodes.size());
     std::vector<QwenTextRunnerState*> states;
     std::vector<sampling::SamplerState> samplers;
@@ -3252,7 +3275,9 @@ public:
       if (state.PrepareSpeculativeDecode(decode.max_tokens, sampler,
                                          steps[index])) {
         requests.push_back(state.VerificationRequest(
-            decode.max_tokens - steps[index].selections.size(), sampler));
+            std::min(decode.max_tokens - steps[index].selections.size(),
+                     emitted_cap),
+            sampler));
         indices.push_back(index);
       }
     }

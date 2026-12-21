@@ -161,6 +161,13 @@ public:
   [[nodiscard]] virtual bool SupportsDeviceResidentSampling() const noexcept {
     return false;
   }
+  /// True when one verification pass costs the same however many proposal
+  /// rows it carries (rows share a single weight pass), so the batched
+  /// verifier keeps whole proposal blocks instead of splitting them into
+  /// short row chunks that would repeat the pass.
+  [[nodiscard]] virtual bool PrefersWholeBlockVerification() const noexcept {
+    return false;
+  }
   /// Zero is reserved for synthetic executors without a fixed vocabulary.
   [[nodiscard]] virtual std::size_t VocabularySize() const noexcept {
     return 0;

@@ -763,6 +763,53 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     throw std::invalid_argument(
         "Qwen GPU decode batch contains a null session");
   }
+  if (coordinator->weights_.config.attention_only) {
+    // One token per session through the cross-session verification rows
+    // pass, then leave every session exactly as a serial decode step
+    // would: its logits in its decode scratch and its argmax in
+    // sampled_token (the rows pass already left each session's hidden
+    // row and verification logits in place).
+    std::array<tokenization::TokenId, kMaxDecodeBatch> tokens{};
+    std::array<QwenGpuVerificationItem, kMaxDecodeBatch> verify_items{};
+    for (std::size_t index = 0; index < items.size(); ++index) {
+      tokens[index] = items[index].token_id;
+      verify_items[index] = {
+          items[index].executor,
+          std::span<const tokenization::TokenId>(&tokens[index], 1),
+          items[index].position, false};
+    }
+    auto predictions = ForwardGlimmerVerificationBatch(
+        std::span(verify_items).first(items.size()));
+    if (predictions.size() != items.size()) {
+      throw std::runtime_error(
+          "glimmer decode batch returned an invalid frontier count");
+    }
+    const std::size_t vocab_size = coordinator->weights_.config.vocab_size;
+    auto& arena = coordinator->arena_;
+    const auto staging = arena.GetScratchView(items.size());
+    for (std::size_t index = 0; index < items.size(); ++index) {
+      if (predictions[index].size() != 1) {
+        throw std::runtime_error(
+            "glimmer decode batch returned an invalid frontier count");
+      }
+      auto row_scratch = items[index].executor->arena_.GetScratchView();
+      HIP_CHECK(hipMemcpyAsync(
+          row_scratch.decode.logits.data(),
+          items[index].executor->d_verification_logits_,
+          vocab_size * sizeof(float), hipMemcpyDeviceToDevice, arena.stream));
+      HIP_CHECK(hipMemcpyAsync(
+          row_scratch.decode.sampled_token.data(),
+          staging.decode.prompt_tokens.data() + index, sizeof(std::uint32_t),
+          hipMemcpyDeviceToDevice, arena.stream));
+    }
+    HIP_CHECK(hipStreamSynchronize(arena.stream));
+    std::vector<tokenization::TokenId> frontiers;
+    frontiers.reserve(items.size());
+    for (const auto& item_predictions : predictions) {
+      frontiers.push_back(item_predictions.front());
+    }
+    return frontiers;
+  }
   const auto* shared_model = coordinator->model_.get();
   const std::uint64_t shared_policy = coordinator->policy_.Fingerprint();
   for (std::size_t index = 0; index < items.size(); ++index) {
@@ -1174,6 +1221,9 @@ QwenGpuExecutor::ForwardVerificationBatch(
   auto& arena_ = coordinator.arena_;
   const auto& weights_ = coordinator.weights_;
   const auto& config = weights_.config;
+  if (config.attention_only) {
+    return ForwardGlimmerVerificationBatch(items);
+  }
   const bool capture_prompt_hidden_ = coordinator.capture_prompt_hidden_;
   const auto policy = coordinator.policy_.Fingerprint();
   constexpr std::size_t kMaxRows = kMaxDecodeBatch * kMaxVerifyTokens;

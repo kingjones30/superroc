@@ -2,6 +2,7 @@
 #include "src/models/qwen/hip/executor.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1763,6 +1764,572 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
     predictions.push_back(CheckedSampleToken(host_predictions[r], vocab_size));
   }
   last_hidden_offset_ = (rows - 1) * H;
+  return predictions;
+}
+
+// Cross-session form of the chunk above: the items' tokens concatenated
+// into one rows pass on the coordinator (items.front(), its stream and
+// scratch). The stateless stages (embedding, norms, projections, FFN,
+// head, argmax) run once over all rows through the chunk's exact launches,
+// so one weight read serves every session. Rope, KV writes, the fp16
+// cast and attention run per item against that session's own arena, KV
+// plane and start position, with the chunk's per-item launches, so each
+// item lands exactly where its single-session verification lands it: KV
+// at the same positions, logits in its own verification scratch, last
+// hidden row where its own readers look. Split counts follow the
+// single-session dispatcher per item: 2..8 rows take the verification
+// splits the chunk takes, 1 or wider items take the decode splits the
+// per-token loop takes.
+std::vector<std::vector<tokenization::TokenId>>
+QwenGpuExecutor::ForwardGlimmerVerificationBatch(
+    std::span<const QwenGpuVerificationItem> items) {
+  for (const auto& item : items) {
+    if (item.executor) {
+      item.executor->CheckReset();
+    }
+  }
+  if (items.empty() || items.size() > 8 || items.front().executor == nullptr) {
+    throw std::invalid_argument(
+        "glimmer verification requires one to eight sessions");
+  }
+  auto& coordinator = *items.front().executor;
+  const auto& weights = coordinator.weights_;
+  const auto& config = weights.config;
+  if (!config.attention_only) {
+    throw std::runtime_error("glimmer verify called for a qwen config");
+  }
+  const auto policy = coordinator.policy_.Fingerprint();
+  const bool capture_hidden = coordinator.capture_prompt_hidden_;
+  const auto coordinator_capture = coordinator.arena_.GetTargetLayerCapture();
+  std::array<std::size_t, 8> offsets{};
+  std::size_t total = 0;
+  for (std::size_t index = 0; index < items.size(); ++index) {
+    const auto& item = items[index];
+    const auto* executor = item.executor;
+    bool capture_equal = executor != nullptr;
+    if (executor != nullptr) {
+      const auto capture = executor->arena_.GetTargetLayerCapture();
+      capture_equal = capture.size() == coordinator_capture.size() &&
+                      std::equal(capture.begin(), capture.end(),
+                                 coordinator_capture.begin());
+    }
+    if (executor == nullptr || executor->model_ != coordinator.model_ ||
+        executor->policy_.Fingerprint() != policy ||
+        executor->capture_prompt_hidden_ != capture_hidden || !capture_equal ||
+        item.tokens.empty() || item.tokens.size() > 16) {
+      throw std::invalid_argument(
+          "glimmer verification has incompatible sessions or token counts");
+    }
+    for (std::size_t previous = 0; previous < index; ++previous) {
+      if (items[previous].executor == executor) {
+        throw std::invalid_argument("glimmer verification repeats a session");
+      }
+    }
+    if (executor->arena_.d_kv_cache == nullptr) {
+      throw std::runtime_error("muse-glimmer requires fp32 KV");
+    }
+    if (item.position > executor->arena_.GetMaxContext() ||
+        item.tokens.size() >
+            executor->arena_.GetMaxContext() - item.position) {
+      throw std::length_error("glimmer verify exceeds the GPU context length");
+    }
+    offsets[index] = total;
+    total += item.tokens.size();
+  }
+  if (total > coordinator.arena_.GetMaxBatch()) {
+    throw std::length_error(
+        "glimmer verification exceeds coordinator scratch capacity");
+  }
+  auto& arena = coordinator.arena_;
+  const hipStream_t stream = arena.stream;
+  for (const auto& item : items) {
+    auto& executor = *item.executor;
+    if (&executor != &coordinator) {
+      if (hipStreamSynchronize(executor.arena_.stream) != hipSuccess) {
+        throw std::runtime_error("glimmer verify synchronize failed");
+      }
+    }
+    executor.last_verification_rows_ = item.tokens.size();
+    executor.h_verification_hidden_.clear();
+    executor.h_verification_logits_.clear();
+    executor.replaying_ssm_state_ = false;
+    executor.arena_.DisableSsmReplayCapture();
+  }
+
+  const std::size_t H = config.hidden_size;
+  const std::size_t attn =
+      static_cast<std::size_t>(config.num_attention_heads) * config.head_dim;
+  const std::size_t kv =
+      static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;
+  const std::size_t I = config.intermediate_size;
+  const float eps = config.norm_eps_pre;
+  const auto scratch = arena.GetScratchView(total);
+  if (scratch.decode.hidden.size() < total * H ||
+      scratch.decode.normed.size() < total * H ||
+      scratch.attention.q.size() < total * attn ||
+      scratch.attention.k.size() < total * kv ||
+      scratch.attention.v.size() < total * kv ||
+      scratch.ssm.gate.size() < total * attn ||
+      scratch.ssm.out.size() < total * attn ||
+      scratch.attention.output.size() < total * H ||
+      scratch.ffn.gate.size() < total * I ||
+      scratch.ffn.up.size() < total * I ||
+      scratch.ffn.activation.size() < total * I ||
+      scratch.ffn.out.size() < total * H ||
+      scratch.decode.bf16.size() < total * I ||
+      scratch.decode.prompt_tokens.size() < total) {
+    throw std::runtime_error("glimmer verify scratch is short");
+  }
+  const std::size_t vocab_size = config.vocab_size;
+  const std::size_t captured_layer_count = coordinator_capture.size();
+  const std::size_t feature_width = captured_layer_count * H;
+  const std::size_t feature_elements =
+      capture_hidden ? total * feature_width : 0;
+  const std::size_t feature_rows = feature_elements / vocab_size +
+                                   (feature_elements % vocab_size != 0);
+  coordinator.EnsureVerificationLogits(std::max(total, feature_rows));
+  for (const auto& item : items) {
+    if (item.executor != &coordinator) {
+      item.executor->EnsureVerificationLogits(item.tokens.size());
+    }
+    if (capture_hidden) {
+      item.executor->h_verification_hidden_.resize(
+          item.tokens.size() * (feature_width ? feature_width : H));
+    }
+  }
+  auto* const feature_buffer = coordinator.d_verification_logits_;
+  auto* const logits_buffer = coordinator.d_verification_logits_;
+
+  std::vector<std::uint32_t> host_rows(total);
+  for (std::size_t index = 0; index < items.size(); ++index) {
+    for (std::size_t r = 0; r < items[index].tokens.size(); ++r) {
+      host_rows[offsets[index] + r] =
+          static_cast<std::uint32_t>(items[index].tokens[r]);
+    }
+  }
+  if (hipMemcpyAsync(scratch.decode.prompt_tokens.data(), host_rows.data(),
+                     total * sizeof(std::uint32_t), hipMemcpyHostToDevice,
+                     stream) != hipSuccess) {
+    throw std::runtime_error("glimmer verify token copy failed");
+  }
+  LaunchBatchedEmbeddingLookup(weights.token_embd.data, weights.token_embd.type,
+                               scratch.decode.prompt_tokens.data(),
+                               scratch.decode.hidden.data(), total, H, stream);
+  LaunchBatchedRMSNorm(scratch.decode.hidden.data(), nullptr,
+                       scratch.decode.hidden.data(), nullptr, total, H,
+                       config.norm_eps_pre, stream);
+
+  const std::uint32_t heads = config.num_attention_heads;
+  const std::uint32_t kv_heads = config.num_key_value_heads;
+  const std::uint32_t head_dim = config.head_dim;
+  const std::uint32_t rotary_dim = config.rotary_dim;
+  const float rope_theta = config.rope_theta;
+
+  // Each session's split-K position words, staged once per item of at most
+  // eight rows (the buffer holds eight words); wider items keep the
+  // per-row copy in the attention loop, as the chunk does.
+  std::array<bool, 8> pos_batched{};
+  for (std::size_t index = 0; index < items.size(); ++index) {
+    const auto& item = items[index];
+    auto& item_arena = item.executor->arena_;
+    pos_batched[index] =
+        item.tokens.size() <= 8 && item_arena.d_glimmer_split_pos != nullptr;
+    if (!pos_batched[index]) {
+      continue;
+    }
+    std::uint32_t host_pos[8];
+    for (std::size_t r = 0; r < item.tokens.size(); ++r) {
+      host_pos[r] = item.position + static_cast<std::uint32_t>(r);
+    }
+    if (hipMemcpyAsync(item_arena.d_glimmer_split_pos, host_pos,
+                       item.tokens.size() * sizeof(std::uint32_t),
+                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+      throw std::runtime_error("glimmer verify split-K pos copy failed");
+    }
+  }
+
+  for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+    const auto& layer = weights.layers[l];
+    if (layer.attn_q_norm.data == nullptr ||
+        layer.attn_k_norm.data == nullptr ||
+        layer.attn_post_norm.data == nullptr ||
+        layer.ffn_post_norm.data == nullptr) {
+      throw std::runtime_error("glimmer layer is missing a norm tensor");
+    }
+    LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
+                         static_cast<const float*>(layer.attn_norm.data),
+                         scratch.decode.normed.data(), nullptr, total, H,
+                         config.norm_eps_pre, stream);
+    if (!(IsRocmFp4(layer.attn_q.type) && IsRocmFp4(layer.attn_k.type) &&
+          IsRocmFp4(layer.attn_v.type) && IsRocmFp4(layer.attn_gate.type) &&
+          RocmFp4ShapeOk(attn, H) && RocmFp4ShapeOk(kv, H) &&
+          TryLaunchGlimmerVerifyIntegerGroup(
+              {{&layer.attn_q, scratch.attention.q.data(), attn},
+               {&layer.attn_k, scratch.attention.k.data(), kv},
+               {&layer.attn_v, scratch.attention.v.data(), kv},
+               {&layer.attn_gate, scratch.ssm.gate.data(), attn}},
+              scratch.decode.normed.data(), total, H, stream))) {
+      GlimmerVerifyProjection(layer.attn_q, scratch.decode.normed.data(),
+                              scratch.attention.q.data(), total, attn, H,
+                              stream);
+      GlimmerVerifyProjection(layer.attn_k, scratch.decode.normed.data(),
+                              scratch.attention.k.data(), total, kv, H,
+                              stream);
+      GlimmerVerifyProjection(layer.attn_v, scratch.decode.normed.data(),
+                              scratch.attention.v.data(), total, kv, H,
+                              stream);
+      GlimmerVerifyProjection(layer.attn_gate, scratch.decode.normed.data(),
+                              scratch.ssm.gate.data(), total, attn, H, stream);
+    }
+    LaunchBatchedPerHeadRMSNorm(scratch.attention.q.data(),
+                                static_cast<const float*>(layer.attn_q_norm.data),
+                                scratch.attention.q.data(), total, heads,
+                                head_dim, eps, stream);
+    LaunchBatchedPerHeadRMSNorm(scratch.attention.k.data(),
+                                static_cast<const float*>(layer.attn_k_norm.data),
+                                scratch.attention.k.data(), total, kv_heads,
+                                head_dim, eps, stream);
+    // Every item's K/V lands before any item's attention, per item against
+    // its own plane at its own start position.
+    std::array<bool, 8> kv8_layer{};
+    std::array<bool, 8> kv16_layer{};
+    for (std::size_t index = 0; index < items.size(); ++index) {
+      const auto& item = items[index];
+      auto& item_arena = item.executor->arena_;
+      const std::size_t offset = offsets[index];
+      const std::size_t count = item.tokens.size();
+      const std::uint32_t start_pos = item.position;
+      const std::uint32_t item_max_ctx = item_arena.GetMaxContext();
+      const std::size_t plane = item_arena.GetAttentionKvPlaneElements();
+      float* const v_cache = item_arena.d_kv_cache + plane;
+      kv8_layer[index] = GlimmerKv8Layer(weights, l, item_arena);
+      kv16_layer[index] = GlimmerKv16Layer(weights, l, item_arena);
+      if (config.LayerUsesRope(l)) {
+        const auto rope_q = LaunchGlimmerBatchedNormRope(
+            scratch.attention.q.data() + offset * attn, heads, head_dim,
+            rotary_dim, start_pos, static_cast<std::uint32_t>(count),
+            rope_theta, stream);
+        if (!rope_q.ok) {
+          throw std::runtime_error(rope_q.error != nullptr
+                                       ? rope_q.error
+                                       : "glimmer verify q rope failed");
+        }
+        const auto rope_k = LaunchGlimmerBatchedNormRope(
+            scratch.attention.k.data() + offset * kv, kv_heads, head_dim,
+            rotary_dim, start_pos, static_cast<std::uint32_t>(count),
+            rope_theta, stream);
+        if (!rope_k.ok) {
+          throw std::runtime_error(rope_k.error != nullptr
+                                       ? rope_k.error
+                                       : "glimmer verify k rope failed");
+        }
+      }
+      const auto wrote = LaunchGlimmerBatchedWriteKv(
+          scratch.attention.k.data() + offset * kv,
+          scratch.attention.v.data() + offset * kv, item_arena.d_kv_cache,
+          v_cache, l, start_pos, static_cast<std::uint32_t>(count),
+          item_max_ctx, kv_heads, head_dim, count * kv, plane, stream);
+      if (!wrote.ok) {
+        throw std::runtime_error(wrote.error != nullptr
+                                     ? wrote.error
+                                     : "glimmer verify kv write failed");
+      }
+      if (kv8_layer[index]) {
+        for (std::size_t r = 0; r < count; ++r) {
+          const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(r);
+          const auto wrote8 = LaunchFlintWriteKvI8(
+              scratch.attention.k.data() + (offset + r) * kv,
+              scratch.attention.v.data() + (offset + r) * kv,
+              item_arena.d_flint_kv8_values, item_arena.d_flint_kv8_scales, l,
+              pos, item_max_ctx, kv_heads, head_dim, plane, plane / head_dim,
+              stream);
+          if (!wrote8.ok) {
+            throw std::runtime_error(
+                wrote8.error != nullptr ? wrote8.error
+                                         : "glimmer verify int8 kv write failed");
+          }
+        }
+      }
+      if (kv16_layer[index]) {
+        const std::size_t per_layer_kv =
+            static_cast<std::size_t>(item_max_ctx) * kv_heads * head_dim;
+        const std::uint32_t plane_layers =
+            per_layer_kv == 0U ? 0U
+                               : static_cast<std::uint32_t>(plane / per_layer_kv);
+        const auto cast = LaunchGlimmerCastKvFp16Range(
+            item_arena.d_kv_cache, item_arena.d_glimmer_kv_f16, /*layers=*/1,
+            item_max_ctx, kv_heads, head_dim, start_pos,
+            start_pos + static_cast<std::uint32_t>(count), stream, l,
+            plane_layers);
+        if (!cast.ok) {
+          throw std::runtime_error(cast.error != nullptr
+                                       ? cast.error
+                                       : "glimmer verify fp16 kv cast failed");
+        }
+      }
+    }
+    for (std::size_t index = 0; index < items.size(); ++index) {
+      const auto& item = items[index];
+      auto& item_arena = item.executor->arena_;
+      const std::size_t offset = offsets[index];
+      const std::size_t count = item.tokens.size();
+      const std::uint32_t start_pos = item.position;
+      const std::uint32_t item_max_ctx = item_arena.GetMaxContext();
+      const std::size_t plane = item_arena.GetAttentionKvPlaneElements();
+      float* const v_cache = item_arena.d_kv_cache + plane;
+      void* const k_f16 = item_arena.d_glimmer_kv_f16;
+      void* const v_f16 =
+          k_f16 == nullptr ? nullptr
+                           : static_cast<std::uint16_t*>(k_f16) + plane;
+      const bool item_kv8 = kv8_layer[index];
+      const bool item_kv16 = kv16_layer[index];
+      const bool verify_sized = count >= 2 && count <= 8 &&
+                                count <= item_arena.GetMaxBatch();
+      const std::uint32_t layer_splits =
+          config.LayerSwaWindow(l) == 0U
+              ? (verify_sized && item_kv16 ? FlintSplitsFullKv16()
+                                            : FlintSplitsFull())
+              : FlintSplitsSwa();
+      const bool rows_form = verify_sized && !item_kv8 &&
+                             GlimmerVerifyAttnRowsOn() &&
+                             GlimmerUseSplitK(weights) &&
+                             item_arena.d_lfm2_attn_partial != nullptr &&
+                             (!item_kv16 || pos_batched[index]);
+      if (rows_form) {
+        FlintLaunchStatus split{false, nullptr};
+        if (item_kv16) {
+          split = LaunchFlintDecodeAttentionF16Rows(
+              scratch.attention.q.data() + offset * attn, k_f16, v_f16,
+              scratch.ssm.out.data() + offset * attn, l,
+              item_arena.d_glimmer_split_pos, static_cast<std::uint32_t>(count),
+              config.LayerSwaWindow(l), item_max_ctx, heads, kv_heads,
+              head_dim, layer_splits, item_arena.d_lfm2_attn_partial, nullptr,
+              stream);
+        } else {
+          split = LaunchFlintDecodeAttentionRows(
+              scratch.attention.q.data() + offset * attn, item_arena.d_kv_cache,
+              v_cache, scratch.ssm.out.data() + offset * attn, l, start_pos,
+              static_cast<std::uint32_t>(count), config.LayerSwaWindow(l),
+              item_max_ctx, heads, kv_heads, head_dim, layer_splits,
+              item_arena.d_lfm2_attn_partial, nullptr, stream);
+        }
+        if (!split.ok) {
+          throw std::runtime_error(split.error != nullptr
+                                       ? split.error
+                                       : "glimmer verify rows attention failed");
+        }
+        const auto gated = LaunchGlimmerBatchedApplyAttnGate(
+            scratch.ssm.out.data() + offset * attn,
+            scratch.ssm.gate.data() + offset * attn,
+            static_cast<std::uint32_t>(count), heads, head_dim, stream);
+        if (!gated.ok) {
+          throw std::runtime_error(gated.error != nullptr
+                                       ? gated.error
+                                       : "glimmer verify attn gate failed");
+        }
+        continue;
+      }
+      for (std::size_t r = 0; r < count; ++r) {
+        const std::size_t row = offset + r;
+        const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(r);
+        float* const q = scratch.attention.q.data() + row * attn;
+        if (GlimmerUseSplitK(weights) &&
+            item_arena.d_glimmer_split_pos != nullptr &&
+            item_arena.d_lfm2_attn_partial != nullptr) {
+          std::uint32_t* d_pos = item_arena.d_glimmer_split_pos;
+          if (!pos_batched[index]) {
+            if (hipMemcpyAsync(item_arena.d_glimmer_split_pos, &pos,
+                               sizeof(pos), hipMemcpyHostToDevice,
+                               stream) != hipSuccess) {
+              throw std::runtime_error(
+                  "glimmer verify split-K pos copy failed");
+            }
+          } else {
+            d_pos = item_arena.d_glimmer_split_pos + r;
+          }
+          FlintLaunchStatus split{false, nullptr};
+          if (item_kv16) {
+            split = LaunchFlintDecodeAttentionF16(
+                q, k_f16, v_f16, scratch.ssm.out.data() + row * attn, l, d_pos,
+                config.LayerSwaWindow(l), item_max_ctx, heads, kv_heads,
+                head_dim, layer_splits, item_arena.d_lfm2_attn_partial, nullptr,
+                stream);
+          } else if (item_kv8) {
+            const void* k_i8 = item_arena.d_flint_kv8_values;
+            const void* v_i8 = static_cast<const std::int8_t*>(k_i8) + plane;
+            const float* k_sc = item_arena.d_flint_kv8_scales;
+            const float* v_sc = k_sc + plane / head_dim;
+            split = LaunchFlintDecodeAttentionI8(
+                q, k_i8, k_sc, v_i8, v_sc, scratch.ssm.out.data() + row * attn,
+                l, d_pos, config.LayerSwaWindow(l), item_max_ctx, heads,
+                kv_heads, head_dim, layer_splits,
+                item_arena.d_lfm2_attn_partial, nullptr, stream);
+          } else {
+            split = LaunchFlintDecodeAttention(
+                q, item_arena.d_kv_cache, v_cache,
+                scratch.ssm.out.data() + row * attn, l, d_pos,
+                config.LayerSwaWindow(l), item_max_ctx, heads, kv_heads,
+                head_dim, layer_splits, item_arena.d_lfm2_attn_partial, nullptr,
+                stream);
+          }
+          if (!split.ok) {
+            throw std::runtime_error(split.error != nullptr
+                                         ? split.error
+                                         : "glimmer verify split-K failed");
+          }
+          const auto gated = LaunchGlimmerApplyAttnGate(
+              scratch.ssm.out.data() + row * attn,
+              scratch.ssm.gate.data() + row * attn, heads, head_dim, stream);
+          if (!gated.ok) {
+            throw std::runtime_error(gated.error != nullptr
+                                         ? gated.error
+                                         : "glimmer verify attn gate failed");
+          }
+        } else {
+          const auto attended = LaunchGlimmerWindowAttention(
+              q, scratch.ssm.gate.data() + row * attn, item_arena.d_kv_cache,
+              v_cache, scratch.ssm.out.data() + row * attn, l, pos,
+              config.LayerSwaWindow(l), item_max_ctx, heads, kv_heads,
+              head_dim, attn, attn, plane, attn, stream);
+          if (!attended.ok) {
+            throw std::runtime_error(
+                attended.error != nullptr ? attended.error
+                                          : "glimmer verify attention failed");
+          }
+        }
+      }
+    }
+    GlimmerVerifyProjection(layer.attn_output, scratch.ssm.out.data(),
+                            scratch.attention.output.data(), total, H, attn,
+                            stream);
+    LaunchBatchedRMSNorm(scratch.attention.output.data(),
+                         static_cast<const float*>(layer.attn_post_norm.data),
+                         scratch.decode.normed.data(), nullptr, total, H,
+                         config.norm_eps_post, stream);
+    LaunchResidualAdd(scratch.decode.hidden.data(), scratch.decode.normed.data(),
+                      scratch.decode.hidden.data(), total * H, stream);
+    LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
+                         static_cast<const float*>(layer.ffn_norm.data),
+                         scratch.decode.normed.data(), nullptr, total, H,
+                         config.norm_eps_pre, stream);
+    GlimmerVerifyFfn(layer, scratch, total, I, H, stream);
+    GlimmerVerifyProjection(layer.ffn_down, scratch.ffn.activation.data(),
+                            scratch.ffn.out.data(), total, H, I, stream);
+    LaunchBatchedRMSNorm(scratch.ffn.out.data(),
+                         static_cast<const float*>(layer.ffn_post_norm.data),
+                         scratch.decode.normed.data(), nullptr, total, H,
+                         config.norm_eps_post, stream);
+    LaunchResidualAdd(scratch.decode.hidden.data(), scratch.decode.normed.data(),
+                      scratch.decode.hidden.data(), total * H, stream);
+    if (capture_hidden) {
+      if (const auto tap = arena.GetTargetLayerCaptureIndex(l);
+          tap.has_value()) {
+        float* const destination = feature_buffer + (*tap * H);
+        if (hipMemcpy2DAsync(destination, feature_width * sizeof(float),
+                             scratch.decode.hidden.data(), H * sizeof(float),
+                             H * sizeof(float), total, hipMemcpyDeviceToDevice,
+                             stream) != hipSuccess) {
+          throw std::runtime_error("glimmer verify tap copy failed");
+        }
+      }
+    }
+  }
+
+  for (std::size_t index = 0; index < items.size(); ++index) {
+    const auto& item = items[index];
+    auto& executor = *item.executor;
+    const std::size_t offset = offsets[index];
+    if (capture_hidden && captured_layer_count > 0) {
+      if (hipMemcpyAsync(executor.h_verification_hidden_.data(),
+                         feature_buffer + offset * feature_width,
+                         item.tokens.size() * feature_width * sizeof(float),
+                         hipMemcpyDeviceToHost, stream) != hipSuccess ||
+          hipMemcpyAsync(
+              executor.arena_.d_target_layer_features,
+              feature_buffer + (offset + item.tokens.size() - 1) * feature_width,
+              feature_width * sizeof(float), hipMemcpyDeviceToDevice,
+              stream) != hipSuccess) {
+        throw std::runtime_error("glimmer verify feature copy failed");
+      }
+    } else if (capture_hidden) {
+      if (hipMemcpyAsync(executor.h_verification_hidden_.data(),
+                         scratch.decode.hidden.data() + offset * H,
+                         item.tokens.size() * H * sizeof(float),
+                         hipMemcpyDeviceToHost, stream) != hipSuccess) {
+        throw std::runtime_error("glimmer verify hidden copy failed");
+      }
+    }
+    if (&executor == &coordinator) {
+      executor.last_hidden_offset_ =
+          (offset + item.tokens.size() - 1) * H;
+    } else {
+      if (hipMemcpyAsync(executor.arena_.d_hidden,
+                         scratch.decode.hidden.data() +
+                             (offset + item.tokens.size() - 1) * H,
+                         H * sizeof(float), hipMemcpyDeviceToDevice,
+                         stream) != hipSuccess) {
+        throw std::runtime_error("glimmer verify hidden copy failed");
+      }
+      executor.last_hidden_offset_ = 0;
+    }
+  }
+  LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
+                       static_cast<const float*>(weights.output_norm.data),
+                       scratch.decode.normed.data(), nullptr, total, H,
+                       config.norm_eps_pre, stream);
+  GlimmerVerifyProjection(weights.output, scratch.decode.normed.data(),
+                          logits_buffer, total, vocab_size, H, stream);
+  const auto capped = LaunchGlimmerScaleSoftcap(
+      logits_buffer, total * vocab_size, config.logit_scale,
+      config.final_softcap, stream);
+  if (!capped.ok) {
+    throw std::runtime_error(capped.error != nullptr
+                                 ? capped.error
+                                 : "glimmer verify softcap failed");
+  }
+  auto* const d_out_tokens = scratch.decode.prompt_tokens.data();
+  LaunchBatchedGPUArgmax(logits_buffer, d_out_tokens, total, vocab_size,
+                         scratch.ffn.out, stream);
+  std::vector<std::uint32_t> host_predictions(total, 0);
+  if (hipMemcpyAsync(host_predictions.data(), d_out_tokens,
+                     total * sizeof(std::uint32_t), hipMemcpyDeviceToHost,
+                     stream) != hipSuccess) {
+    throw std::runtime_error("glimmer verify token read failed");
+  }
+  for (std::size_t index = 0; index < items.size(); ++index) {
+    const auto& item = items[index];
+    auto& executor = *item.executor;
+    const std::size_t count = item.tokens.size() * vocab_size;
+    const auto* logits = logits_buffer + offsets[index] * vocab_size;
+    if (logits != executor.d_verification_logits_) {
+      if (hipMemcpyAsync(executor.d_verification_logits_, logits,
+                         count * sizeof(float), hipMemcpyDeviceToDevice,
+                         stream) != hipSuccess) {
+        throw std::runtime_error("glimmer verify logits copy failed");
+      }
+    }
+    if (item.capture_logits) {
+      executor.h_verification_logits_.resize(count);
+      if (hipMemcpyAsync(executor.h_verification_logits_.data(), logits,
+                         count * sizeof(float), hipMemcpyDeviceToHost,
+                         stream) != hipSuccess) {
+        throw std::runtime_error("glimmer verify logits copy failed");
+      }
+    }
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    throw std::runtime_error("glimmer verify synchronize failed");
+  }
+  std::vector<std::vector<tokenization::TokenId>> predictions;
+  predictions.reserve(items.size());
+  for (std::size_t index = 0; index < items.size(); ++index) {
+    auto& item_predictions = predictions.emplace_back();
+    item_predictions.reserve(items[index].tokens.size());
+    for (std::size_t r = 0; r < items[index].tokens.size(); ++r) {
+      item_predictions.push_back(
+          CheckedSampleToken(host_predictions[offsets[index] + r], vocab_size));
+    }
+  }
   return predictions;
 }
 

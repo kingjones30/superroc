@@ -1250,6 +1250,16 @@ private:
   ForwardGlimmerVerificationChunk(
       std::span<const tokenization::TokenId> candidate_tokens,
       std::uint32_t start_pos, bool capture_logits);
+  // Muse Glimmer cross-session verification: the items' rows concatenated
+  // into one rows pass on the coordinator (items.front()). Projections
+  // share one weight read across all rows; rope, KV writes and attention
+  // run per item against that session's own arena, KV plane and position.
+  // Each item's result equals its single-session verification: KV at the
+  // same positions, logits in its own verification scratch, hidden state
+  // left where its own readers look.
+  [[nodiscard]] static std::vector<std::vector<tokenization::TokenId>>
+  ForwardGlimmerVerificationBatch(
+      std::span<const QwenGpuVerificationItem> items);
   [[nodiscard]] std::vector<tokenization::TokenId> ForwardFlintVerificationRows(
       std::span<const tokenization::TokenId> tokens, std::uint32_t start_pos,
       bool capture_logits);
