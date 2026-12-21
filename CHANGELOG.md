@@ -6,6 +6,18 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.26.8] - 2026-12-21
+
+### Added
+
+- Muse Glimmer 1.5: opt-in cross-session batched decode (`SUPERROC_GLIMMER_BATCH_SESSIONS=1`).
+  Requests from different users that are generating at the same time share one verify pass,
+  with the drafted length set per group size (`SUPERROC_GLIMMER_DRAFT_DEPTH_2`, `_4`, `_8`,
+  default 4). Total generation with 2, 4 and 8 users rises from 33.8, 34.3 and 33.2 tok/s to
+  45.4, 49.5 and 50.3 tok/s on a Ryzen AI Max+ 395; a single user is unchanged (32.3 tok/s),
+  and greedy replies match the default path word for word and in their token probabilities.
+  Off by default.
+
 ## [0.26.7] - 2026-12-20
 
 ### Fixed

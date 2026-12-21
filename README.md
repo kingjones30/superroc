@@ -388,6 +388,8 @@ See the card for memory requirements, the different test method and the output-f
 
 Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); the short version:
 
+- **Muse Glimmer several users at once** (0.26.8, opt-in `SUPERROC_GLIMMER_BATCH_SESSIONS=1`): 8 users share
+  50.3 tok/s of generation, up from 33.2; one user is unchanged.
 - **NemoChonk long prompts** (0.26.7): prompts past about 150,000 tokens work; a 161,711-token prompt is answered at
   1,862 prompt tok/s.
 - **NemoChonk Nano 95B A7B** (0.26.6): Mistral 5 Nano Preview with its embedded multi-token-prediction block; the recipe
