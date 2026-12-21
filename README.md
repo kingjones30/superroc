@@ -25,6 +25,7 @@ Super Roc is an LLM inference engine for AMD Strix Halo: Ryzen AI Max+ 395 syste
 and up to 128 GB of unified memory. It serves GGUF models, including 4-bit ROCmFP4 builds, through an OpenAI- and
 Anthropic-compatible server with MTP and DSpark drafting and a prompt cache that can resume from any earlier
 conversation state.
+A [preview build](https://github.com/kingjones30/superroc/releases/tag/amd-preview-1) for other RDNA 3, 3.5 and 4 GPUs is available to try.
 
 Super Roc is its own engine project. Issues, pull requests and forks are welcome.
 
@@ -416,8 +417,8 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Server** (0.23.0): `x-api-key` accepted, `/health` and `/ready` answer without a key, community qwen35moe files with
   BF16 / F16 / Q3_K expert tensors load (re-encoded to Q8_0 at load), Raon-1 mini and Ling 3.x serve JSON-schema
   replies and required tool calls.
-- **Prebuilt package**: `superroc-0.26.6-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.26.6 release](https://github.com/kingjones30/superroc/releases/tag/v0.26.6) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Prebuilt package**: `superroc-0.26.8-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.26.8 release](https://github.com/kingjones30/superroc/releases/tag/v0.26.8) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## New in 0.22
 
@@ -465,6 +466,10 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 ## Build from source
 
 Linux x86-64 on AMD Strix Halo (`gfx1151`) is the supported target.
+
+Other AMD GPUs (RDNA 3 `gfx1100`-`gfx1103`, RDNA 3.5 `gfx1150`/`gfx1152`, RDNA 4 `gfx1200`/`gfx1201`) can try the
+[AMD Preview 1](https://github.com/kingjones30/superroc/releases/tag/amd-preview-1) build. It is untested on those chips
+by us and has no published speeds; report results in [issue #4](https://github.com/kingjones30/superroc/issues/4).
 
 ### Prebuilt binaries
 
