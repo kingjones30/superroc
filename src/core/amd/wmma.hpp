@@ -17,7 +17,7 @@ __device__ __forceinline__ unsigned lane() {
 
 // The column is lane % 16 on both architectures. Gfx11 distributes a
 // column round-robin across 16-lane groups. Gfx12 assigns contiguous
-// chunks. All lanes execute the same shuffles, including both wave sizes.
+// chunks in lane-group order 0,1 (wave32) or 0,2,1,3 (wave64).
 template <int Wave, bool ToNative, typename Vec>
 __device__ __forceinline__ Vec transpose(Vec x, unsigned l) {
   return reorder<Wave, ToNative>(x, l, [](auto value, unsigned mask, unsigned) {

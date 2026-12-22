@@ -27,8 +27,12 @@ SR_LAYOUT_FN Vec reorder(Vec x, unsigned lane, Exchange exchange) {
 #pragma unroll
 #endif
     for (unsigned j = 0; j < step; ++j) {
-      const auto src = ToNative ? peer * step + j : j * groups + peer;
-      const auto dst = ToNative ? j * groups + peer : peer * step + j;
+      // RDNA 4 ISA section 7.12, dense C/D: wave64 lane groups own
+      // row ranges 0..3, 8..11, 4..7, 12..15. Map the peer to its
+      // register block, leaving the physical XOR shuffle unchanged.
+      const auto chunk = Wave == 64 ? ((peer & 1u) << 1) | (peer >> 1) : peer;
+      const auto src = ToNative ? chunk * step + j : j * groups + peer;
+      const auto dst = ToNative ? j * groups + peer : chunk * step + j;
       const auto value = x[src];
       y[dst] = delta == 0 ? value : exchange(value, delta * 16, src);
     }
