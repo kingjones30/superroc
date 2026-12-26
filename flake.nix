@@ -239,6 +239,7 @@
           testSource = mkFilteredSource {
             directories = [
               "cmake"
+              "docs/models"
               "src"
               "tests"
               "tools"
